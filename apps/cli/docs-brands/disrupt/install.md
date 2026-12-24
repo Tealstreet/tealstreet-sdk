@@ -115,10 +115,6 @@ or add the account from inside the REPL with proxy routing:
 > accounts add -n mybybit -e bybit -k <KEY> -s <SECRET> --proxy --proxy-region SG
 ```
 
-This only changes how the CLI reaches the exchange. TradingView webhooks
-are set up separately — see
-[Webhook from TradingView](./recipes/webhook-from-tradingview.md).
-
 ---
 
 ## Logging in
@@ -132,7 +128,7 @@ From your shell, or as `login` inside the REPL:
 disrupt login
 ```
 
-Your browser opens, you sign in, the CLI prints `Logged in as <email>`,
+Your browser opens, you sign in and click **Sign in the CLI**, the CLI prints `Successfully logged in as <email>`,
 and writes the token to `~/.disrupt/config.json`. `disrupt logout` clears it, and
 `disrupt whoami` (alias `auth`) shows the current user.
 

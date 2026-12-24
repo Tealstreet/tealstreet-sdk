@@ -60,6 +60,12 @@ pub mod section {
     pub const TICKER_OBSERVATIONS: u16 = 24;
     /// Per-subscription group, topic ref, subscribed/active flags and monotonic message age.
     pub const MESSAGE_HANDLER_STATS: u16 = 25;
+    /// Shared public-provider diagnostics, independently replaced from private groups.
+    pub const PUBLIC_MESSAGE_HANDLER_STATS: u16 = 34;
+    /// HTTP outcomes [ok, rateLimit, auth, network, other], emitted with STATUS.
+    pub const REQUEST_STATS: u16 = 35;
+    /// Repeatable ORDERS companion: token string ref, account flag, count, symbol refs.
+    pub const ORDERS_READ_TOKEN: u16 = 36;
 }
 
 pub mod status_flag {
@@ -74,6 +80,8 @@ pub mod market_flag {
     pub const PERPETUAL: u32 = 1 << 3;
     pub const EXPIRING: u32 = 1 << 4;
     pub const READ_ONLY: u32 = 1 << 5;
+    pub const ISOLATED_ONLY: u32 = 1 << 6;
+    pub const REDUCE_ONLY_MARKET: u32 = 1 << 7;
     /// Bits 8..12 hold the market's `QuantityUnits`.
     pub const UNITS_SHIFT: u32 = 8;
 }
@@ -84,6 +92,8 @@ pub mod loaded_flag {
     pub const MARKETS: u32 = 1 << 2;
     pub const TICKERS: u32 = 1 << 3;
     pub const POSITIONS: u32 = 1 << 4;
+    pub const POSITIONS_COMPLETE: u32 = 1 << 5;
+    pub const ORDERS_STALE: u32 = 1 << 6;
 }
 
 /// Order enums packed into one u32, one field per byte:
@@ -129,7 +139,9 @@ pub struct FrameWriter<'a> {
     sections: u16,
     open: Option<usize>,
     strings: Vec<&'a str>,
+    prefixes: Vec<(std::ops::Range<u32>, &'a str)>,
     string_index: HashMap<u32, u32>,
+    proof_strings: Vec<(usize, &'a str)>,
 }
 
 impl<'a> FrameWriter<'a> {
@@ -144,7 +156,9 @@ impl<'a> FrameWriter<'a> {
             sections: 0,
             open: None,
             strings: Vec::new(),
+            prefixes: Vec::new(),
             string_index: HashMap::new(),
+            proof_strings: Vec::new(),
         }
     }
 
@@ -165,6 +179,13 @@ impl<'a> FrameWriter<'a> {
         self.intern(value, hasher.finish() as u32)
     }
 
+    /// Proof-only references are resolved last so an oversized native frame
+    /// can shed proof without changing references used by the required rows.
+    pub(crate) fn proof_string(&mut self, value: &'a str) {
+        self.proof_strings.push((self.buf.len(), value));
+        self.u32(NONE);
+    }
+
     fn intern(&mut self, value: &'a str, mut hash: u32) -> u32 {
         loop {
             match self.string_index.get(&hash) {
@@ -178,6 +199,30 @@ impl<'a> FrameWriter<'a> {
                 }
             }
         }
+    }
+
+    /// Native stat IDs have a unique feed/key pair; borrow both parts instead
+    /// of retaining one formatted copy of every subscription topic.
+    #[cfg(feature = "managed-sockets")]
+    pub(crate) fn prefixed_string(&mut self, prefix: &'a str, value: &'a str) -> u32 {
+        let index = self.strings.len() as u32;
+        self.strings.push(value);
+        if let Some((range, previous)) = self.prefixes.last_mut()
+            && range.end == index
+            && *previous == prefix
+        {
+            range.end += 1;
+        } else {
+            self.prefixes.push((index..index + 1, prefix));
+        }
+        index
+    }
+
+    fn prefix(&self, index: usize) -> &'a str {
+        self.prefixes
+            .iter()
+            .find_map(|(range, prefix)| range.contains(&(index as u32)).then_some(*prefix))
+            .unwrap_or("")
     }
 
     pub fn optional_string(&mut self, value: Option<&'a str>) -> u32 {
@@ -241,17 +286,46 @@ impl<'a> FrameWriter<'a> {
 
     /// Append the strings section, patch the section count and return the frame.
     pub fn finish(mut self) -> Vec<u8> {
+        for (index, (at, value)) in std::mem::take(&mut self.proof_strings)
+            .into_iter()
+            .enumerate()
+        {
+            let reference = if index == 0 {
+                let reference = self.strings.len() as u32;
+                self.strings.push(value);
+                reference
+            } else {
+                self.string(value)
+            };
+            self.buf[at..at + 4].copy_from_slice(&reference.to_le_bytes());
+        }
         if !self.strings.is_empty() {
             let strings = std::mem::take(&mut self.strings);
+            // Interning is complete. Release its temporary index before growing
+            // the output, and include final alignment in the exact reservation.
+            self.string_index = HashMap::new();
+            let tail = 8
+                + 4
+                + (strings.len() + 1) * 4
+                + strings.iter().map(|text| text.len()).sum::<usize>()
+                + self
+                    .prefixes
+                    .iter()
+                    .map(|(range, prefix)| (range.end - range.start) as usize * prefix.len())
+                    .sum::<usize>();
+            let padding = (8 - (self.buf.len() + tail) % 8) % 8;
+            self.buf.reserve_exact(tail + padding);
             self.begin(section::STRINGS);
             self.u32(strings.len() as u32);
             let mut offset = 0u32;
             self.u32(0);
-            for s in &strings {
-                offset += s.len() as u32;
+            for (index, s) in strings.iter().enumerate() {
+                offset += (self.prefix(index).len() + s.len()) as u32;
                 self.u32(offset);
             }
-            for s in &strings {
+            for (index, s) in strings.iter().enumerate() {
+                let prefix = self.prefix(index);
+                self.buf.extend_from_slice(prefix.as_bytes());
                 self.buf.extend_from_slice(s.as_bytes());
             }
             self.end();
@@ -281,6 +355,56 @@ pub fn sections(frame: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
         at += 8 + length;
         Some((kind, payload))
     })
+}
+
+/// Rebuild a locally encoded frame without optional causal proof. The first
+/// proof's token starts the suffix reserved by FrameWriter for proof strings.
+pub fn without_orders_read_tokens(frame: &[u8]) -> Option<Vec<u8>> {
+    let u32_at = |bytes: &[u8], at: usize| {
+        Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize)
+    };
+    let proof = sections(frame)
+        .find(|(kind, _)| *kind == section::ORDERS_READ_TOKEN)?
+        .1;
+    let retained = u32_at(proof, 0)?;
+    let strings = sections(frame)
+        .find(|(kind, _)| *kind == section::STRINGS)?
+        .1;
+    let total = u32_at(strings, 0)?;
+    if retained >= total {
+        return None;
+    }
+    let text_start = total.checked_add(2)?.checked_mul(4)?;
+    let offsets_end = retained.checked_add(2)?.checked_mul(4)?;
+    let retained_bytes = u32_at(strings, offsets_end - 4)?;
+    let text = strings.get(text_start..text_start.checked_add(retained_bytes)?)?;
+    let mut out = frame.get(..16)?.to_vec();
+    let mut count = 0_u16;
+    let mut at = 16;
+    for (kind, payload) in sections(frame) {
+        let end = at + 8 + payload.len();
+        if kind != section::ORDERS_READ_TOKEN && kind != section::STRINGS {
+            out.extend_from_slice(&frame[at..end]);
+            count += 1;
+        }
+        at = end;
+    }
+    if at != frame.len() {
+        return None;
+    }
+    out[6..8].copy_from_slice(&count.to_le_bytes());
+    if retained > 0 {
+        let mut payload = (retained as u32).to_le_bytes().to_vec();
+        payload.extend_from_slice(&strings[4..offsets_end]);
+        payload.extend_from_slice(text);
+        payload.resize(payload.len().next_multiple_of(8), 0);
+        out.extend_from_slice(&section::STRINGS.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&payload);
+        out[6..8].copy_from_slice(&(count + 1).to_le_bytes());
+    }
+    Some(out)
 }
 
 /// The executions a frame's `FILLS` section carries (revisions 1 and 2), as
@@ -397,6 +521,42 @@ mod tests {
     }
 
     #[test]
+    fn large_book_frame_reserves_level_columns_without_geometric_growth() {
+        let mut book = crate::book::Book::default();
+        book.load_sorted(
+            crate::book::BookSide::Bids,
+            (0..10_000).map(|i| ((10_000 - i) as f64, 1.)),
+        );
+        book.load_sorted(
+            crate::book::BookSide::Asks,
+            (0..10_000).map(|i| ((10_001 + i) as f64, 2.)),
+        );
+        let mut writer = FrameWriter::new(Vec::new(), 0.);
+        crate::book_output::write(&book, 0, &mut writer);
+        let frame = writer.finish();
+        assert_eq!(frame.len(), 16 + 24 + 20_000 * 24);
+        assert_eq!(
+            frame.capacity(),
+            frame.len(),
+            "book columns must not double the output buffer"
+        );
+        assert_eq!(sections(&frame).count(), 1);
+    }
+
+    #[test]
+    fn string_tail_reserves_its_final_padding_without_doubling_the_frame() {
+        let text = "x".repeat(256_000);
+        let mut writer = FrameWriter::new(Vec::new(), 0.);
+        writer.string(&text);
+        let frame = writer.finish();
+        assert_eq!(
+            frame.capacity(),
+            frame.len(),
+            "the final four padding bytes must not double a large frame"
+        );
+        assert_eq!(sections(&frame).count(), 1);
+    }
+    #[test]
     fn interning_resolves_hash_collisions_by_full_string_equality() {
         let mut w = FrameWriter::new(Vec::new(), 0.);
         assert_eq!(w.intern("one", 7), 0);
@@ -407,6 +567,32 @@ mod tests {
         assert_eq!(w.intern("wrap", u32::MAX), 3);
         assert_eq!(w.intern("wrap-two", u32::MAX), 4);
         assert_eq!(w.intern("wrap-two", u32::MAX), 4);
+    }
+
+    #[cfg(feature = "managed-sockets")]
+    #[test]
+    fn prefixed_stats_preserve_utf8_empty_keys_and_interleaved_strings() {
+        let mut writer = FrameWriter::new(Vec::new(), 0.);
+        writer.string("plain");
+        writer.prefixed_string("0.", "é");
+        writer.prefixed_string("0.", "");
+        writer.string("tail");
+        writer.prefixed_string("1.", "private");
+        writer.prefixed_string("0.", "last");
+        assert_eq!(writer.string("plain"), 0);
+        let frame = writer.finish();
+        let strings = sections(&frame)
+            .find(|(kind, _)| *kind == section::STRINGS)
+            .unwrap()
+            .1;
+        let expected = ["plain", "0.é", "0.", "tail", "1.private", "0.last"];
+        assert_eq!(u32_at(strings, 0), expected.len() as u32);
+        let data = 4 + (expected.len() + 1) * 4;
+        for (index, text) in expected.iter().enumerate() {
+            let start = u32_at(strings, 4 + index * 4) as usize;
+            let end = u32_at(strings, 8 + index * 4) as usize;
+            assert_eq!(&strings[data + start..data + end], text.as_bytes());
+        }
     }
 
     #[test]
@@ -439,6 +625,8 @@ mod tests {
                     is_spot: Some(true),
                     is_perpetual: None,
                     is_read_only: None,
+                    isolated_only: None,
+                    reduce_only_market: false,
                     taker_fee: None,
                     maker_fee: None,
                 })
@@ -452,6 +640,35 @@ mod tests {
                     last: index as f64 + 1.,
                     mid_price: Some(index as f64 + 0.5),
                     ..Ticker::default()
+                })
+                .collect(),
+        );
+        // Product/region tables travel with the same native catalogue.
+        store.set_instrument_classifications(
+            (0..128)
+                .map(|market| crate::model::InstrumentClassification {
+                    market,
+                    symbol_type: Some("PERP".into()),
+                    market_region: Some("EEA".into()),
+                    underlying_ticker: Some(format!("asset-{market}")),
+                })
+                .collect(),
+        );
+        store.set_derivative_products(
+            (0..128)
+                .map(|market| crate::model::DerivativeProduct {
+                    market,
+                    kind: crate::model::ProductKind::Future,
+                    underlying: format!("asset-{market}"),
+                    expiry: Some(1_000_000.),
+                    strike: None,
+                    settlement_asset: Some("USDC".into()),
+                    premium_asset: None,
+                    style: None,
+                    settlement: None,
+                    chain: None,
+                    index: None,
+                    settlement_price: None,
                 })
                 .collect(),
         );
@@ -532,6 +749,8 @@ mod tests {
             is_spot: None,
             is_perpetual: None,
             is_read_only: None,
+            isolated_only: None,
+            reduce_only_market: false,
             taker_fee: None,
             maker_fee: None,
         }]);
@@ -569,12 +788,14 @@ mod tests {
             at += 8 + length;
         }
         assert_eq!(at, frame.len());
+        // Rule 5: 7b723d8837 adds native requestStats section 35 to snapshots.
         assert_eq!(
             kinds,
             [
                 section::MARKETS,
                 section::TICKERS,
                 section::STATUS,
+                section::REQUEST_STATS,
                 section::CANDLES,
                 section::STRINGS
             ]
@@ -676,4 +897,33 @@ mod tests {
         frame[4..6].copy_from_slice(&(FORMAT + 1).to_le_bytes());
         assert_eq!(sections(&frame).count(), 0);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn trimming_proof_preserves_the_exact_required_string_table() {
+    fn encode(proof: bool) -> Vec<u8> {
+        let mut writer = FrameWriter::new(Vec::new(), 0.);
+        writer.begin(section::ORDERS);
+        let order = writer.string("shared");
+        writer.u32(order);
+        writer.end();
+        if proof {
+            writer.begin(section::ORDERS_READ_TOKEN);
+            writer.proof_string("shared");
+            writer.u32s([0, 1]);
+            writer.proof_string("BTC");
+            writer.end();
+        }
+        writer.begin(section::SETTINGS);
+        let symbol = writer.string("BTC");
+        writer.u32(symbol);
+        writer.end();
+        writer.finish()
+    }
+
+    assert_eq!(
+        without_orders_read_tokens(&encode(true)),
+        Some(encode(false))
+    );
 }

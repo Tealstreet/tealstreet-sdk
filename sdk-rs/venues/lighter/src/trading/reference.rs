@@ -51,11 +51,13 @@ impl Lighter {
                 .protection
                 .marks
                 .get(&order.symbol)
-                .is_some_and(|(mark, at)| {
+                .is_some_and(|(_, at)| {
                     now.is_finite()
                         && now >= *at
                         && now - at <= 5_000.0
-                        && store.ticker(&order.symbol).is_some_and(|t| t.mark == *mark)
+                        && store
+                            .ticker(&order.symbol)
+                            .is_some_and(|t| t.mark.is_finite() && t.mark > 0.0)
                 })
     }
 
@@ -105,19 +107,20 @@ impl Lighter {
             context,
             None,
             Method::Get,
-            format!("{}/api/v1/exchangeStats", self.host()),
+            format!(
+                "{}/api/v1/orderBookDetails?market_id={}",
+                self.host(),
+                read.market
+            ),
             None,
             Pending::Trade(Request::Reference(Box::new(read))),
         ) {
             Ok(id) => cx.stream_response(
                 id,
                 ArrayAt::Envelope(&[
-                    &["order_book_stats"],
-                    &["data", "order_book_stats"],
-                    &["result", "order_book_stats"],
-                    &["tickers"],
-                    &["data", "tickers"],
-                    &["result", "tickers"],
+                    &["order_book_details"],
+                    &["data", "order_book_details"],
+                    &["result", "order_book_details"],
                 ]),
             ),
             Err((_, error)) => {
@@ -144,10 +147,10 @@ impl Lighter {
             self.trading.inflight = false;
             self.trade_finish(
                 cx,
-                not_sent(format!(
-                    "Lighter stop not changed: reference stale ({})",
+                safe_cex_engine::protective_amend::refused(Some(format!(
+                    "Lighter stop not changed: reference stale ({}). Refresh and check your open orders before editing it.",
                     error.message
-                )),
+                ))),
             );
         }
     }
@@ -202,16 +205,12 @@ impl Lighter {
             .get(&read.symbol)
             .is_some_and(|(_, current_at)| *current_at > at);
         if !newer_native {
+            // A mark stored after the row is newer: keep it, and let the final check
+            // require the trigger to be safe against it as well as the receipt.
             let current = cx.store.ticker(&read.symbol).map(|t| t.mark);
-            if current != read.store_mark && current != Some(mark) {
-                self.trade_reference_rejected(
-                    cx,
-                    &read,
-                    not_sent("MARK changed after the public row"),
-                );
-                return;
+            if current == read.store_mark || current == Some(mark) {
+                cx.store.update_ticker(&read.symbol, |t| t.mark = mark);
             }
-            cx.store.update_ticker(&read.symbol, |t| t.mark = mark);
             self.observe_mark(&read.symbol, Some(mark), at);
         }
         if let Err(error) = self.protective_reference(cx.store, &replacement, cx.now) {

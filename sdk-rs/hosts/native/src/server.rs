@@ -57,7 +57,10 @@ fn bitget_journal_line(
 /// `safe-cex warn hosted.start_failed [user account venue]: kind=… venue_code=… signing_mode=… message="…"`:
 /// fields an alert can match on. The message is the venue's refusal, cut to 200 characters.
 fn start_failure_line(label: &str, signing_mode: Option<&str>, error: &VenueError) -> String {
-    let message: String = error.message.chars().take(200).collect();
+    let message: String = safe_cex_engine::diagnostic::scrub(&error.message)
+        .chars()
+        .take(200)
+        .collect();
     format!(
         "safe-cex warn {START_FAILED_CODE} [{label}]: kind={} venue_code={} signing_mode={} message={message:?}",
         error.kind.map_or("unknown", |kind| kind.as_str()),
@@ -83,6 +86,8 @@ pub struct ServerConfig {
     /// Names the account in log lines this actor writes (a user tag, account and
     /// venue, never credentials); None for listener and test accounts.
     pub log_label: Option<String>,
+    /// Captured verified subject, used only by the host's diagnostic sink.
+    pub report_user: Option<crate::report::ReportUser>,
     /// Who signs this account (`hosted_cosign`, or `public` with no key), named on
     /// its start-failure line; None outside the Hosted server.
     pub signing_mode: Option<&'static str>,
@@ -91,6 +96,9 @@ pub struct ServerConfig {
     /// In-process facts from trusted local setup, never deserialized from account JSON.
     #[cfg(feature = "venues")]
     pub trusted_signer_state: Option<safe_cex_venues::TrustedSignerState>,
+    /// Original identity facts bound to the exact trusted provider and venue.
+    #[cfg(feature = "venues")]
+    pub trusted_signer_identities: Option<crate::TrustedSignerIdentities>,
 }
 
 impl Default for ServerConfig {
@@ -108,15 +116,28 @@ impl Default for ServerConfig {
             max_frame_bytes: 16 * 1024 * 1024,
             io_timeout: Duration::from_secs(5),
             log_label: None,
+            report_user: None,
             signing_mode: None,
             interest_observer: None,
             #[cfg(feature = "venues")]
             trusted_signer_state: None,
+            #[cfg(feature = "venues")]
+            trusted_signer_identities: None,
         }
     }
 }
 
 impl ServerConfig {
+    fn validate_for<V: Venue>(&self) -> io::Result<()> {
+        self.validate()?;
+        if V::max_account_subscriptions()
+            .is_some_and(|capacity| self.max_subscriptions_per_account > capacity)
+        {
+            return Err(invalid("account subscription limit exceeds venue capacity"));
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> io::Result<()> {
         if self.flush_every.is_zero()
             || self.io_timeout.is_zero()
@@ -223,6 +244,7 @@ impl FrameServer {
         signer: Option<safe_cex_engine::signing::Provider>,
     ) -> io::Result<()> {
         struct Register<'a, T> {
+            inputs: safe_cex_store_frames::Inputs,
             server: &'a mut FrameServer,
             id: &'a str,
             token: &'a str,
@@ -231,13 +253,26 @@ impl FrameServer {
         impl<T: Transport + 'static> safe_cex_venues::Visit for Register<'_, T> {
             type Output = io::Result<()>;
             fn visit<V: Venue + 'static>(self, engine: safe_cex_engine::Engine<V>) -> Self::Output {
-                self.server
-                    .add_account(self.id, self.token, Host::new(engine, self.transport))
+                self.server.add_account_with_inputs(
+                    self.id,
+                    self.token,
+                    Host::new(engine, self.transport),
+                    self.inputs,
+                )
             }
         }
-        let options = serde_json::from_str(options_json)
+        let options: safe_cex_venues::EngineOptions = serde_json::from_str(options_json)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let inputs = safe_cex_store_frames::Inputs::new(
+            "",
+            venue,
+            options
+                .tuning
+                .as_ref()
+                .is_some_and(|t| t.calculate_upnl_from_realtime_last_price),
+        );
         let register = Register {
+            inputs,
             server: self,
             id,
             token,
@@ -273,6 +308,17 @@ impl FrameServer {
         token: &str,
         host: Host<V, T>,
     ) -> io::Result<()> {
+        self.add_account_with_inputs(id, token, host, safe_cex_store_frames::Inputs::default())
+    }
+
+    fn add_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
+        &mut self,
+        id: &str,
+        token: &str,
+        host: Host<V, T>,
+        inputs: safe_cex_store_frames::Inputs,
+    ) -> io::Result<()> {
+        self.config.validate_for::<V>()?;
         if host.engine.has_received_commands() {
             return Err(invalid(
                 "account engine must not receive commands before server registration",
@@ -298,6 +344,7 @@ impl FrameServer {
         }
         let (commands, inbox) = mpsc::channel(256);
         let actor = Account::new(host, self.config.clone());
+        *actor.store_inputs.lock().unwrap() = inputs;
         self.tasks.push(tokio::task::spawn_local(
             actor.run(inbox, self.shutdown.subscribe()),
         ));
@@ -369,6 +416,16 @@ impl Drop for FrameServer {
     }
 }
 
+/// The venue's `order_minimum`, borrowed from the account's engine for one read.
+pub type OrderMinimumOf<'a> = dyn Fn(
+        &safe_cex_engine::model::Market,
+        safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum
+    + 'a;
+
+/// A one-off read of the engine Store, lent the venue's `order_minimum`.
+type StoreRead = Box<dyn for<'a> FnOnce(&safe_cex_engine::Store, &'a OrderMinimumOf<'a>) + Send>;
+
 /// One account actor reached in-process, for hosts that own their client wire.
 /// Spawn it inside a tokio `LocalSet`; the handle is `Send` and may cross threads.
 #[derive(Clone)]
@@ -380,6 +437,8 @@ pub struct AccountHandle {
     capabilities: safe_cex_engine::Capabilities,
     events: crate::Events,
     sockets: Arc<std::sync::Mutex<crate::SocketHealth>>,
+    store_inputs: Arc<std::sync::Mutex<safe_cex_store_frames::Inputs>>,
+    placements: crate::own_placements::Placements,
 }
 
 /// The first disposal request or unrequested actor termination owns this cause.
@@ -387,6 +446,10 @@ pub struct AccountHandle {
 pub enum DisposalCause {
     Stopped,
     Moving,
+    ResumeExpired,
+    Removed,
+    Replaced,
+    Crashed,
 }
 
 /// One book's levels, best first, as `(symbol, bids, asks)`.
@@ -403,10 +466,18 @@ pub struct ClientLink {
 /// Starts an account actor without a frame-server listener. The task ends after
 /// `dispose` or when every handle is dropped; await it to observe teardown.
 pub fn spawn_account<V: Venue + 'static, T: Transport + 'static>(
-    mut host: Host<V, T>,
+    host: Host<V, T>,
     config: ServerConfig,
 ) -> io::Result<(AccountHandle, JoinHandle<io::Result<()>>)> {
-    config.validate()?;
+    spawn_account_with_inputs(host, config, safe_cex_store_frames::Inputs::default())
+}
+
+fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
+    mut host: Host<V, T>,
+    config: ServerConfig,
+    inputs: safe_cex_store_frames::Inputs,
+) -> io::Result<(AccountHandle, JoinHandle<io::Result<()>>)> {
+    config.validate_for::<V>()?;
     if host.engine.has_received_commands() {
         return Err(invalid(
             "account engine must not receive commands before server registration",
@@ -424,7 +495,10 @@ pub fn spawn_account<V: Venue + 'static, T: Transport + 'static>(
     let (commands, inbox) = mpsc::channel(256);
     let (stop, stopped) = watch::channel(false);
     let actor = Account::new(host, config.clone());
+    *actor.store_inputs.lock().unwrap() = inputs;
     let disposal = actor.disposal.clone();
+    let store_inputs = actor.store_inputs.clone();
+    let placements = actor.placements.clone();
     let task = tokio::task::spawn_local(async move {
         #[cfg(not(feature = "address-nonce"))]
         {
@@ -442,6 +516,8 @@ pub fn spawn_account<V: Venue + 'static, T: Transport + 'static>(
         capabilities,
         events,
         sockets,
+        store_inputs,
+        placements,
     };
     Ok((handle, task))
 }
@@ -457,23 +533,39 @@ pub fn spawn_venue_account<T: Transport + 'static>(
     config: ServerConfig,
 ) -> io::Result<(AccountHandle, JoinHandle<io::Result<()>>)> {
     struct Spawn<T> {
+        inputs: safe_cex_store_frames::Inputs,
         transport: T,
         config: ServerConfig,
     }
     impl<T: Transport + 'static> safe_cex_venues::Visit for Spawn<T> {
         type Output = io::Result<(AccountHandle, JoinHandle<io::Result<()>>)>;
         fn visit<V: Venue + 'static>(self, engine: safe_cex_engine::Engine<V>) -> Self::Output {
-            spawn_account(Host::new(engine, self.transport), self.config)
+            spawn_account_with_inputs(Host::new(engine, self.transport), self.config, self.inputs)
         }
     }
-    let mut options = serde_json::from_str(options_json)
+    let mut options: safe_cex_venues::EngineOptions = serde_json::from_str(options_json)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    if let Some(identities) = &config.trusted_signer_identities {
+        identities.apply(venue, signer.as_ref(), &mut options)?;
+    }
     if let Some(state) = &config.trusted_signer_state {
         state
             .apply(venue, &mut options)
             .map_err(construction_refusal)?;
     }
-    let spawn = Spawn { transport, config };
+    let inputs = safe_cex_store_frames::Inputs::new(
+        "",
+        venue,
+        options
+            .tuning
+            .as_ref()
+            .is_some_and(|t| t.calculate_upnl_from_realtime_last_price),
+    );
+    let spawn = Spawn {
+        inputs,
+        transport,
+        config,
+    };
     let entropy = Some(crate::production_entropy());
     let result = match signer {
         Some(signer) => safe_cex_venues::build_with_signer_in_context(
@@ -492,7 +584,13 @@ pub fn spawn_venue_account<T: Transport + 'static>(
             spawn,
         ),
     };
-    result.map_err(construction_refusal)?
+    let (handle, task) = result.map_err(construction_refusal)??;
+    // AGT-196: Coinbase completes a repeated client id with the existing
+    // order's id, which may be another login's, so caller ids prove nothing.
+    if matches!(venue, "coinbase" | "coinbasespot") {
+        crate::own_placements::lock(&handle.placements).set_idempotent_client_ids();
+    }
+    Ok((handle, task))
 }
 
 /// Why `AccountHandle::input` refused a client message; `notice` is the
@@ -503,6 +601,33 @@ pub struct InputRefused {
 }
 
 impl AccountHandle {
+    /// The order identities this account's own clients placed (AGT-196).
+    pub fn placements(&self) -> crate::own_placements::Placements {
+        self.placements.clone()
+    }
+
+    /// Configure account labels for the native UI sections before clients join.
+    pub fn configure_store_frames(&self, account: &str, venue: &str) {
+        self.store_inputs.lock().unwrap().configure(account, venue);
+    }
+    pub fn store_algos<T: Serialize + ?Sized>(
+        &self,
+        chasers: &[safe_cex_store_frames::ActiveChaser],
+        twaps: &T,
+    ) {
+        self.store_inputs.lock().unwrap().algos(chasers, twaps);
+    }
+    /// Publish pending native UI changes before retiring this account actor.
+    pub async fn flush_store_frames(&self) {
+        let (reply, done) = oneshot::channel();
+        if self.commands.send(Control::FlushStore(reply)).await.is_ok() {
+            let _ = done.await;
+        }
+    }
+    pub fn store_balance_info(&self, info: &serde_json::Value) {
+        self.store_inputs.lock().unwrap().balance_info(info);
+    }
+
     /// The venue's engine capabilities, fixed at construction.
     pub fn capabilities(&self) -> &safe_cex_engine::Capabilities {
         &self.capabilities
@@ -564,7 +689,12 @@ impl AccountHandle {
                     }),
                 });
             }
-            Ok(HostInput::Command { command, .. }) => Control::Command { client, command },
+            Ok(HostInput::Command { command, .. }) => Control::Command {
+                client,
+                command,
+                authority: None,
+                fence: None,
+            },
             Ok(HostInput::PollScaleChanged { scale, ceiling_ms }) => Control::PollScaleChanged {
                 client,
                 scale,
@@ -588,10 +718,20 @@ impl AccountHandle {
         &self,
         read: impl FnOnce(&safe_cex_engine::Store) -> R + Send + 'static,
     ) -> Option<R> {
+        self.read_with_minimum(move |store, _| read(store)).await
+    }
+
+    /// [`Self::read`], also given the venue's `order_minimum` for the Store's markets.
+    pub async fn read_with_minimum<R: Send + 'static>(
+        &self,
+        read: impl for<'a> FnOnce(&safe_cex_engine::Store, &'a OrderMinimumOf<'a>) -> R + Send + 'static,
+    ) -> Option<R> {
         let (reply, result) = oneshot::channel();
-        let read = Box::new(move |store: &safe_cex_engine::Store| {
-            let _ = reply.send(read(store));
-        });
+        let read = Box::new(
+            move |store: &safe_cex_engine::Store, minimum: &OrderMinimumOf<'_>| {
+                let _ = reply.send(read(store, minimum));
+            },
+        );
         self.commands.send(Control::Read(read)).await.ok()?;
         result.await.ok()
     }
@@ -607,8 +747,39 @@ impl AccountHandle {
     /// A typed engine command from an in-process client (algos). `false` when
     /// the account's queue is full or it stopped: the command was not sent.
     pub fn command(&self, client: u64, command: Command) -> bool {
+        self.command_guarded(client, command, None, None)
+    }
+
+    /// `command` carrying a send authority (TEAL-872). It is refused `notSent` if the authority
+    /// is already false when the account takes it, or when its venue cannot fence its writes.
+    /// Once a revocation succeeds, none of its requests is claimed or still signing (each sign
+    /// task keeps its attempt's guards until its future drops); one claimed before may still
+    /// reach the wire (`Engine::set_command_authority`).
+    pub fn command_with_authority(
+        &self,
+        client: u64,
+        command: Command,
+        authority: safe_cex_engine::CommandAuthority,
+    ) -> bool {
+        self.command_guarded(client, command, Some(authority), None)
+    }
+
+    /// `command` with whichever guards it has. Unlike an authority, the fence (a caller's
+    /// deadline) works on every venue.
+    pub fn command_guarded(
+        &self,
+        client: u64,
+        command: Command,
+        authority: Option<safe_cex_engine::CommandAuthority>,
+        fence: Option<CommandFence>,
+    ) -> bool {
         self.commands
-            .try_send(Control::Command { client, command })
+            .try_send(Control::Command {
+                client,
+                command,
+                authority,
+                fence,
+            })
             .is_ok()
     }
 
@@ -638,7 +809,9 @@ impl AccountHandle {
     /// Actor termination or an earlier disposal cannot be relabeled by a later request.
     pub fn begin_disposal(&self, cause: DisposalCause) {
         self.disposal.get_or_init(|| {
-            if self.commands.is_closed() || *self.stop.borrow() {
+            if self.commands.is_closed() {
+                DisposalCause::Crashed
+            } else if *self.stop.borrow() {
                 DisposalCause::Stopped
             } else {
                 cause
@@ -672,7 +845,10 @@ impl Outgoing {
     }
 }
 
+pub type CommandFence = Arc<dyn Fn() -> Result<(), &'static str> + Send + Sync>;
+
 enum Control {
+    FlushStore(oneshot::Sender<()>),
     Join {
         client: u64,
         outgoing: mpsc::Sender<Outgoing>,
@@ -683,6 +859,9 @@ enum Control {
     Command {
         client: u64,
         command: Command,
+        /// TEAL-872: the host's send authority for this command, if any.
+        authority: Option<safe_cex_engine::CommandAuthority>,
+        fence: Option<CommandFence>,
     },
     NetworkRestored,
     PollScaleChanged {
@@ -691,9 +870,25 @@ enum Control {
         ceiling_ms: Option<f64>,
     },
     Leave(u64),
-    Read(Box<dyn FnOnce(&safe_cex_engine::Store) + Send>),
+    Read(StoreRead),
     Snapshot(oneshot::Sender<Vec<u8>>),
     Books(Vec<String>, oneshot::Sender<Vec<BookLevels>>),
+}
+
+/// AGT-196: the whole command was proven not to have placed anything: the
+/// engine's `notSent`, or `rejected` with no accepted leg, element or
+/// protective side effect (the rule `order_frames::settle_intent` applies).
+fn definitively_refused(error: &VenueError) -> bool {
+    use safe_cex_engine::error::Outcome;
+    use safe_cex_engine::write_plan::ElementResult;
+    matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected))
+        && error.partial.is_none()
+        && error.protection.is_none()
+        && error.elements.as_ref().is_none_or(|elements| {
+            elements
+                .iter()
+                .all(|element| matches!(element.result, ElementResult::NotSent { .. }))
+        })
 }
 
 /// Subprotocol a client offers beside `safe-cex-frame.v1` to receive
@@ -710,8 +905,28 @@ struct Peer {
     account_auth: bool,
 }
 struct Pending {
+    join_command: crate::own_placements::JoinCommand,
     client: Option<u64>,
     original: u32,
+    /// A placement, or an amend of an order this account placed: the symbols
+    /// its completion ids are recorded under as this account's own orders.
+    own: Option<Vec<String>>,
+    /// Identities its receipts newly recorded, forgotten if it is refused.
+    recorded: Vec<crate::own_placements::Key>,
+    /// A placement's legs, by index: their symbols and caller-chosen client ids.
+    legs: Vec<crate::own_placements::Leg>,
+    /// Every (symbol, client id) its receipts named, to match a batch's
+    /// proven legs by identity.
+    sent: Vec<crate::own_placements::Key>,
+    /// A placement's `OwnPlacements::held_rows` at dispatch: rows it may join
+    /// (an OKX full-position TP/SL) but never claims.
+    held: Vec<String>,
+    /// A placement's `OwnPlacements::joinable` at dispatch: own orders it may
+    /// join, whose new leg is then its own.
+    joinable: Vec<String>,
+    /// Placement leg groups or an own fixed full-leg amend's price evidence.
+    /// Other commands carry none.
+    leg_kinds: Option<crate::own_placements::LegKinds>,
 }
 
 struct StartupFailure {
@@ -785,6 +1000,11 @@ struct Account<V: Venue, T: Transport> {
     /// last line written and how many were held back since.
     mirrored: HashMap<String, (std::time::Instant, u32)>,
     disposal: Arc<OnceLock<DisposalCause>>,
+    store_inputs: Arc<std::sync::Mutex<safe_cex_store_frames::Inputs>>,
+    store_frames: safe_cex_store_frames::Emitter,
+    placements: crate::own_placements::Placements,
+    /// The store's order revision `observe_legs` last looked at.
+    legs_revision: Option<u64>,
 }
 
 impl<V: Venue, T: Transport> Account<V, T> {
@@ -803,10 +1023,14 @@ impl<V: Venue, T: Transport> Account<V, T> {
             books: HashMap::new(),
             candles: HashMap::new(),
             pending: HashMap::new(),
+            legs_revision: None,
             next_command: 0,
             startup_failure: None,
             mirrored: HashMap::new(),
             disposal: Arc::default(),
+            store_inputs: Arc::default(),
+            store_frames: Default::default(),
+            placements: Arc::default(),
         }
     }
 
@@ -823,7 +1047,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             let result = std::panic::AssertUnwindSafe(self.drive(&mut inbox, &mut shutdown))
                 .catch_unwind()
                 .await;
-            self.disposal.get_or_init(|| DisposalCause::Stopped);
+            self.disposal.get_or_init(|| DisposalCause::Crashed);
             self.host.stop();
             let cleanup = self
                 .host
@@ -868,8 +1092,8 @@ impl<V: Venue, T: Transport> Account<V, T> {
             if unstarted && self.host.address_setup_settled() {
                 unstarted = false;
                 self.host.turn(|host| host.engine.start((host.clock)()));
-                for (client, command) in held_commands.drain(..) {
-                    self.command(client, command);
+                for (client, command, authority, fence) in held_commands.drain(..) {
+                    self.command_guarded(client, command, authority, fence);
                 }
                 self.execute();
             }
@@ -879,10 +1103,12 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     Some(Control::Join { client, outgoing, cancel, account_auth, ready }) => {
                         let _ = ready.send(self.join(client, outgoing, cancel, account_auth));
                     }
-                    Some(Control::Command { client, command }) if unstarted => {
-                        held_commands.push((client, command));
+                    Some(Control::Command { client, command, authority, fence }) if unstarted => {
+                        held_commands.push((client, command, authority, fence));
                     }
-                    Some(Control::Command { client, command }) => self.command(client, command),
+                    Some(Control::Command { client, command, authority, fence }) => {
+                        self.command_guarded(client, command, authority, fence);
+                    }
                     Some(Control::NetworkRestored) => {
                         self.host.turn(|host| {
                             let now = (host.clock)();
@@ -899,14 +1125,19 @@ impl<V: Venue, T: Transport> Account<V, T> {
                         }
                     }
                     Some(Control::Leave(client)) => self.leave(client),
-                    Some(Control::Read(read)) => read(self.host.engine.store()),
+                    Some(Control::Read(read)) => {
+                        let engine = &self.host.engine;
+                        read(engine.store(), &|market, kind| engine.order_minimum(market, kind))
+                    }
+                    Some(Control::FlushStore(reply)) => { self.flush(); let _ = reply.send(()); }
                     Some(Control::Snapshot(reply)) => {
                         // Absolute values only: a one-off read leaves every stream baseline alone.
                         let frame = self
                             .host
                             .turn(|host| host.engine.snapshot_frame((host.clock)()).to_vec());
                         if let Some(frame) = frame {
-                            let _ = reply.send(frame);
+                            let frame = self.decorate_store_frame(frame, true);
+                            let _ = reply.send(self.fit_snapshot(frame));
                         }
                     }
                     Some(Control::Books(symbols, reply)) => {
@@ -931,7 +1162,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             }
             self.execute();
         }
-        self.disposal.get_or_init(|| DisposalCause::Stopped);
+        self.disposal.get_or_init(|| DisposalCause::Crashed);
         for (_, peer) in self.peers.drain() {
             peer.cancel.send_replace(true);
         }
@@ -956,7 +1187,11 @@ impl<V: Venue, T: Transport> Account<V, T> {
         self.flush();
         let snapshot = self
             .host
-            .turn(|host| Arc::<[u8]>::from(host.engine.snapshot_frame((host.clock)())));
+            .turn(|host| host.engine.snapshot_frame((host.clock)()).to_vec());
+        let snapshot = snapshot.map(|frame| {
+            let frame = self.decorate_store_frame(frame, true);
+            Arc::<[u8]>::from(self.fit_snapshot(frame))
+        });
         self.execute();
         if let Some(snapshot) = snapshot
             && self.host.terminal.is_none()
@@ -987,10 +1222,37 @@ impl<V: Venue, T: Transport> Account<V, T> {
         self.host.execute(&mut |notice| notices.push(notice));
         self.host
             .report_terminal(&mut |notice| notices.push(notice));
+        // Before this turn's completions settle the commands in flight.
+        self.observe_legs(false);
+        let mut completed = false;
         for notice in notices {
             match notice {
                 Notice::CommandDone { command, result } => {
-                    if let Some(pending) = self.pending.remove(&command)
+                    self.host.command_fences.remove(&command);
+                    self.host.engine.clear_command_authority(command);
+                    let pending = self.pending.remove(&command);
+                    if let Some(pending) = &pending
+                        && let Some(symbols) = &pending.own
+                    {
+                        let mut placements = crate::own_placements::lock(&self.placements);
+                        placements.record_completion(
+                            symbols,
+                            &pending.legs,
+                            &result,
+                            &pending.held,
+                            pending.leg_kinds.as_ref(),
+                        );
+                        placements.settle(
+                            symbols,
+                            Some(&result),
+                            &pending.joinable,
+                            pending.leg_kinds.as_ref(),
+                            &self.pending_joinable(),
+                            &pending.join_command,
+                        );
+                        completed = true;
+                    }
+                    if let Some(pending) = pending
                         && let Some(client) = pending.client
                     {
                         let text = encode_notice(ServerNotice::Done {
@@ -1004,7 +1266,36 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     }
                 }
                 Notice::CommandFailed { command, error } => {
-                    if let Some(pending) = self.pending.remove(&command)
+                    self.host.command_fences.remove(&command);
+                    self.host.engine.clear_command_authority(command);
+                    let pending = self.pending.remove(&command);
+                    if let Some(pending) = &pending
+                        && pending.own.is_some()
+                    {
+                        let mut placements = crate::own_placements::lock(&self.placements);
+                        if definitively_refused(&error) {
+                            placements.forget(&pending.recorded);
+                        } else if let Some(elements) = &error.elements {
+                            placements.record_proven_legs(
+                                &pending.sent,
+                                &pending.legs,
+                                elements,
+                                pending.leg_kinds.as_ref(),
+                            );
+                        }
+                        if let Some(symbols) = &pending.own {
+                            placements.settle(
+                                symbols,
+                                None,
+                                &[],
+                                None,
+                                &self.pending_joinable(),
+                                &pending.join_command,
+                            );
+                        }
+                        completed = true;
+                    }
+                    if let Some(pending) = pending
                         && let Some(client) = pending.client
                     {
                         let text = encode_notice(ServerNotice::Done {
@@ -1018,6 +1309,22 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     }
                 }
                 Notice::CommandProgress { command, receipts } => {
+                    if let Some(pending) = self.pending.get_mut(&command)
+                        && let Some(symbols) = &pending.own
+                    {
+                        let added = crate::own_placements::lock(&self.placements).record_receipts(
+                            symbols,
+                            &pending.legs,
+                            &receipts,
+                            pending.leg_kinds.as_ref(),
+                        );
+                        pending.recorded.extend(added);
+                        pending.sent.extend(
+                            receipts
+                                .iter()
+                                .map(|receipt| (receipt.symbol.clone(), receipt.identity.clone())),
+                        );
+                    }
                     if let Some(pending) = self.pending.get(&command)
                         && let Some(client) = pending.client
                     {
@@ -1027,6 +1334,47 @@ impl<V: Venue, T: Transport> Account<V, T> {
                         });
                         self.send(client, Outgoing::Text(text));
                     }
+                }
+                // Not sent to clients: it only labels this account's own fills.
+                Notice::PlacementNativeId {
+                    command,
+                    symbol,
+                    client_order_id,
+                    native_id,
+                } => {
+                    if let Some(pending) = self.pending.get(&command)
+                        && pending.own.is_some()
+                    {
+                        crate::own_placements::lock(&self.placements).record_placement_native_id(
+                            &pending.legs,
+                            &symbol,
+                            &client_order_id,
+                            &native_id,
+                            pending.leg_kinds.as_ref(),
+                        );
+                    }
+                }
+                // Applied in the turn that produced its fill, before that
+                // turn's frame (and so the fill) reaches the algo host's tap.
+                Notice::OrderNativeId {
+                    symbol,
+                    order_id,
+                    native_id,
+                    fill_id,
+                } => {
+                    crate::own_placements::lock(&self.placements).note_native_id(
+                        &symbol,
+                        &order_id,
+                        &native_id,
+                        fill_id.as_deref(),
+                    );
+                }
+                Notice::OrderTriggered {
+                    symbol,
+                    order_id,
+                    by,
+                } => {
+                    crate::own_placements::lock(&self.placements).link(&symbol, &order_id, &by);
                 }
                 Notice::AccountAuth {
                     credential,
@@ -1099,6 +1447,8 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     });
                     self.broadcast(Outgoing::Text(text))
                 }
+                // Only a host that negotiates browser issuance receives these.
+                Notice::BackgroundRead { .. } => {}
                 Notice::Deactivate => {
                     self.broadcast(Outgoing::Text(encode_notice(ServerNotice::Deactivate)))
                 }
@@ -1173,11 +1523,15 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 }
             }
         }
+        // Ids a completion just recorded get their first look at once.
+        self.observe_legs(completed);
         if let Some(error) = self.host.terminal.clone() {
             // A released command may have reached the venue, even when the
             // fatal callback's output was withheld. Settle every owned waiter
             // once without fabricating a NotSent result or a new engine turn.
+            self.host.command_fences.clear();
             let pending: Vec<_> = self.pending.drain().map(|(_, pending)| pending).collect();
+            self.host.engine.clear_command_authorities();
             for pending in pending {
                 if let Some(client) = pending.client {
                     let text = encode_notice(ServerNotice::Done {
@@ -1193,6 +1547,47 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 }
             }
         }
+    }
+
+    /// AGT-333: note new leg rows on this account's own orders when any order
+    /// row changed (`OwnPlacements::observe_legs`), or when `force`d.
+    fn observe_legs(&mut self, force: bool) {
+        let revision = self.host.engine.store().orders_revision();
+        if !force && self.legs_revision == Some(revision) {
+            return;
+        }
+        self.legs_revision = Some(revision);
+        let dispatched = self.next_command;
+        crate::own_placements::lock(&self.placements).observe_legs(
+            self.host.engine.store().orders(),
+            |symbol| {
+                self.pending
+                    .values()
+                    .any(|pending| pending.own.iter().flatten().any(|own| own == symbol))
+                    .then_some(dispatched)
+            },
+        );
+    }
+
+    /// Algo evidence another pending own command can still prove.
+    fn pending_joinable(&self) -> Vec<(crate::own_placements::Key, u32)> {
+        self.pending
+            .iter()
+            .filter(|(_, pending)| {
+                pending
+                    .leg_kinds
+                    .as_ref()
+                    .is_some_and(|kinds| !kinds.is_empty())
+            })
+            .flat_map(|(id, pending)| {
+                pending.own.iter().flatten().flat_map(move |symbol| {
+                    pending
+                        .joinable
+                        .iter()
+                        .map(move |native| ((symbol.clone(), native.clone()), *id))
+                })
+            })
+            .collect()
     }
 
     /// A Hosted account's start failure, one line per account per MIRROR_EVERY, also
@@ -1221,6 +1616,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
         );
         crate::report::report(&crate::report::ErrorReport {
             kind: crate::report::ErrorKind::AccountStartFailed,
+            user: self.config.report_user.as_ref(),
             label: Some(label),
             target: None,
             error_kind: error.kind.map(|kind| kind.as_str()),
@@ -1228,6 +1624,9 @@ impl<V: Venue, T: Transport> Account<V, T> {
             venue: None,
             startup_unloaded: unloaded,
             startup_refused: Some(refused),
+            route: None,
+            endpoint_class: None,
+            cause: None,
         });
     }
 
@@ -1242,6 +1641,8 @@ impl<V: Venue, T: Transport> Account<V, T> {
         message: &str,
         code: Option<&str>,
     ) {
+        let sanitized = safe_cex_engine::diagnostic::scrub(message);
+        let message = sanitized.as_str();
         let label = self.config.log_label.as_deref().unwrap_or("-");
         let structured =
             if let Some(line) = bitget_journal_line(label, level, code, message, &encode) {
@@ -1327,13 +1728,52 @@ impl<V: Venue, T: Transport> Account<V, T> {
             self.startup_failure = None;
         }
         let frame = self.host.turn(|host| {
+            let now = (host.clock)();
             host.engine
-                .take_frame((host.clock)())
-                .map(Arc::<[u8]>::from)
+                .take_frame(now)
+                .map(<[u8]>::to_vec)
+                .unwrap_or_else(|| safe_cex_store_frames::empty(now))
         });
-        if let Some(Some(frame)) = frame {
-            self.broadcast(Outgoing::Frame(frame));
+        if let Some(frame) = frame {
+            let frame = self.decorate_store_frame(frame, false);
+            if frame.len() > 16 {
+                self.broadcast(Outgoing::Frame(Arc::from(frame)));
+            }
         }
+    }
+
+    fn fit_snapshot(&self, frame: Vec<u8>) -> Vec<u8> {
+        if frame.len() > self.config.max_frame_bytes
+            && let Some(trimmed) = safe_cex_engine::wire::without_orders_read_tokens(&frame)
+        {
+            return trimmed;
+        }
+        frame
+    }
+
+    fn decorate_store_frame(&mut self, frame: Vec<u8>, snapshot: bool) -> Vec<u8> {
+        let mut input = self.store_inputs.lock().unwrap();
+        if input.account.is_empty() {
+            return frame;
+        }
+        let summary = self
+            .host
+            .socket_health
+            .cell()
+            .lock()
+            .unwrap()
+            .summary(crate::now_ms() as u64);
+        input.socket_health(&serde_json::json!({
+            "publicHealthy": summary.public_healthy, "privateHealthy": summary.private_healthy,
+            "publicInitialized": summary.public_initialized, "privateInitialized": summary.private_initialized,
+            "publicLastMessage": summary.public_last_message, "privateLastMessage": summary.private_last_message,
+            "publicCloseCode": summary.public.close_code, "privateCloseCode": summary.private.close_code,
+            "publicCloseCountTotal": summary.public.close_count_total, "privateCloseCountTotal": summary.private.close_count_total,
+            "publicCloseStreak": summary.public.close_streak, "privateCloseStreak": summary.private.close_streak,
+            "publicReconnectPaused": false, "privateReconnectPaused": false,
+        }));
+        self.store_frames
+            .frame(frame, self.host.engine.store(), &input, snapshot)
     }
 
     fn recheck_startup(&mut self) {
@@ -1422,7 +1862,24 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 }
             }
             Outgoing::Frame(frame) if frame.len() > self.config.max_frame_bytes => {
-                match segment_frame(&frame, self.config.max_frame_bytes) {
+                let limit = self.config.max_frame_bytes;
+                let trimmed = safe_cex_engine::wire::without_orders_read_tokens(&frame);
+                if let Some(trimmed) = &trimmed
+                    && trimmed.len() <= limit
+                {
+                    self.deliver(Outgoing::Frame(Arc::from(trimmed.as_slice())));
+                    return;
+                }
+                let mut segments = segment_frame(&frame, limit);
+                if let Some(trimmed) = trimmed.as_deref()
+                    && let Some(without_proof) = segment_frame(trimmed, limit)
+                    && segments
+                        .as_ref()
+                        .is_none_or(|with_proof| without_proof.len() < with_proof.len())
+                {
+                    segments = Some(without_proof);
+                }
+                match segments {
                     Some(segments) => {
                         eprintln!(
                             "safe-cex native server: {}-byte frame exceeded the {}-byte limit; sent as {} frames",
@@ -1518,7 +1975,36 @@ impl<V: Venue, T: Transport> Account<V, T> {
             .turn(|host| host.engine.handle((host.clock)(), Event::Command(command)));
     }
 
-    fn command(&mut self, client: u64, mut command: Command) {
+    #[cfg(test)]
+    fn command(&mut self, client: u64, command: Command) {
+        self.command_guarded(client, command, None, None);
+    }
+
+    fn command_guarded(
+        &mut self,
+        client: u64,
+        mut command: Command,
+        authority: Option<safe_cex_engine::CommandAuthority>,
+        fence: Option<CommandFence>,
+    ) {
+        // TEAL-872: taken off the queue after its authority ended: nothing was sent
+        if authority
+            .as_ref()
+            .is_some_and(|authority| authority().is_none())
+        {
+            if let Some(command) = command_id(&mut command) {
+                let error = VenueError::new("The account changed before this command was sent")
+                    .outcome(safe_cex_engine::Outcome::NotSent);
+                let text = encode_notice(ServerNotice::Done {
+                    command: *command,
+                    result: None,
+                    error: Some(error.legacy_text().into()),
+                    detail: Some(&error),
+                });
+                self.send(client, Outgoing::Text(self.bounded_done(*command, text)));
+            }
+            return;
+        }
         if let Some(error) = self.host.terminal.clone() {
             if let Some(command) = command_id(&mut command) {
                 let text = encode_notice(ServerNotice::Done {
@@ -1631,16 +2117,166 @@ impl<V: Venue, T: Transport> Account<V, T> {
             );
             return;
         };
+        if let Some(check) = &fence
+            && let Err(message) = check()
+        {
+            let error = VenueError::new(message).outcome(safe_cex_engine::error::Outcome::NotSent);
+            let text = encode_notice(ServerNotice::Done {
+                command: original,
+                result: None,
+                error: Some(error.legacy_text().into()),
+                detail: Some(&error),
+            });
+            self.send(client, Outgoing::Text(self.bounded_done(original, text)));
+            return;
+        }
         self.next_command = internal;
         *id = internal;
+        if let Some(authority) = authority {
+            let now = (self.host.clock)();
+            if !self
+                .host
+                .engine
+                .set_command_authority(now, internal, authority)
+            {
+                // Unreachable with fresh internal ids; never run a command unfenced.
+                let error = VenueError::new("This command could not be fenced; it was not sent")
+                    .outcome(safe_cex_engine::Outcome::NotSent);
+                let text = encode_notice(ServerNotice::Done {
+                    command: original,
+                    result: None,
+                    error: Some(error.legacy_text().into()),
+                    detail: Some(&error),
+                });
+                self.send(client, Outgoing::Text(self.bounded_done(original, text)));
+                return;
+            }
+        }
+        if let Some(fence) = fence {
+            self.host.command_fences.insert(internal, fence);
+        }
+        let own = self.own_symbols(&command);
+        let legs = match &command {
+            Command::PlaceOrders { orders, .. } => orders
+                .iter()
+                .map(|order| (order.symbol.clone(), order.client_order_id.clone()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut leg_kinds = match &command {
+            Command::PlaceOrders { orders, .. } => Some(crate::own_placements::leg_kinds(orders)),
+            Command::AmendOrder { id, price, .. }
+            | Command::AmendOrderWithSymbol { id, price, .. }
+                if own.is_some() =>
+            {
+                self.host
+                    .engine
+                    .store()
+                    .orders()
+                    .iter()
+                    .find(|order| {
+                        order.id == *id
+                            && own
+                                .as_ref()
+                                .is_some_and(|symbols| symbols.contains(&order.symbol))
+                    })
+                    .map(|order| crate::own_placements::amend_leg_kinds(order, *price))
+            }
+            _ => None,
+        };
+        if let Some(kinds) = &mut leg_kinds {
+            crate::own_placements::adjust_leg_prices(kinds, |symbol| {
+                self.host
+                    .engine
+                    .store()
+                    .market(symbol)
+                    .map(|market| market.precision.price)
+            });
+        }
+        let (held, joinable) = match (&command, &own) {
+            (Command::PlaceOrders { .. }, Some(symbols)) => {
+                let placements = crate::own_placements::lock(&self.placements);
+                (
+                    placements.held_rows(symbols, self.host.engine.store().orders()),
+                    placements.joinable(symbols),
+                )
+            }
+            (
+                Command::AmendOrder { id, .. } | Command::AmendOrderWithSymbol { id, .. },
+                Some(symbols),
+            ) => {
+                let placements = crate::own_placements::lock(&self.placements);
+                let joinable = placements
+                    .joinable(symbols)
+                    .into_iter()
+                    .filter(|native| {
+                        id == native
+                            || id
+                                .strip_prefix(native)
+                                .is_some_and(|leg| leg.starts_with('_'))
+                    })
+                    .collect();
+                (Vec::new(), joinable)
+            }
+            _ => (Vec::new(), Vec::new()),
+        };
         self.pending.insert(
             internal,
             Pending {
+                join_command: crate::own_placements::JoinCommand::new(
+                    internal,
+                    &self.pending.keys().copied().collect::<Vec<_>>(),
+                ),
                 client: Some(client),
                 original,
+                own,
+                recorded: Vec::new(),
+                legs,
+                sent: Vec::new(),
+                held,
+                joinable,
+                leg_kinds,
             },
         );
         self.handle(command);
+    }
+
+    /// AGT-196: whose ids a command's receipts and completion may record. A
+    /// placement's are this account's, on its orders' symbols. An amend's are
+    /// only when the amended order already is (Hyperliquid and BingX replace it
+    /// under new ids): another login sharing the venue account can amend this
+    /// one's orders, and must not take over their fills. Never cancels.
+    fn own_symbols(&self, command: &Command) -> Option<Vec<String>> {
+        let (id, symbol) = match command {
+            Command::PlaceOrders { orders, .. } => {
+                let mut symbols: Vec<String> =
+                    orders.iter().map(|order| order.symbol.clone()).collect();
+                symbols.sort_unstable();
+                symbols.dedup();
+                return Some(symbols);
+            }
+            Command::AmendOrder { id, .. } => (id, None),
+            Command::AmendOrderWithSymbol { id, symbol, .. } => (id, Some(symbol)),
+            _ => return None,
+        };
+        let mut rows =
+            self.host.engine.store().orders().iter().filter(|order| {
+                order.id == *id && symbol.is_none_or(|symbol| order.symbol == *symbol)
+            });
+        let order = rows.next()?;
+        // Venue ids repeat across symbols: which order an id-only amend edits
+        // is then unknown, so nothing is recorded (fail open).
+        if rows.any(|other| other.symbol != order.symbol) {
+            return None;
+        }
+        let placements = crate::own_placements::lock(&self.placements);
+        let ours = placements.placed(&order.symbol, &order.id)
+            || placements.placed_full_leg(order)
+            || order
+                .client_order_id
+                .as_deref()
+                .is_some_and(|client| placements.placed(&order.symbol, client));
+        ours.then(|| vec![order.symbol.clone()])
     }
 
     fn subscription_allowed(&self, client: u64, command: &Command) -> bool {
@@ -1720,7 +2356,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
 
 impl<V: Venue, T: Transport> Drop for Account<V, T> {
     fn drop(&mut self) {
-        self.disposal.get_or_init(|| DisposalCause::Stopped);
+        self.disposal.get_or_init(|| DisposalCause::Crashed);
         self.host.stop();
     }
 }
@@ -1741,11 +2377,12 @@ fn release<K: std::hash::Hash + Eq>(counts: &mut HashMap<K, usize>, key: &K) -> 
 fn command_id(command: &mut Command) -> Option<&mut u32> {
     match command {
         Command::FetchOptionChain { command, .. }
-        | Command::FetchOptionExpiries { command, .. }
+        | Command::FetchOptionChains { command }
         | Command::FetchAccountGreeks { command, .. }
         | Command::PlaceOrders { command, .. }
         | Command::CancelOrders { command, .. }
         | Command::CancelOrdersWithSymbols { command, .. }
+        | Command::CancelVisibleOrder { command, .. }
         | Command::AmendOrder { command, .. }
         | Command::AmendOrderWithSymbol { command, .. }
         | Command::CancelSymbolOrders { command, .. }
@@ -1780,6 +2417,7 @@ enum ServerNotice<'a> {
     },
     CommandError {
         command: u32,
+        #[serde(serialize_with = "safe_cex_engine::diagnostic::serialize_text")]
         message: &'a str,
     },
     CommandProgress {
@@ -1791,6 +2429,7 @@ enum ServerNotice<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         result: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(serialize_with = "safe_cex_engine::diagnostic::serialize_optional_text")]
         error: Option<std::borrow::Cow<'a, str>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         detail: Option<&'a VenueError>,
@@ -1798,11 +2437,13 @@ enum ServerNotice<'a> {
     Error {
         #[serde(skip_serializing_if = "Option::is_none")]
         command: Option<u32>,
+        #[serde(serialize_with = "safe_cex_engine::diagnostic::serialize_text")]
         error: &'a str,
     },
     Event {
         level: &'a str,
         code: &'a str,
+        #[serde(serialize_with = "safe_cex_engine::diagnostic::serialize_text")]
         message: &'a str,
         #[serde(skip_serializing_if = "NoticeFields::is_empty")]
         fields: NoticeFields<'a>,
@@ -1845,8 +2486,14 @@ impl Serialize for NoticeFields<'_> {
         use serde::ser::SerializeMap;
         let mut map = serializer.serialize_map(Some(self.0.len()))?;
         for (key, value) in self.0 {
+            if safe_cex_engine::diagnostic::sensitive_key(key) {
+                map.serialize_entry(key, safe_cex_engine::log::REDACTED)?;
+                continue;
+            }
             match value {
-                Value::Str(text) => map.serialize_entry(key, text.as_str())?,
+                Value::Str(text) => {
+                    map.serialize_entry(key, &safe_cex_engine::diagnostic::scrub(text))?
+                }
                 Value::StaticStr(text) => map.serialize_entry(key, *text)?,
                 Value::Num(number) if number.is_finite() => map.serialize_entry(key, number)?,
                 Value::Num(_) => map.serialize_entry(key, &())?,
@@ -1867,7 +2514,7 @@ fn section_parent(kind: u16) -> Option<u16> {
         | section::DERIVATIVE_PRODUCTS => Some(section::MARKETS),
         section::POSITION_GREEKS | section::PREDICTION_HOLDINGS => Some(section::POSITIONS),
         // A segment of ORDERS never arrives without how fresh its rows are.
-        section::ORDERS_READ => Some(section::ORDERS),
+        section::ORDERS_READ | section::ORDERS_READ_TOKEN => Some(section::ORDERS),
         _ => None,
     }
 }
@@ -1877,7 +2524,9 @@ fn section_parent(kind: u16) -> Option<u16> {
 /// in sequence equals applying the frame, given that each carries the header and
 /// full string table, dependent sections stay with their parent, and STATUS
 /// (loaded and hedge flags) arrives last with the SETTINGS that read its hedge
-/// flag. `None` when the frame is malformed or a unit cannot fit with the table.
+/// flag and the POSITIONS whose completeness it carries, so no segment shows a
+/// replacement table under the previous table's proof. `None` when the frame is
+/// malformed or a unit cannot fit with the table.
 fn segment_frame(frame: &[u8], max: usize) -> Option<Vec<Arc<[u8]>>> {
     use safe_cex_engine::wire::section;
     const HEADER: usize = 16;
@@ -1908,6 +2557,10 @@ fn segment_frame(frame: &[u8], max: usize) -> Option<Vec<Arc<[u8]>>> {
         return None;
     }
     if !tail.is_empty() {
+        if let Some(index) = units.iter().position(|unit| unit.0 == section::POSITIONS) {
+            let (_, _, positions) = units.remove(index);
+            tail.splice(0..0, positions);
+        }
         units.push((section::STATUS, tail.iter().map(|s| s.len()).sum(), tail));
     }
     let fixed = HEADER + strings.len();
@@ -2060,7 +2713,7 @@ async fn connection(
                         Ok(input) => {
                             let control = match input {
                                 HostInput::PublicFeedUpdate(_) => unreachable!("provider controls are rejected before command dispatch"),
-                                HostInput::Command { command, .. } => Control::Command { client, command },
+                                HostInput::Command { command, .. } => Control::Command { client, command, authority: None, fence: None },
                                 HostInput::PollScaleChanged { scale, ceiling_ms } => {
                                     Control::PollScaleChanged { client, scale, ceiling_ms }
                                 }
@@ -2129,6 +2782,32 @@ mod tests {
     use crate::{Events, HostEvent};
 
     #[test]
+    fn credential_fields_never_reach_native_notice_or_start_failure() {
+        let key = concat!("fixture-", "sink-key");
+        let message = format!("api_key={key} passphrase={key}");
+        let error = VenueError::new(message.clone());
+        assert!(
+            !start_failure_line("-", Some("delegated"), &error).contains(key),
+            "credential reached startup journal line"
+        );
+        let fields = [("passphrase", Value::from(key))];
+        let notice = encode_notice(ServerNotice::Event {
+            level: "warn",
+            code: "fixture",
+            message: &message,
+            fields: NoticeFields(&fields),
+        });
+        assert!(
+            !notice.contains(key),
+            "credential reached hosted diagnostic frame"
+        );
+        assert!(
+            error.message.contains(key),
+            "live error data must stay intact"
+        );
+    }
+
+    #[test]
     fn a_start_failure_names_the_first_section_not_yet_loaded() {
         use safe_cex_engine::model::Loaded;
         let loaded = |markets, tickers, balance, orders, positions| Loaded {
@@ -2137,6 +2816,8 @@ mod tests {
             balance,
             orders,
             positions,
+            positions_complete: false,
+            orders_stale: false,
         };
         assert_eq!(
             first_unloaded(Loaded::default(), true, true),
@@ -2301,6 +2982,9 @@ mod tests {
 
     struct Stub(Rc<RefCell<Vec<Command>>>);
     impl Venue for Stub {
+        fn fences_command_writes() -> bool {
+            true
+        }
         type Pending = ();
         fn start(&mut self, _: &mut Cx<'_, ()>) {}
         fn on_open(&mut self, cx: &mut Cx<'_, ()>, socket: SocketId) {
@@ -2348,9 +3032,18 @@ mod tests {
                 );
                 return;
             }
+            if let Some(command) = text.strip_prefix("fail:") {
+                cx.fail(command.parse().expect("failed command"), "refused");
+                return;
+            }
             if let Some(command) = text.strip_prefix("error:") {
                 let command = command.parse().expect("error command");
                 cx.command_error(command, "placement rejected");
+                return;
+            }
+            if let Some(command) = text.strip_prefix("placed:") {
+                let command: u32 = command.parse().expect("placed command");
+                cx.done(command, format!(r#"["venue-{command}"]"#));
                 return;
             }
             let command: u32 = text.parse().expect("receipt command");
@@ -2402,6 +3095,53 @@ mod tests {
             Box::new(std::iter::empty())
         }
     }
+    /// AGT-196 review A (5f75821a55): Coinbase answers a repeated client id
+    /// with the existing order's id, so its accounts never claim a caller-id
+    /// placement; other venues do.
+    #[cfg(feature = "venues")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn coinbase_accounts_never_claim_caller_id_placements() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for (venue, idempotent) in
+                    [("coinbase", true), ("coinbasespot", true), ("bybit", false)]
+                {
+                    let options = serde_json::json!({"publicDataOnly": true}).to_string();
+                    let (handle, task) = spawn_venue_account(
+                        venue,
+                        &options,
+                        NoTransport,
+                        None,
+                        ServerConfig::default(),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        crate::own_placements::lock(&handle.placements).idempotent_client_ids(),
+                        idempotent,
+                        "{venue}"
+                    );
+                    handle.dispose();
+                    task.await.unwrap().unwrap();
+                }
+            })
+            .await;
+    }
+
+    #[cfg(feature = "venues")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn hosted_constructor_supplies_display_metadata_and_user_tuning() {
+        tokio::task::LocalSet::new().run_until(async {
+            for (venue, tuning, expected) in [("bybit", false, true), ("bybit", true, true), ("bingx", false, false), ("bingx", true, true)] {
+                let options = serde_json::json!({"publicDataOnly":true,"tuning":{"calculateUpnlFromRealtimeLastPrice":tuning}}).to_string();
+                let (handle, task) = spawn_venue_account(venue, &options, NoTransport, None, ServerConfig::default()).unwrap();
+                handle.configure_store_frames("account-1", venue);
+                assert_eq!(handle.store_inputs.lock().unwrap().calculate_upnl_from_last, expected, "{venue}/{tuning}");
+                handle.dispose();
+                task.await.unwrap().unwrap();
+            }
+        }).await;
+    }
+
     struct NoTransport;
     impl Transport for NoTransport {
         fn connect(&self, _: SocketId, _: String, _: Events) -> mpsc::UnboundedSender<String> {
@@ -2473,6 +3213,49 @@ mod tests {
             panic!("expected a text notice");
         };
         serde_json::from_str(&message).unwrap()
+    }
+
+    #[test]
+    fn native_store_inputs_flush_without_a_venue_update_or_text_side_channel() {
+        let (mut actor, mut receivers) = event_actor(1_000_000);
+        actor
+            .store_inputs
+            .lock()
+            .unwrap()
+            .configure("acct", "bybit");
+        // Discard command fixture setup notices, then flush the initial sections.
+        for rx in &mut receivers {
+            while rx.try_recv().is_ok() {}
+        }
+        actor.flush();
+        for rx in &mut receivers {
+            let Ok(Outgoing::Frame(frame)) = rx.try_recv() else {
+                panic!("native frame");
+            };
+            let kinds: Vec<_> = safe_cex_engine::wire::sections(&frame)
+                .map(|(k, _)| k)
+                .collect();
+            for kind in 26..=32 {
+                assert!(kinds.contains(&kind), "missing {kind}");
+            }
+        }
+        actor
+            .store_inputs
+            .lock()
+            .unwrap()
+            .balance_info(&serde_json::json!({"tier":"pro"}));
+        actor.flush();
+        for rx in &mut receivers {
+            let Ok(Outgoing::Frame(frame)) = rx.try_recv() else {
+                panic!("native metadata frame");
+            };
+            let (_, bytes) = safe_cex_engine::wire::sections(&frame)
+                .find(|(k, _)| *k == 32)
+                .unwrap();
+            let info = safe_cex_store_frames::decode_section(bytes).unwrap();
+            assert!(info.get("tier").unwrap().as_str() == Some("pro"));
+            assert!(rx.try_recv().is_err(), "no store side channel");
+        }
     }
 
     #[test]
@@ -2612,6 +3395,115 @@ mod tests {
         assert_eq!(done["detail"]["outcome"], "unknown");
         assert!(actor.pending.is_empty());
         assert_eq!(*sent.borrow(), [safe_cex_engine::Method::Post]);
+    }
+
+    // TEAL-872: a command taken off the account's queue after its authority ended is answered
+    // notSent under its own id and never reaches the engine; one whose authority holds is
+    // handled, its authority registered for the requests it owns.
+    #[test]
+    fn a_command_taken_after_its_authority_ended_is_not_sent() {
+        let (mut actor, mut receivers) = event_actor(4096);
+        while receivers[0].try_recv().is_ok() {}
+        let handled =
+            |actor: &Account<Stub, NoTransport>| actor.host.engine.venue().0.borrow().len();
+        let (before, waiting) = (handled(&actor), actor.pending.len());
+        actor.command_guarded(
+            1,
+            Command::FetchLeverage {
+                command: 81,
+                symbol: "BTC-USD".into(),
+            },
+            Some({
+                let revoked = safe_cex_engine::test_support::Revocable::default();
+                assert!(revoked.revoke());
+                revoked.authority()
+            }),
+            None,
+        );
+        let done = receive_notice(&mut receivers[0]);
+        assert_eq!(done["type"], "done");
+        assert_eq!(done["command"], 81);
+        assert_eq!(done["detail"]["outcome"], "notSent");
+        assert_eq!(handled(&actor), before, "never handled");
+        assert_eq!(actor.pending.len(), waiting, "nothing waits on it");
+
+        actor.command_guarded(
+            1,
+            Command::FetchLeverage {
+                command: 82,
+                symbol: "BTC-USD".into(),
+            },
+            Some(safe_cex_engine::test_support::Revocable::default().authority()),
+            None,
+        );
+        assert_eq!(handled(&actor), before + 1, "control: handled");
+        let internal = *actor
+            .pending
+            .iter()
+            .find(|(_, pending)| pending.original == 82)
+            .unwrap()
+            .0;
+        assert!(
+            actor.host.engine.has_command_authority(internal),
+            "the engine checks it before each signature and IO handoff"
+        );
+    }
+
+    /// TEAL-872 (Codex r1 6): a command's authority goes when it ends, done, failed, or drained
+    /// by a fatal engine fault, so no guard a finished command could still take is left behind.
+    #[test]
+    fn a_commands_authority_goes_when_it_ends() {
+        for end in ["done", "failed", "fatal"] {
+            let (mut actor, mut receivers) = event_actor(4096);
+            while receivers[0].try_recv().is_ok() {}
+            actor.command_guarded(
+                1,
+                Command::FetchLeverage {
+                    command: 84,
+                    symbol: "BTC-USD".into(),
+                },
+                Some(safe_cex_engine::test_support::Revocable::default().authority()),
+                None,
+            );
+            let internal = *actor
+                .pending
+                .iter()
+                .find(|(_, pending)| pending.original == 84)
+                .unwrap()
+                .0;
+            assert!(actor.host.engine.has_command_authority(internal));
+            match end {
+                "done" => {
+                    actor.host.engine.handle(
+                        1.,
+                        Event::WsOpened {
+                            socket: SocketId(u64::from(internal)),
+                        },
+                    );
+                    actor.execute();
+                }
+                "failed" => emit_event(&mut actor, &format!("fail:{internal}")),
+                _ => {
+                    actor.command(
+                        1,
+                        Command::FetchLeverage {
+                            command: 85,
+                            symbol: "fatal".into(),
+                        },
+                    );
+                    actor.execute();
+                    assert!(actor.host.terminal.is_some(), "the engine faulted");
+                }
+            }
+            assert!(
+                !actor.pending.values().any(|pending| pending.original == 84),
+                "{end}: it ended"
+            );
+            assert!(
+                !actor.host.engine.has_command_authority(internal),
+                "{end}: its authority went with it"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2846,6 +3738,82 @@ mod tests {
         actor.execute();
         assert!(receivers[0].try_recv().is_err());
         assert!(receivers[1].try_recv().is_err());
+    }
+
+    /// AGT-196: placement dispatch receipts and completion ids are recorded as
+    /// this account's own orders; other commands' receipts are not. Amends are
+    /// covered in `server_ledger_tests.rs`.
+    #[test]
+    fn placements_record_their_receipts_and_result_ids_only() {
+        let commands = Rc::new(RefCell::new(Vec::new()));
+        let mut actor = Account::new(
+            Host::new(
+                safe_cex_engine::test_support::seeded_engine(Stub(commands.clone())),
+                NoTransport,
+            ),
+            ServerConfig::default(),
+        );
+        let (outgoing, _receiver) = mpsc::channel(8);
+        let (cancel, _) = watch::channel(false);
+        actor.peers.insert(
+            1,
+            Peer {
+                outgoing,
+                cancel,
+                books: HashSet::new(),
+                candles: HashSet::new(),
+                tickers: None,
+                account_auth: false,
+            },
+        );
+        let order = serde_json::from_value(serde_json::json!({
+            "symbol": "BTC-USD", "type": "limit", "side": "buy", "amount": 1.0, "price": 1.0
+        }))
+        .unwrap();
+        actor.command(
+            1,
+            Command::PlaceOrders {
+                command: 40,
+                orders: vec![order],
+            },
+        );
+        actor.command(
+            1,
+            Command::FetchLeverage {
+                command: 41,
+                symbol: "BTC-USD".into(),
+            },
+        );
+        actor.execute();
+        assert!(
+            commands
+                .borrow()
+                .iter()
+                .any(|command| matches!(command, Command::PlaceOrders { command: 1, .. })),
+            "the placement reached the venue as internal command 1: {:?}",
+            commands.borrow()
+        );
+        let placements = actor.placements.clone();
+        let reply = |actor: &mut Account<_, _>, text: &str| {
+            actor.host.engine.handle(
+                1.,
+                Event::WsMessage {
+                    socket: SocketId(0),
+                    text,
+                },
+            );
+            actor.execute();
+        };
+        for text in ["1", "2", "placed:1"] {
+            reply(&mut actor, text);
+        }
+        let placements = crate::own_placements::lock(&placements);
+        assert!(placements.placed("BTC-USD", "native-1"), "dispatch receipt");
+        assert!(placements.placed("BTC-USD", "venue-1"), "completion id");
+        assert!(
+            !placements.placed("BTC-USD", "native-2"),
+            "a read's receipt is not a placement"
+        );
     }
 
     #[test]
@@ -3131,12 +4099,75 @@ mod tests {
         assert!(segment_frame(&orphan, 900).is_none());
     }
 
+    /// Codex on #4068 at 435edbcd: a segment carrying a replacement POSITIONS table
+    /// before its STATUS showed that table under the previous population's proof.
+    #[test]
+    fn segments_commit_a_positions_table_with_its_completeness() {
+        use safe_cex_engine::{Store, ingest, wire::FrameWriter, wire::section};
+        let write = |source: &mut Store, display: usize| {
+            let pending = source.take_pending();
+            let mut w = FrameWriter::new(Vec::new(), 5.0);
+            source.write(&pending, &mut w);
+            // Display data written after the account sections, as candles are.
+            w.begin(section::CANDLES);
+            w.f64s(std::iter::repeat_n(1.0, display / 8));
+            w.end();
+            w.finish()
+        };
+        let mut checked = 0;
+        // false: an unreadable leg withholds proof; true: a healthy update keeps it.
+        for complete in [false, true] {
+            let mut source = Store::default();
+            source.set_positions(vec![]);
+            source.reconcile_positions(true);
+            let snapshot = write(&mut source, 0);
+            source.set_positions(vec![]);
+            source.reconcile_positions(complete);
+            let frame = write(&mut source, 800);
+            for max in (200..frame.len()).step_by(8) {
+                let Some(segments) = segment_frame(&frame, max) else {
+                    continue;
+                };
+                if segments.len() < 2 {
+                    continue;
+                }
+                let mut receiver = Store::default();
+                let mut state = ingest::IngestState::default();
+                let parsed = ingest::parse(&snapshot).unwrap();
+                ingest::apply(&mut receiver, &mut state, &parsed, true).unwrap();
+                assert!(receiver.positions_complete());
+                let mut replaced = false;
+                for (index, segment) in segments.iter().enumerate() {
+                    let parsed = ingest::parse(segment).unwrap();
+                    ingest::apply(&mut receiver, &mut state, &parsed, false).unwrap();
+                    replaced |= safe_cex_engine::wire::sections(segment)
+                        .any(|(kind, _)| kind == section::POSITIONS);
+                    assert_eq!(
+                        receiver.positions_complete(),
+                        !replaced || complete,
+                        "complete={complete}: segment {index} of {} at {max} bytes",
+                        segments.len()
+                    );
+                }
+                assert!(replaced);
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "some limit splits the frame");
+    }
+
     /// H6 (codex-hcmq3f): a segment carrying ORDERS without ORDERS_READ would
     /// reach a page before the cover that says how fresh its rows are.
     #[test]
     fn orders_never_segment_apart_from_their_read_cover() {
         use safe_cex_engine::wire::section::*;
-        let frame = kinded_frame(&[(TICKERS, 400), (ORDERS, 400), (ORDERS_READ, 8), (BOOK, 400)]);
+        let frame = kinded_frame(&[
+            (TICKERS, 400),
+            (ORDERS, 400),
+            (ORDERS_READ, 8),
+            (ORDERS_READ_TOKEN, 16),
+            (BOOK, 400),
+        ]);
         // Every limit that splits the frame, including those whose boundary
         // would fall between ORDERS and its cover.
         let mut split = 0;
@@ -3149,11 +4180,13 @@ mod tests {
                 let kinds: Vec<u16> = safe_cex_engine::wire::sections(segment)
                     .map(|(kind, _)| kind)
                     .collect();
-                assert_eq!(
-                    kinds.contains(&ORDERS),
-                    kinds.contains(&ORDERS_READ),
-                    "ORDERS travels with its cover at {max}: {kinds:?}"
-                );
+                for cover in [ORDERS_READ, ORDERS_READ_TOKEN] {
+                    assert_eq!(
+                        kinds.contains(&ORDERS),
+                        kinds.contains(&cover),
+                        "ORDERS travels with its cover at {max}: {kinds:?}"
+                    );
+                }
             }
         }
         assert!(split > 0);
@@ -3219,6 +4252,132 @@ mod tests {
     }
 
     #[test]
+    fn oversized_proof_leaves_orders_deliverable() {
+        check_oversized_proof_delivery(false);
+    }
+
+    #[test]
+    fn oversized_proof_does_not_fill_the_last_peer_slot_with_only_part_of_a_delta() {
+        check_oversized_proof_delivery(true);
+    }
+
+    fn check_oversized_proof_delivery(segmentable: bool) {
+        use safe_cex_engine::wire::{FrameWriter, section, sections};
+
+        let mut writer = FrameWriter::new(Vec::new(), 0.);
+        writer.begin(section::ORDERS);
+        let order = writer.string("order");
+        writer.u32(order);
+        if segmentable {
+            writer.f64s([0.; 8]);
+        }
+        writer.end();
+        writer.begin(section::ORDERS_READ);
+        writer.u32(0);
+        writer.end();
+        writer.begin(section::ORDERS_READ_TOKEN);
+        let token = writer.string("01234567-89ab-4def-8123-456789abcdef-000000000001");
+        writer.u32s([token, 1, 0]);
+        writer.end();
+        if segmentable {
+            writer.begin(section::BALANCE);
+            writer.f64s([0.; 16]);
+            writer.end();
+        }
+        let frame = writer.finish();
+        let trimmed = safe_cex_engine::wire::without_orders_read_tokens(&frame).unwrap();
+        let max = trimmed.len();
+        let segments = segment_frame(&frame, max);
+        assert_eq!(segments.as_ref().map(Vec::len), segmentable.then_some(2));
+        let mut actor = stub_account(max);
+        let snapshot = actor.fit_snapshot(frame.clone());
+        assert!(snapshot.len() <= max);
+        let mut expected = vec![section::ORDERS, section::ORDERS_READ];
+        if segmentable {
+            expected.push(section::BALANCE);
+        }
+        expected.push(section::STRINGS);
+        assert_eq!(
+            sections(&snapshot)
+                .map(|(kind, _)| kind)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let (mut frames, canceled) = peer(&mut actor, 1);
+        if segmentable {
+            while actor.peers[&1].outgoing.capacity() > 1 {
+                actor.peers[&1]
+                    .outgoing
+                    .try_send(Outgoing::Text("queued".into()))
+                    .unwrap();
+            }
+        }
+        actor.broadcast(Outgoing::Frame(Arc::from(frame)));
+        if segmentable {
+            for _ in 0..31 {
+                assert!(matches!(frames.try_recv(), Ok(Outgoing::Text(_))));
+            }
+        }
+        let Ok(Outgoing::Frame(delta)) = frames.try_recv() else {
+            panic!("peer missed the orders delta");
+        };
+        assert_eq!(&*delta, snapshot);
+        assert!(!*canceled.borrow());
+    }
+
+    #[test]
+    fn oversized_proof_uses_fewer_segments_when_that_preserves_delivery() {
+        use safe_cex_engine::wire::{FrameWriter, section};
+
+        let mut writer = FrameWriter::new(Vec::new(), 0.);
+        writer.begin(section::ORDERS);
+        let order = writer.string("order");
+        writer.u32(order);
+        writer.f64s([0.; 16]);
+        writer.end();
+        writer.begin(section::ORDERS_READ);
+        writer.u32(0);
+        writer.end();
+        writer.begin(section::ORDERS_READ_TOKEN);
+        let token = writer.string("01234567-89ab-4def-8123-456789abcdef-000000000001");
+        writer.u32s([token, 1, 0]);
+        writer.end();
+        for kind in [section::BALANCE, section::TICKERS] {
+            writer.begin(kind);
+            writer.f64s([0.; 16]);
+            writer.end();
+        }
+        let frame = writer.finish();
+        let trimmed = safe_cex_engine::wire::without_orders_read_tokens(&frame).unwrap();
+        let max = (1..trimmed.len())
+            .find(|&max| {
+                segment_frame(&trimmed, max).is_some_and(|parts| parts.len() == 2)
+                    && segment_frame(&frame, max).is_some_and(|parts| parts.len() == 3)
+            })
+            .expect("proof needs three queue slots and the mandatory data needs two");
+        let mut actor = stub_account(max);
+        let (mut frames, canceled) = peer(&mut actor, 1);
+        let outgoing = &actor.peers[&1].outgoing;
+        let queued = outgoing.capacity() - 2;
+        for _ in 0..queued {
+            outgoing.try_send(Outgoing::Text("queued".into())).unwrap();
+        }
+        actor.broadcast(Outgoing::Frame(frame.into()));
+        for _ in 0..queued {
+            assert!(matches!(frames.try_recv(), Ok(Outgoing::Text(_))));
+        }
+        let parts: Vec<_> = (0..2)
+            .map(|_| match frames.try_recv().unwrap() {
+                Outgoing::Frame(frame) => frame,
+                _ => panic!("peer missed an orders delta segment"),
+            })
+            .collect();
+        let parts: Vec<_> = parts.iter().map(AsRef::as_ref).collect();
+        assert_eq!(sections_of(&parts), sections_of(&[&trimmed]));
+        assert!(!*canceled.borrow());
+    }
+
+    #[test]
     fn static_startup_fields_encode_identically_to_owned_strings() {
         let borrowed = [
             ("state", Value::StaticStr("neverStarted")),
@@ -3244,7 +4403,7 @@ mod tests {
         let mut actor = stub_account(256);
         let (mut a, a_canceled) = peer(&mut actor, 1);
         let (mut b, b_canceled) = peer(&mut actor, 2);
-        let huge = "x".repeat(1_000);
+        let huge = "ordinary diagnostic text ".repeat(50);
         actor.broadcast(Outgoing::Text(encode_notice(ServerNotice::Event {
             level: "error",
             code: "test.diagnostic",
@@ -3325,6 +4484,8 @@ mod tests {
                 is_spot: None,
                 is_perpetual: Some(true),
                 is_read_only: None,
+                isolated_only: None,
+                reduce_only_market: false,
                 taker_fee: None,
                 maker_fee: None,
             }]);
@@ -3376,6 +4537,36 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn recorded_stop_reasons_survive_cleanup_and_actor_termination() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for cause in [
+                    DisposalCause::ResumeExpired,
+                    DisposalCause::Removed,
+                    DisposalCause::Replaced,
+                    DisposalCause::Crashed,
+                ] {
+                    let (handle, task) = spawn_account(
+                        Host::new(
+                            safe_cex_engine::test_support::seeded_engine(Stub(Rc::default())),
+                            NoTransport,
+                        ),
+                        ServerConfig::default(),
+                    )
+                    .unwrap();
+                    handle.begin_disposal(cause);
+                    assert!(handle.snapshot_frame().await.is_some());
+                    let later = handle.clone();
+                    handle.dispose();
+                    task.await.unwrap().unwrap();
+                    later.begin_disposal(DisposalCause::Moving);
+                    assert_eq!(later.disposal_cause(), Some(cause));
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn first_disposal_cause_survives_cloned_handles_cleanup_and_actor_abort() {
         tokio::task::LocalSet::new()
             .run_until(async {
@@ -3407,13 +4598,73 @@ mod tests {
                         task.abort();
                         assert!(task.await.unwrap_err().is_cancelled());
                         later.begin_disposal(DisposalCause::Moving);
-                        DisposalCause::Stopped
+                        DisposalCause::Crashed
                     };
                     later.begin_disposal(DisposalCause::Moving);
                     later.begin_disposal(DisposalCause::Stopped);
                     assert_eq!(handle.disposal_cause(), Some(expected), "{mode}");
                     assert_eq!(later.disposal_cause(), Some(expected), "{mode}");
                 }
+            })
+            .await;
+    }
+
+    /// TEAL-872 (Claude r1): a command queued through the handle carries its host authority to
+    /// the actor, so one whose authority ended is answered `notSent` and never handled.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_command_queued_with_an_authority_keeps_it() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let seen = Rc::<RefCell<Vec<Command>>>::default();
+                let (handle, _task) = spawn_account(
+                    Host::new(
+                        safe_cex_engine::test_support::seeded_engine(Stub(seen.clone())),
+                        NoTransport,
+                    ),
+                    ServerConfig::default(),
+                )
+                .unwrap();
+                let mut link = handle.join(5, false).await.unwrap();
+                let ended = safe_cex_engine::test_support::Revocable::default();
+                assert!(ended.revoke());
+                let leverage = |command| Command::FetchLeverage {
+                    command,
+                    symbol: "BTC-USD".into(),
+                };
+                assert!(handle.command_with_authority(5, leverage(91), ended.authority()));
+                assert!(handle.command_with_authority(
+                    5,
+                    leverage(92),
+                    safe_cex_engine::test_support::Revocable::default().authority()
+                ));
+                let refused = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    loop {
+                        let Some(Outgoing::Text(text)) = link.outgoing.recv().await else {
+                            continue;
+                        };
+                        let notice: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        if notice["type"] == "done" && notice["command"] == 91 {
+                            return notice;
+                        }
+                    }
+                })
+                .await
+                .expect("the ended one is answered");
+                assert_eq!(refused["detail"]["outcome"], "notSent");
+                let handled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while seen.borrow().is_empty() {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                })
+                .await;
+                assert!(handled.is_ok(), "control: the held one is handled");
+                assert_eq!(
+                    seen.borrow().len(),
+                    1,
+                    "the ended one never reaches the venue"
+                );
+                handle.dispose();
             })
             .await;
     }
@@ -3496,6 +4747,8 @@ mod tests {
                 is_spot: None,
                 is_perpetual: Some(true),
                 is_read_only: None,
+                isolated_only: None,
+                reduce_only_market: false,
                 taker_fee: None,
                 maker_fee: None,
             }]);
@@ -3983,4 +5236,52 @@ mod tests {
             })
             .await;
     }
+    #[cfg(feature = "venues")]
+    #[tokio::test]
+    async fn bitunix_subscription_capacity_is_validated_before_account_start() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let config = |limit| ServerConfig {
+                    max_subscriptions_per_account: limit,
+                    ..ServerConfig::default()
+                };
+                let limit = safe_cex_engine::socket_lifecycle::MAX_FRAMES;
+                for max in [limit + 1, limit * 2] {
+                    let result =
+                        spawn_venue_account("bitunix", "{}", NoTransport, None, config(max));
+                    assert!(
+                        matches!(result, Err(ref e) if e.kind() == io::ErrorKind::InvalidInput),
+                        "oversized Bitunix configuration must refuse before spawning"
+                    );
+                    let mut server = FrameServer::new(config(max)).unwrap();
+                    assert!(
+                        matches!(server.add_venue("bitunix", "token", "bitunix", "{}", NoTransport),
+                    Err(ref e) if e.kind() == io::ErrorKind::InvalidInput)
+                    );
+                }
+                for max in [1, limit] {
+                    let (account, task) =
+                        spawn_venue_account("bitunix", "{}", NoTransport, None, config(max))
+                            .expect("within-capacity Bitunix account remains supported");
+                    task.abort();
+                    drop(account);
+                    let mut server = FrameServer::new(config(max)).unwrap();
+                    server
+                        .add_venue("bitunix", "token", "bitunix", "{}", NoTransport)
+                        .unwrap();
+                }
+                // An undeclared venue retains its deployment's larger configured limit.
+                let host = Host::new(
+                    safe_cex_engine::test_support::seeded_engine(Stub(Rc::default())),
+                    NoTransport,
+                );
+                let (_, task) = spawn_account(host, config(limit * 2)).unwrap();
+                task.abort();
+            })
+            .await;
+    }
 }
+
+#[cfg(test)]
+#[path = "server_ledger_tests.rs"]
+mod ledger_tests;

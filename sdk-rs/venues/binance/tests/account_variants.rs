@@ -294,6 +294,28 @@ fn inverse_with(extra_catalogue_rows: &str, position_risk: &str) -> Harness {
     h
 }
 #[test]
+fn inverse_public_pnl_follows_mark_without_changing_native_pnl() {
+    let mut h = inverse();
+    let mut tickers = h.engine.store().tickers().to_vec();
+    let ticker = tickers
+        .iter_mut()
+        .find(|t| t.symbol == "BTCUSD_PERP")
+        .unwrap();
+    ticker.mark = 12_000.0;
+    ticker.last = 15_000.0;
+    h.engine.store_mut().set_tickers(tickers);
+    for (native, quote) in [(0.001, 12.0), (-0.001, -12.0), (0.0, 0.0)] {
+        h.engine
+            .store_mut()
+            .update_positions(|p| p.unrealized_pnl = native);
+        let store = h.engine.store();
+        assert_eq!(store.public_unrealized_pnl(0), Some(quote));
+        assert_eq!(store.public_positions()[0].unrealized_pnl, quote);
+        assert_eq!(store.position_output_extras(0).unwrap()[1], Some(native));
+    }
+}
+
+#[test]
 fn inverse_contracts_positions_coin_margin_and_usd_balance_are_distinct() {
     let h = inverse();
     assert!(h.requests.is_empty());
@@ -301,6 +323,12 @@ fn inverse_contracts_positions_coin_margin_and_usd_balance_are_distinct() {
     assert_eq!(
         (p.contracts, p.notional, p.unrealized_pnl, p.margin_size),
         (0.02, 200.0, 0.001, Some(0.003))
+    );
+    // AGT-391: published COIN-M PnL is quote-valued at mark; the coin stays native.
+    assert_eq!(h.engine.store().public_unrealized_pnl(0), Some(10.0));
+    assert_eq!(
+        h.engine.store().position_output_extras(0).unwrap()[1],
+        Some(0.001)
     );
     assert_eq!(p.margin_type, Some(MarginType::Isolated));
     assert_eq!(p.leverage, 20.0);
@@ -372,6 +400,31 @@ fn fill_prices(frame: &[u8]) -> Vec<f64> {
         at += 8 + len;
     }
     Vec::new()
+}
+
+// AGT-83: the native trade id `t` is the fill identity; an idless packet keeps the order id.
+#[test]
+fn spot_trade_id_is_the_fill_identity_and_equal_partials_stay_distinct() {
+    let mut h = spot();
+    let _ = h.engine.take_frame(h.now);
+    for (filled, trade) in [("1", r#","t":31"#), ("1.5", r#","t":32"#), ("2", "")] {
+        h.message(
+            "ws-api/v3",
+            &format!(
+                r#"{{"subscriptionId":0,"event":{{"e":"executionReport","i":77,"s":"BTCUSDT","c":"spot-id","S":"BUY","o":"LIMIT","X":"PARTIALLY_FILLED","x":"TRADE","p":"100","L":"99","q":"2","z":"{filled}","l":"0.5"{trade}}}}}"#
+            ),
+        );
+    }
+    let identities: Vec<_> = safe_cex_engine::wire::fills(h.engine.take_frame(h.now).unwrap())
+        .unwrap()
+        .into_iter()
+        .map(|fill| (fill.id, fill.order_id, fill.amount))
+        .collect();
+    // The frame writes the order id where `Fill.id` is None (`fill_output::event_id`).
+    assert_eq!(
+        identities,
+        ["31", "32", "spot-id"].map(|id| (Some(id.to_owned()), "spot-id".to_owned(), 0.5))
+    );
 }
 
 #[test]

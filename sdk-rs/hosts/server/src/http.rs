@@ -6,6 +6,7 @@ use crate::config::Config;
 use crate::out::{OUTBOUND_CAPACITY, Out};
 use crate::session::{Close, Identity, Session};
 use crate::state::{Log, Metrics};
+use crate::user_drain::IdleReleasePurpose;
 use axum::Router;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
@@ -105,6 +106,7 @@ fn router_with_access(app: Arc<App>, access: Arc<crate::access::Verifier>) -> Ro
                 return;
             };
             registry.park_expired_router_leases();
+            registry.router_lease_counts();
         }
     });
     routes(app, proof)
@@ -120,6 +122,16 @@ fn routes(app: Arc<App>, proof: Arc<Proof>) -> Router {
         .route(
             "/proof/user-idle-release",
             post(user_idle_release).with_state(proof.clone()),
+        )
+        .route(
+            "/proof/live-activity/position",
+            post(live_activity_position).with_state(proof.clone()),
+        )
+        .route(
+            "/proof/live-activity/algos",
+            post(live_activity_algos)
+                .with_state(proof.clone())
+                .layer(axum::extract::DefaultBodyLimit::max(2048)),
         )
         .route(
             "/lease/router-heartbeat",
@@ -174,6 +186,10 @@ async fn preflight() -> Response {
     cors(StatusCode::NO_CONTENT.into_response())
 }
 
+pub(crate) fn delegated_memory_health() -> serde_json::Value {
+    crate::delegated_memory::health_detail()
+}
+
 async fn health(State(app): State<Arc<App>>) -> Response {
     let (connections, inits, disposes) = app.metrics.snapshot();
     let draining = app.registry.drain_state() != crate::accounts::Drain::Off;
@@ -194,6 +210,8 @@ async fn health(State(app): State<Arc<App>>) -> Response {
         "accountStartPanics": app.registry.threads().panics(),
         "inits": inits,
         "disposes": disposes,
+        "typedOutcomes": crate::audit::typed_outcomes(),
+        "delegatedMemory": delegated_memory_health(),
     });
     let status = if draining {
         StatusCode::SERVICE_UNAVAILABLE
@@ -291,6 +309,10 @@ struct UserDrainRequest {
     user_id: String,
     drain_id: Option<String>,
     cap_ms: Option<u64>,
+    #[serde(default)]
+    protect_residents: bool,
+    #[serde(default, deserialize_with = "deserialize_rebalance_attempt")]
+    rebalance_attempt: Option<crate::user_drain::RebalanceAttempt>,
 }
 
 struct Proof {
@@ -322,6 +344,8 @@ impl Proof {
 struct IdleReleaseRequest {
     user_id: String,
     request_id: String,
+    #[serde(default)]
+    purpose: IdleReleasePurpose,
 }
 
 fn idle_request(body: &[u8]) -> Result<IdleReleaseRequest, StatusCode> {
@@ -359,11 +383,19 @@ async fn user_idle_release(
         Ok(request) => request,
         Err(status) => return status.into_response(),
     };
-    let (status, body) = match proof.registry.user_drains.idle_release(
-        &request.user_id,
-        &request.request_id,
-        proof.idle_release_ttl,
-    ) {
+    let answer = match request.purpose {
+        IdleReleasePurpose::Recovery => proof.registry.user_drains.idle_release(
+            &request.user_id,
+            &request.request_id,
+            proof.idle_release_ttl,
+        ),
+        IdleReleasePurpose::ReturnHome => proof.registry.return_home_release(
+            &request.user_id,
+            &request.request_id,
+            proof.idle_release_ttl,
+        ),
+    };
+    let (status, body) = match answer {
         Ok(proof) => (StatusCode::OK, proof),
         Err(crate::user_drain::IdleReleaseError::Refused(refusal)) => {
             (StatusCode::CONFLICT, refusal)
@@ -414,28 +446,190 @@ async fn user_drain_proof(
     response
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LivePositionRequest {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    job_id: Option<String>,
+    #[serde(default)]
+    algo_type: Option<String>,
+    user_id: String,
+    exchange: String,
+    account_name: String,
+    symbol: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LiveAlgosRequest {
+    user_id: String,
+}
+
+async fn live_activity_algos(
+    State(proof): State<Arc<Proof>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(status) = proof.authorize(&headers, peer).await {
+        return status.into_response();
+    }
+    let Ok(request) = serde_json::from_slice::<LiveAlgosRequest>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if request.user_id.is_empty()
+        || request.user_id.len() > 512
+        || request.user_id.chars().any(char::is_control)
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let answer = crate::live_algos::read(proof.registry.clone(), request.user_id).await;
+    let mut response = axum::Json(answer).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// How long the account's engine thread may take to answer the read.
+const LIVE_POSITION_READ: Duration = Duration::from_millis(1000);
+
+/// One user's DELEGATED position on one symbol, for the router's Live Activity
+/// read (TEAL-267/268). Access-checked like every `/proof/*` route; the router
+/// asks only the user's owner boxes. Logs nothing about the user or position.
+async fn live_activity_position(
+    State(proof): State<Arc<Proof>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(status) = proof.authorize(&headers, peer).await {
+        return status.into_response();
+    }
+    let Ok(request) = serde_json::from_slice::<LivePositionRequest>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if request.user_id.is_empty()
+        || request.user_id.len() > 512
+        || request.exchange.is_empty()
+        || request.exchange.len() > 32
+        || request.account_name.is_empty()
+        // Characters, as the router and news-gateway count an account name.
+        || request.account_name.chars().count() > 128
+        || request.symbol.is_empty()
+        || request.symbol.len() > 64
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if request.kind.as_deref() == Some("algo") {
+        let (Some(job), Some(kind)) = (&request.job_id, &request.algo_type) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        if job.is_empty() || job.len() > 128 || !matches!(kind.as_str(), "twap" | "chaser" | "exec")
+        {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let unavailable = serde_json::json!({"status":"unavailable"});
+        let answer =
+            proof
+                .registry
+                .hosted_by_label(&request.user_id, &request.exchange, &request.account_name)
+                .and_then(|account| {
+                    let answer = account.running.algo_snapshots.lock().ok()?.read(
+                        job,
+                        &request.symbol,
+                        kind,
+                    );
+                    let same = proof.registry.hosted_by_label(
+                        &request.user_id,
+                        &request.exchange,
+                        &request.account_name,
+                    )?;
+                    std::sync::Arc::ptr_eq(&account, &same).then_some(answer)
+                })
+                .unwrap_or(unavailable);
+        let mut response = axum::Json(answer).into_response();
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return response;
+    }
+    if request
+        .kind
+        .as_deref()
+        .is_some_and(|kind| kind != "position")
+        || request.job_id.is_some()
+        || request.algo_type.is_some()
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let answer = match proof.registry.delegated_by_label(
+        &request.user_id,
+        &request.exchange,
+        &request.account_name,
+    ) {
+        None => crate::live_position::LivePosition::Unavailable,
+        Some(account) => {
+            let registry = proof.registry.clone();
+            let handle = account.handle.clone();
+            let read = handle.read(move |store| {
+                let LivePositionRequest {
+                    user_id,
+                    exchange,
+                    account_name,
+                    symbol,
+                    ..
+                } = request;
+                crate::live_position::read_resolved(
+                    &registry,
+                    &account,
+                    (&user_id, &exchange, &account_name),
+                    store,
+                    &symbol,
+                )
+            });
+            match tokio::time::timeout(LIVE_POSITION_READ, read).await {
+                Ok(Some(answer)) => answer,
+                _ => crate::live_position::LivePosition::Unavailable,
+            }
+        }
+    };
+    let mut response = axum::Json(answer.to_json()).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
 async fn router_heartbeat(
     State(proof): State<Arc<Proof>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    if !proof.heartbeat_limiter.allow(peer.ip()) {
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
-    }
+    let refuse = |status: StatusCode| {
+        if proof.heartbeat_limiter.allow(peer.ip()) {
+            status
+        } else {
+            StatusCode::TOO_MANY_REQUESTS
+        }
+        .into_response()
+    };
     let Some(token) = headers
         .get("Cf-Access-Jwt-Assertion")
         .and_then(|v| v.to_str().ok())
     else {
-        return StatusCode::FORBIDDEN.into_response();
+        return refuse(StatusCode::FORBIDDEN);
     };
     if !proof.verifier.verify(token).await {
-        return StatusCode::FORBIDDEN.into_response();
+        return refuse(StatusCode::FORBIDDEN);
     }
     let Ok(heartbeat) = serde_json::from_slice::<crate::router_lease::Heartbeat>(&body) else {
-        return StatusCode::BAD_REQUEST.into_response();
+        return refuse(StatusCode::BAD_REQUEST);
     };
-    match proof.registry.router_leases.accept(&heartbeat) {
+    match proof.registry.router_leases.accept_budgeted(&heartbeat) {
         Ok(ack) => {
             let mut response = axum::Json(ack).into_response();
             response
@@ -443,7 +637,10 @@ async fn router_heartbeat(
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             response
         }
-        Err(_) => StatusCode::BAD_REQUEST.into_response(),
+        Err(crate::router_lease::HeartbeatError::Invalid(_)) => refuse(StatusCode::BAD_REQUEST),
+        Err(crate::router_lease::HeartbeatError::RateLimited) => {
+            StatusCode::TOO_MANY_REQUESTS.into_response()
+        }
     }
 }
 
@@ -516,6 +713,47 @@ async fn router_lease_status(
     axum::Json(status).into_response()
 }
 
+fn deserialize_rebalance_attempt<'de, D>(
+    deserializer: D,
+) -> Result<Option<crate::user_drain::RebalanceAttempt>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use crate::user_drain::RebalanceAttempt;
+    use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+
+    struct AttemptObject;
+
+    impl<'de> Visitor<'de> for AttemptObject {
+        type Value = RebalanceAttempt;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a rebalance attempt object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+            RebalanceAttempt::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    let attempt = deserializer.deserialize_map(AttemptObject)?;
+    if [&attempt.boot_id, &attempt.start_token, &attempt.attempt_id]
+        .iter()
+        .any(|id| {
+            id.is_empty()
+                || id.len() > 64
+                || !id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        })
+    {
+        return Err(serde::de::Error::custom(
+            "invalid rebalance attempt identifier",
+        ));
+    }
+    Ok(Some(attempt))
+}
+
 fn user_request(body: &[u8]) -> Result<UserDrainRequest, StatusCode> {
     if body.len() > 2048 {
         return Err(StatusCode::BAD_REQUEST);
@@ -544,7 +782,12 @@ async fn admin_users(
         return StatusCode::FORBIDDEN.into_response();
     }
     match app.registry.user_drains.list() {
-        Ok(users) => axum::Json(users).into_response(),
+        Ok(mut users) => {
+            users["rebalanceStartV1"] = true.into();
+            users["rebalanceRefusalSpendsToken"] = true.into();
+            users["bootId"] = app.registry.router_leases.boot_id().into();
+            axum::Json(users).into_response()
+        }
         Err(message) => (
             StatusCode::SERVICE_UNAVAILABLE,
             axum::Json(json!({"error":message})),
@@ -619,6 +862,9 @@ async fn user_drain_force(
 
 async fn user_admin_action(app: Arc<App>, request: UserDrainRequest, action: &str) -> Response {
     let user = request.user_id.as_str();
+    if request.rebalance_attempt.is_some() && (action != "start" || request.drain_id.is_some()) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     match action {
         "start" => {
             if *app.closing.borrow() {
@@ -632,7 +878,26 @@ async fn user_admin_action(app: Arc<App>, request: UserDrainRequest, action: &st
                 "admin user drain start user_tag={}",
                 crate::accounts::user_tag(user)
             ));
-            axum::Json(app.registry.start_user_drain(user, cap)).into_response()
+            let guarded = if let Some(attempt) = request.rebalance_attempt {
+                app.registry.start_rebalance_user_drain(
+                    user,
+                    cap,
+                    request.protect_residents,
+                    attempt,
+                )
+            } else if request.protect_residents {
+                app.registry.start_protected_user_drain(user, cap)
+            } else {
+                return axum::Json(app.registry.start_user_drain(user, cap)).into_response();
+            };
+            match guarded {
+                Ok(status) => axum::Json(status).into_response(),
+                Err(reason) => (
+                    StatusCode::CONFLICT,
+                    axum::Json(json!({"released":false,"reason":reason})),
+                )
+                    .into_response(),
+            }
         }
         "cancel" => {
             if *app.closing.borrow()
@@ -791,6 +1056,9 @@ async fn trusted_interruption(
     crate::interruption::Marker::parse(raw, now_ms())
 }
 
+/// Flowstack's sockets may take one in this many of the box's connections.
+const FLOWSTACK_CONNECTION_SHARE: usize = 8;
+
 async fn upgrade(
     State(app): State<Arc<App>>,
     axum::Extension(access): axum::Extension<Arc<crate::access::Verifier>>,
@@ -825,6 +1093,8 @@ async fn upgrade(
                 token: Some((token, verified.expires_at_ms)),
                 resume_from: query.resume,
                 resumable: query.resumable.as_deref() == Some("1"),
+                builder_fee_exempt: verified.builder_fee_exempt,
+                blofin_broker_id: verified.blofin_broker_id,
             }
         }
         None => Identity {
@@ -833,7 +1103,19 @@ async fn upgrade(
             token: None,
             resume_from: None,
             resumable: false,
+            builder_fee_exempt: false,
+            blofin_broker_id: None,
         },
+    };
+    let Ok(flowstack_socket) = app.registry.open_flowstack_socket(
+        identity.user.as_deref().unwrap_or_default(),
+        app.config.max_connections / FLOWSTACK_CONNECTION_SHARE,
+    ) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many Flowstack connections",
+        )
+            .into_response();
     };
     let pending_socket = match identity
         .user
@@ -875,6 +1157,7 @@ async fn upgrade(
             .max_message_size(MAX_MESSAGE_BYTES)
             .on_upgrade(move |socket| async move {
                 serve(app.clone(), identity, socket, pending_socket).await;
+                drop(flowstack_socket);
                 if let Some(ip) = public_ip {
                     let mut counts = app.public_per_ip.lock().unwrap();
                     if let Some(count) = counts.get_mut(&ip) {
@@ -1039,6 +1322,7 @@ async fn serve(
                             break;
                         }
                     }
+                    Message::Pong(payload) => outgoing.delivery().ponged(&payload),
                     Message::Close(_) => break,
                     _ => {}
                 }
@@ -1049,7 +1333,7 @@ async fn serve(
                     Log::warn(&idle_dropped(session.socket, user.as_deref()));
                     break;
                 }
-                if !send(&mut sink, Message::Ping(Vec::new().into())).await { break }
+                if !send(&mut sink, Message::Ping(outgoing.delivery().ping().into())).await { break }
             }
         }
     }
@@ -1058,8 +1342,290 @@ async fn serve(
 }
 
 #[cfg(test)]
+#[path = "activation_scope_tests.rs"]
+mod activation_scope_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serves `registry` through `router()` with unsigned tokens; call in a `LocalSet`.
+    async fn serve_unsigned(registry: Arc<crate::accounts::Registry>) -> SocketAddr {
+        let app = Arc::new(App {
+            registry,
+            metrics: Arc::default(),
+            verifier: Arc::new(Verifier::unsigned()),
+            config: Config {
+                port: 0,
+                region: None,
+                release: None,
+                engine_threads: 1,
+                max_connections: 16,
+                max_public_per_ip: 2,
+                idle_timeout: Duration::from_secs(30),
+                resume_grace: Duration::from_secs(60),
+                account_flush: Duration::from_millis(60),
+                access: None,
+                router_lease: Default::default(),
+                idle_release_ttl: Duration::from_millis(
+                    crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS,
+                ),
+            },
+            started: Instant::now(),
+            public_per_ip: Default::default(),
+            closing: tokio::sync::watch::channel(false).0,
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = router(app);
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        address
+    }
+
+    /// A registered device's socket hears an algo error live and answers the
+    /// keepalive Ping written after it: that Pong, reaching the ledger its join
+    /// handed the algo host, proves the device has it, so its next socket is told nothing.
+    #[tokio::test]
+    async fn a_named_devices_pong_proves_an_algo_error_for_its_later_socket() {
+        use tokio_tungstenite::tungstenite::{Message as ClientMessage, client::IntoClientRequest};
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let address = serve_unsigned(registry.clone()).await;
+                let init = json!({"accountName":"acct","exchangeName":"bybit","key":"k",
+                    "instanceId":"tab"});
+                let account = crate::accounts::testing::trading_account(
+                    &registry,
+                    "u",
+                    &serde_json::from_value(init.clone()).unwrap(),
+                );
+                let token = crate::auth::unsigned_token("u", now_ms() / 1000 + 3600);
+                let connect = || async {
+                    let request = format!("ws://{address}/account?proxyToken={token}")
+                        .into_client_request()
+                        .unwrap();
+                    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+                    for frame in [json!({"t":"init","d":init}), json!({"t":"ping","d":null})] {
+                        socket
+                            .send(ClientMessage::text(frame.to_string()))
+                            .await
+                            .unwrap();
+                    }
+                    socket
+                };
+                let errors = |frames: &[serde_json::Value]| {
+                    frames
+                        .iter()
+                        .filter(|frame| frame["d"]["op"] == "error")
+                        .count()
+                };
+                let mut first = connect().await;
+                let mut heard = Vec::new();
+                let mut pinged_after_error = false;
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    let mut raised = false;
+                    while !pinged_after_error {
+                        match first.next().await.unwrap().unwrap() {
+                            ClientMessage::Text(text) => {
+                                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                                if frame["t"] == "pong" && !raised {
+                                    tokio::time::sleep(Duration::from_millis(200)).await;
+                                    account
+                                        .algos
+                                        .as_ref()
+                                        .unwrap()
+                                        .send(crate::algos::AlgoInput::Op {
+                                            op: "chaser:start".into(),
+                                            data: "not a chase".into(),
+                                            origin: "test".into(),
+                                            twap_owner: account.twap_owner.snapshot(),
+                                            action: None,
+                                        })
+                                        .unwrap();
+                                    raised = true;
+                                }
+                                heard.push(frame);
+                            }
+                            // tungstenite answers it; the next write flushes that Pong.
+                            ClientMessage::Ping(_) if errors(&heard) == 1 => {
+                                pinged_after_error = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    first
+                        .send(ClientMessage::text(
+                            json!({"t":"ping","d":null}).to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                })
+                .await
+                .expect("the keepalive Ping after the error");
+                assert_eq!(errors(&heard), 1, "the first socket heard it live");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let mut later = connect().await;
+                let replayed = tokio::time::timeout(Duration::from_secs(15), async {
+                    let mut frames = Vec::new();
+                    loop {
+                        let ClientMessage::Text(text) = later.next().await.unwrap().unwrap() else {
+                            continue;
+                        };
+                        let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        if frame["t"] == "pong" {
+                            // Whatever the join replays arrives within a quiet second.
+                            while let Ok(Some(Ok(message))) =
+                                tokio::time::timeout(Duration::from_secs(1), later.next()).await
+                            {
+                                if let ClientMessage::Text(text) = message {
+                                    frames.push(serde_json::from_str(&text).unwrap());
+                                }
+                            }
+                            return frames;
+                        }
+                        frames.push(frame);
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(errors(&replayed), 0, "{replayed:?}");
+            })
+            .await;
+    }
+
+    /// NX reloads re-init the same account on the same socket under a new
+    /// `instanceId` (#3864). The socket then belongs to the new registration: an
+    /// end its Pong proves is proved for "tab2", so tab2's next socket is told
+    /// nothing, while the phone that left before it is still owed it.
+    #[tokio::test]
+    async fn a_same_socket_reinit_moves_the_socket_to_its_new_registration() {
+        use tokio_tungstenite::tungstenite::{Message as ClientMessage, client::IntoClientRequest};
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let address = serve_unsigned(registry.clone()).await;
+                let init = |instance: &str| {
+                    json!({"accountName":"acct","exchangeName":"bybit","key":"k",
+                        "instanceId":instance})
+                };
+                let account = crate::accounts::testing::trading_account(
+                    &registry,
+                    "u",
+                    &serde_json::from_value(init("tab1")).unwrap(),
+                );
+                let token = crate::auth::unsigned_token("u", now_ms() / 1000 + 3600);
+                let connect = || async {
+                    let request = format!("ws://{address}/account?proxyToken={token}")
+                        .into_client_request()
+                        .unwrap();
+                    tokio_tungstenite::connect_async(request).await.unwrap().0
+                };
+                let errors = |frames: &[serde_json::Value]| {
+                    frames
+                        .iter()
+                        .filter(|frame| frame["d"]["op"] == "error")
+                        .count()
+                };
+                // Sends `init`, then returns what arrives up to a quiet second after the pong.
+                async fn init_on(
+                    socket: &mut tokio_tungstenite::WebSocketStream<
+                        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+                    >,
+                    init: serde_json::Value,
+                ) -> Vec<serde_json::Value> {
+                    for frame in [json!({"t":"init","d":init}), json!({"t":"ping","d":null})] {
+                        socket
+                            .send(ClientMessage::text(frame.to_string()))
+                            .await
+                            .unwrap();
+                    }
+                    let mut frames = Vec::new();
+                    let mut ponged = false;
+                    tokio::time::timeout(Duration::from_secs(15), async {
+                        while !ponged {
+                            if let ClientMessage::Text(text) = socket.next().await.unwrap().unwrap()
+                            {
+                                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                                ponged = frame["t"] == "pong";
+                                frames.push(frame);
+                            }
+                        }
+                    })
+                    .await
+                    .expect("the pong after init");
+                    while let Ok(Some(Ok(message))) =
+                        tokio::time::timeout(Duration::from_secs(1), socket.next()).await
+                    {
+                        if let ClientMessage::Text(text) = message {
+                            frames.push(serde_json::from_str(&text).unwrap());
+                        }
+                    }
+                    frames
+                }
+                // The phone holds the account but sleeps: never read, it never Pongs,
+                // so the end stays kept while tab2's proof is checked.
+                let mut phone = connect().await;
+                init_on(&mut phone, init("phone")).await;
+                let mut shared = connect().await;
+                init_on(&mut shared, init("tab1")).await;
+                init_on(&mut shared, init("tab2")).await;
+                account
+                    .algos
+                    .as_ref()
+                    .unwrap()
+                    .send(crate::algos::AlgoInput::Op {
+                        op: "chaser:start".into(),
+                        data: "not a chase".into(),
+                        origin: "test".into(),
+                        twap_owner: account.twap_owner.snapshot(),
+                        action: None,
+                    })
+                    .unwrap();
+                let mut heard = Vec::new();
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    loop {
+                        match shared.next().await.unwrap().unwrap() {
+                            ClientMessage::Text(text) => {
+                                heard.push(
+                                    serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+                                );
+                            }
+                            // tungstenite answers it; the next write flushes that Pong.
+                            ClientMessage::Ping(_) if errors(&heard) == 1 => break,
+                            _ => {}
+                        }
+                    }
+                    shared
+                        .send(ClientMessage::text(
+                            json!({"t":"ping","d":null}).to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                })
+                .await
+                .expect("the keepalive Ping after the error");
+                assert_eq!(errors(&heard), 1, "the shared socket heard it live");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let mut reloaded = connect().await;
+                let replayed = init_on(&mut reloaded, init("tab2")).await;
+                assert_eq!(errors(&replayed), 0, "tab2 proved it: {replayed:?}");
+                let mut woken = connect().await;
+                let replayed = init_on(&mut woken, init("phone")).await;
+                assert_eq!(
+                    errors(&replayed),
+                    1,
+                    "the phone never proved it: {replayed:?}"
+                );
+            })
+            .await;
+    }
 
     #[tokio::test]
     async fn authenticated_upgrade_marker_reaches_account_once_and_untrusted_headers_do_nothing() {
@@ -1184,6 +1750,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_activity_box_proof_returns_running_algo_with_exact_identity() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let (account, _inbox) = crate::accounts::tests::held_account_with(
+                    Some(safe_cex_remote_signer::SignerLink::new(
+                        7,
+                        Arc::new(|_| true),
+                    )),
+                    String::new(),
+                );
+                crate::accounts::testing::register(&registry, &account);
+                account.running.algo_snapshots.lock().unwrap().update(
+                    json!([{"id":"running-chaser","symbol":"BTCUSDT","side":"buy","size":0.04}]),
+                    json!([]),
+                    &[],
+                );
+                let proof = Arc::new(Proof {
+                    registry,
+                    verifier: Arc::new(crate::access::tests::verifier().await),
+                    limiter: crate::access::Limiter::default(),
+                    heartbeat_limiter: crate::access::Limiter::router_heartbeats(),
+                    idle_release_ttl: Duration::from_millis(
+                        crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS,
+                    ),
+                });
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!(
+                    "http://{}/proof/live-activity/position",
+                    listener.local_addr().unwrap()
+                );
+                let route = Router::new().route(
+                    "/proof/live-activity/position",
+                    post(live_activity_position).with_state(proof),
+                );
+                let server = tokio::spawn(async move {
+                    axum::serve(
+                        listener,
+                        route.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .await
+                    .unwrap();
+                });
+                let client = reqwest::Client::new();
+                let body = json!({"userId":"u","exchange":"bitget","accountName":"acct",
+                    "symbol":"BTCUSDT","kind":"algo","jobId":"running-chaser","algoType":"chaser"});
+                assert_eq!(
+                    client.post(&url).json(&body).send().await.unwrap().status(),
+                    StatusCode::FORBIDDEN
+                );
+                let response = client
+                    .post(&url)
+                    .header(
+                        "cf-access-jwt-assertion",
+                        crate::access::tests::token(json!({}), "test"),
+                    )
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                let answer: serde_json::Value = response.json().await.unwrap();
+                assert_eq!(answer["status"], "algo", "{answer}");
+                assert_eq!(answer["algo"]["jobId"], body["jobId"]);
+                assert_eq!(answer["algo"]["algoType"], body["algoType"]);
+                assert_eq!(answer["algo"]["symbol"], body["symbol"]);
+                assert_eq!(answer["algo"]["status"], "running");
+                server.abort();
+            })
+            .await;
+    }
+
+    #[tokio::test]
     async fn interruption_header_is_trusted_only_with_a_valid_access_assertion() {
         let verifier = crate::access::tests::verifier().await;
         let mut headers = HeaderMap::new();
@@ -1222,6 +1862,154 @@ mod tests {
         );
         headers.remove("X-Tealstreet-Interrupted");
         assert!(trusted_interruption(&verifier, &headers).await.is_none());
+    }
+
+    async fn heartbeat_test_proof(enforce: bool) -> Arc<Proof> {
+        Arc::new(Proof {
+            registry: Arc::new(
+                Registry::new(
+                    crate::threads::EngineThreads::start(1).unwrap(),
+                    Duration::from_millis(60),
+                    Duration::from_secs(60),
+                )
+                .with_router_lease(crate::router_lease::Config {
+                    box_id: Some("exchange-01".into()),
+                    enforce,
+                    ..Default::default()
+                }),
+            ),
+            verifier: Arc::new(crate::access::tests::verifier().await),
+            limiter: crate::access::Limiter::default(),
+            heartbeat_limiter: crate::access::Limiter::router_heartbeats(),
+            idle_release_ttl: Duration::from_millis(crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS),
+        })
+    }
+
+    async fn test_heartbeat(proof: &Arc<Proof>, user: &str, sequence: u64) -> Response {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "Cf-Access-Jwt-Assertion",
+            HeaderValue::from_str(&crate::access::tests::token(json!({}), "test")).unwrap(),
+        );
+        let now = now_ms();
+        router_heartbeat(
+            State(proof.clone()),
+            ConnectInfo("127.0.0.1:5000".parse().unwrap()),
+            headers,
+            json!({"box":"exchange-01","issuedAt":now,"users":[{
+                "userId":user,"ownerEpoch":1,"sequence":sequence,"notAfter":now+45000
+            }]})
+            .to_string()
+            .into(),
+        )
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn router_heartbeat_placement_flood_does_not_fence_another_user() {
+        let proof = heartbeat_test_proof(true).await;
+        assert_eq!(
+            test_heartbeat(&proof, "steady-user", 1).await.status(),
+            StatusCode::OK
+        );
+        let lease = proof.registry.router_leases.get("steady-user").unwrap();
+        let permit = lease.permit();
+        for tick in 1..=6 {
+            let mut limited = 0;
+            for placement in 1..=2048 {
+                let status = test_heartbeat(&proof, "busy-user", tick * 2048 + placement)
+                    .await
+                    .status();
+                if status == StatusCode::TOO_MANY_REQUESTS {
+                    limited += 1;
+                } else {
+                    assert_eq!(status, StatusCode::OK);
+                }
+            }
+            assert!(limited > 0, "placement traffic must remain bounded");
+            let reply = test_heartbeat(&proof, "steady-user", tick + 1).await;
+            assert_eq!(
+                reply.status(),
+                StatusCode::OK,
+                "another user's traffic must not drop a renewal"
+            );
+            let ack: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(reply.into_body(), 4096).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(ack["accepted"], 1);
+            assert_eq!(ack["enforcing"], true);
+            assert!(ack["graceUntil"].is_null());
+            assert_eq!(ack["bootId"], proof.registry.router_leases.boot_id());
+            tokio::time::advance(Duration::from_secs(10)).await;
+            proof.registry.park_expired_router_leases();
+            assert!(permit.allowed());
+            assert!(!lease.status().fenced);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn router_heartbeat_active_renewal_survives_shared_budget_exhaustion() {
+        let proof = heartbeat_test_proof(true).await;
+        assert_eq!(
+            test_heartbeat(&proof, "steady-user", 1).await.status(),
+            StatusCode::OK
+        );
+        let lease = proof.registry.router_leases.lookup("steady-user").unwrap();
+        let permit = lease.permit();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        for index in 0..1024 {
+            assert_eq!(
+                test_heartbeat(&proof, &format!("new-user-{index}"), 1)
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+        }
+        assert_eq!(
+            test_heartbeat(&proof, "over-budget-new-user", 1)
+                .await
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert!(
+            proof
+                .registry
+                .router_leases
+                .lookup("over-budget-new-user")
+                .is_none()
+        );
+        assert_eq!(
+            test_heartbeat(&proof, "steady-user", 2).await.status(),
+            StatusCode::OK
+        );
+        assert!(permit.allowed());
+        assert_eq!(lease.status().sequence, Some(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn router_heartbeat_normal_multi_account_reconnects_keep_the_same_lease() {
+        let proof = heartbeat_test_proof(true).await;
+        for user in ["multi-account-user", "second-user"] {
+            assert_eq!(
+                test_heartbeat(&proof, user, 1).await.status(),
+                StatusCode::OK
+            );
+            let lease = proof.registry.router_leases.get(user).unwrap();
+            let permit = lease.permit();
+            let generation = lease.status().generation;
+            for sequence in 2..=33 {
+                let reply = test_heartbeat(&proof, user, sequence).await;
+                assert_eq!(reply.status(), StatusCode::OK);
+                let ack: serde_json::Value = serde_json::from_slice(
+                    &axum::body::to_bytes(reply.into_body(), 4096).await.unwrap(),
+                )
+                .unwrap();
+                assert_eq!(ack["accepted"], 1);
+                assert!(permit.allowed());
+                assert_eq!(lease.status().generation, generation);
+            }
+        }
     }
 
     #[tokio::test]
@@ -1318,9 +2106,10 @@ mod tests {
         assert!(!state.fenced);
     }
 
-    #[tokio::test]
-    async fn idle_release_uses_real_access_proofs_and_socket_admission_and_admin_cancel() {
-        let registry = crate::accounts::tests::registry();
+    /// The real routes on a loopback listener, so admin and proof routes see an on-box peer.
+    async fn serve_fixture(
+        registry: Arc<crate::accounts::Registry>,
+    ) -> (Arc<App>, SocketAddr, tokio::task::JoinHandle<()>) {
         let ttl = Duration::from_millis(crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS);
         let app = Arc::new(App {
             registry: registry.clone(),
@@ -1362,6 +2151,96 @@ mod tests {
             .await
             .unwrap();
         });
+        (app, address, server)
+    }
+
+    #[tokio::test]
+    async fn rebalance_start_over_http_advertises_its_contract_and_maps_refusals() {
+        let registry = crate::accounts::tests::registry();
+        let (_app, address, server) = serve_fixture(registry.clone()).await;
+        let client = reqwest::Client::new();
+        let post = |path: &str, body: serde_json::Value| {
+            client
+                .post(format!("http://{address}{path}"))
+                .body(body.to_string())
+                .send()
+        };
+        let socket = registry.user_drains.reserve_socket("u").unwrap();
+        let inventory: serde_json::Value = post("/admin/users", json!({}))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(inventory["rebalanceStartV1"], true);
+        assert_eq!(inventory["rebalanceRefusalSpendsToken"], true);
+        let boot = registry.router_leases.boot_id();
+        assert_eq!(inventory["bootId"], boot);
+        let token = inventory["users"][0]["rebalanceStartToken"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        drop(socket);
+        let start = |attempt: serde_json::Value| {
+            post(
+                "/admin/user-drain/start",
+                json!({"userId":"u","rebalanceAttempt":attempt}),
+            )
+        };
+        let attempt =
+            |boot: &str, id: &str| json!({"bootId":boot,"startToken":token,"attemptId":id});
+        for invalid in [
+            serde_json::Value::Null,
+            json!({}),
+            attempt("not a boot", "abcd"),
+        ] {
+            assert_eq!(
+                start(invalid).await.unwrap().status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let status = post(
+            "/admin/user-drain/status",
+            json!({"userId":"u","rebalanceAttempt":attempt(boot, "abcd")}),
+        );
+        assert_eq!(status.await.unwrap().status(), StatusCode::BAD_REQUEST);
+        let restarted = start(attempt("00000000-0000-4000-8000-000000000000", "abcd"))
+            .await
+            .unwrap();
+        assert_eq!(restarted.status(), StatusCode::CONFLICT);
+        let restarted: serde_json::Value = restarted.json().await.unwrap();
+        assert_eq!(restarted["reason"], "source-restarted");
+        assert!(registry.user_drains.status("u")["drainId"].is_null());
+        let started = start(attempt(boot, "abcd")).await.unwrap();
+        assert_eq!(started.status(), StatusCode::OK);
+        let started: serde_json::Value = started.json().await.unwrap();
+        let replayed: serde_json::Value = start(attempt(boot, "abcd"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(replayed["drainId"], started["drainId"]);
+        let foreign = start(attempt(boot, "ef01")).await.unwrap();
+        assert_eq!(foreign.status(), StatusCode::CONFLICT);
+        let foreign: serde_json::Value = foreign.json().await.unwrap();
+        assert_eq!(foreign["reason"], "already-draining");
+        let latched: serde_json::Value = post("/admin/users", json!({}))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(latched["users"][0]["rebalanceStartToken"].is_null());
+        assert_eq!(latched["users"][0]["drain"]["drainId"], started["drainId"]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_release_uses_real_access_proofs_and_socket_admission_and_admin_cancel() {
+        let registry = crate::accounts::tests::registry();
+        let ttl = Duration::from_millis(crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS);
+        let (app, address, server) = serve_fixture(registry.clone()).await;
         let client = reqwest::Client::new();
         let url = format!("http://{address}/proof/user-idle-release");
         let request = json!({"userId":"u","requestId":"12345678-1234-4234-8234-123456789abc"});
@@ -1629,7 +2508,7 @@ mod tests {
                 let registry = crate::accounts::tests::registry();
                 let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
                 let account =
-                    crate::accounts::tests::held_account_counted(&registry, link, String::new());
+                    crate::accounts::tests::held_account_counted(&registry, link, String::new(), None);
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 let op = |op: &str, data: &str| {
                     let input = crate::algos::AlgoInput::Op {
@@ -1694,6 +2573,9 @@ mod tests {
                 assert_eq!(body["bootId"], registry.router_leases.boot_id());
                 assert_eq!(body["draining"], false);
                 assert_eq!(body["algos"], json!({"chases": 1, "twaps": 1}));
+                // Process-lifetime typed receipt counts; the unknown rate is unknown/settled.
+                assert!(body["typedOutcomes"]["settled"].is_u64(), "{body}");
+                assert!(body["typedOutcomes"]["unknown"].is_u64(), "{body}");
                 registry.start_drain();
                 let (status, body) = read(&app).await;
                 assert_eq!(status, 503, "a draining box takes no new users: {body}");
@@ -1740,5 +2622,73 @@ mod tests {
             client_ip(&headers, edge6),
             "9.9.9.9".parse::<IpAddr>().unwrap()
         );
+    }
+}
+
+#[cfg(test)]
+mod resident_movement_request_tests {
+    use super::*;
+
+    #[test]
+    fn rebalance_start_parser_distinguishes_legacy_from_null_or_malformed_attempts() {
+        assert!(
+            user_request(br#"{"userId":"fixture","protectResidents":true}"#)
+                .unwrap()
+                .rebalance_attempt
+                .is_none()
+        );
+        for invalid in [
+            serde_json::Value::Null,
+            json!([crate::state::boot_id(), "abcd", "abcd"]),
+            json!({}),
+            json!({"bootId":"bad boot","startToken":"abcd","attemptId":"abcd"}),
+            json!({"bootId":"abcd","startToken":"","attemptId":"abcd"}),
+        ] {
+            let body = json!({"userId":"fixture","rebalanceAttempt":invalid}).to_string();
+            assert_eq!(
+                user_request(body.as_bytes()).err(),
+                Some(StatusCode::BAD_REQUEST)
+            );
+        }
+        let body = json!({"userId":"fixture","rebalanceAttempt":{
+            "bootId":crate::state::boot_id(),"startToken":"abcd","attemptId":"abcd"
+        }})
+        .to_string();
+        assert!(
+            user_request(body.as_bytes())
+                .unwrap()
+                .rebalance_attempt
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn return_home_purpose_is_explicit_and_recovery_is_the_default() {
+        let raw = br#"{"userId":"fixture","requestId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}"#;
+        assert!(matches!(
+            idle_request(raw).unwrap().purpose,
+            IdleReleasePurpose::Recovery
+        ));
+        for (purpose, valid) in [
+            ("recovery", true),
+            ("return-home", true),
+            ("unknown", false),
+        ] {
+            let raw = format!(
+                r#"{{"userId":"fixture","requestId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","purpose":"{purpose}"}}"#
+            );
+            assert_eq!(idle_request(raw.as_bytes()).is_ok(), valid);
+        }
+        assert!(
+            !user_request(br#"{"userId":"fixture"}"#)
+                .unwrap()
+                .protect_residents
+        );
+        assert!(
+            user_request(br#"{"userId":"fixture","protectResidents":true}"#)
+                .unwrap()
+                .protect_residents
+        );
+        assert!(user_request(br#"{"userId":"fixture","protectResidents":"true"}"#).is_err());
     }
 }

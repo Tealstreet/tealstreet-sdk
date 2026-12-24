@@ -4,6 +4,7 @@ import type { ExchangeName, ExchangeOptions } from '../types';
 
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 import { afterEach, expect, it, vi } from 'vitest';
 
@@ -11,7 +12,7 @@ import { exchangeRegistry } from '../exchanges/registry';
 import { BETA_VENUES } from '../exchanges/rust/betaVenues';
 import { loadNodeEngine } from '../exchanges/rust/loadNodeEngine';
 import { setRustEngineTransport, setWasmEngineLoader } from '../exchanges/rust/rust.exchange';
-import { DefaultStore } from '../store/store.base';
+import { FrameStore } from '../store/frameStore';
 
 // HyroTrader has no default endpoints: hosts configure them at build time, read when bybit.types loads.
 vi.hoisted(() => {
@@ -54,6 +55,8 @@ const CREDENTIAL_SHAPES: Partial<Record<ExchangeName, Partial<ExchangeOptions>>>
   coinbase: { key: COINBASE_KEY, secret: Buffer.alloc(32, 0x22).toString('base64') },
   coinbasespot: { key: COINBASE_KEY, secret: Buffer.alloc(32, 0x22).toString('base64') },
   backpack: { secret: Buffer.alloc(32, 0x22).toString('base64') },
+  // Derive's owner wallet is the Application ID; `key`, the session key's address, is optional.
+  derive: { applicationId: '0x1111111111111111111111111111111111111111', key: '' },
   kodiakfi: ORDERLY_KEYS,
   mode: ORDERLY_KEYS,
   what: ORDERLY_KEYS,
@@ -79,7 +82,7 @@ const transport: Transport = {
 /** Construction through the runtime registry, as the app does; capabilities need no venue I/O. */
 const loadCapabilities = async (name: ExchangeName, options: ExchangeOptions): Promise<ExchangeCapabilities> => {
   const Exchange = await exchangeRegistry[name]();
-  const exchange = new Exchange(name, options, new DefaultStore());
+  const exchange = new Exchange(name, options, new FrameStore());
   running.push(exchange);
   return exchange.loadCapabilities();
 };
@@ -95,7 +98,9 @@ it(
       const account = await loadCapabilities(name, { ...ACCOUNT_OPTIONS, ...CREDENTIAL_SHAPES[name] });
       const publicOnly = await loadCapabilities(name, { key: '', secret: '', publicDataOnly: true });
       const axes = new Set([...Object.keys(account), ...Object.keys(publicOnly)]) as Set<keyof ExchangeCapabilities>;
-      for (const axis of axes) if (account[axis] !== publicOnly[axis]) credentialDependent.push(`${name}.${axis}`);
+      for (const axis of axes) {
+        if (!isDeepStrictEqual(account[axis], publicOnly[axis])) credentialDependent.push(`${name}.${axis}`);
+      }
       generated[name] = account;
     }
     // An account-dependent axis would make the manifest describe one account, not the venue.

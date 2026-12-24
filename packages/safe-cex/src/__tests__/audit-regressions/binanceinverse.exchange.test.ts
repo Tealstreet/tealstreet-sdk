@@ -1,18 +1,20 @@
 import { describe, expect, it, vi } from 'vitest';
 
+import { FrameStore } from '../../store/frameStore';
+import { MarginType, OrderSide, OrderTimeInForce, OrderType, PositionMode, PositionSide } from '../../types';
+import { applyReferenceFixture } from '../cutover/referenceFixture';
 import { BinanceInverseExchange } from '../reference/binance/binanceinverse.exchange';
 import { BinanceInversePrivateWebsocket } from '../reference/binance/binanceinverse.ws-private';
-import { DefaultStore } from '../../store/store.base';
-import { MarginType, OrderSide, OrderTimeInForce, OrderType, PositionMode, PositionSide } from '../../types';
 
 const makeExchange = () => {
-  const store = new DefaultStore();
+  const store = new FrameStore();
   const exchange = new BinanceInverseExchange('binanceinverse', { key: 'key', secret: 'secret' }, store);
   vi.spyOn(exchange, 'emitAndLogError').mockImplementation(() => undefined as any);
   return { exchange, store };
 };
 
 const btcMarket = {
+  reduceOnlyMarket: true,
   id: 'BTC/USD:BTC',
   symbol: 'BTCUSD_PERP',
   base: 'BTC',
@@ -70,6 +72,7 @@ describe('BinanceInverseExchange', () => {
 
     await expect(exchange.fetchMarkets()).resolves.toEqual([
       expect.objectContaining({
+        reduceOnlyMarket: true,
         id: 'BTC/USD:BTC',
         symbol: 'BTCUSD_PERP',
         base: 'BTC',
@@ -84,7 +87,11 @@ describe('BinanceInverseExchange', () => {
 
   it('converts native contract positions to base exposure and USD notional', async () => {
     const { exchange, store } = makeExchange();
-    store.update({ markets: [btcMarket], tickers: [btcTicker] });
+    applyReferenceFixture(
+      store,
+      { markets: [btcMarket], tickers: [btcTicker] },
+      store.markets.map((row) => row.symbol),
+    );
     vi.spyOn(exchange.xhr, 'get').mockResolvedValue({
       data: [
         {
@@ -112,7 +119,9 @@ describe('BinanceInverseExchange', () => {
         positionMode: PositionMode.OneWay,
         notional: 10_000,
         contracts: 0.2,
-        unrealizedPnl: 0.004,
+        // AGT-391: 0.004 BTC valued at the row's sizing price, 10_000 USD / 0.2 BTC.
+        unrealizedPnl: 200,
+        extra: { unrealizedPnlNative: 0.004 },
         marginType: MarginType.Cross,
       }),
     );
@@ -120,7 +129,11 @@ describe('BinanceInverseExchange', () => {
 
   it('aggregates coin balances into USD totals while preserving coin balances', async () => {
     const { exchange, store } = makeExchange();
-    store.update({ markets: [btcMarket], tickers: [btcTicker] });
+    applyReferenceFixture(
+      store,
+      { markets: [btcMarket], tickers: [btcTicker] },
+      store.markets.map((row) => row.symbol),
+    );
     vi.spyOn(exchange.xhr, 'get').mockResolvedValue({
       data: {
         assets: [
@@ -147,24 +160,28 @@ describe('BinanceInverseExchange', () => {
 
   it('formats native contract quantities for limit and full-position stop orders', () => {
     const { exchange, store } = makeExchange();
-    store.update({
-      markets: [btcMarket],
-      positions: [
-        {
-          id: 'BTCUSD_PERP-short-one_way',
-          symbol: 'BTCUSD_PERP',
-          side: PositionSide.Short,
-          entryPrice: 50_000,
-          notional: 10_000,
-          leverage: 10,
-          unrealizedPnl: 0,
-          contracts: 0.2,
-          liquidationPrice: 60_000,
-          marginType: MarginType.Cross,
-          positionMode: PositionMode.OneWay,
-        },
-      ],
-    });
+    applyReferenceFixture(
+      store,
+      {
+        markets: [btcMarket],
+        positions: [
+          {
+            id: 'BTCUSD_PERP-short-one_way',
+            symbol: 'BTCUSD_PERP',
+            side: PositionSide.Short,
+            entryPrice: 50_000,
+            notional: 10_000,
+            leverage: 10,
+            unrealizedPnl: 0,
+            contracts: 0.2,
+            liquidationPrice: 60_000,
+            marginType: MarginType.Cross,
+            positionMode: PositionMode.OneWay,
+          },
+        ],
+      },
+      store.markets.map((row) => row.symbol),
+    );
 
     const [limit] = exchange.formatCreateOrder({
       symbol: 'BTCUSD_PERP',
@@ -204,7 +221,11 @@ describe('BinanceInverseExchange', () => {
 
   it('maps private account updates through inverse contract size', () => {
     const { exchange, store } = makeExchange();
-    store.update({ markets: [btcMarket], tickers: [btcTicker] });
+    applyReferenceFixture(
+      store,
+      { markets: [btcMarket], tickers: [btcTicker] },
+      store.markets.map((row) => row.symbol),
+    );
     vi.spyOn(exchange, 'fetchPositions').mockResolvedValue([]);
     const socket = new BinanceInversePrivateWebsocket(exchange);
 
@@ -229,7 +250,8 @@ describe('BinanceInverseExchange', () => {
         id: 'BTCUSD_PERP',
         contracts: 0.2,
         notional: 10_000,
-        unrealizedPnl: 0.002,
+        unrealizedPnl: 100,
+        extra: expect.objectContaining({ unrealizedPnlNative: 0.002 }),
         info: expect.objectContaining({ contractsNative: 100 }),
       }),
     );

@@ -1,3 +1,4 @@
+// Rule 5 (#3726): display pins follow the new copy; outcome and no-send guards remain.
 //! Protective amendments use genuine preflight reads and physical signed writes.
 mod support;
 use safe_cex_engine::model::{OrderStatus, OrderType};
@@ -9,7 +10,7 @@ use support::*;
 fn order(kind: &str, trigger: &str, size: &str) -> Value {
     json!({"coin":"BTC","oid":9,"side":"A","limitPx":"70","triggerPx":trigger,
         "origSz":size,"sz":size,"reduceOnly":true,"orderType":kind,
-        "isTrigger":true,"isPositionTpsl":size=="0","cloid":"0x11111111111111111111111111111111"})
+        "children":[],"isTrigger":true,"isPositionTpsl":size=="0","cloid":"0x11111111111111111111111111111111"})
 }
 fn setup(row: &Value) -> (Engine<Hyperliquid>, SocketId) {
     let (mut e, s) = ready("disabled");
@@ -49,6 +50,45 @@ fn size_reply(e: &mut Engine<Hyperliquid>, read: &HttpRequest, row: &Value) -> V
     let text = json!({"status":"order","order":{"order":row,"status":"open"}}).to_string();
     reply(e, read, 200, &text);
     prepared_now(e)
+}
+
+#[test]
+fn protective_capture_distinguishes_loading_positions_from_a_closed_position() {
+    for loaded in [false, true] {
+        let row = order("Stop Market", "80", "0");
+        let (mut e, _) = setup(&row);
+        let old = e.store().order("9").unwrap().clone();
+        e.store_mut().reset_account();
+        e.store_mut().upsert_order(old);
+        e.store_mut().set_orders_loaded();
+        if loaded {
+            e.store_mut().set_positions(vec![]);
+        }
+        assert_eq!(e.store().loaded().positions, loaded);
+        let read = amend(&mut e, 75., None);
+        let actions = size_reply(&mut e, &read, &row);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange"))),
+            "{actions:?}"
+        );
+        let error = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Notice(Notice::CommandFailed { command: 90, error }) => Some(error),
+                _ => None,
+            })
+            .expect("visible refusal");
+        assert_eq!(error.outcome, Some(Outcome::NotSent));
+        let expected = if loaded {
+            "position not loaded or already closed; order unchanged"
+        } else {
+            "positions still loading; try again"
+        };
+        assert!(error.message.contains(expected), "{loaded}: {error:?}");
+        assert!(e.store().order("9").is_some());
+    }
 }
 fn write(a: &[Action]) -> &HttpRequest {
     a.iter()
@@ -121,8 +161,8 @@ fn unproven_partial_restore_is_not_attempted_and_refusal_is_loudly_unprotected()
             Some(safe_cex_engine::error::Protection::Unprotected)
         );
         assert!(
-            errors[0].message.contains("stop removed")
-                && errors[0].message.contains("please re-place"),
+            errors[0].message.contains("stop was removed")
+                && errors[0].message.contains("Add a new stop"),
             "{}",
             errors[0].message
         );
@@ -341,15 +381,15 @@ fn check_restore_failure(case: &str, retry_after_seconds: Option<f64>) {
             failure.protection,
             Some(safe_cex_engine::error::Protection::Unprotected)
         );
-        assert!(failure.message.contains("UNPROTECTED"));
-        assert!(failure.message.contains("could not be restored"));
+        assert!(failure.message.contains("protection could not be restored"));
+        assert!(failure.message.contains("Add protection for this position"));
     } else {
         assert_eq!(failure.protection, None, "{case}");
         assert_eq!(failure.outcome, Some(Outcome::Unknown));
         assert_eq!(failure.message, ENGINE_UNKNOWN_TEXT);
         assert!(
-            !failure.message.contains("UNPROTECTED")
-                && !failure.message.contains("could not be restored")
+            !failure.message.contains("protection could not be restored")
+                && !failure.message.contains("Add protection for this position")
         );
     }
     assert_eq!(
@@ -616,7 +656,13 @@ fn a_newer_protection_cannot_be_overwritten_by_restoring_the_old_one() {
 #[test]
 fn held_restore_rechecks_position_newer_protection_and_fresh_original_trigger() {
     use safe_cex_engine::request_context::{HttpAction, Prepared};
-    for case in ["closed", "newer", "crossed", "stale", "filled"] {
+    // "stale" left this refusal set (AGT-47 follow-up): a put-back whose mark went
+    // stale is now released, because being protected beats the freshness gate. See
+    // `stale_held_restore_is_released` in protective_mark_freshness.rs.
+    // "crossed" left it too (AGT-47, Sam 2026-11-20): a put-back through the mark is
+    // placed as-is and the venue fires it. See
+    // `restore_through_the_mark_is_placed_as_is_for_tp_and_sl_long_and_short` below.
+    for case in ["closed", "newer", "filled"] {
         let row = order("Take Profit Market", "120", "0");
         let (mut e, s) = setup(&row);
         let replacement = fallback_place(&mut e, &row);
@@ -658,7 +704,7 @@ fn held_restore_rechecks_position_newer_protection_and_fresh_original_trigger() 
                 _ => None,
             })
             .unwrap();
-        let at = if case == "stale" { 6501. } else { 2700. };
+        let at = 2700.;
         match case {
             "closed" => message(
                 &mut e,
@@ -678,7 +724,6 @@ fn held_restore_rechecks_position_newer_protection_and_fresh_original_trigger() 
                         .to_string(),
                 );
             }
-            "crossed" => mark(&mut e, s, at, 125.),
             "filled" => message(
                 &mut e,
                 s,
@@ -690,7 +735,7 @@ fn held_restore_rechecks_position_newer_protection_and_fresh_original_trigger() 
         }
         assert!(
             e.claim_http(at, permit).is_err(),
-            "{case}: obsolete or immediately firing restore must not be released"
+            "{case}: an obsolete restore must not be released"
         );
         let a = prepared_now(&mut e);
         assert!(
@@ -701,6 +746,73 @@ fn held_restore_rechecks_position_newer_protection_and_fresh_original_trigger() 
             a.iter()
                 .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 90, .. }))),
             "{case}: visible terminal"
+        );
+    }
+}
+
+/// The original protection goes back unchanged even when the mark has already
+/// crossed its trigger: the venue fires it, never a market close (AGT-47, Sam 2026-11-20).
+#[test]
+fn restore_through_the_mark_is_placed_as_is_for_tp_and_sl_long_and_short() {
+    use safe_cex_engine::error::Protection;
+    const SHORT: &str = r#"{"channel":"clearinghouseState","data":{"user":"0x14791697260e4c9a71f18484c9f997b308e59325","dex":"","clearinghouseState":{"assetPositions":[{"position":{"coin":"BTC","szi":"-2","entryPx":"100","positionValue":"200","unrealizedPnl":"0","liquidationPx":"150","marginUsed":"20","leverage":{"type":"cross","value":10}}}],"marginSummary":{"accountValue":"1000","totalMarginUsed":"20"},"time":1400}}}"#;
+    // (position, kind, original trigger, tpsl, a valid edit target, mark through the trigger)
+    for (short, kind, trigger, tag, target, through) in [
+        (false, "Take Profit Market", "120", "tp", 125., 121.),
+        (false, "Stop Market", "80", "sl", 75., 79.),
+        (true, "Take Profit Market", "80", "tp", 75., 79.),
+        (true, "Stop Market", "120", "sl", 125., 121.),
+    ] {
+        let case = format!("{} {tag}", if short { "short" } else { "long" });
+        let mut row = order(kind, trigger, "0");
+        if short {
+            row["side"] = json!("B");
+            row["limitPx"] = json!("130");
+        }
+        let (mut e, s) = ready("disabled");
+        if short {
+            message(&mut e, s, 1400., SHORT);
+        }
+        let frame =
+            json!({"channel":"orderUpdates","data":[{"order":row,"status":"open"}]}).to_string();
+        message(&mut e, s, 1500., &frame);
+        prepared_now(&mut e);
+        let read = amend(&mut e, target, None);
+        let replacement = replace_after_read(&mut e, &read, &row);
+        reply(
+            &mut e,
+            &replacement,
+            200,
+            r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Order has invalid price."}]}}}"#,
+        );
+        let a = prepared_now(&mut e);
+        mark(&mut e, s, 2_400., through);
+        let a = advance_packet_timers(&mut e, a, 2_668.);
+        let restore = write(&a).clone();
+        let wire = &action(&restore)["orders"][0];
+        assert_eq!(wire["t"]["trigger"]["triggerPx"], trigger, "{case}");
+        assert_eq!(wire["t"]["trigger"]["tpsl"], tag, "{case}");
+        assert_eq!(wire["b"], short, "{case}");
+        reply(
+            &mut e,
+            &restore,
+            200,
+            r#"{"status":"ok","response":{"type":"order","data":{"statuses":["waitingForTrigger"]}}}"#,
+        );
+        let a = prepared_now(&mut e);
+        let errors: Vec<_> = a
+            .iter()
+            .filter_map(|a| match a {
+                Action::Notice(Notice::CommandFailed { command: 90, error }) => Some(error),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors.len(), 1, "{case}");
+        assert_eq!(errors[0].protection, Some(Protection::Restored), "{case}");
+        assert!(
+            !a.iter()
+                .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange"))),
+            "{case}: no market close follows the put-back"
         );
     }
 }
@@ -995,9 +1107,9 @@ fn dispatched_ambiguity_replacement_is_uncertain_without_restore_or_resend() {
             assert_eq!(error.outcome, Some(Outcome::Unknown));
             assert_eq!(error.protection, None);
             assert!(
-                error
-                    .message
-                    .contains("outcome is unknown. Check Open Orders"),
+                error.message.contains(
+                    "We couldn’t confirm this change. Check your open orders before trying again."
+                ),
                 "{}",
                 error.message
             );
@@ -1006,7 +1118,7 @@ fn dispatched_ambiguity_replacement_is_uncertain_without_restore_or_resend() {
                 "{}",
                 error.message
             );
-            assert!(!error.message.contains("UNPROTECTED"));
+            assert!(!error.message.contains("could not be restored"));
             assert!(
                 !actions
                     .iter()
@@ -1112,4 +1224,179 @@ fn released_cancel_keeps_replacement_and_restored_result_after_original_intent_e
             .iter()
             .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 90, .. })))
     );
+}
+
+#[test]
+fn incomplete_trigger_linkage_evidence_refuses_before_cancellation() {
+    for field in ["children", "isPositionTpsl"] {
+        let mut row = order("Stop Market", "80", "1");
+        let (mut e, _) = setup(&row);
+        let read = amend(&mut e, 75., None);
+        row.as_object_mut().unwrap().remove(field);
+        let actions = size_reply(&mut e, &read, &row);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange"))),
+            "{field}: {actions:?}"
+        );
+        assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. }) if error.message.contains("grouping"))), "{actions:?}");
+        assert!(e.store().order("9").is_some());
+    }
+}
+
+#[test]
+fn late_linkage_warning_survives_a_successful_protective_put_back() {
+    use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
+    let row = order("Take Profit Market", "120", "0");
+    let (mut e, socket) = setup(&row);
+    let replacement = fallback_place(&mut e, &row);
+    let mut linked = row.clone();
+    linked["children"] = json!([{"oid":10}]);
+    message(
+        &mut e,
+        socket,
+        2335.,
+        &json!({"channel":"orderUpdates","data":[{"order":linked,"status":"open"}]}).to_string(),
+    );
+    reply(
+        &mut e,
+        &replacement,
+        200,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Invalid TP/SL price."}]}}}"#,
+    );
+    let actions = prepared_now(&mut e);
+    let actions = advance_packet_timers(&mut e, actions, 2670.);
+    let restore = write(&actions);
+    let restore_cloid = action(restore)["orders"][0]["c"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        action(restore)["orders"][0]["t"]["trigger"]["triggerPx"],
+        "120"
+    );
+    reply(
+        &mut e,
+        restore,
+        200,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":["waitingForTrigger"]}}}"#,
+    );
+    let actions = prepared_now(&mut e);
+    let error = actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Notice(Notice::CommandFailed { command: 90, error }) => Some(error),
+            _ => None,
+        })
+        .expect("accepted put-back still warns about unknown attached protection");
+    assert!(
+        error
+            .message
+            .starts_with("Order placed after the requested change was declined."),
+        "{error:?}"
+    );
+    assert!(
+        error
+            .message
+            .contains("Attached protection could not be confirmed; check TP/SL."),
+        "{error:?}"
+    );
+    assert_eq!(error.protection, None);
+    let elements = &error
+        .elements
+        .as_ref()
+        .expect("complete recovery journal")
+        .0;
+    assert!(
+        matches!(elements.as_slice(), [cancel, refusal, restored]
+        if matches!(cancel.result, ElementResult::Applied { effect: AppliedEffect::Cancel, .. })
+        && matches!(refusal.result, ElementResult::NotSent { .. })
+        && matches!(restored.result, ElementResult::Applied { effect: AppliedEffect::PositionTrigger, .. })),
+        "{error:?}"
+    );
+    assert_eq!(
+        elements[2].element.client_order_id.as_deref(),
+        Some(restore_cloid.as_str())
+    );
+    assert!(!actions.iter().any(
+        |action| matches!(action, Action::Http(request) if request.url.ends_with("/exchange"))
+    ));
+}
+
+#[test]
+fn an_amend_refusal_carries_the_closed_shape_of_its_order() {
+    use safe_cex_engine::error::{AmendTarget, MarketClass};
+    let row = order("Stop Market", "80", "1");
+    let (mut e, _) = setup(&row);
+    e.store_mut().set_positions(vec![]);
+    let read = amend(&mut e, 75., None);
+    let actions = size_reply(&mut e, &read, &row);
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 90, error }) => Some(error),
+            _ => None,
+        })
+        .expect("refused");
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert_eq!(
+        error.amend_target,
+        Some(AmendTarget::new(
+            OrderType::StopLoss,
+            true,
+            MarketClass::Perp
+        ))
+    );
+    let wire = serde_json::to_value(error).unwrap();
+    assert_eq!(
+        wire["amendTarget"],
+        json!({"orderType":"stop_market","reduceOnly":true,"market":"perp"})
+    );
+}
+
+#[test]
+fn a_stop_entry_needs_no_closing_position_to_be_amended() {
+    // A buy stop that opens or adds to a position, not reduce-only: neither flat nor an
+    // existing long makes it "already closed" (TEALSTREET-NEXT-DZG variant).
+    for flat in [false, true] {
+        let mut row = order("Stop Market", "120", "1");
+        row["side"] = "B".into();
+        row["limitPx"] = "130".into();
+        row["reduceOnly"] = false.into();
+        let (mut e, _) = setup(&row);
+        if flat {
+            e.store_mut().set_positions(vec![]);
+        }
+        let read = amend(&mut e, 125., None);
+        let replacement = replace_after_read(&mut e, &read, &row);
+        let wire = &action(&replacement)["orders"][0];
+        assert_eq!(wire["b"], true, "flat={flat}");
+        assert_eq!(wire["r"], false, "flat={flat}");
+        assert_eq!(wire["t"]["trigger"]["triggerPx"], "125", "flat={flat}");
+        // A refused replacement loses an entry, not protection.
+        reply(
+            &mut e,
+            &replacement,
+            200,
+            r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Order has invalid price."}]}}}"#,
+        );
+        let a = prepared_now(&mut e);
+        let a = advance_packet_timers(&mut e, a, 2668.);
+        let error = a
+            .iter()
+            .find_map(|a| match a {
+                Action::Notice(Notice::CommandFailed { command: 90, error }) => Some(error),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("flat={flat}: {a:?}"));
+        assert_eq!(error.protection, None, "flat={flat}: {error:?}");
+        assert!(
+            error
+                .message
+                .contains("order was cancelled and its replacement was declined"),
+            "flat={flat}: {}",
+            error.message
+        );
+    }
 }

@@ -78,6 +78,20 @@ fn take_http(e: &mut Engine<Hyperliquid>) -> HttpRequest {
         })
         .unwrap()
 }
+/// A cancel-then-replace amend sizes the order and nothing else: a spot order never
+/// needs the builder approval, so no approval is read (TEAL-950).
+fn size_only(e: &mut Engine<Hyperliquid>) {
+    let reads: Vec<_> = e
+        .drain_plain()
+        .filter_map(|a| match a {
+            Action::Http(r) => Some(r),
+            _ => None,
+        })
+        .collect();
+    let kinds: Vec<_> = reads.iter().map(support::kind).collect();
+    assert_eq!(kinds, ["orderStatus"]);
+    support::answer_order_status(e, &reads[0]);
+}
 fn take_prepared_http(e: &mut Engine<Hyperliquid>, now: f64) -> HttpRequest {
     safe_cex_engine::test_support::prepared_actions(e, now)
         .into_iter()
@@ -95,6 +109,7 @@ fn metadata_joins_by_coin_and_uses_token_size_precision() {
     assert_eq!(m.is_spot, Some(true));
     assert_eq!(m.precision.amount, 0.01);
     assert_eq!(m.precision.price, 0.000001);
+    assert!(!m.reduce_only_market);
     let t = e.store().ticker("HFUN/USDC").unwrap();
     assert!((t.volume - 1_000_000.0).abs() < 1e-6);
     assert!(e.store().positions().is_empty());
@@ -246,7 +261,9 @@ fn signed_spot_order_uses_shifted_asset_and_eight_decimal_cap() {
     assert_eq!(w["a"], 10001);
     assert_eq!(w["p"], "0.000937");
     assert_eq!(w["r"], false);
-    assert!(payload["action"]["builder"].is_null());
+    // TEAL-950: a spot order never needs the approval, and the standalone spot venue
+    // never confirms one, so its buy goes out without the builder rather than refused.
+    assert!(payload["action"].get("builder").is_none(), "{payload}");
     assert!(
         payload["signature"]["r"]
             .as_str()
@@ -353,8 +370,9 @@ fn spot_currency_valuation_resolves_native_token_id_aliases() {
 fn spot_limit_brackets_preserve_caller_cloid_and_never_reduce_only() {
     let (mut e, _) = ready(true);
     e.drain_plain().for_each(drop);
+    // AGT-120: a reduce-only order may not carry legs (the engine refuses it), so the legs
+    // ride on an opening entry here; spot wires are still never reduce-only.
     let mut o = order("HFUN/USDC");
-    o.reduce_only = Some(true);
     o.stop_loss = Some(0.0008);
     o.take_profit = Some(0.0012);
     o.time_in_force = Some(TimeInForce::PostOnly);
@@ -374,6 +392,77 @@ fn spot_limit_brackets_preserve_caller_cloid_and_never_reduce_only() {
     assert_eq!(wires[0]["c"], "0x00000000000000000000000000000001");
     assert_ne!(wires[1]["c"], wires[2]["c"]);
     assert_eq!(wires[0]["t"]["limit"]["tif"], "Alo");
+    // A reduce-only spot entry (no legs) is sent, never as reduce-only.
+    let (mut e, _) = ready(true);
+    e.drain_plain().for_each(drop);
+    let mut o = order("HFUN/USDC");
+    o.reduce_only = Some(true);
+    e.handle(
+        3000.0,
+        Event::Command(Command::PlaceOrders {
+            command: 2,
+            orders: vec![o],
+        }),
+    );
+    let r = take_http(&mut e);
+    let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
+    assert_eq!(p["action"]["grouping"], "na");
+    assert_eq!(p["action"]["orders"][0]["r"], false);
+}
+// AGT-117: a spot market entry's legs were dropped and the entry placed. They now group with it
+// like a limit entry's, and the venue refuses the whole group: probed live 2026-11-21 on HYPE/USDC
+// (resting limit and marketable entries alike), one error row and nothing filled or resting.
+#[test]
+fn spot_market_bracket_is_sent_whole_and_the_venue_refusal_is_not_partial() {
+    let (mut e, _) = ready(true);
+    e.drain_plain().for_each(drop);
+    let mut o = order("HFUN/USDC");
+    o.kind = OrderType::Market;
+    o.price = None;
+    o.stop_loss = Some(0.0008);
+    o.take_profit = Some(0.0012);
+    e.handle(
+        3000.0,
+        Event::Command(Command::PlaceOrders {
+            command: 2,
+            orders: vec![o],
+        }),
+    );
+    let r = take_http(&mut e);
+    let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
+    let wires = p["action"]["orders"].as_array().unwrap();
+    assert_eq!(p["action"]["grouping"], "normalTpsl");
+    assert_eq!(wires.len(), 3);
+    assert!(wires.iter().all(|w| w["r"] == false));
+    assert!(wires[1..].iter().all(|w| w["p"] == wires[0]["p"]));
+    support::reply(
+        &mut e,
+        &r,
+        200,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Placing trigger orders is not enabled on spot trading yet."}]}}}"#,
+    );
+    let actions = prepared_now(&mut e);
+    let actions = support::advance_packet_timers(&mut e, actions, 20_000.);
+    let failures: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 2, error }) => Some(error),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures.len(), 1, "{actions:?}");
+    assert_eq!(
+        failures[0].outcome,
+        Some(safe_cex_engine::Outcome::Rejected)
+    );
+    assert!(failures[0].partial.is_none(), "{:?}", failures[0]);
+    assert!(
+        failures[0]
+            .message
+            .contains("Placing trigger orders is not enabled on spot trading yet."),
+        "{:?}",
+        failures[0]
+    );
 }
 #[test]
 fn spot_zero_bracket_prices_disable_only_the_requested_child() {
@@ -443,7 +532,7 @@ fn spot_invalid_bracket_prices_still_reject_the_batch_before_writes() {
     }
 }
 #[test]
-fn spot_market_order_uses_last_mid_with_five_percent_gtc_envelope() {
+fn spot_market_order_uses_last_mid_with_five_percent_ioc_envelope() {
     let (mut e, _) = ready(true);
     e.drain_plain().for_each(drop);
     let mut o = order("PURR/USDC");
@@ -460,7 +549,24 @@ fn spot_market_order_uses_last_mid_with_five_percent_gtc_envelope() {
     let r = take_http(&mut e);
     let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
     assert_eq!(p["action"]["orders"][0]["p"], "0.21973");
-    assert_eq!(p["action"]["orders"][0]["t"]["limit"]["tif"], "Gtc");
+    assert_eq!(p["action"]["orders"][0]["t"]["limit"]["tif"], "Ioc");
+    // TEAL-1057: a book with nothing inside the cap refuses it; it never rests.
+    support::reply(
+        &mut e,
+        &r,
+        200,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Order could not immediately match against any resting orders. asset=10000"}]}}}"#,
+    );
+    let failed = e.drain_plain().find_map(|a| match a {
+        Action::Notice(Notice::CommandFailed { error, .. }) => Some(error.message.clone()),
+        _ => None,
+    });
+    assert!(
+        failed
+            .unwrap()
+            .starts_with("Your market order was not filled")
+    );
+    assert!(e.store().orders().is_empty());
 }
 #[test]
 fn spot_history_matches_inherited_empty_capabilities_without_private_reads() {
@@ -588,25 +694,72 @@ fn placed() -> (Engine<Hyperliquid>, SocketId) {
     e.drain_plain().for_each(drop);
     (e, s)
 }
-#[test]
-fn an_order_the_store_has_lost_is_cancelled_by_its_id_and_symbol() {
-    let (mut e, _) = placed();
-    let symbol = e.store().order("101").unwrap().symbol.clone();
-    e.store_mut().remove_orders(&["101"]);
+fn cancel_named(e: &mut Engine<Hyperliquid>, id: &str, symbol: &str, own_orders: bool) {
     e.handle(
         5000.0,
         Event::Command(Command::CancelOrdersWithSymbols {
             command: 2,
             orders: vec![safe_cex_engine::model::CancelOrderRef {
-                id: "101".into(),
-                symbol,
+                id: id.into(),
+                symbol: symbol.into(),
             }],
+            own_orders,
         }),
     );
+}
+/// An algo's own order the store has lost is still cancelled by its id and symbol.
+#[test]
+fn an_order_the_store_has_lost_is_cancelled_by_its_id_and_symbol() {
+    let (mut e, _) = placed();
+    let symbol = e.store().order("101").unwrap().symbol.clone();
+    e.store_mut().remove_orders(&["101"]);
+    cancel_named(&mut e, "101", &symbol, true);
     let r = take_http(&mut e);
     let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
     assert_eq!(p["action"]["cancels"][0]["a"], 10001);
     assert_eq!(p["action"]["cancels"][0]["o"], 101);
+}
+/// Only an algo naming its own order proves the symbol (TEAL-25). Any other caller
+/// could name the wrong one, and "never placed" there reads as cancelled while the
+/// order rests on its real asset, so a rowless id is refused before sending.
+#[test]
+fn a_rowless_id_another_caller_names_is_refused_unsent() {
+    let (mut e, _) = placed();
+    let symbol = e.store().order("101").unwrap().symbol.clone();
+    e.store_mut().remove_orders(&["101"]);
+    cancel_named(&mut e, "101", &symbol, false);
+    let output: Vec<_> = e.drain_plain().collect();
+    assert!(
+        !output.iter().any(|a| matches!(a, Action::Http(_))),
+        "{output:?}"
+    );
+    let error = output
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 2, error }) => Some(error),
+            _ => None,
+        })
+        .expect("a refusal");
+    assert!(
+        error
+            .message
+            .contains("Order 101 isn’t among your open orders"),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+}
+/// A listed row's own asset routes its cancel, whoever names it.
+#[test]
+fn a_named_cancel_of_a_listed_row_goes_by_that_row() {
+    for own_orders in [true, false] {
+        let (mut e, _) = placed();
+        cancel_named(&mut e, "101", "BTC", own_orders);
+        let r = take_http(&mut e);
+        let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
+        assert_eq!(p["action"]["cancels"][0]["a"], 10001, "{own_orders}");
+        assert_eq!(p["action"]["cancels"][0]["o"], 101, "{own_orders}");
+    }
 }
 
 #[test]
@@ -644,8 +797,7 @@ fn amend_waits_for_cancel_then_places_with_new_client_id() {
             amount: Some(6000.0),
         }),
     );
-    let read = take_http(&mut e);
-    support::answer_order_status(&mut e, &read);
+    size_only(&mut e);
     let r = take_http(&mut e);
     acknowledge(
         &mut e,
@@ -684,8 +836,7 @@ fn fill_during_amend_cancel_stops_the_replacement_and_deduplicates_executions() 
             amount: None,
         }),
     );
-    let read = take_http(&mut e);
-    support::answer_order_status(&mut e, &read);
+    size_only(&mut e);
     let r = take_http(&mut e);
     let fill = r#"{"channel":"userFills","data":{"isSnapshot":false,"fills":[{"coin":"@1","side":"B","px":"0.000937","sz":"1","time":5001,"tid":9,"oid":101}]}}"#;
     support::message(&mut e, s, 5001.0, fill);
@@ -1969,8 +2120,7 @@ fn spot_cancel_status_trace(status: serde_json::Value, unknown: bool) {
             amount: Some(6000.),
         }),
     );
-    let read = take_http(&mut e);
-    support::answer_order_status(&mut e, &read);
+    size_only(&mut e);
     let cancel = take_http(&mut e);
     let body: serde_json::Value = serde_json::from_str(cancel.body.as_deref().unwrap()).unwrap();
     assert_eq!(body["action"]["type"], "cancel");
@@ -2033,7 +2183,10 @@ fn spot_unknown_cancel_reply_keeps_fence_before_replacement() {
     spot_cancel_status_trace(serde_json::json!({"mystery":true}), true);
 }
 
-fn spot_serial_status_trace(second_statuses: serde_json::Value, failed: bool, unknown: bool) {
+/// Spot plain rows share one order action since feat/hyperliquid-batched-placements, which
+/// replaced the TS serial pins here: each status row settles its own order, a refused row
+/// fails only itself, an unproven reply is Unknown, and nothing is resent.
+fn spot_batch_status_trace(rows: serde_json::Value, expected: &[&str], partial: &[&str]) {
     let (mut e, _) = ready(true);
     e.drain_plain().for_each(drop);
     let mut first = order("HFUN/USDC");
@@ -2042,23 +2195,18 @@ fn spot_serial_status_trace(second_statuses: serde_json::Value, failed: bool, un
     first.amount = 6000.;
     let mut second = first.clone();
     second.amount = 1.;
-    let orders = if failed {
-        vec![first.clone(), second, first]
-    } else {
-        vec![first, second]
-    };
     e.handle(
         5000.,
         Event::Command(Command::PlaceOrders {
             command: 72,
-            orders,
+            orders: vec![first.clone(), second, first],
         }),
     );
     let mut actions = prepared_now(&mut e);
     let mut writes = Vec::new();
     let mut terminals = Vec::new();
     let mut events = Vec::new();
-    let mut unknown_failure = None;
+    let mut failure = None;
     for _ in 0..8 {
         for action in &actions {
             match action {
@@ -2066,37 +2214,12 @@ fn spot_serial_status_trace(second_statuses: serde_json::Value, failed: bool, un
                     let body: serde_json::Value =
                         serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
                     writes.push(body["action"].clone());
-                    assert!(writes.len() <= 2, "no suffix or resend after failure");
-                    let statuses = if writes.len() == 2 {
-                        second_statuses.clone()
-                    } else {
-                        serde_json::json!([{"resting":{"oid":91}}])
-                    };
-                    support::reply(&mut e, r, 200, &serde_json::json!({"status":"ok","response":{"type":"order","data":{"statuses":statuses}}}).to_string());
+                    assert_eq!(writes.len(), 1, "one batched write; no suffix or resend");
+                    support::reply(&mut e, r, 200, &serde_json::json!({"status":"ok","response":{"type":"order","data":{"statuses":rows}}}).to_string());
                 }
                 Action::Notice(Notice::CommandDone { command: 72, .. }) => terminals.push(false),
                 Action::Notice(Notice::CommandFailed { command: 72, error }) => {
-                    if unknown {
-                        unknown_failure = Some(serde_json::to_value(error).expect("error"));
-                        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
-                        assert_eq!(
-                            error.partial.as_ref().expect("accepted prefix").order_ids,
-                            ["91"]
-                        );
-                        let elements = error.elements.as_ref().expect("journal");
-                        assert_eq!(elements.len(), 3);
-                        assert!(
-                            matches!(&elements[0].result, safe_cex_engine::write_plan::ElementResult::Placed { order_ids } if order_ids == &["91"])
-                        );
-                        assert!(matches!(
-                            &elements[1].result,
-                            safe_cex_engine::write_plan::ElementResult::Unknown { .. }
-                        ));
-                        assert!(matches!(
-                            &elements[2].result,
-                            safe_cex_engine::write_plan::ElementResult::NotSent { error: None }
-                        ));
-                    }
+                    failure = Some(serde_json::to_value(error).expect("error"));
                     terminals.push(true);
                 }
                 Action::Notice(Notice::Event(event)) => events.push(event.clone()),
@@ -2106,30 +2229,54 @@ fn spot_serial_status_trace(second_statuses: serde_json::Value, failed: bool, un
         let next = prepared_now(&mut e);
         actions = support::advance_packet_timers(&mut e, next, 20_000.);
     }
-    if let Some(error) = unknown_failure {
-        support::assert_unknown_publication(&error, &events, 72);
+    assert_eq!(writes.len(), 1);
+    let wire = &writes[0];
+    assert_eq!(wire["type"], "order");
+    assert_eq!(wire["grouping"], "na");
+    let wires = wire["orders"].as_array().unwrap();
+    assert_eq!(wires.len(), 3);
+    for (row, size) in wires.iter().zip(["6000", "1", "6000"]) {
+        assert_eq!(row["a"], 10001);
+        assert_eq!(row["s"], size);
+        assert_eq!(row["p"], "0.002");
     }
-    assert_eq!(writes.len(), 2);
-    assert_eq!(terminals, vec![failed]);
-    for (wire, size) in writes.iter().zip(["6000", "1"]) {
-        assert_eq!(wire["type"], "order");
-        assert_eq!(wire["orders"].as_array().unwrap().len(), 1);
-        assert_eq!(wire["orders"][0]["a"], 10001);
-        assert_eq!(wire["orders"][0]["s"], size);
-        assert_eq!(wire["orders"][0]["p"], "0.002");
+    let whole = expected.iter().all(|status| *status == "placed");
+    assert_eq!(terminals, vec![!whole]);
+    let Some(error) = failure else {
+        return;
+    };
+    let statuses: Vec<_> = error["elements"]
+        .as_array()
+        .expect("journal")
+        .iter()
+        .map(|row| row["status"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(statuses, expected, "{error}");
+    if partial.is_empty() {
+        assert!(error.get("partial").is_none(), "{error}");
+    } else {
+        assert_eq!(error["partial"]["orderIds"], serde_json::json!(partial));
+    }
+    if expected.contains(&"unknown") {
+        support::assert_unknown_publication(&error, &events, 72);
     }
 }
 
 #[test]
 fn spot_serial_rows_pin_native_partial_sends_and_stop_after_refusal() {
-    // TS spot exchange:1007-1016 posts each row; API:78-95 throws before flatMap.
-    // exchanges/base.ts:1111-1114 stops the serial suffix after that throw.
+    // TS spot exchange:1007-1016 posted each row serially; plain rows now share one action
+    // (feat/hyperliquid-batched-placements), so a refusal fails only its own row.
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: hyperliquidspot | shared-placement-validation
-    spot_serial_status_trace(serde_json::json!([{"resting":{"oid":92}}]), false, false);
-    spot_serial_status_trace(
-        serde_json::json!([{"error":"Order must have minimum value of $10."}]),
-        true,
-        false,
+    let resting = |oid: u64| serde_json::json!({"resting":{"oid":oid}});
+    spot_batch_status_trace(
+        serde_json::json!([resting(91), resting(92), resting(93)]),
+        &["placed", "placed", "placed"],
+        &[],
+    );
+    spot_batch_status_trace(
+        serde_json::json!([resting(91), {"error":"Order must have minimum value of $10."}, resting(93)]),
+        &["placed", "notSent", "placed"],
+        &["91", "93"],
     );
 }
 
@@ -2138,7 +2285,187 @@ fn spot_unrecognized_or_empty_statuses_keep_unknown_fence_after_accepted_prefix(
     // TS spot exchange:787-790,1013-1016 drops unknown/empty rows; exchanges/base.ts:1111-1114 continues.
     // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at hyperliquidspot.exchange.ts:787-790,1013-1016,1182-1187,1205-1209.
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: hyperliquidspot | shared-placement-validation
-    for statuses in [serde_json::json!([]), serde_json::json!([{"mystery":true}])] {
-        spot_serial_status_trace(statuses, true, true);
+    let resting = |oid: u64| serde_json::json!({"resting":{"oid":oid}});
+    // A short or unparseable batch reply cannot be mapped to rows, so every row is Unknown.
+    for rows in [
+        serde_json::json!([]),
+        serde_json::json!([resting(91)]),
+        serde_json::json!([resting(91), {"mystery":true}, resting(93)]),
+    ] {
+        spot_batch_status_trace(rows, &["unknown", "unknown", "unknown"], &[]);
     }
+    spot_batch_status_trace(
+        serde_json::json!([resting(91), "mystery", resting(93)]),
+        &["placed", "unknown", "placed"],
+        &["91", "93"],
+    );
+}
+
+#[test]
+fn a_spot_client_id_frees_after_its_record_expires_without_any_order_frame() {
+    // Standalone spot reads no orderUpdates, so no terminal frame ever releases a cloid.
+    let (mut e, _) = ready(true);
+    e.drain_plain().for_each(drop);
+    let place = |e: &mut Engine<Hyperliquid>, at: f64, command| {
+        e.handle(
+            at,
+            Event::Command(Command::PlaceOrders {
+                command,
+                orders: vec![order("HFUN/USDC")],
+            }),
+        );
+        e.drain_plain().collect::<Vec<_>>()
+    };
+    let write = |actions: &[Action]| {
+        actions.iter().find_map(|action| match action {
+            Action::Http(request) if request.url.ends_with("/exchange") => Some(request.clone()),
+            _ => None,
+        })
+    };
+    let first = write(&place(&mut e, 2000., 91)).expect("first placement");
+    support::reply(
+        &mut e,
+        &first,
+        200,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"filled":{"oid":12,"totalSz":"6208","avgPx":"0.00093722"}}]}}}"#,
+    );
+    e.drain_plain().for_each(drop);
+    let actions = place(&mut e, 2000. + 31. * 60_000., 92);
+    assert!(
+        !actions.iter().any(|action| matches!(
+            action,
+            Action::Notice(Notice::CommandFailed { command: 92, .. })
+        )),
+        "{actions:?}"
+    );
+    assert!(write(&actions).is_some(), "{actions:?}");
+}
+
+#[test]
+fn spot_native_amend_uses_fresh_finest_depth_tier_and_rejects_crossing() {
+    for (price, allowed, coarse, command_at) in [
+        (0.0008, true, None, 4100.),
+        (0.000911, false, None, 4100.),
+        (0.0008, false, Some((10_000., 0.0011)), 10_100.),
+        (0.0008, false, Some((4050., 0.0008)), 4100.),
+    ] {
+        let (mut e, socket) = placed();
+        e.store_mut()
+            .update_order("101", |o| o.time_in_force = Some(TimeInForce::PostOnly));
+        e.handle(
+            4000.,
+            Event::Command(Command::SubscribeOrderBook {
+                symbol: "HFUN/USDC".into(),
+            }),
+        );
+        prepared_now(&mut e);
+        support::message(
+            &mut e,
+            socket,
+            4001.,
+            r#"{"channel":"l2Book","data":{"coin":"@1","time":4000,"levels":[[{"px":"0.000901","sz":"10000"}],[{"px":"0.000911","sz":"10000"}]]}}"#,
+        );
+        prepared_now(&mut e);
+        if let Some((time, ask)) = coarse {
+            support::message(
+                &mut e,
+                socket,
+                time,
+                &serde_json::json!({
+                    "channel":"l2Book","data":{"coin":"@1","time":time,
+                    "levels":[[{"px":"0.0007","sz":"10000"}],[{"px":ask.to_string(),"sz":"10000"}]]}
+                })
+                .to_string(),
+            );
+            prepared_now(&mut e);
+        }
+        e.handle(
+            command_at,
+            Event::Command(Command::AmendOrder {
+                command: 2,
+                id: "101".into(),
+                price: Some(price),
+                amount: Some(15000.),
+            }),
+        );
+        let mut actions = prepared_now(&mut e);
+        if let Some(read) = actions.iter().find_map(|a| match a {
+            Action::Http(r) if support::kind(r) == "orderStatus" => Some(r.clone()),
+            _ => None,
+        }) {
+            support::answer_order_status(&mut e, &read);
+            actions.extend(prepared_now(&mut e));
+        }
+        if let Some(read) = actions.iter().find_map(|a| match a {
+            Action::Http(r) if support::kind(r) == "l2Book" => Some(r.clone()),
+            _ => None,
+        }) {
+            support::reply(&mut e, &read, 503, "unavailable");
+            actions.extend(prepared_now(&mut e));
+        }
+        let sent = actions.iter().find_map(|a| match a {
+            Action::Http(r) if r.url.ends_with("/exchange") => Some(r),
+            _ => None,
+        });
+        assert_eq!(sent.is_some(), allowed, "{price}: {actions:?}");
+        if let Some(request) = sent {
+            let wire: serde_json::Value =
+                serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+            assert_eq!(wire["action"]["type"], "batchModify");
+        } else {
+            assert!(actions.iter().any(|a| matches!(a,Action::Notice(Notice::CommandFailed {command:2,error}) if error.outcome==Some(safe_cex_engine::Outcome::NotSent))));
+        }
+        assert!(e.store().order("101").is_some());
+    }
+}
+
+#[test]
+fn a_spot_amend_obtains_full_precision_depth_without_a_ui_book() {
+    let (mut e, _) = placed();
+    e.store_mut()
+        .update_order("101", |o| o.time_in_force = Some(TimeInForce::PostOnly));
+    e.handle(
+        4100.,
+        Event::Command(Command::AmendOrder {
+            command: 2,
+            id: "101".into(),
+            price: Some(0.0008),
+            amount: Some(15000.),
+        }),
+    );
+    let actions = prepared_now(&mut e);
+    let source = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if support::kind(r) == "orderStatus" => Some(r),
+            _ => None,
+        })
+        .expect("sizing first");
+    support::answer_order_status(&mut e, source);
+    let actions = prepared_now(&mut e);
+    let quote = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if support::kind(r) == "l2Book" => Some(r),
+            _ => None,
+        })
+        .expect("on-demand full precision quote");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(quote.body.as_deref().unwrap()).unwrap()["coin"],
+        "@1"
+    );
+    support::reply(
+        &mut e,
+        quote,
+        200,
+        r#"{"coin":"@1","time":4100,"levels":[[{"px":"0.000901","sz":"10000"}],[{"px":"0.000911","sz":"10000"}]]}"#,
+    );
+    let actions = prepared_now(&mut e);
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange")))
+            .count(),
+        1
+    );
 }

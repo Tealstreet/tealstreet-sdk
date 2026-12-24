@@ -3,12 +3,15 @@
 //! (docs/plans/RUST_EXECUTION_GROUPS.md, "Settled API choices for review").
 use crate::request_context::{Error, Operation};
 use crate::{CommandId, ErrorKind, OrderIdentityReceipt, Outcome, VenueError};
+use std::ops::Range;
 
 pub(crate) const MAX_OBSERVERS: usize = 64;
 const MAX_MEMBERS: usize = 256;
 #[cfg_attr(not(test), allow(dead_code))] // Background roots and writes: Bitrue/Hyro phases.
 const MAX_PROGRESS: usize = 256;
 const MAX_KEY: usize = 128;
+/// Declared rows across one row-attributed execution's single write.
+pub(crate) const MAX_ROWS: usize = 256;
 
 /// Opaque and never reused, so an old handle cannot reach a newer execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -20,6 +23,25 @@ pub enum Window {
     UntilTerminal,
 }
 
+/// A constituent's host send authority (TEAL-872), compared by identity.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub(crate) struct HostAuthority(pub crate::engine::CommandAuthority);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Debug for HostAuthority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HostAuthority")
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PartialEq for HostAuthority {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// A command owner as issued by the registry: exact generation and raw bound.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Member {
@@ -28,6 +50,12 @@ pub(crate) struct Member {
     pub operation: Operation,
     pub deadline: f64,
     pub key: String,
+    /// Rows of a row-attributed planned execution's one write this member
+    /// owns; `None` everywhere else.
+    pub rows: Option<Range<usize>>,
+    /// The command's host send authority (TEAL-872), kept with the execution its write rides.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub authority: Option<HostAuthority>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -76,6 +104,9 @@ pub(crate) struct Sealed {
     /// the physical journal's non-consuming projection for its outcome.
     #[cfg_attr(not(feature = "http-plans"), allow(dead_code))]
     pub early: Option<Execution>,
+    /// A row-attributed observer's own rows and the write's declared total.
+    #[cfg_attr(not(feature = "serial-plans"), allow(dead_code))]
+    pub rows: Option<(Range<usize>, usize)>,
 }
 
 #[derive(Clone)]
@@ -86,6 +117,9 @@ struct Entry {
     generation: u64,
     deadline: f64,
     key: String,
+    rows: Option<Range<usize>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    authority: Option<HostAuthority>,
 }
 
 struct Group {
@@ -96,6 +130,9 @@ struct Group {
     planned: bool,
     legs: usize,
     released: bool,
+    /// Releases still standing, so withdrawing one cannot hide another.
+    #[cfg(not(target_arch = "wasm32"))]
+    releases: usize,
     terminal: bool,
     observers: Vec<Entry>,
     pending: Vec<Entry>,
@@ -104,6 +141,12 @@ struct Group {
     truncated: bool,
     /// A successor adopted this execution's queue; it admits no more joiners.
     succeeded: bool,
+    /// Row-attributed: the end of the last declared row range; only adopted
+    /// observers with the next contiguous range may join.
+    next_row: Option<usize>,
+    /// Authorities of observers that left while their writes may still ride the execution.
+    #[cfg(not(target_arch = "wasm32"))]
+    retained: Vec<HostAuthority>,
 }
 
 #[derive(Default)]
@@ -127,6 +170,9 @@ impl Entry {
             generation: member.generation,
             deadline: member.deadline.min(cap),
             key: member.key,
+            rows: member.rows,
+            #[cfg(not(target_arch = "wasm32"))]
+            authority: member.authority,
         })
     }
 }
@@ -156,6 +202,7 @@ impl Group {
             journal,
             projected: self.planned,
             early: self.planned.then_some(entry.token),
+            rows: entry.rows.zip(self.next_row),
         }
     }
 
@@ -228,6 +275,21 @@ impl Groups {
         }
         let bound = now + f64::from(timeout_ms);
         let planned = matches!(root, Root::Planned { .. });
+        let next_row = match &root {
+            Root::Planned { founder, .. } => founder
+                .rows
+                .as_ref()
+                .map(|rows| {
+                    if rows.start != 0 || rows.is_empty() || rows.end > MAX_ROWS {
+                        Err(Error::Invalid)
+                    } else {
+                        Ok(rows.end)
+                    }
+                })
+                .transpose()?,
+            Root::Command(member) if member.rows.is_some() => return Err(Error::Invalid),
+            _ => None,
+        };
         let (deadline, founder, background) = match root {
             Root::Command(member) => {
                 if member.operation != operation {
@@ -283,12 +345,17 @@ impl Groups {
                 planned,
                 legs: 0,
                 released: false,
+                #[cfg(not(target_arch = "wasm32"))]
+                releases: 0,
                 terminal: false,
                 observers: founder.into_iter().collect(),
                 pending: Vec::new(),
                 progress: Vec::new(),
                 truncated: false,
                 succeeded: false,
+                next_row,
+                #[cfg(not(target_arch = "wasm32"))]
+                retained: Vec::new(),
             },
         );
         Ok((execution, observer))
@@ -362,6 +429,10 @@ impl Groups {
         if group.succeeded {
             return Err(Error::State);
         }
+        // Row attribution is declared only by adoption before the write.
+        if group.next_row.is_some() || member.rows.is_some() {
+            return Err(Error::Invalid);
+        }
         if member.operation != group.operation {
             return Err(Error::Invalid);
         }
@@ -388,6 +459,80 @@ impl Groups {
         }
         group.observers.push(entry);
         Ok((observer, Joined::Live(group.progress.clone())))
+    }
+
+    /// The checks `adopt` makes, without state.
+    #[cfg_attr(not(feature = "serial-plans"), allow(dead_code))]
+    pub(crate) fn adoptable(
+        &self,
+        execution: Execution,
+        member: &Member,
+        now: f64,
+    ) -> Result<(), Error> {
+        let group = self.group(execution)?;
+        if group.terminal {
+            return Err(Error::Revoked);
+        }
+        let (Some(next), Some(rows)) = (group.next_row, member.rows.as_ref()) else {
+            return Err(Error::Invalid);
+        };
+        if !group.planned
+            || member.operation != group.operation
+            || rows.start != next
+            || rows.is_empty()
+            || rows.end > MAX_ROWS
+        {
+            return Err(Error::Invalid);
+        }
+        Entry::new(member.clone(), execution, group.deadline, now)?;
+        self.admit(member)?;
+        if group.live() >= MAX_OBSERVERS {
+            return Err(Error::Capacity);
+        }
+        Ok(())
+    }
+
+    /// Add one declared-row observer to a row-attributed planned execution;
+    /// its rows directly follow the last declared range.
+    #[cfg_attr(not(feature = "serial-plans"), allow(dead_code))]
+    pub(crate) fn adopt(
+        &mut self,
+        execution: Execution,
+        member: Member,
+        now: f64,
+    ) -> Result<Observer, Error> {
+        self.adoptable(execution, &member, now)?;
+        let group = self.groups.get_mut(&execution.0).expect("adoptable above");
+        let entry = Entry::new(member, execution, group.deadline, now)?;
+        group.next_row = entry.rows.as_ref().map(|rows| rows.end);
+        self.members
+            .insert(entry.command, (execution.0, entry.generation));
+        let observer = Observer {
+            execution,
+            command: entry.command,
+            generation: entry.generation,
+        };
+        group.observers.push(entry);
+        Ok(observer)
+    }
+
+    /// Each live observer's declared rows, in seal order; `None` unless the
+    /// execution is row-attributed.
+    #[cfg_attr(not(feature = "serial-plans"), allow(dead_code))]
+    pub(crate) fn observer_rows(&self, execution: Execution) -> Option<Vec<Range<usize>>> {
+        let group = self.group(execution).ok()?;
+        group.next_row?;
+        group
+            .observers
+            .iter()
+            .map(|entry| entry.rows.clone())
+            .collect()
+    }
+
+    /// Total declared rows of a row-attributed execution.
+    #[cfg_attr(not(feature = "serial-plans"), allow(dead_code))]
+    pub(crate) fn declared_rows(&self, execution: Execution) -> Option<usize> {
+        self.group(execution).ok()?.next_row
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -428,7 +573,20 @@ impl Groups {
             return Err(Error::State);
         }
         group.released = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            group.releases += 1;
+        }
         Ok(())
+    }
+
+    /// One released leg provably never left the host.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn leg_withdrawn(&mut self, execution: Execution) {
+        if let Some(group) = self.groups.get_mut(&execution.0) {
+            group.releases = group.releases.saturating_sub(1);
+            group.released = group.releases > 0;
+        }
     }
 
     pub(crate) fn leg_retired(&mut self, execution: Execution) -> Result<(), Error> {
@@ -478,6 +636,23 @@ impl Groups {
             |_| Vec::new(),
             |group| group.observers.iter().map(|entry| entry.command).collect(),
         )
+    }
+
+    /// The host authorities an execution's physical send needs (TEAL-872): every live observer's
+    /// and every one that left while its write may still ride it. Queued joiners are not in it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn authorities(&self, execution: Execution) -> Vec<crate::engine::CommandAuthority> {
+        self.groups
+            .get(&execution.0)
+            .map_or_else(Vec::new, |group| {
+                group
+                    .observers
+                    .iter()
+                    .filter_map(|entry| entry.authority.as_ref())
+                    .chain(&group.retained)
+                    .map(|authority| authority.0.clone())
+                    .collect()
+            })
     }
 
     pub(crate) fn planned(&self, execution: Execution) -> bool {
@@ -541,6 +716,8 @@ impl Groups {
         }
         let settled = group.terminal;
         for entry in expired {
+            #[cfg(not(target_arch = "wasm32"))]
+            group.retained.extend(entry.authority.clone());
             sealed.push(group.seal(entry, Err(timeout.clone()), settled));
         }
         for entry in expired_pending {
@@ -577,6 +754,10 @@ impl Groups {
         };
         if !queued && !group.background && group.observers.is_empty() {
             group.terminal = true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !queued {
+            group.retained.extend(entry.authority.clone());
         }
         let sealed = group.seal(entry, Err(error), !queued && group.terminal);
         self.members.remove(&observer.command);
@@ -616,6 +797,7 @@ impl Groups {
                     journal: group.operation == Operation::Mutation,
                     projected: true,
                     early: None,
+                    rows: None,
                 }
             } else {
                 group.seal(entry, result, true)

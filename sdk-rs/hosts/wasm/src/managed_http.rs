@@ -14,6 +14,8 @@ pub(super) struct HttpPacket<'a> {
     route: Option<&'static str>,
     #[serde(rename = "timeoutMs", skip_serializing_if = "Option::is_none")]
     timeout_ms: Option<u32>,
+    #[serde(rename = "deadlineMs", skip_serializing_if = "Option::is_none")]
+    pub(super) deadline_ms: Option<f64>,
     url: &'a str,
     headers: Vec<(&'a str, &'a str)>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -27,6 +29,7 @@ impl<'a> From<&'a safe_cex_engine::HttpRequest> for HttpPacket<'a> {
             method: request.method.as_str(),
             route: request.route.map(safe_cex_engine::RequestRoute::as_str),
             timeout_ms: request.timeout_ms,
+            deadline_ms: None,
             url: &request.url,
             headers: request
                 .headers
@@ -203,22 +206,13 @@ impl WasmEngine {
         preparation: &str,
         code: &str,
         now: f64,
+        detail: Option<String>,
     ) -> Result<String, JsError> {
         let token = Preparation::from_wire(preparation)
             .map_err(|_| JsError::new("Invalid HTTP preparation"))?;
-        let (reason, kind) = match code {
-            "unsupported" => (Error::Invalid, safe_cex_engine::ErrorKind::Unsupported),
-            "timedOut" => (Error::TimedOut, safe_cex_engine::ErrorKind::Timeout),
-            "stale" => (Error::Stale, safe_cex_engine::ErrorKind::InvalidInput),
-            "invalid" => (Error::Invalid, safe_cex_engine::ErrorKind::InvalidInput),
-            _ => (Error::State, safe_cex_engine::ErrorKind::Network),
-        };
-        self.inner.http_preparation_failed(
-            now,
-            token,
-            reason,
-            safe_cex_engine::VenueError::new(preparation_failure_text(code)).kind(kind),
-        );
+        let (reason, error) = preparation_failure(code, detail.as_deref());
+        self.inner
+            .http_preparation_failed(now, token, reason, error);
         Ok(self.flush())
     }
 
@@ -272,9 +266,39 @@ impl WasmEngine {
     }
 }
 
+// The admission label changes diagnostics only; native timeout settlement stays shared.
+fn preparation_failure(code: &str, detail: Option<&str>) -> (Error, safe_cex_engine::VenueError) {
+    let (reason, kind) = match code {
+        "unsupported" => (Error::Invalid, safe_cex_engine::ErrorKind::Unsupported),
+        "timedOut" | "infoAdmissionTimedOut" => {
+            (Error::TimedOut, safe_cex_engine::ErrorKind::Timeout)
+        }
+        "stale" => (Error::Stale, safe_cex_engine::ErrorKind::InvalidInput),
+        "invalid" => (Error::Invalid, safe_cex_engine::ErrorKind::InvalidInput),
+        _ => (Error::State, safe_cex_engine::ErrorKind::Network),
+    };
+    let title = preparation_failure_text(code);
+    // The host already redacted it; this only bounds what a caller can append.
+    let detail = detail
+        .filter(|_| kind != safe_cex_engine::ErrorKind::Timeout)
+        .map(|text| {
+            text.chars()
+                .filter(|c| c.is_ascii_graphic() || *c == ' ')
+                .take(200)
+                .collect::<String>()
+        })
+        .filter(|text| !text.trim().is_empty());
+    let message = match detail {
+        Some(detail) => format!("{title} ({})", detail.trim()),
+        None => title.to_owned(),
+    };
+    (reason, safe_cex_engine::VenueError::new(message).kind(kind))
+}
+
 /// A request that got no answer must not read as a preparation fault or a refusal.
 fn preparation_failure_text(code: &str) -> &'static str {
     match code {
+        "infoAdmissionTimedOut" => "HTTP admission deadline expired",
         "timedOut" => "Relay or network request timed out",
         _ => "HTTP transport preparation failed",
     }
@@ -283,6 +307,49 @@ fn preparation_failure_text(code: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn info_admission_expiry_has_a_distinct_closed_title() {
+        for code in ["timedOut", "infoAdmissionTimedOut"] {
+            let (reason, error) = preparation_failure(code, Some("TypeError: late"));
+            assert_eq!(reason, Error::TimedOut);
+            assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Timeout));
+            assert!(!error.message.contains("TypeError"));
+        }
+        assert_eq!(
+            preparation_failure_text("infoAdmissionTimedOut"),
+            "HTTP admission deadline expired"
+        );
+        assert_eq!(
+            preparation_failure_text("timedOut"),
+            "Relay or network request timed out"
+        );
+        assert_eq!(
+            preparation_failure_text("info_admission:PRIVATE"),
+            "HTTP transport preparation failed"
+        );
+    }
+
+    #[test]
+    fn invalid_preparation_names_the_host_cause_and_stays_not_sent() {
+        let (reason, error) = preparation_failure(
+            "invalid",
+            Some("SignedPublicProxyRefusal: refused\u{7}\n (/api/v1/nextNonce)"),
+        );
+        assert_eq!(reason, Error::Invalid);
+        assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::InvalidInput));
+        assert_eq!(
+            error.message,
+            "HTTP transport preparation failed (SignedPublicProxyRefusal: refused (/api/v1/nextNonce))"
+        );
+        let (_, bare) = preparation_failure("invalid", Some(" \u{1}"));
+        assert_eq!(bare.message, "HTTP transport preparation failed");
+        let (_, long) = preparation_failure("network", Some(&"x".repeat(500)));
+        assert_eq!(
+            long.message.len(),
+            "HTTP transport preparation failed ()".len() + 200
+        );
+    }
+
     #[test]
     fn managed_wire_keeps_wide_tokens_and_legacy_http_bytes() {
         let request = safe_cex_engine::HttpRequest {
@@ -299,6 +366,14 @@ mod tests {
             encode(&[Action::Http(request.clone())]),
             r#"[{"op":"http","request":7,"method":"POST","timeoutMs":900,"url":"https://venue.test/read","headers":[],"body":"{}"}]"#
         );
+        let bounded: serde_json::Value = serde_json::from_str(&encode(&[Action::BoundedHttp {
+            request: request.clone(),
+            deadline_ms: 1000.,
+        }]))
+        .unwrap();
+        assert_eq!(bounded[0]["op"], "http");
+        assert_eq!(bounded[0]["request"], 7);
+        assert_eq!(bounded[0]["deadlineMs"], 1000.);
         let text = "p2:18446744073709551615:7:18446744073709551615:18446744073709551615";
         let preparation = Preparation::from_wire(text).unwrap();
         let permit_text = "r2:18446744073709551615:7:18446744073709551615:18446744073709551615:18446744073709551615";

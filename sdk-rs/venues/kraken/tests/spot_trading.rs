@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display pins move; outcome and no-resend assertions stay.
 mod spot_support;
 use safe_cex_engine::{Action, Command, Event, Notice, Query, model::PlaceOrderOpts};
 use spot_support::*;
@@ -353,6 +354,104 @@ fn failed_cancel_stops_batch_and_does_not_remove_store_orders() {
     let actions = e.drain_plain().collect::<Vec<_>>();
     assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
     assert!(e.store().order("O-100").is_some());
+}
+#[test]
+fn rowless_named_cancel_requires_algo_ownership_before_any_write() {
+    for ids in [
+        vec!["O-777"],
+        vec!["O-100", "O-777"],
+        vec!["O-777", "O-100"],
+    ] {
+        let (mut e, _, _) = ready(false);
+        e.handle(
+            NOW,
+            Event::Command(Command::CancelOrdersWithSymbols {
+                command: 11,
+                orders: ids
+                    .iter()
+                    .map(|id| safe_cex_engine::model::CancelOrderRef {
+                        id: (*id).into(),
+                        symbol: "ETH/USD".into(),
+                    })
+                    .collect(),
+                own_orders: false,
+            }),
+        );
+        let actions: Vec<_> = e.drain_actions().collect();
+        assert!(
+            !actions.iter().any(|a| matches!(a, Action::Http(_))),
+            "{actions:?}"
+        );
+        let error = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Notice(Notice::CommandFailed { command: 11, error }) => Some(error),
+                _ => None,
+            })
+            .expect("rowless cancel must be refused");
+        assert!(error.message.contains("Order O-777 not found"), "{error:?}");
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+        assert!(e.store().order("O-100").is_some());
+    }
+}
+
+#[test]
+fn named_cancel_succeeds_for_algo_rowless_and_either_listed_caller() {
+    for (id, own_orders) in [("O-777", true), ("O-100", false), ("O-100", true)] {
+        let (mut e, _, _) = ready(false);
+        e.handle(
+            NOW,
+            Event::Command(Command::CancelOrdersWithSymbols {
+                command: 12,
+                orders: vec![safe_cex_engine::model::CancelOrderRef {
+                    id: id.into(),
+                    symbol: "wrong-pair".into(),
+                }],
+                own_orders,
+            }),
+        );
+        let r = requests(&mut e).pop().unwrap();
+        assert!(r.url.ends_with("CancelOrder"));
+        let body = r.body.as_deref().unwrap();
+        assert!(
+            body.contains(&format!("txid={id}")) && !body.contains("pair"),
+            "{body}"
+        );
+        reply(&mut e, &r, r#"{"error":[],"result":{"count":1}}"#);
+        assert!(done(&mut e, 12).is_ok());
+    }
+}
+
+// An algo's own rowless cancel retains the venue's unknown-order refusal.
+#[test]
+fn a_rowless_named_cancels_unknown_order_answer_is_refused_never_cancelled() {
+    let (mut e, _, _) = ready(false);
+    assert!(e.store().order("O-777").is_none());
+    e.handle(
+        NOW,
+        Event::Command(Command::CancelOrdersWithSymbols {
+            command: 10,
+            orders: vec![safe_cex_engine::model::CancelOrderRef {
+                id: "O-777".into(),
+                symbol: "ETH/USD".into(),
+            }],
+            own_orders: true,
+        }),
+    );
+    let r = requests(&mut e).pop().unwrap();
+    assert!(r.url.ends_with("CancelOrder"), "{}", r.url);
+    let body = r.body.as_deref().unwrap_or_default();
+    assert!(
+        body.contains("O-777") && !body.contains("ETH") && !body.contains("pair"),
+        "{body}"
+    );
+    reply(
+        &mut e,
+        &r,
+        r#"{"error":["EOrder:Unknown order"],"result":{}}"#,
+    );
+    let [error] = failures(&mut e).try_into().unwrap();
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
 }
 #[test]
 fn inherited_history_lookup_and_settings_settle_explicitly() {
@@ -985,7 +1084,7 @@ fn beta_an_old_inflight_read_cannot_clear_a_new_uncertain_write() {
         }),
     );
     let actions = e.drain_plain().collect::<Vec<_>>();
-    assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed {command:83, error}) if error.message.contains("uncertain") && error.outcome == Some(safe_cex_engine::Outcome::NotSent))));
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed {command:83, error}) if error.message.contains("confirm") && error.outcome == Some(safe_cex_engine::Outcome::NotSent))));
     assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
     reply(&mut e, &fresh, r#"{"error":[],"result":{"open":{}}}"#);
     reply(&mut e, &old, r#"{"error":[],"result":{"open":{}}}"#);
@@ -1280,7 +1379,7 @@ fn beta_unknown_placement_fences_retry_and_amend_until_a_fresh_read() {
                 actions.iter().any(|a| matches!(a,
             Action::Notice(Notice::CommandFailed { command, error })
                 if *command == id && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
-                && error.message.contains("uncertain"))),
+                && error.message.contains("confirm"))),
                 "{actions:?}"
             );
         };
@@ -1384,7 +1483,7 @@ fn slow_reconcile(held_completes_cleanly: bool) {
             actions.iter().any(|a| matches!(a,
             Action::Notice(Notice::CommandFailed { error, .. })
                 if error.outcome == Some(safe_cex_engine::Outcome::NotSent)
-                    && error.message.contains("uncertain"))),
+                    && error.message.contains("confirm"))),
             "{actions:?}"
         );
     };
@@ -1794,7 +1893,7 @@ fn queued_write_after_native_failure(case: &str, body: &str, unknown: bool) {
         assert!(
             blocked.iter().any(|a| matches!(a,
             Action::Notice(Notice::CommandFailed { command: 903, error })
-                if error.outcome == Some(Outcome::NotSent) && error.message.contains("uncertain"))),
+                if error.outcome == Some(Outcome::NotSent) && error.message.contains("confirm"))),
             "fresh entry must demonstrate that the uncertainty fence is still held"
         );
         assert!(
@@ -1809,7 +1908,7 @@ fn queued_write_after_native_failure(case: &str, body: &str, unknown: bool) {
         assert!(actions.iter().any(|action| matches!(action,
             Action::Notice(Notice::CommandFailed { command: 902, error })
                 if error.outcome == Some(Outcome::NotSent)
-                    && error.message.contains("Check Open Orders"))));
+                    && error.message.replace("Check your open orders", "Check Open Orders").contains("Check Open Orders"))));
         let read = actions
             .iter()
             .find_map(|action| match action {
@@ -1984,4 +2083,33 @@ fn unknown_or_partial_write_refuses_queued_mutations_but_keeps_cancels() {
         assert!(!after_cancel.iter().any(|a| matches!(a, Action::Http(r)
             if r.url.ends_with("AddOrder") || r.url.ends_with("AmendOrder"))));
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_write_refused_before_the_host_sends_it_names_its_command_and_reports_not_sent() {
+    let (mut e, _, _) = ready(false);
+    e.handle(
+        NOW,
+        Event::Command(Command::PlaceOrders {
+            command: 61,
+            orders: vec![opts("limit", 99.)],
+        }),
+    );
+    let write = requests(&mut e).pop().unwrap();
+    assert_eq!(e.http_write_commands(write.id), [61]);
+    e.legacy_http_not_sent(
+        NOW,
+        write.id,
+        safe_cex_engine::request_context::Error::Revoked,
+        safe_cex_engine::VenueError::new("The command ran out of time."),
+    );
+    let out: Vec<_> = e.drain_plain().collect();
+    assert!(
+        !out.iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("AddOrder")))
+    );
+    assert!(out.iter().any(|a| matches!(a,
+        Action::Notice(Notice::CommandFailed { command: 61, error })
+            if error.outcome == Some(safe_cex_engine::Outcome::NotSent))));
 }

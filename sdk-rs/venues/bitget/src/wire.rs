@@ -13,6 +13,10 @@ impl Number {
     }
 }
 
+fn position_quantity<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Number, D::Error> {
+    safe_cex_engine::de::optional_number_or_blank(d).map(Number)
+}
+
 // Bitget sends "" or null for values that do not apply; both stay absent.
 impl<'de> Deserialize<'de> for Number {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -63,6 +67,10 @@ pub struct Contract<'a> {
     pub min_trade_num: Number,
     #[serde(default, rename = "minTradeUSDT")]
     pub min_trade_usdt: Number,
+    #[serde(default)]
+    pub buy_limit_price_ratio: Number,
+    #[serde(default)]
+    pub sell_limit_price_ratio: Number,
     #[serde(default)]
     pub max_order_qty: Number,
     #[serde(default)]
@@ -347,17 +355,21 @@ pub struct PositionRow<'a> {
         deserialize_with = "nullable_text"
     )]
     pub margin_mode: Cow<'a, str>,
-    #[serde(default, rename = "total")]
+    #[serde(default, rename = "total", deserialize_with = "position_quantity")]
     pub total: Number,
-    #[serde(default, rename = "size")]
+    #[serde(default, rename = "size", deserialize_with = "position_quantity")]
     pub size: Number,
-    #[serde(default, rename = "pos")]
+    #[serde(default, rename = "pos", deserialize_with = "position_quantity")]
     pub pos: Number,
-    #[serde(default, rename = "openTotalPos")]
+    #[serde(
+        default,
+        rename = "openTotalPos",
+        deserialize_with = "position_quantity"
+    )]
     pub open_total_pos: Number,
-    #[serde(default, rename = "available")]
+    #[serde(default, rename = "available", deserialize_with = "position_quantity")]
     pub available: Number,
-    #[serde(default, rename = "locked")]
+    #[serde(default, rename = "locked", deserialize_with = "position_quantity")]
     pub locked: Number,
     #[serde(default, rename = "openPriceAvg")]
     pub open_price_avg: Number,
@@ -649,7 +661,7 @@ pub struct OrderRow<'a> {
     pub preset_stoploss_price: Number,
     #[serde(default, rename = "stopLossTriggerPrice")]
     pub stoploss_trigger_price: Number,
-    #[serde(default, rename = "stopLoss")]
+    #[serde(default, rename = "stopLoss", alias = "stoploss")]
     pub stoploss: Number,
     #[serde(default, rename = "presetStopSurplusPrice")]
     pub preset_stop_surplus_price: Number,
@@ -657,7 +669,7 @@ pub struct OrderRow<'a> {
     pub stop_surplus_trigger_price: Number,
     #[serde(default, rename = "presetTakeProfitPrice")]
     pub preset_take_profit_price: Number,
-    #[serde(default, rename = "takeProfit")]
+    #[serde(default, rename = "takeProfit", alias = "takeprofit")]
     pub take_profit: Number,
     #[serde(default, rename = "priceAvg")]
     pub price_avg: Number,
@@ -1100,4 +1112,10 @@ pub fn null_list(body: &str) -> bool {
         .ok()
         .and_then(|envelope| envelope.data)
         .is_some_and(|lists| lists.entrusted_list.is_none() || lists.list.is_none())
+}
+
+/// Bitget's planned-maintenance notice, which carries no documented code:
+/// "Service upgrade in progress. Connection reset imminent. Please reconnect."
+pub(crate) fn planned_reconnect(msg: &str) -> bool {
+    msg.starts_with("Service upgrade in progress")
 }

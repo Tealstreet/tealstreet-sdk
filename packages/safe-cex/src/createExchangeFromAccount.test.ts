@@ -808,6 +808,21 @@ describe('createExchangeFromAccount', () => {
     );
   });
 
+  // A Rust mirror keyed by venue alone would let one account's seen chase end hide another's.
+  it('names the account whose chase ends the exchange remembers across reloads', async () => {
+    const indexModule = await import('./index');
+    const rememberSeenEndsFor = vi.fn();
+    vi.mocked(indexModule.createExchange).mockResolvedValue({ name: 'bybit', rememberSeenEndsFor } as any);
+    const account: ExchangeAccountConfig = {
+      exchange: 'bybit',
+      name: 'main account',
+      apiKey: 'test-key',
+      apiSecret: 'test-secret',
+    };
+    await createExchangeFromAccount(account);
+    expect(rememberSeenEndsFor).toHaveBeenCalledExactlyOnceWith('main account');
+  });
+
   it('should pass overrides to accountToExchangeOptions', async () => {
     // Import the createExchange mock
     const indexModule = await import('./index');

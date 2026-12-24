@@ -1,3 +1,4 @@
+import type { InfoBudgetOwner } from './hyperliquidInfoBudget';
 import type { DisposableAxiosAdapter, PreparedTunnelRequest } from '@tealstreet/http-over-websocket/src/axiosHttpOverWebsocketAdapter';
 import type {
   AccountReconnectDiagnostics,
@@ -5,7 +6,7 @@ import type {
   TimerLatenessBucket,
 } from '@tealstreet/http-over-websocket/src/connectionDiagnostics';
 import type { TunnelOutage } from '@tealstreet/http-over-websocket/src/tunnelEndpoints';
-import type { EngineEvent, HttpResponse, PreparedHttp, Transport } from '@tealstreet/safe-cex-wasm/host';
+import type { EngineEvent, HttpPreparationStage, HttpResponse, PreparedHttp, Transport } from '@tealstreet/safe-cex-wasm/host';
 import type { InternalAxiosRequestConfig } from 'axios';
 import type { ExchangeName, ExchangeOptions } from '../types';
 import type { BybitPublicRateLimitNotice } from './bybitPublicRateLimitTelemetry';
@@ -15,7 +16,11 @@ import type { ResolvedRouting, ResolvedWs, RestTransport, TransportProvider } fr
 
 import { AxiosHeaders } from 'axios';
 
-import { TradeTunnelTimeoutError } from '@tealstreet/http-over-websocket/src/axiosHttpOverWebsocketAdapter';
+import {
+  FROZEN_EXPIRY_MS,
+  TradeTunnelReadinessError,
+  TradeTunnelTimeoutError,
+} from '@tealstreet/http-over-websocket/src/axiosHttpOverWebsocketAdapter';
 import {
   ConnectionDiagnostics,
   HiddenTimerLateness,
@@ -29,22 +34,33 @@ import {
   tunnelFailing,
   tunnelOutage,
 } from '@tealstreet/http-over-websocket/src/tunnelEndpoints';
-import { HttpPreparationError, socketMessages } from '@tealstreet/safe-cex-wasm/host';
-import { captureProxyTokenProvider, refreshProxyToken, withProxyTokenProvider } from '../accessToken';
+import { ENGINE_CANCEL_REASON, HttpPreparationError, socketMessages } from '@tealstreet/safe-cex-wasm/host';
+import {
+  bindProxyTokenLookup,
+  captureProxyTokenProvider,
+  lastProxyKeyFailure,
+  refreshProxyToken,
+  withProxyTokenProvider,
+} from '../accessToken';
 import { getBybitSiteHeaders, isBybitSiteIdExchange } from '../exchanges/bybit/bybit.site';
 import { SECONDARY_READ_KEYS_ENABLED } from '../secondaryReadKeys';
+import { diagnosticConsole } from '../utils/diagnosticRedaction';
 import { WsDirectFallback } from '../utils/wsDirectFallback';
 import { sharedBinanceCatalogue } from './binanceCatalogue';
 import { observeBybitPublicRateLimit } from './bybitPublicRateLimitTelemetry';
 import { directTransport } from './direct';
 import { HttpTiming, httpTimingKind, httpTimingStage, tunnelHostLabel, upstreamMsFromHeaders } from './httpTiming';
 import { sharedHyperliquidCatalogue } from './hyperliquidCatalogue';
-import { HyperliquidInfoBudget, warnHyperliquidInfoBudgetUnavailable } from './hyperliquidInfoBudget';
+import {
+  HyperliquidInfoBudget,
+  hyperliquidInfoBudgetKey,
+  warnHyperliquidInfoBudgetUnavailable,
+} from './hyperliquidInfoBudget';
 import { HyperliquidStartupFacts } from './hyperliquidStartupFacts';
 import { payloadSignedViaPublicProxy, refuseSignedPublicProxy } from './publicProxyGuard';
 import { getTransport } from './registry';
 import { proxyFleetForwards } from './tealstreet/proxyFleetAllowlist';
-import { PUBLIC_PROXY_READ_HOSTS, readsViaPublicProxy } from './tealstreet/publicCorsAllowlist';
+import { PUBLIC_CORS_HOSTS, PUBLIC_PROXY_READ_HOSTS, readsViaPublicProxy } from './tealstreet/publicCorsAllowlist';
 import {
   isTealstreetProxyAuthFailureBody,
   proxyAuthorizationHeader,
@@ -136,6 +152,7 @@ const secondaryReadHeaders: Partial<Record<ExchangeName, string>> = {
   bybitspot: 'X-BAPI-API-KEY',
   bybitdemo: 'X-BAPI-API-KEY',
   hyrotrader: 'X-BAPI-API-KEY',
+  paper: 'X-BAPI-API-KEY',
   okx: 'OK-ACCESS-KEY',
   okxeu: 'OK-ACCESS-KEY',
   okxdemo: 'OK-ACCESS-KEY',
@@ -194,10 +211,10 @@ export const assertEngineAccountRouting = (options: ExchangeOptions, exchange?: 
   )
     return;
   if (!exchange || (!secondaryReadHeaders[exchange] && exchange !== 'cryptocom')) {
-    throw new Error('Rust engine secondary signing keys are unsupported for this venue');
+    throw new Error('Extra read-only API keys aren’t supported for this exchange');
   }
   if (!options.secondary_key || !options.secondary_secret) {
-    throw new Error('Rust engine secondary signing keys require a nonempty key and secret');
+    throw new Error('The extra API credentials need both a key and secret');
   }
   if (
     [
@@ -215,7 +232,7 @@ export const assertEngineAccountRouting = (options: ExchangeOptions, exchange?: 
     ].includes(exchange) &&
     !(options.secondary_passphrase ?? options.passphrase)
   ) {
-    throw new Error('Rust engine secondary signing keys require a passphrase');
+    throw new Error('The extra API credentials need a passphrase');
   }
 };
 
@@ -313,7 +330,7 @@ export const resolveEngineRoutingPlan = (
     throw new Error('Custom transports must supply their own native host routing plan');
   }
   const { routing, restRouting } = resolved(exchange, options, provider);
-  const publicCorsProxy = ['asterdex', 'txflow'].includes(exchange) ? provider.publicCorsProxy() : undefined;
+  const publicCorsProxy = ['asterdex', 'derive', 'txflow'].includes(exchange) ? provider.publicCorsProxy() : undefined;
   const http = (credentialIntent: CredentialIntent): EngineHttpRoute => {
     const route = restRoute(
       provider,
@@ -487,9 +504,20 @@ const untilAborted = <T>(promise: Promise<T>, signal: AbortSignal): Promise<T> =
     );
   });
 
-/** Reports a relay or proxy-authorization failure once per streak; an accepted response ends it. */
+/** Reports HTTP preparation, relay or proxy-authorization failure once per streak; an accepted response ends it. */
+/** A public read's tunnel readiness ran out before anything was sent; it re-prepares on the proxy. */
+class TunnelReadinessReroute extends Error {
+  constructor(
+    readonly readiness: TradeTunnelReadinessError,
+    readonly route: RestTransport,
+  ) {
+    super(readiness.message);
+    this.name = 'TunnelReadinessReroute';
+  }
+}
+
 interface ProxyAuthorizationNotice {
-  failed(message: string): void;
+  failed(message: string, source?: 'catalogue_coordination'): void;
   accepted(): void;
 }
 
@@ -530,8 +558,48 @@ export interface TunnelProxyFallbackNotice {
   skipped?: 'no_proxy_route' | 'proxy_not_allowlisted';
 }
 
+/** Fetch rejects only with a TypeError for a network failure: CORS, DNS, a blocked region or an extension. */
+const PROXY_TOKEN_PROBE_MS = 1_000;
+// A signed-out outage episode ends only after the public proxy has gone this long without a failure.
+const PUBLIC_PROXY_QUIET_MS = 60_000;
+
+const isFetchNetworkFailure = (error: unknown): boolean => error instanceof TypeError;
+
+const directUnreachable = (exchange: ExchangeName, proxy: boolean) =>
+  proxy
+    ? `[${exchange}] The venue could not be reached directly or through the Tealstreet proxy (network error on both routes); public data keeps retrying with backoff`
+    : `[${exchange}] The venue could not be reached directly (network error) and this account has no proxy route to fall back to; public data keeps retrying with backoff`;
+
 const relayFailed = (exchange: ExchangeName, error: Error) =>
   `[${exchange}] The connection to the Tealstreet relay failed (${stripDiagnosticUrlQueries(error.message)}); this account's requests through it fail and keep retrying until it reconnects`;
+
+/**
+ * A relay request with no answer raises the outage notice, unless it expired only because the
+ * page was frozen (a sleeping laptop, TEALSTREET-NEXT-E48; a hidden tab whose dial never opened,
+ * E46; a token wait that outlived a freeze, E3J): the relay never had a chance to answer. The request still fails, and the next one reports
+ * a relay that is really down.
+ */
+const reportRelayFailure = (exchange: ExchangeName, error: unknown, notice: ProxyAuthorizationNotice | undefined) => {
+  const failure = error instanceof Error ? error : new Error(String(error));
+  const frozenMs = frozenExpiryMs(failure);
+  if (frozenMs !== undefined) {
+    diagnosticConsole.warn(
+      `[${exchange}] A relay request expired while the page was frozen for ${Math.round(frozenMs / 1000)} s; not a relay outage`,
+    );
+    return;
+  }
+  notice?.failed(relayFailed(exchange, failure));
+};
+
+const isProxyTokenUnavailable = (error: unknown): boolean =>
+  (error as { name?: unknown })?.name === 'ProxyTokenUnavailableError';
+
+/** The relay's own token wait carries the same lateness facts as its timeouts (TEALSTREET-NEXT-E3J). */
+const frozenExpiryMs = (error: unknown): number | undefined => {
+  if (!(error instanceof TradeTunnelTimeoutError) && !isProxyTokenUnavailable(error)) return undefined;
+  const frozenMs = (error as { frozenMs?: unknown }).frozenMs;
+  return typeof frozenMs === 'number' ? frozenMs : undefined;
+};
 
 const httpTransport = (
   exchange: ExchangeName,
@@ -547,6 +615,7 @@ const httpTransport = (
   onHttpTiming?: (event: EngineEvent) => void,
 ): {
   mode: 'direct' | 'how';
+  backgroundReadAdmission: NonNullable<Transport['backgroundReadAdmission']>;
   invalidateCatalogue(): void;
   connectionDiagnostic(): ConnectionCloseDiagnostic | undefined;
   hiddenTimerLateness(): TimerLatenessBucket;
@@ -566,7 +635,9 @@ const httpTransport = (
     : undefined;
   let disposed = false;
   const infoBudget =
-    exchange === 'hyperliquid' || exchange === 'hyperliquidspot' ? new HyperliquidInfoBudget() : undefined;
+    exchange === 'hyperliquid' || exchange === 'hyperliquidspot'
+      ? new HyperliquidInfoBudget(undefined, infoFacts?.budgetOwner, infoFacts?.budgetEngine)
+      : undefined;
   const timing =
     infoBudget && onHttpTiming
       ? new HttpTiming(
@@ -604,10 +675,65 @@ const httpTransport = (
     }
     return skipped ? undefined : route;
   };
+  // A direct account's browser that cannot fetch the venue (TS-#3827's REST counterpart):
+  // unsigned public GETs take the HTTP proxy for this transport's lifetime, so the engine's
+  // own backoff retries there instead of re-failing direct until startup times out. Signed
+  // requests keep the route the user chose; their egress IP may be what the key vouches for.
+  let directFailed = false;
+  // The two proxies fail separately: a network failure on the public proxy hands the
+  // next read to the exchange proxy, and any failure there hands it back. Only an account
+  // holding a proxy token is handed over; without one the exchange proxy waits 15 s and fails (EH5).
+  // The token is looked up once per public-proxy failure; a public-proxy answer ends the streak.
+  let publicProxyFailed = false;
+  // Counts public-proxy answers, so a failure settled after a later answer does not end it.
+  let publicProxyAnswers = 0;
+  // Engine-clock time of the last public-proxy failure; the notice episode ends after a quiet window.
+  let publicProxyFailedAt = -Infinity;
+  let exchangeProxyToken = false;
+  // Probes commit monotonically: a settled answer writes the token unless a newer probe's
+  // answer already has, so an overtaken probe still commits when nothing newer has answered.
+  let proxyTokenProbes = 0;
+  let committedProxyTokenProbe = 0;
+  let directProxyRouting: ResolvedRouting | undefined;
+  const directFailoverEligible = (request: Request, intent?: CredentialIntent): boolean =>
+    !adapter && publicPrefix === undefined && intent === 'public' && isGet(request.method);
+  const exchangeProxyRoute = (request: Request, intent?: CredentialIntent): RestTransport | undefined => {
+    directProxyRouting ??= resolved(exchange, proxyOptions, provider).restRouting;
+    const route = restRoute(provider, exchange, proxyOptions, directProxyRouting, request, transport.serverHeaders, intent);
+    return route.proxied && proxyFleetForwards(request.url) ? route : undefined;
+  };
+  const directProxyRoute = (request: Request, intent?: CredentialIntent): RestTransport | undefined => {
+    if (!directFailed || !directFailoverEligible(request, intent)) return undefined;
+    // The public proxy needs no proxy token, which a signed-out visitor cannot get (EH5),
+    // and keeps public weight off the trading fleet's IPs; other hosts keep the exchange proxy.
+    const publicProxy = provider.publicCorsProxy();
+    // Binance public reads bypass account routing, so the exchange proxy never carries them (EM9/EPW).
+    const binancePublic =
+      isPublicBinanceRead(exchange, request, intent) && PUBLIC_CORS_HOSTS.includes(new URL(request.url).host);
+    if (!publicProxy || !(binancePublic || readsViaPublicProxy(exchange, request.url)))
+      return exchangeProxyRoute(request, intent);
+    return (
+      (publicProxyFailed && exchangeProxyToken ? exchangeProxyRoute(request, intent) : undefined) ?? {
+        baseURL: `${publicProxy}/${request.url}`,
+        proxied: false,
+      }
+    );
+  };
   // Multi-tenant hosts bind proxy tokens to the account's async context. Engine
   // requests start from timers, sockets and shared public feeds, so keep the
   // provider of the context that created this account's transport.
   const proxyTokenProvider = captureProxyTokenProvider();
+  // One lookup, not the 15 s authorization wait: a signed-out visitor has no token to wait for.
+  const hasProxyToken = async (): Promise<boolean> => {
+    const lookup = withProxyTokenProvider(proxyTokenProvider, bindProxyTokenLookup);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const token = await Promise.race([
+      lookup().catch(() => ''),
+      new Promise<string>((resolve) => (timer = setTimeout(() => resolve(''), PROXY_TOKEN_PROBE_MS))),
+    ]);
+    clearTimeout(timer);
+    return Boolean(token);
+  };
   // The edge's 401 is our authorization, not the venue's verdict on the key: the
   // engine would classify it as a refused key, so it fails as a transport error
   // (retried by the venue's read policy) after asking for a fresh token.
@@ -624,17 +750,61 @@ const httpTransport = (
     proxyAuthorization?.failed(message);
     throw new Error(message);
   };
-  /** `rerouted` re-prepares an abandoned tunnel preparation on the proxy, within its original deadline. */
-  type Reroute = { abandon?: AbortSignal; rerouted?: { startedAt: number } };
+  /**
+   * `rerouted` re-prepares an abandoned tunnel preparation on the proxy, within its original deadline.
+   * `onReadiness` lets a tunnel preparation whose readiness cap ran out ask for that re-preparation,
+   * which then takes the fleet route validated at that moment rather than resolving another.
+   */
+  type Reroute = {
+    abandon?: AbortSignal;
+    rerouted?: { startedAt: number; route?: RestTransport };
+    onReadiness?: boolean;
+  };
   const prepare = async (request: Request, intent?: CredentialIntent, reroute: Reroute = {}): Promise<PreparedHttp> => {
     if (disposed) throw new Error('Engine transport disposed');
+    const note = (stage: HttpPreparationStage, route?: 'direct' | 'proxy' | 'tunnel') => {
+      try { request.onPreparationStage?.(stage, route); }
+      catch { /* Diagnostics cannot change preparation or admission. */ }
+    };
+    note('route_resolve');
     let proxyRoute: RestTransport | undefined;
     try {
-      proxyRoute = tunnelProxyRoute(request, intent, reroute.rerouted !== undefined);
+      proxyRoute = reroute.rerouted?.route ?? tunnelProxyRoute(request, intent, reroute.rerouted !== undefined);
     } catch {
       proxyRoute = undefined;
     }
     const tunnelAdapter = proxyRoute ? undefined : adapter;
+    // A read the tunnel never readied may leave only for the trading fleet's own proxy endpoint:
+    // never direct (Binance Futures public reads) or the public CORS proxy (Binance Spot's).
+    const fleetProxyRoute = (): RestTransport | undefined => {
+      if (!isGet(request.method) || requestClass(request.method, request.url, request.requestClass) === 'orderWrite')
+        return undefined;
+      try {
+        // Binance public reads otherwise resolve direct (Futures) or to the public CORS proxy (Spot);
+        // ask for the fleet route the account's own reads take, the tunnel's egress too (TEAL-982).
+        const fleetIntent =
+          intent === 'public' && ['binance', 'binancepm', 'binanceinverse', 'binancespot'].includes(exchange)
+            ? 'primary'
+            : intent;
+        const route = tunnelProxyRoute(request, fleetIntent, true);
+        const fleet = proxyRouting?.restProxyHost;
+        return route?.proxied &&
+          fleet &&
+          fleet !== provider.publicCorsProxy() &&
+          route.baseURL === `${fleet}/${request.url}` &&
+          proxyFleetForwards(request.url)
+          ? route
+          : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    let failoverRoute: RestTransport | undefined;
+    try {
+      failoverRoute = proxyRoute ? undefined : directProxyRoute(request, intent);
+    } catch {
+      failoverRoute = undefined;
+    }
     const controller = new AbortController();
     pending.add(controller);
     const signal = AbortSignal.any(
@@ -655,6 +825,9 @@ const httpTransport = (
     let preparation: Preparation | undefined;
     let infoRead: ReturnType<HyperliquidStartupFacts['begin']> | undefined;
     let catalogueRead: CatalogueRead | undefined;
+    let preparationSource: 'catalogue_coordination' | undefined;
+    // How far past the request deadline the failed catalogue wait ended; a freeze shows as minutes.
+    let catalogueLateMs = 0;
     let physicalRequest = false;
     const settleDeadline = (deadlineFired = false) => {
       if (
@@ -708,7 +881,7 @@ const httpTransport = (
     signal.addEventListener('abort', onAbort, { once: true });
     const cancel = () => {
       settleDeadline();
-      controller.abort();
+      controller.abort(ENGINE_CANCEL_REASON());
       releaseResources();
       cleanup();
     };
@@ -725,7 +898,7 @@ const httpTransport = (
         return result;
       } catch (error) {
         cancel();
-        if (error instanceof TradeTunnelTimeoutError) proxyAuthorization?.failed(relayFailed(exchange, error));
+        if (error instanceof TradeTunnelTimeoutError) reportRelayFailure(exchange, error, proxyAuthorization);
         if (intent !== undefined && error instanceof TradeTunnelTimeoutError)
           throw timeoutError();
         throw error;
@@ -767,11 +940,25 @@ const httpTransport = (
       const route =
         publicPrefix === undefined
           ? (proxyRoute ??
+            failoverRoute ??
             restRoute(provider, exchange, restOptions, restRouting, request, transport.serverHeaders, intent))
           : { baseURL: publicPrefix ? `${publicPrefix}/${request.url}` : request.url, proxied: false };
       if (infoFacts && request.method === 'POST' && original.pathname === '/info')
         infoRead = infoFacts.begin(tunnelAdapter ? 'how' : route.proxied ? 'proxy' : 'direct', deadlineMs);
+      const routeKind = tunnelAdapter ? 'tunnel' : route.proxied ? 'proxy' : 'direct';
+      note('route_resolve', routeKind);
       const target = route.baseURL ?? request.url;
+      const budgetKey = infoBudget
+        ? hyperliquidInfoBudgetKey(
+            original.origin,
+            tunnelAdapter
+              ? tunnelEgressUrl(routing.howEgress)
+              : target === request.url
+                ? undefined
+                : target.slice(0, -request.url.length),
+            Boolean(tunnelAdapter),
+          )
+        : original.origin;
       const publicProxy = provider.publicCorsProxy();
       const payloadSigned = payloadSignedViaPublicProxy(exchange, options);
       const testnet = options.testnet;
@@ -803,11 +990,14 @@ const httpTransport = (
       };
       aliasHeaders(config.headers, aliases);
       const before = AxiosHeaders.from(config.headers.toJSON());
-      if (route.proxied && route.authorize)
+      if (route.proxied && route.authorize) {
+        note('proxy_token');
         await untilAborted(
           withProxyTokenProvider(proxyTokenProvider, () => route.authorize!(config)),
           signal,
         );
+        note('route_resolve');
+      }
       signal.throwIfAborted();
       if (remaining() <= 0) throw timeoutError();
       if (
@@ -849,6 +1039,7 @@ const httpTransport = (
         return untilAborted(promise, signal);
       };
       if (infoBudget) {
+        note('catalogue_wait');
         catalogueRead = await untilAborted(
           sharedHyperliquidCatalogue.prepare({ ...request, intent }, signal, started + deadlineMs),
           signal,
@@ -865,23 +1056,31 @@ const httpTransport = (
           !routeEndpoint ||
           !(routeEndpoint.username || routeEndpoint.password || routeEndpoint.search || routeEndpoint.hash)
         ) {
-          catalogueRead = await untilAborted(
-            sharedBinanceCatalogue.prepare(
-              { ...request, intent },
+          try {
+            note('catalogue_wait');
+            catalogueRead = await untilAborted(
+              sharedBinanceCatalogue.prepare(
+                { ...request, intent },
+                signal,
+                started + deadlineMs,
+                {
+                  network: options.testnet ? 'testnet' : 'mainnet',
+                  route: tunnelAdapter
+                    ? `how:${routing.howEgress}:${routeEndpoint!.href}`
+                    : routeEndpoint
+                      ? `proxy:${routeEndpoint.href}`
+                      : 'direct',
+                },
+                () => !disposed,
+              ),
               signal,
-              started + deadlineMs,
-              {
-                network: options.testnet ? 'testnet' : 'mainnet',
-                route: tunnelAdapter
-                  ? `how:${routing.howEgress}:${routeEndpoint!.href}`
-                  : routeEndpoint
-                    ? `proxy:${routeEndpoint.href}`
-                    : 'direct',
-              },
-              () => !disposed,
-            ),
-            signal,
-          );
+            );
+          } catch (error) {
+            // Attribute the failed await, never a field supplied by the error.
+            preparationSource = 'catalogue_coordination';
+            catalogueLateMs = Date.now() - (started + deadlineMs);
+            throw error;
+          }
         }
       }
       const cached = catalogueRead?.cached;
@@ -894,6 +1093,7 @@ const httpTransport = (
       if (cached) {
         prepared = { kind: 'cached', response: cached };
       } else if (tunnelAdapter) {
+        note('tunnel');
         const candidate: unknown = Reflect.get(tunnelAdapter, intent === undefined ? 'prepareLegacy' : 'prepare');
         const prepareTunnel = isTunnelPreparation(candidate) ? candidate : undefined;
         prepared = {
@@ -907,6 +1107,7 @@ const httpTransport = (
         };
         if (!prepareTunnel && intent !== undefined) throw new HttpPreparationError('unsupported');
       } else {
+        note('transport_prepare');
         const prepareDirect = transport.prepareHttp;
         if (intent !== undefined && !prepareDirect) throw new HttpPreparationError('unsupported');
         prepared = {
@@ -940,10 +1141,12 @@ const httpTransport = (
         const budget = infoBudget;
         const read = infoRead;
         if (!read) throw new HttpPreparationError('invalid');
+        note('budget_wait');
         const generation = await untilAborted(
-          read.wait(() => budget.wait(original.origin, request.body, started + deadlineMs, signal, request.readClass)),
+          read.wait(() => budget.wait(budgetKey, request.body, started + deadlineMs, signal, request.readClass)),
           signal,
         );
+        note('transport_prepare');
         pendingAdmission = { budget, read, generation };
       }
       const admission = pendingAdmission;
@@ -1012,6 +1215,7 @@ const httpTransport = (
             if (intent === undefined && packet.url !== preparedUrl) throw new HttpPreparationError('invalid');
           });
           const finalConfig = { ...config, url, headers, data: packet.body, timeout: remaining(), signal };
+          let httpHandedOffAt: number | undefined;
           const network: Request = {
             ...packet,
             ...(intent === undefined ? {} : { route: 'direct' as const }),
@@ -1019,10 +1223,13 @@ const httpTransport = (
             headers: wireHeaders(headers),
             timeoutMs: remaining(),
             signal,
+            ...(admission ? { onHttpHandoff: () => { httpHandedOffAt = Date.now(); } } : {}),
           };
           if (intent === undefined) delete network.timeoutMs;
           let send: () => Promise<HttpResponse>;
           let ready: () => boolean;
+          let wasHandedOff = () => httpHandedOffAt !== undefined;
+          let handedOffAt = () => httpHandedOffAt;
           if (prepared.kind === 'cached') {
             ready = cacheFresh;
             send = () => {
@@ -1031,6 +1238,8 @@ const httpTransport = (
             };
           } else if (prepared.kind === 'tunnel') {
             const inner = beforeRelease(() => validateBound(prepared.resource?.bind(finalConfig)));
+            wasHandedOff = () => inner?.wasHandedOff?.() === true;
+            handedOffAt = () => inner?.handedOffAt?.();
             ready = inner ? () => inner.ready() : () => true;
             send = () => {
               const response = inner
@@ -1060,16 +1269,18 @@ const httpTransport = (
               if (sent || admitting) throw new HttpPreparationError('invalid');
             });
             admitting = true;
+            note('budget_wait');
             try {
               const result = await untilAborted(
                 admission.read.wait(() =>
                   admission.budget.admitDispatch(
-                    original.origin,
+                    budgetKey,
                     admission.generation,
                     started + deadlineMs,
                     signal,
                     () => {
                       active();
+                      note('transport_prepare');
                       admitted = true;
                       try {
                         return { value: handoff() };
@@ -1078,6 +1289,8 @@ const httpTransport = (
                       }
                     },
                     () => sent,
+                    () => wasHandedOff(),
+                    () => handedOffAt(),
                   ),
                 ),
                 signal,
@@ -1150,26 +1363,88 @@ const httpTransport = (
                         if (!signal.aborted) warnHyperliquidInfoBudgetUnavailable();
                       };
                       const recorded = Promise.resolve()
-                        .then(() => infoBudget.response(original.origin, value.status, value.headers ?? ''))
+                        .then(() => infoBudget.response(budgetKey, value.status, value.headers ?? ''))
                         .catch(reportFailure);
                       // Only a 429 must publish its pause before Rust can enqueue its retry.
                       if (value.status === 429) await untilAborted(recorded, signal).catch(reportFailure);
                     }
                     return catalogueRead && !cached ? untilAborted(catalogueRead.complete(value), signal) : value;
                   })
-                  .then((value) => wrap(observeBybitPublicRateLimit(packet, value, onBybitPublicRateLimit)))
+                  .then((value) => {
+                    if (failoverRoute && !failoverRoute.proxied && directFailoverEligible(request, intent)) {
+                      publicProxyFailed = false;
+                      publicProxyAnswers += 1;
+                      // A signed-out visitor never gets a proxied answer, so this ends their notice episode.
+                      if (transport.now() - publicProxyFailedAt >= PUBLIC_PROXY_QUIET_MS) proxyAuthorization?.accepted();
+                    }
+                    return wrap(observeBybitPublicRateLimit(packet, value, onBybitPublicRateLimit));
+                  })
                   .catch((error) => {
                     const report = (): never => {
+                      const calledOff = disposed || request.signal?.aborted || packet.signal?.aborted;
                       // No answer through the relay, and nobody called it off: the relay is down.
-                      if (tunnelAdapter && !disposed && !request.signal?.aborted && !packet.signal?.aborted)
-                        proxyAuthorization?.failed(
-                          relayFailed(exchange, error instanceof Error ? error : new Error(String(error))),
-                        );
+                      if (tunnelAdapter && !calledOff) reportRelayFailure(exchange, error, proxyAuthorization);
+                      if (!calledOff && failoverRoute && directFailoverEligible(request, intent)) {
+                        if (failoverRoute.proxied) publicProxyFailed = false;
+                        else if (isFetchNetworkFailure(error) && publicProxyAnswers === answersAtFailure)
+                          publicProxyFailed = true;
+                      }
+                      if (!calledOff && isFetchNetworkFailure(error) && directFailoverEligible(request, intent)) {
+                        if (failoverRoute) {
+                          let exchangeProxyNext = false;
+                          try {
+                            exchangeProxyNext =
+                              !failoverRoute.proxied && exchangeProxyToken && Boolean(exchangeProxyRoute(request, intent));
+                          } catch {
+                            exchangeProxyNext = false;
+                          }
+                          const answeredSince = !failoverRoute.proxied && publicProxyAnswers !== answersAtFailure;
+                          if (!exchangeProxyNext && !answeredSince) proxyAuthorization?.failed(directUnreachable(exchange, true));
+                        } else if (!route.proxied && target === request.url && !directFailed) {
+                          directFailed = true;
+                          try {
+                            if (!directProxyRoute(request, intent))
+                              proxyAuthorization?.failed(directUnreachable(exchange, false));
+                          } catch {
+                            proxyAuthorization?.failed(directUnreachable(exchange, false));
+                          }
+                        }
+                      }
                       cancel();
                       throw error;
                     };
+                    const answersAtFailure = publicProxyAnswers;
                     const failed = catalogueRead?.failed?.();
-                    return failed ? untilAborted(failed, signal).then(report, report) : report();
+                    const calledOff = disposed || request.signal?.aborted || packet.signal?.aborted;
+                    const publicProxyDown =
+                      !calledOff &&
+                      failoverRoute !== undefined &&
+                      !failoverRoute.proxied &&
+                      isFetchNetworkFailure(error) &&
+                      directFailoverEligible(request, intent);
+                    // Any public-proxy failure keeps the notice episode open and restarts its quiet window;
+                    // one 60 s or more after the previous failure starts a new episode.
+                    if (publicProxyDown) {
+                      if (transport.now() - publicProxyFailedAt >= PUBLIC_PROXY_QUIET_MS) proxyAuthorization?.accepted();
+                      publicProxyFailedAt = Math.max(publicProxyFailedAt, transport.now());
+                    }
+                    const waits: Promise<unknown>[] = [];
+                    if (failed) waits.push(untilAborted(failed, signal));
+                    // The token decides the next read's route and whether this failure is the last one.
+                    // A cancelled read stops waiting for it, and its late answer changes nothing.
+                    if (publicProxyDown) {
+                      const probe = ++proxyTokenProbes;
+                      // Until a probe answers, no read moves on the token this failure is re-checking.
+                      exchangeProxyToken = false;
+                      waits.push(
+                        untilAborted(hasProxyToken(), signal).then((token) => {
+                          if (probe <= committedProxyTokenProbe || signal.aborted) return;
+                          committedProxyTokenProbe = probe;
+                          exchangeProxyToken = token;
+                        }),
+                      );
+                    }
+                    return waits.length ? Promise.allSettled(waits).then(report) : report();
                   });
               } catch (error) {
                 cancel();
@@ -1182,24 +1457,60 @@ const httpTransport = (
       };
     } catch (error) {
       cancel();
-      if ((error as { name?: unknown })?.name === 'ProxyTokenUnavailableError') {
+      // A token that vanished after the hand-over sends the next read back to the public proxy;
+      // a read called off before it was sent says nothing about the route.
+      if (failoverRoute?.proxied && !disposed && !request.signal?.aborted && !reroute.abandon?.aborted)
+        publicProxyFailed = false;
+      // A frozen page's expiry is left to the relay report below, which logs it as a warning.
+      if (isProxyTokenUnavailable(error) && frozenExpiryMs(error) === undefined) {
         const reason = (error as Error).message;
+        // The provider's own wait already names it; the relay's token wait does not.
+        const proxyKeyFailure = reason.includes('/api/proxykey') ? undefined : lastProxyKeyFailure();
         proxyAuthorization?.failed(
-          reason.includes(PROXY_AUTHORIZATION_MISSING)
-            ? reason
-            : `[${exchange}] ${PROXY_AUTHORIZATION_MISSING}: ${reason}`,
+          `${
+            reason.includes(PROXY_AUTHORIZATION_MISSING)
+              ? reason
+              : `[${exchange}] ${PROXY_AUTHORIZATION_MISSING}: ${reason}`
+          }${proxyKeyFailure ? ` (${proxyKeyFailure})` : ''}`,
         );
       }
-      // The relay never prepared it, and nobody called it off: the relay is down.
-      if (tunnelAdapter && (preparation?.kind === 'cached' || !preparation?.resource) && !disposed && !request.signal?.aborted && !reroute.abandon?.aborted)
-        proxyAuthorization?.failed(relayFailed(exchange, error instanceof Error ? error : new Error(String(error))));
+      // Catalogue coordination may refuse locally before the selected relay is asked to prepare.
+      if (
+        tunnelAdapter &&
+        (preparation?.kind === 'cached' || !preparation?.resource) &&
+        !disposed &&
+        !request.signal?.aborted &&
+        !reroute.abandon?.aborted
+      ) {
+        // A wait whose deadline passed while the page was frozen never had a chance (TEALSTREET-NEXT-E5G).
+        if (preparationSource === 'catalogue_coordination' && catalogueLateMs >= FROZEN_EXPIRY_MS)
+          diagnosticConsole.warn(
+            `[${exchange}] A catalogue read expired while the page was frozen for ${Math.round(catalogueLateMs / 1000)} s; not a coordination failure`,
+          );
+        else if (preparationSource === 'catalogue_coordination')
+          proxyAuthorization?.failed(
+            `[${exchange}] Local catalogue coordination failed; the public catalogue request was not sent`,
+            'catalogue_coordination',
+          );
+        else {
+          const readiness = error instanceof TradeTunnelReadinessError ? error : undefined;
+          const fleetRoute = reroute.onReadiness && readiness && remaining() > 0 ? fleetProxyRoute() : undefined;
+          if (readiness && fleetRoute) {
+            diagnosticConsole.warn(`[${exchange}] ${readiness.message}; the public read moves to the HTTP proxy`);
+            throw new TunnelReadinessReroute(readiness, fleetRoute);
+          }
+          reportRelayFailure(exchange, error, proxyAuthorization);
+        }
+      }
       if (intent !== undefined && error instanceof TradeTunnelTimeoutError) throw timeoutError();
       throw error;
     }
   };
   // An unsigned public read has nothing an egress IP vouches for, so once the tunnel is
   // visibly failing it takes the HTTP proxy: at once, or by abandoning a tunnel
-  // preparation still in readiness. Nothing has been sent before a preparation resolves.
+  // preparation still in readiness. A tunnel that never fails a handshake but is still not
+  // ready at the readiness cap (TEAL-819) sends the read there too, within its deadline.
+  // Nothing has been sent before a preparation resolves.
   // Not async: off the tunnel path the preparation resolves exactly as an
   // unwrapped prepare, so the engine's dispatch order stays its own.
   const preparePublic = (request: Request): Promise<PreparedHttp> => {
@@ -1207,22 +1518,38 @@ const httpTransport = (
     const startedAt = Date.now();
     if (tunnelFailing()) return prepare(request, 'public', { rerouted: { startedAt } });
     const abandon = new AbortController();
-    const stop = onTunnelFailing(() => abandon.abort());
-    return prepare(request, 'public', { abandon: abandon.signal }).then(
+    const stop = onTunnelFailing(() => abandon.abort(ENGINE_CANCEL_REASON()));
+    return prepare(request, 'public', { abandon: abandon.signal, onReadiness: true }).then(
       (prepared) => {
         stop();
         return prepared;
       },
       (error) => {
         stop();
-        if (!abandon.signal.aborted || disposed || request.signal?.aborted) throw error;
-        return prepare(request, 'public', { rerouted: { startedAt } });
+        const fleetRoute = error instanceof TunnelReadinessReroute ? error.route : undefined;
+        if ((!abandon.signal.aborted && !fleetRoute) || disposed || request.signal?.aborted) throw error;
+        return prepare(request, 'public', { rerouted: { startedAt, route: fleetRoute } });
       },
     );
   };
   const request: Transport['request'] = async (request) => (await prepare(request)).bind(request).dispatch();
   return {
     mode: adapter ? 'how' : 'direct',
+    backgroundReadAdmission: async (url, weight, core, signal) => {
+      if (!infoBudget) throw new HttpPreparationError('unsupported');
+      const request = { url, method: 'POST', headers: {}, body: undefined };
+      const route =
+        publicPrefix === undefined
+          ? restRoute(provider, exchange, restOptions, restRouting, request, transport.serverHeaders, 'public')
+          : { baseURL: publicPrefix ? `${publicPrefix}/${url}` : url, proxied: false };
+      const target = route.baseURL ?? url;
+      const key = hyperliquidInfoBudgetKey(
+        new URL(url).origin,
+        adapter ? tunnelEgressUrl(routing.howEgress) : target === url ? undefined : target.slice(0, -url.length),
+        Boolean(adapter),
+      );
+      return infoBudget.backgroundIssuance(key, weight, core, signal);
+    },
     invalidateCatalogue: () => {
       for (const origin of catalogueOrigins) void sharedHyperliquidCatalogue.invalidateOrigin(origin);
     },
@@ -1253,15 +1580,20 @@ export const createEngineTransport = (
   options: ExchangeOptions,
   transport: Transport,
   credentials?: { hasSecondary: boolean },
-  onProxyAuthorizationFailure?: (message: string) => void,
+  onProxyAuthorizationFailure?: (message: string, source?: 'catalogue_coordination') => void,
   onTunnelProxyFallback?: (notice: TunnelProxyFallbackNotice) => void,
   onBybitPublicRateLimit?: (notice: BybitPublicRateLimitNotice) => void,
   onHttpTiming?: (event: EngineEvent) => void,
+  infoOwner: InfoBudgetOwner = options.workerMirror
+    ? 'page-frame-fed-writer'
+    : options.publicDataOnly
+      ? 'public-only'
+      : 'account-worker',
 ): EngineTransport => {
   options = withSecondaryReadKeyPolicy(options);
   assertEngineAccountRouting(options, exchange);
   const infoFacts =
-    exchange === 'hyperliquid' || exchange === 'hyperliquidspot' ? new HyperliquidStartupFacts() : undefined;
+    exchange === 'hyperliquid' || exchange === 'hyperliquidspot' ? new HyperliquidStartupFacts(infoOwner) : undefined;
   const provider = getTransport(options);
   const { routing, restRouting } = resolved(exchange, options, provider);
   const routes = {
@@ -1331,11 +1663,12 @@ export const createEngineTransport = (
   const fallbacks = new Map<string, WsDirectFallback>();
   let proxyAuthorizationFailing = false;
   const proxyAuthorization: ProxyAuthorizationNotice = {
-    failed: (message) => {
+    failed: (message, source) => {
       if (proxyAuthorizationFailing) return;
       proxyAuthorizationFailing = true;
       try {
-        onProxyAuthorizationFailure?.(message);
+        if (source) onProxyAuthorizationFailure?.(message, source);
+        else onProxyAuthorizationFailure?.(message);
       } catch {
         /* A reporting listener cannot fail the request. */
       }
@@ -1445,6 +1778,7 @@ export const createEngineTransport = (
       readHttp?.invalidateCatalogue();
       publicReadHttp?.invalidateCatalogue();
     },
+    ...(DIRECT_PUBLIC_READS.has(exchange) ? { backgroundReadAdmission: directHttp.backgroundReadAdmission } : {}),
     httpMode: http.mode,
     reconnectDiagnostics,
     engineOptions: {
@@ -1565,6 +1899,12 @@ export const createEngineTransport = (
       );
       diagnostic.dial(target);
       let locallyClosed = false;
+      let opened = false;
+      // Public only: that is where the 20 s ws.public_unavailable race lives, and the
+      // fallback is sticky, so a private socket keeps the two-strike rule.
+      const abandonIfUnopened = () => {
+        if (!opened && channel === 'public') fallback?.abandonedBeforeOpen();
+      };
       const recordClose = (code?: number) => {
         diagnostics[channel] = diagnostic.closed(
           locallyClosed ? 'local' : code === undefined || code === 1006 ? 'unknown' : 'remote',
@@ -1577,6 +1917,7 @@ export const createEngineTransport = (
           onMessage: receive,
           onBinary: receiveBinary,
           onOpen: () => {
+            opened = true;
             diagnostic.opened();
             handlers.onOpen();
           },
@@ -1589,6 +1930,7 @@ export const createEngineTransport = (
           send: (text) => native.send(text),
           close: () => {
             locallyClosed = true;
+            abandonIfUnopened();
             recordClose();
             native.close();
           },
@@ -1597,7 +1939,6 @@ export const createEngineTransport = (
       let socket: { send(text: string): void; close(): void } | undefined;
       let relayDiagnostics: ConnectionDiagnostics | undefined;
       let closed = false;
-      let opened = false;
       const pending: string[] = [];
       void import('@tealstreet/http-over-websocket/src/RelayWebSocket')
         .then(({ RelayWebSocket }) => {
@@ -1676,6 +2017,7 @@ export const createEngineTransport = (
         },
         close: () => {
           locallyClosed = true;
+          abandonIfUnopened();
           diagnostics[channel] = (relayDiagnostics ?? diagnostic).closed('local');
           closed = true;
           pending.length = 0;

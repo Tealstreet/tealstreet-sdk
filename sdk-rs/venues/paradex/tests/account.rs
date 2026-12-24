@@ -369,6 +369,31 @@ fn stream_closure_and_terminal_orders_fence_older_snapshots() {
         safe_cex_engine::model::OrderStatus::Canceled
     );
 }
+// AGT-83: the fill's own id is the fill identity; the order id is kept for attribution.
+#[test]
+fn fill_id_is_the_fill_identity_and_equal_partials_stay_distinct() {
+    let (mut h, socket) = loaded();
+    authenticate(&mut h, socket);
+    fills(&mut h);
+    for id in ["execution-1", "execution-2"] {
+        message(
+            &mut h,
+            socket,
+            &format!(
+                r#"{{"jsonrpc":"2.0","method":"subscription","params":{{"channel":"fills.ALL","data":{{"id":"{id}","order_id":"123","market":"BTC-USD-PERP","side":"BUY","price":"99","size":"0.5"}}}}}}"#
+            ),
+        );
+    }
+    let identities: Vec<_> = wire::fills(h.e.take_frame(h.now).unwrap())
+        .unwrap()
+        .into_iter()
+        .map(|fill| (fill.id, fill.order_id, fill.amount))
+        .collect();
+    assert_eq!(
+        identities,
+        ["execution-1", "execution-2"].map(|id| (Some(id.to_owned()), "123".to_owned(), 0.5))
+    );
+}
 #[test]
 fn fills_are_deduplicated_by_execution_identity_across_reconnects() {
     let (mut h, socket) = loaded();
@@ -1651,6 +1676,29 @@ fn the_user_s_own_cancel_is_not_logged_as_a_rejection() {
 }
 
 #[test]
+fn a_post_only_cancel_keeps_its_notice_and_ends_with_the_typed_reason() {
+    let (mut h, socket) = loaded();
+    authenticate(&mut h, socket);
+    h.now += 5_000.;
+    h.actions.clear();
+    let row = ORDER
+        .replace(
+            "\"instruction\":\"GTC\"",
+            "\"instruction\":\"POST_ONLY\",\"cancel_reason\":\"POST_ONLY_WOULD_CROSS\"",
+        )
+        .replace("\"status\":\"OPEN\"", "\"status\":\"CLOSED\"")
+        .replace("1700000000000", "1700000005000");
+    order_update(&mut h, socket, &row);
+    let expected = format!(
+        "Paradex order rejected: POST_ONLY_WOULD_CROSS: {}",
+        safe_cex_engine::error::POST_ONLY_REFUSED
+    );
+    assert!(h.actions.iter().any(|a| matches!(a,
+        Action::Notice(safe_cex_engine::Notice::Event(event))
+            if event.message == expected && event.fields.contains(&("causeCode", "POST_ONLY_WOULD_TAKE".into())))));
+}
+
+#[test]
 fn a_refused_key_fails_the_start_instead_of_waiting() {
     let (mut h, _) = seed();
     let auth = h.take("/auth/");
@@ -1747,5 +1795,26 @@ fn a_refusal_ends_the_start_however_it_arrives() {
             )),
             "{status}"
         );
+    }
+}
+
+#[test]
+fn missing_json_or_truncated_binary_position_data_revokes_completeness() {
+    for binary_frame in [false, true] {
+        let (mut h, socket) = loaded();
+        authenticate(&mut h, socket);
+        assert!(h.e.store().positions_complete());
+        if binary_frame {
+            let mut truncated = packet(22, 154);
+            truncated.truncate(8);
+            binary(&mut h, socket, &truncated);
+        } else {
+            message(
+                &mut h,
+                socket,
+                r#"{"jsonrpc":"2.0","method":"subscription","params":{"channel":"positions"}}"#,
+            );
+        }
+        assert!(!h.e.store().positions_complete());
     }
 }

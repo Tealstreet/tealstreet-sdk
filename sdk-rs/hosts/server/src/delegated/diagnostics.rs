@@ -21,8 +21,8 @@ impl Handovers {
 }
 
 impl RefusalContext {
-    pub(crate) fn fields(&self, refusal: ProbeRefusal) -> Value {
-        json!({
+    pub(crate) fn fields(&self, refusal: &ProbeRefusal) -> Value {
+        let mut fields = json!({
             "event": "hosted.admission_refused",
             "attempt_id": self.attempt_id,
             "venue": self.venue,
@@ -31,19 +31,24 @@ impl RefusalContext {
             "transient": refusal.transient,
             "error_kind": refusal.error_kind.map(|kind| kind.as_str()),
             "venue_code": refusal.venue_code,
-        })
+        });
+        if let Some(conflict) = refusal.settings {
+            fields["kind"] = "settings-conflict".into();
+            fields["differing_fields"] = serde_json::json!(conflict.names());
+        }
+        fields
     }
 
     pub(crate) fn signing_mode_refused(&self, reason: crate::accounts::SigningModeRefusalReason) {
         let mut fields =
-            self.fields(ProbeRefusal::INVALID.at(super::probe::RefusalStage::SigningMode));
+            self.fields(&ProbeRefusal::INVALID.at(super::probe::RefusalStage::SigningMode));
         fields["kind"] = "signing-mode".into();
         fields["reason"] = serde_json::to_value(reason).expect("closed refusal reason");
         crate::state::Log::warn(&fields.to_string());
     }
 
     pub(crate) fn refused(&self, refusal: ProbeRefusal) {
-        let mut fields = self.fields(refusal);
+        let mut fields = self.fields(&refusal);
         if let Some(reason) = refusal.transition {
             fields["kind"] = "admission".into();
             fields["reason"] = reason.reason().into();
@@ -66,13 +71,17 @@ mod tests {
         let context =
             handovers.refusal_context("synthetic-account-secret", "synthetic-venue-secret");
         handovers.forget("synthetic-account-secret");
-        let fields = context.fields(ProbeRefusal {
+        let fields = context.fields(&ProbeRefusal {
             transient: false,
             unavailable: false,
             transition: None,
+            settings: None,
             stage: RefusalStage::PrivateRead,
             error_kind: Some(safe_cex_engine::ErrorKind::AuthPermission),
             venue_code: Some(10010),
+            venue_message: Some("synthetic-venue-message".into()),
+            released: false,
+            resident_limit: None,
         });
         assert_eq!(
             fields,
@@ -85,7 +94,7 @@ mod tests {
         assert!(!fields.to_string().contains("secret"));
         let unknown =
             handovers.refusal_context("synthetic-account-secret", "synthetic-venue-secret");
-        let fields = unknown.fields(ProbeRefusal::INVALID.at(RefusalStage::HandoverOpen));
+        let fields = unknown.fields(&ProbeRefusal::INVALID.at(RefusalStage::HandoverOpen));
         assert!(fields["attempt_id"].is_null());
         assert!(fields["venue"].is_null());
         assert!(fields["venue_code"].is_null());

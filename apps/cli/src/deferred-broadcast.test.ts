@@ -1,8 +1,6 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { afterAll, afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { join } from 'node:path';
-import { sessionFixture } from './deferred-test.fixture';
+import { removeTempConfigRoots, sessionFixture, tempConfigRoot } from './deferred-test.fixture';
 const observed = vi.hoisted((): { changes: Array<() => void> } => ({ changes: [] }));
 vi.mock('fs', async (original) => ({
   ...(await original<typeof import('fs')>()),
@@ -16,11 +14,12 @@ beforeEach(() => {
   vi.resetModules();
   vi.useFakeTimers();
   observed.changes.length = 0;
-  const root = mkdtempSync(join(tmpdir(), 'cli-owner-broadcast-'));
+  const root = tempConfigRoot('cli-owner-broadcast-');
   vi.stubEnv('TEALSTREET_CONFIG_DIR', root);
   vi.stubEnv('TEALSTREET_CONFIG_FILE', join(root, 'config.json'));
   vi.stubGlobal('Bun', { hash: (input: string) => input });
 });
+afterAll(removeTempConfigRoots);
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();

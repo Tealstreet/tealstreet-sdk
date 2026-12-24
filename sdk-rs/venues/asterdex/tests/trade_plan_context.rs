@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Managed custody of Aster's trade plans (RUST_ASTERDEX_REQUEST_CONTEXT.md,
 //! remaining funnel slice 3). Each independent case is its own test.
 mod support;
@@ -206,6 +207,8 @@ fn market() -> Market {
         is_spot: None,
         is_perpetual: Some(true),
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
         taker_fee: None,
         maker_fee: None,
     }
@@ -225,7 +228,10 @@ fn open(id: &str) -> Order {
         remaining: 1.0,
         reduce_only: false,
         close: None,
-        client_order_id: None,
+        // Aster rows always carry a clientOrderId (22 venue-generated characters).
+        // Without one, a cancel whose reply omits it can't rule out a bracket link
+        // and names possible legs (TEAL-181, Codex FINDINGS at b27ba96e).
+        client_order_id: Some(format!("plain{id}")),
         time_in_force: None,
         last_update: 0.0,
         trigger_type: None,
@@ -421,7 +427,88 @@ fn a_timestamp_rejection_resyncs_then_resends_each_write_method_once() {
 }
 
 #[test]
-fn v3_clock_recovery_resigns_code_and_standard_requests_then_preserves_unknown_on_loss() {
+fn v3_nonce_write_refusals_refresh_clock_without_resending() {
+    let secret = "04".repeat(32);
+    let options = Options {
+        key: Some(safe_cex_crypto::ethereum::private_key_address(&secret).unwrap()),
+        secret: Some(secret),
+        ..Options::v3_wallet()
+    };
+    for message in [
+        "Signature check failed",
+        "Nonce used",
+        "Your device time must match the actual time. If it’s incorrect, your action will fail",
+    ] {
+        for (command_of, method, path) in [
+            (place as fn() -> Command, Method::Post, "/order"),
+            (cancel as fn() -> Command, Method::Delete, "/order"),
+            (leverage as fn() -> Command, Method::Post, "/leverage"),
+        ] {
+            let mut engine = support::engine(options.clone());
+            engine.store_mut().set_markets(vec![market()]);
+            engine.store_mut().set_orders(vec![open("777")]);
+            let sent = command(&mut engine, command_of());
+            let first = write(&sent, method, path).clone();
+            let refusal = json!({"code":-1000,"msg":message}).to_string();
+            let failed = answer(&mut engine, &first, 400, &refusal);
+            assert!(failed.released.iter().any(|url| url.ends_with("/time")));
+            assert!(
+                failed
+                    .requests
+                    .iter()
+                    .all(|request| request.method == Method::Get)
+            );
+            let error = terminal(&failed).unwrap().unwrap_err();
+            assert_eq!(
+                error.outcome,
+                Some(if message == "Nonce used" {
+                    Outcome::Unknown
+                } else {
+                    Outcome::Rejected
+                })
+            );
+            if message != "Nonce used" {
+                assert_eq!(error.kind, Some(ErrorKind::Rejected));
+                assert!(error.message.contains("device clock"), "{error:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn v3_nonce_text_on_ambiguous_status_never_authorizes_a_resend() {
+    let secret = "05".repeat(32);
+    let options = Options {
+        key: Some(safe_cex_crypto::ethereum::private_key_address(&secret).unwrap()),
+        secret: Some(secret),
+        ..Options::v3_wallet()
+    };
+    for status in [429, 503] {
+        let mut engine = support::engine(options.clone());
+        engine.store_mut().set_markets(vec![market()]);
+        let sent = command(&mut engine, place());
+        let first = write(&sent, Method::Post, "/order").clone();
+        let failed = answer(
+            &mut engine,
+            &first,
+            status,
+            r#"{"code":-1000,"msg":"Signature check failed"}"#,
+        );
+        assert!(
+            failed
+                .requests
+                .iter()
+                .all(|request| request.method == Method::Get)
+        );
+        assert_eq!(
+            terminal(&failed).unwrap().unwrap_err().outcome,
+            Some(Outcome::Unknown)
+        );
+    }
+}
+
+#[test]
+fn v3_clock_recovery_resigns_each_method_then_preserves_unknown_on_loss() {
     for (command_of, method, path) in [
         (place as fn() -> Command, Method::Post, "/order"),
         (cancel as fn() -> Command, Method::Delete, "/order"),
@@ -437,12 +524,10 @@ fn v3_clock_recovery_resigns_code_and_standard_requests_then_preserves_unknown_o
         let second = write(&resent, method, path).clone();
         assert_ne!(query(&first.url, "nonce"), query(&second.url, "nonce"));
         assert_ne!(signature(&first.url), signature(&second.url));
-        if method == Method::Post && path == "/order" {
-            assert!(stamp(&first.url).is_none());
-            assert!(stamp(&second.url).is_none());
-        } else {
-            assert_ne!(stamp(&first.url), stamp(&second.url));
-        }
+        assert!(stamp(&first.url).is_none());
+        assert!(stamp(&second.url).is_none());
+        assert!(query(&first.url, "recvWindow").is_none());
+        assert!(query(&second.url, "recvWindow").is_none());
         let failed = lost(&mut engine, &second);
         assert_eq!(
             terminal(&failed).unwrap().unwrap_err().outcome,
@@ -570,6 +655,124 @@ fn a_transport_loss_after_release_is_unknown_and_never_resent() {
     assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
 }
 
+fn unknown_events(output: &Output) -> Vec<&safe_cex_engine::LogEvent> {
+    output
+        .actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown" => {
+                Some(event)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn unknown_hook_engine_decoded_and_refusal_are_exactly_once() {
+    for frame_fed in [false, true] {
+        for (status, body, count) in [
+            (408, "timeout", 1),
+            (429, "rate limited", 1),
+            (503, "upstream timeout", 1),
+            (400, r#"{"code":-1007,"msg":"execution timeout"}"#, 1),
+            (400, r#"{"code":-2010,"msg":"insufficient margin"}"#, 0),
+        ] {
+            let mut e = engine();
+            if frame_fed {
+                e.set_frame_fed().unwrap();
+            }
+            let sent = command(&mut e, place());
+            let request = write(&sent, Method::Post, "/order").clone();
+            let result = answer(&mut e, &request, status, body);
+            assert_eq!(
+                unknown_events(&result).len(),
+                count,
+                "status {status}, body {body}"
+            );
+            if count == 1 {
+                let event = unknown_events(&result)[0];
+                assert!(event.fields.iter().any(|(key, value)| *key == "request"
+                    && value.as_str() == Some(request.id.0.to_string().as_str())));
+            }
+            let late = answer(&mut e, &request, 200, r#"{"orderId":99}"#);
+            assert!(unknown_events(&late).is_empty());
+        }
+        let mut e = engine();
+        if frame_fed {
+            e.set_frame_fed().unwrap();
+        }
+        let sent = command(&mut e, place());
+        let request = write(&sent, Method::Post, "/order").clone();
+        let result = lost(&mut e, &request);
+        assert_eq!(unknown_events(&result).len(), 1);
+        assert!(
+            !unknown_events(&result)[0]
+                .fields
+                .iter()
+                .any(|(key, _)| *key == "status")
+        );
+    }
+}
+
+#[test]
+fn unknown_hook_streamed_envelopes_publish_once_in_both_feed_modes() {
+    for frame_fed in [false, true] {
+        for status in [408, 429, 503] {
+            let mut e = engine();
+            if frame_fed {
+                e.set_frame_fed().unwrap();
+            }
+            let sent = command(&mut e, place());
+            let request = write(&sent, Method::Post, "/order").clone();
+            let mut events = Vec::new();
+            for event in [
+                Event::HttpStart {
+                    request: request.id,
+                    status,
+                    headers: "",
+                },
+                Event::HttpChunk {
+                    request: request.id,
+                    data: b"body https://signed.invalid/order?signature=fixture-signature",
+                },
+                Event::HttpEnd {
+                    request: request.id,
+                },
+            ] {
+                e.handle(NOW, event);
+                let output = drain(&mut e, NOW);
+                events.extend(unknown_events(&output).into_iter().cloned());
+            }
+            assert_eq!(events.len(), 1, "frame_fed={frame_fed}, status={status}");
+            assert!(events[0].fields.iter().any(|(key, value)| *key == "request"
+                && value.as_str() == Some(request.id.0.to_string().as_str())));
+        }
+    }
+}
+
+#[test]
+fn unknown_hook_after_clock_resign_identifies_the_resend() {
+    for (status, body) in [(503, "timeout"), (400, r#"{"code":-1007,"msg":"timeout"}"#)] {
+        let mut e = engine();
+        let sent = command(&mut e, place());
+        let first = write(&sent, Method::Post, "/order").clone();
+        let resent = answer(&mut e, &first, 400, TIMESTAMP);
+        assert!(unknown_events(&resent).is_empty());
+        let second = write(&resent, Method::Post, "/order").clone();
+        assert_ne!(first.id, second.id);
+        let result = answer(&mut e, &second, status, body);
+        assert_eq!(unknown_events(&result).len(), 1);
+        assert!(
+            unknown_events(&result)[0]
+                .fields
+                .iter()
+                .any(|(key, value)| *key == "request"
+                    && value.as_str() == Some(second.id.0.to_string().as_str()))
+        );
+    }
+}
+
 #[test]
 fn a_cancel_batch_continues_after_a_failure_through_one_plan() {
     let mut e = engine();
@@ -593,7 +796,15 @@ fn a_cancel_batch_continues_after_a_failure_through_one_plan() {
 
 #[test]
 fn a_v3_stp_mode_read_is_a_managed_command_read() {
-    let mut e = support::engine(Options::v3_wallet());
+    // Nonces are shared process-wide per signer. Keep this independent read
+    // from racing the clock-recovery test's releases on its fixture wallet.
+    let secret = "03".repeat(32);
+    let signer = safe_cex_crypto::ethereum::private_key_address(&secret).unwrap();
+    let mut e = support::engine(Options {
+        key: Some(signer),
+        secret: Some(secret),
+        ..Options::v3_wallet()
+    });
     e.store_mut().set_markets(vec![market()]);
     let sent = command(&mut e, Command::FetchStpMode { command: COMMAND });
     managed(&sent, 1);
@@ -706,7 +917,7 @@ fn an_unknown_placement_fences_its_symbol_until_a_fresh_order_read() {
     );
     let error = terminal(&refused).expect("one terminal").unwrap_err();
     assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
-    assert!(error.legacy_text().contains("uncertain"), "{error:?}");
+    assert!(error.legacy_text().contains("confirm"), "{error:?}");
     // The read started before the seal completes: still fenced.
     let after_stale = answer(&mut e, &stale, 200, "[]");
     let still = retry(&mut e);
@@ -804,7 +1015,7 @@ fn an_unknown_placement_fences_cancel_all_but_not_cancel_by_id() {
     assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
     assert_eq!(
         error.legacy_text(),
-        "Placement outcome is uncertain; reconcile before cancel-all"
+        "An earlier order hasn’t been confirmed. Check your open orders before cancelling all orders."
     );
     // Cancel by ID cannot place, so it is admitted.
     let by_id = command(&mut e, cancel());
@@ -1043,4 +1254,169 @@ fn a_refused_resend_signature_after_a_signature_rejection_is_unknown() {
     assert!(failed.requests.is_empty());
     let error = terminal(&failed).expect("one terminal").unwrap_err();
     assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+}
+
+/// The engine journal alone makes this placement Unknown, so the engine
+/// reports it once, naming the released write and its reply status.
+#[test]
+fn a_refused_resend_signature_after_a_signature_rejection_reports_once() {
+    let (venue, provider, identities) = Options {
+        key: Some("synthetic-key".into()),
+        secret: Some("synthetic-secret".into()),
+        ..Options::default()
+    }
+    .build_installed();
+    let refuse = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut e = safe_cex_engine::test_support::seeded_engine(venue);
+    e.set_signer(Some(std::sync::Arc::new(Switchable(
+        provider,
+        refuse.clone(),
+    ))))
+    .unwrap();
+    e.set_identities(identities).unwrap();
+    e.initialize_address_nonce(0.0).unwrap();
+    e.store_mut().set_markets(vec![market()]);
+    let sent = command(&mut e, place());
+    assert!(unknown_events(&sent).is_empty());
+    let first = write(&sent, Method::Post, "/order").clone();
+    refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    let failed = answer(&mut e, &first, 400, SIGNATURE);
+    let error = terminal(&failed).expect("one terminal").unwrap_err();
+    assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+    let events = unknown_events(&failed);
+    assert_eq!(events.len(), 1, "{events:?}");
+    let fields = &events[0].fields;
+    assert!(
+        fields.contains(&("request", first.id.0.to_string().into())),
+        "{fields:?}"
+    );
+    assert!(fields.contains(&("status", 400u16.into())), "{fields:?}");
+    let command = format!("asterdex.{COMMAND}");
+    assert!(fields.contains(&("command", command.into())), "{fields:?}");
+    assert!(unknown_events(&drain(&mut e, NOW)).is_empty());
+}
+
+#[test]
+fn refused_cancel_resend_signature_reports_unknown_only_for_a_terminal_unknown() {
+    let (venue, provider, identities) = Options {
+        key: Some("synthetic-key".into()),
+        secret: Some("synthetic-secret".into()),
+        ..Options::default()
+    }
+    .build_installed();
+    let refuse = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut e = safe_cex_engine::test_support::seeded_engine(venue);
+    e.set_signer(Some(std::sync::Arc::new(Switchable(
+        provider,
+        refuse.clone(),
+    ))))
+    .unwrap();
+    e.set_identities(identities).unwrap();
+    e.initialize_address_nonce(0.0).unwrap();
+    e.store_mut().set_markets(vec![market()]);
+    e.store_mut().set_orders(vec![open("777"), open("778")]);
+    let sent = command(
+        &mut e,
+        Command::CancelOrders {
+            command: COMMAND,
+            ids: vec!["777".into(), "778".into()],
+        },
+    );
+    let first = write(&sent, Method::Delete, "/order").clone();
+    refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    let failed = answer(&mut e, &first, 400, SIGNATURE);
+    assert!(failed.requests.is_empty());
+    let error = terminal(&failed).expect("one terminal").unwrap_err();
+    let events = unknown_events(&failed);
+    // An `order.outcome_unknown` event belongs only to a terminal Unknown.
+    assert_eq!(
+        events.len(),
+        usize::from(error.outcome == Some(Outcome::Unknown)),
+        "outcome {:?}, events {:?}",
+        error.outcome,
+        events.iter().map(|e| &e.fields).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn native_unknown_reports_reply_status() {
+    let mut e = engine();
+    let sent = command(&mut e, place());
+    let request = write(&sent, Method::Post, "/order").clone();
+    let result = answer(
+        &mut e,
+        &request,
+        400,
+        r#"{"code":-1007,"msg":"execution timeout"}"#,
+    );
+    let events = unknown_events(&result);
+    assert_eq!(events.len(), 1);
+    assert!(
+        events[0].fields.contains(&("status", 400u16.into())),
+        "{:?}",
+        events[0].fields
+    );
+}
+
+#[test]
+fn review_engine_sealed_cancel_fanout_reports_no_placed_ids() {
+    for second_lost in [false, true] {
+        let mut e = engine();
+        e.store_mut().set_orders(vec![open("777"), open("778")]);
+        let sent = command(
+            &mut e,
+            Command::CancelOrders {
+                command: COMMAND,
+                ids: vec!["777".into(), "778".into()],
+            },
+        );
+        let first = write(&sent, Method::Delete, "/order").clone();
+        let next = answer(
+            &mut e,
+            &first,
+            200,
+            r#"{"orderId":777,"status":"CANCELED"}"#,
+        );
+        let second = write(&next, Method::Delete, "/order").clone();
+        let done = if second_lost {
+            lost(&mut e, &second)
+        } else {
+            answer(&mut e, &second, 503, "busy")
+        };
+        let events = unknown_events(&done);
+        assert_eq!(events.len(), 1);
+        assert!(
+            events[0].fields.contains(&("placedOrderIds", "".into())),
+            "{:?}",
+            events[0].fields
+        );
+    }
+}
+
+#[test]
+fn signature_resend_engine_sealed_reports_once() {
+    for lose in [true, false] {
+        let mut e = engine();
+        let sent = command(&mut e, place());
+        let first = write(&sent, Method::Post, "/order").clone();
+        let resent = answer(&mut e, &first, 400, SIGNATURE);
+        let second = write(&resent, Method::Post, "/order").clone();
+        let done = if lose {
+            lost(&mut e, &second)
+        } else {
+            answer(&mut e, &second, 503, "busy")
+        };
+        let error = terminal(&done).expect("one terminal").unwrap_err();
+        assert_eq!(error.outcome, Some(Outcome::Unknown), "{lose}: {error:?}");
+        let mut events = unknown_events(&resent);
+        events.extend(unknown_events(&done));
+        assert_eq!(events.len(), 1, "{lose}: {events:?}");
+        assert!(
+            events[0]
+                .fields
+                .contains(&("request", second.id.0.to_string().into())),
+            "{lose}: {:?}",
+            events[0].fields
+        );
+    }
 }

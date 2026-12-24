@@ -196,6 +196,9 @@ pub struct LotSizeFilter<'a> {
     pub max_order_qty: Opt<'a>,
     #[serde(borrow, default)]
     pub max_mkt_order_qty: Opt<'a>,
+    /// Quote value, named `minOrderAmt` on spot.
+    #[serde(borrow, default, alias = "minOrderAmt")]
+    pub min_notional_value: Opt<'a>,
 }
 
 #[derive(Deserialize)]
@@ -222,6 +225,10 @@ pub struct TickerRow<'a> {
     pub bid1_price: Opt<'a>,
     #[serde(borrow, default, deserialize_with = "borrow_optional_str")]
     pub ask1_price: Opt<'a>,
+    #[serde(borrow, default, deserialize_with = "borrow_optional_str")]
+    pub bid1_size: Opt<'a>,
+    #[serde(borrow, default, deserialize_with = "borrow_optional_str")]
+    pub ask1_size: Opt<'a>,
     #[serde(borrow, default, deserialize_with = "borrow_optional_str")]
     pub mark_price: Opt<'a>,
     #[serde(borrow, default, deserialize_with = "borrow_optional_str")]

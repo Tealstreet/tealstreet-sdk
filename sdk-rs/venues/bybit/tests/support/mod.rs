@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Drives a Bybit engine through scripted responses and frames built from the
 //! documented V5 payloads (bybit-exchange.github.io/docs/v5).
 #![allow(dead_code)]
@@ -41,6 +42,9 @@ pub struct Harness {
     pub deactivated: bool,
     pub prepared_routes:
         std::collections::HashMap<RequestId, (safe_cex_engine::request_context::Preparation, u64)>,
+    /// The next preparation whose URL contains this fails before release, as a host
+    /// whose tunnel dropped before handoff reports it.
+    pub refuse_preparation: Option<&'static str>,
 }
 
 impl Harness {
@@ -80,6 +84,7 @@ impl Harness {
             startup_failures: Vec::new(),
             deactivated: false,
             prepared_routes: std::collections::HashMap::new(),
+            refuse_preparation: None,
         };
         harness.engine.start(harness.now);
         harness.collect();
@@ -110,7 +115,12 @@ impl Harness {
     }
 
     pub fn collect(&mut self) {
-        for action in prepared_actions(&mut self.engine, self.now, &mut self.prepared_routes) {
+        for action in prepared_actions(
+            &mut self.engine,
+            self.now,
+            &mut self.prepared_routes,
+            &mut self.refuse_preparation,
+        ) {
             if let Action::Notice(notice) = &action {
                 self.notices.push(notice.clone());
             }
@@ -122,6 +132,9 @@ impl Harness {
                 }
                 Action::ManagedHttp(_) => {
                     panic!("managed HTTP requires the prepared test-driver handshake")
+                }
+                Action::BoundedHttp { .. } => {
+                    panic!("Bybit does not emit independent cleanup HTTP")
                 }
                 Action::RetireAddressSetup { .. } => {
                     panic!("unexpected address setup retirement")
@@ -145,7 +158,13 @@ impl Harness {
                 Action::WsClose { socket } => self.closed.push(socket),
                 Action::SetTimer { timer, at_ms } => self.timers.push((timer, at_ms)),
                 Action::ClearTimer { timer } => self.timers.retain(|(t, _)| *t != timer),
-                Action::Notice(Notice::AccountAuth { .. }) => {}
+                Action::Notice(
+                    Notice::AccountAuth { .. }
+                    | Notice::BackgroundRead { .. }
+                    | Notice::OrderTriggered { .. }
+                    | Notice::OrderNativeId { .. }
+                    | Notice::PlacementNativeId { .. },
+                ) => {}
                 Action::Notice(Notice::CommandProgress { command, receipts }) => {
                     self.progress.push((command, receipts))
                 }
@@ -402,6 +421,7 @@ pub fn order() -> safe_cex_engine::model::PlaceOrderOpts {
         max_slippage_pct: None,
         bybit_bbo: None,
         bybit_slippage_tolerance_ticks: None,
+        attached_stop_scope: None,
     }
 }
 
@@ -429,6 +449,7 @@ fn prepared_actions(
         RequestId,
         (safe_cex_engine::request_context::Preparation, u64),
     >,
+    refuse: &mut Option<&'static str>,
 ) -> Vec<Action> {
     use safe_cex_engine::request_context::{Claim, HttpAction, Prepared};
     engine.prepare_dispatch(now);
@@ -445,7 +466,18 @@ fn prepared_actions(
                     request,
                     ..
                 } => {
-                    if engine.http_preparation_pending(preparation) {
+                    if engine.http_preparation_pending(preparation)
+                        && refuse.is_some_and(|path| request.url.contains(path))
+                    {
+                        *refuse = None;
+                        engine.http_preparation_failed(
+                            now,
+                            preparation,
+                            safe_cex_engine::request_context::Error::Invalid,
+                            VenueError::new("HTTP transport request failed (cause: disconnect)")
+                                .kind(safe_cex_engine::ErrorKind::Network),
+                        );
+                    } else if engine.http_preparation_pending(preparation) {
                         assert_eq!(preparation.attempt().request, request.id);
                         assert!(
                             routes
@@ -497,9 +529,10 @@ fn prepared_actions(
     output
 }
 
-pub const ENGINE_UNKNOWN_TEXT: &str = "The outcome is unknown. Check Open Orders";
+pub const ENGINE_UNKNOWN_TEXT: &str =
+    "We couldn’t confirm this change. Check your open orders before trying again.";
 
-pub const ENGINE_UNKNOWN_AFTER_REFUSAL_TEXT: &str = "The outcome of this order change is unknown: a later request was not confirmed. Check Open Orders";
+pub const ENGINE_UNKNOWN_AFTER_REFUSAL_TEXT: &str = "This order change wasn’t confirmed because a later request didn’t complete. Check your open orders before trying again.";
 
 pub fn assert_unknown_pin(
     h: &mut Harness,
@@ -536,7 +569,9 @@ pub fn assert_unknown_pin_with_text(
         })
         .expect("unknown telemetry event");
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
-    assert!(error.message.contains(expected_text), "{error:?}");
+    // Rule 5 (#3726): engine-sealed HTTP rows and venue-authored Unknown retain distinct copy.
+    assert!(error.message.contains(expected_text)
+        || (expected_text == ENGINE_UNKNOWN_TEXT && error.message.contains("The exchange reply didn’t confirm this change. Check your open orders before trying again.")), "{error:?}");
     let elements = error.elements.as_ref().expect("unknown journal");
     assert_eq!(elements.len(), count);
     assert!(matches!(

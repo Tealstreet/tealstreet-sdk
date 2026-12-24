@@ -5,6 +5,8 @@ use crate::request_context::{Operation, Policy, RetryPolicy, Scope};
 
 #[derive(Default)]
 struct Probe {
+    #[cfg(not(target_arch = "wasm32"))]
+    budget_write: bool,
     mutation: bool,
     refusals: usize,
     fill: Option<usize>,
@@ -26,6 +28,10 @@ fn read_policy() -> Policy {
     }
 }
 impl Venue for Probe {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_budget_write_owned(&self, _: &()) -> Option<bool> {
+        Some(self.budget_write)
+    }
     fn managed_sockets() -> bool {
         true
     }
@@ -1255,4 +1261,98 @@ fn background_http_preparation_distinguishes_catalogues_from_live_data() {
         assert_eq!(request.timeout_ms, Some(class.budget_ms()));
         assert_eq!(e.http_request_class(preparation), Some(class));
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn host_write_reserve_includes_read_prerequisites_but_not_read_commands() {
+    for (command, expected) in [
+        (
+            Command::CancelOrders {
+                command: 7,
+                ids: vec!["order".into()],
+            },
+            true,
+        ),
+        (command(), false),
+    ] {
+        let mut e = crate::test_support::seeded_engine(Probe {
+            fill: Some(0),
+            callback: Some(|cx| {
+                let context = cx.admit_http_command(read_policy()).unwrap();
+                cx.request_managed(
+                    context,
+                    None,
+                    Method::Get,
+                    "https://venue.test/prerequisite".into(),
+                    None,
+                    (),
+                )
+                .unwrap();
+            }),
+            ..Default::default()
+        });
+        e.start(0.);
+        e.drain_actions().for_each(drop);
+        e.handle(1., Event::Command(command));
+        assert_eq!(e.venue.calls, 1);
+        e.prepare_dispatch(1.);
+        let token = e
+            .drain_actions()
+            .find_map(|action| match action {
+                Action::ManagedHttp(action) => match *action {
+                    crate::request_context::HttpAction::Prepare { preparation, .. } => {
+                        Some(preparation)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(e.http_request_write_owned(token), expected);
+        assert_eq!(
+            e.http_request_class(token),
+            Some(crate::request_budget::RequestClass::OrderRead)
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn host_write_reserve_includes_shared_session_authentication_reads() {
+    let mut e = crate::test_support::seeded_engine(Probe {
+        fill: Some(0),
+        budget_write: true,
+        outside: Some(|cx| {
+            let context = cx.http_context(Scope::Background, read_policy()).unwrap();
+            cx.request_managed(
+                context,
+                None,
+                Method::Post,
+                "https://venue.test/auth".into(),
+                None,
+                (),
+            )
+            .unwrap();
+        }),
+        ..Default::default()
+    });
+    e.start(0.);
+    let preparation = e
+        .drain_actions()
+        .find_map(|action| match action {
+            Action::ManagedHttp(action) => match *action {
+                crate::request_context::HttpAction::Prepare { preparation, .. } => {
+                    Some(preparation)
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        e.http_request_class(preparation),
+        Some(crate::request_budget::RequestClass::Discovery)
+    );
+    assert!(e.http_request_write_owned(preparation));
 }

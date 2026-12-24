@@ -295,6 +295,7 @@ describe('types', () => {
 
     it('should allow creating a Market object', () => {
       const market: Market = {
+        reduceOnlyMarket: false,
         id: 'btcusdt',
         symbol: 'BTCUSDT',
         base: 'BTC',

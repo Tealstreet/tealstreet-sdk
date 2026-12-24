@@ -701,6 +701,35 @@ fn complete_fill_row_reconciles_order_and_keeps_future_amends_available() {
             .any(|r| r.method != safe_cex_engine::Method::Get)
     );
 }
+// AGT-83: the native execID is the fill identity; the order id is kept for attribution.
+#[test]
+fn exec_id_is_the_fill_identity_and_equal_partials_stay_distinct() {
+    let (mut e, a, s) = started();
+    seed(&mut e, &a);
+    authenticate(&mut e, s);
+    push_orders(&mut e, s, "snapshot", 1, &order("New", 1));
+    e.take_frame(NOW);
+    for (sequence, exec, cumulative, leaves) in
+        [(2, "exec-1", "0.1", "0.2"), (3, "exec-2", "0.2", "0.1")]
+    {
+        let row = order("PartiallyFilled", sequence)
+            .replace(
+                "\"cumQty\":\"0\"",
+                &format!(r#""cumQty":"{cumulative}","execID":"{exec}","execQty":"0.1","execPriceRp":"69000","tradeType":"Trade""#),
+            )
+            .replace("\"leavesQty\":\"0.3\"", &format!("\"leavesQty\":\"{leaves}\""));
+        push_orders(&mut e, s, "incremental", sequence, &row);
+    }
+    let identities: Vec<_> = safe_cex_engine::wire::fills(e.take_frame(NOW).unwrap())
+        .unwrap()
+        .into_iter()
+        .map(|fill| (fill.id, fill.order_id, fill.amount))
+        .collect();
+    assert_eq!(
+        identities,
+        ["exec-1", "exec-2"].map(|id| (Some(id.to_owned()), "one".to_owned(), 0.1))
+    );
+}
 #[test]
 fn incomplete_fill_blocks_amend_until_same_order_cumulative_update() {
     let (mut e, a, s) = started();
@@ -2577,4 +2606,177 @@ fn subscription_receipt_observes_authenticated_aop_data_but_not_pongs() {
     );
     let rows = subscription_receipts(e.snapshot_frame(NOW + 201.));
     assert_eq!(receipt(&rows), (3, 101.));
+}
+
+#[test]
+fn review_b_a_lost_row_a_snapshot_reports_filled_is_not_cancelled() {
+    let (mut e, a, s) = started();
+    seed(&mut e, &a);
+    authenticate(&mut e, s);
+    push_orders(&mut e, s, "snapshot", 1, &order("New", 1));
+    assert!(e.store().order("one").is_some());
+    // A stale read drops the resting row; the store keeps its open copy.
+    e.store_mut().set_orders(vec![]);
+    let filled = order("Filled", 2)
+        .replace(r#""cumQty":"0""#, r#""cumQty":"0.3""#)
+        .replace(r#""leavesQty":"0.3""#, r#""leavesQty":"0""#);
+    push_orders(&mut e, s, "snapshot", 2, &filled);
+    assert!(e.store().order("one").is_none());
+    e.drain_actions().for_each(drop);
+    e.handle(
+        NOW + 200.,
+        Event::Command(Command::CancelOrders {
+            command: 9,
+            ids: vec!["one".into()],
+        }),
+    );
+    let sent: Vec<_> = requests(&e.drain_actions().collect::<Vec<_>>())
+        .into_iter()
+        .filter(|r| r.url.contains("/g-orders"))
+        .map(|r| r.url)
+        .collect();
+    assert!(
+        sent.is_empty(),
+        "a snapshot said the order filled, yet its stale copy reached the wire: {sent:?}"
+    );
+}
+
+/// Sends a cancel for `id` and returns the g-orders requests it put on the wire.
+fn review_b_c_cancel_requests(e: &mut Engine<PhemexPerpetuals>, id: &str) -> Vec<String> {
+    e.drain_actions().for_each(drop);
+    e.handle(
+        NOW + 300.,
+        Event::Command(Command::CancelOrders {
+            command: 19,
+            ids: vec![id.into()],
+        }),
+    );
+    requests(&e.drain_actions().collect::<Vec<_>>())
+        .into_iter()
+        .filter(|r| r.url.contains("/g-orders"))
+        .map(|r| r.url)
+        .collect()
+}
+
+#[test]
+fn review_b_c_a_lost_row_an_unapplied_incremental_row_reports_filled_is_forgotten() {
+    let (mut e, a, s) = started();
+    seed(&mut e, &a);
+    authenticate(&mut e, s);
+    push_orders(&mut e, s, "snapshot", 1, &order("New", 5));
+    e.store_mut().set_orders(vec![]);
+    // An out-of-order Filled row is not applied as the row, yet the order is over.
+    let filled = order("Filled", 2)
+        .replace(r#""cumQty":"0""#, r#""cumQty":"0.3""#)
+        .replace(r#""leavesQty":"0.3""#, r#""leavesQty":"0""#);
+    push_orders(&mut e, s, "incremental", 2, &filled);
+    assert!(e.store().order("one").is_none());
+    assert!(e.store().lost_order("one").is_none());
+    let sent = review_b_c_cancel_requests(&mut e, "one");
+    assert!(
+        sent.is_empty(),
+        "a filled order's stale copy reached the wire: {sent:?}"
+    );
+}
+
+#[test]
+fn review_b_c_a_lost_bracket_finished_on_a_discarded_snapshot_forgets_its_legs() {
+    let (mut e, a, s) = started();
+    seed(&mut e, &a);
+    authenticate(&mut e, s);
+    let bracket = |status: &str, time: u64| {
+        order(status, time).replace(
+            r#""priceRp":"69000""#,
+            r#""priceRp":"69000","stopLossRp":"68000","takeProfitRp":"70000""#,
+        )
+    };
+    push_orders(&mut e, s, "snapshot", 1, &bracket("New", 1));
+    assert!(e.store().order("one__stop_loss").is_some());
+    e.store_mut().set_orders(vec![]);
+    assert!(e.store().lost_order("one__stop_loss").is_some());
+    push_orders(&mut e, s, "snapshot", 2, &bracket("Canceled", 2));
+    for leg in ["one__stop_loss", "one__take_profit"] {
+        assert!(e.store().lost_order(leg).is_none(), "{leg} kept");
+    }
+}
+
+#[test]
+fn review_a_a_lost_row_a_snapshot_after_reconnect_reports_filled_is_forgotten() {
+    let (mut e, a, s) = started();
+    seed(&mut e, &a);
+    authenticate(&mut e, s);
+    push_orders(&mut e, s, "snapshot", 1, &order("New", 1));
+    // A stale read drops the resting row; the store keeps its open copy.
+    e.store_mut().set_orders(vec![]);
+    assert!(e.store().lost_order("one").is_some());
+    e.drain_actions().for_each(drop);
+    e.handle(
+        NOW + 200.,
+        Event::WsClosed {
+            socket: s,
+            code: 1006,
+        },
+    );
+    let (retry, at) = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((timer, at_ms)),
+            _ => None,
+        })
+        .expect("reconnect timer");
+    e.handle(at, Event::TimerFired { timer: retry });
+    let fresh = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::WsConnect {
+                socket,
+                channel: Some(safe_cex_engine::SocketChannel::Private),
+                ..
+            } => Some(socket),
+            _ => None,
+        })
+        .expect("private reconnect");
+    authenticate(&mut e, fresh);
+    // The new connection's snapshot, applied in full, reports the order filled.
+    let filled = order("Filled", 2)
+        .replace(r#""cumQty":"0""#, r#""cumQty":"0.3""#)
+        .replace(r#""leavesQty":"0.3""#, r#""leavesQty":"0""#);
+    let other = order("New", 3).replace("\"one\"", "\"two\"");
+    push_orders(&mut e, fresh, "snapshot", 1, &format!("{filled},{other}"));
+    assert!(e.store().order("two").is_some(), "snapshot did not apply");
+    assert!(e.store().order("one").is_none());
+    assert!(e.store().lost_order("one").is_none());
+    let sent = review_b_c_cancel_requests(&mut e, "one");
+    assert!(
+        sent.is_empty(),
+        "a filled order's stale copy reached the wire: {sent:?}"
+    );
+}
+
+#[test]
+fn rejected_first_stream_position_fences_both_older_rest_slices() {
+    let (mut e, actions, socket) = started();
+    seed(&mut e, &actions);
+    authenticate(&mut e, socket);
+    assert!(e.store().positions_complete());
+    let held = refresh(&mut e, NOW + 2000.0);
+    e.handle(
+        NOW + 2100.0,
+        Event::WsMessage {
+            socket,
+            text: r#"{"positions_p":[{"symbol":"BTCUSDT","size":"bad"}]}"#,
+        },
+    );
+    assert!(!e.store().positions_complete());
+    for currency in ["USDT", "USDC"] {
+        let request = request(&held, &format!("currency={currency}"));
+        response(
+            &mut e,
+            NOW + 2200.0,
+            request.id,
+            200,
+            &envelope(currency, 1000.0, 0.0, ""),
+        );
+    }
+    assert!(!e.store().positions_complete());
 }

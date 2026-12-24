@@ -15,7 +15,10 @@ pub fn identity() -> Option<Identity> {
     agent().1.primary
 }
 pub fn start<V: Venue>(e: &mut Engine<V>, now: f64) {
-    let (provider, identities) = agent();
+    start_with(e, now, agent().0);
+}
+pub fn start_with<V: Venue>(e: &mut Engine<V>, now: f64, provider: Provider) {
+    let identities = agent().1;
     e.set_signer(Some(provider)).unwrap();
     e.set_identities(identities).unwrap();
     e.initialize_address_nonce(now - 1.).unwrap();
@@ -61,4 +64,63 @@ pub fn prepared_actions<V: Venue>(e: &mut Engine<V>, now: f64) -> Vec<safe_cex_e
         }
     }
     visible
+}
+
+/// The fixture agent, refusing every signature once `refuse` is set.
+pub struct Refusable {
+    inner: Provider,
+    pub refuse: std::sync::atomic::AtomicBool,
+}
+impl Refusable {
+    pub fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            inner: agent().0,
+            refuse: false.into(),
+        })
+    }
+    fn refused(&self) -> bool {
+        self.refuse.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+impl safe_cex_engine::signing::Signer for Refusable {
+    fn sign(
+        &self,
+        request: safe_cex_engine::signing::SignRequest,
+    ) -> safe_cex_engine::signing::SignFuture {
+        if self.refused() {
+            return Box::pin(std::future::ready(Err(
+                safe_cex_engine::signing::SignError::Refused,
+            )));
+        }
+        self.inner.sign(request)
+    }
+    fn immediate(&self) -> bool {
+        self.inner.immediate()
+    }
+    fn sign_ready(
+        &self,
+        request: &safe_cex_engine::signing::SignRequest,
+    ) -> Option<Result<safe_cex_engine::signing::SignResult, safe_cex_engine::signing::SignError>>
+    {
+        if self.refused() {
+            return Some(Err(safe_cex_engine::signing::SignError::Refused));
+        }
+        self.inner.sign_ready(request)
+    }
+    fn can_sign(
+        &self,
+        key: &safe_cex_engine::signing::KeyRef,
+        algorithm: safe_cex_engine::signing::Algorithm,
+    ) -> safe_cex_engine::signing::Capability {
+        self.inner.can_sign(key, algorithm)
+    }
+    fn owned_public_address_capability(&self) -> safe_cex_engine::signing::Capability {
+        self.inner.owned_public_address_capability()
+    }
+    fn create_public_address_setup(
+        &self,
+        request: safe_cex_engine::signing::SignRequest,
+    ) -> Option<Box<dyn safe_cex_engine::signing::OwnedSetupExecution>> {
+        self.inner.create_public_address_setup(request)
+    }
 }

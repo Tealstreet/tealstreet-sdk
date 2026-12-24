@@ -1,5 +1,8 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #[path = "support/hosted_parity.rs"]
 mod hosted_parity;
+#[path = "trading/limit_amend.rs"]
+mod limit_amend;
 use safe_cex_engine::model::*;
 use safe_cex_engine::{
     Action, Command, Engine, Event, HttpRequest, Notice, Response, SocketChannel, SocketId, TimerId,
@@ -45,7 +48,7 @@ fn boot_capturing_public_mode(
     open_orders: &str,
     hosted: bool,
 ) -> (Engine<Grvt>, SocketId, Option<HttpRequest>, SocketId) {
-    boot_capturing_public_route(catalog, builders, open_orders, hosted, true)
+    boot_capturing_public_route(catalog, builders, open_orders, hosted, true, false)
 }
 fn boot_capturing_public_session(
     catalog: &str,
@@ -53,7 +56,7 @@ fn boot_capturing_public_session(
     open_orders: &str,
     session_proxy: bool,
 ) -> (Engine<Grvt>, SocketId, Option<HttpRequest>, SocketId) {
-    boot_capturing_public_route(catalog, builders, open_orders, false, session_proxy)
+    boot_capturing_public_route(catalog, builders, open_orders, false, session_proxy, false)
 }
 fn boot_capturing_public_route(
     catalog: &str,
@@ -61,6 +64,7 @@ fn boot_capturing_public_route(
     open_orders: &str,
     hosted: bool,
     session_proxy: bool,
+    skip_builder_fee: bool,
 ) -> (Engine<Grvt>, SocketId, Option<HttpRequest>, SocketId) {
     let mut private_socket = None;
     let mut public_socket = None;
@@ -70,6 +74,7 @@ fn boot_capturing_public_route(
         secret: Some(format!("0x{}", "01".repeat(32))),
         trading_account_id: Some("9007199254740993".into()),
         session_proxy,
+        skip_builder_fee,
         ..Options::default()
     };
     let mut e = if hosted {
@@ -80,7 +85,7 @@ fn boot_capturing_public_route(
     e.start(NOW);
     let mut pending: VecDeque<_> = drain(&mut e)
         .filter_map(|a| {
-            if let Action::Http(r) = a {
+            if let Action::Http(r) | Action::BoundedHttp { request: r, .. } = a {
                 Some(r)
             } else {
                 None
@@ -129,7 +134,9 @@ fn boot_capturing_public_route(
         );
         for action in drain(&mut e) {
             match action {
-                Action::Http(request) => pending.push_back(request),
+                Action::Http(request) | Action::BoundedHttp { request, .. } => {
+                    pending.push_back(request)
+                }
                 Action::WsConnect {
                     socket,
                     channel: Some(SocketChannel::Private),
@@ -164,7 +171,7 @@ fn authenticated() -> (Engine<Grvt>, SocketId) {
     );
     let mut pending: VecDeque<_> = drain(&mut engine)
         .filter_map(|action| {
-            if let Action::Http(request) = action {
+            if let Action::Http(request) | Action::BoundedHttp { request, .. } = action {
                 Some(request)
             } else {
                 None
@@ -191,7 +198,7 @@ fn authenticated() -> (Engine<Grvt>, SocketId) {
             },
         );
         pending.extend(drain(&mut engine).filter_map(|action| {
-            if let Action::Http(request) = action {
+            if let Action::Http(request) | Action::BoundedHttp { request, .. } = action {
                 Some(request)
             } else {
                 None
@@ -222,6 +229,7 @@ fn opts() -> PlaceOrderOpts {
         implied_volatility: None,
         close: None,
         stp_mode: None,
+        attached_stop_scope: None,
     }
 }
 fn command(e: &mut Engine<Grvt>, c: Command) -> Vec<Action> {
@@ -232,7 +240,7 @@ fn http(actions: Vec<Action>, suffix: &str) -> HttpRequest {
     actions
         .into_iter()
         .find_map(|a| {
-            if let Action::Http(r) = a {
+            if let Action::Http(r) | Action::BoundedHttp { request: r, .. } = a {
                 r.url.ends_with(suffix).then_some(r)
             } else {
                 None
@@ -253,6 +261,24 @@ fn reply(e: &mut Engine<Grvt>, r: &HttpRequest, status: u16, body: &str) -> Vec<
         },
     );
     drain(e).collect()
+}
+/// Answers an amend's inspection; a post-only price move first reads GRVT's live
+/// book (TEAL-241), answered here with quotes the replacement does not meet.
+fn past_inspection(e: &mut Engine<Grvt>, get: &HttpRequest, order: &str) -> HttpRequest {
+    let actions = reply(e, get, 200, order);
+    let mini = actions.iter().find_map(|a| match a {
+        Action::Http(r) | Action::BoundedHttp { request: r, .. }
+            if r.url.ends_with("/lite/v1/mini") =>
+        {
+            Some(r.clone())
+        }
+        _ => None,
+    });
+    let actions = match mini {
+        Some(mini) => reply(e, &mini, 200, r#"{"r":{"bb":"1","ba":"100000"}}"#),
+        None => actions,
+    };
+    http(actions, "cancel_order")
 }
 fn done(actions: &[Action], id: u32) -> Option<Result<String, String>> {
     actions.iter().find_map(|a| match a {
@@ -355,7 +381,7 @@ fn legacy_ts_above_max_create_is_one_payload_and_surfaces_venue_refusal() {
         assert_eq!(
             actions
                 .iter()
-                .filter(|a| matches!(a, Action::Http(_)))
+                .filter(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
                 .count(),
             1
         );
@@ -380,7 +406,7 @@ fn legacy_ts_above_max_create_is_one_payload_and_surfaces_venue_refusal() {
         assert!(
             !actions
                 .iter()
-                .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("create_order")))
+                .any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
         );
     }
 }
@@ -433,7 +459,7 @@ fn above_max_unknown_trace(prefix: bool) -> (Vec<Action>, String, Option<String>
     assert_eq!(wire.l[0].s, "26");
     let client = wire.m.co;
     let actions = reply(&mut e, &request, 200, r#"{"r":{}}"#);
-    assert!(!actions.iter().any(|a| matches!(a, Action::Http(r) if r.url.ends_with("create_order") || r.url.ends_with("cancel_order"))), "Unknown stops the suffix and never retries/puts back");
+    assert!(!actions.iter().any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order") || r.url.ends_with("cancel_order"))), "Unknown stops the suffix and never retries/puts back");
     (actions, client, accepted)
 }
 
@@ -457,7 +483,10 @@ fn above_max_failure(actions: &[Action]) -> &safe_cex_engine::VenueError {
 fn above_max_unknown_create_uses_canonical_guidance_and_retains_diagnostic() {
     let (actions, client, _) = above_max_unknown_trace(false);
     let error = above_max_failure(&actions);
-    assert_eq!(error.message, "The outcome is unknown. Check Open Orders");
+    assert_eq!(
+        error.message,
+        "We couldn’t confirm this change. Check your open orders before trying again."
+    );
     let diagnostic = error.venue_message.as_deref().expect("native diagnostic");
     assert!(diagnostic.contains("GRVT create response has no identity"));
     assert!(diagnostic.contains(&format!(
@@ -476,7 +505,7 @@ fn above_max_unknown_create_has_indexed_unknown_and_unissued_outcomes() {
     assert_eq!(rows[0]["status"], "unknown");
     assert_eq!(
         rows[0]["error"]["message"],
-        "The outcome is unknown. Check Open Orders"
+        "We couldn’t confirm this change. Check your open orders before trying again."
     );
     assert_eq!(rows[1]["index"], 1);
     assert_eq!(rows[1]["status"], "notSent");
@@ -485,7 +514,7 @@ fn above_max_unknown_create_has_indexed_unknown_and_unissued_outcomes() {
 
 #[test]
 fn above_max_unknown_create_emits_one_attributed_event() {
-    let (actions, client, _) = above_max_unknown_trace(false);
+    let (actions, _, _) = above_max_unknown_trace(false);
     above_max_failure(&actions);
     let events = actions
         .iter()
@@ -500,11 +529,20 @@ fn above_max_unknown_create_emits_one_attributed_event() {
     assert_eq!(events[0].level, safe_cex_engine::Level::Warn);
     assert_eq!(
         events[0].message,
-        "The outcome is unknown. Check Open Orders"
+        "We couldn’t confirm this change. Check your open orders before trying again."
     );
-    assert!(events[0].fields.contains(&("command", 991_u32.into())));
-    assert!(events[0].fields.contains(&("elementIndex", "0".into())));
-    assert!(events[0].fields.contains(&("clientOrderId", client.into())));
+    // Closed NX #9262 projection: no free-form client identity enters telemetry.
+    assert!(
+        events[0]
+            .fields
+            .contains(&("command", "command.991".into()))
+    );
+    assert!(
+        events[0]
+            .fields
+            .iter()
+            .all(|(key, _)| *key != "clientOrderId")
+    );
 }
 
 #[test]
@@ -512,7 +550,10 @@ fn above_max_unknown_create_preserves_acknowledged_prefix() {
     let (actions, _, accepted) = above_max_unknown_trace(true);
     let accepted = accepted.unwrap();
     let error = above_max_failure(&actions);
-    assert_eq!(error.message, "The outcome is unknown. Check Open Orders");
+    assert_eq!(
+        error.message,
+        "We couldn’t confirm this change. Check your open orders before trying again."
+    );
     let partial = error.partial.as_ref().expect("accepted prefix IDs");
     assert_eq!(partial.order_ids, std::slice::from_ref(&accepted));
     assert_eq!(partial.total, Some(3));
@@ -569,7 +610,7 @@ fn above_max_definite_refusal_stops_like_ts_without_unknown_telemetry() {
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
     assert!(error.message.contains("venue maximum exceeded"));
     assert!(!actions.iter().any(|a| matches!(a, Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown")));
-    assert!(!actions.iter().any(|a| matches!(a, Action::Http(r) if r.url.ends_with("create_order") || r.url.ends_with("cancel_order"))));
+    assert!(!actions.iter().any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order") || r.url.ends_with("cancel_order"))));
 }
 
 #[test]
@@ -603,7 +644,9 @@ fn above_max_caller_id_refuses_the_whole_batch_before_any_write() {
         let error = done(&actions, 93).unwrap().unwrap_err();
         assert!(error.contains("outside market limits"), "{error}");
         assert!(
-            !actions.iter().any(|a| matches!(a, Action::Http(_))),
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. })),
             "caller-ID maximum preflight must precede every HTTP request"
         );
     }
@@ -631,7 +674,7 @@ fn above_max_amendment_still_refuses_before_cancel() {
     let error = done(&actions, 92).unwrap().unwrap_err();
     assert!(error.contains("outside market limits"), "{error}");
     assert!(!actions.iter().any(
-        |a| matches!(a, Action::Http(r) if r.url.ends_with("cancel_order") || r.url.ends_with("create_order"))
+        |a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("cancel_order") || r.url.ends_with("create_order"))
     ));
 }
 fn seed(e: &mut Engine<Grvt>) {
@@ -660,6 +703,55 @@ fn seed(e: &mut Engine<Grvt>) {
 const OPEN: &str = r#"{"r":{"oi":"0x1234","im":false,"ti":"GOOD_TILL_TIME","po":true,"ro":false,"l":[{"i":"BTC_USDT_Perp","s":"1","lp":"100","ib":true}],"m":{"co":"42","ct":"1699999999000000000"},"s1":{"s":"OPEN","ts":["0.2"],"ut":"1700000000000000000"}}}"#;
 const OPEN_ORDERS: &str = r#"{"r":[{"sa":"9007199254740993","oi":"0x1234","im":false,"ti":"GOOD_TILL_TIME","po":true,"ro":false,"l":[{"i":"BTC_USDT_Perp","s":"1","lp":"100","ib":true}],"m":{"co":"42","ct":"1699999999000000000"},"s1":{"s":"OPEN","ts":["0.2"],"ut":"1700000000000000000"}}]}"#;
 const CANCELED: &str = r#"{"r":{"oi":"0x1234","im":false,"ti":"GOOD_TILL_TIME","po":true,"ro":false,"l":[{"i":"BTC_USDT_Perp","s":"1","lp":"100","ib":true}],"m":{"co":"42","ct":"1699999999000000000"},"s1":{"s":"CANCELLED","ts":["0.2"],"ut":"1700000000001000000"}}}"#;
+/// AGT-196: GRVT keys the order by the caller's client id and completes with
+/// it, so its ack names the native id (`oi`) for the placer to claim instead.
+/// An ack whose `oi` is zero names none. Ack shape as the tests below.
+#[test]
+fn a_create_ack_names_its_native_id_for_the_placer() {
+    for (oi, named) in [("0x1235", true), ("0x00", false)] {
+        let mut e = boot();
+        let r = http(
+            command(
+                &mut e,
+                Command::PlaceOrders {
+                    command: 1,
+                    orders: vec![opts()],
+                },
+            ),
+            "create_order",
+        );
+        let actions = reply(&mut e, &r, 200, &format!(r#"{{"r":{{"oi":"{oi}"}}}}"#));
+        let notices: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Notice(Notice::PlacementNativeId {
+                    command,
+                    symbol,
+                    client_order_id,
+                    native_id,
+                }) => Some((
+                    *command,
+                    symbol.clone(),
+                    client_order_id.clone(),
+                    native_id.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        let expected: Vec<(u32, String, String, String)> = if named {
+            vec![(
+                1,
+                "BTC_USDT_PERP".into(),
+                "9223372036854775807".into(),
+                oi.into(),
+            )]
+        } else {
+            vec![]
+        };
+        assert_eq!(notices, expected, "{oi}");
+    }
+}
+
 #[test]
 fn signed_lite_order_preserves_large_native_account_and_caller_identity() {
     let mut e = boot();
@@ -697,6 +789,88 @@ fn signed_lite_order_preserves_large_native_account_and_caller_identity() {
     );
 }
 
+/// Off case: `signed_lite_order_preserves_large_native_account_and_caller_identity`
+/// (`b`/`bf` present, startup authorization read answered).
+#[test]
+fn a_builder_fee_exempt_account_signs_a_plain_order_without_the_authorization_gate() {
+    for hosted in [false, true] {
+        // An unanswered authorization read would be held; an exempt account sends none.
+        let (mut e, _, held, _) =
+            boot_capturing_public_route(CATALOG, None, OPEN_ORDERS, hosted, true, true);
+        assert!(held.is_none(), "hosted={hosted}: no authorization read");
+        let actions = command(
+            &mut e,
+            Command::PlaceOrders {
+                command: 1,
+                orders: vec![opts()],
+            },
+        );
+        assert!(
+            !actions.iter().any(|a| matches!(a,
+                Action::Http(r) | Action::BoundedHttp { request: r, .. }
+                    if r.url.ends_with("get_authorized_builders"))),
+            "hosted={hosted}"
+        );
+        let r = http(actions, "create_order");
+        let wire: serde_json::Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+        let o = &wire["o"];
+        assert!(
+            o.get("b").is_none() && o.get("bf").is_none(),
+            "hosted={hosted}: {o}"
+        );
+        // The signature is over the plain `Order` type, the one a device derives
+        // from an exempt statement; the builder variant's digest does not verify.
+        let statement = |exempt: bool| {
+            let mut text = serde_json::json!({
+                "subaccount": "9007199254740993", "testnet": false,
+                "assetId": format!("{:0>64}", "030501"),
+                "amount": "1000000000", "price": "100000000000", "buying": true,
+                "market": false, "tif": 1, "postOnly": false, "reduceOnly": false,
+                "nonce": o["s"]["n"], "expiration": o["s"]["e"],
+            });
+            if exempt {
+                text["builderFeeExempt"] = true.into();
+            }
+            text.to_string()
+        };
+        let digest = |exempt: bool| {
+            safe_cex_venue_grvt::provider::hosted_digest(
+                &statement(exempt),
+                "9007199254740993",
+                false,
+                NOW + 2.,
+            )
+            .unwrap()
+        };
+        let hex = |field: &str| {
+            o["s"][field]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("0x")
+                .to_owned()
+        };
+        let mut signature: Vec<u8> = (hex("r") + &hex("s1"))
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect();
+        signature.push(o["s"]["v"].as_u64().unwrap() as u8);
+        let signer = o["s"]["s"].as_str().unwrap();
+        assert!(safe_cex_crypto::ethereum::signed_by(
+            &digest(true),
+            &signature,
+            signer
+        ));
+        assert!(!safe_cex_crypto::ethereum::signed_by(
+            &digest(false),
+            &signature,
+            signer
+        ));
+    }
+}
+
 #[test]
 fn selected_caller_and_generated_identities_precede_their_signed_requests() {
     for generated in [false, true] {
@@ -727,7 +901,9 @@ fn selected_caller_and_generated_identities_precede_their_signed_requests() {
             .iter()
             .enumerate()
             .find_map(|(index, action)| match action {
-                Action::Http(request) if request.url.ends_with("create_order") => {
+                Action::Http(request) | Action::BoundedHttp { request, .. }
+                    if request.url.ends_with("create_order") =>
+                {
                     Some((index, request))
                 }
                 _ => None,
@@ -756,7 +932,11 @@ fn entire_batch_preflight_prevents_partial_writes() {
             orders: vec![opts(), invalid],
         },
     );
-    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+    );
     assert!(done(&actions, 2).unwrap().is_err());
     for id in ["0", "01", "9223372036854775808", "1.0", "-1"] {
         let mut o = opts();
@@ -768,7 +948,11 @@ fn entire_batch_preflight_prevents_partial_writes() {
                 orders: vec![o],
             },
         );
-        assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+        );
         assert!(done(&actions, 3).unwrap().is_err());
     }
 }
@@ -809,9 +993,10 @@ fn retired_product_identities_reject_every_symbol_write_without_touching_perpetu
                 let actions = command(&mut e, request);
                 assert!(done(&actions, 35).unwrap().is_err());
                 assert!(
-                    !actions
-                        .iter()
-                        .any(|action| matches!(action, Action::Http(_)))
+                    !actions.iter().any(|action| matches!(
+                        action,
+                        Action::Http(_) | Action::BoundedHttp { .. }
+                    ))
                 );
                 assert_eq!(e.store().order("42").unwrap().status, OrderStatus::Open);
             }
@@ -833,7 +1018,7 @@ fn retired_product_identities_reject_every_symbol_write_without_touching_perpetu
             assert!(
                 !actions
                     .iter()
-                    .any(|action| matches!(action, Action::Http(_)))
+                    .any(|action| matches!(action, Action::Http(_) | Action::BoundedHttp { .. }))
             );
         }
         let request = http(
@@ -880,7 +1065,7 @@ fn bybit_specific_options_reject_the_entire_batch_before_any_write() {
         assert!(
             !actions
                 .iter()
-                .any(|action| matches!(action, Action::Http(_)))
+                .any(|action| matches!(action, Action::Http(_) | Action::BoundedHttp { .. }))
         );
     }
 }
@@ -912,7 +1097,7 @@ fn unsupported_self_trade_prevention_rejects_the_entire_batch_before_any_write()
         assert!(
             !actions
                 .iter()
-                .any(|action| matches!(action, Action::Http(_)))
+                .any(|action| matches!(action, Action::Http(_) | Action::BoundedHttp { .. }))
         );
     }
 }
@@ -921,13 +1106,6 @@ fn unsupported_self_trade_prevention_rejects_the_entire_batch_before_any_write()
 fn foreign_commands_fail_without_bypassing_known_order_cancellation_identity() {
     let mut e = boot();
     for request in [
-        Command::CancelOrdersWithSymbols {
-            command: 33,
-            orders: vec![CancelOrderRef {
-                id: "42".into(),
-                symbol: "BTC_USDT_PERP".into(),
-            }],
-        },
         Command::FetchStpMode { command: 33 },
         Command::SetStpMode {
             command: 33,
@@ -945,7 +1123,7 @@ fn foreign_commands_fail_without_bypassing_known_order_cancellation_identity() {
         assert!(
             !actions
                 .iter()
-                .any(|action| matches!(action, Action::Http(_)))
+                .any(|action| matches!(action, Action::Http(_) | Action::BoundedHttp { .. }))
         );
     }
     let request = http(
@@ -1069,7 +1247,7 @@ fn bracket_failure_reports_partial_progress_and_never_sends_next_child() {
     assert!(
         !actions
             .iter()
-            .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
+            .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
     );
 }
 #[test]
@@ -1095,7 +1273,7 @@ fn uncertain_write_is_not_retried_and_exposes_reconciliation_identity() {
     let actions: Vec<_> = drain(&mut e).collect();
     assert_eq!(
         failure(&actions).message,
-        "The outcome is unknown. Check Open Orders"
+        "We couldn’t confirm this change. Check your open orders before trying again."
     );
     assert!(
         failure(&actions)
@@ -1107,9 +1285,113 @@ fn uncertain_write_is_not_retried_and_exposes_reconciliation_identity() {
     assert!(
         !actions
             .iter()
-            .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
+            .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
     );
 }
+/// GRVT's answer to a reduce-only order on a flat symbol, captured live (TEAL-42).
+fn reduce_only_failure(status: u16, answer: &str) -> (safe_cex_engine::VenueError, Vec<Action>) {
+    let mut e = boot();
+    let r = http(
+        command(
+            &mut e,
+            Command::PlaceOrders {
+                command: 42,
+                orders: vec![PlaceOrderOpts {
+                    reduce_only: Some(true),
+                    ..opts()
+                }],
+            },
+        ),
+        "create_order",
+    );
+    assert!(body(&r).o.ro);
+    let actions = reply(&mut e, &r, status, answer);
+    (failure(&actions).clone(), actions)
+}
+
+#[test]
+fn a_reduce_only_order_with_nothing_to_reduce_is_the_engine_refusal() {
+    use safe_cex_engine::{ErrorKind, Outcome, error::REDUCE_ONLY_REFUSED};
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/reduce-only-refusal.json")).unwrap();
+    let status = fixture["response"]["status"].as_u64().unwrap() as u16;
+    let body = fixture["response"]["body"].as_str().unwrap();
+    let (error, actions) = reduce_only_failure(status, body);
+    assert_eq!(error.message, REDUCE_ONLY_REFUSED);
+    assert_eq!(error.kind, Some(ErrorKind::Rejected));
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(error.venue_code.as_deref(), Some("2400"));
+    assert_eq!(
+        error.venue_message.as_deref(),
+        Some("Reduce only order with no position")
+    );
+    // A proven refusal is never resent.
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order"))),
+        "{actions:?}"
+    );
+    // Without the exact captured shape (a 400, integer code 2400, string message)
+    // the answer keeps master's verdict and text.
+    for (status, body, outcome) in [
+        (409, body.to_owned(), Outcome::Rejected),
+        (503, body.to_owned(), Outcome::Unknown),
+        (400, body.replace("2400", "2401"), Outcome::Rejected),
+        (
+            400,
+            body.replace(
+                "Reduce only order with no position",
+                "Some other 2400 refusal",
+            ),
+            Outcome::Rejected,
+        ),
+        (400, body.replace("2400", "\"2400\""), Outcome::Rejected),
+        (
+            400,
+            body.replace("\"Reduce only order with no position\"", "null"),
+            Outcome::Rejected,
+        ),
+    ] {
+        let (error, _) = reduce_only_failure(status, &body);
+        assert_eq!(error.outcome, Some(outcome), "{status} {body}");
+        assert_ne!(error.message, REDUCE_ONLY_REFUSED, "{status} {body}");
+        assert!(
+            [Some(error.message.as_str()), error.venue_message.as_deref()]
+                .iter()
+                .flatten()
+                .any(|text| text.starts_with("GRVT rejected request")),
+            "{error:?}"
+        );
+        assert_eq!(error.venue_code, None, "{status} {body}");
+    }
+}
+
+#[test]
+fn the_reduce_only_body_on_a_cancel_keeps_the_ordinary_verdict() {
+    use safe_cex_engine::{Outcome, error::REDUCE_ONLY_REFUSED};
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/reduce-only-refusal.json")).unwrap();
+    let body = fixture["response"]["body"].as_str().unwrap();
+    let mut e = boot();
+    seed(&mut e);
+    let r = http(
+        command(
+            &mut e,
+            Command::CancelOrders {
+                command: 43,
+                ids: vec!["42".into()],
+            },
+        ),
+        "cancel_order",
+    );
+    let actions = reply(&mut e, &r, 400, body);
+    let error = failure(&actions);
+    assert_ne!(error.message, REDUCE_ONLY_REFUSED, "{error:?}");
+    assert_eq!(error.venue_code, None, "{error:?}");
+    assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
+}
+
 #[test]
 fn cancellation_preflights_all_identities_and_symbol_snapshot_is_native() {
     let mut e = boot();
@@ -1122,7 +1404,11 @@ fn cancellation_preflights_all_identities_and_symbol_snapshot_is_native() {
         },
     );
     assert!(done(&actions, 7).unwrap().is_err());
-    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+    );
     let r = http(
         command(
             &mut e,
@@ -1166,7 +1452,7 @@ fn symbol_cancellation_ack_requires_reconciliation_without_inventing_terminal_st
             OrderStatus::Canceling
         );
         assert!(actions.iter().any(
-            |action| matches!(action,Action::Http(request) if request.url.ends_with("open_orders"))
+            |action| matches!(action,Action::Http(request) | Action::BoundedHttp { request, .. } if request.url.ends_with("open_orders"))
         ));
     }
 }
@@ -1256,7 +1542,7 @@ fn amendment_waits_for_final_cancellation_and_preserves_post_only() {
         ),
         "/order",
     );
-    let cancel = http(reply(&mut e, &get, 200, OPEN), "cancel_order");
+    let cancel = past_inspection(&mut e, &get, OPEN);
     assert_eq!(
         cancel.body.as_deref(),
         Some(r#"{"sa":"9007199254740993","oi":"0x1234"}"#)
@@ -1285,13 +1571,16 @@ fn a_limit_whose_replacement_is_refused_says_the_order_is_gone() {
         ),
         "/order",
     );
-    let cancel = http(reply(&mut e, &get, 200, OPEN), "cancel_order");
+    let cancel = past_inspection(&mut e, &get, OPEN);
     let verify = http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order");
     let replacement = http(reply(&mut e, &verify, 200, CANCELED), "create_order");
     let actions = reply(&mut e, &replacement, 400, r#"{"c":1001,"m":"refused"}"#);
     let result = done(&actions, 9).unwrap();
     let error = result.as_ref().unwrap_err();
-    assert!(error.contains("order is gone"), "{error}");
+    assert!(
+        error.contains("order was cancelled and its replacement was declined"),
+        "{error}"
+    );
 }
 #[test]
 fn a_stop_whose_replacement_is_refused_says_the_position_is_unprotected() {
@@ -1352,7 +1641,7 @@ fn cancellation_ack_without_final_state_or_with_new_fill_aborts_amendment() {
             ),
             "/order",
         );
-        let cancel = http(reply(&mut e, &get, 200, OPEN), "cancel_order");
+        let cancel = past_inspection(&mut e, &get, OPEN);
         let verify = http(
             reply(&mut e, &cancel, 200, r#"{"r":{"a":"true"}}"#),
             "/order",
@@ -1362,7 +1651,7 @@ fn cancellation_ack_without_final_state_or_with_new_fill_aborts_amendment() {
         assert!(
             !actions
                 .iter()
-                .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
+                .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
         );
     }
 }
@@ -1443,7 +1732,7 @@ fn explicit_session_rejection_resends_identical_signed_order_once() {
         r#"{"c":1000,"m":"session expired again"}"#,
     );
     assert!(done(&actions, 13).unwrap().is_err());
-    assert!(!actions.iter().any(|a|matches!(a,Action::Http(r) if r.url.ends_with("auth/api_key/login")||r.url.ends_with("create_order"))));
+    assert!(!actions.iter().any(|a|matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("auth/api_key/login")||r.url.ends_with("create_order"))));
 }
 
 #[test]
@@ -1471,7 +1760,7 @@ fn amendment_rejects_incomplete_native_semantics_before_cancelling() {
         assert!(
             !actions
                 .iter()
-                .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("cancel_order")))
+                .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("cancel_order")))
         );
     }
 }
@@ -1495,7 +1784,11 @@ fn caller_ids_reject_conditional_and_bracket_shapes_before_any_write() {
             },
         );
         assert!(done(&actions, 15).unwrap().is_err());
-        assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+        );
     }
 }
 
@@ -1521,7 +1814,7 @@ fn amendment_refuses_changed_creation_lifecycle_and_unassigned_native_identity()
     assert!(
         !actions
             .iter()
-            .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("cancel_order")))
+            .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("cancel_order")))
     );
     let mut o = opts();
     o.client_order_id = Some("77".into());
@@ -1546,7 +1839,11 @@ fn amendment_refuses_changed_creation_lifecycle_and_unassigned_native_identity()
         },
     );
     assert!(done(&actions, 18).unwrap().is_err());
-    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+    );
 }
 
 #[test]
@@ -1649,7 +1946,7 @@ fn terminal_execution_survives_store_removal_through_every_amendment_boundary() 
         let pending = if stage == 0 {
             get
         } else {
-            let cancel = http(reply(&mut e, &get, 200, OPEN), "cancel_order");
+            let cancel = past_inspection(&mut e, &get, OPEN);
             if stage == 1 {
                 cancel
             } else {
@@ -1679,14 +1976,14 @@ fn terminal_execution_survives_store_removal_through_every_amendment_boundary() 
         assert!(
             !actions
                 .iter()
-                .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order"))),
+                .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order"))),
             "stage {stage}"
         );
         if stage == 0 {
             assert!(
                 !actions
                     .iter()
-                    .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("cancel_order")))
+                    .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("cancel_order")))
             );
         }
     }
@@ -1709,7 +2006,7 @@ fn fill_topic_only_execution_aborts_pending_inspection_and_final_proof() {
             "/order",
         );
         let pending = if after_cancel {
-            let cancel = http(reply(&mut e, &get, 200, OPEN), "cancel_order");
+            let cancel = past_inspection(&mut e, &get, OPEN);
             http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order")
         } else {
             get
@@ -1743,7 +2040,7 @@ fn fill_topic_only_execution_aborts_pending_inspection_and_final_proof() {
         assert!(
             !actions
                 .iter()
-                .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
+                .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
         );
     }
 }
@@ -1763,7 +2060,7 @@ fn authoritative_unchanged_fill_cancellation_still_allows_replacement() {
         ),
         "/order",
     );
-    let cancel = http(reply(&mut e, &get, 200, OPEN), "cancel_order");
+    let cancel = past_inspection(&mut e, &get, OPEN);
     let verify = http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order");
     let canceled = order_frame("CANCELLED", "0.2", "1700000000001000000");
     e.handle(
@@ -1796,7 +2093,7 @@ fn unchanged_fill_but_older_inspection_or_cancellation_proof_is_rejected() {
             "/order",
         );
         let pending = if final_proof {
-            let cancel = http(reply(&mut e, &get, 200, OPEN), "cancel_order");
+            let cancel = past_inspection(&mut e, &get, OPEN);
             http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order")
         } else {
             get
@@ -1830,7 +2127,7 @@ fn unchanged_fill_but_older_inspection_or_cancellation_proof_is_rejected() {
         assert!(
             !actions
                 .iter()
-                .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
+                .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
         );
     }
 }
@@ -1852,7 +2149,7 @@ fn cancellation_proof_cannot_predate_the_authoritative_inspection() {
         "/order",
     );
     let inspected = OPEN.replace("1700000000000000000", "1700000000005000000");
-    let cancel = http(reply(&mut e, &get, 200, &inspected), "cancel_order");
+    let cancel = past_inspection(&mut e, &get, &inspected);
     let verify = http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order");
     let actions = reply(&mut e, &verify, 200, CANCELED);
     assert!(
@@ -1865,7 +2162,7 @@ fn cancellation_proof_cannot_predate_the_authoritative_inspection() {
     assert!(
         !actions
             .iter()
-            .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
+            .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
     );
 }
 #[test]
@@ -1885,7 +2182,7 @@ fn authentication_resend_rechecks_execution_progress_for_pending_verify_and_plac
             ),
             "/order",
         );
-        let cancel = http(reply(&mut e, &get, 200, OPEN), "cancel_order");
+        let cancel = past_inspection(&mut e, &get, OPEN);
         let verify = http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order");
         let pending = if pending_place {
             http(reply(&mut e, &verify, 200, CANCELED), "create_order")
@@ -1931,7 +2228,7 @@ fn authentication_resend_rechecks_execution_progress_for_pending_verify_and_plac
                 .unwrap_err()
                 .contains("execution")
         );
-        assert!(!actions.iter().any(|a|matches!(a,Action::Http(r) if r.url.ends_with("create_order")||r.url.ends_with("/order"))));
+        assert!(!actions.iter().any(|a|matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")||r.url.ends_with("/order"))));
     }
 }
 const PROXY_REJECTED: &str =
@@ -1953,7 +2250,7 @@ fn exhaust_builder_check(e: &mut Engine<Grvt>, first: HttpRequest) -> Vec<Action
         let actions = reply(e, &check, 403, PROXY_REJECTED);
         assert!(
             !actions.iter().any(
-                |a| matches!(a, Action::Http(r) if r.url.ends_with("get_authorized_builders"))
+                |a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("get_authorized_builders"))
             ),
             "attempt {attempt} retried immediately instead of backing off"
         );
@@ -1963,6 +2260,94 @@ fn exhaust_builder_check(e: &mut Engine<Grvt>, first: HttpRequest) -> Vec<Action
     }
     reply(e, &check, 403, PROXY_REJECTED)
 }
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_builder_prerequisite_and_retry_use_write_reserve() {
+    for amend in [false, true] {
+        let (mut e, _, held) = boot_with_builders(CATALOG, None);
+        exhaust_builder_check(&mut e, held.unwrap());
+        assert!(e.store().loaded().markets);
+        seed(&mut e);
+        let action = if amend {
+            Command::AmendOrder {
+                command: 91,
+                id: "42".into(),
+                price: Some(110.),
+                amount: None,
+            }
+        } else {
+            Command::PlaceOrders {
+                command: 91,
+                orders: vec![opts()],
+            }
+        };
+        let mut check = http(command(&mut e, action), "get_authorized_builders");
+        for delay in [2_000., 4_000.] {
+            assert_eq!(
+                e.legacy_http_budget_class(check.id, &check.url),
+                safe_cex_engine::request_budget::RequestClass::OrderWrite,
+                "amend={amend}"
+            );
+            let actions = reply(&mut e, &check, 403, PROXY_REJECTED);
+            let timer = timer_at(&actions, NOW + 3. + delay);
+            e.handle(NOW + 3. + delay, Event::TimerFired { timer });
+            check = http(drain(&mut e).collect(), "get_authorized_builders");
+        }
+        assert_eq!(
+            e.legacy_http_budget_class(check.id, &check.url),
+            safe_cex_engine::request_budget::RequestClass::OrderWrite
+        );
+        let actions = reply(&mut e, &check, 200, AUTHORIZED);
+        let next = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Http(r) | Action::BoundedHttp { request: r, .. } => Some(r),
+                _ => None,
+            })
+            .expect("write proceeds after authorization");
+        assert_eq!(
+            e.legacy_http_budget_class(next.id, &next.url),
+            safe_cex_engine::request_budget::RequestClass::OrderWrite
+        );
+        assert!(done(&actions, 91).is_none());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_builder_refusal_is_typed_without_retrying_the_check() {
+    for amend in [false, true] {
+        let (mut e, _, held) = boot_with_builders(CATALOG, None);
+        exhaust_builder_check(&mut e, held.unwrap());
+        seed(&mut e);
+        let action = if amend {
+            Command::AmendOrder {
+                command: 91,
+                id: "42".into(),
+                price: Some(110.),
+                amount: None,
+            }
+        } else {
+            Command::PlaceOrders {
+                command: 91,
+                orders: vec![opts()],
+            }
+        };
+        let check = http(command(&mut e, action), "get_authorized_builders");
+        e.legacy_http_budget_refused(NOW + 3., check.id, "Allowance reached. Try again shortly.");
+        let actions = drain(&mut e).collect::<Vec<_>>();
+        let error = failure(&actions);
+        assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+        assert!(!actions.iter().any(|a| match a {
+            Action::Http(r) | Action::BoundedHttp { request: r, .. } =>
+                r.url.ends_with("get_authorized_builders") || r.url.ends_with("create_order"),
+            Action::SetTimer { at_ms, .. } => *at_ms == NOW + 2_003. || *at_ms == NOW + 4_003.,
+            _ => false,
+        }));
+    }
+}
+
 #[test]
 fn failed_builder_check_retries_within_budget_then_names_the_cause_and_rechecks() {
     let (mut e, _, held) = boot_with_builders(CATALOG, None);
@@ -2024,14 +2409,14 @@ fn cancel_queued_behind_a_held_place_runs_in_fifo_order_after_the_check() {
     assert!(
         !actions
             .iter()
-            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("create_order") || r.url.ends_with("cancel_order"))),
+            .any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order") || r.url.ends_with("cancel_order"))),
         "write overtook the held place"
     );
     let actions = reply(&mut e, &held.unwrap(), 200, AUTHORIZED);
     assert!(
         !actions
             .iter()
-            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("cancel_order")))
+            .any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("cancel_order")))
     );
     let create = http(actions, "create_order");
     let actions = reply(&mut e, &create, 200, r#"{"r":{"oi":"0x00"}}"#);
@@ -2111,7 +2496,7 @@ fn gateway_failure_on_create_keeps_reconcile_advice() {
     let actions = reply(&mut e, &r, 502, "<html>bad gateway</html>");
     assert_eq!(
         failure(&actions).message,
-        "The outcome is unknown. Check Open Orders"
+        "We couldn’t confirm this change. Check your open orders before trying again."
     );
     let error = failure(&actions)
         .venue_message
@@ -2177,6 +2562,41 @@ fn failure(actions: &[Action]) -> &safe_cex_engine::VenueError {
             _ => None,
         })
         .expect("failed command")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_refusal_retains_rate_limit_before_trade_handoff() {
+    let mut e = boot();
+    let request = http(
+        command(
+            &mut e,
+            Command::PlaceOrders {
+                command: 91,
+                orders: vec![opts()],
+            },
+        ),
+        "create_order",
+    );
+    assert_eq!(
+        e.legacy_http_budget_class(request.id, &request.url),
+        safe_cex_engine::request_budget::RequestClass::OrderWrite
+    );
+    e.legacy_http_budget_refused(
+        NOW + 4.,
+        request.id,
+        "Allowance reached. Try again shortly.",
+    );
+    let actions = drain(&mut e).collect::<Vec<_>>();
+    assert_eq!(
+        failure(&actions).kind,
+        Some(safe_cex_engine::ErrorKind::RateLimited)
+    );
+    assert_eq!(
+        failure(&actions).outcome,
+        Some(safe_cex_engine::Outcome::NotSent)
+    );
+    assert!(!actions.iter().any(|action| matches!(action, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order"))));
 }
 
 #[test]
@@ -2248,7 +2668,7 @@ fn typed_builder_approval_failure_survives_placement_and_amend_inspection() {
                 let read = http(actions, "/order");
                 actions = reply(&mut e, &read, 200, OPEN);
             }
-            assert!(!actions.iter().any(|a| matches!(a, Action::Http(r) if r.url.ends_with("create_order") || r.url.ends_with("cancel_order"))));
+            assert!(!actions.iter().any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order") || r.url.ends_with("cancel_order"))));
             let error = structured_failure(&actions, 92);
             assert_eq!(error["builderAuthorization"], expected, "amend={amend}");
             assert_eq!(error["outcome"], if amend { "unknown" } else { "notSent" });
@@ -2277,7 +2697,11 @@ fn earlier_grvt_order_validation_does_not_become_an_approval_error() {
             .contains("plain Limit/Market")
     );
     assert!(error.get("builderAuthorization").is_none());
-    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+    );
 }
 #[test]
 fn failed_grvt_builder_checks_never_claim_missing_approval() {
@@ -2311,7 +2735,7 @@ fn failed_grvt_builder_checks_never_claim_missing_approval() {
         assert!(
             !actions
                 .iter()
-                .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("create_order")))
+                .any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
         );
     }
 }
@@ -2346,7 +2770,9 @@ fn public_rest_book_headers_and_rejections_cannot_replace_private_session() {
         let actions: Vec<_> = drain(&mut e).collect();
         assert!(!actions.iter().any(|a| matches!(
             a,
-            Action::Http(_) | Action::Notice(Notice::AccountAuth { .. })
+            Action::Http(_)
+                | Action::BoundedHttp { .. }
+                | Action::Notice(Notice::AccountAuth { .. })
         )));
         assert!(actions.iter().any(|a| matches!(a,
             Action::Notice(Notice::CommandDone { command, .. } | Notice::CommandFailed { command, .. }) if *command == owner)));
@@ -2469,7 +2895,7 @@ fn protective_start(e: &mut Engine<Grvt>, price: f64) -> HttpRequest {
     assert!(
         actions
             .iter()
-            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/order"))),
+            .any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("/order"))),
         "{actions:?}"
     );
     http(actions, "/order")
@@ -2478,7 +2904,7 @@ fn no_protective_cancel(actions: &[Action], cause: &str) {
     assert!(
         !actions
             .iter()
-            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("cancel_order"))),
+            .any(|a| matches!(a, Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("cancel_order"))),
         "destructive cancel escaped"
     );
     assert!(
@@ -2661,7 +3087,7 @@ fn protective_definitive_refusal_puts_back_exact_standalone_once() {
         assert!(
             !actions
                 .iter()
-                .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
+                .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
         );
     }
 }
@@ -2674,7 +3100,7 @@ fn protective_unknown_replacement_never_puts_back_or_resends() {
     );
     protective_quote(&mut e, public, NOW + 1., r#""mp":"100""#);
     let get = protective_start(&mut e, 80.);
-    let cancel = http(reply(&mut e, &get, 200, &source), "cancel_order");
+    let cancel = past_inspection(&mut e, &get, &source);
     let verify = http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order");
     let replacement = http(
         reply(
@@ -2689,7 +3115,7 @@ fn protective_unknown_replacement_never_puts_back_or_resends() {
     assert!(
         !actions
             .iter()
-            .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
+            .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
     );
     assert!(done(&actions, 91).unwrap().is_err());
 }
@@ -2703,7 +3129,7 @@ fn protective_foreign_trigger_without_standalone_provenance_is_not_guessed_back(
     );
     protective_quote(&mut e, public, NOW + 1., r#""mp":"100""#);
     let get = protective_start(&mut e, 80.);
-    let cancel = http(reply(&mut e, &get, 200, &source), "cancel_order");
+    let cancel = past_inspection(&mut e, &get, &source);
     let verify = http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order");
     let replacement = http(
         reply(
@@ -2723,7 +3149,7 @@ fn protective_foreign_trigger_without_standalone_provenance_is_not_guessed_back(
     assert!(
         !actions
             .iter()
-            .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
+            .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
     );
     let error = actions
         .iter()
@@ -2752,7 +3178,7 @@ fn protective_cancel_auth_refresh_rechecks_freshness_crossing_and_fill() {
         );
         protective_quote(&mut e, public, NOW + 1., r#""mp":"100""#);
         let get = protective_start(&mut e, 80.);
-        let cancel = http(reply(&mut e, &get, 200, &source), "cancel_order");
+        let cancel = past_inspection(&mut e, &get, &source);
         let login = http(
             reply(&mut e, &cancel, 401, r#"{"c":1000,"m":"expired"}"#),
             "auth/api_key/login",
@@ -2811,7 +3237,7 @@ fn protective_veto_releases_queue_and_does_not_make_follow_up_edit_busy() {
     assert!(
         reply(&mut e, &get, 200, &source)
             .iter()
-            .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("cancel_order")))
+            .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("cancel_order")))
     );
 }
 
@@ -2867,7 +3293,7 @@ fn protective_known_local_standalone_retains_exact_client_and_native_parameters(
         ),
         "/order",
     );
-    let cancel = http(reply(&mut e, &get, 200, &source), "cancel_order");
+    let cancel = past_inspection(&mut e, &get, &source);
     let verify = http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order");
     let replacement = http(
         reply(
@@ -2951,7 +3377,7 @@ fn protective_refused_restore_never_renews_session_or_sends_a_second_restore() {
     let source = source.replace("\"cp\":false", "\"cp\":true");
     protective_quote(&mut e, public, NOW + 1., r#""mp":"100""#);
     let get = protective_start(&mut e, 80.);
-    let cancel = http(reply(&mut e, &get, 200, &source), "cancel_order");
+    let cancel = past_inspection(&mut e, &get, &source);
     let verify = http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order");
     let replacement = http(
         reply(
@@ -2967,7 +3393,7 @@ fn protective_refused_restore_never_renews_session_or_sends_a_second_restore() {
         "create_order",
     );
     let actions = reply(&mut e, &restore, 401, r#"{"c":1000,"m":"expired"}"#);
-    assert!(!actions.iter().any(|a|matches!(a,Action::Http(r) if r.url.ends_with("create_order")||r.url.ends_with("auth/api_key/login"))));
+    assert!(!actions.iter().any(|a|matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")||r.url.ends_with("auth/api_key/login"))));
     let error = actions
         .iter()
         .find_map(|a| {
@@ -3031,7 +3457,7 @@ fn protective_attached_or_extended_native_trigger_cannot_be_guessed_back() {
         let source = native.to_string();
         protective_quote(&mut e, public, NOW + 1., r#""mp":"100""#);
         let get = protective_start(&mut e, 80.);
-        let cancel = http(reply(&mut e, &get, 200, &source), "cancel_order");
+        let cancel = past_inspection(&mut e, &get, &source);
         let verify = http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order");
         let replacement = http(
             reply(
@@ -3046,7 +3472,7 @@ fn protective_attached_or_extended_native_trigger_cannot_be_guessed_back() {
         assert!(
             !actions
                 .iter()
-                .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
+                .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
         );
         let error = actions
             .iter()
@@ -3074,13 +3500,13 @@ fn protective_missing_cancellation_proof_never_places_or_puts_back() {
     );
     protective_quote(&mut e, public, NOW + 1., r#""mp":"100""#);
     let get = protective_start(&mut e, 80.);
-    let cancel = http(reply(&mut e, &get, 200, &source), "cancel_order");
+    let cancel = past_inspection(&mut e, &get, &source);
     let verify = http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order");
     let actions = reply(&mut e, &verify, 200, r#"{"r":[]}"#);
     assert!(
         !actions
             .iter()
-            .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
+            .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
     );
     assert!(done(&actions, 91).unwrap().is_err());
 }
@@ -3097,7 +3523,7 @@ fn protective_put_back_ack_needs_positive_native_state() {
         let source = source.replace("\"cp\":false", "\"cp\":true");
         protective_quote(&mut e, public, NOW + 1., r#""mp":"100""#);
         let get = protective_start(&mut e, 80.);
-        let cancel = http(reply(&mut e, &get, 200, &source), "cancel_order");
+        let cancel = past_inspection(&mut e, &get, &source);
         let verify = http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order");
         let replacement = http(
             reply(
@@ -3137,7 +3563,7 @@ fn protective_put_back_ack_needs_positive_native_state() {
         assert!(
             !actions
                 .iter()
-                .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
+                .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
         );
     }
 }
@@ -3151,7 +3577,7 @@ fn protective_unknown_response_with_session_code_does_not_refresh_or_resend() {
     );
     protective_quote(&mut e, public, NOW + 1., r#""mp":"100""#);
     let get = protective_start(&mut e, 80.);
-    let cancel = http(reply(&mut e, &get, 200, &source), "cancel_order");
+    let cancel = past_inspection(&mut e, &get, &source);
     let verify = http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order");
     let replacement = http(
         reply(
@@ -3168,7 +3594,7 @@ fn protective_unknown_response_with_session_code_does_not_refresh_or_resend() {
         503,
         r#"{"c":1000,"m":"uncertain upstream"}"#,
     );
-    assert!(!actions.iter().any(|a|matches!(a,Action::Http(r) if r.url.ends_with("create_order")||r.url.ends_with("auth/api_key/login"))));
+    assert!(!actions.iter().any(|a|matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")||r.url.ends_with("auth/api_key/login"))));
     let error = actions
         .iter()
         .find_map(|a| {
@@ -3199,7 +3625,7 @@ fn protective_429_on_replacement_or_put_back_stays_unknown_without_retry_or_prot
             let source = source.replace("\"cp\":false", "\"cp\":true");
             protective_quote(&mut e, public, NOW + 1., r#""mp":"100""#);
             let get = protective_start(&mut e, 80.);
-            let cancel = http(reply(&mut e, &get, 200, &source), "cancel_order");
+            let cancel = past_inspection(&mut e, &get, &source);
             let verify = http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order");
             let replacement = http(
                 reply(
@@ -3219,7 +3645,7 @@ fn protective_429_on_replacement_or_put_back_stays_unknown_without_retry_or_prot
                 replacement
             };
             let actions = reply(&mut e, &pending, 429, body);
-            assert!(!actions.iter().any(|a|matches!(a,Action::Http(r) if r.url.ends_with("create_order") || r.url.ends_with("cancel_order") || r.url.ends_with("auth/api_key/login"))),"{actions:?}");
+            assert!(!actions.iter().any(|a|matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order") || r.url.ends_with("cancel_order") || r.url.ends_with("auth/api_key/login"))),"{actions:?}");
             let error = actions
                 .iter()
                 .find_map(|a| match a {
@@ -3229,7 +3655,10 @@ fn protective_429_on_replacement_or_put_back_stays_unknown_without_retry_or_prot
                 .unwrap();
             assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
             assert!(error.protection.is_none());
-            assert!(error.message.contains("unknown") && error.message.contains("Open Orders"));
+            assert!(
+                error.message.contains("confirm")
+                    && error.message.to_ascii_lowercase().contains("open orders")
+            );
             assert!(!error.message.contains("both refused"));
         }
     }
@@ -3288,6 +3717,7 @@ fn assert_ambiguous_write_auth_errors(hosted: bool) {
                 OPEN_ORDERS,
                 hosted,
                 session_proxy,
+                false,
             );
             let create = http(
                 command(
@@ -3306,7 +3736,9 @@ fn assert_ambiguous_write_auth_errors(hosted: bool) {
                 r#"{"c":1000,"m":"uncertain session refusal"}"#,
             );
             let login = actions.iter().find_map(|action| match action {
-                Action::Http(request) if request.url.ends_with("auth/api_key/login") => {
+                Action::Http(request) | Action::BoundedHttp { request, .. }
+                    if request.url.ends_with("auth/api_key/login") =>
+                {
                     Some(request)
                 }
                 _ => None,
@@ -3324,7 +3756,7 @@ fn assert_ambiguous_write_auth_errors(hosted: bool) {
                 replayed = drain(&mut engine)
                     .filter(|action| {
                         matches!(action,
-                            Action::Http(request) if request.url.ends_with("create_order")
+                            Action::Http(request) | Action::BoundedHttp { request, .. } if request.url.ends_with("create_order")
                         )
                     })
                     .count();
@@ -3372,6 +3804,7 @@ fn assert_ambiguous_write_native_errors(hosted: bool) {
                 OPEN_ORDERS,
                 hosted,
                 session_proxy,
+                false,
             );
             let create = http(
                 command(
@@ -3395,7 +3828,7 @@ fn assert_ambiguous_write_native_errors(hosted: bool) {
                 "proxy={session_proxy} HTTP {status}"
             );
             assert!(!actions.iter().any(|action| matches!(action,
-                Action::Http(request) if request.url.ends_with("create_order") || request.url.ends_with("auth/api_key/login")
+                Action::Http(request) | Action::BoundedHttp { request, .. } if request.url.ends_with("create_order") || request.url.ends_with("auth/api_key/login")
             )));
         }
     }
@@ -3442,14 +3875,18 @@ fn ambiguous_read_auth_errors_keep_the_existing_session_retry() {
             let reads: Vec<_> = actions
                 .iter()
                 .filter_map(|action| match action {
-                    Action::Http(request) if request.url.ends_with("open_orders") => Some(request),
+                    Action::Http(request) | Action::BoundedHttp { request, .. }
+                        if request.url.ends_with("open_orders") =>
+                    {
+                        Some(request)
+                    }
                     _ => None,
                 })
                 .collect();
             assert_eq!(reads.len(), 1, "proxy={session_proxy} HTTP {status}");
             assert_eq!(reads[0].body, read.body);
             assert!(!actions.iter().any(|action| matches!(action,
-                Action::Http(request) if request.url.ends_with("cancel_order") || request.url.ends_with("create_order")
+                Action::Http(request) | Action::BoundedHttp { request, .. } if request.url.ends_with("cancel_order") || request.url.ends_with("create_order")
             )));
         }
     }
@@ -3476,6 +3913,7 @@ fn assert_ambiguous_cancel_and_setting_errors(hosted: bool) {
                         OPEN_ORDERS,
                         hosted,
                         session_proxy,
+                        false,
                     );
                     let request = if path == "cancel_order" {
                         Command::CancelOrders {
@@ -3503,7 +3941,7 @@ fn assert_ambiguous_cancel_and_setting_errors(hosted: bool) {
                         "{path} proxy={session_proxy} HTTP {status} code={native_code}"
                     );
                     assert!(!actions.iter().any(|action| matches!(action,
-                        Action::Http(request) if request.url.ends_with(path) || request.url.ends_with("auth/api_key/login")
+                        Action::Http(request) | Action::BoundedHttp { request, .. } if request.url.ends_with(path) || request.url.ends_with("auth/api_key/login")
                     )));
                 }
             }
@@ -3547,8 +3985,609 @@ fn ambiguous_read_native_errors_keep_the_existing_outcome() {
                 "proxy={session_proxy} HTTP {status}"
             );
             assert!(!actions.iter().any(|action| matches!(action,
-                Action::Http(request) if request.url.ends_with("cancel_order") || request.url.ends_with("create_order")
+                Action::Http(request) | Action::BoundedHttp { request, .. } if request.url.ends_with("cancel_order") || request.url.ends_with("create_order")
             )));
         }
     }
+}
+// AGT-214: an entry with a stop-loss and a take-profit whose take-profit is refused.
+// Each row names its leg, so the app can say "Entry and stop-loss placed. Take-profit not sent".
+#[test]
+fn a_split_bracket_names_each_leg_when_its_take_profit_is_refused() {
+    let mut e = boot();
+    let mut o = opts();
+    o.client_order_id = None;
+    o.stop_loss = Some(90.);
+    o.take_profit = Some(120.);
+    let entry = http(
+        command(
+            &mut e,
+            Command::PlaceOrders {
+                command: 5,
+                orders: vec![o],
+            },
+        ),
+        "create_order",
+    );
+    let sl = http(
+        reply(&mut e, &entry, 200, r#"{"r":{"oi":"0x00"}}"#),
+        "create_order",
+    );
+    let tp = http(
+        reply(&mut e, &sl, 200, r#"{"r":{"oi":"0x01"}}"#),
+        "create_order",
+    );
+    let actions = reply(&mut e, &tp, 400, r#"{"c":2001,"m":"rejected"}"#);
+    let rows = serde_json::to_value(failure(&actions).elements.as_ref().unwrap()).unwrap();
+    let roles: Vec<_> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["role"].clone())
+        .collect();
+    assert_eq!(roles, ["entry", "stopLoss", "takeProfit"]);
+    assert_eq!(rows[0]["status"], "placed");
+    assert_eq!(rows[1]["status"], "placed");
+    assert_eq!(rows[2]["status"], "notSent");
+    assert_eq!(rows[2]["error"]["outcome"], "rejected");
+}
+// AGT-214 review: a reduce-only order placed beside a bracket is not one of its legs,
+// so only the bracketed order's own entry and children are named.
+#[test]
+fn only_the_bracketed_orders_rows_are_named_in_a_mixed_batch() {
+    let mut e = boot();
+    let mut bracket = opts();
+    bracket.client_order_id = None;
+    bracket.stop_loss = Some(90.);
+    bracket.take_profit = Some(120.);
+    let mut close = opts();
+    close.client_order_id = None;
+    close.side = OrderSide::Sell;
+    close.price = Some(130.);
+    close.reduce_only = Some(true);
+    let entry = http(
+        command(
+            &mut e,
+            Command::PlaceOrders {
+                command: 5,
+                orders: vec![bracket, close],
+            },
+        ),
+        "create_order",
+    );
+    let sl = http(
+        reply(&mut e, &entry, 200, r#"{"r":{"oi":"0x00"}}"#),
+        "create_order",
+    );
+    let tp = http(
+        reply(&mut e, &sl, 200, r#"{"r":{"oi":"0x01"}}"#),
+        "create_order",
+    );
+    let actions = reply(&mut e, &tp, 400, r#"{"c":2001,"m":"rejected"}"#);
+    let rows = serde_json::to_value(failure(&actions).elements.as_ref().unwrap()).unwrap();
+    let roles: Vec<_> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row.get("role").cloned())
+        .collect();
+    assert_eq!(
+        roles,
+        [
+            Some("entry".into()),
+            Some("stopLoss".into()),
+            Some("takeProfit".into()),
+            None
+        ]
+    );
+}
+
+#[path = "support/unknown_telemetry.rs"]
+mod unknown_telemetry;
+
+#[test]
+fn a_lost_row_is_still_cancelled_by_its_client_id() {
+    let mut e = boot();
+    seed(&mut e);
+    // A stale snapshot drops the resting row.
+    e.store_mut().set_orders(vec![]);
+    let actions = command(
+        &mut e,
+        Command::CancelOrders {
+            command: 95,
+            ids: vec!["42".into()],
+        },
+    );
+    assert!(done(&actions, 95).is_none(), "{:?}", done(&actions, 95));
+    let r = http(actions, "cancel_order");
+    let body = r.body.as_deref().unwrap();
+    assert!(body.contains(r#""sa":"9007199254740993""#), "{body}");
+    assert!(
+        body.contains(r#""co":"42""#) || body.contains(r#""oi":"0x"#),
+        "{body}"
+    );
+    let actions = reply(&mut e, &r, 200, r#"{"r":{"a":true}}"#);
+    assert!(done(&actions, 95).unwrap().is_ok());
+}
+
+#[test]
+fn an_id_never_seen_is_cancelled_only_in_grvts_own_id_forms() {
+    let mut e = boot();
+    e.store_mut().set_orders(vec![]);
+    for (id, wire) in [("77", r#""co":"77""#), ("0xabc", r#""oi":"0xabc""#)] {
+        let r = http(
+            command(
+                &mut e,
+                Command::CancelOrders {
+                    command: 96,
+                    ids: vec![id.into()],
+                },
+            ),
+            "cancel_order",
+        );
+        assert!(r.body.as_deref().unwrap().contains(wire), "{:?}", r.body);
+        let mut actions = reply(&mut e, &r, 200, r#"{"r":{"a":true}}"#);
+        // TEAL-183: an ID known only natively may be another client's unfilled
+        // bracket entry, so its cancel reads it back once (trading/cascade.rs);
+        // a plain client ID in the read-back rules a bracket out.
+        if id.starts_with("0x") {
+            let read = http(actions, "v1/order");
+            actions = reply(
+                &mut e,
+                &read,
+                200,
+                r#"{"r":{"oi":"0xabc","im":false,"ti":"GOOD_TILL_TIME","po":false,"ro":false,"l":[{"i":"BTC_USDT_Perp","s":"1","lp":"100","ib":true}],"m":{"co":"77","ct":"1699999999000000000"},"s1":{"s":"CANCELLED","ts":["0"],"ut":"1700000000000000000"}}}"#,
+            );
+        }
+        assert!(done(&actions, 96).unwrap().is_ok());
+    }
+    let actions = command(
+        &mut e,
+        Command::CancelOrders {
+            command: 97,
+            ids: vec!["outsider".into()],
+        },
+    );
+    assert_eq!(
+        done(&actions, 97).unwrap().unwrap_err(),
+        "Unknown GRVT order to cancel"
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+    );
+}
+
+/// The algos cancel a row the store lost with its symbol (AGT-394). GRVT cancels by
+/// its own order id or our client id alone, so the named symbol changes nothing.
+#[test]
+fn a_named_cancel_of_a_lost_or_unseen_id_goes_by_that_id() {
+    let mut e = boot();
+    seed(&mut e);
+    e.store_mut().set_orders(vec![]);
+    // 42's kept copy names GRVT's own order id; 77 was never seen, so it goes by our client id.
+    for (command_id, id, wire) in [(101, "42", r#""oi":"0x1234""#), (102, "77", r#""co":"77""#)] {
+        let actions = command(
+            &mut e,
+            Command::CancelOrdersWithSymbols {
+                command: command_id,
+                orders: vec![CancelOrderRef {
+                    id: id.into(),
+                    symbol: "BTC_USDT_PERP".into(),
+                }],
+                own_orders: false,
+            },
+        );
+        assert!(
+            done(&actions, command_id).is_none(),
+            "{id}: {:?}",
+            done(&actions, command_id)
+        );
+        let r = http(actions, "cancel_order");
+        assert!(r.body.as_deref().unwrap().contains(wire), "{:?}", r.body);
+        let actions = reply(&mut e, &r, 200, r#"{"r":{"a":true}}"#);
+        assert!(done(&actions, command_id).unwrap().is_ok(), "{id}");
+    }
+    let actions = command(
+        &mut e,
+        Command::CancelOrdersWithSymbols {
+            command: 103,
+            orders: vec![CancelOrderRef {
+                id: "outsider".into(),
+                symbol: "BTC_USDT_PERP".into(),
+            }],
+            own_orders: false,
+        },
+    );
+    assert_eq!(
+        done(&actions, 103).unwrap().unwrap_err(),
+        "Unknown GRVT order to cancel"
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }))
+    );
+}
+
+/// GRVT's create ack stores the order's row at once, so `placement_acks` never holds
+/// a cancel of it: a cancel by id and an algo's own named cancel both go at once,
+/// by our client id (AGT-394).
+#[test]
+fn a_cancel_right_after_a_placement_ack_is_not_held() {
+    for named in [false, true] {
+        let mut e = boot();
+        let r = http(
+            command(
+                &mut e,
+                Command::PlaceOrders {
+                    command: 1,
+                    orders: vec![opts()],
+                },
+            ),
+            "create_order",
+        );
+        let actions = reply(&mut e, &r, 200, r#"{"r":{"oi":"0x00"}}"#);
+        assert_eq!(
+            done(&actions, 1).unwrap().as_ref().unwrap(),
+            "[\"9223372036854775807\"]"
+        );
+        assert!(e.store().order("9223372036854775807").is_some());
+        let actions = command(
+            &mut e,
+            if named {
+                Command::CancelOrdersWithSymbols {
+                    command: 2,
+                    orders: vec![CancelOrderRef {
+                        id: "9223372036854775807".into(),
+                        symbol: "BTC_USDT_PERP".into(),
+                    }],
+                    own_orders: true,
+                }
+            } else {
+                Command::CancelOrders {
+                    command: 2,
+                    ids: vec!["9223372036854775807".into()],
+                }
+            },
+        );
+        assert!(done(&actions, 2).is_none(), "named={named}");
+        let cancel = http(actions, "cancel_order");
+        assert!(
+            cancel
+                .body
+                .as_deref()
+                .unwrap()
+                .contains(r#""co":"9223372036854775807""#),
+            "named={named}: {:?}",
+            cancel.body
+        );
+        let actions = reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#);
+        assert!(done(&actions, 2).unwrap().is_ok(), "named={named}");
+    }
+}
+
+#[test]
+fn review_b_a_malformed_0x_id_never_seen_is_refused_unsent() {
+    let mut e = boot();
+    e.store_mut().set_orders(vec![]);
+    for id in ["0x", "0xnothex", "0x0123456789abcdef0123456789abcdef0"] {
+        let actions = command(
+            &mut e,
+            Command::CancelOrders {
+                command: 98,
+                ids: vec![id.into()],
+            },
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. })),
+            "{id} reached the wire"
+        );
+    }
+}
+
+#[test]
+fn review_a_a_lost_rows_refused_cancel_keeps_its_copy_for_a_retry() {
+    let mut e = boot();
+    seed(&mut e);
+    e.store_mut().set_orders(vec![]);
+    let cancel = |e: &mut Engine<Grvt>, command_id| {
+        http(
+            command(
+                e,
+                Command::CancelOrders {
+                    command: command_id,
+                    ids: vec!["42".into()],
+                },
+            ),
+            "cancel_order",
+        )
+    };
+    let r = cancel(&mut e, 99);
+    // The engine's own Canceling mark, with no row, is no news of the order.
+    let actions = reply(&mut e, &r, 200, r#"{"r":{"a":false}}"#);
+    assert!(done(&actions, 99).unwrap().is_err());
+    assert!(e.store().lost_order("42").is_some());
+    let retry = cancel(&mut e, 100);
+    assert_eq!(retry.body, r.body);
+}
+
+/// TEAL-278: a fill lands while an amend's cancel is on the wire. The ACK aborts
+/// the amend, GRVT has cancelled the order, and an empty census follows: the
+/// lifecycle's delayed frames must still be accepted, never dropped by its tombstone.
+#[test]
+fn a_fill_during_an_acknowledged_amend_cancel_survives_an_empty_census() {
+    acknowledged_amend_cancel_with_a_delayed_fill(false);
+    // A sparse terminal frame without the native id must not let a later frame
+    // of the known lifecycle pass as a new one and reopen the order.
+    acknowledged_amend_cancel_with_a_delayed_fill(true);
+}
+fn acknowledged_amend_cancel_with_a_delayed_fill(sparse: bool) {
+    let (mut e, socket) = authenticated();
+    seed(&mut e);
+    let get = http(
+        command(
+            &mut e,
+            Command::AmendOrder {
+                command: 93,
+                id: "42".into(),
+                price: Some(110.),
+                amount: None,
+            },
+        ),
+        "/order",
+    );
+    let cancel = past_inspection(&mut e, &get, OPEN);
+    e.handle(
+        NOW + 4.,
+        Event::WsMessage {
+            socket,
+            text: execution_frame(),
+        },
+    );
+    drain(&mut e);
+    let actions = reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#);
+    assert!(
+        done(&actions, 93)
+            .unwrap()
+            .as_ref()
+            .unwrap_err()
+            .contains("account execution")
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a,Action::Http(r) | Action::BoundedHttp { request: r, .. } if r.url.ends_with("create_order")))
+    );
+    assert_eq!(
+        e.store().order("42").unwrap().status,
+        OrderStatus::Canceling,
+        "an acknowledged cancel is never shown as Open again"
+    );
+    let progress = order_frame("OPEN", "0.3", "1700000000005000000");
+    e.handle(
+        NOW + 4.,
+        Event::WsMessage {
+            socket,
+            text: &progress,
+        },
+    );
+    let row = e.store().order("42").unwrap();
+    assert_eq!((row.status, row.filled), (OrderStatus::Canceling, 0.3));
+    let timers: Vec<_> = drain(&mut e)
+        .filter_map(|a| match a {
+            Action::SetTimer { timer, .. } => Some(timer),
+            _ => None,
+        })
+        .collect();
+    // The frame outdated the census in flight; the next one finds nothing open.
+    let stale = http(actions, "open_orders");
+    reply(&mut e, &stale, 200, r#"{"r":[]}"#);
+    assert!(e.store().order("42").is_some());
+    let mut census = Vec::new();
+    for timer in timers {
+        e.handle(NOW + 1005., Event::TimerFired { timer });
+        census.extend(drain(&mut e));
+    }
+    let census = http(census, "open_orders");
+    reply(&mut e, &census, 200, r#"{"r":[]}"#);
+    assert!(e.store().order("42").is_none());
+    let mut delayed = order_frame("CANCELLED", "0.3", "1700000000010000000");
+    if sparse {
+        delayed = delayed.replace("\"oi\":\"0x1234\",", "");
+    }
+    e.handle(
+        NOW + 5.,
+        Event::WsMessage {
+            socket,
+            text: &delayed,
+        },
+    );
+    e.handle(
+        NOW + 5.,
+        Event::WsMessage {
+            socket,
+            text: r#"{"s":"v1.position","f":{"i":"BTC_USDT_Perp","s":"0.3","ep":"100","n":"30","l":"20","el":"50","up":"0","et":"1700000000010000000"}}"#,
+        },
+    );
+    drain(&mut e);
+    assert!(
+        e.store().lost_order("42").is_none(),
+        "the delayed terminal frame with the fill reconciled the order"
+    );
+    assert!(e.store().order("42").is_none());
+    let position = e
+        .store()
+        .positions()
+        .iter()
+        .find(|p| p.symbol == "BTC_USDT_PERP")
+        .expect("position");
+    assert_eq!(position.contracts, 0.3);
+    // A later frame of the same lifecycle, now settled, stays tombstoned.
+    let stale = order_frame("OPEN", "0.3", "1700000000020000000");
+    e.handle(
+        NOW + 6.,
+        Event::WsMessage {
+            socket,
+            text: &stale,
+        },
+    );
+    assert!(e.store().order("42").is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn budget_refused_snapshot_cancel_restores_row_and_not_sent() {
+    let mut e = boot();
+    seed(&mut e);
+    let read = http(
+        command(
+            &mut e,
+            Command::CancelSymbolOrders {
+                command: 81,
+                symbol: "BTC_USDT_PERP".into(),
+            },
+        ),
+        "open_orders",
+    );
+    assert!(e.http_write_commands(read.id).is_empty(), "a POST read");
+    let cancel = http(reply(&mut e, &read, 200, OPEN_ORDERS), "cancel_order");
+    assert_eq!(
+        e.store().order("42").unwrap().status,
+        OrderStatus::Canceling
+    );
+    assert_eq!(e.http_write_commands(cancel.id), [81]);
+    e.legacy_http_budget_refused(NOW + 5., cancel.id, "Allowance reached. Try again shortly.");
+    let actions: Vec<_> = e.drain_actions().collect();
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 81, error }) => Some(error),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert_eq!(e.store().order("42").unwrap().status, OrderStatus::Open);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn refused_new_placement_releases_its_client_id_but_unknown_keeps_it() {
+    for unknown in [false, true] {
+        let mut e = boot();
+        let placed = http(
+            command(
+                &mut e,
+                Command::PlaceOrders {
+                    command: 81,
+                    orders: vec![opts()],
+                },
+            ),
+            "create_order",
+        );
+        let id = opts().client_order_id.unwrap();
+        assert_eq!(e.store().order(&id).unwrap().status, OrderStatus::Creating);
+        if unknown {
+            e.handle(
+                NOW + 5.,
+                Event::HttpFailed {
+                    request: placed.id,
+                    error: "lost reply",
+                },
+            );
+        } else {
+            e.legacy_http_budget_refused(
+                NOW + 5.,
+                placed.id,
+                "Allowance reached. Try again shortly.",
+            );
+        }
+        let actions: Vec<_> = e.drain_actions().collect();
+        let error = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Notice(Notice::CommandFailed { command: 81, error }) => Some(error),
+                _ => None,
+            })
+            .unwrap();
+        if unknown {
+            assert_ne!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+            assert!(e.store().order(&id).is_some());
+        } else {
+            assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+            assert!(e.store().order(&id).is_none());
+        }
+        let retry = command(
+            &mut e,
+            Command::PlaceOrders {
+                command: 82,
+                orders: vec![opts()],
+            },
+        );
+        if unknown {
+            assert!(
+                done(&retry, 82)
+                    .unwrap()
+                    .unwrap_err()
+                    .contains("already active")
+            );
+        } else {
+            let _ = http(retry, "create_order");
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn budget_refused_second_snapshot_cancel_keeps_the_first_attempt() {
+    let mut e = boot();
+    seed(&mut e);
+    let mut second = e.store().order("42").unwrap().clone();
+    second.id = "43".into();
+    second.client_order_id = Some("43".into());
+    e.store_mut().upsert_order(second);
+    let read = http(
+        command(
+            &mut e,
+            Command::CancelSymbolOrders {
+                command: 81,
+                symbol: "BTC_USDT_PERP".into(),
+            },
+        ),
+        "open_orders",
+    );
+    let mut snapshot: serde_json::Value = serde_json::from_str(OPEN_ORDERS).unwrap();
+    let mut row = snapshot["r"][0].clone();
+    row["oi"] = "0x5678".into();
+    row["m"]["co"] = "43".into();
+    snapshot["r"].as_array_mut().unwrap().push(row);
+    let first = http(
+        reply(&mut e, &read, 200, &snapshot.to_string()),
+        "cancel_order",
+    );
+    let second = http(
+        reply(&mut e, &first, 200, r#"{"r":{"a":true}}"#),
+        "cancel_order",
+    );
+    e.legacy_http_budget_refused(NOW + 5., second.id, "Allowance reached. Try again shortly.");
+    let actions: Vec<_> = e.drain_actions().collect();
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 81, error }) => Some(error),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
+    assert_ne!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert_eq!(
+        e.store().order("42").unwrap().status,
+        OrderStatus::Canceling
+    );
+    assert_eq!(e.store().order("43").unwrap().status, OrderStatus::Open);
+    assert!(error.message.contains("42"));
 }

@@ -1,6 +1,7 @@
 //! The private side: listenKey and user data stream, the account snapshot
 //! reads and the reconciliation that keeps them honest.
 use crate::sign::Query;
+use crate::trading::{Doubt, execution};
 use crate::wire::*;
 use crate::{BinanceFutures, Channel, Pending};
 use safe_cex_engine::ControlFrame;
@@ -83,6 +84,11 @@ pub enum Request {
     },
     OpenAlgoOrders {
         generation: u32,
+    },
+    /// Server time after a Spot subscription's -1021, retried once per socket.
+    SpotServerTime {
+        socket: safe_cex_engine::SocketId,
+        rejected: String,
     },
 }
 
@@ -231,6 +237,7 @@ pub struct AccountState {
     spot_subscription: Option<u64>,
     spot_heartbeat_id: Option<String>,
     spot_heartbeat_at: Option<f64>,
+    spot_clock_resynced: bool,
     last_risk_at: f64,
     position_version: u32,
     pending_position_events: bool,
@@ -536,6 +543,8 @@ impl BinanceFutures {
     fn fetch_positions(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.is_spot() {
             cx.store.set_positions(Vec::new());
+            // A spot account holds no derivative positions: its empty table is complete.
+            cx.store.reconcile_positions(true);
             return;
         }
         if self.account.positions.is_some() {
@@ -713,7 +722,15 @@ impl BinanceFutures {
         // Events while no stream was open were never delivered, the first open included:
         // the startup snapshot was read before the stream subscribed.
         self.account.resync_orders_on_open = false;
-        if !cx.frame_fed() {
+        if cx.store.loaded().orders_stale && !cx.frame_fed() {
+            // A stop placed during the gap must not wait out the burst debounce. A list already
+            // in flight was asked for before the reopen: another follows it.
+            if self.account.orders.is_some() {
+                self.account.orders_owed = true;
+            } else {
+                self.fetch_orders(cx);
+            }
+        } else if !cx.frame_fed() {
             self.schedule_orders_refresh(cx);
         }
         // A snapshot from before the open still in flight proves nothing: repair after it.
@@ -831,6 +848,15 @@ impl BinanceFutures {
     ) {
         cx.startup_read_refused(&error);
         match request {
+            Request::SpotServerTime { socket, rejected } => {
+                if self.private.socket == Some(socket) {
+                    let reason = format!(
+                        "{rejected}; Binance server time unavailable: {}",
+                        safe_cex_engine::diagnostic::scrub_text(&error.message)
+                    );
+                    self.fail_spot_stream(cx, &reason);
+                }
+            }
             Request::ListenKey => {
                 let error = prefixed(error, "Binance user data stream unavailable: ");
                 // One toast per failure streak; later attempts only log.
@@ -920,6 +946,7 @@ impl BinanceFutures {
                 skipped,
                 unlisted,
             } => {
+                _cx.store.invalidate_positions();
                 let Ok(p) = serde_json::from_str::<PositionSnapshot>(item) else {
                     #[derive(Deserialize)]
                     #[serde(rename_all = "camelCase")]
@@ -994,8 +1021,25 @@ impl BinanceFutures {
                     self.reject_position_row(_cx, *generation, skipped, key, message);
                     return;
                 };
-                if signed == 0.0 && !self.is_inverse() {
-                    return;
+                if signed == 0.0 {
+                    let notional = p.notional.as_deref().map(num::parse_decimal);
+                    if (!self.is_inverse() && notional.is_none())
+                        || notional == Some(None)
+                        || (self.is_inverse() && notional.flatten().is_some_and(|n| n != 0.0))
+                    {
+                        let key = rejected_position_key(&p.symbol, &p.position_side);
+                        self.reject_position_row(
+                            _cx,
+                            *generation,
+                            skipped,
+                            key,
+                            "Binance zero-size position has unproven notional".into(),
+                        );
+                        return;
+                    }
+                    if !self.is_inverse() && notional.flatten() == Some(0.0) {
+                        return;
+                    }
                 }
                 let side = position_side(&p.position_side, signed);
                 let mode = if p.position_side == "BOTH" {
@@ -1119,6 +1163,9 @@ impl BinanceFutures {
                     VenueError::new(error.to_string()),
                 ),
             },
+            Request::SpotServerTime { socket, rejected } => {
+                self.on_spot_server_time(cx, socket, &rejected, body)
+            }
             Request::Keepalive => {
                 self.account.keepalive_failing = false;
                 self.account.keepalive_timer = Some(cx.set_timer(LISTEN_KEY_REFRESH_MS));
@@ -1242,6 +1289,7 @@ impl BinanceFutures {
                 let now = cx.now;
                 let mut orders = Vec::new();
                 let mut native_orders = Vec::new();
+                let mut reported = Vec::new();
                 let mut rejected = Vec::new();
                 let mut limit_stops = Vec::new();
                 let mut position_sides = Vec::new();
@@ -1249,6 +1297,10 @@ impl BinanceFutures {
                 let spot = self.is_spot();
                 let mut trailing = HashMap::new();
                 let (parsed, undecodable) = each_decodable::<OpenOrder>(body, |o| {
+                    // Before any check below may refuse the row (TEAL-178).
+                    let report = execution(o.status.as_deref(), &o.executed_qty, None, None);
+                    let client = o.client_order_id.as_deref().map(str::to_owned);
+                    reported.push((o.symbol.to_string(), o.order_id, client, report));
                     let id = match (&o.client_order_id, client_keyed) {
                         (Some(client), true) => client.to_string(),
                         _ => o.order_id.to_string(),
@@ -1333,6 +1385,36 @@ impl BinanceFutures {
                         extra: None,
                     });
                 });
+                // Each row, before the census decides whether it may replace any. A row
+                // that could not be read is doubt for the order it names, or for every
+                // running cascade when it names none.
+                for (symbol, native, client, report) in reported {
+                    self.report_execution(
+                        cx.store,
+                        &symbol,
+                        Some(native),
+                        client.as_deref(),
+                        report,
+                    );
+                }
+                for (id, symbol, _) in &undecodable {
+                    let native = id.parse().ok();
+                    let client = native.is_none().then_some(id.as_str());
+                    if symbol.is_empty() || id.is_empty() {
+                        self.doubt_cascades(Doubt::Unreadable);
+                    } else {
+                        self.report_execution(
+                            cx.store,
+                            symbol,
+                            native,
+                            client,
+                            Err(Doubt::Unreadable),
+                        );
+                    }
+                }
+                if parsed.is_err() {
+                    self.doubt_cascades(Doubt::Unreadable);
+                }
                 rejected.extend(undecodable);
                 if parsed.is_ok() {
                     self.account.regular_trailing = trailing;
@@ -1639,6 +1721,8 @@ impl BinanceFutures {
                     }
                 }
                 cx.store.set_positions(positions);
+                cx.store
+                    .reconcile_positions(!rejected && unlisted.is_empty());
             } else {
                 // A stream event landed after these reads were issued.
                 self.account.pending_position_events = true;
@@ -2272,10 +2356,24 @@ impl BinanceFutures {
             return;
         }
         match event_type(text) {
-            Some("ORDER_TRADE_UPDATE") => {
-                if let Ok(event) = serde_json::from_str::<OrderUpdateEvent>(text) {
+            Some("ORDER_TRADE_UPDATE") => match serde_json::from_str::<OrderUpdateEvent>(text) {
+                Ok(event) => {
                     self.on_order_update(cx, event.o);
                     self.schedule_orders_refresh(cx);
+                }
+                // What it says about its order's execution still counts (TEAL-178).
+                Err(_) => {
+                    let named = serde_json::from_str::<OrderReportEvent>(text)
+                        .is_ok_and(|event| self.report_undecoded(cx.store, event.o.get(), false));
+                    if !named {
+                        self.doubt_cascades(Doubt::Unreadable);
+                    }
+                }
+            },
+            // A trade's fill by Binance order ID; its ORDER_TRADE_UPDATE carries the rest.
+            Some("TRADE_LITE") => {
+                if !self.report_undecoded(cx.store, text, true) {
+                    self.doubt_cascades(Doubt::Unreadable);
                 }
             }
             Some("CONDITIONAL_ORDER_TRADE_UPDATE") => {
@@ -2333,6 +2431,9 @@ impl BinanceFutures {
                 }
             }
             Some("ACCOUNT_UPDATE") => {
+                cx.store.invalidate_positions();
+                self.account.position_version += 1;
+                self.account.pending_position_events = true;
                 if let Ok(event) = serde_json::from_str::<AccountUpdateEvent>(text)
                     && !(self.options.portfolio_margin && event.fs.as_deref() == Some("CM"))
                 {
@@ -2356,9 +2457,16 @@ impl BinanceFutures {
             }
             // The listen key is the stream's credential; the reconnect fetches a fresh one.
             Some("listenKeyExpired") => {
+                self.doubt_cascades(Doubt::Lapse);
                 self.retire(cx, Channel::Private, RetireReason::Authentication)
             }
-            _ => {}
+            Some(_) => {}
+            // Unreadable as JSON: it may have been a running cascade's fill.
+            None => {
+                if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() {
+                    self.doubt_cascades(Doubt::Unreadable);
+                }
+            }
         }
     }
 
@@ -2370,6 +2478,9 @@ impl BinanceFutures {
             _ => o.i.to_string(),
         };
         let status = o.status.as_ref();
+        // Before any check below may discard the frame (TEAL-178).
+        let report = execution(Some(status), &o.z, o.l.as_deref(), None);
+        self.report_execution(cx.store, &o.s, Some(o.i), o.c.as_deref(), report);
         let kind = o.ot.as_deref().or(o.o.as_deref()).and_then(order_type);
         if let Some(native) = o.ot.as_deref().or(o.o.as_deref()) {
             self.note_limit_stops([(id.clone(), executes_at_limit(native, false))]);
@@ -2378,18 +2489,12 @@ impl BinanceFutures {
         if status == "NEW" && kind.is_none() {
             return;
         }
-        let Some(amount) =
-            o.q.parse::<f64>()
+        let quantity = |text: &str| {
+            text.parse::<f64>()
                 .ok()
                 .filter(|value| value.is_finite() && *value >= 0.0)
-        else {
-            return;
         };
-        let Some(filled) =
-            o.z.parse::<f64>()
-                .ok()
-                .filter(|value| value.is_finite() && *value >= 0.0)
-        else {
+        let (Some(amount), Some(filled)) = (quantity(&o.q), quantity(&o.z)) else {
             return;
         };
         if status == "NEW"
@@ -2466,13 +2571,27 @@ impl BinanceFutures {
                 .and_modify(|seen| *seen = seen.max(filled))
                 .or_insert(filled);
             cx.fill(Fill {
-                id: None,
+                id: o
+                    .t
+                    .filter(|trade| *trade >= 0)
+                    .map(|trade| trade.to_string()),
                 order_id: id.clone(),
                 symbol: o.s.to_string(),
                 side: order_side(&o.side),
                 price,
                 amount: last_quantity,
             });
+            // Portfolio margin keys the order by a reusable client id; its
+            // claim keys on the native id (AGT-196). Native only.
+            #[cfg(not(target_arch = "wasm32"))]
+            cx.order_native_id(
+                &o.s,
+                &id,
+                &o.i.to_string(),
+                o.t.filter(|trade| *trade >= 0)
+                    .map(|trade| trade.to_string())
+                    .as_deref(),
+            );
         }
         let is_terminal = matches!(
             status,
@@ -2486,7 +2605,16 @@ impl BinanceFutures {
         }
         if matches!(status, "PARTIALLY_FILLED" | "FILLED") && filled >= previous {
             let now = cx.now;
+            // A native modify of a partly filled order arrives as AMENDMENT with the new p and q.
+            let amended_price = (o.x.as_deref() == Some("AMENDMENT")
+                && status == "PARTIALLY_FILLED")
+                .then(|| num::parse(&o.p))
+                .filter(|price| price.is_finite() && *price > 0.0);
             cx.store.update_order(&id, |order| {
+                if let Some(price) = amended_price {
+                    order.price = price;
+                    order.amount = amount;
+                }
                 order.filled = current_filled;
                 order.remaining = (amount - current_filled).max(0.0);
                 if inverse {
@@ -2671,6 +2799,15 @@ impl BinanceFutures {
     fn on_algo_update(&mut self, cx: &mut Cx<'_, Pending>, o: AlgoUpdate<'_>) {
         let id = o.aid.to_string();
         cx.store.invalidate_order_snapshots();
+        // A fired trigger's order fills under its own matching-engine id, so
+        // its fills name the algo that placed it (AGT-196). Native only.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(child) =
+            o.ai.map(|ai| ai.get().trim_matches('"'))
+                .filter(|child| !child.is_empty() && *child != "0")
+        {
+            cx.order_triggered(&o.s, child, [id.as_str(), o.caid.as_deref().unwrap_or("")]);
+        }
         if matches!(
             o.status.as_ref(),
             "TRIGGERED"
@@ -2765,8 +2902,6 @@ impl BinanceFutures {
             );
             return;
         }
-        self.account.position_version += 1;
-        self.account.pending_position_events = true;
         for p in &update.positions {
             if self.is_inverse() && cx.store.market(&p.s).is_none() {
                 continue;
@@ -2790,7 +2925,10 @@ impl BinanceFutures {
                 (Some(existing), true) => existing.side,
                 _ => event_side,
             };
-            let notional = if self.is_inverse() {
+            // Derived from the validated size: a zero size closes, whatever its stale PnL.
+            let notional = if signed == 0.0 {
+                0.0
+            } else if self.is_inverse() {
                 signed.abs()
                     * cx.store
                         .market(&p.s)
@@ -2893,7 +3031,7 @@ struct PositionSnapshot<'a> {
     un_realized_profit: Cow<'a, str>,
     #[serde(borrow)]
     liquidation_price: Cow<'a, str>,
-    #[serde(borrow, default)]
+    #[serde(borrow, default, alias = "notionalValue")]
     notional: Option<Cow<'a, str>>,
     #[serde(borrow, default)]
     mark_price: Option<Cow<'a, str>>,
@@ -2945,10 +3083,39 @@ struct SpotEnvelope<'a> {
     status: Option<u16>,
     #[serde(default)]
     result: Option<SpotReply>,
+    #[serde(borrow, default)]
+    error: Option<ErrorBody<'a>>,
     #[serde(default)]
     subscription_id: Option<u64>,
     #[serde(borrow, default)]
     event: Option<SpotEvent<'a>>,
+}
+/// The venue's cause of a refused subscription, without the caller's IP that
+/// Binance may append (TEALSTREET-NEXT-EFC).
+fn spot_rejection(envelope: &SpotEnvelope<'_>) -> String {
+    let status = envelope.status.map_or_else(
+        || "no status".to_owned(),
+        |status| format!("status {status}"),
+    );
+    match &envelope.error {
+        Some(error) => {
+            let message = error.msg.as_ref();
+            let message = message
+                .to_ascii_lowercase()
+                .find("request ip")
+                .map_or(message, |at| &message[..at])
+                .trim_end_matches([',', ';', ' ']);
+            format!(
+                "rejected: {} {}",
+                error.code,
+                safe_cex_engine::diagnostic::scrub_text(message.trim())
+            )
+        }
+        None if envelope.status == Some(200) => {
+            format!("rejected: {status} without a subscription id")
+        }
+        None => format!("rejected: {status} without a Binance error"),
+    }
 }
 /// Both Spot execution and account records share the same envelope.
 #[derive(Deserialize)]
@@ -3155,6 +3322,7 @@ impl BinanceFutures {
         self.account.spot_heartbeat_at = None;
         self.account.spot_subscription = None;
         self.account.spot_heartbeat_id = None;
+        self.account.spot_clock_resynced = false;
         self.account.account_version += 1;
         cx.store.invalidate_order_snapshots();
     }
@@ -3213,6 +3381,50 @@ impl BinanceFutures {
         self.account.spot_heartbeat_id = Some(id);
         self.account.spot_heartbeat_at = Some(cx.now);
     }
+    /// A -1021 after sleep-wake is a drifted clock: read Binance's time once,
+    /// then subscribe again on the same socket (TEALSTREET-NEXT-EFC).
+    fn resync_spot_clock(&mut self, cx: &mut Cx<'_, Pending>, rejected: String) {
+        let Some(socket) = self.private.socket else {
+            return;
+        };
+        if std::mem::replace(&mut self.account.spot_clock_resynced, true) {
+            self.fail_spot_stream(cx, &rejected);
+            return;
+        }
+        self.get(
+            cx,
+            self.paths.server_time,
+            Pending::Account(Request::SpotServerTime { socket, rejected }),
+        );
+    }
+    fn on_spot_server_time(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        socket: safe_cex_engine::SocketId,
+        rejected: &str,
+        body: &str,
+    ) {
+        if self.private.socket != Some(socket) {
+            return;
+        }
+        #[derive(Deserialize)]
+        struct ServerTime {
+            #[serde(rename = "serverTime")]
+            server_time: u64,
+        }
+        let observed = serde_json::from_str::<ServerTime>(body)
+            .ok()
+            .filter(|time| time.server_time > 0 && time.server_time <= 9_007_199_254_740_991)
+            .is_some_and(|time| cx.observe_protocol_time(time.server_time as f64));
+        if observed {
+            self.subscribe_spot_account(cx);
+        } else {
+            self.fail_spot_stream(
+                cx,
+                &format!("{rejected}; Binance server time was unreadable"),
+            );
+        }
+    }
     fn fail_spot_stream(&mut self, cx: &mut Cx<'_, Pending>, reason: &str) {
         cx.notice(
             Level::Error,
@@ -3222,26 +3434,33 @@ impl BinanceFutures {
         self.retire(cx, Channel::Private, RetireReason::Authentication);
     }
     fn on_spot_user_event(&mut self, cx: &mut Cx<'_, Pending>, text: &str) {
-        let Ok(envelope) = serde_json::from_str::<SpotEnvelope<'_>>(text) else {
+        let Ok(mut envelope) = serde_json::from_str::<SpotEnvelope<'_>>(text) else {
             return;
         };
-        if let Some(id) = envelope.id {
+        if let Some(id) = envelope.id.take() {
             if self.account.spot_subscribe_id.as_deref() == Some(id.as_str()) {
                 self.account.spot_subscribe_id = None;
                 self.account.spot_subscribe_at = None;
-                let Some(SpotReply::Subscription(subscription)) = envelope.result else {
-                    self.fail_spot_stream(cx, "rejected");
-                    return;
+                let subscription = match envelope.result {
+                    Some(SpotReply::Subscription(subscription)) if envelope.status == Some(200) => {
+                        subscription
+                    }
+                    _ => {
+                        let reason = spot_rejection(&envelope);
+                        if envelope.error.as_ref().is_some_and(|e| e.code == -1021) {
+                            self.resync_spot_clock(cx, reason);
+                        } else {
+                            self.fail_spot_stream(cx, &reason);
+                        }
+                        return;
+                    }
                 };
-                if envelope.status != Some(200) {
-                    self.fail_spot_stream(cx, "rejected");
-                    return;
-                }
                 self.account.spot_subscription = Some(subscription.subscription_id);
-                self.private_ready(cx);
                 self.account.account_version += 1;
                 cx.store.invalidate_order_snapshots();
                 self.account.orders_stale = true;
+                // After the fence above, which would void the list this asks for.
+                self.private_ready(cx);
                 if !self.account.account_in_flight {
                     self.fetch_account(cx);
                 }
@@ -3474,13 +3693,22 @@ impl BinanceFutures {
         self.account.spot_delivery.entry(key.clone()).or_default();
         if is_trade && self.fresh_spot_execution(&key, filled, event.t) {
             cx.fill(Fill {
-                id: None,
+                id: event.t.map(|trade| trade.to_string()),
                 order_id: id.clone(),
                 symbol: event.s.to_string(),
                 side: order_side(&event.side),
                 price: last_price.expect("validated execution price"),
                 amount: last_quantity.expect("validated execution quantity"),
             });
+            // Spot keys the order by a reusable client id; its claim keys on
+            // the native id (AGT-196). Native only.
+            #[cfg(not(target_arch = "wasm32"))]
+            cx.order_native_id(
+                &event.s,
+                &id,
+                &native.to_string(),
+                event.t.map(|trade| trade.to_string()).as_deref(),
+            );
         }
         let (previous, was_terminal) = self
             .account
@@ -3637,7 +3865,7 @@ impl BinanceFutures {
         }
     }
 
-    fn bind_strategy_native(&mut self, symbol: &str, client: &str, native: u64) {
+    pub(crate) fn bind_strategy_native(&mut self, symbol: &str, client: &str, native: u64) {
         self.bind_pm_owner(symbol, client, PmOrderSource::Strategy(native));
         if let Some(previous) = self
             .account
@@ -3713,6 +3941,16 @@ impl BinanceFutures {
             .native_executed
             .get(&(symbol.to_owned(), native))
             .map_or(0.0, |(filled, _)| *filled)
+    }
+
+    /// A fill Binance reported for a native order that may still be open.
+    pub(crate) fn observe_native_fill(&mut self, symbol: &str, native: u64, filled: f64) {
+        let execution = self
+            .account
+            .native_executed
+            .entry((symbol.to_owned(), native))
+            .or_default();
+        execution.0 = execution.0.max(filled);
     }
 
     pub(crate) fn observe_native_terminal(

@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 import type { ExchangeAccountConfig, ExchangeName } from '../../types';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,7 +12,7 @@ import { assertBetaAccount, BETA_VENUES } from '../../exchanges/rust/betaVenues'
 import { deriveRemoteSigningPolicy } from '../../exchanges/rust/construction';
 import { createRustRegistry, getRegisteredExchangeNames } from '../../exchanges/rustRegistry';
 import { createExchange, createPublicExchange, preloadExchange } from '../../index';
-import { DefaultStore } from '../../store/store.base';
+import { FrameStore } from '../../store/frameStore';
 import { virtualClock } from '../../utils/virtualClock';
 
 const state = vi.hoisted(() => {
@@ -36,6 +37,8 @@ const expected = [
   'bybitinverse',
   'bybitdemo',
   'hyrotrader',
+  // Tealstreet Demo joined the beta roster on the bybit family (TEAL-590).
+  'paper',
   'okx',
   'okxdemo',
   'okxeu',
@@ -56,6 +59,8 @@ const expected = [
   'apexomni',
   'blofin',
   'cryptocom',
+  // Derive perps joined the beta roster (TEAL-229).
+  'derive',
   'asterdex',
   'mexc',
   'woo',
@@ -89,7 +94,7 @@ describe('Rust-only beta construction', () => {
     expect(getRegisteredExchangeNames()).toEqual(expected);
     // Robinhood now uses the same beta runtime as Lighter.
     // restored by #3502; #3317 dropped a live venue without a product decision.
-    expect(new Set(BETA_VENUES).size).toBe(44);
+    expect(new Set(BETA_VENUES).size).toBe(46);
     // restored by #3502; #3317 dropped a live venue without a product decision.
     expect(out).not.toContain('bitrue');
     expect(out).toContain('polymarket');
@@ -100,7 +105,7 @@ describe('Rust-only beta construction', () => {
       expect(await createExchange(name, { key: '', secret: '', publicDataOnly: true })).toBeInstanceOf(state.Rust);
     }
     // restored by #3502; #3317 dropped a live venue without a product decision.
-    expect(state.calls).toHaveLength(44);
+    expect(state.calls).toHaveLength(46);
     expect(state.calls.every(({ options }) => (options as { engine: string }).engine === 'rust')).toBe(true);
   });
   it('refuses OUT web/native loaders before loading a runtime', async () => {
@@ -134,10 +139,10 @@ describe('Rust-only beta construction', () => {
     setWasmEngineLoader(load);
     for (const name of out) {
       expect(
-        () => new RustEngineExchange(name, { key: '', secret: '', publicDataOnly: true }, new DefaultStore()),
+        () => new RustEngineExchange(name, { key: '', secret: '', publicDataOnly: true }, new FrameStore()),
       ).toThrow('unsupported in this build');
     }
-    const working = new RustEngineExchange('bybit', { key: '', secret: '', publicDataOnly: true }, new DefaultStore());
+    const working = new RustEngineExchange('bybit', { key: '', secret: '', publicDataOnly: true }, new FrameStore());
     working.dispose();
     expect(load).not.toHaveBeenCalled();
   });
@@ -184,9 +189,10 @@ describe('Rust-only beta construction', () => {
       const signing = signerKind === 'remoteSigner' ? { remoteSigner } : { payloadSigner };
       for (const name of BETA_VENUES.filter((venue) => deriveRemoteSigningPolicy(venue)?.enabled !== true)) {
         const prettyName = exchangeMetadata[name].prettyName;
-        const message = signerKind === 'remoteSigner'
-          ? `${prettyName} isn't available on the Hosted Server yet; turn Hosted Server off to trade it with your API key in this browser`
-          : `${prettyName} delegated signing is unsupported in this build`;
+        const message =
+          signerKind === 'remoteSigner'
+            ? `${prettyName} isn’t available for server trading yet. Use browser trading for this exchange.`
+            : `Server trading for ${prettyName} isn’t available in this version`;
         await expect(createExchange(name, { key: 'public-key', secret: '', ...signing })).rejects.toMatchObject({
           message,
           kind: 'unsupported',

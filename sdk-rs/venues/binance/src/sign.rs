@@ -223,7 +223,8 @@ impl SignStep for SpotSubscribe {
         struct Params<'a> {
             api_key: &'a str,
             recv_window: u32,
-            timestamp: f64,
+            // Binance refuses `1700000000000.0` with -1100 (TEAL-192).
+            timestamp: u64,
             signature: &'a str,
         }
         #[derive(serde::Serialize)]
@@ -239,7 +240,7 @@ impl SignStep for SpotSubscribe {
             params: Params {
                 api_key: credential(&result.values[0])?,
                 recv_window: 5000,
-                timestamp: self.timestamp,
+                timestamp: self.timestamp as u64,
                 signature: &signature,
             },
         })

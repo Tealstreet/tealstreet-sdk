@@ -432,10 +432,9 @@ fn keyed_hip3_topic_budget_includes_private_topics_books_and_candles() {
             .filter(|f| f.contains("\"method\":\"subscribe\""))
             .count()
     };
-    // Two core markets, one HIP-3 scope: 7 private + 2 public + 1 per dex = 10 fixed
-    // topics. Only clearinghouseState is per dex (fastAssetCtxs carries the dex's mids),
-    // and no activeAssetData until a symbol is selected or holds an open order.
-    assert_eq!(topics(initial), 10);
+    // Eight private topics (including all-dex openOrders), two public and one HIP-3
+    // clearinghouseState. activeAssetData requires a selected symbol or an open order.
+    assert_eq!(topics(initial), 11);
     for symbol in ["BTC-PERP", "ETH-PERP", "XYZ|FOO-PERP"] {
         e.handle(
             2000.,
@@ -966,8 +965,8 @@ fn catalogue_growth_refuses_only_new_excess_topics_and_replays_accepted_keys() {
     let mut accepted = subscription_keys(&initial);
     assert_eq!(
         accepted.len(),
-        989,
-        "nine fixed topics plus 980 activeAssetData, one per symbol with an open order"
+        990,
+        "ten fixed topics plus 980 activeAssetData, one per symbol with an open order"
     );
     e.handle(
         1100.,
@@ -1040,7 +1039,7 @@ fn catalogue_growth_refuses_only_new_excess_topics_and_replays_accepted_keys() {
     assert!(growth.iter().any(|a| matches!(a, Action::Notice(Notice::Event(event)) if event.code == safe_cex_engine::log::code::SUBSCRIPTION_REJECTED && event.message.contains("Capacity"))));
     assert_eq!(
         subscription_keys(&growth).len(),
-        8,
+        7,
         "only remaining topic slots are filled"
     );
     accepted.extend(subscription_keys(&growth));
@@ -1096,6 +1095,7 @@ fn oversized_initial_catalogue_keeps_core_private_and_public_subscriptions() {
         "fastAssetCtxs",
         "clearinghouseState",
         "orderUpdates",
+        "openOrders",
     ] {
         assert!(
             keys.iter()

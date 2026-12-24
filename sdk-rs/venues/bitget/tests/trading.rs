@@ -1,3 +1,4 @@
+// Rule 5 (#3726): display pins follow the new copy; outcome and no-send guards remain.
 mod support;
 use safe_cex_engine::model::*;
 use safe_cex_engine::{Command, Event, Method};
@@ -209,6 +210,83 @@ fn place_honors_caller_id_rounds_and_uses_broker_header() {
 }
 
 #[test]
+fn delegated_uuid_encoding_preserves_one_plain_limit_order() {
+    // Bug 69: the hosted encoder (85b32c27469) keeps all UUID bits in 32 hex
+    // characters. A raw 36-character intent must still refuse before any write.
+    let intent = "018bcfe5-6800-7101-8101-010101010101";
+    let compact = "018bcfe5680071018101010101010101";
+    for unified in [false, true] {
+        for client in [intent, compact] {
+            let mut h = if unified { uta() } else { Harness::classic() };
+            place(
+                &mut h,
+                vec![json!({
+                    "symbol":"BTCUSDT", "type":"limit", "side":"buy",
+                    "amount":0.001, "price":55000, "clientOrderId":client
+                })],
+            );
+            if client == intent {
+                let error = h.done.last().unwrap().1.as_ref().unwrap_err();
+                assert!(error.contains("clientOrderId cannot be honored verbatim"));
+                assert_eq!(
+                    h.failures.last().unwrap().outcome,
+                    Some(safe_cex_engine::Outcome::NotSent)
+                );
+                assert!(
+                    h.requests
+                        .iter()
+                        .all(|request| request.method == Method::Get)
+                );
+                continue;
+            }
+            assert_eq!(
+                h.requests
+                    .iter()
+                    .filter(|request| request.method == Method::Post)
+                    .count(),
+                1,
+                "one caller ID must address exactly one native order"
+            );
+            let (request, payload) = body(
+                &mut h,
+                if unified {
+                    "/api/v3/trade/place-order"
+                } else {
+                    "/batch-place-order"
+                },
+            );
+            let order = if unified {
+                &payload
+            } else {
+                assert_eq!(payload["orderList"].as_array().unwrap().len(), 1);
+                &payload["orderList"][0]
+            };
+            assert_eq!(order["clientOid"], compact);
+            assert_eq!(order[if unified { "qty" } else { "size" }], "0.001");
+            assert_eq!(order["price"], "55000");
+            if unified {
+                h.reply(
+                    request,
+                    200,
+                    r#"{"code":"00000","data":{"orderId":"fixture-order"}}"#,
+                );
+            } else {
+                batch_success(&mut h, request, &["fixture-order"]);
+            }
+            assert_eq!(
+                h.done.last().unwrap().1.as_ref().unwrap(),
+                r#"["fixture-order"]"#
+            );
+            assert!(
+                h.requests
+                    .iter()
+                    .all(|request| request.method == Method::Get)
+            );
+        }
+    }
+}
+
+#[test]
 fn all_caller_ids_are_checked_before_any_order_write() {
     let mut h = Harness::classic();
     let good = limit();
@@ -256,7 +334,8 @@ fn bybit_controls_reject_the_whole_batch_before_any_order_write() {
 fn caller_id_rejects_brackets_stops_and_precision_induced_split() {
     for shape in [
         json!({"stopLoss":80}),
-        json!({"type":"stop_market","price":80}),
+        // A standalone stop_market carries the caller ID since TEAL-550 (caller_stop_id.rs).
+        json!({"type":"trailing_stop_market","price":80}),
     ] {
         let mut h = Harness::classic();
         let mut o = limit();
@@ -560,6 +639,7 @@ fn unknown_amend_response_never_cancels_or_replaces() {
 #[test]
 fn rejected_amend_falls_back_but_cancel_failure_prevents_replacement() {
     let mut h = Harness::classic();
+    h.partly_fill();
     h.command(Command::AmendOrder {
         command: 1,
         id: "1".into(),
@@ -569,7 +649,7 @@ fn rejected_amend_falls_back_but_cancel_failure_prevents_replacement() {
     h.respond(
         "/modify-order",
         200,
-        r#"{"code":"40017","msg":"cannot modify","data":null}"#,
+        r#"{"code":"40922","msg":"Only work order modifications are allowed","data":null}"#,
     );
     let (request, _) = body(&mut h, "/batch-cancel-orders");
     h.reply(request,200,r#"{"code":"00000","data":{"successList":[],"failureList":[{"orderId":"1","errorMsg":"cancel failed"}]}}"#);
@@ -586,7 +666,7 @@ fn rejected_amend_falls_back_but_cancel_failure_prevents_replacement() {
 }
 
 #[test]
-fn canceling_virtual_child_cancels_parent_and_tombstones_both_siblings() {
+fn canceling_virtual_child_with_its_parent_cancels_parent_and_tombstones_both_siblings() {
     let mut h = Harness::classic();
     order_event(
         &mut h,
@@ -594,7 +674,7 @@ fn canceling_virtual_child_cancels_parent_and_tombstones_both_siblings() {
     );
     h.command(Command::CancelOrders {
         command: 1,
-        ids: vec!["1__stop_loss".into()],
+        ids: vec!["1__stop_loss".into(), "1".into()],
     });
     let (request, p) = body(&mut h, "/batch-cancel-orders");
     assert_eq!(p["orderIdList"], json!([{"orderId":"1"}]));
@@ -646,7 +726,6 @@ fn uta_entry_and_strategy_use_v3_shapes_and_actual_execution_side() {
     let mut o = limit();
     o["side"] = json!("sell");
     o["reduceOnly"] = json!(true);
-    o["takeProfit"] = json!(120);
     place(&mut h, vec![o]);
     let (request, p) = body(&mut h, "/api/v3/trade/place-order");
     assert_eq!(p["category"], "USDT-FUTURES");
@@ -654,8 +733,15 @@ fn uta_entry_and_strategy_use_v3_shapes_and_actual_execution_side() {
     assert_eq!(p["posSide"], "long");
     assert_eq!(p["qty"], "0.002");
     assert!(p.get("size").is_none());
-    assert_eq!(p["takeProfit"], "120");
     h.reply(request, 200, r#"{"code":"00000","data":{"orderId":"4"}}"#);
+    // AGT-120: a reduce-only order may not carry legs, so the v3 attached take-profit is
+    // checked on an opening entry.
+    let mut o = limit();
+    o["takeProfit"] = json!(120);
+    place(&mut h, vec![o]);
+    let (request, p) = body(&mut h, "/api/v3/trade/place-order");
+    assert_eq!(p["takeProfit"], "120");
+    h.reply(request, 200, r#"{"code":"00000","data":{"orderId":"5"}}"#);
     place(
         &mut h,
         vec![json!({"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":80})],
@@ -973,6 +1059,9 @@ fn isolated_hedge_leverage_ack_only_updates_the_requested_long_side() {
 #[test]
 fn symbol_cancel_covers_acknowledged_placement_before_private_echo() {
     let mut h = Harness::classic();
+    // Isolate the acknowledged placement from the harness's initial open order.
+    h.engine.store_mut().set_orders(vec![]);
+    h.engine.store_mut().forget_lost_orders(&["1"]);
     place(&mut h, vec![limit()]);
     let placed = h.take("/batch-place-order");
     batch_success(&mut h, placed.id, &["ack-only"]);
@@ -1031,6 +1120,9 @@ fn retained_conditional_cancels_require_their_own_semantic_ack() {
             r#"{"code":"00000","data":{"orderId":"unrelated"}}"#,
         ] {
             let mut h = if uta_mode { uta() } else { Harness::classic() };
+            // Isolate the acknowledged placement from the harness's initial open order.
+            h.engine.store_mut().set_orders(vec![]);
+            h.engine.store_mut().forget_lost_orders(&["1"]);
             place(
                 &mut h,
                 vec![
@@ -1275,6 +1367,7 @@ fn split_batch_and_uta_receipts_match_only_dispatched_native_ids() {
 #[test]
 fn native_amend_receipt_excludes_unused_fallback_replacement() {
     let mut h = Harness::classic();
+    h.partly_fill();
     h.command(Command::AmendOrder {
         command: 91,
         id: "1".into(),
@@ -1291,7 +1384,7 @@ fn native_amend_receipt_excludes_unused_fallback_replacement() {
     h.reply(
         request.id,
         200,
-        r#"{"code":"40017","msg":"cannot modify","data":null}"#,
+        r#"{"code":"40922","msg":"Only work order modifications are allowed","data":null}"#,
     );
     let cancel = h.take("/batch-cancel-orders");
     h.reply(cancel.id,200,r#"{"code":"00000","data":{"successList":[],"failureList":[{"orderId":"1","errorMsg":"cancel failed"}]}}"#);
@@ -1343,7 +1436,7 @@ fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch
             actions.iter().any(|a| matches!(
                 a,
                 Action::Notice(Notice::CommandFailed { command: 991, error })
-                    if error.legacy_text().contains("456") && error.legacy_text().contains("not found")
+                    if error.legacy_text().contains("456") && error.legacy_text().contains("isn’t among your open orders")
             )),
             "missing cancellation error: {actions:?}"
         );
@@ -1384,7 +1477,7 @@ fn acknowledged_cancel_route_survives_missing_store_preflight_but_not_an_unknown
             assert!(out.iter().any(|a| matches!(
                 a,
                 Action::Notice(Notice::CommandFailed { command: 992, error })
-                    if error.legacy_text().contains("missing") && error.legacy_text().contains("not found")
+                    if error.legacy_text().contains("missing") && error.legacy_text().contains("isn’t among your open orders")
             )));
         } else {
             let cancel = out
@@ -1638,6 +1731,9 @@ fn an_unproven_batch_row_beside_an_accepted_one_is_partial_unknown() {
 #[test]
 fn a_symbol_cancel_finding_an_order_gone_succeeds() {
     let mut h = Harness::classic();
+    // Isolate the acknowledged placement from the harness's initial open order.
+    h.engine.store_mut().set_orders(vec![]);
+    h.engine.store_mut().forget_lost_orders(&["1"]);
     place(&mut h, vec![limit()]);
     let placed = h.take("/batch-place-order");
     batch_success(&mut h, placed.id, &["ack-only"]);
@@ -1662,6 +1758,7 @@ fn a_symbol_cancel_finding_an_order_gone_succeeds() {
 #[test]
 fn a_replacement_refused_after_the_cancel_says_the_order_is_gone() {
     let mut h = Harness::classic();
+    h.partly_fill();
     h.command(Command::AmendOrder {
         command: 1,
         id: "1".into(),
@@ -1671,7 +1768,7 @@ fn a_replacement_refused_after_the_cancel_says_the_order_is_gone() {
     h.respond(
         "/modify-order",
         200,
-        r#"{"code":"40017","msg":"cannot modify","data":null}"#,
+        r#"{"code":"40922","msg":"Only work order modifications are allowed","data":null}"#,
     );
     let (request, _) = body(&mut h, "/batch-cancel-orders");
     h.reply(
@@ -1686,7 +1783,10 @@ fn a_replacement_refused_after_the_cancel_says_the_order_is_gone() {
         r#"{"code":"45110","msg":"less than the minimum amount 5 USDT"}"#,
     );
     let error = h.done[0].1.clone().unwrap_err();
-    assert!(error.contains("Your BTCUSDT order is gone"), "{error}");
+    assert!(
+        error.contains("Your BTCUSDT order was cancelled and its replacement was declined"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -1706,6 +1806,7 @@ fn an_amend_below_the_venue_minimum_value_is_refused_before_any_cancel() {
 #[test]
 fn an_amend_finding_its_order_gone_does_not_place_the_replacement() {
     let mut h = Harness::classic();
+    h.partly_fill();
     h.command(Command::AmendOrder {
         command: 1,
         id: "1".into(),
@@ -1715,7 +1816,7 @@ fn an_amend_finding_its_order_gone_does_not_place_the_replacement() {
     h.respond(
         "/modify-order",
         200,
-        r#"{"code":"40017","msg":"cannot modify","data":null}"#,
+        r#"{"code":"40922","msg":"Only work order modifications are allowed","data":null}"#,
     );
     let (request, _) = body(&mut h, "/batch-cancel-orders");
     h.reply(
@@ -1724,6 +1825,15 @@ fn an_amend_finding_its_order_gone_does_not_place_the_replacement() {
         r#"{"code":"25204","msg":"Order does not exist"}"#,
     );
     assert!(h.done[0].1.is_err());
+    // TEALSTREET-NEXT-ENQ: refused, nothing changed, reported with its closed cause.
+    assert_eq!(
+        h.failures[0].outcome,
+        Some(safe_cex_engine::Outcome::Rejected)
+    );
+    assert_eq!(
+        h.failures[0].cause_code,
+        Some(safe_cex_engine::error::ErrorCause::OrderGone)
+    );
     assert!(
         !h.requests
             .iter()
@@ -2003,6 +2113,9 @@ fn retained_whole_position_cancels_keep_their_plan_and_client_identity_before_pr
         ("stop_market", "pos_loss"),
     ] {
         let mut h = Harness::classic();
+        // Isolate the acknowledged placement from the harness's initial open order.
+        h.engine.store_mut().set_orders(vec![]);
+        h.engine.store_mut().forget_lost_orders(&["1"]);
         place(
             &mut h,
             vec![json!({"symbol":"BTCUSDT","type":kind,"side":"sell","amount":0,"price":120})],

@@ -105,11 +105,30 @@ impl RedisStore {
         result
     }
 }
+/// Chunks hold only closed candles, so a long expiry is safe; reads refresh it, keeping
+/// active symbols resident while abandoned ones age out. The server's maxmemory/allkeys-lru is
+/// the backstop (infra/tofu exchange-services); with noeviction, unbounded keys failed writes.
+const CHUNK_TTL_SECONDS: u64 = 30 * 24 * 60 * 60;
+fn read_chunk(key: String) -> redis::Cmd {
+    redis::cmd("GETEX")
+        .arg(key)
+        .arg("EX")
+        .arg(CHUNK_TTL_SECONDS)
+        .take()
+}
+fn write_chunk(key: String, value: String) -> redis::Cmd {
+    redis::cmd("SET")
+        .arg(key)
+        .arg(value)
+        .arg("EX")
+        .arg(CHUNK_TTL_SECONDS)
+        .take()
+}
 impl CandleCacheKeyValueStore for RedisStore {
     fn get(&self, key: String) -> LocalFuture<'static, Result<Option<String>, String>> {
         let store = self.clone();
         Box::pin(async move {
-            match store.run(false, redis::cmd("GET").arg(key).take()).await {
+            match store.run(false, read_chunk(key)).await {
                 Err(_) if store.best_effort => {
                     eprintln!("Redis candle read failed; falling back to upstream");
                     Ok(None)
@@ -121,9 +140,7 @@ impl CandleCacheKeyValueStore for RedisStore {
     fn set(&self, key: String, value: String) -> LocalFuture<'static, Result<(), String>> {
         let store = self.clone();
         Box::pin(async move {
-            let result = store
-                .run(true, redis::cmd("SET").arg(key).arg(value).take())
-                .await;
+            let result = store.run(true, write_chunk(key, value)).await;
             if result.is_err() && store.best_effort {
                 eprintln!("Redis candle write failed");
                 Ok(())
@@ -356,6 +373,26 @@ impl crate::CandleCacheBackend for FilesystemCandleCacheBackend {
 mod tests {
     use super::*;
     use std::task::{Context, Poll, Waker};
+    fn words(command: &redis::Cmd) -> Vec<String> {
+        command
+            .args_iter()
+            .map(|arg| match arg {
+                redis::Arg::Simple(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+                _ => "<cursor>".into(),
+            })
+            .collect()
+    }
+    #[test]
+    fn chunk_keys_expire_and_reads_refresh_the_expiry() {
+        assert_eq!(
+            words(&write_chunk("k".into(), "v".into())),
+            ["SET", "k", "v", "EX", "2592000"]
+        );
+        assert_eq!(
+            words(&read_chunk("k".into())),
+            ["GETEX", "k", "EX", "2592000"]
+        );
+    }
     #[test]
     fn read_deadline_includes_waiting_for_connection_initialization() {
         let runtime = tokio::runtime::Builder::new_current_thread()

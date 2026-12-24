@@ -1,9 +1,12 @@
 use std::collections::HashMap;
+#[cfg(feature = "product-semantics")]
+use std::collections::HashSet;
 
 use safe_cex_engine::model::{
     Balance, CoinBalance, InstrumentClassification, Loaded, Market, Order, Position, Ticker,
     UpdateIds,
 };
+use safe_cex_engine::order_minimum::OrderMinimums;
 
 /// The account state an algo reads, decoded from engine frames by the port.
 /// It is a copy: an algo never mutates the engine's store.
@@ -12,6 +15,9 @@ pub struct AlgoStore {
     /// The venue name, for the few venue-specific rules ported from TS.
     pub venue: String,
     pub orders: Vec<Order>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub filled_stop_groups:
+        Option<std::sync::Arc<std::collections::VecDeque<safe_cex_engine::model::FilledStopGroup>>>,
     pub positions: Vec<Position>,
     pub tickers: HashMap<String, Ticker>,
     pub markets: HashMap<String, Market>,
@@ -23,10 +29,30 @@ pub struct AlgoStore {
     pub coins: Option<Vec<CoinBalance>>,
     /// The frame status section's loaded flags; `None` until one arrives.
     pub loaded: Option<Loaded>,
+    /// Account-wide order read coverage, on the engine's wall clock.
+    pub account_orders_read_at: Option<f64>,
     /// Native instrument labels by symbol (TS `market.info` classification),
     /// for the TradFi placement guard. `None` until the venue sends the
     /// section; a symbol absent from a present map has no labels.
     pub instrument_classifications: Option<HashMap<String, InstrumentClassification>>,
+    /// The venue's minimum order per market symbol, for limit and market orders:
+    /// `limits.amount.min` alone mixes units on contract venues (OKX, BloFin, MEXC).
+    pub order_minimums: HashMap<String, OrderMinimums>,
+    /// Symbols whose derivative terms name a call or a put (engine
+    /// `Store::is_option_market`). Only the option families (`product-semantics`)
+    /// carry it, so no other venue's wasm links the option code (TEAL-426).
+    #[cfg(feature = "product-semantics")]
+    pub option_symbols: HashSet<String>,
+}
+
+/// TEAL-426 (Sam, 2026-12-09): chase, TWAP and scaled orders refuse option
+/// symbols. `algo` names it as users read it ("Chase", "TWAP"). A host that
+/// settles a receipt on it compares the whole text for the requested symbol.
+#[cfg(feature = "product-semantics")]
+pub fn option_refusal(algo: &str, symbol: &str) -> String {
+    format!(
+        "{algo} isn’t available for options: {symbol} is an option market. Place a limit order instead."
+    )
 }
 
 /// The private socket's health as the TS `store.socketHealth` reports it.
@@ -43,5 +69,11 @@ pub struct PrivateSocketHealth {
 impl AlgoStore {
     pub fn order(&self, id: &str) -> Option<&Order> {
         self.orders.iter().find(|order| order.id == id)
+    }
+
+    /// The symbol is an option market: nuke, chase and TWAP treat it differently.
+    #[cfg(feature = "product-semantics")]
+    pub fn is_option(&self, symbol: &str) -> bool {
+        self.option_symbols.contains(symbol)
     }
 }

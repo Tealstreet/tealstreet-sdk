@@ -4,7 +4,7 @@ use safe_cex_engine::Level;
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
-use safe_cex_engine::{Cx, Fill, Method, Store, TimerId};
+use safe_cex_engine::{Cx, Fill, Method, Store, TimerId, VenueError};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -26,6 +26,8 @@ pub(crate) enum Read {
     Leverage(String),
 }
 pub struct Request {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) budget_write_owned: bool,
     read: Read,
     revision: u64,
     positions: Vec<Position>,
@@ -43,6 +45,8 @@ pub struct Request {
 impl Request {
     fn new(read: Read, revision: u64) -> Self {
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            budget_write_owned: false,
             read,
             revision,
             positions: vec![],
@@ -55,6 +59,14 @@ impl Request {
             retries: 0,
             invalid: false,
         }
+    }
+    #[allow(unused_mut)]
+    fn prerequisite(mut self) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.budget_write_owned = true;
+        }
+        self
     }
     fn path(&self, store: &Store) -> String {
         match &self.read {
@@ -96,6 +108,8 @@ pub(crate) struct Account {
     incomplete_orders: HashSet<String>,
     // REST rows may omit submitted brackets; retain them until terminal proof.
     placed_orders: HashMap<String, Order>,
+    /// Client order IDs of reduce-only market closes with no terminal event yet, newest last.
+    market_closes: VecDeque<String>,
     position_versions: HashMap<String, u64>,
     closures: HashMap<String, f64>,
     executions: HashSet<String>,
@@ -547,6 +561,10 @@ pub(crate) struct Metadata<'a> {
 }
 
 impl Kucoin {
+    pub(crate) fn observe_position_notification(&mut self, cx: &mut Cx<'_, Pending>) {
+        cx.store.invalidate_positions();
+        self.account.revision += 1;
+    }
     pub(crate) fn account_revision(&self) -> u64 {
         self.account.revision
     }
@@ -606,6 +624,56 @@ impl Kucoin {
         self.account.placed_orders.insert(id.into(), order);
     }
 
+    pub(crate) fn account_market_close_sent(&mut self, client_order_id: &str) {
+        let closes = &mut self.account.market_closes;
+        // A retried placement keeps its client order ID; two copies would report one cancel twice.
+        if closes.iter().any(|id| id == client_order_id) {
+            return;
+        }
+        closes.push_back(client_order_id.to_owned());
+        // A refused placement gets no terminal event, so the list is bounded.
+        if closes.len() > 256 {
+            closes.pop_front();
+        }
+    }
+    /// KuCoin accepts a reduce-only market order larger than the position, then cancels it
+    /// unfilled with no reason. The placement already succeeded, so only this event can tell the trader.
+    fn account_market_close_ended(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        row: &OrderRow<'_>,
+        order: &Order,
+    ) {
+        let closes = &mut self.account.market_closes;
+        let Some(index) = row
+            .client_oid
+            .and_then(|sent| closes.iter().position(|id| id == sent))
+        else {
+            return;
+        };
+        closes.remove(index);
+        if self.account.terminal.contains(&order.id)
+            || row.event != "canceled"
+            || self.account_order_filled(&order.id) > 0.0
+        {
+            return;
+        }
+        let side = if order.side == OrderSide::Buy {
+            "buy"
+        } else {
+            "sell"
+        };
+        cx.notice_error(
+            Level::Error,
+            code::ORDER_REJECTED,
+            &VenueError::new(format!(
+                "KuCoin cancelled your {} reduce-only market {side} without filling it, so it did \
+                 not close anything. KuCoin does this when the order is larger than the open \
+                 position. Check the position size and try again.",
+                order.symbol
+            )),
+        );
+    }
     pub(crate) fn account_order_terminal(&mut self, cx: &mut Cx<'_, Pending>, parent: &str) {
         self.account.revision += 1;
         for suffix in ["", "__stop_loss", "__take_profit"] {
@@ -685,11 +753,14 @@ impl Kucoin {
         self.account.busy += 1;
         self.account_issue(
             cx,
-            Request::new(Read::Margin(symbol.into()), self.account.revision),
+            Request::new(Read::Margin(symbol.into()), self.account.revision).prerequisite(),
         );
         if !self.account.mode_known {
             self.account.busy += 1;
-            self.account_issue(cx, Request::new(Read::Mode, self.account.revision));
+            self.account_issue(
+                cx,
+                Request::new(Read::Mode, self.account.revision).prerequisite(),
+            );
         }
     }
     pub(crate) fn account_item(
@@ -698,6 +769,9 @@ impl Kucoin {
         request: &mut Request,
         item: &str,
     ) {
+        if matches!(request.read, Read::Positions) {
+            cx.store.invalidate_positions();
+        }
         match request.read {
             Read::Positions => match serde_json::from_str::<PositionRow>(item) {
                 Ok(row) => {
@@ -708,6 +782,7 @@ impl Kucoin {
                         request.invalid = true;
                         cx.notice(Level::Warn, code::SNAPSHOT_DISCARDED, "KuCoin owned position market unavailable; preserving previous snapshot");
                     } else {
+                        request.skipped_symbols.insert(unified.clone());
                         cx.notice(
                             Level::Warn,
                             code::ROW_SKIPPED,
@@ -818,6 +893,24 @@ impl Kucoin {
         request: Request,
         signing_error: Option<&safe_cex_engine::VenueError>,
     ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if request.budget_write_owned
+            && let Some(error) = signing_error.filter(|error| {
+                error.kind == Some(safe_cex_engine::ErrorKind::RateLimited)
+                    && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
+            })
+        {
+            let symbol = match &request.read {
+                Read::Margin(symbol) | Read::Leverage(symbol) => Some(symbol.as_str()),
+                _ => None,
+            };
+            if let Some(symbol) = symbol {
+                self.account.metadata.remove(symbol);
+            }
+            self.metadata_refused(cx, symbol, error);
+            self.account_finished(cx);
+            return;
+        }
         let failure = signing_error.map_or(ReadFailure::Transport, ReadFailure::Signing);
         self.account_result(cx, request, 0, "", failure);
     }
@@ -886,6 +979,12 @@ impl Kucoin {
                 error = error.venue_code(envelope.code).venue_message(envelope.msg);
                 if envelope.code == crate::wire::IP_REFUSED {
                     error = error.ip_whitelist_refused();
+                } else if error.kind.is_none()
+                    && let Some(kind) = crate::wire::key_refusal_kind(envelope.code)
+                {
+                    // Like the IP refusal, the account's auth failure rather than a failed read:
+                    // unclassified, a refused passphrase was also reported as `request.failed`.
+                    error.kind = Some(kind);
                 }
             }
             cx.startup_read_refused(&crate::wire::write_failure(
@@ -897,6 +996,10 @@ impl Kucoin {
             if let Read::Margin(symbol) | Read::Leverage(symbol) = &request.read {
                 self.account.metadata.remove(symbol);
             }
+            // A failed read cannot keep proving absence.
+            if matches!(request.read, Read::Positions) {
+                cx.store.invalidate_positions();
+            }
             self.account_finished(cx);
             return;
         }
@@ -905,7 +1008,13 @@ impl Kucoin {
             match &request.read {
                 Read::Mode => {
                     if !self.account.mode_known {
-                        self.account_issue(cx, Request::new(Read::Mode, self.account.revision));
+                        #[allow(unused_mut)]
+                        let mut next = Request::new(Read::Mode, self.account.revision);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            next.budget_write_owned = request.budget_write_owned;
+                        }
+                        self.account_issue(cx, next);
                         return;
                     }
                 }
@@ -991,6 +1100,11 @@ impl Kucoin {
                     }
                 });
                 cx.store.set_positions(positions);
+                cx.store.reconcile_positions(
+                    !request.unidentified
+                        && request.skipped_symbols.is_empty()
+                        && request.revision == self.account.revision,
+                );
             }
             Read::Orders(stop) => {
                 let page = envelope
@@ -1139,7 +1253,9 @@ impl Kucoin {
                 }
                 self.account.initial_order_books |= if stop { 2 } else { 1 };
                 if cx.store.loaded().orders || self.account.initial_order_books == 3 {
-                    cx.store.set_orders(orders);
+                    let part = if stop { "stop" } else { "regular" };
+                    cx.store
+                        .set_orders_part(orders, Some((part, &["regular", "stop"])));
                 } else {
                     // Publish the valid book without claiming the other book was read.
                     let removed: Vec<_> = cx
@@ -1208,7 +1324,7 @@ impl Kucoin {
                 if margin_type == MarginType::Cross {
                     self.account_issue(
                         cx,
-                        Request::new(Read::Leverage(symbol), self.account.revision),
+                        Request::new(Read::Leverage(symbol), self.account.revision).prerequisite(),
                     );
                     return;
                 }
@@ -1319,7 +1435,7 @@ impl Kucoin {
                         self.account.executions.remove(&old);
                     }
                     cx.fill(Fill {
-                        id: None,
+                        id: (!row.trade_id.is_empty()).then(|| row.trade_id.to_owned()),
                         order_id: orders[0].id.clone(),
                         symbol: orders[0].symbol.clone(),
                         side: orders[0].side,
@@ -1336,6 +1452,7 @@ impl Kucoin {
                 orders[0].status,
                 OrderStatus::Canceled | OrderStatus::Closed
             ) {
+                self.account_market_close_ended(cx, &row, &orders[0]);
                 self.account_order_terminal(cx, &orders[0].id);
                 return;
             }

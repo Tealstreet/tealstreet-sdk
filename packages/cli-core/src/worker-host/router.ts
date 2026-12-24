@@ -1,6 +1,5 @@
 import type { Exchange } from '@tealstreet/safe-cex/src/exchanges/base';
 import { executeCommand, type ExecuteResult } from '../commands/CommandExecutor';
-import type { ExchangeLike } from '../types';
 import { WorkerPlatformAdapter } from './WorkerPlatformAdapter';
 
 /**
@@ -22,16 +21,21 @@ export const commandRouter = async (
   reqId?: string,
 ): Promise<ExecuteResult> => {
   // Create adapter for this exchange - routes output via exec-log events
-  const adapter = new WorkerPlatformAdapter(exchange as unknown as ExchangeLike, reqId);
+  const adapter = new WorkerPlatformAdapter(exchange, reqId);
 
   // Execute command through cli-core
   const result = await executeCommand(
     command,
     symbol,
     undefined, // accountName - not used in webworker context
-    exchange as unknown as ExchangeLike,
+    exchange,
     adapter,
   );
+
+  // A macro button reads neither the reply nor the CLI lines, so a swarm order that may be live is an `error` event too.
+  if (/^\s*swarm\b/i.test(command) && result.success === false && result.errorDetails?.outcome === 'unknown') {
+    exchange.emitter.emit('error', result.error ?? result.errorDetails.message);
+  }
 
   // If command wasn't handled by cli-core, it's unknown
   if (!result.handled) {

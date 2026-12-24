@@ -76,7 +76,7 @@ impl Case {
     fn message(self) -> &'static str {
         match self {
             Self::MissingCancel => {
-                "Order missing not found; cancellation requires a reconciled order"
+                "Order missing isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
             }
             Self::MissingAmend => "Order not found: missing",
             Self::InvalidAmend => "A positive price and quantity are required",
@@ -159,6 +159,8 @@ fn engine(private: bool) -> TestEngine {
         is_spot: None,
         is_perpetual: Some(true),
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
         taker_fee: None,
         maker_fee: None,
     }]);

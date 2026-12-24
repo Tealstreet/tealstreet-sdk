@@ -117,6 +117,7 @@ pub(crate) fn evaluate(symbol: &str, args: &[String], store: &Value) -> Option<E
             )
         }
         "clear" => return Some(refusal("Terminal clear")),
+        "marginmode" | "mmode" => return Some(refusal("Margin mode")),
         _ => return None,
     };
     Some(Evaluation::Text {

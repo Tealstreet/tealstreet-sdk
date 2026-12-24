@@ -1,8 +1,64 @@
 import {
   isDiagnosticSecretKey,
+  isRetainableDiagnosticLabel,
+  isSafeDiagnosticPrefix,
   redactDiagnosticSecrets,
   stripDiagnosticUrlQueries,
 } from '@tealstreet/http-over-websocket/src/diagnosticUrl';
+
+const voidTags = [
+  'area',
+  'base',
+  'br',
+  'col',
+  'embed',
+  'hr',
+  'img',
+  'input',
+  'keygen',
+  'link',
+  'meta',
+  'param',
+  'source',
+  'track',
+  'wbr',
+  'menuitem',
+];
+const typeofNames = ['undefined', 'null', 'object', 'string', 'number', 'boolean', 'symbol', 'bigint', 'function'];
+const fiberTag = (arg: string): boolean => /^\d{1,2}$/.test(arg);
+const oneOf =
+  (values: readonly string[]) =>
+  (arg: string): boolean =>
+    values.some((value) => encodeURIComponent(value) === arg);
+const empty = (arg: string): boolean => arg === '';
+
+// React's own codes whose arguments are drawn from closed sets, by arity.
+// Codes with free-form arguments (31's object keys, 65, 443, 444, 438, 490…) are absent.
+const reactErrorArgs: ReadonlyMap<string, ReadonlyArray<(arg: string) => boolean>> = new Map([
+  ['130', [oneOf(typeofNames), empty]],
+  ['137', [oneOf(voidTags)]],
+  ['156', [fiberTag]],
+  ['399', [oneOf(voidTags)]],
+  ['418', [oneOf(['HTML', 'text']), empty]],
+  ['435', [fiberTag]],
+  ['545', [oneOf(['`<html>`', '`<head>`', '`<body>`'])]],
+]);
+
+const reactProductionError =
+  /^Minified React error #(\d{1,4}); visit https:\/\/react\.dev\/errors\/(\d{1,4})\?args\[\]=([^\s&]*)((?:&args\[\]=[^\s&]*)*) for the full message or use the non-minified dev environment for full errors and additional helpful warnings\.$/;
+
+/**
+ * Sentry's React decoder needs these query args, which query stripping removed
+ * (TEAL-557). Only the whole template with every encoded arg in its code's closed set qualifies.
+ * Kept here rather than in its own module: NX loads this policy with a closed dependency set.
+ */
+export const isReactProductionErrorMessage = (value: string): boolean => {
+  const match = reactProductionError.exec(value);
+  if (!match || match[1] !== match[2]) return false;
+  const expected = reactErrorArgs.get(match[1]);
+  const args = [match[3], ...match[4].split('&args[]=').slice(1)];
+  return expected !== undefined && args.length === expected.length && args.every((arg, index) => expected[index](arg));
+};
 
 // Credential roles apply regardless of venue, event name or field spelling.
 const isCredentialKey = (key: string): boolean => {
@@ -11,6 +67,7 @@ const isCredentialKey = (key: string): boolean => {
     .toLowerCase();
   return (
     /sign|hmac|proof|auth|jwt|token|key|passphrase|session|challenge|cookie|secret|password|seed|mnemonic/.test(normalized) ||
+    /^(?:sub)?accountid$/.test(normalized) ||
     /^(?:sig$|kcapi|okaccess|xbapi|xmbx|accesssign)/.test(normalized)
   );
 };
@@ -39,25 +96,41 @@ const redactValueShapes = (value: string): string =>
 const isAuthOperation = (value: unknown): boolean =>
   typeof value === 'string' && /(?:^|[._:/-])(?:auth(?:ent\w*)?|login)(?:$|[._:/-])/i.test(value);
 
-// Fallback strings and decoded tokens must use the same exchange policy as objects.
-const containsCredentialRoles = (value: string): boolean => {
-  for (const [, key] of value.matchAll(/\[\s*["']([^"']+)["']\s*,/g)) {
-    if (isCredentialKey(key)) return true;
+type CredentialRole = { start: number; label: string };
+
+// Earliest credential role in free text. Its value boundary is ambiguous, so
+// everything from it to the end is the sensitive span (TEALSTREET-NEXT-E48).
+// Before a JSON record a label counts even when its own value is a marker.
+const findCredentialRole = (value: string, beforeRecord = false): CredentialRole | undefined => {
+  let role: CredentialRole | undefined;
+  const consider = (start: number | undefined, label = '') => {
+    if (start !== undefined && (!role || start < role.start)) role = { start, label };
+  };
+  for (const match of value.matchAll(/\[\s*["']([^"']+)["']\s*,/g)) {
+    if (isCredentialKey(match[1])) consider(match.index);
   }
   for (const match of value.matchAll(/(?<![A-Za-z0-9_.-])["']?([A-Za-z0-9_.-]+)["']?\s*[:=]/g)) {
     if (match.index === undefined) continue;
-    if (isCredentialKey(match[1]) && !/^[\s"']*\[REDACTED\]/i.test(value.slice(match.index + match[0].length)))
-      return true;
+    if (
+      isCredentialKey(match[1]) &&
+      // A marker is the label's whole value only when no record is glued to it.
+      (beforeRecord || !/^[\s"']*\[REDACTED\](?![\s"']*[[{])/i.test(value.slice(match.index + match[0].length)))
+    )
+      consider(match.index, isRetainableDiagnosticLabel(match[0]) ? `${match[0]} ` : '');
   }
-  if (/(?:args|params)["']?\s*[:=]/i.test(value)) {
-    for (const [, operation] of value.matchAll(
+  const args = value.search(/(?:args|params)["']?\s*[:=]/i);
+  if (args >= 0) {
+    for (const match of value.matchAll(
       /(?:^|[^A-Za-z0-9_.-])["']?(?:op|method|event|action|type)["']?\s*[:=]\s*["']?([A-Za-z0-9_./:-]+)/gi,
     )) {
-      if (isAuthOperation(operation)) return true;
+      if (isAuthOperation(match[1]) && match.index !== undefined) consider(Math.min(args, match.index));
     }
   }
-  return false;
+  return role;
 };
+
+// Fallback strings and decoded tokens must use the same exchange policy as objects.
+const containsCredentialRoles = (value: string): boolean => findCredentialRole(value) !== undefined;
 
 // Bound work across nested base64/base64url tokens, including tokens inside JSON.
 const redactEncodedCredentials = (value: string, depth = 0, budget = { remaining: 64 }): string =>
@@ -114,10 +187,24 @@ const serializedFragmentEnd = (value: string, start: number): number | undefined
   return undefined;
 };
 
-// ebf3138bff's closed Sentry shape tags stay in the common policy after cutover.
+// Closed literals emitted by NX hostedSignRefusalTelemetry.ts, including its fallback.
+const signRefusalReasons = new Set([
+  'no_account', 'undeliverable', 'unsupported_type', 'delegated', 'stale_registration',
+  'engine_disposed', 'no_key', 'sign_failed', 'page_sign_slow', 'worker_sign_slow', 'other',
+]);
+
+const isSignRefusalSource = (value: unknown): boolean => value === 'host' || value === 'page';
+
+// Closed Sentry shape tags stay in the common policy after cutover.
 const safeSentryShapeTag = (key: string, value: unknown): boolean => {
   if (typeof value !== 'string') return false;
   switch (key) {
+    case 'sign_refusal_source':
+      return isSignRefusalSource(value);
+    case 'sign_refusal_reason':
+      return signRefusalReasons.has(value);
+    case 'sign_kind':
+      return value === 'ws-auth' || value === 'rest' || value === 'other';
     case 'key_check_path':
       return value === 'add' || value === 'engine' || value === 'hosted';
     case 'signing_mode':
@@ -136,8 +223,60 @@ const safeSentryShapeTag = (key: string, value: unknown): boolean => {
   }
 };
 
+export type DiagnosticOmissionReason =
+  | 'serialized_depth'
+  | 'serialized_size'
+  | 'parser_budget'
+  | 'inspection_failure';
+
+export type DiagnosticOmission = {
+  reason: DiagnosticOmissionReason;
+  stage: 'parser_inspection' | 'copy';
+  inspectedStringBytes: number;
+  byteCountCapped: boolean;
+};
+
+export type DiagnosticRedactionOutcome<T> =
+  | { status: 'redacted'; value: T }
+  | { status: 'omitted'; value: '[unserializable diagnostic]'; omission: DiagnosticOmission };
+
+const parserDepthOmission = Symbol('serialized_depth');
+const parserSizeOmission = Symbol('serialized_size');
+const parserBudgetOmission = Symbol('parser_budget');
+const maxInspectedStringBytes = 1_048_576;
+
 /** Detached diagnostic copy. Never mutate the message still needed by trading. */
 export function redactDiagnosticData<T>(input: T): T {
+  return redactDiagnosticDataWithOutcome(input).value as T;
+}
+
+/** Closed failure metadata; never exposes input, property names or thrown values. */
+export function redactDiagnosticDataWithOutcome<T>(input: T): DiagnosticRedactionOutcome<T> {
+  let stage: DiagnosticOmission['stage'] = 'parser_inspection';
+  let inspectedStringBytes = 0;
+  let byteCountCapped = false;
+  // Count unique inspected string values (including decoded JSON), not payload size.
+  // Bounded UTF-8 accounting neither encodes whole strings nor reads objects again.
+  const countStringBytes = (value: string): void => {
+    if (byteCountCapped) return;
+    for (let index = 0; index < value.length; index++) {
+      const code = value.charCodeAt(index);
+      let width = code < 0x80 ? 1 : code < 0x800 ? 2 : 3;
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = value.charCodeAt(index + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          width = 4;
+          index++;
+        }
+      }
+      if (inspectedStringBytes + width > maxInspectedStringBytes) {
+        inspectedStringBytes = maxInspectedStringBytes;
+        byteCountCapped = true;
+        return;
+      }
+      inspectedStringBytes += width;
+    }
+  };
   const seen = new WeakMap<object, unknown>();
   const parserMessages = new Set<string>();
   const inspected = new WeakSet<object>();
@@ -153,14 +292,22 @@ export function redactDiagnosticData<T>(input: T): T {
     if (typeof value === 'string') {
       if (inspectedStrings.has(value)) return;
       inspectedStrings.add(value);
+      countStringBytes(value);
       for (const candidate of new Set([value, scrubUrlUserinfo(value)])) {
         let nextStart = 0;
         // Logger prefixes and suffixes can surround several complete JSON records.
         for (const match of candidate.matchAll(/[\[{]/g)) {
           const start = match.index;
           if (start === undefined || start < nextStart) continue;
-          if (serializedDepth >= 4 || candidate.length > 65_536 || parserStringBudget-- <= 0)
-            throw new Error('Diagnostic parser inspection limit exceeded');
+          // Preserve the original ordered limits and shared candidate budget.
+          if (serializedDepth >= 4) throw parserDepthOmission;
+          if (candidate.length > 65_536) throw parserSizeOmission;
+          // Bracketed prose is not JSON; still scan inside it for later records.
+          const tail = candidate.slice(start + 1).trimStart();
+          if (tail && !(candidate[start] === '{'
+            ? /^(?:"|})/.test(tail)
+            : /^(?:["\[\]{}0-9-]|true\b|false\b|null\b)/.test(tail))) continue;
+          if (parserStringBudget-- <= 0) throw parserBudgetOmission;
           const end = serializedFragmentEnd(candidate, start);
           if (end === undefined) continue;
           let parsed: unknown;
@@ -193,6 +340,14 @@ export function redactDiagnosticData<T>(input: T): T {
   };
   const sanitizeText = (value: string): string =>
     scrubUrlUserinfo(value).replace(/\beyJ[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*)*/g, '[REDACTED]');
+  // Keep the text before a credential role; drop the role's value and everything after it.
+  const scrubCredentialTail = (safe: string, beforeRecord = false): string | undefined => {
+    const role = findCredentialRole(safe, beforeRecord);
+    if (!role) return undefined;
+    // The kept prefix must be plainly value-free; any doubt redacts the whole string.
+    const prefix = safe.slice(0, role.start);
+    return isSafeDiagnosticPrefix(prefix) ? `${prefix}${role.label}[REDACTED]` : '[REDACTED]';
+  };
   const text = (value: string): string => {
     if (isParserProjection(value)) return '[REDACTED]';
     // Parse before decoding escapes so nested serialized frames keep their boundaries.
@@ -203,9 +358,15 @@ export function redactDiagnosticData<T>(input: T): T {
         const parsed: unknown = JSON.parse(candidate.slice(start));
         if (parsed && typeof parsed === 'object') {
           inspectParsers(parsed);
-          const prefix = sanitizeText(candidate.slice(0, start));
+          const rawPrefix = candidate.slice(0, start);
+          const prefix = sanitizeText(rawPrefix);
           if (isParserProjection(value) || isParserProjection(prefix)) return '[REDACTED]';
-          if (containsCredentialRoles(prefix)) return '[REDACTED]';
+          // A role in the prefix drops the record, even one the URL pass already scrubbed.
+          const scrubbedPrefix = scrubCredentialTail(prefix, true);
+          if (scrubbedPrefix !== undefined) return scrubbedPrefix;
+          // Any change the inner pass made is a cut too, so an erased label cannot hide one;
+          // an unchanged prefix's labels were already found just above.
+          if (prefix !== rawPrefix) return '[REDACTED]';
           return redactValueShapes(redactEncodedCredentials(prefix)) + JSON.stringify(visit(parsed));
         }
       } catch {
@@ -213,12 +374,14 @@ export function redactDiagnosticData<T>(input: T): T {
       }
     }
     const safe = sanitizeText(value);
-    if (/\bSyntaxError\b/.test(safe) || containsCredentialRoles(safe)) return '[REDACTED]';
-    return redactValueShapes(redactEncodedCredentials(safe));
+    if (/\bSyntaxError\b/.test(safe)) return '[REDACTED]';
+    return scrubCredentialTail(safe) ?? redactValueShapes(redactEncodedCredentials(safe));
   };
   const visit = (value: unknown, path: string[] = [], authTiming = false): unknown => {
     if (typeof value === 'function') return '[function omitted]';
     if (typeof value === 'string') {
+      // A closed-set React production error carries no input; see isReactProductionErrorMessage.
+      if (isReactProductionErrorMessage(value)) return value;
       const sentryQueryRole = path.includes('breadcrumbs') || path[0] === 'exception' ||
         (path[0] === 'contexts' && (path[1] === 'request' || path[1] === 'axios'));
       // An existing redaction marker is query data, not trailing URL punctuation.
@@ -260,6 +423,11 @@ export function redactDiagnosticData<T>(input: T): T {
     const entries = Object.entries(
       value instanceof Error ? { ...value, name: value.name, message: value.message, stack: value.stack } : value,
     );
+    // Validate the same snapshot we copy: getters must not swap in uninspected values.
+    const signRefusalFingerprint = path.length === 1 && path[0] === 'fingerprint' &&
+      Array.isArray(value) && entries.length === 3 && entries.every(([key], index) => key === String(index)) &&
+      (entries[0][1] === 'hosted-sign-slow' || entries[0][1] === 'hosted-sign-refused') &&
+      isSignRefusalSource(entries[1][1]) && typeof entries[2][1] === 'string' && signRefusalReasons.has(entries[2][1]);
     const auth = entries.some(
       ([key, operation]) => /^(?:op|method|event|action|type)$/i.test(key) && isAuthOperation(operation),
     );
@@ -275,7 +443,8 @@ export function redactDiagnosticData<T>(input: T): T {
       const shapeRole = path.length === 1 && path[0] === 'tags' && safeSentryShapeTag(key, child);
       // Diagnostic argument vectors may prepend context before a header/value pair.
       const previous = Array.isArray(value) ? value[Number(key) - 1] : undefined;
-      const positionalCredential = typeof previous === 'string' && isCredentialKey(previous);
+      const positionalCredential = !signRefusalFingerprint && typeof previous === 'string' && isCredentialKey(previous);
+      const headerCredential = !signRefusalFingerprint && header && key === '1';
       const credential =
         isCredentialKey(key) || ((authTiming || path.at(-1) === 'headers') && isDiagnosticSecretKey(key, true));
       // Omit changed credential-shaped keys entirely: renaming several keys to
@@ -287,7 +456,7 @@ export function redactDiagnosticData<T>(input: T): T {
           !countRole &&
           !correlationRole &&
           !shapeRole &&
-          ((header && key === '1') || positionalCredential || credential || (auth && /^(?:args|params)$/i.test(key)))
+          (headerCredential || positionalCredential || credential || (auth && /^(?:args|params)$/i.test(key)))
             ? '[REDACTED]'
             : visit(child, [...path, key], authTiming || (breadcrumb && key === 'data')),
         enumerable: true,
@@ -299,10 +468,18 @@ export function redactDiagnosticData<T>(input: T): T {
   };
   try {
     inspectParsers(input);
-    return visit(input) as T;
-  } catch {
-    // Logging a lazy/host object must not throw from an existing error handler.
-    return '[unserializable diagnostic]' as T;
+    stage = 'copy';
+    return { status: 'redacted', value: visit(input) as T };
+  } catch (failure) {
+    // Identity comparisons cannot invoke getters or coercion on a hostile throw.
+    const reason: DiagnosticOmissionReason = failure === parserDepthOmission ? 'serialized_depth'
+      : failure === parserSizeOmission ? 'serialized_size'
+        : failure === parserBudgetOmission ? 'parser_budget' : 'inspection_failure';
+    return {
+      status: 'omitted',
+      value: '[unserializable diagnostic]',
+      omission: { reason, stage, inspectedStringBytes, byteCountCapped },
+    };
   }
 }
 

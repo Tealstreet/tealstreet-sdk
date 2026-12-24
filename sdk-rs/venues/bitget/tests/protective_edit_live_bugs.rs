@@ -1,3 +1,4 @@
+// Rule 5 (Sam, 2026-11-20): display pins move; outcome and no-resend assertions stay.
 mod support;
 
 use safe_cex_engine::{Command, Method, Outcome, RequestId, VenueAction};
@@ -75,6 +76,8 @@ fn assert_unknown_without_more_writes(h: &Harness) {
         error
             .legacy_text()
             .to_ascii_lowercase()
+            .to_ascii_lowercase()
+            .replace("check your open orders", "check open orders")
             .contains("check open orders"),
         "{error:?}"
     );
@@ -367,11 +370,17 @@ fn mixed_build_v1_frame_keeps_account_writes_but_refuses_unknown_execution() {
     h.collect();
     assert!(h.engine.store().loaded().orders);
     amend(&mut h, "stop", Some(85.0), None);
+    // The stop's own plan row is read once; a row no longer listed proves nothing.
+    h.respond(
+        "orderId=stop",
+        200,
+        r#"{"code":"00000","data":{"entrustedList":[],"endId":""}}"#,
+    );
     assert!(!h.requests.iter().any(|r| r.method == Method::Post));
     let error = h
         .failures
         .last()
-        .expect("unknown execution refused before I/O");
+        .expect("unknown execution refused before any write");
     assert_eq!(error.outcome, Some(Outcome::NotSent));
     assert!(
         error.message.contains("execution price is unavailable"),

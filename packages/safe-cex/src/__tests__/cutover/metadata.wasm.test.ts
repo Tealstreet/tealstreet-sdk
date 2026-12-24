@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { Frame } from '@tealstreet/safe-cex-wasm/wire';
 import { BaseExchange } from '../../exchanges/base';
 import { RustEngineExchange } from '../../exchanges/rust/rust.exchange';
-import { DefaultStore } from '../../store/store.base';
+import { FrameStore } from '../../store/frameStore';
 import {
   MarginType,
   OrderRejectReason,
@@ -26,8 +26,8 @@ afterEach(() => exchanges.splice(0).forEach((exchange) => exchange.dispose()));
 
 function pair() {
   const options = { key: '', secret: '', publicDataOnly: true };
-  const worker = new RustEngineExchange('binance', options, new DefaultStore());
-  const main = new BaseExchange('binance', options, new DefaultStore());
+  const worker = new RustEngineExchange('binance', options, new FrameStore());
+  const main = new BaseExchange('binance', options, new FrameStore());
   exchanges.push(worker, main);
   worker.onFrame = (buffer) => main.applyWorkerFrame(structuredClone(buffer, { transfer: [buffer] }));
   return {
@@ -38,6 +38,7 @@ function pair() {
 }
 
 const market = (symbol: string, flags: Partial<Market> = {}): Market => ({
+  reduceOnlyMarket: false,
   id: `native-${symbol}`,
   symbol,
   base: symbol.startsWith('BTC') ? 'BTC' : 'ETH',
@@ -95,7 +96,7 @@ describe('independent frame metadata and market identities', () => {
   it('maps reordered multi-market rows and later sections to their actual symbol indices', () => {
     const { deliver, stores } = pair();
     const markets = [
-      market('ETHUSDT', { isExpiring: true, isReadOnly: true }),
+      market('ETHUSDT', { isExpiring: true, isReadOnly: true, isolatedOnly: true }),
       market('BTCUSDT', { isPerpetual: true }),
     ];
     deliver(
@@ -116,9 +117,15 @@ describe('independent frame metadata and market identities', () => {
       }),
     );
     for (const store of stores) {
-      expect(store.markets[0]).toMatchObject({ symbol: 'ETHUSDT', isExpiring: true, isReadOnly: true });
+      expect(store.markets[0]).toMatchObject({
+        symbol: 'ETHUSDT',
+        isExpiring: true,
+        isReadOnly: true,
+        isolatedOnly: true,
+      });
       expect(store.markets[1]).toMatchObject({ symbol: 'BTCUSDT', isPerpetual: true });
       expect(store.markets[1].isExpiring).toBeUndefined();
+      expect(store.markets[1].isolatedOnly).toBeUndefined();
       expect(store.tickers.map((row) => [row.symbol, row.last])).toEqual([
         ['BTCUSDT', 100],
         ['ETHUSDT', 200],

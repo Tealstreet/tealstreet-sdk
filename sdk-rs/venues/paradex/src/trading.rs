@@ -19,8 +19,10 @@ use safe_cex_engine::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, OnceLock};
 
-const UNKNOWN_TEXT: &str = "The outcome is unknown. Check Open Orders";
+const UNKNOWN_TEXT: &str =
+    "We couldn’t confirm this change. Check your open orders before trying again.";
 
 #[derive(Serialize)]
 struct Placement {
@@ -108,6 +110,7 @@ fn placement_receipt(payload: &Placement) -> Option<OrderIdentityReceipt> {
 #[derive(Clone)]
 enum Kind {
     Place {
+        report: Option<RequestReport>,
         expected: Vec<Option<String>>,
         /// The bracket leg this request places, `None` for an entry.
         leg: Option<&'static str>,
@@ -116,21 +119,63 @@ enum Kind {
         replaces: Option<Box<(String, OrderSide, OrderType)>>,
     },
     Amend {
+        report: Option<RequestReport>,
         id: String,
         target: Box<AmendTarget>,
     },
-    Cancel(Vec<String>),
+    Cancel {
+        report: Option<RequestReport>,
+        ids: Vec<String>,
+    },
     /// An amend's cancel of a live stop, re-checked at the final send (`StopGuard`).
-    GuardedCancel(Box<StopGuard>),
-    CancelProof,
-    Empty,
+    GuardedCancel {
+        report: Option<RequestReport>,
+        guard: Box<StopGuard>,
+    },
+    CancelProof {
+        report: Option<RequestReport>,
+    },
+    Empty {
+        report: Option<RequestReport>,
+    },
     Quotes(String),
     Leverage {
+        report: Option<RequestReport>,
         symbol: String,
         leverage: f64,
     },
 }
+#[derive(Clone)]
+struct RequestReport {
+    correlation: Arc<OnceLock<safe_cex_engine::RequestId>>,
+    status: Option<u16>,
+    index: usize,
+}
 impl Kind {
+    fn report(&self) -> Option<&RequestReport> {
+        match self {
+            Self::Place { report, .. }
+            | Self::Amend { report, .. }
+            | Self::Cancel { report, .. }
+            | Self::GuardedCancel { report, .. }
+            | Self::CancelProof { report }
+            | Self::Empty { report }
+            | Self::Leverage { report, .. } => report.as_ref(),
+            Self::Quotes(_) => None,
+        }
+    }
+    fn report_slot(&mut self) -> Option<&mut Option<RequestReport>> {
+        match self {
+            Self::Place { report, .. }
+            | Self::Amend { report, .. }
+            | Self::Cancel { report, .. }
+            | Self::GuardedCancel { report, .. }
+            | Self::CancelProof { report }
+            | Self::Empty { report }
+            | Self::Leverage { report, .. } => Some(report),
+            Self::Quotes(_) => None,
+        }
+    }
     fn placement_labels(&self) -> Vec<String> {
         match self {
             Self::Place { expected, leg, .. } => expected
@@ -158,10 +203,12 @@ struct Operation {
 }
 struct Job {
     command: CommandId,
+    placement_index: usize,
     preparing: Option<Preparation>,
     operations: VecDeque<Operation>,
     results: Vec<String>,
     errors: Vec<VenueError>,
+    unknown_reported: bool,
     attempt_all: bool,
     placement: bool,
     /// A write took effect, so a later failure cannot mean nothing happened.
@@ -174,6 +221,24 @@ struct Job {
     restoring: Option<(String, OrderSide, OrderType)>,
 }
 impl Job {
+    fn report_unknown(&mut self, cx: &mut Cx<'_, Pending>, report: &RequestReport, count: usize) {
+        if self.unknown_reported {
+            return;
+        }
+        if let Some(id) = report.correlation.get() {
+            let event = crate::telemetry::unknown_outcome_event(
+                self.command,
+                *id,
+                report.status,
+                self.results.iter().map(String::as_str),
+                report.index..report.index + count,
+            );
+            cx.event(event.level, event.code, event.message, event.fields);
+            // Multiple cancellation attempts still belong to one logical command.
+            self.unknown_reported = true;
+        }
+    }
+
     /// Joined failures retain the first Unknown leg's diagnostics and classification.
     /// Without an Unknown leg, an outcome is shared only when every failure agrees.
     fn failure(mut self) -> VenueError {
@@ -236,6 +301,9 @@ pub struct Request {
     kind: Kind,
 }
 impl Request {
+    pub(crate) fn correlation(&self) -> Option<&Arc<OnceLock<safe_cex_engine::RequestId>>> {
+        self.kind.report().map(|report| &report.correlation)
+    }
     pub(crate) fn report_progress(&self, cx: &mut Cx<'_, Pending>) {
         if let Some((command, receipts)) = &self.progress {
             cx.command_progress(*command, receipts.clone());
@@ -246,7 +314,7 @@ impl Request {
     }
     pub(crate) fn stop_guard(&self) -> Option<&StopGuard> {
         match &self.kind {
-            Kind::GuardedCancel(guard) => Some(guard),
+            Kind::GuardedCancel { guard, .. } => Some(guard),
             _ => None,
         }
     }
@@ -274,6 +342,8 @@ const CANCEL_PROOF_MS: f64 = 5_000.;
 const CANCEL_PROOF_POLLS: u8 = 3;
 const CANCEL_PROOF_WINDOW_MARGIN_MS: u64 = 60_000;
 struct CancelProof {
+    last_report: Option<RequestReport>,
+    pending_report: Option<RequestReport>,
     guard: Box<StopGuard>,
     deadline: f64,
     expires: TimerId,
@@ -483,6 +553,7 @@ fn place_operations(
                 path: "/orders/batch".into(),
                 body: Some(body),
                 kind: Kind::Place {
+                    report: None,
                     expected,
                     leg: None,
                     batch: true,
@@ -538,6 +609,7 @@ fn place_operations(
             path: "/orders".into(),
             body: Some(body),
             kind: Kind::Place {
+                report: None,
                 expected,
                 leg: None,
                 batch: false,
@@ -581,6 +653,7 @@ fn place_operations(
                     path: "/orders".into(),
                     body: Some(body),
                     kind: Kind::Place {
+                        report: None,
                         expected: vec![None],
                         leg: Some(leg),
                         batch: false,
@@ -607,6 +680,10 @@ fn local_refusal(cx: &mut Cx<'_, Pending>, operation: HttpOperation, error: Venu
 }
 
 impl Trading {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn request_command(&self, request: &Request) -> Option<CommandId> {
+        self.jobs.get(&request.job).map(|job| job.command)
+    }
     pub fn command(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -660,6 +737,7 @@ impl Trading {
                 job,
                 Job {
                     command: *command,
+                    placement_index: 0,
                     preparing: Some(Preparation {
                         orders: orders.clone(),
                         symbols,
@@ -669,6 +747,7 @@ impl Trading {
                     operations: VecDeque::new(),
                     results: vec![],
                     errors: vec![],
+                    unknown_reported: false,
                     leg_refused: false,
                     attempt_all: true,
                     placement: true,
@@ -755,7 +834,10 @@ impl Trading {
                             } else {
                                 None
                             },
-                            kind: Kind::Cancel(chunk.to_vec()),
+                            kind: Kind::Cancel {
+                                ids: chunk.to_vec(),
+                                report: None,
+                            },
                         });
                     }
                     Ok(operations)
@@ -798,7 +880,10 @@ impl Trading {
                                 method: Method::Delete,
                                 path: format!("/orders/{}", encode(&id)),
                                 body: None,
-                                kind: Kind::Cancel(vec![id]),
+                                kind: Kind::Cancel {
+                                    ids: vec![id],
+                                    report: None,
+                                },
                             })
                             .collect();
                         operations.push_back(Operation {
@@ -807,7 +892,7 @@ impl Trading {
                             method: Method::Delete,
                             path: format!("/orders?market={}", encode(&market.id)),
                             body: None,
-                            kind: Kind::Empty,
+                            kind: Kind::Empty { report: None },
                         });
                         operations
                     }),
@@ -858,7 +943,11 @@ impl Trading {
                             })
                             .unwrap(),
                         ),
-                        kind: Kind::Leverage { symbol, leverage },
+                        kind: Kind::Leverage {
+                            symbol,
+                            leverage,
+                            report: None,
+                        },
                     }]))
                 })();
                 (command, result, false, false)
@@ -924,10 +1013,12 @@ impl Trading {
                     job,
                     Job {
                         command,
+                        placement_index: 0,
                         preparing: None,
                         operations,
                         results: Vec::new(),
                         errors: Vec::new(),
+                        unknown_reported: false,
                         leg_refused: false,
                         attempt_all,
                         placement,
@@ -998,12 +1089,12 @@ impl Trading {
             && !state
                 .operations
                 .front()
-                .is_some_and(|operation| matches!(operation.kind, Kind::CancelProof))
+                .is_some_and(|operation| matches!(operation.kind, Kind::CancelProof { .. }))
         {
             return;
         }
-        if let Some(operation) = state.operations.pop_front() {
-            if let Kind::Amend { id, target } = &operation.kind {
+        if let Some(mut operation) = state.operations.pop_front() {
+            if let Kind::Amend { id, target, .. } = &operation.kind {
                 if let Err(error) = account.begin_amend(id, (**target).clone()) {
                     // An amend job has a single operation, so nothing took effect yet.
                     let state = self.jobs.remove(&job).expect("pending amendment");
@@ -1012,9 +1103,24 @@ impl Trading {
                 }
                 self.amend_locks.insert(id.clone());
             }
-            if !matches!(operation.kind, Kind::CancelProof) {
+            if !matches!(operation.kind, Kind::CancelProof { .. }) {
                 account.bump_orders(cx);
                 account.bump_positions();
+            }
+            if let Some(report) = operation.kind.report_slot() {
+                *report = Some(RequestReport {
+                    correlation: Arc::default(),
+                    status: None,
+                    index: state.placement_index,
+                });
+            }
+            if let Kind::Place { expected, .. } = &operation.kind {
+                state.placement_index += expected.len();
+            }
+            if let Kind::CancelProof { report } = &operation.kind
+                && let Some(proof) = self.cancel_proofs.get_mut(&job)
+            {
+                proof.pending_report = report.clone();
             }
             account.request(
                 cx,
@@ -1070,11 +1176,14 @@ impl Trading {
         account: &mut Account,
         job: u64,
         guard: Box<StopGuard>,
+        report: Option<RequestReport>,
     ) {
         let expires = cx.set_timer(CANCEL_PROOF_MS);
         self.cancel_proofs.insert(
             job,
             CancelProof {
+                last_report: report,
+                pending_report: None,
                 guard,
                 deadline: cx.now + CANCEL_PROOF_MS,
                 expires,
@@ -1117,7 +1226,7 @@ impl Trading {
             method: Method::Get,
             path,
             body: None,
-            kind: Kind::CancelProof,
+            kind: Kind::CancelProof { report: None },
         });
         self.advance(cx, account, job);
     }
@@ -1141,9 +1250,20 @@ impl Trading {
         };
         let symbol = &proof.guard.symbol;
         let mut error = unproven(format!(
-            "The outcome of your {symbol} protection update is unknown. Check Open Orders and your position before replacing protection: {cause}"
+            "Your {symbol} protection update wasn’t confirmed: {cause}. Check your open orders and position before adding protection."
         ));
         error.presents = true;
+        if let Some(state) = self.jobs.get_mut(&job) {
+            // An unsent proof read keeps the last physical cancel/read correlation.
+            let report = proof
+                .pending_report
+                .as_ref()
+                .filter(|report| report.correlation.get().is_some())
+                .or(proof.last_report.as_ref());
+            if let Some(report) = report {
+                state.report_unknown(cx, report, 0);
+            }
+        }
         self.clear_cancel_proof(cx, job);
         if let Some(state) = self.jobs.get_mut(&job) {
             state.operations.clear();
@@ -1227,18 +1347,33 @@ impl Trading {
         &mut self,
         cx: &mut Cx<'_, Pending>,
         account: &mut Account,
-        request: Request,
+        mut request: Request,
         response: Response<'_>,
     ) {
-        if matches!(request.kind, Kind::CancelProof) {
+        if let Some(report) = request.kind.report_slot().and_then(Option::as_mut) {
+            report.status = Some(response.status);
+        }
+        if matches!(request.kind, Kind::CancelProof { .. }) {
+            if let Some(proof) = self.cancel_proofs.get_mut(&request.job) {
+                if let Some(report) = request.kind.report() {
+                    proof.last_report = Some(report.clone());
+                }
+                proof.pending_report = None;
+            }
             self.cancel_proof_response(cx, account, request.job, response);
             return;
         }
-        if let Kind::GuardedCancel(guard) = &request.kind
+        if let Kind::GuardedCancel { guard, .. } = &request.kind
             && ((200..300).contains(&response.status) && crate::success(response).is_ok()
                 || response.status == 400 && response.body.contains("ORDER_ID_NOT_FOUND"))
         {
-            self.begin_cancel_proof(cx, account, request.job, guard.clone());
+            self.begin_cancel_proof(
+                cx,
+                account,
+                request.job,
+                guard.clone(),
+                request.kind.report().cloned(),
+            );
             return;
         }
         if let Kind::Quotes(symbol) = &request.kind {
@@ -1271,7 +1406,10 @@ impl Trading {
         } = &request.kind
         {
             let result = crate::success(response)
-                .map_err(|error| write_failure(response.status, error))
+                .map_err(|error| {
+                    reduce_only_refusal(response.status, response.body)
+                        .unwrap_or_else(|| write_failure(response.status, error))
+                })
                 .and_then(|()| decode_placement(response.body, expected, *batch).map_err(unproven));
             let result = match result {
                 Ok(PlacementResult {
@@ -1292,7 +1430,7 @@ impl Trading {
         }
         // Plain cancel idempotency grants no replacement authority.
         let kind = &request.kind;
-        let already_gone = matches!(kind, Kind::Cancel(ids) if ids.len() == 1)
+        let already_gone = matches!(kind, Kind::Cancel { ids, .. } if ids.len() == 1)
             && response.status == 400
             && response.body.contains("ORDER_ID_NOT_FOUND");
         let result = crate::success(response).and_then(|()| match &request.kind {
@@ -1305,10 +1443,12 @@ impl Trading {
                     Ok(vec![id.clone()])
                 }
             }
-            Kind::Cancel(ids) if ids.len() == 2 => {
+            Kind::Cancel { ids, .. } if ids.len() == 2 => {
                 decode_cancels(response.body, ids).map(|()| Vec::new())
             }
-            Kind::Leverage { symbol, leverage } => {
+            Kind::Leverage {
+                symbol, leverage, ..
+            } => {
                 account.set_leverage(cx, symbol, *leverage);
                 // Frame-fed: keep this write's leverage until the source's frames agree.
                 cx.hold_setting(safe_cex_engine::setting_holds::SettingKey::Leverage(
@@ -1341,7 +1481,7 @@ impl Trading {
         request: Request,
         error: &str,
     ) {
-        if matches!(request.kind, Kind::CancelProof) {
+        if matches!(request.kind, Kind::CancelProof { .. }) {
             self.fail_cancel_proof(cx, account, request.job, "target cancellation read failed");
             return;
         }
@@ -1362,7 +1502,7 @@ impl Trading {
         request: Request,
         error: VenueError,
     ) {
-        if matches!(request.kind, Kind::CancelProof) {
+        if matches!(request.kind, Kind::CancelProof { .. }) {
             self.fail_cancel_proof(cx, account, request.job, "target cancellation read failed");
             return;
         }
@@ -1381,7 +1521,7 @@ impl Trading {
         request: Request,
         error: &str,
     ) {
-        if matches!(request.kind, Kind::CancelProof) {
+        if matches!(request.kind, Kind::CancelProof { .. }) {
             self.fail_cancel_proof(cx, account, request.job, "target cancellation read failed");
             return;
         }
@@ -1445,6 +1585,13 @@ impl Trading {
             Err(mut error) => {
                 if error.outcome == Some(Outcome::Unknown) {
                     error = ambiguous_write(error);
+                    if let Some(report) = request.kind.report() {
+                        let count = match &request.kind {
+                            Kind::Place { expected, .. } => expected.len(),
+                            _ => 0,
+                        };
+                        job.report_unknown(cx, report, count);
+                    }
                 }
                 let gone_stop = match &request.kind {
                     Kind::Place {
@@ -1476,7 +1623,7 @@ impl Trading {
                     error.message = if error.message.is_empty() {
                         gone
                     } else {
-                        format!("{gone}: {}", error.message)
+                        safe_cex_engine::error::with_detail(&gone, &error.message)
                     };
                     error.protection =
                         (!unknown).then_some(safe_cex_engine::error::Protection::Unprotected);
@@ -1504,22 +1651,14 @@ impl Trading {
                         let unknown_labels = request.kind.placement_labels();
                         let journal = serde_json::json!({
                             "placed":job.results,
-                            "unknown":unknown_labels,
-                            "notSent":job.operations.iter().flat_map(|op| op.kind.placement_labels()).collect::<Vec<_>>()
+                            "unknown":unknown_labels
                         });
-                        error.message = format!(
-                            "{}; placed order IDs: {}; unknown placements: {}",
-                            error.message, journal["placed"], journal["unknown"]
-                        );
-                        cx.event(
-                            Level::Error,
-                            "order.outcome_unknown",
-                            error.message.clone(),
-                            vec![
-                                ("command", job.command.into()),
-                                ("outcome", "unknown".into()),
-                                ("journal", journal.to_string().into()),
-                            ],
+                        error.message = safe_cex_engine::error::with_detail(
+                            &error.message,
+                            &format!(
+                                "placed order IDs: {}; unknown placements: {}",
+                                journal["placed"], journal["unknown"]
+                            ),
                         );
                     }
                     let message = match leg {
@@ -1810,6 +1949,7 @@ impl Trading {
                 path,
                 body: Some(body),
                 kind: Kind::Amend {
+                    report: None,
                     id: id.into(),
                     target: Box::new(AmendTarget::new(
                         raw,
@@ -1870,6 +2010,7 @@ fn replace_trigger(
         bybit_bbo: None,
         bybit_slippage_tolerance_ticks: None,
         implied_volatility: None,
+        attached_stop_scope: None,
     };
     let mut operations = place_operations(
         std::slice::from_ref(&opts),
@@ -1901,7 +2042,10 @@ fn replace_trigger(
         method: Method::Delete,
         path: format!("/orders/{}", encode(id)),
         body: None,
-        kind: Kind::GuardedCancel(Box::new(guard)),
+        kind: Kind::GuardedCancel {
+            guard: Box::new(guard),
+            report: None,
+        },
     });
     Ok((operations, Some(restore)))
 }
@@ -1977,6 +2121,7 @@ fn restore_operation(
         path: "/orders".into(),
         body: Some(body),
         kind: Kind::Place {
+            report: None,
             expected,
             leg: Some(STOP_RESTORE),
             batch: false,
@@ -2413,6 +2558,35 @@ fn answer_failure(status: u16, message: String) -> VenueError {
     }
 }
 
+/// A definitive 4xx REDUCE_ONLY_NO_POSITION reads as the engine's one reduce-only
+/// reason; the venue's code and words stay on the error.
+// Native code and captured text are pinned below; API error reference: https://docs.paradex.trade/api/prod/orders/new
+fn reduce_only_refusal(status: u16, body: &str) -> Option<VenueError> {
+    #[derive(Deserialize)]
+    struct Refusal {
+        error: String,
+        #[serde(default)]
+        message: String,
+    }
+    if !(400..500).contains(&status) || matches!(status, 408 | 429) {
+        return None;
+    }
+    let refusal: Refusal = serde_json::from_str(body).ok()?;
+    if refusal.error != "REDUCE_ONLY_NO_POSITION" {
+        return None;
+    }
+    let words = if refusal.message.is_empty() {
+        refusal.error.clone()
+    } else {
+        format!("{}: {}", refusal.error, refusal.message)
+    };
+    Some(
+        VenueError::reduce_only_refused(words)
+            .cause_code(safe_cex_engine::ErrorCause::ReduceOnlyNoPosition)
+            .venue_code(refusal.error),
+    )
+}
+
 /// Legacy dispatched writes do not pass the engine's HTTP proof boundary.
 /// Weaken the failure before job aggregation or protective restore decisions;
 /// keep read failures and definitive native refusals unchanged.
@@ -2428,11 +2602,12 @@ fn write_failure(status: u16, message: String) -> VenueError {
 fn ambiguous_write(mut error: VenueError) -> VenueError {
     error
         .venue_message
-        .get_or_insert_with(|| error.message.into_boxed_str());
+        .get_or_insert_with(|| error.message.into());
     error.message = UNKNOWN_TEXT.into();
     error.outcome(Outcome::Unknown)
 }
 
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2484,5 +2659,23 @@ mod tests {
         ] {
             assert!(decode_placement(body, &expected, false).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod typed_refusal_tests {
+    use super::*;
+    #[test]
+    fn captured_no_position_refusal_is_typed() {
+        let response = safe_cex_engine::Response {
+            status: 400,
+            headers: "",
+            body: r#"{"error":"REDUCE_ONLY_NO_POSITION","message":"no position"}"#,
+        };
+        let error = reduce_only_refusal(response.status, response.body).unwrap();
+        assert_eq!(
+            serde_json::to_value(error).unwrap()["causeCode"],
+            "REDUCE_ONLY_NO_POSITION"
+        );
     }
 }

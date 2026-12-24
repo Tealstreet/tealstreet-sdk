@@ -126,21 +126,32 @@ pub struct Page {
     socket: Socket,
     pub seen: Vec<Value>,
     pub resume_id: Option<String>,
+    /// The in-band companion a later resume of `resume_id` must present.
+    pub resume_proof: Option<String>,
 }
 
 impl Page {
-    /// `token` is the user's proxy token; `resume` a session id to resume.
-    pub async fn open(address: &str, token: &str, resume: Option<&str>) -> Self {
-        let resume = resume.map(|id| format!("&resume={id}")).unwrap_or_default();
-        let url = format!("ws://{address}/account?proxyToken={token}&resumable=1{resume}");
+    /// `token` is the user's proxy token; `resume` a session id to resume and its in-band
+    /// proof, which the page sends as its first frame, as the client does.
+    pub async fn open(address: &str, token: &str, resume: Option<(&str, &str)>) -> Self {
+        let query = resume
+            .map(|(id, _)| format!("&resume={id}"))
+            .unwrap_or_default();
+        let url = format!("ws://{address}/account?proxyToken={token}&resumable=1{query}");
         let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
         let mut page = Self {
             socket,
             seen: Vec::new(),
             resume_id: None,
+            resume_proof: None,
         };
+        if let Some((_, proof)) = resume {
+            page.send(json!({"t": "resume", "d": {"resumeProof": proof}}))
+                .await;
+        }
         let session = page.until("session", |_| true).await;
         page.resume_id = session["resumeId"].as_str().map(str::to_owned);
+        page.resume_proof = session["resumeProof"].as_str().map(str::to_owned);
         page
     }
 
@@ -161,6 +172,15 @@ impl Page {
             .await;
     }
 
+    fn record(&mut self, envelope: Value) {
+        if let Some(rows) =
+            safe_cex_exchange_server::accounts::testing::native_frame_data(&envelope)
+        {
+            self.seen.push(json!({"t":"msg","d":{"op":"native-frame","accountName":envelope["d"]["accountName"],"data":rows}}));
+        }
+        self.seen.push(envelope);
+    }
+
     /// The `d` of the next envelope of type `t` (or `msg` op `t`) that matches.
     pub async fn until(&mut self, t: &str, matches: impl Fn(&Value) -> bool) -> Value {
         let found = tokio::time::timeout(Duration::from_secs(10), async {
@@ -173,7 +193,17 @@ impl Page {
                 };
                 let envelope: Value = serde_json::from_str(text.as_str()).unwrap();
                 let d = envelope["d"].clone();
-                self.seen.push(envelope.clone());
+                self.record(envelope.clone());
+                if t == "native-frame"
+                    && let Some(rows) =
+                        safe_cex_exchange_server::accounts::testing::native_frame_data(&envelope)
+                {
+                    let projected =
+                        json!({"op":"native-frame","accountName":d["accountName"],"data":rows});
+                    if matches(&projected) {
+                        return Some(projected);
+                    }
+                }
                 let kind = if envelope["t"] == "msg" {
                     &d["op"]
                 } else {
@@ -202,7 +232,7 @@ impl Page {
                     Some(Ok(Message::Close(None))) => return Ending::Closed(1005, String::new()),
                     Some(Err(_)) | None => return Ending::Dropped,
                     Some(Ok(Message::Text(text))) => {
-                        self.seen.push(serde_json::from_str(text.as_str()).unwrap());
+                        self.record(serde_json::from_str(text.as_str()).unwrap());
                     }
                     Some(Ok(_)) => {}
                 }

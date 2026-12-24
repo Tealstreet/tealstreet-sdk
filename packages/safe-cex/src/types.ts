@@ -39,6 +39,8 @@ import type { Market } from './generated/Market';
 import type { OptionRight } from './generated/OptionRight';
 import type { OptionTerms } from './generated/OptionTerms';
 import type { OptionGreeks } from './generated/OptionGreeks';
+import type { GreekConvention } from './generated/GreekConvention';
+import type { TickerOption } from './generated/TickerOption';
 import type { Position } from './generated/Position';
 import type { ExchangeOptions } from './generated/ExchangeOptions';
 import type { Ticker } from './generated/Ticker';
@@ -51,7 +53,7 @@ import { MarginType } from './generated/MarginType';
 import { PositionMode } from './generated/PositionMode';
 import { PositionSide } from './generated/PositionSide';
 
-export type { Position, OptionGreeks, Market, OptionRight, OptionTerms, Ticker };
+export type { Position, OptionGreeks, GreekConvention, Market, OptionRight, OptionTerms, Ticker, TickerOption };
 export type { OrderFillEvent } from './generated/OrderFillEvent';
 export type { Execution } from './generated/Execution';
 export type { PublicTrade } from './generated/PublicTrade';
@@ -79,9 +81,11 @@ export type ExchangeName =
   | 'bybitinverse'
   | 'bybitspot'
   | 'hyrotrader'
+  | 'paper'
   | 'coinbase'
   | 'coinbasespot'
   | 'cryptocom'
+  | 'derive'
   | 'grvt'
   | 'hyperliquid'
   | 'hyperliquidspot'
@@ -148,22 +152,10 @@ import type { Balance } from './generated/Balance';
 export type { Balance } from './generated/Balance';
 export type { CoinBalance } from './generated/CoinBalance';
 
-/** One option's prices and implied volatilities. IVs are fractions; 0 means unavailable. */
-export type OptionQuote = {
-  readonly symbol: string;
-  readonly bid: number;
-  readonly ask: number;
-  readonly mark: number;
-  readonly markIv: number;
-  readonly bidIv: number;
-  readonly askIv: number;
-  readonly underlyingPrice: number;
-  readonly forwardPrice?: number;
-  readonly greeks?: OptionGreeks;
-};
-
 export type OptionChainQuery = {
   readonly underlying: string;
+  /** Required when the underlying has more than one chain. */
+  readonly chain?: string;
   readonly expiry?: number;
   readonly right?: OptionRight;
   readonly strikeMin?: number;
@@ -172,15 +164,29 @@ export type OptionChainQuery = {
 
 export type OptionChainRow = {
   readonly market: Market;
-  readonly quote: OptionQuote;
+  /** Carries `option`. */
+  readonly ticker: Ticker;
+};
+
+/** One option chain on a venue and its listed expiries, from the catalogue. */
+export type OptionChainSummary = {
+  readonly chain: string;
+  readonly underlying: string;
+  readonly index: string;
+  readonly premiumAsset: string;
+  readonly settleAsset: string;
+  /** Ascending, ms since epoch. */
+  readonly expiries: number[];
 };
 
 export type AccountGreeks = {
   readonly underlying: string;
-  readonly delta: number;
-  readonly gamma: number;
-  readonly vega: number;
-  readonly theta: number;
+  readonly delta: number | null;
+  readonly gamma: number | null;
+  readonly vega: number | null;
+  readonly theta: number | null;
+  readonly rho: number | null;
+  readonly convention: GreekConvention;
   readonly units: string;
 };
 
@@ -193,8 +199,10 @@ export { OrderType } from './generated/OrderType';
 export { OrderTimeInForce } from './generated/OrderTimeInForce';
 export { OrderStopTriggerType } from './generated/OrderStopTriggerType';
 export { OrderRejectReason } from './generated/OrderRejectReason';
+export { OrderStopScope } from './generated/OrderStopScope';
 export type { Order } from './generated/Order';
 export type { PlaceOrderOpts } from './generated/PlaceOrderOpts';
+export type { AttachedStopScope } from './generated/AttachedStopScope';
 export type { UpdateOrderOpts } from './generated/UpdateOrderOpts';
 
 export type DisplayedPosition = Position & {
@@ -341,6 +349,11 @@ export type OrderHistoryOptions = {
   readonly limit?: number;
   /** Restrict to terminal states; omit for everything the venue returns. */
   readonly status?: OrderStatus[];
+  /**
+   * `false` for a background lookup whose caller owns the failure's visibility: the read
+   * still rejects, but its command does not report it. Plain fields, so it crosses the worker bridge.
+   */
+  readonly reportFailure?: false;
 };
 
 export type MessageHandlerStatsType = 'public' | 'private' | 'futures' | 'business';
@@ -378,19 +391,6 @@ export type Writable<T> =
             ? { -readonly [K in keyof T]: Writable<T[K]> }
             : T; // is primitive or literal value
 
-export type WritableStoreData = {
-  latency: number | null;
-  balance: Writable<Balance>;
-  markets: Array<Writable<Market>>;
-  tickers: Array<Writable<Ticker>>;
-  orders: Array<Writable<Order>>;
-  positions: Array<Writable<Position>>;
-  loaded: Writable<StoreDataLoaded>;
-  options: Writable<StoreOptions>;
-  userData: Writable<any>;
-  fetchedLeverage: Record<string, FetchedLeverage>;
-};
-
 export const readOnlyOrderStatuses: OrderStatus[] = [
   OrderStatus.Creating,
   OrderStatus.Updating,
@@ -413,6 +413,8 @@ export type IncomeHistoryOptions = {
  * Any Exchange/BaseExchange instance satisfies this interface naturally.
  */
 export interface PublicDataSource {
+  /** Native source snapshot, including subscription diagnostics. */
+  snapshotFrame?: () => ArrayBuffer | undefined;
   readonly store: {
     subscribe: (cb: (data: StoreData) => void) => () => void;
     readonly tickers: StoreData['tickers'];

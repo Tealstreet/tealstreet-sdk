@@ -1,9 +1,7 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { mkdtempSync } from 'node:fs';
+import { afterAll, afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
 import { WebhookRelayClient, type RelaySocket, type WebhookRelayOptions } from '@tealstreet/cli-core';
-import { deferred, sessionFixture } from './deferred-test.fixture';
+import { deferred, removeTempConfigRoots, sessionFixture, tempConfigRoot } from './deferred-test.fixture';
 class Socket implements RelaySocket {
   onopen: (() => void) | null = null;
   onmessage: ((event: { data: unknown }) => void) | null = null;
@@ -24,10 +22,11 @@ const clients: WebhookRelayClient[] = [];
 beforeEach(() => {
   vi.resetModules();
   vi.useFakeTimers();
-  const root = mkdtempSync(join(tmpdir(), 'cli-owner-relay-'));
+  const root = tempConfigRoot('cli-owner-relay-');
   vi.stubEnv('TEALSTREET_CONFIG_DIR', root);
   vi.stubEnv('TEALSTREET_CONFIG_FILE', join(root, 'config.json'));
 });
+afterAll(removeTempConfigRoots);
 afterEach(() => {
   clients.splice(0).forEach((client) => client.stop());
   vi.useRealTimers();

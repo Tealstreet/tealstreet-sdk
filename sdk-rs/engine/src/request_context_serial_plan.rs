@@ -182,6 +182,10 @@ impl crate::engine::IoCore {
     }
 }
 
+/// A serial Plan, its first Slot and, when physical, its execution identity
+/// and founder root.
+pub(in crate::engine) type OwnedSerialAdmission = (Plan, Slot, Option<(u64, Context)>);
+
 impl<P> Cx<'_, P> {
     /// Admit a streamed serial Plan with its first call from a WriteAfterReads
     /// Preflight with a write credential.
@@ -191,6 +195,19 @@ impl<P> Cx<'_, P> {
         first: SerialCall,
         policy: SerialPolicy,
     ) -> Result<(Plan, Slot), Error> {
+        self.admit_serial_plan_owned(preflight, first, policy, false)
+            .map(|(plan, slot, _)| (plan, slot))
+    }
+
+    /// `physical` admits the Plan under a new execution identity, returning
+    /// that identity and the founder's observer root (`admit_plan_root`).
+    pub(in crate::engine) fn admit_serial_plan_owned(
+        &mut self,
+        preflight: &Preflight,
+        first: SerialCall,
+        policy: SerialPolicy,
+        physical: bool,
+    ) -> Result<OwnedSerialAdmission, Error> {
         if self
             .io
             .core
@@ -252,7 +269,7 @@ impl<P> Cx<'_, P> {
             attempts: first.attempts.into(),
             retry_window: RetryWindow::FreshAttempt,
         });
-        let (plan, _) = self.core().admit_plan_root(
+        let (plan, moved) = self.core().admit_plan_root(
             preflight,
             PreparedAdmission {
                 schedule,
@@ -270,7 +287,7 @@ impl<P> Cx<'_, P> {
                 #[cfg(feature = "session-bearer")]
                 session: None,
             },
-            false,
+            physical,
             Some(Serial {
                 refusals_complete: policy.refusals_complete,
                 call: first,
@@ -301,7 +318,7 @@ impl<P> Cx<'_, P> {
             .available()
             .next()
             .expect("first serial call");
-        Ok((plan, slot))
+        Ok((plan, slot, moved))
     }
 
     /// In the current call's exact DATA custody: settle it and admit the next
@@ -332,6 +349,8 @@ impl<P> Cx<'_, P> {
     /// As `continue_serial_plan`, but the next call is issued from the Plan
     /// timer's `on_http_plan_ready` after `delay_ms`. It is also the one Read
     /// failure retry: from the current Read call's own failure, Read next only.
+    /// (`continue_serial_plan` may follow a write the journal holds as never
+    /// released, refused before release, with an immediate Mutation.)
     pub fn continue_serial_plan_after(
         &mut self,
         plan: &Plan,
@@ -421,13 +440,15 @@ impl crate::engine::CoreCx<'_> {
         }
         Serial::validate_auth(next, &body.policy.credential, serial.has_session_root())?;
         let leg = Some(context.leg());
-        self.io
-            .core
-            .request_contexts
-            .owner_entry(plan.owner())
-            .and_then(|owner| owner.writes.as_ref())
-            .ok_or(Error::State)?
-            .validate_serial_continuation(leg)?;
+        if !self.io.core.request_contexts.independent_live(plan.owner()) {
+            self.io
+                .core
+                .request_contexts
+                .owner_entry(plan.owner())
+                .and_then(|owner| owner.writes.as_ref())
+                .ok_or(Error::State)?
+                .validate_serial_continuation(leg)?;
+        }
         let attempts = u64::from(next.attempts);
         let signed = serial.signs(next, &body.policy.credential);
         let next = self
@@ -494,7 +515,9 @@ impl crate::engine::CoreCx<'_> {
         if !call.matches(delivery) {
             return Err(Error::Revoked);
         }
+        let independent = self.io.core.request_contexts.independent_live(plan.owner());
         match call.stage {
+            Stage::Active { failed: true } if independent && wake == Next::Now => {}
             Stage::Active { failed: false } => self.validate_plan_delivery(plan, context)?,
             // A released Read's failure retries once more as a fresh Read; no
             // DATA or write fact is invented for it.
@@ -517,16 +540,34 @@ impl crate::engine::CoreCx<'_> {
                     return Err(Error::Invalid);
                 }
             }
+            // A write refused before release (e.g. a venue veto) sent nothing: the
+            // journal below admits it only when its attempt is unreleased and NotSent.
+            Stage::Active { failed: true }
+                if context.operation() == Operation::Mutation
+                    && next.operation == Operation::Mutation
+                    && wake == Next::Now => {}
             _ => return Err(Error::Revoked),
         }
-        let leg = (context.operation() == Operation::Mutation).then(|| context.leg());
-        self.io
-            .core
-            .request_contexts
-            .owner_entry(plan.owner())
-            .and_then(|owner| owner.writes.as_ref())
-            .ok_or(Error::State)?
-            .validate_serial_continuation(leg)?;
+        let mut leg = (context.operation() == Operation::Mutation).then(|| context.leg());
+        let mut reconciliation = None;
+        if !self.io.core.request_contexts.independent_live(plan.owner()) {
+            let writes = self
+                .io
+                .core
+                .request_contexts
+                .owner_entry(plan.owner())
+                .and_then(|owner| owner.writes.as_ref())
+                .ok_or(Error::State)?;
+            if next.operation == Operation::Read
+                && wake == Next::Now
+                && leg.is_some_and(|leg| writes.can_read_pending_identity(leg))
+            {
+                // Retain the original write fact for the read's identity proof.
+                reconciliation = leg.take();
+            } else {
+                writes.validate_serial_continuation(leg)?;
+            }
+        }
         let attempts = u64::from(next.attempts);
         let signed = body
             .serial
@@ -553,6 +594,15 @@ impl crate::engine::CoreCx<'_> {
                 Next::Parked => 0,
             },
         })?;
+        if let Some(leg) = reconciliation {
+            self.io
+                .core
+                .request_contexts
+                .owner_entry_mut(plan.owner())
+                .and_then(|owner| owner.writes.as_mut())
+                .expect("validated serial journal")
+                .retain_serial_identity_for_read(leg);
+        }
         self.commit_serial_continuation(plan, context, leg, next, schedule, wake)
     }
 
@@ -578,14 +628,22 @@ impl crate::engine::CoreCx<'_> {
                 .request_contexts
                 .owner_entry_mut(plan.owner())
                 .expect("validated serial owner");
-            owner
-                .writes
-                .as_mut()
-                .expect("validated serial journal")
-                .compact_serial(leg);
-            owner
+            if owner.independent.is_none() {
+                owner
+                    .writes
+                    .as_mut()
+                    .expect("validated serial journal")
+                    .compact_serial(leg);
+            }
+        }
+        if context.operation() == Operation::Mutation {
+            self.io
+                .core
+                .request_contexts
+                .owner_entry_mut(plan.owner())
+                .expect("validated serial owner")
                 .leg_intents
-                .retain(|(intent_leg, _)| *intent_leg != leg);
+                .retain(|(intent_leg, _)| *intent_leg != context.leg());
         }
         let attempts = u64::from(next.attempts);
         let mut ids = self

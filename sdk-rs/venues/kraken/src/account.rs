@@ -266,6 +266,115 @@ struct OrderWire<'a> {
     )]
     last_update_time: Option<Stamp<'a>>,
 }
+
+/// Fixed field order and type alphabet are documented under Futures order-row diagnostics.
+/// Only types leave this function; unknown names and every value are discarded.
+fn order_field_types(item: &str) -> String {
+    const FIELDS: [&str; 29] = [
+        "order_id",
+        "orderId",
+        "uid",
+        "symbol",
+        "instrument",
+        "orderType",
+        "type",
+        "side",
+        "direction",
+        "limitPrice",
+        "limit_price",
+        "price",
+        "stopPrice",
+        "stop_price",
+        "unfilledSize",
+        "filledSize",
+        "filled",
+        "qty",
+        "quantity",
+        "size",
+        "reduceOnly",
+        "reduce_only",
+        "cliOrdId",
+        "cli_ord_id",
+        "trigger_signal",
+        "triggerSignal",
+        "lastUpdateTime",
+        "last_update_time",
+        "lastUpdateTimestamp",
+    ];
+    struct Type(u8);
+    impl<'de> Deserialize<'de> for Type {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct Kind;
+            impl<'de> serde::de::Visitor<'de> for Kind {
+                type Value = Type;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON value")
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Type, E> {
+                    Ok(Type(b'z'))
+                }
+                fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Type, E> {
+                    Ok(Type(b'b'))
+                }
+                fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Type, E> {
+                    Ok(Type(b'n'))
+                }
+                fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Type, E> {
+                    Ok(Type(b'n'))
+                }
+                fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Type, E> {
+                    Ok(Type(b'n'))
+                }
+                fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Type, E> {
+                    Ok(Type(b's'))
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Type, A::Error> {
+                    while seq.next_element::<Type>()?.is_some() {}
+                    Ok(Type(b'a'))
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Type, A::Error> {
+                    while map.next_entry::<serde::de::IgnoredAny, Type>()?.is_some() {}
+                    Ok(Type(b'o'))
+                }
+            }
+            deserializer.deserialize_any(Kind)
+        }
+    }
+    struct Fields;
+    impl<'de> serde::de::Visitor<'de> for Fields {
+        type Value = [u8; FIELDS.len()];
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an order object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut types = [b'-'; FIELDS.len()];
+            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                // Validate unknown values too, preserving the old decoder's range/depth refusal.
+                let kind = map.next_value::<Type>()?.0;
+                if let Some(index) = FIELDS.iter().position(|name| *name == key.as_ref()) {
+                    types[index] = kind;
+                }
+            }
+            Ok(types)
+        }
+    }
+    let mut decoder = serde_json::Deserializer::from_str(item);
+    serde::Deserializer::deserialize_map(&mut decoder, Fields)
+        .and_then(|types| decoder.end().map(|()| types))
+        .unwrap_or([b'-'; FIELDS.len()])
+        .into_iter()
+        .map(char::from)
+        .collect()
+}
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Direction<'a> {
@@ -463,27 +572,36 @@ impl Kraken {
             let selected = self.select_http(ids, method, path)?;
             let selection = *selected.selection();
             let context = self.signing_context(cx, &pending, method, selected.credential())?;
+            let trading = matches!(&pending, Pending::Trade(_));
             if let Pending::Trade(request) = &mut pending {
                 request.context = Some(context.clone());
             }
             let recipe = selected
                 .futures_http(method, path, &form, self.options.testnet, 5000.)
                 .map_err(|_| "Invalid Kraken signing request")?;
-            cx.request_selected_managed(
-                context.clone(),
-                &selection,
-                None,
-                method,
-                recipe.url().into(),
-                recipe.body().map(str::to_owned),
-                Box::new(recipe),
-                Pending::Signing(Box::new(pending), context),
-            )
-            .map_err(|(_, reason)| reason.to_string())?;
+            let request = cx
+                .request_selected_managed(
+                    context.clone(),
+                    &selection,
+                    None,
+                    method,
+                    recipe.url().into(),
+                    recipe.body().map(str::to_owned),
+                    Box::new(recipe),
+                    Pending::Signing(Box::new(pending), context),
+                )
+                .map_err(|(_, reason)| reason.to_string())?;
+            if trading {
+                self.note_trading_request(request, true);
+            }
             return Ok(());
         }
         let SignedParts { url, headers, body } = self.signed_parts(cx, method, path, form)?;
-        cx.request(method, url, headers, body, pending);
+        let trading = matches!(&pending, Pending::Trade(_));
+        let request = cx.request(method, url, headers, body, pending);
+        if trading {
+            self.note_trading_request(request, false);
+        }
         Ok(())
     }
     pub(crate) fn signed_streamed(
@@ -1152,7 +1270,7 @@ impl Kraken {
                                 }
                             }
                             cx.fill(Fill {
-                                id: None,
+                                id: Some(e.fill_id.to_string()),
                                 order_id: e.order_id.to_string(),
                                 symbol: e.instrument.to_string(),
                                 side: if e.buy {
@@ -1207,7 +1325,7 @@ impl Kraken {
                     }
                 } else if let Some(raw) = msg.order
                     && let Ok(row) = serde_json::from_str::<OrderWire<'_>>(raw.get())
-                    && let Some(order) = self.map_order(cx, row)
+                    && let Ok(order) = self.map_order(cx, row)
                 {
                     if msg.is_cancel
                         && self.account.records.get(&order.id).is_some_and(|old| {
@@ -1227,13 +1345,14 @@ impl Kraken {
                 }
             }
             "open_positions" | "open_positions_snapshot" => {
+                cx.store.invalidate_positions();
+                self.account.positions_revision += 1;
                 if let Some(raw) = msg.positions {
                     let mut request = Request::new(Scope::Positions, 0, 0, 0);
                     let result = json::each::<&RawValue>(raw.get(), |item| {
                         self.account_position_item(cx, &mut request, item.get(), true)
                     });
                     if result.is_ok() && request.valid {
-                        self.account.positions_revision += 1;
                         self.account
                             .payloads
                             .insert("open_positions".into(), cx.now);
@@ -1241,6 +1360,7 @@ impl Kraken {
                         let mapped = recovered(&builder, |p| (&p.id, &p.symbol));
                         self.account
                             .rearm_skips("position:", builder.rejected() == 0, mapped);
+                        let complete = builder.rejected() == 0 && request.unlisted.is_empty();
                         let mut positions =
                             builder.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                         if !self.account.snapshot_positions_seen
@@ -1256,6 +1376,7 @@ impl Kraken {
                         }
                         self.account.snapshot_positions_seen = true;
                         self.account_commit_positions(cx, positions);
+                        cx.store.reconcile_positions(complete);
                     } else {
                         cx.notice(
                             Level::Warn,
@@ -1290,9 +1411,12 @@ impl Kraken {
             self.account_order_removed(cx, id);
         }
     }
-    fn map_order(&self, cx: &Cx<'_, Pending>, row: OrderWire<'_>) -> Option<Order> {
-        if row.order_id.is_empty() || cx.store.market(&row.symbol).is_none() {
-            return None;
+    fn map_order(&self, cx: &Cx<'_, Pending>, row: OrderWire<'_>) -> Result<Order, &'static str> {
+        if row.order_id.is_empty() {
+            return Err("missing_order_id");
+        }
+        if cx.store.market(&row.symbol).is_none() {
+            return Err("market");
         }
         let typ = row.order_type.to_ascii_lowercase();
         let kind = match typ.as_str() {
@@ -1301,7 +1425,7 @@ impl Kraken {
             "trailing_stop" => OrderType::TrailingStopLoss,
             "lmt" | "limit" | "post" | "ioc" | "fok" => OrderType::Limit,
             "mkt" | "market" => OrderType::Market,
-            _ => return None,
+            _ => return Err("order_type"),
         };
         let buy = match row.direction {
             Some(Direction::Number(0)) => true,
@@ -1310,13 +1434,13 @@ impl Kraken {
             Some(Direction::Text(t)) if t.eq_ignore_ascii_case("sell") => false,
             None if row.side.eq_ignore_ascii_case("buy") => true,
             None if row.side.eq_ignore_ascii_case("sell") => false,
-            _ => return None,
+            _ => return Err("direction"),
         };
         // The socket's qty is what is left, like REST's unfilledSize.
         let remaining = row.unfilled_size.unwrap_or(row.qty);
         let amount = remaining + row.filled_size;
         if amount <= 0.0 || remaining < 0.0 || row.filled_size < 0.0 || row.filled_size > amount {
-            return None;
+            return Err("quantity");
         }
         let trigger_type = match row.trigger_signal.as_ref() {
             "mark" => Some(StopTriggerType::MarkPrice),
@@ -1324,7 +1448,7 @@ impl Kraken {
             "spot" | "index" => Some(StopTriggerType::IndexPrice),
             _ => None,
         };
-        Some(Order {
+        Ok(Order {
             id: row.order_id.into_owned(),
             parent_id: None,
             status: OrderStatus::Open,
@@ -1487,7 +1611,7 @@ impl Kraken {
         cx.store.set_orders(mapped);
     }
     fn account_commit_positions(&mut self, cx: &mut Cx<'_, Pending>, mut positions: Vec<Position>) {
-        positions.retain(|p| p.contracts > 0.0);
+        positions.retain(|p| p.contracts != 0.0 || p.notional != 0.0);
         for p in &positions {
             self.account_settings_store(
                 cx,
@@ -1505,6 +1629,8 @@ impl Kraken {
         request: &mut Request,
         id: &str,
         symbol: &str,
+        item: &str,
+        reason: &'static str,
     ) {
         let kept = cx
             .store
@@ -1512,16 +1638,22 @@ impl Kraken {
             .iter()
             .any(|o| (id.is_empty() || o.id == id) && !self.account.terminal.contains(&o.id));
         let level = if kept { Level::Warn } else { Level::Error };
-        if id.is_empty() {
-            let message = "Kraken skipped order row without an id".to_owned();
-            self.account.log_skip(cx, "order:".into(), level, message);
-            request.orders.reject_in(None, symbol);
-        } else {
-            let message = format!("Kraken skipped unmappable order {id}");
-            self.account
-                .log_skip(cx, format!("order:{id}"), level, message);
-            request.orders.reject_in(Some(id.to_owned()), symbol);
-        }
+        self.account.skip_logged.report_with_fields(
+            cx,
+            format!("order:{id}"),
+            level,
+            format!("Kraken skipped unmappable order ({reason})"),
+            vec![
+                (
+                    "order_row_reason",
+                    safe_cex_engine::log::Value::StaticStr(reason),
+                ),
+                ("order_row_fields", order_field_types(item).into()),
+            ],
+        );
+        request
+            .orders
+            .reject_in((!id.is_empty()).then(|| id.to_owned()), symbol);
     }
     /// Both legs of `symbol` keep their stored copies; an empty symbol protects all.
     /// A row with no stored copy is reported as an error: it commits as flat.
@@ -1556,14 +1688,22 @@ impl Kraken {
         match serde_json::from_str::<OrderWire<'_>>(item) {
             Ok(row) => {
                 if row.symbol.is_empty() {
-                    self.account_reject_order(cx, request, &row.order_id, "");
+                    self.account_reject_order(
+                        cx,
+                        request,
+                        &row.order_id,
+                        "",
+                        item,
+                        "missing_symbol",
+                    );
                 } else if cx.store.market(&row.symbol).is_some() {
                     let id = row.order_id.to_string();
                     let symbol = row.symbol.to_string();
-                    if let Some(order) = self.map_order(cx, row) {
-                        request.orders.push(order);
-                    } else {
-                        self.account_reject_order(cx, request, &id, &symbol);
+                    match self.map_order(cx, row) {
+                        Ok(order) => request.orders.push(order),
+                        Err(reason) => {
+                            self.account_reject_order(cx, request, &id, &symbol, item, reason)
+                        }
                     }
                 } else if self.skipped_markets.contains(row.symbol.as_ref()) {
                     request.valid = false;
@@ -1582,7 +1722,14 @@ impl Kraken {
                         cx.store,
                         Some(row.symbol.as_ref()),
                     );
-                    self.account_reject_order(cx, request, &row.order_id, &symbol);
+                    self.account_reject_order(
+                        cx,
+                        request,
+                        &row.order_id,
+                        &symbol,
+                        item,
+                        "wire_decode",
+                    );
                 }
             }
         }
@@ -1595,6 +1742,7 @@ impl Kraken {
         item: &str,
         live: bool,
     ) {
+        cx.store.invalidate_positions();
         match serde_json::from_str::<PositionWire<'_>>(item) {
             Ok(row) => {
                 if row.symbol.is_empty() {
@@ -1724,6 +1872,8 @@ impl Kraken {
                         }
                     }
                     self.account_commit_positions(cx, positions);
+                    cx.store
+                        .reconcile_positions(!rejected && request.unlisted.is_empty());
                     if rejected {
                         let error = VenueError::new("Kraken positions: a row could not be mapped");
                         self.account.fresh_positions.failed(cx, 0, read, &error);
@@ -1847,7 +1997,10 @@ fn read_error(response: Response<'_>) -> VenueError {
         (_, "authenticationError" | "unauthorized" | "nonceBelowThreshold" | "nonceDuplicate") => {
             ErrorKind::AuthInvalid
         }
-        (_, "marketUnavailable" | "Server Error" | "Unavailable") => ErrorKind::VenueUnavailable,
+        // Cancel-only mode pauses new orders venue-wide; the next poll recovers (TEALSTREET-NEXT-F9W).
+        (_, "marketUnavailable" | "Server Error" | "Unavailable" | "cancelOnly") => {
+            ErrorKind::VenueUnavailable
+        }
         (400..=499, _) => ErrorKind::Rejected,
         (_, "") => ErrorKind::Internal,
         _ => ErrorKind::Rejected,
@@ -1858,11 +2011,12 @@ fn read_error(response: Response<'_>) -> VenueError {
     } else {
         format!(", Kraken code {native}")
     };
-    let error = VenueError::new(format!(
-        "Kraken account reconciliation failed (HTTP {}{detail})",
-        response.status
-    ))
-    .kind(kind);
+    let summary = if native == "cancelOnly" && kind == ErrorKind::VenueUnavailable {
+        "Kraken is in cancel-only mode; new orders are paused"
+    } else {
+        "Kraken account reconciliation failed"
+    };
+    let error = VenueError::new(format!("{summary} (HTTP {}{detail})", response.status)).kind(kind);
     if native.is_empty() {
         error
     } else {

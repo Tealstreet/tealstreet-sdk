@@ -12,6 +12,7 @@ export interface TwapOptions {
   accountName: string;
   activeMarket: Market;
   size: number;
+  /** Minutes; TwapInstance paces slices at duration / ordersCount × 60_000 ms. */
   duration: number;
   ordersCount: number;
   side: OrderSide;

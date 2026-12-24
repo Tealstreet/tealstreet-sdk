@@ -15,7 +15,7 @@ The overseer ruled (a) on 2026-10-26. #1954 has no active owner (no worktree; un
 The ruling's native facts:
 
 1. **Ordered writes go on the streamed serial Plan.** Cancel batches with native `continue_on_error` must keep continuing past an Unknown sibling, which is TS-visible. A serial Plan can't do that (`serial_uncertain` stops it), so they stay on #1954's complete Plan with `independent_calls: true`.
-2. **A cancelReplace refusal keeps its native outcome, None.**
+2. **A cancelReplace refusal keeps its native outcome, None.** (TEAL-32: now only gateway, stale-timestamp and missing-order refusals; a backend refusal may follow the cancel and is Unknown.)
 3. **The reconcile fence is wired in this slice:** `orders_reconciled` and `reconcile_uncertain`, as #2117's gap 3 did for OKX.
 
 `account.rs` (4 sites) is a later slice.

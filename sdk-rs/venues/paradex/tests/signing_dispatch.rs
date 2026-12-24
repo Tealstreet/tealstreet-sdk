@@ -131,6 +131,55 @@ fn a_write_planned_behind_a_jwt_refresh_signs_with_its_release_clock() {
     );
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_jwt_renewal_uses_the_write_reserve_after_startup() {
+    let mut h = private();
+    assert!(h.e.store().loaded().markets);
+    h.now += 180_001.;
+    h.command(Command::PlaceOrders {
+        command: 1,
+        orders: vec![order("renewal", 1.5)],
+    });
+    let auth = h.take("/auth/");
+    assert_eq!(
+        h.e.legacy_http_budget_class(auth.id, &auth.url),
+        safe_cex_engine::request_budget::RequestClass::OrderWrite
+    );
+    h.respond(auth, 200, r#"{"jwt_token":"renewed"}"#);
+    assert!(h.take("/orders/batch").body.is_some());
+    assert!(h.failures.is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_budget_refusals_preserve_the_typed_reason_for_auth_waiters_and_trade() {
+    for auth in [false, true] {
+        let mut h = private();
+        if auth {
+            h.now += 180_001.;
+        }
+        h.command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![order("budget", 1.5)],
+        });
+        let request = h.take(if auth { "/auth/" } else { "/orders/batch" });
+        h.e.legacy_http_budget_refused(h.now, request.id, "Allowance reached. Try again shortly.");
+        h.collect();
+        assert_eq!(h.failures.len(), 1, "auth={auth}");
+        assert_eq!(
+            h.failures[0].kind,
+            Some(safe_cex_engine::ErrorKind::RateLimited),
+            "auth={auth}"
+        );
+        assert_eq!(
+            h.failures[0].outcome,
+            Some(safe_cex_engine::Outcome::NotSent)
+        );
+        assert!(!h.pending.iter().any(|r| r.url.contains("/orders")));
+    }
+}
+
 /// Preservation, not RED: base also stamped every leg with one floored clock.
 #[test]
 fn every_leg_of_a_batch_shares_one_floored_release_stamp() {
@@ -464,4 +513,35 @@ fn a_host_retired_signature_never_revives_its_write() {
         answer(&mut h, attempt, result);
         assert!(!h.pending.iter().any(|r| r.url.contains("/orders")));
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_write_released_by_a_late_jwt_refresh_still_belongs_to_its_command() {
+    let mut h = private();
+    h.now += 180_001.;
+    h.command(Command::PlaceOrders {
+        command: 9,
+        orders: vec![order("late", 1.5)],
+    });
+    let auth = h.take("/auth/");
+    // Other commands share the refresh, so it carries nobody's authority.
+    assert!(h.e.http_write_commands(auth.id).is_empty());
+    h.now += 12_000.;
+    h.respond(auth, 200, r#"{"jwt_token":"renewed"}"#);
+    let write = h.take("/orders/batch");
+    assert_eq!(h.e.http_write_commands(write.id), [9]);
+    h.e.legacy_http_not_sent(
+        h.now,
+        write.id,
+        safe_cex_engine::request_context::Error::Revoked,
+        safe_cex_engine::VenueError::new("The command ran out of time."),
+    );
+    h.collect();
+    assert_eq!(h.failures.len(), 1);
+    assert_eq!(
+        h.failures[0].outcome,
+        Some(safe_cex_engine::Outcome::NotSent)
+    );
+    assert!(!h.pending.iter().any(|r| r.url.contains("/orders/batch")));
 }

@@ -1,8 +1,22 @@
+// Rule 5 (Sam, 2026-11-20): display pins move; outcome and no-resend assertions stay.
 //! Terminal wording follows the journal's final outcome across all write decoders.
 mod support;
 use safe_cex_engine::model::PlaceOrderOpts;
 use safe_cex_engine::{Action, Command, Event, HttpRequest, Method, Notice, Outcome, Response};
 use support::*;
+
+// Rule 5 (#3726): each closed summary form keeps exactly one action across summary and context.
+fn one_action_summary(message: &str) -> bool {
+    matches!(
+        message.lines().next(),
+        Some(
+            "Bitunix couldn’t confirm this change."
+                | "Bitunix couldn’t confirm this change. Check your open orders before trying again."
+        )
+    ) && message.matches("Check your open orders").count()
+        + message.matches("Check Open Orders").count()
+        == 1
+}
 
 fn respond(e: &mut TestEngine, write: &HttpRequest, now: f64, body: &str) {
     e.handle(
@@ -113,7 +127,7 @@ fn begin(path: &str) -> (TestEngine, HttpRequest, f64, usize) {
                 &mut e,
                 &write,
                 now,
-                r#"{"code":0,"data":{"successList":[{"orderId":"one"},{"orderId":"one__tp"},{"orderId":"one__sl"}],"failureList":[]}}"#,
+                r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[]}}"#,
             );
             write = requests(&mut e).remove(0);
             assert_eq!(write.method, Method::Post);
@@ -124,7 +138,7 @@ fn begin(path: &str) -> (TestEngine, HttpRequest, f64, usize) {
     let rows = match path {
         "batch place" | "batch place after refusal" | "batch cancel" => 2,
         "cancel" => 1,
-        "cancel after amend refusal" => 3,
+        "cancel after amend refusal" => 1,
         _ => 0,
     };
     (e, write, now, rows)
@@ -157,11 +171,16 @@ fn final_outcome_controls_every_write_paths_terminal_presentation() {
         "unknown rows",
         "rate rows",
         "mixed rows",
+        "foreign cancel reply",
+        "contradictory cancel reply",
     ];
     let mut checked = 0;
     let mut missing_guidance = Vec::new();
     for path in paths {
         for answer in answers {
+            if answer.ends_with("cancel reply") && !path.contains("cancel") {
+                continue;
+            }
             let batch_rows = path.contains("batch") || path.starts_with("cancel");
             if answer.ends_with("rows") && !batch_rows {
                 continue;
@@ -176,14 +195,27 @@ fn final_outcome_controls_every_write_paths_terminal_presentation() {
                 "empty message" => r#"{"code":99999,"msg":""}"#.to_owned(),
                 "rate 10005" => r#"{"code":10005,"msg":"throttled"}"#.to_owned(),
                 "rate 10006" => r#"{"code":10006,"msg":"throttled"}"#.to_owned(),
+                "foreign cancel reply" => {
+                    r#"{"code":0,"data":{"successList":[{"orderId":"foreign"}]}}"#.to_owned()
+                }
+                "contradictory cancel reply" => {
+                    let payload: serde_json::Value =
+                        serde_json::from_str(write.body.as_deref().unwrap()).unwrap();
+                    let id = &payload["orderList"][0]["orderId"];
+                    serde_json::json!({"code":0,"data":{"successList":[{"orderId":id}],"failureList":[{"orderId":id,"errorCode":20003}]}}).to_string()
+                }
                 "malformed data" => r#"{"code":0,"data":true}"#.to_owned(),
                 "malformed envelope" => "{".to_owned(),
                 "http rate" | "http server" | "lost response" => "{}".to_owned(),
                 _ => {
+                    let native_ids = write
+                        .body
+                        .as_deref()
+                        .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok());
                     let failures: Vec<_> = (0..rows)
                         .map(|i| {
                             serde_json::json!({
-                                "orderId":format!("row-{i}"),
+                                "orderId":native_ids.as_ref().and_then(|body| body["orderList"][i]["orderId"].as_str()).map(str::to_owned).unwrap_or_else(|| format!("row-{i}")),
                                 "errorCode":match answer {
                                     "refused rows" => 20003,
                                     "rate rows" => 10005,
@@ -219,40 +251,7 @@ fn final_outcome_controls_every_write_paths_terminal_presentation() {
                 ),
                 _ => respond(&mut e, &write, now, &body),
             }
-            let mut actions = safe_cex_engine::test_support::prepared_actions(&mut e, now);
-            let continued_after_refusal =
-                path == "cancel after amend refusal" && answer == "refused rows";
-            if continued_after_refusal {
-                // Master continues after resolved cancel-row refusals. Settle its
-                // one trailing write before checking terminal publication;
-                // Unknown cases must never enter this branch.
-                assert_eq!(
-                    actions
-                        .iter()
-                        .filter(|action| matches!(action,
-                    Action::Http(request) if request.method != Method::Get))
-                        .count(),
-                    1
-                );
-                let index = actions
-                    .iter()
-                    .position(|action| {
-                        matches!(action,
-                    Action::Http(request) if request.method == Method::Post)
-                    })
-                    .expect("one approved trailing put-back");
-                let Action::Http(kept) = actions.remove(index) else {
-                    unreachable!()
-                };
-                assert!(kept.url.ends_with("place_order"));
-                respond(
-                    &mut e,
-                    &kept,
-                    now,
-                    r#"{"code":0,"data":{"orderId":"kept"}}"#,
-                );
-                actions.extend(safe_cex_engine::test_support::prepared_actions(&mut e, now));
-            }
+            let actions = safe_cex_engine::test_support::prepared_actions(&mut e, now);
             let errors: Vec<_> = actions
                 .iter()
                 .filter_map(|a| match a {
@@ -263,9 +262,11 @@ fn final_outcome_controls_every_write_paths_terminal_presentation() {
             assert_eq!(errors.len(), 1, "{path}/{answer}: {actions:?}");
             let error = errors[0];
             let expected = if answer == "refused" || answer == "refused rows" {
-                if path == "place after amend refusal" || continued_after_refusal {
+                if path == "place after amend refusal" {
                     None
-                } else if answer == "refused" && path.contains("batch place") {
+                } else if (answer == "refused" && path.contains("batch place"))
+                    || (answer == "refused rows" && path == "cancel after amend refusal")
+                {
                     Some(Outcome::Unknown)
                 } else {
                     Some(Outcome::Rejected)
@@ -276,9 +277,7 @@ fn final_outcome_controls_every_write_paths_terminal_presentation() {
             assert_eq!(error.outcome, expected, "{path}/{answer}: {error:?}");
             let text = error.legacy_text().to_ascii_lowercase();
             if expected == Some(Outcome::Unknown) {
-                if error.message.lines().next()
-                    != Some("The outcome of this Bitunix write is unknown. Check Open Orders")
-                {
+                if !one_action_summary(&error.message) {
                     missing_guidance.push(format!("{path}/{answer}: {error:?}"));
                 }
                 for action in &actions {
@@ -286,19 +285,13 @@ fn final_outcome_controls_every_write_paths_terminal_presentation() {
                         command: 7,
                         message,
                     }) = action
-                        && message.lines().next()
-                            != Some(
-                                "The outcome of this Bitunix write is unknown. Check Open Orders",
-                            )
+                        && !one_action_summary(message)
                     {
                         missing_guidance.push(format!("warning {path}/{answer}: {message}"));
                     }
                 }
             } else {
-                assert!(
-                    !text.contains("outcome is unknown"),
-                    "{path}/{answer}: {error:?}"
-                );
+                assert!(!text.contains("confirm"), "{path}/{answer}: {error:?}");
             }
             let mut later = Vec::new();
             for action in &actions {
@@ -332,7 +325,7 @@ fn final_outcome_controls_every_write_paths_terminal_presentation() {
             checked += 1;
         }
     }
-    assert_eq!(checked, 99);
+    assert_eq!(checked, 104);
     assert!(
         missing_guidance.is_empty(),
         "{}",

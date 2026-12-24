@@ -377,11 +377,178 @@ fn label_capacity_does_not_block_unlabelled_operations() {
             "exhausted placement labels must not block risk reduction or reads"
         );
     }
+    // This used to assert that a full window REFUSED a fresh label ("new labels
+    // remain bounded"). That lifetime cap stopped every placement after 4096
+    // orders. The window now evicts its oldest label: the bound is on memory,
+    // not on orders. Reuse refusal is pinned in
+    // `labels_beyond_the_window_still_refuse_reuse_of_a_live_or_recent_id`.
     let mut e = engine_with_labels(super::super::MAX_LABELS);
-    assert!(
-        requests(&fresh(&mut e, 2)).is_empty(),
-        "new labels remain bounded"
+    assert_eq!(
+        requests(&fresh(&mut e, 2)).len(),
+        1,
+        "a full label window evicts its oldest label instead of refusing"
     );
+    assert_eq!(
+        e.venue().trading_drb.used_labels.len(),
+        super::super::MAX_LABELS
+    );
+    assert!(!e.venue().trading_drb.used_labels.contains("reserved-0"));
+}
+
+/// Place order `n` of a long run at 4 orders/s, inside drb's matching pool of
+/// 5/s, so only the label window can refuse it. The run outlasts the 900 s
+/// fixture token, so a re-authentication is answered when the engine asks.
+fn place_paced(e: &mut Engine<Coinbase>, o: PlaceOrderOpts, n: usize) -> HttpRequest {
+    e.handle(
+        1000. + 250. * n as f64,
+        Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![o],
+        }),
+    );
+    let mut actions = prepared_now(e);
+    if let Some(auth) = requests(&actions)
+        .into_iter()
+        .find(|r| packet(r)["method"] == "public/auth")
+    {
+        actions = reply(e, &auth, fixtures()["auth"].clone());
+    }
+    let r = requests(&actions);
+    assert_eq!(
+        r.len(),
+        1,
+        "placement {n} expected a gateway write: {actions:?}"
+    );
+    assert_ne!(packet(&r[0])["method"], "public/auth");
+    r[0].clone()
+}
+
+/// Acknowledge one placement with a native row that echoes its own label and
+/// a distinct order ID, so every order in a long run is a separate live order.
+fn ack_placement(e: &mut Engine<Coinbase>, r: &HttpRequest, n: usize) {
+    let mut result = fixtures()["partial"].clone();
+    result["order"]["label"] = packet(r)["params"]["label"].clone();
+    result["order"]["order_id"] = json!(format!("USDC-{n}"));
+    assert!(
+        done(&reply(e, r, result)),
+        "placement {n} was not confirmed"
+    );
+}
+
+fn refused_as_reused(actions: &[Action]) -> bool {
+    actions.iter().any(|a| {
+        matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
+            if error.outcome == Some(Outcome::NotSent)
+                && error.message.contains("client order ID was already used"))
+    })
+}
+
+#[test]
+fn more_than_max_labels_generated_placements_are_never_refused() {
+    // A quoting client without its own IDs. Before the window, placement
+    // MAX_LABELS + 1 was refused for the life of the engine.
+    let mut e = engine();
+    for n in 0..super::super::MAX_LABELS + 200 {
+        let mut o = opts();
+        o.client_order_id = None;
+        let r = place_paced(&mut e, o, n);
+        let label = packet(&r)["params"]["label"].as_str().unwrap().to_owned();
+        assert!(label.starts_with("tealstreet-"));
+        ack_placement(&mut e, &r, n);
+    }
+    assert_eq!(
+        e.venue().trading_drb.used_labels.len(),
+        super::super::MAX_LABELS
+    );
+}
+
+#[test]
+fn labels_beyond_the_window_still_refuse_reuse_of_a_live_or_recent_id() {
+    let total = super::super::MAX_LABELS + 200;
+    let mut e = engine();
+    for n in 0..total {
+        let mut o = opts();
+        o.client_order_id = Some(format!("bot-{n}"));
+        let r = place_paced(&mut e, o, n);
+        ack_placement(&mut e, &r, n);
+    }
+    let reuse = |e: &mut Engine<Coinbase>, command: u32, id: &str| {
+        let mut o = opts();
+        o.client_order_id = Some(id.into());
+        super::command(
+            e,
+            Command::PlaceOrders {
+                command,
+                orders: vec![o],
+            },
+        )
+    };
+    // Recent: still inside the window.
+    let a = reuse(&mut e, 2, &format!("bot-{}", total - 1));
+    assert!(
+        requests(&a).is_empty(),
+        "a recent caller ID must not resend"
+    );
+    assert!(refused_as_reused(&a));
+    // Evicted from the window, but its order still rests on the book.
+    assert!(!e.venue().trading_drb.used_labels.contains("bot-0"));
+    let a = reuse(&mut e, 3, "bot-0");
+    assert!(
+        requests(&a).is_empty(),
+        "a live order's caller ID must not resend after eviction"
+    );
+    assert!(refused_as_reused(&a));
+    // Evicted and terminal: the ID is free again, and placement dispatches.
+    let mut cancelled = e.store().order("USDC-1").unwrap().clone();
+    cancelled.status = OrderStatus::Canceled;
+    e.store_mut().upsert_order(cancelled);
+    let a = reuse(&mut e, 4, "bot-1");
+    assert_eq!(requests(&a).len(), 1);
+    assert_eq!(packet(&requests(&a)[0])["params"]["label"], "bot-1");
+}
+
+/// Review at 877d4f6c: a batch reserves every label before sending, and its
+/// `recovery` key only starts at send. While authentication is pending all jobs
+/// wait, so 42 batches push the first batch's labels out of the window; a resubmit
+/// of one must still be refused, or the queued original would later send it too.
+#[test]
+fn a_queued_label_evicted_from_the_window_still_refuses_reuse() {
+    let mut e = engine();
+    let submit = |e: &mut Engine<Coinbase>, command: u32, ids: Vec<String>| {
+        let orders = ids
+            .into_iter()
+            .map(|id| {
+                let mut o = opts();
+                o.client_order_id = Some(id);
+                o
+            })
+            .collect();
+        e.handle(
+            1000.,
+            Event::Command(Command::PlaceOrders { command, orders }),
+        );
+        prepared_now(e)
+    };
+    // Authentication is never answered: every job waits with its labels reserved.
+    submit(&mut e, 1, vec!["queued-0".into(), "queued-1".into()]);
+    for batch in 0..42u32 {
+        let ids = (0..100).map(|n| format!("fill-{batch}-{n}")).collect();
+        let a = submit(&mut e, 2 + batch, ids);
+        assert!(
+            !a.iter()
+                .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { .. }))),
+            "batch {batch} must queue: {a:?}"
+        );
+    }
+    assert!(!e.venue().trading_drb.used_labels.contains("queued-1"));
+    let a = submit(&mut e, 99, vec!["queued-1".into()]);
+    assert!(
+        requests(&a)
+            .iter()
+            .all(|r| packet(r)["method"] == "public/auth"),
+        "a queued caller ID must not be sent twice: {a:?}"
+    );
+    assert!(refused_as_reused(&a), "{a:?}");
 }
 
 #[test]

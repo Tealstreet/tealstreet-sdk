@@ -596,6 +596,10 @@ fn map_order_with_unit(
         }
     }
     let client = (!r.client_order_id.is_empty()).then(|| r.client_order_id.to_string());
+    let reduce_only = r.reduce_only == Some(true)
+        || (m.is_spot != Some(true)
+            && r.client_order_id
+                .starts_with(crate::trading::REDUCE_ONLY_ID_PREFIX));
     Ok(Mapped {
         order: Order {
             id: r.order_id.into_owned(),
@@ -609,7 +613,7 @@ fn map_order_with_unit(
             amount: amount_base,
             filled: filled_base,
             remaining,
-            reduce_only: r.reduce_only.unwrap_or(false),
+            reduce_only,
             close: None,
             time_in_force: tif,
             last_update: now,
@@ -617,6 +621,7 @@ fn map_order_with_unit(
             take_profit: None,
             stop_loss: None,
             extra: Some(OrderExtra {
+                stop_scope: crate::trading::standalone_stop(kind, reduce_only),
                 remaining_native: Some(amount - filled),
                 filled_in_placement_units: Some(filled),
                 ..Default::default()
@@ -1136,7 +1141,9 @@ impl Coinbase {
         }
         if !self.account.inflight[2] {
             if kind == ProductKind::Spot {
-                cx.store.set_positions(vec![])
+                cx.store.set_positions(vec![]);
+                // A spot portfolio holds no derivative positions: its empty table is complete.
+                cx.store.reconcile_positions(true);
             } else {
                 self.account.inflight[2] = true;
                 self.account_read(
@@ -1194,41 +1201,6 @@ impl Coinbase {
             .versions
             .insert(id.into(), self.account.revision);
         self.account.proofs.remove(id);
-    }
-    pub(crate) fn private_order_canceled(&mut self, cx: &mut Cx<'_, Pending>, id: &str) {
-        self.private_order_changed(id);
-        let filled = cx
-            .store
-            .order(id)
-            .and_then(|o| o.extra.as_ref().and_then(|e| e.filled_in_placement_units))
-            .unwrap_or(0.0);
-        self.account
-            .terminal_fills
-            .insert(id.into(), (self.account.revision, filled));
-        if self.account.terminal.insert(id.into()) {
-            self.account.terminal_fifo.push_back(id.into());
-        }
-        while self.account.terminal_fifo.len() > MAX_ROWS {
-            if let Some(old) = self.account.terminal_fifo.pop_front() {
-                self.account.terminal.remove(&old);
-                self.account.terminal_fills.remove(&old);
-                self.account.versions.remove(&old);
-            }
-        }
-        cx.store.update_order(id, |o| {
-            if o.status != OrderStatus::Closed {
-                o.status = OrderStatus::Canceled;
-            }
-            o.last_update = cx.now;
-        });
-        if let Some(snapshot) = &mut self.account.snapshot {
-            snapshot.proofs.remove(id);
-            if let Some(o) = snapshot.rows.get_mut(id)
-                && o.status != OrderStatus::Closed
-            {
-                o.status = OrderStatus::Canceled;
-            }
-        }
     }
     pub(crate) fn private_on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
         if let Some(id) = self
@@ -1309,6 +1281,7 @@ impl Coinbase {
         let result: Result<(), String> = (|| {
             match req {
                 Request::Positions { rows, .. } => {
+                    cx.store.invalidate_positions();
                     if rows.rows().len() >= MAX_ROWS {
                         return Err("Coinbase positions exceed limit".into());
                     }
@@ -1964,6 +1937,9 @@ impl Coinbase {
                         builder.rejected() == 0,
                         builder.rows().iter().map(|p| p.symbol.as_str()),
                     );
+                    // An account change while the read was out may postdate its rows.
+                    let complete =
+                        builder.rejected() == 0 && read_revision == self.account.revision;
                     let mut rows =
                         builder.commit(cx.store.positions().iter().cloned(), |p| p.symbol.clone());
                     rows.extend(flat);
@@ -1974,6 +1950,7 @@ impl Coinbase {
                         });
                     }
                     cx.store.set_positions(rows);
+                    cx.store.reconcile_positions(complete);
                     self.account.position_read_revision = Some(read_revision);
                     self.account.position_generation =
                         self.account.position_generation.wrapping_add(1);
@@ -2141,7 +2118,11 @@ impl Coinbase {
             }
             Request::Balance => self.account.inflight[0] = false,
             Request::SpotBalance => self.account.inflight[1] = false,
-            Request::Positions { .. } => self.account.inflight[2] = false,
+            Request::Positions { .. } => {
+                // A failed read cannot keep proving absence.
+                cx.store.invalidate_positions();
+                self.account.inflight[2] = false;
+            }
             Request::Orders(_) => self.account.inflight[3] = false,
             Request::OrderDetails { id, socket } => self.fail_details(cx, &id, socket),
             Request::KeyPermissions { .. } => {
@@ -2601,6 +2582,8 @@ mod tests {
             is_spot: Some(true),
             is_perpetual: None,
             is_read_only: None,
+            isolated_only: None,
+            reduce_only_market: false,
             taker_fee: None,
             maker_fee: None,
         }]);

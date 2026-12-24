@@ -792,6 +792,7 @@ fn fire_read_retry(e: &mut TestEngine, now: f64) -> safe_cex_engine::RequestId {
 fn older_replaced_balance_and_pre_mode_ack_reads_cannot_restore_old_state() {
     use safe_cex_engine::{Command, Response};
     let (mut e, s) = startup();
+    event(&mut e, s, r#"{"op":"login","data":{"result":true}}"#);
     let a = balance_request(&mut e, s, 100.0);
     let b = balance_request(&mut e, s, 10100.0);
     let body = r#"{"code":0,"data":{"data":[{"marginCoin":"USDT","available":"700","margin":"10","crossUnrealizedPNL":"0","isolationUnrealizedPNL":"0","unrealizedPNL":"999"}]}}"#;
@@ -1446,4 +1447,53 @@ fn symbol_settings_reply_after_a_settings_ack_cannot_restore_old_values() {
             .filter(|p| p.symbol == "BTCUSDT")
             .all(|p| p.leverage == 30.0 && p.margin_type == Some(MarginType::Isolated))
     );
+}
+
+#[test]
+fn position_notification_without_data_revokes_completeness() {
+    let (mut e, socket) = startup();
+    assert!(e.store().positions_complete());
+    event(&mut e, socket, r#"{"ch":"position"}"#);
+    assert!(!e.store().positions_complete());
+}
+
+#[test]
+fn position_notification_without_data_fences_an_older_empty_census() {
+    let (mut e, socket) = startup();
+    assert!(e.store().positions_complete());
+    event(&mut e, socket, r#"{"ch":"position","data":{}}"#);
+    let timer = e
+        .drain_actions()
+        .find_map(|action| match action {
+            Action::SetTimer {
+                timer,
+                at_ms: 1100.0,
+            } => Some(timer),
+            _ => None,
+        })
+        .unwrap();
+    e.handle(1100.0, Event::TimerFired { timer });
+    let read = requests(&mut e)
+        .into_iter()
+        .find(|r| r.url.contains("get_pending_positions"))
+        .unwrap();
+    e.handle(
+        1200.0,
+        Event::WsMessage {
+            socket,
+            text: r#"{"ch":"position"}"#,
+        },
+    );
+    e.handle(
+        1300.0,
+        Event::HttpResponse {
+            request: read.id,
+            response: safe_cex_engine::Response {
+                status: 200,
+                headers: "",
+                body: r#"{"code":0,"data":[]}"#,
+            },
+        },
+    );
+    assert!(!e.store().positions_complete());
 }

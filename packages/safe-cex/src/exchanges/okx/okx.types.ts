@@ -3,7 +3,7 @@ import type { Timeframe } from '../../types';
 import { OrderSide, OrderStatus, OrderType, PositionSide } from '../../types';
 
 export const RECV_WINDOW = 20_000;
-export const BROKER_ID = 'e847386590ce4dBC'; // tealstreet
+export const BROKER_ID = '4415b2ef965e42BC'; // tealstreet API broker
 
 export type OkxRegion = 'okx' | 'okxeu';
 export type OkxInstrumentType = 'SWAP' | 'FUTURES';

@@ -1,7 +1,9 @@
 //! Serialized nonce allocation and submissions. Transport failures never replay writes.
+mod placement;
 pub(crate) mod protection;
 mod reference;
 use crate::{Lighter, Pending, sign};
+pub use placement::ProofRead;
 pub use reference::ReferenceRead;
 use safe_cex_engine::classify::{CodeTable, Key, Native, NativeCode, Row, Verdict, WriteFact};
 use safe_cex_engine::model::*;
@@ -17,7 +19,8 @@ use safe_cex_engine::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 
-const UNKNOWN_TEXT: &str = "The outcome is unknown. Check Open Orders";
+const UNKNOWN_TEXT: &str =
+    "We couldn’t confirm this change. Check your open orders before trying again.";
 
 const TIER_MESSAGE: &str = "Lighter requires Plus or Premium account tier for Tealstreet partner-attributed orders with non-zero integrator fees. Switch this account to Plus or Premium, then retry.";
 const APPROVAL_MESSAGE: &str = "Tealstreet partner attribution is not yet approved for this Lighter account. Open Account Settings, edit this Lighter account, then click \"Approve Builder Fee\" and retry.";
@@ -27,7 +30,14 @@ const POSITION_READ_TIMEOUT_MS: f64 = 10_000.0;
 const GROUP_PROOF_BOUND_MS: u32 = 10_000;
 const GROUP_PENDING_MESSAGE: &str = "is awaiting confirmation of its grouped placement";
 const RATE_MESSAGE: &str = "Lighter rate limit is active; wait before retrying. Limits can apply to IP, account or transaction quota.";
+/// A 21104 the fresh-nonce retry could not clear: the transaction was not accepted.
+const NONCE_REASON: &str =
+    "another tab, device or app may be using this API key at the same time. Try again.";
 const MAX_CLIENT_INDEX: u64 = (1 << 48) - 1;
+/// Prefixes an Unknown message's JSON list of order indexes that may rest; the
+/// engine-sealed telemetry hook reads it back (TEAL-913).
+pub(crate) const UNKNOWN_INDEXES: &str = "; unknown order indexes: ";
+const PLACED_INDEXES: &str = "; previously placed order indexes: ";
 
 #[derive(Default)]
 pub struct Trading {
@@ -45,6 +55,8 @@ pub struct Trading {
     retired_snapshot: Option<u64>,
     retired_effects: Vec<Effect>,
     uncertain_settings: HashMap<String, u64>,
+    proof_timer: Option<TimerId>,
+    proof_token: u64,
 }
 struct PositionWait {
     command: CommandId,
@@ -64,8 +76,17 @@ struct Job {
     steps: VecDeque<Step>,
     ids: Vec<String>,
     builder_stage: u8,
+    /// The builder (or exemption) decided once when the job first reaches the
+    /// fee gate, so the gate, approval and signing never disagree mid-job.
+    builder: Option<Option<sign::Builder>>,
+    /// The current transaction has spent its one fresh-nonce retry (TEALSTREET-NEXT-FC5:
+    /// a multi-order cancel spent one budget for every transaction).
     retried_nonce: bool,
+    /// A nonce refusal is in this job's journal; a later uncertain write presents over it.
+    nonce_refused: bool,
     amend: Option<Order>,
+    /// What a proven plain limit modify leaves on the stored row (TEAL-219).
+    modify_target: Option<placement::ModifyTarget>,
     protection: Option<protection::Edit>,
     amend_filled: bool,
     /// A write took effect, so a later failure cannot mean nothing happened.
@@ -78,13 +99,20 @@ struct Job {
     group_seen: HashSet<String>,
     /// The plan is parked in a settle-only wait for group proof.
     settled: bool,
+    /// An acknowledged ordinary placement awaiting venue proof.
+    proof: Option<placement::Proof>,
+    /// The settled placement call a released proof continues from.
+    handoff: Option<Context>,
+    /// The latest submission, which a venue-owned Unknown reports.
+    submission_request: Option<safe_cex_engine::RequestId>,
+    /// A decoded reply already reported this job's Unknown.
+    unknown_reported: bool,
+    /// The queue head's current transaction cannot rest: the venue definitively
+    /// refused it, or it failed NotSent before release. Cleared when it submits again.
+    head_refused: bool,
 }
-// Field order preserves the sorted-key JSON used by the original journal.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct UnknownJournal<'a> {
-    not_sent: Vec<String>,
-    placed: Vec<&'a String>,
+struct UnknownJournal {
+    placed: Vec<String>,
     unknown: Vec<String>,
 }
 
@@ -95,36 +123,45 @@ impl Job {
             .iter()
             .all(|id| self.group_seen.contains(id))
     }
-    fn unknown_journal(&self) -> UnknownJournal<'_> {
+    fn unknown_journal(&self) -> UnknownJournal {
         let mut unknown: Vec<_> = self
             .group_accepted
             .iter()
             .filter(|id| !self.group_seen.contains(*id))
             .cloned()
             .collect();
-        let skip = if self.settled || self.steps.is_empty() {
-            0
-        } else {
+        unknown.extend(self.proof.iter().flat_map(placement::Proof::unresolved));
+        // While a proof owns the acknowledged step, the queue head was never sent.
+        if !self.settled && self.proof.is_none() && !self.head_refused {
             unknown.extend(
                 self.steps
                     .front()
                     .map(Step::placement_ids)
                     .unwrap_or_default(),
             );
-            1
-        };
-        let placed: Vec<_> = self.ids.iter().filter(|id| !unknown.contains(id)).collect();
-        let not_sent: Vec<_> = self
-            .steps
-            .iter()
-            .skip(skip)
-            .flat_map(Step::placement_ids)
-            .collect();
-        UnknownJournal {
-            not_sent,
-            placed,
-            unknown,
         }
+        let placed: Vec<_> = self
+            .ids
+            .iter()
+            .cloned()
+            .chain(self.proof.iter().flat_map(placement::Proof::live))
+            .filter(|id| !unknown.contains(id))
+            .collect();
+        UnknownJournal { placed, unknown }
+    }
+}
+impl UnknownJournal {
+    fn words(&self, base: &str) -> String {
+        let mut words = base.to_string();
+        for (label, ids) in [
+            (UNKNOWN_INDEXES, &self.unknown),
+            (PLACED_INDEXES, &self.placed),
+        ] {
+            if !ids.is_empty() {
+                words = format!("{words}{label}{}", serde_json::to_string(ids).unwrap());
+            }
+        }
+        words
     }
 }
 enum Step {
@@ -248,6 +285,14 @@ struct Integrator {
     max_perps_taker_fee: Option<Number>,
 }
 
+fn protection_unknown_text(message: &str) -> String {
+    if message.contains("Check your open orders") || message.contains("Check Open Orders") {
+        message.to_owned()
+    } else {
+        format!("{message}. {UNKNOWN_TEXT}")
+    }
+}
+
 impl Lighter {
     /// An authoritative stream row. `client_index` is the row's own client order
     /// index when present; only it can prove a grouped leg.
@@ -289,6 +334,14 @@ impl Lighter {
             if job.group_legs.iter().any(|own| own == client_index) {
                 job.group_seen.insert(client_index.to_string());
             }
+        }
+        if self
+            .trading
+            .active
+            .as_ref()
+            .is_some_and(|job| job.effect.is_some())
+        {
+            self.stage_group_unknown(cx);
         }
         if let Some(job) = self.trading.active.as_ref()
             && job.settled
@@ -340,6 +393,21 @@ impl Lighter {
         }
     }
 
+    /// Words for an engine-sealed Unknown (5xx, timeout) of the in-flight
+    /// submission while acknowledged group legs are unproven, which never reaches
+    /// `trade_finish`: those legs and the submission are unknown (TEAL-913).
+    fn stage_group_unknown(&mut self, cx: &mut Cx<'_, Pending>) {
+        let Some(job) = self.trading.active.as_ref() else {
+            return;
+        };
+        if job.group_accepted.is_empty() || job.protection.is_some() || job.amend.is_some() {
+            return;
+        }
+        if let Some(plan) = &job.plan {
+            let _ = cx.present_plan_failure(plan, job.unknown_journal().words(UNKNOWN_TEXT));
+        }
+    }
+
     /// Unknown with every accepted id kept and the plan's uncertainty inherited;
     /// an orders refresh follows so the next complete snapshot reconciles. No replay.
     fn trade_group_unconfirmed(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -378,8 +446,31 @@ impl Lighter {
         }
     }
 
+    /// The order index a cancel id names, and whether a lost copy may stand in for its
+    /// row: a current row, then a UI cancel's pin, then a client mapping, which resolves
+    /// only to its current native row, never to a lost copy kept under either id.
+    fn cancel_index(
+        &self,
+        store: &safe_cex_engine::Store,
+        command: CommandId,
+        id: String,
+    ) -> (String, bool) {
+        if store.order(&id).is_some()
+            || store
+                .visible_cancel_order(command)
+                .is_some_and(|pinned| pinned.id == id)
+        {
+            return (id, true);
+        }
+        match self.account.client_orders.get(&id) {
+            Some(native) => (native.clone(), false),
+            None => (id, true),
+        }
+    }
+
     pub(crate) fn trade_command(&mut self, cx: &mut Cx<'_, Pending>, cmd: Command) {
         let mut amend = None;
+        let mut modify_target = None;
         let mut protection = None;
         let (command, steps) = match cmd {
             Command::PlaceOrders { command, orders } => {
@@ -405,11 +496,7 @@ impl Lighter {
                 for id in ids {
                     // The ID a placement returned is its client index.
                     let known_client = self.account.client_orders.contains_key(&id);
-                    let id = if cx.store.order(&id).is_some() {
-                        id
-                    } else {
-                        self.account.client_orders.get(&id).cloned().unwrap_or(id)
-                    };
+                    let (id, lost_stands_in) = self.cancel_index(cx.store, command, id);
                     if self.group_pending(&id) {
                         refuse(
                             cx,
@@ -424,7 +511,11 @@ impl Lighter {
                         );
                         return;
                     }
-                    let row = cx.store.order(&id).cloned();
+                    let row = cx
+                        .store
+                        .order(&id)
+                        .or_else(|| lost_stands_in.then(|| cx.store.lost_order(&id)).flatten())
+                        .cloned();
                     let Some(order) =
                         row.or_else(|| self.account.unnamed_placements.get(&id).cloned())
                     else {
@@ -485,11 +576,21 @@ impl Lighter {
                 price,
                 amount,
             } => {
-                // The ID a placement returned is its client index.
-                let id = if cx.store.order(&id).is_some() {
-                    id
-                } else {
-                    self.account.client_orders.get(&id).cloned().unwrap_or(id)
+                // The ID a placement returned is its client index. Once the stream names the
+                // native row, that row holds the original, not our optimistic copy (TEAL-942).
+                let named = self.account.client_orders.get(&id).filter(|native| {
+                    **native != id
+                        && cx.store.order(native).is_some()
+                        && self.account.records.contains_key(&id)
+                        && cx
+                            .store
+                            .order(&id)
+                            .is_none_or(|o| o.client_order_id.is_none())
+                });
+                let id = match named {
+                    Some(native) => native.clone(),
+                    None if cx.store.order(&id).is_some() => id,
+                    None => self.account.client_orders.get(&id).cloned().unwrap_or(id),
                 };
                 if self
                     .trading
@@ -551,7 +652,23 @@ impl Lighter {
                     );
                     return;
                 }
+                let original = self
+                    .protection
+                    .originals
+                    .get(&old.id)
+                    .filter(|original| original.observed == old);
+                let tied = original.is_some_and(protection::Original::position_tied);
+                if tied && amount.is_some_and(|total| total != old.amount) {
+                    refuse(
+                        cx,
+                        not_sent(
+                            "Lighter stop not changed: it closes the whole position, so only its price can change",
+                        ),
+                    );
+                    return;
+                }
                 let left = match amount
+                    .filter(|_| !tied)
                     .map(|total| safe_cex_engine::num::left_of_total(total, old.filled))
                     .transpose()
                 {
@@ -562,11 +679,6 @@ impl Lighter {
                     }
                 };
                 let kind = old.kind;
-                let original = self
-                    .protection
-                    .originals
-                    .get(&old.id)
-                    .filter(|original| original.observed == old);
                 let max_slippage_pct = original.and_then(protection::Original::market_slippage_pct);
                 if original.is_some_and(|original| matches!(original.native.order_type, 2 | 4))
                     && max_slippage_pct.is_none()
@@ -600,8 +712,14 @@ impl Lighter {
                     bybit_bbo: None,
                     bybit_slippage_tolerance_ticks: None,
                     implied_volatility: None,
+                    attached_stop_scope: None,
                 };
-                let mut steps = match self.prepare_orders(cx, vec![opts]) {
+                let prepared = if tied {
+                    self.prepare_tied(cx, opts, &old)
+                } else {
+                    self.prepare_orders(cx, vec![opts])
+                };
+                let mut steps = match prepared {
                     Ok(steps) => steps,
                     Err(error) => {
                         refuse(cx, not_sent(error));
@@ -620,9 +738,9 @@ impl Lighter {
                     else {
                         refuse(
                             cx,
-                            not_sent(
-                                "Lighter stop not changed: exact standalone original unavailable",
-                            ),
+                            safe_cex_engine::protective_amend::refused(Some(
+                                "Lighter stop not changed: exact standalone original unavailable. Refresh and check your open orders before editing it.".into(),
+                            )),
                         );
                         return;
                     };
@@ -691,8 +809,59 @@ impl Lighter {
                         },
                         trigger_price: orders[0].native.trigger_price,
                     })]);
-                } else {
+                } else if tied {
+                    // A replacement could not be put back whole-position; only a modify keeps it.
+                    refuse(
+                        cx,
+                        not_sent(
+                            "Lighter stop not changed: a whole-position stop can only be moved while it waits on the mark price; re-place it",
+                        ),
+                    );
+                    return;
+                } else if protection.is_some() {
                     steps.push_front(Step::Cancel(Box::new(old.clone())));
+                } else {
+                    // An unguarded cancel-then-replace loses the order when the
+                    // replacement is refused, so a plain limit edits in place.
+                    let modify = match (steps.front(), steps.len()) {
+                        (Some(Step::Place(orders)), 1)
+                            if orders.len() == 1
+                                && old.kind == OrderType::Limit
+                                && orders[0].native.order_type == 0 =>
+                        {
+                            old.id.parse::<u64>().ok().map(|index| sign::Modify {
+                                market_index: orders[0].native.market_id,
+                                index,
+                                base_amount: orders[0].native.amount,
+                                price: orders[0].native.price,
+                                trigger_price: 0,
+                            })
+                        }
+                        _ => None,
+                    };
+                    let Some(modify) = modify else {
+                        refuse(
+                            cx,
+                            not_sent(
+                                "Lighter order not changed: this edit cannot be sent as one native modify; cancel and re-place it",
+                            ),
+                        );
+                        return;
+                    };
+                    modify_target = self.metadata.get(&old.symbol).map(|meta| {
+                        let unit = |native: f64, decimals: u32| {
+                            let step = 10_f64.powi(-(decimals as i32));
+                            (num::adjust(native * step, step), step)
+                        };
+                        let (left, step) = unit(modify.base_amount as f64, meta.size_decimals);
+                        placement::ModifyTarget {
+                            observed: (old.price, old.amount),
+                            price: unit(f64::from(modify.price), meta.price_decimals),
+                            size: (old.filled, left, step),
+                            planned: self.unordered_writes(),
+                        }
+                    });
+                    steps = VecDeque::from([Step::Modify(modify)]);
                 }
                 amend = Some(old);
                 (command, steps)
@@ -775,7 +944,7 @@ impl Lighter {
         };
         let queued = self.trading.active.is_some() || !self.trading.queue.is_empty();
         if queued && cx.park_preflight_for(&preflight, None).is_err() {
-            let _ = cx.fail_preflight(&preflight, "Lighter FIFO admission failed");
+            let _ = cx.fail_preflight(&preflight, "Lighter couldn’t prepare this request");
             return;
         }
         self.trading.queue.push_back(Job {
@@ -791,8 +960,11 @@ impl Lighter {
             steps,
             ids: vec![],
             builder_stage: 0,
+            builder: None,
             retried_nonce: false,
+            nonce_refused: false,
             amend,
+            modify_target,
             protection,
             amend_filled: false,
             effective: false,
@@ -801,6 +973,11 @@ impl Lighter {
             group_accepted: Vec::new(),
             group_seen: HashSet::new(),
             settled: false,
+            proof: None,
+            handoff: None,
+            submission_request: None,
+            unknown_reported: false,
+            head_refused: false,
         });
         if !queued {
             self.trade_kick(cx);
@@ -816,7 +993,12 @@ impl Lighter {
             .any(|job| job.group_legs.iter().any(|leg| leg == id))
     }
 
+    /// None for a builder-fee exempt account: no integrator attributes, and the
+    /// fee gate's tier check and approval read are skipped with them.
     fn builder(&self) -> Option<sign::Builder> {
+        if self.options.skip_builder_fee {
+            return None;
+        }
         self.options
             .integrator_account_index
             .or(if self.options.robinhood {
@@ -831,6 +1013,15 @@ impl Lighter {
                 maker_fee: 0,
                 taker_fee: 250,
             })
+    }
+
+    /// The active job's latched builder; set by the fee gate before any signing.
+    fn job_builder(&self) -> Option<sign::Builder> {
+        self.trading
+            .active
+            .as_ref()
+            .and_then(|job| job.builder)
+            .expect("builder decided at the fee gate")
     }
 
     pub(crate) fn invalidate_protective_account(&mut self) {
@@ -960,12 +1151,10 @@ impl Lighter {
             if present {
                 self.trading.active.as_mut().unwrap().steps.pop_front();
                 self.trade_kick(cx);
-            } else if *requested || cx.frame_fed() {
+            } else if *requested || cx.frame_fed() || job.handoff.is_some() {
                 // Frame-fed positions are the data source's; there is no read to wait for.
-                self.trade_finish(
-                    cx,
-                    not_sent("No open position available for this Lighter reduce-only order"),
-                );
+                // A released proof has no call left to park a fresh read on either.
+                self.trade_finish(cx, not_sent(safe_cex_engine::error::REDUCE_ONLY_REFUSED));
             } else {
                 if let Some(Step::Position { requested, .. }) =
                     self.trading.active.as_mut().unwrap().steps.front_mut()
@@ -1036,11 +1225,40 @@ impl Lighter {
             );
             return;
         }
+        // A plain modify carries the size captured at preparation; a fill since
+        // then would make it send a size the caller never asked for.
+        if let Some(old) = job.amend.as_ref()
+            && job.protection.is_none()
+            && matches!(job.steps.front(), Some(Step::Modify(_)))
+            && (job.amend_filled
+                || cx.store.order(&old.id).is_some_and(|o| {
+                    o.filled > old.filled
+                        || o.status != OrderStatus::Open
+                        || o.remaining != old.remaining
+                }))
+        {
+            self.trade_finish(
+                cx,
+                not_sent(
+                    "Lighter order changed during amendment; it was not modified, retry the edit",
+                ),
+            );
+            return;
+        }
         if self.account.account_index.is_none() || self.account.api_key_index.is_none() {
             self.trade_finish(cx, not_sent("Lighter account is not loaded yet"));
             return;
         }
-        if self.builder().is_some()
+        let builder = match self.trading.active.as_ref().unwrap().builder {
+            Some(decided) => decided,
+            None => {
+                let decided = self.builder();
+                self.trading.active.as_mut().unwrap().builder = Some(decided);
+                decided
+            }
+        };
+        let job = self.trading.active.as_ref().unwrap();
+        if builder.is_some()
             && job
                 .steps
                 .iter()
@@ -1127,7 +1345,8 @@ impl Lighter {
                 self.account
                     .api_key_index
                     .ok_or("Invalid Lighter API key index")?,
-            )?;
+            )?
+            .with_scheme(self.account.key_scheme);
             sign::TxRecipe::new(
                 self.account
                     .identity
@@ -1155,12 +1374,12 @@ impl Lighter {
         {
             let message = if edit.canceled {
                 format!(
-                    "Your {} protection outcome unknown; check Open Orders",
+                    "Your {} protection wasn’t confirmed. Check your open orders before adding protection.",
                     edit.original.observed.symbol
                 )
             } else {
                 format!(
-                    "Your {} stop edit outcome unknown; check Open Orders",
+                    "Your {} stop edit wasn’t confirmed. Check your open orders before trying again.",
                     edit.original.observed.symbol
                 )
             };
@@ -1180,9 +1399,12 @@ impl Lighter {
                     .collect(),
             );
         }
-        self.trading.active.as_mut().unwrap().effect = Some(effect.clone());
+        let job = self.trading.active.as_mut().unwrap();
+        job.effect = Some(effect.clone());
+        job.head_refused = false;
+        self.stage_group_unknown(cx);
         self.trading.inflight = true;
-        if let Err((_, error)) = cx.request_signed_managed(
+        match cx.request_signed_managed(
             context,
             None,
             Method::Post,
@@ -1195,8 +1417,15 @@ impl Lighter {
                 grouped,
             })),
         ) {
-            self.trading.inflight = false;
-            self.trade_finish(cx, error.venue_error());
+            Ok(request) => {
+                if let Some(job) = self.trading.active.as_mut() {
+                    job.submission_request = Some(request);
+                }
+            }
+            Err((_, error)) => {
+                self.trading.inflight = false;
+                self.trade_finish(cx, error.venue_error());
+            }
         }
     }
 
@@ -1207,7 +1436,7 @@ impl Lighter {
         match self.trading.active.as_ref().unwrap().steps.front().unwrap() {
             Step::Position { .. } | Step::CancelProof | Step::RestoreProof => unreachable!(),
             Step::Place(orders) => {
-                let builder = self.builder();
+                let builder = self.job_builder();
                 Ok((
                     orders
                         .iter()
@@ -1223,7 +1452,7 @@ impl Lighter {
                 vec![sign::Transaction::Grouped {
                     grouping: *grouping,
                     orders: orders.iter().map(|p| p.native.clone()).collect(),
-                    builder: self.builder(),
+                    builder: self.job_builder(),
                 }],
                 Effect::Place,
             )),
@@ -1252,7 +1481,7 @@ impl Lighter {
                     .get(symbol)
                     .is_some_and(|epoch| self.account_setting_epoch(symbol) <= *epoch)
                 {
-                    return Err("Lighter account settings are awaiting reconciliation after an uncertain transaction".into());
+                    return Err("Lighter’s settings update hasn’t been confirmed. Wait for the account to refresh before changing settings again.".into());
                 }
                 let market = cx
                     .store
@@ -1340,7 +1569,7 @@ impl Lighter {
         let kind = &request;
         if matches!(response.status, 405 | 429) && !matches!(kind, Request::Submit(_)) {
             if matches!(kind, Request::CancelProof | Request::RestoreProof) {
-                self.trade_finish(cx, uncertain("Lighter protection proof outcome unknown after rate limit; check Open Orders").kind(ErrorKind::RateLimited));
+                self.trade_finish(cx, uncertain("Lighter’s rate limit prevented confirmation of your protection. Check your open orders before adding protection.").kind(ErrorKind::RateLimited));
                 return;
             }
             let parsed = serde_json::from_str::<Reply>(response.body).ok();
@@ -1364,7 +1593,8 @@ impl Lighter {
                     && let Ok(approval) = serde_json::from_str::<ApprovalReply>(response.body)
                     && approval.code.as_ref().and_then(Number::integer) == Some(200)
                 {
-                    let builder = self.builder().unwrap();
+                    // Approval is read only for a job whose latched decision kept the fee.
+                    let builder = self.job_builder().unwrap();
                     let valid = approval
                         .accounts
                         .iter()
@@ -1461,7 +1691,7 @@ impl Lighter {
                             .original,
                     );
                 if !valid {
-                    self.trade_finish(cx, uncertain("Lighter cancellation outcome unknown; check Open Orders; replacement withheld"));
+                    self.trade_finish(cx, uncertain("Lighter didn’t confirm the cancellation, so no replacement was sent. Check your open orders before trying again."));
                     return;
                 }
                 let old = self
@@ -1489,7 +1719,17 @@ impl Lighter {
                 let reply = match parsed {
                     Ok(reply) => reply,
                     Err(_) => {
-                        let _ = cx.http_write_unproven(&context, UNCERTAIN_RESULT);
+                        let cause = Some(safe_cex_engine::ErrorCause::WriteDecodeUnproven);
+                        let fact = safe_cex_engine::classify::unproven_reply(UNCERTAIN_RESULT)
+                            .with_unknown_cause(cause);
+                        let _ = cx.http_write_fact(
+                            &context,
+                            WriteFact::Failed {
+                                fact,
+                                known_effects: false,
+                            },
+                            None,
+                        );
                         self.submission_uncertain(cx, &submission.effect);
                         let mut error = if matches!(response.status, 405 | 429) {
                             uncertain(format!("{UNCERTAIN_RESULT}; {RATE_MESSAGE}"))
@@ -1498,6 +1738,7 @@ impl Lighter {
                             uncertain(UNCERTAIN_RESULT)
                         };
                         error.presents = true;
+                        self.decoded_unknown_telemetry(cx, response.status, &error);
                         self.trade_finish(cx, error);
                         return;
                     }
@@ -1513,12 +1754,21 @@ impl Lighter {
                         && self.trading.active.as_ref().unwrap().protection.is_some())
                     && !self.trading.active.as_ref().unwrap().retried_nonce
                 {
-                    self.trading.active.as_mut().unwrap().retried_nonce = true;
+                    let job = self.trading.active.as_mut().unwrap();
+                    job.retried_nonce = true;
+                    job.nonce_refused = true;
                     self.trading.next_nonce.invalidate();
-                    if !self.trade_refusal(cx, &context, code.unwrap(), &reply.message) {
+                    if !self.trade_refusal(
+                        cx,
+                        &context,
+                        code.unwrap(),
+                        &reply.message,
+                        &reply.message,
+                    ) {
                         return;
                     }
                     self.trading.active.as_mut().unwrap().delay_ms = 150;
+                    self.trading.active.as_mut().unwrap().head_refused = true;
                     self.trade_kick(cx);
                     return;
                 }
@@ -1554,7 +1804,18 @@ impl Lighter {
                         self.refresh_account(cx);
                     }
                     let native_message = reply.message.clone();
+                    let rate_limited = matches!(response.status, 405 | 429);
+                    let job = self.trading.active.as_ref().unwrap();
+                    // "Try again" only when this refusal is the whole command: nothing
+                    // earlier in it was acknowledged, so nothing of it can have landed.
+                    // `effective` is the operative condition (every ACK sets it); the id
+                    // checks are belt-and-braces.
+                    let nothing_earlier =
+                        !job.effective && job.ids.is_empty() && job.group_accepted.is_empty();
+                    let nonce_refused =
+                        code == Some(21104) && !unknown && !rate_limited && nothing_earlier;
                     let mut message = match code {
+                        _ if nonce_refused => format!("Lighter didn’t accept this change: {NONCE_REASON}"),
                         Some(21520) => TIER_MESSAGE.into(),
                         Some(21149) => APPROVAL_MESSAGE.into(),
                         Some(21613) => format!("Lighter rejected invalid margin mode; refreshing account state: {}", reply.message),
@@ -1567,32 +1828,41 @@ impl Lighter {
                     };
                     self.refresh_orders(cx);
                     let explained = message != UNCERTAIN_RESULT;
-                    let rate_limited = matches!(response.status, 405 | 429);
                     if rate_limited {
                         message.push_str("; ");
                         message.push_str(RATE_MESSAGE);
                     }
                     let present_unknown = matches!(code, Some(23000 | 23100))
-                        || (unknown && self.trading.active.as_ref().unwrap().retried_nonce);
+                        || (unknown && self.trading.active.as_ref().unwrap().nonce_refused);
                     if present_unknown {
-                        message.push_str(". The outcome is unknown. Check Open Orders");
+                        message.push_str(". We couldn’t confirm this change. Check your open orders before trying again.");
                     }
                     let mut error = VenueError::new(message);
-                    // Uncertainty must supersede an earlier nonce
-                    // refusal's words; the journal still owns outcome and effects.
-                    error.presents = present_unknown;
+                    // Uncertainty, or a final nonce refusal, must supersede an earlier
+                    // nonce refusal's words; the journal still owns outcome and effects.
+                    error.presents = present_unknown || nonce_refused;
                     if matches!(submission.effect, Effect::Modify) {
+                        let noun = if self.trading.active.as_ref().unwrap().protection.is_some() {
+                            "stop"
+                        } else {
+                            "order"
+                        };
                         error.message = if unknown {
                             format!(
-                                "Lighter stop edit outcome unknown: {}; check Open Orders",
+                                "Your Lighter {noun} edit wasn’t confirmed: {}. Check your open orders before trying again.",
                                 error.message
                             )
+                        } else if nonce_refused {
+                            format!("Lighter {noun} not changed: {NONCE_REASON}")
                         } else {
-                            format!("Lighter stop not changed: {}", error.message)
+                            format!("Lighter {noun} not changed: {}", error.message)
                         };
                     }
                     if let Some(code) = code {
                         error = error.venue_code(code.to_string());
+                    }
+                    if nonce_refused {
+                        error = error.cause_code(safe_cex_engine::ErrorCause::StaleNonce);
                     }
                     if !native_message.is_empty() {
                         error = error.venue_message(native_message);
@@ -1629,8 +1899,19 @@ impl Lighter {
                                 error.venue_message.as_deref().unwrap_or(&error.message),
                             );
                         });
-                    } else if !self.trade_refusal(cx, &context, code.unwrap(), &error.message) {
+                    } else if !self.trade_refusal(
+                        cx,
+                        &context,
+                        code.unwrap(),
+                        error.venue_message.as_deref().unwrap_or(&error.message),
+                        &error.message,
+                    ) {
                         return;
+                    } else {
+                        self.trading.active.as_mut().unwrap().head_refused = true;
+                    }
+                    if error.outcome == Some(Outcome::Unknown) {
+                        self.decoded_unknown_telemetry(cx, response.status, &error);
                     }
                     self.trade_finish(cx, error);
                     return;
@@ -1642,28 +1923,59 @@ impl Lighter {
                     }
                     _ => Vec::new(),
                 };
-                self.trading
-                    .active
-                    .as_mut()
-                    .unwrap()
-                    .ids
-                    .extend(ids.iter().cloned());
-                if cx
-                    .http_write_fact(&context, WriteFact::Accepted { order_ids: ids }, None)
-                    .is_err()
+                let hashes: Vec<String> = match hashes {
+                    Some(Hashes::One(hash)) => vec![hash.clone()],
+                    Some(Hashes::Many(hashes)) => hashes.clone(),
+                    None => Vec::new(),
+                };
+                // The ACK proves the sequencer queued it, not that it rests or
+                // filled. Ordinary placements wait for venue proof; a put-back
+                // keeps its own RestoreProof, and groups their stream proof.
+                let job = self.trading.active.as_ref().unwrap();
+                let prove = matches!(job.steps.front(), Some(Step::Place(_)))
+                    && !job.protection.as_ref().is_some_and(|edit| edit.restoring);
+                // A plain limit modify the venue refuses (margin) fails its tx (AGT-77).
+                let prove_modify =
+                    matches!(job.steps.front(), Some(Step::Modify(_))) && job.protection.is_none();
+                let shapes: Vec<placement::Shape> = match job.steps.front() {
+                    Some(Step::Place(orders)) => orders
+                        .iter()
+                        .map(|p| placement::Shape::of(&p.native))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let receipt = if prove || prove_modify {
+                    cx.http_pending_placement(&context).ok()
+                } else {
+                    self.trading
+                        .active
+                        .as_mut()
+                        .unwrap()
+                        .ids
+                        .extend(ids.iter().cloned());
+                    None
+                };
+                if ((prove || prove_modify) && receipt.is_none())
+                    || (!prove
+                        && !prove_modify
+                        && cx
+                            .http_write_fact(
+                                &context,
+                                WriteFact::Accepted {
+                                    order_ids: ids.clone(),
+                                },
+                                None,
+                            )
+                            .is_err())
                     || cx.validate_http_write_effects(&context).is_err()
                 {
                     self.trade_finish(cx, uncertain("Invalid Lighter write evidence"));
                     return;
                 }
-                let step = self
-                    .trading
-                    .active
-                    .as_mut()
-                    .unwrap()
-                    .steps
-                    .pop_front()
-                    .unwrap();
+                let job = self.trading.active.as_mut().unwrap();
+                let step = job.steps.pop_front().unwrap();
+                // The next transaction gets its own fresh-nonce retry.
+                job.retried_nonce = false;
                 if let Step::Group { orders, .. } = &step {
                     let job = self.trading.active.as_mut().unwrap();
                     job.group_accepted
@@ -1696,7 +2008,8 @@ impl Lighter {
                         }
                     }
                     Step::Modify(order) => {
-                        self.record_modify(&order.index.to_string());
+                        let captured = self.active_protective_original();
+                        self.record_modify(&order.index.to_string(), captured.as_ref());
                     }
                     Step::Cancel(order) => {
                         if let Some(job) = self.trading.active.as_mut()
@@ -1757,6 +2070,24 @@ impl Lighter {
                         }
                     }
                 }
+                if let Some(receipt) = receipt {
+                    if !prove_modify {
+                        self.trade_await_proof(cx, |deadline, token| {
+                            placement::Proof::new(receipt, ids, hashes, shapes, deadline, token)
+                        });
+                        return;
+                    }
+                    let (Some(id), Some(hash)) = (ids.first().cloned(), hashes.first().cloned())
+                    else {
+                        self.trade_finish(cx, uncertain("Invalid Lighter write evidence"));
+                        return;
+                    };
+                    let target = self.trading.active.as_mut().unwrap().modify_target.take();
+                    self.trade_await_proof(cx, |deadline, token| {
+                        placement::Proof::modify(receipt, id, hash, target, deadline, token)
+                    });
+                    return;
+                }
                 let job = self.trading.active.as_mut().unwrap();
                 job.effective = true;
                 job.effect = None;
@@ -1774,6 +2105,48 @@ impl Lighter {
                 }
             }
         }
+    }
+
+    /// Settle the acknowledged placement or modify call and park its Plan until
+    /// the venue proves it; the bound's expiry reports Unknown.
+    fn trade_await_proof(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        proof: impl FnOnce(f64, u64) -> placement::Proof,
+    ) {
+        self.trading.proof_token += 1;
+        let token = self.trading.proof_token;
+        let job = self.trading.active.as_mut().unwrap();
+        job.effect = None;
+        let (Some(plan), Some(slot), Some(context)) =
+            (job.plan.clone(), job.slot.take(), job.live.take())
+        else {
+            self.trade_finish(cx, uncertain(UNCERTAIN_RESULT));
+            return;
+        };
+        match cx.serial_plan_settle_wait(&plan, &slot, &context, placement::PROOF_BOUND_MS) {
+            Ok(wait) => {
+                job.condition = Some(wait);
+                job.waiting_plan = true;
+                job.handoff = Some(context);
+                job.proof = Some(proof(cx.now + f64::from(placement::PROOF_BOUND_MS), token));
+            }
+            Err(_) => {
+                job.slot = Some(slot);
+                job.live = Some(context);
+                self.trade_finish(cx, uncertain(UNCERTAIN_RESULT));
+                return;
+            }
+        }
+        let job = self.trading.active.as_ref().unwrap();
+        if !job
+            .proof
+            .as_ref()
+            .is_some_and(placement::Proof::defers_census)
+        {
+            self.refresh_orders(cx);
+        }
+        self.proof_poll(cx);
     }
 
     pub(crate) fn trade_failed(&mut self, cx: &mut Cx<'_, Pending>, request: Request, error: &str) {
@@ -1806,7 +2179,7 @@ impl Lighter {
             Request::Submit(s) => {
                 self.submission_uncertain(cx, &s.effect);
                 let error = uncertain(format!(
-                    "Uncertain Lighter transaction result: {error}; check open orders before retrying"
+                    "Lighter didn’t confirm this change: {error}. Check your open orders before trying again."
                 ));
                 let error = self.note_replacement_lost(&s.effect, error);
                 self.trade_finish(cx, error.kind(ErrorKind::Network));
@@ -1814,6 +2187,13 @@ impl Lighter {
         }
     }
 
+    fn active_protective_original(&self) -> Option<protection::Original> {
+        self.trading
+            .active
+            .as_ref()
+            .and_then(|job| job.protection.as_ref())
+            .map(|edit| edit.original.clone())
+    }
     fn submission_uncertain(&mut self, cx: &mut Cx<'_, Pending>, effect: &Effect) {
         self.trading.next_nonce.invalidate();
         if matches!(effect, Effect::Modify) {
@@ -1827,7 +2207,8 @@ impl Lighter {
                 .unwrap()
                 .id
                 .clone();
-            self.record_modify(&id);
+            let captured = self.active_protective_original();
+            self.record_modify(&id, captured.as_ref());
         }
         // Frame-fed settings come from the data source, which reconciles them.
         if let Effect::Setting { symbol, .. } = effect
@@ -1908,18 +2289,57 @@ impl Lighter {
             } else {
                 safe_cex_engine::error::order_gone_text(&old.symbol, unknown)
             };
-            error.message = format!("{gone}: {}", error.message);
+            error.message = safe_cex_engine::error::with_detail(&gone, &error.message);
         }
         error
     }
 
+    fn decoded_unknown_telemetry(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        status: u16,
+        error: &VenueError,
+    ) {
+        // Engine-sealed HTTP/transport failures never enter the submission decoder.
+        if let Some(job) = self.trading.active.as_mut()
+            && let Some(request) = job.submission_request
+        {
+            job.unknown_reported = true;
+            let placed = job.unknown_journal().placed;
+            let event =
+                crate::telemetry::unknown(job.command, request, Some(status), error, &placed);
+            cx.event(event.level, event.code, event.message, event.fields);
+        }
+    }
+
     fn trade_finish(&mut self, cx: &mut Cx<'_, Pending>, error: impl Into<VenueError>) {
         let mut error = error.into();
+        if error.outcome == Some(Outcome::NotSent)
+            && let Some(job) = self.trading.active.as_mut()
+        {
+            job.head_refused = true;
+        }
+        // An acknowledged group leg the stream has not proved may rest, so any
+        // failure after it is Unknown, as `trade_group_unconfirmed` (TEAL-913).
+        if error.outcome != Some(Outcome::Unknown)
+            && let Some(job) = self.trading.active.as_ref()
+            && !job.group_proven()
+        {
+            if let Some(plan) = &job.plan {
+                let _ = cx.inherit_plan_uncertainty(plan);
+            }
+            error.outcome = Some(Outcome::Unknown);
+            self.trading.next_nonce.invalidate();
+            self.refresh_orders(cx);
+        }
         if self.protective_finish(cx, &mut error) {
             return;
         }
         if let Some(wait) = self.trading.position_wait.take() {
             self.trading.retired_snapshot = Some(wait.serial);
+        }
+        if let Some(timer) = self.trading.proof_timer.take() {
+            cx.clear_timer(timer);
         }
         self.trading.waiting_limits = false;
         if let Some(job) = self.trading.active.take() {
@@ -1928,53 +2348,32 @@ impl Lighter {
             }
             let mut error = error;
             let journal = (error.outcome == Some(Outcome::Unknown)).then(|| job.unknown_journal());
-            if error.outcome == Some(Outcome::Unknown) {
+            if let Some(journal) = &journal {
                 error
                     .venue_message
                     .get_or_insert_with(|| error.message.clone().into());
-                if job.protection.is_some() || job.amend.is_some() {
-                    if !error.message.contains(UNKNOWN_TEXT) {
-                        error.message.push_str(". ");
-                        error.message.push_str(UNKNOWN_TEXT);
-                    }
+                let base = if job.protection.is_some() || job.amend.is_some() {
+                    protection_unknown_text(&error.message)
                 } else {
-                    error.message = UNKNOWN_TEXT.into();
-                }
-                if let Some(journal) = &journal
-                    && !journal.unknown.is_empty()
+                    UNKNOWN_TEXT.into()
+                };
+                error.message = journal.words(&base);
+                if !journal.unknown.is_empty()
+                    && !job.unknown_reported
+                    && let Some(request) = job.submission_request
                 {
-                    error.message = format!(
-                        "{}; unknown order indexes: {}",
-                        error.message,
-                        serde_json::to_string(&journal.unknown).unwrap()
+                    let event = crate::telemetry::unknown(
+                        job.command,
+                        request,
+                        None,
+                        &error,
+                        &journal.placed,
                     );
-                    cx.event(
-                        safe_cex_engine::Level::Error,
-                        "order.outcome_unknown",
-                        error.message.clone(),
-                        vec![
-                            ("command", job.command.into()),
-                            ("outcome", "unknown".into()),
-                            ("journal", serde_json::to_string(journal).unwrap().into()),
-                        ],
-                    );
-                }
-            }
-
-            if let Some(journal) = &journal {
-                if !journal.placed.is_empty() {
-                    error.message = format!(
-                        "{}; previously placed order indexes: {}",
-                        error.message,
-                        serde_json::to_string(&journal.placed).unwrap()
-                    );
+                    cx.event(event.level, event.code, event.message, event.fields);
                 }
             } else if !job.ids.is_empty() {
                 let indexes = job.ids.join_with(",");
-                error.message = format!(
-                    "{}; previously placed order indexes: {indexes}",
-                    error.message
-                );
+                error.message = format!("{}{PLACED_INDEXES}{indexes}", error.message);
             }
             if (job.effective || !job.ids.is_empty())
                 && matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent))
@@ -2007,6 +2406,9 @@ impl Lighter {
     }
 
     pub(crate) fn trade_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
+        if self.proof_timer(cx, timer) {
+            return true;
+        }
         if self.trading.timer != Some(timer) {
             return false;
         }
@@ -2040,6 +2442,15 @@ impl Lighter {
             .any(|o| o.bybit_bbo.is_some() || o.bybit_slippage_tolerance_ticks.is_some())
         {
             return Err("Bybit BBO and TickSize controls are not supported by Lighter".into());
+        }
+        // AGT-115: legs attach only to a limit/market entry; any other entry would be placed
+        // without them, so refuse the whole command first. A reduce-only order with legs
+        // never reaches the venue: the engine refuses it for every venue (AGT-120).
+        if orders
+            .iter()
+            .any(PlaceOrderOpts::stop_entry_with_attached_legs)
+        {
+            return Err(safe_cex_engine::model::stop_entry_legs_refusal("Lighter"));
         }
         let batch = orders.len() > 1
             && orders.iter().all(|o| {
@@ -2154,6 +2565,30 @@ impl Lighter {
             grouping: if orders.len() == 3 { 3 } else { 1 },
             orders,
         })
+    }
+
+    /// The edit of a whole-position stop: one leg priced as placement prices it, sent with
+    /// native amount 0 so it keeps closing the whole position, like a bracket's legs.
+    fn prepare_tied(
+        &mut self,
+        cx: &Cx<'_, Pending>,
+        mut opts: PlaceOrderOpts,
+        old: &Order,
+    ) -> Result<VecDeque<Step>, String> {
+        let market = cx
+            .store
+            .market(&opts.symbol)
+            .ok_or_else(|| format!("Market {} not found", opts.symbol))?;
+        // Sizes only the pricing; the amount sent is 0.
+        opts.amount = market.precision.amount;
+        let mut legs = self.prepare_native(cx, &opts, true)?;
+        let (Some(mut leg), true) = (legs.pop(), legs.is_empty()) else {
+            return Err("Lighter stop not changed: split edit unsupported".into());
+        };
+        leg.native.amount = 0;
+        leg.order.amount = old.amount;
+        leg.order.remaining = old.remaining;
+        Ok(VecDeque::from([Step::Place(vec![leg])]))
     }
 
     fn prepare_one(
@@ -2395,7 +2830,7 @@ fn snap_leverage(requested: f64) -> f64 {
 /// Lighter lets a maker-only key send only 0ms speed-bump transactions.
 const MAKER_ONLY_MESSAGE: &str = "This Lighter API key is maker-only, which allows only post-only orders and cancels; change leverage or place market and stop orders from a key that is not maker-only";
 const UNCERTAIN_RESULT: &str =
-    "Uncertain Lighter transaction result; check open orders before retrying";
+    "Lighter didn’t confirm this change. Check your open orders before trying again.";
 
 /// Refused before any transaction was sent.
 fn not_sent(message: impl Into<String>) -> VenueError {
@@ -2444,6 +2879,24 @@ impl Lighter {
         operation: Operation,
         intent: Option<safe_cex_engine::classify::Intent>,
     ) -> Option<Context> {
+        let job = self.trading.active.as_mut()?;
+        if let Some(plan) = &job.plan
+            && job.live.is_none()
+            && job.slot.is_none()
+            && let Some(handoff) = job.handoff.take()
+        {
+            // Only from the released proof's ready callback; the leg is definitive.
+            match cx.continue_settled_serial_plan(plan, &handoff, serial_call(operation)) {
+                Ok(slot) => {
+                    job.slot = Some(slot);
+                    job.delay_ms = 0;
+                }
+                Err(error) => {
+                    self.trade_finish(cx, error.venue_error());
+                    return None;
+                }
+            }
+        }
         let job = self.trading.active.as_mut()?;
         let result = if let Some(plan) = &job.plan {
             if job.live.is_some() {
@@ -2603,9 +3056,10 @@ impl Lighter {
         cx: &mut Cx<'_, Pending>,
         context: &Context,
         code: u64,
+        venue: &str,
         message: &str,
     ) -> bool {
-        match Self::record_refusal(cx, context, code, message) {
+        match Self::record_refusal(cx, context, code, venue, message) {
             Ok(()) => true,
             Err(error) => {
                 self.trade_finish(cx, error.venue_error());
@@ -2614,10 +3068,13 @@ impl Lighter {
         }
     }
 
+    /// `venue` is the venue's own text, journaled as the venue message; `message` is
+    /// what the user is shown.
     pub(crate) fn record_refusal(
         cx: &mut Cx<'_, Pending>,
         context: &Context,
         code: u64,
+        venue: &str,
         message: &str,
     ) -> Result<(), safe_cex_engine::request_context::Error> {
         let table = CodeTable {
@@ -2632,7 +3089,7 @@ impl Lighter {
         };
         let native = Native {
             code: NativeCode::Int(code as i64),
-            message,
+            message: venue,
         };
         cx.classify_write(context, &table, Some(&native), message)
             .and_then(|fact| {
@@ -2704,6 +3161,23 @@ impl Lighter {
         }) else {
             return;
         };
+        if let Some(outcome) = job.proof.as_mut().and_then(|proof| proof.outcome.take()) {
+            job.condition = None;
+            job.waiting_plan = false;
+            if let Err(error) = outcome {
+                // The proof stays for the journal: its live and unresolved orders.
+                self.trade_finish(cx, error);
+            } else if let Some(wait) = self.trading.position_wait.take()
+                && wait.confirmed != Some(true)
+            {
+                self.trading.active.as_mut().unwrap().proof = None;
+                self.trade_finish(cx, not_sent("Lighter account snapshot could not confirm reduce-only exposure; order was not sent"));
+            } else {
+                self.trading.active.as_mut().unwrap().proof = None;
+                self.trade_kick(cx);
+            }
+            return;
+        }
         if job.settled {
             // A released settled Plan has no bound left: every path seals it.
             job.condition = None;
@@ -2760,7 +3234,8 @@ impl Lighter {
                 if matches!(effect, Effect::Modify)
                     && let Some(old) = job.amend.as_ref()
                 {
-                    self.record_modify(&old.id);
+                    let captured = job.protection.as_ref().map(|edit| &edit.original);
+                    self.record_modify(&old.id, captured);
                 }
                 self.trading.retired_effects.push(effect);
             }
@@ -2811,7 +3286,7 @@ impl Lighter {
         let kind = &request;
         let error = if matches!(kind, Request::CancelProof | Request::RestoreProof) {
             uncertain(format!(
-                "Lighter protection proof outcome unknown: {}; check Open Orders",
+                "Lighter didn’t confirm your protection: {}. Check your open orders before adding protection.",
                 error.message
             ))
         } else {
@@ -2845,7 +3320,30 @@ impl Lighter {
         if !matches {
             return;
         }
-        if self.trading.active.as_ref().is_some_and(|job| job.settled) {
+        if let Some(proof) = self
+            .trading
+            .active
+            .as_ref()
+            .and_then(|job| job.proof.as_ref())
+        {
+            let proven = proof.outcome.is_some();
+            self.trading.active.as_mut().unwrap().condition = None;
+            if !proven {
+                // The unproven transaction may yet fail without consuming its nonce.
+                self.trading.next_nonce.invalidate();
+            }
+            self.refresh_orders(cx);
+            let error = if proven {
+                // Only a held reduce-only position read outlives a concluded proof.
+                not_sent("Lighter account read timed out; reduce-only order was not sent")
+            } else {
+                uncertain(format!(
+                    "Lighter accepted the transaction but did not confirm the order within {} seconds",
+                    placement::PROOF_BOUND_MS / 1_000
+                ))
+            };
+            self.trade_finish(cx, error);
+        } else if self.trading.active.as_ref().is_some_and(|job| job.settled) {
             self.trading.active.as_mut().unwrap().condition = None;
             self.trade_group_unconfirmed(cx);
         } else {
@@ -2854,6 +3352,7 @@ impl Lighter {
     }
 }
 
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #[cfg(test)]
 mod client_index_parity_tests {
     use super::*;
@@ -2915,5 +3414,26 @@ mod client_index_parity_tests {
             assert!(next > first && next <= MAX_CLIENT_INDEX);
         }));
         engine.start(1_700_000_000_000.);
+    }
+}
+
+// Rule 5 (#3726): preserve current and retained guidance in inner write formatting.
+#[cfg(test)]
+mod notification_guard_tests {
+    use super::*;
+    #[test]
+    fn guided_inner_write_text_stays_unchanged() {
+        for message in [
+            "The exchange reply didn’t confirm this change. Check your open orders before trying again.",
+            "This change is unknown. Check Open Orders",
+        ] {
+            assert_eq!(protection_unknown_text(message), message);
+        }
+    }
+    #[test]
+    fn unguided_inner_write_text_keeps_one_action() {
+        let message = protection_unknown_text("lost write");
+        assert!(message.contains("lost write"));
+        assert_eq!(message.matches("Check your open orders").count(), 1);
     }
 }

@@ -1,10 +1,23 @@
-import type { EngineCapabilities } from '@tealstreet/safe-cex-wasm/host';
+import type { EngineCapabilities, OptionCapabilities } from '@tealstreet/safe-cex-wasm/host';
 
 import { QUANTITY_UNITS } from '@tealstreet/safe-cex-wasm/wire';
 import type { RustEngineExchange } from '../../exchanges/rust/rust.exchange';
 
 const ORDERLY = ['kodiakfi', 'mode', 'what', 'woofi'];
 const OKX = ['okx', 'okxeu', 'okxdemo', 'okxeudemo'];
+
+/** Bybit's option record with options on (`sdk-rs/venues/bybit/src/options.rs`). */
+export const BYBIT_OPTION_CAPABILITIES: OptionCapabilities = {
+  chain: true,
+  accountGreeks: 'venue',
+  ivOrders: true,
+  marketOrders: true,
+  triggerOrders: false,
+  restingReduceOnly: true,
+  nativeAmend: true,
+  timeInForce: ['GoodTillCancel', 'ImmediateOrCancel', 'FillOrKill', 'PostOnly'],
+  rfq: 'none',
+};
 
 /**
  * The record each real engine reports, for fake engines in bridge tests.
@@ -15,6 +28,42 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
   const noHistory = is('hyperliquidspot', 'krakenspot', 'binancespot', 'binanceinverse');
   const noOrdersOrIncome = noHistory || is('apexomni', 'bitrue', 'kucoinspot');
   const record: EngineCapabilities = {
+    reduceOnlyMarket: is(
+      'bingx',
+      'weex',
+      'derive',
+      'orderly',
+      'kodiakfi',
+      'mode',
+      'what',
+      'woofi',
+      'bitunix',
+      'asterdex',
+      'backpack',
+      'phemex',
+      'kucoin',
+      'woo',
+      'apexomni',
+      'binance',
+      'binancepm',
+      'binanceinverse',
+      'bybit',
+      'bybitdemo',
+      'bybitinverse',
+      'bitget',
+      'bitgetinverse',
+      'bitgetusdc',
+      'blofin',
+      'cryptocom',
+      'grvt',
+      'hyperliquid',
+      'kraken',
+      'lighter',
+      'lighter-robinhood',
+      'mexc',
+      'paradex',
+      ...OKX,
+    ),
     account: is(
       'apexomni', 'asterdex', 'backpack', 'binance', 'binancepm', 'bingx', 'bitget', 'bitgetinverse', 'bitgetusdc',
       'bybit', 'bybitinverse', 'bybitspot', 'bybitdemo', 'cryptocom', 'grvt', 'kucoin', 'kucoinspot', 'lighter',
@@ -92,19 +141,26 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
       'lighter-robinhood', ...OKX, 'blofin', 'hyrotrader', 'paradex', 'phemex',
     ),
     orderReadCovers: is(
+      'apexomni',
+      'asterdex',
+      'backpack',
       'binance',
       'binancepm',
       'binanceinverse',
       'binancespot',
+      'binanceoptions',
       'bingx',
       'bitget',
       'bitgetinverse',
       'bitgetusdc',
+      'bitrue',
       'blofin',
       'bybit',
       'bybitdemo',
       'bybitinverse',
       'bybitspot',
+      'cryptocom',
+      'derive',
       'hyperliquid',
       'hyperliquidspot',
       'lighter',
@@ -113,9 +169,14 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
       'paradex',
       'phemex',
     ),
+    enforcesReduceOnly: is(
+      'bybit', 'bybitdemo', 'bybitinverse', 'cryptocom', 'grvt', 'hyperliquid', 'kraken', 'lighter',
+      'lighter-robinhood', 'paradex', 'woo',
+    ),
     ...overrides,
   };
-  return JSON.stringify(record);
+  // The engine reports a record exactly when `options` is on; an override may name its own.
+  return JSON.stringify({ optionCapabilities: record.options ? BYBIT_OPTION_CAPABILITIES : null, ...record });
 };
 
 /** Adopts the exchange's record as engine creation would, for tests that inject their own host. */

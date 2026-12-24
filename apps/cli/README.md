@@ -28,7 +28,7 @@ yarn workspace; `@tealstreet/*` deps resolve from there).
 
 ```bash
 yarn install                 # from the monorepo root
-corepack yarn -s rust:build-wasm # build the Rust engine asset before source runs/builds
+corepack yarn -s rust:build-wasm # (mirror root; in tealstreet-next: bash sdk-rs/harness/build.sh) build the Rust engine asset before source runs/builds
 
 cd apps/cli
 yarn dev                     # run the REPL from source (= bun run src/index.ts)
@@ -79,6 +79,10 @@ require re-entry instead of silently completing migration.
 
 [`CLAUDE.md`](./CLAUDE.md) has the full source map, the listener subsystem, the
 remote-signing model, the logging taxonomy, and the script-types pipeline.
+Script writes are fenced to the account connection the run started on. A
+replacement refuses later writes and stops stale output and capture-writeback;
+a write already sent is still audited and its ids are still linked to fills.
+
 High-level entry points:
 
 - `src/index.ts` — Commander.js entry
@@ -87,7 +91,7 @@ High-level entry points:
 - `src/commands/` — command implementations (shared logic in `@tealstreet/cli-core`)
 - `src/config.ts` + `src/storage-context.ts` — user-scoped `config.json` (accounts, listener kill-switches, footer layout)
 - `src/logger.ts` + `src/log-classify.ts` — console interception, severity taxonomy, operational-noise routing
-- `src/scroll-region.ts` + `src/status-line.ts` + `src/footer.ts` + `src/footer-segments.ts` — the pinned output surfaces (top alert bar + bottom status footer over one shared ANSI scroll region)
+- `src/scroll-region.ts` + `src/status-line.ts` + `src/footer.ts` + `src/footer-segments.ts` — the pinned output surfaces (alert bar + status footer, both at the bottom, over one shared ANSI scroll region that always starts at row 1)
 - `src/audit-log.ts` — durable append-only write-op trail + command tracing (`audit` command)
 
 Account add/import surfaces must use
@@ -101,8 +105,22 @@ CLI-local credential schemas or exchange support tables.
 Watch modes (wa, wp, wo, wm, watch chart, watch chase) need to "take over" the terminal to:
 
 1. Display live-updating content
-2. Capture single keystrokes to exit (Escape or Ctrl+X in REPL mode, also Ctrl+C when running via CLI args)
+2. Capture single keystrokes to exit (Escape or Ctrl+X in REPL mode, also Ctrl+C when running via CLI args); arrows, PgUp/PgDn and Home/End scroll wrapped terminal rows (`viewportFrame`), including a single line taller than the screen
 3. Prevent the REPL prompt from showing
+
+Watch messages remain scrollable for the whole watch. `WatchMessages` drains
+them to stdout in `recreateReadline()` after the alternate screen closes, so
+they stay in session scrollback; login changes clear them before watch cleanup.
+Other terminal output while a watch shows the alternate screen
+(`writeAbovePrompt` with its `watchMessage`, gated on `altScreenWatchShowing`)
+becomes a watch message too, never a raw alt-screen write; without the alternate
+screen it prints directly. An
+exit mid-watch (a `SIGTERM` exits too) leaves the alternate screen through a
+`process 'exit'` handler,
+which then prints the REPL's `exitTranscript` (the drained watch messages).
+Empty chart views also render their messages. Wrapping preserves grapheme
+clusters and strips redundant formatter clear/home controls before paging or
+redirecting output.
 
 **Exit Keys** (centralized in `utils/exit-keys.ts`):
 
@@ -241,7 +259,9 @@ sync (see the doc-sync table at the top of `CLAUDE.md`). The essentials:
   `console` method.)
 - **`print()` / `originalConsoleLog()` bypass all of the above** — use them for
   primary command output, prompts, progress, and anything the user explicitly
-  asked for.
+  asked for. One-shot subcommands (`account list`, `tasks list`, `record stats`, …)
+  have no platform adapter and use `printOutput()` from `src/logger.ts`, which
+  skips the rate limit and dedup but still writes `cli.log`.
 - **Clock skew.** Bybit timestamp refusals use per-account Rust clock correction
   and one bounded re-signed retry. The CLI prints one warning per session with
   the measured fast/slow offset and Windows time-sync steps.
@@ -260,8 +280,8 @@ print(chalk.green('✓ Operation complete'));
 ```
 
 **Pinned surfaces** (one shared ANSI scroll region, `src/scroll-region.ts`):
-the transient **top alert bar** (`status-line.ts`, warn/error/critical, dims)
-and the always-on **bottom footer** (`footer.ts` + `footer-segments.ts`,
+the transient **alert bar** (`status-line.ts`, warn/error/critical, dims;
+directly above the footer) and the always-on **bottom footer** (`footer.ts` + `footer-segments.ts`,
 user-customizable segments). Both no-op on non-TTY. The PnL segment preserves
 known currency PnL and shows `—` for its percentage when valuation is unknown.
 

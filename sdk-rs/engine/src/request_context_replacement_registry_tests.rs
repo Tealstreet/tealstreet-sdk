@@ -1154,6 +1154,9 @@ fn replacement_child_capacity_abort_finishes_immediately_without_parent_authorit
             .iter()
             .any(|a| matches!(a, Action::Notice(Notice::CommandDone { .. })))
     );
+    // An unreleased replacement child is a new leg, not a same-leg resend:
+    // the journal names no source, so this Unknown stays unpublished.
+    assert!(crate::test_support::outcome_unknown_events(&actions).is_empty());
     engine.handle(
         4.,
         Event::HttpResponse {

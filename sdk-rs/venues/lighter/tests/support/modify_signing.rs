@@ -93,12 +93,22 @@ fn remote_modify_statement_rejects_smuggled_fields_types_and_out_of_range_values
         api_key_index: 3,
     };
     assert!(statement::derive(&text, &owner).is_ok());
+    // TEAL-942: amount 0 is the nil amount of a whole-position stop; a limit modify needs one.
+    let whole = text.replacen("\"BaseAmount\":2000", "\"BaseAmount\":0", 1);
+    assert!(statement::derive(&whole, &owner).is_ok());
+    assert!(
+        statement::derive(
+            &whole.replacen("\"TriggerPrice\":8500", "\"TriggerPrice\":0", 1),
+            &owner
+        )
+        .is_err()
+    );
     for (from, to) in [
         ("\"MarketIndex\":1", "\"MarketIndex\":255"),
         ("\"Index\":42", "\"Index\":0"),
-        ("\"BaseAmount\":2000", "\"BaseAmount\":0"),
         ("\"Price\":7900", "\"Price\":0"),
-        ("\"TriggerPrice\":8500", "\"TriggerPrice\":0"),
+        // AGT-45: TriggerPrice 0 is the venue's nil trigger, now valid for a
+        // plain limit modify; it no longer counts as an out-of-range smuggle.
         ("\"txType\":17", "\"txType\":15"),
         ("\"modify\":{", "\"modify\":{\"Type\":2,"),
         ("\"modify\":{", "\"marketIndex\":1,\"modify\":{"),

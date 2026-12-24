@@ -27,7 +27,11 @@ impl PhemexPerpetuals {
         if cx.now < self.paused_until {
             let _ = cx.fail_context(
                 &context,
-                "Phemex requests are rate limited; candle read was not sent",
+                safe_cex_engine::VenueError::new(
+                    "Phemex requests are rate limited; candle read was not sent",
+                )
+                .kind(safe_cex_engine::ErrorKind::RateLimited)
+                .retry_after_ms(self.paused_until - cx.now),
             );
             return;
         }

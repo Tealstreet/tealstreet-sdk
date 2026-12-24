@@ -10,6 +10,7 @@ pub mod sign;
 #[cfg(feature = "spot")]
 pub mod spot;
 mod trading;
+mod unknown_outcome;
 mod wire;
 
 use safe_cex_engine::Level;
@@ -23,8 +24,8 @@ use safe_cex_engine::socket::{Config, Supervisor, Tick};
 use safe_cex_engine::text::JoinWith;
 pub(crate) use safe_cex_engine::url::encode;
 use safe_cex_engine::{
-    Command, CommandId, Cx, Method, PublicFeedPolicy, Response, SocketChannel, SocketId, Store,
-    SubscriptionTopic, TimerId, Venue,
+    Command, CommandId, Cx, Method, PublicFeedPolicy, RequestId, Response, SocketChannel, SocketId,
+    Store, SubscriptionTopic, TimerId, Venue,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -97,6 +98,7 @@ pub enum Pending {
     Account(account::Request),
     Trade(trading::Request),
     Protective(trading::protective::Request),
+    Band(trading::protective::BandRead),
     History(history::Request),
     Funding(funding::Request),
     Markets {
@@ -308,6 +310,13 @@ fn success(status: u16, body: &str) -> Result<Envelope<'_>, String> {
 }
 
 impl Kucoin {
+    fn candle_failed(
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        error: impl Into<safe_cex_engine::VenueError>,
+    ) {
+        cx.fail(command, error);
+    }
     pub fn new(options: Options) -> Self {
         let credentials = options.primary();
         Self {
@@ -347,7 +356,7 @@ impl Kucoin {
         pending: Pending,
         role: CredentialRole,
         stream: Option<ArrayAt>,
-    ) {
+    ) -> Option<RequestId> {
         let selected = self
             .slots()
             .select(role)
@@ -358,7 +367,7 @@ impl Kucoin {
                 Ok(root) => root,
                 Err(error) => {
                     self.on_sign_error(cx, pending, error.venue_error());
-                    return;
+                    return None;
                 }
             };
             if let Some(root) = root {
@@ -381,11 +390,15 @@ impl Kucoin {
                         self.on_sign_error(cx, pending, error);
                     }
                 }
-                return;
+                return None;
             }
         }
         let headers = sign::public_headers();
         let body_for_signing = body.clone();
+        let trade_command = match &pending {
+            Pending::Trade(request) => Some(request.command),
+            _ => None,
+        };
         let request = cx.request(
             method,
             format!("{REST}{}", encoded_path(path)),
@@ -393,6 +406,9 @@ impl Kucoin {
             body,
             pending,
         );
+        if let Some(command) = trade_command {
+            self.trading_request_issued(command, request);
+        }
         if let Some((selection, identity)) = selected {
             let recipe = sign::dispatch::Http::new(
                 identity,
@@ -410,6 +426,7 @@ impl Kucoin {
         if let Some(at) = stream {
             cx.stream_response(request, at);
         }
+        Some(request)
     }
     fn legacy_role(method: Method) -> CredentialRole {
         if method == Method::Get {
@@ -425,7 +442,7 @@ impl Kucoin {
         path: &str,
         body: Option<String>,
         pending: Pending,
-    ) {
+    ) -> Option<RequestId> {
         self.issue(
             cx,
             method,
@@ -434,7 +451,7 @@ impl Kucoin {
             pending,
             Self::legacy_role(method),
             None,
-        );
+        )
     }
     pub(crate) fn signed_streamed(
         &mut self,
@@ -980,11 +997,47 @@ impl Kucoin {
 }
 
 impl Venue for Kucoin {
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(unknown_outcome::telemetry)
+    }
+
+    fn display_name(&self) -> Option<&str> {
+        Some("KuCoin")
+    }
+    // KuCoin futures orders and `minOrderQty` count lots.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum::of_contract_market(market)
+    }
     fn guard_order_mutations(&self) -> bool {
         true
     }
 
     type Pending = Pending;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
+        match pending {
+            Pending::Trade(request) => Some(request.command),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_deferred_commands(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.finish_metadata_refusals(cx);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
+        match pending {
+            Pending::Read(request) => self.http_budget_write_owned(&request.pending),
+            Pending::Trade(_) => Some(true),
+            Pending::Account(request) => Some(request.budget_write_owned),
+            _ => Some(false),
+        }
+    }
     fn http_release_veto(
         &self,
         store: &Store,
@@ -1048,6 +1101,7 @@ impl Venue for Kucoin {
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             quantity_units: safe_cex_engine::QuantityUnits::NativePlacement,
             cancel_all: safe_cex_engine::CancelAll::Native,
             account: safe_cex_engine::AccountLookup::Query,
@@ -1098,6 +1152,17 @@ impl Venue for Kucoin {
             return;
         };
         self.connections[channel].supervisor.received(cx.now);
+        #[derive(serde::Deserialize)]
+        struct Topic<'a> {
+            topic: &'a str,
+        }
+        if self.connections[channel].ready
+            && matches!(self.connections[channel].role, Role::Private)
+            && serde_json::from_str::<Topic<'_>>(text)
+                .is_ok_and(|event| event.topic.starts_with("/contract/position"))
+        {
+            self.observe_position_notification(cx);
+        }
         let Ok(message) = serde_json::from_str::<Message>(text) else {
             return;
         };
@@ -1286,6 +1351,10 @@ impl Venue for Kucoin {
             self.protective_response(cx, request, response.status, response.body);
             return;
         }
+        if let Pending::Band(read) = pending {
+            self.protective_band_response(cx, read, response.status, response.body);
+            return;
+        }
         let status = response.status;
         let body = response.body;
         if matches!(pending, Pending::Markets { .. } | Pending::Tickers { .. }) {
@@ -1296,7 +1365,8 @@ impl Venue for Kucoin {
             Pending::Read(_)
             | Pending::Identity { .. }
             | Pending::Leverage(_)
-            | Pending::Protective(_) => unreachable!(),
+            | Pending::Protective(_)
+            | Pending::Band(_) => unreachable!(),
             Pending::Account(request) => self.account_response(cx, request, status, body),
             Pending::Trade(request) => self.trading_response(cx, request, status, body),
             Pending::History(request) => self.history_response(cx, request, status, body),
@@ -1467,9 +1537,26 @@ impl Venue for Kucoin {
                 self.on_sign_error(cx, pending, error);
             }
             Pending::Trade(request) => self.trading_sign_failed(cx, request, error),
+            Pending::Band(read) => self.protective_band_failed(cx, read, error),
             Pending::Protective(request) => self.protective_failed(cx, request, error),
             Pending::Identity { command, root } => self.identity_failed(cx, command, root, error),
             Pending::Account(request) => self.account_failed(cx, request, Some(&error)),
+            Pending::Leverage(read) => {
+                let _ = cx.fail_context(read.context(), error);
+            }
+            Pending::History(request)
+                if error.kind == Some(safe_cex_engine::ErrorKind::RateLimited)
+                    && error.outcome == Some(safe_cex_engine::Outcome::NotSent) =>
+            {
+                self.history_refused(cx, request, error)
+            }
+            Pending::Funding(request)
+                if error.kind == Some(safe_cex_engine::ErrorKind::RateLimited)
+                    && error.outcome == Some(safe_cex_engine::Outcome::NotSent) =>
+            {
+                self.funding_refused(cx, request, error)
+            }
+            Pending::Candles { command, .. } => Self::candle_failed(cx, command, error),
             other => self.on_request_failed(cx, other, &error.message),
         });
     }
@@ -1481,6 +1568,7 @@ impl Venue for Kucoin {
     ) {
         match pending {
             Pending::Protective(request) => self.protective_failed(cx, request, error),
+            Pending::Band(read) => self.protective_band_failed(cx, read, error),
             other => self.on_request_failed(cx, other, &error.message),
         }
     }
@@ -1511,6 +1599,9 @@ impl Venue for Kucoin {
                 request,
                 safe_cex_engine::VenueError::new(error).outcome(safe_cex_engine::Outcome::Unknown),
             ),
+            Pending::Band(read) => {
+                self.protective_band_failed(cx, read, safe_cex_engine::VenueError::new(error))
+            }
             Pending::History(request) => self.history_response(cx, request, 0, error),
             Pending::Funding(request) => self.funding_response(cx, request, 0, error),
             Pending::Depth { symbol, generation } => {
@@ -1529,7 +1620,7 @@ impl Venue for Kucoin {
                 cx.notice(Level::Warn, code::STREAM_UNAVAILABLE, error);
                 self.reconnect_later(cx, channel);
             }
-            Pending::Candles { command, .. } => cx.fail(command, error),
+            Pending::Candles { command, .. } => Self::candle_failed(cx, command, error),
             Pending::Markets { .. } => {
                 let pause = self.discovery_paused_until - cx.now;
                 self.discovery.failed_after(cx, false, pause);

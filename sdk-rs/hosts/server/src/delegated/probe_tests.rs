@@ -25,13 +25,20 @@ pub(crate) struct Seen {
     pub(crate) refused: usize,
     pub(crate) inverse_private_reads: usize,
     pub(crate) urls: Vec<String>,
+    pub(crate) sockets: Vec<String>,
     pub(crate) demo_private_reads: usize,
     pub(crate) phemex_socket_auths: usize,
     pub(crate) woo_socket_auths: usize,
     pub(crate) bingx_private_sockets: usize,
+    pub(crate) aster_private_sockets: usize,
     pub(crate) mexc_socket_auths: usize,
     pub(crate) bitunix_socket_auths: usize,
+    pub(crate) kraken_socket_auths: usize,
+    pub(crate) kraken_authents: Vec<(String, String)>,
+    pub(crate) kraken_challenges: Vec<(String, String)>,
+    pub(crate) kraken_auth_gate: Option<Arc<tokio::sync::Semaphore>>,
     pub(crate) cryptocom_socket_auths: usize,
+    pub(crate) bitget_inverse_uta: bool,
     paths: Vec<String>,
 }
 #[derive(Clone)]
@@ -51,11 +58,12 @@ fn path(r: &HttpRequest) -> &str {
 }
 fn family(venue: &str) -> &str {
     match venue {
-        "bybitinverse" | "bybitdemo" | "bybitspot" => "bybit",
-        "binance" | "binancepm" | "binanceinverse" | "binancespot" => "binance",
+        "bybitinverse" | "bybitdemo" | "bybitspot" | "hyrotrader" => "bybit",
+        "binance" | "binancepm" | "binanceinverse" | "binancespot" | "binanceoptions" => "binance",
         "okx" | "okxdemo" | "okxeu" | "okxeudemo" => "okx",
-        "bitget" | "bitgetusdc" => "bitget",
-        "blofin" | "kucoin" | "woo" | "bingx" | "mexc" => venue,
+        "bitget" | "bitgetusdc" | "bitgetinverse" => "bitget",
+        "kucoinspot" => "kucoin",
+        "blofin" | "kucoin" | "woo" | "bingx" | "mexc" | "asterdex" => venue,
         _ => panic!("no private-read fixture for {venue}"),
     }
 }
@@ -104,7 +112,67 @@ fn admission_binance_spot_subscription_checks_valid_and_invalid_hmac() {
     }
 }
 
+fn hyro_socket_auth(value: &Value) -> bool {
+    let args = &value["args"];
+    let material = match args[0].as_str() {
+        Some(KEY) => SECRET,
+        Some("synthetic-other-key") => "synthetic-other-material",
+        _ => return false,
+    };
+    let Some(expires) = args[1].as_str() else {
+        return false;
+    };
+    let Ok(expiry) = expires.parse::<u64>() else {
+        return false;
+    };
+    expires == expiry.to_string()
+        && expiry > crate::accounts::now_ms()
+        && args[2]
+            == hmac_sha256(
+                material.as_bytes(),
+                format!("GET/realtime{expires}").as_bytes(),
+                Encoding::Hex,
+            )
+}
+
+#[test]
+fn hyrotrader_admission_socket_checks_key_signature_and_expiry() {
+    let expires = crate::accounts::now_ms() + 10_000;
+    for (key, material) in [
+        (KEY, SECRET),
+        ("synthetic-other-key", "synthetic-other-material"),
+    ] {
+        let signature = hmac_sha256(
+            material.as_bytes(),
+            format!("GET/realtime{expires}").as_bytes(),
+            Encoding::Hex,
+        );
+        // Native WsAuth serializes all three arguments as strings.
+        let valid = json!({"args":[key,expires.to_string(),signature]});
+        assert!(hyro_socket_auth(&valid));
+        let mut numeric_expiry = valid.clone();
+        numeric_expiry["args"][1] = expires.into();
+        assert!(!hyro_socket_auth(&numeric_expiry));
+        for field in [0, 1, 2] {
+            let mut invalid = valid.clone();
+            invalid["args"][field] = "invalid".into();
+            assert!(!hyro_socket_auth(&invalid));
+        }
+    }
+    let expired =
+        json!({"args":[KEY,"0",hmac_sha256(SECRET.as_bytes(), b"GET/realtime0", Encoding::Hex)]});
+    assert!(!hyro_socket_auth(&expired));
+}
+
 pub(crate) fn assert_variant_startup(venue: &str, seen: &Seen) {
+    if venue == "bitgetinverse" {
+        bitgetinverse::assert_startup(seen);
+        return;
+    }
+    if venue == "binanceoptions" {
+        binanceoptions::assert_startup(seen);
+        return;
+    }
     if venue == "apexomni" {
         for route in ["account", "account-balance", "open-orders"] {
             assert!(
@@ -120,7 +188,37 @@ pub(crate) fn assert_variant_startup(venue: &str, seen: &Seen) {
         mexc::assert_startup(seen);
         return;
     }
+    if venue == "hyrotrader" {
+        let origin = "https://sim-tealstreet.hyro.site";
+        assert!(
+            seen.urls
+                .iter()
+                .all(|url| url.starts_with(&format!("{origin}/"))),
+            "{:?}",
+            seen.urls
+        );
+        assert!(
+            seen.sockets
+                .iter()
+                .any(|url| url == "wss://sim-tealstreet.hyro.site/v5/public/linear")
+        );
+        assert!(
+            seen.sockets
+                .iter()
+                .any(|url| url == "wss://sim-tealstreet.hyro.site/v5/private")
+        );
+        assert!(
+            seen.sockets
+                .iter()
+                .all(|url| url.starts_with("wss://sim-tealstreet.hyro.site/"))
+        );
+    }
     let (origin, private, product) = match venue {
+        "hyrotrader" => (
+            "https://sim-tealstreet.hyro.site",
+            "/v5/account/wallet-balance",
+            "category=linear",
+        ),
         "bybitdemo" => (
             "https://api-demo.bybit.com",
             "/v5/account/wallet-balance",
@@ -160,6 +258,11 @@ pub(crate) fn assert_variant_startup(venue: &str, seen: &Seen) {
             "https://api.bitget.com",
             "/api/v2/mix/account/accounts",
             "productType=usdc-futures",
+        ),
+        "kucoinspot" => (
+            "https://api.kucoin.com",
+            "/api/v1/accounts",
+            "/api/v1/hf/orders/active/symbols",
         ),
         _ => return,
     };
@@ -218,9 +321,12 @@ impl VenueIo {
             "okx" => route.starts_with("/api/v5/public/") || route.starts_with("/api/v5/market/"),
             "bitget" => route.starts_with("/api/v2/mix/market/"),
             "blofin" => route.starts_with("/api/v1/market/"),
-            "kucoin" => ["contracts/active", "allTickers", "bullet-public"]
-                .iter()
-                .any(|suffix| route.ends_with(*suffix)),
+            "kucoin" => {
+                route == "/api/v2/symbols"
+                    || ["contracts/active", "allTickers", "bullet-public"]
+                        .iter()
+                        .any(|suffix| route.ends_with(*suffix))
+            }
             _ => unreachable!(),
         };
         if public {
@@ -228,7 +334,7 @@ impl VenueIo {
         }
         Some(self.valid_private_signature(r))
     }
-    fn valid_private_signature(&self, r: &HttpRequest) -> bool {
+    pub(crate) fn valid_private_signature(&self, r: &HttpRequest) -> bool {
         if self.venue == "okxeudemo" {
             let simulated: Vec<_> = r
                 .headers
@@ -334,6 +440,18 @@ impl VenueIo {
         }
     }
     fn response(&self, r: &HttpRequest) -> Value {
+        if self.venue == "kraken" {
+            return kraken::response(self, r);
+        }
+        if self.venue == "asterdex" {
+            return asterdex::response(self, r);
+        }
+        if self.venue == "bitgetinverse" {
+            return bitgetinverse::response(self, r);
+        }
+        if self.venue == "binanceoptions" {
+            return binanceoptions::response(self, r);
+        }
         if self.venue == "mexc" {
             return mexc::response(self, r);
         }
@@ -345,6 +463,9 @@ impl VenueIo {
         }
         if self.venue == "phemex" {
             return phemex::response(self, r);
+        }
+        if self.venue == "kucoinspot" {
+            return kucoinspot::response(self, r);
         }
         if self.venue == "bingx" {
             return bingx::response(self, r);
@@ -397,6 +518,15 @@ impl VenueIo {
         .unwrap();
         let bodies = variants
             .get(self.venue)
+            // Hyro's native linear V5 schema reuses this response corpus only;
+            // its actual REST/WS origins and HMACs are asserted independently.
+            .or_else(|| {
+                if self.venue == "hyrotrader" {
+                    variants.get("bybitdemo")
+                } else {
+                    None
+                }
+            })
             .or_else(|| fixtures.get(family(self.venue)))
             .or_else(|| fixtures.get(self.venue))
             .and_then(Value::as_object)
@@ -437,6 +567,17 @@ impl Transport for VenueIo {
         url: String,
         events: Events,
     ) -> mpsc::UnboundedSender<String> {
+        if self.venue == "kraken" {
+            return kraken::connect(self, socket, &url, events);
+        }
+        if self.venue == "asterdex" {
+            return asterdex::connect(self, socket, &url, events);
+        }
+        assert_ne!(self.venue, "binanceoptions", "Options startup is REST-only");
+        self.seen.lock().unwrap().sockets.push(url.clone());
+        if self.venue == "bitgetinverse" {
+            return bitgetinverse::connect(self, socket, &url, events);
+        }
         if self.venue == "mexc" {
             return mexc::connect(self, socket, &url, events);
         }
@@ -448,6 +589,9 @@ impl Transport for VenueIo {
         }
         if self.venue == "phemex" {
             return phemex::connect(self, socket, &url, events);
+        }
+        if self.venue == "kucoinspot" {
+            return kucoinspot::connect(socket, &url, events);
         }
         if self.venue == "bingx" {
             return bingx::connect(self, socket, &url, events);
@@ -466,12 +610,19 @@ impl Transport for VenueIo {
         ));
         let venue = self.venue;
         let spot_private = venue == "binancespot" && url.contains("/ws-api/");
+        let hyro_private = venue == "hyrotrader" && url.ends_with("/v5/private");
         tokio::task::spawn_local(async move {
+            let mut hyro_authed = false;
             while let Some(text) = rx.recv().await {
                 let Ok(v) = serde_json::from_str::<Value>(&text) else {
                     continue;
                 };
-                let reply = if spot_private {
+                let reply = if hyro_private {
+                    if v["op"] == "auth" {
+                        hyro_authed = hyro_socket_auth(&v);
+                    }
+                    json!({"op":v["op"],"req_id":v["req_id"],"success":hyro_authed})
+                } else if spot_private {
                     spot_subscription_reply(&v)
                 } else {
                     json!({"event":v["op"],"op":v["op"],"success":true,"code":"0","msg":"","type":"ack","id":v["id"]})
@@ -489,7 +640,9 @@ impl Transport for VenueIo {
                         || (family(self.venue) == "binance" && path(&r).ends_with("listenKey"))
                         || (self.venue == "bingx"
                             && path(&r) == "/openApi/user/auth/userDataStream")
-                        || (self.venue == "kucoin"
+                        || (self.venue == "asterdex"
+                            && path(&r).split('?').next() == Some("/fapi/v1/listenKey"))
+                        || (family(self.venue) == "kucoin"
                             && ["bullet-private", "bullet-public"]
                                 .iter()
                                 .any(|endpoint| path(&r).ends_with(*endpoint))))),
@@ -552,17 +705,82 @@ impl<T: Transport + Send> BoundHttp for Bound<T> {
         tokio::spawn(async {}).abort_handle()
     }
 }
+fn with_hosted_endpoints(venue: &str, mut options: Value) -> Value {
+    if venue == "hyrotrader" {
+        let init = crate::envelope::InitPayload {
+            exchange_name: venue.into(),
+            ..Default::default()
+        };
+        options["endpoints"] = crate::accounts::engine_options(&init, false)["endpoints"].clone();
+    }
+    options
+}
+
+// Keep the deliberate bad private-read key behind a valid Hyro handshake;
+// socket rejection itself is checked separately, and retries are not proof.
+struct HyroPrivateReadMismatch {
+    // The owner must outlive the probe or protected read keys are erased.
+    reads: Arc<ResidentCopy>,
+    socket: safe_cex_engine::signing::Provider,
+}
+impl safe_cex_engine::signing::Signer for HyroPrivateReadMismatch {
+    fn sign(
+        &self,
+        request: safe_cex_engine::signing::SignRequest,
+    ) -> safe_cex_engine::signing::SignFuture {
+        if request.context.method == "WS" {
+            self.socket.sign(request)
+        } else {
+            self.reads.provider().sign(request)
+        }
+    }
+}
+
+fn hyro_private_read_fixture(
+    mut prepared: super::super::PreparedDelegated,
+) -> super::super::PreparedDelegated {
+    let mut options =
+        serde_json::from_value(json!({"key":KEY,"secret":SECRET,"passphrase":PASS})).unwrap();
+    let (socket, identities) =
+        safe_cex_venues::prepare_local_signer_for("hyrotrader", &mut options).unwrap();
+    let actual: Value = serde_json::from_str(&prepared.options).unwrap();
+    assert_eq!(actual["signing"], serde_json::to_value(identities).unwrap());
+    let reads = prepared.resident;
+    prepared.resident =
+        ResidentCopy::test_provider(Arc::new(HyroPrivateReadMismatch { reads, socket }));
+    prepared
+}
+
 fn local(venue: &str, material: &str) -> super::super::PreparedDelegated {
+    let material = signing_material(venue, material);
     let mut options: safe_cex_venues::EngineOptions =
         serde_json::from_value(json!({"key":KEY,"secret":material,"passphrase":PASS})).unwrap();
     let (provider, identities) =
         safe_cex_venues::prepare_local_signer_for(venue, &mut options).unwrap();
+    let mut fields = json!({"signing":identities,"publicDataOnly":false,"accountStartup":true,"remoteSigning":false,"payloadSigner":false});
+    if venue == "asterdex" {
+        fields["asterdex"] =
+            json!({"apiVersion":options.construction(venue).asterdex_api_version.unwrap()});
+    }
     // Test setup uses the registry's real credential normalization. Runtime
     // admission remains gated separately; no test declaration enables a venue.
-    super::super::PreparedDelegated {
+    let prepared = super::super::PreparedDelegated {
         plan: Default::default(),
-        options: json!({"signing":identities,"publicDataOnly":false,"accountStartup":true,"remoteSigning":false,"payloadSigner":false}).to_string(),
+        options: with_hosted_endpoints(venue, fields).to_string(),
         resident: ResidentCopy::test_provider(provider),
+    };
+    if venue == "hyrotrader" && material != SECRET {
+        hyro_private_read_fixture(prepared)
+    } else {
+        prepared
+    }
+}
+
+pub(crate) fn signing_material(venue: &str, material: &str) -> String {
+    if venue == "kraken" {
+        safe_cex_crypto::encode(material.as_bytes(), Encoding::Base64)
+    } else {
+        material.into()
     }
 }
 const KUCOIN_STARTUP_OPERATIONS: &[&str] = &[
@@ -577,7 +795,15 @@ const KUCOIN_STARTUP_OPERATIONS: &[&str] = &[
     "POST/api/v1/bullet-private",
 ];
 
+pub(crate) const KUCOINSPOT_STARTUP_OPERATIONS: &[&str] = &[
+    "GET/api/v1/accounts?type=trade",
+    "GET/api/v1/hf/orders/active/symbols",
+    "GET/api/v1/hf/orders/active/page?symbol=BTC-USDT&pageNum=1&pageSize=50",
+    "POST/api/v1/bullet-private",
+];
+
 struct KucoinStartupCapture {
+    operations: &'static [&'static str],
     prior: Arc<Mutex<HashMap<String, String>>>,
     held: Mutex<Vec<(HttpRequest, Events)>>,
     balance: Mutex<Option<HttpRequest>>,
@@ -585,16 +811,21 @@ struct KucoinStartupCapture {
 impl KucoinStartupCapture {
     fn new(prior: Arc<Mutex<HashMap<String, String>>>) -> Self {
         Self {
+            operations: KUCOIN_STARTUP_OPERATIONS,
             prior,
             held: Mutex::default(),
             balance: Mutex::default(),
         }
     }
+    fn spot(prior: Arc<Mutex<HashMap<String, String>>>) -> Self {
+        Self {
+            operations: KUCOINSPOT_STARTUP_OPERATIONS,
+            ..Self::new(prior)
+        }
+    }
     fn complete(&self) -> bool {
         let prior = self.prior.lock().unwrap();
-        KUCOIN_STARTUP_OPERATIONS
-            .iter()
-            .all(|key| prior.contains_key(*key))
+        self.operations.iter().all(|key| prior.contains_key(*key))
     }
     fn release(&self, io: &VenueIo) {
         if self.complete() {
@@ -630,7 +861,8 @@ impl Transport for ReplayCaptureIo {
     }
     fn request(&self, request: HttpRequest, events: Events) {
         if let Some(capture) = &self.capture
-            && path(&request).starts_with("/api/v1/account-overview?")
+            && (path(&request).starts_with("/api/v1/account-overview?")
+                || path(&request) == "/api/v1/accounts?type=trade")
         {
             *capture.balance.lock().unwrap() = Some(request.clone());
             // Keep the positive proof alive until its actual startup signatures exist.
@@ -716,6 +948,72 @@ async fn admission_hmac_private_startup_accepts_valid_pairs() {
         .await;
 }
 
+fn server_hyro_fixture(material: &str) -> super::super::PreparedDelegated {
+    let mut raw =
+        serde_json::from_value(json!({"key":KEY,"secret":material,"passphrase":PASS})).unwrap();
+    let (provider, identities) =
+        safe_cex_venues::prepare_local_signer_for("hyrotrader", &mut raw).unwrap();
+    let init = crate::envelope::InitPayload {
+        exchange_name: "hyrotrader".into(),
+        account_name: "fixture".into(),
+        key: KEY.into(),
+        signing_mode: Some("delegated".into()),
+        ..Default::default()
+    };
+    let mut options = crate::accounts::engine_options(&init, false);
+    let fields = options.as_object_mut().unwrap();
+    fields.remove("key");
+    fields.remove("passphrase");
+    // Match real delegated serialization with native test custody only;
+    // do not inherit the low-level fixture's accountStartup override.
+    fields.insert("signing".into(), json!(identities));
+    fields.insert("publicDataOnly".into(), false.into());
+    fields.insert("remoteSigning".into(), false.into());
+    fields.insert("payloadSigner".into(), false.into());
+    super::super::PreparedDelegated {
+        plan: Default::default(),
+        options: options.to_string(),
+        resident: ResidentCopy::test_provider(provider),
+    }
+}
+
+#[tokio::test]
+async fn hyrotrader_server_options_accept_real_native_private_reads() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (answer, seen) = check("hyrotrader", server_hyro_fixture(SECRET)).await;
+            assert!(answer.is_ok(), "server options private proof: {answer:?}");
+            let seen = seen.lock().unwrap();
+            assert!(seen.signed_reads > 0);
+            assert_eq!(seen.refused, 0);
+            assert_variant_startup("hyrotrader", &seen);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn hyrotrader_server_options_refuse_wrong_private_read_material() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (answer, seen) = check(
+                "hyrotrader",
+                hyro_private_read_fixture(server_hyro_fixture("different-material")),
+            )
+            .await;
+            let seen = seen.lock().unwrap();
+            assert!(seen.signed_reads > 0);
+            assert!(seen.refused > 0);
+            assert!(matches!(
+                answer,
+                Err(ProbeRefusal {
+                    transient: false,
+                    ..
+                })
+            ));
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn hosted_venues_use_real_delegated_construction_and_the_existing_probe() {
     tokio::task::LocalSet::new()
@@ -739,6 +1037,11 @@ async fn hosted_venues_use_real_delegated_construction_and_the_existing_probe() 
                     );
                     let prepared = crate::delegated::prepare_delegated(&init, pair)
                         .unwrap_or_else(|_| panic!("{venue}: hosted venue must construct"));
+                    let prepared = if venue == "hyrotrader" && !accepted {
+                        hyro_private_read_fixture(prepared)
+                    } else {
+                        prepared
+                    };
                     let (result, seen) = check(venue, prepared).await;
                     assert_eq!(result.is_ok(), accepted, "{venue}: {result:?}");
                     assert!(seen.lock().unwrap().signed_reads > 0);
@@ -796,6 +1099,27 @@ pub(crate) fn apexomni_text(descriptor: &str) -> String {
 // Remove only the attempt's changing stamp/nonce, keeping the same native
 // operation and read parameters when looking up its earlier valid signature.
 pub(crate) fn operation(venue: &str, canonical: &str) -> String {
+    if venue == "kraken" {
+        if kraken::socket_preimage(canonical) {
+            return "kraken-private-challenge".into();
+        }
+        let descriptor: Value = serde_json::from_str(canonical).unwrap();
+        return descriptor["payload"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .into();
+    }
+    if venue == "asterdex" {
+        let descriptor: Value = serde_json::from_str(canonical).unwrap();
+        return descriptor["payload"]
+            .as_str()
+            .unwrap()
+            .split('&')
+            .filter(|part| !part.starts_with("timestamp="))
+            .collect::<Vec<_>>()
+            .join("&");
+    }
     if venue == "apexomni" {
         return apexomni_text(canonical)
             .trim_start_matches(|c: char| c.is_ascii_digit())
@@ -848,7 +1172,7 @@ pub(crate) fn operation(venue: &str, canonical: &str) -> String {
             .collect::<Vec<_>>()
             .join("&");
     }
-    let payload = if venue == "kucoin" {
+    let payload = if family(venue) == "kucoin" {
         serde_json::from_str::<Value>(canonical).unwrap()["payload"]
             .as_str()
             .unwrap()
@@ -880,35 +1204,66 @@ async fn remote(
         safe_cex_remote_signer::SignerLink::new(77, Arc::new(move |frame| tx.send(frame).is_ok()));
     let pending = Arc::downgrade(&link);
     let task = tokio::task::spawn_local(async move {
-        let mut options: safe_cex_venues::EngineOptions = serde_json::from_value(json!({"key":KEY,"secret":if matches!(answer, DeviceAnswer::DifferentKey) { "synthetic-other-material" } else { SECRET },"passphrase":PASS})).unwrap();
+        let material = if matches!(answer, DeviceAnswer::DifferentKey) {
+            "synthetic-other-material"
+        } else {
+            SECRET
+        };
+        let mut options: safe_cex_venues::EngineOptions = serde_json::from_value(
+            json!({"key":KEY,"secret":signing_material(venue, material),"passphrase":PASS}),
+        )
+        .unwrap();
         let (provider, identities) =
             safe_cex_venues::prepare_local_signer_for(venue, &mut options).unwrap();
         while let Some(frame) = rx.recv().await {
             let frame: Value = serde_json::from_str(&frame).unwrap();
             let request = &frame["d"];
             assert_eq!(request["type"], "ws-auth");
-            let input = serde_json::from_value(json!({"kind":"wsAuth","toSign":request["wsAuth"]["toSign"],"outputFormat":request["wsAuth"]["outputFormat"]})).unwrap();
-            let (work, output) =
-                safe_cex_venues::hosted_signing::prepare(venue, &identities, input).unwrap();
-            let signed = provider.sign(work).await.unwrap();
-            let fresh = safe_cex_venues::hosted_signing::finish(output, &signed)
-                .unwrap()
-                .signature
-                .unwrap();
+            let fresh = if venue == "asterdex" {
+                asterdex::device_signature(
+                    request,
+                    KEY,
+                    if matches!(answer, DeviceAnswer::DifferentKey) {
+                        "synthetic-other-material"
+                    } else {
+                        SECRET
+                    },
+                )
+                .await
+            } else {
+                let input = serde_json::from_value(json!({"kind":"wsAuth","toSign":request["wsAuth"]["toSign"],"outputFormat":request["wsAuth"]["outputFormat"]})).unwrap();
+                let (work, output) =
+                    safe_cex_venues::hosted_signing::prepare(venue, &identities, input).unwrap();
+                let signed = provider.sign(work).await.unwrap();
+                safe_cex_venues::hosted_signing::finish(output, &signed)
+                    .unwrap()
+                    .signature
+                    .unwrap()
+            };
             let is_ws = request["wsAuth"]["toSign"].as_str().is_some_and(|text| {
                 text.starts_with("GET/realtime")
                     || text.contains("/users/self/verify")
                     || text.contains("/user/verify")
                     || venue == "binancespot" && text.starts_with("apiKey=")
                     || venue == "woo" && text.starts_with('|')
+                    || venue == "kraken" && kraken::socket_preimage(text)
                     || venue == "apexomni"
                         && apexomni_text(text).trim_start_matches(|c: char| c.is_ascii_digit())
                             == "GET/ws/accounts"
                     || venue == "cryptocom" && text.starts_with("public/auth")
             });
             let canonical = request["wsAuth"]["toSign"].as_str().unwrap();
+            // Isolate Hyro's private-read refusal behind a valid socket handshake;
+            // wrong socket HMACs have their own fixture controls above.
+            let fresh =
+                if venue == "hyrotrader" && is_ws && matches!(answer, DeviceAnswer::DifferentKey) {
+                    hmac_sha256(SECRET.as_bytes(), canonical.as_bytes(), Encoding::Hex)
+                } else {
+                    fresh
+                };
             let operation = operation(venue, canonical);
-            let signature = if !is_ws && matches!(answer, DeviceAnswer::Replay) {
+            let proof_signature = if venue == "kraken" { is_ws } else { !is_ws };
+            let signature = if proof_signature && matches!(answer, DeviceAnswer::Replay) {
                 let old = prior
                     .lock()
                     .unwrap()
@@ -918,7 +1273,7 @@ async fn remote(
                 assert_ne!(old, fresh, "a new attempt must sign fresh bytes");
                 old
             } else {
-                if !is_ws && matches!(answer, DeviceAnswer::Correct) {
+                if proof_signature && matches!(answer, DeviceAnswer::Correct) {
                     prior.lock().unwrap().insert(operation, fresh.clone());
                 }
                 fresh
@@ -940,11 +1295,23 @@ async fn remote(
             );
         }
     });
+    let fields = if venue == "asterdex" {
+        crate::accounts::engine_options(
+            &crate::envelope::InitPayload {
+                exchange_name: venue.into(),
+                key: KEY.into(),
+                ..Default::default()
+            },
+            false,
+        )
+    } else {
+        json!({"key":KEY,"passphrase":PASS})
+    };
     let account = safe_cex_remote_signer::remote_account(
         link.clone(),
         venue,
         Some("synthetic-pending".into()),
-        &json!({"key":KEY,"passphrase":PASS}).to_string(),
+        &with_hosted_endpoints(venue, fields).to_string(),
     )
     .unwrap();
     (
@@ -969,16 +1336,21 @@ async fn admission_hmac_negative_suite_uses_the_shared_probe_for_both_modes() {
                     DeviceAnswer::DifferentKey,
                     DeviceAnswer::Replay,
                 ] {
-                    if matches!(venue, "phemex" | "apexomni")
-                        && matches!(answer, DeviceAnswer::Replay)
-                    {
-                        // Phemex expiry and ApeX's signature-retry clock use whole seconds.
-                        // Cross a real boundary; identical signing bytes are not stale proof.
+                    if venue == "phemex" && matches!(answer, DeviceAnswer::Replay) {
+                        // Phemex expiry uses whole seconds. Cross a real boundary;
+                        // identical signing bytes are not stale proof.
                         tokio::time::sleep(Duration::from_millis(1100)).await;
                     }
                     let (prepared, link, task) = remote(venue, answer, prior.clone()).await;
-                    let capture = (venue == "kucoin" && matches!(answer, DeviceAnswer::Correct))
-                        .then(|| Arc::new(KucoinStartupCapture::new(prior.clone())));
+                    let capture = (matches!(venue, "kucoin" | "kucoinspot")
+                        && matches!(answer, DeviceAnswer::Correct))
+                    .then(|| {
+                        Arc::new(if venue == "kucoinspot" {
+                            KucoinStartupCapture::spot(prior.clone())
+                        } else {
+                            KucoinStartupCapture::new(prior.clone())
+                        })
+                    });
                     let (result, seen) = check_captured(venue, prepared, capture).await;
                     {
                         let seen = seen.lock().unwrap();
@@ -1312,10 +1684,15 @@ mod apexomni;
 #[path = "bingx_probe_tests.rs"]
 mod bingx;
 
+#[path = "asterdex_probe_tests.rs"]
+pub(crate) mod asterdex;
+
 #[path = "bitunix_probe_tests.rs"]
 mod bitunix;
 #[path = "cryptocom_probe_tests.rs"]
 mod cryptocom;
+#[path = "kucoinspot_probe_tests.rs"]
+mod kucoinspot;
 
 #[path = "mexc_probe_tests.rs"]
 mod mexc;
@@ -1323,6 +1700,9 @@ mod mexc;
 mod okxeudemo;
 #[path = "woo_probe_tests.rs"]
 mod woo;
+
+#[path = "kraken_probe_tests.rs"]
+pub(crate) mod kraken;
 
 #[test]
 fn apexomni_replay_normalization_preserves_native_route_and_scope() {
@@ -1365,13 +1745,28 @@ fn generated_readiness_matches_every_per_venue_record() {
         let venue = name.strip_suffix(".json").unwrap();
         let record: Value =
             serde_json::from_str(&std::fs::read_to_string(entry.path()).unwrap()).unwrap();
+        let init = crate::envelope::InitPayload {
+            exchange_name: venue.into(),
+            key: KEY.into(),
+            ..Default::default()
+        };
         assert_eq!(
-            cosigned_ready(venue),
+            cosigned_ready(&init),
             record["status"] == "ready",
             "{venue}"
         );
         count += 1;
     }
-    assert_eq!(count, 41);
-    assert!(!cosigned_ready("future-unproved-venue"));
+    // 42 since derive.json (excluded until its live Hosted test) joined the catalog.
+    assert_eq!(count, 42);
+    assert!(!cosigned_ready(&crate::envelope::InitPayload {
+        exchange_name: "future-unproved-venue".into(),
+        ..Default::default()
+    }));
 }
+
+#[path = "binanceoptions_probe_tests.rs"]
+mod binanceoptions;
+
+#[path = "bitgetinverse_probe_tests.rs"]
+mod bitgetinverse;

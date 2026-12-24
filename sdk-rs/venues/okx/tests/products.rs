@@ -168,6 +168,13 @@ fn mixed_catalog_keeps_inverse_and_strict_eea_xperp_products() {
     assert_eq!(future.id, "BTC-USD-261225");
     assert_eq!(future.pretty_symbol.as_deref(), Some("BTC/USD XPERP"));
     assert!(e.store().market("BTCUSD261231").is_none());
+    // The catalogue reads only SWAP and FUTURES, so every loaded row claims reduce-only MARKET.
+    for symbol in ["BTCUSDT", "BTCUSD", "BTCUSD261225", "BTCUSDT261225"] {
+        assert!(
+            e.store().market(symbol).unwrap().reduce_only_market,
+            "{symbol}"
+        );
+    }
     assert_eq!(e.store().tickers().len(), 4);
     let (global, _) = catalog(Options::default());
     assert_eq!(global.store().markets().len(), 2);
@@ -207,6 +214,26 @@ fn index_underlying_updates_every_matching_swap_and_xperp() {
     assert_eq!(e.store().ticker("BTCUSD261225").unwrap().index, 41000.0);
 }
 #[test]
+fn inverse_public_pnl_is_already_usd_when_ticker_mark_differs() {
+    let (mut e, _, out) = private_catalog();
+    complete(out, &mut e);
+    let mut tickers = e.store().tickers().to_vec();
+    for ticker in &mut tickers {
+        ticker.mark = 60_000.0;
+        ticker.last = 90_000.0;
+    }
+    e.store_mut().set_tickers(tickers);
+    for quote in [40.0, -40.0, 0.0] {
+        e.store_mut().update_positions(|p| p.unrealized_pnl = quote);
+        for i in 0..e.store().positions().len() {
+            assert_eq!(e.store().public_unrealized_pnl(i), Some(quote));
+            assert_eq!(e.store().public_positions()[i].unrealized_pnl, quote);
+            assert_eq!(e.store().position_output_extras(i).unwrap()[1], None);
+        }
+    }
+}
+
+#[test]
 fn mixed_private_snapshots_commit_union_and_inverse_risk_in_usd() {
     let (mut e, _, out) = private_catalog();
     let urls = complete(out, &mut e);
@@ -227,6 +254,10 @@ fn mixed_private_snapshots_commit_union_and_inverse_risk_in_usd() {
         assert_eq!(p.contracts, 0.0125);
         assert_eq!(p.notional, 500.0);
         assert_eq!(p.unrealized_pnl, 40.0);
+    }
+    // AGT-391: OKX already values inverse PnL in USD, so it is published unchanged.
+    for i in 0..2 {
+        assert_eq!(e.store().public_unrealized_pnl(i), Some(40.0));
     }
     assert_eq!(e.store().orders().len(), 2);
     for o in e.store().orders() {
@@ -1382,7 +1413,7 @@ mod product_semantics {
             &mut e,
             &request,
             &envelope(
-                r#"{"instId":"BTC-USD-SWAP","ordId":"9","side":"buy","ordType":"limit","state":"canceled","px":"40000","avgPx":"50000","sz":"10","accFillSz":"5","cTime":"1700000000000","uTime":"1700000000001"}"#,
+                r#"{"instId":"BTC-USD-SWAP","ordId":"9","side":"buy","ordType":"limit","state":"canceled","px":"40000","avgPx":"50000","sz":"10","accFillSz":"5","cTime":"1700000000000","uTime":"1700000000001","fee":"-0.00001","feeCcy":"BTC","pnl":"0.0002"}"#,
             ),
             5.0,
         );
@@ -1390,6 +1421,10 @@ mod product_semantics {
         assert_eq!(rows[0]["amount"], 0.02);
         assert_eq!(rows[0]["filled"], 0.01);
         assert_eq!(rows[0]["status"], "canceled");
+        // Monetary amounts stay in the native settlement currency, not contract/base units.
+        assert_eq!(rows[0]["fees"], 0.00001);
+        assert_eq!(rows[0]["feeAsset"], "BTC");
+        assert_eq!(rows[0]["realizedPnl"], 0.0002);
         e.handle(
             6.0,
             Event::Command(Command::Query {
@@ -1838,6 +1873,19 @@ mod product_semantics {
         assert_eq!(balance.total, 9870.0);
         assert_eq!(balance.free, 9276.0, "retain44USD order reserve");
         assert_eq!(e.store().positions().len(), 2);
+        // AGT-391: linear and inverse both publish USD PnL. Like its TS reference,
+        // OKX converts in the mapper and publishes no native coin PnL.
+        for (symbol, pnl) in [("BTCUSDT", 50.0), ("BTCUSD", 80.0)] {
+            let store = e.store();
+            let i = store.positions().iter().position(|p| p.symbol == symbol);
+            let i = i.unwrap_or_else(|| panic!("{symbol}"));
+            assert_eq!(store.public_unrealized_pnl(i), Some(pnl), "{symbol}");
+            assert_eq!(
+                store.position_output_extras(i).unwrap()[1],
+                None,
+                "{symbol}"
+            );
+        }
         ws(
             &mut e,
             private,

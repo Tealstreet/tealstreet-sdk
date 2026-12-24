@@ -54,10 +54,15 @@ Where each stream goes:
   isn't operational noise**. Routine exchange-WebSocket chatter (keepalive
   pings, reconnect notices, balance-stream dumps) is classified as
   _operational_ and kept off the terminal — it still lands in `cli.log`.
+  That includes a socket the venue closed and the CLI is reconnecting
+  (`Bybit socket closed (…); reconnecting` — Bybit closes idle sockets) and
+  Bybit's optional startup fee-rate read (`Bybit fee rates: …`), which trading
+  does not depend on. A socket whose authentication fails, that is refused on
+  every route, or whose market data stays down is still shown.
   Everything else prints **above** the prompt (readline-aware, so async output
   never shreds what you're mid-typing).
 - `console.warn / error` → log file + printed above the prompt, and the latest
-  one is mirrored on the [top status bar](#status-bar--footer). The terminal
+  one is mirrored on the [alert bar](#status-bar--footer). The terminal
   line always carries the cause: an error's message, a venue envelope's
   `retMsg`/`ret_msg`/`msg` (also inside a proxied `raw_response`), else its
   code or kind, else the body serialized to 300 characters. The full body is
@@ -122,16 +127,15 @@ Changing login clears the old status and watch messages, stops its redraws and
 loads the new user's footer settings. Late exchange events, command output and
 webhook replies from the previous session are discarded.
 
-Two pinned single-line surfaces frame the scrolling output, both reserved via
-one shared ANSI scroll region (so they never fight each other or corrupt the
-prompt):
+Two pinned single-line surfaces sit at the bottom of the screen, under the
+scrolling output, both reserved via one shared ANSI scroll region (so they
+never fight each other or corrupt the prompt):
 
-- **Top alert bar — transient.** Mirrors the latest _notable_ event
+- **Alert bar — transient.** Mirrors the latest _notable_ event
   (warn / error / critical) with category colour, then dims a few seconds after
   it lands so it stays glanceable without nagging. Routine info / operational
   lines never appear here (they'd flicker it), so a real error still surfaces
-  even if the scrollback has moved on. A dimmed divider separates it from the
-  content once an alert has fired.
+  even if the scrollback has moved on. It sits directly above the footer.
 - **Bottom footer — always-on** (opt out with `footer off`). A customizable,
   glanceable status line: connection, account, symbol, balance, PnL, clock,
   CLI version, literal text, and custom-script segments. Arrange it with the
@@ -140,7 +144,34 @@ prompt):
   above it.
 
 Both **no-op on a non-TTY** (pipes / CI) and suspend/resume cleanly around
-watch-mode alt-screen. Source: `apps/cli/src/scroll-region.ts` (the single
+watch-mode alt-screen.
+
+### Scrollback {#scrollback}
+
+Everything the REPL prints stays in your terminal's own scrollback: scroll up
+with the mouse wheel or your terminal's keys (Shift+PgUp in most Linux
+terminals) to read earlier output, including the top of anything taller than
+the window. The scroll region always starts at the top row, which is what
+xterm, gnome-terminal and other VTE terminals, Konsole and iTerm2 need to keep
+scrolled-off lines. This holds when the CLI starts on a screen that is already
+full, too.
+
+Ordinary output never switches to the alternate screen and never clears the
+screen or the scrollback; only the `clear` command clears the screen, when you
+run it. Besides colours, the REPL only moves the cursor, erases within a line
+or below the prompt, and sets or resets a scroll region that starts at row 1.
+Only [watch views](#scrolling-a-tall-view) use the alternate screen, and they
+scroll on their own.
+
+**Inside tmux or GNU screen the alert bar and footer are hidden.** Those
+multiplexers keep history only for a full-screen region, so pinning anything
+would discard your output; alerts still print in the scrollback. Set
+`TEALSTREET_PINNED_SURFACES=on` to show them anyway, or `=off` to hide them in
+any terminal. Older versions pinned the alert bar to the top two rows, which
+made Linux terminals drop every scrolled-off line.
+
+Redirected output (`| less`, `> file`) is always plain text: no pinned
+surfaces, no alternate screen. Source: `apps/cli/src/scroll-region.ts` (the single
 region owner), `status-line.ts`, `footer.ts`, `footer-segments.ts`.
 
 Order and position sizes (`o`, `ps`, `p`, the prompt, charts, and the footer
@@ -229,9 +260,36 @@ Live, full-screen views that refresh every **1000 ms**.
 
 (In the REPL, `Ctrl+C` is reserved for readline line-cancel.)
 
+### Scrolling a tall view
+
+The alternate screen has no scrollback, so a view taller than the window shows
+a scrollable window onto it with a `-- lines 1-20 of 57 --` hint on the last
+row. Scroll with `Up`/`Down`, `PgUp`/`PgDn` and `Home`/`End`; most Linux
+terminals also send `Up`/`Down` for the mouse wheel here. The position is kept
+while the view refreshes. Arrow keys used to exit a watch view; now they only
+scroll, and the [exit keys](#exit-keys) are unchanged.
+
+Scrolling counts wrapped screen rows, so you can read every part of a long
+message even when a single line is taller than the window. Joined emoji stay
+intact when lines wrap. The hint fits the
+terminal width; a one-row terminal uses the whole row for content and keeps
+the same scroll keys without a hint.
+
+Messages received during a watch stay in its scrollable view until you exit.
+That includes anything else the CLI prints meanwhile, such as a webhook
+command's result or an order warning; it no longer flashes onto the watch
+screen and vanishes. Charts also show these messages while waiting for their
+first candle.
+They no longer disappear after ten seconds or five messages. On exit they
+also print to normal stdout, so your terminal's scrollback keeps them alongside
+earlier session output. Switching login discards the previous user's watch
+messages.
+
 ### Terminal recovery
 
-Watch modes use the alt screen + raw mode. On exit the CLI runs
+Watch modes use the alt screen + raw mode. If the CLI exits during a watch,
+even on a crash or a `SIGTERM`, it switches your terminal back to the main screen and its
+scrollback, then prints the watch's messages, including the error. On exit the CLI runs
 `recreateReadline()` because readline state can corrupt across raw-mode
 toggles. There's a 200 ms cooldown (`MONITOR_EXIT_COOLDOWN_MS`) where prompt
 updates are skipped — that's intentional, not a freeze. Source:
@@ -270,7 +328,8 @@ Every fill on the active exchange produces a one-liner:
 ```
 
 When you're inside a watch mode, the fill is appended via `addWatchMessage`
-to whichever panel is up. Switching back to an already enabled account still
+to whichever panel is up and printed into session scrollback on exit.
+Switching back to an already enabled account still
 prints each fill once. Source: `apps/cli/src/exchange-listeners.ts`.
 
 ---
@@ -291,6 +350,8 @@ order: **operational-noise suppression** (operational lines go to `cli.log`
 only — see [Output kinds](#output-kinds)), then a **5 messages / second** rate
 limit with a **10 s dedup window** on whatever remains, then readline-aware
 printing above the prompt. `print()` and the unwrapped `originalConsoleLog()`
-bypass all of this and are what command handlers use for primary output. The
+bypass all of this and are what command handlers use for primary output;
+one-shot subcommands such as `account list` and `tasks list` print through an
+equivalent path that also writes `cli.log`, so none of their lines are dropped. The
 interceptor is the main defense against runaway third-party / WebSocket
 logging shredding the prompt.

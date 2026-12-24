@@ -4,10 +4,28 @@ use std::ptr::NonNull;
 use std::sync::OnceLock;
 use zeroize::{Zeroize, Zeroizing};
 
+static LOCKING_STATUS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub(crate) fn health_detail() -> serde_json::Value {
+    let available = match LOCKING_STATUS.load(std::sync::atomic::Ordering::Acquire) {
+        0 => None,
+        1 => Some(true),
+        _ => Some(false),
+    };
+    serde_json::json!({"lockingAvailable": available})
+}
+
 pub(crate) fn warn_locking_unavailable() {
-    static WARNED: std::sync::Once = std::sync::Once::new();
-    WARNED
-        .call_once(|| crate::state::Log::warn("DELEGATED memory locking unavailable; continuing"));
+    if LOCKING_STATUS.swap(2, std::sync::atomic::Ordering::AcqRel) != 2 {
+        crate::state::Log::error(
+            "DELEGATED memory locking unavailable; continuing with unlocked key memory; inspect the memory lock limit",
+            &crate::telemetry::Report {
+                kind: "delegated.memory_lock_unavailable",
+                summary: "DELEGATED memory locking unavailable",
+                ..Default::default()
+            },
+        );
+    }
 }
 
 /// Created only after the caller checks hosted signing and origin support.
@@ -104,6 +122,13 @@ impl SecretCopy {
             let locked = unsafe { libc::mlock(raw, mapped_len) } == 0;
             if !locked {
                 warn_locking_unavailable();
+            } else {
+                let _ = LOCKING_STATUS.compare_exchange(
+                    0,
+                    1,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                );
             }
             Ok(Self {
                 address,
@@ -294,9 +319,18 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_mlock_warns_without_refusing_a_copy() {
+    fn unavailable_mlock_logs_error_without_refusing_a_copy() {
         let output = succeeds("unlocked");
         let stderr = String::from_utf8(output.stderr).unwrap();
+        let log: serde_json::Value = serde_json::from_str(
+            stderr
+                .lines()
+                .find(|line| line.contains("DELEGATED memory locking unavailable"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(log["level"], "error");
+        assert_eq!(log["kind"], "delegated.memory_lock_unavailable");
         assert_eq!(
             stderr
                 .matches("DELEGATED memory locking unavailable; continuing")
@@ -304,6 +338,11 @@ mod tests {
             1
         );
         assert!(!stderr.contains("synthetic-key"));
+        assert!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .contains("\"lockingAvailable\":false")
+        );
     }
 
     #[test]
@@ -406,6 +445,7 @@ mod tests {
                     assert!(!copy.is_locked());
                     assert!(copy.as_bytes() == b"synthetic-key");
                 }
+                println!("{}", crate::http::delegated_memory_health());
                 return;
             }
             let erased = Arc::new(AtomicUsize::new(0));

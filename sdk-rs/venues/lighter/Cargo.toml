@@ -6,7 +6,7 @@ publish.workspace = true
 
 [dependencies]
 safe-cex-engine = { workspace = true, features = ["order-locks", "serial-plans", "condition-waits", "managed-sockets"] }
-safe-cex-crypto = { workspace = true, features = ["schnorr"] }
+safe-cex-crypto = { workspace = true, features = ["schnorr", "secp256k1"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 zeroize.workspace = true
@@ -15,5 +15,6 @@ zeroize.workspace = true
 workspace = true
 
 [dev-dependencies]
+regex = "1.13.1"
 safe-cex-engine = { workspace = true, features = ["test-support"] }
-safe-cex-crypto = { workspace = true, features = ["schnorr"] }
+safe-cex-crypto = { workspace = true, features = ["schnorr", "secp256k1"] }

@@ -1,4 +1,6 @@
 import type { StandalonePlatformAdapter } from '../platform-adapter';
+import { BRAND } from '../brand';
+import { checkinOutcome, describeCheckinProblem } from '../checkin';
 import { existsSync, mkdirSync, writeFileSync } from 'fs';
 import { getStorageDir, onStorageOwnerChange } from '../storage-context';
 
@@ -112,10 +114,16 @@ export async function startListener({
     crossTrade = startCrossTradeBroadcast(server);
     crossTradeBroadcast = crossTrade;
     adapter.printInfo(`listener on http://127.0.0.1:${port}`);
+    // A failed check-in means no unpaired browser will ever look for this
+    // listener, so say why instead of leaving the user waiting (TEAL-54).
+    void checkinOutcome()?.then((result) => {
+      const problem = describeCheckinProblem(result, BRAND.displayName);
+      if (problem) adapter.printWarning(problem);
+    });
     clientHintTimer = setTimeout(() => {
       clientHintTimer = null;
       adapter.printInfo(
-        "listener: still waiting for a web client. If you have ${BRAND.displayName} open in a browser tab and the connect prompt hasn't appeared, try refreshing that tab.",
+        `listener: still waiting for a web client. If you have ${BRAND.displayName} open in a browser tab and the connect prompt hasn't appeared, try refreshing that tab.`,
       );
     }, CLIENT_HINT_DELAY_MS);
   } catch (err) {

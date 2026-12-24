@@ -4,19 +4,25 @@ import test from 'node:test';
 import { EngineHost } from './host.mjs';
 
 const manifest = readFileSync(new URL('../Cargo.toml', import.meta.url), 'utf8');
-for (const family of ['asterdex', 'grvt', 'hyperliquid', 'lighter', 'orderly', 'polymarket', 'txflow']) {
+for (const family of ['asterdex', 'orderly', 'polymarket', 'txflow']) {
   test(`${family} keeps admission dispatch opt-in until its own activation slice`, () => {
     const closure = manifest.split('\n').find(line => line.startsWith(`${family} = [`));
     assert(closure);
     assert(!closure.includes('"hosted-join-proof"'));
   });
 }
-for (const family of ['backpack', 'paradex']) {
-  test(`${family} links the device admission recipe without lifting its Hosted offering gates`, () => {
+// SDK #3576, #3578 and #3583 activate Lighter, GRVT and Paradex alongside Backpack.
+for (const family of ['backpack', 'grvt', 'lighter', 'paradex']) {
+  test(`${family} carries admission dispatch in its standalone family`, () => {
     const closure = manifest.split('\n').find(line => line.startsWith(`${family} = [`));
     assert(closure.includes('"hosted-join-proof"'));
   });
 }
+
+test('Hyperliquid and spot share the activated device admission dispatch', () => {
+  const closure = manifest.split('\n').find(line => line.startsWith('hyperliquid = ['));
+  assert(closure.includes('"hosted-join-proof"'));
+});
 
 // Transport/capture lifecycle only; native and real WASM tests verify cryptography.
 function rig(signer) {

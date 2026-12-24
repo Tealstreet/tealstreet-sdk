@@ -96,11 +96,17 @@ const ORDER_COMMANDS = new Set([
   'nuke',
   'cancel',
   'leverage',
+  'marginmode',
   'kill',
 ]);
 /** A token parseArgs would drop, or that would make it drop the next one. */
 export function firstDashToken(input: string): string | undefined {
-  return tokenize(input).find((token) => token.length > 1 && token.startsWith('-'));
+  return tokenize(input).find(isDashToken);
+}
+
+/** A flag or negative value: parseArgs takes it, and maybe the next token, as an option. */
+export function isDashToken(token: string): boolean {
+  return token.length > 1 && token.startsWith('-');
 }
 
 const BUMP_SIDE_FLAGS = new Set(['--buys', '-b', '--sells', '-s']);
@@ -115,9 +121,7 @@ export function refusedOrderToken(commandName: string, input: string): string | 
   const tokens = tokenize(input);
   const refused = tokens.find(
     (token, index) =>
-      token.length > 1 &&
-      token.startsWith('-') &&
-      !(commandName === 'bump' && index === tokens.length - 1 && BUMP_SIDE_FLAGS.has(token)),
+      isDashToken(token) && !(commandName === 'bump' && index === tokens.length - 1 && BUMP_SIDE_FLAGS.has(token)),
   );
   return refused === undefined
     ? undefined
@@ -125,9 +129,9 @@ export function refusedOrderToken(commandName: string, input: string): string | 
 }
 
 /**
- * Tokenize input string, respecting quotes
+ * Tokenize input string, respecting quotes. Splits on space and tab only.
  */
-function tokenize(input: string): string[] {
+export function tokenize(input: string): string[] {
   const tokens: string[] = [];
   let current = '';
   let inQuote: string | null = null;

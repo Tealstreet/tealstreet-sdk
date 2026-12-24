@@ -6,6 +6,7 @@ import type {
   EngineCapabilities,
   EngineConstruction,
   EngineEvent,
+  HostObserverDiagnostic,
   EngineHealth,
   EngineHelperCapabilities,
   EngineHost as EngineHostType,
@@ -15,11 +16,9 @@ import type {
 } from '@tealstreet/safe-cex-wasm/host';
 import type { ExchangeErrorKind } from '../../commandOutcome';
 import type { JoinProofResponse } from '../../joinProof.types';
-import type { Store } from '../../store/store.interface';
+import type { CancelTelemetry } from '../../telemetry';
 import type {
   AccountGreeks,
-  ActiveChaser,
-  ActiveTWAP,
   Candle,
   ClosedPnlEntry,
   ExchangeAccount,
@@ -32,12 +31,13 @@ import type {
   HistoricalTradeOptions,
   IncomeHistoryOptions,
   IncomeRecord,
-  Market,
   MarginType,
+  Market,
   NukeResult,
   OHLCVOptions,
   OptionChainQuery,
   OptionChainRow,
+  OptionChainSummary,
   Order,
   OrderBook,
   OrderHistoryOptions,
@@ -65,27 +65,37 @@ import type { ClientOrderIdRule, ClientOrderLookup } from '../clientOrderId';
 import type { LighterAccountTier } from '../lighter/lighter.account-tier';
 import type { ChaseEnd } from './algoControlWatch';
 import type { AsterDEXPublicSetup } from './asterdexSignerSetup';
+import type { PageCandleLease } from './pageCandleSources';
+import type { RustPublicFeedPort } from './publicFeed';
 import type { FailedPrivateReadKind } from './startupDiagnostics';
 
 import { DEFAULT_COMMAND_TIMEOUT_MS, EngineHost, ExchangeError, nativeTransport } from '@tealstreet/safe-cex-wasm/host';
 import { Frame, LOADED_FLAG, TICKER_FIELDS } from '@tealstreet/safe-cex-wasm/wire';
-import { engineEventClassified, isErrorReported, markErrorReported } from '../../commandOutcome';
+import {
+  classifiedError,
+  engineEventClassified,
+  isErrorReported,
+  isPhemexTradingCapacityRefusal,
+  isTransportFailure,
+  markErrorReported,
+} from '../../commandOutcome';
 import { exchangeMetadata, getExchangeMetadata } from '../../exchangeMetadata';
-import { copyHistoryCompleteness } from '../../historyCompleteness';
+import { copyHistoryCompleteness, historyCompletenessOf, withHistoryCompleteness } from '../../historyCompleteness';
 import { mapBitunixPositionHistory } from '../../journal/bitunix.position-adapter';
 import { mapBlofinPositionHistory } from '../../journal/blofin.position-adapter';
 import { aggregateBybitClosedPnl } from '../../journal/bybit.position-adapter';
 import { mapOkxPositionHistory } from '../../journal/okx.position-adapter';
 import { wooOrdersToPositionRecords } from '../../journal/woo.position-adapter';
 import { SECONDARY_READ_KEYS_ENABLED } from '../../secondaryReadKeys';
-import { FrameApplier, FrameApplyError } from '../../store/frameApplier';
-import { DefaultStore } from '../../store/store.base';
+import { FrameApplyError, FrameStore } from '../../store/frameStore';
 import { WorkerFrameRecoveryScopes } from '../../store/workerFrameRecoveryScopes';
+import { cancelTelemetryId } from '../../telemetry';
 import { bybitPublicRateLimitReport } from '../../transport/bybitPublicRateLimitTelemetry';
 import { assertEngineAccountRouting, createEngineTransport, withSecondaryReadKeyPolicy } from '../../transport/engine';
 import { withRequestsLog } from '../../transport/requestsLog';
 import { tunnelProxyFallbackReport } from '../../transport/tunnelProxyFallbackTelemetry';
-import { LogSeverity, OrderSide, OrderType, PositionSide } from '../../types';
+import { LogSeverity, OrderSide, OrderStatus, OrderType, PositionSide } from '../../types';
+import { algoActionLabel } from '../../utils/algoActionLabel';
 import { diagnosticConsole } from '../../utils/diagnosticRedaction';
 import { nativePositionSize } from '../../utils/nativePositionSize';
 import { multiply } from '../../utils/safe-math';
@@ -120,7 +130,10 @@ import {
 } from '../bybit/bybit.types';
 import {
   decodeWorkerOrderIds,
+  bitrueClientOrderIdRule,
   isRegularClientOrderShape,
+  isStandaloneStopClientOrderShape,
+  mintTsClientOrderId,
   patternClientOrderIdRule,
   withReplacementClientOrderId,
 } from '../clientOrderId';
@@ -130,7 +143,7 @@ import { parseLighterApiKeyIndex } from '../lighter/lighter.utils';
 import { BROKER_ID as OKX_BROKER_ID } from '../okx/okx.types';
 import { BROKER_ID as PHEMEX_BROKER_ID } from '../phemex/phemex.types';
 import { txflowClientOrderIdRule } from '../txflow/txflow.client-id';
-import { AlgoControlWatch } from './algoControlWatch';
+import { AlgoControlWatch, tabSeenEnds } from './algoControlWatch';
 import { mapAsterDEXSignerSetup } from './asterdexSignerSetup';
 import { assertBetaAccount, assertBetaVenue, BETA_VENUES, isBetaVenue } from './betaVenues';
 import {
@@ -147,6 +160,12 @@ import { mapHyperliquidSignerSetup } from './hyperliquidSignerSetup';
 import { signHostedHttp, signHostedWsAuth } from './legacySigning';
 import { LocalSignerSetup, readCredentialsValidity, withoutSigningCredentials } from './localSignerSetup';
 import { mapMEXCSignerSetup } from './mexcSignerSetup';
+import {
+  pageCandleSourceKey,
+  pageCandleSourceOptions,
+  PageCandleSourceRecovering,
+  PageCandleSources,
+} from './pageCandleSources';
 import { mapParadexSignerSetup } from './paradexSignerSetup';
 import {
   IN_PROCESS_PUBLIC_FEED_TIMEOUT_MS,
@@ -155,6 +174,7 @@ import {
   rustPublicFeedIdentity,
   serveInProcessPublicData,
 } from './publicFeed';
+import { restartStateScope, restoreRestartState, saveRestartState } from './restartState';
 import { RUST_SOCKET_STALE_MS, RustSocketHandle } from './rustSockets';
 import { failedPrivateReadKind, startupDiagnosticTags } from './startupDiagnostics';
 
@@ -163,9 +183,31 @@ export const RUST_VENUES: ReadonlySet<ExchangeName> = new Set(BETA_VENUES);
 export const isRustVenue = (name: ExchangeName) => isBetaVenue(name);
 export const runsOnRustEngine = (name: ExchangeName, _options?: Partial<ExchangeOptions>) => isBetaVenue(name);
 
-const okxClientOrderIdRule = patternClientOrderIdRule('OKX', /^[A-Za-z0-9]{1,32}$/, {
-  mint: () => `${OKX_BROKER_ID}${uuid()}`.slice(0, 32),
-});
+const isStopOrTakeProfit = (type: OrderType) => type === OrderType.StopLoss || type === OrderType.TakeProfit;
+/**
+ * OKX and BloFin merge a whole-position SL and TP into one order that keeps one ID, and refuse that
+ * merge when either leg carries a caller ID. Every manual stop asks for a mint, so a whole-position
+ * stop takes no caller ID there and merges as before; sized stops carry one (TEAL-550).
+ */
+const isUnmergedStopClientOrderShape = (opts: PlaceOrderOpts): boolean =>
+  isStandaloneStopClientOrderShape(opts) && !(isStopOrTakeProfit(opts.type) && opts.amount === 0);
+/** OKX takes `tag` as up to 16 alphanumerics; a broker code outside that is never sent. */
+export const isValidOkxBrokerCode = (id: unknown): id is string =>
+  typeof id === 'string' && /^[A-Za-z0-9]{1,16}$/.test(id);
+const okxClientOrderIdRuleFor = (brokerCode: string) =>
+  patternClientOrderIdRule('OKX', /^[A-Za-z0-9]{1,32}$/, {
+    // A stop's ID must not look like the engine's own broker-prefixed ones, which it may merge
+    // into another full leg; `tag` still carries attribution. `LK` at 27 marks bracket links,
+    // which the engine refuses as a caller ID, so no mint may carry it.
+    mint: (opts) =>
+      (isStopOrTakeProfit(opts.type) ? mintTsClientOrderId(32) : `${brokerCode}${uuid()}`.slice(0, 32)).replace(
+        /^(.{27})LK/,
+        '$1xK',
+      ),
+    // TEAL-550: a sized standalone stop's ID goes out as its `algoClOrdId`.
+    isHonorableShape: isUnmergedStopClientOrderShape,
+  });
+const okxClientOrderIdRule = okxClientOrderIdRuleFor(OKX_BROKER_ID);
 const bybitClientOrderIdRule = patternClientOrderIdRule('Bybit', /^[A-Za-z0-9_-]{1,36}$/);
 const LIGHTER_TIER_SYNC_MS = 15_000;
 /** Past a hold's `liftAfterMs`, so the source's read goes out after the write it must cover. */
@@ -176,13 +218,23 @@ const UNSYNCED_FENCE_GRACE_MS = 30_000;
 const BALANCE_INFO_SYNC_MS = 2_000;
 // ApeX and KuCoin Spot retain their existing getAccount command aliases below.
 const orderlyClientOrderIdRule = patternClientOrderIdRule('Orderly', /^(?!-)[\x00-\x09\x0b\x0c\x0e-\x7f]{1,36}$/);
-const bitgetClientOrderIdRule = patternClientOrderIdRule('Bitget', /^[.A-Z:/a-z0-9_-]{1,32}$/);
+const bitgetClientOrderIdRule = patternClientOrderIdRule('Bitget', /^[.A-Z:/a-z0-9_-]{1,32}$/, {
+  mint: () => mintTsClientOrderId(32),
+  isHonorableShape: isStandaloneStopClientOrderShape,
+});
+// Coinbase stores no reduce-only flag, so the engine reads it back from this prefix (TEAL-955).
+// The engine refuses a caller ID on a close and mints its own.
 const coinbaseClientOrderIdRule = patternClientOrderIdRule('Coinbase', /^\S{1,128}$/u, {
+  mint: (opts) => `${opts.reduceOnly ? 'tealstreet-ro-' : 'tealstreet-'}${uuid()}`,
+  isHonorableShape: (opts) => isRegularClientOrderShape(opts) && opts.close !== true,
+});
+const coinbaseSpotClientOrderIdRule = patternClientOrderIdRule('Coinbase', /^\S{1,128}$/u, {
   mint: () => `tealstreet-${uuid()}`,
+  isHonorableShape: (opts) => isRegularClientOrderShape(opts) && opts.close !== true,
 });
 const clientOrderIdRules: Partial<Record<ExchangeName, ClientOrderIdRule>> = {
   coinbase: coinbaseClientOrderIdRule,
-  coinbasespot: coinbaseClientOrderIdRule,
+  coinbasespot: coinbaseSpotClientOrderIdRule,
   phemex: patternClientOrderIdRule('Phemex', /^.{1,40}$/, { mint: () => `${PHEMEX_BROKER_ID}_${uuid()}` }),
   apexomni: patternClientOrderIdRule('ApeX Omni', /^\S+$/),
   binance: patternClientOrderIdRule('Binance', /^[.A-Z:/a-z0-9_-]{1,36}$/, { mint: () => `x-s3vFFRQp${uuid()}` }),
@@ -217,7 +269,11 @@ const clientOrderIdRules: Partial<Record<ExchangeName, ClientOrderIdRule>> = {
   }),
   txflow: txflowClientOrderIdRule,
   blofin: patternClientOrderIdRule('BloFin', /^[A-Za-z0-9]{1,32}$/, {
-    mint: () => `${BLOFIN_BROKER_ID}${uuid()}`.slice(0, 32),
+    // As on OKX, a stop's ID stays distinct from the engine's mints; `brokerId` carries attribution.
+    mint: (opts) =>
+      isStopOrTakeProfit(opts.type) ? mintTsClientOrderId(32) : `${BLOFIN_BROKER_ID}${uuid()}`.slice(0, 32),
+    // TEAL-550: a sized standalone stop's ID goes out as its TP/SL `clientOrderId`.
+    isHonorableShape: isUnmergedStopClientOrderShape,
   }),
   bingx: {
     label: 'BingX',
@@ -227,7 +283,7 @@ const clientOrderIdRules: Partial<Record<ExchangeName, ClientOrderIdRule>> = {
     isValid: (id) => id.length >= 1 && id.length <= 40 && id === id.toLowerCase(),
   },
   bitunix: patternClientOrderIdRule('Bitunix', /^\S+$/),
-  bitrue: patternClientOrderIdRule('Bitrue', /^.{1,31}$/),
+  bitrue: bitrueClientOrderIdRule,
   grvt: {
     label: 'GRVT',
     requirement: 'be a canonical decimal integer between 1 and 9223372036854775807',
@@ -315,7 +371,7 @@ const synchronizedEngineTransport = (noteClockJump: (now: number, utc: number) =
       const wall = Date.now();
       const now = origin + (monotonic - started);
       if (Number.isFinite(monotonic) && Number.isFinite(wall)) {
-        const divergence = (wall - sampledWall) - (monotonic - sampledMonotonic);
+        const divergence = wall - sampledWall - (monotonic - sampledMonotonic);
         if (Math.abs(divergence) > 1_000) {
           noteClockJump(now, virtualClock.getCurrentTimeMs());
           // A wall step leaves virtualClock's cached server offset stale.
@@ -352,7 +408,7 @@ const NUKE_FLAT_ROUNDS = 3;
 const NUKE_FLAT_SETTLE_MS = 2_000;
 /** The least wait after a close round before the read that can prove flat. */
 const NUKE_READ_SETTLE_MS = 500;
-const NUKE_NOT_CONFIRMED = 'Nuke could not confirm the account is flat';
+const NUKE_NOT_CONFIRMED = 'Nuke couldn’t confirm all positions were closed';
 const describeOpen = (positions: Pick<Position, 'symbol' | 'side' | 'contracts'>[]) =>
   positions.map((p) => `${p.symbol} ${p.side} ${p.contracts}`).join(', ');
 type FreshPositionsRead = {
@@ -375,9 +431,10 @@ const isFreshPositionsRead = (body: unknown): body is FreshPositionsRead => {
     )
   );
 };
-const NUKE_ORDERS_MAY_REMAIN = 'Orders, including triggers and TP/SL, may remain on this venue: check open orders';
+const NUKE_ORDERS_MAY_REMAIN =
+  'Not all orders were confirmed cancelled, including triggers and TP/SL. Check your open orders.';
 const NUKE_UNSEEN_ORDERS =
-  'Orders placed in the last few seconds may not be cancelled on this venue: check open orders';
+  'Cancellation doesn’t cover every newly placed order on this exchange. Check your open orders.';
 /** The one rule for when a nuke warns that unseen orders may rest. */
 const unseenOrdersWarning = (capabilities: EngineCapabilities): string | undefined =>
   capabilities.symbolCancelMissesUnseen && !capabilities.nukeAccountCancel ? NUKE_UNSEEN_ORDERS : undefined;
@@ -393,7 +450,31 @@ const withWarning = (error: unknown, warning: string | undefined): unknown => {
 };
 /** A stop's own result, plus the placements the stopping engine attempted. */
 type AlgoStopWithPlacements = NukeResult & { placedSymbols?: string[] };
+/**
+ * How far, each side of a Bybit journal window, the order axis is searched for a closing
+ * order the window's own read did not return (TEALSTREET-NEXT-EK8). A resting TP/SL or
+ * limit close is created long before the close it causes, and later fills move it past the
+ * window; V5 documents neither which time its range filters on, so the search reaches both
+ * ways, widening only while an order is still unjoined. 7 days is V5's widest single range.
+ */
+const BYBIT_LEG_SEARCH_SPANS_MS = [60 * 60_000, 24 * 60 * 60_000, 7 * 24 * 60 * 60_000] as const;
+/**
+ * A window's search that came up empty, with every read complete, is not repeated on its
+ * retries for a day: an order older than seven days never turns up. It expires because an
+ * order still resting when searched is absent from history until it ends. Oldest evicted first.
+ */
+const BYBIT_EMPTY_LEG_SEARCH_TTL_MS = 24 * 60 * 60_000;
+const BYBIT_EMPTY_LEG_SEARCHES_KEPT = 256;
 const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+const invalidCandleWindow = ({ from, to, limit }: OHLCVOptions, skipNonFinite: boolean): boolean => {
+  if ([from, to, limit].some((value) => value !== undefined && !Number.isFinite(value))) return skipNonFinite;
+  return (
+    [from, to].some((value) => value !== undefined && (value < 0 || value > 8_640_000_000_000_000)) ||
+    (limit !== undefined && limit < 0) ||
+    // Venues read a zero bound as unset (createExchangeCandleFetcher fills a missing `to` with 0).
+    (from !== undefined && to !== undefined && from !== 0 && to !== 0 && from > to)
+  );
+};
 const NATIVE_ACCOUNT_READS = ['fetchOrders', 'fetchPositions', 'fetchBalance', 'fetchPositionMode'] as const;
 /**
  * Engine methods a main-thread worker mirror cannot answer and does not forward:
@@ -419,6 +500,12 @@ const notReadOnPublicData = (what: string): ExchangeError => {
   const message = `${what} was not read: this account is on public data`;
   return new ExchangeError(message, { message, kind: 'unsupported', outcome: 'notSent' });
 };
+
+/** One chain view's option window, its on-screen rows plus a margin of strikes (TEAL-429). */
+export const OPTION_VIEW_WINDOW = 1024;
+
+const sameSymbols = (a: readonly string[] | undefined, b: readonly string[]) =>
+  a !== undefined && a.length === b.length && a.every((symbol, index) => symbol === b[index]);
 
 /** Rust-only engine methods (not on BaseExchange) a mirror forwards whole. */
 const RUST_FORWARDED_METHODS = ['fetchStpMode', 'changeStpMode', 'fetchOrderBook', 'readPositions'] as const;
@@ -446,26 +533,78 @@ const FRAME_FED_WRITES: ReadonlySet<string> = new Set([
 
 /**
  * The hosted server answers `fetchOrders`/`fetchPositions` with its engine's
- * snapshot frame, so the rows come from the same FrameApplier as the worker's,
+ * snapshot frame, so the rows come from the same FrameStore as the worker's,
  * native-unit extras and NaN handling included. A worker's rows pass through.
  */
 const rowsFromAccountFrame = (method: string, result: unknown, symbols: unknown): unknown => {
   const frame = (result as { accountFrame?: unknown } | null | undefined)?.accountFrame;
   if ((method !== 'fetchOrders' && method !== 'fetchPositions') || typeof frame !== 'string') return result;
   const bytes = Uint8Array.from(atob(frame), (char) => char.charCodeAt(0));
-  const store = new DefaultStore();
-  new FrameApplier(store).apply(new Frame(bytes.buffer));
+  const store = new FrameStore();
+  store.apply(new Frame(bytes.buffer));
   const rows: ReadonlyArray<{ symbol: string }> = method === 'fetchOrders' ? store.orders : store.positions;
   return Array.isArray(symbols) ? rows.filter((row) => symbols.includes(row.symbol)) : rows;
 };
-type NativeAccountRead = (typeof NATIVE_ACCOUNT_READS)[number];
 const MULTI_COMMAND_WAIT_FACTOR = 5;
 /** Engine ops safe to delay until the engine exists; anything unlisted is treated as a write. */
 const COLD_START_READS = /^(fetch|find|refresh)/;
+/**
+ * Reads whose transport failure is reported with a `transient_read_op` tag, for the host
+ * sink to demote (EGZ). A closed list: any other op, or a refusal with no op, is untagged.
+ */
+const TRANSIENT_READ_OPS: ReadonlySet<string> = new Set([
+  'fetchCandles',
+  'fetchFills',
+  'fetchOrderHistory',
+  'fetchIncome',
+  'fetchClosedPositions',
+  'fetchClosedPnl',
+  'fetchBalanceInfo',
+  'fetchAccountGreeks',
+  'fetchOptionChain',
+  'fetchOptionChains',
+  'refreshMarkets',
+]);
 /** How long a write may queue for startup; it must not outlive its caller's wait. */
+// Same text as the native V1_ROUTE_RETIRED refusal: Aster serves no V1 order routes.
+const ASTER_V1_RETIRED =
+  'Aster no longer serves V1 API key order routes: create an Aster V3 API wallet key and update this account';
 const STARTUP_WRITE_WAIT_MS = 30_000;
 /** How long a worker read may wait while the account loads, matching the write refusal. */
 const STARTUP_READ_WAIT_MS = 30_000;
+/** Static texts: web Sentry grouping keys on them, one issue per venue (TEALSTREET-NEXT-EGH). */
+export const PAGE_MARKETS_LOADING = 'Not sent: market details are still loading. Try again in a moment.';
+/**
+ * How long a page cancel or amend waits for the page engine to take its source's orders
+ * before sending anyway, for the engine to answer (TEAL-290).
+ */
+export const PAGE_ORDERS_WAIT_MS = 10_000;
+/** Static text, like PAGE_MARKETS_LOADING: an amend the page orders wait could not clear. */
+export const PAGE_ORDERS_LOADING =
+  "Not sent: open orders are still loading, so the order wasn't changed. Try again in a moment.";
+/**
+ * Page writes that find their target in the page engine's orders. A symbol cancel names
+ * no order, and a nuke sends one per symbol, so it never waits.
+ */
+/** Refused until orders are re-read; nothing was sent, and the placement's caller reports or repeats it. */
+const isOrderFenced = (error: unknown): boolean =>
+  (error as { causeCode?: unknown } | null | undefined)?.causeCode === 'ORDER_FENCED';
+const PAGE_ORDER_WRITES: ReadonlySet<string> = new Set(['updateOrder', 'cancelOrders']);
+/** Engine ops that can change a page engine's restart state (BingX bracket links, TEAL-501). */
+const RESTART_STATE_OPS: ReadonlySet<string> = new Set([
+  'placeOrders',
+  'amendOrder',
+  'amendOrderWithSymbol',
+  'cancelOrders',
+  'cancelOrdersWithSymbols',
+  'cancelSymbolOrders',
+  'cancelAccountOrders',
+  'cancelVisibleOrder',
+]);
+export const PAGE_MARKETS_MISSING =
+  "Market details did not load, so orders can't be sent. Reconnect the account to try again.";
+/** After a write is refused for them, how long page markets may still arrive before that is an error. */
+const PAGE_MARKETS_GIVE_UP_MS = 120_000;
 const WORKER_CAPABILITY_RETRY_MS = 30_000;
 const WORKER_BRIDGE_WAIT_MS = 30_000;
 const WORKER_BRIDGE_POLL_MS = 25;
@@ -473,10 +612,25 @@ const WORKER_BRIDGE_POLL_MS = 25;
 const PAGE_CANDLE_MARKETS_WAIT_MS = 10_000;
 /** A source still without markets this long after construction is stuck, not slow: rebuild it. */
 const PAGE_CANDLE_MARKETS_STUCK_MS = 60_000;
-const PAGE_CANDLE_COMMAND_TIMEOUT_MS = 20_000;
-/** Rebuilding a broken page candle source backs off from 2 s, doubling to a minute. */
-const PAGE_CANDLE_REBUILD_MIN_MS = 2_000;
-const PAGE_CANDLE_REBUILD_MAX_MS = 60_000;
+/**
+ * Outlasts the engine's 20 s candle request budget, which starts at issuance: an equal wait always
+ * fired first and replaced the engine's timeout, naming the request stage, with a bare one (ED8).
+ */
+const PAGE_CANDLE_COMMAND_TIMEOUT_MS = 25_000;
+/**
+ * Consecutive candle read timeouts after which a source with markets is wedged, not slow: one is a
+ * slow venue; a run of them kept one shared source failing every read for hours (ECB/ED8).
+ */
+const PAGE_CANDLE_WEDGED_TIMEOUTS = 2;
+/**
+ * The host's closed title for a read the shared Hyperliquid `/info` budget refused before sending
+ * (`managed-http.mjs`). The source answered: a rebuild only adds discovery weight to that budget (EKR).
+ */
+const INFO_ADMISSION_REFUSAL = 'HTTP admission deadline expired';
+/** One page candle source per realm and venue configuration, shared by every mirror (AGT-299). */
+const pageCandleSources = new PageCandleSources<RustEngineExchange>();
+/** Disposes the realm's shared page candle sources at once, including lingering ones. */
+export const disposePageCandleSources = (): void => pageCandleSources.dispose();
 const LOADED_SECTIONS = [
   [LOADED_FLAG.MARKETS, 'markets'],
   [LOADED_FLAG.TICKERS, 'tickers'],
@@ -496,6 +650,15 @@ const sourceFrameHasOrders = (buffer: ArrayBuffer): boolean => {
   }
 };
 
+/** For a frame the page engine missed: one too malformed to read may have carried orders. */
+const sourceFrameMayHaveOrders = (buffer: ArrayBuffer): boolean => {
+  try {
+    return Boolean(new Frame(buffer).orders());
+  } catch {
+    return true;
+  }
+};
+
 /** Frames whose clock samples estimate the data source's offset, and the change worth resetting it for. */
 const SOURCE_CLOCK_SAMPLES = 20;
 const SOURCE_CLOCK_STEP_MS = 25;
@@ -504,10 +667,12 @@ const SOURCE_CLOCK_STEP_MS = 25;
 const NUKE_ALGO_STOP_MS = 10_000;
 /** Past the engine's bound, a host that stopped advancing no longer holds the nuke. */
 const NUKE_ALGO_STOP_GRACE_MS = 1_000;
+// A host that failed before consuming its signer setup is rebuilt on a later call, after this backoff.
+const HOST_RETRY_BASE_MS = 1_000;
+const HOST_RETRY_MAX_MS = 30_000;
 /** Algo ops held while the engine host starts; past this they are refused. */
 const MAX_QUEUED_ALGO_OPS = 100;
 
-type AlgoRows = { activeChasers: ActiveChaser[]; activeTWAPs: ActiveTWAP[] };
 type WorkerAdmission = ((method: string, args: unknown[]) => void) | undefined;
 
 /** Store sections flush at the worker's store cadence. */
@@ -517,7 +682,7 @@ const SOCKET_HEALTH_SYNC_MS = 5_000;
 /**
  * An exchange account run by the Rust engine. Venue I/O, parsing and state
  * live in wasm; each flush frame updates this exchange's store through
- * `FrameApplier`, so the worker shell (chasers, TWAP, CLI, post-processors)
+ * `FrameStore`, so the worker shell (chasers, TWAP, CLI, post-processors)
  * reads the same store it always has. Trading methods are engine commands.
  */
 const VALIDATE_ACCOUNT_TIMEOUT_MS = 45_000;
@@ -532,17 +697,28 @@ export class RustEngineExchange extends BaseExchange {
     this.workerOwnerSource = source;
   };
 
-  protected readonly clientOrderIdRule = clientOrderIdRules[this.name];
+  // A per-account OKX sub-broker code prefixes minted IDs as the engine's `tag` does.
+  protected readonly clientOrderIdRule =
+    clientOrderIdRules[this.name] === okxClientOrderIdRule && isValidOkxBrokerCode(this.options.extra?.okxBrokerId)
+      ? okxClientOrderIdRuleFor(this.options.extra.okxBrokerId)
+      : clientOrderIdRules[this.name];
   private readonly defaultHistoricalPositions = (this as BaseExchange).fetchHistoricalPositions;
   private host?: EngineHostType;
   private readReconnectDiagnostics?: ReturnType<typeof createEngineTransport>['reconnectDiagnostics'];
   private engineNow = (): number => virtualClock.getCurrentTimeMs();
   private utcNow = (): number => virtualClock.getCurrentTimeMs();
   private engineFailure?: Error;
+  private acceptingNewOrders = true;
   private publicFeedDisabled = false;
   /** Why a start that never finishes has not: a venue answer is not a slow connection. */
   lastReadFailure?: string;
   lastFailedPrivateReadKind?: FailedPrivateReadKind;
+  private detectedBitgetAccountMode?: 'classic' | 'uta';
+
+  get bitgetAccountMode() {
+    return this.detectedBitgetAccountMode;
+  }
+
   private nativeStartupTags: Record<string, string> = {};
   private nativeStartupSampleAt?: number;
   private httpStartupDiagnostics?: () => Record<string, string>;
@@ -581,14 +757,19 @@ export class RustEngineExchange extends BaseExchange {
     this.publicFeedDisabled = true;
   }
   private sharedPublicFeed?: RustPublicFeedClient;
-  private signingHost = (): Pick<EngineHostType,
+  /** Each chain view's option window, by view (TEAL-429). */
+  private readonly optionViews = new Map<string, readonly string[]>();
+  /** The held and working options last named to the shared public feed. */
+  private sharedHeldOptions: readonly string[] = [];
+  private stopSharedHeldOptions?: () => void;
+  private signingHost = (): Pick<
+    EngineHostType,
     'hostedSigning' | 'hostedJoinProof' | 'hostedWalletSigning' | 'hostedSigningClock' | 'coinbaseSigningMetadata'
   > & { assertCurrent(): void } => {
     const host = this.host;
     if (!host) throw this.pageWriterUnavailable('signing');
     const assertCurrent = () => {
-      if (this.isDelegatedMirror || this.isDisposed || this.host !== host)
-        throw this.pageWriterUnavailable('signing');
+      if (this.isDelegatedMirror || this.isDisposed || this.host !== host) throw this.pageWriterUnavailable('signing');
     };
     return {
       assertCurrent,
@@ -604,9 +785,18 @@ export class RustEngineExchange extends BaseExchange {
         assertCurrent();
         return result;
       },
-      hostedWalletSigning: (input) => { assertCurrent(); return host.hostedWalletSigning(input); },
-      hostedSigningClock: () => { assertCurrent(); return host.hostedSigningClock(); },
-      coinbaseSigningMetadata: () => { assertCurrent(); return host.coinbaseSigningMetadata(); },
+      hostedWalletSigning: (input) => {
+        assertCurrent();
+        return host.hostedWalletSigning(input);
+      },
+      hostedSigningClock: () => {
+        assertCurrent();
+        return host.hostedSigningClock();
+      },
+      coinbaseSigningMetadata: () => {
+        assertCurrent();
+        return host.coinbaseSigningMetadata();
+      },
     };
   };
   signJoinProof = async (requestJson: string): Promise<JoinProofResponse> => {
@@ -641,10 +831,10 @@ export class RustEngineExchange extends BaseExchange {
         host.assertCurrent();
         return result;
       } catch {
-        return { id: request.id, error: 'Hosted HTTP signing failed' };
+        return { id: request.id, error: 'This request couldn’t be signed' };
       }
     }
-    return { id: request.id, error: 'Hosted HTTP signing is unsupported in this build' };
+    return { id: request.id, error: 'This version doesn’t support signing requests on the server' };
   };
 
   override signWsAuth = async (request: RemoteSignerRequest): Promise<RemoteSignerResponse> => {
@@ -657,15 +847,15 @@ export class RustEngineExchange extends BaseExchange {
         host.assertCurrent();
         return result;
       } catch {
-        return { id: request.id, error: 'Hosted WS auth signing failed' };
+        return { id: request.id, error: 'The account connection couldn’t be signed in' };
       }
     }
-    return { id: request.id, error: 'Hosted WS auth signing is unsupported in this build' };
+    return { id: request.id, error: 'This version doesn’t support signing in to the account on the server' };
   };
   private stopInProcessFeed?: () => void;
   private requestSharedSnapshot = false;
   private sharedNativeSymbols = new Set<string>();
-  private sharedValidatedMarkets?: Store['markets'];
+  private sharedValidatedMarkets?: FrameStore['markets'];
   private sharedPublicReady = false;
   private nativeLoaded = 0;
   /** A mirror's credential-free source for chart history; its reads are bounded. */
@@ -673,16 +863,27 @@ export class RustEngineExchange extends BaseExchange {
   private readonly commandTimeoutMs: number;
   private readonly bridgeConstruction: EngineBridgeConstruction;
   private publicDemandReady = false;
-  private readonly publicFeedObservers = new Set<{ updated(catalogChanged: boolean): void; closed(): void }>();
+  private readonly publicFeedObservers = new Set<{
+    updated(catalogChanged: boolean): void;
+    diagnostics?(frame: Frame): void;
+    closed(): void;
+  }>();
 
   /** Public providers observe applied native ticker frames, without replacing onFrame. */
-  observePublicFeed(observer: { updated(catalogChanged: boolean): void; closed(): void }): () => void {
+  observePublicFeed(observer: {
+    updated(catalogChanged: boolean): void;
+    diagnostics?(frame: Frame): void;
+    closed(): void;
+  }): () => void {
     this.publicFeedObservers.add(observer);
     return () => {
       this.publicFeedObservers.delete(observer);
     };
   }
   private hostInitialization?: Promise<void>;
+  /** Set while createHost awaits the engine module and the clock, before any signer setup is consumed. */
+  private hostLoading = false;
+  private hostRetry?: { attempts: number; notBefore: number; error: unknown };
   private startup?: Promise<void>;
   private stopTimeSync?: () => void;
   private startupState: 'idle' | 'pending' | 'ready' | 'failed' = 'idle';
@@ -692,7 +893,7 @@ export class RustEngineExchange extends BaseExchange {
   private flushTimers: Array<ReturnType<typeof setInterval>> = [];
   private socketHealthTimer?: ReturnType<typeof setTimeout>;
   private socketHealthClock?: () => number;
-  private readonly applier: FrameApplier;
+  private privateSocketInitialized = false;
   private readonly bookListeners = new Map<string, Map<number, (book: OrderBook) => void>>();
   private nextBookListenerId = 0;
   private readonly candleListeners = new Map<string, Set<(candle: Candle) => void>>();
@@ -725,15 +926,30 @@ export class RustEngineExchange extends BaseExchange {
    */
   readonly frameFedReady: Promise<boolean>;
   private frameFed = false;
+  private pageMarketsLoaded = false;
+  /** Whether the page engine holds its source's orders, once its own frames have said. */
+  private pageOrdersLoaded?: boolean;
+  /** When a write was first refused for missing page markets; cleared once they arrive. */
+  private pageMarketsLateSince?: number;
   private frameFedSettled = false;
   private pageWriteSupported?: boolean;
   private frameFedEngine = false;
+  /** This page engine's account scope for restart state; undefined keeps none. */
+  private restartScope?: string;
+  private restartStateSaved?: string;
   private sourceBaseline = false;
+  /** The page write engine's own baseline: it takes frames the UI rejected for display (TEAL-290). */
+  private pageBaseline = false;
+  /** The page engine skipped a source frame carrying orders: they are stale until a snapshot. */
+  private pageOrdersStale = false;
+  private pageBulkCancels = 0;
+  private visibleCancelRunning = false;
+  private visibleCancels = new Map<string, { order: Order; assertCurrent: () => void }>();
   /** Recent (source write time - arrival) samples, and the offset last handed to the engine. */
   private sourceClockSamples: number[] = [];
   private sourceClockOffset?: number;
   get isFrameFed(): boolean {
-    return this.frameFed;
+    return this.isWorkerMirror;
   }
   private stopPollingConfig?: () => void;
   private pollingPolicy?: { scale: number | null; ceiling?: number; promise?: Promise<void> };
@@ -798,11 +1014,13 @@ export class RustEngineExchange extends BaseExchange {
 
   override get capabilities() {
     const answers = super.capabilities;
-    if (!this.capabilityRecord?.options) {
+    // An engine without the option record (one that predates it) answers no option read.
+    const options = this.capabilityRecord?.optionCapabilities;
+    if (!options?.chain) {
       answers.optionChain = false;
-      answers.optionExpiries = false;
-      answers.accountGreeks = false;
+      answers.optionChains = false;
     }
+    if (options?.accountGreeks !== 'venue') answers.accountGreeks = false;
     return { ...this.capabilityRecord, ...answers };
   }
 
@@ -894,7 +1112,7 @@ export class RustEngineExchange extends BaseExchange {
       this.changeAccountTier = async (tier: LighterAccountTier) => {
         const change = async () => {
           await this.command<null>({ op: 'setAccountTier', tier });
-          this.writeLighterTier(tier);
+          this.host?.flush();
         };
         if (this.routesToWorker && !this.frameFed) {
           if (this.isWorkerMirror) return this.withPageWriter('changeAccountTier', [tier], change);
@@ -925,7 +1143,7 @@ export class RustEngineExchange extends BaseExchange {
     return quantities;
   };
 
-  constructor(exchangeName: ExchangeName, options: ExchangeOptions, store: Store) {
+  constructor(exchangeName: ExchangeName, options: ExchangeOptions, store: FrameStore) {
     assertBetaVenue(exchangeName);
     options = snapshotDelegatedSigningOptions(exchangeName, options);
     assertBetaAccount(exchangeName, options);
@@ -1003,8 +1221,10 @@ export class RustEngineExchange extends BaseExchange {
     const signerSetup =
       bridgeConstruction.dispatchSigning && !setupError
         ? delegated
-          ? new DelegatedSignerSetup(exchangeName,
-              deriveSignerSetupMapping(exchangeName) === 'mexc' ? mapMEXCSignerSetup(options) : options)
+          ? new DelegatedSignerSetup(
+              exchangeName,
+              deriveSignerSetupMapping(exchangeName) === 'mexc' ? mapMEXCSignerSetup(options) : options,
+            )
           : aster
             ? new LocalSignerSetup(
                 aster.setupOptions,
@@ -1049,7 +1269,9 @@ export class RustEngineExchange extends BaseExchange {
     options = withoutDelegatedSigningSnapshot(options);
     if (signerSetup || setupError)
       options = delegated ? withoutDelegatedSigning(options) : withoutSigningCredentials(options);
-    if (agentWallet && (signerSetup || setupError)) options = { ...options, key: agentAccount };
+    // A declared public `key` (an address the engine reads) stays; only `secret` signs.
+    const keepsKey = agentWallet || bridgeConstruction.publicKey === true;
+    if (keepsKey && (signerSetup || setupError)) options = { ...options, key: agentAccount };
     const commandTimeoutMs = options.extra?.rustCommandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
     if (!Number.isSafeInteger(commandTimeoutMs) || commandTimeoutMs <= 0 || commandTimeoutMs > 2_147_482_647) {
       signerSetup?.dispose();
@@ -1079,7 +1301,6 @@ export class RustEngineExchange extends BaseExchange {
     if (!this.isPublicDataOnly) this.privateWebsocket = socket('private');
     this.isSpot = bridgeConstruction.spot;
     this.isDemo = bridgeConstruction.demo;
-    this.applier = new FrameApplier(store);
     this.helperCapabilities = bridgeConstruction.helpers ?? {};
     if (this.helperCapabilities.resolveLeverageContext === true)
       this.resolveLeverageContext = this.resolvePhemexLeverageContext;
@@ -1088,7 +1309,11 @@ export class RustEngineExchange extends BaseExchange {
     this.forwardToWorker();
     if (this.isWorkerMirror) this.watchAlgoControls();
     if (this.isWorkerMirror) this.refuseOnMirror();
-    this.frameFedReady = this.isWorkerMirror && !this.isPublicDataOnly ? this.startFrameFed() : Promise.resolve(false);
+    this.frameFedReady = this.isWorkerMirror
+      ? this.isPublicDataOnly
+        ? Promise.resolve(true)
+        : this.startFrameFed().catch(() => false)
+      : Promise.resolve(false);
     const frameFedSettled = () => {
       this.frameFedSettled = true;
     };
@@ -1109,7 +1334,22 @@ export class RustEngineExchange extends BaseExchange {
     this.stopWorkerCapabilitySync = this.store.subscribe(this.syncWorkerCapabilities);
   }
 
+  override reconnect = () => {
+    if (!this.isDisposed && classifiedError(this.startupFailure)?.causeCode === 'UNSUPPORTED_VENUE_ROUTE') {
+      this.startupFailure = undefined;
+      if (this.startupState !== 'ready') void this.trackStartup(this.completeStartup()).catch(() => undefined);
+    }
+    this.host?.reconnectRouteReads();
+    this.getAllSockets().forEach((socket) => socket?.reconnect());
+  };
+
   private algoControlWatch?: AlgoControlWatch;
+  private seenEndsAccount?: string;
+
+  /** Names the account (its hosted `accountName`) whose chase ends this tab remembers across reloads. */
+  rememberSeenEndsFor(account: string) {
+    this.seenEndsAccount = account;
+  }
 
   /** The page clicks algo ops; only their account rows say they landed. */
   private watchAlgoControls() {
@@ -1118,9 +1358,10 @@ export class RustEngineExchange extends BaseExchange {
       subscribe: (listener) => this.store.subscribe(listener),
       resend: (op, data) => this.emitter.emit(op, data),
       tell: (message) => this.emitter.emit('error', message, { forceToast: true }),
+      seen: tabSeenEnds(this.name, () => this.seenEndsAccount),
     });
     this.algoControlWatch = watch;
-    for (const op of ALGO_CONTROL_OPS) this.on(op, (data: unknown) => watch.observe(op, data));
+    for (const op of ALGO_CONTROL_OPS) this.on(op, (data: unknown, claim?: unknown) => watch.observe(op, data, claim));
     this.on('chaser:complete', (event?: ChaseEnd) => {
       if (event) watch.chaseCompleted(event);
     });
@@ -1195,10 +1436,66 @@ export class RustEngineExchange extends BaseExchange {
       derivePublicMode(this.name, this.options, this.constructionRecord?.asterdexApiVersion).canSign
     );
   }
-  private updateTickerSymbols = () => {
-    this.sharedPublicFeed?.send({ op: 'tickerSymbols', symbols: this.getActiveTickerSymbols() });
-    this.subscriptionCommand({ op: 'setTickerSymbols', symbols: this.getActiveTickerSymbols() });
+  /**
+   * Streams the option rows one chain view shows (TEAL-429); an empty list closes the
+   * view. Views count apart, so closing one never stops another's rows. A window keeps
+   * its first {@link OPTION_VIEW_WINDOW} symbols. Held and working options stream
+   * without a view; the rest of a chain is `fetchOptionChain`, never streamed.
+   */
+  setOptionInterest = (viewId: string, symbols: readonly string[]) => {
+    const window = [...new Set(symbols.filter((symbol) => typeof symbol === 'string' && symbol.trim()))].slice(
+      0,
+      OPTION_VIEW_WINDOW,
+    );
+    if (window.length ? sameSymbols(this.optionViews.get(viewId), window) : !this.optionViews.has(viewId)) return;
+    if (window.length) this.optionViews.set(viewId, window);
+    else this.optionViews.delete(viewId);
+    this.updateTickerSymbols();
   };
+
+  /** Every open chain view's window, so a recovering worker can register them again. */
+  getOptionInterest = (): Array<[viewId: string, symbols: readonly string[]]> => [...this.optionViews];
+
+  /** The active ticker symbols plus every view's option window; empty still means every ticker. */
+  private tickerInterest(): string[] {
+    const symbols = new Set(this.getActiveTickerSymbols());
+    for (const window of this.optionViews.values()) for (const symbol of window) symbols.add(symbol);
+    return [...symbols];
+  }
+
+  /** Options with a position or a live order: an account on the shared feed names them itself. */
+  private heldOptions(): string[] {
+    const markets = this.store.marketsBySymbol;
+    const held = new Set<string>();
+    for (const position of this.store.positions)
+      if (position.contracts !== 0 && markets[position.symbol]?.option) held.add(position.symbol);
+    for (const order of this.store.orders)
+      if (order.status !== OrderStatus.Closed && order.status !== OrderStatus.Canceled && markets[order.symbol]?.option)
+        held.add(order.symbol);
+    return [...held].sort();
+  }
+
+  private updateTickerSymbols = () => {
+    const symbols = this.tickerInterest();
+    this.sharedPublicFeed?.send({
+      op: 'tickerSymbols',
+      symbols: [...new Set([...symbols, ...this.sharedHeldOptions])],
+    });
+    this.subscriptionCommand({ op: 'setTickerSymbols', symbols });
+  };
+
+  /** The shared feed's engine holds no positions, so this account names its own held options. */
+  private watchSharedHeldOptions() {
+    if (!this.sharedPublicFeed || !this.options.enableOptionMarkets || this.stopSharedHeldOptions) return;
+    const sync = () => {
+      const held = this.heldOptions();
+      if (sameSymbols(this.sharedHeldOptions, held)) return;
+      this.sharedHeldOptions = held;
+      this.updateTickerSymbols();
+    };
+    this.stopSharedHeldOptions = this.store.subscribe(sync);
+    sync();
+  }
 
   override recordAuthFailure(): void {
     this.receiveAccountAuth({ credential: 'primary', scope: 'account', outcome: 'rejected' });
@@ -1280,7 +1577,7 @@ export class RustEngineExchange extends BaseExchange {
       await this.ensureSigningHost();
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
-      this.log(`${this.name} manual writes are unavailable until the page engine is ready: ${reason}`, LogSeverity.Warning);
+      this.log(`${this.name} isn’t ready for order changes yet: ${reason}`, LogSeverity.Warning);
       return false;
     }
     const host = this.host;
@@ -1294,6 +1591,7 @@ export class RustEngineExchange extends BaseExchange {
     host.start();
     const multiplier = this.options.tuning?.dataUpdateThrottleMultiplier || 1;
     this.flushTimers.push(setInterval(() => this.host?.flush(), STORE_FLUSH_MS * multiplier));
+    host.flush();
     return true;
   };
 
@@ -1303,29 +1601,104 @@ export class RustEngineExchange extends BaseExchange {
    * before the first snapshot is dropped, so a host asks the source for one once
    * `frameFedReady` resolves, and again after any gap or reconnect.
    */
-  ingestSourceFrame = (frame: ArrayBuffer, snapshot: boolean): void => {
-    const host = this.host;
-    if (!this.frameFed || !host || this.isDisposed || this.engineFailure) return;
-    if (!snapshot && !this.sourceBaseline) return;
+  ingestSourceFrame = (frame: ArrayBuffer, snapshot: boolean): boolean => {
+    if (!this.isWorkerMirror || this.isDisposed) return false;
+    return this.store.withOrdersReadProof(() => this.ingestAcceptedSourceFrame(frame, snapshot));
+  };
+
+  private ingestAcceptedSourceFrame(frame: ArrayBuffer, snapshot: boolean, recover = true): boolean {
+    const host = this.frameFed && !this.engineFailure ? this.host : undefined;
+    const display = snapshot || this.sourceBaseline;
+    const page = host !== undefined && (snapshot || this.pageBaseline);
+    // A live page engine that skips an orders frame, whether or not the UI takes it, is stale.
+    const pageStarved = host !== undefined && !page;
+    if (pageStarved && !this.pageOrdersStale && sourceFrameMayHaveOrders(frame)) this.pageOrdersStale = true;
+    if (!display) this.store.invalidateOrdersReadProof();
+    // Even while both baselines recover, original fills and the source watermark advance.
+    const { frame: decoded, displayAccepted } = this.applyWorkerFrameBuffer(
+      frame,
+      recover && (display || page),
+      snapshot,
+      display,
+    );
+    if (!display && !page) return false;
+    if (!decoded) {
+      this.sourceBaseline = false;
+      this.pageBaseline = false;
+      if (host && sourceFrameMayHaveOrders(frame)) this.pageOrdersStale = true;
+      this.emitter.emit('frameFed:needsSnapshot');
+      return false;
+    }
+    let rejected = display && !displayAccepted;
+    // The source owns every account section, including algos and derived rows.
+    if (display) this.sourceBaseline = displayAccepted;
+    if (displayAccepted) {
+      this.nativeLoaded = decoded.status()?.loaded ?? this.nativeLoaded;
+      for (const wake of this.startupWaiters) wake();
+    }
+    // The page write engine reads only account sections, so a display rejection
+    // (books, candles, fills) must not starve the orders its cancels need (TEAL-290).
+    if (page && !this.feedPageEngine(host, frame, snapshot)) rejected = true;
+    // A frame can fence or close links (VENUE_STATE, closed orders); a reload runs no dispose.
+    else if (page) this.saveRestartState();
+    // A delta a live page engine skipped for want of a baseline is not accepted: NX would
+    // take it as proven and stop re-asking for the snapshot the page engine still needs.
+    if (rejected || pageStarved) {
+      this.store.invalidateOrdersReadProof();
+      this.emitter.emit('frameFed:needsSnapshot');
+    }
+    if (rejected || pageStarved || !display) return false;
+    this.settleWorkerFrameRecovery();
+    if (this.sourceOrdersAwaited !== undefined && sourceFrameHasOrders(frame)) this.settleSourceOrders();
+    return true;
+  }
+
+  /** Applies one source frame to the page write engine; false when it refuses it. */
+  private feedPageEngine(host: EngineHostType, frame: ArrayBuffer, snapshot: boolean): boolean {
+    try {
+      // This consumer can advance while the UI is waiting for recovery.
+      this.noteWorkerFrameTime(new Frame(frame).time);
+    } catch {
+      // The native engine below still owns ingestion/refusal of malformed frames.
+    }
     this.noteSourceClock(host, frame);
+    let accepted: boolean;
+    let published = true;
     try {
       host.applyFrame(frame, snapshot);
+      host.flush();
+      this.pageBaseline = accepted = true;
     } catch (error) {
-      // A refused frame leaves no baseline to apply deltas to: drop them until a fresh snapshot.
-      this.sourceBaseline = false;
+      this.pageBaseline = accepted = false;
       diagnosticConsole.error(`${this.name} source frame refused`, error);
-      if (!this.engineFailure) this.emitter.emit('frameFed:needsSnapshot');
-      return;
+      // A refused delta may have stopped before its ORDERS (a bad MARKETS, an unparseable
+      // frame); a refused snapshot already replaces or unloads them.
+      if (!snapshot && sourceFrameMayHaveOrders(frame)) this.pageOrdersStale = true;
+      // Publish the loaded bits the refused frame left before the next write is admitted.
+      try {
+        host.flush();
+      } catch (flushError) {
+        // Its loaded bits never reached the page: they cannot vouch for its orders.
+        published = false;
+        this.pageOrdersStale = true;
+        diagnosticConsole.error(`${this.name} flush after a refused source frame failed`, flushError);
+      }
     }
-    this.sourceBaseline = true;
-    try {
-      this.applier.applyMessageHandlerStats(new Frame(frame));
-    } catch (error) {
-      diagnosticConsole.error(`${this.name} source subscription stats refused`, error);
+    // Even a refused snapshot replaces the engine's orders or unloads them; release held
+    // writes only now, once its loaded bits have reached the page.
+    if (snapshot && published && this.pageOrdersStale) {
+      this.pageOrdersStale = false;
+      for (const wake of this.startupWaiters) wake();
     }
-    host.flush();
-    if (this.sourceOrdersAwaited !== undefined && sourceFrameHasOrders(frame)) this.settleSourceOrders();
-  };
+    return accepted;
+  }
+
+  // The worker's recovery snapshot is a source snapshot too: a page engine that lost its
+  // baseline takes it rather than waiting out the host's backoff (TEAL-290).
+  protected override applyWorkerRecoverySnapshot(buffer: ArrayBuffer): boolean {
+    if (!this.isWorkerMirror || this.isDisposed) return super.applyWorkerRecoverySnapshot(buffer);
+    return this.store.withOrdersReadProof(() => this.ingestAcceptedSourceFrame(buffer, true, false));
+  }
 
   /**
    * A frame-fed engine confirmed a settings write: its data source re-reads the
@@ -1404,7 +1777,32 @@ export class RustEngineExchange extends BaseExchange {
   };
 
   /** Data source: send orders, for these symbols or the account, from a read sent after this call. */
-  refreshAccountOrders = async (symbols?: string[], cancelChecks?: { id: string; symbol: string }[]): Promise<void> => {
+  private ordersReadNamespace?: string;
+  private ordersReadSequence = 0;
+
+  /** Request a source read and return the page token to compare against FrameStore. */
+  requestOrdersRead = async (symbols?: string[]): Promise<string> => {
+    this.ordersReadNamespace ??= globalThis.crypto.randomUUID();
+    const sequence = ++this.ordersReadSequence;
+    if (sequence > 0xffffffffffff) throw new Error('Orders read token sequence exhausted');
+    const token = `${this.ordersReadNamespace}-${sequence.toString(16).padStart(12, '0')}`;
+    await this.refreshAccountOrders(symbols, undefined, token);
+    return token;
+  };
+
+  refreshAccountOrders = async (
+    symbols?: string[],
+    cancelChecks?: { id: string; symbol: string }[],
+    readToken?: string,
+  ): Promise<void> => {
+    const args =
+      readToken !== undefined
+        ? [symbols ?? null, cancelChecks ?? null, readToken]
+        : cancelChecks?.length
+          ? [symbols, cancelChecks]
+          : symbols !== undefined
+            ? [symbols]
+            : [];
     if (this.routesToWorker) {
       if (!this.workerOwnerSource) {
         // Preserve the legacy refresh's disposal no-op as well as its bridge wait.
@@ -1412,13 +1810,12 @@ export class RustEngineExchange extends BaseExchange {
         if (this.isDisposed) return;
         await (this.callMethodInWorker as (m: string, ...a: unknown[]) => Promise<unknown>)(
           'refreshAccountOrders',
-          ...(cancelChecks?.length ? [symbols, cancelChecks] : symbols !== undefined ? [symbols] : []),
+          ...args,
         );
         return;
       }
       try {
-        await this.callWorker('refreshAccountOrders',
-          ...(cancelChecks?.length ? [symbols, cancelChecks] : symbols !== undefined ? [symbols] : []));
+        await this.callWorker('refreshAccountOrders', ...args);
       } catch (error) {
         if (!this.isDisposed) throw error;
       }
@@ -1430,7 +1827,14 @@ export class RustEngineExchange extends BaseExchange {
       }
     } finally {
       // Registration grants no read authority; a refusal must not suppress the repair read.
-      await this.command({ op: 'refreshOrders', ...(symbols !== undefined ? { symbols } : {}) }, { report: false });
+      await this.command(
+        {
+          op: 'refreshOrders',
+          ...(symbols != null ? { symbols } : {}),
+          ...(readToken !== undefined ? { readToken } : {}),
+        },
+        { report: false },
+      );
     }
   };
 
@@ -1500,6 +1904,11 @@ export class RustEngineExchange extends BaseExchange {
     return this.host?.algosRunning === true;
   }
 
+  /** The amount step and smallest order the venue takes for `symbol` now, in order units, as a
+   * Rust TWAP start is gated on them; undefined before the engine loads or on an older build. */
+  sliceMinimum = (symbol: string, order?: { market?: boolean; reduceOnly?: boolean; slices?: number }) =>
+    this.host?.sliceMinimum(symbol, order);
+
   /** Start the engine's algos under the worker's account name; false on a build
    * without them, or before the engine host exists (nothing is decided then). */
   startAlgos = (accountName: string): boolean => {
@@ -1528,13 +1937,13 @@ export class RustEngineExchange extends BaseExchange {
       try {
         this.startAlgos(accountName);
       } catch (error) {
-        refuse(`${op} was not run: ${error instanceof Error ? error.message : String(error)}`);
+        refuse(`${algoActionLabel(op)} wasn’t possible: ${error instanceof Error ? error.message : String(error)}`);
         return;
       }
     }
     if (this.algoRoute === 'rust') {
       if (this.host?.checkAlgosForExecution()) rust();
-      else refuse(`${op} was not run: the ${this.name} engine stopped before it could run algos`);
+      else refuse(`${algoActionLabel(op)} wasn’t possible because ${this.name} was interrupted`);
       return;
     }
     if (this.algoRoute === 'unsupported') {
@@ -1542,28 +1951,31 @@ export class RustEngineExchange extends BaseExchange {
       return;
     }
     if (this.isDisposed || this.engineFailure) {
-      refuse(`${op} was not run: the ${this.name} engine stopped before it could run algos`);
+      refuse(`${algoActionLabel(op)} wasn’t possible because ${this.name} was interrupted`);
       return;
     }
     if (this.queuedAlgoOps.length >= MAX_QUEUED_ALGO_OPS) {
-      refuse(`${op} was not run: too many algo requests are waiting for the ${this.name} engine to start`);
+      refuse(
+        `${algoActionLabel(op)} wasn’t possible on ${this.name}: too many requests are waiting. Try again shortly.`,
+      );
       return;
     }
     this.queuedAlgoOps.push({ op, rust, refuse, owner: captureTwapOwner(this.twapOwnerProvider) });
   };
 
-  private noAlgosMessage = (op: string) => `${op} was not run: this ${this.name} engine build has no algos`;
+  private noAlgosMessage = (op: string) => `${algoActionLabel(op)} isn’t available for ${this.name} in this version`;
 
   private replayQueuedAlgoOps() {
     const queued = this.queuedAlgoOps.splice(0);
     for (const { op, rust, refuse, owner } of queued) {
       try {
-        if (!this.algoOwnerCurrent(owner)) refuse(`${op} cancelled-for-owner-change`);
+        if (!this.algoOwnerCurrent(owner))
+          refuse(`${algoActionLabel(op)} stopped because the account connection changed`);
         else if (this.algoRoute === 'rust' && this.host?.checkAlgosForExecution()) rust();
         else if (this.algoRoute === 'unsupported') refuse(this.noAlgosMessage(op));
-        else refuse(`${op} was not run: the ${this.name} engine never started`);
+        else refuse(`${algoActionLabel(op)} wasn’t possible because ${this.name} couldn’t load`);
       } catch (error) {
-        refuse(`${op} failed: ${error instanceof Error ? error.message : String(error)}`);
+        refuse(`${algoActionLabel(op)} didn’t finish: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
   }
@@ -1571,21 +1983,19 @@ export class RustEngineExchange extends BaseExchange {
   /** One worker algo op; a refusal reaches the user as an `error` event. */
   algoOp = (op: string, data: unknown): void => {
     try {
-      if (!this.host) throw new Error(`${this.name} engine is not started`);
-      if (!this.host.checkAlgosForExecution()) throw new Error(`${this.name} algos are not running`);
+      if (!this.host) throw new Error(`${this.name} is still loading`);
+      if (!this.host.checkAlgosForExecution()) throw new Error(`Automated orders on ${this.name} aren’t running`);
       this.host.algoOp(op, data);
     } catch (error) {
-      this.emitter.emit('error', `${op} failed: ${error instanceof Error ? error.message : String(error)}`);
+      this.emitter.emit(
+        'error',
+        `${algoActionLabel(op)} didn’t finish: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   };
 
-  /** Rust algo replies, under the worker's algo op names. `store` carries the rows
-   * frames do not; the worker's TWAP handler persists `twap:stateUpdate`. */
+  /** Rust action replies; algorithm state arrives in SCXF sections. */
   private receiveAlgoEmit = (op: string, data: unknown) => {
-    if (op === 'store') {
-      if (!this.isDisposed) this.store.update(data as Partial<AlgoRows>);
-      return;
-    }
     // Nobody awaits a running algo, so its error is its only outcome: it must beat the
     // gates that drop an unforced error on a stream that looks down, as a dead key's does.
     if (op === 'error') this.emitter.emit(op, data, { forceToast: true });
@@ -1610,7 +2020,7 @@ export class RustEngineExchange extends BaseExchange {
       clearTimeout(backstop);
     }
     if (!result.settled)
-      this.log('Stopped chases did not confirm their cancels before the nuke; orders may rest', LogSeverity.Warning);
+      this.log('Some chase cancellations weren’t confirmed before Nuke. Check your open orders.', LogSeverity.Warning);
     return {
       stoppedChasers: result.stoppedChasers,
       stoppedTwaps: result.stoppedTwaps,
@@ -1618,25 +2028,28 @@ export class RustEngineExchange extends BaseExchange {
     };
   };
 
-  // Startup is single-use, including failures; a retry needs a new account instance.
+  // A refused relay route can resume in place only after explicit reconnect.
   start = (): Promise<void> => {
     if (this.isDisposed) return Promise.reject(new Error('Exchange disposed during startup'));
-    // The worker starts the account; the mirror's store fills from its frames.
     if (this.isWorkerMirror) return Promise.resolve();
-    if (!this.startup) {
-      this.startupState = 'pending';
-      this.startup = this.startEngine().then(
-        () => {
-          this.startupState = 'ready';
-        },
-        (error: unknown) => {
-          this.startupState = 'failed';
-          throw error;
-        },
-      );
-    }
+    if (!this.startup) return this.trackStartup(this.startEngine());
     return this.startup;
   };
+
+  private trackStartup(work: Promise<void>) {
+    this.startupState = 'pending';
+    const startup: Promise<void> = work.then(
+      () => {
+        if (this.startup === startup) this.startupState = 'ready';
+      },
+      (error: unknown) => {
+        if (this.startup === startup) this.startupState = 'failed';
+        throw error;
+      },
+    );
+    this.startup = startup;
+    return startup;
+  }
 
   private ensureHost = (): Promise<void> => {
     if (this.isWorkerMirror) return Promise.reject(new Error(`${this.name} worker mirror never runs an engine`));
@@ -1645,13 +2058,33 @@ export class RustEngineExchange extends BaseExchange {
 
   /** Hosted signing builds the engine without starting it; a mirror still drops its frames. */
   private ensureSigningHost = (): Promise<void> => {
-    if (this.isDelegatedMirror)
-      return Promise.reject(this.pageWriterUnavailable('signing'));
+    if (this.isDelegatedMirror) return Promise.reject(this.pageWriterUnavailable('signing'));
     if (this.isDisposed) return Promise.reject(new Error('Exchange disposed during startup'));
-    return (this.hostInitialization ??= this.createHost().catch((error: unknown) => {
-      this.signerSetup?.dispose();
-      throw error;
-    }));
+    if (this.hostInitialization) return this.hostInitialization;
+    const retry = this.hostRetry;
+    if (retry && performance.now() < retry.notBefore) return Promise.reject(retry.error);
+    const initialization: Promise<void> = this.createHost().then(
+      () => {
+        this.hostRetry = undefined;
+      },
+      (error: unknown) => {
+        // A failed clock or module wait consumed nothing: the next call builds the host again,
+        // rather than this account never signing until it re-registers.
+        if (this.hostLoading && !this.isDisposed && this.hostInitialization === initialization) {
+          this.hostLoading = false;
+          this.hostInitialization = undefined;
+          const attempts = (retry?.attempts ?? 0) + 1;
+          const delay = Math.min(HOST_RETRY_BASE_MS * 2 ** (attempts - 1), HOST_RETRY_MAX_MS);
+          this.hostRetry = { attempts, notBefore: performance.now() + delay, error };
+        } else {
+          this.hostLoading = false;
+          this.signerSetup?.dispose();
+        }
+        throw error;
+      },
+    );
+    this.hostInitialization = initialization;
+    return initialization;
   };
 
   private createHost = async () => {
@@ -1689,13 +2122,14 @@ export class RustEngineExchange extends BaseExchange {
     }
     assertEngineAccountRouting(options, this.name);
     if (!this.isPublicDataOnly && !this.signerSetup?.primaryComplete && isKeylessRemoteSigned(this.name, options)) {
-      throw new ExchangeError('Delegated signing is unsupported in this build', {
-        message: 'Delegated signing is unsupported in this build',
+      throw new ExchangeError('Server trading isn’t available in this version', {
+        message: 'Server trading isn’t available in this version',
         kind: 'unsupported',
         outcome: 'notSent',
       });
     }
     const transportFactory = engineTransport;
+    this.hostLoading = true;
     const wasm = await new Promise<WasmEngineModule>((resolve, reject) => {
       const disposed = () => {
         if (!this.isDisposed) return;
@@ -1717,9 +2151,9 @@ export class RustEngineExchange extends BaseExchange {
         reject(error);
       }
     });
+    this.hostLoading = false;
     if (this.isDisposed) throw new Error('Exchange disposed during startup');
-    if (this.isDelegatedMirror)
-      throw this.pageWriterUnavailable('startup');
+    if (this.isDelegatedMirror) throw this.pageWriterUnavailable('startup');
     const { WasmEngine } = wasm;
     // Decided with the build, so a signing host built first is the same frame-fed engine.
     this.frameFedEngine = this.isWorkerMirror && !this.isPublicDataOnly && frameFedSupported(wasm, this.name);
@@ -1741,11 +2175,19 @@ export class RustEngineExchange extends BaseExchange {
     const routedTransport = createEngineTransport(
       this.name,
       options,
-      transportFactory ? transportFactory() : synchronizedEngineTransport((now, utc) => {
-        pendingProtocolTime = { now, utc };
-      }),
+      transportFactory
+        ? transportFactory()
+        : synchronizedEngineTransport((now, utc) => {
+            pendingProtocolTime = { now, utc };
+          }),
       this.signerSetup,
-      (message) => this.emitAndLogError(message),
+      (message, source) => {
+        this.emitAndLogError(
+          message,
+          undefined,
+          source ? { sentryTags: { http_preparation_source: source } } : undefined,
+        );
+      },
       (notice) => {
         // Sentry and the log only: the account keeps working, degraded, so no toast.
         const { message, sentryData } = tunnelProxyFallbackReport(this.name, notice);
@@ -1756,6 +2198,13 @@ export class RustEngineExchange extends BaseExchange {
         this.emitter.emit('log', `[${this.name}] ${message}`, LogSeverity.Error, { sendToSentry: true, sentryData });
       },
       (event) => this.receiveEvent(event),
+      this.pageCandleSource
+        ? 'page-candle-source'
+        : this.frameFedEngine
+          ? 'page-frame-fed-writer'
+          : publicDataOnly
+            ? 'public-only'
+            : 'account-worker',
     );
     this.httpStartupDiagnostics = routedTransport.startupDiagnostics;
     this.invalidateInfoCatalogue = routedTransport.invalidateCatalogue;
@@ -1801,7 +2250,12 @@ export class RustEngineExchange extends BaseExchange {
           apiKeyIndexPresent: Boolean(options.apiKeyIndex),
         },
         remoteSigning: this.delegatedIntent !== undefined || Boolean(options.remoteSigner || options.payloadSigner),
-        extra: { kucoinBroker: options.extra?.kucoinBroker },
+        extra: {
+          kucoinBroker: options.extra?.kucoinBroker,
+          okxBrokerId: options.extra?.okxBrokerId,
+          // TEAL-634: the payload `brokerId` only; minted IDs keep BLOFIN_BROKER_ID.
+          blofinBrokerId: options.extra?.blofinBrokerId,
+        },
         hyrotrader: {
           mode: options.extra?.hyrotraderMode,
           production: {
@@ -1828,9 +2282,11 @@ export class RustEngineExchange extends BaseExchange {
         vault,
         hyperliquidBuilder,
         hyperliquidFastBook: options.hyperliquidFastBook === true,
+        builderFeeExempt: options.builderFeeExempt === true,
         enableSpotMarkets: Boolean(enableSpotMarkets),
         enableInverseMarkets: Boolean(options.enableInverseMarkets && !options.externalPublicData),
         enableOptionMarkets: Boolean(options.enableOptionMarkets),
+        tuning: { calculateUpnlFromRealtimeLastPrice: options.tuning?.calculateUpnlFromRealtimeLastPrice === true },
         grvtTradingAccountId: options.grvtTradingAccountId,
         grvtSignerAddress: options.grvtSignerAddress,
         polymarket: options.polymarket,
@@ -1871,6 +2327,7 @@ export class RustEngineExchange extends BaseExchange {
           onFrame: this.receiveFrame,
           onLog: this.receiveLog,
           onEvent: this.receiveEvent,
+          onHostDiagnostic: this.receiveHostDiagnostic,
           onSocketChange: this.syncSocketHealthToStore,
           onDead: this.receiveEngineFailure,
           onCommandProgress: this.receiveCommandProgress,
@@ -1891,13 +2348,17 @@ export class RustEngineExchange extends BaseExchange {
         {
           commandTimeoutMs: this.commandTimeoutMs,
           ownsEngine: true,
-          ...(!transportFactory ? { protocolTime: () => {
-            // Sample only outside the HTTP handoff. now() itself never calls Rust.
-            transport.now();
-            const correction = pendingProtocolTime;
-            pendingProtocolTime = undefined;
-            return correction;
-          } } : {}),
+          ...(!transportFactory
+            ? {
+                protocolTime: () => {
+                  // Sample only outside the HTTP handoff. now() itself never calls Rust.
+                  transport.now();
+                  const correction = pendingProtocolTime;
+                  pendingProtocolTime = undefined;
+                  return correction;
+                },
+              }
+            : {}),
           ...(this.signerSetup instanceof DelegatedSignerSetup
             ? { signer: this.signerSetup.signer, signerAlgorithms: this.signerSetup.signerAlgorithms }
             : {}),
@@ -1916,7 +2377,15 @@ export class RustEngineExchange extends BaseExchange {
       this.adoptEngineCapabilities(capabilities);
       if (!transportFactory) {
         host.syncHostTime(virtualClock.getCurrentTimeMs());
-        this.stopTimeSync = virtualClock.subscribeToTimeSync((utc) => host.syncHostTime(utc));
+        // A refused sync keeps the engine on its previous clock; it must not escape the
+        // shared clock listener loop as an unhandled rejection (TEALSTREET-NEXT-DYX).
+        this.stopTimeSync = virtualClock.subscribeToTimeSync((utc) => {
+          try {
+            host.syncHostTime(utc);
+          } catch (error) {
+            this.log(`Host clock sync was not applied: ${error instanceof Error ? error.message : String(error)}`, LogSeverity.Warning);
+          }
+        });
       }
     } catch (error) {
       host.dispose();
@@ -1925,6 +2394,14 @@ export class RustEngineExchange extends BaseExchange {
     this.engineNow = () => transport.now();
     if (transportFactory) this.utcNow = () => transport.now();
     this.host = host;
+    // Only the page engine signs this tab's writes, so only it keeps their links.
+    this.restartScope = this.frameFedEngine
+      ? restartStateScope(this.name, this.options.key, this.options.testnet === true)
+      : undefined;
+    if (this.restartScope) {
+      // A breadcrumb for a later "order IDs aren't known here" warning: whether this tab had any.
+      diagnosticConsole.info(`${this.name} bracket links on restart: ${restoreRestartState(host, this.restartScope)}`);
+    }
   };
 
   // Nuke and cancel-all run several engine commands in sequence on the worker.
@@ -1980,30 +2457,50 @@ export class RustEngineExchange extends BaseExchange {
   private workerOwnerChanged = (method: string, args: unknown[]): Error => {
     const message = `${this.name} ${method} was not sent: the account worker changed or its owner is not bound`;
     const clientOrderIds = workerCallClientOrderIds(method, args);
-    return Object.assign(new ExchangeError(message, {
-      message, kind: 'internal', ...(WORKER_WRITE_METHODS.has(method) ? { outcome: 'notSent' as const } : {}),
-    }), { code: 'WORKER_STOPPED', command: method, ...(clientOrderIds ? { clientOrderIds } : {}) });
+    return Object.assign(
+      new ExchangeError(message, {
+        message,
+        kind: 'internal',
+        ...(WORKER_WRITE_METHODS.has(method) ? { outcome: 'notSent' as const } : {}),
+      }),
+      { code: 'WORKER_STOPPED', command: method, ...(clientOrderIds ? { clientOrderIds } : {}) },
+    );
   };
 
   private captureWorkerAdmission = (): WorkerAdmission => {
     const source = this.workerOwnerSource;
     if (!source) return undefined;
     const readOwner = () => {
-      try { return source(); } catch { return undefined; }
+      try {
+        return source();
+      } catch {
+        return undefined;
+      }
     };
     const owner = readOwner();
     const ownerId = owner?.ownerId;
     const generation = owner?.generation;
-    const bound = typeof ownerId === 'string' && ownerId.length > 0 && typeof generation === 'number' &&
-      Number.isSafeInteger(generation) && generation >= 0;
+    const bound =
+      typeof ownerId === 'string' &&
+      ownerId.length > 0 &&
+      typeof generation === 'number' &&
+      Number.isSafeInteger(generation) &&
+      generation >= 0;
     const bridgeIsCurrent = this.emitter.hasListeners('callMethod')
-      ? this.emitter.captureListenerGuard('callMethod') : undefined;
+      ? this.emitter.captureListenerGuard('callMethod')
+      : undefined;
     return (method, args) => {
       // This explicit public read alone may cross replacement bridges.
       if (method === 'fetchOHLCV') return;
       const current = readOwner();
-      if (this.isDisposed || source !== this.workerOwnerSource || (bridgeIsCurrent && !bridgeIsCurrent()) ||
-        !bound || current?.ownerId !== ownerId || current?.generation !== generation) {
+      if (
+        this.isDisposed ||
+        source !== this.workerOwnerSource ||
+        (bridgeIsCurrent && !bridgeIsCurrent()) ||
+        !bound ||
+        current?.ownerId !== ownerId ||
+        current?.generation !== generation
+      ) {
         throw this.workerOwnerChanged(method, args);
       }
     };
@@ -2017,7 +2514,9 @@ export class RustEngineExchange extends BaseExchange {
   };
 
   private callWorkerForOwner = async (
-    admitted: WorkerAdmission, method: string, ...args: unknown[]
+    admitted: WorkerAdmission,
+    method: string,
+    ...args: unknown[]
   ): Promise<unknown> => {
     const timing = TIMED_WRITE_METHODS.has(method) ? new WriteTiming(method) : undefined;
     timing?.mark('called');
@@ -2027,8 +2526,8 @@ export class RustEngineExchange extends BaseExchange {
     if (admitted && (this.isDisposed || !bridgeIsCurrent())) {
       throw this.workerOwnerChanged(method, args);
     }
-    const workerCall = this.isWorkerMirror && FRAME_FED_WRITES.has(method)
-      ? this.sourceWorkerCall : this.callMethodInWorker;
+    const workerCall =
+      this.isWorkerMirror && FRAME_FED_WRITES.has(method) ? this.sourceWorkerCall : this.callMethodInWorker;
     const call = () => (workerCall as (m: string, ...a: unknown[]) => Promise<unknown>)(method, ...args);
     return timing ? runWithWriteTiming(timing, call) : call();
   };
@@ -2070,11 +2569,11 @@ export class RustEngineExchange extends BaseExchange {
   private pageWriterUnavailable = (method: string): ExchangeError => {
     let reason: string;
     if (this.isDelegatedMirror) {
-      reason = 'this account uses DELEGATED server-only execution; its writes must use its delegated server connection, not the page manual-write engine.';
+      reason = 'this account makes changes through its server connection.';
     } else if (this.pageWriteSupported === false) {
-      reason = 'this venue does not support a frame-fed manual-write engine on this page, and this operation has no source-writer route.';
+      reason = 'this exchange doesn’t support making this change from the current connection.';
     } else if (this.pageWriteSupported === true) {
-      reason = "the account's page manual-write engine did not initialize.";
+      reason = 'the account couldn’t get ready to make changes.';
     } else {
       reason = "this page could not load or verify the venue's frame-fed manual-write support.";
     }
@@ -2083,8 +2582,13 @@ export class RustEngineExchange extends BaseExchange {
   };
 
   private withPageWriter = async <T>(
-    method: string, args: unknown[], send: () => Promise<T>, sendSource?: (admitted: WorkerAdmission) => Promise<T>,
+    method: string,
+    args: unknown[],
+    send: () => Promise<T>,
+    sendSource?: (admitted: WorkerAdmission) => Promise<T>,
   ): Promise<T> => {
+    const bulkCancel = ['cancelSymbolOrders', 'cancelAllOrders', 'nuke', 'nukeOrders'].includes(method);
+    if (bulkCancel) this.pageBulkCancels += 1;
     try {
       if (this.isDelegatedMirror) throw this.pageWriterUnavailable(method);
       const admitted = this.captureWorkerAdmission();
@@ -2103,13 +2607,130 @@ export class RustEngineExchange extends BaseExchange {
         }
         throw this.pageWriterUnavailable(method);
       }
+      await this.untilPageMarkets();
+      if (PAGE_ORDER_WRITES.has(method)) {
+        await this.untilPageOrders();
+        // A cancel names its order and is safe to send; an amend would be sized from rows
+        // the page engine knows are unloaded or stale, and could over-fill.
+        if (method === 'updateOrder' && (this.pageOrdersLoaded === false || this.pageOrdersStale)) {
+          const message = PAGE_ORDERS_LOADING;
+          throw new ExchangeError(message, { message, kind: 'timeout', outcome: 'notSent' });
+        }
+      }
+      admitted?.(method, args);
+      if (this.isDisposed) throw this.workerOwnerChanged(method, args);
+      if (this.isDelegatedMirror) throw this.pageWriterUnavailable(method);
       return await send();
     } catch (error) {
-      const callerReports = this.options.callerReportsPlacementFailures &&
+      const callerReports =
+        (this.options.callerReportsPlacementFailures || isOrderFenced(error)) &&
         (method === 'placeOrder' || method === 'placeOrders' || method === 'placeOrderWithClientOrderId');
-      if (!callerReports) this.reportCommandError(error);
+      if (!callerReports) {
+        const requestId = method === 'cancelOrders' ? cancelTelemetryId(args[1]) : undefined;
+        if (requestId) this.reportCommandError(error, undefined, requestId);
+        else this.reportCommandError(error);
+      }
       throw error;
+    } finally {
+      if (bulkCancel) {
+        this.pageBulkCancels -= 1;
+        this.flushVisibleCancels();
+      }
     }
+  };
+
+  private flushVisibleCancels = () => {
+    if (this.pageBulkCancels || this.visibleCancelRunning || !this.visibleCancels.size) return;
+    setTimeout(() => {
+      if (this.pageBulkCancels || this.visibleCancelRunning) return;
+      const next = this.visibleCancels.entries().next().value;
+      if (!next) return;
+      const [id, { order, assertCurrent }] = next;
+      this.visibleCancels.delete(id);
+      this.visibleCancelRunning = true;
+      void this.command({ op: 'cancelVisibleOrder', order }, { report: false, assertCurrent })
+        .catch(() => {})
+        .finally(() => {
+          this.visibleCancelRunning = false;
+          this.flushVisibleCancels();
+        });
+    }, 0);
+  };
+
+  /** Source readiness cannot authorize the page engine's independent instrument read. */
+  private untilPageMarkets = (): Promise<void> =>
+    new Promise((resolve, reject) => {
+      const finish = (error?: Error) => {
+        clearTimeout(timeout);
+        this.startupWaiters.delete(wake);
+        if (error) reject(error);
+        else resolve();
+      };
+      const wake = () => {
+        const failure = this.engineFailure ?? this.startupFailure;
+        if (failure || this.isDisposed) finish(failure ?? new Error('Exchange disposed during page market load'));
+        else if (this.pageMarketsLoaded) finish();
+      };
+      const message = PAGE_MARKETS_LOADING;
+      const timeout = setTimeout(() => {
+        this.watchLatePageMarkets();
+        finish(new ExchangeError(message, { message, kind: 'timeout', outcome: 'notSent' }));
+      }, this.startupWriteWaitMs);
+      this.startupWaiters.add(wake);
+      wake();
+    });
+
+  /**
+   * A page engine that has not yet taken its source's orders, or skipped an orders delta
+   * while it waits for a snapshot, would refuse a cancel of a row the UI shows. Waits, bounded,
+   * for them; then the write goes to the engine regardless.
+   */
+  private untilPageOrders = (): Promise<void> =>
+    new Promise((resolve, reject) => {
+      const finish = (error?: Error) => {
+        clearTimeout(timeout);
+        this.startupWaiters.delete(wake);
+        if (error) reject(error);
+        else resolve();
+      };
+      const wake = () => {
+        const failure = this.engineFailure ?? this.startupFailure;
+        if (failure || this.isDisposed) finish(failure ?? new Error('Exchange disposed during page order load'));
+        else if (this.pageOrdersLoaded !== false && !this.pageOrdersStale) finish();
+      };
+      const timeout = setTimeout(() => finish(), Math.min(PAGE_ORDERS_WAIT_MS, this.startupWriteWaitMs));
+      this.startupWaiters.add(wake);
+      wake();
+    });
+
+  /**
+   * The refused write is never resent; this only tells the user when trading works again.
+   * Markets still missing after the give-up bound are reported once as an error.
+   */
+  private watchLatePageMarkets = () => {
+    if (this.pageMarketsLateSince !== undefined) return;
+    const since = Date.now();
+    this.pageMarketsLateSince = since;
+    const stop = () => {
+      clearTimeout(giveUp);
+      this.startupWaiters.delete(wake);
+      this.pageMarketsLateSince = undefined;
+    };
+    const wake = () => {
+      // An engine failure or disposal already reports itself.
+      if (this.isDisposed || this.engineFailure || this.startupFailure) stop();
+      else if (this.pageMarketsLoaded) {
+        stop();
+        const seconds = Math.round((Date.now() - since) / 1000);
+        this.log(`${this.name} market details loaded ${seconds}s late; orders can be sent again.`, LogSeverity.Info);
+      }
+    };
+    // Fires at most once: the watch stays open until the markets arrive.
+    const giveUp = setTimeout(() => {
+      const message = PAGE_MARKETS_MISSING;
+      this.reportCommandError(new ExchangeError(message, { message, kind: 'timeout', outcome: 'notSent' }));
+    }, PAGE_MARKETS_GIVE_UP_MS);
+    this.startupWaiters.add(wake);
   };
 
   /** A mirror can be used before its host wires `callMethod`; calls wait for that bridge. */
@@ -2125,9 +2746,8 @@ export class RustEngineExchange extends BaseExchange {
   };
 
   private refuseOnMirror() {
-    const members = this as unknown as Record<string, unknown>;
     for (const method of WORKER_MIRROR_UNSUPPORTED_METHODS) {
-      members[method] = () => {
+      this[method] = () => {
         const message = `${method} is not available on the main-thread exchange: it runs in the account's worker`;
         throw new ExchangeError(message, { message, kind: 'unsupported', outcome: 'notSent' });
       };
@@ -2170,8 +2790,12 @@ export class RustEngineExchange extends BaseExchange {
         // The explicit flag, not isPublicDataOnly: a keyed account's mirror holds no key and derives public.
         if (this.routesToWorker && this.options.publicDataOnly === true && PRIVATE_HISTORY_READS.has(method))
           return Promise.reject(notReadOnPublicData(method));
-        if (method === 'fetchOHLCV' && this.routesToWorker && !this.isDelegatedMirror &&
-          !getExchangeMetadata(this.name).fetchOHLCVInWorker)
+        if (
+          method === 'fetchOHLCV' &&
+          this.routesToWorker &&
+          !this.isDelegatedMirror &&
+          !getExchangeMetadata(this.name).fetchOHLCVInWorker
+        )
           return Reflect.apply(this.fetchPageCandles, this, args);
         if (!this.routesToWorker) return local(...args);
         const viaWorker = (admitted: WorkerAdmission) =>
@@ -2265,7 +2889,7 @@ export class RustEngineExchange extends BaseExchange {
 
   /** exchange-server's in-process source speaks the shared-feed protocol over an in-memory port. */
   private openSharedFeedPort = ():
-    { port: MessagePort; policy?: { handshakeTimeoutMs: number; inProcess: true } } | undefined => {
+    { port: RustPublicFeedPort; policy?: { handshakeTimeoutMs: number; inProcess: true } } | undefined => {
     if (this.options.publicFeed?.mode === 'shared') return { port: this.options.publicFeed.port };
     const external = this.options.externalPublicData;
     if (external?.type !== 'in-process' || !this.usesInProcessPublicData) return undefined;
@@ -2314,6 +2938,7 @@ export class RustEngineExchange extends BaseExchange {
         throw error;
       }
       if (this.isDisposed || !this.host) throw new Error('Exchange disposed during startup');
+      this.watchSharedHeldOptions();
       if (!this.sharedPublicFeed.isReady)
         this.log('In-process public data has not loaded; continuing private startup', LogSeverity.Warning);
     }
@@ -2356,11 +2981,15 @@ export class RustEngineExchange extends BaseExchange {
     if (bookMs < STORE_FLUSH_MS * multiplier) {
       this.flushTimers.push(setInterval(() => this.host?.flush(true), bookMs));
     }
+    await this.completeStartup();
+  };
+
+  private completeStartup = async () => {
     try {
       await this.untilLoaded();
       this.assertEngineAlive();
     } catch (error) {
-      this.dispose();
+      if (classifiedError(error)?.causeCode !== 'UNSUPPORTED_VENUE_ROUTE') this.dispose();
       throw error;
     }
     if (this.fetchAccountTier && !this.isPublicDataOnly) {
@@ -2373,40 +3002,20 @@ export class RustEngineExchange extends BaseExchange {
     }
   };
 
-  private balanceInfoJson?: string;
-
-  /**
-   * The venue's raw account payload as TS stores it in `balance.info` (Bybit: the wallet
-   * account with `accountType` and the `coin` collateral array), read by the web margin UI.
-   */
+  /** Native queries publish their balance metadata in the following SCXF flush. */
   private syncBalanceInfo = async () => {
     try {
-      const info = await this.command<Record<string, unknown> | null>({ op: 'fetchBalanceInfo' }, { report: false });
-      if (!info || this.isDisposed) return;
-      const json = JSON.stringify(info);
-      if (json === this.balanceInfoJson) return;
-      this.balanceInfoJson = json;
-      this.store.update({ balance: { ...this.store.balance, info } });
+      await this.command({ op: 'fetchBalanceInfo' }, { report: false });
+      if (!this.isDisposed) this.host?.flush();
     } catch {
-      // The engine reports wallet-read failures itself; the last payload stays.
+      // Retain the last successfully decoded native section.
     }
-  };
-
-  /** The web tier setting reads TS's `balance.info.lighterAccountLimits`; frames keep `info`. */
-  private writeLighterTier = (tier: LighterAccountTier) => {
-    if (this.isDisposed || this.store.balance.info?.lighterAccountLimits?.user_tier_name === tier) return;
-    this.store.update({
-      balance: {
-        ...this.store.balance,
-        info: { ...this.store.balance.info, lighterAccountLimits: { user_tier_name: tier } },
-      },
-    });
   };
 
   private syncLighterTier = async () => {
     try {
       const tier = await this.fetchAccountTier?.();
-      if (tier) this.writeLighterTier(tier);
+      if (tier && !this.isDisposed) this.host?.flush();
     } catch {
       // The engine reports tier-read failures itself; the last known tier stays.
     }
@@ -2422,18 +3031,15 @@ export class RustEngineExchange extends BaseExchange {
 
   private captureEngineSnapshot(): EngineSnapshot {
     const frame = this.snapshotFrame();
-    if (!frame) throw new Error('Engine has not started');
-    const fetchedLeverage: Record<string, FetchedLeverage> = {};
-    for (const symbol of Object.keys(this.store.fetchedLeverage))
-      fetchedLeverage[symbol] = { ...this.store.fetchedLeverage[symbol] };
-    return { frame, fetchedLeverage };
+    if (!frame) throw new Error('The account is still loading');
+    return { frame };
   }
 
   /** A late shared subscriber receives the current native book without waiting for a trade. */
   snapshotOrderBook = (symbol: string): OrderBook | undefined => {
     const snapshot = this.snapshotFrame();
     return snapshot
-      ? this.applier.books(new Frame(snapshot)).find((entry) => entry.symbol === symbol)?.orderbook
+      ? this.store.books(new Frame(snapshot)).find((entry) => entry.symbol === symbol)?.orderbook
       : undefined;
   };
 
@@ -2457,9 +3063,8 @@ export class RustEngineExchange extends BaseExchange {
         await this.fetchSymbolMaxLeverage(symbol);
         return;
       }
-      const rails = await this.command<FetchedLeverage>({ op: 'fetchLeverage', symbol }, { report: false });
+      await this.command<FetchedLeverage | null>({ op: 'fetchLeverage', symbol }, { report: false });
       this.host?.flush();
-      this.applier.applyLeverage(symbol, rails);
     } catch (error) {
       this.log(`Error refreshing leverage for ${symbol}: ${error}`, LogSeverity.Warning);
     }
@@ -2468,12 +3073,25 @@ export class RustEngineExchange extends BaseExchange {
   private frameRecoveryPending = false;
 
   private receiveFrame = (buffer: ArrayBuffer) => {
-    // Only the worker's frames, applied through `applyWorkerFrame`, own a plain mirror's store.
-    if (this.isWorkerMirror && !this.frameFed) return;
+    // A page write engine never republishes account state over its source's frames.
+    if (this.isWorkerMirror) {
+      const loaded = new Frame(buffer).status()?.loaded;
+      if (loaded !== undefined) {
+        this.pageMarketsLoaded = (loaded & LOADED_FLAG.MARKETS) !== 0;
+        this.pageOrdersLoaded = (loaded & LOADED_FLAG.ORDERS) !== 0;
+      }
+      for (const wake of this.startupWaiters) wake();
+      return;
+    }
     this.applyEngineFrame(buffer, true);
   };
 
   private applyEngineFrame(buffer: ArrayBuffer, recover: boolean, snapshot = false) {
+    const accepted = this.store.withOrdersReadProof(() => this.applyDirectFrame(buffer, snapshot) === true);
+    if (!accepted && recover) this.recoverEngineFrame();
+  }
+
+  private applyDirectFrame(buffer: ArrayBuffer, snapshot: boolean): boolean | undefined {
     if (this.isDisposed) return;
     let frame: Frame | undefined;
     let notified: Set<string> | undefined;
@@ -2482,7 +3100,7 @@ export class RustEngineExchange extends BaseExchange {
       (notified ??= new Set()).add(section);
       let symbols: readonly string[] = [];
       try {
-        if (frame) symbols = this.applier.marketSymbolsFor(frame);
+        if (frame) symbols = this.store.marketSymbolsFor(frame);
       } catch {
         /* Unknown identities fan out. */
       }
@@ -2495,18 +3113,29 @@ export class RustEngineExchange extends BaseExchange {
     };
     try {
       frame = new Frame(buffer);
+      this.validateSourceFrameMetadata(frame);
     } catch (error) {
-      this.applier.invalidateMarketIdentity();
+      this.invalidateFrameMarketIdentity();
       rejected('frame', error);
       diagnosticConsole.error('Invalid engine frame', error);
-      if (recover) this.recoverEngineFrame();
+      if (frame && !this.isDisposed) {
+        try {
+          for (const fill of this.store.fills(frame)) {
+            this.dispatchFrameEvent(() => this.emitter.emit('fill', fill));
+            if (this.isDisposed) break;
+          }
+        } catch (fillError) {
+          diagnosticConsole.error('Engine fill section failed', fillError);
+        }
+      }
+      if (!this.isDisposed) this.dispatchFrameEvent(() => this.onFrame?.(buffer, snapshot));
       return;
     }
     const decoded = frame;
     const previousMarkets = this.store.markets;
     let needsSnapshot = false;
     try {
-      this.applier.apply(frame, !this.frameConsumerDecodesMarketData || this.feedBookListeners.size > 0);
+      this.store.apply(frame, !this.frameConsumerDecodesMarketData || this.feedBookListeners.size > 0, snapshot);
     } catch (error) {
       needsSnapshot = error instanceof FrameApplyError;
       if (error instanceof FrameApplyError && error.bookRejected) rejected('books', error);
@@ -2537,6 +3166,9 @@ export class RustEngineExchange extends BaseExchange {
       let publicChanged = catalogChanged;
       try {
         publicChanged ||= Boolean(frame.tickers() || frame.tickerDeltas() || frame.tickerObservations?.());
+        if (frame.messageHandlerStats?.())
+          for (const observer of this.publicFeedObservers)
+            this.dispatchFrameEvent(() => observer.diagnostics?.(decoded));
       } catch (error) {
         needsSnapshot = true;
         diagnosticConsole.error('Engine public feed section failed', error);
@@ -2552,7 +3184,7 @@ export class RustEngineExchange extends BaseExchange {
     if (
       this.sharedPublicFeed &&
       receivedLoaded & LOADED_FLAG.MARKETS &&
-      this.applier.hasMarketIdentity &&
+      this.store.hasMarketIdentity &&
       (catalogChanged || !this.requestSharedSnapshot)
     ) {
       try {
@@ -2572,12 +3204,12 @@ export class RustEngineExchange extends BaseExchange {
         this.startupFailure = sharedFailure;
       }
     }
-    for (const fill of read(() => this.applier.fills(decoded))) {
+    for (const fill of read(() => this.store.fills(decoded))) {
       this.dispatchFrameEvent(() => this.emitter.emit('fill', fill));
       if (this.isDisposed) return;
     }
     if (!this.frameConsumerDecodesMarketData || this.feedBookListeners.size) {
-      for (const { symbol, orderbook } of read(() => this.applier.books(decoded), 'books')) {
+      for (const { symbol, orderbook } of read(() => this.store.books(decoded), 'books')) {
         const listeners = this.bookListeners.get(symbol);
         if (!this.capabilityRecord?.isolatedBookSubscriptions)
           listeners?.forEach((listener) => {
@@ -2601,7 +3233,7 @@ export class RustEngineExchange extends BaseExchange {
     }
     if (this.isDisposed) return;
     if (!this.frameConsumerDecodesMarketData || this.feedCandleListeners.size) {
-      for (const { symbol, interval, candle } of read(() => this.applier.candles(decoded), 'candles')) {
+      for (const { symbol, interval, candle } of read(() => this.store.candles(decoded), 'candles')) {
         this.candleListeners.get(`${symbol}:${interval}`)?.forEach((listener) => {
           if (this.isDisposed) return;
           if (!this.frameConsumerDecodesMarketData || this.feedCandleListeners.has(listener))
@@ -2633,9 +3265,9 @@ export class RustEngineExchange extends BaseExchange {
           }
       }
       if (sendSharedSnapshot) this.dispatchFrameEvent(() => this.sharedPublicFeed?.send({ op: 'snapshot' }));
-      if (needsSnapshot && recover) this.recoverEngineFrame();
     }
     for (const wake of this.startupWaiters) wake();
+    return !needsSnapshot && !sharedFailure;
   }
 
   private recoverEngineFrame() {
@@ -2644,7 +3276,6 @@ export class RustEngineExchange extends BaseExchange {
     try {
       const snapshot = this.captureEngineSnapshot();
       this.applyEngineFrame(snapshot.frame, false, true);
-      this.dispatchFrameEvent(() => this.applier.applyLeverageSnapshot(snapshot.fetchedLeverage));
     } catch (error) {
       diagnosticConsole.error('Engine frame recovery failed', error);
     } finally {
@@ -2652,7 +3283,22 @@ export class RustEngineExchange extends BaseExchange {
     }
   }
 
+  /**
+   * A host-wide observer threw (TEALSTREET-NEXT-F87). Emitted as its own event, apart from this
+   * exchange's log/error path, which may be what failed, and never as a toast: the order outcome is
+   * unaffected. A worker bridges it as the `host-diagnostic` op.
+   */
+  private receiveHostDiagnostic = (diagnostic: HostObserverDiagnostic) => {
+    // With no listener (CLI, MCP) the host's own fallback reports it: a warning through onLog.
+    if (!this.emitter.hasListeners('host-diagnostic')) throw new Error('No host-diagnostic listener');
+    this.emitter.emit('host-diagnostic', diagnostic);
+  };
+
   private receiveEvent = (event: EngineEvent) => {
+    if (event.code === 'bitget.account.mode') {
+      const mode = event.fields?.accountMode;
+      if (mode === 'classic' || mode === 'uta') this.detectedBitgetAccountMode = mode;
+    }
     if (event.code === 'http.request_failed') event = { ...event, fields: { ...event.fields, venue: this.name } };
 
     if (event.code === 'startup.incomplete') {
@@ -2712,6 +3358,11 @@ export class RustEngineExchange extends BaseExchange {
       this.emitter.emit('clock-advice', event);
       return;
     }
+    // The venue cancelled the rest, so the user is told; a warning log alone is never shown.
+    if (event.code === 'order.partially_filled' && this.emitter.hasListeners('warning')) {
+      this.emitter.emit('warning', event.message);
+      return;
+    }
     if (event.level === 'error')
       this.emitAndLogError(
         event.code === 'ws.public_unavailable'
@@ -2752,13 +3403,15 @@ export class RustEngineExchange extends BaseExchange {
       try {
         const now = Date.now();
         const engineNow = this.socketHealthClock?.();
-        const engineElapsed = previousEngine !== undefined && engineNow !== undefined
-          ? engineNow - previousEngine : undefined;
-        const gap = engineElapsed === undefined ? 0 : (now - previousWall) - engineElapsed;
+        const engineElapsed =
+          previousEngine !== undefined && engineNow !== undefined ? engineNow - previousEngine : undefined;
+        const gap = engineElapsed === undefined ? 0 : now - previousWall - engineElapsed;
         // Receipts before the sample predate the pause. Within the sample,
         // a pause longer than all active time also proves receipts at least gap-old.
-        const suspendedBefore = gap > 1_000 ? Math.max(previousWall,
-          engineElapsed !== undefined && gap > engineElapsed ? now - gap : previousWall) : undefined;
+        const suspendedBefore =
+          gap > 1_000
+            ? Math.max(previousWall, engineElapsed !== undefined && gap > engineElapsed ? now - gap : previousWall)
+            : undefined;
         previousWall = now;
         previousEngine = engineNow;
         // The host retains each physical socket's obligation across normal ticks;
@@ -2785,10 +3438,13 @@ export class RustEngineExchange extends BaseExchange {
     };
     const current = this.store.socketHealth;
     // A private stream delivering again proves the key; later rejections still count.
-    if (health.privateInitialized && !current?.privateInitialized) this.recordAuthSuccess();
+    // Native health publication may lag a close, so track the transport transition here.
+    const initialized = health.privateInitialized && !this.privateSocketInitialized;
+    this.privateSocketInitialized = health.privateInitialized;
+    if (initialized) this.recordAuthSuccess();
     if (current && (Object.keys(health) as (keyof typeof health)[]).every((key) => current[key] === health[key]))
       return;
-    this.store.updateSocketHealth(health);
+    // Native socket-health sections own the published state.
   };
 
   private receiveLog = (level: 'info' | 'warning' | 'error', message: string) => {
@@ -2803,11 +3459,11 @@ export class RustEngineExchange extends BaseExchange {
         const loaded = (flags: number) => (this.nativeLoaded & flags) === flags;
         const account =
           this.isPublicDataOnly ||
-          (loaded(LOADED_FLAG.BALANCE | LOADED_FLAG.ORDERS | LOADED_FLAG.POSITIONS) && this.applier.hasAccountState);
-        const publicReady = !this.isPublicDataOnly || (loaded(LOADED_FLAG.TICKERS) && this.applier.hasTickerState);
+          (loaded(LOADED_FLAG.BALANCE | LOADED_FLAG.ORDERS | LOADED_FLAG.POSITIONS) && this.store.hasAccountState);
+        const publicReady = !this.isPublicDataOnly || (loaded(LOADED_FLAG.TICKERS) && this.store.hasTickerState);
         const sharedReady =
           !this.sharedPublicFeed || (this.sharedPublicReady && this.sharedValidatedMarkets === this.store.markets);
-        return loaded(LOADED_FLAG.MARKETS) && this.applier.hasMarketIdentity && publicReady && account && sharedReady;
+        return loaded(LOADED_FLAG.MARKETS) && this.store.hasMarketIdentity && publicReady && account && sharedReady;
       };
       const wake = () => {
         if (!this.startupFailure && !this.isDisposed && !ready()) return;
@@ -2822,6 +3478,9 @@ export class RustEngineExchange extends BaseExchange {
 
   /** Valid once the account's balance loads; the engine's first error says why not. */
   validateAccount = (): Promise<ValidateAccountResult> => {
+    if (deriveSignerSetupMapping(this.name) === 'asterdex' && !this.isPublicDataOnly && this.asterApiVersion === 'v1') {
+      return Promise.resolve({ error: ASTER_V1_RETIRED, kind: 'authInvalid' });
+    }
     if (this.bridgeConstruction.apiKeyIndexRequired) {
       const index = parseLighterApiKeyIndex(this.options.apiKeyIndex);
       if (index === undefined || index < 0 || index > 255) {
@@ -2881,13 +3540,14 @@ export class RustEngineExchange extends BaseExchange {
           },
           (error) =>
             error instanceof ExchangeError && error.kind
-              ? finish({ error: error.message, kind: error.kind as ExchangeErrorKind })
+              ? finish({ error: error.message, kind: error.kind })
               : onError(String(error?.message ?? error)),
         );
     });
   };
 
-  private reportCommandError = (error: unknown): void => {
+  /** `op` is the failed command's, when known: only a listed read is tagged transient. */
+  private reportCommandError = (error: unknown, op?: string, cancelRequestId?: string): void => {
     // The terminal engine notification already reports all interrupted commands.
     if (this.engineFailure) {
       markErrorReported(error);
@@ -2896,7 +3556,16 @@ export class RustEngineExchange extends BaseExchange {
     if (this.isDisposed || isErrorReported(error)) return;
     markErrorReported(error);
     try {
-      this.emitAndLogError(error instanceof Error ? error : String(error));
+      if (isPhemexTradingCapacityRefusal(error)) {
+        this.emitter.emit('warning', error.message);
+        return;
+      }
+      const transientRead =
+        op !== undefined && TRANSIENT_READ_OPS.has(op) && isTransportFailure(classifiedError(error));
+      this.emitAndLogError(error instanceof Error ? error : String(error), undefined, {
+        ...(transientRead ? { transientRead, sentryTags: { transient_read_op: op } } : {}),
+        ...(cancelRequestId ? { cancelRequestId } : {}),
+      });
     } catch {
       /* Diagnostic listeners cannot replace the original write outcome. */
     }
@@ -2910,20 +3579,26 @@ export class RustEngineExchange extends BaseExchange {
       timing,
       timeoutMs,
       assertCurrent,
-    }: { report?: boolean; timing?: WriteTiming; timeoutMs?: number; assertCurrent?: () => void } = {},
+      cancelRequestId,
+    }: {
+      report?: boolean;
+      timing?: WriteTiming;
+      timeoutMs?: number;
+      assertCurrent?: () => void;
+      cancelRequestId?: string;
+    } = {},
   ): Promise<T> => {
     // Unreported: the account has nothing to read, which is not an error the user caused.
     if (this.options.publicDataOnly === true && PRIVATE_HISTORY_OPS.has(command.op))
       return Promise.reject(notReadOnPublicData(command.op));
     try {
-      if (this.isDelegatedMirror)
-        throw this.pageWriterUnavailable(command.op);
+      if (this.isDelegatedMirror) throw this.pageWriterUnavailable(command.op);
       if (this.engineFailure) throw this.engineFailure;
-      if (this.isDisposed) throw new Error(`${this.name} engine disposed`);
+      if (this.isDisposed) throw new Error(`${this.name} was closed`);
       // A cold wasm fetch: the worker takes calls before its engine is built. Reads wait.
       if (!this.host && this.startupState === 'pending' && COLD_START_READS.test(command.op)) await this.ensureHost();
       this.refuseWriteBeforeEngine();
-      if (!this.host) throw new Error(`${this.name} engine is not started`);
+      if (!this.host) throw new Error(`${this.name} is still loading`);
       if (this.requireCapabilities('command').finiteCommandNumbers) {
         const invalid = (value: unknown): boolean =>
           typeof value === 'number'
@@ -2951,18 +3626,67 @@ export class RustEngineExchange extends BaseExchange {
     } catch (error) {
       // The web's placement failure names the order; a second raw report would only repeat it.
       const callerReports = command.op === 'placeOrders' && this.options.callerReportsPlacementFailures;
+      // Nothing was sent and the caller gets the rejection: break-even tries again and may still succeed.
+      const fencedPlacement = command.op === 'placeOrders' && isOrderFenced(error);
       // A history the venue cannot give (MEXC income other than funding) is no failure to show.
       const unsupportedHistory =
         PRIVATE_HISTORY_OPS.has(command.op) && error instanceof ExchangeError && error.kind === 'unsupported';
-      if (report && !callerReports && !unsupportedHistory) this.reportCommandError(error);
+      // A venue's kline rate limit is paced by the caller's history backoff (ECD): a breadcrumb, not an error.
+      const candleKind = command.op === 'fetchCandles' ? classifiedError(error)?.kind : undefined;
+      const candleQueueFull =
+        command.op === 'fetchCandles' &&
+        candleKind === 'internal' &&
+        error instanceof Error &&
+        (error.message === 'The account’s request queue is full. Try again shortly.' ||
+          error.message === "The account's request queue is full. Try again shortly.");
+      // A market the venue does not list (another venue's id, a delisting): the chart shows no data.
+      if (candleKind === 'rateLimited' || candleQueueFull || candleKind === 'unsupported') {
+        markErrorReported(error);
+        const label = candleKind === 'unsupported' ? 'candle read unavailable' : 'candle read rate limited';
+        diagnosticConsole.warn(label, error);
+      } else if (fencedPlacement) {
+        diagnosticConsole.warn('placement waits for a fresh orders read', error);
+      } else if (report && !callerReports && !unsupportedHistory) {
+        if (cancelRequestId) this.reportCommandError(error, command.op, cancelRequestId);
+        else this.reportCommandError(error, command.op);
+      }
       throw error;
+    } finally {
+      if (RESTART_STATE_OPS.has(command.op)) this.saveRestartState();
     }
   };
+
+  /** Keep this page engine's restart state for the next engine on this account. */
+  private saveRestartState() {
+    const host = this.host;
+    const scope = this.restartScope;
+    if (!host || !scope) return;
+    try {
+      this.restartStateSaved = saveRestartState(host, scope, this.restartStateSaved);
+    } catch (error) {
+      // A restarted engine then names this account's bracket legs instead of cancelling them.
+      this.restartStateSaved = undefined;
+      diagnosticConsole.warn(`${this.name} bracket links not saved for a restart`, error);
+    }
+  }
 
   /** A write that waited could go out after its caller timed out; failing lets the user retry. */
   private refuseWriteBeforeEngine() {
     if (this.host || this.startupState !== 'pending') return;
-    const message = `${this.name} engine is not started; nothing was sent, retry once it loads`;
+    const message = `${this.name} is still loading; nothing was sent. Try again once it loads.`;
+    throw new ExchangeError(message, { message, kind: 'invalidInput', outcome: 'notSent' });
+  }
+
+  /** Stop placements and amendments while the connection is still available for cleanup.
+   * A mirror closes its own admission at once and the worker's engine, which sends the writes. */
+  stopAcceptingNewOrders = async (): Promise<void> => {
+    this.acceptingNewOrders = false;
+    if (this.routesToWorker) await this.callWorker('stopAcceptingNewOrders');
+  };
+
+  private assertAcceptingNewOrders(): void {
+    if (this.acceptingNewOrders) return;
+    const message = `${this.name} account is shutting down; no order was sent.`;
     throw new ExchangeError(message, { message, kind: 'invalidInput', outcome: 'notSent' });
   }
 
@@ -2971,9 +3695,13 @@ export class RustEngineExchange extends BaseExchange {
     claimed: ReturnType<typeof claimWriteTiming>,
     command: { op: string; [field: string]: unknown },
     assertCurrent?: () => void,
+    cancelRequestId?: string,
   ): Promise<T> => {
     try {
-      const result = await this.command<T>(command, { timing: claimed.timing, assertCurrent });
+      if (command.op === 'placeOrders' || command.op === 'amendOrder' || command.op === 'amendOrderWithSymbol') {
+        this.assertAcceptingNewOrders();
+      }
+      const result = await this.command<T>(command, { timing: claimed.timing, assertCurrent, cancelRequestId });
       if (claimed.owned) emitWriteTiming(this, claimed.timing, 'ok');
       return result;
     } catch (error) {
@@ -2990,6 +3718,7 @@ export class RustEngineExchange extends BaseExchange {
   };
 
   placeOrders = async (orders: AsterDEXPlaceOrderOpts[]) => {
+    this.assertAcceptingNewOrders();
     const assertCurrent = this.capturePageWriteAdmission('placeOrders', [orders]);
     const timing = claimWriteTiming('placeOrders');
     const ready = this.writeCapabilitiesFor('placeOrders');
@@ -3084,21 +3813,44 @@ export class RustEngineExchange extends BaseExchange {
     return Array.isArray(result) ? result : withReplacementClientOrderId(result.orderIds, result.clientOrderId);
   };
 
-  cancelOrders = async (orders: Order[]) => {
+  cancelOrders = async (orders: Order[], telemetry?: CancelTelemetry) => {
     const timing = claimWriteTiming('cancelOrders');
+    const cancelRequestId = cancelTelemetryId(telemetry);
     const descriptors = orders.map(({ id, symbol, type }) => ({ id, symbol, type }));
     if (this.capabilityRecord?.cancelWithSymbols) {
-      await this.writeCommand(timing, { op: 'cancelOrdersWithSymbols', orders: descriptors });
+      await this.writeCommand(
+        timing,
+        { op: 'cancelOrdersWithSymbols', orders: descriptors },
+        undefined,
+        cancelRequestId,
+      );
     } else
-      await this.writeCommand(timing, {
-        op: 'cancelOrders',
-        ids: orders.map((order) => order.id),
-        orders: descriptors,
-      });
+      await this.writeCommand(
+        timing,
+        {
+          op: 'cancelOrders',
+          ids: orders.map((order) => order.id),
+          orders: descriptors,
+        },
+        undefined,
+        cancelRequestId,
+      );
   };
 
   cancelSymbolOrders = async (symbol: string) => {
-    await this.writeCommand(claimWriteTiming('cancelSymbolOrders'), { op: 'cancelSymbolOrders', symbol });
+    const assertCurrent = this.capturePageWriteAdmission('cancelSymbolOrders', [symbol]);
+    const visible =
+      this.frameFed &&
+      this.capabilityRecord?.symbolCancelMissesUnseen &&
+      (this.pageOrdersStale || this.pageOrdersLoaded === false)
+        ? this.store.orders.filter((order) => order.symbol === symbol)
+        : [];
+    try {
+      await this.writeCommand(claimWriteTiming('cancelSymbolOrders'), { op: 'cancelSymbolOrders', symbol });
+    } finally {
+      // The outer bulk operation drains these only after every main nuke leg settles.
+      for (const order of visible) this.visibleCancels.set(order.id, { order, assertCurrent });
+    }
   };
 
   nuke = async (_tries = 0) => this.runNativeNuke(true);
@@ -3235,7 +3987,8 @@ export class RustEngineExchange extends BaseExchange {
       assertCurrent();
       const closed = await this.closeAllPositions(assertCurrent);
       assertCurrent();
-      if (closed || !capabilities.freshPositions) await this.settleAfterClose(capabilities.freshPositions, assertCurrent);
+      if (closed || !capabilities.freshPositions)
+        await this.settleAfterClose(capabilities.freshPositions, assertCurrent);
       assertCurrent();
       if (this.isDisposed) return;
       if (capabilities.freshPositions) {
@@ -3249,7 +4002,10 @@ export class RustEngineExchange extends BaseExchange {
         continue;
       }
       const left = await this.positionsStillOpen();
-      if (!left.length) return;
+      if (!left.length) {
+        if (!this.store.loaded.positionsComplete) throw new Error(NUKE_NOT_CONFIRMED);
+        return;
+      }
       if (round === NUKE_FLAT_ROUNDS - 1)
         throw new Error(`Nuke did not leave the account flat: ${describeOpen(left)} still open`);
     }
@@ -3278,7 +4034,7 @@ export class RustEngineExchange extends BaseExchange {
       return read;
     } catch (error) {
       const left = await this.positionsStillOpen().catch(() => []);
-      const named = left.length ? `${describeOpen(left)} may still be open: ` : '';
+      const named = left.length ? `These positions may still be open: ${describeOpen(left)}. ` : '';
       throw Object.assign(new Error(`${NUKE_NOT_CONFIRMED}: ${named}${errorMessage(error)}`), { cause: error });
     }
   };
@@ -3359,7 +4115,11 @@ export class RustEngineExchange extends BaseExchange {
     }
     const amount = nativePositionSize(position, market);
     if (amount === null || !Number.isFinite(amount) || amount < 0) throw new Error('invalid close size');
-    if (amount === 0) return undefined;
+    if (amount === 0) {
+      // Zero is flat only when neither published quantity says otherwise.
+      if (position.notional !== 0 || position.contracts !== 0) throw new Error('invalid close size');
+      return undefined;
+    }
     return {
       symbol: position.symbol,
       side: position.side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy,
@@ -3381,7 +4141,7 @@ export class RustEngineExchange extends BaseExchange {
     // Unloaded rows are not "none": the failure may be that they never loaded.
     const list = (rows: string, loaded: boolean) => rows || (loaded ? 'none' : 'unknown, not loaded');
     this.log(
-      `Nuke incomplete. Open orders: ${list(orders, this.store.loaded.orders)}. Open positions: ${list(positions, this.store.loaded.positions)}.`,
+      `Nuke incomplete. Open orders: ${list(orders, this.store.loaded.orders)}. Open positions: ${list(positions, this.store.loaded.positionsComplete === true)}.`,
       LogSeverity.Error,
     );
   };
@@ -3414,7 +4174,13 @@ export class RustEngineExchange extends BaseExchange {
     const orders = capabilities.cancelAll === 'eachOpenSymbol' ? await this.fetchOrders() : this.store.orders;
     assertCurrent();
     await this.cancelEachSymbol(
-      assertCurrent, new Set([...orders.map((order) => order.symbol), ...this.attemptedPlacementSymbols, ...alsoSymbols]),
+      assertCurrent,
+      new Set([
+        ...orders.map((order) => order.symbol),
+        ...this.store.orders.map((order) => order.symbol),
+        ...this.attemptedPlacementSymbols,
+        ...alsoSymbols,
+      ]),
     );
   };
 
@@ -3453,6 +4219,8 @@ export class RustEngineExchange extends BaseExchange {
       assertCurrent();
       if (this.isDisposed) return;
       const liveSymbols = new Set(positions.map((position) => position.symbol));
+      if (!this.store.loaded.positionsComplete)
+        this.rejectPreflight('Positions are incomplete; no leverage changes were sent');
       const flatSymbols = new Set(
         Object.values(this.store.positionSettings ?? {})
           .map((settings) => settings.symbol)
@@ -3566,7 +4334,9 @@ export class RustEngineExchange extends BaseExchange {
       wake();
     });
     // Own the background startup rejection even when one native section finishes first.
-    void this.start().catch((error: unknown) => {
+    const startup = this.start();
+    void startup.catch((error: unknown) => {
+      if (this.startup !== startup) return;
       this.startupFailure ??= error instanceof Error ? error : new Error(String(error));
       for (const wake of this.startupWaiters) wake();
     });
@@ -3627,7 +4397,7 @@ export class RustEngineExchange extends BaseExchange {
     // A bridged mirror's store is kept current by the worker's frames.
     if (this.routesToWorker) return;
     this.assertEngineAlive();
-    if (!this.host) throw new Error('Rust engine is not started');
+    if (!this.host) throw new Error('The account is still loading');
     if (!(this.nativeLoaded & LOADED_FLAG.MARKETS)) throw new Error('Native market catalog is not ready');
     // Store state commits before notification; nested decision readers can use
     // that state without recursively publishing another account snapshot.
@@ -3658,9 +4428,9 @@ export class RustEngineExchange extends BaseExchange {
     return this.command({ op: 'fetchOptionChain', query });
   };
 
-  fetchOptionExpiries = (underlying: string): Promise<number[]> => {
+  fetchOptionChains = (): Promise<OptionChainSummary[]> => {
     this.assertOptionQueries();
-    return this.command({ op: 'fetchOptionExpiries', underlying });
+    return this.command({ op: 'fetchOptionChains' });
   };
 
   fetchAccountGreeks = (): Promise<AccountGreeks[]> => {
@@ -3706,8 +4476,9 @@ export class RustEngineExchange extends BaseExchange {
         admitted?.('fetchSymbolMaxLeverage', [symbol]);
         return leverage;
       }
-      const rails = await this.command<FetchedLeverage>({ op: 'fetchLeverage', symbol });
+      const rails = await this.command<FetchedLeverage | null>({ op: 'fetchLeverage', symbol });
       admitted?.('fetchSymbolMaxLeverage', [symbol]);
+      if (!rails) throw new Error(`Leverage is not available for ${symbol}`);
       return Math.max(rails.buyLeverage, rails.sellLeverage);
     }
     const market = this.store.marketsBySymbol[symbol];
@@ -3715,7 +4486,7 @@ export class RustEngineExchange extends BaseExchange {
     if (source === 'query' && !this.isPublicDataOnly) {
       admitted?.('fetchSymbolMaxLeverage', [symbol]);
       const leverage = mirrored
-        ? (await this.callWorkerForOwner(admitted, 'fetchSymbolMaxLeverage', symbol)) as number
+        ? ((await this.callWorkerForOwner(admitted, 'fetchSymbolMaxLeverage', symbol)) as number)
         : await this.command<number>({ op: 'fetchMaxLeverage', symbol });
       admitted?.('fetchSymbolMaxLeverage', [symbol]);
       if (!Number.isFinite(leverage) || leverage < 1) throw new Error('Invalid Bitrue maximum leverage');
@@ -3756,67 +4527,81 @@ export class RustEngineExchange extends BaseExchange {
     return this.command<OrderBook>({ op: 'fetchOrderBook', symbol, limit });
   };
 
-  private candleSource?: RustEngineExchange;
+  private candleSourceLease?: PageCandleLease<RustEngineExchange>;
   private readonly constructedAt = Date.now();
-  private candleSourceRebuilds = 0;
-  private candleSourceRebuildAt = 0;
+  private candleReadTimeouts = 0;
 
   /**
-   * A source that failed to start or died cannot serve a later read; one whose markets are only
-   * slow (a big catalogue, a tunnel round trip, an instruments 429) keeps loading for the next read.
+   * A source that failed to start, died or keeps timing out cannot serve a later read; one whose
+   * markets are only slow (a big catalogue, a tunnel round trip, an instruments 429) keeps loading.
    */
   private get candleSourceBroken(): boolean {
     return Boolean(
       this.isDisposed ||
-        this.engineFailure ||
-        this.startupFailure ||
-        (!(this.nativeLoaded & LOADED_FLAG.MARKETS) && Date.now() - this.constructedAt >= PAGE_CANDLE_MARKETS_STUCK_MS),
+      this.engineFailure ||
+      this.startupFailure ||
+      this.candleReadTimeouts >= PAGE_CANDLE_WEDGED_TIMEOUTS ||
+      (!(this.nativeLoaded & LOADED_FLAG.MARKETS) && Date.now() - this.constructedAt >= PAGE_CANDLE_MARKETS_STUCK_MS),
     );
   }
 
+  // NaN/Infinity stays a refusal on a record with finiteCommandNumbers (Coinbase), and waits for the record.
+  private skipsCandleWindow = (opts: OHLCVOptions): boolean => {
+    const record = this.capabilityRecord;
+    return invalidCandleWindow(opts, record !== undefined && record.finiteCommandNumbers !== true);
+  };
+
   private fetchPageCandles = async (opts: OHLCVOptions) => {
+    if (this.skipsCandleWindow(opts)) return [];
     if (this.isDisposed) throw new Error('Exchange disposed before candle read');
-    if (!this.candleSource) {
+    // Frame-fed engines execute only writes; candles use the realm's credential-free public source.
+    const options = pageCandleSourceOptions(this.engineOptions);
+    this.candleSourceLease ??= pageCandleSources.hold(pageCandleSourceKey(this.name, options), this);
+    const lease = this.candleSourceLease;
+    let source: RustEngineExchange;
+    try {
+      source = lease.source(() => {
+        const built = new RustEngineExchange(this.name, options, new FrameStore());
+        built.pageCandleSource = true;
+        return built;
+      });
+    } catch (error) {
       // A persistently failing venue is rebuilt on a backoff, never spun; meanwhile the
       // chart sees a visible failure and retries.
-      if (Date.now() < this.candleSourceRebuildAt) throw new Error(`${this.name} candle source is recovering`);
-      // Frame-fed engines execute only writes; candles always own a credential-free public source.
-      const source = new RustEngineExchange(
-        this.name,
-        {
-          ...withoutDelegatedSigning(this.engineOptions),
-          workerMirror: false,
-          publicDataOnly: true,
-          privateOnly: false,
-          publicFeed: undefined,
-          externalPublicData: undefined,
-        },
-        new DefaultStore(),
-      );
-      source.pageCandleSource = true;
-      this.candleSource = source;
+      if (error instanceof PageCandleSourceRecovering) throw new Error(`${this.name} candle source is recovering`);
+      throw error;
     }
-    const source = this.candleSource;
     try {
       const candles = await source.fetchOHLCV(opts);
-      this.candleSourceRebuilds = 0;
+      // A soft-shape venue (OKX) answers a timed-out read with []: that read was not answered.
+      const unansweredKind = (candles as { commandError?: { kind?: string } }).commandError?.kind;
+      if (unansweredKind === 'timeout') {
+        source.candleReadTimeouts += 1;
+        lease.failed(source, source.candleSourceBroken);
+        return candles;
+      }
+      // A network failure is not the engine wedging, but the read still went unanswered.
+      if (unansweredKind === 'network') {
+        lease.failed(source, source.candleSourceBroken);
+        return candles;
+      }
+      source.candleReadTimeouts = 0;
+      lease.succeeded();
       return candles;
     } catch (error) {
-      if (this.candleSource === source && source.candleSourceBroken) {
-        this.candleSource = undefined;
-        source.dispose();
-        this.candleSourceRebuildAt =
-          Date.now() +
-          Math.min(PAGE_CANDLE_REBUILD_MIN_MS * 2 ** this.candleSourceRebuilds, PAGE_CANDLE_REBUILD_MAX_MS);
-        this.candleSourceRebuilds += 1;
-      }
+      const { kind, code, outcome, message } = (error ?? {}) as Record<string, unknown>;
+      const admissionRefused = kind === 'timeout' && outcome === 'notSent' && message === INFO_ADMISSION_REFUSAL;
+      if ((kind === 'timeout' && !admissionRefused) || code === 'COMMAND_TIMEOUT') source.candleReadTimeouts += 1;
+      lease.failed(source, source.candleSourceBroken);
       throw error;
     }
   };
 
   fetchOHLCV = async (opts: OHLCVOptions) => {
+    if (this.skipsCandleWindow(opts)) return [];
     // Before its market list an engine refuses the symbol or sends an unmapped id.
     if (!(this.nativeLoaded & LOADED_FLAG.MARKETS)) await this.untilNativeData(LOADED_FLAG.MARKETS, 'markets');
+    if (this.skipsCandleWindow(opts)) return [];
     return this.command<Candle[]>(
       {
         op: 'fetchCandles',
@@ -3931,9 +4716,8 @@ export class RustEngineExchange extends BaseExchange {
       // The venue read needs the engine; the worker's frames bring the result back.
       if (this.routesToWorker)
         return (await this.callWorker('fetchLeverageForSymbol', symbol)) as FetchedLeverage | null;
-      const leverage = await this.command<FetchedLeverage>({ op: 'fetchLeverage', symbol }, { report: false });
+      const leverage = await this.command<FetchedLeverage | null>({ op: 'fetchLeverage', symbol }, { report: false });
       this.host?.flush();
-      this.applier.applyLeverage(symbol, leverage);
       return leverage;
     } catch (error) {
       this.log(`Error fetching leverage for ${symbol}: ${error}`, LogSeverity.Warning);
@@ -3951,13 +4735,16 @@ export class RustEngineExchange extends BaseExchange {
         ),
       );
     }
-    return this.command<HistoricalOrder[]>({
+    const command = {
       op: 'fetchOrderHistory',
       symbol: opts?.symbol,
       from: opts?.from,
       to: opts?.to,
       limit: opts?.limit,
-    });
+    };
+    return opts?.reportFailure === false
+      ? this.command<HistoricalOrder[]>(command, { report: false })
+      : this.command<HistoricalOrder[]>(command);
   };
 
   fetchIncomeHistory = (opts?: IncomeHistoryOptions) =>
@@ -3976,8 +4763,8 @@ export class RustEngineExchange extends BaseExchange {
   /** The venue's raw closed-position rows, for the same TS mappers the TS venue uses. */
   private fetchClosedPositionRows = (opts: { symbol?: string; from?: number; to?: number }, report = true) =>
     this.routesToWorker
-      ? (this.callWorker('fetchClosedPositions', opts) as Promise<Array<Record<string, any>>>)
-      : this.command<Array<Record<string, any>>>(
+      ? (this.callWorker('fetchClosedPositions', opts) as Promise<Array<Record<string, unknown>>>)
+      : this.command<Array<Record<string, unknown>>>(
           { op: 'fetchClosedPositions', symbol: opts.symbol, from: opts.from, to: opts.to },
           { report },
         );
@@ -4005,22 +4792,105 @@ export class RustEngineExchange extends BaseExchange {
     } catch {
       throw new Error('bybit: could not read the order axis to resolve hedge legs');
     }
+    await this.searchBybitClosingOrders(rows, legs, from, to);
     const records = aggregateBybitClosedPnl(rows, {
       account: opts.account,
       resolveSettleCurrency: (symbol: string) => this.store.marketsBySymbol[symbol]?.quote || 'USDT',
-      resolveLeg: legs.size ? (orderId: string) => legs.get(orderId) : undefined,
+      resolveLeg: (orderId: string) => legs.get(orderId),
     });
     return copyHistoryCompleteness(orders, copyHistoryCompleteness(rows, records));
+  };
+
+  /** `${from}:${to}:${orderId}` of each recent empty search, to its expiry (see `BYBIT_EMPTY_LEG_SEARCH_TTL_MS`). */
+  private emptyBybitLegSearches = new Map<string, number>();
+
+  /**
+   * Join closing orders the window's order read missed, by symbol, over widening spans
+   * before and after it. Only the window read's completeness is reported: these reads look
+   * up named orders, and one still missing leaves the fold `unresolvedHedgeLeg` as before.
+   */
+  private searchBybitClosingOrders = async (
+    rows: Array<Record<string, unknown>>,
+    legs: Map<string, PositionSide | 'both'>,
+    from: number,
+    to: number,
+  ) => {
+    const searchedAt = this.utcNow();
+    const keyOf = (row: Record<string, unknown>) => `${from}:${to}:${String(row.orderId)}`;
+    const searchedEmpty = (row: Record<string, unknown>) => {
+      const expiresAt = this.emptyBybitLegSearches.get(keyOf(row));
+      if (expiresAt === undefined || expiresAt > searchedAt) return expiresAt !== undefined;
+      this.emptyBybitLegSearches.delete(keyOf(row));
+      return false;
+    };
+    const unjoined = () =>
+      rows.filter((row) => row.orderId && row.symbol && !legs.has(String(row.orderId)) && !searchedEmpty(row));
+    let symbols = new Set(unjoined().map((row) => String(row.symbol)));
+    // A symbol with a failed or partial read: its missing orders may yet turn up, so they are not remembered.
+    const unsettled = new Set<string>();
+    const failures: unknown[] = [];
+    let inner = 0;
+    for (const outer of BYBIT_LEG_SEARCH_SPANS_MS) {
+      if (symbols.size === 0) break;
+      const now = this.utcNow();
+      const spans = [
+        [from - outer, from - inner],
+        [to + inner, Math.min(to + outer, now)],
+      ].filter(([start, end]) => start < end);
+      for (const symbol of symbols) {
+        for (const [start, end] of spans) {
+          try {
+            // Unreported: a failure only leaves the window `unresolvedHedgeLeg`, which is already reported.
+            const found = await this.fetchHistoricalOrders({ symbol, from: start, to: end, reportFailure: false });
+            if (historyCompletenessOf(found)) unsettled.add(symbol);
+            for (const order of found) {
+              if (order?.id && order.positionSide) legs.set(String(order.id), order.positionSide);
+            }
+          } catch (error) {
+            // The order stays unjoined, so the window stays incomplete and is retried.
+            unsettled.add(symbol);
+            failures.push(error);
+          }
+        }
+      }
+      symbols = new Set(unjoined().map((row) => String(row.symbol)));
+      inner = outer;
+    }
+    for (const row of unjoined()) {
+      if (unsettled.has(String(row.symbol))) continue;
+      const key = keyOf(row);
+      this.emptyBybitLegSearches.delete(key);
+      this.emptyBybitLegSearches.set(key, searchedAt + BYBIT_EMPTY_LEG_SEARCH_TTL_MS);
+      if (this.emptyBybitLegSearches.size > BYBIT_EMPTY_LEG_SEARCHES_KEPT)
+        this.emptyBybitLegSearches.delete(this.emptyBybitLegSearches.keys().next().value as string);
+    }
+    if (failures.length > 0) {
+      const kind = classifiedError(failures[0])?.kind ?? 'unknown';
+      const message =
+        `Bybit hedge-leg search failed (${kind}, ${failures.length} reads); ` +
+        'the positions window stays unresolvedHedgeLeg and is retried';
+      this.log(message, LogSeverity.Info, {
+        level: 'info',
+        code: 'bybit.hedge_leg.search_failed',
+        message,
+        fields: { kind, failureCount: failures.length },
+      });
+    }
   };
 
   private okxJournal = async (opts: { account: string; from?: number; to?: number }) => {
     if (this.isPublicDataOnly) return [];
     const rows = await this.fetchClosedPositionRows({ from: opts.from, to: opts.to }, false);
     const records = [];
+    let unresolvedMarket = false;
     for (const row of rows) {
       const market = this.store.marketsById[String(row.instId ?? '')];
+      if (!market) {
+        unresolvedMarket = true;
+        continue;
+      }
       // As TS: inverse rows need a reference price the adapter lacks, so they are skipped.
-      if (!market || market.isInverse) continue;
+      if (market.isInverse) continue;
       const record = mapOkxPositionHistory(row, {
         account: opts.account,
         toBase: (contracts: number, instId: string) =>
@@ -4030,6 +4900,7 @@ export class RustEngineExchange extends BaseExchange {
       });
       if (record) records.push(record);
     }
+    if (unresolvedMarket) withHistoryCompleteness(records, { incomplete: true, reason: 'coverageGap' });
     return copyHistoryCompleteness(rows, records);
   };
 
@@ -4078,7 +4949,11 @@ export class RustEngineExchange extends BaseExchange {
     // OKX/Blofin treat an empty symbol as account-wide; Bybit and Bitunix send it as given.
     const symbol = format === 'okx' || format === 'blofin' ? opts.symbol || undefined : opts.symbol;
     return this.command<ClosedPnlEntry[]>({
-      op: 'fetchClosedPnl', symbol, from: opts.from, to: opts.to, account: opts.accountName || '',
+      op: 'fetchClosedPnl',
+      symbol,
+      from: opts.from,
+      to: opts.to,
+      account: opts.accountName || '',
     });
   };
 
@@ -4223,12 +5098,14 @@ export class RustEngineExchange extends BaseExchange {
     this.sourceOrdersTimer = undefined;
     this.sourceOrdersAsk = undefined;
     this.settleSourceOrders();
-    this.candleSource?.dispose();
-    this.candleSource = undefined;
+    this.candleSourceLease?.release();
+    this.candleSourceLease = undefined;
     this.algoControlWatch?.dispose();
     this.signerSetup?.dispose();
     this.stopWorkerCapabilitySync?.();
     this.stopWorkerCapabilitySync = undefined;
+    this.stopSharedHeldOptions?.();
+    this.stopSharedHeldOptions = undefined;
     this.sharedPublicFeed?.dispose();
     this.sharedPublicFeed = undefined;
     this.stopInProcessFeed?.();
@@ -4242,8 +5119,10 @@ export class RustEngineExchange extends BaseExchange {
     clearTimeout(this.socketHealthTimer);
     this.socketHealthTimer = undefined;
     this.socketHealthClock = undefined;
+    this.privateSocketInitialized = false;
     this.flushTimers.forEach(clearInterval);
     this.flushTimers = [];
+    this.saveRestartState();
     const host = this.host;
     this.host = undefined;
     // Running chases cancel their resting orders first (bounded by the engine).

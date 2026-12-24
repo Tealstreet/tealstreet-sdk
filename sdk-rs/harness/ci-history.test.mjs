@@ -5,10 +5,13 @@ import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
+import { isolateGitEnvironment } from './git-fixture-isolation.mjs';
+
+isolateGitEnvironment();
 
 const script = resolve('.github/actions/fetch-rust-history/fetch-history.py');
 const workflow = readFileSync(new URL('../../.github/workflows/rust.yml', import.meta.url), 'utf8');
-const historyJobs = ['scope', 'selection', 'harness', 'bans', 'gate', 'bitget-paired', 'cpu-plan', 'cpu-certify'];
+const historyJobs = ['scope', 'selection', 'harness', 'bans', 'gate'];
 const body = (text, name) => {
   const value = new RegExp(`^  ${name}:\\n([\\s\\S]*?)(?=^  [a-z][a-z0-9-]*:\\n|$(?![\\s\\S]))`, 'm').exec(text);
   assert(value, name); return value[1];

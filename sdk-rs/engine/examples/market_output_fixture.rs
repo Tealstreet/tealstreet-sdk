@@ -40,12 +40,15 @@ fn main() {
         is_spot: None,
         is_perpetual: None,
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
         taker_fee: Some(0.),
         maker_fee: Some(0.),
     })
     .collect();
     rows[0].is_spot = Some(true);
     rows[1].is_expiring = Some(true);
+    rows[1].isolated_only = Some(true);
     rows[1].contract_size = None;
     rows[1].taker_fee = None;
     rows[1].limits.price = None;
@@ -77,6 +80,9 @@ fn main() {
         ]
         .into_iter()
         .map(|(market, kind, expiry, strike)| DerivativeProduct {
+            chain: (kind != ProductKind::Future).then(|| "BTCUSDT".into()),
+            index: (kind != ProductKind::Future).then(|| "BTCUSDT".into()),
+            settlement_price: (kind == ProductKind::Call).then_some(0.),
             market,
             kind,
             underlying: "BTC".into(),

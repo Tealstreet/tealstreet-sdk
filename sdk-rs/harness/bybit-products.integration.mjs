@@ -1,11 +1,11 @@
+import { nativeFixture } from '../../packages/safe-cex/src/__tests__/cutover/nativeFixture.ts';
 // Real TS API/signing vs native WASM commands; documented V5 product payloads.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createHmac } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { BybitExchange } from '../../packages/safe-cex/src/__tests__/reference/bybit/bybit.exchange.ts';
-import { DefaultStore } from '../../packages/safe-cex/src/store/store.base.ts';
-import { FrameApplier } from '../../packages/safe-cex/src/store/frameApplier.ts';
+import { FrameStore } from '../../packages/safe-cex/src/store/frameStore.ts';
 import { Frame } from '../hosts/wasm/js/wire.mjs';
 const require = createRequire(import.meta.url);
 const { WasmEngine } = require('../hosts/wasm/pkg/node/safe_cex_wasm.js');
@@ -108,7 +108,7 @@ function market(m) {
     contractSize: m.contractSize ?? null, isInverse: Boolean(m.isInverse), isExpiring: Boolean(m.isExpiring),
     precision: m.precision, amount: m.limits.amount, ...(m.option ? { option: m.option } : {}) };
 }
-function chain(rows) { return rows.map((row) => ({ market: market(row.market), quote: row.quote })); }
+function chain(rows) { return rows.map((row) => ({ market: market(row.market), ticker: row.ticker })); }
 class Native {
   constructor(options) {
     this.now = Date.now(); this.resources = 0; this.requests = []; this.sockets = []; this.sent = []; this.results = new Map(); this.queue = [];
@@ -191,12 +191,12 @@ class Native {
   }
   store() {
     const bytes = this.engine.snapshotFrame(this.now).slice();
-    const store = new DefaultStore(); new FrameApplier(store).apply(new Frame(bytes.buffer), false); return store;
+    const store = new FrameStore(); store.apply(new Frame(bytes.buffer), false); return store;
   }
   free() { this.waitingClaims.clear(); this.timers.clear(); this.engine.free(); }
 }
 async function ts(options) {
-  const store = new DefaultStore(), requests = [];
+  const store = new FrameStore(), requests = [];
   const exchange = new BybitExchange('bybit', { key: KEY, secret: SECRET, ...options }, store);
   let fixtureError;
   exchange.xhr.defaults.adapter = async (config) => {
@@ -210,7 +210,7 @@ async function ts(options) {
   };
   let markets;
   try { markets = await exchange.fetchMarkets(); } catch (error) { throw fixtureError ?? error; }
-  store.update({ markets });
+  store.apply(nativeFixture({ markets }, store.markets.map(row => row.symbol)));
   return { exchange, store, requests };
 }
 test('Bybit independent raw fixture validator rejects signature, clock, economic and category alias mutations', () => {
@@ -270,10 +270,10 @@ for (const inverse of [false, true]) for (const options of [false, true]) {
       }
       const query = { underlying: 'BTC', expiry: EXPIRY, right: 'call', strikeMin: 99999, strikeMax: 100001 };
       assert.deepEqual(chain(native.command({ op: 'fetchOptionChain', query })), chain(await reference.exchange.fetchOptionChain(query)));
-      assert.deepEqual(native.command({ op: 'fetchOptionExpiries', underlying: 'BTC' }), await reference.exchange.fetchOptionExpiries('BTC'));
+      const chains = native.command({ op: 'fetchOptionChains' });
+      assert.deepEqual(chains, await reference.exchange.fetchOptionChains());
+      assert.deepEqual(chains.map((c) => c.underlying), ['BTC', 'ETH'], 'one chain per listed underlying, none for SOL');
       assert.deepEqual(native.command({ op: 'fetchAccountGreeks' }), await reference.exchange.fetchAccountGreeks());
-      assert.deepEqual(native.command({ op: 'fetchOptionExpiries', underlying: 'ETH' }), await reference.exchange.fetchOptionExpiries('ETH'));
-      assert.deepEqual(native.command({ op: 'fetchOptionExpiries', underlying: 'SOL' }), []);
       assert.deepEqual(chain(native.command({ op: 'fetchOptionChain', query: { underlying: 'ETH', right: 'put' } })), chain(await reference.exchange.fetchOptionChain({ underlying: 'ETH', right: 'put' })));
       assert(nativeStore.marketsBySymbol[ETH_PUT] && nativeStore.tickersBySymbol[ETH_PUT].mark > 0, 'discovery and quote seeding include a second listed underlying');
       const optionSocket = native.sockets.find((socket) => socket.url.endsWith('/public/option'));
@@ -332,8 +332,10 @@ test('native option position identity and Greeks survive frames without position
     assert(position);
     assert.equal(position.id, `${CALL}:long`);
     assert.equal(position.id, beforeGreeks.id, 'receiving the first Greeks cannot change an existing position identity');
-    assert.deepEqual(position.option?.greeks, { delta: 0.4, gamma: 0.01, vega: 12, theta: -8, units: 'Black-Scholes per 1 unit of the underlying, in the premium asset: vega per 1 vol point, theta per calendar day' });
-    push({ ...row, size: '0' });
+    // Whole-position totals: nothing has measured their scale, and Bybit publishes no rho.
+    assert.deepEqual(position.option?.greeks, { delta: 0.4, gamma: 0.01, vega: 12, theta: -8, rho: null, convention: 'unmeasured', units: 'As /v5/position/list reports them for the whole position; scale not measured' });
+    // Bybit's documented close row zeroes size-derived value, margin and PnL and empties side.
+    push({ ...row, side: '', size: '0', avgPrice: '0', positionValue: '0', positionIM: '0', unrealisedPnl: '0' });
     assert.equal(native.store().positions.length, 0);
     const bytes = native.engine.snapshotFrame(native.now).slice();
     assert.equal(new Frame(bytes.buffer).positionGreeks()?.count ?? 0, 0);

@@ -10,6 +10,7 @@ function exchange() {
     store: {
       markets: [
         {
+          reduceOnlyMarket: false,
           symbol: 'BTCUSDT',
           base: 'BTC',
           quote: 'USDT',
@@ -18,6 +19,7 @@ function exchange() {
           limits: { amount: { min: 0, max: 1e9 } },
         },
         {
+          reduceOnlyMarket: false,
           symbol: 'ETHUSDT',
           base: 'ETH',
           quote: 'USDT',
@@ -84,6 +86,7 @@ function exchange() {
     cancelSymbolOrders: called(undefined),
     nuke: called(undefined),
     setLeverage: called(undefined),
+    changeMarginType: called(undefined),
   };
 }
 const WRITES = [
@@ -94,6 +97,7 @@ const WRITES = [
   'cancelSymbolOrders',
   'nuke',
   'setLeverage',
+  'changeMarginType',
 ] as const;
 
 async function run(command: string) {
@@ -145,6 +149,7 @@ describe('order commands refuse tokens parseArgs would drop', () => {
     ['cancel --buys', '--buys'],
     ['x -5', '-5'],
     ['lev -5', '-5'],
+    ['marginmode cross --now', '--now'],
     ['kill --all', '--all'],
   ])('%s', async (command, token) => {
     const { result, writes } = await run(command);
@@ -169,6 +174,7 @@ describe('order commands refuse tokens parseArgs would drop', () => {
     ['scale buy $500 into 5 from 49949.001 to 49749.005', 'placeOrders'],
     ['cancel abc', 'cancelOrders'],
     ['lev 5', 'setLeverage'],
+    ['marginmode cross', 'changeMarginType'],
   ])('%s still works', async (command, write) => {
     const { result, writes } = await run(command);
     expect(result.error ?? '').not.toContain('refusing');

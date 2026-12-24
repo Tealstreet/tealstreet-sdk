@@ -97,6 +97,14 @@ impl BybitLinear {
             let _ = cx.fail_context(&root, VenueError::new("Bybit spot has no closed positions"));
             return;
         }
+        // The paper service serves no closed-PnL read; never send it a signed request it cannot answer.
+        if self.variant.is_paper() {
+            let _ = cx.fail_context(
+                &root,
+                VenueError::new("Tealstreet Demo has no closed positions"),
+            );
+            return;
+        }
         let category = if self.variant.is_inverse() {
             Category::Inverse
         } else {
@@ -121,7 +129,8 @@ impl BybitLinear {
         let mut request = Request {
             output,
             history: CursorHistory::new(
-                completion,
+                completion
+                    .with_operation(safe_cex_engine::history::HistoryOperation::BybitClosedPnl),
                 CursorWalk::new(MAX_PAGES),
                 |reason| {
                     match reason {

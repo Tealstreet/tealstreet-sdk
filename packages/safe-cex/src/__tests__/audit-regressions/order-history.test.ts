@@ -117,6 +117,7 @@ describe('blofin historical orders', () => {
 
 /** OKX sheet row 13. One DOGE-USDT-SWAP contract is 1000 DOGE. */
 const okxMarket: Market = {
+  reduceOnlyMarket: false,
   symbol: 'DOGEUSDT', id: 'DOGE-USDT-SWAP', base: 'DOGE', active: true,
   precision: { amount: 1, price: 0.00001 },
   limits: { amount: { min: 0, max: 0 }, leverage: { min: 1, max: 1 } },

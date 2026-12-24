@@ -26,6 +26,8 @@ const ORDER_SUFFIXES: [&str; 4] = ["", "_sl", "_tp", "_tsl"];
 const ORDERS_SCOPE: &str = "orders";
 /// A census the stream outran is read again no sooner than this after it began.
 const CENSUS_FOLLOW_UP_MS: f64 = 2_000.0;
+const AMEND_CENSUS_MS: f64 = 250.0;
+const AMEND_CONFIRM_MS: f64 = 2_000.0;
 
 // Match the SDK's decimal arithmetic without reducing native coin precision.
 fn decimal_result(a: f64, b: f64, result: f64) -> f64 {
@@ -323,6 +325,10 @@ pub struct AccountState {
     pub(crate) fresh_positions: safe_cex_engine::fresh_positions::FreshPositions,
     fresh_positions_timer: Option<TimerId>,
     census_follow_up: Option<TimerId>,
+    /// The census an amend burst asks for 250 ms after its last ack (TEAL-226).
+    amend_census: Option<TimerId>,
+    /// One confirming census 2 s after the burst's last ack, past a lagging replica.
+    amend_confirm: Option<TimerId>,
 }
 impl AccountState {
     pub(crate) fn order_final(&self, id: &str) -> bool {
@@ -382,6 +388,22 @@ impl Okx {
         // A flat symbol's leverage is in no position row: read it directly.
         if let Some(symbol) = symbol {
             self.refresh_leverage(cx, symbol);
+        }
+    }
+
+    /// Re-reads one setting after an unconfirmed settings write: the symbol's
+    /// leverage, else the account config (position mode). The engine reconciles the rest.
+    pub(crate) fn account_reread_setting(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        symbol: Option<&str>,
+    ) {
+        if cx.frame_fed() || !self.account.configured {
+            return;
+        }
+        match symbol {
+            Some(symbol) => self.refresh_leverage(cx, symbol),
+            None => self.account_start(cx),
         }
     }
 
@@ -562,6 +584,25 @@ impl Okx {
         );
     }
 
+    /// An amend ack proves nothing about the row (OKX settles the edit later in
+    /// `amendResult`), so the burst it ends gets a census and a confirming one.
+    pub(crate) fn schedule_amend_census(&mut self, cx: &mut Cx<'_, Pending>) {
+        if cx.frame_fed() {
+            return;
+        }
+        for timer in [
+            self.account.amend_census.take(),
+            self.account.amend_confirm.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            cx.clear_timer(timer);
+        }
+        self.account.amend_census = Some(cx.set_timer(AMEND_CENSUS_MS));
+        self.account.amend_confirm = Some(cx.set_timer(AMEND_CONFIRM_MS));
+    }
+
     /// Owe a census after one the stream outran, `CENSUS_FOLLOW_UP_MS` after
     /// that one started at the earliest.
     fn census_follow_up(&mut self, cx: &mut Cx<'_, Pending>, started: f64) {
@@ -711,6 +752,9 @@ impl Okx {
         request: &mut Request,
         item: &str,
     ) {
+        if matches!(request, Request::Positions { .. }) {
+            cx.store.invalidate_positions();
+        }
         if !self.account_delivery_current(cx, request) {
             return;
         }
@@ -1265,6 +1309,9 @@ impl Okx {
                         })
                         .cloned(),
                 );
+                for row in &mut rows {
+                    keep_client_order_id(cx.store, row);
+                }
                 // What this census may replace, decided before any per-order state
                 // moves (docs/plans/RUST_FRAME_FED_READ_COVER.md §4.1).
                 let scope = safe_cex_engine::order_read_cover::OrderReadScope::Account {
@@ -1393,7 +1440,7 @@ impl Okx {
             }
             Self::setting(cx, &position);
             self.account.risk.insert(position.id.clone(), risk);
-            if position.contracts > 0.0 {
+            if position.contracts != 0.0 || position.notional != 0.0 {
                 positions.push(position);
             }
         }
@@ -1405,6 +1452,12 @@ impl Okx {
                 .cloned(),
         );
         cx.store.set_positions(positions);
+        cx.store.reconcile_positions(
+            !rejected
+                && changed.is_empty()
+                && join.unlisted.is_empty()
+                && self.account.revision == join.position_version,
+        );
         if self.account.balance_version <= join.balance_version {
             let equity = join.equity.expect("equity ready");
             let mapped: Vec<String> = equity
@@ -1704,6 +1757,7 @@ impl Okx {
     pub(crate) fn socket_account_ready(&mut self, cx: &mut Cx<'_, Pending>, reopened: bool) {
         if self.account.configured {
             if reopened {
+                cx.orders_stream_resumed();
                 self.account.join = None;
                 self.account.generation += 1;
                 self.account.orders_generation += 1;
@@ -1735,7 +1789,14 @@ impl Okx {
         self.startup.succeeded(cx, crate::DiscoveryRead::Markets);
         self.startup.succeeded(cx, crate::DiscoveryRead::Tickers);
         self.account.fresh_positions.failed(cx, 0, u32::MAX, &error);
-        if let Some(timer) = self.account.retry.take() {
+        for timer in [
+            self.account.retry.take(),
+            self.account.amend_census.take(),
+            self.account.amend_confirm.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             cx.clear_timer(timer);
         }
         for channel in [PRIVATE, crate::BUSINESS] {
@@ -1773,6 +1834,20 @@ impl Okx {
         }
         if self.account.startup.on_timer(timer).is_some() {
             self.account_start(cx);
+            return true;
+        }
+        if self.account.amend_census == Some(timer) || self.account.amend_confirm == Some(timer) {
+            if self.account.amend_census == Some(timer) {
+                self.account.amend_census = None;
+            } else {
+                self.account.amend_confirm = None;
+            }
+            // A census already running may predate the ack: owe one after it.
+            if self.account.orders_in_flight {
+                self.account.source_orders_owed = true;
+            } else if self.account.configured {
+                self.census(cx);
+            }
             return true;
         }
         if self.account.census_follow_up == Some(timer) {
@@ -2170,14 +2245,21 @@ impl Okx {
         };
         if let std::collections::hash_map::Entry::Vacant(entry) = self.account.fills.entry(key) {
             entry.insert(cx.now);
+            #[cfg(not(target_arch = "wasm32"))]
+            let symbol = m.symbol.clone();
             cx.fill(Fill {
-                id: None,
+                id: (!row.trade_id.is_empty() && row.trade_id != "0")
+                    .then(|| row.trade_id.to_owned()),
                 order_id: row.ord_id.into(),
                 symbol: m.symbol.clone(),
                 side: side(row.side),
                 price,
                 amount,
             });
+            // A triggered child may fill in its first frame, before any row is
+            // stored: its fill names the algo itself (AGT-196). Native only.
+            #[cfg(not(target_arch = "wasm32"))]
+            cx.order_triggered(&symbol, row.ord_id, [row.algo_id, row.algo_cl_ord_id]);
         }
     }
 
@@ -2203,6 +2285,7 @@ impl Okx {
                     .then(|| readable_rows(data.get()))
                     .flatten();
                 let rows = readable.as_deref().unwrap_or(data.get());
+                let mut applied = false;
                 let _ = json::each::<OrderRow<'_>>(rows, |row| {
                     if cx.store.market_by_id(row.inst_id).is_none() {
                         cx.notice(
@@ -2229,6 +2312,22 @@ impl Okx {
                     );
                     let native_id = if algo_row { row.algo_id } else { row.ord_id };
                     self.trading.acknowledged.remove(native_id);
+                    if terminal {
+                        self.trading.forget_link(native_id);
+                    }
+                    // cancelSource 31: the post-only order would take liquidity.
+                    // https://www.okx.com/docs-v5/en/#order-book-trading-trade-ws-order-channel
+                    if row.state == "canceled"
+                        && row.cancel_source == "31"
+                        && !self.account.order_final(native_id)
+                    {
+                        let error = safe_cex_engine::VenueError::post_only_refused(
+                            "OKX post-only order cancelled",
+                            "The post-only order will take liquidity in taker orders",
+                        )
+                        .venue_code("31");
+                        cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
+                    }
                     if failed && !self.account.order_final(native_id) {
                         cx.notice(
                             Level::Error,
@@ -2249,12 +2348,20 @@ impl Okx {
                     {
                         return;
                     }
+                    applied = true;
                     self.account.revision += 1;
                     self.account.order_versions.insert(
                         native_id.into(),
                         (self.account.revision, cx.now, terminal || triggered),
                     );
-                    for order in self.orders(cx, &row) {
+                    let orders = self.orders(cx, &row);
+                    if matches!(row.ord_type, "oco" | "conditional" | "trigger")
+                        && row.state == "live"
+                    {
+                        self.drop_deleted_legs(cx, row.algo_id, &orders);
+                    }
+                    for mut order in orders {
+                        keep_client_order_id(cx.store, &mut order);
                         if terminal || triggered {
                             self.trading.algo_orders.remove(&order.id);
                         } else if matches!(
@@ -2298,6 +2405,10 @@ impl Okx {
                         }
                     }
                 });
+                // A fill or cancel frees reserved margin now, not at the next read or tick (TEAL-271).
+                if applied {
+                    self.recalculate(cx);
+                }
             }
             "positions" => {
                 let mut valid = false;
@@ -2532,6 +2643,25 @@ impl Okx {
         ))
     }
 
+    /// An amend-algos leg deletion leaves an `oco` a one-leg `conditional`; its
+    /// update no longer lists the deleted leg, so that row goes (AGT-98). A
+    /// reduce-only `trigger` amended across the reference price changes its
+    /// leg suffix the same way. The version keeps an older census from restoring it.
+    fn drop_deleted_legs(&mut self, cx: &mut Cx<'_, Pending>, algo_id: &str, listed: &[Order]) {
+        for suffix in ["_sl", "_tp"] {
+            let id = format!("{algo_id}{suffix}");
+            if listed.iter().any(|o| o.id == id) || cx.store.order(&id).is_none() {
+                continue;
+            }
+            cx.store.remove_orders(&[&id]);
+            self.trading.algo_orders.remove(&id);
+            self.account.order_leverage.remove(&id);
+            self.account
+                .order_versions
+                .insert(id, (self.account.revision, cx.now, false));
+        }
+    }
+
     fn orders(&self, cx: &Cx<'_, Pending>, o: &OrderRow<'_>) -> Vec<Order> {
         let Some(m) = cx.store.market_by_id(o.inst_id) else {
             return Vec::new();
@@ -2762,6 +2892,17 @@ fn mark_pending(cx: &Cx<'_, Pending>, p: &PositionRow<'_>) -> bool {
             .store
             .ticker(&m.symbol)
             .is_some_and(|t| priced(t.mark) || priced(t.last))
+}
+
+/// An OKX order's client ID never changes, so a row that omits it keeps the one
+/// already known; a bracket entry's link lives there (TEAL-19).
+fn keep_client_order_id(store: &safe_cex_engine::Store, order: &mut Order) {
+    if order.client_order_id.as_deref().is_none_or(str::is_empty) {
+        order.client_order_id = store
+            .order(&order.id)
+            .and_then(|known| known.client_order_id.clone())
+            .filter(|id| !id.is_empty());
+    }
 }
 
 fn valid_order(o: &OrderRow<'_>) -> bool {

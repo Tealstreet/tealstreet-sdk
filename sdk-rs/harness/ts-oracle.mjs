@@ -237,7 +237,7 @@ const KNOWN_TS_FIXES = {
       'Configured leverage reads use the actual native setting rather than the inherited TS market-maximum fallback that overwrites it.',
     ],
   },
-  hyperliquid() {
+  hyperliquid(ts) {
     // Native command regressions pin these deliberate TS fixes:
     // - Validate every cancel acknowledgement before cancel+replace continues.
     // - Resolve queued leverage/margin settings when the step executes.
@@ -251,6 +251,18 @@ const KNOWN_TS_FIXES = {
     //   exposure baseline exist; retain pending native balances across delayed
     //   REST and recover on live/shared/discovery prices without fake zero USD.
     // The tape compares converged state: no account values are rewritten here.
+    // The legacy reference omits the live trailing trigger feed.
+    const expected = [...ts.subscriptions];
+    for (const key of ts.subscriptions) {
+      const accountFeed = /^WS (\S+) \{"method":"subscribe","subscription":\{"type":"orderUpdates","user":"(0x[0-9a-fA-F]{40})"\}\}$/.exec(key);
+      if (!accountFeed) continue;
+      const [, url, user] = accountFeed;
+      const [openOrders] = subscriptionKeys(url, {
+        method: 'subscribe', subscription: { type: 'openOrders', dex: 'ALL_DEXS', user },
+      });
+      if (!expected.includes(openOrders)) expected.push(openOrders);
+    }
+    ts.subscriptions = expected.sort();
   },
 
   // Independent documented-tape oracle; native request/protocol counters remain exact.
@@ -822,10 +834,8 @@ function applyTsCorrectionsToShadow(ts) {
     }
   }
   if (ts.account && values.venue === 'bybitinverse') {
-    const upnl = ts.account.positions.reduce(
-      (sum, p) => sum + (p.contracts > 0 ? (p.unrealizedPnl * p.notional) / p.contracts : 0),
-      0,
-    );
+    // Positions publish their coin PnL at its quote value (AGT-391); the audit carries no `extra`.
+    const upnl = ts.account.positions.reduce((sum, p) => sum + (p.contracts > 0 ? p.unrealizedPnl : 0), 0);
     ts.account.balance.total = Math.round((ts.account.balance.total + ts.account.balance.upnl - upnl) * 1e8) / 1e8;
     ts.account.balance.upnl = upnl;
   }

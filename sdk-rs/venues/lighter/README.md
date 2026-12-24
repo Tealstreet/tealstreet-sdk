@@ -10,25 +10,43 @@ behavior. Ordinary non-market lots and native limit batches retain their existin
 minimum checks before submission.
 
 An Unknown placement halts remaining writes for that action. Its failure includes
-"The outcome is unknown. Check Open Orders", accepted order indexes and the
+"We couldn’t confirm this change. Check your open orders before trying again.", accepted order indexes and the
 indexes whose placement is uncertain. The engine's mutation journal retains the
-accepted prefix. For venue-reported uncertainty, `order.outcome_unknown` telemetry
-snapshots placed, unknown and unsent indexes from that journal and the dispatcher
-queue; engine-owned HTTP failures retain engine journal/telemetry. This is the approved
+accepted prefix. Venue-reported uncertainty publishes one closed NX #9262
+`order.outcome_unknown` event correlated to the latest submission, with placed
+order indexes from that journal; engine-owned HTTP failures emit through the
+engine hook. This is the approved
 stop-after-UNKNOWN parity exception; uncertain placements are never replayed.
 Acknowledged group legs remain uncertain until individually observed, including
-when a later write fails.
+when a later write fails: that failure is Unknown and lists the unproven legs as
+unknown, while a definitively refused later order is listed as neither (TEAL-913).
+A submission made while legs are unproven stages the same words, so an
+engine-sealed 5xx or timeout lists them too; the Unknown telemetry hook drops
+those staged unknown indexes from its placed ids.
 
 Protective edits use a genuine MARK receipt no older than five seconds. Missing
-or stale proof triggers one unsigned exchangeStats preflight read under the
-initiating owner, bounded to 20 seconds with no retry. Only an accepted target
+or stale proof triggers one unsigned target-market orderBookDetails read under
+the initiating owner, bounded to 20 seconds with no retry. Only an accepted target
 market MARK row grants proof; Last, Index, frame arrival and delayed envelope
 completion cannot renew it. Every final send, including replacement, nonce
 retry and put-back, retains the same pure veto with no I/O inside it.
 
+The reference read consumes `order_book_details` with a native `market_id` and
+`mark_price`; `exchangeStats` has neither field and cannot grant MARK proof.
+See the official [OrderBookStats](https://github.com/elliottech/lighter-python/blob/5cf8b4812a270152f430791440482b21f433f2b5/lighter/models/order_book_stats.py)
+and [PerpsOrderBookDetail](https://github.com/elliottech/lighter-python/blob/5cf8b4812a270152f430791440482b21f433f2b5/lighter/models/perps_order_book_detail.py) models.
+An unavailable/failed/invalid/delayed public reference refuses before any write
+with `PROTECTIVE_AMEND_REFUSED`, `InvalidInput`, `NotSent` and refresh guidance.
+The shared warning contract applies only with no write effects; post-cancel
+loss or uncertainty remains unchanged.
+
 Frame state v2 adds the source's exact validated standalone native parameters;
 receivers validate them against the ingested order without importing any MARK
-receipt. Empty provenance still exports the existing 11-byte v1 form; new readers
+receipt. Receivers keep those rows until the next venue state, because the source
+resends them only when they change. A later frame that changes the order without
+changing its row re-derives the original against the order it now holds
+(TEALSTREET-NEXT-F7X). An unreadable venue state also counts as the next one: it
+drops the rows it replaced. Empty provenance still exports the existing 11-byte v1 form; new readers
 accept both versions. A v1 source grants no protective-edit provenance. Deploy
 matching source and receiver builds to use v2; older readers reject the new
 version. See [protective edits](../../../../docs/plans/callers/lighter-protective-edits.md).
@@ -36,3 +54,161 @@ version. See [protective edits](../../../../docs/plans/callers/lighter-protectiv
 A resolved frame receiver cannot rebind its account, including address selectors.
 Each protective edit retains its initiating account through the public read and
 final sends; foreign metadata retires pending edit bindings, even if A returns.
+
+Missing exact standalone original parameters refuse a protective edit before any
+I/O with `PROTECTIVE_AMEND_REFUSED`, `InvalidInput` and `NotSent`. The unchanged
+stop remains visible; refresh open orders before editing again. Sparse native
+rows revoke prior edit provenance rather than borrowing missing fields, and v1
+frames cannot grant it. A complete accepted native row can grant it again.
+The shared engine reports this refusal as a warning only with no write effects.
+
+A position-tied stop (native amount 0: a filled bracket's legs, or a position TP/SL
+from Lighter's own site) closes the whole position and is a valid original (TEAL-942).
+It moves only by native ModifyOrder with amount 0 while it waits on MARK, price only:
+a size change, or any edit that would need a cancel and replacement, refuses `NotSent`.
+
+An edit by the ID a placement returned (its client index) targets the native row once the
+stream has named it. Our optimistic copy under that index stays listed until the next
+census but holds no original, so editing it always refused (TEAL-942).
+
+## Builder-fee exemptions
+
+Attributed Lighter orders carry Tealstreet's builder fee (`builder()` in
+`src/trading.rs`). `Options::builder_fee_exempt` removes it: the order carries no
+`L2TxAttributes`, and the fee gate's tier check (`accountLimits`) and approval read
+(`/account?`) are skipped with it. The decision is latched per job at the fee gate,
+so a nonce retry re-signs the same way.
+
+The flag is set only by the registry from the one cross-venue engine option
+`builderFeeExempt` (`EngineOptions::builder_fee_exempt`); there is no Lighter-specific
+public option. The earlier signed `lbx1.` token path was removed: no key was ever shipped.
+
+Note: `lighterIntegratorAccountIndex` (public, mutable) overrides the integrator
+on every network, matching the legacy TS resolver. Whether production should
+honour it on mainnet is a separate product decision.
+
+## Placement proof (AGT-45)
+
+A `sendTx` acknowledgement only says the sequencer queued the transaction; the
+order can still be canceled at execution (margin, slippage, liquidity) or the
+transaction can fail. Every ordinary placement therefore records an engine
+pending placement and parks its Plan for at most 10 seconds while background
+reads prove it: authenticated `accountOrders` by client index (up to 20 per
+read), and `tx?by=hash` for a placement whose row has not appeared. An `open` or
+`filled` row, a fill, an untriggered stop's `pending`, or a resting order's later
+`canceled`/`-expired`/`-oco`/`-child`/`-liquidation` resolves it; a reason-qualified pre-rest
+cancellation (`canceled-margin-not-allowed`, `-post-only`, `-reduce-only`,
+`-position-not-allowed`, `-too-much-slippage`, `-not-enough-liquidity`,
+`-self-trade`, `-invalid-balance`), an unfilled market/IOC order that ended
+(`canceled`, `canceled-expired`, ...), or a failed transaction (`status` 0) refuses it
+`Rejected` with the venue reason and withdraws the optimistic row. Only exact
+statuses resolve: `in-progress`, an unlisted spelling and a non-trigger `pending`
+keep polling. A mix of refused and live lots, or no proof by the bound, is
+Unknown; nothing is resent.
+Reads back off 250 ms to 2 s. A proven placement keeps the legacy 100 ms pace
+before the command's next write, which continues from the settled call. Grouped
+TP/SL keep their stream proof and a guarded put-back keeps its `RestoreProof`.
+
+## Plain limit amends
+
+An unguarded limit edit is one native `ModifyOrder` (tx 17) of the resting order,
+with trigger price 0 (the venue's nil trigger) and the left-of-total amount. A
+refusal leaves the original untouched. Edits that cannot be one modify (split
+lots) refuse before any write; there is no cancel-then-replace fallback.
+
+The tx 17 acknowledgement is not the result (AGT-77): a size-up the venue
+refuses for margin is queued, then fails at execution and leaves the order
+unchanged. The ACK records an engine pending receipt (the engine allows one for
+an Amend intent as well as a Place) and parks the Plan under the same 10-second
+bound while `tx?by=hash` proves it. An executed transaction (status 2-5) completes
+the amend; a failed one (status 0) refuses it `Rejected`, "Lighter order not
+changed: <venue text>"; anything else is Unknown by the bound. Guarded
+protective modifies keep their own proofs.
+
+An executed modify moves the stored row when its proof concludes (TEAL-219), under
+the ordering rule below: the price, and the amount as the native size the modify
+left (every plain modify sends one, a price-only edit too, converted from the
+venue's integer units) plus the filled amount it executed against, with remaining
+to match. With a tx time that is the filled amount at proof, which every write
+since planning predates; without one the row moves only if its fill is unchanged
+since planning. A fill the store has not yet seen when the proof arrives cannot be
+counted (the tx read-back carries no fill), so the total is short by it while
+remaining (the size the modify left) is exact; the edit's own frame, stamped at the
+tx, and the census the proof asks both carry the venue's total. A census already
+in flight when the proof concludes predates the move, so the proof's own follows
+once it settles, answered or failed. A plain modify asks
+its order census once the proof concludes, not
+at the ACK: a census answered before the tx read-back cannot be ordered against it
+and would block the move. The census asked after it is assumed to read the state
+the tx left; if Lighter's order read lagged its tx read, that census would show the
+pre-tx row until the next frame or census. A frame-fed page never moves the row
+itself: its rows come from its source, which streams the edit. The move leaves the row's
+`last_update` as the write that set it: the move changes no fill, and a later
+amend's execution veto compares an execution's venue time against it, so the local
+clock (skewed either way from the venue's) must not stand in for it. A failed or
+unproven modify leaves the
+row. The tx read-back carries the sequencer's `transaction_time` (µs), the clock
+an order frame's frame-level `transaction_time` (the tx that sent it) uses —
+checked against mainnet: a trade's `transaction_time` equals its tx read-back's;
+the existing per-order source guard already orders frames by it. With it, the row
+moves only if every write to it since the edit was planned is a frame stamped
+before the tx:
+
+- a frame stamped at or after the tx is newer than the proof, so the row it left
+  stands, even one back at the planned value;
+- a write since planning that no frame-level time orders (an untimed frame, a
+  frame with only row-level times, or any census row) blocks the move, and the
+  row waits for the next frame or census;
+- a row last set by frames stamped before the tx moves (an edit made elsewhere
+  that the modify then overrode);
+- a later frame stamped before the tx is stale and dropped, including an edit made
+  elsewhere the store never saw and both older frames after an edit away and back.
+
+Only a frame-level `transaction_time` is compared: `updated_at` is whole seconds,
+an untimed frame's receipt time is the local clock, and nothing shows that an
+order row's own `transaction_time` advances on every change, so none of those
+ever drops a frame or orders a write. Without a time on the read-back, only a row
+still reading the (price, amount) it read when the edit was planned moves (to within
+half a native price tick and size step) and no
+frame is dropped; there an untimed frame back at the planned value can be
+overwritten until the next frame or census. A dropped older frame takes its fill
+progress with it; the edit's own frame or the next census carries the cumulative
+fill. The records end with the order (an accepted terminal frame, REST cancel, or
+a census that no longer lists it).
+
+**A failed or unproven transaction resyncs the nonce.** A failed tx did not
+take its nonce, so continuing the local sequence made the next write fail
+`21104 invalid nonce`. A status-0 transaction (placement or modify) and a proof
+that expires invalidate the counter, so the next write reads `nextNonce` first.
+An order-status refusal (`canceled-margin-not-allowed`) executed its transaction
+and keeps the sequence.
+
+**Each transaction gets its own nonce resync** (TEALSTREET-NEXT-FC5). The counter is
+per engine, so another tab, device or app signing with the same API key can leave it
+stale. A single, ungrouped place, cancel or setting (never a modify) answered `21104` is
+re-signed once with a fresh `nextNonce`, once per transaction rather than once per command.
+It is never retried when rate-limited (405/429), on 5xx, or for a protective edit answered
+408, and a protective put-back never retries.
+
+Only a definitive lone `21104` refusal, with nothing earlier in the command acknowledged,
+ends `Rejected` with cause `STALE_NONCE` and asks the user to try again. Every other
+`21104` (grouped or batched, rate-limited, unproven, or after an earlier
+acknowledged write) keeps the existing outcome and wording rules: see `Request::Submit` in
+`src/trading.rs` and its tests.
+
+## Cancel ids (TEAL-303)
+
+A cancel id is a native order index or the client index a placement returned. A
+current row under the id wins, then a frame-fed UI cancel's pinned row. A client
+index's mapping resolves only to its native order's current row (or an unnamed
+placement); when that row is gone, the cancel is refused NotSent and open orders are
+re-read, as before TEAL-303. A lost copy kept after a snapshot is never consulted for a
+mapped id, so another order's copy under the same number cannot be signed. Only an id
+with no current row and no client mapping cancels through its lost copy.
+
+## Stop-entry brackets (AGT-115)
+
+Legs attach only to a limit/market entry that is not reduce-only: grouped OTO/OTOCO for a
+limit, separate trigger steps after a market. Any other entry with a non-zero leg, and a
+reduce-only limit/market with one, used to be placed without them; `prepare_orders` now
+refuses the whole command before any signing with the engine's shared `stop_entry_legs_refusal` copy, or its own reduce-only copy.

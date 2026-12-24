@@ -25,6 +25,9 @@ freezes each dispatch timestamp and rejects stale signing completions.
 
 Standalone Client construction and hosted-signing capture use opaque identities
 with the same native dispatch recipes; Hosted admission follows the SDK roster.
+The hosted server's native REST origin is `https://fapi.bitrue.com`; testnet has
+no origin and refuses before I/O. Hosted DELEGATED submits omit the caller ID,
+since this adapter refuses one over 31 characters. COSIGNED stays proof-unavailable.
 Only the provider owns the signing material. RemoteSigner
 receives the canonical payload through the existing `ws-auth` / `hex` envelope;
 no secret or opaque signing ref crosses that wire. Browser `signHttpRequest`
@@ -87,3 +90,71 @@ Generated below-minimum tails reach the venue rather than causing a local
 split refusal, and there is no local thousand-lot gate. Existing limit/market
 cap selection, quote conversion, command dispatch and guarded protective
 put-back rules stay unchanged.
+
+## Limit amends
+
+Bitrue futures documents no order modify (`/fapi/v2` has only new order, query,
+cancel and open orders) and publishes no limit-price band: `GET /fapi/v1/contracts`
+carries volume and value limits only, and the ticker has no price edges. It does
+refuse prices past an unpublished band (`-1138` "Order price is out of allowable
+range", `-1155` "Order price deviates significantly from the latest trade price"),
+so no band is checked before the cancel: guessing one would refuse valid orders
+(TEAL-240, under TEAL-29).
+
+A limit amend therefore stays cancel-then-place, matching legacy TS `updateOrder`.
+What changed is how a refused replacement is reported. Every amend's replacement
+is classified with `codes::REPLACEMENT`, the table stops already used: a documented
+placement refusal with no order data (`-1111`, `-1136`, `-1138`, `-1155`, `-2017`
+and the rest of that list) proves nothing rests, so the command says "Your
+E-BTC-USDT order was cancelled and its replacement was declined" with kind
+`Rejected`. Any other code, a refusal beside order data, `-1003`, 408, 418, 429
+and 5xx stay Unknown and say the replacement wasn't confirmed; they used to say
+"declined" while their outcome was Unknown. Nothing is resent either way. New
+orders keep the ordinary `codes::BITRUE` classification.
+
+No team Bitrue key existed when this landed (`yarn keys list -q bitrue`, rows 43
+and 44 empty), so the band was not measured live; the tests use synthetic replies.
+
+## Auto stop loss replacement
+
+NX auto stop loss (TEAL-547) tags its stops by rewriting a minted ID's `ts` prefix to `tsasl`, keeping
+its length. Bitrue's mint is a fixed `ts` plus 29 alphanumerics, so every auto stop placed as one
+native order carries the tag within the 31-character limit, and the stop's `clientOrderId` comes back
+on the conditional row in `openOrders` after a reload. A stop above the market's maximum size splits,
+mints no ID and goes out untagged, as any split order does. Bitrue has no modify, so auto stop loss places the new stop first and
+cancels the old one after (`autoStopPlacesBeforeCancel`). Placing a stop never touches another
+stop: a refused or lost replacement leaves the old stop resting, uncancelled and unresent
+(`tests/auto_stop_replacement.rs`).
+
+The futures docs show `clientOrderId` on a conditional create and in `openOrders` rows, with numeric
+examples only; no team Bitrue key existed on 2026-12-13 (`yarn keys list -q bitrue`, rows 43 and 44
+empty), so alphanumeric IDs on conditional orders and a second stop beside a live one are not yet
+measured live.
+
+## Cancelling a dropped row
+
+A row a snapshot dropped while it was open (`Store::lost_order`: a reconnect, or a
+page engine's later source snapshot) is cancelled from that kept copy, on its own
+contract and by its own route: `conditionOrder` follows the copy's type (AGT-394,
+TEAL-289). An accepted cancel ends every row and kept copy that native cancel covers:
+the order itself, even when a frame restored its row before the reply, and each
+listed or kept leg whose `parent_id` (native `childOrders`) names it. A Closed row
+stays Closed, and no other row is touched. Bitrue proves no "already gone" answer:
+`-2013` and every other unlisted code stay Unknown, exactly as for a listed row, so
+the rows and copies are kept and never resent. In a mixed batch the known ids, copies included,
+are still cancelled; an id with no row, kept copy or acknowledged placement is
+refused NotSent and never guessed onto a contract: "Open orders are still loading"
+while the store's orders are unloaded, otherwise "isn’t among your open orders".
+Bitrue answers no `CancelOrdersWithSymbols`; the engine refuses it before the venue.
+
+## Causal open-orders read (TEAL-1006)
+
+`refreshes_orders` is true for named markets: each
+[`GET /fapi/v2/openOrders`](https://www.bitrue.com/api_docs_includes_file/futures/index.html) read
+commits that market's cover. `contractName` is required there, so `refreshes_account_orders` is
+false and a whole-account ask is refused rather than answered with one read per market. The answer
+has no paging and carries conditional orders (`conditionOrder`, `triggerPrice`) and their
+`childOrders`. A failed read, a row that does not map, a listed order that already ended here, or
+an order change while the read was out leaves the market without a cover; an overtaken read is sent
+again after 500 ms. After a stream gap every market is listed again, and each of those reads also
+drops the covers proved before it, so an ask can go unanswered until that sweep ends.

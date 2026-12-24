@@ -1,3 +1,4 @@
+// Rule 5 (#3726): display pins follow the new copy; outcome and no-send guards remain.
 //! Variant contracts from documented Bybit V5 payloads and Hyro's readiness contract.
 mod support;
 use safe_cex_engine::{Command, Event};
@@ -125,8 +126,37 @@ fn inverse_native_quantity_and_coin_position_units() {
     assert_eq!(position.contracts, 0.02);
     assert_eq!(position.notional, 1000.0);
     assert_eq!(position.unrealized_pnl, 0.002);
+    // AGT-391: published PnL is the same quote value the balance sums; the coin stays native.
+    assert_eq!(h.engine.store().public_unrealized_pnl(0), Some(100.0));
+    assert_eq!(
+        h.engine.store().position_output_extras(0).unwrap()[1],
+        Some(0.002)
+    );
     assert_eq!(h.engine.store().balance().upnl, 100.0);
     assert_eq!(h.engine.store().balance().total, 1000.0);
+}
+
+#[test]
+fn inverse_public_pnl_follows_mark_without_changing_native_pnl() {
+    let mut h = startup(Variant::Inverse);
+    h.respond("/v5/order/realtime", 200, ORDER);
+    h.respond("/v5/position/list", 200, INVERSE);
+    h.respond("/v5/account/wallet-balance", 200, WALLET);
+    let mut tickers = h.engine.store().tickers().to_vec();
+    let ticker = tickers.iter_mut().find(|t| t.symbol == "BTCUSD").unwrap();
+    ticker.mark = 60_000.0;
+    ticker.last = 90_000.0;
+    h.engine.store_mut().set_tickers(tickers);
+    for (native, quote) in [(0.002, 120.0), (-0.002, -120.0), (0.0, 0.0)] {
+        h.engine
+            .store_mut()
+            .update_positions(|p| p.unrealized_pnl = native);
+        let store = h.engine.store();
+        assert_eq!(store.public_unrealized_pnl(0), Some(quote));
+        assert_eq!(store.public_positions()[0].unrealized_pnl, quote);
+        assert_eq!(store.positions()[0].unrealized_pnl, native);
+        assert_eq!(store.position_output_extras(0).unwrap()[1], Some(native));
+    }
 }
 
 #[test]
@@ -657,6 +687,56 @@ fn malformed_execution_does_not_consume_identity_and_missing_ids_stay_distinct()
     );
 }
 
+// AGT-83: equal partial executions of one order must stay distinguishable from a replay.
+#[test]
+fn execution_id_is_the_fill_identity_and_the_order_id_is_kept() {
+    for variant in [
+        Variant::Linear,
+        Variant::Demo,
+        Variant::Inverse,
+        Variant::Spot,
+    ] {
+        let mut h = startup(variant);
+        authenticate(&mut h);
+        emitted_fills(&mut h);
+        let (category, symbol) = if variant.is_inverse() {
+            ("inverse", "BTCUSD")
+        } else if variant.is_spot() {
+            ("spot", "BTCUSDT")
+        } else {
+            ("linear", "BTCUSDT")
+        };
+        let row = |exec: &str| {
+            format!(
+                r#"{{"category":"{category}","symbol":"{symbol}","orderId":"order-1",{exec}"side":"Buy","execQty":"2","execPrice":"50000","execType":"Trade"}}"#
+            )
+        };
+        let packet = format!(
+            r#"{{"topic":"execution","data":[{},{},{}]}}"#,
+            row(r#""execId":"exec-a","#),
+            row(r#""execId":"exec-b","#),
+            row(r#""execId":"","#)
+        );
+        h.message("/v5/private", &packet);
+        let frame = h.engine.take_frame(h.now).unwrap();
+        let fills = safe_cex_engine::wire::fills(frame).unwrap();
+        let identities: Vec<_> = fills
+            .iter()
+            .map(|fill| (fill.id.as_deref(), fill.order_id.as_str(), fill.amount))
+            .collect();
+        // The frame writes the order id where `Fill.id` is None (`fill_output::event_id`).
+        assert_eq!(
+            identities,
+            vec![
+                (Some("exec-a"), "order-1", 2.0),
+                (Some("exec-b"), "order-1", 2.0),
+                (Some("order-1"), "order-1", 2.0),
+            ],
+            "{variant:?}"
+        );
+    }
+}
+
 #[test]
 fn deduplicated_execution_retains_native_order_identity_in_fill_frame() {
     let mut h = startup(Variant::Inverse);
@@ -983,7 +1063,7 @@ fn capacity_refusals(h: &mut Harness) -> usize {
             (3_000..3_300).contains(command)
                 && result
                     .as_ref()
-                    .is_err_and(|error| error.contains("capacity"))
+                    .is_err_and(|error| error.contains("request queue is full"))
         })
         .count()
 }
@@ -1284,4 +1364,715 @@ fn hyro_v1_optional_position_fields_still_reject_supplied_nonfinite_numbers() {
         assert!(!h.closed.is_empty());
         assert_eq!(h.engine.store().positions()[0].contracts, 1.);
     }
+}
+
+#[test]
+// TEALSTREET-NEXT-EC3: a stream outage was a Sentry error and a "network" badge.
+fn hyro_explicit_handshake_refusal_is_the_accounts_key_rejection() {
+    use safe_cex_engine::{Notice, log::Value};
+    // Live Hyro (2026-12-01) answers a refused key with no code at all, echoing req_id:
+    // {"conn_id":"…","op":"auth","req_id":"<sent>","ret_msg":"invalid api key","success":false};
+    // REST says 10003 for the same key.
+    for (code, ret_msg) in [
+        (Some(serde_json::json!(10003)), ""),
+        (Some(serde_json::json!("10003")), ""),
+        (None, "invalid api key"),
+        (None, "Invalid API key"),
+    ] {
+        let op = "auth";
+        let mut h = startup(Variant::Hyrotrader);
+        let socket = h.socket("/v5/private").unwrap();
+        h.event(Event::WsOpened { socket });
+        let sent: serde_json::Value = serde_json::from_str(
+            h.sent_on("/v5/private")
+                .iter()
+                .rev()
+                .find(|text| text.contains(&format!("\"op\":\"{op}\"")))
+                .unwrap(),
+        )
+        .unwrap();
+        h.message(
+            "/v5/private",
+            &{
+                let mut frame = serde_json::json!({
+                    "op":op, "req_id":sent["req_id"], "success":false, "ret_msg":ret_msg
+                });
+                if let Some(code) = &code {
+                    frame["ret_code"] = code.clone();
+                }
+                frame
+            }
+            .to_string(),
+        );
+        let errors: Vec<_> = h
+            .notices
+            .iter()
+            .filter_map(|notice| match notice {
+                Notice::Event(event) if event.code == "auth.rejected" => Some(event),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors.len(), 1, "one original refusal event");
+        assert!(
+            !h.notices.iter().any(|notice| matches!(notice,
+                Notice::Event(event) if event.code == "stream.unavailable")),
+            "a key refusal is not a stream outage"
+        );
+        assert!(
+            errors[0]
+                .message
+                .contains("HyroTrader rejected your API key"),
+            "{errors:?}"
+        );
+        assert!(
+            errors[0].fields.iter().any(|(name, value)| *name == "kind"
+                && matches!(value, Value::Str(text) if text == "authInvalid")),
+            "an explicit handshake refusal must settle the admission: {errors:?}"
+        );
+        // The code is reported only when the frame carried it; none is invented.
+        assert_eq!(
+            errors[0]
+                .fields
+                .iter()
+                .any(|(name, value)| *name == "venueCode"
+                    && matches!(value, Value::Str(text) if text == "10003")),
+            code.is_some()
+        );
+        assert!(!h.deactivated, "a refusal does not diagnose the key or IP");
+        assert!(h.closed.contains(&socket));
+        assert!(!h.has_request("/v5/order/realtime"));
+        assert!(!h.engine.store().loaded().balance);
+        assert!(!h.engine.store().loaded().orders);
+        assert!(!h.engine.store().loaded().positions);
+    }
+}
+
+#[test]
+fn hyro_other_uncoded_auth_denials_stay_stream_failures() {
+    use safe_cex_engine::Notice;
+    // The text counts only with no code at all: a malformed or conflicting code is uncertain.
+    for (ret_msg, codes) in [
+        ("", serde_json::json!({})),
+        ("request expired", serde_json::json!({})),
+        ("invalid api key, retry later", serde_json::json!({})),
+        (
+            "invalid api key",
+            serde_json::json!({"ret_code":"10003junk"}),
+        ),
+        (
+            "invalid api key",
+            serde_json::json!({"ret_code":10003,"retCode":10006}),
+        ),
+        ("invalid api key", serde_json::json!({"ret_code":10006})),
+        // Review 6134965397: a present null code is a code, not its absence.
+        ("invalid api key", serde_json::json!({"ret_code":null})),
+        ("invalid api key", serde_json::json!({"retCode":null})),
+        ("", serde_json::json!({"ret_code":10003,"retCode":null})),
+        ("", serde_json::json!({"ret_code":null,"retCode":10003})),
+    ] {
+        let mut h = startup(Variant::Hyrotrader);
+        let socket = h.socket("/v5/private").unwrap();
+        h.event(Event::WsOpened { socket });
+        let sent: serde_json::Value = serde_json::from_str(
+            h.sent_on("/v5/private")
+                .iter()
+                .rev()
+                .find(|text| text.contains("\"op\":\"auth\""))
+                .unwrap(),
+        )
+        .unwrap();
+        h.message(
+            "/v5/private",
+            &{
+                let mut frame = serde_json::json!({
+                    "op":"auth", "req_id":sent["req_id"], "success":false, "ret_msg":ret_msg
+                });
+                for (key, value) in codes.as_object().unwrap() {
+                    frame[key] = value.clone();
+                }
+                frame
+            }
+            .to_string(),
+        );
+        assert!(
+            h.notices.iter().any(|notice| matches!(notice,
+                Notice::Event(event) if event.code == "stream.unavailable")),
+            "{ret_msg:?} {codes}"
+        );
+        assert!(!h.notices.iter().any(|notice| matches!(notice,
+            Notice::Event(event) if event.code == "auth.rejected")));
+        assert!(!h.deactivated);
+    }
+}
+
+#[test]
+fn hyro_uncertain_or_foreign_handshake_frames_never_claim_typed_rejection() {
+    use safe_cex_engine::Notice;
+    for (success, foreign, op, code) in [
+        (None, false, "auth", serde_json::json!(10003)),
+        (
+            Some(serde_json::Value::Null),
+            false,
+            "auth",
+            serde_json::json!(10003),
+        ),
+        (
+            Some(serde_json::json!(false)),
+            true,
+            "auth",
+            serde_json::json!(10003),
+        ),
+        (
+            Some(serde_json::json!(false)),
+            false,
+            "auth",
+            serde_json::json!(10006),
+        ),
+        (
+            Some(serde_json::json!(false)),
+            false,
+            "auth",
+            serde_json::json!(10016),
+        ),
+        (
+            Some(serde_json::json!(false)),
+            false,
+            "auth",
+            serde_json::json!("10003junk"),
+        ),
+        (
+            Some(serde_json::json!(false)),
+            false,
+            "subscribe",
+            serde_json::json!(10003),
+        ),
+    ] {
+        let mut h = startup(Variant::Hyrotrader);
+        let socket = h.socket("/v5/private").unwrap();
+        h.event(Event::WsOpened { socket });
+        if op == "subscribe" {
+            ack(&mut h, "auth");
+        }
+        let sent: serde_json::Value = serde_json::from_str(
+            h.sent_on("/v5/private")
+                .iter()
+                .rev()
+                .find(|text| text.contains(&format!("\"op\":\"{op}\"")))
+                .unwrap(),
+        )
+        .unwrap();
+        let mut frame = serde_json::json!({
+            "op":op, "req_id":if foreign {serde_json::json!("retired-session")} else {sent["req_id"].clone()},
+            "ret_code":code
+        });
+        if let Some(success) = success {
+            frame["success"] = success;
+        }
+        h.message("/v5/private", &frame.to_string());
+        assert!(h.notices.iter().all(|notice| match notice {
+            Notice::Event(event) if event.code == "stream.unavailable" =>
+                event.fields.iter().all(|(name, _)| *name != "kind"),
+            Notice::Event(event) => event.code != "auth.rejected",
+            _ => true,
+        }));
+        assert!(!h.deactivated);
+        assert!(!h.has_request("/v5/order/realtime"));
+        if foreign {
+            assert!(!h.closed.contains(&socket));
+        }
+    }
+}
+
+/// Hyro's `/v5/order/realtime` row for an untriggered market stop, as the live
+/// simulator returned it on 2026-11-28 (TEAL-21): `price` and `avgPrice` are
+/// empty strings, and `triggerDirection`, `closeOnTrigger` and `cumExecValue`
+/// are absent. Bybit sends `"0"` for the price.
+const HYRO_UNTRIGGERED_STOP: &str = r#"{"activePrice":"","avgPrice":"","createType":"CreateByStopOrder","createdTime":"1795837720889","cumExecFee":"0","cumExecQty":"0","feeRateBps":0,"leavesQty":"0.001","liquidityType":"None","ocoGroupId":"","orderId":"62bcbd3f-8ec5-4d14-8b0a-764f255b5b47","orderLinkId":"probe-stop-1795837720543","orderStatus":"Untriggered","orderType":"Market","positionIdx":0,"price":"","qty":"0.001","reduceOnly":false,"rejectReason":"EC_NoError","side":"Buy","statusReason":"","stopLoss":"","stopOrderType":"Stop","symbol":"BTCUSDT","takeProfit":"","timeInForce":"GTC","tpslMode":"","trailingActive":false,"trailingPeakPrice":"","trailingStop":"","triggerBy":"LastPrice","triggerPrice":"65920","updatedTime":"1795837720889"}"#;
+
+/// The position stop-loss Hyro holds after a StopLoss on an open long; it too
+/// reports `"price":""`.
+fn hyro_partial_stop_loss() -> String {
+    HYRO_UNTRIGGERED_STOP
+        .replace("62bcbd3f-8ec5-4d14-8b0a-764f255b5b47", "hyro-partial-sl")
+        .replace("CreateByStopOrder", "CreateByPartialStopLoss")
+        .replace(r#""reduceOnly":false"#, r#""reduceOnly":true"#)
+        .replace(r#""side":"Buy""#, r#""side":"Sell""#)
+        .replace(
+            r#""stopOrderType":"Stop""#,
+            r#""stopOrderType":"PartialStopLoss""#,
+        )
+        .replace(r#""tpslMode":"""#, r#""tpslMode":"Partial""#)
+        .replace(r#""triggerPrice":"65920""#, r#""triggerPrice":"45000""#)
+}
+
+fn hyro_orders(rows: &[&str]) -> String {
+    format!(
+        r#"{{"retCode":0,"retMsg":"OK","result":{{"category":"linear","list":[{}],"nextPageCursor":""}}}}"#,
+        rows.join(",")
+    )
+}
+
+/// Before TEAL-21 the empty price made the whole snapshot "malformed": the
+/// account looped reconnecting and refused every write, the stop's own cancel
+/// and the position's close included.
+#[test]
+fn hyro_untriggered_stop_with_empty_price_loads_as_a_conditional_order() {
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    h.respond(
+        "/v5/order/realtime",
+        200,
+        &hyro_orders(&[HYRO_UNTRIGGERED_STOP]),
+    );
+    h.respond("/v5/position/list", 200, POSITIONS);
+    h.respond("/v5/account/wallet-balance", 200, WALLET);
+    assert!(h.engine.store().loaded().orders, "{:?}", h.logs);
+    assert!(
+        h.closed.is_empty(),
+        "the private session stays up: {:?}",
+        h.logs
+    );
+    let stop = h
+        .engine
+        .store()
+        .order("62bcbd3f-8ec5-4d14-8b0a-764f255b5b47")
+        .expect("the stop is in the store");
+    assert_eq!(stop.kind, safe_cex_engine::model::OrderType::Conditional);
+    assert_eq!(stop.price, 65920.0);
+    assert_eq!(stop.remaining, 0.001);
+}
+
+#[test]
+fn hyro_partial_stop_loss_with_empty_price_loads_as_a_protective_stop() {
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    let row = hyro_partial_stop_loss();
+    h.respond("/v5/order/realtime", 200, &hyro_orders(&[&row]));
+    h.respond("/v5/position/list", 200, POSITIONS);
+    h.respond("/v5/account/wallet-balance", 200, WALLET);
+    assert!(
+        h.closed.is_empty(),
+        "the private session stays up: {:?}",
+        h.logs
+    );
+    let stop = h
+        .engine
+        .store()
+        .order("hyro-partial-sl")
+        .expect("the stop-loss is in the store");
+    assert_eq!(stop.kind, safe_cex_engine::model::OrderType::StopLoss);
+    assert_eq!(stop.price, 45000.0);
+}
+
+#[test]
+fn hyro_stop_with_empty_price_on_the_order_stream_is_kept() {
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    hyro_snapshot(&mut h);
+    h.message(
+        "/v5/private",
+        &format!(r#"{{"topic":"order","data":[{HYRO_UNTRIGGERED_STOP}]}}"#),
+    );
+    assert!(
+        h.closed.is_empty(),
+        "the private session stays up: {:?}",
+        h.logs
+    );
+    assert!(
+        h.engine
+            .store()
+            .order("62bcbd3f-8ec5-4d14-8b0a-764f255b5b47")
+            .is_some()
+    );
+}
+
+/// Only an empty price is admitted: one that is present but not a number still
+/// refuses the snapshot rather than inventing a price.
+#[test]
+fn hyro_garbage_order_price_still_refuses_the_snapshot() {
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    let row = HYRO_UNTRIGGERED_STOP.replace(r#""price":"""#, r#""price":"abc""#);
+    h.respond("/v5/order/realtime", 200, &hyro_orders(&[&row]));
+    h.respond("/v5/position/list", 200, POSITIONS);
+    h.respond("/v5/account/wallet-balance", 200, WALLET);
+    assert!(h.engine.store().orders().is_empty());
+    assert!(!h.closed.is_empty());
+}
+
+/// A live stop-limit executes at its own price, so an empty one is refused
+/// even beside a positive trigger: the trigger would stand in for the limit
+/// and an edit would drop it (CodeRabbit on #3838).
+#[test]
+fn hyro_live_stop_limit_with_empty_price_refuses_the_snapshot() {
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    let row = HYRO_UNTRIGGERED_STOP.replace(r#""orderType":"Market""#, r#""orderType":"Limit""#);
+    h.respond("/v5/order/realtime", 200, &hyro_orders(&[&row]));
+    h.respond("/v5/position/list", 200, POSITIONS);
+    h.respond("/v5/account/wallet-balance", 200, WALLET);
+    assert!(h.engine.store().orders().is_empty());
+    assert!(!h.closed.is_empty());
+}
+
+/// An empty price is admitted only beside a positive trigger. A zero-priced
+/// stop would be "restored" as `stopLoss:"0"` by a refused protective edit,
+/// clearing the position's protection (TEAL-21 review).
+#[test]
+fn hyro_stop_with_empty_price_and_zero_trigger_refuses_the_snapshot() {
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    let row =
+        hyro_partial_stop_loss().replace(r#""triggerPrice":"45000""#, r#""triggerPrice":"0""#);
+    h.respond("/v5/order/realtime", 200, &hyro_orders(&[&row]));
+    h.respond("/v5/position/list", 200, POSITIONS);
+    h.respond("/v5/account/wallet-balance", 200, WALLET);
+    assert!(h.engine.store().orders().is_empty());
+    assert!(!h.closed.is_empty());
+}
+
+/// A zero trigger is refused even when the price is a literal "0".
+#[test]
+fn hyro_stop_priced_at_zero_refuses_the_snapshot() {
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    let row = hyro_partial_stop_loss()
+        .replace(r#""price":"""#, r#""price":"0""#)
+        .replace(r#""triggerPrice":"45000""#, r#""triggerPrice":"0""#);
+    h.respond("/v5/order/realtime", 200, &hyro_orders(&[&row]));
+    h.respond("/v5/position/list", 200, POSITIONS);
+    h.respond("/v5/account/wallet-balance", 200, WALLET);
+    assert!(h.engine.store().orders().is_empty());
+    assert!(!h.closed.is_empty());
+}
+
+#[test]
+fn hyro_stop_with_empty_price_and_zero_trigger_on_the_stream_is_refused() {
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    hyro_snapshot(&mut h);
+    let row = HYRO_UNTRIGGERED_STOP.replace(r#""triggerPrice":"65920""#, r#""triggerPrice":"0""#);
+    h.message(
+        "/v5/private",
+        &format!(r#"{{"topic":"order","data":[{row}]}}"#),
+    );
+    assert!(h.engine.store().orders().is_empty());
+    assert!(!h.closed.is_empty());
+}
+
+/// A terminal row loads in the snapshot, and on the stream it ends the live
+/// stop seeded first under the same id (review of #3838: a handler that drops
+/// the row must fail here, so the stream leg never starts from an empty store).
+fn assert_hyro_terminal_stop_applied(row: &str) -> f64 {
+    const ID: &str = "62bcbd3f-8ec5-4d14-8b0a-764f255b5b47";
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    h.respond("/v5/order/realtime", 200, &hyro_orders(&[row]));
+    h.respond("/v5/position/list", 200, POSITIONS);
+    h.respond("/v5/account/wallet-balance", 200, WALLET);
+    assert!(h.engine.store().loaded().orders, "{:?}", h.logs);
+    assert!(
+        h.closed.is_empty(),
+        "the private session stays up: {:?}",
+        h.logs
+    );
+
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    hyro_snapshot(&mut h);
+    h.message(
+        "/v5/private",
+        &format!(r#"{{"topic":"order","data":[{HYRO_UNTRIGGERED_STOP}]}}"#),
+    );
+    let live = h.engine.store().order(ID).expect("the live stop is seeded");
+    assert_eq!(live.status, safe_cex_engine::model::OrderStatus::Open);
+    h.message(
+        "/v5/private",
+        &format!(r#"{{"topic":"order","data":[{row}]}}"#),
+    );
+    assert!(
+        h.closed.is_empty(),
+        "the private session stays up: {:?}",
+        h.logs
+    );
+    let ended = h.engine.store().order(ID).expect("the stop is still known");
+    assert_eq!(ended.status, safe_cex_engine::model::OrderStatus::Canceled);
+    assert!(ended.price.is_finite(), "{}", ended.price);
+    ended.price
+}
+
+fn hyro_deactivated_stop() -> String {
+    HYRO_UNTRIGGERED_STOP.replace(
+        r#""orderStatus":"Untriggered""#,
+        r#""orderStatus":"Deactivated""#,
+    )
+}
+
+/// Terminal stop rows keep master's admission: a Deactivated stop priced "0"
+/// with no trigger is applied, not treated as malformed (review of #3838: the
+/// zero-price guard covers live orders only, or it freezes the account again).
+#[test]
+fn hyro_terminal_zero_priced_stop_row_is_still_applied() {
+    assert_hyro_terminal_stop_applied(
+        &hyro_deactivated_stop()
+            .replace(r#""price":"""#, r#""price":"0""#)
+            .replace(r#""triggerPrice":"65920""#, r#""triggerPrice":"""#),
+    );
+}
+
+/// A Hyro-shaped terminal stop (price "" and trigger "0") is applied, never
+/// treated as malformed: only live rows need a positive trigger, and freezing
+/// the account over a finished order is the bug TEAL-21 fixed (review of #3838).
+#[test]
+fn hyro_terminal_stop_with_empty_price_and_zero_trigger_is_applied() {
+    // Trigger "0" is a present wire price, so the finished row maps at zero;
+    // only an absent price keeps the stored one.
+    let ended = assert_hyro_terminal_stop_applied(
+        &hyro_deactivated_stop().replace(r#""triggerPrice":"65920""#, r#""triggerPrice":"0""#),
+    );
+    assert_eq!(ended, 0.0);
+}
+
+/// With price and trigger both empty there is no number to map, and the NaN
+/// price used to refuse the mapped order: a finished row froze the account
+/// again (CodeRabbit on #3838).
+#[test]
+fn hyro_terminal_stop_with_empty_price_and_empty_trigger_is_applied() {
+    // The seeded live stop's price survives: nothing on the row replaces it
+    // (CodeRabbit on #3838: a finite check alone accepts a lost price as 0).
+    let ended = assert_hyro_terminal_stop_applied(
+        &hyro_deactivated_stop().replace(r#""triggerPrice":"65920""#, r#""triggerPrice":"""#),
+    );
+    assert_eq!(ended, 65920.0);
+}
+
+/// Triggered and PendingCancel rows are not resting orders (the engine maps
+/// them to Closed and Canceled), so an empty price and trigger there must not
+/// map to NaN and close the session; the row handler leaves the stored stop,
+/// and its price, as they were (delta review B on #3838).
+#[test]
+fn hyro_triggered_and_pending_cancel_stops_with_no_price_keep_the_session() {
+    const ID: &str = "62bcbd3f-8ec5-4d14-8b0a-764f255b5b47";
+    for status in ["Triggered", "PendingCancel"] {
+        let row = HYRO_UNTRIGGERED_STOP
+            .replace(
+                r#""orderStatus":"Untriggered""#,
+                &format!(r#""orderStatus":"{status}""#),
+            )
+            .replace(r#""triggerPrice":"65920""#, r#""triggerPrice":"""#);
+        let mut h = startup(Variant::Hyrotrader);
+        handshake(&mut h);
+        h.respond("/v5/order/realtime", 200, &hyro_orders(&[&row]));
+        h.respond("/v5/position/list", 200, POSITIONS);
+        h.respond("/v5/account/wallet-balance", 200, WALLET);
+        assert!(h.engine.store().loaded().orders, "{status}: {:?}", h.logs);
+        assert!(h.closed.is_empty(), "{status}: {:?}", h.logs);
+
+        let mut h = startup(Variant::Hyrotrader);
+        handshake(&mut h);
+        hyro_snapshot(&mut h);
+        h.message(
+            "/v5/private",
+            &format!(r#"{{"topic":"order","data":[{HYRO_UNTRIGGERED_STOP}]}}"#),
+        );
+        h.message(
+            "/v5/private",
+            &format!(r#"{{"topic":"order","data":[{row}]}}"#),
+        );
+        assert!(h.closed.is_empty(), "{status}: {:?}", h.logs);
+        let stop = h.engine.store().order(ID).expect("the stop is still known");
+        assert_eq!(stop.price, 65920.0, "{status}");
+    }
+}
+
+/// The no-price fallback is Hyro's alone: Bybit sends "0", so a Bybit row
+/// with an empty price is rejected as before, finished or not (CodeRabbit on
+/// #3838).
+#[test]
+fn bybit_finished_order_with_empty_price_is_still_rejected() {
+    let row = r#"{"symbol":"BTCUSDT","orderId":"empty-price","side":"Buy","orderType":"Limit","orderStatus":"Filled","price":"","qty":"1","leavesQty":"0","cumExecQty":"1"}"#;
+    let mut h = startup(Variant::Linear);
+    authenticate(&mut h);
+    h.respond("/v5/order/realtime", 200, &hyro_orders(&[row]));
+    assert!(h.engine.store().order("empty-price").is_none());
+    h.message(
+        "/v5/private",
+        &format!(r#"{{"topic":"order","data":[{row}]}}"#),
+    );
+    assert!(h.engine.store().order("empty-price").is_none());
+}
+
+/// A live stop priced "0" with trigger "0" passes the row gate (its price is
+/// present) and must be refused by the stream's mapped-order guard: it would
+/// be restored as `stopLoss:"0"` (review of #3838; pins `valid_hyro_mapped`
+/// on the `order` topic).
+#[test]
+fn hyro_live_stop_priced_at_zero_on_the_stream_is_refused() {
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    hyro_snapshot(&mut h);
+    let row = HYRO_UNTRIGGERED_STOP
+        .replace(r#""price":"""#, r#""price":"0""#)
+        .replace(r#""triggerPrice":"65920""#, r#""triggerPrice":"0""#);
+    h.message(
+        "/v5/private",
+        &format!(r#"{{"topic":"order","data":[{row}]}}"#),
+    );
+    assert!(h.engine.store().orders().is_empty());
+    assert!(!h.closed.is_empty());
+}
+
+/// Hyro's signed snapshot reads omit Bybit's broker `X-Referer`, which its
+/// CORS allowlist refuses in a browser (TEAL-22); Bybit's keep it.
+#[test]
+fn hyro_signed_reads_carry_no_broker_referer() {
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    let orders = h.take("/v5/order/realtime");
+    assert!(Harness::header(&orders, "X-BAPI-SIGN").is_some());
+    assert_eq!(Harness::header(&orders, "X-Referer"), None);
+
+    let mut h = startup(Variant::Linear);
+    authenticate(&mut h);
+    let orders = h.take("/v5/order/realtime");
+    assert_eq!(
+        Harness::header(&orders, "X-Referer").as_deref(),
+        Some("Tealstreet")
+    );
+}
+
+#[test]
+fn hyro_balance_keeps_the_venue_pnl_across_marks() {
+    // Hyro snapshots replace rows without mark anchors, so marks must not revalue them.
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    hyro_snapshot(&mut h);
+    assert!(h.engine.store().loaded().positions);
+    let row = r#"{"symbol":"BTCUSDT","positionIdx":0,"side":"Buy","size":"1","avgPrice":"50000","markPrice":"51000","positionValue":"51000","leverage":"10","unrealisedPnl":"100","curRealisedPnl":"0","positionIM":"10"}"#;
+    h.message(
+        "/v5/private",
+        &format!(r#"{{"topic":"position","data":[{row}]}}"#),
+    );
+    h.advance(5_000.0);
+    let read = POSITIONS
+        .replace(r#""markPrice":"51000""#, r#""markPrice":"52000""#)
+        .replace(r#""unrealisedPnl":"100""#, r#""unrealisedPnl":"200""#);
+    h.respond("/v5/order/realtime", 200, EMPTY);
+    h.respond("/v5/position/list", 200, &read);
+    h.respond("/v5/account/wallet-balance", 200, WALLET);
+    assert_eq!(h.engine.store().positions()[0].unrealized_pnl, 200.0);
+    h.now += 100.0;
+    let public = h.socket("/v5/public/linear").unwrap();
+    h.event(Event::WsOpened { socket: public });
+    h.message(
+        "/v5/public/linear",
+        r#"{"topic":"tickers.BTCUSDT","type":"snapshot","data":{"symbol":"BTCUSDT","markPrice":"52001"}}"#,
+    );
+    assert_eq!(
+        h.engine.store().ticker("BTCUSDT").map(|t| t.mark),
+        Some(52001.0)
+    );
+    let balance = h.engine.store().balance();
+    assert_eq!((balance.upnl, balance.total), (200.0, 900.0));
+}
+
+#[test]
+fn an_inverse_re_read_at_a_new_mark_leaves_the_wallet_total_alone() {
+    let mut h = startup(Variant::Inverse);
+    let wallet = WALLET.replace(r#""coin":[]"#, r#""totalPerpUPL":"100","coin":[]"#);
+    h.respond("/v5/order/realtime", 200, EMPTY);
+    h.respond("/v5/position/list", 200, INVERSE);
+    h.respond("/v5/account/wallet-balance", 200, &wallet);
+    assert_eq!(h.engine.store().balance().total, 1000.0);
+    // Same 1000 native contracts; only the mark (and so the display quantity) moved.
+    let public = h.socket("/v5/public/inverse").unwrap();
+    h.event(Event::WsOpened { socket: public });
+    h.message(
+        "/v5/public/inverse",
+        r#"{"topic":"tickers.BTCUSD","type":"snapshot","data":{"symbol":"BTCUSD","markPrice":"55000"}}"#,
+    );
+    assert_eq!(
+        h.engine.store().ticker("BTCUSD").map(|t| t.mark),
+        Some(55000.0)
+    );
+    h.advance(5_000.0);
+    while h.has_request("/v5/position/list") {
+        h.respond(
+            "/v5/position/list",
+            200,
+            &INVERSE.replace(r#""markPrice":"50000""#, r#""markPrice":"55000""#),
+        );
+    }
+    assert_eq!(h.engine.store().balance().total, 1000.0);
+}
+
+#[test]
+fn spot_tokens_require_catalogue_membership_and_reject_foreign_order_rows() {
+    use safe_cex_engine::wire::{section, sections};
+    let refresh = |command, symbol: &str| Command::Venue {
+        command,
+        action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+            symbols: Some(vec![symbol.into()]),
+            token: format!("01234567-89ab-4def-8123-456789abcdef-{command:012x}"),
+        },
+    };
+    let valid = r#"{"retCode":0,"result":{"list":[{"symbol":"BTCUSDT","orderId":"known-spot","orderStatus":"New","orderType":"Limit","side":"Buy","price":"100","qty":"1"}]}}"#;
+    for foreign in [
+        ORDER.to_owned(),
+        ORDER.replace(
+            r#""symbol":"BTCUSD""#,
+            r#""category":"spot","symbol":"BTCUSDT-27DEC26""#,
+        ),
+    ] {
+        let mut h = startup(Variant::Spot);
+        h.respond("/v5/order/realtime", 200, valid);
+        assert!(h.engine.store().order("known-spot").is_some());
+
+        h.command(refresh(90, "BTCUSD"));
+        assert!(!h.has_request("/v5/order/realtime"));
+        h.command(refresh(91, "BTCUSDT"));
+        h.respond("/v5/order/realtime", 200, &foreign);
+        assert!(h.engine.store().order("known-spot").is_some());
+        assert!(
+            !sections(h.engine.snapshot_frame(h.now))
+                .any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+        );
+    }
+
+    let mut h = startup(Variant::Spot);
+    h.respond("/v5/order/realtime", 200, valid);
+    h.command(refresh(92, "BTCUSDT"));
+    let escaped = valid.replace("BTCUSDT", r"BTC\u0055SDT");
+    h.respond("/v5/order/realtime", 200, &escaped);
+    assert!(
+        sections(h.engine.snapshot_frame(h.now))
+            .any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+    );
+}
+
+#[test]
+fn unlisted_explicit_spot_row_withholds_proof_without_blocking_listed_orders() {
+    use safe_cex_engine::wire::{section, sections};
+    let mut h = startup(Variant::Spot);
+    h.respond("/v5/order/realtime", 200, EMPTY);
+    h.command(Command::Venue {
+        command: 92,
+        action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+            symbols: None,
+            token: "01234567-89ab-4def-8123-456789abcdef-000000000092".into(),
+        },
+    });
+    h.respond(
+        "/v5/order/realtime",
+        200,
+        r#"{"retCode":0,"result":{"category":"spot","list":[
+          {"symbol":"BTCUSDT","orderId":"known-spot","orderStatus":"New","orderType":"Limit","side":"Buy","price":"100","qty":"1"},
+          {"category":"spot","symbol":"NEWUSDT","orderId":"new-spot","orderStatus":"New","orderType":"Limit","side":"Buy","price":"100","qty":"1"}
+        ]}}"#,
+    );
+    assert!(h.engine.store().order("known-spot").is_some());
+    assert!(
+        !sections(h.engine.snapshot_frame(h.now))
+            .any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+    );
 }

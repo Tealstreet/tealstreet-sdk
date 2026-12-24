@@ -5,13 +5,14 @@ use safe_cex_engine::store::Store;
 use serde::{Deserialize, Serialize};
 
 #[derive(Default)]
-pub struct References([Option<(f64, f64)>; 2], [Option<f64>; 2]);
+pub struct References([Option<(f64, f64)>; 3], [Option<f64>; 3]);
 impl References {
+    // Index receipts serve only the limit price band; index triggers are refused.
     fn slot(source: StopTriggerType) -> Option<usize> {
         match source {
             StopTriggerType::LastPrice => Some(0),
             StopTriggerType::MarkPrice => Some(1),
-            StopTriggerType::IndexPrice => None,
+            StopTriggerType::IndexPrice => Some(2),
         }
     }
     fn observe(&mut self, source: StopTriggerType, value: f64, now: f64) {
@@ -33,9 +34,9 @@ impl References {
             .is_some_and(|seen| seen > at)
     }
     pub(super) fn invalidate(&mut self) {
-        self.0 = [None; 2];
+        self.0 = [None; 3];
     }
-    fn get(&self, source: StopTriggerType, now: f64) -> Option<f64> {
+    pub(super) fn get(&self, source: StopTriggerType, now: f64) -> Option<f64> {
         let (value, at) = self.0[Self::slot(source)?]?;
         (now.is_finite() && (0.0..=5_000.0).contains(&(now - at))).then_some(value)
     }
@@ -104,8 +105,15 @@ impl Original {
                 || self.working_type.as_deref()
                     == order.trigger_type.and_then(|s| working_type(s).ok()))
     }
-    pub(super) fn params(&self) -> Option<Params> {
-        if !self.quantity.is_finite() || self.quantity <= 0.0 {
+    /// `held` is the opposite position's size: a full-position stop reads quantity 0,
+    /// and BingX swap still requires `quantity` beside `closePosition`, as placement sends.
+    pub(super) fn params(&self, held: Option<f64>) -> Option<Params> {
+        let quantity = if self.close_position && self.quantity == 0.0 {
+            held?
+        } else {
+            self.quantity
+        };
+        if !quantity.is_finite() || quantity <= 0.0 {
             return None;
         }
         let mut p = Params::new()
@@ -113,7 +121,7 @@ impl Original {
             .str("type", &self.native_kind)
             .str("side", &self.side)
             .str("positionSide", &self.position_side)
-            .num("quantity", self.quantity)
+            .num("quantity", quantity)
             .opt_num("price", self.price)
             .opt_num("stopPrice", self.stop_price)
             .opt_str("workingType", self.working_type.as_deref())
@@ -127,6 +135,10 @@ impl Original {
         if self.client_order_id.as_ref().is_some_and(|s| !s.is_empty()) {
             return None;
         }
+        self.native_flags(p)
+    }
+    /// The native flags a replacement must keep; `None` when one cannot be carried.
+    pub(super) fn native_flags(&self, mut p: Params) -> Option<Params> {
         for (key, value) in [
             ("stopGuaranteed", &self.stop_guaranteed),
             ("priceProtect", &self.price_protect),
@@ -174,31 +186,51 @@ impl Guard {
             })
     }
 
+    /// The replacement's final Claim: the proven-cancelled original may only have
+    /// changed status, so a fill or change learned after the cancel proof refuses it.
+    /// A row that has since left the Store keeps its proven zero-execution cancel.
+    pub(super) fn check_replacement(&self, store: &Store) -> Result<(), VenueError> {
+        let Some(current) = store.order(&self.order.id) else {
+            return Ok(());
+        };
+        let mut expected = self.order.clone();
+        expected.status = current.status;
+        expected.last_update = current.last_update;
+        // A late link is reported at completion; it cannot veto the captured successor.
+        expected.parent_id = current.parent_id.clone();
+        if *current != expected
+            || current.status != OrderStatus::Canceled
+            || current.filled != 0.0
+            || current.remaining != current.amount
+        {
+            let mut error = not_sent(format!(
+                "Your {} replacement was not placed: the cancelled order changed or filled",
+                self.order.symbol
+            ))
+            .kind(ErrorKind::InvalidInput);
+            error.presents = true;
+            return Err(error);
+        }
+        Ok(())
+    }
     pub(super) fn check(
         &self,
         store: &Store,
         references: &HashMap<String, References>,
         now: f64,
-        restoring: bool,
     ) -> Result<(), VenueError> {
         let refuse = |cause: &str| {
-            let mut error = not_sent(format!(
+            let mut error = safe_cex_engine::protective_amend::refused(Some(format!(
                 "Your {} stop was not changed: {cause}",
                 self.order.symbol
-            ))
-            .kind(ErrorKind::InvalidInput);
+            )));
             error.presents = true;
             error
         };
         let current = store
             .order(&self.order.id)
             .ok_or_else(|| refuse("order changed"))?;
-        let mut expected = self.order.clone();
-        if restoring {
-            expected.status = OrderStatus::Canceled;
-            expected.last_update = current.last_update;
-        }
-        if *current != expected || current.filled != 0.0 || current.remaining != current.amount {
+        if *current != self.order || current.filled != 0.0 || current.remaining != current.amount {
             return Err(refuse("order changed or filled"));
         }
         if self.closing {
@@ -213,14 +245,12 @@ impl Guard {
                     && p.contracts.is_finite()
                     && p.contracts > 0.0
             }) {
-                return Err(refuse("protected position is no longer on that side"));
+                return Err(refuse(
+                    "protected position is no longer on that side. Refresh and check your positions before editing it.",
+                ));
             }
         }
-        if let Some(trigger) = if restoring {
-            self.trigger.map(|_| self.order.price)
-        } else {
-            self.trigger
-        } {
+        if let Some(trigger) = self.trigger {
             let source = self.source.ok_or_else(|| refuse("reference stale"))?;
             let reference = references
                 .get(&self.order.symbol)
@@ -274,56 +304,92 @@ impl Trading {
         request: &Request,
         release: &HttpRelease,
     ) -> Result<(), VenueError> {
-        if !request.protective {
-            return Ok(());
-        }
-        let guard = self
+        let job = self
             .jobs
             .get(&request.command)
             .filter(|r| r.plan.owner() == request.plan.owner())
-            .and_then(|r| r.job.guard.as_ref())
+            .map(|r| &r.job);
+        if let Call::Cancel {
+            ids,
+            link: Some(cascade::Link::Leg(index, kind)),
+            ..
+        } = &request.call
+        {
+            let facts =
+                cascade::LegFacts::gather(request.command, &self.jobs, &self.links, &self.moves);
+            let confirmed = ids.len() == 1
+                && job
+                    .and_then(|job| job.cascade.as_ref())
+                    .is_some_and(|cascade| cascade.confirms_leg(*index, *kind, &ids[0], &facts));
+            if !confirmed {
+                return Err(not_sent(
+                    "BingX protection changed; pending leg cancel not sent. Check your open orders.",
+                ));
+            }
+        }
+        // A replaced order's confirmation read writes nothing (TEAL-510).
+        if !request.confirms_protection()
+            && job
+                .filter(|job| !job.cancelled)
+                .and_then(|job| job.amend_source.as_ref())
+                .is_some_and(|id| {
+                    self.native_protection.contains(id) || self.unconfirmed_protection.contains(id)
+                })
+        {
+            return Err(not_sent(
+                "BingX linked protection was observed during amendment; pending write not sent. Check the order and protection.",
+            ));
+        }
+        if request.banded {
+            job.and_then(|job| job.band.as_ref())
+                .ok_or_else(|| not_sent("Limit price band proof is no longer available"))?
+                .check(self, store, release.time.raw_ms)?;
+        }
+        if !request.protective && !request.replacement {
+            return Ok(());
+        }
+        let guard = job
+            .and_then(|job| job.guard.as_ref())
             .ok_or_else(|| not_sent("Protective edit guard is no longer available"))?;
-        guard.check(
-            store,
-            &self.references,
-            release.time.raw_ms,
-            request.restoring,
-        )
+        if request.replacement {
+            return guard.check_replacement(store);
+        }
+        guard.check(store, &self.references, release.time.raw_ms)
     }
 }
 
 impl Job {
+    /// The placed-replacement warning, naming why protection stayed unconfirmed (F94).
+    pub(super) fn replaced_unconfirmed(&self, fallback: Option<&str>) -> String {
+        match self.attachment_cause.as_deref().or(fallback) {
+            Some(cause) => {
+                REPLACED_UNCONFIRMED.replace("; check", &format!(" because {cause}; check"))
+            }
+            None => REPLACED_UNCONFIRMED.into(),
+        }
+    }
     pub(super) fn unknown_words(&self) -> Option<String> {
         self.guard.as_ref().map(|guard| {
             format!(
-                "{UNKNOWN_WORDS}. Your {} {} was not confirmed; check protection before re-placing it",
-                guard.order.symbol,
-                if self.restoring {
-                    "original stop put-back"
-                } else {
-                    "order change"
-                }
+                "{UNKNOWN_WORDS}. Your {} order change was not confirmed; check protection before re-placing it",
+                guard.order.symbol
             )
         })
     }
-    pub(super) fn protection_error(&self, mut error: VenueError, restored: bool) -> VenueError {
+    /// After a confirmed cancel nothing is put back automatically: the user re-places.
+    /// Only a definite refusal is Unprotected; a lost or unclear placement may be resting.
+    pub(super) fn protection_error(&self, mut error: VenueError) -> VenueError {
         let Some(guard) = &self.guard else {
             return error;
         };
         error.presents = true;
-        if restored {
-            error.protection = Some(Protection::Restored);
-            error.message = format!(
-                "Your {} stop is unchanged: its replacement was refused, so the original stop was put back as a new order",
-                guard.order.symbol
-            );
-        } else if error.outcome == Some(Outcome::Unknown) {
+        if !matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected)) {
             error.protection = None;
             error.message = self.unknown_words().unwrap();
         } else {
             error.protection = Some(Protection::Unprotected);
             error.message = format!(
-                "Your {} position is unprotected: the replacement or original stop could not be confirmed in place; re-place protection. {}",
+                "Your {} position is unprotected: the original order was cancelled and its replacement was refused; re-place protection. {}",
                 guard.order.symbol, error.message
             );
         }
@@ -331,18 +397,8 @@ impl Job {
     }
 }
 
-pub(super) const REPLACEMENT_FAILED: safe_cex_engine::classify::CodeTable =
-    safe_cex_engine::classify::CodeTable {
-        rows: &[safe_cex_engine::classify::Row {
-            key: safe_cex_engine::classify::Key::Text("FAILED"),
-            verdict: Verdict::Refused(ErrorKind::Rejected),
-            only: None,
-        }],
-        success: &[],
-        unlisted: Verdict::Unknown(None),
-        status: &[],
-    };
-pub(super) const RESTORE_AUTH: safe_cex_engine::classify::CodeTable =
+/// Auth refusals of a later ordered write (the placement after a cancel): never resent.
+pub(super) const LATER_WRITE_AUTH: safe_cex_engine::classify::CodeTable =
     safe_cex_engine::classify::CodeTable {
         rows: &[
             safe_cex_engine::classify::Row {
@@ -352,6 +408,11 @@ pub(super) const RESTORE_AUTH: safe_cex_engine::classify::CodeTable =
             },
             safe_cex_engine::classify::Row {
                 key: safe_cex_engine::classify::Key::Int(109400),
+                verdict: Verdict::Refused(ErrorKind::InvalidInput),
+                only: None,
+            },
+            safe_cex_engine::classify::Row {
+                key: safe_cex_engine::classify::Key::Int(100421),
                 verdict: Verdict::Refused(ErrorKind::InvalidInput),
                 only: None,
             },

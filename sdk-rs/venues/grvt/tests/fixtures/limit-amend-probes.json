@@ -1,0 +1,146 @@
+{
+  "_about": "Live GRVT mainnet captures for TEAL-241: team row 57, DOGE_USDT_Perp, 2026-12-03. Refusal and market-data bodies are byte-exact; order rows keep only legs and state (account, identities and signatures removed). Every probe order was cancelled; no position was opened.",
+  "instrument": "{\"r\":{\"i\":\"DOGE_USDT_Perp\",\"ih\":\"0x031e01\",\"b\":\"DOGE\",\"q\":\"USDT\",\"k\":\"PERPETUAL\",\"v\":[\"ORDERBOOK\",\"RFQ\"],\"sp1\":\"PERPETUAL\",\"bd\":6,\"qd\":6,\"ts\":\"0.00001\",\"ms\":\"1.0\",\"ct\":\"1795158390045259149\",\"mp\":\"9993338.0\",\"fi\":8,\"af\":\"0.4875\",\"af1\":\"-0.4875\",\"mn\":\"5.0\",\"ac\":\"CRYPTO\",\"s\":\"ACTIVE\"}}",
+  "mini": "{\"r\":{\"et\":\"1796272924258211517\",\"i\":\"DOGE_USDT_Perp\",\"mp\":\"0.057769999\",\"ip\":\"0.057799999\",\"lp\":\"0.05766\",\"ls\":\"97.0\",\"mp1\":\"0.05778\",\"bb\":\"0.05777\",\"bb1\":\"533664.0\",\"ba\":\"0.05779\",\"ba1\":\"3357.0\"}}",
+  "noBand": {
+    "mark": "0.0577",
+    "postOnlyRested": [
+      {
+        "legs": [
+          {
+            "i": "DOGE_USDT_Perp",
+            "s": "100.0",
+            "lp": "0.0635",
+            "ib": false
+          }
+        ],
+        "state": "OPEN"
+      },
+      {
+        "legs": [
+          {
+            "i": "DOGE_USDT_Perp",
+            "s": "100.0",
+            "lp": "0.0866",
+            "ib": false
+          }
+        ],
+        "state": "OPEN"
+      },
+      {
+        "legs": [
+          {
+            "i": "DOGE_USDT_Perp",
+            "s": "20.0",
+            "lp": "0.577",
+            "ib": false
+          }
+        ],
+        "state": "OPEN"
+      },
+      {
+        "legs": [
+          {
+            "i": "DOGE_USDT_Perp",
+            "s": "1000.0",
+            "lp": "0.0058",
+            "ib": true
+          }
+        ],
+        "state": "OPEN"
+      }
+    ]
+  },
+  "bulkReplaceRefusals": [
+    {
+      "refusal": "{\"c\":2064,\"m\":\"Invalid limit price tick\",\"s\":400}",
+      "originalAfter": "OPEN",
+      "replacement": {
+        "size": "100",
+        "price": "0.052105",
+        "side": "buy",
+        "postOnly": true
+      }
+    },
+    {
+      "refusal": "{\"c\":2066,\"m\":\"Order below minimum notional. Please try again with a higher price or size.\",\"s\":400}",
+      "originalAfter": "OPEN",
+      "replacement": {
+        "size": "50",
+        "price": "0.0521",
+        "side": "buy",
+        "postOnly": true
+      }
+    },
+    {
+      "refusal": "{\"c\":2080,\"m\":\"Insufficient margin to create order\",\"s\":400}",
+      "originalAfter": "OPEN",
+      "replacement": {
+        "size": "100000",
+        "price": "0.0521",
+        "side": "buy",
+        "postOnly": true
+      }
+    }
+  ],
+  "bulkReplacePostOnlyCross": {
+    "bestAsk": "0.05773",
+    "replacement": {
+      "legs": [
+        {
+          "i": "DOGE_USDT_Perp",
+          "s": "100.0",
+          "lp": "0.06",
+          "ib": true
+        }
+      ],
+      "state": {
+        "s": "REJECTED",
+        "rr": "FAIL_POST_ONLY",
+        "bs": [
+          "0.0"
+        ],
+        "ts": [
+          "0.0"
+        ],
+        "ut": "1796272770825610564",
+        "af": [
+          "0.0"
+        ]
+      }
+    },
+    "originalAfter": {
+      "s": "CANCELLED",
+      "rr": "CLIENT_BULK_CANCEL",
+      "bs": [
+        "0.0"
+      ],
+      "ts": [
+        "0.0"
+      ],
+      "ut": "1796272770825610564",
+      "af": [
+        "0.0"
+      ]
+    }
+  },
+  "bulkReplaceGoneTarget": {
+    "originalAfter": "CANCELLED before the replace",
+    "cancelAcks": [
+      {
+        "a": true
+      }
+    ],
+    "replacement": {
+      "legs": [
+        {
+          "i": "DOGE_USDT_Perp",
+          "s": "100.0",
+          "lp": "0.051",
+          "ib": true
+        }
+      ],
+      "state": "OPEN"
+    }
+  }
+}

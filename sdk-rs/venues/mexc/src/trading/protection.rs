@@ -68,7 +68,7 @@ fn reference(source: Option<f64>) -> Result<StopTriggerType, String> {
         Some(1.) => Ok(StopTriggerType::LastPrice),
         Some(2.) => Ok(StopTriggerType::MarkPrice),
         Some(3.) => Ok(StopTriggerType::IndexPrice),
-        _ => Err("MEXC reference stale: native trigger source is unknown; stop not changed".into()),
+        _ => Err("MEXC’s trigger source isn’t available; your stop is unchanged".into()),
     }
 }
 struct GuardView<'a> {
@@ -176,8 +176,8 @@ fn guard_send(
     if original.filled != 0. || original.status != OrderStatus::Open {
         return Err("MEXC original order changed or filled; stop not changed".into());
     }
-    let raw: OrderRow<'_> =
-        serde_json::from_str(&edit.native).map_err(|_| "MEXC native stop provenance missing")?;
+    let raw: OrderRow<'_> = serde_json::from_str(&edit.native)
+        .map_err(|_| "The MEXC stop’s original details aren’t available")?;
     let new = if restore { None } else { edit.price };
     if edit.scope == Scope::Plan && edit.leg.is_none() {
         view.check(
@@ -293,7 +293,7 @@ fn source(n: Option<f64>, price: f64) -> Result<u8, String> {
     if price <= 0. {
         Ok(1)
     } else {
-        Err("MEXC reference stale: native trigger source is unknown; stop not changed".into())
+        Err("MEXC’s trigger source isn’t available; your stop is unchanged".into())
     }
 }
 
@@ -359,7 +359,10 @@ pub fn native_edit(edit: &Edit) -> Result<Option<Step>, String> {
         )
     } else {
         if raw.stop_loss_price.is_none() || raw.take_profit_price.is_none() {
-            return Err("MEXC TP/SL pair provenance missing; stop not changed".into());
+            return Err(
+                "The MEXC TP/SL pair’s original details aren’t available; your stop is unchanged"
+                    .into(),
+            );
         }
         let take = edit
             .leg
@@ -455,7 +458,9 @@ struct Stop<'a> {
     stop_loss_order_price: f64,
 }
 fn required(n: Option<f64>) -> Result<f64, String> {
-    n.ok_or_else(|| "MEXC exact native restore provenance missing; re-place protection".into())
+    n.ok_or_else(|| {
+        "MEXC’s original stop details aren’t available. Add protection directly on MEXC.".into()
+    })
 }
 pub fn placement(edit: &Edit, restore: bool) -> Result<(&'static str, String), String> {
     let raw: OrderRow<'_> = serde_json::from_str(&edit.native).map_err(|e| e.to_string())?;
@@ -580,7 +585,7 @@ pub fn placement(edit: &Edit, restore: bool) -> Result<(&'static str, String), S
             })?,
         ))
     } else {
-        Err("MEXC exact standalone protection provenance unavailable".into())
+        Err("The MEXC protection order’s original details aren’t available".into())
     }
 }
 
@@ -634,15 +639,16 @@ impl MexcFutures {
             String::new()
         } else {
             let market = cx.store.market(&edit.observed.symbol).unwrap();
+            let end = cx.protocol_stamp_ms();
             let start = if edit.observed.last_update >= 1e12 {
-                edit.observed.last_update - 89. * 86400000.
+                safe_cex_engine::time::wire_stamp_ms(edit.observed.last_update) - 89. * 86400000.
             } else {
-                cx.protocol_now() - 89. * 86400000.
+                end - 89. * 86400000.
             };
             crate::sign::query(vec![
                 ("symbol", market.id.clone()),
                 ("start_time", num::format(start.max(0.))),
-                ("end_time", num::format(cx.protocol_now())),
+                ("end_time", num::format(end)),
                 ("page_num", page.to_string()),
                 ("page_size", "100".into()),
                 (
@@ -846,7 +852,7 @@ impl MexcFutures {
                 let (path, body) = edit
                     .replacement
                     .clone()
-                    .ok_or("MEXC replacement provenance unavailable")?;
+                    .ok_or("The MEXC replacement order’s details aren’t available")?;
                 Ok(Some(Step {
                     receipts: vec![],
                     path: if path == PLAN { PLAN } else { STOP },
@@ -943,9 +949,11 @@ impl MexcFutures {
                         bybit_bbo: None,
                         bybit_slippage_tolerance_ticks: None,
                         implied_volatility: None,
+                        attached_stop_scope: None,
                     };
                     let id = o.id.clone();
                     let amount = edit.amount;
+                    let band = opts.price.and_then(|price| self.band_step(cx, o, price));
                     let mut step = self.placement(cx, opts)?;
                     if let Call::Place { amend, .. } = &mut step.call {
                         *amend = Some(AmendIntent {
@@ -955,6 +963,9 @@ impl MexcFutures {
                     }
                     let mut steps = self.cancel_steps(cx, &[id])?;
                     steps.push_back(step);
+                    if let Some(band) = band {
+                        steps.push_front(band);
+                    }
                     self.trading.active.as_mut().unwrap().steps = steps;
                     return Ok(None);
                 }
@@ -1045,6 +1056,7 @@ impl MexcFutures {
     }
 }
 
+// Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1098,7 +1110,7 @@ mod tests {
                     .entry("BTCUSDT".into())
                     .or_default()
                     .observe(cx.now, cx.protocol_now(), [None, Some(60000.), None]);
-                venue.trading.active=Some(Job{command:1,steps:VecDeque::new(),ids:vec![],gap:0.,total_orders:1,failed_index:None,effective:false,replaces:None,managed:None,protection:Some(Box::new(Edit{observed:order,scope:Scope::Plan,leg:None,price:Some(54000.),amount:Some(2.),native:r#"{"id":"o","symbol":"BTC_USDT","side":4,"orderType":5,"state":1,"vol":1,"triggerPrice":55000,"triggerType":2,"trend":2}"#.into(),replacement:None,restore:None,canceled:false,cancel_proven:false,restoring:false,refusal:None,started:cx.now}))});
+                venue.trading.active=Some(Job{command:1,steps:VecDeque::new(),ids:vec![],gap:0.,total_orders:1,failed_index:None,effective:false,replaces:None,managed:None,telemetry_request:None,telemetry_status:None,protection:Some(Box::new(Edit{observed:order,scope:Scope::Plan,leg:None,price:Some(54000.),amount:Some(2.),native:r#"{"id":"o","symbol":"BTC_USDT","side":4,"orderType":5,"state":1,"vol":1,"triggerPrice":55000,"triggerType":2,"trend":2}"#.into(),replacement:None,restore:None,canceled:false,cancel_proven:false,restoring:false,refusal:None,started:cx.now}))});
                 let cancel_request = Request {
                     command: 1,
                     revision: 0,

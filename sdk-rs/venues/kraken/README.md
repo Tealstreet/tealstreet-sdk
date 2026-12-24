@@ -1,5 +1,31 @@
 # Kraken venue adapters
 
+## Spot private read permission diagnostics
+
+Private REST read refusals preserve their typed error through `auth.rejected`,
+startup failures and `request.failed`: `authPermission` for missing permission and
+`authInvalid` for invalid keys or exhausted native signature refusals.
+Permission messages retain Kraken's native error text and identify the closed
+request path with its required API-key permission:
+
+- [Balance](https://docs.kraken.com/api-reference/account-data/get-account-balance):
+  `Funds permissions - Query`.
+- [OpenOrders](https://docs.kraken.com/api-reference/account-data/get-open-orders):
+  `Orders and trades - Query open orders & trades`.
+- [GetWebSocketsToken](https://docs.kraken.com/api-reference/trading/get-websockets-token):
+  `WebSocket interface - On`.
+
+This context does not change the existing retry, deactivation or trading policy.
+
+## Spot rowless named cancellation
+
+`CancelOrdersWithSymbols` requires a stored row unless `own_orders` is set by
+an algo naming its own lost order (TEAL-25). A missing row without that flag
+refuses the whole batch NotSent before enqueueing. The native request still
+cancels by txid alone and sends no pair. An unknown-order reply is Rejected
+before any batch effect; after an earlier cancel succeeds, a later failure
+reports Unknown with partial IDs.
+
 ## Futures hosted signing
 
 Kraken Futures (`kraken`) admits RemoteSigner through its explicit construction
@@ -92,6 +118,54 @@ controls remain strict: one invalid row rejects its whole page. Only earlier
 accepted pages may be returned with `history.incomplete` / `laterPageFailed`;
 rows staged from the failed page are discarded rather than silently skipped.
 
+A non-2xx history or public-trades answer whose body is no JSON envelope (a
+maintenance HTML 503, an empty 502/504) is classified by HTTP status exactly as
+a JSON refusal is: 5xx is `venueUnavailable` / `HISTORY_VENUE_ERROR`, 429 is
+`rateLimited`. The message carries only the status and content type, e.g.
+`Kraken history failed: HTTP 503 (non-JSON body, text/html)`, never the body.
+Only a 2xx body that fails to parse remains an internal decode failure.
+
+An order event's `quantity` is the **unfilled remainder**, not the order size:
+a full fill reports `quantity: "0"` beside its `filled` size (live `full_fill`
+updates and immediately filled IoC placements). A historical order's `amount` is
+therefore `quantity + filled`, and a non-cancel event is closed when its
+remainder is zero. Only a non-cancel row with neither remainder nor fill refuses
+as `quantityZero`; `filled` above the remainder is valid. Reading `quantity` as the
+size refused every full fill and failed whole windows (Sentry TEALSTREET-NEXT-DQM).
+
+## Futures order-row diagnostics
+
+Unmappable REST/open-orders snapshot rows retain the existing identity coverage:
+a known nonterminal copy is held (Warn); an order with no copy remains absent
+(Error). Neither diagnostic acceptance nor a changed title repairs a missing row.
+Documented REST `lmt/post/ioc/fok/mkt/stp/take_profit/trailing_stop` and WebSocket
+`limit/stop/take_profit/trailing_stop` shapes are regression controls, including
+snapshot rows with `qty` and no REST `unfilledSize`.
+
+`row.skipped` messages contain only a closed failed predicate: `wire_decode`,
+`missing_order_id`, `missing_symbol`, `market`, `order_type`, `direction`, or
+`quantity`. IDs remain internal suppression/coverage keys and never enter this
+message or its fields. Identical predicates have identical message fingerprints
+across orders. `order_row_reason` repeats the predicate; `order_row_fields` is
+a 29-character field-type vector, keeping the entire engine event within the
+browser's 500-character extra-data bound. Type codes are `-` missing, `z` null,
+`b` boolean, `n` number, `s` string, `a` array, `o` object. Positions are:
+
+```text
+order_id orderId uid symbol instrument orderType type side direction
+limitPrice limit_price price stopPrice stop_price unfilledSize filledSize filled
+qty quantity size reduceOnly reduce_only cliOrdId cli_ord_id trigger_signal
+triggerSignal lastUpdateTime last_update_time lastUpdateTimestamp
+```
+
+No field contents, unknown field names, symbols, identifiers, amounts or raw
+deserializer errors are reported. `wire_decode` reports schema refusal rather
+than guessing which value was invalid; the type vector distinguishes absent,
+null and incompatible JSON types without disclosing them.
+The collector walks JSON types without building a generic value tree. Unknown
+values are still validated, so invalid numeric ranges or depth cannot turn a
+previously unavailable type vector into partially accepted diagnostic data.
+
 ## Kraken Spot hosted signing
 
 Kraken Spot remains local-only, with hosted/remote signing deferred and the existing
@@ -100,6 +174,29 @@ across local and hosted instances. Enabling hosted signing requires a caller-own
 stable nonce identity (`localSigner.primary.stableId`) and an account migration;
 deriving that identity from key hashes or slot names is forbidden. If Kraken Spot
 demand appears, this identity and migration work is the path to hosted signing.
+
+## Kraken Spot native amend
+
+A proven `/0/private/AmendOrder` (an ack carrying a non-empty `amend_id`) moves the
+stored row at once (TEAL-219): a limit amend's price, a stop-loss/take-profit
+amend's trigger, and a size amend's amount. `order_qty` is the order's total size,
+so remaining is the new total less the filled part; a size cut to the filled part
+or below, which Kraken answers by cancelling the remainder, moves nothing and waits
+for the frame or census. With the private socket down no frame follows and the
+next `OpenOrders` census is up to 10 s away. Only a row still reading exactly the
+(price, amount) it read when the amend was sent (or resent, after a signature
+retry) moves: a row a frame changed meanwhile is
+left as that frame set it, since nothing says which of the two is newer. The comparison is taken at send, not when the amend was
+queued, because a frame landing while it waited is older than the amend. Refused and unproven amends move nothing.
+
+Nothing orders a frame against the ack: the `amended` execution event carries no
+`amend_id`, Kraken documents no per-order edit sequence, and the ack carries no
+time. So no frame is held back. A frame the socket sent before the edit (an
+earlier fill, an external amend's event) shows when it arrives, and the frames
+behind it on the same socket, ending with the edit's own `amended` event, put the
+row right; if the socket drops first, the next `OpenOrders` census does. An
+earlier count of owed `amended` events was dropped on #4024's review: an external
+amend's event could pay it, and a lost event left later updates held back.
 
 ## Position liquidation prices
 
@@ -211,3 +308,36 @@ All Futures Unknown trading failures include reconciliation guidance, including
 HTTP 200 native server errors and unproven cancellation statuses. Batch errors
 retain an unknown leg's message and native diagnostics together when a later
 leg is definitively refused.
+
+## Public read refusal diagnostics
+
+Futures public response refusals name only the endpoint class (`instruments`,
+`tickers` or `candles`), HTTP status and a closed reason. The first refused
+predicate is `http_status`, `invalid_envelope`, `result_not_success`,
+`error_present` or `status_not_success`; missing streamed arrays and malformed
+JSON use `missing_list` and `malformed_json`. `unknown` is the defensive fallback.
+No response values, bodies, symbols, headers or parser previews enter these messages.
+The existing acceptance tests, chart-envelope exemption, startup failure kinds,
+context delivery checks and discovery backoff remain unchanged.
+
+## Terminal relay route refusals
+
+The exact HOW error string `HTTP request error: The URL is not allowed` becomes
+`unsupported` with cause `UNSUPPORTED_VENUE_ROUTE` across native and WASM hosts.
+Kraken Spot stops the affected public discovery or private REST read lifecycle,
+including existing retry/poll timers, and reports the refusal once per account.
+Public and private routes remain independent. A transient transport failure still
+uses the existing retry policy. Signing retries, trading requests and Unknown
+outcome reconciliation retain their existing policies.
+Private startup readiness requires markets and account state; missing tickers
+report the route problem without replacing an already usable account’s startup state.
+
+The hold belongs to the engine instance. Changing account routing rebuilds it;
+explicit SDK reconnect clears its refused-route startup error and signals
+`ReconnectRoutes` to resume held reads in place. Relay socket recovery and
+`NetworkRestored` do not clear the hold. A supported route in a fresh engine starts
+normally. No credential rejection or automatic direct-route fallback is inferred.
+
+Route holds invalidate previous public/private read generations. Late responses
+from those reads cannot clear fresh flight state or reinstate a hold after reconnect;
+trade deliveries keep their existing outcome and reconciliation handling.
