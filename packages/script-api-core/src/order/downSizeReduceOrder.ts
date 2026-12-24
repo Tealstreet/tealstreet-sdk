@@ -60,7 +60,9 @@ export class ReduceOrderLockedError extends Error {
 }
 
 export const formatAmount = (amount: number, precision: number): string => {
-  const decimals = Math.min(12, Math.max(0, Math.ceil(-Math.log10(precision || DEFAULT_AMOUNT_PRECISION))));
+  // The step's own digits: a step of 0.25 needs two decimals, not one.
+  const [mantissa, exponent] = (precision || DEFAULT_AMOUNT_PRECISION).toExponential().split('e');
+  const decimals = Math.min(12, Math.max(0, (mantissa.split('.')[1]?.length ?? 0) - Number(exponent)));
   return String(Number(amount.toFixed(decimals)));
 };
 

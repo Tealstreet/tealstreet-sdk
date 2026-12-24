@@ -319,6 +319,22 @@ describe('close claims success only when the position is gone', () => {
     expect(result.error).toContain('2 position(s) not closed.');
   });
 
+  it('does not forget a side that is open again while the other one closes', async () => {
+    const xlm = long('XLMUSDT');
+    const ada = long('ADAUSDT');
+    const lists = [[xlm, ada], [ada], [xlm]];
+    const { run, placeOrder } = fixture({
+      positions: [xlm, ada],
+      mode: 'uta',
+      read: () => ({ skipped: [], open: lists.length > 1 ? lists.shift() : lists[0] }),
+    });
+    const { result, printed } = await run('close XLMUSDT,ADAUSDT');
+    expect(placeOrder).toHaveBeenCalledTimes(2);
+    expect(printed).not.toContain('Positions closed');
+    expect(result).toMatchObject({ success: false, errorDetails: { outcome: 'unknown' } });
+    expect(result.error).toContain('XLMUSDT long');
+  });
+
   it('says so when the position grew instead', async () => {
     const { result } = await fixture({ fill: () => -50 }).run('close');
     expect(result.error).toContain('Your XLMUSDT long is still open, and larger than before: 150, up from 100.');

@@ -11,7 +11,7 @@ import {
   PositionMode,
   PositionSide,
 } from '@tealstreet/safe-cex/src/types';
-import { cutText, ReduceOrderLockedError, type ReduceOrderLock } from './downSizeReduceOrder';
+import { cutText, formatAmount, ReduceOrderLockedError, type ReduceOrderLock } from './downSizeReduceOrder';
 import { clampReduceOnlyOrder } from './prepareOrder';
 
 const market = {
@@ -217,3 +217,12 @@ describe('a full market close beside resting reduce-only orders', () => {
     expect(send('hyperliquid', [limit(0.2)], { amount: 2 }).cuts).toEqual([]);
   });
 });
+
+it.each([
+  [0.25, 0.25, '0.25'],
+  [0.0025, 0.0025, '0.0025'],
+  [0.7, 0.1, '0.7'],
+  [12.34567, 0.001, '12.346'],
+  [1500, 100, '1500'],
+  [0.00000003, 1e-8, '3e-8'],
+])('formats %s at a step of %s as %s', (amount, step, text) => expect(formatAmount(amount, step)).toBe(text));

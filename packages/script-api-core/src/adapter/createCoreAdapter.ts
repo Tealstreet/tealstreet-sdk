@@ -185,7 +185,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
     return admitted;
   };
 
-  const acknowledged = (
+  const acknowledged = async (
     orders: readonly PlaceOrderOpts[],
     account: string,
     exchange: HostExchange,
@@ -193,8 +193,9 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
     dispatch: (order: PlaceOrderOpts) => Promise<readonly string[]>,
     policy?: HostOpeningOrderPolicy,
     batchAdmission?: HostOpeningAdmission,
-  ) =>
-    dispatchAcknowledgedOrders({
+  ) => {
+    const cutOf = new Map<number, ReducedOrderCut>();
+    const sent = await dispatchAcknowledgedOrders({
       orders,
       policy: policy ?? {
         reduceOnlyMarket: (symbol) =>
@@ -209,13 +210,25 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         (host.getStore(account)?.positions ?? exchange.store?.positions ?? EMPTY).filter(
           (position) => position.symbol === symbol,
         ),
-      prepare: (order) =>
-        clampReduceOnly(toSafeCexPlaceOrder(order, account), account, requireMarket(order.symbol, account), cuts),
+      prepare: (order, index) => {
+        const own: ReducedOrderCut[] = [];
+        const market = requireMarket(order.symbol, account);
+        const clamped = clampReduceOnly(toSafeCexPlaceOrder(order, account), account, market, own);
+        if (own[0]) cutOf.set(index, own[0]);
+        return clamped;
+      },
       dispatch,
       assertCurrent: () => {
         if (requireExchange(account) !== exchange) throw new Error('Account changed before send');
       },
     });
+    // A cut says what went out, so one whose close was never sent is left out.
+    for (const { index, parts } of sent.result.results) {
+      const cut = cutOf.get(index);
+      if (cut && parts.some((part) => part.kind === 'closing' && part.outcome !== 'notSent')) cuts.push(cut);
+    }
+    return sent;
+  };
 
   const readAdmission = (account: string, orders: readonly PlaceOrderOpts[]) => {
     try {

@@ -80,10 +80,11 @@ export const confirmClosed = async (exchange: ExchangeLike, sent: readonly SentC
         positionsComplete(exchange),
         started + READ_LIMIT_MS - Date.now(),
       );
-      for (const close of left)
+      // Every leg, also one seen flat before: it may be open again by the time the others are gone.
+      for (const close of closes)
         if (current && !current.skipped.includes(close.symbol)) proven.set(close, sizeOf(current.open, close));
-        else proven.delete(close);
-      left = left.filter((close) => proven.get(close) !== 0);
+        else if (left.includes(close)) proven.delete(close);
+      left = closes.filter((close) => proven.get(close) !== 0);
     }
     if (last || left.length === 0) break;
     await sleep(looksClosed ? READ_INTERVAL_MS : POLL_INTERVAL_MS);
