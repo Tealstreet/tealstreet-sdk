@@ -134,6 +134,12 @@ fn routes(app: Arc<App>, proof: Arc<Proof>) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(2048)),
         )
         .route(
+            "/proof/automation/dispatch",
+            post(automation_dispatch).with_state(proof.clone()).layer(
+                axum::extract::DefaultBodyLimit::max(crate::automation::BODY_MAX),
+            ),
+        )
+        .route(
             "/lease/router-heartbeat",
             post(router_heartbeat)
                 .with_state(proof)
@@ -328,6 +334,10 @@ impl Proof {
         if !self.limiter.allow(peer.ip()) {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
+        self.access(headers).await
+    }
+
+    async fn access(&self, headers: &HeaderMap) -> Result<(), StatusCode> {
         let token = headers
             .get("Cf-Access-Jwt-Assertion")
             .and_then(|token| token.to_str().ok())
@@ -487,6 +497,46 @@ async fn live_activity_algos(
     }
     let answer = crate::live_algos::read(proof.registry.clone(), request.user_id).await;
     let mut response = axum::Json(answer).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// The router DO's signed automation dispatch (REALTIME_EVENTS_v1 §13.2b, TEAL-656). Access
+/// alone is not enough: the envelope must carry the router's own Ed25519 signature. The work
+/// runs to completion even if the router's fetch disconnects. Its rate is each signed owner's
+/// own (`automation_lanes`), not the `/proof/*` budget the router's one address shares.
+async fn automation_dispatch(
+    State(proof): State<Arc<Proof>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    dispatch_with(proof, headers, body, crate::automation::dispatch_key()).await
+}
+
+async fn dispatch_with(
+    proof: Arc<Proof>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+    key: Option<[u8; 32]>,
+) -> Response {
+    if let Err(status) = proof.access(&headers).await {
+        return status.into_response();
+    }
+    let registry = proof.registry.clone();
+    let task = tokio::spawn(async move {
+        crate::automation::run(registry, key, &body, crate::accounts::now_ms()).await
+    });
+    let (status, answer) = match task.await {
+        Ok(answered) => answered,
+        Err(_) => (500, serde_json::json!({"reason": "unknown"})),
+    };
+    let mut response = (
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        axum::Json(answer),
+    )
+        .into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -1821,6 +1871,109 @@ mod tests {
                 server.abort();
             })
             .await;
+    }
+
+    const DISPATCH_SEED: [u8; 32] = [7; 32];
+
+    /// A router-signed close for `owner`, who has no account here.
+    fn signed_dispatch(owner: &str, n: u32) -> Vec<u8> {
+        use base64::Engine as _;
+        let now = now_ms();
+        let ms = format!("{now:012x}");
+        let intent = format!("{}-{}-7000-8000-{n:012x}", &ms[..8], &ms[8..]);
+        let action = json!({"kind":"close","target":{"kind":"all"}});
+        let envelope = json!({"v":1,"owner":owner,"accountDigest":"a".repeat(64),"venue":"bybit",
+            "triggerId":"trg_1","automationId":"auto_1","source":"webhook","intentId":intent,
+            "fingerprint":crate::automation::fingerprint(&intent, "bybit", &action).unwrap(),
+            "limits":{"maxOrderUsd":100},"riskRevision":1,"expiresAtMs":now + 9_000,"action":action})
+        .to_string();
+        let message = [crate::automation::ENVELOPE_DOMAIN, envelope.as_bytes()].concat();
+        let signature = safe_cex_crypto::ed25519::sign(&message, &DISPATCH_SEED).unwrap();
+        let standard = base64::engine::general_purpose::STANDARD;
+        json!({"envelope":standard.encode(envelope),"signature":standard.encode(signature)})
+            .to_string()
+            .into_bytes()
+    }
+
+    /// One request to the dispatch route: its status and JSON body, `Null` when it has none.
+    async fn dispatched(
+        proof: &Arc<Proof>,
+        access: bool,
+        key: bool,
+        body: Vec<u8>,
+    ) -> (u16, serde_json::Value) {
+        let mut headers = HeaderMap::new();
+        if access {
+            headers.insert(
+                "Cf-Access-Jwt-Assertion",
+                HeaderValue::from_str(&crate::access::tests::token(json!({}), "test")).unwrap(),
+            );
+        }
+        let key = key.then(|| safe_cex_crypto::ed25519::public_key(&DISPATCH_SEED).unwrap());
+        let response = dispatch_with(proof.clone(), headers, body.into(), key).await;
+        let status = response.status().as_u16();
+        if access {
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+        let body = axum::body::to_bytes(response.into_body(), 16 * 1024).await;
+        (
+            status,
+            serde_json::from_slice(&body.unwrap()).unwrap_or_default(),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_dispatch_route_answers_each_refusal_as_the_router_reads_it() {
+        let proof = heartbeat_test_proof(false).await;
+        assert_eq!(
+            dispatched(&proof, false, true, signed_dispatch("A", 1)).await,
+            (403, serde_json::Value::Null)
+        );
+        assert_eq!(
+            dispatched(&proof, true, false, signed_dispatch("A", 1)).await,
+            (503, json!({"reason":"unavailable"}))
+        );
+        assert_eq!(
+            dispatched(&proof, true, true, b"{}".to_vec()).await,
+            (400, json!({"reason":"invalidEnvelope"}))
+        );
+        let mut forged: serde_json::Value =
+            serde_json::from_slice(&signed_dispatch("A", 1)).unwrap();
+        let other: serde_json::Value = serde_json::from_slice(&signed_dispatch("B", 1)).unwrap();
+        forged["signature"] = other["signature"].clone();
+        assert_eq!(
+            dispatched(&proof, true, true, forged.to_string().into_bytes()).await,
+            (403, json!({"reason":"badSignature"}))
+        );
+        let (status, receipt) = dispatched(&proof, true, true, signed_dispatch("A", 1)).await;
+        assert_eq!(status, 200);
+        assert_eq!(receipt["error"]["reason"], "noSession");
+    }
+
+    #[tokio::test]
+    async fn each_signed_user_has_its_own_dispatch_rate_and_past_it_hears_busy_not_sent() {
+        let proof = heartbeat_test_proof(false).await;
+        let mut busy = None;
+        // Well past the 40 at once that `/proof/*` allows one address.
+        for n in 0..2_000 {
+            let body = signed_dispatch("A", n);
+            let (status, receipt) = dispatched(&proof, true, true, body.clone()).await;
+            assert_eq!(status, 200, "never a bare 429");
+            if receipt["error"]["reason"] == "busy" {
+                busy = Some((n, body, receipt));
+                break;
+            }
+            assert_eq!(receipt["error"]["reason"], "noSession");
+        }
+        let (admitted, body, refused) = busy.expect("the rate is bounded");
+        assert!(admitted >= 300, "{admitted}");
+        assert_eq!(refused["outcome"], "refused");
+        assert_eq!(refused["error"]["outcome"], "notSent");
+        assert_eq!(dispatched(&proof, true, true, body).await.1, refused);
+        // Neither another user nor the other proof routes paid for it.
+        let (_, other) = dispatched(&proof, true, true, signed_dispatch("B", 0)).await;
+        assert_eq!(other["error"]["reason"], "noSession");
+        assert!(proof.limiter.allow("127.0.0.1".parse().unwrap()));
     }
 
     #[tokio::test]

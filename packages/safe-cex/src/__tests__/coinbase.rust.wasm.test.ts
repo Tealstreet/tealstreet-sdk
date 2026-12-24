@@ -11,6 +11,7 @@ import { RustEngineExchange, setRustEngineTransport, setWasmEngineLoader } from 
 import { createExchange } from '../index';
 import { FrameStore } from '../store/frameStore';
 import { OrderSide, OrderTimeInForce, OrderType } from '../types';
+import { redactDiagnosticData } from '../utils/diagnosticRedaction';
 import { coinbaseDrbPublicResponse } from './support/coinbaseDrb';
 import { prepareRecordedHttp } from './support/managedHttp';
 
@@ -446,7 +447,11 @@ describe('retained Coinbase Rust family oracle', () => {
         receipts: [{ symbol: 'BTC-USD', kind: 'clientOrderId', identity: secondId }],
       }),
     );
-    expect(logs.some((line) => line.includes(secondFailure.receiptKey) && line.includes(secondId))).toBe(true);
+    // Logs are scrubbed, and about 1 in 1,600 random IDs reads as an encoded credential.
+    const receipts = JSON.stringify([{ symbol: 'BTC-USD', kind: 'clientOrderId', identity: secondId }]);
+    expect(logs).toContain(
+      redactDiagnosticData(`[coinbasespot] Late order identity receipt ${secondFailure.receiptKey}: ${receipts}`),
+    );
     expect(secondFailure.orderIdentities).toEqual([]);
     expect(exchange.isEngineDead).toBe(false);
     expect(writes).toHaveLength(2);
