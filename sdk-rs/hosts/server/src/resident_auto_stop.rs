@@ -446,6 +446,30 @@ struct Snapshot {
     book: Option<Book>,
 }
 
+/// What the store says of the account's balance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BalanceRead {
+    Read,
+    Unread,
+    /// Loaded as NaN or infinity: no reading either (TEAL-1058).
+    NotFinite,
+}
+
+impl BalanceRead {
+    fn of(store: &AlgoStore) -> Self {
+        match &store.balance {
+            Some(balance) if store.loaded.is_some_and(|loaded| loaded.balance) => {
+                if (balance.total + balance.upnl).is_finite() {
+                    BalanceRead::Read
+                } else {
+                    BalanceRead::NotFinite
+                }
+            }
+            _ => BalanceRead::Unread,
+        }
+    }
+}
+
 fn positive(value: f64) -> Option<f64> {
     (value.is_finite() && value > 0.0).then_some(value)
 }
@@ -555,6 +579,7 @@ impl Snapshot {
             positions: positions_of(store),
             native: native_of(store),
             positions_loaded: loaded.positions,
+            // raw, as in `follow_closed_trades`: a total that is no number still proves the list read
             balance_loaded: loaded.balance,
             positions_complete: loaded.positions_complete,
             positions_requested_at: store.positions_requested_at,
@@ -696,8 +721,9 @@ pub(crate) struct Resident {
     /// Symbols holding a position that had no positive price at the last round: the ticker that
     /// first prices one wakes the maintainer, which otherwise ignores tickers.
     unpriced: BTreeSet<String>,
-    /// The last round read no balance: the frame that brings one wakes the next (TEAL-1039).
-    awaits_balance: bool,
+    /// The balance as the last round read it: while it is no reading, the frame that changes that
+    /// wakes the next (TEAL-1039).
+    balance: BalanceRead,
     writer: Writer,
     /// Who the last round acted as: `writer` can change between rounds, when a joiner is answered.
     acting: Writer,
@@ -738,7 +764,7 @@ pub(crate) struct Resident {
     taken_on: BTreeSet<(String, String, &'static str)>,
     /// The holds record change last sent to live holders (`auto-stop-owned`); None resends.
     published: Option<u64>,
-    /// Sends a `risk.*` event body to the user's hub (TEAL-984, `AlgoNotify::push_event`).
+    /// Sends a `risk.*` event body to the user's hub (TEAL-984, `AlgoNotify::push_risk`).
     risk: Box<dyn Fn(AccountBody)>,
     /// Sides whose `risk.autoStop.failed` went out: once per side until a stop of it rests or it
     /// goes flat (`REALTIME_EVENTS_v1` §6.4), so a retrying side never pushes every attempt.
@@ -1292,7 +1318,7 @@ impl Resident {
             rechecks: BTreeMap::new(),
             planned_held: BTreeSet::new(),
             unpriced: BTreeSet::new(),
-            awaits_balance: false,
+            balance: BalanceRead::Read,
             writer: Writer::Client,
             acting: Writer::Client,
             client_may_write: false,
@@ -1767,7 +1793,7 @@ impl Resident {
     }
 
     /// Rows wake the maintainer; tickers only once they first price a held symbol, and the
-    /// balance only once it first loads.
+    /// balance only while the last round had no reading of it.
     fn wakes(&self, change: &Change) -> bool {
         if change.orders
             || change.positions
@@ -1776,13 +1802,8 @@ impl Resident {
         {
             return true;
         }
-        // a balance changes no row, so its first read is looked for only while one is awaited
-        if self.awaits_balance
-            && self
-                .port
-                .store()
-                .loaded
-                .is_some_and(|loaded| loaded.balance)
+        // a balance changes no row, so it is looked at only while the last round had no reading
+        if self.balance != BalanceRead::Read && BalanceRead::of(&self.port.store()) != self.balance
         {
             return true;
         }
@@ -2050,13 +2071,7 @@ impl Resident {
                 .collect()
         };
         let all = self.snapshot(policy, None, now);
-        if !all.balance_loaded && !self.awaits_balance {
-            crate::state::Log::warn(&format!(
-                "{}: resident auto stop: balance not loaded, sides whose max loss needs it wait",
-                self.account
-            ));
-        }
-        self.awaits_balance = !all.balance_loaded;
+        self.note_balance();
         let symbols = self.maintainer.begin_account_round(
             &mut policy.state,
             &self.account,
@@ -2108,6 +2123,35 @@ impl Resident {
         }
         // a trade this round froze is seen now, not when its next row changes (TEAL-1071)
         self.follow_trades_in_round(&mut policy.state);
+    }
+
+    /// Keeps how this round read the balance, saying once when it is no reading. One that is no
+    /// finite number is a venue adapter's fault, so it is reported with the venue.
+    fn note_balance(&mut self) {
+        let (balance, venue) = {
+            let store = self.port.store();
+            (BalanceRead::of(&store), store.venue.clone())
+        };
+        let changed = std::mem::replace(&mut self.balance, balance) != balance;
+        match balance {
+            BalanceRead::Unread if changed => crate::state::Log::warn(&format!(
+                "{}: resident auto stop: balance not loaded, sides whose max loss needs it wait",
+                self.account
+            )),
+            BalanceRead::NotFinite if changed => {
+                let summary = "resident auto stop: balance is no finite number; read as not loaded";
+                crate::state::Log::error(
+                    &format!("{summary} venue={venue}"),
+                    &crate::telemetry::Report {
+                        kind: "resident_auto_stop.balance_not_finite",
+                        summary,
+                        venue: Some(&venue),
+                        ..Default::default()
+                    },
+                );
+            }
+            _ => {}
+        }
     }
 
     /// One pass step on a fresh read of the store, its events handled.

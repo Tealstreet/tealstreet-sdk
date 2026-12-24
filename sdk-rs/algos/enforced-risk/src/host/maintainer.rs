@@ -95,7 +95,7 @@ pub struct StoreView<'a> {
     pub positions: &'a [HostPosition],
     /// `store.loaded?.positions === true`.
     pub positions_loaded: bool,
-    /// `store.loaded?.balance !== false`: false while `live_book`'s adjusted balance is no balance.
+    /// `store.loaded?.balance !== false`; one that is no finite number waits by `live_book`.
     pub balance_loaded: bool,
     /// `store.loaded?.positionsComplete === true`.
     pub positions_complete: bool,
@@ -734,8 +734,9 @@ pub fn side_open(view: &StoreView<'_>, symbol: &str, side: PositionSide) -> Opti
         .then_some(false)
 }
 
-/// TS: waitsForBalance (TEAL-1035). The side's max loss is a share of a balance not read yet, which
-/// prices as 0. Only the open trade's own frozen max loss needs none; a flat side has nothing to price.
+/// TS: waitsForBalance (TEAL-1035). The side's max loss is a share of a balance not read yet
+/// (or read as no finite number), which prices as 0. Only the open trade's own frozen max loss needs
+/// none; a flat side has nothing to price.
 pub fn waits_for_balance(
     state: &AutoStopState,
     account: &str,
@@ -743,7 +744,9 @@ pub fn waits_for_balance(
     symbol: &str,
     side: PositionSide,
 ) -> bool {
-    if view.balance_loaded {
+    // TEAL-1058: NaN or infinity is no reading, unlike a balance of 0 or below
+    let finite = |book: &Book| book.adjusted_balance.is_finite();
+    if view.balance_loaded && view.live_book.is_none_or(finite) {
         return false;
     }
     let AccountPolicy::Enforced(policy) = resolve_enforced_risk_account(&state.mode, account)
