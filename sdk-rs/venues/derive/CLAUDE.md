@@ -23,7 +23,8 @@ allows a single Sign operation per step only under a result-header policy, so th
 step keeps the default policy and adds its login headers itself.
 
 A reduce-only trigger's label starts with `CLOSING_MARK` (`tsro:`), the only sign on any Derive
-row that it closes (TEAL-1145). Read labels through `read_label`, so callers see their own id. Never
+row that it closes (TEAL-1145). It counts only on a row with a `trigger_type`. Read labels through
+`read_label`, so callers see their own id. Never
 infer closing from a trigger's side or size.
 
 History walks numbered pages. A page number past `num_pages` returns the last page again,

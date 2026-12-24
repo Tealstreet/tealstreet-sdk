@@ -336,6 +336,7 @@ impl Derive {
             {
                 return Err("Derive order size is outside the market's limits".into());
             }
+            let marks = trigger && reduce_only;
             if let Some(label) = &opts.client_order_id {
                 if label.is_empty() || label.len() > MAX_LABEL_BYTES {
                     return Err("Derive clientOrderId must be 1 to 64 bytes".into());
@@ -343,6 +344,12 @@ impl Derive {
                 if label.starts_with(CLOSING_MARK) {
                     return Err(format!(
                         "Derive clientOrderId can’t start with {CLOSING_MARK}: it marks a stop that only closes"
+                    ));
+                }
+                if marks && CLOSING_MARK.len() + label.len() > MAX_LABEL_BYTES {
+                    return Err(format!(
+                        "Derive clientOrderId on a reduce-only stop or target can be at most {} bytes",
+                        MAX_LABEL_BYTES - CLOSING_MARK.len()
                     ));
                 }
                 if !labels.insert(label.clone())
@@ -355,10 +362,8 @@ impl Derive {
                     return Err(format!("Derive clientOrderId {label} is already in use"));
                 }
             }
-            let own = opts.client_order_id.as_deref().unwrap_or_default();
-            // An id that leaves no room goes unmarked: its row then reads as not known to close.
-            let marks = trigger && reduce_only && CLOSING_MARK.len() + own.len() <= MAX_LABEL_BYTES;
             let label = if marks {
+                let own = opts.client_order_id.as_deref().unwrap_or_default();
                 Some(format!("{CLOSING_MARK}{own}"))
             } else {
                 opts.client_order_id.clone()
@@ -713,7 +718,7 @@ impl Derive {
                         params
                             .label
                             .iter()
-                            .filter_map(|label| read_label(label).1)
+                            .filter_map(|label| read_label(label, params.trigger_type.is_some()).1)
                             .map(|own_id| OrderIdentityReceipt {
                                 symbol: cx
                                     .store

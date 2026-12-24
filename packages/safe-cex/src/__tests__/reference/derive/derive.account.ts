@@ -117,7 +117,8 @@ export const mapDeriveOrder = (row: DeriveWireOrder, market: Market): Order | un
   }[row.time_in_force];
   const amount = num(row.amount);
   const filled = num(row.filled_amount);
-  const closes = row.label?.startsWith(DERIVE_CLOSING_MARK) === true;
+  // Only triggers are sent marked: on any other order the prefix is someone's own id.
+  const closes = Boolean(row.trigger_type) && row.label?.startsWith(DERIVE_CLOSING_MARK) === true;
   const ownId = closes ? row.label!.slice(DERIVE_CLOSING_MARK.length) : row.label;
   return {
     id: row.order_id,

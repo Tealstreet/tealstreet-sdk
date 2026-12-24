@@ -56,13 +56,32 @@ describe('Derive closing triggers (TEAL-1145)', () => {
     [{ reduceOnly: true }, 'tsro:', true, undefined],
     [{ close: true, clientOrderId: 'caller-9' }, 'tsro:caller-9', true, 'caller-9'],
     [{ reduceOnly: true, clientOrderId: 'x'.repeat(59) }, `tsro:${'x'.repeat(59)}`, true, 'x'.repeat(59)],
-    [{ reduceOnly: true, clientOrderId: 'x'.repeat(64) }, 'x'.repeat(64), false, 'x'.repeat(64)],
+    [{ clientOrderId: 'x'.repeat(64) }, 'x'.repeat(64), false, 'x'.repeat(64)],
     [{}, undefined, false, undefined],
   ])('sends and reads back %j', (extra, label, reduceOnly, clientOrderId) => {
     expect(labelOf(extra)).toBe(label);
     const order = mapDeriveOrder(row(label ?? ''), market);
     expect(order).toMatchObject({ type: OrderType.StopLoss, reduceOnly });
     expect(order?.clientOrderId).toBe(clientOrderId);
+  });
+
+  it('refuses a closing trigger whose id leaves no room for the mark', () => {
+    expect(() => labelOf({ reduceOnly: true, clientOrderId: 'x'.repeat(60) })).toThrow('at most 59 bytes');
+  });
+
+  it('leaves the same prefix alone on an order that is not a trigger', () => {
+    const limit = {
+      ...row('tsro:x'),
+      order_type: 'limit',
+      order_status: 'open',
+      trigger_type: null,
+      trigger_price: null,
+    };
+    expect(mapDeriveOrder(limit as DeriveWireOrder, market)).toMatchObject({
+      type: OrderType.Limit,
+      reduceOnly: false,
+      clientOrderId: 'tsro:x',
+    });
   });
 
   it('never calls an unmarked trigger closing, and refuses a forged mark', () => {

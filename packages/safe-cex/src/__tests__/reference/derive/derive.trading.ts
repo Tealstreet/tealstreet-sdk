@@ -189,19 +189,22 @@ export class DeriveTrading {
     if (amount < market.limits.amount.min || (market.limits.amount.max > 0 && amount > market.limits.amount.max))
       throw new Error("Derive order size is outside the market's limits");
     const ownId = opts.clientOrderId;
-    const bytes = new TextEncoder().encode(ownId ?? '').length;
+    const marks = trigger && reduceOnly;
     if (ownId !== undefined) {
+      const { length: bytes } = new TextEncoder().encode(ownId);
       if (!ownId || bytes > MAX_LABEL_BYTES) throw new Error('Derive clientOrderId must be 1 to 64 bytes');
       if (ownId.startsWith(DERIVE_CLOSING_MARK))
         throw new Error(
           `Derive clientOrderId can’t start with ${DERIVE_CLOSING_MARK}: it marks a stop that only closes`,
         );
+      if (marks && DERIVE_CLOSING_MARK.length + bytes > MAX_LABEL_BYTES)
+        throw new Error(
+          `Derive clientOrderId on a reduce-only stop or target can be at most ${MAX_LABEL_BYTES - DERIVE_CLOSING_MARK.length} bytes`,
+        );
       if (labels.has(ownId) || this.cx.store.orders.some((o) => o.clientOrderId === ownId))
         throw new Error(`Derive clientOrderId ${ownId} is already in use`);
       labels.add(ownId);
     }
-    // An id that leaves no room goes unmarked: its row then reads as not known to close.
-    const marks = trigger && reduceOnly && DERIVE_CLOSING_MARK.length + bytes <= MAX_LABEL_BYTES;
     const label = marks ? `${DERIVE_CLOSING_MARK}${ownId ?? ''}` : ownId;
     const index = this.cx.store.tickers.find((t) => t.symbol === market.symbol)?.index ?? 0;
     const params: OrderParams = {

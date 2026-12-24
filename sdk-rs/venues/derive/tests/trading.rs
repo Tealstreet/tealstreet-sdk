@@ -935,17 +935,60 @@ fn a_reduce_only_trigger_reads_back_as_closing_in_any_session() {
         sent_then_read(json!({"close":true,"clientOrderId":"caller-9"})),
         (json!("tsro:caller-9"), true, Some("caller-9".into()))
     );
-    // 59 bytes still fit beside the mark; past that the id is kept and the mark is not sent.
+    // 59 bytes still fit beside the mark.
     let fits = "x".repeat(59);
     assert_eq!(
         sent_then_read(json!({"reduceOnly":true,"clientOrderId":fits})),
         (json!(format!("tsro:{fits}")), true, Some(fits.clone()))
     );
-    let full = "x".repeat(64);
-    assert_eq!(
-        sent_then_read(json!({"reduceOnly":true,"clientOrderId":full})),
-        (json!(full), false, Some(full.clone()))
+}
+
+/// Such an order can open a position: called closing, it would drop out of open-order risk.
+#[test]
+fn a_limit_order_with_the_marks_prefix_is_not_closing_and_keeps_its_id() {
+    let mut row: serde_json::Value = serde_json::from_str(&trigger_row("tsro:x")).unwrap();
+    for (key, value) in [
+        ("order_type", "limit".into()),
+        ("order_status", "open".into()),
+        ("trigger_type", serde_json::Value::Null),
+        ("trigger_price_type", serde_json::Value::Null),
+        ("trigger_price", serde_json::Value::Null),
+    ] {
+        row[key] = value;
+    }
+    let mut h = Harness::priced();
+    h.reply(
+        "/private/get_trigger_orders",
+        r#"{"result":{"subaccount_id":9,"orders":[]}}"#,
     );
+    h.reply(
+        "/private/get_subaccount",
+        &format!(
+            r#"{{"result":{{"subaccount_id":9,"subaccount_value":"10000","initial_margin":"8000","positions":[],"open_orders":[{row}]}}}}"#
+        ),
+    );
+    let order = h.e.store().order("s-9").unwrap();
+    assert_eq!(
+        (
+            order.kind,
+            order.reduce_only,
+            order.client_order_id.as_deref()
+        ),
+        (
+            safe_cex_engine::model::OrderType::Limit,
+            false,
+            Some("tsro:x")
+        )
+    );
+    h.command(Command::AmendOrder {
+        command: 72,
+        id: "s-9".into(),
+        price: Some(2750.),
+        amount: None,
+    });
+    let body = h.take("/private/replace").body.unwrap();
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["label"], "tsro:x");
 }
 
 /// Nothing on such a row proves it closes, even opposite a position of its own size: Derive keeps
@@ -962,14 +1005,33 @@ fn a_trigger_not_sent_reduce_only_is_not_called_closing() {
 }
 
 #[test]
-fn a_caller_cannot_forge_the_closing_mark() {
-    let mut h = Harness::new();
-    h.command(Command::PlaceOrders {
-        command: 71,
-        orders: vec![stop(serde_json::json!({"clientOrderId":"tsro:mine"}))],
-    });
-    let error = h.failed(71).unwrap();
-    assert_eq!(error.outcome, Some(Outcome::NotSent));
-    assert!(error.message.contains("tsro:"), "{}", error.message);
-    assert!(!h.requests.iter().any(|r| r.url.ends_with("/private/order")));
+fn an_id_that_forges_the_mark_or_leaves_it_no_room_is_not_sent() {
+    use serde_json::json;
+    for (extra, reason) in [
+        (json!({"clientOrderId":"tsro:mine"}), "tsro:"),
+        (
+            json!({"reduceOnly":true,"clientOrderId":"x".repeat(60)}),
+            "at most 59 bytes",
+        ),
+        (
+            json!({"close":true,"clientOrderId":"x".repeat(64)}),
+            "at most 59 bytes",
+        ),
+    ] {
+        let mut h = Harness::new();
+        h.command(Command::PlaceOrders {
+            command: 71,
+            orders: vec![stop(extra)],
+        });
+        let error = h.failed(71).unwrap();
+        assert_eq!(error.outcome, Some(Outcome::NotSent));
+        assert!(error.message.contains(reason), "{}", error.message);
+        assert!(!h.requests.iter().any(|r| r.url.ends_with("/private/order")));
+    }
+    // The limit is the mark's: a stop that may open keeps all 64 bytes.
+    let full = "x".repeat(64);
+    assert_eq!(
+        sent_then_read(json!({"clientOrderId":full})),
+        (json!(full), false, Some(full.clone()))
+    );
 }
