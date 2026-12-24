@@ -1740,12 +1740,10 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   what it was), and any other mode clears it. The algo host reads whether any live holder
   maintains, and a count of maintaining holds ever recorded (a held socket that stops standing
   down counts too); any other live holder makes the account the client's. It never takes the TEAL-648 lease.
-- **Not on Coinbase (TEAL-1074, `refuses_stop_amends`).** Its engine refuses every stop amend and US futures do not
-  enforce reduce-only, while the maintainer resizes by amending. So the resident sends nothing there, tells a joiner
-  `client`, and logs why once per account host. A client can place a first stop, but its amends are refused too
-  (TEAL-955, `venues/coinbase/CLAUDE.md`), and with none open nothing places one. This is a defence for later: no
-  client delivers a policy yet, so the resident writes nowhere today. Remove it once the maintainer can resize on
-  Coinbase without an amend.
+- **Not on Coinbase yet (TEAL-1074, `refuses_stop_amends`).** Its engine refuses every stop amend. The maintainer replaces
+  a stop there instead (TEAL-1103), but on US futures the engine counts the old stop against the new one's reduce-only size
+  and refuses it. So the resident sends nothing there, tells a joiner `client`, and logs why once per account host. No
+  client delivers a policy yet, so the resident writes nowhere today. Remove it once a replacement gets through.
 - **Advertisement.** When the writer changes it broadcasts `msg` op `auto-stop-writer` with
   `{autoStopWriter: "resident" | "client"}` to live holders, and sends it again to each joiner
   even when it did not change: a joiner is answered as its join is taken, also while a write waits
@@ -1942,7 +1940,7 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   The side is unprotected between the two, never doubled. A refused cancel keeps the old stop and
   places nothing; an unknown one holds the side as above. An untagged placement cut short before
   its answer (its task ended mid-write) is reported as unresolved too; a tagged one is not, since
-  its tag still finds it. **Coinbase is the exception (TEAL-1103):** its engine refuses every stop
+  its tag still finds it. **Coinbase is the exception (TEAL-1103), once the resident may write there:** its engine refuses every stop
   amend, so a stop is moved or resized by a new one, always placed first (`cancelling_first` does not
   apply). The old one is cancelled only once a current order list shows the side covered without it.
   Its US futures do not enforce reduce-only, so a price that crosses both in between can open the

@@ -3496,8 +3496,10 @@ impl CoinbaseWorld {
             }
             _ => panic!("Coinbase refuses every stop amend"),
         });
+        let mut world = world_on("coinbase", answer);
+        world.resident.refuses_venue = |_| false;
         CoinbaseWorld {
-            world: world_on("coinbase", answer),
+            world,
             clock,
             at: 1_000_000.0,
         }
@@ -3643,6 +3645,73 @@ async fn a_refused_coinbase_cancel_keeps_both_stops() {
         };
         assert_eq!(ids, ["cb-1"], "only ever the old stop");
     }
+}
+
+/// Its writes over the rounds after `answer` was given, with the store's rows left as they are.
+async fn after_unknown(
+    coinbase: &mut CoinbaseWorld,
+    unknown: fn(&Command) -> bool,
+) -> Vec<&'static str> {
+    coinbase.world.venue.store.borrow_mut().positions[0].entry_price = 59_500.0;
+    let next = Cell::new(10);
+    *coinbase.world.venue.answer.borrow_mut() = Some(Box::new(move |command| {
+        if unknown(command) {
+            return Err(refusal(Some(Outcome::Unknown), &[]));
+        }
+        next.set(next.get() + 1);
+        Ok(match command {
+            Command::PlaceOrders { .. } => format!(r#"["cb-{}"]"#, next.get()),
+            _ => "null".to_owned(),
+        })
+    }));
+    let from = coinbase.world.writes().len();
+    for _ in 0..12 {
+        coinbase.at += 200_000.0;
+        coinbase.clock.set(coinbase.at);
+        coinbase.world.resident.round(true).await;
+    }
+    coinbase.world.writes().split_off(from)
+}
+
+// an unknown answer is never followed by the same write, and the old stop is left where it rests
+#[tokio::test]
+async fn an_unknown_coinbase_place_is_not_sent_again_and_keeps_the_old_stop() {
+    let mut coinbase = CoinbaseWorld::new();
+    coinbase.settle().await;
+    let sent = after_unknown(&mut coinbase, |command| {
+        matches!(command, Command::PlaceOrders { .. })
+    })
+    .await;
+    assert_eq!(sent, ["place"]);
+    assert_eq!(coinbase.resting().len(), 1);
+    assert_eq!(coinbase.resting()[0].0, "cb-1");
+}
+
+#[tokio::test]
+async fn an_unknown_coinbase_cancel_is_not_sent_again_while_the_old_stop_shows() {
+    let mut coinbase = CoinbaseWorld::new();
+    coinbase.settle().await;
+    coinbase.world.venue.store.borrow_mut().positions[0].entry_price = 59_500.0;
+    let from = coinbase.world.writes().len();
+    coinbase.at += 15_000.0;
+    coinbase.clock.set(coinbase.at);
+    coinbase.world.resident.round(true).await;
+    coinbase.shown(from);
+    assert_eq!(coinbase.world.writes()[from..], ["place"]);
+    let sent = after_unknown(&mut coinbase, |command| {
+        !matches!(command, Command::PlaceOrders { .. })
+    })
+    .await;
+    assert_eq!(sent, ["cancel"]);
+    let resting: Vec<String> = coinbase.resting().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(resting, ["cb-1", "cb-2"], "both still rest");
+    // the list no longer showing the old one is what frees the side
+    {
+        let mut store = coinbase.world.venue.store.borrow_mut();
+        store.orders.retain(|row| row.id != "cb-1");
+        store.positions[0].entry_price = 59_000.0;
+    }
+    assert!(!coinbase.settle().await.is_empty());
 }
 
 // TEAL-871: only venues whose adapter keeps a caller id on one standalone stop get the tag, in the
