@@ -14,10 +14,10 @@ order. Once cancellation has left, its pre-cancel deadline never abandons the
 replacement. The captured builder decision needs no read between physical legs.
 Existing 334 ms pacing and genuine nonce custody remain in force.
 
-After definitive replacement refusal, only proven full-position isPositionTpsl
-sources permit a one-shot original-parameter restore. Partial/attached edits stay
-available; where grouping cannot be proven, no restore is invented. Their
-failure carries Protection::Unprotected with “stop removed, please re-place”.
+After definitive replacement refusal the captured original is restored once, whole
+or sized (venue README). A sized original its cancel found already closed is not:
+that failure carries Protection::Unprotected and asks for a new stop. Attached
+edits refuse before the cancel.
 Unknown replacement outcomes must reconcile and must never automatically restore
 or resend. Render Restored only after accepted recovery, and Unprotected only
 after definitive recovery refusal. Unknown and rate-limited put-back must carry

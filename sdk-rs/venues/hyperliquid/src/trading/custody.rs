@@ -36,7 +36,7 @@ pub(super) struct Custody {
     intent_deadline: f64,
     intent_timer: Option<TimerId>,
     intent_expired: bool,
-    plan: Option<Plan>,
+    pub(super) plan: Option<Plan>,
     slot: Option<Slot>,
     context: Option<Context>,
     ready: bool,

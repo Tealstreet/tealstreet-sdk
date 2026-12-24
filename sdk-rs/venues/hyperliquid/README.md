@@ -40,15 +40,19 @@ in the queue and other trades go out. A refused new stop leaves the old one unto
 listed, or an unknown answer, keeps the old one and says both may still be open; so does a cancel
 that fails, naming both prices. If the position looks closed meanwhile, a position read issued after
 that decides: flat cancels both stops, still open cancels only the old one. Sized stops, a whole stop
-given a size and every take profit still cancel first; the put-back below serves only the last two.
+given a size and every take profit still cancel first; the put-back below serves all three.
 A moved stop keeps the first eight hex digits of its cloid on both paths, so Auto SL's stays Auto
 SL's, as on venues whose amend keeps the order.
 HL accepts a whole stop already past the mark and fires it at once (live 2026-12-24), so the engine's own
 crossed-trigger check is what refuses that move; HL itself refuses an off-tick price.
 
 Protective put-back kept per Sam's decision, SPLIT_PLAN_INVARIANT.md exception 2
-(doc #3355). After a definite full-position replacement refusal, master's existing
-policy attempts the captured original protection once with a fresh identity.
+(doc #3355). After a definite replacement refusal the captured original goes back once with a
+fresh identity: same size, trigger, kind and limit price. HL's modify cannot spare a sized stop this:
+it rejects triggers without `always_place`, and it cancels before it places. A sized original goes back
+under `na`, and no other stop supersedes it: sized and whole stops rest side by side (seen live with
+an Auto SL stop appearing mid-move, 2026-12-24). One the cancel found already
+closed may have fired, so it is not put back. An unconfirmed put-back says the position may have no stop.
 Source, fill, position, newer-protection and fresh-mark checks remain unchanged.
 The journal records this recovery without controlling dispatch.
 

@@ -71,6 +71,7 @@ pub(crate) fn terminal_failure_text(error: &VenueError) -> String {
     if [
         LINKED_UNKNOWN_TEXT.trim_end_matches('.'),
         stop_move::UNCONFIRMED,
+        protective::RESTORE_UNCONFIRMED,
     ]
     .iter()
     .any(|start| error.message.starts_with(start))

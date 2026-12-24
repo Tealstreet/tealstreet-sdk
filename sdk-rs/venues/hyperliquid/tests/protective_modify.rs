@@ -134,48 +134,100 @@ fn same_kind_protection_uses_guarded_cancel_place_with_preserved_execution_seman
     }
 }
 
+/// A refused move of a sized stop puts the same stop back: size, trigger, kind and ownership.
 #[test]
-fn unproven_partial_restore_is_not_attempted_and_refusal_is_loudly_unprotected() {
-    for attached in [false, true] {
-        let row = order("Stop Market", "80", "1");
-        let (mut e, _) = setup(&row);
-        if attached {
-            e.store_mut()
-                .update_order("9", |o| o.parent_id = Some("8".into()));
+fn a_sized_stop_is_put_back_exactly_after_a_refused_move() {
+    const TAG: &str = "0x74736173";
+    for (kind, tagged) in [
+        ("Stop Market", true),
+        ("Stop Market", false),
+        ("Stop Limit", false),
+        ("Take Profit Market", false),
+    ] {
+        let take_profit = kind.starts_with("Take");
+        let (old, target) = if take_profit {
+            ("120", 125.)
+        } else {
+            ("80", 75.)
+        };
+        let mut row = order(kind, old, "1");
+        if tagged {
+            row["cloid"] = json!("0x74736173aaaaaaaaaaaaaaaaaaaaaaaa");
         }
-        let read = amend(&mut e, 75., None);
-        let r = replace_after_read(&mut e, &read, &row);
-        reply(
-            &mut e,
-            &r,
-            200,
-            r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Invalid TP/SL price."}]}}}"#,
-        );
-        let a = prepared_now(&mut e);
-        let errors: Vec<_> = a
-            .iter()
-            .filter_map(|a| match a {
-                Action::Notice(Notice::CommandFailed { command: 90, error }) => Some(error),
-                _ => None,
-            })
-            .collect();
+        let (mut e, s) = setup(&row);
+        // The move also resizes it, and a sized and a whole one appear: none changes what goes back.
+        let read = amend(&mut e, target, Some(2.));
+        let replacement = replace_after_read(&mut e, &read, &row);
+        assert_eq!(action(&replacement)["orders"][0]["s"], "2");
+        for (oid, size) in [(12, "0.5"), (13, "0")] {
+            let mut other = order(kind, old, size);
+            other["oid"] = json!(oid);
+            other["cloid"] = json!(format!("0x{oid:032x}"));
+            let frame = json!({"channel":"orderUpdates","data":[{"order":other,"status":"open"}]});
+            message(&mut e, s, 2400., &frame.to_string());
+        }
+        let refused = r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Invalid TP/SL price."}]}}}"#;
+        reply(&mut e, &replacement, 200, refused);
+        let actions = prepared_now(&mut e);
+        let actions = advance_packet_timers(&mut e, actions, 2800.);
+        let restore = write(&actions);
+        let sent = action(restore);
+        assert_eq!(sent["grouping"], "na");
+        let wire = &sent["orders"][0];
+        assert_eq!((&wire["s"], &wire["p"]), (&json!("1"), &json!("70")));
+        assert_eq!(wire["r"], true);
+        let trigger = &wire["t"]["trigger"];
+        assert_eq!(trigger["triggerPx"], old);
+        assert_eq!(trigger["tpsl"], if take_profit { "tp" } else { "sl" });
+        assert_eq!(trigger["isMarket"], !kind.ends_with("Limit"));
+        assert_eq!(wire["c"].as_str().unwrap().starts_with(TAG), tagged);
+        assert_ne!(wire["c"], row["cloid"]);
+        let rests = r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":42}}]}}}"#;
+        reply(&mut e, restore, 200, rests);
+        let actions = prepared_now(&mut e);
+        let failed = |a: &Action| match a {
+            Action::Notice(Notice::CommandFailed { command: 90, error }) => Some(error.clone()),
+            _ => None,
+        };
+        let errors: Vec<_> = actions.iter().filter_map(failed).collect();
         assert_eq!(errors.len(), 1);
-        assert_eq!(
-            errors[0].protection,
-            Some(safe_cex_engine::error::Protection::Unprotected)
-        );
+        let restored = Some(safe_cex_engine::error::Protection::Restored);
+        assert_eq!(errors[0].protection, restored);
         assert!(
-            errors[0].message.contains("stop was removed")
-                && errors[0].message.contains("Add a new stop"),
+            errors[0].message.contains("protection restored unchanged"),
             "{}",
             errors[0].message
         );
-        assert!(
-            !a.iter()
-                .any(|a| matches!(a,Action::Http(r)if r.url.ends_with("/exchange")))
-        );
-        assert!(e.store().order("9").is_none());
+        assert!(errors[0].message.contains("Invalid TP/SL price"));
     }
+}
+
+/// The cancel found it already closed: it may have fired, so nothing is put back.
+#[test]
+fn a_sized_stop_already_closed_is_not_put_back() {
+    let row = order("Stop Market", "80", "1");
+    let (mut e, _) = setup(&row);
+    let read = amend(&mut e, 75., None);
+    let actions = size_reply(&mut e, &read, &row);
+    let gone = r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":[{"error":"Order was never placed, already canceled, or filled."}]}}}"#;
+    reply(&mut e, write(&actions), 200, gone);
+    let actions = prepared_now(&mut e);
+    let actions = advance_packet_timers(&mut e, actions, 2334.);
+    let refused = r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Invalid TP/SL price."}]}}}"#;
+    reply(&mut e, write(&actions), 200, refused);
+    let actions = prepared_now(&mut e);
+    let actions = advance_packet_timers(&mut e, actions, 2800.);
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange")))
+    );
+    let closed = |a: &Action| {
+        matches!(a, Action::Notice(Notice::CommandFailed { command: 90, error })
+        if error.message.contains("was already closed (filled or cancelled)")
+            && error.protection == Some(safe_cex_engine::error::Protection::Unprotected))
+    };
+    assert!(actions.iter().any(closed), "{actions:?}");
 }
 
 #[test]
@@ -364,9 +416,16 @@ fn a_put_back_stop_keeps_the_ownership_its_client_id_carried() {
 }
 
 fn check_restore_failure(case: &str, retry_after_seconds: Option<f64>) {
-    let row = order("Take Profit Market", "120", "0");
-    let (mut e, _) = setup(&row);
-    let replacement = fallback_place(&mut e, &row);
+    for (row, noun) in [
+        (order("Take Profit Market", "120", "0"), "take profit"),
+        (order("Stop Market", "80", "1"), "stop"),
+    ] {
+        check_restore_failure_of(&row, noun, case, retry_after_seconds);
+    }
+}
+fn check_restore_failure_of(row: &Value, noun: &str, case: &str, retry_after_seconds: Option<f64>) {
+    let (mut e, _) = setup(row);
+    let replacement = fallback_place(&mut e, row);
     reply(
         &mut e,
         &replacement,
@@ -426,7 +485,18 @@ fn check_restore_failure(case: &str, retry_after_seconds: Option<f64>) {
     } else {
         assert_eq!(failure.protection, None, "{case}");
         assert_eq!(failure.outcome, Some(Outcome::Unknown));
-        assert_eq!(failure.message, ENGINE_UNKNOWN_TEXT);
+        assert!(
+            failure.message.starts_with("Restoring your"),
+            "{}",
+            failure.message
+        );
+        let lost = format!("so your position may have no {noun}");
+        assert_eq!(
+            failure.message.matches(&lost).count(),
+            1,
+            "{}",
+            failure.message
+        );
         assert!(
             !failure.message.contains("protection could not be restored")
                 && !failure.message.contains("Add protection for this position")
@@ -614,7 +684,7 @@ fn amount_only_below_minimum_never_cancels_or_modifies_the_original() {
     }
 }
 #[test]
-fn partial_kind_conversion_remains_available_without_unproven_restore() {
+fn partial_kind_conversion_puts_the_original_kind_back_when_refused() {
     let row = order("Take Profit Market", "120", "1");
     let (mut e, _) = setup(&row);
     let r = fallback_place(&mut e, &row);
@@ -626,11 +696,11 @@ fn partial_kind_conversion_remains_available_without_unproven_restore() {
         r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Invalid TP/SL price."}]}}}"#,
     );
     let a = prepared_now(&mut e);
-    assert!(a.iter().any(|a|matches!(a,Action::Notice(Notice::CommandFailed{command:90,error})if error.protection==Some(safe_cex_engine::error::Protection::Unprotected))));
-    assert!(
-        !a.iter()
-            .any(|a| matches!(a,Action::Http(r)if r.url.ends_with("/exchange")))
-    );
+    let a = advance_packet_timers(&mut e, a, 2668.);
+    let restored = action(write(&a))["orders"][0].clone();
+    assert_eq!(restored["t"]["trigger"]["tpsl"], "tp");
+    assert_eq!(restored["t"]["trigger"]["triggerPx"], "120");
+    assert_eq!(restored["s"], "1");
 }
 
 #[test]
