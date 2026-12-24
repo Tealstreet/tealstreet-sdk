@@ -1078,6 +1078,8 @@ struct AutomationGates {
     deadline_ms: u64,
     may_start: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
     authority: Option<safe_cex_engine::CommandAuthority>,
+    /// The account's automation turn, let go when the last leg settles or the task is dropped.
+    _turn: std::sync::Arc<crate::automation_lanes::Turn>,
 }
 
 /// An automation's placements (TEAL-656), each through the socket's own translator, typed
@@ -1096,6 +1098,7 @@ async fn run_automation_orders(
         deadline_ms,
         may_start,
         authority,
+        _turn,
     } = gates;
     let single = orders.len() == 1;
     let intent = Value::String(intent_id.clone());
@@ -2513,7 +2516,7 @@ pub(crate) async fn run_with_identity(
                 }
                 Some(AlgoInput::Automation(run)) => {
                     use crate::automation::{Reason, RunResult, Work};
-                    let crate::automation::Run { work, intent_id, deadline_ms, may_start, authority, audit, reply } = *run;
+                    let crate::automation::Run { work, intent_id, deadline_ms, may_start, authority, audit, turn, reply } = *run;
                     if !running.io_allowed() {
                         let _ = reply.send(RunResult::Refused(Reason::Fenced));
                         continue;
@@ -2549,7 +2552,7 @@ pub(crate) async fn run_with_identity(
                             });
                         }
                         Work::Orders(orders) => {
-                            cx.spawn(run_automation_orders(port.clone(), who.venue.clone(), orders, intent_id, AutomationGates { deadline_ms, may_start, authority }, audit, reply));
+                            cx.spawn(run_automation_orders(port.clone(), who.venue.clone(), orders, intent_id, AutomationGates { deadline_ms, may_start, authority, _turn: turn }, audit, reply));
                         }
                         Work::Nothing => {
                             let _ = reply.send(RunResult::Orders(Vec::new()));

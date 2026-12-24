@@ -664,6 +664,10 @@ carry `venue`; an account on another exchange is `accountNotFound` before anythi
 come from `named_account_market`, never the closest-match `resolve_account_market`. Market,
 allowlist, size, cap, then the enforced-risk interim, in that order; placements use the socket's translator and its receipt
 builder (`intent_receipt`). Contract: `docs/plans/callers/teal-656-automation-dispatch.md`.
+One dispatch runs at a time per account, in arrival order (`src/automation_lanes.rs`). Keep the
+`Turn` with the work in `automation::Run`, not only with the route: the work outlives the route.
+Match repeats before checking expiry, by intent and never by `triggerId`: "expired" is proof of
+not sent to the router. No other order path may take a turn.
 A governed order opening reads the farthest-bracket record, folding in the farthest stop it carries,
 under every label the box knows for the account (`Account::known_labels`) through the web app's
 box route, forwarding the router's envelope unchanged. It is refused `bracketUnacknowledged`

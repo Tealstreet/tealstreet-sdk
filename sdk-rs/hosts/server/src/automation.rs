@@ -21,7 +21,8 @@ pub const BODY_MAX: usize = 16 * 1024;
 /// Base64 of the router's 32-byte Ed25519 public key. Without it every dispatch is refused.
 pub const PUBLIC_KEY_ENV: &str = "TEALSTREET_AUTOMATION_DISPATCH_PUBLIC_KEY";
 const ID_MAX: usize = 128;
-/// The router's `valid_symbol` (`events/src/v1.rs`), which `classifyOrderCommand` applies too.
+/// The router's symbol length. An action may also hold the `|` of a Hyperliquid builder market
+/// (`XYZ|TSLA-PERP`): the router writes the user's mapped market there as the account lists it.
 const SYMBOL_MAX: usize = 40;
 
 /// Why a dispatch did nothing. The wire names are closed; hosts word them.
@@ -323,8 +324,23 @@ fn bounded_id(value: &str) -> bool {
     !value.is_empty() && value.len() <= ID_MAX && value.bytes().all(|b| b.is_ascii_graphic())
 }
 
-/// Verifies the signed envelope, its expiry, its intent and its fingerprint.
+/// Whether the envelope and its intent are still within their lives.
+pub(crate) fn live(dispatch: &Dispatch, now_ms: u64) -> Result<(), Reason> {
+    if dispatch.expires_at_ms <= now_ms || dispatch.expires_at_ms - now_ms > ENVELOPE_TTL_MS {
+        return Err(Reason::Expired);
+    }
+    crate::order_contract::check_key(&dispatch.intent_id, now_ms).map_err(|_| Reason::Expired)
+}
+
+/// Verifies the signed envelope and its fingerprint, and that both are still `live`.
 pub fn verify(body: &[u8], key: &[u8; 32], now_ms: u64) -> Result<(Dispatch, Action), Reason> {
+    let verified = authenticate(body, key)?;
+    live(&verified.0, now_ms)?;
+    Ok(verified)
+}
+
+/// `verify` without the clock: a repeat may arrive after its first copy's envelope expired.
+fn authenticate(body: &[u8], key: &[u8; 32]) -> Result<(Dispatch, Action), Reason> {
     let signed: Signed = serde_json::from_slice(body).map_err(|_| Reason::InvalidEnvelope)?;
     let standard = base64::engine::general_purpose::STANDARD;
     let envelope = standard
@@ -354,10 +370,6 @@ pub fn verify(body: &[u8], key: &[u8; 32], now_ms: u64) -> Result<(Dispatch, Act
     {
         return Err(Reason::InvalidEnvelope);
     }
-    if dispatch.expires_at_ms <= now_ms || dispatch.expires_at_ms - now_ms > ENVELOPE_TTL_MS {
-        return Err(Reason::Expired);
-    }
-    crate::order_contract::check_key(&dispatch.intent_id, now_ms).map_err(|_| Reason::Expired)?;
     match fingerprint(&dispatch.intent_id, &dispatch.venue, &dispatch.action) {
         Ok(value) if value == dispatch.fingerprint => {}
         _ => return Err(Reason::FingerprintDiffers),
@@ -369,7 +381,7 @@ pub fn verify(body: &[u8], key: &[u8; 32], now_ms: u64) -> Result<(Dispatch, Act
             && symbol.len() <= SYMBOL_MAX
             && symbol
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_/.:".contains(&b))
+                .all(|b| b.is_ascii_alphanumeric() || b"-_/.:|".contains(&b))
     };
     let symbols_ok = match &action {
         Action::Order { symbol, .. } | Action::Chase { symbol, .. } => symbol_ok(symbol),
@@ -1202,7 +1214,7 @@ impl Receipt<'_> {
 }
 
 /// The route acts only while both the envelope and its intent are live.
-fn deadline_ms(dispatch: &Dispatch) -> u64 {
+pub(crate) fn deadline_ms(dispatch: &Dispatch) -> u64 {
     crate::order_contract::key_time(&dispatch.intent_id)
         .map_or(0, |created| created + ENVELOPE_TTL_MS)
         .min(dispatch.expires_at_ms)
@@ -1220,6 +1232,8 @@ pub struct Run {
     pub authority: Option<safe_cex_engine::CommandAuthority>,
     /// Fields every order audit line of this dispatch carries (`Receipt::audit_fields`).
     pub audit: serde_json::Map<String, Value>,
+    /// The account's automation turn, held until this work ends however it ends.
+    pub turn: std::sync::Arc<crate::automation_lanes::Turn>,
     pub reply: tokio::sync::oneshot::Sender<RunResult>,
 }
 
@@ -1236,6 +1250,7 @@ const PLAN_READ: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// One dispatch, end to end: `(HTTP status, body)`. An envelope that does not verify gets no
 /// receipt; everything after it does, refusals included, so the DO can settle the intent.
+/// An account runs one at a time in arrival order, and a repeat hears its first copy's answer.
 pub async fn run(
     registry: std::sync::Arc<crate::accounts::Registry>,
     key: Option<[u8; 32]>,
@@ -1245,11 +1260,32 @@ pub async fn run(
     let Some(key) = key else {
         return (503, json!({"reason": Reason::Unavailable.as_str()}));
     };
-    let (dispatch, action) = match verify(body, &key, now_ms) {
+    let (dispatch, action) = match authenticate(body, &key) {
         Ok(verified) => verified,
         Err(reason @ Reason::InvalidEnvelope) => return (400, json!({"reason": reason.as_str()})),
         Err(reason) => return (403, json!({"reason": reason.as_str()})),
     };
+    use crate::automation_lanes::Entry;
+    // Neither a clash nor a lost first copy proves anything about what was sent.
+    let unproven = || (500, json!({"reason": "unknown"}));
+    let ticket = match registry.automation_lanes.enter(&dispatch, now_ms) {
+        Entry::Mine(ticket) => ticket,
+        Entry::Repeat(first) => return first.answer().await.unwrap_or_else(unproven),
+        Entry::Conflict => return unproven(),
+        Entry::Expired => return (403, json!({"reason": Reason::Expired.as_str()})),
+    };
+    let (answering, turn) = ticket.turn().await;
+    answering.answered(run_in_turn(registry, body, dispatch, action, turn).await)
+}
+
+/// The dispatch once its account's turn came, or the refusal of one that never got it.
+async fn run_in_turn(
+    registry: std::sync::Arc<crate::accounts::Registry>,
+    body: &[u8],
+    dispatch: Dispatch,
+    action: Action,
+    turn: Result<std::sync::Arc<crate::automation_lanes::Turn>, Reason>,
+) -> (u16, Value) {
     let input = match &action {
         Action::Order { symbol, .. } | Action::Chase { symbol, .. } => Some(symbol.as_str()),
         Action::Close {
@@ -1272,6 +1308,10 @@ pub async fn run(
         let data = receipt.refused(reason);
         log(who, receipt, &data);
         (200, data)
+    };
+    let turn = match turn {
+        Ok(turn) => turn,
+        Err(reason) => return refuse(&anonymous, &receipt, reason),
     };
     if registry.drain_state() != crate::accounts::Drain::Off {
         return refuse(&anonymous, &receipt, Reason::Draining);
@@ -1376,6 +1416,7 @@ pub async fn run(
         may_start,
         authority,
         audit: receipt.audit_fields(),
+        turn: turn.clone(),
         reply,
     };
     // The planning read and any fold were awaited: a Cosigned return may have ended DELEGATED.
@@ -1389,7 +1430,23 @@ pub async fn run(
     {
         return refuse(&who, &receipt, Reason::NoSession);
     }
-    let data = match answer.await {
+    let unknown = |message: &str| {
+        let mut data = receipt.closes(Vec::new());
+        data["outcome"] = "unknown".into();
+        data["error"] = json!({"message": message, "outcome": "unknown"});
+        data
+    };
+    let answered = match tokio::time::timeout_at(turn.ends(), answer).await {
+        Ok(answered) => answered,
+        Err(_) => {
+            let data = unknown(
+                "The exchange didn't answer in time. The order may still be open. Check your open orders.",
+            );
+            log(&who, &receipt, &data);
+            return (200, data);
+        }
+    };
+    let data = match answered {
         Ok(RunResult::Refused(reason)) => return refuse(&who, &receipt, reason),
         Ok(RunResult::Started(job)) => receipt.started(&job),
         Ok(RunResult::AlgoRefused(message)) => receipt.algo_refused(&message),
@@ -1400,12 +1457,9 @@ pub async fn run(
         }
         Ok(RunResult::Orders(legs)) => receipt.closes(legs),
         // The host stopped mid-run: whatever was handed off may have reached the venue.
-        Err(_) => {
-            let mut data = receipt.closes(Vec::new());
-            data["outcome"] = "unknown".into();
-            data["error"] = json!({"message": "The account stopped before the order was confirmed. It may still be open. Check your open orders.", "outcome": "unknown"});
-            data
-        }
+        Err(_) => unknown(
+            "The account stopped before the order was confirmed. It may still be open. Check your open orders.",
+        ),
     };
     log(&who, &receipt, &data);
     (200, data)

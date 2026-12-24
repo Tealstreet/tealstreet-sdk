@@ -285,6 +285,79 @@ fn the_fingerprint_matches_the_routers_byte_for_byte() {
     }
 }
 
+/// The router's own rows (`automationSymbols.fixture.json`, copied unchanged): what each symbol
+/// names on the box, and which stored ones equal the account's market, as the allowlist needs.
+#[test]
+fn the_routers_symbol_rows_name_the_same_markets_here() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../tests/data/automation-symbols.json")).unwrap();
+    let named = |row: &Value| {
+        let (venue, symbol) = (
+            row["venue"].as_str().unwrap(),
+            row["symbol"].as_str().unwrap(),
+        );
+        let action = json!({"kind":"close","target":{"kind":"symbol","symbol":symbol}});
+        let mut envelope = dispatch_json(action.clone());
+        envelope["venue"] = venue.into();
+        envelope["fingerprint"] = fingerprint(&intent(1_000), venue, &action).unwrap().into();
+        verify(&signed(&envelope), &key(), NOW).unwrap_or_else(|reason| panic!("{reason:?} {row}"));
+        let markets: Vec<Market> = fixture["markets"][venue]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|listed| {
+                let text = |name: &str| listed[name].as_str().unwrap().to_owned();
+                Market {
+                    id: text("id"),
+                    base: text("base"),
+                    quote: text("quote"),
+                    ..market(&text("symbol"), 1., false)
+                }
+            })
+            .collect();
+        crate::symbols::named_account_market(symbol, venue, &markets)
+            .map(|(market, _)| market.symbol.clone())
+    };
+    let (written, stored) = (
+        fixture["written"].as_array().unwrap(),
+        fixture["stored"].as_array().unwrap(),
+    );
+    assert!(written.len() >= 19 && stored.len() >= 21);
+    for row in written {
+        assert_eq!(named(row).as_deref(), row["market"].as_str(), "{row}");
+    }
+    for row in stored {
+        let exact = named(row).as_deref() == row["symbol"].as_str();
+        assert_eq!(Some(exact), row["exact"].as_bool(), "{row}");
+    }
+}
+
+#[test]
+fn an_allowlisted_builder_market_passes_and_other_characters_stay_refused() {
+    let mut book = Book::new();
+    book.markets.push(market("XYZ|TSLA-PERP", 1., false));
+    book.tickers.push(ticker("XYZ|TSLA-PERP", 400.));
+    let limits = Limits {
+        max_order_usd: Some(100.),
+        symbols: Some(vec!["XYZ|TSLA-PERP".into()]),
+    };
+    let planned = plan(
+        &buy_usd("XYZ|TSLA-PERP", 40.),
+        &limits,
+        &book.view("hyperliquid"),
+    );
+    assert_eq!(planned.unwrap().market.unwrap().symbol, "XYZ|TSLA-PERP");
+    for symbol in ["XYZ\\TSLA", "XYZ TSLA", "XYZ;TSLA", ""] {
+        let mut action = market_buy();
+        action["symbol"] = symbol.into();
+        assert_eq!(
+            verify(&signed(&dispatch_json(action)), &key(), NOW).unwrap_err(),
+            Reason::InvalidEnvelope,
+            "{symbol}"
+        );
+    }
+}
+
 #[test]
 fn an_envelope_naming_no_account_digest_or_carrying_unknown_fields_is_refused() {
     let mut short = dispatch_json(market_buy());

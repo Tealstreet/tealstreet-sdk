@@ -50,8 +50,34 @@ maxAttempts }`; the classifier carries none yet.
 
 `400 {reason: "invalidEnvelope"}`, `403 {reason: "badSignature" | "expired" |
 "fingerprintDiffers"}` and `503 {reason: "unavailable"}`, and Access's own 4xx refusals. Nothing
-ran. The DO settles the intent not-sent. A `500 {reason: "unknown"}` (the route's task failed) or
+ran. The DO settles the intent not-sent. A `500 {reason: "unknown"}` (the route's task failed, or the
+intent already belongs to another action) or
 no answer at all proves nothing: the DO keeps the intent unknown and reconciles it.
+
+## One at a time per account
+
+The box runs one dispatch at a time per account (`owner` and `accountDigest`), in arrival order
+(`automation_lanes.rs`). The router stops waiting after 60 s and then sends the next one, which would
+otherwise overlap a first still waiting on the exchange.
+
+- Accounts run side by side. Hand-placed orders, running algos and Auto SL never take a turn.
+- The envelope's and the intent's expiry are read again when the turn comes, and a wait never outlasts
+  them (at most 10 s). A dispatch that expired waiting is a 200 receipt, `refused` with
+  `reason: "expired"` and `outcome: "notSent"`.
+- At most 8 dispatches wait per account. One beyond that is `refused` with `busy`, `notSent`.
+- The market, positions and every check below are read after the turn comes.
+- **A repeat** is the same `intentId` with the same `fingerprint`. While its first copy waits or runs,
+  and for 60 s after it ended, it gets that copy's answer and runs nothing, even past its own expiry.
+  If the first copy ended without an answer the repeat gets `500 unknown`. `triggerId` is not the key:
+  every action of one `;` chain carries the same one.
+- **The longest hold is 120 s** (`TURN_MAX`). No leg starts more than 10 s after the intent was
+  minted, and each venue request ends by its own limit (20 s, a signature 5 s), so orders of one
+  request each hold about 35 s at worst. The cap covers an order that chains several requests or a
+  call that never answers. At the cap the receipt is `unknown` and the next dispatch may start.
+- The turn is held by the route and by the work it hands to the algo host, and ends when both are
+  gone: finished, dropped, panicked, or the account disposed. A chase gives it back once started.
+- Turns and answers are in memory: a box restart forgets both, and the router's ledger stays the
+  primary dedupe.
 
 ## Receipt (200)
 
@@ -123,6 +149,9 @@ A symbol opens or closes only the market it names. Nobody is there to correct a 
 stricter than the CLI's `resolve_market`, which aims for a match:
 
 - The account's own symbol or id always names its market, and is the only way to name a dated one.
+- A Hyperliquid builder market is listed as `XYZ|TSLA-PERP`. `action.symbol` may hold that `|`, so a
+  mapped builder market arrives as the account lists it. `tests/data/automation-symbols.json` is the
+  router's own list of symbols and what each names, copied unchanged and checked by a Rust test.
 - A written quote must be the market's quote: `BTCUSDT` never lands on a USDC market.
 - `.P`, `-PERP`, `-SWAP` and a ccxt settle coin name a perp. This exchange's TradingView prefix with
   a plain pair (`BYBIT:BTCUSDT`) names the spot pair, as it does on the chart.

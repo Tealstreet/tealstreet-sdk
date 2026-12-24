@@ -8,6 +8,7 @@ pub mod algos;
 pub mod audit;
 pub mod auth;
 pub mod automation;
+mod automation_lanes;
 pub mod config;
 pub mod delegated;
 #[cfg(test)]

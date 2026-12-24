@@ -11,7 +11,9 @@ fn key() -> [u8; 32] {
 /// A UUIDv7 minted `age_ms` ago; the DO mints one just before each dispatch.
 fn intent_aged(age_ms: u64) -> String {
     let ms = format!("{:012x}", crate::accounts::now_ms() - age_ms);
-    format!("{}-{}-7000-8000-00000000000a", &ms[..8], &ms[8..])
+    static MINTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = MINTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{}-7000-8000-{n:012x}", &ms[..8], &ms[8..])
 }
 
 fn body(owner: &str, digest: &str, action: Value) -> Vec<u8> {
@@ -152,6 +154,194 @@ async fn a_resident_closes_on_its_own_port_and_refuses_an_opening_until_risk_is_
             assert_eq!(*tape.writes.lock().unwrap(), ["create"]);
             assert_eq!(*tape.reduce_only.lock().unwrap(), [true]);
             registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[cfg(feature = "delegated-order-frames")]
+fn close_btc(owner: &str, account: &Account) -> Vec<u8> {
+    let action = json!({"kind":"close","target":{"kind":"symbol","symbol":"BTCUSDT.P"}});
+    body(owner, &account.notify_scope().account_digest, action)
+}
+
+/// A close the resident refuses at once: no such market.
+#[cfg(feature = "delegated-order-frames")]
+fn close_nothing(owner: &str, account: &Account) -> Vec<u8> {
+    let action = json!({"kind":"close","target":{"kind":"symbol","symbol":"NOPEUSDT"}});
+    body(owner, &account.notify_scope().account_digest, action)
+}
+
+/// `body` through the route's own `run`, as a task beside the test.
+#[cfg(feature = "delegated-order-frames")]
+fn sent(registry: &Arc<Registry>, body: &[u8]) -> tokio::task::JoinHandle<(u16, Value)> {
+    let (registry, body) = (registry.clone(), body.to_vec());
+    tokio::task::spawn_local(async move {
+        crate::automation::run(registry, Some(key()), &body, crate::accounts::now_ms()).await
+    })
+}
+
+#[cfg(feature = "delegated-order-frames")]
+async fn until_writes(tape: &Tape, count: usize) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while tape.writes.lock().unwrap().len() < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("expected venue writes");
+}
+
+/// Long enough for a dispatch that is not held back to reach the venue.
+#[cfg(feature = "delegated-order-frames")]
+async fn grace() {
+    tokio::time::sleep(Duration::from_millis(150)).await;
+}
+
+#[cfg(feature = "delegated-order-frames")]
+#[tokio::test]
+async fn a_second_call_waits_for_the_first_ones_order_and_a_repeat_never_sends_again() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let tape = Tape {
+                hold: true,
+                ..Tape::default()
+            };
+            let account = delegated_account_with_algos(&registry, "A", "bybit", tape.clone(), true);
+            let (_session, _sent) = joined(registry.clone(), "A", account.clone()).await;
+            let other_tape = Tape {
+                hold: true,
+                ..Tape::default()
+            };
+            let other =
+                delegated_account_with_algos(&registry, "B", "bybit", other_tape.clone(), true);
+            let (_other, _other_sent) = joined(registry.clone(), "B", other.clone()).await;
+
+            let first_body = close_btc("A", &account);
+            let first = sent(&registry, &first_body);
+            until_writes(&tape, 1).await;
+            let second = sent(&registry, &close_btc("A", &account));
+            let repeat = sent(&registry, &first_body);
+            // It needs no venue, so only its turn can hold it back.
+            let refused = sent(&registry, &close_nothing("A", &account));
+            grace().await;
+            assert_eq!(tape.writes.lock().unwrap().len(), 1);
+            assert!(!second.is_finished() && !repeat.is_finished() && !refused.is_finished());
+
+            // Another account is not held up by it.
+            let elsewhere = sent(&registry, &close_btc("B", &other));
+            until_writes(&other_tape, 1).await;
+
+            tape.finish_unknown();
+            let first = first.await.unwrap();
+            assert_eq!(first.1["outcome"], "unknown", "{}", first.1);
+            assert_eq!(repeat.await.unwrap(), first);
+            // An unknown outcome holds nothing up.
+            until_writes(&tape, 2).await;
+            tape.finish_unknown();
+            let (_, second) = second.await.unwrap();
+            assert_ne!(second["intentId"], first.1["intentId"]);
+            assert_eq!(refused.await.unwrap().1["error"]["reason"], "noMarket");
+            assert_eq!(sent(&registry, &first_body).await.unwrap(), first);
+            assert_eq!(tape.writes.lock().unwrap().len(), 2);
+
+            other_tape.finish_unknown();
+            elsewhere.await.unwrap();
+            registry.dispose(&account, Disposal::PageDisposed);
+            registry.dispose(&other, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[cfg(feature = "delegated-order-frames")]
+#[tokio::test]
+async fn a_hand_placed_order_goes_out_while_an_automation_holds_the_account() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let tape = Tape {
+                hold: true,
+                ..Tape::default()
+            };
+            let account = delegated_account_with_algos(&registry, "A", "bybit", tape.clone(), true);
+            let (mut session, _sent) = joined(registry.clone(), "A", account.clone()).await;
+            // The runtime flag is the box's; the submit path itself is what is tested here.
+            session.order_frames_enabled = true;
+            let automation = sent(&registry, &close_btc("A", &account));
+            until_writes(&tape, 1).await;
+
+            let intent = intent_aged(0);
+            let params = placement();
+            let fingerprint =
+                crate::order_contract::fingerprint("synthetic-main", &intent, &params, 1).unwrap();
+            session
+                .handle(
+                    &json!({"t":"order.submit","d":{"accountName":"synthetic-main",
+                        "instanceId":null,"intentId":intent,"params":params,"seq":1,"ageMs":0,
+                        "fingerprint":fingerprint}})
+                    .to_string(),
+                )
+                .await
+                .unwrap();
+            until_writes(&tape, 2).await;
+            assert!(!automation.is_finished());
+            tape.finish_unknown();
+            automation.await.unwrap();
+            session.close();
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[cfg(feature = "delegated-order-frames")]
+#[tokio::test]
+async fn a_chase_gives_the_turn_back_once_it_has_started() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let tape = Tape {
+                hold: true,
+                ..Tape::default()
+            };
+            let account = delegated_account_with_algos(&registry, "A", "bybit", tape.clone(), true);
+            let (_session, _sent) = joined(registry.clone(), "A", account.clone()).await;
+            let chase = json!({"kind":"chase","side":"sell","symbol":"BTCUSDT.P",
+                "size":{"kind":"percent","percent":100,"scope":"position","defaultScope":"position"},"reduceOnly":true,"maxAttempts":5});
+            let digest = account.notify_scope().account_digest;
+            let (_, started) = dispatch(&registry, "A", &digest, chase).await;
+            assert_eq!(started["outcome"], "started", "{started}");
+            assert_eq!(account.running.jobs().0.len(), 1, "the chase is still running");
+            let next = sent(&registry, &close_nothing("A", &account));
+            let next = tokio::time::timeout(Duration::from_secs(2), next).await;
+            assert_eq!(next.unwrap().unwrap().1["error"]["reason"], "noMarket");
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[cfg(feature = "delegated-order-frames")]
+#[tokio::test]
+async fn a_disposed_account_ends_its_call_unknown_and_frees_the_next() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let tape = Tape {
+                hold: true,
+                ..Tape::default()
+            };
+            let account = delegated_account_with_algos(&registry, "A", "bybit", tape.clone(), true);
+            let (_session, _sent) = joined(registry.clone(), "A", account.clone()).await;
+            let running = sent(&registry, &close_btc("A", &account));
+            until_writes(&tape, 1).await;
+            let waiting = sent(&registry, &close_btc("A", &account));
+            grace().await;
+            registry.dispose(&account, Disposal::PageDisposed);
+            let ended = tokio::time::timeout(Duration::from_secs(5), running).await;
+            assert_eq!(ended.unwrap().unwrap().1["outcome"], "unknown");
+            let next = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+            let (_, next) = next.unwrap().unwrap();
+            assert_eq!(next["error"]["outcome"], "notSent", "{next}");
+            assert_eq!(tape.writes.lock().unwrap().len(), 1);
         })
         .await;
 }
