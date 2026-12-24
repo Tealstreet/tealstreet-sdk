@@ -389,11 +389,20 @@ read in both modes. DELEGATED also matches the actual provider before publicatio
 rotation refuses without constructing an actor or changing a resident.
 Exact Backpack selects this strategy using its captured canonical base64
 Ed25519 API public key and authenticated owner; malformed keys refuse before
-signing, without falling back to private-startup reads. Other public-key venues
-remain unavailable unless a synthetic fixture supplies a binding. Their device
-integration and authoritative per-family facts must precede activation.
-Matching COSIGNED repeats require the same socket-admitted
-mode and identity/settings; refused proofs never change that mode. Resumed COSIGNED
+signing, without falling back to private-startup reads.
+COSIGNED Paradex selects this strategy using the captured account address and
+subkey public key, authenticated owner and network, once its catalog record is
+ready; until then it stays `proof-unavailable`. `init.key` must be the account
+address. Missing or invalid fields refuse as `signing-mode` and a mismatched `key`
+as `unverified`, never `proof-unavailable` and never through private startup.
+Hex spellings of one account share an identity and a fingerprint, so another
+spelling attaches or resumes the same resident; attachment refuses a resident of
+another account. DELEGATED Paradex joins are unchanged.
+Other public-key venues remain unavailable unless a synthetic fixture supplies
+a binding; their device integration and authoritative per-family facts must
+precede activation. Matching COSIGNED repeats
+require the same socket-admitted mode and identity/settings; refused proofs never
+change that mode. Resumed COSIGNED
 accounts retain that admission provenance. The exact wire names and
 rollout boundary are in `docs/plans/callers/cosigned-join-proof.md`.
 
