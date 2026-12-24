@@ -2014,7 +2014,7 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   replans at once, on the newer revision when one was delivered (#4464 second review).
   A failed move is tried again without a frame, 2 s after the first failure and doubling to 60 s
   (`Event::RetryAfter`, TEAL-1049), whatever other recheck the side has due. A trade that closes ends
-  the wait.
+  the wait. That other recheck is one a side, kept at the earliest time asked for (TEAL-1086).
   A request already claimed may still reach the wire. On a venue whose command writes the engine
   cannot fence (`Venue::fences_command_writes` false: coinbase, grvt, kraken, kucoin, mexc,
   orderly, paradex, phemex, polymarket, woo) every resident write is refused `notSent`, so the
@@ -2099,7 +2099,7 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     came, BloFin's stop put back after a take profit's cancel, or a stop already put back before the
     note reads as the trader's, so the resident stands aside. Before the first policy arrives no
     stop is known as the resident's, so what it is told is dropped.
-    Orderly, WOO, BloFin and Bitunix never adopt a whole stop as an older build's
+    Orderly, WOO, BloFin, Bitunix and Hyperliquid never adopt a whole stop as an older build's
     (`NO_LEGACY_ADOPTION_VENUES`). Orderly and Bitunix add a price-based path: a slot stop owned by
     the trigger Auto SL last kept there (`keep_own_slot_trigger_recorded`,
     `adopt_own_legs_after_fill`), which is how the page knows its own stop after a take profit

@@ -2939,6 +2939,7 @@ mod tests {
                     ],
                     venue,
                 ) || any(&OKX, venue),
+                refuses_resting_entry_legs: venue == "paradex",
                 reduce_only_market: any(
                     &[
                         "bingx",

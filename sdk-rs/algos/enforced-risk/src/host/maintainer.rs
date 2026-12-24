@@ -143,8 +143,8 @@ pub enum Event {
         committed_loss: f64,
         currency: String,
     },
-    /// TS recheckAfter: run the account's maintenance `delay_ms + 100` later; replaces any earlier
-    /// recheck of `k`.
+    /// TS recheckAfter: run the account's maintenance `delay_ms + 100` later. One recheck a side, at
+    /// the earliest asked for: a later one never puts it off (TEAL-1086).
     RecheckAfter { k: String, delay_ms: f64 },
     /// The same for a failed move (TEAL-1049), on a timer of its own: a recheck of `k` may be 180 s
     /// away, and neither replaces nor holds back the other. A retry of `k` already set stays.
@@ -157,8 +157,6 @@ pub enum Event {
     CancelPastLossCheck { k: String },
     /// Plan the side again as soon as this pass ends (TS `rerun`).
     PassAgain { k: String },
-    /// The recheck of `k` is no longer wanted (TS clearFirstStopRefusal).
-    CancelRecheck { k: String },
     /// TEAL-631: a telemetry record for the host's diagnostic path (`super::telemetry`).
     Record(Box<AutoStopRecord>),
 }
@@ -451,6 +449,32 @@ struct OwnWrite {
     until: f64,
 }
 
+/// What a part-filled entry showed when its stop's move was refused, and the venue's words.
+#[derive(Clone, Debug, PartialEq)]
+struct PartFilledRefusal {
+    entry: Option<EntryStanding>,
+    error: Param,
+}
+
+/// TS: entryStanding. An entry's status and filled size.
+type EntryStanding = (OrderStatus, f64);
+
+fn entry_standing(stop: &Order, orders: &[Rc<Order>]) -> Option<EntryStanding> {
+    let entry = orders
+        .iter()
+        .find(|o| Some(&o.id) == stop.parent_id.as_ref())?;
+    Some((entry.status, entry.filled))
+}
+
+/// TS: refusedAsPartFilled, on the venue's words.
+fn says_part_filled(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message
+        .split("partially")
+        .skip(1)
+        .any(|rest| rest.trim_start().starts_with("filled"))
+}
+
 /// TS: a `sharedStops` entry. Since when no stop works in the side's slot, and since when none
 /// shows there.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -507,6 +531,9 @@ pub struct MaintainerState {
     move_retries: BTreeMap<String, (f64, Option<bool>)>,
     /// TS: pastMaxLoss.
     past_max_loss: BTreeMap<String, PastMaxLoss>,
+    /// TS: partFilledRefusals, by the entry stop's `side_entry`. The venue refuses its move until the
+    /// part-filled entry changes, so it is not sent again before (TEAL-1086).
+    part_filled_refusals: BTreeMap<String, PartFilledRefusal>,
     warned: BTreeMap<String, ShownWarning>,
     /// Sides whose stop the venue's engine may place again (Bitunix, WOO, BloFin, TEAL-939).
     shared_stops: BTreeMap<String, SharedStop>,
@@ -1027,6 +1054,26 @@ impl MaintainerState {
         });
     }
 
+    /// TS rearmWaits (TEAL-1086). The waits still running that a pass may have returned on without
+    /// asking for a look when they end: a nearer one may have used up the side's recheck.
+    fn rearm_waits(&mut self, k: &str, m: &str, now: f64) {
+        let refused = [
+            &self.first_stop_refusals,
+            &self.part_refusals,
+            &self.consolidate_retry,
+        ];
+        let ends = refused
+            .into_iter()
+            .filter_map(|waits| waits.get(m).map(|wait| wait.retry_at))
+            .chain(self.replace_retry.get(m).map(|wait| wait.retry_at))
+            .chain(self.whole_pending_until.get(k).copied())
+            .filter(|end| *end > now);
+        let next = math_min_of(ends);
+        if next.is_finite() {
+            self.recheck_after(k, next - now);
+        }
+    }
+
     /// No order waits for a move and no frame need follow it (TEAL-1049): try again until it lands.
     fn retry_move(&mut self, k: &str, open: Option<bool>) {
         let last = self.move_retries.get(k).copied();
@@ -1378,12 +1425,6 @@ impl MaintainerState {
         )
     }
 
-    fn clear_first_stop_refusal(&mut self, k: &str, m: &str) {
-        if self.first_stop_refusals.remove(m).is_some() {
-            self.events.push(Event::CancelRecheck { k: k.to_owned() });
-        }
-    }
-
     pub fn has_blofin_stop_slot_hold(&self) -> bool {
         !self.blofin_stop_slot_holds.is_empty()
     }
@@ -1428,7 +1469,7 @@ impl MaintainerState {
             }
         } else if (seen.entry_price - last.entry_price).abs() > 1e-9 * last.entry_price.abs() {
             self.forget_blofin_stop_slot(m);
-            self.clear_first_stop_refusal(k, m);
+            self.first_stop_refusals.remove(m);
         }
     }
 
@@ -1547,12 +1588,6 @@ impl MaintainerState {
     fn forget_leftovers(&mut self, k: &str) {
         self.leftover_seen.remove(k);
         self.leftover_retry.remove(k);
-    }
-
-    fn clear_part_refusal(&mut self, k: &str, m: &str) {
-        if self.part_refusals.remove(m).is_some() {
-            self.events.push(Event::CancelRecheck { k: k.to_owned() });
-        }
     }
 
     fn forget_consolidation(&mut self, m: &str) {
@@ -1895,16 +1930,7 @@ impl MaintainerState {
                 state.forget_own_auto_stop_legs(account, exchange_name, &parts[2], side, now);
             }
         }
-        let refused: Vec<String> = self
-            .first_stop_refusals
-            .keys()
-            .filter(|m| gone(m, 2))
-            .cloned()
-            .collect();
-        for m in refused {
-            let k = m.split_once('\u{0}').map_or("", |(_, k)| k).to_owned();
-            self.clear_first_stop_refusal(&k, &m);
-        }
+        self.first_stop_refusals.retain(|m, _| !gone(m, 2));
         self.part_refusals.retain(|m, _| !gone(m, 2));
         let consolidating: Vec<String> = self
             .consolidate_retry
@@ -1937,6 +1963,7 @@ impl MaintainerState {
                 self.clear_warning_of_side(&k);
             }
         }
+        self.part_filled_refusals.retain(|key, _| !gone(key, 1));
         let triggers: Vec<String> = self
             .seen_trigger
             .keys()
@@ -2152,6 +2179,9 @@ impl MaintainerState {
             self.failed_moves.remove(k);
             self.forget_move_retry(k);
             self.forget_past_max_loss(k);
+            let of_side = format!("{k}:");
+            self.part_filled_refusals
+                .retain(|key, _| !key.starts_with(&of_side));
         }
         self.clear_warning(m);
     }
@@ -2419,7 +2449,12 @@ enum Stage {
     Final,
     AwaitAmend(After),
     /// The amend of a resting entry's stop: a refusal waits until the side's own stop is done.
-    AwaitEntryStopAmend(After),
+    AwaitEntryStopAmend {
+        stop: Rc<Order>,
+        /// What its entry showed as the move was sent.
+        entry: Option<EntryStanding>,
+        after: After,
+    },
     AwaitReplacement {
         stop: Rc<Order>,
         price: f64,
@@ -2593,6 +2628,14 @@ impl SidePass {
     /// goes on. TS applySide first awaits its lazy imports, so every side of a round plans before
     /// any applies; a host replaying that order plans them all first.
     pub fn plan(&mut self, ctx: &mut PassContext<'_, '_>) -> Option<PassStep> {
+        let step = self.plan_step(ctx);
+        if let Some(step) = &step {
+            self.rearm_once_ended(ctx, step);
+        }
+        step
+    }
+
+    fn plan_step(&mut self, ctx: &mut PassContext<'_, '_>) -> Option<PassStep> {
         let (k, m) = (self.k.clone(), self.m.clone());
         let (account, symbol, side) = (self.account.clone(), self.symbol.clone(), self.side);
         let now = ctx.now;
@@ -2609,7 +2652,7 @@ impl SidePass {
             ctx.maintainer.seen_open.remove(&k);
             ctx.maintainer.forget_move_retry(&k);
             ctx.maintainer.failed_moves.remove(&k);
-            ctx.maintainer.clear_first_stop_refusal(&k, &m);
+            ctx.maintainer.first_stop_refusals.remove(&m);
             ctx.maintainer.part_refusals.remove(&m);
             ctx.maintainer.forget_consolidation(&m);
             return Some(PassStep::Finished);
@@ -2629,7 +2672,7 @@ impl SidePass {
                 }
                 ctx.maintainer
                     .record_window_end(&k, WindowEnd::Excluded, now);
-                ctx.maintainer.clear_first_stop_refusal(&k, &m);
+                ctx.maintainer.first_stop_refusals.remove(&m);
                 ctx.maintainer.part_refusals.remove(&m);
                 ctx.maintainer.forget_consolidation(&m);
                 ctx.maintainer.clear_warning(&m);
@@ -2726,7 +2769,7 @@ impl SidePass {
             ctx.maintainer.forget_move_retry(&k);
         }
         let Some(plan) = plan else {
-            ctx.maintainer.clear_first_stop_refusal(&k, &m);
+            ctx.maintainer.first_stop_refusals.remove(&m);
             ctx.maintainer.part_refusals.remove(&m);
             ctx.maintainer.forget_consolidation(&m);
             return Some(PassStep::Finished);
@@ -2734,7 +2777,7 @@ impl SidePass {
         if plan.open == Some(false) {
             ctx.maintainer.near_liquidation_noticed.remove(&m);
             ctx.maintainer.unseen_stops.remove(&k);
-            ctx.maintainer.clear_first_stop_refusal(&k, &m);
+            ctx.maintainer.first_stop_refusals.remove(&m);
             ctx.maintainer.part_refusals.remove(&m);
             ctx.maintainer.forget_blofin_stop_slot(&m);
             ctx.maintainer.forget_consolidation(&m);
@@ -2962,6 +3005,19 @@ impl SidePass {
 
     /// The next write, planned on the snapshot in `ctx`.
     pub fn next(&mut self, ctx: &mut PassContext<'_, '_>) -> PassStep {
+        let step = self.next_step(ctx);
+        self.rearm_once_ended(ctx, &step);
+        step
+    }
+
+    /// TS maintainSide's `finally`. A tighten before an opening is no maintenance pass there either.
+    fn rearm_once_ended(&self, ctx: &mut PassContext<'_, '_>, step: &PassStep) {
+        if matches!(step, PassStep::Finished) && self.tighten.is_none() {
+            ctx.maintainer.rearm_waits(&self.k, &self.m, ctx.now);
+        }
+    }
+
+    fn next_step(&mut self, ctx: &mut PassContext<'_, '_>) -> PassStep {
         let step = self.advance(ctx);
         if let PassStep::Send(action) = &step {
             self.record_sent(ctx, action);
@@ -2972,7 +3028,9 @@ impl SidePass {
     /// The outcome of the write `next` asked for; then the following step.
     pub fn resolve(&mut self, ctx: &mut PassContext<'_, '_>, result: SendResult) -> PassStep {
         self.record_answer(ctx, &result);
-        self.settle(ctx, result)
+        let step = self.settle(ctx, result);
+        self.rearm_once_ended(ctx, &step);
+        step
     }
 
     /// TEAL-631: the write as sent. A replacement is the placement of a stop's replacement.
@@ -3166,11 +3224,27 @@ impl SidePass {
                 SendResult::Failed { message, .. } => Err(PassError::Move(Param::Text(message))),
                 _ => Ok(after),
             },
-            Stage::AwaitEntryStopAmend(after) => {
-                if let SendResult::Failed { message, .. } = result {
+            Stage::AwaitEntryStopAmend { stop, entry, after } => {
+                if let SendResult::Failed {
+                    message,
+                    may_have_taken_effect,
+                    ..
+                } = result
+                {
                     ctx.maintainer.failed_moves.insert(k.clone());
                     self.landed = false;
-                    self.entry_stop_failure.get_or_insert(Param::Text(message));
+                    let part_filled = !may_have_taken_effect && says_part_filled(&message);
+                    let error = Param::Text(message);
+                    if part_filled {
+                        let refusal = PartFilledRefusal {
+                            entry,
+                            error: error.clone(),
+                        };
+                        ctx.maintainer
+                            .part_filled_refusals
+                            .insert(side_entry(&k, &stop.id), refusal);
+                    }
+                    self.entry_stop_failure.get_or_insert(error);
                 }
                 Ok(after)
             }
@@ -3230,7 +3304,7 @@ impl SidePass {
                                 .insert(pending_key.clone(), ids);
                             ctx.maintainer.replaced_pending_cancel.insert(pending_key);
                             self.stage = Stage::ReplaceCancel { stop, after };
-                            return self.next(ctx);
+                            return self.next_step(ctx);
                         }
                         let sent = ReplacementSend { price, size, ids };
                         ctx.maintainer.note_replacement_sent(
@@ -3249,7 +3323,7 @@ impl SidePass {
                                 .contains(&pending_key)
                             {
                                 self.stage = Stage::ReplaceCancel { stop, after };
-                                return self.next(ctx);
+                                return self.next_step(ctx);
                             }
                             ctx.maintainer.pass_again(&k);
                         }
@@ -3497,9 +3571,9 @@ impl SidePass {
                         _ => Vec::new(),
                     };
                     if part {
-                        ctx.maintainer.clear_part_refusal(&k, &m);
+                        ctx.maintainer.part_refusals.remove(&m);
                     } else {
-                        ctx.maintainer.clear_first_stop_refusal(&k, &m);
+                        ctx.maintainer.first_stop_refusals.remove(&m);
                         ctx.maintainer.blofin_stop_slot_holds.remove(&m);
                     }
                     // a sized stop leaves the slot as it was: only a whole one ends its backoff
@@ -3537,7 +3611,7 @@ impl SidePass {
         match outcome {
             Ok(After::Stop(index)) => {
                 self.stage = Stage::Stops(index);
-                self.next(ctx)
+                self.next_step(ctx)
             }
             Ok(After::Done) => {
                 self.finish(ctx, Ok(()));
@@ -3904,10 +3978,27 @@ impl SidePass {
         if places_before_cancel(ctx.view.exchange_name) {
             return self.replace(ctx, stop, price, &plan, None, After::Stop(index + 1));
         }
+        let entry = entry_standing(&stop, ctx.view.orders);
+        // refused while its entry is part-filled: not sent again until that entry changes (TEAL-1086)
+        if let Some(refused) = ctx.maintainer.part_filled_refusals.get(&pending_key)
+            && of_entry
+            && refused.entry == entry
+        {
+            self.entry_stop_failure
+                .get_or_insert_with(|| refused.error.clone());
+            ctx.maintainer.failed_moves.insert(k);
+            self.landed = false;
+            return Ok(None);
+        }
+        ctx.maintainer.part_filled_refusals.remove(&pending_key);
         ctx.maintainer.note_own_write(&k, price, now);
         let after = After::Stop(index + 1);
         self.stage = if of_entry {
-            Stage::AwaitEntryStopAmend(after)
+            Stage::AwaitEntryStopAmend {
+                stop: Rc::clone(&stop),
+                entry,
+                after,
+            }
         } else {
             Stage::AwaitAmend(after)
         };
@@ -4603,7 +4694,7 @@ impl SidePass {
         // a sized stop needs no whole slot: the refusal of a whole one no longer holds the side. The slot's own backoff
         // stays, or a take profit that flickers in the list would draw a refused whole stop each time (TEAL-995)
         if keeps_sized && ctx.maintainer.blofin_stop_slot_holds.remove(&m).is_some() {
-            ctx.maintainer.clear_first_stop_refusal(&k, &m);
+            ctx.maintainer.first_stop_refusals.remove(&m);
         }
         let Some(sized) = self.size_to_cover(&view, &plan, keeps_sized) else {
             return Err(PassError::Move(messages::position_unknown().into()));
@@ -4629,7 +4720,7 @@ impl SidePass {
         let growing = group
             .as_ref()
             .is_some_and(|group| group.covered < sized - tolerance);
-        ctx.maintainer.clear_first_stop_refusal(&k, &m);
+        ctx.maintainer.first_stop_refusals.remove(&m);
         if is_full_stop(&kept) {
             ctx.maintainer.forget_blofin_stop_slot(&m);
         }
@@ -4806,7 +4897,6 @@ impl SidePass {
         {
             return self.done(ctx);
         }
-        // after the waits above: a recheck replaces any earlier one of the side, and this one would end theirs
         let put_back_left = ctx.maintainer.stop_put_back_left(&k, &account, &view, now);
         if put_back_left > 0.0 {
             ctx.maintainer.recheck_after(&k, put_back_left);
