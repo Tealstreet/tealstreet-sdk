@@ -5818,3 +5818,17 @@ Other families are unchanged.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | bybit | 3033815 | 3033088 | 3044352 | 10537 | `b0a32747cd99289f211b404690c4df859ac5c5c18a77aed70694a34ab5475a5e` |
+
+## 2026-12-24 — hosted break-even keeps the old stop (#4651)
+
+`be` waits for the exchange to list the new stop before the old one goes (TEAL-1179), which adds about 6 KB
+to each family built with EXEC. WOO is 501 B and KuCoin Spot 126 B over the cap. Phemex fits with 2431 B
+left and is raised too, because more Phemex changes are coming. Measured by CI at `21a482027d`, merged with
+master `e0567c2625`, in the `Rust / wasm family` jobs linked below. Rule 17 adds the 10,240 B reserve and
+rounds up to a KiB. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| kucoinspot | [2901118](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51617873195/job/159547161021) | 2900992 | 2912256 | 11138 | `c228609b7526a28b54c4b5f65f8bd07bde24aa373afb66e958b0034fe50819e9` |
+| phemex | [2446977](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51617873195/job/159547160997) | 2449408 | 2457600 | 10623 | `bda5210aa7c06e472091de3cc92cbd21a2a1f66ea87700ce237924c296efdc71` |
+| woo | [3170805](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51617873195/job/159547161330) | 3170304 | 3181568 | 10763 | `afe00dd36fd6bfcc4b4886c46c3f2849460883b901f99642d6c59fed5e583971` |
