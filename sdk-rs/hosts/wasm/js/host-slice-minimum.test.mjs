@@ -8,15 +8,17 @@ const rig = (methods) => {
   return new EngineHost(engine, transport, {});
 };
 
-test('the slice minimum passes the order kind through and names both numbers', () => {
+test('the slice minimum passes the order kind through and names the numbers and their unit', () => {
   const seen = [];
   const host = rig({
-    sliceMinimum: (...args) => (seen.push(args), args[0] === 'BTCUSDT' ? new Float64Array([0.001, 0.05]) : undefined),
+    sliceMinimum: (...args) => (seen.push(args), { BTCUSDT: new Float64Array([0.001, 0.05, 0]), OKX: new Float64Array([1, 1, 1]) }[args[0]]),
   });
-  assert.deepEqual(host.sliceMinimum('BTCUSDT'), { step: 0.001, minimum: 0.05 });
+  assert.deepEqual(host.sliceMinimum('BTCUSDT'), { step: 0.001, minimum: 0.05, contracts: false });
+  assert.deepEqual(host.sliceMinimum('OKX'), { step: 1, minimum: 1, contracts: true });
   assert.equal(host.sliceMinimum('NOPE', { market: false, reduceOnly: true, slices: 3 }), undefined);
   assert.deepEqual(seen, [
     ['BTCUSDT', true, false, 1],
+    ['OKX', true, false, 1],
     ['NOPE', false, true, 3],
   ]);
 });

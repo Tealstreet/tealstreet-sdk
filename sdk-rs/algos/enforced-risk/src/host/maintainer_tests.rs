@@ -16,6 +16,39 @@ fn sized(id: &str, size: f64, price: f64) -> Order {
     }
 }
 
+/// [`ok_venue`] whose order list shows each move, and each placed stop as `stop`, `stop-2`, …, at once
+fn listing_venue() -> VenueAnswer {
+    let mut placed = 0;
+    Box::new(move |action, orders| {
+        let (price, amount) = match action {
+            Action::PlaceStop { price, amount, .. } => (price, amount),
+            Action::Amend { order, price, .. } => {
+                for row in orders.iter_mut().filter(|row| row.id == order.id) {
+                    let price = price.unwrap_or(row.price);
+                    *row = Rc::new(Order {
+                        price,
+                        ..(**row).clone()
+                    });
+                }
+                return ok_venue(action, orders);
+            }
+            _ => return ok_venue(action, orders),
+        };
+        placed += 1;
+        let id = if placed == 1 {
+            "stop".to_owned()
+        } else {
+            format!("stop-{placed}")
+        };
+        orders.push(Rc::new(if *amount == 0.0 {
+            stop(&id, *price)
+        } else {
+            sized(&id, *amount, *price)
+        }));
+        SendResult::Done { ids: vec![id] }
+    })
+}
+
 fn placed_ids(world: &World) -> Vec<String> {
     world.amends().into_iter().map(|(id, _, _)| id).collect()
 }
@@ -277,7 +310,7 @@ fn a_failed_move_is_retried_with_a_doubling_wait_until_it_lands() {
         ]
     );
     assert_eq!(world.amends().len(), 7);
-    world.venue = Box::new(ok_venue);
+    world.venue = listing_venue();
     world.pass();
     assert!(
         world
@@ -380,7 +413,7 @@ fn a_landed_move_leaves_the_refused_first_stops_warning() {
     ]);
     world.venue = Box::new(|_, _| fail("amend refused"));
     world.pass();
-    world.venue = Box::new(ok_venue);
+    world.venue = listing_venue();
     world.pass();
     let said: Vec<String> = world.warnings().into_iter().map(|w| w.text).collect();
     assert_eq!(said.len(), 3);
@@ -544,6 +577,8 @@ fn an_unanswered_replacement_warns_until_it_shows() {
     world.pass();
     assert_eq!(world.placed().len(), 1);
     assert_eq!(world.cancelled(), vec!["a".to_owned()]);
+    world.set_orders(vec![sized("new", 1.0, 58_000.0)]);
+    world.pass();
     assert!(cleared(&world));
 }
 
@@ -1313,6 +1348,113 @@ fn blofin_slot_backoff_ends_with_a_whole_stop_kept_and_not_a_sized_one() {
     }
 }
 
+/// A side whose slot was refuted: the next whole stop waits out a backoff of 40 s or more.
+fn blofin_refuted_world() -> World {
+    let mut world = world_on("blofin", 0.002, Vec::new());
+    refuse_whole_stops(&mut world);
+    for _ in 0..3 {
+        world.pass();
+        world.set_orders(vec![slot_stop("theirs", 57_000.0)]);
+        world.advance(1_000.0);
+        world.pass();
+        world.set_orders(Vec::new());
+        world.pass();
+        world.advance(PUT_BACK_MS);
+        world.pass();
+        world.advance(4_000.0);
+    }
+    let sent = world.placed().len();
+    world.events.clear();
+    world.pass();
+    assert_eq!(world.placed().len(), sent, "held");
+    assert!(world.recheck().is_some_and(|wait| wait > 20_000.0));
+    world.events.clear();
+    world
+}
+
+// TEAL-1063: closed and reopened between two views, so never seen flat. Its entry moved and it did not grow, which no
+// add or partial close does: the new trade does not wait out the old one's refusal.
+#[test]
+fn blofin_a_reopened_position_does_not_wait_out_the_last_trades_refusal() {
+    for contracts in [0.002, 0.001] {
+        let mut world = blofin_refuted_world();
+        let sent = world.placed().len();
+        let mut reopened = long(contracts);
+        reopened.position.entry_price = 59_900.0;
+        world.positions = vec![reopened];
+        world.pass();
+        assert_eq!(world.placed().len(), sent + 1, "{contracts}");
+        assert_eq!(
+            world.recheck(),
+            Some(WHOLE_PENDING_MS),
+            "and a refusal of its own starts at 10 s"
+        );
+    }
+}
+
+// TEAL-1063: a position that grew may be an add or a larger one reopened, so it waits 10 s from the last refusal at
+// most, however many fills grow it.
+#[test]
+fn blofin_a_position_that_grew_waits_ten_seconds_at_most() {
+    let mut world = blofin_refuted_world();
+    let start = world.now;
+    let mut sent_at = Vec::new();
+    for fill in 1..=60 {
+        let mut grown = long(0.002 + 0.001 * f64::from(fill));
+        grown.position.entry_price = 60_000.0 - f64::from(fill);
+        world.positions = vec![grown];
+        world.orders_read_at = Some(world.now);
+        let before = world.placed().len();
+        world.pass();
+        if world.placed().len() > before {
+            sent_at.push(world.now - start);
+        }
+        world.advance(1_000.0);
+    }
+    assert!(sent_at[0] <= WHOLE_PENDING_MS, "{sent_at:?}");
+    assert!(
+        sent_at
+            .windows(2)
+            .all(|sent| sent[1] - sent[0] >= WHOLE_PENDING_MS),
+        "{sent_at:?}"
+    );
+    assert!(sent_at.len() >= 4, "{sent_at:?}");
+}
+
+// TEAL-1063: a partial close leaves the entry where it was, so it is still the trade BloFin refused.
+#[test]
+fn blofin_a_partial_close_keeps_the_backoff() {
+    let mut world = blofin_refuted_world();
+    let sent = world.placed().len();
+    world.positions = vec![long(0.001)];
+    world.pass();
+    assert_eq!(world.placed().len(), sent);
+}
+
+// TEAL-995: the slot's backoff wakes the side by itself, held or with a sized stop kept: no frame need come.
+#[test]
+fn blofin_slot_backoff_wakes_the_side_when_it_ends() {
+    for kept in [false, true] {
+        let mut world = blofin_refuted_world();
+        if kept {
+            world.set_orders(vec![sized("own", 0.002, 58_000.0)]);
+        }
+        let sent = world.placed().len();
+        world.pass();
+        let wait = world.recheck().expect("a recheck is asked for");
+        assert!(wait <= FIRST_STOP_MAX_BACKOFF_MS);
+        world.orders_read_at = Some(world.now);
+        world.advance(wait - 1.0);
+        world.pass();
+        assert_eq!(world.placed().len(), sent, "kept {kept}: not before");
+        world.advance(1.0);
+        world.pass();
+        assert_eq!(world.placed().len(), sent + 1, "kept {kept}: then it is");
+        assert_eq!(world.placed().last(), Some(&(58_000.0, 0.0)));
+        assert!(world.cancelled().is_empty());
+    }
+}
+
 // TEAL-995: a cancellation dated after the refusal still releases at once, refuted or not.
 #[test]
 fn blofin_duplicate_stop_cancellation_skips_a_refuted_backoff() {
@@ -1589,7 +1731,7 @@ fn never_moves_a_stop_another_session_disowned() {
 
 // TS: "names the stop-limit when a market stop in its place would fit"
 #[test]
-fn names_an_own_stop_limit_the_core_cannot_price() {
+fn names_an_own_stop_limit_a_market_stop_would_replace() {
     let mut world = World::new();
     world.set_orders(vec![Order {
         extra: Some(OrderExtra {
@@ -1598,24 +1740,12 @@ fn names_an_own_stop_limit_the_core_cannot_price() {
         }),
         ..stop("sl", 57_000.0)
     }]);
-    *world.pricing.answer.borrow_mut() = Some(Box::new(|book: &Book| {
-        if book.orders.iter().any(|o| {
-            o.extra
-                .as_ref()
-                .is_some_and(|e| e.conditional_order_price.is_some())
-        }) {
-            AutoStopOrRefused::None(crate::types::AutoStopNone {
-                reason: AutoStopNoneReason::Unknown,
-                blocked_by: None,
-                min_stop_distance_percent: None,
-            })
-        } else {
-            AutoStopOrRefused::Price(AutoStopAt {
-                price: 58_000.0,
-                clamped_by_liquidation: false,
-                clamped_by_venue_band: false,
-            })
-        }
+    *world.pricing.answer.borrow_mut() = Some(Box::new(|_: &Book| {
+        AutoStopOrRefused::None(crate::types::AutoStopNone {
+            reason: AutoStopNoneReason::StopLimit,
+            blocked_by: None,
+            min_stop_distance_percent: None,
+        })
     }));
     world.pass();
     assert!(world.sent.is_empty());
@@ -1636,14 +1766,9 @@ fn never_names_the_stop_limit_of_a_trade_past_its_max_loss() {
         }),
         ..stop("sl", 57_000.0)
     }]);
-    *world.pricing.answer.borrow_mut() = Some(Box::new(|book: &Book| {
-        let reason = if book.orders.iter().any(|o| o.extra.is_some()) {
-            AutoStopNoneReason::Unknown
-        } else {
-            AutoStopNoneReason::PastMaxLoss
-        };
+    *world.pricing.answer.borrow_mut() = Some(Box::new(|_: &Book| {
         AutoStopOrRefused::None(crate::types::AutoStopNone {
-            reason,
+            reason: AutoStopNoneReason::PastMaxLoss,
             blocked_by: None,
             min_stop_distance_percent: None,
         })
@@ -2077,6 +2202,32 @@ fn cancelling_first_never_places_beside_the_stop_it_reprices() {
             );
         }
     }
+}
+
+// TEAL-1080: the venue took the move and the stop never moved
+#[test]
+fn an_accepted_move_that_never_shows_is_warned_about_and_retried() {
+    let mut world = World::new();
+    world.set_orders(vec![stop("a", 57_000.0)]);
+    world.pass();
+    assert_eq!(world.amends().len(), 1);
+    let check = |e: &Event| matches!(e, Event::CheckPastLossAfter { delay_ms, .. } if *delay_ms == MOVE_DEADLINE_MS);
+    assert!(world.events.iter().any(check));
+    world.advance(MOVE_DEADLINE_MS - 1.0);
+    world.pass();
+    assert!(world.warnings().is_empty(), "a list may lag the answer");
+    world.advance(1.0);
+    world.pass();
+    let said = messages::auto_stop_past(SYMBOL, PositionSide::Long, 58_000.0);
+    assert_eq!(world.warnings(), [said]);
+    let retry = |e: &Event| matches!(e, Event::RetryAfter { .. });
+    assert!(world.events.iter().any(retry));
+
+    world.clear();
+    world.set_orders(vec![stop("a", 58_000.0)]);
+    world.pass();
+    let cleared = |e: &Event| matches!(e, Event::ClearWarning { .. });
+    assert!(world.events.iter().any(cleared));
 }
 
 // TS: "protects the side by itself when none comes" (TEAL-939): only its take profit was cancelled,
@@ -3094,6 +3245,7 @@ fn the_sides_own_stop_moves_and_the_entrys_is_left_alone() {
         world.exchange = exchange.into();
         let [resting, attached] = entry_with_stop(exchange, status, 57_000.0);
         world.set_orders(vec![resting, attached.clone(), stop("own", 57_000.0)]);
+        world.venue = listing_venue();
         world.pass();
         assert!(!world.sent.is_empty(), "{exchange} {status:?}");
         assert!(world.sent.iter().all(|action| match action {

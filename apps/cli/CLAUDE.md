@@ -201,6 +201,13 @@ because every REPL exit path already calls `process.exit`. Shipped 0.10.5 hung
 on every `tealstreet <command>` that touched an exchange; a user had to Ctrl-C
 out of `balance`. `src/one-shot-teardown.test.ts` pins the wiring.
 
+Private startup resolves before the public ticker seed, so `buy $100` and `chase` were refused with "Price data
+is not available yet". `src/oneShotPrices.ts` waits (one 10 s budget per run, then a warning naming the market),
+but only for commands that cannot run without a price: a new one that needs `ticker.last` goes on its list, and
+anything that cancels, closes or only reads must never be on it. Both paths call `beforeChain` BEFORE the
+key-rejection checks, so a key rejected during the wait is still terminal; `runStep` calls `beforeStep` for an
+order later in a chain (`cancel; buy $100` cancels at once).
+
 A rejected API key is TERMINAL on this path (exit 1) for any command whose
 `requiresConnection` is not `false` — `start()` has no auth gate, so a venue
 that rejected the key still "starts", and running the command anyway is what
@@ -231,6 +238,32 @@ Load-bearing details:
 - **A closed stdout or stderr reader is not a crash** (`tealstreet ... | head`,
   TEALSTREET-CLI-9). `endQuietlyOnClosedOutput` (`src/broken-pipe.ts`) exits on an EPIPE
   from those two streams only, with the `--json` document's code; nothing is printed or reported.
+- **Nor is a terminal that went away** (a closed SSH session or pty under a running TUI,
+  TEALSTREET-CLI-A/B). Bun reports it three ways, all verified in a real pty: SIGHUP, EIO on
+  stdout's `'error'` event, and `setRawMode failed with errno: 5` on stdin's, which has no
+  listener and so reaches the crash handlers. All three call `endOnDeadTerminal`: every
+  long-running mode's `onTerminalGone` stop runs (the REPL's `stopSession`, each recorder, the
+  cross-trade daemon), then the run exits with that same code, after at most 10 s; a terminal
+  lost before a `--json` run's document exits 129, as a SIGHUP's default action did. **The SIGHUP
+  listener is what lets the stops run at all**: Bun's default kills the process. **It is
+  installed only when stdout is a terminal**, because a listener replaces an inherited ignore:
+  `nohup` ignores SIGHUP and moves stdout off the terminal (GNU's moves stdin too; BSD's on
+  macOS leaves it), so a recorder or `cross-trade run` under `nohup` must outlive the SSH
+  session. A run whose stdout is redirected without `nohup` keeps the default and dies
+  unstopped on a hangup, as before this change. **Every end of the REPL session goes through
+  `src/repl-session-end.ts`**: `startRepl`'s readline and each one `recreateReadline` rebuilds
+  after a watch screen close through `endReplSessionOnClose`, and `exit`/`quit` in either through
+  `endReplSession`, all awaiting the one `stopSession`. The rebuilt readline used to exit on close
+  without it and ignore `exit`. Each
+  stop is shared by every caller (`stopOnce`, or the daemon's `stopping ??=`), because a
+  hung-up pty also ends readline at once, and a second instant run would let its caller exit
+  mid-cleanup. Sentry's own uncaught-exception integration sees the raw-mode error before the
+  CLI's handler, so `beforeSend` drops it by `isDeadTerminalError`. A new long-running mode
+  registers its stop there, or a dead terminal ends it unstopped. `terminal-gone.test.ts`
+  drives a pty and fails if any of the three parts is removed, runs the fixture under GNU
+  `nohup` and an emulated BSD one to pin the gate, and hangs up or types `exit` after a real
+  watch screen and `recreateReadline`. Watch mode's own SIGTERM exit (143) still skips the stop;
+  outside a watch the REPL has no SIGTERM handler at all.
 - **This binary runs on user machines against their own accounts**, so the
   shared restrictive Sentry `dataCollection` baseline is used, `server_name` is
   deleted, and the HTTP/fetch integrations are filtered out (`Http` plus
@@ -312,6 +345,15 @@ that. Any future account-creation surface must expose the same fields.
 
 Note the proxy/tunnel path then requires `login` — an account can be added
 non-interactively but not _used_ through the proxy until the OAuth flow has run.
+
+### `account demo` opens the built-in demo account (TEAL-593)
+
+`src/demo-account.ts` mints with safe-cex `accounts/demoAccount.ts` (`mintDemoKey`) and the CLI login, then saves
+venue `paper` as that module's `DEMO_ACCOUNT_NAME`. The web app must use the same name, or two devices end up with
+two accounts on one key. It still carries its own copy (`apps/web/src/utils/demoAccount/mintDemoKey.ts`) until its
+cutover to this module; add no third one. A live `paper` account keeps its
+name and gets the fresh key; a real account holding the name is never replaced (`freeDemoAccountName`). A login
+change while the request is out saves nothing. Every failure is printed and exits 1.
 
 ### `account list` never prints signing material
 

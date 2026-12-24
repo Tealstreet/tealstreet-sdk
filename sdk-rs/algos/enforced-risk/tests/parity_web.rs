@@ -42,7 +42,7 @@ const ACCOUNT: &str = "main";
 const SYMBOL: &str = "SYM";
 const T0: f64 = 1_765_800_000_000.0;
 /// Every family the oracle prints; one printed by only one side fails.
-const FAMILIES: [&str; 12] = [
+const FAMILIES: [&str; 14] = [
     "web.ownedRecord",
     "web.ownership",
     "web.autoStopOptionsOf",
@@ -54,6 +54,8 @@ const FAMILIES: [&str; 12] = [
     "web.pastMaxLossAlone",
     "web.maintainer",
     "web.restingEntryStop",
+    "web.maintainerBooks",
+    "web.blofinSlot",
     "web.coinbaseEntryStop",
 ];
 const MAX_REPORTED_PER_FAMILY: usize = 5;
@@ -366,9 +368,11 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
             &book::build(input.get("book")),
             side_of(input.get("side")),
         )),
-        "web.maintainer" | "web.restingEntryStop" | "web.coinbaseEntryStop" => {
-            Replay::new(input).run()
-        }
+        "web.maintainer"
+        | "web.restingEntryStop"
+        | "web.maintainerBooks"
+        | "web.blofinSlot"
+        | "web.coinbaseEntryStop" => Replay::new(input).run(),
         _ => return None,
     })
 }
@@ -385,6 +389,7 @@ enum Timer {
     Debounce,
     Recheck(String),
     Retry(String),
+    PastLoss(String),
 }
 
 /// The oracle's `ownTag`: Hyperliquid's tag is hex, and marks a stop that may be a resting entry's.
@@ -410,6 +415,8 @@ struct Replay {
     spec: Wire,
     orders: Vec<Rc<Order>>,
     positions: Wire,
+    positions_complete: bool,
+    orders_read_at: Option<f64>,
     echo: bool,
     answers: VecDeque<Wire>,
     owner: String,
@@ -441,6 +448,8 @@ impl Replay {
             spec: input.get("spec").clone(),
             orders: Vec::new(),
             positions: Wire::Arr(Vec::new()),
+            positions_complete: true,
+            orders_read_at: None,
             echo: input.get("echo").is_true(),
             answers: input.get("answers").arr().iter().cloned().collect(),
             owner: input.get("owner").str().to_string(),
@@ -487,6 +496,15 @@ impl Replay {
             }
             self.orders = orders_of(event.get("orders"));
             self.positions = event.get("positions").clone();
+            self.positions_complete = !event.opt("incomplete").is_some_and(Wire::is_true);
+            self.orders_read_at = event.opt("ordersReadAt").map(Wire::num);
+            if let Wire::Obj(spec) = &mut self.spec {
+                for (from, to) in [("balance", "adjustedBalance"), ("pending", "extraEntries")] {
+                    if let Some(value) = event.opt(from) {
+                        spec.insert(to.into(), value.clone());
+                    }
+                }
+            }
             self.schedule();
         }
         self.fire_until(self.end);
@@ -551,7 +569,7 @@ impl Replay {
             self.now = due;
             match timer {
                 Timer::Debounce => self.round(),
-                Timer::Recheck(_) | Timer::Retry(_) => self.schedule(),
+                Timer::Recheck(_) | Timer::Retry(_) | Timer::PastLoss(_) => self.schedule(),
             }
         }
         self.now = limit;
@@ -579,7 +597,7 @@ impl Replay {
             &self.orders,
             &positions,
             true,
-            true,
+            self.positions_complete,
             true,
             false,
             &|symbol, side| opening_on_its_way(&live, symbol, side),
@@ -625,10 +643,10 @@ impl Replay {
                 positions: &positions,
                 positions_loaded: true,
                 balance_loaded: true,
-                positions_complete: true,
+                positions_complete: self.positions_complete,
                 orders_loaded: true,
                 orders_stale: false,
-                account_orders_read_at: None,
+                account_orders_read_at: self.orders_read_at,
                 market: Some(&self.market),
                 amount_limits: self.amount_limits,
                 live_book: Some(&book),
@@ -667,6 +685,12 @@ impl Replay {
                 Event::CancelRetry { k } => self
                     .timers
                     .retain(|(_, _, timer)| *timer != Timer::Retry(k.clone())),
+                Event::CheckPastLossAfter { k, delay_ms } => {
+                    self.add_timer(self.now + delay_ms, Timer::PastLoss(k));
+                }
+                Event::CancelPastLossCheck { k } => self
+                    .timers
+                    .retain(|(_, _, timer)| *timer != Timer::PastLoss(k.clone())),
                 Event::CancelRecheck { k } => self
                     .timers
                     .retain(|(_, _, timer)| *timer != Timer::Recheck(k.clone())),
@@ -1044,7 +1068,7 @@ macro_rules! web_family {
     (@shard $k:literal, $n:literal) => { Some(($k, $n)) };
 }
 
-// The maintainer family runs as four shards so each test stays under CI's 120 s per-test cap (TEAL-544).
+// The maintainer families run as shards so each test stays under CI's 120 s per-test cap (TEAL-544).
 web_family! {
     web_owned_record => "web.ownedRecord";
     web_ownership => "web.ownership";
@@ -1060,6 +1084,10 @@ web_family! {
     web_maintainer_2 => "web.maintainer", shard 2 of 4;
     web_maintainer_3 => "web.maintainer", shard 3 of 4;
     web_resting_entry_stop => "web.restingEntryStop";
+    web_maintainer_books_0 => "web.maintainerBooks", shard 0 of 2;
+    web_maintainer_books_1 => "web.maintainerBooks", shard 1 of 2;
+    web_blofin_slot_0 => "web.blofinSlot", shard 0 of 2;
+    web_blofin_slot_1 => "web.blofinSlot", shard 1 of 2;
     web_coinbase_entry_stop => "web.coinbaseEntryStop";
 }
 
