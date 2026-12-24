@@ -55,7 +55,9 @@ fn registry() -> Arc<Registry> {
         },
         ..Default::default()
     });
-    crate::accounts::testing::set_join_admission(Arc::get_mut(&mut registry).unwrap(), true);
+    let fixture = Arc::get_mut(&mut registry).unwrap();
+    crate::accounts::testing::set_join_admission(fixture, true);
+    crate::accounts::testing::ready_paradex_proof(fixture);
     registry
 }
 
@@ -468,6 +470,19 @@ async fn paradex_sealed_handover_replay_into_a_new_attempt_preserves_resident() 
 }
 
 #[tokio::test]
+async fn paradex_stays_unavailable_until_its_catalog_record_is_ready() {
+    let mut registry = crate::accounts::tests::registry();
+    crate::accounts::testing::set_join_admission(Arc::get_mut(&mut registry).unwrap(), true);
+    assert!(!crate::delegated::probe::cosigned_ready(&init()));
+    let (mut session, mut sent) = user_session(registry.clone(), "alice");
+    session.init(init()).await.unwrap();
+    let frame: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+    assert_eq!(frame["d"]["data"][1]["kind"], "proof-unavailable");
+    assert!(session.pending_verifications.is_empty() && session.joined.is_empty());
+    session.close();
+}
+
+#[tokio::test]
 async fn paradex_other_network_or_account_never_reaches_the_resident() {
     tokio::task::LocalSet::new()
         .run_until(async {
@@ -602,12 +617,6 @@ async fn paradex_resume_window_reuses_the_resident_then_builds_a_fresh_account()
 fn wasm_response(request: &Request, scalar: u8) -> String {
     use std::io::Write;
     use std::process::{Command, Stdio};
-    let module = std::env::var("SAFE_CEX_PARADEX_JOIN_WASM")
-        .expect("set SAFE_CEX_PARADEX_JOIN_WASM to a fresh Paradex family module");
-    assert!(
-        std::path::Path::new(&module).is_file(),
-        "SAFE_CEX_PARADEX_JOIN_WASM names no file: {module}"
-    );
     let mut child = Command::new("node")
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -629,9 +638,8 @@ fn wasm_response(request: &Request, scalar: u8) -> String {
     let result = child.wait_with_output().unwrap();
     assert!(
         result.status.success(),
-        "real Paradex WASM device failed (exit {:?}): {}",
-        result.status.code(),
-        String::from_utf8_lossy(&result.stderr)
+        "real Paradex WASM device failed (exit {:?})",
+        result.status.code()
     );
     String::from_utf8(result.stdout).unwrap()
 }
