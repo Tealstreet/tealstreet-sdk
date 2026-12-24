@@ -1001,6 +1001,15 @@ in flight, so confirm with `ps` and `o`. Order ids are not in the result yet:
 list them with `tealstreet exec --json 'o'`. A venue that rejects an order and
 only logs it is reported `UNCONFIRMED`: its error line is in `output`, and the
 safe next step is to look, not to retry.
+Without `--json` the same cases exit with code 1.
+
+Paradex accepts or refuses an order a moment after it answers. The CLI waits up
+to 5 seconds for that decision on the entry and on its attached stop and target.
+A refusal is `COMMAND_FAILED` with the exchange's reason. If the entry went in and its
+stop was refused, `error` says the position is open and has no stop, with the entry's
+order ID. If no decision came in time, `error` says the exchange hasn’t confirmed the
+order and names its ID: check your open orders before trying again.
+So `COMMAND_FAILED` does not mean nothing was placed. Read `error` before retrying.
 A chain step marked continue-on-error reports its failure as a `warn` line, so
 the run can be `OK` with a warning inside `output`.
 

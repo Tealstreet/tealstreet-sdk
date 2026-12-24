@@ -38,6 +38,12 @@ a refused TP skips its SL, while the next independent entry can still be sent.
 An Unknown placement halts all remaining writes for that action, the approved
 stop-after-UNKNOWN parity exception. Its failure includes
 "We couldn’t confirm this change. Check your open orders before trying again.", accepted IDs and uncertain placements.
+A placement answer (`NEW`) only says the request arrived. The account stream then
+sends one decision per order, usually within 0.2 s: `OPEN`, `UNTRIGGERED`, a fill, or
+`CLOSED` with a reason such as `NOT_ENOUGH_MARGIN` or `INVALID_TPSL_TRIGGER_PRICE`.
+Those become `order.accepted` and `order.rejected`, each naming its order; a `NEW`
+row reports neither. Stops attached to an entry are decided the same way, and a stop
+on a resting limit entry is refused (`REDUCE_ONLY_WILL_INCREASE`) while no position exists.
 The `order.outcome_unknown` event uses the static engine seal hook and the same
 closed projection for native-decoded failures. Its only fields are a bounded
 `paradex.<command>` label, literal `unknown` outcome, decimal request ID, placed

@@ -1607,6 +1607,15 @@ Ordinary peer orders may omit or null their irrelevant `triggerBy`; the captured
 protective target must still carry its exact known trigger source before cancel
 and in fresh terminal proof. Peer lineage and completeness checks remain required.
 
+## Confirmed placements (`confirmPlacements`)
+
+`ExchangeOptions.confirmPlacements` (the CLI sets it) makes `placeOrders` wait for the venue's
+accept or refuse of each acknowledged order, on venues whose answer comes before that decision
+(`exchanges/rust/placementConfirmation.ts`). A refusal rejects with the venue's words; a live or
+undecided order is always named in `partialOrderIds` and never leaves the outcome `rejected` or
+`notSent`; no decision within 5 s is `unknown`. Nothing is resent. Other venues ignore the option.
+Venue side: `sdk-rs/README.md`, "Orders decided after the placement answer".
+
 ## Automatic retries are for reads only
 
 **Never let `axios-retry` resend a write.** A connection reset after the venue
