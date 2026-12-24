@@ -217,6 +217,12 @@ impl Step {
     fn single_place(&self) -> bool {
         matches!(self.call, Call::Place { batch: false, .. })
     }
+    fn batch_place(&self) -> bool {
+        matches!(self.call, Call::Place { batch: true, .. })
+    }
+    fn cancels(&self) -> bool {
+        matches!(self.call, Call::Cancel { .. })
+    }
     fn report_unknown(&self, cx: &mut Cx<'_, Pending>, command: u32, scope: &'static str) {
         let mut report = |identity| {
             unknown_inventory_row(cx, command, scope, Some(self.path), identity);
@@ -2397,7 +2403,7 @@ impl BitunixFutures {
                 Err(error) => return self.write_refused(cx, request, &response, error),
             };
         if (request.step.path == FULL_TPSL || request.step.path == AMEND_FULL)
-            && !matches!(request.step.call, Call::Cancel { .. })
+            && !request.step.cancels()
         {
             let object = data.trim_start().starts_with('{');
             let numeric_success = response.body.trim_start().starts_with('{')
@@ -2557,8 +2563,8 @@ impl BitunixFutures {
                     &error,
                     error.outcome == Some(Outcome::Unknown),
                 );
-                let continues = error.outcome != Some(Outcome::Unknown)
-                    && matches!(request.step.call, Call::Place { batch: true, .. });
+                let continues =
+                    error.outcome != Some(Outcome::Unknown) && request.step.batch_place();
                 if let Some(live) = self.trading.live.get_mut(&command) {
                     live.current = Some((request.slot, request.context));
                 }
@@ -2596,8 +2602,7 @@ impl BitunixFutures {
         let mut refused = false;
         // Live: a batch answered 20003 with its orders resting. Only 10007's signature refusal,
         // which the venue resends past, proves a batch sent nothing.
-        let batch_unproven = matches!(request.step.call, Call::Place { batch: true, .. })
-            && code.is_some_and(|code| code != 10007);
+        let batch_unproven = request.step.batch_place() && code.is_some_and(|code| code != 10007);
         if batch_unproven {
             error = error.outcome(Outcome::Unknown);
         }
@@ -2714,7 +2719,7 @@ impl BitunixFutures {
         if refused && self.amend_fallback(cx, &request, &message) {
             return;
         }
-        if refused && matches!(request.step.call, Call::Place { batch: true, .. }) {
+        if refused && request.step.batch_place() {
             if let Some(live) = self.trading.live.get_mut(&command) {
                 live.failure.get_or_insert(error);
             }

@@ -262,7 +262,6 @@ impl NativeOrder {
         if let Some(size) = self.untyped_size {
             row.amount = size;
             row.remaining = size;
-            row.reduce_only = false;
         }
     }
 }
@@ -1739,7 +1738,6 @@ impl BitunixFutures {
                     for row in read.orders.iter_mut().filter(|row| row.id == *id) {
                         row.amount = 0.0;
                         row.remaining = 0.0;
-                        row.reduce_only = true;
                     }
                 }
             }
@@ -2189,7 +2187,8 @@ impl BitunixFutures {
             row.filled = 0.0;
             row.remaining = row.amount;
             row.side = if tpsl { side } else { side.opposite() };
-            row.reduce_only = !tpsl || ws || reduce || full;
+            // Every TP/SL closes: unmarked, a long's stop reads as a short entry (TEAL-1145).
+            row.reduce_only = true;
             row.trigger_type = stop;
             // A caller ID names exactly one order: the parent, not its virtual legs.
             if !tpsl {
