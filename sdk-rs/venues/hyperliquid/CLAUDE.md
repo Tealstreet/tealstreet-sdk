@@ -117,6 +117,8 @@ which still decide placements from it.
 settles `builder_approved` as refused at construction: no action carries `builder`, no
 `maxBuilderFee` read is issued (startup, recheck or amend), nothing waits on the
 approval, and a frame source's VENUE_STATE approval is ignored.
+`tests/trading.rs` checks builder omission on exempt taker orders and restoration on the
+same order when exemption is off (TEAL-571).
 
 A market order is an `Ioc` limit at the 5% price cap, never `Gtc` (TEAL-1057): it fills what the cap
 allows, the venue cancels the rest and nothing rests. A no-match row fails the command with
