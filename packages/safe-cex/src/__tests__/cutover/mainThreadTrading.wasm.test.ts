@@ -8,6 +8,7 @@ import { webcrypto } from 'node:crypto';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { HttpPreparationError } from '@tealstreet/safe-cex-wasm/host';
 import { loadNodeEngine } from '../../exchanges/rust/loadNodeEngine';
 import { RustEngineExchange, setRustEngineTransport, setWasmEngineLoader } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
@@ -386,6 +387,21 @@ describe('main-thread Rust exchange trades through the worker engine', () => {
       outcome: 'unknown',
       clientOrderIds: ['lost-01'],
     });
+  });
+
+  // TEALSTREET-NEXT-EJZ: naming the lost answer a timeout proves nothing about the order.
+  it('keeps a sent order whose transport deadline expired unknown, and sends it once', async () => {
+    const { tape } = await start(true);
+    const answer = tape.transport.request;
+    const send = vi.spyOn(tape.transport, 'request').mockImplementation(async (request) => {
+      if (request.method !== 'POST') return answer(request);
+      throw new HttpPreparationError('timedOut');
+    });
+    const failure = await main!
+      .placeOrder({ symbol: 'BTCUSDT', type: OrderType.Limit, side: OrderSide.Buy, amount: 0.01, price: 91 })
+      .catch((error: unknown) => error);
+    expect(failure).toMatchObject({ outcome: 'unknown' });
+    expect(send.mock.calls.filter(([request]) => request.method === 'POST')).toHaveLength(1);
   });
 
   it('keeps an unstarted instance without a worker bridge local, sending nothing', async () => {
