@@ -1879,6 +1879,8 @@ pub(crate) async fn run_with_identity(
     };
     let name = who.account.clone();
     handle.configure_store_frames(&name, &who.venue);
+    // TEAL-984: the resident's `risk.*` events go out on the same lane as its notifications
+    let risk_events = notify.clone();
     let tap =
         notify.map(|notify| Rc::new(crate::algo_notify::Tap::new(notify, handle.placements())));
     let port = Rc::new(Port {
@@ -2026,6 +2028,11 @@ pub(crate) async fn run_with_identity(
             port.handle
                 .reports_unreadable_orders()
                 .then(|| resident_order_check(&port)),
+            Box::new(move |body| {
+                if let Some(notify) = &risk_events {
+                    notify.push_event(tealstreet_events::v1::Source::AutoStop, body);
+                }
+            }),
             {
                 use safe_cex_enforced_risk::host::maintainer::Connection;
                 let handle = handle.clone();
@@ -2898,6 +2905,7 @@ mod tests {
                         Rc::new(Cell::new(false)),
                         resident_marker(&port),
                         Some(resident_order_check(&port)),
+                        Box::new(|_| {}),
                         Box::new(|| safe_cex_enforced_risk::host::maintainer::Connection {
                             connected: true,
                             closes: 0,
