@@ -1027,7 +1027,7 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
                     }
                     continue;
                 }
-                Ok(Some(actual)) if family == "web.coinbase" => {
+                Ok(Some(actual)) if family.starts_with("web.coinbase") => {
                     let actual = warnings_by_time(&actual);
                     diff(&warnings_by_time(expected), &actual, "output")
                         .map(|found| format!("{found}\n  rust: {}", actual.to_json()))
