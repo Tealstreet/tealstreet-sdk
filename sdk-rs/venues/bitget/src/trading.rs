@@ -3068,15 +3068,18 @@ impl BitgetFutures {
             });
             return Ok(());
         }
+        // A whole-position stop holds no size: its edit sends none, and it keeps following
+        // the position (live, 2026-12-24).
+        let whole = order.amount == 0.0 && next_amount == 0.0;
         if standalone
             && self.account.uta
             && order.kind != OrderType::TrailingStopLoss
-            && order.amount > 0.0
-            && amount != Some(0.0)
+            && (whole || order.amount > 0.0 && amount != Some(0.0))
         {
-            if next_amount <= 0.0
-                || next_amount < m.limits.amount.min
-                || next_amount > m.limits.amount.max
+            if !whole
+                && (next_amount <= 0.0
+                    || next_amount < m.limits.amount.min
+                    || next_amount > m.limits.amount.max)
             {
                 return Err(
                     "Bitget amended size is outside market limits; the stop is unchanged".into(),
@@ -3084,7 +3087,7 @@ impl BitgetFutures {
             }
             let mut payload = Payload {
                 order_id: Some(native_id(&order)),
-                qty: Some(num::format(next_amount)),
+                qty: (!whole).then(|| num::format(next_amount)),
                 ..Payload::default()
             };
             let mut updated = linked.clone();
@@ -3232,10 +3235,6 @@ impl BitgetFutures {
                     "full"
                 });
                 original.qty = (order.amount > 0.0).then(|| num::format(order.amount));
-                if order.amount == 0.0 && amount.is_none_or(|amount| amount == 0.0) {
-                    next.tpsl_mode = Some("full");
-                    next.qty = None;
-                }
             }
             if order.kind != OrderType::TrailingStopLoss {
                 for related in &linked {
