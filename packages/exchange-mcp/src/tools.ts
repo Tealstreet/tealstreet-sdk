@@ -17,6 +17,7 @@ import { CAPABILITY_METHODS } from '@tealstreet/safe-cex/src/exchanges/base';
 import { createCoreAdapter } from '@tealstreet/script-api-core/src/adapter/createCoreAdapter';
 import {
   assertCloseLikeOrderAmount,
+  assertSendableOrderSize,
   roundOrderSizeToNearest,
 } from '@tealstreet/script-api-core/src/order/orderPricing';
 
@@ -82,9 +83,7 @@ const prepareAmendAmount = (exchange: Exchange, order: Order, amount: number): n
   if (!market) throw new Error(`Market not found for ${symbol}`);
   assertCloseLikeOrderAmount(amount, order, market, exchange.name);
   const rounded = roundOrderSizeToNearest(amount, market, exchange.name);
-  if (!Number.isFinite(rounded) || rounded <= 0) {
-    throw new Error(`amount ${amount} rounds to ${rounded} for '${symbol}' — below the venue lot size`);
-  }
+  assertSendableOrderSize(amount, rounded, order);
   return rounded;
 };
 

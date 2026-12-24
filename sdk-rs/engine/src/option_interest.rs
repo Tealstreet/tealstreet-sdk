@@ -5,7 +5,7 @@
 //! `FetchOptionChain`, never streamed. Non-option tickers are not this module's
 //! business: a venue's perp ticker path ignores it.
 use crate::Store;
-use crate::model::OrderStatus;
+use crate::ticker_interest::account_symbols;
 
 /// The listed, active options that stream, sorted and unique: those held or with an
 /// order, plus `requested`. `is_option` answers from the venue's own option terms, never the
@@ -15,22 +15,10 @@ pub fn streamed_options<'a>(
     requested: impl IntoIterator<Item = &'a str>,
     is_option: impl Fn(&str) -> bool,
 ) -> Vec<String> {
-    let held = store
-        .positions()
-        .iter()
-        .filter(|position| position.contracts != 0.0)
-        .map(|position| position.symbol.as_str());
-    // A filled or cancelled row can linger in the store; only a live order works.
-    let working = store
-        .orders()
-        .iter()
-        .filter(|order| !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled))
-        .map(|order| order.symbol.as_str());
     let streams = |symbol: &str| {
         is_option(symbol) && store.market(symbol).is_some_and(|market| market.active)
     };
-    let mut streamed: Vec<String> = held
-        .chain(working)
+    let mut streamed: Vec<String> = account_symbols(store)
         .filter(|symbol| streams(symbol))
         .map(str::to_owned)
         .chain(
