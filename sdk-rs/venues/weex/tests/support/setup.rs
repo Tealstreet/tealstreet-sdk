@@ -57,6 +57,10 @@ impl Options {
             policy(),
             self.public_data_only,
         )?;
+        let provider = super::hosted_parity::Parity {
+            local,
+            ids: identities.clone(),
+        };
         Ok((
             WeexFutures::new(NativeOptions {
                 credentials: identities.primary,
@@ -64,7 +68,7 @@ impl Options {
                 public_data_only: self.public_data_only,
                 private_ws_headers: self.private_ws_headers,
             }),
-            std::sync::Arc::new(local),
+            std::sync::Arc::new(provider),
         ))
     }
     pub fn build(self) -> (WeexFutures, Provider) {

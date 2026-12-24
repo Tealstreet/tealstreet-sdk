@@ -71,6 +71,11 @@ export class DelegatedSignerSetup {
     const secondary = publicCredential(options.secondary_key, secondaryMetadata?.trimCredential === true);
     const secondaryRequested = options.secondary_key !== undefined || options.secondary_secret !== undefined
       || options.secondary_passphrase !== undefined || metadata.secondary !== undefined;
+    // WEEX's raw HMAC wire has no slot selector for a separate hosted read key.
+    if (name === 'weex' && remoteSigner && secondaryRequested) {
+      const message = 'WEEX secondary read keys are unsupported on the Hosted Server; remove the secondary credentials or turn Hosted Server off to use them in this browser';
+      throw new ExchangeError(message, { message, kind: 'unsupported', outcome: 'notSent' });
+    }
     // WOO's raw HMAC callback has no slot selector; never install unusable read refs.
     if (name === 'woo' && remoteSigner && secondaryRequested) {
       const message = 'WOO X secondary read keys are unsupported on the Hosted Server; remove the secondary credentials or turn Hosted Server off to use them in this browser';

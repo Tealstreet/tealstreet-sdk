@@ -8,7 +8,7 @@ Historical Rust-adapter fixtures mock only beta admission through
 `__tests__/reference/retainedRustPolicy.ts`; unmocked construction tests enforce
 the real refusal boundary. These fixtures confer no beta activation.
 Hosted-enabled beta names are Binance x4, Bybit x4 and HyroTrader, OKX x4,
-Bitget x3 (USDT, USDC, inverse), Bitunix (#2262), Phemex, BloFin, BingX,
+Bitget x3 (USDT, USDC, inverse), Bitunix (#2262), Phemex, BloFin, BingX, WEEX,
 Backpack (RemoteSigner Ed25519 custody; see `docs/plans/callers/backpack-hosted-signing.md`),
 GRVT (RemoteSigner only; `docs/plans/callers/grvt-hosted-signing.md`),
 KuCoin futures (RemoteSigner batch custody; see `docs/plans/callers/kucoin-hosted-signing.md`), and
@@ -70,7 +70,7 @@ package setting; measured performance evidence covers WASM.
 
 Migrated Rust signing uses the shared dispatch-time Signer (`docs/plans/RUST_SIGNER.md`).
 The construction-rules `dispatchSigning` flag selects provider setup, currently
-Binance's four aliases, Bybit's five aliases, WEEX (hosted admission disabled),
+Binance's four aliases, Bybit's five aliases, WEEX,
 AsterDEX and Lighter. AsterDEX first maps its account through `asterdexSignerSetup.ts`
 (resolved API version, hex V3 wallet keys, read agent aliasing the primary
 wallet); native setup and `asterdex-signer-setup.golden.json` pin the same
@@ -191,6 +191,15 @@ revision; provider text and partial results are not returned on failure.
 A native `dispatchSigning` checkpoint alone does not enable these hosted APIs;
 its family must also pass exact legacy-wire and actual WASM/SDK acceptance gates.
 The BingX native checkpoint keeps hosted admission disabled until those gates.
+WEEX admits RemoteSigner and canonical HMAC PayloadSigner through its existing
+dispatch recipes. REST signs timestamp + method + path/query + exact body;
+private WS signs timestamp + `/v3/ws/private` in upgrade headers, with no login
+frame. Base64 raw HMAC and the separately provisioned passphrase presentation
+share provider custody. The remote callback never carries the passphrase;
+executing-host setup must already own it. Secondary remote keys refuse with
+`unsupported` / `notSent` because this callback wire has no slot selector.
+PayloadSigner uses REST-only private feeds; local and PayloadSigner secondary
+reads retain their passphrase fallback. See `sdk-rs/venues/weex/README.md`.
 WOO local and RemoteSigner accounts share provider-owned dispatch signing for all
 V1/V3 private REST calls and private WS auth. V1 signs sorted form/query bytes plus
 `|timestamp`; V3 signs timestamp, method, path/query and the exact body. Replayed

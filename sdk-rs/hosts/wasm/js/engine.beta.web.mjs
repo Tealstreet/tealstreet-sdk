@@ -28,6 +28,7 @@ function importFamily(family) {
     case 'orderly': return import('../pkg/web/orderly/safe_cex_wasm.js');
     case 'paradex': return import('../pkg/web/paradex/safe_cex_wasm.js');
     case 'phemex': return import('../pkg/web/phemex/safe_cex_wasm.js');
+    case 'weex': return import('../pkg/web/weex/safe_cex_wasm.js');
     case 'woo': return import('../pkg/web/woo/safe_cex_wasm.js');
   }
 }

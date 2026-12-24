@@ -26,6 +26,8 @@ const BINANCE = new Set<ExchangeName>(['binance', 'binancepm', 'binanceinverse',
 const BYBIT = new Set<ExchangeName>(['bybit', 'bybitinverse', 'bybitspot', 'bybitdemo', 'hyrotrader']);
 const OKX = new Set<ExchangeName>(['okx', 'okxeu', 'okxdemo', 'okxeudemo']);
 const BITGET = new Set<ExchangeName>(['bitget', 'bitgetusdc', 'bitgetinverse']);
+const WEEX_PUBLIC_PATHS = ['exchangeInfo', 'ticker/24hr', 'ticker/bookTicker', 'depth', 'klines', 'historyKlines', 'trades']
+  .map((path) => `/capi/v3/market/${path}`);
 
 /** Phemex's REST preimage `path ‖ query ‖ expiry ‖ body`, as the retired TS venue
  * built it: the decoded qs query without `?`, expiry in rounded seconds a minute on.
@@ -110,6 +112,31 @@ export const signHostedHttp = async (
   request: RemoteSignerRequest,
 ): Promise<RemoteSignerResponse> => {
   if (!request.config) return { id: request.id, error: 'Missing HTTP config for signing' };
+  if (name === 'weex') {
+    const serialize = (params: unknown) => qs.stringify(params, {
+      arrayFormat: 'repeat', sort: (a, b) => a.localeCompare(b),
+    });
+    const xhr = axios.create({ paramsSerializer: { serialize }, headers: { 'Content-Type': 'application/json' } });
+    xhr.interceptors.request.use(async (config) => {
+      if (!primaryComplete || options.publicDataOnly === true || WEEX_PUBLIC_PATHS.some((path) => config.url?.startsWith(path))) return config;
+      const { credential } = await host.hostedSigning({ kind: 'credential' });
+      if (!credential) throw new Error('Signing credential is unavailable');
+      const clock = host.hostedSigningClock();
+      const query = config.params ? serialize(config.params) : '';
+      const body = typeof config.data === 'string' ? config.data : config.data ? JSON.stringify(config.data) : '';
+      const payload = `${clock.stampMs}${config.method?.toUpperCase() ?? 'GET'}${config.url ?? ''}${query ? `?${query}` : ''}${body}`;
+      const output = await host.hostedSigning({ kind: 'http', payload, ...clock });
+      const passphrase = output.headers?.find(([key]) => key.toLowerCase() === 'access-passphrase')?.[1];
+      if (output.credential !== credential || !output.signature || !passphrase) throw new Error('Signing identity changed');
+      const headers = new AxiosHeaders(config.headers);
+      // Remove case aliases before publishing the provider-owned fields.
+      for (const key of Object.keys(headers)) if (/^ACCESS-(KEY|SIGN|TIMESTAMP|PASSPHRASE)$/i.test(key)) headers.delete(key);
+      headers.set({ 'ACCESS-KEY': credential, 'ACCESS-SIGN': output.signature,
+        'ACCESS-PASSPHRASE': passphrase, 'ACCESS-TIMESTAMP': String(clock.stampMs) });
+      return { ...config, headers };
+    });
+    return signHttpCapture(xhr, request);
+  }
   if (name === 'backpack') {
     const xhr = axios.create({ paramsSerializer: { serialize: (params) => qs.stringify(params, { arrayFormat: 'repeat' }) },
       headers: { 'X-Broker-Id': '1200', 'Content-Type': 'application/json' } });

@@ -49,6 +49,7 @@ const betaVenues = Object.freeze({
   orderly: { family: 'orderly' },
   paradex: { family: 'paradex' },
   phemex: { family: 'phemex' },
+  weex: { family: 'weex' },
   what: { family: 'orderly' },
   woo: { family: 'woo' },
   woofi: { family: 'orderly' },

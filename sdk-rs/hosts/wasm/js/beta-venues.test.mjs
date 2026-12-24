@@ -13,16 +13,16 @@ import { ExchangeError } from './host.mjs';
 import { venueFamilies, venueFamily } from './venues.mjs';
 
 const OUT = [
-  'polymarket', 'txflow', 'weex',
+  'polymarket', 'txflow',
   'bitrue',
 ];
 
-test('the beta set is exactly the 44 IN venues in 23 families', () => {
-  assert.equal(betaVenueNames.length, 44);
+test('the beta set is exactly the 45 IN venues in 24 families', () => {
+  assert.equal(betaVenueNames.length, 45);
   assert.deepEqual(betaVenueFamilies, [
     'apexomni', 'asterdex', 'backpack', 'binance', 'bingx', 'bitget', 'bitunix', 'blofin', 'bybit', 'coinbase',
     'cryptocom', 'grvt', 'hyperliquid', 'kraken', 'kucoin', 'kucoinspot', 'lighter', 'mexc', 'okx', 'orderly',
-    'paradex', 'phemex', 'woo',
+    'paradex', 'phemex', 'weex', 'woo',
   ]);
 });
 
