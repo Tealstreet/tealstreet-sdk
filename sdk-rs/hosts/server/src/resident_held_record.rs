@@ -237,8 +237,8 @@ impl HeldSides {
 
     /// Ends each hold whose stop a later read proves absent, so its side may be tried again. The last of
     /// `MAX_UNSEEN_REPLACEMENTS` in a row stays held until the side is flat, and so does the first
-    /// where a second stop could open a position.
-    pub(super) fn end_unlisted(&mut self, now: f64, store: &super::AlgoStore) {
+    /// where a second stop could open a position. Returns the holds it ended.
+    pub(super) fn end_unlisted(&mut self, now: f64, store: &super::AlgoStore) -> Vec<Unresolved> {
         let absent: Vec<(String, bool, bool)> = self
             .sides
             .iter()
@@ -249,6 +249,7 @@ impl HeldSides {
                 (side.clone(), flat, harmless)
             })
             .collect();
+        let mut ended = Vec::new();
         for (side, flat, harmless) in absent {
             let before = self.unlisted.get(&side).copied().unwrap_or(0);
             if flat {
@@ -258,8 +259,9 @@ impl HeldSides {
             } else {
                 continue;
             }
-            self.release(&side, now);
+            ended.extend(self.release(&side, now));
         }
+        ended
     }
 
     /// Whether the last placement on `side` was taken and never listed.
