@@ -695,6 +695,7 @@ impl Inner {
             }
         };
         let owner = inner.owner_snapshot();
+        cx.port.manages(&command);
         let future = cx.port.command(command);
         inner.placing.set(inner.placing.get() + 1);
         let (inner, task_cx, request) = (inner.clone(), cx.clone(), request.clone());

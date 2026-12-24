@@ -3,8 +3,7 @@
 # Exit 1 => continue with build/deploy
 # Exit 0 => skip this deployment
 #
-# Recommended Vercel setting:
-#   Ignored Build Step: bash ./scripts/vercel-ignore.sh
+# Run by `ignoreCommand` in ../vercel.json, which overrides the Vercel project setting.
 #
 # Policy defaults:
 # - Allow Preview builds only when apps/documentation/** actually changed
