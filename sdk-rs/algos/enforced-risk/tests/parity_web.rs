@@ -881,7 +881,7 @@ struct Checked {
     reached: BTreeSet<String>,
 }
 
-/// The two sides' warnings of one instant in a fixed order: on Coinbase the web's flat side waits once more
+/// The two sides' warnings of one instant in a fixed order: on Coinbase, Bitrue and Hyperliquid the web's flat side waits once more
 /// before it warns (`clearLeftoverStops`), so its long and short can swap.
 fn warnings_by_time(output: &Wire) -> Wire {
     let Wire::Obj(fields) = output else {
@@ -1039,7 +1039,9 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
                     }
                     continue;
                 }
-                Ok(Some(actual)) if family.starts_with("web.coinbase") => {
+                Ok(Some(actual))
+                    if family.starts_with("web.coinbase") || family == "web.restingEntryStop" =>
+                {
                     let actual = warnings_by_time(&actual);
                     diff(&warnings_by_time(expected), &actual, "output")
                         .map(|found| format!("{found}\n  rust: {}", actual.to_json()))
