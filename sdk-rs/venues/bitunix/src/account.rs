@@ -1756,6 +1756,13 @@ impl BitunixFutures {
         }
         orders
     }
+    /// Whether another order could just as well be the position's own TP/SL as this unproven one.
+    pub(crate) fn rivals_unproven(&self, n: &NativeOrder) -> bool {
+        self.account
+            .native
+            .values()
+            .any(|other| n.shares_position(other))
+    }
     /// A TP/SL order gained a leg (a position TP/SL holds both under one id): list both legs
     /// under their derived ids instead of updating the single leg already listed (AGT-71).
     /// A leg absent from the push is kept; the follow-up read settles removals.
@@ -1783,8 +1790,16 @@ impl BitunixFutures {
             return;
         };
         let has = |kind| listed.iter().any(|(_, k)| *k == kind);
-        let tp = o.tp_price.map(|n| n.0).or(known.tp);
-        let sl = o.sl_price.map(|n| n.0).or(known.sl);
+        // Only a listed leg is carried over: one being cancelled is absent on purpose (TEAL-1104).
+        let kept = |kind, price: Option<f64>| price.filter(|_| has(kind));
+        let tp = o
+            .tp_price
+            .map(|n| n.0)
+            .or(kept(OrderType::TakeProfit, known.tp));
+        let sl = o
+            .sl_price
+            .map(|n| n.0)
+            .or(kept(OrderType::StopLoss, known.sl));
         if (tp.is_none() || has(OrderType::TakeProfit))
             && (sl.is_none() || has(OrderType::StopLoss))
         {

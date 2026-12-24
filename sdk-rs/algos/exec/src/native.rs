@@ -325,7 +325,7 @@ impl Host for Adapter {
             .collect();
         #[cfg_attr(not(feature = "ticker-interest"), allow(unused_mut))]
         let mut snapshot = json!({"venue":store.venue,"accountName":self.account_name,"markets":markets,"instrumentClassificationsReady":store.instrument_classifications.is_some(),
-            "tickers":store.tickers.values().collect::<Vec<_>>(),"orders":live_orders,"positions":store.positions,"balance":store.balance,"coins":store.coins,"loaded":store.loaded,"socketHealth":{"privateInitialized":store.private_socket.initialized,"privateHealthy":store.private_socket.healthy}});
+            "tickers":store.tickers.values().collect::<Vec<_>>(),"orders":live_orders,"positions":store.positions,"unifiedAccount":store.unified_account,"balance":store.balance,"coins":store.coins,"loaded":store.loaded,"socketHealth":{"privateInitialized":store.private_socket.initialized,"privateHealthy":store.private_socket.healthy}});
         #[cfg(feature = "ticker-interest")]
         {
             snapshot["staleTickers"] = json!(store.stale_tickers);

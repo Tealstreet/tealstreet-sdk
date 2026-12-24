@@ -815,7 +815,7 @@ with `signStop: true` (TEAL-1102). It gets exactly one answer,
 - `held`: another holder keeps the account, and its algos keep running.
 - `stopped`: the last holder left and the algos have stopped. `open` lists their orders
   with no confirmed cancel as `{symbol, side, orderId?}`; without `orderId` the
-  placement itself was never confirmed (its answer was lost, and the search for it still runs or ended within the last 60 s). A
+  placement itself was never confirmed (its answer was lost, and neither its own row nor a complete order read 60 s later has shown what became of it). A
   cancel is confirmed when the venue accepts it; the server does not wait for the
   order's own end, so a fill that beats an accepted cancel is not listed.
 - `unknown`: the stop ended without a result, or the algo host was already gone.
@@ -1795,8 +1795,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   admission, makes admission refuse it (the count rose past the one it carries), and the settle
   starts again from the refusal, with a recheck when it ends (#4464 review J2).
 - **Risk events (TEAL-984).** A stop placement that fails sends `risk.autoStop.failed`
-  `{symbol, side, reason}` (T1 the stop price) through the account's host-notify lane
-  (`AlgoNotify::push_event`, v1 ingest; `DELEGATED_RETENTION.md` "Host notification lane"). Reasons
+  `{symbol, side, reason}` (T1 the stop price) over the event link
+  (`AlgoNotify::push_risk`; `DELEGATED_RETENTION.md` "Host notification lane"). Reasons
   are closed: `notSent` (the engine proved it unsent), `venueRejected` (refused, no order kept) and
   `unconfirmed` (no answer, an unreadable one, one that may have rested, or a stop taken and not listed
   15 s later: its side is held); the

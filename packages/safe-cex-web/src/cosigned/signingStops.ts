@@ -105,8 +105,8 @@ export function createSigningStops<Account>() {
     signing: signing as ReadonlyMap<string, Account>,
 
     /**
-     * Call once the removal was sent. `wipe` must drop the signer: it runs once, when the page may no
-     * longer sign. `onReport` runs exactly once, after it.
+     * Call once the removal was sent. `wipe` must drop the signer and not throw: it runs once, when the
+     * page may no longer sign. `onReport` runs exactly once, after it.
      */
     begin(
       { account, instanceId, running }: { account: Account; instanceId: string; running: AlgoOrderLeft[] },
