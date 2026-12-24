@@ -1078,6 +1078,7 @@ fn incomplete_cancel_ack_never_places_replacement() {
     assert_eq!(e.store().order("one").unwrap().status, OrderStatus::Open);
 }
 #[test]
+// PARITY-EXCEPTION: an entry that loses every leg is placed again (TEAL-1183); TS leaves it cancelled at packages/safe-cex/src/__tests__/reference/bitunix/bitunix.exchange.ts:1784-1790
 fn cancelling_every_leg_of_an_entry_places_it_again_without_them() {
     // A LIMIT-execution leg cannot be placed again, and here none has to be.
     for limit in [false, true] {
