@@ -1445,6 +1445,14 @@ impl Port {
         replay
     }
 
+    /// What changed in the engine store since this port's last applied read.
+    async fn read_engine(&self, handle: &AccountHandle) -> Option<Snapshot> {
+        let since = self.store.borrow().engine_read;
+        handle
+            .read_with_minimum(move |store, minimum| projection::project(store, minimum, since))
+            .await
+    }
+
     fn apply(&self, snapshot: Snapshot, fills: Vec<Fill>, rejoined: bool) -> Change {
         // A rejoin's batch can carry fresh executions; a replayed one overwrites its own key.
         self.running
@@ -1452,8 +1460,11 @@ impl Port {
             .lock()
             .unwrap()
             .note_fills(&fills);
+        let catalogue = snapshot.catalogue.is_some();
         let change = projection::apply(&mut self.store.borrow_mut(), snapshot, fills, rejoined);
-        self.placed.sync_markets(self.store.borrow().markets.keys());
+        if catalogue {
+            self.placed.sync_markets(self.store.borrow().markets.keys());
+        }
         change
     }
 
@@ -2119,7 +2130,7 @@ pub(crate) async fn run_with_identity(
                 }
                 // One store read per batch, carrying every coalesced frame's fills.
                 if (batch.frames > 0 || batch.rejoined)
-                    && let Some(snapshot) = handle.read_with_minimum(projection::project).await
+                    && let Some(snapshot) = port.read_engine(&handle).await
                 {
                     let live_fills = live_fills(&tap, &batch);
                     let change = port.apply(snapshot, batch.fills, batch.rejoined);
@@ -2201,7 +2212,7 @@ pub(crate) async fn run_with_identity(
                     }
                     // The page acted on frames this store may not have read yet (a chase
                     // started right after load found no market): read the engine first.
-                    if let Some(snapshot) = handle.read_with_minimum(projection::project).await {
+                    if let Some(snapshot) = port.read_engine(&handle).await {
                         let change = port.apply(snapshot, Vec::new(), false);
                         port.subscribers.borrow_mut().retain(|tx| tx.send(change.clone()).is_ok());
                     }
@@ -2344,7 +2355,7 @@ pub(crate) async fn run_with_identity(
                     }
                     // The engine may have loaded ahead of this store's frames: read it
                     // now, so the nuke never acts on rows older than what was checked.
-                    let seen = handle.read_with_minimum(projection::project).await.map(|snapshot| {
+                    let seen = port.read_engine(&handle).await.map(|snapshot| {
                         let loaded = (snapshot.loaded.markets, snapshot.loaded.positions, snapshot.loaded.orders);
                         let change = port.apply(snapshot, Vec::new(), false);
                         port.subscribers.borrow_mut().retain(|tx| tx.send(change.clone()).is_ok());
@@ -2566,7 +2577,7 @@ pub(crate) async fn run_with_identity(
                         }
                     }
                     if (batch.frames > 0 || batch.rejoined)
-                        && let Some(snapshot) = handle.read_with_minimum(projection::project).await
+                        && let Some(snapshot) = port.read_engine(&handle).await
                     {
                         let live_fills = live_fills(&tap, &batch);
                         let change = port.apply(snapshot, batch.fills, batch.rejoined);

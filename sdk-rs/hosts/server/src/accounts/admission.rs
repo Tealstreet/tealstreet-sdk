@@ -8,6 +8,8 @@ use safe_cex_crypto::admission::identity::Projection;
 mod lighter;
 mod local_proof;
 
+const RESIDENT_ACCOUNT_DIFFERS: &str = "Existing account differs; account not attached";
+
 enum ProofStrategy {
     PrivateStartup,
     Local(Arc<Projection>),
@@ -24,6 +26,10 @@ pub(super) struct PublicJoinProof {
 #[cfg(test)]
 #[path = "admission_deadline_tests.rs"]
 mod deadline_tests;
+
+#[cfg(test)]
+#[path = "paradex_admission_tests.rs"]
+mod paradex_admission_tests;
 
 #[cfg(test)]
 #[path = "public_join_proof_tests.rs"]
@@ -94,6 +100,10 @@ impl ProbePermit {
         let ProofStrategy::Local(projection) = &self.strategy else {
             return Ok(());
         };
+        // Both digests cover the canonical `key_id`, never the raw spelling.
+        if account.identity.as_deref() != Some(self.registry_name.as_str()) {
+            return Err(RESIDENT_ACCOUNT_DIFFERS.into());
+        }
         if account.delegated().is_none() {
             return Ok(());
         }
@@ -183,6 +193,15 @@ impl Registry {
                 identity::backpack_projection(user, init).map_err(|_| ProbeRefusal::INVALID)?;
             return Ok(ProofStrategy::Local(Arc::new(projection)));
         }
+        // COSIGNED only: DELEGATED Paradex keeps its private-startup join.
+        if init.exchange_name == "paradex"
+            && init.signing_mode.as_deref() != Some("delegated")
+            && crate::delegated::probe::cosigned_ready(init)
+        {
+            let projection =
+                identity::paradex_projection(user, init).map_err(|_| ProbeRefusal::INVALID)?;
+            return Ok(ProofStrategy::Local(Arc::new(projection)));
+        }
         if matches!(init.exchange_name.as_str(), "lighter" | "lighter-robinhood")
             && crate::delegated::probe::cosigned_ready(init)
         {
@@ -195,7 +214,8 @@ impl Registry {
         match self.proof_strategy(user, init) {
             Ok(ProofStrategy::Local(_) | ProofStrategy::RegisteredSchnorr) => true,
             Ok(ProofStrategy::PrivateStartup) => crate::delegated::probe::cosigned_ready(init),
-            Err(_) => false,
+            // Paradex's bad account facts get their own typed refusal at admission.
+            Err(_) => init.exchange_name == "paradex",
         }
     }
 
@@ -694,6 +714,9 @@ impl Registry {
                         })
                         .unwrap_or_default();
                     return ProbeRefusal::settings(conflict);
+                }
+                if error == RESIDENT_ACCOUNT_DIFFERS {
+                    return ProbeRefusal::INVALID;
                 }
                 if let Some(reason) = crate::envelope::ResidentRefusal::from_message(&error) {
                     return ProbeRefusal::resident(reason);

@@ -1777,7 +1777,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   `unconfirmed` (no answer, an unreadable one, one that may have rested, or a stop taken and not listed
   15 s later: its side is held); the
   set is closed in the events crate (`AUTO_STOP_FAILED_REASONS`, enforced by `validate`). Once per
-  position side, so a retry loop never pushes each attempt. The side is armed again when it holds
+  position side, so a retry loop never pushes each attempt; a stop never listed is told once each
+  ("A stop taken and never listed"). The side is armed again when it holds
   its maintained stop again, whoever placed it: a placement the venue acknowledges, a held placement
   found resting, or an authoritative orders read (loaded, not stale) showing a working loss stop of
   that side the policy owns whose id was not resting when the side alerted (a page that took the
@@ -1942,7 +1943,10 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   so there the second to trigger opens nothing (Coinbase US futures do not, below). The placement
   holds the side until its row shows (by id, tag or client id), so while one is unseen nothing else
   is really sent there. **A stop taken and never listed (TEAL-1087):** the old one stays, and 15 s
-  after the answer the trader is sent `risk.autoStop.failed` (`unconfirmed`), once. The hold ends
+  after the answer the trader is sent `risk.autoStop.failed` (`unconfirmed`), or as its hold ends if that
+  is sooner: once for each such stop, even on a side already told. A hold restored after a restart counts
+  the 15 s from its restore and is told without a price, which the record does not keep; nor does it
+  keep that a stop was told, so a restart can tell one again. The hold ends
   once an orders read asked for 10 s or more after the answer shows no row of it, so a changed target
   can be tried: at most `MAX_UNSEEN_REPLACEMENTS` in a row, the last staying held until the side is
   flat. A placement with no id or tag proves nothing by being absent and stays held. One that shows

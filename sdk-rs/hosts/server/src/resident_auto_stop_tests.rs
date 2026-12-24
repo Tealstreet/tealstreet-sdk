@@ -3882,12 +3882,16 @@ async fn an_unlisted_replacement_is_told_and_frees_its_side_on_a_later_read() {
             clock.set(now);
             world.resident.round(true).await;
             placed.push(world.writes().len());
-            // no read asked for after the answer: still held, and told once
+            // no read asked for after the answer: still held, and each missed stop is told once
             now += 20_000.0;
             clock.set(now);
             world.resident.round(true).await;
             assert_eq!(world.writes().len(), placed[placed.len() - 1], "{venue}");
-            assert_eq!(auto_stop_failures(&world).len(), 1, "{venue}: {step}");
+            assert_eq!(
+                auto_stop_failures(&world).len(),
+                placed[placed.len() - 1] - 1,
+                "{venue}: {step}"
+            );
             world.venue.store.borrow_mut().account_orders_read_at = Some(now);
         }
         assert_eq!(
@@ -3900,6 +3904,143 @@ async fn an_unlisted_replacement_is_told_and_frees_its_side_on_a_later_read() {
             "{venue}: the old stop stays"
         );
     }
+}
+
+/// A resident on `venue` with its stop resting and a replacement accepted as `auto-2` at 1,060 s, unlisted.
+async fn replacement_accepted(clock: &ClockGuard, venue: &str) -> World {
+    clock.set(1_000_000.0);
+    let (mut world, trigger) = placed_auto_1(venue).await;
+    let mut own = if venue == "bitrue" {
+        resting_stop("auto-1")
+    } else {
+        full_stop_at("auto-1", trigger)
+    };
+    own.price = trigger;
+    world.venue.store.borrow_mut().orders = vec![own];
+    world.settle_shown();
+    *world.venue.answer.borrow_mut() = Some(Box::new(|command| match command {
+        Command::PlaceOrders { .. } => Ok(r#"["auto-2"]"#.to_owned()),
+        _ => Ok("null".to_owned()),
+    }));
+    world.venue.store.borrow_mut().positions[0].entry_price = 59_500.0;
+    clock.set(1_060_000.0);
+    world.resident.round(true).await;
+    assert_eq!(world.writes(), ["place", "place"], "{venue}");
+    assert!(auto_stop_failures(&world).is_empty(), "{venue}");
+    world
+}
+
+// TEAL-1087: a stop never seen is told once, whether its hold ends before the 15 s look or after it.
+#[tokio::test]
+async fn a_missed_stop_is_told_once_whenever_the_read_lands() {
+    let clock = ClockGuard::at(1_000_000.0);
+    for venue in ["hyperliquid", "bitrue"] {
+        for (read_after, shows, told) in [
+            (12_000.0, false, 1),
+            (20_000.0, false, 1),
+            (12_000.0, true, 0),
+        ] {
+            let case = format!("{venue}: read at {read_after}, shown {shows}");
+            let mut world = replacement_accepted(&clock, venue).await;
+            let sent = world.placed().last().cloned().unwrap();
+            for after in [5_000.0, 12_000.0, 15_100.0, 20_000.0, 40_000.0] {
+                clock.set(1_060_000.0 + after);
+                if after == read_after {
+                    let mut store = world.venue.store.borrow_mut();
+                    store.account_orders_read_at = Some(1_060_000.0 + after);
+                    if shows {
+                        let mut row = store.orders[0].clone();
+                        row.id = "auto-2".into();
+                        row.client_order_id = sent.client_order_id.clone();
+                        row.price = sent.trigger_price.unwrap();
+                        store.orders.push(row);
+                    }
+                }
+                world.resident.round(false).await;
+                if after < read_after.min(15_000.0) {
+                    assert!(auto_stop_failures(&world).is_empty(), "{case}: {after}");
+                }
+                if after == read_after {
+                    assert!(world.resident.held().is_empty(), "{case}: the hold ends");
+                    assert_eq!(auto_stop_failures(&world).len(), told, "{case}");
+                }
+            }
+            let failures = auto_stop_failures(&world);
+            assert_eq!(failures.len(), told, "{case}: {failures:?}");
+            for (_, _, reason, price) in failures {
+                assert_eq!(
+                    (reason.as_str(), price),
+                    ("unconfirmed", sent.trigger_price)
+                );
+            }
+        }
+    }
+}
+
+// TEAL-1087: the ownership record keeps no price, so a hold a restart restores is told without one
+#[tokio::test]
+async fn a_hold_restored_in_the_middle_is_told_once_without_a_price() {
+    let clock = ClockGuard::at(1_000_000.0);
+    // a read that proves it absent early, one after the 15 s look, and none at all
+    for read_after in [Some(12_000.0), Some(20_000.0), None] {
+        for named in [true, false] {
+            let mut first = replacement_accepted(&clock, "hyperliquid").await;
+            clock.set(1_065_000.0);
+            let mut record = first.joined_record().await;
+            if !named {
+                let account = first.resident.account.clone();
+                for side in record["holds"][account]
+                    .as_object_mut()
+                    .unwrap()
+                    .values_mut()
+                {
+                    side["ids"] = json!([]);
+                }
+            }
+            let mut restarted = world();
+            *restarted.venue.store.borrow_mut() = first.venue.store.borrow().clone();
+            clock.set(1_070_000.0);
+            restarted.resident.deliver(&delivery_with(&record));
+            for after in [0.0, 12_000.0, 15_100.0, 20_000.0, 40_000.0] {
+                clock.set(1_070_000.0 + after);
+                if Some(after) == read_after {
+                    restarted.venue.store.borrow_mut().account_orders_read_at =
+                        Some(1_070_000.0 + after);
+                }
+                restarted.resident.round(false).await;
+                if after == 0.0 {
+                    assert_eq!(restarted.resident.held().len(), 1);
+                    let mut due = restarted.resident.rechecks.values();
+                    assert!(due.any(|at| *at == 1_085_000.0), "it wakes to look");
+                }
+            }
+            let failures = auto_stop_failures(&restarted);
+            assert_eq!(failures.len(), 1, "{read_after:?} {named}: {failures:?}");
+            assert_eq!(
+                (failures[0].2.as_str(), failures[0].3),
+                ("unconfirmed", None)
+            );
+        }
+    }
+}
+
+// TEAL-1087: with nothing at all resting on its side, a restored hold ends on the resident's first
+// round, before the 15 s look, and that is told too
+#[tokio::test]
+async fn a_restored_hold_ending_on_the_first_round_is_told() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut first = replacement_accepted(&clock, "hyperliquid").await;
+    let record = first.joined_record().await;
+    let mut restarted = world();
+    *restarted.venue.store.borrow_mut() = first.venue.store.borrow().clone();
+    restarted.venue.store.borrow_mut().orders.clear();
+    clock.set(1_060_000.0 + WRITE_ANSWER.as_millis() as f64 + 1_000.0);
+    restarted.resident.deliver(&delivery_with(&record));
+    restarted.resident.round(false).await;
+    assert_eq!(restarted.placed().len(), 1, "it ended: a new stop goes out");
+    let failures = auto_stop_failures(&restarted);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(failures[0].3, None);
 }
 
 /// The resident's Coinbase account, its rows as the venue's engine lists them, on a clock that

@@ -136,6 +136,12 @@ filling, a close on Coinbase's own site) Auto SL replaces it with a smaller one,
 new stop first (web TEAL-1074, resident TEAL-1103). Until the old one is gone the
 stops cover more than the position and can open a reverse position the risk gate
 does not count (known TEAL-955 trade-off).
+**A replacement names the stop it replaces (`replacesOrderId`, TEAL-1122).** `reduction_capacity` counts every resting
+stop, so a full-size stop beside the old one was always refused and a US futures stop could never move. The named order is
+left out when it is an `Open` stop of the same symbol and side; every other name, and a size over the position, gets the
+normal refusal. The caller cancels the old stop once the new one is accepted: until then either one can open a reverse
+position. A batch may name only one stop: no cancel fits between two placements, so the second would be refused halfway.
+This check is only ours: create has no reduce-only field, and Coinbase's docs name no limit on resting stops. Whether a second stop needs more margin is untested live.
 Auto SL stops placed before TEAL-955 keep plain IDs, still read as attached,
 and are neither recognised nor consolidated; cancel them by hand.
 Every row names its client ID as `parent_id`; a reduce-only stop also carries
@@ -144,3 +150,8 @@ parent still marks it protective. Coinbase cannot edit a stop: an amend is refus
 NotSent, so Auto SL moves one by placing the new stop and cancelling the old. DRB rows report native reduce-only
 and take a parent only from `primary_order_id`/`trigger_order_id` (OTO and
 triggered children), so a lone DRB stop has none; not yet checked live.
+
+## Order units (TEAL-1113)
+
+Only CFM futures are ordered in contracts and publish their contract size. drb, INTX and spot amounts
+are coin, so they publish `contract_size` 1; drb's own `contract_size` is the lot (`precision.amount`).
