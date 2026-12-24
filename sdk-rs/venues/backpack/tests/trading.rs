@@ -801,8 +801,10 @@ fn documented_empty_leverage_reply_applies_the_leverage() {
     assert_eq!(e.store().setting(SYMBOL).unwrap().leverage, 20.0);
 }
 
+// PARITY-EXCEPTION: TEAL-1160; TS updateOrder drops the trigger and re-places a plain limit
+// at the trigger price (reference/backpack/backpack.exchange.ts:1105-1131).
 #[test]
-fn legacy_trigger_limit_amend_uses_the_edited_price_as_a_plain_limit() {
+fn a_trigger_limit_amend_moves_its_trigger_and_keeps_its_own_limit() {
     let (mut e, socket) = ready();
     e.handle(1000.0, Event::WsOpened { socket });
     safe_cex_engine::test_support::prepared_actions(&mut e, 1000.0);
@@ -833,9 +835,17 @@ fn legacy_trigger_limit_amend_uses_the_edited_price_as_a_plain_limit() {
     );
     let replace = requests(&mut e).pop().unwrap();
     let body = replace.body.as_deref().unwrap();
-    assert!(body.contains("\"price\":\"151.00\""), "{body}");
-    assert!(!body.contains("triggerPrice"), "{body}");
-    assert!(!body.contains("triggerBy"), "{body}");
+    // Until TEAL-1160 this was a plain limit at 151, which could fill at once.
+    for field in [
+        r#""orderType":"Limit""#,
+        r#""price":"145.00""#,
+        r#""triggerPrice":"151.00""#,
+        r#""triggerQuantity":"5.00""#,
+        r#""triggerBy":"LastPrice""#,
+    ] {
+        assert!(body.contains(field), "{field} in {body}");
+    }
+    assert!(!body.contains(r#""quantity""#), "{body}");
 }
 
 #[test]
@@ -1051,14 +1061,16 @@ fn reconciliation_created_at_cannot_invalidate_pending_cancel_acknowledgements()
     }
 }
 
+/// The replacement is the new total less every fill, the cancel's included. It was the
+/// whole total until TEAL-1160, which bought the filled part again.
 #[test]
-fn legacy_amend_keeps_the_requested_total_when_stream_fills_change()
--> Result<(), Box<dyn std::error::Error>> {
+fn an_amend_places_only_what_the_fills_leave_of_its_total() -> Result<(), Box<dyn std::error::Error>>
+{
     for (later, requested, expected) in [
-        ("2", None, "5.00"),
-        ("3", None, "5.00"),
-        ("3", Some(4.), "4.00"),
-        ("5", None, "5.00"),
+        ("2", None, "3.00"),
+        ("3", None, "2.00"),
+        ("3", Some(4.), "1.00"),
+        ("3", Some(6.), "3.00"),
     ] {
         let old = ORDER.replace(r#""executedQuantity":"0""#, r#""executedQuantity":"2""#);
         let (mut e, socket) = ready_orders(&format!("[{old}]"));
@@ -1098,34 +1110,143 @@ fn legacy_amend_keeps_the_requested_total_when_stream_fills_change()
     Ok(())
 }
 
+/// Amends the 5-lot limit with 2 filled and answers its cancel.
+fn amend_part_filled(e: &mut Driver, amount: Option<f64>, ack: &str) -> Vec<Action> {
+    e.drain_actions().for_each(drop);
+    e.handle(
+        2000.,
+        Event::Command(Command::AmendOrder {
+            command: 1,
+            id: "123".into(),
+            price: Some(142.),
+            amount,
+        }),
+    );
+    let cancel = requests(e).pop().expect("the cancel");
+    assert_eq!(cancel.method, Method::Delete);
+    reply(e, &cancel, 200, ack);
+    actions(e)
+}
+fn part_filled_limit() -> Driver {
+    let old = ORDER.replace(r#""executedQuantity":"0""#, r#""executedQuantity":"2""#);
+    ready_orders(&format!("[{old}]")).0
+}
+fn min_amount(e: &mut Driver, min: f64) {
+    e.store_mut()
+        .update_markets(|market| market.limits.amount.min = min);
+}
+
+/// A reply that does not prove the fills used to be followed by the whole total (TEAL-1160).
 #[test]
-fn legacy_amend_continues_after_successful_cancel_http_response()
--> Result<(), Box<dyn std::error::Error>> {
+fn an_amend_places_nothing_when_the_cancel_reply_does_not_prove_its_fills() {
     for ack in [
         "{}",
+        r#"{"id":"123","status":"Cancelled"}"#,
+        r#"{"id":"123","status":"Cancelled","executedQuantity":null}"#,
+        r#"{"id":"123","status":"Cancelled","executedQuantity":"-1"}"#,
         r#"{"id":"other","status":"Cancelled","executedQuantity":"0"}"#,
         r#"{"id":"123","status":"New","executedQuantity":"0"}"#,
     ] {
-        let (mut e, _) = ready_orders(&format!("[{ORDER}]"));
-        e.handle(
-            2000.,
-            Event::Command(Command::AmendOrder {
-                command: 1,
-                id: "123".into(),
-                price: Some(142.),
-                amount: None,
-            }),
+        let mut e = part_filled_limit();
+        let out = amend_part_filled(&mut e, None, ack);
+        assert!(posts(&out).is_empty(), "{ack}");
+        let error = failure(&out);
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+        assert_eq!(
+            error.message,
+            "We couldn’t confirm this change. Check your open orders before trying again.",
         );
-        let cancel = requests(&mut e).pop().ok_or("cancel missing")?;
-        reply(&mut e, &cancel, 200, ack);
-        let replacement = requests(&mut e).pop().ok_or("replacement missing")?;
-        assert_eq!(replacement.method, Method::Post);
-        let row: serde_json::Value =
-            serde_json::from_str(replacement.body.as_deref().ok_or("missing body")?)?;
-        assert_eq!(row["quantity"], "5.00");
-        assert_eq!(row["price"], "142.00");
+        let elements = error.elements.expect("both rows");
+        assert!(
+            matches!(
+                elements[1].result,
+                safe_cex_engine::write_plan::ElementResult::NotSent { .. }
+            ),
+            "the replacement was never sent"
+        );
     }
-    Ok(())
+}
+
+#[test]
+fn an_order_that_filled_during_its_cancel_is_not_placed_again() {
+    for (amount, executed) in [(None, "5"), (Some(3.), "3"), (Some(3.), "4")] {
+        for status in ["Cancelled", "Filled"] {
+            let ack =
+                format!(r#"{{"id":"123","status":"{status}","executedQuantity":"{executed}"}}"#);
+            let out = amend_part_filled(&mut part_filled_limit(), amount, &ack);
+            assert!(posts(&out).is_empty());
+            assert_eq!(
+                failure(&out).message,
+                format!(
+                    "Your SOL_USDC_PERP order had already filled {executed} before the change, so nothing more was placed"
+                )
+            );
+        }
+    }
+}
+
+#[test]
+fn a_remainder_below_the_minimum_is_refused_before_the_cancel_or_named_after_it() {
+    let mut e = part_filled_limit();
+    min_amount(&mut e, 2.);
+    e.drain_actions().for_each(drop);
+    e.handle(
+        2000.,
+        Event::Command(Command::AmendOrder {
+            command: 1,
+            id: "123".into(),
+            price: None,
+            amount: Some(3.),
+        }),
+    );
+    let out = actions(&mut e);
+    assert!(posts(&out).is_empty(), "the order stays");
+    let error = failure(&out);
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert_eq!(
+        error.message,
+        "Your SOL_USDC_PERP order was not changed: the 1 left to fill is below Backpack’s minimum of 2"
+    );
+
+    let mut e = part_filled_limit();
+    min_amount(&mut e, 2.);
+    let ack = r#"{"id":"123","status":"Cancelled","executedQuantity":"4"}"#;
+    let out = amend_part_filled(&mut e, None, ack);
+    assert!(posts(&out).is_empty());
+    assert_eq!(
+        failure(&out).message,
+        "Your SOL_USDC_PERP order was cancelled and the rest was not placed: the 1 left to fill is below Backpack’s minimum of 2"
+    );
+}
+
+#[test]
+fn a_total_already_filled_never_cancels_the_order() {
+    let mut e = part_filled_limit();
+    e.drain_actions().for_each(drop);
+    e.handle(
+        2000.,
+        Event::Command(Command::AmendOrder {
+            command: 1,
+            id: "123".into(),
+            price: None,
+            amount: Some(2.),
+        }),
+    );
+    let out = actions(&mut e);
+    assert!(posts(&out).is_empty());
+    assert!(failure(&out).message.contains("already filled"));
+}
+
+/// A reduce-only stop is still replaced when its reply proves nothing: withholding it
+/// would leave the position with no stop.
+#[test]
+fn a_stop_is_still_replaced_when_the_cancel_reply_proves_nothing() {
+    let mut e = resting_stop();
+    amend_stop(&mut e, 125.);
+    let cancel = requests(&mut e).pop().unwrap();
+    reply(&mut e, &cancel, 200, "{}");
+    let place = posts(&actions(&mut e)).pop().expect("the replacement");
+    assert!(place.body.unwrap().contains(r#""triggerQuantity":"5.00""#));
 }
 
 #[test]
@@ -1387,24 +1508,24 @@ fn an_unknown_replacement_is_never_read_or_put_back() {
     }
 }
 
+/// It was replaced for its whole size until TEAL-1160.
 #[test]
-fn legacy_stop_amend_keeps_its_quantity_after_a_filled_cancel_reply()
--> Result<(), Box<dyn std::error::Error>> {
+fn a_stop_that_filled_during_its_cancel_is_not_placed_again() {
     let mut e = resting_stop();
     amend_stop(&mut e, 125.);
-    let cancel = requests(&mut e).pop().ok_or("cancel missing")?;
+    let cancel = requests(&mut e).pop().expect("the cancel");
     reply(
         &mut e,
         &cancel,
         200,
         r#"{"id":"123","status":"Filled","executedQuantity":"5"}"#,
     );
-    let replacement = requests(&mut e).pop().ok_or("legacy replacement missing")?;
-    let row: serde_json::Value =
-        serde_json::from_str(replacement.body.as_deref().ok_or("missing body")?)?;
-    assert_eq!(row["triggerQuantity"], "5.00");
-    assert_eq!(row["triggerPrice"], "125.00");
-    Ok(())
+    let out = actions(&mut e);
+    assert!(posts(&out).is_empty());
+    assert_eq!(
+        failure(&out).message,
+        "Your SOL_USDC_PERP stop had already filled 5 before the change, so nothing more was placed"
+    );
 }
 
 #[test]
@@ -1716,10 +1837,10 @@ fn repair_never_retires_an_admitted_replacement_in_flight() -> Result<(), Box<dy
     Ok(())
 }
 
-/// New fills veto the immutable replacement before signing or transport.
+/// A stop that partly filled during its cancel is replaced for the rest (TEAL-1160).
 #[test]
-fn legacy_stop_amend_preserves_its_requested_quantity_after_cancel_fills()
--> Result<(), Box<dyn std::error::Error>> {
+fn a_stop_amend_leaves_out_what_filled_during_its_cancel() -> Result<(), Box<dyn std::error::Error>>
+{
     let mut e = resting_stop();
     amend_stop(&mut e, 125.);
     let cancel = requests(&mut e).pop().ok_or("cancel missing")?;
@@ -1732,7 +1853,7 @@ fn legacy_stop_amend_preserves_its_requested_quantity_after_cancel_fills()
     let replacement = requests(&mut e).pop().ok_or("legacy replacement missing")?;
     let row: serde_json::Value =
         serde_json::from_str(replacement.body.as_deref().ok_or("missing body")?)?;
-    assert_eq!(row["triggerQuantity"], "5.00");
+    assert_eq!(row["triggerQuantity"], "4.00");
     assert_eq!(row["triggerPrice"], "125.00");
     Ok(())
 }
