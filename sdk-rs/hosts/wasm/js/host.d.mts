@@ -33,6 +33,13 @@ export type HistoryDecodeDetail = {
   };
 };
 export function historyDecodeOf(value: unknown): HistoryDecodeDetail | undefined;
+/** Closed facts of the order a failed amend targeted (`engine/src/error.rs` `AmendTarget`). */
+export interface AmendTargetDetail {
+  orderType: 'market' | 'limit' | 'conditional' | 'stop_market' | 'take_profit_market' | 'trailing_stop_market';
+  reduceOnly: boolean;
+  market: 'perp' | 'builderPerp' | 'spot';
+}
+export function amendTargetOf(value: unknown): AmendTargetDetail | undefined;
 
 export interface BingxWriteShapeDetail {
   endpointFamily: 'order' | 'amend' | 'cancelReplace' | 'cancelAll';
@@ -62,7 +69,7 @@ export function bingxWriteShapeFromError(value: unknown): BingxWriteShapeDetail 
  * proof that nothing was sent: socket, legacy and ownerless sends carry no owner.
  */
 export interface CommandTimeoutEvidence {
-  /** The furthest stage the command's own managed requests reached. */
+  /** The furthest stage the command's own managed requests reached; `response` once an answer reached the engine. */
   stage: 'accepted' | 'sent' | 'response';
   /** A managed request the command owns was handed to the transport, even one whose dispatch threw. */
   ownedSent: boolean;
@@ -115,6 +122,8 @@ export interface HttpPacket {
   signal?: AbortSignal;
   /** Host-only observation; never serialized or used for admission authority. */
   onPreparationStage?(stage: HttpPreparationStage, route?: 'direct' | 'proxy' | 'tunnel'): void;
+  /** Diagnostic-only observation after invoking fetch; never grants admission. */
+  onHttpHandoff?(): void;
 }
 export type HttpPreparationStage = 'route_resolve' | 'proxy_token' | 'tunnel' | 'transport_prepare' | 'catalogue_wait' | 'budget_wait';
 
@@ -135,7 +144,11 @@ export interface BoundHttp {
   cancel?(): void;
 }
 
+/** Remaining lease lifetime on its monotonic clock, sampled immediately before native issuance. */
+export interface BackgroundReadSlot { remainingMs(): number; release(): Promise<void>; }
 export interface Transport {
+  /** Queue an unissued venue read; this grants no HTTP or mutation authority. */
+  backgroundReadAdmission?(url: string, weight: number, core: boolean, signal: AbortSignal): Promise<BackgroundReadSlot>;
   /** Default account HTTP adapter, resolved by the routing host. */
   httpMode?: 'direct' | 'how';
   /** Host-derived protocol options; apply after caller options when constructing the engine. */
@@ -181,6 +194,7 @@ export interface VenueErrorDetail {
   causeCode?: string;
   historyDecode?: HistoryDecodeDetail;
   bingxWriteShape?: BingxWriteShapeDetail;
+  amendTarget?: AmendTargetDetail;
   venueCode?: string;
   venueMessage?: string;
   retryAfterMs?: number;
@@ -199,6 +213,20 @@ export interface VenueErrorDetail {
 
 /** Validate and clone indexed write outcomes; malformed arrays return undefined. */
 export function writePlanElementsOf(value: unknown): VenueErrorDetail['elements'];
+
+/**
+ * A host-wide observer (`onEvent`, the `onLog` fallback or a socket-failure log,
+ * `onDeactivate`, `onStartupFailed`) threw. The batch still completed. Closed parts only:
+ * never the error's message or a payload. `frame` is its first real stack frame reduced
+ * to the function name and the location's origin and path, or `no frame`.
+ */
+export interface HostObserverDiagnostic {
+  readonly code: 'host.observer_failed';
+  readonly handler: 'onEvent' | 'onLog' | 'onDeactivate' | 'onStartupFailed';
+  readonly eventCode: string | null;
+  readonly errorName: string;
+  readonly frame: string;
+}
 
 export interface EngineHandlers {
   /** Called once after a WASM trap makes this host terminal and releases its I/O. */
@@ -226,6 +254,10 @@ export interface EngineHandlers {
   onEvent?(event: EngineEvent): void;
   /** A socket opened, received its first frame, or closed; never per frame. */
   onSocketChange?(): void;
+  /** The first host-wide observer failure, once per host. It is kept apart from the
+   * observers that may be broken: report it without them, and never as a user-facing
+   * error. Absent or throwing, it is an `onLog` warning; repeats reach only the console. */
+  onHostDiagnostic?(diagnostic: HostObserverDiagnostic): void;
   /** One Rust algo reply, as the worker posts it: `error`, `warning`, `log`,
    * `chaser:complete`, `twap:stateUpdate`, `exec-log`, `exec-result`, or `store`
    * (`{ activeChasers, activeTWAPs }` rows). */
@@ -301,6 +333,7 @@ export class ExchangeError extends Error {
   readonly causeCode?: string;
   readonly historyDecode?: HistoryDecodeDetail;
   readonly bingxWriteShape?: BingxWriteShapeDetail;
+  readonly amendTarget?: AmendTargetDetail;
   readonly venueCode?: string;
   readonly venueMessage?: string;
   readonly retryAfterMs?: number;
@@ -539,6 +572,8 @@ export interface EngineBridgeConstruction {
   apiKeyIndexRequired: boolean;
   isolatedBookSubscriptions: boolean;
   dispatchSigning:boolean;
+  /** `key` is a public address the engine reads, kept under dispatch signing; absent is false. */
+  publicKey?: boolean;
   /** Declared read-key policy; absent installs the read key as before. */
   readCredentials?: 'validateOnly' | 'publicRead';
   helpers?: EngineHelperCapabilities;
@@ -567,6 +602,7 @@ export interface WasmEngineLike {
   /** JSON of the venue's capability record. */
   capabilities(): string;
   syncHostTime?(now: number, utc: number): boolean;
+  backgroundReadAdmission?(token: number, expiresAt: number, now: number): string;
   start(now: number): string;
   command(json: string, now: number): string;
   /** `algos` builds: `now` is the engine clock, `wall` epoch ms. */
@@ -584,6 +620,12 @@ export interface WasmEngineLike {
   applyFrame?(frame: Uint8Array, snapshot: boolean, now: number): string;
   /** A `frameFed` engine's data-source clock minus the host's, in ms. */
   setSourceClockOffset?(offsetMs: number | undefined): void;
+  /** Venue state kept across an engine restart for one account scope. */
+  exportRestartState?(scope: string): Uint8Array | undefined;
+  /** Restore an earlier engine's export for the same scope; false applies nothing. */
+  restoreRestartState?(scope: string, record: Uint8Array): boolean;
+  /** `[step, minimum, contracts]` for each slice now, in order units; absent on older builds. */
+  sliceMinimum?(symbol: string, marketOrder: boolean, reduceOnly: boolean, slices: number): Float64Array | undefined;
   takeFrame(now: number, marketOnly: boolean): Uint8Array | undefined;
   snapshotFrame(now: number): Uint8Array;
   /** Full private sections and unflushed catalog; absence is unsupported. */
@@ -616,7 +658,7 @@ export interface WasmEngineLike {
   httpCommandOwner?(request: number): number | undefined;
   httpPreparationPending?(preparation: string): boolean;
   httpPrepared?(preparation: string, resource: string, expiresAt: number | undefined, now: number): string;
-  httpPreparationFailed?(preparation: string, code: 'unsupported' | 'timedOut' | 'infoAdmissionTimedOut' | 'stale' | 'invalid' | 'network', now: number): string;
+  httpPreparationFailed?(preparation: string, code: 'unsupported' | 'timedOut' | 'infoAdmissionTimedOut' | 'stale' | 'invalid' | 'network', now: number, detail?: string): string;
   /** Scalar status only: never drain work before the synchronous handoff. */
   httpClaim?(permit: string, now: number): string;
   httpGroupPending?(permit: string): boolean;
@@ -664,6 +706,16 @@ export class EngineHost {
   /** A `frameFed` engine's data-source clock minus this host's, in ms. */
   syncHostTime(utc: number, observedNow?: number): void;
   setSourceClockOffset(offsetMs: number | undefined): void;
+  /** Venue state to keep for `scope` (the account) across an engine restart. */
+  exportRestartState(scope: string): Uint8Array | undefined;
+  /** Restore an earlier engine's export for the same scope; false applies nothing. */
+  restoreRestartState(scope: string, record: ArrayBuffer | Uint8Array): boolean;
+  /** The step and smallest order the venue takes now, as a TWAP start is gated on them, and
+   * whether they count contracts (`Market.contractSize` coin each) rather than coin. */
+  sliceMinimum(
+    symbol: string,
+    order?: { market?: boolean; reduceOnly?: boolean; slices?: number },
+  ): { step: number; minimum: number; contracts: boolean } | undefined;
   snapshot(): ArrayBuffer;
   accountSnapshot(): ArrayBuffer;
   socketHealth(): Record<EngineSocketChannel, EngineSocketStats>;

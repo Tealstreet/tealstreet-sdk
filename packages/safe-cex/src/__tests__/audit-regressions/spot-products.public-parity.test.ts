@@ -17,6 +17,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 const market = (changes: Partial<Market> = {}): Market => ({
+  reduceOnlyMarket: false,
   id: 'BTC/USD',
   symbol: 'XBT/USD',
   base: 'BTC',

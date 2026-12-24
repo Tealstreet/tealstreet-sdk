@@ -89,6 +89,8 @@ fn market(symbol: &str) -> Market {
         is_spot: None,
         is_perpetual: Some(symbol == PERP),
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
         taker_fee: None,
         maker_fee: None,
     }
@@ -141,6 +143,7 @@ fn order(symbol: &str) -> PlaceOrderOpts {
         bybit_bbo: None,
         bybit_slippage_tolerance_ticks: None,
         implied_volatility: None,
+        attached_stop_scope: None,
     }
 }
 

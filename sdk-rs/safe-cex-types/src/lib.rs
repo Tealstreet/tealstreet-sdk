@@ -26,9 +26,10 @@ pub use history::{
 
 pub mod order;
 pub use order::{
-    Order, OrderExtra, OrderRejectReason, OrderSide, OrderStatus, OrderStopTriggerType,
-    OrderTimeInForce, OrderType, PlaceOrderOpts, UpdateOrderOpts, UpdateOrderOptsUpdate,
-    UpdateOrderOptsUpdateVariant0, UpdateOrderOptsUpdateVariant1,
+    AttachedStopScope, Order, OrderExtra, OrderRejectReason, OrderSide, OrderStatus,
+    OrderStopScope, OrderStopTriggerType, OrderTimeInForce, OrderType, PlaceOrderOpts,
+    UpdateOrderOpts, UpdateOrderOptsUpdate, UpdateOrderOptsUpdateVariant0,
+    UpdateOrderOptsUpdateVariant1,
 };
 
 pub mod market_data;
@@ -768,6 +769,8 @@ pub enum ExchangeName {
     Bybitspot,
     #[serde(rename = "hyrotrader")]
     Hyrotrader,
+    #[serde(rename = "paper")]
+    Paper,
     #[serde(rename = "coinbase")]
     Coinbase,
     #[serde(rename = "coinbasespot")]
@@ -1376,7 +1379,6 @@ pub use store_model::{
 
 pub mod extra_model;
 pub mod model_utils;
-pub mod symbol_converter;
 pub use extra_model::{
     PublicDataSource, PublicDataStore, READ_ONLY_ORDER_STATUSES, TIMEFRAME_TO_SECONDS, Writable,
     WritableStoreData,
@@ -1874,6 +1876,14 @@ mod strict_codecs {
         is_read_only: Option<bool>,
         #[serde(
             default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        isolated_only: Option<bool>,
+        #[serde(default)]
+        reduce_only_market: bool,
+        #[serde(
+            default,
             deserialize_with = "crate::retained_json::deserialize_present_retained_info",
             skip_serializing_if = "Option::is_none"
         )]
@@ -2355,6 +2365,8 @@ mod strict_codecs {
         Bybitspot,
         #[serde(rename = "hyrotrader")]
         Hyrotrader,
+        #[serde(rename = "paper")]
+        Paper,
         #[serde(rename = "coinbase")]
         Coinbase,
         #[serde(rename = "coinbasespot")]
@@ -3334,6 +3346,11 @@ mod strict_codecs {
                         .unwrap()
                         .to_owned(),
                     serde_json::to_value(ExchangeName::Hyrotrader)
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                    serde_json::to_value(ExchangeName::Paper)
                         .unwrap()
                         .as_str()
                         .unwrap()

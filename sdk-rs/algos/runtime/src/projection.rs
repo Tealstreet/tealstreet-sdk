@@ -16,15 +16,22 @@ use crate::{AlgoStore, Change};
 /// One read of the engine store, taken between engine turns.
 pub struct Snapshot {
     pub orders: Vec<Order>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub filled_stop_groups:
+        Option<std::sync::Arc<std::collections::VecDeque<safe_cex_engine::model::FilledStopGroup>>>,
     pub positions: Vec<Position>,
     pub tickers: Vec<Ticker>,
     pub markets: Vec<Market>,
     pub balance: Balance,
     pub loaded: Loaded,
+    pub account_orders_read_at: Option<f64>,
     pub classifications: Option<Vec<InstrumentClassification>>,
     pub coins: Option<Vec<CoinBalance>>,
     /// The venue's minimum per market, as the engine refuses commands below it.
     pub order_minimums: Vec<OrderMinimums>,
+    /// The option markets' symbols, read from the engine's derivative products.
+    #[cfg(feature = "product-semantics")]
+    pub option_symbols: Vec<String>,
 }
 
 /// `minimum` is the venue's `order_minimum`, which can read venue state the
@@ -36,17 +43,38 @@ pub fn project(
     Snapshot {
         order_minimums: OrderMinimums::of_store(store, minimum),
         orders: store.orders().to_vec(),
+        #[cfg(not(target_arch = "wasm32"))]
+        filled_stop_groups: store.filled_stop_groups(),
         positions: store.public_positions(),
         tickers: store.tickers().to_vec(),
         markets: store.markets().to_vec(),
         balance: store.balance().clone(),
         loaded: store.loaded(),
+        account_orders_read_at: store.account_read_cover(),
         #[cfg(feature = "product-semantics")]
         classifications: store.instrument_classifications().map(<[_]>::to_vec),
         #[cfg(not(feature = "product-semantics"))]
         classifications: None,
         coins: store.coin_balances().map(<[_]>::to_vec),
+        #[cfg(feature = "product-semantics")]
+        option_symbols: option_symbols(store),
     }
+}
+
+/// One pass over the products, not `is_option_market` per market: an option
+/// venue lists thousands of markets and this runs on every engine read.
+#[cfg(feature = "product-semantics")]
+fn option_symbols(store: &safe_cex_engine::Store) -> Vec<String> {
+    use safe_cex_engine::model::ProductKind;
+    let markets = store.markets();
+    store
+        .derivative_products()
+        .unwrap_or_default()
+        .iter()
+        .filter(|product| matches!(product.kind, ProductKind::Call | ProductKind::Put))
+        .filter_map(|product| markets.get(product.market as usize))
+        .map(|market| market.symbol.clone())
+        .collect()
 }
 
 /// Applies one engine read to the algo store; returns what changed.
@@ -59,6 +87,7 @@ pub fn apply(
     rejoined: bool,
 ) -> Change {
     let orders = store.orders != snapshot.orders;
+    let orders_read = store.account_orders_read_at != snapshot.account_orders_read_at;
     let positions = store.positions != snapshot.positions;
     let tickers: HashMap<String, Ticker> = snapshot
         .tickers
@@ -73,6 +102,11 @@ pub fn apply(
         store.update_ids.positions += 1;
     }
     store.orders = snapshot.orders;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        store.filled_stop_groups = snapshot.filled_stop_groups;
+    }
+    store.account_orders_read_at = snapshot.account_orders_read_at;
     store.positions = snapshot.positions;
     store.tickers = tickers;
     store.instrument_classifications = snapshot.classifications.map(|labels| {
@@ -90,6 +124,10 @@ pub fn apply(
         .map(|market| (market.symbol.clone(), market))
         .collect();
     store.coins = snapshot.coins;
+    #[cfg(feature = "product-semantics")]
+    {
+        store.option_symbols = snapshot.option_symbols.into_iter().collect();
+    }
     store.order_minimums = snapshot
         .order_minimums
         .into_iter()
@@ -104,6 +142,7 @@ pub fn apply(
     store.private_socket = Default::default();
     Change {
         orders: orders || rejoined,
+        orders_read,
         positions: positions || rejoined,
         tickers: tickers_changed,
         fills,
@@ -143,6 +182,8 @@ mod tests {
             is_spot: None,
             is_perpetual: Some(true),
             is_read_only: None,
+            isolated_only: None,
+            reduce_only_market: false,
             taker_fee: None,
             maker_fee: None,
         }
@@ -151,6 +192,8 @@ mod tests {
     fn snapshot(classified: bool, balance_loaded: bool) -> Snapshot {
         Snapshot {
             orders: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            filled_stop_groups: Default::default(),
             positions: Vec::new(),
             tickers: Vec::new(),
             markets: vec![market("BTCUSDT"), market("ETHUSDT")],
@@ -162,9 +205,17 @@ mod tests {
                 tickers: true,
                 positions: true,
                 positions_complete: true,
+                orders_stale: false,
             },
             coins: None,
             order_minimums: Vec::new(),
+            account_orders_read_at: None,
+            #[cfg(feature = "product-semantics")]
+            option_symbols: if classified {
+                vec!["ETHUSDT".into()]
+            } else {
+                Vec::new()
+            },
             classifications: classified.then(|| {
                 vec![InstrumentClassification {
                     market: 1,
@@ -197,6 +248,8 @@ mod tests {
             "unknown, never claimed healthy"
         );
         assert_eq!(store.markets.len(), 2);
+        #[cfg(feature = "product-semantics")]
+        assert!(store.is_option("ETHUSDT") && !store.is_option("BTCUSDT"));
     }
 
     #[test]
@@ -219,6 +272,40 @@ mod tests {
         );
         assert!(!change.orders && !change.positions && !change.tickers);
         assert_eq!(store.update_ids.orders, 0);
+    }
+
+    #[test]
+    fn a_complete_order_relist_notifies_algos_even_when_empty_rows_are_unchanged() {
+        use safe_cex_engine::order_read_cover::{OrderReadMark, OrderReadScope};
+
+        let mut engine = safe_cex_engine::Store::default();
+        let mut store = AlgoStore::default();
+        let scope = OrderReadScope::Account {
+            key: "orders",
+            account: &["orders"],
+        };
+        let minimum = |market: &Market, _| OrderMinimum::of_market(market);
+        let unmapped = [String::new()];
+        for (sent, unproven, expected, advanced) in [
+            (1., unmapped.as_slice(), None, false),
+            (2., &[], Some(2.), true),
+            (3., unmapped.as_slice(), Some(2.), false),
+            (4., &[], Some(4.), true),
+        ] {
+            let mark = OrderReadMark {
+                sent,
+                seq: engine.order_read_sequence(),
+                epoch: 0,
+            };
+            assert_eq!(
+                engine.commit_orders_read(mark, scope, |_| true, Vec::new(), unproven),
+                Some(Vec::new())
+            );
+            let change = apply(&mut store, project(&engine, &minimum), Vec::new(), false);
+            assert_eq!(store.account_orders_read_at, expected);
+            assert_eq!(change.orders_read, advanced);
+            assert!(!change.orders);
+        }
     }
 }
 
@@ -252,6 +339,8 @@ mod review_b {
             is_spot: Some(false),
             is_perpetual: Some(true),
             is_read_only: None,
+            isolated_only: None,
+            reduce_only_market: false,
             taker_fee: None,
             maker_fee: None,
         }]);
@@ -281,6 +370,48 @@ mod review_b {
             "an unchanged read woke every algo subscriber"
         );
         assert_eq!(store.update_ids.positions, 1);
+    }
+
+    #[cfg(feature = "product-semantics")]
+    #[test]
+    fn calls_and_puts_reach_the_algo_store_as_options_and_futures_do_not() {
+        use safe_cex_engine::model::{DerivativeProduct, ProductKind};
+        let mut engine = safe_cex_engine::Store::default();
+        engine.set_markets(
+            [
+                "BTCUSDT",
+                "BTC-27DEC26-100000-C",
+                "BTC-27DEC26-90000-P",
+                "BTC-27DEC26",
+            ]
+            .map(super::tests::market)
+            .to_vec(),
+        );
+        let product = |market, kind| DerivativeProduct {
+            market,
+            kind,
+            underlying: "BTC".into(),
+            expiry: None,
+            strike: None,
+            settlement_asset: None,
+            premium_asset: None,
+            style: None,
+            settlement: None,
+            chain: None,
+            index: None,
+            settlement_price: None,
+        };
+        engine.set_derivative_products(vec![
+            product(1, ProductKind::Call),
+            product(2, ProductKind::Put),
+            product(3, ProductKind::Future),
+        ]);
+        let mut store = AlgoStore::default();
+        let raw = |market: &Market, _| OrderMinimum::of_market(market);
+        apply(&mut store, project(&engine, &raw), Vec::new(), false);
+        assert!(store.is_option("BTC-27DEC26-100000-C"));
+        assert!(store.is_option("BTC-27DEC26-90000-P"));
+        assert!(!store.is_option("BTC-27DEC26") && !store.is_option("BTCUSDT"));
     }
 
     #[test]

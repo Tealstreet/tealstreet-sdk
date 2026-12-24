@@ -83,6 +83,9 @@ pub struct Options {
     pub builder_address: Option<String>,
     pub builder_fee_rate_maker: Option<String>,
     pub builder_fee_rate_taker: Option<String>,
+    /// Builder-fee exempt: V3 orders carry no `builder`/`feeRate`.
+    /// Set only by the registry from `EngineOptions::builder_fee_exempt`.
+    pub skip_builder_fee: bool,
 }
 safe_cex_crypto::redacted_debug!(Options);
 
@@ -248,6 +251,10 @@ fn nonempty(value: Option<&str>) -> Option<&str> {
 }
 
 impl AsterDex {
+    /// Whether the registry built this account builder-fee exempt (`builderFeeExempt`).
+    pub fn skip_builder_fee(&self) -> bool {
+        self.options.skip_builder_fee
+    }
     /// Signing slots with today's filters: an incomplete identity cannot
     /// sign, and a read key keeps signing reads for public-data-only accounts.
     fn slots(
@@ -953,6 +960,8 @@ fn market_from_wire(row: SymbolInfo<'_>) -> (Market, MarketRule) {
         is_spot: None,
         is_perpetual: None,
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: true,
         taker_fee: None,
         maker_fee: None,
     };
@@ -960,6 +969,26 @@ fn market_from_wire(row: SymbolInfo<'_>) -> (Market, MarketRule) {
 }
 
 impl Venue for AsterDex {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
+    /// The market's MIN_NOTIONAL filter.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum {
+            value: self
+                .market_rules
+                .get(&market.symbol)
+                .map_or(0.0, |rule| rule.min_notional),
+            ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        }
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some("AsterDEX")
     }
@@ -993,15 +1022,17 @@ impl Venue for AsterDex {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
-        true
-    }
 
     /// The engine asks at each uncertain seal and re-asks with backoff while
     /// fenced; a call starts one read or joins the owed requery, and the clean
     /// accepted read reports through `orders_reconciled`.
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
         self.reconcile_orders(cx);
+    }
+
+    // Every accepted open-orders read commits its cover (`ORDERS_READ`).
+    fn refreshes_orders(&self) -> bool {
+        true
     }
 
     type Pending = Pending;
@@ -1018,6 +1049,7 @@ impl Venue for AsterDex {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             stp_controls: self.version == Version::V3,
             isolated_book_subscriptions: true,
             cancel_all: safe_cex_engine::CancelAll::EachPlacedSymbol,
@@ -1026,6 +1058,7 @@ impl Venue for AsterDex {
             cancel_with_symbols: true,
             order_book_query: true,
             fresh_positions: true,
+            order_read_covers: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

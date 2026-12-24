@@ -195,6 +195,7 @@ describe('order tools', () => {
   it('rounds the price to the tick with fresh positions and orders before placing', async () => {
     const placeOrder = vi.fn(async () => ['id']);
     const market = {
+      reduceOnlyMarket: false,
       symbol: 'BTCUSDT',
       base: 'BTC',
       quote: 'USDT',

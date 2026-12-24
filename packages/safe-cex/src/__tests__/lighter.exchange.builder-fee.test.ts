@@ -68,6 +68,7 @@ describe('LighterExchange builder fee order wiring', () => {
         {
           markets: [
             {
+              reduceOnlyMarket: true,
               id: '1',
               symbol: 'BTC/USDT',
               base: 'BTC',

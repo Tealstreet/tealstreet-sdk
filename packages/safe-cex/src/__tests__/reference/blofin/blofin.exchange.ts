@@ -367,6 +367,7 @@ export class BlofinExchange extends BaseExchange {
         const lotSize = m.lotSize ? parseFloat(m.lotSize) : parseFloat(m.minSize);
 
         return {
+          reduceOnlyMarket: true,
           id: m.instId,
           symbol: m.instId.replace(/-SWAP$/, '').replace(/-/g, ''),
           base: m.baseCurrency,

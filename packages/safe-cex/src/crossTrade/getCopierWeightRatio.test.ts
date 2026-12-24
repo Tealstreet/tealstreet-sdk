@@ -38,6 +38,7 @@ const createMockBalance = (total: number): Balance => ({
 // Helper to create mock market
 const createMockMarket = (overrides: Partial<Market> = {}): Market =>
   ({
+    reduceOnlyMarket: false,
     id: 'BTCUSDT',
     symbol: 'BTCUSDT',
     base: 'BTC',

@@ -28,7 +28,14 @@ import type {
   UpdateOrderPatch,
 } from '../api/CoreApi.types';
 import type { CoreAdapter } from './AdapterContext';
-import type { HostBindings, HostExchange, HostWriteEvent } from './HostBindings';
+import type {
+  HostBindings,
+  HostExchange,
+  HostOpeningAdmission,
+  HostOpeningOrderPolicy,
+  HostWriteEvent,
+} from './HostBindings';
+import { dispatchAcknowledgedOrders } from './dispatchAcknowledgedOrders';
 import { ownerChangedBeforeSend, ScriptOwnerChangedError } from './ScriptOwnerChangedError';
 
 import { OrderStatus } from '@tealstreet/safe-cex/src/types';
@@ -43,6 +50,7 @@ import {
   roundOrderSizeToNearest,
 } from '../order/orderPricing';
 import { nativePositionSize } from '../order/positionSizing';
+import { attachedStopLegOf } from '../order/attachedLegs';
 import { ScriptValidationError } from '../order/ScriptValidationError';
 import { bySymbol } from './HostBindings';
 import { ScriptBatchOrderError } from './ScriptBatchOrderError';
@@ -148,6 +156,81 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
     });
   };
 
+  const admitOpening = (account: string, orders: readonly PlaceOrderOpts[]): HostOpeningAdmission | undefined => {
+    const admitted = host.admitOpeningOrders?.(account, orders);
+    if (admitted && admitted.orders.length !== orders.length)
+      throw new Error(`enforced risk admission returned ${admitted.orders.length} orders for ${orders.length}`);
+    return admitted;
+  };
+
+  const acknowledged = (
+    orders: readonly PlaceOrderOpts[],
+    account: string,
+    exchange: HostExchange,
+    dispatch: (order: PlaceOrderOpts) => Promise<readonly string[]>,
+    policy?: HostOpeningOrderPolicy,
+    batchAdmission?: HostOpeningAdmission,
+  ) =>
+    dispatchAcknowledgedOrders({
+      orders,
+      policy: policy ?? {
+        reduceOnlyMarket: (symbol) =>
+          !requireMarket(symbol, account).isSpot && exchange.capabilities?.enforcesReduceOnly === true,
+        admit: () => {
+          throw new Error('Opening acknowledgement is unavailable');
+        },
+      },
+      ...(batchAdmission ? { batchAdmission } : {}),
+      market: (symbol) => requireMarket(symbol, account),
+      positions: (symbol) =>
+        (host.getStore(account)?.positions ?? exchange.store?.positions ?? EMPTY).filter(
+          (position) => position.symbol === symbol,
+        ),
+      prepare: (order) =>
+        clampReduceOnly(toSafeCexPlaceOrder(order, account), account, requireMarket(order.symbol, account)),
+      dispatch,
+      assertCurrent: () => {
+        if (requireExchange(account) !== exchange) throw new Error('Account changed before send');
+      },
+    });
+
+  const readAdmission = (account: string, orders: readonly PlaceOrderOpts[]) => {
+    try {
+      return { admitted: admitOpening(account, orders) };
+    } catch (error) {
+      return { refusal: { error } };
+    }
+  };
+
+  const refusalPolicy = (error: unknown, exchange: HostExchange, account: string): HostOpeningOrderPolicy => ({
+    reduceOnlyMarket: (symbol) =>
+      !requireMarket(symbol, account).isSpot && exchange.capabilities?.enforcesReduceOnly === true,
+    admit: () => {
+      throw error;
+    },
+  });
+
+  /** Settles an admission's reservation with the send's own outcome, success or failure. */
+  const settled = async <T extends readonly string[] | undefined>(
+    send: () => Promise<T>,
+    settle: ((outcome: { ids?: readonly string[]; error?: unknown }) => void) | undefined,
+  ): Promise<T> => {
+    let ids: T;
+    try {
+      ids = await send();
+    } catch (error) {
+      settle?.({ error });
+      throw error;
+    }
+    // outside the try: a settle that throws must not settle again or report the sent order as failed
+    settle?.({ ids: ids ?? [] });
+    return ids;
+  };
+
+  /** The write log names what was sent, not what was asked for. */
+  const sizedSummary = (summary: string, admitted: HostOpeningAdmission | undefined): string =>
+    admitted?.sizing?.length ? `${summary} (${admitted.sizing.map((sizing) => sizing.reason).join(' ')})` : summary;
+
   /** Every write calls this first. A host that declines writes declines ALL
    *  of them, including any added later — which is the failure mode nine
    *  hand-written throws have. */
@@ -204,6 +287,50 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       throw new Error('Position notional is unknown; combined exposure is unavailable');
     }
     return { totalEquity, totalAvailable, totalUsed, totalUpnl, longExposure, shortExposure, currency: 'USD' };
+  };
+
+  const amendOrder = async (orderId: string, patch: UpdateOrderPatch, account: string): Promise<void> => {
+    guardWrites();
+    const exchange = requireExchange(account);
+    const updateOrder = requireMethod(exchange, 'updateOrder', account);
+    const summary = `updateOrder ${orderId}`;
+    try {
+      const order = (host.getStore(account)?.orders ?? []).find((candidate) => candidate.id === orderId);
+      if (!order) throw new Error(`updateOrder: no order with id '${orderId}' on account '${account}'`);
+      const market = requireMarket(order.symbol, account);
+      // Amends round to NEAREST for both fields, never the placement rule:
+      // truncating a resting order's size is a change nobody asked for.
+      const update = patch.update;
+      const rounded: { price?: number; amount?: number } = { ...update };
+      // A key present and `undefined` is not the same as an absent key: the
+      // venue-side `updateOrder` decides "price or amount?" with
+      // `Object.hasOwn`, so an explicit `undefined` would read as sent.
+      if ('price' in update && update.price === undefined) delete rounded.price;
+      if ('amount' in update && update.amount === undefined) delete rounded.amount;
+      if ('price' in update && update.price !== undefined) {
+        const price = roundOrderPrice(update.price, market);
+        if (!Number.isFinite(price) || price <= 0) {
+          throw new ScriptValidationError(`updateOrder: invalid price for '${order.symbol}': ${update.price}`);
+        }
+        assertMinimumPrice(price, market);
+        rounded.price = price;
+      }
+      if ('amount' in update && update.amount !== undefined) {
+        assertCloseLikeOrderAmount(update.amount, order, market, exchange.name);
+        const amount = roundOrderSizeToNearest(update.amount, market, exchange.name);
+        if (!Number.isFinite(amount) || amount < 0) {
+          throw new ScriptValidationError(`updateOrder: invalid amount for '${order.symbol}': ${update.amount}`);
+        }
+        rounded.amount = amount;
+      }
+      const options = { ...patch, update: rounded, order } as UpdateOrderOpts;
+      if (host.submitOrderAmend) await host.submitOrderAmend(account, options);
+      else await updateOrder(options);
+      observe('updateOrder', account, summary, true);
+    } catch (error) {
+      observe('updateOrder', account, summary, false, { error: messageOf(error) });
+      throw error;
+    }
   };
 
   return {
@@ -313,11 +440,55 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       const placeOrder = requireMethod(exchange, 'placeOrder', account);
       const summary = `placeOrder ${opts.symbol} ${opts.side} ${opts.amount}`;
       try {
+        const policy = host.openingOrderPolicy?.(account);
+        if (policy) {
+          const { result, failure } = await acknowledged([opts], account, exchange, placeOrder, policy);
+          const parts = result.results[0].parts;
+          if (failure && parts.length === 1 && parts[0].outcome !== 'accepted') throw failure.error;
+          observe(
+            'placeOrder',
+            account,
+            summary,
+            parts.every((part) => part.outcome === 'accepted'),
+            {
+              orderIds: result.orderIds,
+              ...(failure ? { error: messageOf(failure.error) } : {}),
+            },
+          );
+          return { orderIds: result.orderIds, parts, ...(result.sizing?.[0] ? { sizing: result.sizing[0] } : {}) };
+        }
         const order = toSafeCexPlaceOrder(opts, account);
-        const ids = await placeOrder(clampReduceOnly(order, account, requireMarket(opts.symbol, account)));
+        const clamped = clampReduceOnly(order, account, requireMarket(opts.symbol, account));
+        const { admitted, refusal } = readAdmission(account, [clamped]);
+        if (admitted?.beforeSend || refusal) {
+          const { result, failure } = await acknowledged(
+            [clamped],
+            account,
+            exchange,
+            placeOrder,
+            refusal ? refusalPolicy(refusal.error, exchange, account) : undefined,
+            admitted,
+          );
+          const parts = result.results[0].parts;
+          if (failure && parts.length === 1 && parts[0].outcome !== 'accepted') throw failure.error;
+          observe(
+            'placeOrder',
+            account,
+            summary,
+            parts.every((part) => part.outcome === 'accepted'),
+            {
+              orderIds: result.orderIds,
+              ...(failure ? { error: messageOf(failure.error) } : {}),
+            },
+          );
+          return { orderIds: result.orderIds, parts, ...(result.sizing?.[0] ? { sizing: result.sizing[0] } : {}) };
+        }
+        const settle = admitted?.reserve();
+        const ids = await settled(() => placeOrder(admitted?.orders[0] ?? clamped), settle);
         const orderIds = Object.freeze((ids ?? []).slice());
-        observe('placeOrder', account, summary, true, { orderIds });
-        return { orderIds };
+        observe('placeOrder', account, sizedSummary(summary, admitted), true, { orderIds });
+        const sizing = admitted?.sizing?.[0];
+        return { orderIds, ...(sizing ? { sizing } : {}) };
       } catch (error) {
         observe('placeOrder', account, summary, false, { error: messageOf(error) });
         throw error;
@@ -329,6 +500,27 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       const placeOrders = requireMethod(exchange, 'placeOrders', account);
       const summary = `placeOrders ${orders.length}x ${orders[0]?.symbol ?? ''}`.trim();
       try {
+        const policy = host.openingOrderPolicy?.(account);
+        if (policy) {
+          const { result, failure } = await acknowledged(
+            orders,
+            account,
+            exchange,
+            (order) => placeOrders([order]),
+            policy,
+          );
+          observe(
+            'placeOrders',
+            account,
+            summary,
+            result.results.every((row) => row.parts.every((part) => part.outcome === 'accepted')),
+            {
+              orderIds: result.orderIds,
+              ...(failure ? { error: messageOf(failure.error) } : {}),
+            },
+          );
+          return result;
+        }
         const cache = new Map<string, Market>();
         const payload = orders.map((order) =>
           clampReduceOnly(
@@ -337,10 +529,35 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
             requireMarket(order.symbol, account, cache),
           ),
         );
-        const ids = await placeOrders(payload);
+        const { admitted, refusal } = readAdmission(account, payload);
+        if (admitted?.beforeSend || refusal) {
+          const { result, failure } = await acknowledged(
+            payload,
+            account,
+            exchange,
+            (order) => placeOrders([order]),
+            refusal ? refusalPolicy(refusal.error, exchange, account) : undefined,
+            admitted,
+          );
+          if (refusal && !result.results.some((row) => row.parts.some((part) => part.kind === 'closing')))
+            throw refusal.error;
+          observe(
+            'placeOrders',
+            account,
+            summary,
+            result.results.every((row) => row.parts.every((part) => part.outcome === 'accepted')),
+            {
+              orderIds: result.orderIds,
+              ...(failure ? { error: messageOf(failure.error) } : {}),
+            },
+          );
+          return result;
+        }
+        const settle = admitted?.reserve();
+        const ids = await settled(() => placeOrders(admitted ? [...admitted.orders] : payload), settle);
         const orderIds = Object.freeze((ids ?? []).slice());
-        observe('placeOrders', account, summary, true, { orderIds });
-        return { orderIds };
+        observe('placeOrders', account, sizedSummary(summary, admitted), true, { orderIds });
+        return { orderIds, ...(admitted?.sizing?.length ? { sizing: admitted.sizing } : {}) };
       } catch (error) {
         const partial = ScriptBatchOrderError.from(error);
         observe('placeOrders', account, summary, false, {
@@ -405,48 +622,24 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         throw error;
       }
     },
-    updateOrder: async (orderId, patch: UpdateOrderPatch, account) => {
+    updateOrder: (orderId, patch: UpdateOrderPatch, account) => amendOrder(orderId, patch, account),
+    amendEntryStop: async (entryOrderId, stopPrice, account) => {
       guardWrites();
-      const exchange = requireExchange(account);
-      const updateOrder = requireMethod(exchange, 'updateOrder', account);
-      const summary = `updateOrder ${orderId}`;
-      try {
-        const order = (host.getStore(account)?.orders ?? []).find((candidate) => candidate.id === orderId);
-        if (!order) throw new Error(`updateOrder: no order with id '${orderId}' on account '${account}'`);
-        const market = requireMarket(order.symbol, account);
-        // Amends round to NEAREST for both fields, never the placement rule:
-        // truncating a resting order's size is a change nobody asked for.
-        const update = patch.update;
-        const rounded: { price?: number; amount?: number } = { ...update };
-        // A key present and `undefined` is not the same as an absent key: the
-        // venue-side `updateOrder` decides "price or amount?" with
-        // `Object.hasOwn`, so an explicit `undefined` would read as sent.
-        if ('price' in update && update.price === undefined) delete rounded.price;
-        if ('amount' in update && update.amount === undefined) delete rounded.amount;
-        if ('price' in update && update.price !== undefined) {
-          const price = roundOrderPrice(update.price, market);
-          if (!Number.isFinite(price) || price <= 0) {
-            throw new ScriptValidationError(`updateOrder: invalid price for '${order.symbol}': ${update.price}`);
-          }
-          assertMinimumPrice(price, market);
-          rounded.price = price;
-        }
-        if ('amount' in update && update.amount !== undefined) {
-          assertCloseLikeOrderAmount(update.amount, order, market, exchange.name);
-          const amount = roundOrderSizeToNearest(update.amount, market, exchange.name);
-          if (!Number.isFinite(amount) || amount < 0) {
-            throw new ScriptValidationError(`updateOrder: invalid amount for '${order.symbol}': ${update.amount}`);
-          }
-          rounded.amount = amount;
-        }
-        const options = { ...patch, update: rounded, order } as UpdateOrderOpts;
-        if (host.submitOrderAmend) await host.submitOrderAmend(account, options);
-        else await updateOrder(options);
-        observe('updateOrder', account, summary, true);
-      } catch (error) {
-        observe('updateOrder', account, summary, false, { error: messageOf(error) });
+      const summary = `amendEntryStop ${entryOrderId}`;
+      const orders = host.getStore(account)?.orders ?? [];
+      const entry = orders.find((candidate) => candidate.id === entryOrderId);
+      // the attached stop is an order row of its own; moving it is an amend of that row (TEAL-541)
+      const leg = entry && attachedStopLegOf(entry, orders);
+      if (!leg) {
+        const error = new ScriptValidationError(
+          entry
+            ? `amendEntryStop: order '${entryOrderId}' has no attached stop loss; adding one is not supported`
+            : `amendEntryStop: no order with id '${entryOrderId}' on account '${account}'`,
+        );
+        observe('amendEntryStop', account, summary, false, { error: error.message });
         throw error;
       }
+      await amendOrder(leg.id, { update: { price: stopPrice } }, account);
     },
     closePosition: async (opts: Omit<ClosePositionOpts, 'account'>, account) => {
       const intent = capturePlacementIntent();

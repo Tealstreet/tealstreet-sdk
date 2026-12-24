@@ -732,7 +732,7 @@ impl Cascade {
                 // Unconfirmed, so it keeps NX's persistent wording.
                 FillEvidence::Doubt(doubt) => format!(
                     "{} {}. Its {} {stay} open",
-                    bracket_link::UNCONFIRMED_ORDER,
+                    safe_cex_engine::error::UNCONFIRMED_ORDER,
                     may_have(doubt),
                     names(kept)
                 ),
@@ -756,7 +756,7 @@ impl Cascade {
             entry: self.entry.clone(),
             text: format!(
                 "{} {filled}{kept}, but its {} {were} already cancelled, so that position may be unprotected. Place {them} again if you still want {them}",
-                bracket_link::UNCONFIRMED_ORDER,
+                safe_cex_engine::error::UNCONFIRMED_ORDER,
                 names(self.cut.clone())
             ),
         }
@@ -1017,7 +1017,7 @@ enum CancelProof {
 
 #[derive(Default)]
 pub struct TradingState {
-    /// MIN_NOTIONAL by symbol. Market limits carry no value minimum.
+    /// MIN_NOTIONAL (Spot: NOTIONAL) by symbol. Market limits carry no value minimum.
     pub(crate) min_notional: HashMap<String, f64>,
     /// Futures LOT_SIZE minQty by symbol: market limits merge it with MARKET_LOT_SIZE,
     /// which binds market orders only.
@@ -2278,6 +2278,13 @@ impl BinanceFutures {
             Call::Modify { target, .. } => Some(target.symbol.clone()),
             _ => None,
         };
+        // Options have no order stream: a list read out while an order was placed may lack it.
+        if self.is_options()
+            && matches!(call, Call::PlaceOne { .. })
+            && (unproven || !matches!(outcome, Err((code, _)) if code != 0))
+        {
+            self.fence_order_snapshots(cx);
+        }
         let error = match (call, outcome) {
             (Call::PlaceOne { .. }, Ok(body)) if self.is_options() => {
                 if let Some(id) = crate::options::placed_id(body) {
@@ -2570,10 +2577,9 @@ impl BinanceFutures {
                 },
                 Err((POST_ONLY_REJECTED, _)),
             ) if !unproven => {
-                ended = Some(VenueError {
-                    presents: true,
-                    ..VenueError::new(post_only_cancelled_text(&target.symbol))
-                });
+                ended = Some(
+                    post_only_cancelled(&target.symbol).venue_code(POST_ONLY_REJECTED.to_string()),
+                );
                 self.schedule_orders_refresh(cx);
                 None
             }
@@ -4374,14 +4380,16 @@ impl BinanceFutures {
             self.apply_cancel_ack(cx, target, &ack);
             self.fence_order_snapshots(cx);
             // The book moved after the quote read: Binance cancels a GTX order that would execute.
-            let message = if post_only && ack.status == "CANCELED" {
-                post_only_cancelled_text(&target.symbol)
-            } else {
-                format!("Your {} order {ended} instead of moving", target.symbol)
-            };
+            // A 200 answer carries no Binance code.
+            if post_only && ack.status == "CANCELED" {
+                return Some(Err(post_only_cancelled(&target.symbol)));
+            }
             return Some(Err(VenueError {
                 presents: true,
-                ..VenueError::new(message)
+                ..VenueError::new(format!(
+                    "Your {} order {ended} instead of moving",
+                    target.symbol
+                ))
             }));
         }
         let price = price?;
@@ -5347,6 +5355,7 @@ impl BinanceFutures {
             implied_volatility: None,
             close: Some(order.close.unwrap_or(false)),
             stp_mode: None,
+            attached_stop_scope: None,
         };
         // A replacement below the value minimum would be refused after the old order is gone.
         let left = (replacement.amount - order.filled).max(0.0);
@@ -6101,11 +6110,17 @@ fn binance_code_table_satisfies_the_engine_invariants() {
     safe_cex_engine::classify::assert_table(&BINANCE);
 }
 
-/// Binance cancelled a post-only order whose modified price would have executed.
-fn post_only_cancelled_text(symbol: &str) -> String {
-    format!(
-        "Your {symbol} post-only order was cancelled: its new price would have filled immediately"
-    )
+/// Binance cancelled a post-only order whose modified price would have executed. The
+/// cancel is a loss: no `PostOnlyWouldTake` cause, no TEAL-209 suffix, and the outcome
+/// stays the engine's, which journals the modify as accepted with that effect.
+fn post_only_cancelled(symbol: &str) -> VenueError {
+    VenueError {
+        presents: true,
+        ..VenueError::new(format!(
+            "Your {symbol} post-only order was cancelled: its new price would have filled immediately"
+        ))
+    }
+    .kind(ErrorKind::Rejected)
 }
 
 /// Refused before any request was sent.
@@ -6914,6 +6929,7 @@ mod audit_tests {
             implied_volatility: None,
             close: None,
             stp_mode: None,
+            attached_stop_scope: None,
         }
     }
 

@@ -203,6 +203,7 @@ describe('OKX EU X-Perp market support', () => {
     };
     const markets: Market[] = [
       {
+        reduceOnlyMarket: false,
         id: swapMarket.instId,
         symbol: 'ETHUSD',
         base: 'ETH',
@@ -215,6 +216,7 @@ describe('OKX EU X-Perp market support', () => {
         info: swapMarket,
       },
       {
+        reduceOnlyMarket: false,
         id: xperpInstrument.instId,
         symbol: 'ETHUSD_UM_XPERP310404',
         prettySymbol: 'ETH/USD XPERP',

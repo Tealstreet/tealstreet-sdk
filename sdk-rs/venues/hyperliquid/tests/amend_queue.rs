@@ -140,6 +140,8 @@ fn queued_time_preserves_the_read_budget_but_cannot_extend_the_caller_deadline()
                 _ => None,
             })
             .expect("queued amend starts sizing");
+        // A fresh quote keeps quote headroom from masking the deadline assertion.
+        amend_quote(&mut e, socket, NOW + 5500. + read_wait);
         // Deliver the response before the due timer to check the absolute bound too.
         e.handle(
             NOW + 5500. + read_wait,
@@ -263,6 +265,9 @@ fn a_queued_amend_still_expires_at_its_shorter_caller_deadline() {
                 if error.outcome == Some(Outcome::NotSent)
                     && error.kind == Some(safe_cex_engine::ErrorKind::Timeout)
                     && error.message.contains("nothing was sent")
+                    && serde_json::to_value(error).unwrap()["amendTarget"] == serde_json::json!({
+                        "orderType": "limit", "reduceOnly": false, "market": "perp"
+                    })
         )));
         reply(&mut e, &leader, 200, ACK);
         let actions = prepared_now(&mut e);

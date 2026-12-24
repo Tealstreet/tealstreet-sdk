@@ -675,6 +675,8 @@ impl MexcFutures {
             is_expiring: None,
             is_spot: None,
             is_read_only: None,
+            isolated_only: None,
+            reduce_only_market: true,
         }))
     }
     fn candle(raw: Kline<'_>) -> Candle {
@@ -833,6 +835,13 @@ impl Venue for MexcFutures {
 
     type Pending = Pending;
     #[cfg(not(target_arch = "wasm32"))]
+    fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
+        match pending {
+            Pending::Trade(request) => Some(request.command),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
         match pending {
             Pending::Private { pending, .. } => self.http_budget_write_owned(pending),
@@ -858,6 +867,7 @@ impl Venue for MexcFutures {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             quantity_units: safe_cex_engine::QuantityUnits::NativePlacement,
             leverage_query: safe_cex_engine::LeverageQuery::OnMetadata,
             order_book_query: true,

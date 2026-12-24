@@ -7,6 +7,7 @@ export class UiStateHandler extends BaseHandler {
       case 'ui:state':
         this.handleActiveSymbolsChange(payload.data);
         this.handleActiveMarginSymbolChange(payload.data);
+        this.handleOptionInterest(payload.data);
         break;
     }
   }
@@ -20,6 +21,14 @@ export class UiStateHandler extends BaseHandler {
     const existingSymbols = this._exchange.getActiveTickerSymbols?.() || [];
     const mergedSymbols = [...new Set([...existingSymbols, ...activeSymbols])];
     this._exchange.setActiveTickerSymbols(mergedSymbols);
+  }
+
+  /** `{ optionInterest: { viewId, symbols } }`: one chain view's rows; `symbols: []` closes it. */
+  private handleOptionInterest(data: { optionInterest?: { viewId?: unknown; symbols?: unknown } }) {
+    const interest = data?.optionInterest;
+    if (typeof interest?.viewId !== 'string' || !Array.isArray(interest.symbols)) return;
+    const symbols = interest.symbols.filter((symbol): symbol is string => typeof symbol === 'string');
+    this._exchange.setOptionInterest?.(interest.viewId, symbols);
   }
 
   private readonly fetchingLeverage = new Set<string>();

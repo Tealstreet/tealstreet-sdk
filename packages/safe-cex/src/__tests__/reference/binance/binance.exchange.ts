@@ -598,6 +598,7 @@ export class BinanceExchange extends BaseExchange {
           const marginAsset = v(m, 'marginAsset');
 
           return {
+            reduceOnlyMarket: true,
             id: `${baseAsset}/${quoteAsset}:${marginAsset}`,
             symbol: m.symbol,
             base: baseAsset,

@@ -46,6 +46,7 @@ export interface WebSocketLike {
  */
 export interface ExchangeLike {
   name: string;
+  readonly bitgetAccountMode?: 'classic' | 'uta';
   /** Synchronize native private state before making a store-based decision. */
   syncAccountState?: () => void;
   store?: {
@@ -81,6 +82,14 @@ export interface ExchangeLike {
     emit: (event: string, ...args: unknown[]) => void;
   };
   // Order management methods (optional, for trading commands)
+  isDisposed?: boolean;
+  stopAcceptingNewOrders?: () => void | Promise<void>;
+  /** The amount step and smallest order the venue takes now, in order units; `contracts` when
+   * those units are contracts rather than coin. */
+  sliceMinimum?: (
+    symbol: string,
+    order?: { market?: boolean; reduceOnly?: boolean; slices?: number },
+  ) => { step: number; minimum: number; contracts: boolean } | undefined;
   placeOrder?: (opts: PlaceOrderOpts) => Promise<string[]>;
   placeOrders?: (opts: PlaceOrderOpts[]) => Promise<string[]>;
   updateOrder?: (opts: UpdateOrderOpts) => Promise<string[]>;

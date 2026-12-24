@@ -60,6 +60,7 @@ const cells = (s: string): string[] =>
     .map((c) => c.trim());
 
 const market = (amount: number, contractSize: number, base: string): Market => ({
+  reduceOnlyMarket: false,
   id: `${base}USDT`,
   symbol: `${base}USDT`,
   base,

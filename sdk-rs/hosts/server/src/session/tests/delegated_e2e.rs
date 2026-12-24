@@ -77,6 +77,8 @@ fn connection(registry: Arc<Registry>) -> (Session, crate::out::Receiver) {
                 token: Some(("synthetic-proxy-token".into(), u64::MAX)),
                 resume_from: None,
                 resumable: false,
+                builder_fee_exempt: false,
+                blofin_broker_id: None,
             },
             out,
         ),
@@ -323,6 +325,7 @@ async fn delegated_refusal_case(case: &str) {
                 "wrong-pair" => envelope::InitRefusalMetadata {
                     error_kind: Some(safe_cex_engine::ErrorKind::AuthInvalid),
                     venue_code: Some(10003),
+                    venue_message: Some("synthetic refusal".into()),
                     stage: Some(RefusalStage::PrivateRead),
                 },
                 "replay" => envelope::InitRefusalMetadata {

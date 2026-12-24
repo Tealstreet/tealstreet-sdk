@@ -2,7 +2,7 @@
 //! Variant order semantics from the V5 create/cancel specifications and the
 //! documented Hyro simulator identity/reconciliation contract.
 mod support;
-use safe_cex_engine::model::{BybitBbo, OrderSide, OrderType, PlaceOrderOpts};
+use safe_cex_engine::model::{AttachedStopScope, BybitBbo, OrderSide, OrderType, PlaceOrderOpts};
 use safe_cex_engine::{Command, Event, HttpRequest, Query};
 use safe_cex_venue_bybit::{Endpoints, Variant};
 use support::Harness;
@@ -164,6 +164,7 @@ fn order(symbol: &str, amount: f64) -> PlaceOrderOpts {
         max_slippage_pct: None,
         bybit_bbo: None,
         bybit_slippage_tolerance_ticks: None,
+        attached_stop_scope: None,
     }
 }
 fn place(h: &mut Harness, command: u32, orders: Vec<PlaceOrderOpts>) {
@@ -174,8 +175,9 @@ fn body(request: &HttpRequest) -> &str {
 }
 
 #[test]
-fn second_review_perp_remainder_keeps_ts_protection() {
-    // reference/bybit/bybit.exchange.ts:2723-2731 restores the original request on the remainder.
+fn perp_split_protects_every_lot_with_partial_legs() {
+    // TEAL-478: a Partial leg covers only its own lot, so every lot carries one, not only the
+    // first and the remainder (reference/bybit/bybit.exchange.ts:2723-2731, whose legs were Full).
     // KNOWN-ISSUE: legacy TS under-allocates (sum 25 of requested 26); kept for exact TS parity per Sam's decision
     for (amount, expected, sum) in [
         (26., &["4", "4", "4", "4", "4", "4", "1"][..], 25.),
@@ -209,20 +211,118 @@ fn second_review_perp_remainder_keeps_ts_protection() {
             sum
         );
         for (index, row) in rows.iter().enumerate() {
-            let protected = index == 0 || (amount == 26. && index == rows.len() - 1);
             for (key, value) in [
                 ("stopLoss", "90"),
                 ("takeProfit", "110"),
                 ("slTriggerBy", "MarkPrice"),
                 ("tpTriggerBy", "LastPrice"),
+                ("tpslMode", "Partial"),
+                ("slOrderType", "Market"),
+                ("tpOrderType", "Market"),
             ] {
                 assert_eq!(
                     row.get(key).and_then(|v| v.as_str()),
-                    protected.then_some(value),
+                    Some(value),
                     "amount={amount}, row={index}, key={key}"
                 );
             }
         }
+    }
+}
+
+/// The legs each sent row carries, by key, for a split or single create.
+fn sent_rows(h: &mut Harness, path: &str) -> Vec<serde_json::Value> {
+    let request = h.take(path);
+    let sent: serde_json::Value = serde_json::from_str(body(&request)).unwrap();
+    match sent.get("request") {
+        Some(rows) => rows.as_array().unwrap().clone(),
+        None => vec![sent],
+    }
+}
+
+#[test]
+fn position_scoped_attached_stop_is_sent_full_on_one_lot() {
+    // TEAL-644: an Auto SL entry asks for the whole-position stop, so its legs go without
+    // tpslMode (Bybit applies them Full and the fill replaces the position's stop), and a split
+    // brackets only the first lot and the remainder, as before TEAL-478.
+    for variant in [Variant::Linear, Variant::Inverse] {
+        let symbol = if variant.is_inverse() {
+            "BTCUSD"
+        } else {
+            "BTCUSDT"
+        };
+        let mut h = ready(variant);
+        let mut opts = order(symbol, 1.);
+        opts.stop_loss = Some(90.);
+        opts.take_profit = Some(110.);
+        opts.attached_stop_scope = Some(AttachedStopScope::Position);
+        place(&mut h, 911, vec![opts]);
+        resolve_mode(&mut h, symbol);
+        let rows = sent_rows(&mut h, "/v5/order/create");
+        assert_eq!(rows.len(), 1, "{variant:?}");
+        let row = &rows[0];
+        assert_eq!(row["stopLoss"], "90", "{variant:?}");
+        assert_eq!(row["takeProfit"], "110", "{variant:?}");
+        for key in ["tpslMode", "slOrderType", "tpOrderType"] {
+            assert!(row.get(key).is_none(), "{variant:?}: {key} in {row}");
+        }
+    }
+
+    let mut h = ready(Variant::Linear);
+    let mut markets = h.engine.store().markets().to_vec();
+    let market = markets.iter_mut().find(|m| m.symbol == "BTCUSDT").unwrap();
+    market.precision.amount = 1.;
+    market.limits.amount.max = 5.;
+    market.limits.amount.min = 1.;
+    h.engine.store_mut().set_markets(markets);
+    let mut opts = order("BTCUSDT", 26.);
+    opts.stop_loss = Some(90.);
+    opts.attached_stop_scope = Some(AttachedStopScope::Position);
+    place(&mut h, 912, vec![opts]);
+    resolve_mode(&mut h, "BTCUSDT");
+    let rows = sent_rows(&mut h, "/v5/order/create-batch");
+    let bracketed: Vec<_> = rows
+        .iter()
+        .map(|row| row.get("stopLoss").and_then(|v| v.as_str()))
+        .collect();
+    let mut expected = vec![None; rows.len()];
+    expected[0] = Some("90");
+    *expected.last_mut().unwrap() = Some("90");
+    assert_eq!(bracketed, expected);
+    assert!(rows.iter().all(|row| row.get("tpslMode").is_none()));
+}
+
+#[test]
+fn order_scoped_or_unscoped_attached_stop_stays_partial() {
+    for scope in [None, Some(AttachedStopScope::Order)] {
+        let mut h = ready(Variant::Linear);
+        let mut opts = order("BTCUSDT", 1.);
+        opts.stop_loss = Some(90.);
+        opts.attached_stop_scope = scope;
+        place(&mut h, 913, vec![opts]);
+        resolve_mode(&mut h, "BTCUSDT");
+        let rows = sent_rows(&mut h, "/v5/order/create");
+        assert_eq!(rows[0]["tpslMode"], "Partial", "{scope:?}");
+        assert_eq!(rows[0]["slOrderType"], "Market", "{scope:?}");
+    }
+}
+
+#[test]
+fn hyro_attached_stop_ignores_the_requested_scope() {
+    // Hyro ignores tpslMode and always applies the attached stop Full (TEAL-478).
+    for scope in [
+        None,
+        Some(AttachedStopScope::Position),
+        Some(AttachedStopScope::Order),
+    ] {
+        let mut h = ready(Variant::Hyrotrader);
+        let mut opts = order("BTCUSDT", 1.);
+        opts.stop_loss = Some(90.);
+        opts.attached_stop_scope = scope;
+        place(&mut h, 914, vec![opts]);
+        let rows = sent_rows(&mut h, "/v5/order/create");
+        assert_eq!(rows[0]["stopLoss"], "90", "{scope:?}");
+        assert!(rows[0].get("tpslMode").is_none(), "{scope:?}");
     }
 }
 
@@ -1584,6 +1684,28 @@ fn cancel_all_omitting_a_stop_the_venue_already_removed_succeeds_after_the_read(
     assert_eq!(h.result(96), Some(&Ok("[]".into())));
     assert!(h.engine.store().order("stop-1").is_none());
     assert!(!h.notices.iter().any(|n| matches!(n, safe_cex_engine::Notice::Event(event) if event.code == "order.outcome_unknown")));
+}
+
+/// Another market's order drops only that market from the list: this cancel is still answered.
+#[test]
+fn cancel_all_is_confirmed_by_a_read_refused_for_another_market() {
+    let mut h = cancel_all_omitting_a_stop(94);
+    h.message(
+        "/v5/private",
+        r#"{"topic":"order","data":[{"category":"linear","symbol":"ETHUSDT","orderId":"other","orderStatus":"New","orderType":"Limit","side":"Buy","price":"99","qty":"1","cumExecQty":"0","leavesQty":"1"}]}"#,
+    );
+    assert!(
+        h.engine.store().order("other").is_some(),
+        "the other market is listed"
+    );
+    h.respond("settleCoin=USDT&limit=50", 200, EMPTY);
+    h.respond("settleCoin=USDC&limit=50", 200, EMPTY);
+    h.advance(0.0);
+    assert_eq!(h.result(94), Some(&Ok("[]".into())));
+    assert!(
+        h.engine.store().order("other").is_some(),
+        "its market was refused"
+    );
 }
 
 #[test]
@@ -8649,4 +8771,32 @@ fn a_clearing_frame_leaves_the_leg_for_the_census() {
     assert!(h.engine.store().order("o1__stop_loss").is_some());
     answer_order_census(&mut h, &resting_o1("100", r#","stopLoss":"""#));
     assert!(h.engine.store().order("o1__stop_loss").is_none());
+}
+
+/// TEAL-1015: a released cancel the host refused before its send is not sent, though its
+/// error still names the row that stopped it.
+#[test]
+fn a_released_cancel_that_never_left_the_host_is_not_sent() {
+    let mut h = ready(Variant::Linear);
+    h.message(
+        "/v5/private",
+        r#"{"topic":"order","data":[{"category":"linear","symbol":"BTCUSDT","orderId":"old","positionIdx":0,"orderType":"Market","stopOrderType":"StopLoss","tpslMode":"Full","createType":"CreateByStopLoss","side":"Sell","orderStatus":"Untriggered","price":"0","qty":"0","cumExecQty":"0","leavesQty":"0","triggerPrice":"90","triggerBy":"MarkPrice","reduceOnly":true,"closeOnTrigger":true}]}"#,
+    );
+    h.command(Command::CancelOrders {
+        command: 91,
+        ids: vec!["old".into()],
+    });
+    let cancel = h.take("/v5/order/cancel");
+    h.engine.http_not_sent(
+        h.now,
+        cancel.id,
+        safe_cex_engine::request_context::Error::Revoked,
+        safe_cex_engine::VenueError::new("refused before send"),
+    );
+    h.advance(1.);
+    assert_eq!(outcome(&h, 91), Some(safe_cex_engine::Outcome::NotSent));
+    let partial = applied_failure(&h, 91).partial.as_ref().expect("counts");
+    assert!(partial.order_ids.is_empty(), "no order is claimed");
+    assert_eq!((partial.total, partial.failed_index), (Some(1), Some(0)));
+    assert!(!h.has_request("/v5/order/cancel"), "never sent again");
 }

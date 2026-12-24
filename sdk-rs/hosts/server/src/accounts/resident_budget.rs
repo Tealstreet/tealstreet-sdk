@@ -1,8 +1,6 @@
 //! Resident quotas include disconnected accounts and in-flight construction.
 use super::*;
 
-pub(super) const PER_USER: usize = 64;
-pub(super) const PER_BOX: usize = 4096;
 type Key = (String, String);
 
 pub(super) struct Budget {
@@ -13,10 +11,16 @@ pub(super) struct Budget {
 
 impl Default for Budget {
     fn default() -> Self {
+        Self::new(crate::config::ResidentLimits::default())
+    }
+}
+
+impl Budget {
+    pub(super) fn new(limits: crate::config::ResidentLimits) -> Self {
         Self {
             pending: Mutex::default(),
-            per_user: PER_USER,
-            per_box: PER_BOX,
+            per_user: limits.per_user,
+            per_box: limits.per_box,
         }
     }
 }
@@ -169,6 +173,45 @@ impl Drop for Reservation<'_> {
 mod tests {
     use super::*;
     use crate::accounts::delegated_retention_tests::resident_with_identity;
+
+    #[tokio::test]
+    async fn configured_registry_limits_refuse_only_the_new_resident() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = Registry::new(
+                    EngineThreads::start(1).unwrap(),
+                    Duration::from_millis(1),
+                    Duration::from_secs(60),
+                )
+                .with_resident_limits(crate::config::ResidentLimits {
+                    per_user: 1,
+                    per_box: 2,
+                });
+                let (alice, _alice_io) = resident_with_identity(&registry, "alice", Some("one"));
+                let (bob, _bob_io) = resident_with_identity(&registry, "bob", Some("one"));
+                let accounts = registry.accounts.lock().unwrap();
+                assert_eq!(
+                    registry.resident_budget.check(
+                        &accounts,
+                        &("alice".into(), "two".into()),
+                        None
+                    ),
+                    Err(crate::envelope::ResidentRefusal::User.message().into()),
+                );
+                assert_eq!(
+                    registry.resident_budget.check(
+                        &accounts,
+                        &("carol".into(), "one".into()),
+                        None
+                    ),
+                    Err(crate::envelope::ResidentRefusal::Box.message().into()),
+                );
+                assert_eq!(accounts.len(), 2);
+                assert!(alice.handle.disposal_cause().is_none());
+                assert!(bob.handle.disposal_cause().is_none());
+            })
+            .await;
+    }
 
     #[tokio::test]
     async fn same_identity_inits_and_settings_successors_reuse_one_reservation() {

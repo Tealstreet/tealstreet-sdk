@@ -633,8 +633,9 @@ fn unknown_pin(h: &Harness, placed: &[String], unknown_identity: &str) {
     stopped(h);
     let error = &h.failures[0];
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    // The request stays out of the user's text (TEAL-481).
     assert!(
-        error.message.contains(unknown_identity),
+        !error.message.contains(unknown_identity) && !error.message.contains('{'),
         "{}",
         error.message
     );

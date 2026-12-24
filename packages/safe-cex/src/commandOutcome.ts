@@ -1,4 +1,5 @@
 import type {
+  AmendTargetDetail,
   BingxWriteShapeDetail,
   BuilderAuthorizationDetail,
   CommandTimeoutEvidence,
@@ -10,6 +11,7 @@ import type {
 import type { ErrorCategory } from './health/errorPatterns';
 
 import {
+  amendTargetOf,
   bingxWriteShapeFromError,
   builderAuthorizationOf,
   commandTimeoutEvidenceFromError,
@@ -18,6 +20,19 @@ import {
   writeCommandOf,
   writePlanElementsOf,
 } from '@tealstreet/safe-cex-wasm/host';
+
+// Engine reply commands that only read. A read's failure, a 120 s timeout included, names
+// which one through `readCommand` / `error_read_command` (TEALSTREET-NEXT-F3T); `command`
+// stays write-only. Closed like the write set: arbitrary text never becomes a tag.
+const READ_COMMANDS: ReadonlySet<string> = new Set([
+  'fetchAccount', 'fetchAccountGreeks', 'fetchAccountTier', 'fetchBalanceInfo', 'fetchCandles',
+  'fetchClosedPnl', 'fetchClosedPositions', 'fetchFills', 'fetchIncome', 'fetchLeverage', 'fetchMarkets',
+  'fetchMaxLeverage', 'fetchOptionChain', 'fetchOptionChains', 'fetchOrderBook', 'fetchOrderHistory',
+  'fetchOrders', 'fetchPublicTrades', 'fetchStpMode', 'findOrderByClientOrderId', 'readPositions',
+  'refreshMarkets', 'refreshOrders', 'refreshSettings', 'registerCancelChecks',
+]);
+const readCommandOf = (value: unknown): string | undefined =>
+  typeof value === 'string' && READ_COMMANDS.has(value) ? value : undefined;
 
 // Frozen errors must retain their identity and command outcome. Weak membership
 // carries only reporting state and cannot keep completed operations alive.
@@ -99,6 +114,8 @@ export type SerializedCommandError = {
   bingxWriteShape?: BingxWriteShapeDetail;
   /** What a timed command had reached at its host deadline; diagnostic only (ES4). */
   timeoutEvidence?: CommandTimeoutEvidence;
+  /** Closed facts of the order a failed amend targeted; diagnostic only. */
+  amendTarget?: AmendTargetDetail;
   venueCode?: string;
   venueMessage?: string;
   retryAfterMs?: number;
@@ -121,6 +138,15 @@ export type SerializedCommandError = {
   errorReported?: boolean;
 };
 
+// Diagnostics must not introduce another failure from a foreign error getter.
+const safeAmendTarget = (value: object): AmendTargetDetail | undefined => {
+  try {
+    return amendTargetOf((value as { amendTarget?: unknown }).amendTarget);
+  } catch {
+    return undefined;
+  }
+};
+
 /** Preserve known command attribution without copying arbitrary error properties. */
 export const serializeCommandError = (value: unknown): SerializedCommandError => {
   const source = (value !== null && typeof value === 'object' ? value : {}) as Record<string, unknown>;
@@ -134,6 +160,8 @@ export const serializeCommandError = (value: unknown): SerializedCommandError =>
   if (bingxWriteShape) result.bingxWriteShape = bingxWriteShape;
   const timeoutEvidence = commandTimeoutEvidenceFromError(source);
   if (timeoutEvidence) result.timeoutEvidence = timeoutEvidence;
+  const amendTarget = safeAmendTarget(source);
+  if (amendTarget) result.amendTarget = amendTarget;
   const elements = writePlanElementsOf(source.elements);
   if (elements) result.elements = elements;
   const errorReported = isErrorReported(value) ? true : source.errorReported;
@@ -188,6 +216,12 @@ export const deserializeCommandError = (value: unknown): Error & SerializedComma
   return Object.assign(new Error(details.message), details);
 };
 
+export const isPhemexTradingCapacityRefusal = (value: unknown): value is Error => {
+  if (!(value instanceof Error)) return false;
+  const { causeCode, kind, outcome } = value as Error & Partial<SerializedCommandError>;
+  return causeCode === 'PHEMEX_TRADING_CAPACITY' && kind === 'rateLimited' && outcome === 'notSent';
+};
+
 const isOrderIdentityReceipt = (value: unknown): value is OrderIdentityReceipt => {
   if (value === null || typeof value !== 'object') return false;
   const row = value as Record<string, unknown>;
@@ -220,6 +254,13 @@ export const exchangeErrorCategory = (value: unknown): ErrorCategory | undefined
   return typeof kind === 'string' && KINDS.includes(kind) ? CATEGORIES[kind as ExchangeErrorKind] : undefined;
 };
 
+const AUTH_REFUSALS = ['lapsed', 'keyInvalid', 'unrecognised'] as const;
+export type AuthRefusal = (typeof AUTH_REFUSALS)[number];
+const authRefusalOf = (value: unknown): AuthRefusal | undefined => {
+  const { authRefusal } = value as { authRefusal?: unknown };
+  return AUTH_REFUSALS.find((refusal) => refusal === authRefusal);
+};
+
 /** The classified fields of an engine error, for the `'error'` event payload. */
 export type ClassifiedError = {
   causeCode?: OrderRefusalCause | 'UNSUPPORTED_VENUE_ROUTE' | 'PROTECTIVE_AMEND_REFUSED';
@@ -227,8 +268,13 @@ export type ClassifiedError = {
   outcome?: CommandOutcome;
   venueCode?: string;
   command?: string;
+  /** The read command that failed; `command` names writes only. */
+  readCommand?: string;
+  /** How the engine read a code-less private auth refusal (Bybit); never the venue's words. */
+  authRefusal?: AuthRefusal;
   bingxWriteShape?: BingxWriteShapeDetail;
   timeoutEvidence?: CommandTimeoutEvidence;
+  amendTarget?: AmendTargetDetail;
 };
 
 /** Only the closed-set classification of `value`; undefined when it carries none. */
@@ -246,13 +292,19 @@ export const classifiedError = (value: unknown): ClassifiedError | undefined => 
     result.causeCode = causeCode;
   const operation = writeCommandOf(command);
   if (operation) result.command = operation;
+  const read = readCommandOf(command) ?? readCommandOf((value as { readCommand?: unknown }).readCommand);
+  if (read) result.readCommand = read;
   if (typeof kind === 'string' && KINDS.includes(kind)) result.kind = kind as ExchangeErrorKind;
   if (typeof outcome === 'string' && OUTCOMES.includes(outcome)) result.outcome = outcome as CommandOutcome;
   if (typeof venueCode === 'string' && venueCode) result.venueCode = venueCode;
+  const authRefusal = authRefusalOf(value);
+  if (authRefusal) result.authRefusal = authRefusal;
   const bingxWriteShape = bingxWriteShapeFromError(value);
   if (bingxWriteShape) result.bingxWriteShape = bingxWriteShape;
   const timeoutEvidence = commandTimeoutEvidenceFromError(value);
   if (timeoutEvidence) result.timeoutEvidence = timeoutEvidence;
+  const amendTarget = safeAmendTarget(value);
+  if (amendTarget) result.amendTarget = amendTarget;
   return Object.keys(result).length ? result : undefined;
 };
 
@@ -289,6 +341,8 @@ export const engineEventClassified = (event: {
 const ERROR_CAUSES: readonly string[] = [
   'UNSUPPORTED_VENUE_ROUTE',
   'ORDER_GONE',
+  'STALE_NONCE',
+  'ORDER_FENCED',
   'PROTECTIVE_AMEND_REFUSED',
   'REDUCE_ONLY_NO_POSITION',
   'POST_ONLY_WOULD_TAKE',
@@ -337,12 +391,18 @@ export const exchangeErrorTags = (value: unknown): Record<string, string> => {
   const tags: Record<string, string> = {};
   const operation = writeCommandOf((value as { command?: unknown }).command);
   if (operation) tags.error_command = operation;
+  const read =
+    readCommandOf((value as { command?: unknown }).command) ??
+    readCommandOf((value as { readCommand?: unknown }).readCommand);
+  if (read) tags.error_read_command = read;
   if (typeof kind === 'string' && KINDS.includes(kind)) {
     tags.error_kind = kind;
     tags.error_category = CATEGORIES[kind as ExchangeErrorKind];
   }
   if (typeof outcome === 'string' && OUTCOMES.includes(outcome)) tags.error_outcome = outcome;
   if (typeof venueCode === 'string' && /^[\w.-]{1,32}$/.test(venueCode)) tags.venue_code = venueCode;
+  const authRefusal = authRefusalOf(value);
+  if (authRefusal) tags.auth_refusal = authRefusal;
   const shape = bingxWriteShapeFromError(value);
   if (shape) {
     tags.bingx_endpoint = shape.endpointFamily;
@@ -370,6 +430,12 @@ export const exchangeErrorTags = (value: unknown): Record<string, string> => {
     tags.timeout_owned_sent = String(timeout.ownedSent);
     tags.timeout_unattributed_send = String(timeout.unattributedSend);
     tags.timeout_socket_send = String(timeout.socketSend);
+  }
+  const amendTarget = safeAmendTarget(value);
+  if (amendTarget) {
+    tags.amend_order_type = amendTarget.orderType;
+    tags.amend_reduce_only = String(amendTarget.reduceOnly);
+    tags.amend_market = amendTarget.market;
   }
   const { causeCode, historyDecode } = historyErrorDiagnostics(value);
   if (causeCode) tags.cause_code = causeCode;

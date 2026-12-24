@@ -78,6 +78,20 @@ fn take_http(e: &mut Engine<Hyperliquid>) -> HttpRequest {
         })
         .unwrap()
 }
+/// A cancel-then-replace amend sizes the order and nothing else: a spot order never
+/// needs the builder approval, so no approval is read (TEAL-950).
+fn size_only(e: &mut Engine<Hyperliquid>) {
+    let reads: Vec<_> = e
+        .drain_plain()
+        .filter_map(|a| match a {
+            Action::Http(r) => Some(r),
+            _ => None,
+        })
+        .collect();
+    let kinds: Vec<_> = reads.iter().map(support::kind).collect();
+    assert_eq!(kinds, ["orderStatus"]);
+    support::answer_order_status(e, &reads[0]);
+}
 fn take_prepared_http(e: &mut Engine<Hyperliquid>, now: f64) -> HttpRequest {
     safe_cex_engine::test_support::prepared_actions(e, now)
         .into_iter()
@@ -95,6 +109,7 @@ fn metadata_joins_by_coin_and_uses_token_size_precision() {
     assert_eq!(m.is_spot, Some(true));
     assert_eq!(m.precision.amount, 0.01);
     assert_eq!(m.precision.price, 0.000001);
+    assert!(!m.reduce_only_market);
     let t = e.store().ticker("HFUN/USDC").unwrap();
     assert!((t.volume - 1_000_000.0).abs() < 1e-6);
     assert!(e.store().positions().is_empty());
@@ -246,7 +261,9 @@ fn signed_spot_order_uses_shifted_asset_and_eight_decimal_cap() {
     assert_eq!(w["a"], 10001);
     assert_eq!(w["p"], "0.000937");
     assert_eq!(w["r"], false);
-    assert!(payload["action"]["builder"].is_null());
+    // TEAL-950: a spot order never needs the approval, and the standalone spot venue
+    // never confirms one, so its buy goes out without the builder rather than refused.
+    assert!(payload["action"].get("builder").is_none(), "{payload}");
     assert!(
         payload["signature"]["r"]
             .as_str()
@@ -515,7 +532,7 @@ fn spot_invalid_bracket_prices_still_reject_the_batch_before_writes() {
     }
 }
 #[test]
-fn spot_market_order_uses_last_mid_with_five_percent_gtc_envelope() {
+fn spot_market_order_uses_last_mid_with_five_percent_ioc_envelope() {
     let (mut e, _) = ready(true);
     e.drain_plain().for_each(drop);
     let mut o = order("PURR/USDC");
@@ -532,7 +549,24 @@ fn spot_market_order_uses_last_mid_with_five_percent_gtc_envelope() {
     let r = take_http(&mut e);
     let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
     assert_eq!(p["action"]["orders"][0]["p"], "0.21973");
-    assert_eq!(p["action"]["orders"][0]["t"]["limit"]["tif"], "Gtc");
+    assert_eq!(p["action"]["orders"][0]["t"]["limit"]["tif"], "Ioc");
+    // TEAL-1057: a book with nothing inside the cap refuses it; it never rests.
+    support::reply(
+        &mut e,
+        &r,
+        200,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Order could not immediately match against any resting orders. asset=10000"}]}}}"#,
+    );
+    let failed = e.drain_plain().find_map(|a| match a {
+        Action::Notice(Notice::CommandFailed { error, .. }) => Some(error.message.clone()),
+        _ => None,
+    });
+    assert!(
+        failed
+            .unwrap()
+            .starts_with("Your market order was not filled")
+    );
+    assert!(e.store().orders().is_empty());
 }
 #[test]
 fn spot_history_matches_inherited_empty_capabilities_without_private_reads() {
@@ -763,8 +797,7 @@ fn amend_waits_for_cancel_then_places_with_new_client_id() {
             amount: Some(6000.0),
         }),
     );
-    let read = take_http(&mut e);
-    support::answer_order_status(&mut e, &read);
+    size_only(&mut e);
     let r = take_http(&mut e);
     acknowledge(
         &mut e,
@@ -803,8 +836,7 @@ fn fill_during_amend_cancel_stops_the_replacement_and_deduplicates_executions() 
             amount: None,
         }),
     );
-    let read = take_http(&mut e);
-    support::answer_order_status(&mut e, &read);
+    size_only(&mut e);
     let r = take_http(&mut e);
     let fill = r#"{"channel":"userFills","data":{"isSnapshot":false,"fills":[{"coin":"@1","side":"B","px":"0.000937","sz":"1","time":5001,"tid":9,"oid":101}]}}"#;
     support::message(&mut e, s, 5001.0, fill);
@@ -2088,8 +2120,7 @@ fn spot_cancel_status_trace(status: serde_json::Value, unknown: bool) {
             amount: Some(6000.),
         }),
     );
-    let read = take_http(&mut e);
-    support::answer_order_status(&mut e, &read);
+    size_only(&mut e);
     let cancel = take_http(&mut e);
     let body: serde_json::Value = serde_json::from_str(cancel.body.as_deref().unwrap()).unwrap();
     assert_eq!(body["action"]["type"], "cancel");

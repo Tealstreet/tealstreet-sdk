@@ -486,6 +486,11 @@ fn candle(k: &Kline, rest: bool) -> Candle {
     }
 }
 impl Venue for BitunixFutures {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some("Bitunix")
     }
@@ -504,9 +509,6 @@ impl Venue for BitunixFutures {
     }
     // reconcile_uncertain starts the regular and tpsl census reads at once.
     fn fence_uncertain_placements(&self) -> bool {
-        true
-    }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
         true
     }
     /// One mutation per order for its whole job, continuations included.
@@ -615,6 +617,7 @@ impl Venue for BitunixFutures {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             closed_positions: true,
             position_history: safe_cex_engine::PositionHistory::Bitunix,
             closed_position_format: safe_cex_engine::ClosedPositionFormat::Bitunix,
@@ -738,6 +741,8 @@ impl Venue for BitunixFutures {
                             is_spot: None,
                             is_perpetual: None,
                             is_read_only: None,
+                            isolated_only: None,
+                            reduce_only_market: true,
                             taker_fee: None,
                             maker_fee: None,
                         });
@@ -1038,8 +1043,9 @@ impl Venue for BitunixFutures {
         response: Response<'_>,
         evidence: &mut safe_cex_engine::request_context::UnprovenEvidence,
     ) {
-        if matches!(pending, Pending::Trade(_)) {
+        if let Pending::Trade(request) = pending {
             error::unproven_evidence(response, evidence);
+            self.capture_cancel_prefix(request, evidence);
         }
     }
     /// A provider refusal never released the request: a write is NotSent,

@@ -8,6 +8,7 @@ import { consumerFrame } from '../cutover/consumerFrame';
 
 const market = (symbol: string, base: string, info?: Record<string, unknown>): Market =>
   ({
+    reduceOnlyMarket: false,
     id: symbol,
     symbol,
     base,

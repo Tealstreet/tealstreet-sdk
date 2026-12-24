@@ -84,31 +84,7 @@ fn probe(status: u16, code: i64, unknown: bool) {
                 },
             },
         );
-        let mut actions = safe_cex_engine::test_support::prepared_actions(&mut e, 110.0);
-        let restores_kept_leg =
-            case == "protective cancel" && (200..300).contains(&status) && !unknown;
-        if restores_kept_leg {
-            let index = actions.iter().position(|action| matches!(action, Action::Http(request) if request.method == Method::Post))
-                .expect("TS cancellation continues after a resolved native refusal");
-            let Action::Http(kept) = actions.remove(index) else {
-                unreachable!()
-            };
-            assert!(kept.url.ends_with("/tpsl/place_order"));
-            e.handle(
-                110.0,
-                Event::HttpResponse {
-                    request: kept.id,
-                    response: Response {
-                        status: 200,
-                        headers: "",
-                        body: r#"{"code":0,"data":{"orderId":"kept"}}"#,
-                    },
-                },
-            );
-            actions.extend(safe_cex_engine::test_support::prepared_actions(
-                &mut e, 110.0,
-            ));
-        }
+        let actions = safe_cex_engine::test_support::prepared_actions(&mut e, 110.0);
         let failures: Vec<_> = actions
             .iter()
             .filter_map(|a| match a {
@@ -126,8 +102,6 @@ fn probe(status: u16, code: i64, unknown: bool) {
             error.outcome,
             if unknown {
                 Some(Outcome::Unknown)
-            } else if restores_kept_leg {
-                None
             } else {
                 Some(Outcome::Rejected)
             },
@@ -135,12 +109,16 @@ fn probe(status: u16, code: i64, unknown: bool) {
         );
         if unknown {
             let message = error.message.to_ascii_lowercase();
+            // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+            let guidance = if matches!(case, "leverage" | "margin") {
+                message.contains("check the setting before trying again")
+            } else {
+                message
+                    .replace("check your open orders", "check open orders")
+                    .contains("check open orders")
+            };
             assert!(
-                message.contains("confirm")
-                    && message
-                        .to_ascii_lowercase()
-                        .replace("check your open orders", "check open orders")
-                        .contains("check open orders"),
+                message.contains("confirm") && guidance,
                 "{case}/{status}/{code}: {error:?}"
             );
             assert!(
@@ -154,8 +132,7 @@ fn probe(status: u16, code: i64, unknown: bool) {
                 .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 7, .. }))),
             "{actions:?}"
         );
-        // After the expected legacy put-back, completion cannot hide a resend
-        // or another placement behind a recovery/backoff timer.
+        // Completion cannot hide another write behind a recovery timer.
         let timers: Vec<_> = actions
             .iter()
             .filter_map(|a| match a {

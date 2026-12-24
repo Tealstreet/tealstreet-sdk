@@ -42,6 +42,9 @@ pub struct Harness {
     pub deactivated: bool,
     pub prepared_routes:
         std::collections::HashMap<RequestId, (safe_cex_engine::request_context::Preparation, u64)>,
+    /// The next preparation whose URL contains this fails before release, as a host
+    /// whose tunnel dropped before handoff reports it.
+    pub refuse_preparation: Option<&'static str>,
 }
 
 impl Harness {
@@ -81,6 +84,7 @@ impl Harness {
             startup_failures: Vec::new(),
             deactivated: false,
             prepared_routes: std::collections::HashMap::new(),
+            refuse_preparation: None,
         };
         harness.engine.start(harness.now);
         harness.collect();
@@ -111,7 +115,12 @@ impl Harness {
     }
 
     pub fn collect(&mut self) {
-        for action in prepared_actions(&mut self.engine, self.now, &mut self.prepared_routes) {
+        for action in prepared_actions(
+            &mut self.engine,
+            self.now,
+            &mut self.prepared_routes,
+            &mut self.refuse_preparation,
+        ) {
             if let Action::Notice(notice) = &action {
                 self.notices.push(notice.clone());
             }
@@ -151,6 +160,7 @@ impl Harness {
                 Action::ClearTimer { timer } => self.timers.retain(|(t, _)| *t != timer),
                 Action::Notice(
                     Notice::AccountAuth { .. }
+                    | Notice::BackgroundRead { .. }
                     | Notice::OrderTriggered { .. }
                     | Notice::OrderNativeId { .. }
                     | Notice::PlacementNativeId { .. },
@@ -411,6 +421,7 @@ pub fn order() -> safe_cex_engine::model::PlaceOrderOpts {
         max_slippage_pct: None,
         bybit_bbo: None,
         bybit_slippage_tolerance_ticks: None,
+        attached_stop_scope: None,
     }
 }
 
@@ -438,6 +449,7 @@ fn prepared_actions(
         RequestId,
         (safe_cex_engine::request_context::Preparation, u64),
     >,
+    refuse: &mut Option<&'static str>,
 ) -> Vec<Action> {
     use safe_cex_engine::request_context::{Claim, HttpAction, Prepared};
     engine.prepare_dispatch(now);
@@ -454,7 +466,18 @@ fn prepared_actions(
                     request,
                     ..
                 } => {
-                    if engine.http_preparation_pending(preparation) {
+                    if engine.http_preparation_pending(preparation)
+                        && refuse.is_some_and(|path| request.url.contains(path))
+                    {
+                        *refuse = None;
+                        engine.http_preparation_failed(
+                            now,
+                            preparation,
+                            safe_cex_engine::request_context::Error::Invalid,
+                            VenueError::new("HTTP transport request failed (cause: disconnect)")
+                                .kind(safe_cex_engine::ErrorKind::Network),
+                        );
+                    } else if engine.http_preparation_pending(preparation) {
                         assert_eq!(preparation.attempt().request, request.id);
                         assert!(
                             routes

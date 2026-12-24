@@ -25,6 +25,8 @@ use std::collections::{HashMap, HashSet};
 /// Private REST pause after a 418/429 that carries no usable `Retry-After`.
 /// While the private stream is live, REST re-reads the account only this often.
 const SAFETY_RECONCILE_MS: f64 = 60_000.0;
+/// The retry of a failed order list while `loaded.orders_stale`.
+const ORDERS_RELIST_MS: f64 = 10_000.0;
 const REST_PAUSE_MS: f64 = 30_000.0;
 /// How soon `readPositions` tries again after a read the stream's guards overrode.
 const FRESH_POSITIONS_RETRY_MS: f64 = 1_000.0;
@@ -191,8 +193,10 @@ pub struct Account {
     pub route_exhausted: bool,
     /// `30014` login refusals since the last accepted login.
     expired_logins: u8,
-    /// The clock read after the last `30014` answered with Bitget's time.
+    /// The login in flight was signed after a clock read answered with Bitget's time.
     login_clock_verified: bool,
+    /// The last clock read answered; the next login sent is signed on Bitget's time.
+    clock_answered: bool,
     poll: Option<TimerId>,
     /// Backs off the settings probe that gates private startup; transient failures never end it.
     probe: safe_cex_engine::startup::Backoff<()>,
@@ -436,7 +440,10 @@ impl BitgetFutures {
         self.refresh_orders(cx, false);
     }
 
-    fn send_private_login(&self, cx: &mut Cx<'_, Pending>, socket: safe_cex_engine::SocketId) {
+    fn send_private_login(&mut self, cx: &mut Cx<'_, Pending>, socket: safe_cex_engine::SocketId) {
+        // A REST 40008 can sample the clock while an older login is in flight: only a login
+        // sent after the answer counts as signed on Bitget's time.
+        self.account.login_clock_verified = std::mem::take(&mut self.account.clock_answered);
         if let Some(identity) = self.options.credentials.clone() {
             cx.send_signed(
                 socket,
@@ -454,7 +461,7 @@ impl BitgetFutures {
         }
     }
 
-    fn read_auth_clock(&mut self, cx: &mut Cx<'_, Pending>) {
+    pub(crate) fn read_auth_clock(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.auth_clock.is_some() {
             return;
         }
@@ -508,7 +515,7 @@ impl BitgetFutures {
             cx.observe_protocol_time(server);
             answered = true;
         }
-        self.account.login_clock_verified = answered;
+        self.account.clock_answered = answered;
         let _ = cx.finish_http_context(&clock.context);
         if let Some(socket) = clock.waiting.filter(|socket| {
             self.sockets[3].socket == Some(*socket)
@@ -846,7 +853,9 @@ impl BitgetFutures {
         }
         // An owed full census (an Unknown write, a refresh ask) is never answered
         // by the safety read's normal page alone, which proves no cover.
-        let virtual_only = virtual_only && !self.account.orders_dirty;
+        // Stop orders missed during a stream gap are only in the full read.
+        let virtual_only =
+            virtual_only && !self.account.orders_dirty && !cx.store.loaded().orders_stale;
         self.account.orders_in_flight = true;
         self.account.orders_dirty = false;
         self.order_page(
@@ -1513,6 +1522,11 @@ impl BitgetFutures {
     fn account_refused(&mut self, cx: &mut Cx<'_, Pending>, request: Request, error: VenueError) {
         if matches!(&request, Request::Orders(_)) {
             self.cancel_check_unproven(cx, "read-failed");
+            // Nothing else lists orders after a stream gap before the safety reconcile.
+            if cx.store.loaded().orders_stale {
+                self.account.last_account_read_at =
+                    Some(cx.now - SAFETY_RECONCILE_MS + ORDERS_RELIST_MS);
+            }
         }
         self.clear_in_flight(&request);
         cx.retried_failure_error("bitget.account:870", &error);
@@ -3170,13 +3184,19 @@ impl BitgetFutures {
                 let reconcile = self
                     .account
                     .last_account_read_at
-                    .is_none_or(|at| cx.now - at >= SAFETY_RECONCILE_MS);
+                    .is_none_or(|at| cx.now - at >= SAFETY_RECONCILE_MS)
+                    // A rate-limit pause sends nothing: keep the turn for after it.
+                    && cx.now >= self.account.rest_paused_until;
                 if reconcile || cx.store.positions().iter().any(|p| p.contracts > 0.0) {
                     self.refresh_positions(cx);
                 }
                 if reconcile {
                     self.account.last_account_read_at = Some(cx.now);
                     self.refresh_balance(cx);
+                    // A list in flight was asked for before the stream came back.
+                    if cx.store.loaded().orders_stale && self.account.orders_in_flight {
+                        self.account.orders_dirty = true;
+                    }
                     self.refresh_orders(cx, !self.account.uta);
                 }
             } else {
@@ -3810,7 +3830,7 @@ pub(crate) fn is_algo(kind: OrderType) -> bool {
         OrderType::StopLoss | OrderType::TakeProfit | OrderType::TrailingStopLoss
     )
 }
-fn execution_price(row: &OrderRow<'_>, classic: bool) -> Option<f64> {
+pub(crate) fn execution_price(row: &OrderRow<'_>, classic: bool) -> Option<f64> {
     match row.execute_price {
         ExecutionPrice::Value(price) if price.is_finite() && price >= 0.0 => Some(price),
         // Only explicit Classic TPSL market rows prove that blank means market.
@@ -3991,11 +4011,14 @@ fn trailing_state(raw: &OrderRow<'_>) -> Option<(String, f64)> {
 }
 
 /// Bitget key refusals no retry can fix (REST common codes): empty or invalid
-/// key/passphrase, missing key, permission or IP, wrong environment. 40009 (bad
-/// signature) is final only after one re-signed resend; others stay transient.
+/// key/passphrase, missing key, permission or IP, wrong environment (40099, a
+/// demo-trading key on live). 40009 (bad signature) is final only after one
+/// re-signed resend; others stay transient. A fractional code matches none, as
+/// in `trading::native_code`.
 fn key_rejection(code: f64, msg: &str) -> Option<ErrorKind> {
-    match code as i64 {
-        40001 | 40006 | 40009 | 40011 | 40012 | 40037 => Some(ErrorKind::AuthInvalid),
+    let code = if code.fract() == 0.0 { code as i64 } else { 0 };
+    match code {
+        40001 | 40006 | 40009 | 40011 | 40012 | 40037 | 40099 => Some(ErrorKind::AuthInvalid),
         40014 | 40018 => Some(ErrorKind::AuthPermission),
         _ if msg
             .to_ascii_lowercase()
@@ -4027,6 +4050,17 @@ fn socket_key_rejection(text: &str) -> Option<f64> {
         "30012" => Some(30012.0),
         _ => None,
     }
+}
+
+/// A REST `40008` "Request timestamp expired": signed on a clock Bitget no longer accepts.
+pub(crate) fn expired_request_clock(response: &Response<'_>) -> bool {
+    #[derive(Deserialize)]
+    struct Header<'a> {
+        #[serde(borrow)]
+        code: &'a serde_json::value::RawValue,
+    }
+    serde_json::from_str::<Header<'_>>(response.body)
+        .is_ok_and(|header| matches!(header.code.get(), "40008" | r#""40008""#))
 }
 
 fn expired_login_clock(text: &str) -> bool {
@@ -4146,6 +4180,13 @@ mod secondary_policy_tests {
 mod key_refusal_tests {
     use super::*;
     use safe_cex_engine::classify::{Intent, Native, NativeCode, Verdict};
+
+    #[test]
+    fn a_fractional_code_is_not_a_key_refusal() {
+        assert_eq!(key_rejection(40099.0, ""), Some(ErrorKind::AuthInvalid));
+        assert_eq!(key_rejection(40099.5, ""), None);
+        assert_eq!(key_rejection(40006.25, ""), None);
+    }
 
     /// A write and a read refused with the same key code carry the same kind;
     /// 40009 keeps its one re-signed resend first.

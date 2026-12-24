@@ -71,6 +71,7 @@ describe('LighterExchange batched placeOrders', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: '1',
             symbol: 'BTC/USDT',
             base: 'BTC',
@@ -89,6 +90,7 @@ describe('LighterExchange batched placeOrders', () => {
             },
           },
           {
+            reduceOnlyMarket: true,
             id: '2',
             symbol: 'ETH/USDT',
             base: 'ETH',
@@ -226,6 +228,7 @@ describe('LighterExchange batched placeOrders', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: '182',
             symbol: 'H100',
             base: 'H100',

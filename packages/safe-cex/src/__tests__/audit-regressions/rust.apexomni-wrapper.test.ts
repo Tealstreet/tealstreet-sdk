@@ -13,6 +13,7 @@ import { engineCapabilities } from '../fixtures/engineCapabilities';
 import { installNativeStartupFrames } from './rust.native-startup.fixtures';
 
 const MARKET: Market = {
+  reduceOnlyMarket: false,
   id: 'BTC-USDT',
   symbol: 'BTCUSDT',
   base: 'BTC',

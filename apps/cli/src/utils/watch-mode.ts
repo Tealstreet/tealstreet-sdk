@@ -43,6 +43,11 @@ const SCROLL_KEYS: Record<string, 'up' | 'down' | 'pageUp' | 'pageDown' | 'home'
   '\x1b[4~': 'end',
 };
 
+// Watches currently showing the alternate screen. Output printed meanwhile
+// must become a watch message, or the alternate screen discards it (TEAL-53).
+let altScreenWatches = 0;
+export const altScreenWatchShowing = (): boolean => altScreenWatches > 0;
+
 // One key per token: a CSI/SS3 escape sequence or a single byte. A mouse-wheel
 // notch, or auto-repeat while a frame renders, arrives as several keys in one chunk.
 const KEY_TOKEN_RE = /\x1b\[[0-9;]*[A-Za-z~]|\x1bO[A-Za-z]|[\s\S]/g;
@@ -104,6 +109,9 @@ export interface WatchModeConfig {
 
   /** Called before cleanup starts (for custom cleanup like clearing intervals) */
   onBeforeCleanup?: () => void;
+
+  /** Messages kept during the watch, printed to the main screen if the process exits mid-watch */
+  exitTranscript?: () => string;
 }
 
 /**
@@ -131,12 +139,22 @@ export interface WatchModeConfig {
  * ```
  */
 export class WatchMode {
-  private config: Required<Omit<WatchModeConfig, 'onBeforeCleanup'>> & { onBeforeCleanup?: () => void };
+  private config: Required<Omit<WatchModeConfig, 'onBeforeCleanup' | 'exitTranscript'>> &
+    Pick<WatchModeConfig, 'onBeforeCleanup' | 'exitTranscript'>;
   private _isActive = false;
   private onRawKey: ((data: Buffer) => void) | null = null;
   private exitResolvers: Array<() => void> = [];
   private scrollOffset = 0;
   private lastContent: string | null = null;
+  // An exit mid-watch (an uncaught error ends in process.exit) must not leave
+  // the shell on the alternate screen, which has no scrollback, or drop the
+  // messages kept during the watch, the error among them (TEAL-53).
+  private readonly restoreMainScreen = (): void => {
+    if (process.stdin.isTTY) process.stdin.setRawMode(false);
+    process.stdout.write(EXIT_ALT_SCREEN + terminalText(this.config.exitTranscript?.() ?? ''));
+  };
+  // A signal's default action skips 'exit'; exiting on it runs the restore above.
+  private readonly exitOnSigterm = (): void => process.exit(143);
 
   constructor(config: WatchModeConfig) {
     this.config = {
@@ -211,6 +229,9 @@ export class WatchMode {
       suspendStatusLine();
       suspendFooter();
       process.stdout.write(ENTER_ALT_SCREEN);
+      altScreenWatches += 1;
+      process.on('exit', this.restoreMainScreen);
+      process.on('SIGTERM', this.exitOnSigterm);
     }
 
     this.scrollOffset = 0;
@@ -271,6 +292,9 @@ export class WatchMode {
 
     // Exit alternate screen buffer
     if (this.config.useAltScreen) {
+      process.off('exit', this.restoreMainScreen);
+      process.off('SIGTERM', this.exitOnSigterm);
+      altScreenWatches -= 1;
       process.stdout.write(EXIT_ALT_SCREEN);
       // Re-pin the alert bar + footer after returning to the main buffer.
       resumeStatusLine();

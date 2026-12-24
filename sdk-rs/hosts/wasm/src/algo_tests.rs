@@ -189,6 +189,8 @@ fn market() -> Market {
         is_spot: None,
         is_perpetual: Some(true),
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
         taker_fee: None,
         maker_fee: None,
     }
@@ -787,4 +789,20 @@ fn a_requote_cancel_retried_through_an_outage_ends_with_the_fill() {
         seen.iter().any(|emit| emit["op"] == "chaser:complete"),
         "{seen:?}"
     );
+}
+
+#[test]
+fn the_slice_minimum_is_the_venues_own_and_unknown_markets_have_none() {
+    let (engine, _) = engine();
+    assert_eq!(
+        engine.slice_minimum("BTCUSDT", true, false, 2),
+        Some(vec![0.001, 0.001, 0.0])
+    );
+    VENUE_MINIMUM.with(|cell| cell.set(Some(0.01)));
+    assert_eq!(
+        engine.slice_minimum("BTCUSDT", true, false, 2),
+        Some(vec![0.01, 0.01, 0.0])
+    );
+    VENUE_MINIMUM.with(|cell| cell.set(None));
+    assert_eq!(engine.slice_minimum("NOPE", true, false, 2), None);
 }

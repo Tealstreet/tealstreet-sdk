@@ -39,6 +39,10 @@ pub(crate) struct State {
     repair: repair::State,
 }
 impl State {
+    /// No command, nor any late cancel, still waits for its answer.
+    pub(crate) fn settled(&self) -> bool {
+        self.jobs.is_empty() && self.late.is_empty() && !self.repair.cancelling()
+    }
     pub(crate) fn placing(&self, symbol: &str) -> bool {
         self.jobs
             .values()
@@ -600,6 +604,13 @@ fn reject(cx: &mut Cx<'_, Pending>, preflight: &Preflight, error: VenueError) {
 fn not_sent(message: impl Into<String>) -> VenueError {
     VenueError::new(message).outcome(safe_cex_engine::Outcome::NotSent)
 }
+
+fn trading_capacity_refusal() -> VenueError {
+    not_sent("Too many requests are in progress for Phemex trading. Your request was not sent. Try again shortly.")
+        .kind(ErrorKind::RateLimited)
+        .cause_code(safe_cex_engine::error::ErrorCause::PhemexTradingCapacity)
+}
+
 fn query(pairs: Vec<(&str, String)>) -> String {
     pairs
         .into_iter()
@@ -1324,6 +1335,7 @@ impl PhemexPerpetuals {
             bybit_bbo: None,
             bybit_slippage_tolerance_ticks: None,
             implied_volatility: None,
+            attached_stop_scope: None,
         };
         let stop = self.stop_protect(cx, &opts, parent, child, original_tp, original_sl)?;
         let mut replacement = self.place_plan(cx, vec![opts])?;
@@ -1788,7 +1800,9 @@ impl PhemexPerpetuals {
         resume: Option<Preflight>,
         tried: Vec<String>,
     ) -> Option<Command> {
-        let command = if !self.options.public_data_only
+        let trading_full = self.trading.jobs.len() >= 32;
+        let command = if !trading_full
+            && !self.options.public_data_only
             && !cx.frame_fed()
             && self.credentials.is_some()
             && let Some(symbol) = self.unread_symbol(cx, &command, &tried)
@@ -1990,8 +2004,8 @@ impl PhemexPerpetuals {
             .as_ref()
             .map(|(selection, identity)| selection.credential(identity.credential.clone()));
         if credential.is_none() {
-            let error = if self.trading.jobs.len() >= 32 {
-                not_sent("Phemex too many active trading commands")
+            let error = if trading_full {
+                trading_capacity_refusal()
             } else {
                 not_sent("Phemex private credentials are required").kind(ErrorKind::AuthInvalid)
             };
@@ -2021,12 +2035,8 @@ impl PhemexPerpetuals {
                 preflight
             }
         };
-        if self.trading.jobs.len() >= 32 {
-            reject(
-                cx,
-                &preflight,
-                not_sent("Phemex too many active trading commands"),
-            );
+        if trading_full {
+            reject(cx, &preflight, trading_capacity_refusal());
             return None;
         }
         if self.options.public_data_only || self.credentials.is_none() {
@@ -2479,6 +2489,29 @@ impl PhemexPerpetuals {
                 live.released_request = request.released_request;
                 live.signed_until = request.signed_until;
             }
+        }
+    }
+
+    /// The write never left the host, so it has no signature that could still land.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn trade_release_withdrawn(
+        &mut self,
+        id: safe_cex_engine::RequestId,
+        request: &mut Request,
+    ) {
+        if request.released_request != Some(id) {
+            return;
+        }
+        request.released_request = None;
+        request.signed_until = None;
+        if let Some(live) = request
+            .command
+            .and_then(|command| self.trading.jobs.get_mut(&command))
+            .and_then(|job| job.live.as_mut())
+            .filter(|live| live.released_request == Some(id))
+        {
+            live.released_request = None;
+            live.signed_until = None;
         }
     }
 

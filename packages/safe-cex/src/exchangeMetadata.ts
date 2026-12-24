@@ -47,6 +47,8 @@ export type ExchangeMetadata = {
   enabledInDev: boolean;
   /** Whether this exchange is enabled in preview/staging environment */
   enableInPreview?: boolean;
+  /** Override the production flag for the CLI account inventory. */
+  enabledInCli?: boolean;
   /**
    * Hide this exchange from the "add API key" picker while keeping it fully
    * runnable for accounts already saved against it.
@@ -447,6 +449,44 @@ const HyrotraderMetadata: ExchangeMetadata = {
   privateProxyIps: [],
   privateProxyRegions: {},
   latencyDomain: 'sim-tealstreet.hyro.site',
+};
+
+// Tealstreet's own paper venue (TEAL-553): a Bybit V5 linear subset served by
+// llt/paper-exchange. The web app mints its demo key, so it never appears in
+// the add-account picker. Only what the paper service implements is offered.
+const PaperMetadata: ExchangeMetadata = {
+  ...BybitMetadata,
+  exchangeName: 'paper' as ExchangeName,
+  prettyName: 'Tealstreet Demo',
+  logo: '/static/images/tealstreet-logo-only.svg',
+  lightLogo: '/static/images/tealstreet-logo-only.svg',
+  darkLogo: '/static/images/tealstreet-logo-only.svg',
+  refLink: undefined,
+  refImage: '/static/images/tealstreet-logo-full.svg',
+  hiddenFromNewAccountPicker: true,
+  enabled: true,
+  enabledInDev: true,
+  enableInPreview: true,
+  supportedOnMobile: false,
+  supportsPublicOnly: false,
+  supportsOptionsToggle: false,
+  supportsInverseToggle: false,
+  supportsTestnet: false,
+  positionModes: [PositionMode.OneWay],
+  hidePositionModeSelector: true,
+  marginTypes: [MarginType.Cross],
+  hideMarginTypeSelector: true,
+  supportsTrailingStopLoss: false,
+  supportsPositionMargin: false,
+  supportsClosedPnLEndpoint: false,
+  // On since TEAL-593: place, amend, fill and cancel were chased end to end on the demo service.
+  supportsChaser: true,
+  forbidCors: false,
+  enforceWsTunnel: false,
+  supportsTunnel: false,
+  privateProxyIps: [],
+  privateProxyRegions: {},
+  latencyDomain: 'paper-tyo.tealstreet.io',
 };
 
 const BybitSpotMetadata: ExchangeMetadata = {
@@ -1191,6 +1231,9 @@ const BlofinMetadata: ExchangeMetadata = {
   darkLogo: '/static/exchanges/logos/BLOFIN/dark.png',
   refLink: 'https://teal.link/blofin',
   refImage: '/static/exchanges/reflinks/blofin/ref.svg',
+  supportedTPSLTriggerTypes: [OrderStopTriggerType.LastPrice, OrderStopTriggerType.MarkPrice],
+  defaultTPTriggerType: OrderStopTriggerType.LastPrice,
+  defaultSLTriggerType: OrderStopTriggerType.MarkPrice,
   requiresPassphrase: true,
   requiresApplicationId: false,
   enabled: true,
@@ -1694,6 +1737,7 @@ const DeriveMetadata: ExchangeMetadata = {
   requiresApplicationId: true,
   supportsSubaccount: true,
   enabled: false,
+  enabledInCli: true,
   enabledInDev: true,
   enableInPreview: false,
   supportsTestnet: true,
@@ -2309,6 +2353,7 @@ export const exchangeMetadata: {
   bybit: BybitMetadata,
   bybitdemo: BybitDemoMetadata,
   hyrotrader: HyrotraderMetadata,
+  paper: PaperMetadata,
   bybitspot: BybitSpotMetadata,
   bybitinverse: BybitInverseMetadata,
   binance: BinanceMetadata,
@@ -2388,6 +2433,18 @@ export const getExchangeMetadata = (exchange: ExchangeName, opts: Record<string,
     }
   }
   return metadata;
+};
+
+/** Choose the trigger for a protective stop managed by enforced risk. */
+export const resolveEnforcedRiskStopTrigger = (
+  metadata: Pick<ExchangeMetadata, 'supportedTPSLTriggerTypes' | 'defaultSLTriggerType'>,
+  configuredType?: OrderStopTriggerType,
+): OrderStopTriggerType | undefined => {
+  const { supportedTPSLTriggerTypes: supported, defaultSLTriggerType } = metadata;
+  if (supported.includes(OrderStopTriggerType.MarkPrice)) return OrderStopTriggerType.MarkPrice;
+  if (defaultSLTriggerType && supported.includes(defaultSLTriggerType)) return defaultSLTriggerType;
+  if (configuredType && supported.includes(configuredType)) return configuredType;
+  return supported[0];
 };
 
 export const isExchangeSupportedOnMobile = (exchange: string): boolean => {

@@ -22,6 +22,15 @@ Absolute and scheme-relative URL userinfo and credential query values are
 scrubbed. Safe query context survives outside Sentry breadcrumb/exception and
 request/Axios-context roles, which retain master's query-free route projection.
 Existing redaction markers inside queries never become trailing URL punctuation.
+One exception, `isReactProductionErrorMessage`: a string that is WHOLLY React's
+`Minified React error #<code>; visit https://react.dev/errors/<code>?args[]=…`
+template keeps its query, because Sentry's React decoder needs the args and
+renders `<redacted>` without them (TEAL-557). Only listed codes qualify, with the
+exact arity and every still-encoded arg in that code's closed set (void tag
+names, `typeof` names, `HTML`/`text`, the three `<html|head|body>` literals,
+fiber-tag numbers, and an empty trailing slot where React passes one). Free-form
+codes (31's object keys and the like), other hosts, extra params and surrounding
+text keep normal redaction.
 Serialized SyntaxError / Sentry exception
 records retain fixed metadata, never parser input excerpts. Copies never mutate
 live signing, order or transport inputs, and diagnostic binary bodies are omitted.
@@ -77,7 +86,9 @@ Discovery is bounded to four serialized levels, 64 parses and 65,536 characters
 per candidate; exceeding a bound returns the existing omitted-diagnostic marker
 rather than copying text whose parser provenance could not be established.
 Bracketed or brace-bearing prefixes cannot hide a later serialized parser record:
-each candidate JSON start consumes that same shared parse budget.
+each plausible JSON start consumes that same shared parse budget. Bracketed prose
+whose first token cannot begin JSON (such as `[orders]` or `[REDACTED]`) does not
+spend a parse attempt; discovery still scans inside and after it for records.
 Discovery reads complete balanced JSON fragments, respecting quoted brackets and
 escapes, so trailing log text or adjacent records cannot hide parser context.
 Already-parsed fragments are skipped; nested records are inspected recursively.
@@ -98,6 +109,12 @@ digits and `[tag]` tokens (`[lighter-robinhood]`). Mixed letters and digits
 apostrophes, an assignment, quote, `%` escape, hex/base64 run, JWT, joined header
 name (`X-CH-SIGN`), marker or non-ASCII lookalike redacts the whole string, as before:
 short alphanumeric secrets are exactly what the check cannot tell apart.
+A duration of at most eight digits in the exact `Exchange start timed out after
+<seconds>s;` template is also context. The rest of the prefix must still pass the
+same checks; arbitrary duration-shaped words remain disallowed. This preserves
+the worker's timeout title and section names beside a redacted detail. Labelled
+`accountId` and `subaccountId` values (including separator/case variants) are
+redacted in text, query parameters and structured copies.
 A label is kept only when letters-only and at most 15 characters. A text role used
 to erase the whole string, so a worker error reached Sentry titled only
 `[REDACTED]` (TEALSTREET-NEXT-E48); `Exchange Error: API key: [REDACTED]` is the

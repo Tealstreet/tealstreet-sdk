@@ -46,6 +46,8 @@ pub struct AlgoNotify {
     /// Rechecked per event: a COSIGNED resident can become DELEGATED.
     delegated: Arc<dyn Fn() -> bool + Send + Sync>,
     held: Arc<AtomicBool>,
+    #[cfg(test)]
+    wall_clock: Option<(u64, Instant)>,
 }
 
 impl AlgoNotify {
@@ -60,6 +62,8 @@ impl AlgoNotify {
             scope,
             delegated,
             held,
+            #[cfg(test)]
+            wall_clock: None,
         }
     }
 
@@ -67,13 +71,37 @@ impl AlgoNotify {
         self.notifier.push(self.build(draft));
     }
 
+    fn now_ms(&self) -> u64 {
+        #[cfg(test)]
+        if let Some((epoch_ms, start)) = self.wall_clock {
+            return epoch_ms + start.elapsed().as_millis() as u64;
+        }
+        crate::accounts::now_ms()
+    }
+
     fn build(&self, draft: Draft) -> HostNotification {
         HostNotification::build(
             &self.scope,
             draft,
             self.held.load(Ordering::Relaxed),
-            crate::accounts::now_ms(),
+            self.now_ms(),
         )
+    }
+
+    /// A resident's v1 event (TEAL-984: `risk.*`), on the same lane and DELEGATED check.
+    pub fn push_event(
+        &self,
+        source: tealstreet_events::v1::Source,
+        body: tealstreet_events::v1::AccountBody,
+    ) {
+        if (self.delegated)() {
+            self.notifier.push_event(crate::host_notify::account_event(
+                &self.scope,
+                source,
+                body,
+                self.now_ms(),
+            ));
+        }
     }
 
     /// A fill carries its claim: the user-independent order key and whether
@@ -475,7 +503,7 @@ impl Tap {
                 "{}\0{symbol}\0{:?}\0{}",
                 algo_name(algo),
                 order_side,
-                crate::accounts::now_ms()
+                self.notify.now_ms()
             ),
             fields: Fields::default()
                 .symbol(symbol)
@@ -536,7 +564,7 @@ impl Tap {
         let name = algo_name(algo);
         let natural_key = match (algo, end) {
             (Algo::Twap, End::ServerStopped) => {
-                format!("{name}\0{id}\0serverRestart\0{}", crate::accounts::now_ms())
+                format!("{name}\0{id}\0serverRestart\0{}", self.notify.now_ms())
             }
             _ => format!("{name}\0{id}"),
         };
@@ -668,24 +696,23 @@ pub(crate) struct RejectTap<P> {
     pub algo: Algo,
 }
 
-impl<P: AccountPort + 'static> AccountPort for RejectTap<P> {
-    fn store(&self) -> Ref<'_, AlgoStore> {
-        self.port.store()
+/// A placement's first leg, which a venue rejection is reported against.
+fn placement_target(command: &Command) -> Option<(String, OrderSide)> {
+    match command {
+        Command::PlaceOrders { orders, .. } => orders
+            .first()
+            .map(|order| (order.symbol.clone(), order.side)),
+        _ => None,
     }
-    fn subscribe(&self) -> tokio::sync::mpsc::UnboundedReceiver<Change> {
-        self.port.subscribe()
-    }
-    fn next_command_id(&self) -> CommandId {
-        self.port.next_command_id()
-    }
-    fn command(&self, command: Command) -> CommandFuture {
-        let target = match &command {
-            Command::PlaceOrders { orders, .. } => orders
-                .first()
-                .map(|order| (order.symbol.clone(), order.side)),
-            _ => None,
-        };
-        let result = self.port.command(command);
+}
+
+impl<P: AccountPort + 'static> RejectTap<P> {
+    /// `result`, reporting a venue rejection of the placement it answers.
+    fn tap_rejection(
+        &self,
+        target: Option<(String, OrderSide)>,
+        result: CommandFuture,
+    ) -> CommandFuture {
         let Some((symbol, order_side)) = target else {
             return result;
         };
@@ -699,6 +726,30 @@ impl<P: AccountPort + 'static> AccountPort for RejectTap<P> {
             }
             result
         })
+    }
+}
+
+impl<P: AccountPort + 'static> AccountPort for RejectTap<P> {
+    fn store(&self) -> Ref<'_, AlgoStore> {
+        self.port.store()
+    }
+    fn subscribe(&self) -> tokio::sync::mpsc::UnboundedReceiver<Change> {
+        self.port.subscribe()
+    }
+    fn next_command_id(&self) -> CommandId {
+        self.port.next_command_id()
+    }
+    fn command(&self, command: Command) -> CommandFuture {
+        let target = placement_target(&command);
+        self.tap_rejection(target, self.port.command(command))
+    }
+    fn command_with_authority(
+        &self,
+        command: Command,
+        authority: safe_cex_engine::CommandAuthority,
+    ) -> CommandFuture {
+        let target = placement_target(&command);
+        self.tap_rejection(target, self.port.command_with_authority(command, authority))
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         self.port.capabilities()

@@ -3,7 +3,7 @@ use super::JsNumberOutput;
 
 impl JsNumberOutput for safe_cex_types::ExchangeOptionsExtra {
     fn check_number_output(&self) {
-        crate::js_number_output!(self, struct { hyrotrader_mode, tick_interval, rust_command_timeout_ms, recv_window, asterdex_api_version, aster_builder_address, aster_builder_fee_rate_maker, aster_builder_fee_rate_taker, lighter_builder_fee_mode, lighter_integrator_account_index, lighter_stop_slippage_pct, kucoin_broker, okx_broker_id });
+        crate::js_number_output!(self, struct { hyrotrader_mode, tick_interval, rust_command_timeout_ms, recv_window, asterdex_api_version, aster_builder_address, aster_builder_fee_rate_maker, aster_builder_fee_rate_taker, lighter_builder_fee_mode, lighter_integrator_account_index, lighter_stop_slippage_pct, kucoin_broker, okx_broker_id, blofin_broker_id });
     }
 }
 
@@ -15,7 +15,7 @@ impl JsNumberOutput for safe_cex_types::ExchangeOptionsPolymarket {
 
 impl JsNumberOutput for safe_cex_types::ExchangeOptions {
     fn check_number_output(&self) {
-        crate::js_number_output!(self, struct { key, secret, signing_mode, passphrase, secondary_key, secondary_secret, secondary_passphrase, secondary_proxy_url, auth, paradex_address, subkey_address, grvt_signer_address, grvt_trading_account_id, coinbase_jwt_algorithm, stark_private_key, vault, application_id, api_key_index, hyperliquid_builder, testnet, enable_spot_markets, enable_option_markets, enable_inverse_markets, bybit_site_id, public_data_only, private_only, tealstreet_proxy, tealstreet_tunnel, tealstreet_ws_route, override_proxy_url, proxy_region, omni_key_seed, subaccount, orderly_exchange_id, tuning, extra, polymarket, remote_signer, transport, payload_signer, hosted_mode, external_public_data, local_signer, hyperliquid_fast_book, caller_reports_placement_failures, worker_mirror, engine, public_feed });
+        crate::js_number_output!(self, struct { key, secret, signing_mode, passphrase, secondary_key, secondary_secret, secondary_passphrase, secondary_proxy_url, auth, paradex_address, subkey_address, grvt_signer_address, grvt_trading_account_id, coinbase_jwt_algorithm, stark_private_key, vault, application_id, api_key_index, hyperliquid_builder, builder_fee_exempt, testnet, enable_spot_markets, enable_option_markets, enable_inverse_markets, bybit_site_id, public_data_only, private_only, tealstreet_proxy, tealstreet_tunnel, tealstreet_ws_route, override_proxy_url, proxy_region, omni_key_seed, subaccount, orderly_exchange_id, tuning, extra, polymarket, remote_signer, transport, payload_signer, hosted_mode, external_public_data, local_signer, hyperliquid_fast_book, caller_reports_placement_failures, worker_mirror, engine, public_feed });
     }
 }
 

@@ -294,6 +294,33 @@ test('unsupported custom transport and bind failures never call legacy request o
   }
 });
 
+test('a bind refusal reports its class and redacted message, still as an invalid preparation', async () => {
+  const sig = 'ab'.repeat(80);
+  const refusal = Object.assign(new Error(`[lighter] refused: signed request to the public proxy (/api/v1/nextNonce?account_index=281474976710655&auth=1700000000:281474976710655:3:${sig}) authorization: 1700000000:12345:3:${sig} nonce=987654321 key=0x${'cd'.repeat(20)}`), { name: 'SignedPublicProxyRefusal', code: 'HTTP_PREPARATION_INVALID' });
+  for (const [thrown, expected] of [
+    [refusal, /^SignedPublicProxyRefusal: \[lighter\] refused: signed request to the public proxy \(\/api\/v1\/nextNonce\?:query authorization: :redacted /],
+    [new TypeError("Failed to execute 'fetch': Invalid header value"), /^TypeError: Failed to execute 'fetch': Invalid header value$/],
+    [new HttpPreparationError('invalid'), undefined],
+  ]) {
+    const r = rig(() => ({ bind() { throw thrown; } }));
+    const calls = [];
+    r.host.engine.httpPreparationFailed = (...args) => { calls.push(args); return ''; };
+    r.host.execute(prepare); await tick();
+    assert.equal(calls.length, 1);
+    const [value, code, , detail] = calls[0];
+    assert.equal(value, token);
+    assert.equal(code, 'invalid');
+    if (expected === undefined) assert.equal(calls[0].length, 3);
+    else {
+      assert.match(detail, expected);
+      assert.ok(detail.length <= 230);
+      assert.doesNotMatch(detail, /abab|cdcd|281474976710655|12345|987654321|1700000000/);
+    }
+    assert.equal(r.events.filter(([kind]) => kind === 'claim').length, 0);
+    r.host.dispose();
+  }
+});
+
 test('cancelled preparation completion cannot replace live resources or call engine', async () => {
   let finish, closed = 0, signal;
   const r = rig((request) => { signal = request.signal; return new Promise((resolve) => { finish = resolve; }); });
@@ -355,13 +382,16 @@ test('a delayed sign action cannot restart a provider after engine retirement', 
 
 test('default fetch validates before handoff and invokes fetch synchronously exactly once', async () => {
   const calls = [];
-  const request = { ...packet, headers: {}, signal: new AbortController().signal };
+  let handedOff = 0;
+  const request = { ...packet, headers: {}, signal: new AbortController().signal, onHttpHandoff() { handedOff++; } };
   const prepared = prepareFetch(request, (value) => { calls.push(value); return Promise.resolve(new Response('ok')); });
   assert.throws(() => prepared.bind({ ...request, url: 'https://other.test/read' }), /mismatch/);
   assert.equal(calls.length, 0);
   const bound = prepared.bind(request);
   assert.equal(bound.ready(), true); assert.equal(calls.length, 0);
+  assert.equal(handedOff, 0);
   const response = bound.dispatch(); assert.equal(calls.length, 1); assert.equal(bound.ready(), false);
+  assert.equal(handedOff, 1);
   assert.throws(() => bound.dispatch());
   assert.equal((await response).status, 200);
   assert.equal(typeof nativeTransport().prepareHttp, 'function');
@@ -633,6 +663,11 @@ test('an info admission refusal reports its closed admission state and drops any
   Object.defineProperty(error, 'admission', { value: {
     info_weight: 26, info_read_class: 'bulk', info_admission_stage: 'dispatch', info_queue_depth: 39,
     info_queue_ahead: 38, info_debt_ms: 47_999.6, info_pause_ms: 0, info_generation_changed: false,
+    info_spend_window_ms: 60_000, info_spend_truncated: false,
+    info_spend_1_owner: 'account-worker', info_spend_1_class: 'reconciliation', info_spend_1_ms: 30_000,
+    info_spend_1_count: 25, info_spend_1_weight: 500, info_spend_1_engines: 2,
+    info_spend_2_owner: 'SECRET', info_spend_2_class: 'PRIVATE', info_spend_2_ms: NaN,
+    info_spend_4_owner: 'public-only', info_spend_4_ms: 12,
     info_storage: 'fallback', info_key: 'https://api.hyperliquid.xyz|PRIVATE', info_debt_label: 'SECRET',
   } });
   const r = rig(() => { throw error; });
@@ -644,7 +679,9 @@ test('an info admission refusal reports its closed admission state and drops any
     Object.fromEntries(Object.entries(fields).filter(([name]) => name.startsWith('info_'))),
     { info_weight: 26, info_read_class: 'bulk', info_admission_stage: 'dispatch', info_queue_depth: 39,
       info_queue_ahead: 38, info_debt_ms: 47_999, info_pause_ms: 0, info_generation_changed: false,
-      info_storage: 'fallback' },
+      info_storage: 'fallback', info_spend_window_ms: 60_000, info_spend_truncated: false,
+      info_spend_1_owner: 'account-worker', info_spend_1_class: 'reconciliation', info_spend_1_ms: 30_000,
+      info_spend_1_count: 25, info_spend_1_weight: 500, info_spend_1_engines: 2 },
   );
   assert.doesNotMatch(JSON.stringify(events), /PRIVATE|SECRET/);
   r.host.dispose();
@@ -822,4 +859,24 @@ test('bounded native proof reads preserve secondary preparation intent', async (
     assert.equal(r.events.some(([kind]) => kind === 'httpFailed'), false);
     r.host.dispose();
   }
+});
+
+test('fetch validation failures never emit handoff observations and throwing observers cannot change fetch', async () => {
+  const fetcher = () => Promise.resolve(new Response('ok'));
+  let handoffs = 0;
+  const invalid = { ...packet, headers: { 'invalid header': 'fixture' }, onHttpHandoff() { handoffs++; } };
+  assert.throws(() => prepareFetch(invalid, fetcher).bind(invalid));
+  assert.equal(handoffs, 0);
+  const valid = { ...packet, headers: {}, onHttpHandoff() { throw new Error('observer'); } };
+  assert.equal((await prepareFetch(valid, fetcher).bind(valid).dispatch()).status, 200);
+});
+
+test('a rejected async handoff observer is isolated without delaying fetch', async () => {
+  let invoked = 0;
+  const request = { ...packet, headers: {}, onHttpHandoff: async () => { invoked++; throw new Error('observer rejected'); } };
+  const bound = prepareFetch(request, () => Promise.resolve(new Response('ok'))).bind(request);
+  const response = bound.dispatch();
+  assert.equal(invoked, 1);
+  assert.equal((await response).status, 200);
+  await new Promise(resolve => setImmediate(resolve));
 });

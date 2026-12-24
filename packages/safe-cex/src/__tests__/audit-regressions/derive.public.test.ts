@@ -2,6 +2,7 @@ import type { DeriveInstrument } from '../reference/derive/derive.types';
 
 import { describe, expect, it } from 'vitest';
 
+import { subaccountId } from '../reference/derive/derive.api';
 import {
   deriveCandleWindow,
   emptyDeriveTicker,
@@ -41,6 +42,7 @@ const slim = {
 describe('Derive public payload mapping', () => {
   it('maps a v3 perp instrument to one USDC-quoted market', () => {
     expect(mapDeriveMarket(instrument)).toEqual({
+      reduceOnlyMarket: true,
       id: 'ETH-PERP',
       symbol: 'ETHUSDC',
       base: 'ETH',
@@ -124,5 +126,14 @@ describe('Derive public payload mapping', () => {
     });
     expect(deriveCandleWindow(60, 1_796_220_000_000, {})?.start_timestamp).toBe(1_796_220_000 - 500 * 60);
     expect(deriveCandleWindow(60, 0, { from: 2, to: 1 })).toBeUndefined();
+  });
+});
+
+describe('Derive account options', () => {
+  it('reads the subaccount as a numeric ID and refuses what native construction refuses', () => {
+    for (const blank of [undefined, '', '  ']) expect(subaccountId(blank)).toBeUndefined();
+    expect(subaccountId(' 42 ')).toBe(42);
+    for (const invalid of ['main', '1.5', '0x10', '-1', '1e3'])
+      expect(() => subaccountId(invalid)).toThrow('Derive subaccount must be its numeric ID');
   });
 });

@@ -832,6 +832,7 @@ export class GrvtExchange extends BaseExchange {
         const tickSize = parseFloat(inst.ts || '0.1');
 
         return {
+          reduceOnlyMarket: true,
           id: inst.i, // instrument_id (keep original case for API calls)
           symbol: inst.i.toUpperCase(), // uppercase for internal use
           base: inst.b, // base

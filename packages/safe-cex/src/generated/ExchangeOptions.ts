@@ -38,6 +38,11 @@ export type ExchangeOptions = {
         readonly address: string;
         readonly feeTenthsBps: number;
     };
+    /**
+     * Builder-fee exempt: venues that attach a builder or integrator fee omit it.
+     * Hosted servers ignore this field and take the value from the verified session token.
+     */
+    readonly builderFeeExempt?: boolean;
     readonly testnet?: boolean;
     readonly enableSpotMarkets?: boolean;
     readonly enableOptionMarkets?: boolean;
@@ -79,6 +84,7 @@ export type ExchangeOptions = {
             readonly verify?: boolean;
         };
         okxBrokerId?: string;
+        blofinBrokerId?: string;
     };
     /**
      * Typed extension consumed by the Polymarket source constructor.

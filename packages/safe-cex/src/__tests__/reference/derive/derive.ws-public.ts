@@ -96,6 +96,7 @@ export class DeriveWebSocket extends BaseWebSocket<DeriveExchange> {
     const ticker = this.store.tickers.find((row) => row.id === id);
     if (!ticker) return;
     const next = mapDeriveTicker(ticker, data.instrument_ticker);
+    this.parent.recordBounds(ticker.symbol, data.instrument_ticker);
     applyReferenceFixture(
       this.store,
       { tickers: this.store.tickers.map((row) => (row.id === id ? next : row)) },

@@ -959,6 +959,23 @@ test('host UTC synchronization uses scheduling time without changing it or allow
 });
 
 
+test('a host being replaced ignores UTC synchronization instead of dying or reporting a refusal', () => {
+  // TEALSTREET-NEXT-DYX/DYY: a manual reload moved the algo owner to a new worker,
+  // and the old host's next clock sync killed it and threw "refused host protocol time".
+  const calls = [];
+  const dead = [];
+  const host = new EngineHost({ syncHostTime: (raw, utc) => { calls.push([raw, utc]); return true; } },
+    { now: () => 1000 }, { onDead: (error) => dead.push(error) });
+  host.algoOwnerCurrent = () => false;
+  host.syncHostTime(1800000000000);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(dead, []);
+  assert.equal(host.dead, false);
+  host.dispose();
+  host.syncHostTime(1800000000000);
+  assert.deepEqual(calls, []);
+});
+
 test('an already sampled host UTC correction does not resample or reenter the transport clock', () => {
   const calls = [];
   const host = new EngineHost({ syncHostTime: (raw, utc) => { calls.push([raw, utc]); return true; } }, {

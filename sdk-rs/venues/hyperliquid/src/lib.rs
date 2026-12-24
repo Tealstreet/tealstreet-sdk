@@ -33,6 +33,9 @@ pub struct Options {
     pub application_id: Option<String>,
     pub vault: Option<String>,
     pub builder: Option<Builder>,
+    /// Builder-fee exempt: no builder on any action and no `maxBuilderFee` read.
+    /// Set only by the registry from `EngineOptions::builder_fee_exempt`.
+    pub skip_builder_fee: bool,
     /// TS `enableSpotMarkets`: spot pairs, holdings and orders in the perp account.
     pub enable_spot_markets: bool,
     /// Extra fast depth topic per book; callers must budget aggregate per-IP subscriptions.
@@ -130,10 +133,15 @@ pub struct LeverageRead {
     context: Context,
     symbol: String,
 }
+struct BackgroundRead {
+    account_slot: bool,
+    issuance: Option<u32>,
+}
 pub struct ManagedInfoRead {
     context: Context,
     pending: Pending,
     background: bool,
+    issuance: Option<u32>,
     read_class: safe_cex_engine::HttpReadClass,
 }
 struct InfoSuccessor {
@@ -141,6 +149,7 @@ struct InfoSuccessor {
     pending: Pending,
     streamed: Option<ArrayAt>,
     background: bool,
+    issuance: Option<u32>,
     read_class: safe_cex_engine::HttpReadClass,
 }
 #[derive(Default)]
@@ -229,8 +238,15 @@ pub struct Hyperliquid {
     info_successors: VecDeque<InfoSuccessor>,
 }
 impl Hyperliquid {
+    /// Whether the registry built this account builder-fee exempt (`builderFeeExempt`).
+    pub fn skip_builder_fee(&self) -> bool {
+        self.options.skip_builder_fee
+    }
     pub fn new(options: Options) -> Self {
         let spot_markets = options.enable_spot_markets;
+        // An exempt account is settled as builder-refused, so nothing waits on an approval.
+        let mut account = account::Account::default();
+        account.builder_approved = options.skip_builder_fee.then_some(false);
         let credentials = safe_cex_engine::credential_selection::Slots::new(
             options.credentials.clone(),
             None,
@@ -246,7 +262,7 @@ impl Hyperliquid {
             spot_committed: false,
             underlying: HashMap::new(),
             spot_tokens: HashMap::new(),
-            account: account::Account::default(),
+            account,
             trading: trading::Trading::default(),
             credentials,
             connection: Connection::default(),
@@ -448,7 +464,7 @@ impl Hyperliquid {
         }
         if let Pending::ManagedInfo(read) = pending {
             let _ = cx.finish_http_context(&read.context);
-            self.finish_background_read(cx, read.background);
+            self.finish_background_read(cx, read.background, read.issuance);
         }
         true
     }
@@ -458,7 +474,10 @@ impl Hyperliquid {
             body,
             pending,
             Some(at),
-            false,
+            BackgroundRead {
+                account_slot: false,
+                issuance: None,
+            },
             safe_cex_engine::HttpReadClass::Normal,
         );
     }
@@ -468,15 +487,20 @@ impl Hyperliquid {
         body: String,
         pending: Pending,
         streamed: Option<ArrayAt>,
-        background: bool,
+        background: BackgroundRead,
         read_class: safe_cex_engine::HttpReadClass,
     ) {
+        let BackgroundRead {
+            account_slot: background,
+            issuance,
+        } = background;
         if self.info_completing {
             self.info_successors.push_back(InfoSuccessor {
                 body,
                 pending,
                 streamed,
                 background,
+                issuance,
                 read_class,
             });
             return;
@@ -494,7 +518,7 @@ impl Hyperliquid {
             Ok(context) => context,
             Err(error) => {
                 self.on_request_failed(cx, pending, &error.read_venue_error().message);
-                self.finish_background_read(cx, background);
+                self.finish_background_read(cx, background, issuance);
                 return;
             }
         };
@@ -502,6 +526,7 @@ impl Hyperliquid {
             context: context.clone(),
             pending,
             background,
+            issuance,
             read_class,
         }));
         match cx.request_managed_with_headers(
@@ -1203,6 +1228,8 @@ fn market_rows(
             is_spot: None,
             is_perpetual: None,
             is_read_only: None,
+            isolated_only: meta.isolated_only().then_some(true),
+            reduce_only_market: true,
             taker_fee: Some(0.00045),
             maker_fee: Some(0.00015),
         });
@@ -1340,6 +1367,8 @@ fn spot_rows(
             is_spot: Some(true),
             is_perpetual: None,
             is_read_only: None,
+            isolated_only: None,
+            reduce_only_market: false,
             taker_fee: None,
             maker_fee: None,
         });
@@ -1377,6 +1406,32 @@ pub(crate) const BUILDER_HOLD: safe_cex_engine::setting_holds::SettingKey =
     safe_cex_engine::setting_holds::SettingKey::Venue("builder", String::new());
 
 impl Venue for Hyperliquid {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
+    /// Hyperliquid's flat minimum order value; metadata does not publish it.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum {
+            value: trading::MIN_ORDER_VALUE,
+            value_binds_reduces: true,
+            ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        }
+    }
+
+    fn on_background_read_admission(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        token: u32,
+        expires_at: f64,
+    ) {
+        self.background_read_admission(cx, token, expires_at);
+    }
     fn display_name(&self) -> Option<&str> {
         Some("Hyperliquid")
     }
@@ -1415,9 +1470,6 @@ impl Venue for Hyperliquid {
 
     fn fence_uncertain_placements(&self) -> bool {
         true
-    }
-    fn enforces_reduce_only(&self, store: &safe_cex_engine::Store, symbol: &str) -> bool {
-        !self.spot && store.market(symbol).is_none_or(|m| m.is_spot != Some(true))
     }
 
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, symbols: Option<&[String]>) {
@@ -1460,6 +1512,10 @@ impl Venue for Hyperliquid {
                 fresh_positions: true,
                 symbol_cancel_misses_unseen: true,
                 order_read_covers: true,
+                // `wires` sends `r` on perp orders and legs; statuses reduceOnlyRejected and
+                // reduceOnlyCanceled (gitbook api/info-endpoint, TEAL-486). Spot has no positions.
+                enforces_reduce_only: true,
+                reduce_only_market: true,
                 ..safe_cex_engine::Capabilities::BASE
             }
         }
@@ -1599,6 +1655,7 @@ impl Venue for Hyperliquid {
         if let Some(kind) = self.account.last_failed_private_read_kind {
             fields.push(("lastFailedPrivateReadKind", kind.as_str().into()));
         }
+        self.issuance_startup_fields(&mut fields);
         fields
     }
     fn start(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -1662,6 +1719,9 @@ impl Venue for Hyperliquid {
                 return;
             }
         };
+        if self.options.skip_builder_fee {
+            return;
+        }
         // A held approval (this engine's own read) wins until the source agrees.
         if cx.setting_held(&BUILDER_HOLD) {
             if source != self.account.builder_approved {
@@ -1670,6 +1730,10 @@ impl Venue for Hyperliquid {
             cx.release_setting(&BUILDER_HOLD);
         }
         self.account.builder_approved = source;
+        // A source confirming the approval answers an amend waiting on its own read.
+        if source == Some(true) && self.trading.builder_wait.is_some() {
+            self.builder_result(cx);
+        }
     }
     /// Source side: the venue's existing setting re-reads, never a write.
     fn refresh_settings(&mut self, cx: &mut Cx<'_, Pending>, symbol: Option<&str>) {
@@ -1817,12 +1881,15 @@ impl Venue for Hyperliquid {
                             next.body,
                             next.pending,
                             next.streamed,
-                            next.background,
+                            BackgroundRead {
+                                account_slot: next.background,
+                                issuance: next.issuance,
+                            },
                             next.read_class,
                         );
                     }
                 }
-                self.finish_background_read(cx, read.background);
+                self.finish_background_read(cx, read.background, read.issuance);
             }
             Pending::SocketRefresh { .. } => {}
             Pending::SpotMeta {
@@ -2168,7 +2235,7 @@ impl Venue for Hyperliquid {
             Pending::ManagedInfo(read) => {
                 let _ = cx.finish_http_context(&read.context);
                 self.on_request_failed(cx, read.pending, error);
-                self.finish_background_read(cx, read.background);
+                self.finish_background_read(cx, read.background, read.issuance);
             }
             Pending::SocketRefresh { .. } => {}
             Pending::ManagedCandles(read) => {

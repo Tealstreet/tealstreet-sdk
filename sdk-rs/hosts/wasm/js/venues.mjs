@@ -24,6 +24,7 @@ const families = Object.freeze({
   bybitinverse: 'bybit',
   bybitspot: 'bybit',
   hyrotrader: 'bybit',
+  paper: 'bybit',
   coinbase: 'coinbase',
   coinbasespot: 'coinbase',
   cryptocom: 'cryptocom',

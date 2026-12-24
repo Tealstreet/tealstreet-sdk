@@ -27,6 +27,10 @@ const MAX_PAYLOAD: usize = 1_048_576;
 const MAX_OPERATIONS: usize = 32;
 const MAX_PARTS: usize = 256;
 const LIGHTER_SIGNATURE: usize = 80;
+tokio::task_local! {
+    /// Whether the sign work in progress is for a read (`Inner::sign`).
+    static READ: bool;
+}
 /// `WebSocketRemoteSigner.MAX_CONSECUTIVE_FAILURES` and `FATAL_MIN_STREAK_MS`.
 pub const MAX_CONSECUTIVE_FAILURES: u32 = 10;
 pub const FATAL_MIN_STREAK: std::time::Duration = std::time::Duration::from_millis(30_000);
@@ -42,6 +46,7 @@ pub(crate) enum Family {
     DoubleSha256,
     Hyperliquid,
     Grvt,
+    Derive,
     Lighter,
     Paradex,
     Orderly,
@@ -57,6 +62,7 @@ impl Family {
             "bitunix" => Self::DoubleSha256,
             "hyperliquid" | "hyperliquidspot" => Self::Hyperliquid,
             "grvt" => Self::Grvt,
+            "derive" => Self::Derive,
             "lighter" | "lighter-robinhood" => Self::Lighter,
             "paradex" => Self::Paradex,
             "orderly" | "kodiakfi" | "mode" | "what" | "woofi" => Self::Orderly,
@@ -70,7 +76,7 @@ impl Family {
             Self::Backpack => Algorithm::Ed25519,
             Self::Coinbase => Algorithm::Es256,
             Self::DoubleSha256 => Algorithm::Sha256SecretSuffix,
-            Self::Hyperliquid | Self::Grvt => Algorithm::Secp256k1Digest,
+            Self::Hyperliquid | Self::Grvt | Self::Derive => Algorithm::Secp256k1Digest,
             Self::Lighter => Algorithm::SchnorrDigest,
             Self::Paradex => Algorithm::StarkDigest,
             Self::Orderly => Algorithm::Ed25519,
@@ -302,7 +308,7 @@ impl PublicBindingSource {
             return Err(SignError::Unsupported);
         }
         let bytes = match inner.family {
-            Family::Hyperliquid | Family::Grvt | Family::Paradex => {
+            Family::Hyperliquid | Family::Grvt | Family::Derive | Family::Paradex => {
                 inner.bound().ok_or(SignError::Unavailable)?
             }
             Family::Backpack => {
@@ -491,28 +497,19 @@ impl Inner {
         }
         request.insert("wsAuth".into(), ws_auth.into());
         let request = Value::Object(request);
-        // A declared fixed id (binanceSpot user data) waits for the previous
-        // request with that id to settle rather than refusing.
-        let diagnostic_started = tokio::time::Instant::now();
-        let deadline = Instant::now() + crate::link::SIGN_TIMEOUT;
-        let response = loop {
-            match self.link.round_trip(&id, &request).await {
-                Err(Failure::Duplicate) if Instant::now() < deadline => {
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
-                other => break other,
-            }
+        let response = if READ.try_with(|read| *read).unwrap_or(false) {
+            self.link.read_round_trip(&id, &request).await
+        } else {
+            self.link.round_trip(&id, &request).await
         };
         let response = match response {
             Ok(response) => response,
-            Err(Failure::Suspended | Failure::Aborted) => return Err(SignError::Unavailable),
+            Err(Failure::Suspended | Failure::Aborted | Failure::Held | Failure::Duplicate) => {
+                return Err(SignError::Unavailable);
+            }
             // Silence is a slow page, not a failed signer: the socket's worker
             // answers echoes while the page's thread is too busy to sign.
-            Err(failure @ (Failure::Duplicate | Failure::TimedOut)) => {
-                if failure == Failure::Duplicate {
-                    self.link
-                        .note_timeout(&id, diagnostic_started, None, failure);
-                }
+            Err(Failure::TimedOut) => {
                 self.warn_sign("sign request timed out after 15s");
                 return Err(SignError::TimedOut);
             }
@@ -583,6 +580,13 @@ impl Inner {
         self: Arc<Self>,
         request: SignRequest,
     ) -> Result<SignResult, SignError> {
+        // Only an HTTP GET is a read the link may hold for a silent browser;
+        // writes, WS logins and setup keep their own request each time.
+        let read = request.context.method == "GET";
+        READ.scope(read, self.sign_work(request)).await
+    }
+
+    async fn sign_work(self: Arc<Self>, request: SignRequest) -> Result<SignResult, SignError> {
         if self.family == Family::Coinbase {
             return self.sign_coinbase(&request).await;
         }
@@ -602,6 +606,7 @@ impl Inner {
         let values = match self.family {
             Family::Hyperliquid => self.sign_wallet(&operations).await?,
             Family::Grvt => self.sign_grvt(&operations).await?,
+            Family::Derive => self.sign_derive(&operations).await?,
             Family::Lighter => self.sign_lighter(&operations).await?,
             Family::Paradex => self.sign_stark(&operations).await?,
             Family::DoubleSha256 => self.sign_double_sha256(&operations).await?,
@@ -752,6 +757,55 @@ impl Inner {
                 let (address, signature) = joined.split_at(20);
                 self.bind(address)?;
                 Ok(vec![sha256(preimage), address.to_vec(), signature.to_vec()])
+            }
+            _ => refused(),
+        }
+    }
+
+    // Derive binds the session key's address at setup; a login (one signature) or an
+    // order (action and login) sends its statement, which the device rebuilds itself.
+    async fn sign_derive(&self, operations: &[Operation]) -> Result<Vec<Vec<u8>>, SignError> {
+        self.keyed_by_signing(operations)?;
+        match operations {
+            [Operation::PublicAddress { .. }] => {
+                let public = utf8(&self.primary.public)?;
+                let address = self
+                    .device(public, "derive-address", |v| prefixed(v, 20))
+                    .await?;
+                self.bind(&address)?;
+                Ok(vec![address])
+            }
+            [
+                Operation::Sha256 { payload: statement },
+                Operation::PublicAddress { .. },
+                signs @ ..,
+            ] if matches!(signs.len(), 1 | 2)
+                && signs.iter().all(|sign| {
+                    matches!(
+                        sign,
+                        Operation::Sign {
+                            algorithm: Algorithm::Secp256k1Digest,
+                            payload,
+                            ..
+                        } if single_bytes(payload, 32).is_ok_and(|bytes| bytes.len() == 32)
+                    )
+                }) =>
+            {
+                let preimage = single_bytes(statement, MAX_PAYLOAD)?;
+                let format = if signs.len() == 1 {
+                    "derive-login"
+                } else {
+                    "derive-order"
+                };
+                let length = 20 + 65 * signs.len();
+                let joined = self
+                    .device(utf8(preimage)?, format, |v| prefixed(v, length))
+                    .await?;
+                let (address, signatures) = joined.split_at(20);
+                self.bind(address)?;
+                let mut values = vec![sha256(preimage), address.to_vec()];
+                values.extend(signatures.chunks(65).map(<[u8]>::to_vec));
+                Ok(values)
             }
             _ => refused(),
         }
@@ -1139,17 +1193,19 @@ impl Inner {
                 Work::Present(bytes) => values.push(bytes),
                 Work::Sign { payload, extra } => {
                     let wire = self.policy.wire.as_ref();
-                    let (id, exchange_name) = match (&extra, wire) {
-                        (Some(_), Some(wire)) => (
-                            wire.request_id.clone().unwrap_or_else(nanoid),
-                            wire.exchange_name.as_str(),
-                        ),
-                        _ => (nanoid(), self.venue.as_str()),
+                    let exchange_name = match (&extra, wire) {
+                        (Some(_), Some(wire)) => wire.exchange_name.as_str(),
+                        _ => self.venue.as_str(),
                     };
                     let signature = self
-                        .ask(id, exchange_name, payload, encoding.wire(), extra, |v| {
-                            mac(v, encoding)
-                        })
+                        .ask(
+                            nanoid(),
+                            exchange_name,
+                            payload,
+                            encoding.wire(),
+                            extra,
+                            |v| mac(v, encoding),
+                        )
                         .await?;
                     values.push(signature);
                 }
@@ -1215,7 +1271,7 @@ impl Signer for RemoteProvider {
 
     fn owned_public_address_capability(&self) -> Capability {
         match self.inner.family {
-            Family::Hyperliquid | Family::Paradex => Capability::Supported,
+            Family::Hyperliquid | Family::Derive | Family::Paradex => Capability::Supported,
             _ => Capability::Unsupported,
         }
     }
@@ -1225,7 +1281,7 @@ impl Signer for RemoteProvider {
         request: SignRequest,
     ) -> Option<Box<dyn OwnedSetupExecution>> {
         let admitted = match (self.inner.family, request.operations.as_slice()) {
-            (Family::Hyperliquid, [Operation::PublicAddress { key }]) => {
+            (Family::Hyperliquid | Family::Derive, [Operation::PublicAddress { key }]) => {
                 self.inner.owns_signing(key)
             }
             (

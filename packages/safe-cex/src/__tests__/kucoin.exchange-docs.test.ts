@@ -289,6 +289,7 @@ describe('KucoinExchange current futures docs compatibility', () => {
 
     expect(markets).toHaveLength(1);
     expect(markets[0]).toMatchObject({
+      reduceOnlyMarket: true,
       id: 'XBTUSDTM',
       symbol: 'BTCUSDT',
       base: 'BTC',
@@ -312,6 +313,7 @@ describe('KucoinExchange current futures docs compatibility', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'XBTUSDTM',
             symbol: 'BTCUSDT',
             base: 'BTC',
@@ -367,6 +369,7 @@ describe('KucoinExchange current futures docs compatibility', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'XBTUSDTM',
             symbol: 'BTCUSDT',
             base: 'BTC',
@@ -448,6 +451,7 @@ describe('KucoinExchange current futures docs compatibility', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'XBTUSDTM',
             symbol: 'BTCUSDT',
             base: 'BTC',
@@ -504,6 +508,7 @@ describe('KucoinExchange current futures docs compatibility', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'XBTUSDTM',
             symbol: 'BTCUSDT',
             base: 'BTC',
@@ -537,6 +542,7 @@ describe('KucoinExchange current futures docs compatibility', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'XBTUSDTM',
             symbol: 'BTCUSDT',
             base: 'BTC',
@@ -575,6 +581,7 @@ describe('KucoinExchange current futures docs compatibility', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'XBTUSDTM',
             symbol: 'BTCUSDT',
             base: 'BTC',
@@ -623,6 +630,7 @@ describe('KucoinExchange current futures docs compatibility', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'XBTUSDTM',
             symbol: 'BTCUSDT',
             base: 'BTC',
@@ -656,6 +664,7 @@ describe('KucoinExchange current futures docs compatibility', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'XBTUSDTM',
             symbol: 'BTCUSDT',
             base: 'BTC',
@@ -694,6 +703,7 @@ describe('KucoinExchange current futures docs compatibility', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'XBTUSDTM',
             symbol: 'BTCUSDT',
             base: 'BTC',
@@ -729,6 +739,7 @@ describe('KucoinExchange current futures docs compatibility', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'XBTUSDTM',
             symbol: 'BTCUSDT',
             base: 'BTC',
@@ -767,6 +778,7 @@ describe('KucoinExchange current futures docs compatibility', () => {
   });
 
   const kucoinMarket = {
+    reduceOnlyMarket: true,
     id: 'XBTUSDTM',
     symbol: 'BTCUSDT',
     base: 'BTC',
@@ -914,6 +926,7 @@ describe('KucoinExchange current futures docs compatibility', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'XBTUSDTM',
             symbol: 'BTCUSDT',
             base: 'BTC',
@@ -949,6 +962,7 @@ describe('KucoinExchange current futures docs compatibility', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'XBTUSDTM',
             symbol: 'BTCUSDT',
             base: 'BTC',
@@ -990,6 +1004,7 @@ describe('KucoinExchange current futures docs compatibility', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'XBTUSDTM',
             symbol: 'BTCUSDT',
             base: 'BTC',
@@ -1054,6 +1069,7 @@ describe('KucoinExchange current futures docs compatibility', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'XBTUSDTM',
             symbol: 'BTCUSDT',
             base: 'BTC',
@@ -1116,6 +1132,7 @@ describe('KucoinExchange current futures docs compatibility', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'XBTUSDTM',
             symbol: 'BTCUSDT',
             base: 'BTC',
@@ -1168,6 +1185,7 @@ describe('KucoinExchange current futures docs compatibility', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'XBTUSDTM',
             symbol: 'BTCUSDT',
             base: 'BTC',
@@ -1382,6 +1400,7 @@ describe('KucoinExchange current futures docs compatibility', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'XBTUSDTM',
             symbol: 'BTCUSDT',
             base: 'BTC',
@@ -1444,6 +1463,7 @@ describe('KucoinExchange current futures docs compatibility', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'XBTUSDTM',
             symbol: 'BTCUSDT',
             base: 'BTC',
@@ -1512,6 +1532,7 @@ describe('KucoinExchange current futures docs compatibility', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'XBTUSDTM',
             symbol: 'BTCUSDT',
             base: 'BTC',

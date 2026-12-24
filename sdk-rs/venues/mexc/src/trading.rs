@@ -1016,6 +1016,7 @@ impl MexcFutures {
                         bybit_bbo: None,
                         bybit_slippage_tolerance_ticks: None,
                         implied_volatility: None,
+                        attached_stop_scope: None,
                     };
                     // Checked before the cancel: a replacement below the minimum would lose the order.
                     let contract = cx
@@ -1865,7 +1866,12 @@ impl MexcFutures {
         let mut refused = false;
         let result = (|| {
             if response.status != 200 {
-                return Err(format!("MEXC HTTP {}", response.status));
+                let class = if protective_write {
+                    "protective"
+                } else {
+                    "trade"
+                };
+                return Err(http_failure(class, response));
             }
             let e = Envelope::checked(response.body)?;
             match request.call {
@@ -2222,7 +2228,14 @@ fn write_failure(
     refused: bool,
     protective: bool,
 ) -> VenueError {
-    let error = VenueError::new(message);
+    let mut error = VenueError::new(message);
+    // Protective writes classify by the envelope below; their verdicts must not see this code.
+    if status != 200
+        && !protective
+        && let Some(code) = http_venue_code(body)
+    {
+        error = error.venue_code(code.to_string());
+    }
     let rejected = |error: VenueError, kind| error.kind(kind).outcome(Outcome::Rejected);
     match status {
         200 => {}

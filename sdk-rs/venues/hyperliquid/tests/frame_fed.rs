@@ -72,15 +72,15 @@ fn page_engine() -> (Engine<Hyperliquid>, Vec<String>) {
 }
 
 fn page_engine_for(application_id: Option<String>) -> (Engine<Hyperliquid>, Vec<String>) {
-    let mut e = private_engine(
-        Options {
-            key: Some(ACCOUNT.into()),
-            application_id,
-            ..Options::default()
-        },
-        TEST_SECRET.into(),
-        false,
-    );
+    page_engine_options(Options {
+        key: Some(ACCOUNT.into()),
+        application_id,
+        ..Options::default()
+    })
+}
+
+fn page_engine_options(options: Options) -> (Engine<Hyperliquid>, Vec<String>) {
+    let mut e = private_engine(options, TEST_SECRET.into(), false);
     e.set_frame_fed().unwrap();
     e.start(1000.0);
     let mut reads = Vec::new();
@@ -165,6 +165,38 @@ fn a_source_snapshot_carries_builder_approval_so_a_placement_is_one_request() {
     let body: Value = serde_json::from_str(sent[0].body.as_deref().unwrap()).unwrap();
     assert_eq!(body["action"]["type"], "order");
     assert!(body["action"]["builder"].is_object(), "{body}");
+}
+
+/// Off case: `a_source_snapshot_carries_builder_approval_so_a_placement_is_one_request`.
+#[test]
+fn a_builder_fee_exempt_page_engine_ignores_a_source_approval_and_never_reads_one() {
+    // Before any source state: no approval read, no 8 s wait.
+    let (mut e, _) = page_engine_options(Options {
+        key: Some(ACCOUNT.into()),
+        application_id: Some(ACCOUNT.into()),
+        skip_builder_fee: true,
+        ..Options::default()
+    });
+    let sent = place(&mut e);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].url.ends_with("/exchange"));
+    let body: Value = serde_json::from_str(sent[0].body.as_deref().unwrap()).unwrap();
+    assert!(body["action"].get("builder").is_none(), "{body}");
+
+    // A source that read an approval (VENUE_STATE builder = 2) does not attach one.
+    let (mut source, _) = ready("disabled");
+    let frame = source.snapshot_frame(1500.0).to_vec();
+    let (mut e, _) = page_engine_options(Options {
+        key: Some(ACCOUNT.into()),
+        application_id: Some(ACCOUNT.into()),
+        skip_builder_fee: true,
+        ..Options::default()
+    });
+    e.apply_frame(1500.0, &frame, true).unwrap();
+    let sent = place(&mut e);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let body: Value = serde_json::from_str(sent[0].body.as_deref().unwrap()).unwrap();
+    assert!(body["action"].get("builder").is_none(), "{body}");
 }
 
 #[test]
@@ -455,10 +487,11 @@ fn refresh_settings_on_a_source_only_re_reads() {
     assert!(reads.contains(&"maxBuilderFee".to_string()), "{reads:?}");
 }
 
+// TEAL-950 replaced `the_page_engine_s_own_builder_approval_outlasts_a_source_that_has_not_read_it`:
+// a placement no longer reads or waits on the approval, before or after a source refusal.
 #[test]
-fn the_page_engine_s_own_builder_approval_outlasts_a_source_that_has_not_read_it() {
+fn a_page_engine_places_with_the_builder_before_and_after_a_source_refusal() {
     let (mut e, _) = page_engine();
-    // No source state yet: the first placement reads the approval once.
     let order: PlaceOrderOpts = serde_json::from_str(
         r#"{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1}"#,
     )
@@ -470,22 +503,8 @@ fn the_page_engine_s_own_builder_approval_outlasts_a_source_that_has_not_read_it
             orders: vec![order.clone()],
         }),
     );
-    // Answered within the builder wait: collect without advancing timers.
-    let read = prepared_now(&mut e)
-        .into_iter()
-        .filter_map(|a| match a {
-            Action::Http(r) => Some(r),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(read.len(), 1, "only the approval read before the write");
-    let builder = read
-        .iter()
-        .find(|r| kind(r) == "maxBuilderFee")
-        .expect("one approval read");
-    reply(&mut e, builder, 200, "30");
     let write = requests(&mut e);
-    assert_eq!(write.len(), 1);
+    assert_eq!(write.len(), 1, "only the write: {write:?}");
     assert!(write[0].url.ends_with("/exchange"));
     let body: Value = serde_json::from_str(write[0].body.as_deref().unwrap()).unwrap();
     assert!(body["action"]["builder"].is_object(), "{body}");
@@ -579,7 +598,9 @@ fn an_amend_with_no_application_id_resolves_the_account_before_its_read() {
 
 #[test]
 fn a_frame_fed_protective_amend_resolves_identity_and_size_before_cancellation() {
-    let (mut source, socket) = ready_custom("disabled", false, None, "null");
+    let (mut source, socket) = ready_custom("disabled", false, None, "30");
+    // TEAL-950: an approved source. Without one, the approval is read beside the sizing read
+    // (`an_unconfirmed_page_amend_reads_the_approval_after_its_role_read`).
     message(
         &mut source,
         socket,
@@ -687,13 +708,180 @@ fn a_frame_fed_protective_amend_resolves_identity_and_size_before_cancellation()
         );
         let body: Value = serde_json::from_str(writes[0].body.as_deref().unwrap()).unwrap();
         assert_eq!(body["action"]["type"], "order");
-        assert!(body["action"].get("builder").is_none());
+        assert_eq!(body["action"]["builder"]["f"], 10, "{body}");
     }
+}
+
+const POSITION_TP: &str = r#"{"coin":"BTC","oid":9,"side":"A","limitPx":"120","triggerPx":"120","origSz":"0","sz":"0","reduceOnly":true,"orderType":"Take Profit Market","isPositionTpsl":true}"#;
+/// An opening sell limit: the amend to 75 crosses the mid, so it cancels and replaces.
+const OPENING_LIMIT: &str = r#"{"coin":"BTC","oid":9,"side":"A","limitPx":"110","origSz":"1","sz":"1","reduceOnly":false,"orderType":"Limit"}"#;
+/// A source frame holding this one order (oid 9), with this approval answer.
+fn source_frame(order: &str, approval: &str) -> Vec<u8> {
+    let (mut source, socket) = ready_custom("disabled", false, None, approval);
+    message(
+        &mut source,
+        socket,
+        1200.,
+        &format!(r#"{{"channel":"orderUpdates","data":[{{"order":{order},"status":"open"}}]}}"#),
+    );
+    source.snapshot_frame(1500.).to_vec()
+}
+
+fn amend_take_profit(e: &mut Engine<Hyperliquid>) -> Vec<HttpRequest> {
+    e.handle(
+        2000.,
+        Event::Command(Command::AmendOrder {
+            command: 90,
+            id: "9".into(),
+            price: Some(75.),
+            amount: None,
+        }),
+    );
+    http(prepared_now(e))
+}
+
+fn http(actions: Vec<Action>) -> Vec<HttpRequest> {
+    actions
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::Http(r) => Some(r),
+            _ => None,
+        })
+        .collect()
+}
+
+fn amend_failure(actions: &[Action]) -> Option<&safe_cex_engine::VenueError> {
+    actions.iter().find_map(|a| match a {
+        Action::Notice(Notice::CommandFailed { command: 90, error }) => Some(error),
+        _ => None,
+    })
+}
+
+/// TEAL-950 review: a page with no application id reads the approval once the
+/// amend's role read resolves the account, beside its sizing read.
+#[test]
+fn an_unconfirmed_page_amend_reads_the_approval_after_its_role_read() {
+    let frame = source_frame(OPENING_LIMIT, "null");
+    for approved in [true, false] {
+        let (mut e, _) = page_engine_for(None);
+        e.apply_frame(1500., &frame, true).unwrap();
+        let reads = amend_take_profit(&mut e);
+        assert_eq!(reads.len(), 1, "{reads:?}");
+        assert_eq!(kind(&reads[0]), "userRole");
+        reply(
+            &mut e,
+            &reads[0],
+            200,
+            &format!(r#"{{"role":"agent","data":{{"user":"{ACCOUNT}"}}}}"#),
+        );
+        let mut reads = http(prepared_now(&mut e));
+        reads.sort_by_key(kind);
+        assert_eq!(
+            reads.iter().map(kind).collect::<Vec<_>>(),
+            ["maxBuilderFee", "orderStatus"],
+            "approval and sizing together, nothing cancelled"
+        );
+        answer_order_status(&mut e, &reads[1]);
+        reply(&mut e, &reads[0], 200, if approved { "30" } else { "0" });
+        let actions = prepared_now(&mut e);
+        let cancel = actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange")));
+        assert_eq!(cancel, approved, "{actions:?}");
+        if !approved {
+            let error = amend_failure(&actions).expect("refused");
+            assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+            assert_eq!(
+                e.store().order("9").unwrap().status,
+                safe_cex_engine::model::OrderStatus::Open
+            );
+        }
+    }
+}
+
+/// TEAL-950 decision: a vault saved with no application id can never read its approval, so
+/// no amend may depend on it. Its protection moves without the builder; an opening order
+/// moves with it, and the venue decides.
+#[test]
+fn a_vault_page_amends_without_an_approval_it_cannot_read() {
+    for (order, builder) in [(POSITION_TP, false), (OPENING_LIMIT, true)] {
+        let (mut e, _) = page_engine_options(Options {
+            vault: Some(ACCOUNT.into()),
+            ..Options::default()
+        });
+        e.apply_frame(1500., &source_frame(order, "null"), true)
+            .unwrap();
+        let reads = amend_take_profit(&mut e);
+        assert_eq!(
+            reads.iter().map(kind).collect::<Vec<_>>(),
+            ["orderStatus"],
+            "{builder}: no approval read"
+        );
+        answer_order_status(&mut e, &reads[0]);
+        let actions = prepared_now(&mut e);
+        assert!(amend_failure(&actions).is_none(), "{builder}: {actions:?}");
+        let cancel = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Http(r) if r.url.ends_with("/exchange") => Some(r.clone()),
+                _ => None,
+            })
+            .expect("cancel without waiting on an approval");
+        reply(
+            &mut e,
+            &cancel,
+            200,
+            r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#,
+        );
+        let actions = prepared_now(&mut e);
+        let actions = advance_packet_timers(&mut e, actions, 2334.);
+        let write = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Http(r) if r.url.ends_with("/exchange") => Some(r),
+                _ => None,
+            })
+            .expect("replacement");
+        let body: Value = serde_json::from_str(write.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["action"].get("builder").is_some(), builder, "{body}");
+    }
+}
+
+/// TEAL-950 review: a source frame confirming the approval answers the amend's wait.
+#[test]
+fn a_source_approval_releases_an_amend_waiting_on_its_read() {
+    let (mut e, _) = page_engine();
+    e.apply_frame(1500., &source_frame(OPENING_LIMIT, "null"), true)
+        .unwrap();
+    let mut reads = amend_take_profit(&mut e);
+    reads.sort_by_key(kind);
+    assert_eq!(
+        reads.iter().map(kind).collect::<Vec<_>>(),
+        ["maxBuilderFee", "orderStatus"]
+    );
+    answer_order_status(&mut e, &reads[1]);
+    let parked = prepared_now(&mut e);
+    assert!(
+        !parked
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange")))
+    );
+    e.apply_frame(1600., &source_frame(OPENING_LIMIT, "30"), true)
+        .unwrap();
+    let actions = prepared_now(&mut e);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange"))),
+        "the cancel goes out once the source confirms: {actions:?}"
+    );
 }
 
 #[test]
 fn a_retired_amend_role_cannot_resolve_or_release_its_successor() {
-    let (mut source, socket) = ready_custom("disabled", false, None, "null");
+    let (mut source, socket) = ready_custom("disabled", false, None, "30");
+    // TEAL-950: an approved source. Without one, the approval is read beside the sizing read
+    // (`an_unconfirmed_page_amend_reads_the_approval_after_its_role_read`).
     message(
         &mut source,
         socket,
@@ -1147,30 +1335,13 @@ fn a_frame_fed_child_cannot_use_its_own_empty_children_as_unlinked_proof() {
     .into_iter()
     .flat_map(|kind| [false, true].map(|loaded| (kind, loaded)))
     {
-        let (mut source, socket) = ready("disabled");
         let take_profit = native_type.starts_with("Take Profit");
-        let trigger = if take_profit { "120" } else { "80" };
-        let child = serde_json::json!({
-            "coin":"BTC","oid":10,"side":"A","limitPx":trigger,"triggerPx":trigger,
-            "origSz":"1","sz":"1","reduceOnly":true,"orderType":native_type,
-            "children":[],"isPositionTpsl":false,"isTrigger":true
-        });
+        let child = sized_trigger(native_type);
         let parent = serde_json::json!({
             "coin":"BTC","oid":9,"side":"B","limitPx":"90","origSz":"1","sz":"1",
-            "reduceOnly":false,"orderType":"Limit","children":[{"oid":10}]
+            "reduceOnly":false,"orderType":"Limit","children":[child.clone()]
         });
-        message(
-            &mut source,
-            socket,
-            1200.,
-            &serde_json::json!({
-                "channel":"orderUpdates","data":[
-                    {"order":parent,"status":"open"},{"order":child,"status":"open"}
-                ]
-            })
-            .to_string(),
-        );
-        let frame = source.snapshot_frame(1500.).to_vec();
+        let (mut source, mut page) = frame_fed_pair(&[&parent, &child]);
         let command = || Command::AmendOrder {
             command: 90,
             id: "10".into(),
@@ -1182,8 +1353,6 @@ fn a_frame_fed_child_cannot_use_its_own_empty_children_as_unlinked_proof() {
         assert!(control.iter().any(|a| matches!(a,
             Action::Notice(Notice::CommandFailed {command:90,error}) if error.outcome==Some(safe_cex_engine::Outcome::NotSent)
         )), "the source already knows the parent-child link: {control:?}");
-        let (mut page, _) = page_engine();
-        page.apply_frame(1500., &frame, true).unwrap();
         if !positions_loaded {
             let child_order = page.store().order("10").unwrap().clone();
             page.store_mut().reset_account();
@@ -1192,17 +1361,18 @@ fn a_frame_fed_child_cannot_use_its_own_empty_children_as_unlinked_proof() {
         }
         assert_eq!(page.store().loaded().positions, positions_loaded);
         page.handle(2000., Event::Command(command()));
-        let actions = prepared_now(&mut page);
-        let status = actions
-            .iter()
-            .find_map(|a| match a {
-                Action::Http(r) if kind(r) == "orderStatus" => Some(r),
-                _ => None,
-            })
-            .expect("the page reads the child's own status before any write");
+        // Frames carry no linkage: the page reads the open orders before anything else (F5Z).
+        let links = only_read(&prepared_now(&mut page), "frontendOpenOrders");
         reply(
             &mut page,
-            status,
+            &links,
+            200,
+            &serde_json::json!([parent]).to_string(),
+        );
+        let status = only_read(&prepared_now(&mut page), "orderStatus");
+        reply(
+            &mut page,
+            &status,
             200,
             &serde_json::json!({
                 "status":"order","order":{"order":child,"status":"open"}
@@ -1214,15 +1384,229 @@ fn a_frame_fed_child_cannot_use_its_own_empty_children_as_unlinked_proof() {
             !actions
                 .iter()
                 .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange"))),
-            "{native_type}: own-row children[]/isPositionTpsl=false cannot authorize a linked child's cancellation: {actions:?}"
+            "{native_type}: a linked child's cancellation is never sent: {actions:?}"
         );
         assert!(actions.iter().any(|a| matches!(a,
             Action::Notice(Notice::CommandFailed {command:90,error})
-                if error.outcome==Some(safe_cex_engine::Outcome::NotSent) && error.message.contains("linkage")
-        )), "{native_type}: unknown linkage must refuse visibly: {actions:?}");
+                if error.outcome==Some(safe_cex_engine::Outcome::NotSent)
+                    && error.message.contains("can't safely edit a TP/SL attached to an entry order")
+        )), "{native_type}: the read proves the link, so it refuses as linked: {actions:?}");
         assert_eq!(
             page.store().order("10").unwrap().status,
             safe_cex_engine::model::OrderStatus::Open
         );
     }
+}
+
+/// TEALSTREET-NEXT-F5Z: a standalone sized stop on a frame-fed page was refused every time
+/// as unverifiable; a fresh open-orders read with no entry holding it lets the edit through.
+#[test]
+fn a_frame_fed_standalone_sized_stop_is_edited_once_no_entry_holds_it() {
+    let child = sized_trigger("Stop Market");
+    let (_, mut page) = frame_fed_pair(&[&child]);
+    page.handle(
+        2000.,
+        Event::Command(Command::AmendOrder {
+            command: 90,
+            id: "10".into(),
+            price: Some(75.),
+            amount: None,
+        }),
+    );
+    let links = only_read(&prepared_now(&mut page), "frontendOpenOrders");
+    let body: Value = serde_json::from_str(links.body.as_deref().unwrap()).unwrap();
+    assert!(body.get("dex").is_none(), "{body}");
+    reply(
+        &mut page,
+        &links,
+        200,
+        &serde_json::json!([child]).to_string(),
+    );
+    let status = only_read(&prepared_now(&mut page), "orderStatus");
+    reply(
+        &mut page,
+        &status,
+        200,
+        &serde_json::json!({"status":"order","order":{"order":child,"status":"open"}}).to_string(),
+    );
+    let actions = prepared_now(&mut page);
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { .. }))),
+        "{actions:?}"
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange"))),
+        "the proven standalone stop is edited: {actions:?}"
+    );
+}
+
+#[test]
+fn a_frame_fed_sized_stop_whose_open_orders_read_fails_is_left_unchanged() {
+    for answer in [(500, "unavailable"), (200, "{\"not\":\"rows\"}")] {
+        let child = sized_trigger("Stop Market");
+        let (_, mut page) = frame_fed_pair(&[&child]);
+        page.handle(
+            2000.,
+            Event::Command(Command::AmendOrder {
+                command: 90,
+                id: "10".into(),
+                price: Some(75.),
+                amount: None,
+            }),
+        );
+        let links = only_read(&prepared_now(&mut page), "frontendOpenOrders");
+        reply(&mut page, &links, answer.0, answer.1);
+        let actions = prepared_now(&mut page);
+        assert!(
+            !actions.iter().any(|a| matches!(a, Action::Http(_))),
+            "{answer:?}: nothing after a failed proof: {actions:?}"
+        );
+        assert!(
+            actions.iter().any(|a| matches!(a,
+                Action::Notice(Notice::CommandFailed {command:90,error})
+                    if error.outcome==Some(safe_cex_engine::Outcome::NotSent)
+            )),
+            "{answer:?}: {actions:?}"
+        );
+        assert_eq!(
+            page.store().order("10").unwrap().status,
+            safe_cex_engine::model::OrderStatus::Open
+        );
+    }
+}
+
+/// A reduce-only sell trigger for 1 of the source's 2 BTC long, oid 10.
+fn sized_trigger(native_type: &str) -> Value {
+    let trigger = if native_type.starts_with("Take Profit") {
+        "120"
+    } else {
+        "80"
+    };
+    serde_json::json!({
+        "coin":"BTC","oid":10,"side":"A","limitPx":trigger,"triggerPx":trigger,
+        "origSz":"1","sz":"1","reduceOnly":true,"orderType":native_type,
+        "children":[],"isPositionTpsl":false,"isTrigger":true
+    })
+}
+
+/// A source that saw `rows` open, and a page engine fed its snapshot.
+fn frame_fed_pair(rows: &[&Value]) -> (Engine<Hyperliquid>, Engine<Hyperliquid>) {
+    let (mut source, socket) = ready("disabled");
+    let data: Vec<_> = rows
+        .iter()
+        .map(|row| serde_json::json!({"order":row,"status":"open"}))
+        .collect();
+    message(
+        &mut source,
+        socket,
+        1200.,
+        &serde_json::json!({"channel":"orderUpdates","data":data}).to_string(),
+    );
+    let frame = source.snapshot_frame(1500.).to_vec();
+    let (mut page, _) = page_engine();
+    page.apply_frame(1500., &frame, true).unwrap();
+    (source, page)
+}
+
+fn only_read(actions: &[Action], expected: &str) -> HttpRequest {
+    let reads: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Http(r) => Some(r.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reads.len(), 1, "{actions:?}");
+    assert_eq!(kind(&reads[0]), expected, "{actions:?}");
+    reads.into_iter().next().unwrap()
+}
+
+#[test]
+fn public_only_enqueue_refusals_keep_amend_targets_and_leave_placements_untagged() {
+    let (mut source, socket) = ready("disabled");
+    message(
+        &mut source,
+        socket,
+        1500.,
+        r#"{"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":9,"side":"B","limitPx":"90","origSz":"1","sz":"1","reduceOnly":false,"orderType":"Limit","tif":"Gtc"},"status":"open"}]}"#,
+    );
+    let frame = source.snapshot_frame(1500.).to_vec();
+    let (mut page, _) = page_engine_options(Options {
+        key: Some(ACCOUNT.into()),
+        application_id: Some(ACCOUNT.into()),
+        public_data_only: true,
+        ..Options::default()
+    });
+    page.apply_frame(1500., &frame, true).unwrap();
+    for command in
+        [
+            Command::AmendOrder {
+                command: 90,
+                id: "9".into(),
+                price: Some(85.),
+                amount: None,
+            },
+            Command::PlaceOrders {
+                command: 91,
+                orders: vec![serde_json::from_str(
+                r#"{"symbol":"BTC-PERP","type":"limit","side":"buy","price":85,"amount":1}"#,
+            ).unwrap()],
+            },
+        ]
+    {
+        let id = command.completion_id().unwrap();
+        page.handle(2000., Event::Command(command));
+        let actions = prepared_now(&mut page);
+        let errors: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Notice(Notice::CommandFailed { command, error }) if *command == id => {
+                    Some(error)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors.len(), 1, "{actions:?}");
+        let error = errors[0];
+        assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::AuthInvalid));
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+        assert_eq!(error.message, "Hyperliquid signing key is missing");
+        let target = serde_json::to_value(error).unwrap()["amendTarget"].clone();
+        assert_eq!(
+            target,
+            if id == 90 {
+                serde_json::json!({"orderType": "limit", "reduceOnly": false, "market": "perp"})
+            } else {
+                Value::Null
+            }
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::Http(_) | Action::ManagedHttp(_)))
+        );
+    }
+}
+
+/// As the web TWAP preflight asks it: $10 at the source's price (TEAL-121).
+#[test]
+fn a_page_engine_prices_the_minimum_order_value_from_the_source_ticker() {
+    use safe_cex_engine::model::OrderType;
+    let (mut source, _) = ready("disabled");
+    let frame = source.snapshot_frame(1500.0).to_vec();
+    let (mut page, _) = page_engine();
+    page.apply_frame(1500.0, &frame, true).unwrap();
+    let store = page.store();
+    let market = store.market("BTC-PERP").unwrap();
+    let price = store.ticker("BTC-PERP").unwrap().last;
+    assert!(price > 0.0);
+    let minimum = page.order_minimum(market, OrderType::Market);
+    assert_eq!(
+        minimum.required(market, price, false, 2),
+        (10.0 / price).max(minimum.step)
+    );
 }

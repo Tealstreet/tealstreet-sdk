@@ -153,6 +153,10 @@ const ENTRY_POINTS: Readonly<Record<string, string>> = Object.freeze({
   'apps/web/src/components/agent/executeOemsCommands.ts': 'the Agent, through createWebCoreAdapter',
   'packages/safe-cex/src/crossTrade/runtime/crossTradePlaceOrder.ts': 'the cross-trade copier',
   'packages/exchange-mcp/src/tools.ts': 'the MCP server’s place_order, prepared with `prepareCliOrder`',
+  // Added with the COSIGNED browser client (TEAL-1000). `prepareCliOrder` would make this
+  // example need more than safe-cex-web; the Bybit engine rounds price and amount itself.
+  'packages/safe-cex-web/examples/cosigned-vite/main.ts':
+    'the COSIGNED example page — one limit order, exactly as typed into its form',
 
   /**
    * The long-running managers. A chaser replaces its order up to 1000 times

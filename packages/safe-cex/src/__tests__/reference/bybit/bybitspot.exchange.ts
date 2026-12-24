@@ -720,6 +720,7 @@ export class BybitSpotExchange extends BaseExchange {
       // .filter((market: Record<string, any>) => market.quoteCoin === 'USDT')
       .map((market: Record<string, any>) => {
         return {
+          reduceOnlyMarket: false,
           // old id isn't unique with expiring usdc futs
           // id: `${market.baseCoin}/${market.quoteCoin}:${market.settleCoin}`,
           id: market.symbol,

@@ -13,13 +13,17 @@ fence remains authoritative. Unknown never triggers a retry or protective put-ba
 Definite refusals retain the TS behavior; an already-terminal perp cancellation
 can still proceed to replacement.
 
+A perp position TP/SL (`amount: 0`, `positionTpsl`) always sends `r: true`, even when
+reduce-only is not requested (TEAL-486), like the frontend's own position TP/SL frames.
+
 A cancel-then-replace amend's replacement and its put-back are placements: their
 legs and journal rows classify as `Place`, so HL's documented place refusals
 (post-only would match, margin, minimum value, …) settle the replacement as
 declined, with HL's text, not Unknown. Its cancel leg stays `Amend`, as does a
 native modify (TEALSTREET-NEXT-EKA). The failure then has no top-level outcome:
 its journal holds the applied cancel and the `notSent` replacement, and nothing
-is fenced. A native modify's lost order reports Unknown instead.
+is fenced. A native modify's lost order reads the same way when HL's words after
+its cancel are one of those documented place refusals (TEALSTREET-NEXT-F23).
 
 A cancel answered "Order was never placed, already canceled, or filled" still
 continues to the replacement unfenced (TEAL-58), but HL cannot say whether the
@@ -114,6 +118,15 @@ attached children. REST `frontendOpenOrders` and `orderStatus` include the riche
 [order metadata](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint).
 Missing stream `reduceOnly` retains an observed value instead of becoming false.
 
+Perp account sockets subscribe once to `openOrders` with `dex: "ALL_DEXS"`.
+Hyperliquid moves a native trailing stop's `triggerPx` on that stream without
+an `orderUpdates` event. An owned `Trailing Stop Market` row publishes its
+current trigger as the existing trailing-stop order type and price. Later
+snapshots update that same order's price without replacing its size or status.
+Fixed stops, removals, and order-read coverage still follow the existing
+`orderUpdates` and `frontendOpenOrders` paths. The store's per-symbol read fence
+preserves a newer trailing price while allowing REST to reconcile other markets.
+
 Before any amend write, the fresh status read must confirm the native order type
 and reduce-only value. The outgoing amendment uses that confirmed reduce-only
 value, and final transport release refuses a later change before the first write.
@@ -123,9 +136,13 @@ attached child refuses visibly before cancellation or modification. Observing a
 parent's `children` fences edits to both parent and listed legs for the session;
 later omissions cannot erase the relationship. Dispatch and final transport release recheck this fence before the first write.
 Frame-fed writers cannot infer an absent entry parent from a child's own empty
-`children` list or `isPositionTpsl: false`. They refuse such protective edits
-before cancellation, with an instruction to edit TP/SL on Hyperliquid; a fresh,
-consistent position-level `positionTpsl` grouping remains amendable.
+`children` list or `isPositionTpsl: false`, and frames carry no linkage. So a sized
+TP/SL's amend first reads `frontendOpenOrders` (its market's dex) under the amend's
+bound: an entry listing it among `children` refuses as an attached leg, none lets the
+edit proceed, and a failed or unreadable read refuses NotSent before any write
+(TEALSTREET-NEXT-F5Z). The read is per amend, never cached. Without that proof the
+edit still refuses with an instruction to edit TP/SL on Hyperliquid; a fresh,
+consistent position-level `positionTpsl` grouping needs no read.
 After a confirmed cancel or supported terminal miss, late linkage cannot veto
 its captured replacement. If a sent cancel's reply is lost, the SDK stops without
 sending a replacement, reports Unknown, and asks the user to check open orders.
@@ -135,7 +152,21 @@ reports unconfirmed protection and explicitly asks the user to check replacement
 orders and protection. A definite replacement refusal retains its native reason
 alongside this warning; lost or unreadable replies retain the uncertainty warning. Known native write outcomes remain applied in the journal;
 it cannot claim native attachments were preserved. Known linked
-contracts must be edited on Hyperliquid until reconstruction can preserve them.
+contracts must be edited on Hyperliquid until reconstruction can preserve them,
+with one exception. A price-only native modify of an unfilled entry keeps its
+children: verified live 2026-12-09 on BTC, HL rested the new oid (ALO) with the
+same child oids and triggers under it. HL does not resize the children, so a size
+change, a partly filled entry (checked again by the sizing read), a leg, and a price
+that needs cancel-then-replace still refuse. Those refusals carry the typed
+`PROTECTIVE_AMEND_REFUSED` NotSent warning with the way forward in the text (DZG),
+ahead of the generic post-only and quote refusals. The frame-fed unverified
+entry-linkage refusal (F1W) stays an untyped NotSent with its original "Hyperliquid
+amendment not sent: …" text, which NX already reports as its own expected refusal. A fill or size change seen after the sizing read withdraws the
+admission at the final release claim with the same warning. Linkage first seen after the
+sizing read still vetoes the write, and an admitted modify whose reply is lost or
+unproven keeps the unconfirmed-protection outcome. A definite refusal keeps its native
+reason: after HL's cancel it also says the original was cancelled and its replacement
+declined; before the cancel it says the order was not changed.
 
 ## Native limit amends
 
@@ -146,7 +177,9 @@ behind a prior write cannot consume that read budget. Sizing retries, mark reads
 and the final first-write claim share the captured bound; none restarts it.
 A queued amend still expires as Timeout/NotSent with "nothing was sent" if its
 caller deadline runs out. Once a write is released, its outcome is retained and
-an uncertain send is never retried.
+an uncertain send is never retried. Amend failures retain the captured order type,
+reduce-only flag and market class in `amendTarget`, including local enqueue
+refusals and caller deadlines that expire while another trade holds the queue.
 
 Native amends obtain their own quote evidence when no UI book is subscribed,
 or its quote is stale (TEALSTREET-NEXT-EWR/F3N). After sizing, one full-precision
@@ -175,8 +208,15 @@ show that HL cancels the original first, then places the new order:
   The result names the new oid.
 - **`Error placing new order during modify: …`**: HL cancelled the original before
   the new order failed, so nothing rests. This reports the same lost-order outcome
-  as a refused cancel-then-replace replacement: the outcome is Unknown, the order
-  is noted as cancelled with its replacement declined, and nothing is resent. The
+  as a refused cancel-then-replace replacement: the order is noted as cancelled with
+  its replacement declined, and nothing is resent. A documented place refusal after
+  it (margin, minimum value, post-only would match, …) is a known partial with no
+  top-level outcome and no fence; other words, or an admitted linked entry whose
+  children may have gone with it, stay Unknown. HL rests every modified order as ALO,
+  even one sent as GTC (`accepted_new_oid_original_cancelled`), so a book that
+  crossed the new price in flight refuses it as post-only. That loss reads "Your X
+  order was cancelled but not replaced: Hyperliquid treats amended orders as
+  post-only …", with no `POST_ONLY_REFUSED` suffix (TEALSTREET-NEXT-F23). The
   recorded cancel (a known effect) retires and suppresses the row, so a lagging read
   cannot restore it.
 - **Refused in validation** (`Price must be divisible by tick size.`, `Cannot modify
@@ -242,10 +282,16 @@ Mid/mark is only the existing path-selection hint. Every native modify (includin
 GTC) and post-only limit amend also checks a real opposing BBO or depth quote.
 The quote must be finite, positive, no more than five seconds old and at most one
 second ahead of calibrated venue time;
-missing or stale quotes trigger the bounded on-demand read above; if it cannot
-provide evidence, the amend refuses `notSent` with fresh-quote guidance, including HIP-3
+missing or stale quotes trigger the bounded on-demand read above. A quote still
+fresh at sizing proceeds without an extra headroom refresh: waiting for an optional
+read could consume the amend deadline and refuse an otherwise valid modify (TEAL-498).
+Preparation and the final release claim still check current quote age and future skew.
+If a required read cannot provide evidence, the amend refuses `notSent` with
+fresh-quote guidance, including HIP-3
 DEX markets. The price is rounded exactly as on the wire before comparing it with
-the best ask for a buy or best bid for a sell; equality crosses. No mark fallback
+the best ask for a buy or best bid for a sell; equality crosses. A linked entry
+that crosses this quote receives the typed `PROTECTIVE_AMEND_REFUSED` warning,
+including when mid/mark alone would have admitted the modify. No mark fallback
 can authorize a modify. Callers need timestamped venue book evidence; an untimed
 shared book alone remains `notSent`. Standalone spot uses its finest retained depth
 tier with that tier's own timestamp, so fresh coarse data cannot refresh a stale
@@ -395,13 +441,46 @@ documented charge. The cap is 6,000 rows (120): a full 1m reply was seen at 5,18
 A flat 104 queued chart-sized reads ~15 s each (AGT-113); the shared host budget
 derives the same weight from the request body.
 
+## Shared background issuance
+
+The browser host stages ordinary account reads before the venue creates their
+HTTP Context (TEAL-798). Separate account workers share twelve issuance slots
+per resolved `/info` admission key. The coordinator reads that key's debt and
+updates a separate anonymous lease row in one IndexedDB transaction. It issues
+work only when debt plus outstanding reserved work leaves two seconds below
+the existing 48-second normal/bulk ceiling. This staging neither charges nor
+replaces physical admission; its classes, 429 floor and budgets remain unchanged.
+
+Core account reads retain precedence over other queued account work. A read
+waiting for issuance holds back only other staged reads; the same engine's
+candle, history and exempt reads still dispatch into the reserved headroom. Critical,
+fence and live builder-approval reads bypass this staging, and every DEX still participates in the
+reconciliation cover. Once issued, each background read keeps its existing
+20-second deadline. Slots release on completion or host retirement, with bounded
+leases recovering abandoned workers. When the staging row cannot be written, each
+realm issues through its own memory pool with the same twelve slots and headroom,
+bounded by the last shared clock it saw; fallback admission already costs double.
+While an intent waits, `startup.incomplete` carries `backgroundIssuanceWaiting`,
+its weight and the staged reads queued behind it. `Request::class` names every
+account read's priority and whether it is staged, with no wildcard default.
+Lease lifetimes use absolute performance time across realms, so wall-clock jumps
+cannot prematurely release a live slot. A staging-row failure does not switch
+otherwise healthy physical admission to fallback storage.
+The SDK has no active-account signal. Active-account-first scheduling would need
+a caller-supplied hint; no such hint is introduced here.
+
+The cold-start WASM fixture covers four, eight and twelve account engines sharing
+one egress, including a public candle read with a two-second deadline during
+bootstrap and a concurrent critical amend read. A critical read can still consume
+the reserved headroom; staging grants no candle priority over reconciliation.
+
 ## Stop-entry brackets (AGT-115)
 
 `wires` groups legs (`normalTpsl`) only with a limit or market entry. A stop or take-profit
 entry with a non-zero attached leg used to be placed without it; `preflight` now refuses the
 whole batch before any write with the engine's shared `stop_entry_legs_refusal` copy.
 
-A market entry dropped its legs too until AGT-117. It is a marketable Gtc limit at the
+A market entry dropped its legs too until AGT-117. It is a marketable Ioc limit at the
 slippage-capped price, so its legs now group with it exactly as a limit entry's do: market
 triggers at the entry's size (reduce-only on perps), each with the entry's `p` (the venue
 applies its own 10% slippage when a trigger fires). Verified live 2026-11-21 on a perp: a 220
@@ -418,4 +497,8 @@ resting). `BATCH` classifies it as a refusal, so the command is refused rather t
 Protective source capture refuses unloaded positions with "positions still loading;
 try again" before any write. Loaded positions with no matching closing-side exposure
 keep the existing "position not loaded or already closed; order unchanged" refusal.
+Only a reduce-only trigger needs that exposure: a stop entry (not reduce-only) opens
+or adds to a position, so it is edited with or without one (TEALSTREET-NEXT-DZG). If its
+replacement is refused after the cancel, it reads as a replaced order's loss with no
+protection claim, unless it also closes an open position.
 The frame-fed entry-linkage proof remains the earlier guard in both cases.

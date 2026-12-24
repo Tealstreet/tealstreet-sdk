@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 pub(crate) mod bounds;
 mod history_completeness;
 mod order_actions;
-mod order_frames;
+pub(crate) mod order_frames;
 mod settings;
 #[cfg(test)]
 use bounds::EARLY_TOPICS;
@@ -52,6 +52,10 @@ pub struct Identity {
     pub token: Option<(String, u64)>,
     pub resume_from: Option<String>,
     pub resumable: bool,
+    /// The verified proxy token's `builderFeeExempt` claim; never from init fields.
+    pub builder_fee_exempt: bool,
+    /// The verified proxy token's `blofinBrokerId` claim (TEAL-634); never from init fields.
+    pub blofin_broker_id: Option<String>,
 }
 
 /// One engine command waiting on its done notice.
@@ -65,6 +69,8 @@ struct Pending {
     incomplete: Option<Box<HistoryCompleteness>>,
     /// Order-affecting commands are logged with their result when they settle.
     audit: Option<Audit>,
+    /// Tells the account's resident Auto SL how the whole orders this placed ended.
+    whole_orders: Option<crate::resident_auto_stop::WholeOrdersWatch>,
 }
 
 struct Audit {
@@ -77,6 +83,17 @@ struct Audit {
 struct Group {
     remaining: usize,
     failures: Vec<String>,
+    unknown_cause: Result<Option<String>, ()>,
+}
+
+impl Group {
+    fn new(remaining: usize) -> Self {
+        Self {
+            remaining,
+            failures: Vec::new(),
+            unknown_cause: Ok(None),
+        }
+    }
 }
 
 /// One joined client of an account. Dropping its `ClientLink` (by aborting the
@@ -121,8 +138,12 @@ pub struct Session {
     pub socket: u64,
     sign_responses: crate::signing_diagnostics::ReplyMisses,
     pub resume_id: String,
-    /// In-band companion to `resume_id` for DELEGATED claims (AGT-54).
+    /// In-band companion to `resume_id` for DELEGATED claims (AGT-54) and every resume (TEAL-376).
     resume_proof: String,
+    /// A presented resume waits for the socket's first frame, which must carry the parking proof.
+    resume_pending: bool,
+    /// The session the URL named, once its in-band proof has matched.
+    proven_resume: Option<String>,
     out: Out,
     joined: HashMap<String, Joined>,
     /// Current fallback reply registration, independent of live account authority.
@@ -137,6 +158,9 @@ pub struct Session {
     rejoined_at: HashMap<String, std::time::Instant>,
     /// Told when a resume of this session's id takes it over.
     taken_over: Arc<tokio::sync::Notify>,
+    /// Marks this socket's builds builder-fee exempt while the session lives.
+    _builder_fee_exempt: Option<crate::accounts::BuilderFeeExemptSocket>,
+    _blofin_broker: Option<crate::accounts::BlofinBrokerSocket>,
     /// Settings refusals already sent per account and registration, so backoff
     /// retries are quiet; cleared before an init proceeds to account obtain.
     refused: HashMap<String, RefusalNotifications>,
@@ -276,6 +300,13 @@ impl Session {
             registry.user_connected(user, identity.chat_handle.as_ref());
         }
         let socket = registry.next_id();
+        let builder_fee_exempt = (identity.builder_fee_exempt && identity.user.is_some())
+            .then(|| crate::accounts::BuilderFeeExemptSocket::mark(&registry, socket));
+        let blofin_broker = identity
+            .user
+            .as_ref()
+            .and(identity.blofin_broker_id.clone())
+            .map(|id| crate::accounts::BlofinBrokerSocket::mark(&registry, socket, id));
         let (loaded, loaded_rx) = tokio::sync::mpsc::unbounded_channel();
         let (dropped, dropped_rx) = tokio::sync::mpsc::unbounded_channel();
         let (verified, verified_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -291,6 +322,8 @@ impl Session {
             sign_responses: crate::signing_diagnostics::ReplyMisses::new(socket),
             resume_id: crate::accounts::resume_id(),
             resume_proof: crate::accounts::resume_id(),
+            resume_pending: false,
+            proven_resume: None,
             out,
             joined: HashMap::new(),
             registration_outputs: HashMap::new(),
@@ -300,6 +333,8 @@ impl Session {
             dropped_rx: Some(dropped_rx),
             rejoined_at: HashMap::new(),
             taken_over: Arc::new(tokio::sync::Notify::new()),
+            _builder_fee_exempt: builder_fee_exempt,
+            _blofin_broker: blofin_broker,
             refused: HashMap::new(),
             early: HashMap::new(),
             early_journal: bounds::EarlyJournal::default(),
@@ -312,6 +347,13 @@ impl Session {
             verified_rx: Some(verified_rx),
             frame_received: None,
         }
+    }
+
+    /// The user is being moved off this box: nothing resumes onto this socket.
+    fn draining_closed(&self) -> bool {
+        self.user_socket
+            .as_ref()
+            .is_some_and(crate::user_drain::Socket::should_close)
     }
 
     fn router_fenced(&self) -> bool {
@@ -337,11 +379,7 @@ impl Session {
     /// Whether a drain moves this socket now: break-glass moves every socket,
     /// a waiting drain only one whose accounts run no chase or TWAP.
     pub fn drain_close(&mut self) -> Option<Close> {
-        let user_moves = self.router_fenced()
-            || self
-                .user_socket
-                .as_ref()
-                .is_some_and(crate::user_drain::Socket::should_close);
+        let user_moves = self.router_fenced() || self.draining_closed();
         let moves = user_moves
             || match self.registry.drain_state() {
                 crate::accounts::Drain::Off => false,
@@ -360,11 +398,7 @@ impl Session {
         if self.router_fenced() {
             return true;
         }
-        if self
-            .user_socket
-            .as_ref()
-            .is_some_and(crate::user_drain::Socket::should_close)
-        {
+        if self.draining_closed() {
             return true;
         }
         match self.registry.drain_state() {
@@ -528,6 +562,12 @@ impl Session {
             let requested_mode = envelope::AccountSigningMode::requested(&probe.init);
             let interval = probe.init.publication().expect("validated init");
             let candidate = completed.candidate.ok();
+            // Retire before minting, as the other joins do: a fresh resident asks the
+            // device to sign while it is built, and a later retire drops that request (TEAL-965).
+            let joined_before = self.joined.contains_key(&completed.account_name);
+            if !joined_before {
+                self.out.retire_account(&completed.account_name);
+            }
             out = out.account(&completed.account_name);
             let account = match probe.permit {
                 Ok(permit) => self
@@ -549,10 +589,11 @@ impl Session {
             match account {
                 Ok(account) => {
                     self.metrics.note_init();
-                    if self
-                        .joined
-                        .get(&completed.account_name)
-                        .is_none_or(|joined| !Arc::ptr_eq(&joined.account, &account))
+                    if joined_before
+                        && self
+                            .joined
+                            .get(&completed.account_name)
+                            .is_none_or(|joined| !Arc::ptr_eq(&joined.account, &account))
                     {
                         self.out.retire_account(&completed.account_name);
                     }
@@ -565,6 +606,7 @@ impl Session {
                     ) {
                         return Ok(());
                     }
+                    account.auto_stop_holders_changed();
                     if let Some(joined) = self.joined.get_mut(&completed.account_name)
                         && Arc::ptr_eq(&joined.account, &account)
                     {
@@ -643,7 +685,7 @@ impl Session {
                 }
                 Err(refusal) => {
                     if let Some(diagnostic) = &probe.diagnostic {
-                        diagnostic.refused(refusal);
+                        diagnostic.refused(refusal.clone());
                     }
                     self.drop_early(&completed.account_name);
                     out.send(if let Some(conflict) = refusal.settings {
@@ -864,7 +906,7 @@ impl Session {
         let permit = match self.registry.probe_permit(self.user(), &init) {
             Ok(permit) => permit,
             Err(refusal) => {
-                diagnostic.refused(refusal.at(RefusalStage::Permit));
+                diagnostic.refused(refusal.clone().at(RefusalStage::Permit));
                 self.handovers.forget(&init.account_name);
                 self.drop_early(&init.account_name);
                 self.refuse_handover(&init.account_name, refusal.at(RefusalStage::Permit));
@@ -1091,20 +1133,52 @@ impl Session {
             self.send(envelope::session(&self.resume_id, false));
             return;
         }
-        if self
-            .user_socket
-            .as_ref()
-            .is_some_and(crate::user_drain::Socket::should_close)
-        {
+        if self.draining_closed() {
             self.send(envelope::session(&self.resume_id, false));
             return;
         }
+        if let Some(user) = &self.identity.user {
+            self.taken_over =
+                self.registry
+                    .open_session(&self.resume_id, user, &self.resume_proof, self.socket);
+        }
+        if self.identity.user.is_some() && self.identity.resume_from.is_some() {
+            // The resume id rides the URL; resuming waits for the first frame's in-band proof.
+            self.resume_pending = true;
+            return;
+        }
+        self.send(envelope::session_with_delegated(
+            &self.resume_id,
+            false,
+            &self.resume_proof,
+            &[],
+        ));
+    }
+
+    /// A presented resume's first frame, as the client sends it: the parking session's proof.
+    #[cfg(test)]
+    pub(crate) async fn present_resume_proof(&mut self, proof: &str) {
+        let frame = serde_json::json!({"t": "resume", "d": {"resumeProof": proof}});
+        self.handle(&frame.to_string()).await.unwrap();
+    }
+
+    /// The first frame after a presented resume. Only the parking session's in-band proof
+    /// resumes it or takes it over; anything else leaves it alone (TEAL-376).
+    async fn finish_resume(&mut self, proof: Option<&str>) {
         let mut resumed = false;
+        self.proven_resume = self
+            .identity
+            .resume_from
+            .clone()
+            .filter(|from| self.registry.resume_proven(from, self.user(), proof));
         if let (Some(from), Some(user), Some(token)) = (
-            self.identity.resume_from.clone(),
+            self.proven_resume.clone(),
             self.identity.user.clone(),
             self.identity.token.clone(),
-        ) {
+        ) && self.admission_token_valid()
+            && !self.router_fenced()
+            && !self.draining_closed()
+        {
             let outputs = Arc::new(Mutex::new(HashMap::<String, Out>::new()));
             let (routes, socket_out) = (outputs.clone(), self.out.clone());
             let outbox = move |name: &str| {
@@ -1121,10 +1195,12 @@ impl Session {
             // Not parked yet: the old socket dropped without a close frame. Close it now.
             if accounts.is_empty()
                 && !self.token_expired()
-                && let Some(parked) = self.registry.take_over(&from, &user)
+                && let Some(parked) = self.registry.take_over(&from, &user, proof)
             {
                 let _ = tokio::time::timeout(TAKEOVER_WAIT, parked).await;
-                if self.admission_token_valid() {
+                // A fence or user drain may have landed during the wait.
+                if self.admission_token_valid() && !self.router_fenced() && !self.draining_closed()
+                {
                     accounts = self
                         .registry
                         .resume(&from, &user, self.socket, token, &outbox);
@@ -1173,9 +1249,6 @@ impl Session {
             }
             _ => Vec::new(),
         };
-        if let Some(user) = &self.identity.user {
-            self.taken_over = self.registry.open_session(&self.resume_id, user);
-        }
         self.send(envelope::session_with_delegated(
             &self.resume_id,
             resumed,
@@ -1272,6 +1345,15 @@ impl Session {
 
     pub async fn handle(&mut self, text: &str) -> Result<(), Close> {
         self.frame_received = Some(std::time::Instant::now());
+        if std::mem::take(&mut self.resume_pending) {
+            let resume = envelope::resume_frame(text);
+            self.finish_resume(resume.as_ref().and_then(Option::as_deref))
+                .await;
+            if resume.is_some() {
+                self.frame_received = None;
+                return Ok(());
+            }
+        }
         let handled = self.handle_frame(text).await;
         self.frame_received = None;
         handled
@@ -1548,7 +1630,9 @@ impl Session {
                     return Ok(());
                 }
                 self.forget_disposed();
-                if !self.joined.contains_key(&account_name) {
+                if !self.joined.contains_key(&account_name)
+                    && !self.dispose_unresumed(&account_name)
+                {
                     self.refuse_session(&account_name, envelope::SessionRefusal::NotAdmitted);
                 }
                 self.drop_early(&account_name);
@@ -1603,7 +1687,44 @@ impl Session {
         Ok(())
     }
 
+    /// A `dispose` for a label the session this socket proved still holds, because the
+    /// resume found that session already resumed, or still open. False when it holds none.
+    fn dispose_unresumed(&self, name: &str) -> bool {
+        let Some(from) = self.proven_resume.as_deref() else {
+            return false;
+        };
+        let released = self.identity.resumable
+            && self.identity.user.is_some()
+            && self
+                .registry
+                .release_unresumed_label(from, self.user(), self.socket, name);
+        if released {
+            Log::info(&format!(
+                "dispose label {name} of the session socket {} could not resume",
+                self.socket
+            ));
+            self.metrics.note_dispose();
+        }
+        released
+    }
+
+    fn refuse_delegated_not_offered(&mut self, name: &str) {
+        self.handovers.forget(name);
+        self.drop_early(name);
+        self.handover_out(name)
+            .send(envelope::delegated_not_offered(name));
+    }
+
+    /// An init's settings as this socket's user may choose them.
+    fn permitted_settings(&self, mut init: InitPayload) -> InitPayload {
+        if crate::auth::is_flowstack_user(self.user()) {
+            init.drop_client_broker();
+        }
+        init
+    }
+
     async fn init(&mut self, init: InitPayload) -> Result<(), Close> {
+        let init = self.permitted_settings(init);
         let out = self.out.with_instance_id(init.instance_id.as_deref());
         if init.account_name.len() > SESSION_NAME_BYTES {
             out.send(envelope::session_refused(
@@ -1662,6 +1783,17 @@ impl Session {
             ));
             return Ok(());
         }
+        // Before any proof or slot, for every init: private, public-only, join and resume.
+        if let Some(refusal) = self
+            .registry
+            .exchange_refusal(self.user(), &init.exchange_name)
+        {
+            self.cancel_verification(&init.account_name);
+            self.handovers.forget(&init.account_name);
+            self.drop_early(&init.account_name);
+            out.send(envelope::exchange_not_offered(&init.account_name, &refusal));
+            return Ok(());
+        }
         if !self.registration_outputs.contains_key(&init.account_name)
             && self.registration_outputs.len() >= SESSION_LABELS
         {
@@ -1683,6 +1815,10 @@ impl Session {
         ));
         self.cancel_verification(&init.account_name);
         if init.signing_mode.as_deref() == Some("delegated") {
+            if crate::auth::is_flowstack_user(self.user()) {
+                self.refuse_delegated_not_offered(&init.account_name);
+                return Ok(());
+            }
             if init.resume == Some(true) {
                 self.resume_delegated(init, out, interval).await;
             } else {
@@ -1759,15 +1895,39 @@ impl Session {
             previous.retire_order_receipts();
             let account = joined.account.clone();
             if account.link.is_some() {
-                account.hold_registration(
+                let stood_down = account.note_auto_stop_stand_down(
+                    self.socket,
+                    &init.account_name,
+                    init.auto_stop_stands_down,
+                    requested_mode,
+                );
+                if account.hold_registration(
                     self.socket,
                     out.outbox(),
                     self.identity.token.clone(),
                     &init.account_name,
                     requested_mode,
-                );
+                ) == crate::accounts::HoldOutcome::Held
+                {
+                    account.auto_stop_holders_changed();
+                } else {
+                    // a refused re-init leaves the socket's existing hold counted as it was
+                    account.restore_auto_stop_stand_down(
+                        self.socket,
+                        &init.account_name,
+                        stood_down,
+                    );
+                }
             } else {
+                // a re-init may flip `autoStopStandsDown`: the resident re-reads it and answers
+                account.note_auto_stop_stand_down(
+                    self.socket,
+                    &init.account_name,
+                    init.auto_stop_stands_down,
+                    requested_mode,
+                );
                 account.update_reply_outbox(self.socket, out.outbox(), &init.account_name);
+                account.auto_stop_holders_changed();
             }
             previous.finish_registration(&out);
             if self
@@ -1897,7 +2057,18 @@ impl Session {
             Err(error) => {
                 Log::warn(&format!("init {} refused: {error}", init.account_name));
                 self.drop_early(&init.account_name);
-                out.send(envelope::error(Some(&init.account_name), &error));
+                out.send(if error == crate::admission_fairness::BUSY {
+                    envelope::init_unverified(
+                        &init.account_name,
+                        true,
+                        envelope::InitRefusalReasonClass::Unknown,
+                        ProbeRefusal::CAPACITY.into(),
+                    )
+                } else if let Some(reason) = envelope::ResidentRefusal::from_message(&error) {
+                    envelope::init_resident_refused(&init.account_name, reason)
+                } else {
+                    envelope::error(Some(&init.account_name), &error)
+                });
             }
         }
         Ok(())
@@ -2231,6 +2402,10 @@ impl Session {
         };
         if msg.op == "delegated-key-req" {
             self.cancel_verification(&name);
+            if crate::auth::is_flowstack_user(self.user()) {
+                self.refuse_delegated_not_offered(&name);
+                return;
+            }
             let venue = self.handover_venue(&name, &msg.data);
             if let Some(venue) = venue
                 .as_ref()
@@ -2442,12 +2617,20 @@ impl Session {
         let interval = self.joined[name].client.publication.borrow().clone();
         let result = match serde_json::from_value::<InitPayload>(data["settings"].clone()) {
             Ok(init) if init.account_name == name => {
+                let init = self.permitted_settings(init);
                 let joined = &self.joined[name];
                 let account = joined.account.clone();
                 let admitted_mode = joined.admitted_mode;
-                self.settings_change(init, account)
-                    .await
-                    .map(|account| (account, admitted_mode))
+                match self
+                    .registry
+                    .exchange_refusal(self.user(), &init.exchange_name)
+                {
+                    Some(refusal) => Err(refusal),
+                    None => self
+                        .settings_change(init, account)
+                        .await
+                        .map(|account| (account, admitted_mode)),
+                }
             }
             _ => Err("Apply settings requires settings for this account label".into()),
         };
@@ -2880,12 +3063,7 @@ impl Session {
                 }
             }
         }
-        let group = (plans.len() > 1).then(|| {
-            Arc::new(Mutex::new(Group {
-                remaining: plans.len(),
-                failures: Vec::new(),
-            }))
-        });
+        let group = (plans.len() > 1).then(|| Arc::new(Mutex::new(Group::new(plans.len()))));
         for plan in plans {
             match plan {
                 Plan::Reply(result) => {
@@ -3108,6 +3286,7 @@ impl Session {
             group: group.clone(),
             incomplete: None,
             audit: None,
+            whole_orders: None,
         };
         if !self.joined[name].account.running.io_allowed() {
             self.command_failure(
@@ -3176,6 +3355,7 @@ impl Session {
             },
         });
         completion.audit = audit;
+        completion.whole_orders = joined.account.watch_whole_orders(&command);
         joined.client.pending.lock().unwrap().insert(id, completion);
         let (client, handle) = (joined.client.id, joined.account.handle.clone());
         let (pending, out, name) = (joined.client.pending.clone(), out, name.to_owned());
@@ -3483,7 +3663,27 @@ fn after_load_pool<'a>(
     }
 }
 
+/// TS: not mayHaveTakenEffect.
+fn proven_no_effect(error: &Value) -> bool {
+    error["outcome"] == "notSent"
+        || (error["outcome"] == "rejected"
+            && !error["partial"].is_object()
+            && error["partialOrderIds"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+            && error["partialOrderCount"]
+                .as_u64()
+                .is_none_or(|kept| kept == 0))
+}
+
 fn settle(out: &Out, name: &str, mut pending: Pending, outcome: Result<Value, Value>) {
+    if let Some(watch) = pending.whole_orders.take() {
+        match &outcome {
+            Ok(ids) => watch.answered(ids),
+            Err(error) if proven_no_effect(error) => watch.had_no_effect(),
+            Err(_) => {}
+        }
+    }
     let audit = pending.audit.take().map(|mut audit| {
         if let Err(error) = &outcome
             && error["outcome"] == "notSent"
@@ -3532,6 +3732,13 @@ fn reply(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>)
                 group
                     .failures
                     .push(error["message"].as_str().unwrap_or("failed").to_owned());
+                if let Some(code) = crate::order_contract::unknown_cause(error) {
+                    match &group.unknown_cause {
+                        Ok(None) => group.unknown_cause = Ok(Some(code.to_owned())),
+                        Ok(Some(previous)) if previous != code => group.unknown_cause = Err(()),
+                        _ => {}
+                    }
+                }
             }
             if group.remaining > 0 {
                 return false;
@@ -3539,7 +3746,7 @@ fn reply(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>)
             if group.failures.is_empty() {
                 Ok(Value::Null)
             } else {
-                Err(failure_detail(
+                let mut detail = failure_detail(
                     "Error",
                     &format!(
                         "{name} {} failed: {}",
@@ -3551,7 +3758,14 @@ fn reply(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>)
                         group.failures.join("; ")
                     ),
                     false,
-                ))
+                );
+                if matches!(pending.reply, methods::Reply::Action { .. })
+                    && let Ok(Some(code)) = &group.unknown_cause
+                {
+                    detail["outcome"] = "unknown".into();
+                    detail["causeCode"] = code.as_str().into();
+                }
+                Err(detail)
             }
         }
     };
@@ -3957,6 +4171,8 @@ fn notice_to_msg(
             let _ = out.send(envelope::msg(name, "engine-event", notice.clone()));
             if notice["code"] == "order.rejected" && notice["level"] == "error" {
                 let _ = out.send(envelope::msg(name, "error", json!([notice["message"]])));
+            } else if notice["code"] == "order.partially_filled" {
+                let _ = out.send(envelope::msg(name, "warning", json!([notice["message"]])));
             }
         }
         ("deactivate", _) => {
@@ -4117,6 +4333,8 @@ mod tests {
                 token: None,
                 resume_from: None,
                 resumable: false,
+                builder_fee_exempt: false,
+                blofin_broker_id: None,
             },
             out,
         );
@@ -4387,6 +4605,7 @@ mod tests {
     mod delegated_instance_id;
     mod delegated_venue_admission;
     mod instance_id;
+    mod offline_removal;
 
     const WEB_CHASE: &str = r#"{"symbol":"BTCUSDT","size":0.01,"side":"buy","maxAttempts":1000,"reduceOnly":false,"delay":500,"origin":"web"}"#;
     const WEB_TWAP: &str = r#"{"accountName":"acct","activeMarket":{"id":"BTCUSDT","symbol":"BTCUSDT","base":"BTC","quote":"USDT","active":true,"precision":{"amount":0.001,"price":0.1},"limits":{"amount":{"min":0.001,"max":1000},"leverage":{"min":1,"max":100}},"isPerpetual":true},"size":0.1,"duration":600,"ordersCount":10,"side":"buy","chaserDelay":500,"reduceOnly":false,"randomnessPercentage":0,"useLimitOrders":false,"useChaserOrders":false,"origin":"web"}"#;
@@ -4427,6 +4646,8 @@ mod tests {
             token: Some(("test-token".into(), u64::MAX)),
             resume_from: None,
             resumable: true,
+            builder_fee_exempt: false,
+            blofin_broker_id: None,
         };
         let session = Session::new(
             registry.clone(),
@@ -4449,6 +4670,8 @@ mod tests {
             token: None,
             resume_from: None,
             resumable: false,
+            builder_fee_exempt: false,
+            blofin_broker_id: None,
         };
         let public = Session::new(registry.clone(), Arc::new(Metrics::default()), public, out);
         assert_eq!(
@@ -4465,9 +4688,294 @@ mod tests {
             token: Some(("t".into(), u64::MAX)),
             resume_from: None,
             resumable: true,
+            builder_fee_exempt: false,
+            blofin_broker_id: None,
         };
         let session = Session::new(registry, Arc::new(Metrics::default()), identity, out);
         (session, sent)
+    }
+
+    #[tokio::test]
+    async fn only_a_flowstack_socket_loses_its_own_broker_and_builder_choice() {
+        let registry = crate::accounts::tests::registry();
+        let chosen = |venue: &str| InitPayload {
+            exchange_name: venue.into(),
+            hyperliquid_builder: Some(envelope::HyperliquidBuilder {
+                address: format!("0x{}", "1".repeat(40)),
+                fee_tenths_bps: 50.0,
+            }),
+            okx_broker_id: Some("SyntheticSub1".into()),
+            ..acct_init()
+        };
+        let (flowstack, _sent) = user_session(registry.clone(), "fs:app:u");
+        let (tealstreet, _sent) = user_session(registry.clone(), "u");
+        for (venue, field) in [("hyperliquid", "hyperliquidBuilder"), ("okx", "extra")] {
+            let options = |session: &Session| {
+                let init = session.permitted_settings(chosen(venue));
+                crate::accounts::engine_options(&init, false)
+            };
+            let kept = options(&flowstack);
+            assert!(kept.get(field).is_none(), "{venue}");
+            assert_eq!(kept["brokerAttribution"], true);
+            assert!(options(&tealstreet).get(field).is_some(), "{venue}");
+        }
+    }
+
+    /// The first refusal reason and whether a handover key was offered.
+    fn delegated_answer(sent: &mut crate::out::Receiver) -> (Option<String>, bool) {
+        let (mut reason, mut offered) = (None, false);
+        while let Ok(frame) = sent.try_recv() {
+            let frame: Value = serde_json::from_str(&frame).unwrap();
+            offered |= frame["d"]["op"] == "delegated-key";
+            if frame["d"]["op"] == "error" {
+                reason = reason.or(frame["d"]["data"][1]["reason"].as_str().map(str::to_owned));
+            }
+        }
+        (reason, offered)
+    }
+
+    #[tokio::test]
+    async fn a_flowstack_user_is_refused_every_delegated_request() {
+        let registry = crate::accounts::tests::registry();
+        let key_req = r#"{"t":"msg","d":{"op":"delegated-key-req","accountName":"acct","data":{"exchangeName":"hyperliquid"}}}"#;
+        let init = |extra: Value| {
+            let mut data = json!({"accountName": "acct", "exchangeName": "hyperliquid", "key": "k",
+                "signingMode": "delegated"});
+            data.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            json!({"t": "init", "d": data}).to_string()
+        };
+        let requests = [
+            key_req.to_owned(),
+            init(json!({})),
+            init(json!({"claimDelegated": true})),
+            init(json!({"resume": true, "resumeProof": "p"})),
+        ];
+        let not_offered = Some("delegated_not_offered".to_owned());
+        let (mut flowstack, mut sent) = user_session(registry.clone(), "fs:app:u");
+        for request in &requests {
+            flowstack.handle(request).await.unwrap();
+            let answer = delegated_answer(&mut sent);
+            assert_eq!(answer, (not_offered.clone(), false), "{request}");
+        }
+        assert_eq!(registry.account_count(), 0);
+        // Tealstreet's users are offered the handover key as before.
+        let (mut tealstreet, mut sent) = user_session(registry.clone(), "u");
+        tealstreet.handle(key_req).await.unwrap();
+        assert_eq!(delegated_answer(&mut sent), (None, true));
+        for request in &requests[1..] {
+            tealstreet.handle(request).await.unwrap();
+            assert_ne!(delegated_answer(&mut sent).0, not_offered, "{request}");
+        }
+        flowstack.close();
+        tealstreet.close();
+    }
+
+    fn hyperliquid_init() -> InitPayload {
+        InitPayload {
+            exchange_name: "hyperliquid".into(),
+            key: format!("0x{}", "1".repeat(40)),
+            hyperliquid_signer_address: Some(format!("0x{}", "2".repeat(40))),
+            ..acct_init()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_flowstack_user_opens_hyperliquid_accounts_only() {
+        let refused = Some("exchange_not_offered".to_owned());
+        // With the possession proof on, a private refusal must come before it starts.
+        let mut registry = Registry::new(
+            crate::threads::EngineThreads::start(1).unwrap(),
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_secs(60),
+        );
+        crate::accounts::testing::set_join_admission(&mut registry, true);
+        let registry = Arc::new(registry);
+        let (mut flowstack, mut sent) = user_session(registry.clone(), "fs:app:u");
+        let (mut tealstreet, mut teal_sent) = user_session(registry.clone(), "u");
+        let public = |init: InitPayload| InitPayload {
+            public_only: Some(true),
+            ..init
+        };
+        for init in [
+            acct_init(),
+            public(acct_init()),
+            InitPayload {
+                resume: Some(true),
+                ..acct_init()
+            },
+            InitPayload {
+                signing_mode: Some("delegated".into()),
+                ..acct_init()
+            },
+        ] {
+            flowstack.init(init).await.unwrap();
+            assert_eq!(delegated_answer(&mut sent).0, refused);
+            assert!(flowstack.pending_verifications.is_empty(), "no proof began");
+        }
+        assert_eq!(registry.account_count(), 0);
+        flowstack.init(public(hyperliquid_init())).await.unwrap();
+        assert_eq!(delegated_answer(&mut sent).0, None);
+        assert_eq!(registry.account_count(), 1);
+        // Moving that account to another exchange is refused, and leaves it running.
+        let settings = json!({"accountName": "acct", "exchangeName": "bybit", "publicOnly": true});
+        flowstack
+            .apply_settings("acct", json!({"requestId": 1, "settings": settings}))
+            .await;
+        let mut answered = false;
+        while let Ok(frame) = sent.try_recv() {
+            answered |= format!("{frame:?}").contains("This app supports Hyperliquid only");
+        }
+        assert!(answered);
+        assert_eq!(flowstack.joined["acct"].account.venue, "hyperliquid");
+        // Tealstreet's users open any exchange, as before.
+        tealstreet.init(public(acct_init())).await.unwrap();
+        assert_ne!(delegated_answer(&mut teal_sent).0, refused);
+        assert_eq!(registry.account_count(), 2);
+        flowstack.close();
+        tealstreet.close();
+    }
+
+    #[tokio::test]
+    async fn a_flowstack_user_still_opens_a_cosigned_account() {
+        let registry = crate::accounts::tests::registry();
+        let (mut session, mut sent) = user_session(registry.clone(), "fs:app:u");
+        for mode in [None, Some("cosigned".to_owned())] {
+            session
+                .init(InitPayload {
+                    signing_mode: mode,
+                    ..hyperliquid_init()
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(delegated_answer(&mut sent).0, None);
+        assert_eq!(registry.account_count(), 1);
+        assert!(session.joined["acct"].account.delegated().is_none());
+        session.close();
+    }
+
+    #[tokio::test]
+    async fn the_registry_itself_installs_no_flowstack_key() {
+        let registry = crate::accounts::tests::registry();
+        let pair = || crate::delegated::DelegatedPair::new("k".into(), "s".into(), None);
+        let init = InitPayload {
+            signing_mode: Some("delegated".into()),
+            exchange_name: "bybit".into(),
+            ..acct_init()
+        };
+        let open = |user: &'static str| {
+            registry.obtain_delegated(user, &init, 1, None, Arc::new(|_| true), pair())
+        };
+        assert_eq!(
+            open("fs:app:u").await.err().as_deref(),
+            Some(envelope::DELEGATED_NOT_OFFERED)
+        );
+        assert_ne!(
+            open("u").await.err().as_deref(),
+            Some(envelope::DELEGATED_NOT_OFFERED)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_flowstack_init_over_the_cap_gets_the_typed_refusal() {
+        let mut registry = Registry::new(
+            crate::threads::EngineThreads::start(1).unwrap(),
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_secs(60),
+        )
+        .with_flowstack_limits(crate::config::FlowstackLimits {
+            per_box: 1,
+            per_app: 1,
+            per_user: 1,
+            ..Default::default()
+        });
+        crate::accounts::testing::set_join_admission(&mut registry, false);
+        let registry = Arc::new(registry);
+        let public = |name: &str| InitPayload {
+            account_name: name.into(),
+            public_only: Some(true),
+            ..hyperliquid_init()
+        };
+        let (mut session, mut sent) = user_session(registry.clone(), "fs:app:u");
+        session.init(public("one")).await.unwrap();
+        while sent.try_recv().is_ok() {}
+        session.init(public("two")).await.unwrap();
+        let mut refused = false;
+        while let Ok(frame) = sent.try_recv() {
+            refused |= format!("{frame:?}").contains("flowstack-user-limit");
+        }
+        assert!(refused);
+        assert_eq!(registry.account_count(), 1);
+        session.close();
+    }
+
+    #[tokio::test]
+    async fn an_exempt_proxy_token_marks_only_its_own_session_while_it_lives() {
+        let registry = crate::accounts::tests::registry();
+        let session = |user: Option<&str>, exempt: bool| {
+            let (out, _, _) = Out::channel(8);
+            let identity = Identity {
+                user: user.map(str::to_owned),
+                chat_handle: None,
+                token: user.map(|_| ("t".into(), u64::MAX)),
+                resume_from: None,
+                resumable: false,
+                builder_fee_exempt: exempt,
+                blofin_broker_id: None,
+            };
+            Session::new(
+                registry.clone(),
+                Arc::new(Metrics::default()),
+                identity,
+                out,
+            )
+        };
+        let exempt = session(Some("u"), true);
+        let plain = session(Some("u"), false);
+        let public = session(None, true);
+        assert!(registry.builder_fee_exempt(exempt.socket));
+        assert!(!registry.builder_fee_exempt(plain.socket));
+        assert!(!registry.builder_fee_exempt(public.socket));
+        let socket = exempt.socket;
+        drop(exempt);
+        assert!(!registry.builder_fee_exempt(socket));
+    }
+
+    #[tokio::test]
+    async fn a_proxy_token_broker_id_marks_only_its_own_authenticated_session_while_it_lives() {
+        let registry = crate::accounts::tests::registry();
+        let session = |user: Option<&str>, broker: Option<&str>| {
+            let (out, _, _) = Out::channel(8);
+            let identity = Identity {
+                user: user.map(str::to_owned),
+                chat_handle: None,
+                token: user.map(|_| ("t".into(), u64::MAX)),
+                resume_from: None,
+                resumable: false,
+                builder_fee_exempt: false,
+                blofin_broker_id: broker.map(str::to_owned),
+            };
+            Session::new(
+                registry.clone(),
+                Arc::new(Metrics::default()),
+                identity,
+                out,
+            )
+        };
+        let routed = session(Some("u"), Some("SyntheticAffil02"));
+        let plain = session(Some("u"), None);
+        let public = session(None, Some("SyntheticAffil02"));
+        assert_eq!(
+            registry.blofin_broker_id(routed.socket).as_deref(),
+            Some("SyntheticAffil02")
+        );
+        assert_eq!(registry.blofin_broker_id(plain.socket), None);
+        assert_eq!(registry.blofin_broker_id(public.socket), None);
+        let socket = routed.socket;
+        drop(routed);
+        assert_eq!(registry.blofin_broker_id(socket), None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -5377,6 +5885,8 @@ mod tests {
             token: Some(("t".into(), u64::MAX)),
             resume_from: None,
             resumable: false,
+            builder_fee_exempt: false,
+            blofin_broker_id: None,
         };
         Session::new(registry, Arc::new(Metrics::default()), identity, out)
     }
@@ -5608,6 +6118,7 @@ mod tests {
                 refuse(&account);
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 refuse(&account);
                 settle().await;
 
@@ -5618,10 +6129,13 @@ mod tests {
                     token: Some(("t".into(), u64::MAX)),
                     resume_from: Some("r1".into()),
                     resumable: true,
+                    builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 };
                 let mut session =
                     Session::new(registry, Arc::new(Metrics::default()), identity, out);
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 settle().await;
                 let mut errors = Vec::new();
                 let mut resumed = false;
@@ -5729,6 +6243,7 @@ mod tests {
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 let (out, mut sent, _) = Out::channel(64);
                 let identity = Identity {
                     user: Some("u".into()),
@@ -5736,10 +6251,13 @@ mod tests {
                     token: Some(("t".into(), u64::MAX)),
                     resume_from: Some("r1".into()),
                     resumable: true,
+                    builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 };
                 let mut session =
                     Session::new(registry.clone(), Arc::new(Metrics::default()), identity, out);
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 settle().await;
                 session.handle(r#"{"t":"ping"}"#).await.ok();
                 settle().await;
@@ -5791,6 +6309,8 @@ mod tests {
             token: Some(("t".into(), u64::MAX)),
             resume_from: None,
             resumable: true,
+            builder_fee_exempt: false,
+            blofin_broker_id: None,
         };
         let mut session = Session::new(registry, Arc::new(Metrics::default()), identity, out);
         session
@@ -5851,6 +6371,8 @@ mod tests {
             token: Some(("t".into(), u64::MAX)),
             resume_from: Some("r1".into()),
             resumable: true,
+            builder_fee_exempt: false,
+            blofin_broker_id: None,
         };
         let session = Session::new(registry, Arc::new(Metrics::default()), identity, out);
         (session, sent)
@@ -5871,8 +6393,10 @@ mod tests {
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 let (mut session, mut sent) = sign_silent_session(registry);
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 settle().await;
                 while sent.try_recv().is_ok() {}
 
@@ -5915,8 +6439,10 @@ mod tests {
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 let (mut session, mut sent) = sign_silent_session(registry);
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 settle().await;
                 while sent.try_recv().is_ok() {}
                 session.handle(NUKE_CALL).await.ok();
@@ -5974,6 +6500,7 @@ mod tests {
                 refuse();
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 let frames = Arc::new(Mutex::new(Vec::<String>::new()));
                 let record = frames.clone();
                 let outbox: Outbox = Arc::new(move |frame| {
@@ -6074,6 +6601,7 @@ mod tests {
                 );
                 // Its drop is seen: signing hands over, which attaches and marks it heard.
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 assert_eq!(crate::accounts::tests::signing(&account), Some(3));
                 // Raised with the tab parked: only the second device can be told now.
                 refuse();
@@ -6088,10 +6616,13 @@ mod tests {
                     token: Some(("t".into(), u64::MAX)),
                     resume_from: Some("r1".into()),
                     resumable: true,
+                    builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 };
                 let mut session =
                     Session::new(registry, Arc::new(Metrics::default()), identity, out);
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 settle().await;
                 let mut replayed = 0;
                 while let Ok(frame) = sent.try_recv() {
@@ -6143,12 +6674,15 @@ mod tests {
                     .unwrap();
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 let resume = |from: &str| Identity {
                     user: Some("u".into()),
                     chat_handle: None,
                     token: Some(("t".into(), u64::MAX)),
                     resume_from: Some(from.into()),
                     resumable: true,
+                    builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 };
                 let errors = |sent: &mut crate::out::Receiver| {
                     let mut count = 0;
@@ -6165,14 +6699,16 @@ mod tests {
                     out,
                 );
                 first.open().await;
+                first.present_resume_proof("proof-r1").await;
                 settle().await;
                 assert_eq!(errors(&mut sent), 1, "replayed to the first resume");
-                let dead = first.resume_id.clone();
+                let (dead, dead_proof) = (first.resume_id.clone(), first.resume_proof.clone());
                 first.close();
                 let (out, mut sent, _) = Out::channel(64);
                 let mut second =
                     Session::new(registry, Arc::new(Metrics::default()), resume(&dead), out);
                 second.open().await;
+                second.present_resume_proof(&dead_proof).await;
                 settle().await;
                 assert_eq!(errors(&mut sent), 1, "no frame came back: replayed again");
             })
@@ -6209,6 +6745,8 @@ mod tests {
                         token: Some(("t".into(), u64::MAX)),
                         resume_from: from.map(str::to_owned),
                         resumable: from.is_some(),
+                        builder_fee_exempt: false,
+                        blofin_broker_id: None,
                     };
                     let mut session = Session::new(
                         registry.clone(),
@@ -6270,6 +6808,8 @@ mod tests {
                     token: Some(("t".into(), u64::MAX)),
                     resume_from: Some("r1".into()),
                     resumable: true,
+                    builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 };
                 let mut session = Session::new(
                     registry.clone(),
@@ -6278,6 +6818,7 @@ mod tests {
                     out,
                 );
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 let wire = format!(
                     r#"{{"t":"init","d":{}}}"#,
                     serde_json::to_string(&init).unwrap()
@@ -6348,6 +6889,8 @@ mod tests {
                     token: Some(("t".into(), u64::MAX)),
                     resume_from: Some(owner),
                     resumable: true,
+                    builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 };
                 let mut next = Session::new(
                     registry.clone(),
@@ -6422,6 +6965,8 @@ mod tests {
                     token: Some(("t".into(), u64::MAX)),
                     resume_from: None,
                     resumable: false,
+                    builder_fee_exempt: false,
+                    blofin_broker_id: None,
                 };
                 let mut session = Session::new(registry, Arc::new(Metrics::default()), identity, out);
                 let other = InitPayload {
@@ -6544,6 +7089,8 @@ mod tests {
             token: Some(("t".into(), u64::MAX)),
             resume_from: None,
             resumable: false,
+            builder_fee_exempt: false,
+            blofin_broker_id: None,
         };
         let mut session = Session::new(
             crate::accounts::tests::registry(),
@@ -6657,6 +7204,8 @@ mod tests {
                     is_spot: None,
                     is_perpetual: Some(true),
                     is_read_only: None,
+                    isolated_only: None,
+                    reduce_only_market: false,
                     taker_fee: None,
                     maker_fee: None,
                 }]);
@@ -6937,6 +7486,8 @@ mod tests {
                     is_spot: None,
                     is_perpetual: Some(true),
                     is_read_only: None,
+                    isolated_only: None,
+                    reduce_only_market: false,
                     taker_fee: None,
                     maker_fee: None,
                 }]);
@@ -7125,7 +7676,16 @@ mod tests {
         assert_eq!(error["d"]["op"], "error");
         assert_eq!(error["d"]["data"], json!(["EC_PostOnlyWillTakeLiquidity"]));
 
-        // A warning, and any other code, stays on `engine-event` only.
+        // A partial market fill is a warning the user must see (TEAL-1057).
+        let partial =
+            json!({"type":"event","level":"warn","code":"order.partially_filled","message":"m"});
+        notice_to_msg(&out, "acct", &partial, &pending);
+        sent.try_recv().unwrap();
+        let warning: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(warning["d"]["op"], "warning");
+        assert_eq!(warning["d"]["data"], json!(["m"]));
+
+        // Any other warning or code stays on `engine-event` only.
         for event in [
             json!({"type":"event","level":"warn","code":"order.rejected","message":"m"}),
             json!({"type":"event","level":"error","code":"ws.closed","message":"m"}),
@@ -7134,6 +7694,25 @@ mod tests {
             sent.try_recv().unwrap();
             assert!(sent.try_recv().is_err(), "{event}");
         }
+    }
+
+    #[test]
+    fn a_mid_session_auth_expiry_keeps_the_classified_venue_reason() {
+        let (out, mut sent, _) = Out::channel(16);
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let notice = json!({
+            "type":"event", "code":"auth.rejected", "level":"error",
+            "message":"Bybit rejected the API key (33004): Your api key has expired.",
+            "fields":{"kind":"authExpired", "venueCode":"33004", "venueMessage":"Your api key has expired."},
+        });
+
+        notice_to_msg(&out, "acct", &notice, &pending);
+
+        let frame: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            frame["d"],
+            json!({"op":"engine-event", "accountName":"acct", "data":notice})
+        );
     }
 
     #[test]
@@ -7163,6 +7742,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 audit: None,
+                whole_orders: None,
             },
         );
         notice_to_msg(&out, "acct", &json!({"type":"event","command":1}), &pending);
@@ -7200,6 +7780,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 audit: None,
+                whole_orders: None,
             },
         );
         let event = json!({"type":"event","level":"info","code":"history.incomplete","message":"partial","fields":{"command":3}});
@@ -7273,6 +7854,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 audit: None,
+                whole_orders: None,
             },
         );
         let notice =
@@ -7300,6 +7882,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 audit: None,
+                whole_orders: None,
             },
         );
         let message = "Your BTCUSDT edit was sent before the old stop’s cancellation was confirmed ({}). Check your open orders for a second stop.";
@@ -7309,6 +7892,78 @@ mod tests {
         let reply: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert_eq!(reply["d"]["data"]["success"], false);
         assert_eq!(reply["d"]["data"]["result"]["message"], message);
+    }
+
+    /// TEAL-1060: the resident hears the ids a client's take profit was answered with, or
+    /// whether its failure proves nothing rests; a client that left before the answer proves nothing.
+    #[test]
+    fn a_clients_take_profit_tells_the_resident_its_answer() {
+        use crate::resident_auto_stop::{Input, WholeOrdersAnswer, watch_whole_orders};
+        let take_profit: safe_cex_engine::model::PlaceOrderOpts = serde_json::from_value(json!({
+            "symbol": "BTCUSDT", "type": "take_profit_market", "side": "sell", "amount": 0.0,
+            "price": 70_000.0}))
+        .unwrap();
+        let (out, _sent, _) = Out::channel(16);
+        for (notice, expected) in [
+            (
+                Some(json!({"type":"done","command":3,"result":"[\"88\",\"89\"]"})),
+                WholeOrdersAnswer::Placed(vec!["88".to_owned(), "89".to_owned()]),
+            ),
+            (
+                Some(
+                    json!({"type":"done","command":3,"error":"refused","detail":{"outcome":"notSent"}}),
+                ),
+                WholeOrdersAnswer::NoEffect,
+            ),
+            (
+                Some(
+                    json!({"type":"done","command":3,"error":"refused","detail":{"outcome":"rejected"}}),
+                ),
+                WholeOrdersAnswer::NoEffect,
+            ),
+            (
+                Some(
+                    json!({"type":"done","command":3,"error":"refused","detail":{
+                    "outcome":"rejected","partialOrderIds":["88"]}}),
+                ),
+                WholeOrdersAnswer::Unknown,
+            ),
+            (
+                Some(json!({"type":"done","command":3,"error":"no answer"})),
+                WholeOrdersAnswer::Unknown,
+            ),
+            (None, WholeOrdersAnswer::Unknown),
+        ] {
+            let (tell, told) = std::sync::mpsc::channel();
+            let watch =
+                watch_whole_orders("woo", std::slice::from_ref(&take_profit), move |input| {
+                    tell.send(input).unwrap();
+                });
+            let pending = Arc::new(Mutex::new(HashMap::from([(
+                3,
+                Pending {
+                    request_id: json!(9),
+                    method: "placeOrder".into(),
+                    reply: methods::Reply::Result,
+                    group: None,
+                    incomplete: None,
+                    audit: None,
+                    whole_orders: watch,
+                },
+            )])));
+            assert!(matches!(
+                told.try_recv().unwrap(),
+                Input::WholeOrdersSent(..)
+            ));
+            match notice {
+                Some(notice) => notice_to_msg(&out, "acct", &notice, &pending),
+                None => drop(pending),
+            }
+            let Input::WholeOrdersAnswered(_, answer) = told.try_recv().unwrap() else {
+                panic!("told of the answer");
+            };
+            assert_eq!(answer, expected);
+        }
     }
 
     #[test]
@@ -7326,6 +7981,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 audit: None,
+                whole_orders: None,
             },
         );
         let notice = json!({"type":"done","command":3,"result":"[\"o1\"]"});

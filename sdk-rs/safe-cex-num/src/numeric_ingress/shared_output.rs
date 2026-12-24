@@ -2,6 +2,12 @@
 //! Value/capability-backed graphs are deliberately not implicitly eligible.
 use super::JsNumberOutput;
 
+impl JsNumberOutput for safe_cex_types::AttachedStopScope {
+    fn check_number_output(&self) {
+        crate::js_number_output!(self, enum { Position, Order });
+    }
+}
+
 impl JsNumberOutput for safe_cex_types::BothPositionSide {
     fn check_number_output(&self) {
         crate::js_number_output!(self, enum { Both });
@@ -71,7 +77,7 @@ impl JsNumberOutput for safe_cex_types::DataProvenance {
 impl JsNumberOutput for safe_cex_types::ExchangeName {
     fn check_number_output(&self) {
         // #3034 restores Binance Options to the strict metadata roster; output eligibility must match.
-        crate::js_number_output!(self, enum { Apexomni, Asterdex, Backpack, Binance, Binanceinverse, Binancespot, Binancepm, Binanceoptions, Bingx, Bingxspot, Bitget, Bitgetinverse, Bitgetusdc, Bitrue, Bitunix, Blofin, Bybit, Bybitdemo, Bybitinverse, Bybitspot, Hyrotrader, Coinbase, Coinbasespot, Cryptocom, Derive, Grvt, Hyperliquid, Hyperliquidspot, Lighter, LighterRobinhood, Mexc, Okx, Okxdemo, Okxeu, Okxeudemo, Paradex, Phemex, Polymarket, Kodiakfi, Mode, Txflow, What, Weex, Woo, Woofi, Kucoin, Kucoinspot, Kraken, Krakenspot });
+        crate::js_number_output!(self, enum { Apexomni, Asterdex, Backpack, Binance, Binanceinverse, Binancespot, Binancepm, Binanceoptions, Bingx, Bingxspot, Bitget, Bitgetinverse, Bitgetusdc, Bitrue, Bitunix, Blofin, Bybit, Bybitdemo, Bybitinverse, Bybitspot, Hyrotrader, Paper, Coinbase, Coinbasespot, Cryptocom, Derive, Grvt, Hyperliquid, Hyperliquidspot, Lighter, LighterRobinhood, Mexc, Okx, Okxdemo, Okxeu, Okxeudemo, Paradex, Phemex, Polymarket, Kodiakfi, Mode, Txflow, What, Weex, Woo, Woofi, Kucoin, Kucoinspot, Kraken, Krakenspot });
     }
 }
 
@@ -269,7 +275,7 @@ impl JsNumberOutput for safe_cex_types::OrderBookOrders {
 
 impl JsNumberOutput for safe_cex_types::OrderExtra {
     fn check_number_output(&self) {
-        crate::js_number_output!(self, struct { remaining_native, filled_in_placement_units, remaining_notional, conditional_order_price, reject_reason, is_from_chaser, chaser_id, chaser_attempts, chaser_max_attempts });
+        crate::js_number_output!(self, struct { stop_scope, remaining_native, filled_in_placement_units, remaining_notional, conditional_order_price, reject_reason, is_from_chaser, chaser_id, chaser_attempts, chaser_max_attempts });
     }
 }
 
@@ -297,6 +303,12 @@ impl JsNumberOutput for safe_cex_types::OrderStopTriggerType {
     }
 }
 
+impl JsNumberOutput for safe_cex_types::OrderStopScope {
+    fn check_number_output(&self) {
+        crate::js_number_output!(self, enum { Position, Standalone });
+    }
+}
+
 impl JsNumberOutput for safe_cex_types::OrderTimeInForce {
     fn check_number_output(&self) {
         crate::js_number_output!(self, enum { GoodTillCancel, ImmediateOrCancel, FillOrKill, PostOnly });
@@ -311,7 +323,7 @@ impl JsNumberOutput for safe_cex_types::OrderType {
 
 impl JsNumberOutput for safe_cex_types::PlaceOrderOpts {
     fn check_number_output(&self) {
-        crate::js_number_output!(self, struct { symbol, r#type, side, amount, price, trigger_price, stop_loss, take_profit, reduce_only, time_in_force, trigger_type, tp_trigger_type, sl_trigger_type, client_order_id, max_slippage_pct, close, implied_volatility });
+        crate::js_number_output!(self, struct { symbol, r#type, side, amount, price, trigger_price, stop_loss, take_profit, reduce_only, time_in_force, trigger_type, tp_trigger_type, sl_trigger_type, client_order_id, max_slippage_pct, close, implied_volatility, attached_stop_scope });
     }
 }
 
@@ -392,7 +404,7 @@ impl JsNumberOutput for safe_cex_types::ExchangeOptionsExternalPublicData {
 
 impl JsNumberOutput for safe_cex_types::Market {
     fn check_number_output(&self) {
-        crate::js_number_output!(self, struct { id, symbol, pretty_symbol, base, quote, active, precision, limits, option, contract_size, is_expiring, is_inverse, is_spot, is_perpetual, is_read_only, taker_fee, maker_fee, runtime } passthrough { info });
+        crate::js_number_output!(self, struct { id, symbol, pretty_symbol, base, quote, active, precision, limits, option, contract_size, is_expiring, is_inverse, is_spot, is_perpetual, is_read_only, isolated_only, reduce_only_market, taker_fee, maker_fee, runtime } passthrough { info });
     }
 }
 

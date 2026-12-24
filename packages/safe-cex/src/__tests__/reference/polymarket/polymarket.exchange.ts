@@ -424,6 +424,7 @@ export class PolymarketExchange extends BaseExchange {
           this.symbolToToken.set(symbol, tokenId);
 
           markets.push({
+            reduceOnlyMarket: false,
             id: tokenId,
             symbol,
             base: gm.slug,

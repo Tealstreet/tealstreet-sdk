@@ -28,6 +28,7 @@ pub struct Options {
     pub builder_address: Option<String>,
     pub builder_fee_rate_maker: Option<String>,
     pub builder_fee_rate_taker: Option<String>,
+    pub skip_builder_fee: bool,
 }
 
 fn nonempty(value: &Option<String>) -> Option<&str> {
@@ -155,6 +156,7 @@ impl Options {
             builder_address: self.builder_address,
             builder_fee_rate_maker: self.builder_fee_rate_maker,
             builder_fee_rate_taker: self.builder_fee_rate_taker,
+            skip_builder_fee: self.skip_builder_fee,
         });
         Ok((
             venue,

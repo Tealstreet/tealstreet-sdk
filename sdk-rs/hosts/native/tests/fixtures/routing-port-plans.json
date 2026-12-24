@@ -24856,7 +24856,7 @@
           "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/public/"
         },
         "private": {
-          "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+          "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F"
         },
         "business": {
           "fallback": "wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2"
@@ -24923,7 +24923,7 @@
           "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/public/"
         },
         "private": {
-          "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+          "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F"
         },
         "business": {
           "fallback": "wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2"
@@ -24991,7 +24991,7 @@
           "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/public/"
         },
         "private": {
-          "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+          "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F"
         },
         "business": {
           "fallback": "wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2"
@@ -25059,7 +25059,7 @@
           "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/public/"
         },
         "private": {
-          "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+          "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F"
         },
         "business": {
           "fallback": "wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2"
@@ -25125,7 +25125,7 @@
           "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/public/"
         },
         "private": {
-          "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+          "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F"
         },
         "business": {
           "fallback": "wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2"
@@ -25191,7 +25191,7 @@
           "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/public/"
         },
         "private": {
-          "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+          "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F"
         },
         "business": {
           "fallback": "wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2"
@@ -25260,7 +25260,7 @@
           "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/public/"
         },
         "private": {
-          "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+          "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F"
         },
         "business": {
           "fallback": "wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2"
@@ -25327,7 +25327,7 @@
           "host": "wss://bitunix-fapi-proxy-ja.tealstreet.io/public/"
         },
         "private": {
-          "host": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+          "host": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F"
         },
         "business": {
           "host": "wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2"
@@ -25395,7 +25395,7 @@
           "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/public/"
         },
         "private": {
-          "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+          "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F"
         },
         "business": {
           "fallback": "wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2"
@@ -25456,7 +25456,7 @@
           "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/public/"
         },
         "private": {
-          "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+          "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F"
         },
         "business": {
           "fallback": "wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2"
@@ -25572,7 +25572,7 @@
           "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/public/"
         },
         "private": {
-          "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+          "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F"
         },
         "business": {
           "fallback": "wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2"
@@ -25646,7 +25646,7 @@
           "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/public/"
         },
         "private": {
-          "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+          "fallback": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F"
         },
         "business": {
           "fallback": "wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2"
@@ -25768,7 +25768,7 @@
           "host": "wss://bitunix-fapi-proxy-ja.tealstreet.io/public/"
         },
         "private": {
-          "host": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+          "host": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Ffapi.bitunix.com%2Fprivate%2F"
         },
         "business": {
           "host": "wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2"

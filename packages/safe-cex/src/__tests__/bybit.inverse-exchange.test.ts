@@ -287,6 +287,7 @@ describe('Bybit inverse contracts on the bybit connection', () => {
         {
           markets: [
             {
+              reduceOnlyMarket: true,
               symbol: 'BTCUSD',
               id: 'BTCUSD',
               base: 'BTC',

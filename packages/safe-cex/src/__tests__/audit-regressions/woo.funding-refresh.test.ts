@@ -197,6 +197,7 @@ describe('WOO legacy funding refresh', () => {
     const { exchange, fundingRuntime } = makeExchange([makeTicker('BTCUSDT')], { publicDataOnly: true });
     vi.spyOn(exchange, 'fetchMarkets').mockResolvedValue([
       {
+        reduceOnlyMarket: true,
         id: 'BTC/USDT:USDT',
         symbol: 'BTCUSDT',
         base: 'BTC',

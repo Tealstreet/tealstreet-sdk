@@ -41,6 +41,7 @@ describe('audit regression: Crypto.com WebSocket protocol', () => {
       exchange.store,
       {
         markets: ['BTC', 'ETH'].map((base) => ({
+          reduceOnlyMarket: true,
           id: `${base}USD-PERP`,
           symbol: `${base}USD-PERP`,
           base,
@@ -186,6 +187,7 @@ describe('audit regression: Crypto.com WebSocket protocol', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'BTCUSD-PERP',
             symbol: 'BTCUSD-PERP',
             base: 'BTC',

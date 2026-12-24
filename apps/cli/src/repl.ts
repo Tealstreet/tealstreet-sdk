@@ -19,6 +19,7 @@ import chalk from 'chalk';
 import type { CLISession, PromptConfig } from '../../../packages/cli-core/src/index';
 import { accountsToStart } from './accountsToStart';
 import { watchOneShotChases } from './chaseAbandoned';
+import { createPriceWait, type PriceWait } from './oneShotPrices';
 import type { CommandContext } from '../../../packages/cli-core/src/commands/Command';
 import {
   executeCommand as cliExecuteCommand,
@@ -30,6 +31,8 @@ import {
   preprocessCommand,
   parseArgs,
   resolveDeferredCaptures,
+  resetCliEnforcedRiskLedgers,
+  setCliEnforcedRiskHost,
 } from '../../../packages/cli-core/src/index';
 import { FilePreprocessStore } from './preprocess-store';
 import { commandResultError, runCommandWithRetries } from './command-outcome';
@@ -126,6 +129,13 @@ import { startListener, stopListener } from './listener';
 import { webhookBodyRefusal, webhookChainRefusal, webhookRefusal } from '@tealstreet/cli-core';
 import { restartWebhookRelay, startWebhookRelay, stopWebhookRelay } from './listener/webhook-relay';
 import { startAliasSync, stopAliasSync, syncAliasesIfStale } from './alias-sync';
+import {
+  readEnforcedRiskSettings,
+  refreshEnforcedRiskSettings,
+  refreshEnforcedRiskSettingsIfStale,
+  startEnforcedRiskRefresh,
+  stopEnforcedRiskRefresh,
+} from './enforced-risk-settings';
 import { cmdWebhookClaim, cmdWebhookRelease, cmdWebhookStatus } from './listener/webhook-repl';
 import { cmdClientsList, cmdClientsRevoke } from './listener/clients';
 import { cmdHookList, cmdHookCreate, cmdHookRevoke, cmdHookRotate, cmdHookShow } from './listener/hook-repl';
@@ -138,6 +148,8 @@ import { awaitScriptsLoaded, loadScripts, lookupScript, getScriptsDir } from './
 import { getCliTranspile } from './bun-transpile';
 import { parseScriptInvocation } from './script-dispatcher';
 import { BRAND } from './brand';
+import { onTerminalGone, stopOnce } from './broken-pipe';
+import { endReplSession, endReplSessionOnClose, isReplExitCommand, setReplSessionStop } from './repl-session-end';
 
 const adapter = createStandalonePlatformAdapter();
 /**
@@ -186,6 +198,15 @@ let session: CLISession = {
   currentAccountName: undefined,
   currentSymbol: 'BTCUSDT',
 };
+
+// Enforced risk mode (TEAL-471): cli-core's gate reads the synced setting through this host.
+setCliEnforcedRiskHost({
+  readSettings: readEnforcedRiskSettings,
+  accountOf: (exchange) =>
+    exchangeManager.getAll().find((entry) => entry.exchange === exchange)?.accountName ??
+    (session.currentExchange === exchange ? session.currentAccountName || undefined : undefined),
+  report: (message) => adapter.printWarning(message),
+});
 
 let promptConfig: PromptConfig = PROMPT_PRESETS.default;
 
@@ -394,7 +415,7 @@ export function recreateReadline(): void {
       appendToHistory(trimmedLine);
       commandQueue = enqueueSessionWork(
         commandQueue,
-        () => processCommand(trimmedLine),
+        () => (isReplExitCommand(trimmedLine) ? sayGoodbyeAndEnd() : processCommand(trimmedLine)),
         (message) => adapter.printInfo(message),
       ).catch((error) => {
         if (!(error instanceof StorageSessionCancelledError)) console.error(error);
@@ -406,19 +427,22 @@ export function recreateReadline(): void {
     });
   });
 
-  newRl.on('close', () => {
-    // Skip if we're recreating readline (not a real close)
-    if (isRecreatingReadline) return;
-
-    if (stopMonitorFn) {
-      stopMonitorFn();
-    }
-    originalConsoleLog('\nGoodbye!');
-    process.exit(0);
-  });
+  endReplSessionOnClose(
+    newRl,
+    () => isRecreatingReadline,
+    () => {
+      if (stopMonitorFn) stopMonitorFn();
+      originalConsoleLog('\nGoodbye!');
+    },
+  );
 
   newRl.prompt();
 }
+
+const sayGoodbyeAndEnd = (): Promise<void> => {
+  adapter.printInfo('Goodbye!');
+  return endReplSession();
+};
 
 /**
  * Start watch account mode - continuously display positions and orders
@@ -438,6 +462,7 @@ function startWatchAccount(exchange: Exchange, rl: readline.Interface): void {
   const watch = new WatchMode({
     mode: 'repl',
     useAltScreen: true,
+    exitTranscript: () => watchMessages.drain(),
     onBeforeCleanup: () => {
       if (monitorInterval) {
         clearInterval(monitorInterval);
@@ -495,6 +520,8 @@ async function startWatchChart(
   } catch (error) {
     originalConsoleLog(`Error fetching candles: ${error instanceof Error ? error.message : String(error)}`);
     isMonitorMode = false;
+    const transcript = watchMessages.drain();
+    if (transcript) originalConsoleLog(terminalText(transcript));
     rl.resume();
     rl.prompt();
     return;
@@ -511,6 +538,7 @@ async function startWatchChart(
   const watch = new WatchMode({
     mode: 'repl',
     useAltScreen: true,
+    exitTranscript: () => watchMessages.drain(),
     onBeforeCleanup: () => {
       if (chartRenderInterval) {
         clearInterval(chartRenderInterval);
@@ -642,6 +670,7 @@ function startWatchChase(rl: readline.Interface): void {
   const watch = new WatchMode({
     mode: 'repl',
     useAltScreen: true,
+    exitTranscript: () => watchMessages.drain(),
     onBeforeCleanup: () => {
       if (chaseInterval) {
         clearInterval(chaseInterval);
@@ -756,6 +785,7 @@ function startWatchTableMultiAccount(
   const watch = new WatchMode({
     mode: 'repl',
     useAltScreen: true,
+    exitTranscript: () => watchMessages.drain(),
     onBeforeCleanup: () => {
       if (watchInterval) {
         clearInterval(watchInterval);
@@ -821,6 +851,7 @@ function startWatchAccountMultiAccount(accounts: AccountExchange[], rl: readline
   const watch = new WatchMode({
     mode: 'repl',
     useAltScreen: true,
+    exitTranscript: () => watchMessages.drain(),
     onBeforeCleanup: () => {
       if (watchInterval) {
         clearInterval(watchInterval);
@@ -866,6 +897,7 @@ function startWatchTable(exchange: Exchange, rl: readline.Interface, tableType: 
   const watch = new WatchMode({
     mode: 'repl',
     useAltScreen: true,
+    exitTranscript: () => watchMessages.drain(),
     onBeforeCleanup: () => {
       if (watchInterval) {
         clearInterval(watchInterval);
@@ -1664,6 +1696,10 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     overrideAccount !== undefined ? (exchangeManager.getExchange(overrideAccount) ?? null) : session.currentExchange;
   const isOverrideRun = overrideAccount !== undefined || overrideSymbol !== undefined;
 
+  // the synced enforced-risk setting governs any order this command places
+  await refreshEnforcedRiskSettingsIfStale();
+  ownerSession.assertCurrent();
+
   // Execute command via cli-core
   const result = await cliExecuteCommand(
     command,
@@ -2072,6 +2108,15 @@ async function runStep(step: import('@tealstreet/cli-core').PreprocessedStep): P
     return;
   }
 
+  if (oneShotPriceWait) {
+    try {
+      await oneShotPriceWait.beforeStep(resolvedCommand);
+    } catch (e) {
+      reportStepError(step, e as Error);
+      return;
+    }
+  }
+
   const fire = () => {
     const printed = { printed: 0 };
     return stepErrors.run(printed, async () => {
@@ -2178,6 +2223,8 @@ async function runScriptStep(command: string, step: import('@tealstreet/cli-core
       // undefined and the error below kicks in.
     }
   }
+  // a script's orders are gated by the synced enforced-risk setting too
+  await refreshEnforcedRiskSettingsIfStale();
 
   ownerSession.assertCurrent();
   const record = lookupScript(parsed.name);
@@ -2470,9 +2517,13 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
   // Route async terminal output (console.log/warn/error) above the prompt so it
   // doesn't shred in-progress input. The getter returns the *current*
   // rlInstance, so watch-mode readline recreation needs no re-registration; the
-  // monitor-mode gate skips the redraw while a raw-mode watch screen owns the
-  // terminal.
-  setPromptController({ getReadline: () => rlInstance, isMonitorMode: () => isMonitorMode });
+  // monitor-mode gate skips the redraw during a watch; output printed while its
+  // alternate screen shows becomes a watch message, so it reaches scrollback.
+  setPromptController({
+    getReadline: () => rlInstance,
+    isMonitorMode: () => isMonitorMode,
+    keepWatchMessage: addWatchMessage,
+  });
 
   // Setup connection monitor for background health checks and real-time prompt updates
   if (session.currentExchange) {
@@ -2535,6 +2586,7 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
   await startListener({ adapter, processCommand });
 
   startAliasSync(preprocessStore, (message) => adapter.printWarning(message));
+  startEnforcedRiskRefresh();
 
   // Hosted webhooks (docs/plans/WEBHOOK_RELAY_v1.md). Each delivered body goes
   // onto the SAME queue typed input uses, so an alert never interleaves with a
@@ -2570,6 +2622,32 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
     },
   });
 
+  // What the session stops when it ends, also when its terminal goes away under it (TEALSTREET-CLI-A/B).
+  // A hung-up pty ends readline and the terminal together: both callers await this one run.
+  const stopSession = stopOnce(async () => {
+    // Stop connection monitor
+    if (connectionMonitor) {
+      connectionMonitor.stop();
+      connectionMonitor = null;
+    }
+
+    // Stop network monitor
+    if (networkMonitor) {
+      networkMonitor.stop();
+      networkMonitor = null;
+    }
+
+    stopListener();
+    stopWebhookRelay();
+    stopAliasSync();
+    stopEnforcedRiskRefresh();
+
+    // Stop all exchanges (primary and enabled)
+    await exchangeManager.stopAll();
+  });
+  onTerminalGone(stopSession);
+  setReplSessionStop(stopSession);
+
   rl.on('line', (line) => {
     const command = line.trim();
 
@@ -2585,23 +2663,7 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
     commandQueue = enqueueSessionWork(
       commandQueue,
       async () => {
-        if (command === 'exit' || command === 'quit') {
-          adapter.printInfo('Goodbye!');
-          if (connectionMonitor) {
-            connectionMonitor.stop();
-            connectionMonitor = null;
-          }
-          if (networkMonitor) {
-            networkMonitor.stop();
-            networkMonitor = null;
-          }
-          stopListener();
-          stopWebhookRelay();
-          stopAliasSync();
-          // Stop all exchanges (primary and enabled)
-          await exchangeManager.stopAll();
-          process.exit(0);
-        }
+        if (isReplExitCommand(command)) return sayGoodbyeAndEnd();
 
         // Process command
         await processCommand(command);
@@ -2624,30 +2686,7 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
     });
   });
 
-  rl.on('close', async () => {
-    // Skip if we're recreating readline (not a real close)
-    if (isRecreatingReadline) return;
-
-    // Stop connection monitor
-    if (connectionMonitor) {
-      connectionMonitor.stop();
-      connectionMonitor = null;
-    }
-
-    // Stop network monitor
-    if (networkMonitor) {
-      networkMonitor.stop();
-      networkMonitor = null;
-    }
-
-    stopListener();
-    stopWebhookRelay();
-    stopAliasSync();
-
-    // Stop all exchanges (primary and enabled)
-    await exchangeManager.stopAll();
-    process.exit(0);
-  });
+  endReplSessionOnClose(rl, () => isRecreatingReadline);
 }
 
 // Execute a single command and exit
@@ -2709,6 +2748,21 @@ export function getSessionInfo(): {
   };
 }
 
+/** Set only for a one-shot run, so the REPL never waits; `runStep` uses it for later steps. */
+let oneShotPriceWait: PriceWait | null = null;
+
+async function waitForOneShotPrices(
+  exchange: NonNullable<typeof session.currentExchange>,
+  commandString: string,
+): Promise<void> {
+  oneShotPriceWait = createPriceWait(exchange, {
+    symbol: () => session.currentSymbol,
+    store: preprocessStore,
+    warn: (message) => adapter.printWarning(message),
+  });
+  await oneShotPriceWait.beforeChain(commandString);
+}
+
 export async function runSingleCommand(
   commandString: string,
   accountName?: string,
@@ -2739,6 +2793,8 @@ export async function runSingleCommand(
 
   session.currentSymbol = symbol || config.defaultSymbol || 'BTCUSDT';
 
+  // the enforced-risk read overlaps the connect; the command awaits it
+  void refreshEnforcedRiskSettings();
   try {
     session = await connectToAccount(account, session, adapter);
   } catch (error) {
@@ -2762,6 +2818,8 @@ export async function runSingleCommand(
 
   // Setup event listeners
   setupExchangeListeners(session.currentExchange, exchangeListenerContext, session.currentAccountName);
+  // Before the key check, so a key rejected during the wait is still caught by it.
+  await waitForOneShotPrices(session.currentExchange, commandString);
 
   // A rejected key is terminal for anything that needs the venue — running it
   // anyway is what printed a zeroed balance table that read as an empty
@@ -2828,6 +2886,7 @@ async function runSingleCommandJson(commandString: string, accountName?: string,
         if (!account) return fail('ACCOUNT_NOT_FOUND', `Account "${accountName || 'default'}" not found`);
 
         resolvedSymbol = session.currentSymbol = symbol || config.defaultSymbol || 'BTCUSDT';
+        void refreshEnforcedRiskSettings();
         try {
           session = await connectToAccount(account, session, adapter);
         } catch (error) {
@@ -2839,6 +2898,7 @@ async function runSingleCommandJson(commandString: string, accountName?: string,
         }
 
         setupExchangeListeners(session.currentExchange, exchangeListenerContext, session.currentAccountName);
+        await waitForOneShotPrices(session.currentExchange, commandString);
         ensureCommandsRegistered();
         const requestedCommand = commandRegistry.find(commandString.trim().split(/\s+/)[0]?.toLowerCase() ?? '');
         const needsKey = requestedCommand?.requiresConnection !== false;
@@ -2932,3 +2992,5 @@ onStorageOwnerChange(() => {
   }
   if (rlInstance && 'history' in rlInstance) rlInstance.history = loadHistory();
 });
+// a new login holds none of the previous user's enforced-risk reservations
+onStorageOwnerChange(() => resetCliEnforcedRiskLedgers());

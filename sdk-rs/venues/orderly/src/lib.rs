@@ -6,6 +6,11 @@ mod history;
 pub mod sign;
 mod trading;
 mod wire;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+extern crate self as safe_cex_venue_orderly;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "../tests/unit/filled_stop_groups.rs"]
+mod filled_stop_groups;
 use safe_cex_engine::Level;
 use safe_cex_engine::book::{Book, BookSide};
 use safe_cex_engine::json::{self, ArrayAt};
@@ -734,6 +739,13 @@ impl Venue for Orderly {
     }
 
     type Pending = Pending;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
+        match pending {
+            Pending::Trade(request) => Some(request.command),
+            _ => None,
+        }
+    }
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {
         use safe_cex_engine::startup::Sections as S;
         match pending {
@@ -746,6 +758,7 @@ impl Venue for Orderly {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             reject_order_history_filters: true,
             cancel_all: safe_cex_engine::CancelAll::Native,
             account: safe_cex_engine::AccountLookup::AfterLoad,
@@ -934,6 +947,8 @@ impl Venue for Orderly {
                         is_spot: None,
                         is_perpetual: None,
                         is_read_only: None,
+                        isolated_only: None,
+                        reduce_only_market: true,
                         taker_fee: None,
                         maker_fee: None,
                     });
@@ -1155,6 +1170,9 @@ impl Venue for Orderly {
     fn on_sign_error(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: VenueError) {
         cx.with_startup_request_failure(pending, error, |cx, pending, error| match pending {
             Pending::History(request) => self.history_refused(cx, request, error),
+            Pending::Trade(request) if error.outcome == Some(safe_cex_engine::Outcome::NotSent) => {
+                self.trade_failed(cx, request, error)
+            }
             pending => self.on_sign_failed(cx, pending, &error.message),
         });
     }

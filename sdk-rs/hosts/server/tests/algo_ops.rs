@@ -75,6 +75,8 @@ impl Venue for AlgoVenue {
             is_spot: None,
             is_perpetual: Some(true),
             is_read_only: None,
+            isolated_only: None,
+            reduce_only_market: false,
             taker_fee: None,
             maker_fee: None,
         }]);
@@ -285,6 +287,8 @@ impl Algos {
                     }
                 }
                 safe_cex_exchange_server::algos::Holding {
+                    client_writes_auto_stop: !live.is_empty(),
+                    maintaining_holds: 0,
                     live,
                     parked: false,
                 }

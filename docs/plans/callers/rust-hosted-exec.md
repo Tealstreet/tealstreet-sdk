@@ -70,11 +70,21 @@ metadata venue list instead of only Hyperliquid and Woo.
 
 Global close all/longs/shorts deliberately attempts each independent position
 after another position's failure, including Unknown, matching TS; no physical
-write is retried. Scoped close and protective operations stop on failure.
-Break-even cancels only same-side stop losses, never take-profits, and waits for
-that cancel before replacement. After a confirmed cancel, any replacement
-refusal/Unknown/preparation failure explicitly reports that the position is
-unprotected; this is an intentional native safety message addition, without
+write is retried. Scoped close and protective operations stop on failure, except
+break-even's cancel. Break-even cancels only same-side stop losses, never
+take-profits, and waits for that cancel before replacement. A failed or Unknown
+cancel may already have removed some stops, so the replacement is still sent
+once and the result fails, saying whether the new stop was placed and which old
+stops are still listed as open (TEAL-922). It fails as Unknown unless both calls
+definitely failed. Two guards can hold that send, and neither is bypassed. An
+"order not found" cancel reply fences the symbol until a fresh orders read; the
+engine refuses with `ORDER_FENCED`, which proves nothing was sent, so only that
+refusal is tried again, every 250 ms for up to 6 s (TEAL-929). An expired hosted
+action (10 s) sends nothing further. Placing first is not safe:
+on venues with one position stop the later cancel would remove the new one. A
+replacement that cannot be prepared is refused before the cancel. After a confirmed cancel, any replacement
+refusal or preparation failure explicitly reports that the position is
+unprotected, and an Unknown one that it may be; this is an intentional native safety message addition, without
 retry. An underwater break-even that becomes a TP warns there is no stop loss.
 Move requires exactly one open limit matching the real ID prefix and sends
 only a rounded price amend, retaining size/side/reduce-only in the engine.
@@ -84,7 +94,7 @@ never becomes the focused position. Move and trigger prices require the entire
 numeric token; native deliberately refuses TS parseFloat-prefix inputs such as
 61k, 61,000 or 6100O rather than amending at a truncated price. Unprotected
 break-even replacement errors name the actual symbol and say no stop is in
-place in both the failed exec-result and the existing error notice channel,
+place (or, when Unknown, that there may be none) in both the failed exec-result and the existing error notice channel,
 not only the diagnostic exec-log. Duplicate completion cannot repeat the notice.
 
 Order tools add cancel top/bottom/first/last, limit price ranges and side stops;
@@ -101,7 +111,14 @@ symbols/modifiers also refuse before any batch is sent.
 Swarm uses concurrent independent native market calls with TS equal/irregular
 weight distribution and last-slice lot remainder. It waits for every slice,
 collects fulfilled native IDs in declaration order, and reports partial versus
-all-failed results without retrying a failed/Unknown slice. Every slice shares
+all-failed results without retrying a failed/Unknown slice. `errorDetails`
+speaks for every slice (TEAL-1082): `notSent` only when each one is proven not
+sent, `unknown` when any is, otherwise `rejected`; `elements` lists each slice
+and `partialOrderIds` the accepted ones. `failedOrderIndex` is the least certain
+failure (the first of equals), not whichever slice failed first. With any slice unknown the swarm is
+`success: false`, keeps `data.orderIds`, names them in its text and is also an
+`error` event (so `errorReported: true`), because a macro button reads no reply. A partial swarm whose other
+slices were all refused stays `success: true` with the same fields. Every slice shares
 the account credit pool. Native bounds (8x approved): 1–32 slices and enough
 free account credits for the entire swarm before any slice is dispatched;
 otherwise the whole swarm refuses. Irregular weights use the host random

@@ -979,6 +979,72 @@ fn a_native_stop_amend_refusal_never_prepares_a_replacement() {
 }
 
 #[test]
+fn a_lost_create_fences_a_reduce_only_close_of_every_kind() {
+    // TEAL-488: OKX's published capability does not say the venue enforces
+    // reduce-only (its trigger orders carry no such flag), so a reduce-only order
+    // of any kind waits behind the uncertain-placement fence like any other.
+    for (kind, extra) in [
+        ("conditional", r#","triggerPrice":30000"#),
+        ("market", ""),
+        ("limit", r#","price":30000"#),
+        ("stop_market", r#","price":30000"#),
+        ("take_profit_market", r#","price":50000"#),
+    ] {
+        let mut engine = trading_engine();
+        place(&mut engine, vec![order(1)]);
+        let (first, _) = release(&mut engine, 5.);
+        let Action::Http(write) = post(&first) else {
+            unreachable!()
+        };
+        let write = write.id;
+        engine.handle(
+            6.,
+            Event::HttpFailed {
+                request: write,
+                error: "lost",
+            },
+        );
+        let (output, _) = release(&mut engine, 6.);
+        assert_eq!(
+            failed(&output, OWNER)[0].outcome,
+            Some(safe_cex_engine::Outcome::Unknown)
+        );
+        let close: PlaceOrderOpts = serde_json::from_str(&format!(
+            r#"{{"symbol":"BTCUSDT","type":"{kind}","side":"sell","amount":1,"reduceOnly":true{extra}}}"#
+        ))
+        .unwrap();
+        engine.handle(
+            7.,
+            Event::Command(Command::PlaceOrders {
+                command: 50,
+                orders: vec![close],
+            }),
+        );
+        let (output, _) = release(&mut engine, 7.);
+        let errors = failed(&output, 50);
+        assert_eq!(errors.len(), 1, "{kind}: {output:?}");
+        assert_eq!(
+            errors[0].outcome,
+            Some(safe_cex_engine::Outcome::NotSent),
+            "{kind}"
+        );
+        assert!(
+            errors[0]
+                .message
+                .starts_with("An earlier order hasn’t been confirmed."),
+            "{kind}: {}",
+            errors[0].message
+        );
+        assert!(
+            !output
+                .iter()
+                .any(|a| matches!(a, Action::Http(r) if r.method == safe_cex_engine::Method::Post)),
+            "{kind}: nothing is written"
+        );
+    }
+}
+
+#[test]
 fn a_lost_create_fences_cancel_all_until_the_reconcile_snapshot() {
     let mut engine = trading_engine();
     place(&mut engine, vec![order(1)]);

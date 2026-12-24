@@ -22,6 +22,10 @@ retain full sections. This keeps unchanged row identities and bounded replay wor
 
 # CLAUDE.md - safe-cex Package
 
+The CLI account inventory reads `exchangeMetadata` through
+`getSupportedExchangeAccountCredentialSchemas`. Derive uses `enabledInCli`
+for LOCAL trading while its browser rollout follows the web environment flags.
+
 The Rust-only beta build admits only `src/exchanges/rust/betaVenues.ts` names.
 Hosted construction follows that full roster for public and private accounts.
 Bitrue admission is restored by SDK #3502; #3317 dropped a live venue without
@@ -92,9 +96,17 @@ remain observable through the general account-construction warning.
 
 Settled native write errors retain their captured, closed host `command` name.
 Worker serialization and `classifiedError` preserve it; `exchangeErrorTags`
-emits only allowlisted `error_command` values. This is caller-operation evidence,
+emits only allowlisted `error_command` values. A failed engine READ (a 120 s
+`COMMAND_TIMEOUT` included) keeps its op as `readCommand` and the tag
+`error_read_command`, from a closed read list; `command` stays write-only, so
+`isTransportFailure` is unchanged (TEALSTREET-NEXT-F3T). This is caller-operation evidence,
 not an inferred native endpoint or algo subtype. Error details cannot override
 it with arbitrary text; payloads, IDs and URLs never become this tag.
+
+A failed amend may carry closed `amendTarget: { orderType, reduceOnly, market }`
+(engine `AmendTarget`; market is `perp`, `builderPerp` or `spot`, never a symbol).
+Host, worker clone and `classifiedError` keep it; `exchangeErrorTags` emits
+`amend_order_type`, `amend_reduce_only` and `amend_market`. Hyperliquid sets it.
 
 `classifiedError` and diagnostic tags retain `PROTECTIVE_AMEND_REFUSED` for
 caller warning presentation. Its NotSent/no-effects contract is documented in
@@ -107,6 +119,55 @@ inherit unscoped legacy debt/429 pauses once per stored bucket; memory inheritan
 is provisional until a shared legacy read and target commit succeed. Recovery
 retries unfinished inheritance without importing later direct debt after completion.
 Account data never enters a key.
+Admission refusals include the top three closed owner/read-class spenders with
+counts, weight, charged milliseconds and distinct engine counts. The exact window
+is `now - 60000 < handoffAt <= now`. At most 128 immutable handoffs are retained;
+evictions set `info_spend_truncated` through the evicted handoff's original expiry.
+There is no second-bucket rounding or retained per-egress counter map. Identical
+handoff IDs merge idempotently, preserving the original timestamp across retries.
+Each identity represents exactly one send; duplicates cannot revise its contents.
+
+Attribution uses a separate IndexedDB database with atomic read/validate/merge/write
+transactions. Each egress retains one in-flight write and one merged pending
+snapshot; empty drains retire synchronously. Cache, prefetch and durable storage
+are capped at 64 diagnostic keys; expired entries are pruned on access/write.
+Diagnostic I/O never locks or degrades enforcement. Background prefetch refreshes
+available evidence; future refresh timestamps expire on rollback and negative
+elapsed time cannot suppress a read. Refusals merge cached evidence in both
+shared and fallback mode. Future/expired rows cannot contribute or evict live rows.
+Sparse persisted data is normalized into selected fields outside clock reads.
+
+The existing charge/refund signal remains separate from actual handoff evidence:
+fetch emits `onHttpHandoff` after invocation, HOW reports socket acceptance.
+Owner roles are closed before startup facts retain them; mutable grant classes
+are closed before leases or diagnostics retain them. Handoff timestamps come
+from the fetch/socket adapter, after preparation and native claim.
+Requests Log forwards admission before claim; composed dispatch refusals preserve
+`info_admission` and spender fields without sending. Observer throws and rejected
+promises are isolated without awaiting. Open callers use removable timeout waiters
+around one underlying request until actual success/error. Proven refusals schedule
+mandatory queue/refund cleanup without waiting for storage before delivery.
+A proved clock-decision refusal also delivers before its completion callback;
+refusal delivery and transaction settlement have separate promises. The
+normalization write keeps its existing timeout/abort protection; later failures
+still retire the connection, start cooldown and report fallback. Transactions
+started before that failure cannot clear its cooldown. Unexpected
+diagnostic database closure clears the handle; future/invalid durable rows cannot
+displace current evidence during key eviction. Null/malformed ledgers normalize
+to empty diagnostics. Eviction markers retain their original expiry through
+backward clock steps up to the existing five-minute clock bound; markers beyond
+that bound plus the spend window are rejected rather than clamped forward.
+The same expiry check runs on cached merge, pruning and refusal formatting.
+Durable sweeps retain and rank entries by their newest validated in-window
+handoff, independently of touchedAt or marker expiry. A valid marker governs
+marker-only entries. Future handoffs are removed during the sweep.
+
+Recent spend is not an allocation of remaining debt: 429 resets and legacy debt
+have no spender. Cross-egress legacy inheritance copies enforcement clocks only.
+Recovery unions live handoff identities independently of debt; diagnostics contain
+no account IDs, keys, bodies or engine identifiers. Existing privacy-safe engine
+identity is reduced to a distinct-engine count per role/class in the summary.
+
 Same-egress peers still share admission, and a prepared request keeps its route.
 
 Hyperliquid `/info` admission falls back after bounded IndexedDB failures to
@@ -781,7 +842,14 @@ The caller still owns the exchange after successful `validateAccount`, including
 disposal; validation does not invalidate an instance intended for reuse.
 Venue/network/product identity and native instrument IDs/flags/contract sizes
 must match before account readiness; account-local metadata may be a subset.
-Catalog changes require restarting provider/accounts. Heartbeats release dead
+Catalog changes require restarting provider/accounts, except option rows (TEAL-425):
+options list and expire daily, so a change that only adds or drops option rows
+re-announces `ready`, and an account may list an option before its source does.
+Every re-announcement revalidates the last account identities before accepting
+updates, including an option that was absent from the provider's earlier catalogue.
+Book/candle requests for a symbol the source has not listed, or for a retained
+expired option, wait for it; a listing also recomputes ticker demand. Every
+other row keeps its identity check. Heartbeats release dead
 ports; provider loss or incompatible data disposes the receiving account without
 a direct-feed fallback. Cached provider fields stay authoritative across later
 account-local REST ticker polls; private state remains independent.
@@ -882,7 +950,12 @@ protocol UTC fallback; small corrections preserve venue calibration, while a
 > EngineHost drains it outside HTTP handoffs before the next Rust call. A detected
 > step also defers a shared server-time resync to refresh the cached wall-clock
 > offset. This permits a one-off request in browser workers; ordinary worker sync
-> still uses page pushes. Resync notifications run after the current handoff. Journal
+> still uses page pushes. Resync notifications run after the current handoff.
+> A host sync is advisory: a disposed host, or one whose algo owner moved to a
+> replacement worker, ignores it, and only the engine's explicit `false` is a
+> refusal. The exchange's clock listener logs a refused sync as a warning and keeps
+> the previous clock; it never kills the engine or escapes the shared listeners
+> (TEALSTREET-NEXT-DYX). Journal
 > UTC bounds and scheduled-cancel validation still use synchronized wall time.
 > Explicit host/recording transports retain their own clock; native servers supply
 > their OS clock and own its synchronization. See `docs/plans/callers/engine-monotonic-deadlines.md`. There is no per-venue
@@ -1095,6 +1168,11 @@ the mirror, and the tier methods forward to the worker
 capability fallbacks are never wrapped, so `capabilities` keeps reporting them.
 
 ## Rust engine failure
+
+A signing host that fails while waiting for the engine module or the clock (a
+worker's first time push arriving after its 30 s wait) consumed no signer setup,
+so a later call builds it again after a 1 s backoff, doubling to 30 s. A failure
+after the setup was consumed stays cached: its credentials cannot be re-read.
 
 Physical socket/request/signing/timer IDs are exact JS-safe integers through
 `2^53 - 1`; command IDs and durations retain their existing bounds. Host adapters
@@ -1440,7 +1518,14 @@ SDK.
   Hyperliquid (+spot), TxFlow (testnet plain Limit/Market). **Hyperliquid honors every shape**, stops and brackets
   included (`isHonorableShape`): a stop is one native order, and on a bracket
   the caller's ID goes on the entry while each TP/SL leg gets its own minted
-  cloid. It also mints a cloid for every order it places, caller ID or not.
+  cloid. Children retain the caller's first eight hex digits and 92 fresh random bits.
+  OKX, Bitget and BloFin honor one standalone stop-loss or take-profit (TEAL-550; `CLIENT_ORDER_IDS.md` → Standalone stops).
+  Bitrue also honors unsplit standalone protective orders and bracket parents; its children retain up to eight
+  ASCII prefix characters and independently mint their suffixes. The shared TS/native prefix helpers retain
+  native length limits, fresh suffix bytes and a leg-specific last character, guaranteeing parent/child/sibling
+  distinctness within an ASCII caller bracket even if randomness repeats. Unrelated user-selected IDs are
+  not globally reserved. Short minted output is padded before prefix/marker application, within native limits. Hyperliquid also mints a cloid for every order it places,
+  caller ID or not.
   **Rejecting venues**: AsterDEX, HyroTrader, Kraken (+spot),
   Lighter, MEXC, Polymarket.
 - **No broker prefix is composed onto a caller ID.** The generated paths keep
@@ -1754,7 +1839,8 @@ at `mark == entry`.
 **`unrealizedPnl` is quote-valued (USD) on every venue since AGT-391.**
 bybitinverse, binanceinverse and bitgetinverse hold settle-coin PnL natively;
 the engine's output boundary (`position_output::unrealized_pnl`) publishes it at
-the row's sizing price, `notional / contracts`, and keeps the coin amount in
+mark, retaining the row's sizing price (`notional / contracts`) until a valid
+mark is available, and keeps the coin amount in
 `extra.unrealizedPnlNative`. OKX converts in its mapper. The ROE divisor above
 still drifts with the mark, so the numerator is fixed and the ratio is not.
 
@@ -2004,11 +2090,20 @@ message-only text) gets that kind only for a `fetch*`/`refresh*` op whose text i
 request (`Request timed out`, transport `disconnect`/`direct-fetch`/`timeout`), as the soft shape
 does. A typed kind stands, and writes stay unclassified (TEALSTREET-NEXT-EQV/EQZ).
 
+**A placement, amend or cancel-all the uncertain-order fence refuses carries
+`cause_code: ORDER_FENCED`** (engine `ErrorCause::OrderFenced`, TEAL-929). It is
+always `notSent`, and the same order may be sent again once orders are re-read.
+Match the code, not the message. Only break-even's replacement stop retries on it.
+A blocked placement emits no exchange `error`: its caller gets the rejection and reports it.
+
 **An edit or cancel of an order the venue says is already filled or cancelled carries
 `cause_code: ORDER_GONE`** (engine `ErrorCause::OrderGone`, set through
 `Fact::order_gone`, TEALSTREET-NEXT-ENQ). Only a proven refusal carries it: the write
 changed nothing, so the host sink may report it as a warning. The toast and the
 rejection are unchanged, and an Unknown outcome never carries it.
+**A write the venue refused for its transaction nonce, after the venue's own resync,
+carries `cause_code: STALE_NONCE`** (Lighter `21104`, TEALSTREET-NEXT-FC5). It was not
+accepted and its text asks the user to try again; the same Rejected-only rule applies.
 
 **A rate-limited candle read is not reported at all** (TEALSTREET-NEXT-ECD): a `fetchCandles`
 failure classified `rateLimited` rejects to its caller, is marked reported and leaves one
@@ -2239,7 +2334,10 @@ keep payload-signed REST there. The native short-lived token
 or the `auth` query parameter only on that deployment's exact API origin and this
 explicit method/path allowlist:
 GET `/api/v1/trades`, `/api/v1/accountInactiveOrders`, `/api/v1/accountActiveOrders`,
-`/api/v1/positionFunding`, `/api/v1/accountLimits`, `/api/v1/accountOrders` (placement and guarded-edit proofs); POST `/api/v1/changeAccountTier` (the existing user setting).
+`/api/v1/positionFunding`, `/api/v1/accountLimits`, `/api/v1/accountOrders` (placement and guarded-edit proofs),
+`/api/v1/nextNonce` and `/api/v1/account` (a guarded stop/TP edit signs its nonce and builder-approval
+reads; TEAL-514); POST `/api/v1/changeAccountTier` (the existing user setting). A signed Lighter read
+added on the Rust side needs its path here, or every browser user on the public proxy is refused at bind.
 Every other venue credential header and every `signature`/`sign` query parameter
 is refused, including on Lighter. Binding repeats the check on the signer's final
 URL, query tokens and venue headers before raw binding; refusal releases the
@@ -2351,8 +2449,22 @@ derivatives, so balance, margin and positions stay one view. A venue with a sepa
 options account gets its own exchange name instead. Option markets carry
 `Market.option`; the chain list, one chain's quotes and account greeks come from
 `fetchOptionChains`, `fetchOptionChain` and `fetchAccountGreeks`; check them with
-`exchange.capabilities` (`optionChains`, `optionChain`, `accountGreeks`). Chains are fetched on demand and never enter the store, so the
-perp ticker path is unchanged when options are on.
+`exchange.capabilities` (`optionChains`, `optionChain`, `accountGreeks`).
+
+**Option tickers stream only by interest; the perp ticker path is unchanged** (TEAL-429).
+A chain is about 1,000 options per underlying, so an option ticker enters the store's
+ticker table only for an option the account holds or has a live order on (the engine
+adds these itself: `safe_cex_engine::option_interest`), one with an open book or candles,
+or one a chain view registered with `RustEngineExchange.setOptionInterest(viewId, symbols)`
+(worker: `ui:state` with `optionInterest: { viewId, symbols }`). Each view's window is
+capped at `OPTION_VIEW_WINDOW` (1,024); views count apart, so closing one (`symbols: []`)
+never stops another's rows. Views merge into the `setTickerSymbols` set without changing
+`getActiveTickerSymbols()`. The rest of a chain is `fetchOptionChain` when a view opens or
+the expiry changes, never polled. A venue's non-option tickers ignore option symbols in
+that set, and the shared public feed never lets an "every ticker" demand (empty) drop
+another account's options; an account on the shared feed names its own held options there.
+Hosted connections' upstream option interest is a separate server change (TEAL-439).
+Venue contract: `docs/plans/callers/option-tickers.md`.
 
 **A chain row is `{ market, ticker }`, and its `Ticker` carries `option`** (TEAL-424):
 IVs, touch sizes, underlying and forward prices, greeks and the venue's price band.
@@ -2446,6 +2558,17 @@ Is requiresCors true?
   (`auth.rejected`). The engine transport reports either failure once per
   outage through `createEngineTransport`'s `onProxyAuthorizationFailure`, which
   `RustEngineExchange` sends to `emitAndLogError`. A venue's own 401 passes through.
+- **Proxy-token freshness**: browser/worker caches and custom refresh caches
+  renew within 60 seconds of expiry, using the same margin as scheduled refresh.
+  Every lookup rechecks wall time after suspension; a near-expiry token cannot
+  satisfy the recent-fetch throttle, an arrival race, or a failed-refresh fallback.
+  A custom callback's result that reads expired locally triggers one shared,
+  rate-limited server-time measurement (`syncClientServerTime({ afterClockStep:
+  true })`, never the local clock) and is handed on only if the measured offset
+  makes it fresh (TEAL-558); skew is never tolerated beyond what was measured, and
+  a Node/Bun host measures none. Empty/throwing callbacks still cannot reuse a
+  cache in the refresh window.
+  Contextual providers retain their existing lookup and expiry contract.
 - **Proxy-token arrival races**: `proxyTokenClient.ts` shares one fetch wait
   across callers within one realm; the worker's immediate fallback can overlap
   a main-window fetch. A JWT with a usable expiry and the known `userId` can win via
@@ -2750,6 +2873,9 @@ stage. An equal 20 s wait always won the race with a bare `CommandTimeoutError`
 Two consecutive candle-read timeouts mark a source broken even with markets loaded, and it
 is rebuilt on the shared backoff; an answered read clears the run. Without this, a wedged
 source failed every read at 20 s for hours and outlived account reloads (ECB/ED8).
+A Hyperliquid `/info` admission refusal (`HTTP admission deadline expired`, timeout/notSent) is
+not a wedged source and neither counts toward nor clears that run: the budget refused it before
+sending, and a rebuild only cancelled queued reads and re-ran discovery on that budget (EKR).
 OKX's soft shape answers a failed candle read with an attributed `commandError` then `[]`; the
 host tags that array's non-enumerable `commandError` (`kind: 'timeout'` for the engine's fixed
 "Request timed out" text, `kind: 'network'` for the host's closed `HTTP transport request failed
@@ -2797,10 +2923,12 @@ native code.
 Hyperliquid `/info` admission shares a token bucket across account workers through
 IndexedDB. Prepare may wait but reserves no weight. Admission durably reserves
 weight before the final shared Retry-After/generation gate and physical handoff.
-Cancellation or Claim without dispatch refunds only that token generation; a
-request handed to fetch is never refunded. Once IDB has worked in a realm,
-storage failure waits within the original read deadline rather than sending from
-an unshared memory budget. Never-opened IDB keeps the memory-only behavior.
+Cancellation or Claim without dispatch records a refund receipt in the same
+ledger update that returns the reservation’s weight. Recovery preserves receipts
+within the same generation so replayed cleanup cannot refund twice.
+Once IDB has worked in a realm, storage failure waits within the original read
+deadline rather than sending from an unshared memory budget. Never-opened IDB
+keeps the memory-only behavior.
 A proven pre-send `/info` admission deadline keeps `HTTP_PREPARATION_TIMED_OUT`
 and carries only closed cause `info_admission` / `HTTP admission deadline expired`.
 The refusal also carries closed `admission` facts (weight, read class, stage,
@@ -2997,3 +3125,20 @@ resumes held reads in place, while network/wake socket recovery keeps the hold.
 Worker startup also retains this held engine and finishes its startup pipeline
 after explicit reconnect succeeds, without reconstructing the account.
 Other startup failures retain their existing disposal and single-use behavior.
+
+## Venue account claims (`src/venueAccounts/`, TEAL-573)
+
+Affiliate attribution joins a fill to its trader through `venue_accounts`, which
+only a client running in the user's own session can write (`POST
+/api/historical-ingest/venue-account`, cookie or Bearer). Every client claims
+through ONE implementation, `createVenueAccountClaimer`: web (NX
+`claimVenueAccounts.ts`, mobile through its sync) and the CLI
+(`apps/cli/src/venue-claims.ts`) supply only how to send the request with their
+session and where their one telemetry line goes. `venueAccounts.ts` resolves the
+venue-side id (Hyperliquid wallet, `mainnet:`/`robinhood:` Lighter index); a
+Lighter account configured by L1 address names its index only through the
+engine's `getAccount`, which the claimer asks once per engine. Never infer a
+link server-side (from `l1_address` or anything else). A report never carries
+the venue account id: a wallet or account index is customer data. After the
+Copybara import, NX `venue-data` re-exports `venueAccounts.ts` under its revenue
+names and web's `claimVenueAccounts.ts` becomes a thin host over the claimer.

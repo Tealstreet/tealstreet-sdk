@@ -79,6 +79,8 @@ impl Venue for NukeVenue {
             is_spot: None,
             is_perpetual: Some(true),
             is_read_only: None,
+            isolated_only: None,
+            reduce_only_market: false,
             taker_fee: None,
             maker_fee: None,
         }]);
@@ -212,6 +214,8 @@ async fn run_nuke(
             safe_cex_exchange_server::algos::Holding {
                 live: vec![1],
                 parked: false,
+                client_writes_auto_stop: true,
+                maintaining_holds: 0,
             }
         }),
         None,

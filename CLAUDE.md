@@ -12,6 +12,12 @@ Package- and app-specific `CLAUDE.md` files still apply. Before editing package
 or app code, read the nearest `CLAUDE.md` and treat it as the more specific
 context.
 
+The native exchange image workflow pushes a per-attempt staging tag, retries
+keyless signing up to five times with backoff, then verifies the exact workflow
+identity before publishing `sdk-<sha>`. Its final check verifies that tag and
+requires the signed digest to match the build. Offline workflow tests live in
+`.github/tests/native-image-signing.test.cjs` and run in SDK checks.
+
 The host ownership observation/teardown contract lives in
 [`sdk-rs/README.md`](sdk-rs/README.md#host-ownership-observation-and-teardown).
 
@@ -55,6 +61,15 @@ A reduce-only or `close` order carrying a non-zero stop-loss or take-profit is r
 (`PlaceOrderOpts::reduce_only_with_attached_legs`, AGT-120). The TS reference mirrors it in
 every `placeOrder`/`placeOrders` with `reduceOnlyWithAttachedLegs`.
 
+The capability `enforcesReduceOnly` (`Capabilities::enforces_reduce_only`, flag bit 31, TEAL-486) says
+the venue itself refuses or clips a reduce-only order that would open or grow a position. It is
+`true` only where the SDK sends reduce-only as a real flag on every shape AND the venue's own docs say
+so; each `true` cites both beside it. Unknown, older or unverified records read `false`
+(`enforcesReduceOnly()` in safe-cex). The uncertain-placement fence admits a reduce-only order
+only on `Capabilities::reduce_only_enforced`, this flag on a known non-spot market, so the fence and
+what hosts read cannot disagree (TEAL-488). Venues have no separate fence hook; widen the fence only
+by proving the capability.
+
 A split bracket's own entry and legs, never another order's rows, carry an optional
 `role` (`entry`/`takeProfit`/`stopLoss`/`other`) on OKX, Binance, BingX futures, AsterDEX,
 GRVT, Backpack limit entries, Hyperliquid and WOO, whose one positional algo holding both
@@ -62,6 +77,36 @@ legs is `other`. Display data only, never outcome evidence (AGT-214; `delegated-
 DELEGATED receipts carry it too (`DELEGATED_LEG_ROLES` on since the router accepted it, AGT-252).
 Hosted `callMethod:done` errors already forward the engine error with roles, so readers of
 those frames must stay lenient: an unknown `role` drops only itself, never the leg or list.
+
+`PlaceOrderOpts.attachedStopScope` (`'position' | 'order'`, TEAL-644) asks for an entry's attached
+stop to cover the whole position or only that order. Only Bybit linear/inverse acts on it; every other
+venue ignores it, and absent keeps each venue's default. DELEGATED placements accept it.
+
+`Market.reduceOnlyMarket` (TEAL-477) is required in Rust and optional in TypeScript, so
+callers' existing Market literals stay valid; absent reads false. Read it per market with
+`reduceOnlyMarket(market)`, not from a host venue table. Venue/API evidence and
+conservative defaults are documented in `docs/reduce-only-market.md`.
+
+A native host may give a command a send authority (`Engine::set_command_authority`, TEAL-872),
+bound to the command entry it creates and kept by any execution it joins. Each call returns a
+guard that makes the host's revocation refuse (`Busy`), never wait: the engine holds one from
+signing activation to the signature's completion and across each claim, and refuses the send
+`notSent` when none is given. A revocation guarantees nothing is claimed and no signing starts
+after it returns; signing already running ends first only while its guards are held, so a host
+signing apart from the engine keeps the attempt's `SigningLease` (`take_signing_authority`)
+with that work until it completes or is dropped. A request claimed before it may still reach
+the wire, since the transport runs after the claim. `return_to_browser` answers `Busy` while a
+lease is held. A pruned or stale entry keeps its command's authority for that command's next
+entry; a fresh command with its id is refused at receipt and at entry until the binding is
+cleared, which a direct engine consumer does itself once the command is over.
+Only a venue declaring `Venue::fences_command_writes` (every command write managed) takes one;
+any other refuses it, so the host answers `notSent`. A declaring venue cannot mint command
+repair entitlements or admit native independent writes. Set it only after auditing the venue for
+owner-less `Cx::request` or legacy-signed writes, command repair entitlements and native
+independent writes.
+
+`builderFeeExempt` is the one engine switch that drops every venue's builder/integrator fee
+and its approval reads (TEAL-571); contract in `sdk-rs/README.md` "Builder-fee exemption".
 
 ## Shared artifact census
 
@@ -139,3 +184,7 @@ action (`safe_cex_engine::error::with_detail`), never after it.
 "Chase on X ended without a result: "**: NX `isPageEngineLostChaseNotice`
 (`apps/web/src/order/hostedAlgoInterruption.ts`) matches that prefix to drop it on
 Hosted accounts, whose own notice replaces it.
+
+Bracket identity namespace continuity is shared by `sdk-rs/engine/src/client_order_id.rs` and
+`packages/safe-cex/src/exchanges/clientOrderId.ts`; per-venue caller-ID support and limits live in
+`packages/safe-cex/CLIENT_ORDER_IDS.md`.

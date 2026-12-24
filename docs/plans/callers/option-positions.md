@@ -55,5 +55,5 @@ greeks writes NaN greeks and empty units. An older reader ignores the tail; a fr
 older producer reads unknown, live and with greeks. `wire.mjs` exports the status table as
 `SETTLEMENT_STATUSES`.
 
-**Callers:** Core API 2.1.0 adds the fields to script typings. NX moves its regenerated
+**Callers:** Core API 2.4.0 adds the fields to script typings. NX moves its regenerated
 Monaco types in the companion PR.

@@ -115,6 +115,26 @@ test('an answered request the command owns reaches the response stage', async ()
   r.host.dispose();
 });
 
+// TEALSTREET-NEXT-F87: `response` means the engine was handed the answer, not that a
+// fetch the engine had already cancelled resolved anyway (a queued fetch on thaw).
+test('a response to a request the engine already cancelled is not the response stage', async () => {
+  let answer;
+  const r = rig({
+    onCommand: () => [prepare(7)],
+    prepareHttp: () => ({ bind: () => ({ ready: () => true, dispatch: () => new Promise((resolve) => { answer = resolve; }) }) }),
+  });
+  const result = r.host.command({ op: 'cancelOrders', ids: ['1'] }, stages()).catch((error) => error);
+  await tick();
+  r.host.run(JSON.stringify([{ op: 'managedHttp', phase: 'cancel', preparation: token(7) }]));
+  answer({ status: 200, headers: '', body: new Uint8Array() });
+  await tick();
+  r.advance(1000);
+  const error = await result;
+  assert.ok(error instanceof CommandTimeoutError, String(error));
+  assert.deepEqual(error.timeoutEvidence, { ...NONE, stage: 'sent', ownedSent: true });
+  r.host.dispose();
+});
+
 test('a legacy request names no owner, so it is only an unattributed send', async () => {
   const r = rig({ onCommand: () => [legacy(5)] });
   const { seen, onStage } = stages();

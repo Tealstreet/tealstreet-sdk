@@ -19,6 +19,7 @@ import { BitgetInverseExchange } from '../reference/bitget/bitgetinverse.exchang
 import { BitgetUSDCExchange } from '../reference/bitget/bitgetusdc.exchange';
 
 const market = {
+  reduceOnlyMarket: true,
   id: 'BTCUSDT',
   symbol: 'BTCUSDT',
   base: 'BTC',

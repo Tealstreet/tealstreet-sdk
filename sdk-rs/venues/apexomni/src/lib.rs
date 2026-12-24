@@ -223,6 +223,11 @@ impl ApexOmni {
 }
 
 impl Venue for ApexOmni {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some("ApeX")
     }
@@ -338,13 +343,14 @@ impl Venue for ApexOmni {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
-        true
-    }
     /// The engine asks once per uncertain seal and re-asks while fenced; the fresh
     /// orders read reports through `orders_reconciled` after publication.
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
         self.reconcile_uncertain_placement(cx);
+    }
+    // Every published open-orders read commits its cover (`commit_orders`).
+    fn refreshes_orders(&self) -> bool {
+        true
     }
 
     type Pending = Pending;
@@ -359,11 +365,13 @@ impl Venue for ApexOmni {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             fill_history_time: safe_cex_engine::FillHistoryTime::SecondsOrMilliseconds,
             account: safe_cex_engine::AccountLookup::Query,
             order_history: false,
             income_history: false,
             fresh_positions: true,
+            order_read_covers: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

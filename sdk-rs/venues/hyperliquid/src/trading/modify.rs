@@ -1,6 +1,6 @@
 //! A plain limit amend's one `batchModify` row, read by what HL's answer proves.
 //! HL cancels the original first, then places the new order under a new oid.
-use super::custody::{MODIFY, NOT_MODIFIABLE, table_message};
+use super::custody::{MODIFY, MODIFY_PLACEMENT, NOT_MODIFIABLE, POST_ONLY, table_message};
 use super::*;
 use safe_cex_engine::classify::{Native, NativeCode, WriteFact};
 use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
@@ -26,8 +26,26 @@ pub(super) struct Quote {
     levels: [Option<crate::wire::Level>; 2],
 }
 
+fn post_only_lost_text(symbol: &str) -> String {
+    format!(
+        "Your {symbol} order was cancelled but not replaced: Hyperliquid treats amended orders as post-only and the new price would have filled immediately. Place it again if you still want it."
+    )
+}
+
 pub(super) fn unchanged(symbol: &str, detail: &str) -> String {
     safe_cex_engine::error::with_detail(&format!("Your {symbol} order was not changed"), detail)
+}
+
+pub(super) fn quote_refusal(symbol: &str, detail: &str, linked: bool) -> VenueError {
+    if linked && detail == POST_ONLY_CROSSES {
+        safe_cex_engine::protective_amend::refused(Some(protective::LINKED_ENTRY.into()))
+    } else {
+        not_sent(unchanged(symbol, detail))
+    }
+}
+
+fn fresh(time: f64, now: f64) -> bool {
+    time.is_finite() && time - now <= QUOTE_MAX_FUTURE_SKEW_MS && now - time <= QUOTE_MAX_AGE_MS
 }
 
 fn check_quote(
@@ -40,7 +58,7 @@ fn check_quote(
     let level = level
         .filter(|l| l.px.is_finite() && l.px > 0. && l.sz.is_finite() && l.sz > 0.)
         .ok_or(QUOTE_UNAVAILABLE)?;
-    if !time.is_finite() || time - now > QUOTE_MAX_FUTURE_SKEW_MS || now - time > QUOTE_MAX_AGE_MS {
+    if !fresh(time, now) {
         return Err(QUOTE_UNAVAILABLE);
     }
     let crosses = if order_side == OrderSide::Buy {
@@ -71,9 +89,11 @@ impl Hyperliquid {
         .map_err(|_| QUOTE_UNAVAILABLE)?
         .parse()
         .map_err(|_| QUOTE_UNAVAILABLE)?;
-        self.modify_quote_check(&opts.symbol, opts.side, price, cx.protocol_now())
+        let at = cx.protocol_now();
+        self.modify_quote_check(&opts.symbol, opts.side, price, at)
     }
 
+    /// `now` is calibrated venue time; no extra quote-age margin gates a write.
     pub(crate) fn modify_quote_check(
         &self,
         symbol: &str,
@@ -115,7 +135,7 @@ impl Hyperliquid {
                 .flatten()
                 .filter(|(other, _)| *other >= time)
             {
-                if *newer <= now + QUOTE_MAX_FUTURE_SKEW_MS && now - newer <= QUOTE_MAX_AGE_MS {
+                if fresh(*newer, now) {
                     check_quote(levels[side].first(), *newer, now, order_side, price)?;
                 }
             }
@@ -191,17 +211,16 @@ impl Hyperliquid {
             });
         self.trading.active.as_mut().unwrap().amend_quote = quote;
         let job = self.trading.active.as_ref().unwrap();
+        // A failed read leaves any streamed quote that is still fresh as the evidence.
         let detail = match job.steps.front() {
-            Some(Step::Modify { opts, .. }) if job.amend_quote.is_some() => {
-                self.amend_quote_check(cx, opts).err()
-            }
+            Some(Step::Modify { opts, .. }) => self.amend_quote_check(cx, opts).err(),
             _ => Some(QUOTE_UNAVAILABLE),
         };
         if let Some((timer, _)) = self.trading.amend_wait.take() {
             cx.clear_timer(timer);
         }
         if let Some(detail) = detail {
-            self.finish_trade(cx, Err(not_sent(unchanged(symbol, detail))));
+            self.finish_trade(cx, Err(quote_refusal(symbol, detail, job.linked_entry)));
         } else {
             self.release_trade_builder(cx);
         }
@@ -311,6 +330,10 @@ impl Hyperliquid {
             self.schedule_orders(cx);
         }
         if let Some(job) = self.trading.active.as_mut() {
+            if job.linked_entry {
+                self.account.native_linked_orders.insert(id.clone());
+                self.account.native_linked_parents.insert(id.clone());
+            }
             job.ids.push(id);
             job.effective = true;
         }
@@ -329,8 +352,24 @@ impl Hyperliquid {
             code: NativeCode::None,
             message: table_message(detail),
         };
+        // HL rests every modified order as ALO, even one sent as GTC (fixture
+        // `accepted_new_oid_original_cancelled`), so a price the book reached in flight lands here.
+        let crossed = native.message == POST_ONLY;
+        let text = match crossed {
+            true => post_only_lost_text(&source.symbol),
+            false => native.message.to_owned(),
+        };
+        // A placement refusal HL documents is a known partial beside the applied cancel,
+        // never Unknown, so nothing is fenced behind it (F23). An admitted linked entry's
+        // children may have gone with it, so its loss stays Unknown.
+        let linked = self
+            .trading
+            .active
+            .as_ref()
+            .is_some_and(|job| job.linked_entry);
+        let table = if linked { &MODIFY } else { &MODIFY_PLACEMENT };
         let recorded = cx
-            .classify_write(&request.context, &MODIFY, Some(&native), native.message)
+            .classify_write(&request.context, table, Some(&native), text.as_str())
             .and_then(|fact| {
                 cx.http_write_fact(
                     &request.context,
@@ -355,12 +394,13 @@ impl Hyperliquid {
             }]);
             // `finish_trade` notes the lost order and keeps the outcome Unknown, as cancel-replace does.
             job.effective = true;
-            job.replacing_order = Some(source.symbol.clone());
+            // The crossed text already says the order is gone and not replaced.
+            job.replacing_order = (!crossed).then(|| source.symbol.clone());
         }
         // HL said it cancelled the original; a lagging read must not bring it back.
         self.retire_modify_source(cx, source);
         self.restore_cancel(cx, &request.effect);
-        let error = VenueError::new(native.message)
+        let error = VenueError::new(text)
             .kind(ErrorKind::Rejected)
             .outcome(Outcome::Rejected)
             .venue_message(native.message);

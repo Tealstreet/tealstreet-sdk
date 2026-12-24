@@ -86,6 +86,21 @@ describe('ExchangeHealthMonitor', () => {
       blofinMonitor.dispose();
     });
 
+    it('classifies a reduce-only market close KuCoin cancelled unfilled as an order warning', () => {
+      const monitor = new ExchangeHealthMonitor('kucoin');
+      // The exact text pinned in sdk-rs/venues/kucoin/tests/private.rs.
+      expect(
+        monitor.processMessage(
+          'Exchange Error: KuCoin cancelled your BTCUSDT reduce-only market sell without filling it, so it did not ' +
+            'close anything. KuCoin does this when the order is larger than the open position. Check the position ' +
+            'size and try again.',
+          true,
+        ),
+      ).toBe('order_warning');
+      expect(monitor.processMessage('KuCoin cancelled your BTCUSDT order', true)).not.toBe('order_warning');
+      monitor.dispose();
+    });
+
     it('classifies the post-only refusal and auto-cancel suffix as an order warning', () => {
       const paradexMonitor = new ExchangeHealthMonitor('paradex');
       expect(
@@ -105,6 +120,14 @@ describe('ExchangeHealthMonitor', () => {
         binanceMonitor.processMessage(
           'Your BTCUSDT post-only order was cancelled: its new price would have filled immediately',
           true,
+        ),
+      ).not.toBe('order_warning');
+      // The typed form (TEAL-502): kind rejected, the -5022 code where Binance sent one, no outcome.
+      expect(
+        binanceMonitor.processMessage(
+          'Your BTCUSDT post-only order was cancelled: its new price would have filled immediately',
+          true,
+          { kind: 'rejected', venueCode: '-5022' },
         ),
       ).not.toBe('order_warning');
       binanceMonitor.dispose();

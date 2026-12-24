@@ -231,6 +231,7 @@ export class BinanceSpotExchange extends BaseExchange {
         const priceStep = parseFloat(priceFilter?.tickSize);
 
         return {
+          reduceOnlyMarket: false,
           id: `${baseAsset}/${quoteAsset}`,
           symbol: m.symbol,
           base: baseAsset,

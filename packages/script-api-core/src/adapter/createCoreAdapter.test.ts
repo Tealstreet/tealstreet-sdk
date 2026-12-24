@@ -569,6 +569,7 @@ describe('createCoreAdapter', () => {
       cancelOrder: (a) => a.cancelOrder('o1', { account: 'main' }),
       cancelOrders: (a) => a.cancelOrders({} as never, 'main'),
       updateOrder: (a) => a.updateOrder('o1', { update: { price: 1 } } as never, 'main'),
+      amendEntryStop: (a) => a.amendEntryStop('o1', 1, 'main'),
       closePosition: (a) => a.closePosition({ symbol: 'BTCUSDT' } as never, 'main'),
       setLeverage: (a) => a.setLeverage('BTCUSDT', 5, 'main'),
       setPositionMode: (a) => a.setPositionMode('hedged' as never, 'main'),
@@ -643,6 +644,50 @@ describe('createCoreAdapter', () => {
       }),
     );
     expect(raw).not.toHaveBeenCalled();
+  });
+
+  describe('amendEntryStop (TEAL-541)', () => {
+    const entry = () => order({ id: 'entry', type: OrderType.Limit, side: 'buy' as never, amount: 1 });
+    const leg = () =>
+      order({
+        id: 'entry__stop_loss',
+        parentId: 'entry',
+        type: OrderType.StopLoss,
+        side: 'sell',
+        amount: 1,
+        reduceOnly: false,
+      } as never);
+
+    it('amends the entry attached stop row through the host amend boundary', async () => {
+      const submitOrderAmend = vi.fn(async () => undefined);
+      const { host } = fakeHost({
+        getExchange: fixedExchange({ name: 'bybit', updateOrder: vi.fn() } as never),
+        getStore: () => ({ orders: [entry(), leg()], markets: [market()] }) as never,
+        submitOrderAmend,
+      });
+      await createCoreAdapter(host).amendEntryStop('entry', 58_000.27, 'main');
+      expect(submitOrderAmend).toHaveBeenCalledExactlyOnceWith(
+        'main',
+        expect.objectContaining({
+          order: expect.objectContaining({ id: 'entry__stop_loss' }),
+          update: { price: 58_000.5 },
+        }),
+      );
+    });
+
+    it('refuses an entry with no attached stop, or no such entry, and sends nothing', async () => {
+      const submitOrderAmend = vi.fn(async () => undefined);
+      const { host, writes } = fakeHost({
+        getExchange: fixedExchange({ name: 'bybit', updateOrder: vi.fn() } as never),
+        getStore: () => ({ orders: [entry()], markets: [market()] }) as never,
+        submitOrderAmend,
+      });
+      const adapter = createCoreAdapter(host);
+      await expect(adapter.amendEntryStop('entry', 58_000, 'main')).rejects.toThrow(/no attached stop loss/);
+      await expect(adapter.amendEntryStop('missing', 58_000, 'main')).rejects.toThrow(/no order with id 'missing'/);
+      expect(submitOrderAmend).not.toHaveBeenCalled();
+      expect(writes.every((write) => !write.ok)).toBe(true);
+    });
   });
 
   it('closes each matching position and reports partial ids when a later leg throws', async () => {

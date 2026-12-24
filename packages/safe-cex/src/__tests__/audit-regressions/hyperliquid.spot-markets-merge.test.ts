@@ -289,6 +289,7 @@ describe('hyperliquid spot markets merged into the perp container', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: false,
             id: '@1',
             symbol: 'HFUN/USDC',
             base: 'HFUN',
@@ -354,6 +355,7 @@ describe('hyperliquid spot markets merged into the perp container', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: false,
             id: '@1',
             symbol: 'HFUN/USDC',
             base: 'HFUN',
@@ -423,6 +425,7 @@ describe('hyperliquid spot markets merged into the perp container', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: false,
             id: '@1',
             symbol: 'HFUN/USDC',
             base: 'HFUN',
@@ -455,6 +458,7 @@ describe('hyperliquid spot markets merged into the perp container', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: false,
             id: '@1',
             symbol: 'HFUN/USDC',
             base: 'HFUN',
@@ -465,6 +469,7 @@ describe('hyperliquid spot markets merged into the perp container', () => {
             limits: { amount: { min: 0.01, max: 1 }, leverage: { min: 1, max: 1 } },
           },
           {
+            reduceOnlyMarket: false,
             id: 'BTC',
             symbol: 'BTC-PERP',
             base: 'BTC',

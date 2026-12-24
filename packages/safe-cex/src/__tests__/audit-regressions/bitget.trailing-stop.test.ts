@@ -18,6 +18,7 @@ describe('audit regression: Bitget trailing-stop placement', () => {
         {
           markets: [
             {
+              reduceOnlyMarket: true,
               id: 'BTCUSDT',
               symbol: 'BTCUSDT',
               base: 'BTC',

@@ -55,6 +55,7 @@ mod store_frames;
 use managed_http::{HttpPacket, HttpPhaseOut};
 
 trait AnyEngine {
+    fn background_read_admission(&mut self, _now: f64, _token: u32, _expires_at: f64) {}
     #[cfg(feature = "address-nonce")]
     fn has_started(&self) -> bool {
         false
@@ -182,6 +183,14 @@ trait AnyEngine {
     fn handle(&mut self, now: f64, event: Event<'_>);
     /// The data source's clock offset for a frame-fed engine.
     fn set_source_clock_offset(&mut self, _offset_ms: Option<f64>) {}
+    /// `Engine::export_restart_state`: venue state kept across a restart.
+    fn export_restart_state(&mut self, _scope: &str) -> Option<Vec<u8>> {
+        None
+    }
+    /// `Engine::restore_restart_state`, for the same account scope only.
+    fn restore_restart_state(&mut self, _scope: &str, _record: &[u8]) -> bool {
+        false
+    }
     /// A data source's frame into a frame-fed engine (`Engine::apply_frame`).
     fn apply_frame(&mut self, _now: f64, _frame: &[u8], _snapshot: bool) -> Result<(), String> {
         Err("frame ingest requires a frameFed engine".into())
@@ -361,6 +370,13 @@ impl<V: Venue> AnyEngine for Engine<V> {
     ) -> Result<(), &'static str> {
         Engine::apply_public_feed(self, now, update)
     }
+    fn background_read_admission(&mut self, now: f64, token: u32, expires_at: f64) {
+        Engine::handle(
+            self,
+            now,
+            Event::BackgroundReadAdmission { token, expires_at },
+        );
+    }
     fn start(&mut self, now: f64) {
         Engine::start(self, now);
     }
@@ -369,6 +385,12 @@ impl<V: Venue> AnyEngine for Engine<V> {
     }
     fn set_source_clock_offset(&mut self, offset_ms: Option<f64>) {
         Engine::set_source_clock_offset(self, offset_ms);
+    }
+    fn export_restart_state(&mut self, scope: &str) -> Option<Vec<u8>> {
+        Engine::export_restart_state(self, scope)
+    }
+    fn restore_restart_state(&mut self, scope: &str, record: &[u8]) -> bool {
+        Engine::restore_restart_state(self, scope, record)
     }
     fn handle(&mut self, now: f64, event: Event<'_>) {
         Engine::handle(self, now, event);
@@ -442,6 +464,12 @@ impl safe_cex_venues::Visit for Boxed {
 #[derive(Serialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 enum ActionOut<'a> {
+    BackgroundRead {
+        token: u32,
+        weight: u32,
+        url: &'a Option<String>,
+        core: bool,
+    },
     #[cfg(feature = "address-nonce")]
     RetireAddressSetup {
         task: u64,
@@ -648,6 +676,17 @@ fn encode(actions: &[Action]) -> String {
                 credential: *credential,
                 scope: *scope,
                 outcome: *outcome,
+            },
+            Action::Notice(Notice::BackgroundRead {
+                token,
+                weight,
+                url,
+                core,
+            }) => ActionOut::BackgroundRead {
+                token: *token,
+                weight: *weight,
+                url,
+                core: *core,
             },
             Action::Notice(Notice::Deactivate) => ActionOut::Deactivate,
             Action::Notice(Notice::CommandError { command, message }) => ActionOut::CommandError {
@@ -1471,6 +1510,20 @@ impl WasmEngine {
         self.inner.set_source_clock_offset(offset_ms);
     }
 
+    /// Venue state the host keeps for `scope` (its account) across an engine
+    /// restart, or `undefined` when the venue keeps none. Contains no keys.
+    #[wasm_bindgen(js_name = exportRestartState)]
+    pub fn export_restart_state(&mut self, scope: &str) -> Option<Vec<u8>> {
+        self.inner.export_restart_state(scope)
+    }
+
+    /// Restore a record exported for the same `scope` by an earlier engine;
+    /// `false`, applying nothing, for any other scope or an unreadable record.
+    #[wasm_bindgen(js_name = restoreRestartState)]
+    pub fn restore_restart_state(&mut self, scope: &str, record: &[u8]) -> bool {
+        self.inner.restore_restart_state(scope, record)
+    }
+
     #[wasm_bindgen(js_name = applyFrame)]
     pub fn apply_frame(
         &mut self,
@@ -1519,6 +1572,13 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = syncHostTime)]
     pub fn sync_host_time(&mut self, now: f64, utc: f64) -> bool {
         self.inner.sync_host_time(now, utc)
+    }
+
+    /// Issuance scheduling grants no network or mutation authority.
+    #[wasm_bindgen(js_name = backgroundReadAdmission)]
+    pub fn background_read_admission(&mut self, token: u32, expires_at: f64, now: f64) -> String {
+        self.inner.background_read_admission(now, token, expires_at);
+        self.flush()
     }
 
     pub fn start(&mut self, now: f64) -> String {
@@ -2487,6 +2547,7 @@ mod tests {
             "bybitspot",
             "bybitdemo",
             "hyrotrader",
+            "paper",
             "cryptocom",
             "kucoin",
             "kucoinspot",
@@ -2587,6 +2648,7 @@ mod tests {
                         "bybit",
                         "bybitinverse",
                         "bybitdemo",
+                        "paper",
                         "hyrotrader",
                         "bitget",
                         "bitgetinverse",
@@ -2615,7 +2677,13 @@ mod tests {
                 ),
                 income_history: !no_orders_or_income
                     && !any(
-                        &["bybitspot", "hyrotrader", "coinbase", "coinbasespot"],
+                        &[
+                            "bybitspot",
+                            "hyrotrader",
+                            "paper",
+                            "coinbase",
+                            "coinbasespot",
+                        ],
                         venue,
                     ),
                 fills_by_order_id: venue == "grvt",
@@ -2649,6 +2717,7 @@ mod tests {
                         "bybit",
                         "bybitinverse",
                         "bybitdemo",
+                        "paper",
                         "bitget",
                         "bitgetinverse",
                         "bitgetusdc",
@@ -2706,6 +2775,7 @@ mod tests {
                     &[
                         "bybit",
                         "bybitdemo",
+                        "paper",
                         "bybitinverse",
                         "bybitspot",
                         "hyrotrader",
@@ -2737,6 +2807,7 @@ mod tests {
                     &[
                         "bybit",
                         "bybitdemo",
+                        "paper",
                         "hyrotrader",
                         "bybitinverse",
                         "bybitspot",
@@ -2762,7 +2833,7 @@ mod tests {
                     _ => safe_cex_engine::PositionHistory::Unsupported,
                 },
                 closed_position_format: match venue {
-                    "bybit" | "bybitdemo" | "hyrotrader" | "bybitinverse" => {
+                    "bybit" | "bybitdemo" | "hyrotrader" | "paper" | "bybitinverse" => {
                         safe_cex_engine::ClosedPositionFormat::Bybit
                     }
                     "okx" | "okxeu" | "okxdemo" | "okxeudemo" => {
@@ -2787,6 +2858,7 @@ mod tests {
                         "bybitinverse",
                         "bybitspot",
                         "bybitdemo",
+                        "paper",
                         "hyrotrader",
                     ],
                     venue,
@@ -2828,19 +2900,27 @@ mod tests {
                 ) || any(&OKX, venue),
                 order_read_covers: any(
                     &[
+                        "apexomni",
+                        "asterdex",
+                        "backpack",
                         "binance",
                         "binancepm",
                         "binanceinverse",
                         "binancespot",
+                        "binanceoptions",
                         "bingx",
                         "bitget",
                         "bitgetinverse",
                         "bitgetusdc",
+                        "bitrue",
                         "blofin",
                         "bybit",
                         "bybitdemo",
+                        "paper",
                         "bybitinverse",
                         "bybitspot",
+                        "cryptocom",
+                        "derive",
                         "hyperliquid",
                         "hyperliquidspot",
                         "lighter",
@@ -2850,6 +2930,63 @@ mod tests {
                     ],
                     venue,
                 ) || any(&OKX, venue),
+                reduce_only_market: any(
+                    &[
+                        "bingx",
+                        "weex",
+                        "derive",
+                        "orderly",
+                        "kodiakfi",
+                        "mode",
+                        "what",
+                        "woofi",
+                        "bitunix",
+                        "asterdex",
+                        "backpack",
+                        "phemex",
+                        "kucoin",
+                        "woo",
+                        "apexomni",
+                        "binance",
+                        "binancepm",
+                        "binanceinverse",
+                        "bybit",
+                        "bybitdemo",
+                        "paper",
+                        "bybitinverse",
+                        "bitget",
+                        "bitgetinverse",
+                        "bitgetusdc",
+                        "blofin",
+                        "cryptocom",
+                        "grvt",
+                        "hyperliquid",
+                        "kraken",
+                        "lighter",
+                        "lighter-robinhood",
+                        "mexc",
+                        "paradex",
+                    ],
+                    venue,
+                ) || any(&OKX, venue),
+                // TEAL-486: the venue's flag on every shape and its docs; everything else is false.
+                enforces_reduce_only: any(
+                    &[
+                        "bybit",
+                        "bybitdemo",
+                        "paper",
+                        "bybitinverse",
+                        "cryptocom",
+                        "grvt",
+                        "hyperliquid",
+                        "kraken",
+                        "lighter",
+                        "lighter-robinhood",
+                        "paradex",
+                        "woo",
+                    ],
+                    venue,
+                ),
             };
             let Ok(engine) = super::WasmEngine::new(venue, &engine_options(venue, ""), None) else {
                 panic!("{venue} engine constructs");
@@ -2873,6 +3010,163 @@ mod tests {
                 options,
                 "{venue}"
             );
+        }
+    }
+
+    #[cfg(all(
+        feature = "apexomni",
+        feature = "asterdex",
+        feature = "backpack",
+        feature = "binance",
+        feature = "bingx",
+        feature = "bitget",
+        feature = "bitrue",
+        feature = "bitunix",
+        feature = "blofin",
+        feature = "bybit",
+        feature = "coinbase",
+        feature = "cryptocom",
+        feature = "derive",
+        feature = "grvt",
+        feature = "hyperliquid",
+        feature = "kraken",
+        feature = "kucoin",
+        feature = "kucoinspot",
+        feature = "lighter",
+        feature = "mexc",
+        feature = "okx",
+        feature = "orderly",
+        feature = "paradex",
+        feature = "phemex",
+        feature = "polymarket",
+        feature = "txflow",
+        feature = "weex",
+        feature = "woo"
+    ))]
+    #[test]
+    fn every_venue_fence_admits_reduce_only_exactly_where_its_capability_says() {
+        // TEAL-488: the uncertain-placement fence reads `reduce_only_enforced`, the
+        // published capability, so the two agree for every venue and order kind.
+        use safe_cex_engine::model::{Market, OrderType, PlaceOrderOpts};
+        const ENFORCING: [&str; 12] = [
+            "bybit",
+            "bybitdemo",
+            "paper",
+            "bybitinverse",
+            "cryptocom",
+            "grvt",
+            "hyperliquid",
+            "kraken",
+            "lighter",
+            "lighter-robinhood",
+            "paradex",
+            "woo",
+        ];
+        let venues = [
+            "coinbase",
+            "coinbasespot",
+            "apexomni",
+            "asterdex",
+            "binance",
+            "binancespot",
+            "binanceinverse",
+            "backpack",
+            "binancepm",
+            "bitget",
+            "bitgetusdc",
+            "bitgetinverse",
+            "blofin",
+            "bitrue",
+            "bitunix",
+            "grvt",
+            "mexc",
+            "woo",
+            "bingx",
+            "bybit",
+            "bybitinverse",
+            "bybitspot",
+            "bybitdemo",
+            "hyrotrader",
+            "paper",
+            "cryptocom",
+            "kucoin",
+            "kucoinspot",
+            "polymarket",
+            "hyperliquid",
+            "hyperliquidspot",
+            "paradex",
+            "txflow",
+            "kraken",
+            "krakenspot",
+            "lighter",
+            "lighter-robinhood",
+            "weex",
+            "phemex",
+            "kodiakfi",
+            "mode",
+            "what",
+            "woofi",
+            "okx",
+            "okxeu",
+            "okxdemo",
+            "okxeudemo",
+        ];
+        let market = |symbol: &str, is_spot: bool| -> Market {
+            let mut market: Market = serde_json::from_value(serde_json::json!({
+                "id": symbol, "symbol": symbol, "base": "BTC", "quote": "USDT", "active": true,
+                "precision": {"amount": 1, "price": 1},
+                "limits": {"amount": {"min": 1, "max": 100}, "leverage": {"min": 1, "max": 10}}
+            }))
+            .unwrap();
+            market.is_spot = Some(is_spot);
+            market
+        };
+        let mut store = safe_cex_engine::Store::default();
+        store.set_markets(vec![market("PERP", false), market("SPOT", true)]);
+        let kinds = [
+            (OrderType::Market, "market"),
+            (OrderType::Limit, "limit"),
+            (OrderType::Conditional, "conditional"),
+            (OrderType::StopLoss, "stop_market"),
+            (OrderType::TakeProfit, "take_profit_market"),
+            (OrderType::TrailingStopLoss, "trailing_stop_market"),
+        ];
+        for venue in venues {
+            let options = if venue == "txflow" {
+                r#"{"publicDataOnly":true,"testnet":true}"#.to_owned()
+            } else if venue == "hyrotrader" {
+                r#"{"publicDataOnly":true,"endpoints":{"rest":"https://hyro.test","publicWs":"wss://hyro.test/public","privateWs":"wss://hyro.test/private"}}"#.to_owned()
+            } else {
+                r#"{"publicDataOnly":true}"#.to_owned()
+            };
+            let Ok(engine) = super::WasmEngine::new(venue, &options, None) else {
+                panic!("{venue} engine constructs");
+            };
+            let capabilities = engine.inner.capabilities();
+            assert_eq!(
+                capabilities.enforces_reduce_only,
+                ENFORCING.contains(&venue),
+                "{venue}"
+            );
+            for (kind, wire) in kinds {
+                for symbol in ["PERP", "SPOT", "UNLISTED"] {
+                    for reduce_only in [None, Some(false), Some(true)] {
+                        let order: PlaceOrderOpts = serde_json::from_value(serde_json::json!({
+                            "symbol": symbol, "type": wire, "side": "sell", "amount": 1,
+                            "price": 90, "triggerPrice": 90, "reduceOnly": reduce_only
+                        }))
+                        .unwrap();
+                        assert_eq!(order.kind, kind);
+                        assert_eq!(
+                            capabilities.reduce_only_enforced(&store, &order),
+                            capabilities.enforces_reduce_only
+                                && symbol == "PERP"
+                                && reduce_only == Some(true),
+                            "{venue} {kind:?} {symbol} {reduce_only:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 

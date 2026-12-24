@@ -66,7 +66,13 @@ pub enum Request {
     },
 }
 impl Request {
-    fn command(&self) -> CommandId {
+    pub(crate) fn is_write(&self) -> bool {
+        matches!(
+            self,
+            Self::Place { .. } | Self::Cancel { .. } | Self::ReplaceCancel { .. }
+        )
+    }
+    pub(crate) fn command(&self) -> CommandId {
         match self {
             Self::Place { command, .. }
             | Self::Cancel { command, .. }
@@ -778,6 +784,7 @@ impl Polymarket {
                         bybit_bbo: None,
                         bybit_slippage_tolerance_ticks: None,
                         implied_volatility: None,
+                        attached_stop_scope: None,
                     };
                     let prepared = self.prepare(cx, options.clone())?;
                     options.amount = prepared.amount;
@@ -1289,6 +1296,18 @@ impl Polymarket {
             .outcome(Outcome::Unknown);
         let placing = matches!(request, Request::Place { .. });
         let error = self.note_replacement_lost(request.command(), placing, error);
+        self.trading_finish(cx, request.command(), Err(error));
+    }
+    /// This write never left the host; what the job did before it still counts.
+    pub(crate) fn trading_unsent(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        error: VenueError,
+    ) {
+        let placing = matches!(request, Request::Place { .. });
+        let error =
+            self.note_replacement_lost(request.command(), placing, error.outcome(Outcome::NotSent));
         self.trading_finish(cx, request.command(), Err(error));
     }
     /// Normalize uncertainty before describing an amend whose cancel already landed.

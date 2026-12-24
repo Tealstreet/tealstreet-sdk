@@ -4096,6 +4096,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "safe-cex-enforced-risk"
+version = "0.1.0"
+dependencies = [
+ "safe-cex-algos",
+ "safe-cex-engine",
+ "safe-cex-num",
+ "safe-cex-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "safe-cex-engine"
 version = "0.1.0"
 dependencies = [
@@ -4127,18 +4139,21 @@ dependencies = [
  "safe-cex-algos",
  "safe-cex-chaser",
  "safe-cex-crypto",
+ "safe-cex-enforced-risk",
  "safe-cex-engine",
  "safe-cex-exchange-server",
  "safe-cex-exec",
  "safe-cex-native",
  "safe-cex-remote-signer",
  "safe-cex-store-frames",
+ "safe-cex-symbols",
  "safe-cex-venue-backpack",
  "safe-cex-venue-coinbase",
  "safe-cex-venues",
  "sentry",
  "serde",
  "serde_json",
+ "tealstreet-events",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "x25519-dalek",
@@ -4213,6 +4228,8 @@ version = "0.1.0"
 name = "safe-cex-remote-signer"
 version = "0.1.0"
 dependencies = [
+ "alloy-dyn-abi",
+ "alloy-primitives",
  "base64 0.22.1",
  "bs58",
  "getrandom 0.2.17",
@@ -4243,6 +4260,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "safe-cex-symbols"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "safe-cex-txflow-public-wire"
 version = "0.1.0"
 dependencies = [
@@ -4258,6 +4282,7 @@ dependencies = [
  "indexmap 2.14.2",
  "quote 1.0.47",
  "ryu-js",
+ "safe-cex-symbols",
  "serde",
  "serde_json",
  "syn 3.0.9",
@@ -4475,7 +4500,6 @@ dependencies = [
  "regex",
  "safe-cex-crypto",
  "safe-cex-engine",
- "safe-cex-venue-lighter",
  "serde",
  "serde_json",
  "zeroize",
@@ -5337,6 +5361,18 @@ name = "target-tuple"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "876fef147edbcbddc8ac5cbbba92c7b86519e314e86638596c09673b2ed01e7f"
+
+[[package]]
+name = "tealstreet-events"
+version = "0.1.0"
+dependencies = [
+ "safe-cex-types",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tealstreet-events",
+ "ts-rs",
+]
 
 [[package]]
 name = "termcolor"

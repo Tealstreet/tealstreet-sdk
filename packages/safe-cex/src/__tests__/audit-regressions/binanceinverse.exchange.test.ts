@@ -14,6 +14,7 @@ const makeExchange = () => {
 };
 
 const btcMarket = {
+  reduceOnlyMarket: true,
   id: 'BTC/USD:BTC',
   symbol: 'BTCUSD_PERP',
   base: 'BTC',
@@ -71,6 +72,7 @@ describe('BinanceInverseExchange', () => {
 
     await expect(exchange.fetchMarkets()).resolves.toEqual([
       expect.objectContaining({
+        reduceOnlyMarket: true,
         id: 'BTC/USD:BTC',
         symbol: 'BTCUSD_PERP',
         base: 'BTC',

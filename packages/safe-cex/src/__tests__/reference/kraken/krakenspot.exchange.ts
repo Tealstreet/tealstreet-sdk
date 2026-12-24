@@ -144,6 +144,7 @@ export class KrakenSpotExchange extends BaseExchange {
         const minAmount = parseFloat(p.ordermin || '0');
 
         markets.push({
+          reduceOnlyMarket: false,
           id: `${base}/${quote}`,
           symbol: wsname, // Use wsname as symbol — matches WS v2 subscriptions
           prettySymbol: `${base}${quote}`,

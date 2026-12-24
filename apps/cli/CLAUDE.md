@@ -4,6 +4,8 @@ Terminal-based crypto trading interface built on Bun. Interactive REPL for direc
 
 **Remote signing lives in `services/exchange-server/`.** The legacy in-CLI `serve` mode + `serve-config.ts` (instance keypair, paired sessions, relay config) was deleted in the listener rebuild — only `src/tasks-store.ts` survives from that subtree for `~/.tealstreet/tasks.json` persistence. **The local loopback listener (`src/listener/`) is the WS+HTTP surface the browser talks to** on `127.0.0.1:53219`. Bound when the REPL launches, closed on REPL exit. See [`operations/listener.md`](../documentation/cli/operations/listener.md) for the end-to-end spec — wire shapes, auth, kill switches, ops.
 
+TradingView webhook delivery is unavailable on the current Tealstreet service. The standalone CLI still contains the old relay client pending its removal. Local HTTP hooks and browser-to-CLI loopback pairing are available.
+
 ## ⚠️ RULE — keep the user-facing docs in sync
 
 **User-facing CLI docs live in [`apps/documentation/cli/`](../documentation/cli/)** as a dedicated Docusaurus content-docs instance and ship to `docs.tealstreet.io/cli` on the next build. They are committed directly — no sync script, no mirror.
@@ -25,8 +27,8 @@ Concrete pairings:
 | Chain operators / loops / repeat / if / wait / retry behavior                                                                                | [`cli/reference/workflow.md`](../documentation/cli/reference/workflow.md)                                                                                                                                                                      |
 | New / removed `$constant` or math grammar                                                                                                    | [`cli/reference/variables.md`](../documentation/cli/reference/variables.md)                                                                                                                                                                    |
 | `set @x` / `sets @x` / `track max/min @x` / alias / capture syntax                                                                           | [`cli/reference/aliases-and-vars.md`](../documentation/cli/reference/aliases-and-vars.md)                                                                                                                                                      |
-| Recipe-shaped patterns (trailing stop, bracket, fan-out, TWAP, listener-from-web, webhook-from-TradingView)                                  | [`cli/quickstart.md`](../documentation/cli/quickstart.md) and the matching `cli/recipes/*.md` deep-dive                                                                                                                                        |
-| Hook / webhook subsystem                                                                                                                     | [`cli/operations/hooks-and-webhooks.md`](../documentation/cli/operations/hooks-and-webhooks.md)                                                                                                                                                |
+| Recipe-shaped patterns (trailing stop, bracket, fan-out, TWAP, listener-from-web)                                                            | [`cli/quickstart.md`](../documentation/cli/quickstart.md) and the matching `cli/recipes/*.md` deep-dive                                                                                                                                        |
+| Local hook subsystem                                                                                                                         | [`cli/operations/hooks-and-webhooks.md`](../documentation/cli/operations/hooks-and-webhooks.md)                                                                                                                                                |
 | Trusted-clients allowlist + pairing UX                                                                                                       | [`cli/operations/trusted-clients.md`](../documentation/cli/operations/trusted-clients.md) and `operations/pairing.md`                                                                                                                          |
 | Recording / SQLite schema changes                                                                                                            | [`cli/operations/recording.md`](../documentation/cli/operations/recording.md)                                                                                                                                                                  |
 | Release pipeline / homebrew / binaries                                                                                                       | [`cli/operations/releases.md`](../documentation/cli/operations/releases.md)                                                                                                                                                                    |
@@ -192,12 +194,19 @@ src/
 
 `runSingleCommand` ends at `teardownOneShot`, and that function calls
 `process.exit`. **This is load-bearing, not belt-and-braces.** `stopExchange`
-alone leaves the process alive: `virtualClock` re-arms a 5-minute sync timer
+alone leaves the process alive: `virtualClock` re-arms a 15-minute sync timer
 that nothing else clears, and the HoW tunnel sockets hold a ping timer —
 `disposeHOWWebSockets` exists and had zero callers. The REPL never showed this
 because every REPL exit path already calls `process.exit`. Shipped 0.10.5 hung
 on every `tealstreet <command>` that touched an exchange; a user had to Ctrl-C
 out of `balance`. `src/one-shot-teardown.test.ts` pins the wiring.
+
+Private startup resolves before the public ticker seed, so `buy $100` and `chase` were refused with "Price data
+is not available yet". `src/oneShotPrices.ts` waits (one 10 s budget per run, then a warning naming the market),
+but only for commands that cannot run without a price: a new one that needs `ticker.last` goes on its list, and
+anything that cancels, closes or only reads must never be on it. Both paths call `beforeChain` BEFORE the
+key-rejection checks, so a key rejected during the wait is still terminal; `runStep` calls `beforeStep` for an
+order later in a chain (`cancel; buy $100` cancels at once).
 
 A rejected API key is TERMINAL on this path (exit 1) for any command whose
 `requiresConnection` is not `false` — `start()` has no auth gate, so a venue
@@ -226,6 +235,35 @@ Load-bearing details:
 - **`uncaughtException` must flush before `process.exit`.** The handler in
   `index.ts` awaits `flushCliSentry()` (2 s cap) before exiting — a bare
   `process.exit(1)` drops the crash we most want to see.
+- **A closed stdout or stderr reader is not a crash** (`tealstreet ... | head`,
+  TEALSTREET-CLI-9). `endQuietlyOnClosedOutput` (`src/broken-pipe.ts`) exits on an EPIPE
+  from those two streams only, with the `--json` document's code; nothing is printed or reported.
+- **Nor is a terminal that went away** (a closed SSH session or pty under a running TUI,
+  TEALSTREET-CLI-A/B). Bun reports it three ways, all verified in a real pty: SIGHUP, EIO on
+  stdout's `'error'` event, and `setRawMode failed with errno: 5` on stdin's, which has no
+  listener and so reaches the crash handlers. All three call `endOnDeadTerminal`: every
+  long-running mode's `onTerminalGone` stop runs (the REPL's `stopSession`, each recorder, the
+  cross-trade daemon), then the run exits with that same code, after at most 10 s; a terminal
+  lost before a `--json` run's document exits 129, as a SIGHUP's default action did. **The SIGHUP
+  listener is what lets the stops run at all**: Bun's default kills the process. **It is
+  installed only when stdout is a terminal**, because a listener replaces an inherited ignore:
+  `nohup` ignores SIGHUP and moves stdout off the terminal (GNU's moves stdin too; BSD's on
+  macOS leaves it), so a recorder or `cross-trade run` under `nohup` must outlive the SSH
+  session. A run whose stdout is redirected without `nohup` keeps the default and dies
+  unstopped on a hangup, as before this change. **Every end of the REPL session goes through
+  `src/repl-session-end.ts`**: `startRepl`'s readline and each one `recreateReadline` rebuilds
+  after a watch screen close through `endReplSessionOnClose`, and `exit`/`quit` in either through
+  `endReplSession`, all awaiting the one `stopSession`. The rebuilt readline used to exit on close
+  without it and ignore `exit`. Each
+  stop is shared by every caller (`stopOnce`, or the daemon's `stopping ??=`), because a
+  hung-up pty also ends readline at once, and a second instant run would let its caller exit
+  mid-cleanup. Sentry's own uncaught-exception integration sees the raw-mode error before the
+  CLI's handler, so `beforeSend` drops it by `isDeadTerminalError`. A new long-running mode
+  registers its stop there, or a dead terminal ends it unstopped. `terminal-gone.test.ts`
+  drives a pty and fails if any of the three parts is removed, runs the fixture under GNU
+  `nohup` and an emulated BSD one to pin the gate, and hangs up or types `exit` after a real
+  watch screen and `recreateReadline`. Watch mode's own SIGTERM exit (143) still skips the stop;
+  outside a watch the REPL has no SIGTERM handler at all.
 - **This binary runs on user machines against their own accounts**, so the
   shared restrictive Sentry `dataCollection` baseline is used, `server_name` is
   deleted, and the HTTP/fetch integrations are filtered out (`Http` plus
@@ -257,6 +295,12 @@ All relative to the active user directory under `~/.tealstreet/profiles/<profile
 - `vars.json` — User variables (`set @x …`) — `Record<string, string>`
 - `aliases.json` — User aliases (`alias <n> "<cmd>"`) — `Record<string, string>`
 - `aliases-sync.json` — alias changes queued for the server plus its revision cursor (`src/alias-sync.ts`, shared logic in cli-core `aliasSync`). The SERVER orders changes (`supabase/cli_aliases.sql`); never add device timestamps. Only user changes through `FilePreprocessStore`'s overrides are queued — `applyRemoteAliases` and construction-time loading must not be, or every pull echoes back as a push.
+- `enforced-risk.json` — the last good read of the user's synced `trade.enforcedRiskMode` and planned stops
+  (`src/enforced-risk-settings.ts`, TEAL-471), from `GET /api/cli/enforced-risk` with the proxy token. A failed
+  read or an expired login keeps it, so an outage never switches an enabled mode off; signed out, nothing is
+  enforced. With no stored read, any failure (an expired login, or the 404 of a server without the route) warns
+  once per login that the mode is not enforced. Read at REPL start, every 20 s, and before any command whose last read is older than 30 s.
+  cli-core's `prepareCliOrder` gates with it (see `packages/cli-core/CLAUDE.md`).
 - `cli-export.json` — Default target for the `export` / `import` REPL
   commands (vars + aliases + reserved `binds`).
 - `listener.json` — Persistent `listenerId` UUID (web clients pin it; webhook claims route by it)
@@ -301,6 +345,15 @@ that. Any future account-creation surface must expose the same fields.
 
 Note the proxy/tunnel path then requires `login` — an account can be added
 non-interactively but not _used_ through the proxy until the OAuth flow has run.
+
+### `account demo` opens the built-in demo account (TEAL-593)
+
+`src/demo-account.ts` mints with safe-cex `accounts/demoAccount.ts` (`mintDemoKey`) and the CLI login, then saves
+venue `paper` as that module's `DEMO_ACCOUNT_NAME`. The web app must use the same name, or two devices end up with
+two accounts on one key. It still carries its own copy (`apps/web/src/utils/demoAccount/mintDemoKey.ts`) until its
+cutover to this module; add no third one. A live `paper` account keeps its
+name and gets the fresh key; a real account holding the name is never replaced (`freeDemoAccountName`). A login
+change while the request is out saves nothing. Every failure is printed and exits 1.
 
 ### `account list` never prints signing material
 
@@ -483,7 +536,7 @@ The storage inventory below is relative to the user directory described in
 
 ¹ Lines matching **operational** patterns (`[trackLastReceived]`, `[BaseReconnectingWebSocket]`, `[ReconnectingWebSocket]`, `RWS>`, `[HOWWebSocket]`, `[HOW] Latency`, ping/keepalive noise, balance dumps) are suppressed from the terminal (file only) — they were corrupting the readline prompt. The pattern list + the shared severity taxonomy (`operational`/`info`/`warn`/`error`/`critical`) live in `src/log-classify.ts` (`OPERATIONAL_PATTERNS`, `classifyLog`); `logger.ts:shouldSuppressLog` delegates to `isOperational()`. Add new noisy prefixes there, not in `logger.ts`. **Rust engine notices reach the CLI as `console.log(message, severity)`** (`BaseExchange.log`), so a venue `Level::Warn` notice is an INFO line here and its engine code is not visible; routine `ws.disconnected` reconnects and the optional `Bybit fee rates:` read are matched by text for that reason. Keep auth-failure and exhausted-route variants off the list.
 
-² Non-`print` terminal output goes through `writeAbovePrompt` (readline-aware redraw) so async lines don't shred the input buffer; `console.warn`/`console.error` (and lines the taxonomy classifies `critical`) additionally call `setStatus` to mirror the latest notable event on the pinned **alert bar** (`src/status-line.ts`). The always-on **bottom footer** (`src/footer.ts`) is the other pinned surface — both over one shared scroll region (`src/scroll-region.ts`). See the "Output surfaces" row of the doc-sync table.
+² Non-`print` terminal output goes through `writeAbovePrompt` (readline-aware redraw) so async lines don't shred the input buffer; while a REPL watch shows the alternate screen (`altScreenWatchShowing`) it becomes a watch message (`keepWatchMessage`), because a raw write onto the alternate screen is lost on exit (TEAL-53); `console.warn`/`console.error` (and lines the taxonomy classifies `critical`) additionally call `setStatus` to mirror the latest notable event on the pinned **alert bar** (`src/status-line.ts`). The always-on **bottom footer** (`src/footer.ts`) is the other pinned surface — both over one shared scroll region (`src/scroll-region.ts`). See the "Output surfaces" row of the doc-sync table.
 
 **Glyphs: never print a raw `✗ ⚠ ✓ ℹ`, emoji or `Σ`.** `src/console-glyphs.ts` decides ASCII for a human terminal only: stdout must be a TTY, and then the legacy Windows console (no `WT_SESSION`, or a non-UTF-8 code page) or `TEALSTREET_ASCII=1` selects it. Terminal renderers (logger terminal lines, status bar, footer, spinner, watch screens, direct `console.log` UI) use `G`. Content that can reach capture or listener sinks (anything through the platform adapter, e.g. `record list`) uses the canonical `U`, and the terminal sinks (`platform-adapter.ts` terminal branch, the logger's terminal writes, `watch-mode.ts`) apply `terminalText`, a length-preserving transliteration that leaves user data alone. JSON (`emitJson`), redirected output and capture/listener payloads are never rewritten. `console-glyphs.test.ts` fails on any printed glyph outside `G`/`U` or the transliteration table; `console-glyphs.sinks.test.ts` pins JSON, redirect and capture-sink bytes. User doc: [Windows console glyphs](../documentation/cli/reference/output.md#windows-console-glyphs).
 
@@ -558,6 +611,13 @@ yarn logs          # Tail ~/.tealstreet/cli.log
 
 ## Gotchas
 
+- **Builder Fee Opt Out (TEAL-571).** `platform-adapter.ts:createExchange` passes
+  `builderFeeExempt` from `src/builder-fee-policy.ts`, which reads NX's
+  `GET /api/cli/builder-fee-policy` with the login's proxy token (30 s reuse, one
+  read in flight). Signed out, expired, a non-2xx (404 from an older server
+  included), a bad body or a network error all answer `false`: the engine keeps
+  the builder fee, as web does for an unknown answer. A running engine keeps the
+  value it was built with; reconnect or restart picks up a change.
 - Uses **Bun** runtime, not Node.js — `bun-types` in tsconfig
 - Watch mode terminal takeover: must recreate readline after raw mode (corrupts state)
 - **TWAP duration crosses one seam, `twapTaskParamsToOptions`**: task ms → `TwapOptions` minutes. Merge #6595 (2026-08-10) silently dropped it and every CLI TWAP stalled after slice 1 until TEAL-193; `twap-seam.test.ts` now fails if `repl.ts` stops using it.

@@ -40,6 +40,7 @@ describe('Backpack conservative native order batching', () => {
       nativeFixture(
         {
           markets: [btcSymbol, solSymbol].map((symbol) => ({
+            reduceOnlyMarket: true,
             id: symbol,
             symbol,
             base: symbol.slice(0, 3),

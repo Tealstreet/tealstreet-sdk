@@ -88,7 +88,6 @@ enum SignatureEncoding {
 struct RemoteSigningWire {
     exchange_name: String,
     extra_data: Option<RemoteExtraData>,
-    request_id: Option<String>,
     seconds_suffix: Option<SecondsSuffix>,
 }
 #[derive(Deserialize)]
@@ -223,6 +222,8 @@ struct BridgeRule {
     api_key_index_required: bool,
     isolated_book_subscriptions: bool,
     dispatch_signing: bool,
+    /// `key` is a public address the engine reads, kept in its options under dispatch signing.
+    public_key: bool,
     read_credentials: ReadCredentialsPolicy,
     helpers: Option<HelperCapabilities>,
 }
@@ -256,6 +257,9 @@ enum DemoRule {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Rules {
+    // The fee decision table is validated by the builder-fee renderer.
+    #[serde(default, rename = "builderFee")]
+    _builder_fee: Option<serde::de::IgnoredAny>,
     default: Rule,
     #[serde(deserialize_with = "unique_venues")]
     venues: BTreeMap<String, Rule>,
@@ -299,7 +303,7 @@ fn rule(value: &Rule) -> String {
         String::new()
     };
     let bridge = format!(
-        "BridgeRule {{ spot: {}, demo: DemoRule::{:?}, primary_credentials_only: {}, payload_signing: {}, api_key_index_required: {}, isolated_book_subscriptions: {}, dispatch_signing: {}, read_credentials: ReadCredentialsPolicy::{:?}{helpers} }}",
+        "BridgeRule {{ spot: {}, demo: DemoRule::{:?}, primary_credentials_only: {}, payload_signing: {}, api_key_index_required: {}, isolated_book_subscriptions: {}, dispatch_signing: {}, public_key: {}, read_credentials: ReadCredentialsPolicy::{:?}{helpers} }}",
         bridge.spot,
         bridge.demo,
         bridge.primary_credentials_only,
@@ -307,6 +311,7 @@ fn rule(value: &Rule) -> String {
         bridge.api_key_index_required,
         bridge.isolated_book_subscriptions,
         bridge.dispatch_signing,
+        bridge.public_key,
         bridge.read_credentials
     );
     let slot = |value: &Option<IdentitySetupPolicy>| match value {
@@ -522,13 +527,6 @@ fn render(rules: Rules) -> Result<String, String> {
                     .exchange_name
                     .bytes()
                     .all(|byte| byte.is_ascii_lowercase())
-                || wire.request_id.as_ref().is_some_and(|id| {
-                    id.is_empty()
-                        || id.len() > 256
-                        || id.bytes().any(|byte| byte.is_ascii_control())
-                })
-                || (wire.request_id.is_some()
-                    && !matches!(wire.extra_data, Some(RemoteExtraData::BinanceSpot)))
                 || matches!(wire.extra_data, Some(RemoteExtraData::SecondsTimestamp))
                     != wire.seconds_suffix.is_some()
                 || wire

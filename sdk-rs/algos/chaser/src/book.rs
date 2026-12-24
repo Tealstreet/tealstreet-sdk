@@ -5,6 +5,8 @@ use std::rc::Rc;
 use safe_cex_algos::executor::Instant;
 use safe_cex_algos::{AlgoCx, AlgoStore, Change};
 use safe_cex_engine::engine::{Command, Query};
+#[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+use safe_cex_engine::error::ErrorCause;
 use safe_cex_engine::error::{ErrorKind, Outcome, VenueError};
 use safe_cex_engine::model::{
     CancelOrderRef, Order, OrderSide, OrderStatus, PlaceOrderOpts, RejectReason,
@@ -147,6 +149,8 @@ pub struct Progress {
 pub struct ChaserBook {
     cx: AlgoCx,
     chases: RefCell<Vec<Rc<Chase>>>,
+    /// Finished chases with an order that landed after they let go, kept for a later nuke.
+    left_resting: RefCell<Vec<Rc<Chase>>>,
     /// How recent chases ended, for a caller that waits on one (a TWAP slice).
     ended: RefCell<VecDeque<(String, Progress)>>,
     client_ids: ClientIdMinter,
@@ -201,7 +205,18 @@ fn post_only_reject(order: &Order) -> bool {
             == Some(RejectReason::PostOnly)
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+fn phemex_capacity_refusal(error: &VenueError) -> bool {
+    error.cause_code == Some(ErrorCause::PhemexTradingCapacity)
+        && error.kind == Some(ErrorKind::RateLimited)
+        && error.outcome == Some(Outcome::NotSent)
+}
+
 fn cancel_retryable(error: &VenueError) -> bool {
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    if phemex_capacity_refusal(error) {
+        return false;
+    }
     matches!(
         error.kind,
         Some(
@@ -254,9 +269,15 @@ fn stop_twap_unknown_cancel(chase: &Chase, error: &VenueError) -> bool {
     if chase.options.twap_id.is_none() || !has_unknown_outcome(error) {
         return false;
     }
-    // Retain uncertainty for TWAP's journal and relinquish every remaining cancel.
+    // Retain uncertainty for TWAP. A capacity stop still owns its sibling orders.
     chase.note_order_may_be_open();
-    chase.release_orders();
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    let keep_cleaning = chase.has_capacity_refused_cancel();
+    #[cfg(not(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity")))]
+    let keep_cleaning = false;
+    if !keep_cleaning {
+        chase.release_orders();
+    }
     chase.mark_complete(
         "We couldn’t confirm this change. Check your open orders before trying again.",
     );
@@ -268,6 +289,7 @@ impl ChaserBook {
         Rc::new(Self {
             cx,
             chases: RefCell::new(Vec::new()),
+            left_resting: RefCell::new(Vec::new()),
             ended: RefCell::new(VecDeque::new()),
             client_ids: ClientIdMinter::default(),
             next_id: Cell::new(0),
@@ -298,6 +320,11 @@ impl ChaserBook {
                 "Chase for {} was not started: size must be positive",
                 options.symbol
             ));
+        }
+        // Also every chase a TWAP slice starts: both enter here.
+        #[cfg(feature = "options")]
+        if self.cx.port.store().is_option(&options.symbol) {
+            return Err(safe_cex_algos::option_refusal("Chase", &options.symbol));
         }
         if self.chases.borrow().len() >= MAX_CHASES_PER_ACCOUNT {
             return Err(format!(
@@ -421,19 +448,32 @@ impl ChaserBook {
         chase.mark_complete(KEPT_ORDER_STOP_REASON);
         chase.take_current();
         chase.watch_scope.dispose();
-        if chase.claim_complete_emission() {
-            let book = self.clone();
-            self.cx.spawn(async move {
-                book.emit_complete(&chase).await;
-                book.detach(&chase);
-            });
-        }
+        let book = self.clone();
+        self.cx.spawn(async move { book.finish(chase).await });
     }
 
-    /// Unknown halts relinquish both current and still-pending orders, without cancelling.
+    /// Unknown halts relinquish orders; capacity stops still settle their siblings.
     pub fn halt_keep_order(self: &Rc<Self>, id: &str) {
         if let Some(chase) = self.find(id) {
+            // The nuke or disposal settling it cancels what it holds and what still lands.
+            if chase.taken_over() {
+                return;
+            }
+            #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+            if chase.has_capacity_refused_cancel() {
+                if !chase.is_stopped() {
+                    chase.mark_complete("Phemex was too busy to cancel the chase orders");
+                }
+                self.spawn_cleanup(chase);
+                return;
+            }
             chase.release_orders();
+            // Kept until its placement answers, so a nuke still finds it. The supervisor
+            // then finishes it, and `set_current` names what landed.
+            if chase.is_placing() {
+                chase.mark_complete(KEPT_ORDER_STOP_REASON);
+                return;
+            }
         }
         self.remove_keep_order(id);
     }
@@ -458,23 +498,55 @@ impl ChaserBook {
     /// its resting order, and return the ids it stopped. Unlike `shutdown`, the
     /// account stays up, so no disposal warning is emitted.
     pub async fn stop_for_nuke(self: &Rc<Self>, reason: &str) -> Vec<String> {
-        let chases = self.chases.borrow().clone();
-        let mut stopped = Vec::new();
-        for chase in &chases {
-            if !chase.is_stopped() {
-                chase.mark_complete(reason);
-                stopped.push(chase.id.clone());
-            }
-        }
+        let (chases, stopped) = self.stop_running(reason);
         for chase in chases {
             self.settle_once(chase).await;
         }
         stopped
     }
 
+    /// `stop_for_nuke` for a hosted nuke: every cancel goes through `cleanup`, which bounds
+    /// it, and all chases settle at once so a slow one never uses up another's time.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn stop_for_hosted_nuke(
+        self: &Rc<Self>,
+        reason: &str,
+        cleanup: &Rc<safe_cex_algos::cleanup::NukeCleanup>,
+    ) -> Vec<String> {
+        let (chases, stopped) = self.stop_running(reason);
+        for chase in &chases {
+            *chase.cleanup.borrow_mut() = Some(cleanup.clone());
+        }
+        safe_cex_algos::cleanup::run_together(chases.into_iter().map(|chase| {
+            Box::pin(self.settle_once(chase)) as std::pin::Pin<Box<dyn Future<Output = ()>>>
+        }))
+        .await;
+        stopped
+    }
+
+    /// Every chase to settle, all now stopped, and the ids of those that were running.
+    fn stop_running(&self, reason: &str) -> (Vec<Rc<Chase>>, Vec<String>) {
+        let mut chases = self.chases.borrow().clone();
+        for chase in self.left_resting.take() {
+            chase.end_watch.dispose();
+            chases.push(chase);
+        }
+        let mut stopped = Vec::new();
+        for chase in &chases {
+            chase.take_over();
+            chase.reclaim_landed();
+            if !chase.is_stopped() {
+                chase.mark_complete(reason);
+                stopped.push(chase.id.clone());
+            }
+        }
+        (chases, stopped)
+    }
+
     fn stop_all(&self, reason: &str) -> Vec<Rc<Chase>> {
         let chases = self.chases.borrow().clone();
         for chase in &chases {
+            chase.take_over();
             if !chase.is_stopped() {
                 chase.mark_complete(reason);
                 self.warn(&format!(
@@ -498,6 +570,30 @@ impl ChaserBook {
         self.chases
             .borrow_mut()
             .retain(|other| !Rc::ptr_eq(other, chase));
+        if self.landed_rests(chase) {
+            // Only a nuke during the chase's own finish names what it had let go.
+            #[cfg(not(target_arch = "wasm32"))]
+            chase.take_released();
+            self.left_resting.borrow_mut().push(chase.clone());
+        } else {
+            chase.end_watch.dispose();
+        }
+    }
+
+    fn landed_rests(&self, chase: &Chase) -> bool {
+        let landed = chase.landed();
+        landed.iter().any(|id| !self.known_closed(chase, id))
+    }
+
+    /// Whether a finished chase's landed orders have all ended, so nothing keeps it.
+    fn forget_if_ended(&self, chase: &Rc<Chase>) -> bool {
+        let mut left = self.left_resting.borrow_mut();
+        let kept = left.iter().position(|other| Rc::ptr_eq(other, chase));
+        let Some(index) = kept.filter(|_| !self.landed_rests(chase)) else {
+            return false;
+        };
+        left.remove(index);
+        true
     }
 
     fn store(&self) -> std::cell::Ref<'_, AlgoStore> {
@@ -531,6 +627,7 @@ impl ChaserBook {
     /// order seen finished, and its size where rows are known to be in placement units.
     /// A lot venue's first row can be in base units, so its size is never taken (MEXC).
     fn observe_rows(&self, chase: &Chase) {
+        self.adopt_venue_ids(chase, chase.landed());
         let ever = chase.ever();
         let store = self.store();
         let base_rows = safe_cex_algos::base_quantity_units(&self.cx.port.capabilities())
@@ -552,8 +649,8 @@ impl ChaserBook {
         }
     }
 
-    /// Every orders frame until the completion is out, stop cancels included: a
-    /// snapshot can drop a finished row before the chase next looks.
+    /// Every orders frame until the completion is out, stop cancels included, or while the
+    /// chase is in `left_resting`: a snapshot can drop a finished row before anyone looks.
     fn spawn_end_watch(self: &Rc<Self>, chase: &Rc<Chase>) {
         let mut changes = self.cx.port.subscribe();
         let book = self.clone();
@@ -562,15 +659,33 @@ impl ChaserBook {
             while let Some(change) = changes.recv().await {
                 if change.orders {
                     book.observe_rows(&watched);
+                    if book.forget_if_ended(&watched) {
+                        break;
+                    }
                 }
             }
         });
     }
 
     fn set_current(&self, chase: &Chase, ids: Vec<String>) {
-        chase.set_current(ids);
+        let kept = chase.set_current(ids.clone());
+        if !kept {
+            chase.set_landed(ids);
+        }
         // A fill frame can beat the placement answer, before the chase knew the id.
         self.observe_rows(chase);
+        if !kept {
+            let mut open = chase.landed();
+            open.retain(|id| !self.known_closed(chase, id));
+            if !open.is_empty() {
+                self.error(&format!(
+                    "Chase stopped, but its {} order {} may still be open. {CANCEL_WAY_OUT}",
+                    chase.options.symbol,
+                    open.join(", ")
+                ));
+            }
+            chase.set_landed(open);
+        }
     }
 
     /// A stopping chase's cancel the venue refused leaves the order open: say so,
@@ -591,11 +706,17 @@ impl ChaserBook {
             .collect();
         let told = !gone && !open.is_empty();
         if told {
-            self.error(&format!(
+            let message = format!(
                 "Chase couldn’t confirm cancellation of {symbol} order {}: {}. {CANCEL_WAY_OUT}",
                 open.join(", "),
                 error.message
-            ));
+            );
+            #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+            if phemex_capacity_refusal(error) {
+                self.warn(&message);
+                return told;
+            }
+            self.error(&message);
         }
         told
     }
@@ -610,11 +731,10 @@ impl ChaserBook {
 
     /// A venue that answers a placement with its client id (Lighter) later shows
     /// the order under its own id; the chase follows it there.
-    fn adopt_venue_ids(&self, chase: &Chase) {
+    fn adopt_venue_ids(&self, chase: &Chase, placed: Vec<String>) {
         let adopted: Vec<(String, String)> = {
             let store = self.store();
-            chase
-                .current()
+            placed
                 .into_iter()
                 .filter_map(|placed| {
                     let row = store.orders.iter().find(|order| {
@@ -773,9 +893,31 @@ impl ChaserBook {
     /// The refusal of each cancel command that failed, with its ids. A row the store
     /// lost (a stale snapshot, a reconnect) may still rest, so it goes in its own command
     /// and cannot get the listed ones refused: by symbol where the venue plans that, else by id.
-    async fn cancel(&self, symbol: &str, ids: &[String]) -> Vec<(Vec<String>, VenueError)> {
+    async fn cancel(
+        &self,
+        chase: &Chase,
+        symbol: &str,
+        ids: &[String],
+    ) -> Vec<(Vec<String>, VenueError)> {
+        #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+        let phemex = self.store().venue == "phemex";
+        #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+        let _cancel_guard = if phemex {
+            Some(chase.phemex_cancel().await)
+        } else {
+            None
+        };
+        #[cfg(not(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity")))]
+        let _ = chase;
         let (listed, lost): (Vec<String>, Vec<String>) = ids
             .iter()
+            .filter(|_id| {
+                #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+                if phemex {
+                    return !chase.capacity_refused_cancel(_id) && !self.known_closed(chase, _id);
+                }
+                true
+            })
             .cloned()
             .partition(|id| self.store().order(id).is_some());
         let capabilities = self.cx.port.capabilities();
@@ -785,14 +927,14 @@ impl ChaserBook {
             if ids.is_empty() {
                 continue;
             }
-            let orders = ids
-                .iter()
-                .map(|id| CancelOrderRef {
-                    id: id.clone(),
-                    symbol: symbol.into(),
-                })
-                .collect();
-            let sent = self.command(|command| {
+            let build = |command| {
+                let orders = ids
+                    .iter()
+                    .map(|id| CancelOrderRef {
+                        id: id.clone(),
+                        symbol: symbol.into(),
+                    })
+                    .collect();
                 if lost && lost_by_symbol {
                     Command::CancelOrdersWithSymbols {
                         command,
@@ -802,27 +944,81 @@ impl ChaserBook {
                 } else {
                     safe_cex_algos::cancel_command(&capabilities, command, orders)
                 }
-            });
-            // A cancel that got no answer in time is a timeout, tried again like a lost link.
-            let answer = safe_cex_algos::executor::timeout(ANSWER_BOUND_MS, sent)
-                .await
-                .unwrap_or_else(|_| {
-                    Err(VenueError::new(format!(
-                        "The cancel got no answer in {} s",
-                        ANSWER_BOUND_MS / 1000
-                    ))
-                    .kind(ErrorKind::Timeout)
-                    .outcome(Outcome::Unknown))
-                });
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            let cleanup = chase.cleanup.borrow().clone();
+            #[cfg(not(target_arch = "wasm32"))]
+            let answer = match cleanup {
+                Some(cleanup) => {
+                    let reduces = chase.options.reduce_only().then_some(symbol);
+                    let resting = || !ids.iter().all(|id| self.known_closed(chase, id));
+                    cleanup
+                        .cancel(ANSWER_BOUND_MS, reduces, resting, build)
+                        .await
+                }
+                None => self.send_cancel(build).await,
+            };
+            #[cfg(target_arch = "wasm32")]
+            let answer = self.send_cancel(build).await;
             if let Err(error) = answer {
+                #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+                if phemex_capacity_refusal(&error) {
+                    // Record this leg before awaiting the other leg of a split cancel.
+                    let newly_refused: Vec<_> = ids
+                        .iter()
+                        .filter(|id| chase.record_capacity_refused_cancel(id))
+                        .cloned()
+                        .collect();
+                    if self.cancel_failed(chase, symbol, &newly_refused, &error) {
+                        chase.note_order_may_be_open();
+                    }
+                }
                 refusals.push((ids, error));
+            } else {
+                #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+                if chase.is_stopped() && chase.has_capacity_refused_cancel() {
+                    // The answer outruns the frame that ends the row: wait for it before warning.
+                    let mut waited = 0;
+                    while waited < ROW_CLOSE_WAIT_MS
+                        && !ids.iter().all(|id| self.known_closed(chase, id))
+                    {
+                        self.cx.sleep_ms(ROW_CLOSE_POLL_MS).await;
+                        waited += ROW_CLOSE_POLL_MS;
+                    }
+                    let unconfirmed: Vec<_> = ids
+                        .iter()
+                        .filter(|id| !self.known_closed(chase, id))
+                        .map(String::as_str)
+                        .collect();
+                    if !unconfirmed.is_empty() {
+                        chase.note_order_may_be_open();
+                        self.warn(&format!(
+                            "{symbol} order {} may still be open. {CANCEL_WAY_OUT}",
+                            unconfirmed.join(", "),
+                        ));
+                    }
+                }
             }
         }
         refusals
     }
 
-    async fn cancel_one(&self, symbol: &str, id: &str) -> Result<(), VenueError> {
-        match self.cancel(symbol, &[id.to_owned()]).await.pop() {
+    async fn send_cancel(&self, build: impl FnOnce(u32) -> Command) -> Result<String, VenueError> {
+        // A cancel that got no answer in time is a timeout, tried again like a lost link.
+        safe_cex_algos::executor::timeout(ANSWER_BOUND_MS, self.command(build))
+            .await
+            .unwrap_or_else(|_| {
+                Err(VenueError::new(format!(
+                    "The cancel got no answer in {} s",
+                    ANSWER_BOUND_MS / 1000
+                ))
+                .kind(ErrorKind::Timeout)
+                .outcome(Outcome::Unknown))
+            })
+    }
+
+    async fn cancel_one(&self, chase: &Chase, symbol: &str, id: &str) -> Result<(), VenueError> {
+        match self.cancel(chase, symbol, &[id.to_owned()]).await.pop() {
             Some((_, error)) => Err(error),
             None => Ok(()),
         }
@@ -951,7 +1147,7 @@ impl ChaserBook {
                     }
                 }
                 if change.orders {
-                    book.adopt_venue_ids(&chase);
+                    book.adopt_venue_ids(&chase, chase.current());
                     book.apply_replaced_fills(&chase);
                     if chase.placements() != placements {
                         placements = chase.placements();
@@ -1185,7 +1381,18 @@ impl ChaserBook {
         }));
         if !to_cancel.is_empty() {
             self.log(chase, "cancelling orders");
-            for (ids, error) in self.cancel(&chase.options.symbol, &to_cancel).await {
+            let refusals = self.cancel(chase, &chase.options.symbol, &to_cancel).await;
+            #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+            if refusals
+                .iter()
+                .any(|(_, error)| phemex_capacity_refusal(error))
+            {
+                if !chase.is_stopped() {
+                    chase.mark_complete("Phemex was too busy to cancel the chase orders");
+                }
+                return Ok(());
+            }
+            for (ids, error) in refusals {
                 if stop_twap_unknown_cancel(chase, &error) {
                     return Ok(());
                 }
@@ -1539,6 +1746,18 @@ impl ChaserBook {
             chase.set_placement_unknown(lost || placed.as_ref().is_err_and(has_unknown_outcome));
             if let Err(error) = &placed {
                 last_refusal = Some(error.message.clone());
+                #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+                if phemex_capacity_refusal(error) && ids.is_empty() && !lost {
+                    if !chase.is_stopped() {
+                        chase.mark_complete(&error.message);
+                        self.warn(&format!(
+                            "Chaser for {} stopped: {}",
+                            chase.options.symbol, error.message
+                        ));
+                        self.check_and_mark_if_complete(chase);
+                    }
+                    return Vec::new();
+                }
                 if let Some((reason, refused)) = settled_refusal(error)
                     && ids.is_empty()
                     && !lost
@@ -1693,6 +1912,11 @@ impl ChaserBook {
     async fn cleanup(&self, chase: Rc<Chase>) {
         chase.watch_scope.dispose();
         chase.wake.notify_one();
+        // A hosted nuke settles the chase itself: a second cancel here would be a blind resend.
+        #[cfg(not(target_arch = "wasm32"))]
+        if chase.cleanup.borrow().is_some() {
+            return;
+        }
         // The supervisor cleans up itself once the placement answers, landed or not.
         if chase.is_placing() {
             return;
@@ -1710,21 +1934,72 @@ impl ChaserBook {
     async fn settle_once(&self, chase: Rc<Chase>) {
         chase.watch_scope.dispose();
         chase.wake.notify_one();
+        #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+        let teardown = (self.store().venue == "phemex").then(|| chase.begin_phemex_write());
         chase.placement_settled().await;
-        for id in chase.take_current() {
-            if !self.known_closed(&chase, &id) {
-                let symbol = self.order_symbol(&chase, &id);
-                if let Err(error) = self.cancel_one(&symbol, &id).await
-                    && self.cancel_failed(&chase, &symbol, std::slice::from_ref(&id), &error)
-                {
-                    chase.note_order_may_be_open();
-                }
+        #[cfg(not(target_arch = "wasm32"))]
+        let cleanup = chase.cleanup.borrow().clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(cleanup) = cleanup {
+            let released = chase.take_released();
+            for id in released.iter().filter(|id| !self.known_closed(&chase, id)) {
+                cleanup.note_left_open(&self.order_symbol(&chase, id), Some(id));
             }
+            // A placement the exchange never confirmed, or an order an earlier stop left open.
+            if chase.placement_unknown() || (chase.order_may_be_open() && released.is_empty()) {
+                cleanup.note_left_open(&chase.options.symbol, None);
+            }
+            let (chase, cleanup) = (&chase, &cleanup);
+            safe_cex_algos::cleanup::run_together(chase.take_current().into_iter().map(|id| {
+                Box::pin(async move {
+                    if !self.settle_order(chase, &id).await {
+                        cleanup.note_left_open(&self.order_symbol(chase, &id), Some(&id));
+                    }
+                }) as std::pin::Pin<Box<dyn Future<Output = ()>>>
+            }))
+            .await;
         }
+        for id in chase.take_current() {
+            self.settle_order(&chase, &id).await;
+        }
+        #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+        drop(teardown);
         self.finish(chase).await;
     }
 
+    /// Cancels one order of a stopped chase; `false` when it may still be open.
+    async fn settle_order(&self, chase: &Chase, id: &str) -> bool {
+        if self.known_closed(chase, id) {
+            return true;
+        }
+        let symbol = self.order_symbol(chase, id);
+        let Err(error) = self.cancel_one(chase, &symbol, id).await else {
+            return true;
+        };
+        #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+        if phemex_capacity_refusal(&error) {
+            return self.known_closed(chase, id);
+        }
+        let open = self.cancel_failed(chase, &symbol, &[id.to_owned()], &error);
+        if open {
+            chase.note_order_may_be_open();
+        }
+        !open
+    }
+
     async fn finish(&self, chase: Rc<Chase>) {
+        #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+        let _emitting = {
+            let phemex = self.store().venue == "phemex";
+            if phemex {
+                chase.placement_settled().await;
+                chase.phemex_writes_settled().await;
+                // Shutdown must also wait if another task owns the final report.
+                Some(chase.begin_phemex_write())
+            } else {
+                None
+            }
+        };
         // The row stays until the completion is out: the page reads a row gone
         // alone as a chase that died, and the final fills read can take seconds.
         if chase.claim_complete_emission() {
@@ -1772,7 +2047,7 @@ impl ChaserBook {
                 }
                 break;
             }
-            let error = match self.cancel_one(&symbol, id).await {
+            let error = match self.cancel_one(chase, &symbol, id).await {
                 Ok(_) => {
                     if retrying {
                         ended = self.tell_retried_end(chase, &symbol, id, None).await;
@@ -1781,7 +2056,15 @@ impl ChaserBook {
                 }
                 Err(error) => error,
             };
+            #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+            if phemex_capacity_refusal(&error) {
+                break;
+            }
             if stop_twap_unknown_cancel(chase, &error) {
+                #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+                if chase.has_capacity_refused_cancel() {
+                    chase.note_cancel_refused(id, &symbol, error);
+                }
                 break;
             }
             let elapsed = started.elapsed().as_millis() as u64;
@@ -1988,7 +2271,6 @@ impl ChaserBook {
                 order_may_be_open: chase.order_may_be_open(),
             },
         ));
-        chase.end_watch.dispose();
     }
 
     /// What the position grew by since the chase started, as the web's fallback.

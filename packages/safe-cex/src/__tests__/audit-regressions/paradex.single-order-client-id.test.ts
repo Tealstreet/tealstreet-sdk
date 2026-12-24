@@ -13,6 +13,7 @@ const { uuidMock } = vi.hoisted(() => ({ uuidMock: vi.fn() }));
 vi.mock('../../utils/uuid', () => ({ uuid: uuidMock }));
 
 const MARKET: Market = {
+  reduceOnlyMarket: true,
   id: 'BTC-USD-PERP',
   symbol: 'BTC-USD-PERP',
   base: 'BTC',
@@ -23,6 +24,7 @@ const MARKET: Market = {
 };
 
 const DOGE_MARKET: Market = {
+  reduceOnlyMarket: true,
   id: 'DOGE-USD-PERP',
   symbol: 'DOGE-USD-PERP',
   base: 'DOGE',

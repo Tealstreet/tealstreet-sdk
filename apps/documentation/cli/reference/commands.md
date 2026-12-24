@@ -140,6 +140,10 @@ by hand as `cancel stops; stop $entry` does not do the same thing: `cancel
 stops` means "everything that is not a limit or a market", which includes every
 rung of a TP ladder.
 
+**If cancelling an old stop fails, `be` still tries to place the new one.** It then
+reports an error that says whether the new stop was placed and which old stops
+are still listed as open, so check those before running it again.
+
 **If you are underwater, `be` warns you.** Break-even on a losing position sits
 on the far side of the market, so the order becomes a reduce-only take-profit
 rather than a stop — and the stop it replaced has already been cancelled. The
@@ -322,6 +326,9 @@ background task — list with [`chasers`](#chasers), kill with `kill <id>`.
 | `chase buy $100 to 49500` / `to $50` | Same, abs / dollar form                       |
 | `chase cancel`                       | Stop newest active chaser + cancel rest order |
 | `chase cancel keep`                  | Stop chaser but leave the order in book       |
+
+If Phemex refuses a cancel because trading is busy, the CLI shows the affected
+order IDs. Check Open Orders and cancel any that are still resting.
 
 Source: `ChaseCommand.ts`.
 
@@ -723,6 +730,9 @@ Stops monitors, listener, exchanges, then `process.exit(0)`.
 | `account enable --all`           | Start streaming for every account  |
 | `account disable acc1` / `--all` | Stop streaming                     |
 
+Disabling a Phemex account stops its scheduled TWAPs and blocks new orders
+while the CLI finishes chaser cleanup. Check any orders named in a warning.
+
 Source: `AccountCommand.ts`.
 
 ### `accounts` &nbsp; _(alias `config`)_
@@ -744,6 +754,13 @@ used by web. Exchange-specific fields include `--passphrase`,
 `--paradex-address`, `--subkey-address`, `--subaccount`,
 `--grvt-signer-address`, `--grvt-trading-account-id`, `--vault`,
 `--tealstreet-tunnel`, and `--tealstreet-ws-route`.
+
+`tealstreet account demo` adds Tealstreet's built-in demo account, which trades
+demo money at live Bybit prices. It needs `tealstreet login` first and no
+exchange key. The account gets the same name as in the web app, with a number
+added if another of your accounts already uses it. Each login has one demo account, so running it again only refreshes the
+saved key. `--default` also makes it the default account. Orders, `close`,
+`chase` and the rest work on it as on any other account.
 
 `tealstreet account list` shows the first and last four characters of each
 API key. Paradex and Polymarket store a private key there, so for them it shows
@@ -844,10 +861,8 @@ quirks.
 ## Listener subsystem &nbsp; _(standalone-only)_
 
 Detailed in [Operations → Listener](../operations/listener.md) and
-[Hooks & webhooks](../operations/hooks-and-webhooks.md). Listed here:
+[Local hooks](../operations/hooks-and-webhooks.md). Listed here:
 
-- `webhook` / `webhook status` / `webhook claim` / `webhook release` — hosted
-  webhooks: who receives them, take them here, give them up
 - `hook` / `hooks` / `hook create` / `hook revoke` / `hook rotate` / `hook show`
 - `clients` / `clients list` / `clients revoke`
 
@@ -944,7 +959,7 @@ REPL. With a subcommand, it runs one-shot.
 | `exec <command…>`                                                                     | —                     | One-shot. `-a <account>`, `-s <symbol>` for context scoping                          |
 | `buy` / `sell` / `close` / `cancel` / `scale` / `chase` / `nuke` / `balance` / `stop` | —                     | Shorthand wrappers around `exec <verb> …`. All accept `-a` / `-s`                    |
 | `login` / `logout` / `auth`                                                           | `whoami` (for `auth`) | Sign in through the browser, sign out, show who is signed in                         |
-| `account` (group)                                                                     | `accounts`            | `list` / `add` / `remove` / `default` / `symbol` / `exchanges` / `import` / `export` |
+| `account` (group)                                                                     | `accounts`            | `list` / `add` / `demo` / `remove` / `default` / `symbol` / `exchanges` / `import` / `export` |
 | `cross-trade` (group)                                                                 | `crosstrade`          | Manage and run the cross-trade engine (configs at `~/.tealstreet/cross-trade.json`)  |
 | `tasks list` / `tasks clear`                                                          | —                     | Persisted tasks from `~/.tealstreet/tasks.json` _(see warning below)_                |
 | `record` (group)                                                                      | —                     | `start` / `stop` / `list` / `stats`                                                  |
@@ -955,6 +970,13 @@ REPL. With a subcommand, it runs one-shot.
 > **`tealstreet tasks` is different from REPL `tasks`.** Top-level reads
 > persisted task records from `~/.tealstreet/tasks.json`. REPL `tasks` lists
 > live chasers + TWAPs from memory. Don't conflate them.
+
+One-shot commands that need a price wait up to 10 seconds for the first one, so
+an order right after connecting can be sized. These are `buy`, `sell`, `scale`,
+`swarm`, `stop`, `trail`, `be`, `max`, `chase buy|sell`, new `twap`s, and any
+chain that uses a price such as `$last`. If no price arrives, a warning names
+the market and the command runs anyway. Other commands, such as `nuke`,
+`cancel`, `close` and `balance`, never wait.
 
 One-shot `exec` commands that start TWAPs keep the process alive until those
 TWAPs finish, then disconnect the exchange session.

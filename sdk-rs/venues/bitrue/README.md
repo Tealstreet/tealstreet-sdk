@@ -115,6 +115,22 @@ orders keep the ordinary `codes::BITRUE` classification.
 No team Bitrue key existed when this landed (`yarn keys list -q bitrue`, rows 43
 and 44 empty), so the band was not measured live; the tests use synthetic replies.
 
+## Auto stop loss replacement
+
+NX auto stop loss (TEAL-547) tags its stops by rewriting a minted ID's `ts` prefix to `tsasl`, keeping
+its length. Bitrue's mint is a fixed `ts` plus 29 alphanumerics, so every auto stop placed as one
+native order carries the tag within the 31-character limit, and the stop's `clientOrderId` comes back
+on the conditional row in `openOrders` after a reload. A stop above the market's maximum size splits,
+mints no ID and goes out untagged, as any split order does. Bitrue has no modify, so auto stop loss places the new stop first and
+cancels the old one after (`autoStopPlacesBeforeCancel`). Placing a stop never touches another
+stop: a refused or lost replacement leaves the old stop resting, uncancelled and unresent
+(`tests/auto_stop_replacement.rs`).
+
+The futures docs show `clientOrderId` on a conditional create and in `openOrders` rows, with numeric
+examples only; no team Bitrue key existed on 2026-12-13 (`yarn keys list -q bitrue`, rows 43 and 44
+empty), so alphanumeric IDs on conditional orders and a second stop beside a live one are not yet
+measured live.
+
 ## Cancelling a dropped row
 
 A row a snapshot dropped while it was open (`Store::lost_order`: a reconnect, or a
@@ -130,3 +146,15 @@ are still cancelled; an id with no row, kept copy or acknowledged placement is
 refused NotSent and never guessed onto a contract: "Open orders are still loading"
 while the store's orders are unloaded, otherwise "isn’t among your open orders".
 Bitrue answers no `CancelOrdersWithSymbols`; the engine refuses it before the venue.
+
+## Causal open-orders read (TEAL-1006)
+
+`refreshes_orders` is true for named markets: each
+[`GET /fapi/v2/openOrders`](https://www.bitrue.com/api_docs_includes_file/futures/index.html) read
+commits that market's cover. `contractName` is required there, so `refreshes_account_orders` is
+false and a whole-account ask is refused rather than answered with one read per market. The answer
+has no paging and carries conditional orders (`conditionOrder`, `triggerPrice`) and their
+`childOrders`. A failed read, a row that does not map, a listed order that already ended here, or
+an order change while the read was out leaves the market without a cover; an overtaken read is sent
+again after 500 ms. After a stream gap every market is listed again, and each of those reads also
+drops the covers proved before it, so an ask can go unanswered until that sweep ends.

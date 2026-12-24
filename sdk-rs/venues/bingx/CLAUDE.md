@@ -1,5 +1,8 @@
 # BingX agent notes
 
+Protective amend admission preserves the guard's `PROTECTIVE_AMEND_REFUSED` cause
+alongside `invalidInput` / `notSent` so callers can warn based on the typed refusal (TEAL-784).
+
 BingX swap LIMIT price moves use `cancelReplace`, which has no mode that keeps the original
 when the new order is refused. Quantity bounds and `tradeMinUSDT` are refused `notSent` first;
 a reply that cancelled without a replacement says so, and other backend refusals say the order
@@ -19,8 +22,15 @@ invalid evidence still requires a fresh open-orders read. Omission carry is only
 LIMIT/MARKET without exact native replacement provenance; zero-price LIMIT fences.
 Imports never evict local links and retain pending placements across omitted frames;
 an empty probe cannot settle pending placement. See the README amendment section.
+A stream row that newly fences an open order's price moves triggers one prompt
+open-orders read on the data source (F51), never per routine update or in a loop.
 Exact native leg IDs still cascade under lost-lineage uncertainty, but never
 override explicit pending legs or the transported pending-overflow bit.
+
+Placement links also survive an engine restart (TEAL-501): the engine exports them as
+scoped restart state and the web page engine restores them per account from the tab's
+sessionStorage. Other scopes and unreadable records apply nothing; closed brackets are
+pruned. See README "Bracket links across an engine restart".
 
 BingX sent cancel/amend invalid-input diagnostics carry only closed request shape;
 its bounds and replacement-provenance semantics live in `sdk-rs/venues/bingx/README.md`.

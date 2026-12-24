@@ -1909,6 +1909,7 @@ export class LighterExchange extends BaseExchange {
       const maxLeverage = getLighterMarketLeverageMax(market);
 
       return {
+        reduceOnlyMarket: true,
         id: String(market.market_id),
         symbol,
         base: parsedBase,

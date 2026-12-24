@@ -112,7 +112,13 @@ fn dispatched_ambiguity_covers_ordinary_and_protective_writes() {
                 let error = errors[0];
                 assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
                 assert_eq!(error.protection, None);
-                assert!(error.message.contains(ENGINE_UNKNOWN_TEXT), "{error:?}");
+                // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+                let standard = if operation == "setting" {
+                    SETTING_UNKNOWN_TEXT
+                } else {
+                    ENGINE_UNKNOWN_TEXT
+                };
+                assert!(error.message.contains(standard), "{error:?}");
                 assert!(!error.message.contains("refused"), "{error:?}");
                 assert!(!error.message.contains("no stop"), "{error:?}");
                 assert!(
@@ -162,7 +168,19 @@ fn all_actual_bracket_cloids_are_receipted_before_the_signed_write() {
         assert_eq!(receipt.identity, wire["c"].as_str().unwrap());
     }
     assert_eq!(receipts[0].identity, CLOID);
-    assert_ne!(receipts[1].identity, receipts[2].identity);
+    for receipt in receipts.iter().skip(1) {
+        assert!(receipt.identity.starts_with(&CLOID[..10]));
+        assert_ne!(receipt.identity, CLOID);
+        assert_eq!(receipt.identity.len(), 34);
+    }
+    assert_eq!(
+        receipts
+            .iter()
+            .map(|r| r.identity.as_bytes().last())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        3
+    );
 }
 /// codex-mxb4mq's P1: mark, last and index disagree by over 25%, so the TP-to-SL
 /// projection does not run; a sell take profit moved below the mark already fires,
@@ -310,6 +328,25 @@ fn bybit_controls_reject_the_whole_batch_before_any_write() {
                 if error.legacy_text().contains("Bybit")
         )));
     }
+}
+
+#[test]
+fn a_position_stop_is_sent_reduce_only_even_unasked() {
+    // TEAL-486: a positionTpsl order closes the position, so `r` says so on the wire.
+    let (mut e, _) = ready("disabled");
+    e.handle(
+        2000.0,
+        Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![opts(
+                r#"{"symbol":"BTC-PERP","type":"stop_market","side":"sell","price":80,"amount":0}"#,
+            )],
+        }),
+    );
+    let b = body(&write(&mut e));
+    assert_eq!(b["action"]["grouping"], "positionTpsl");
+    assert_eq!(b["action"]["orders"][0]["s"], "0");
+    assert_eq!(b["action"]["orders"][0]["r"], true);
 }
 
 #[test]
@@ -529,9 +566,11 @@ fn queued_leverage_uses_margin_mode_from_preceding_command() {
     assert_eq!(b["action"]["leverage"], 5);
     assert!(!second.body.as_ref().unwrap().contains("5.0"));
 }
+// TEAL-950: the (50, approved 30) row used to place without a builder; every
+// configured pair now rides the order and Hyperliquid enforces the approved rate.
 #[test]
-fn configured_builder_pair_requires_the_configured_approval_rate() {
-    for (fee, expected) in [(30, true), (50, false)] {
+fn configured_builder_pair_rides_every_order_whatever_the_approved_rate() {
+    for fee in [30, 50] {
         let (mut e, _) = ready_custom(
             "disabled",
             false,
@@ -552,11 +591,129 @@ fn configured_builder_pair_requires_the_configured_approval_rate() {
         );
         let r = write(&mut e);
         let b = body(&r);
-        assert_eq!(!b["action"]["builder"].is_null(), expected);
-        if expected {
-            assert_eq!(b["action"]["builder"]["f"], fee);
-        }
+        assert_eq!(b["action"]["builder"]["f"], fee, "{b}");
     }
+}
+
+/// TEAL-950: an account with no current approval (added before the add-account
+/// gate, revoked later, or never approved from the CLI) still carries the builder,
+/// so Hyperliquid refuses the order instead of filling it fee-free.
+#[test]
+fn an_account_without_a_current_approval_still_carries_the_builder() {
+    // "0": never approved or revoked; "5": approved below the 1 bp rate; "x": unreadable.
+    for approval in ["0", "5", "x"] {
+        let (mut e, _) = ready_custom("disabled", false, None, approval);
+        e.handle(
+            2000.0,
+            Event::Command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![opts(
+                    r#"{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1}"#,
+                )],
+            }),
+        );
+        // `write` advances only 334 ms: no placement waits on an approval read.
+        let b = body(&write(&mut e));
+        assert_eq!(b["action"]["builder"]["f"], 10, "{approval}: {b}");
+        assert_eq!(
+            b["action"]["builder"]["b"], "0xea629e1e8534b82f704a818643f2daf38cb7fd4d",
+            "{approval}"
+        );
+    }
+}
+
+/// Mainnet reply, 2026-12-21, for an order naming a builder the user has not approved.
+#[test]
+fn the_venue_refusing_an_unapproved_builder_fails_the_order_with_its_text() {
+    let (mut e, _) = ready_custom("disabled", false, None, "0");
+    e.handle(
+        2000.0,
+        Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![opts(
+                r#"{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1}"#,
+            )],
+        }),
+    );
+    let r = write(&mut e);
+    reply(
+        &mut e,
+        &r,
+        200,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Builder fee has not been approved."}]}}}"#,
+    );
+    let [error] = failures(&mut e).try_into().unwrap();
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Rejected));
+    assert!(
+        error.message.contains("Builder fee has not been approved."),
+        "{}",
+        error.message
+    );
+}
+
+/// Off case: `bracket_honors_caller_id_and_mints_unique_leg_ids` (default builder, `f` 10).
+#[test]
+fn a_builder_fee_exempt_account_places_without_a_builder_or_an_approval_read() {
+    let (mut e, _) = ready_builder_fee_exempt();
+    e.handle(2000.0,Event::Command(Command::PlaceOrders{command:1,orders:vec![opts(r#"{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":2,"stopLoss":80,"takeProfit":120}"#)]}));
+    // `write` advances only 334 ms: a placement parked on the 8 s approval wait never arrives.
+    let r = write(&mut e);
+    let b = body(&r);
+    assert_eq!(b["action"]["grouping"], "normalTpsl");
+    assert!(b["action"].get("builder").is_none(), "{b}");
+}
+
+#[test]
+fn builder_fee_exemption_omits_the_builder_on_taker_orders_and_restores_it_when_off() {
+    for exempt in [false, true] {
+        let (mut e, _) = if exempt {
+            ready_builder_fee_exempt()
+        } else {
+            ready("disabled")
+        };
+        e.handle(
+            2000.0,
+            Event::Command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![opts(
+                    r#"{"symbol":"BTC-PERP","type":"market","side":"buy","amount":1}"#,
+                )],
+            }),
+        );
+        let request = write(&mut e);
+        let action = &body(&request)["action"];
+        assert_eq!(
+            action["orders"][0]["p"], "105",
+            "marketable buy above the 100 mid"
+        );
+        assert_eq!(action.get("builder").is_none(), exempt, "{action}");
+    }
+}
+
+#[test]
+fn a_builder_fee_exempt_placement_past_the_recheck_interval_reads_no_approval() {
+    let (mut e, _) = ready_builder_fee_exempt();
+    e.handle(
+        70_000.0,
+        Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![opts(
+                r#"{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1}"#,
+            )],
+        }),
+    );
+    let actions = fire_timers(&mut e);
+    assert!(
+        !actions.iter().any(
+            |a| matches!(a, Action::Http(r) if r.url.ends_with("/info") && kind(r) == "maxBuilderFee")
+        ),
+        "{actions:?}"
+    );
+    assert!(
+        body(action_write(&actions))["action"]
+            .get("builder")
+            .is_none()
+    );
 }
 
 #[test]
@@ -1036,6 +1193,8 @@ fn unlisted_settings_error_fences_the_next_queued_command() {
             _ => None,
         })
         .collect::<Vec<_>>();
+    // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+    assert!(error.message.contains(SETTING_UNKNOWN_TEXT), "{error:?}");
     assert_unknown_publication(&serde_json::to_value(error).expect("error"), &events, 1);
     assert!(
         !actions
@@ -1477,6 +1636,11 @@ fn flat_hip3_margin_change_uses_a_leverage_within_the_market_maximum() {
 #[test]
 fn cross_on_an_isolated_only_market_is_rejected_before_signing() {
     let (mut e, _) = ready_with_dex("disabled", true);
+    // The market carries the flag the margin toggle reads to hide cross.
+    assert_eq!(
+        e.store().market("XYZ|FOO-PERP").unwrap().isolated_only,
+        Some(true)
+    );
     e.handle(
         2000.0,
         Event::Command(Command::SetMarginType {
@@ -1639,7 +1803,7 @@ fn market_entry_attaches_its_legs_under_normal_tpsl() {
         assert_eq!(wires.len(), 3, "{side}");
         assert_eq!(wires[0]["c"], CLOID);
         assert_eq!(wires[0]["p"], parent_p);
-        assert_eq!(wires[0]["t"]["limit"]["tif"], "Gtc");
+        assert_eq!(wires[0]["t"]["limit"]["tif"], "Ioc");
         assert_eq!(wires[0]["r"], false);
         for (wire, (kind, trigger)) in wires[1..].iter().zip([("sl", "80"), ("tp", "120")]) {
             assert_eq!(wire["a"], wires[0]["a"]);

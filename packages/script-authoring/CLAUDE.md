@@ -86,6 +86,14 @@ prototype-pollution `block` rule silently stops firing. Adding the
 `hasOwnProperty` guard broke exactly this, and the "blocks prototype pollution"
 test is what caught it — keep that test.
 
+## The screen judges the code, not its name
+
+`buildScreenPrompt` takes no name or description, so one piece of code always
+gets one question and a host can store and reuse the answer. Do not add a field
+the author can change without changing the code. A host that wants to compare
+listing text with the code does that in a separate check. Bump
+`SCREEN_PROMPT_VERSION` with every wording change, so stored answers are asked again.
+
 ## The compiler host has three load-bearing properties
 
 Each is pinned by a test; breaking any one is silent:
@@ -191,6 +199,9 @@ Consequences to preserve:
   `corepack yarn check:script-types` explicitly before general checks,
   independently of Turbo caching. The check never writes output. Regenerate
   and commit alongside source changes using the command above.
+  Both generators bundle with `scripts/bundle.tsconfig.json`, whose `types` stays
+  empty: with `@types/node` loaded the bundler searches all its ambient modules
+  for uses, which took the check past 100 s in CI (TEAL-1045).
   Its bundler's TypeScript dependency is pinned to the repository's JS compiler
   API version; the native TS7 package does not expose that API.
 - **A package must not depend on an app.** If something here needs a value from

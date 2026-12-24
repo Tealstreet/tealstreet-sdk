@@ -26,6 +26,7 @@ describe('HyperliquidSpotExchange balance parsing', () => {
         {
           markets: [
             {
+              reduceOnlyMarket: false,
               id: 'PURR/USDC',
               symbol: 'PURR/USDC',
               base: 'PURR',

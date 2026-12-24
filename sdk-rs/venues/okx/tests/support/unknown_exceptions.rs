@@ -67,8 +67,9 @@ fn pin(
             1,
             "one attributed Unknown diagnostic"
         );
+        // The request stays out of the user's text (TEAL-481).
         assert!(
-            error.message.contains(identity),
+            !error.message.contains(identity) && !error.message.contains('{'),
             "unconfirmed identity {identity}: {}",
             error.message
         );
@@ -342,13 +343,10 @@ fn native_50004_emits_one_diagnostic_and_companion_without_changing_its_journal(
         let payload: Vec<Value> = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
         let identity = payload[0]["clOrdId"].as_str().unwrap();
         let error = pin(&out, 1, &[], identity, true, 0);
+        // The request stays out of the user's text (TEAL-481).
         assert_eq!(
             error.message,
-            format!(
-                // One statement and one action, the request detail between (#3726).
-                "We couldn’t confirm this change; unconfirmed request {}. Check your open orders before trying again.",
-                request.body.as_deref().unwrap()
-            )
+            "We couldn’t confirm this change. Check your open orders before trying again."
         );
         let elements = error.elements.as_ref().expect("placement journal");
         assert_eq!(elements.len(), 2);

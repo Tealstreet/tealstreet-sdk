@@ -1,5 +1,7 @@
 import type { OemsReadResult } from './prompt';
 
+import { parseOemsEnforcedRiskBudget } from './enforcedRiskContext';
+
 import { isBook, shapeFor } from './readShapes';
 import type {
   OemsAccountRef,
@@ -60,6 +62,11 @@ const boundAccount = (account: OemsAccountRef): OemsAccountRef => ({
   connected: account.connected === true,
 });
 
+/** Only a literal `true` survives, and a non-option row gains no key, so
+ *  every context that predates options bounds to exactly what it did. */
+const optionFlag = (row: { readonly isOption?: boolean }): { isOption?: true } =>
+  row.isOption === true ? { isOption: true } : {};
+
 const boundPosition = (position: OemsPositionRef): OemsPositionRef => ({
   ...(typeof position.id === 'string' ? { id: position.id } : {}),
   account: clipName(position.account),
@@ -79,6 +86,7 @@ const boundPosition = (position: OemsPositionRef): OemsPositionRef => ({
       : null,
   leverage: num(position.leverage),
   positionMode: position.positionMode === 'hedged' ? 'hedged' : 'one-way',
+  ...optionFlag(position),
 });
 
 const ORDER_TYPES: readonly OemsOrderType[] = [
@@ -108,6 +116,7 @@ const boundOrder = (order: OemsOrderRef): OemsOrderRef => ({
   nativeRemaining: nullableNum(order.nativeRemaining),
   price: num(order.price),
   reduceOnly: order.reduceOnly === true,
+  ...optionFlag(order),
 });
 
 const boundBalance = (balance: OemsBalanceRef): OemsBalanceRef => ({
@@ -120,6 +129,7 @@ const boundBalance = (balance: OemsBalanceRef): OemsBalanceRef => ({
 });
 
 const boundMarket = (market: OemsMarketRef): OemsMarketRef => ({
+  ...(market.enforcedRisk === undefined ? {} : { enforcedRisk: parseOemsEnforcedRiskBudget(market.enforcedRisk) }),
   symbol: clipName(market.symbol),
   account: clipName(market.account),
   lastPrice: num(market.lastPrice),
@@ -131,6 +141,7 @@ const boundMarket = (market: OemsMarketRef): OemsMarketRef => ({
   contractSize: num(market.contractSize),
   isInverse: market.isInverse === true,
   isSpot: market.isSpot === true,
+  ...optionFlag(market),
 });
 
 const take = <T>(list: readonly T[] | undefined, max: number, map: (item: T) => T): T[] =>

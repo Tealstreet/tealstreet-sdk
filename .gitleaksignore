@@ -10,6 +10,11 @@
 ca876aa0aacfe9e7fd56a2a985d3a0d067d2f432:sdk-rs/venues/coinbase/tests/support/history_family.rs:generic-api-key:10
 c410bfed862bd1f75962c1a69fb8a0151c4a6a85:sdk-rs/venues/coinbase/tests/account.rs:generic-api-key:27
 c62a5408611859b331a221d25bff85c81e88cbc0:sdk-rs/venues/coinbase/tests/trading.rs:generic-api-key:30
+# TEAL-631 synthetic credential-scrubbing fixtures, a made-up 36-character string
+# that tests prove never reaches a telemetry record or journal line. The next commit
+# builds it at run time instead. Exact historical occurrences only.
+59d54a1d44e65c71aa4b7c1c91d4075af16542f7:sdk-rs/hosts/server/src/resident_auto_stop_tests.rs:generic-api-key:2730
+59d54a1d44e65c71aa4b7c1c91d4075af16542f7:sdk-rs/algos/enforced-risk/src/host/telemetry_tests.rs:generic-api-key:437
 # PEM delimiter strings only: parser labels, then intentionally invalid AAAA test input.
 5eea59543bdefc41f6b7b4a42dea5c1fb55a5e7a:sdk-rs/venues/coinbase/src/sign.rs:private-key:259
 5eea59543bdefc41f6b7b4a42dea5c1fb55a5e7a:sdk-rs/venues/coinbase/src/sign.rs:private-key:566
@@ -177,3 +182,20 @@ e58c09fb7eb25c7fe1fee848d0ece2bdef59e52c:sdk-rs/hosts/server/tests/coinbase_jwt_
 # AGT-321 CLI key-display test: a synthetic repeated-hex private key, never an account.
 # The current fixture assembles it at runtime; exact historical hit only.
 c44e61aed8c8bda84ea78e03d9356e9dc5562b2d:apps/cli/src/account-key-display.test.ts:generic-api-key:8
+
+# Derive registry test: a public owner-wallet address (not a credential) in a
+# "key" field, replaced by a 0x11… placeholder in the next commit. Exact
+# historical fingerprints only; future source stays scanned.
+f8a99b6f8ac5dd0f7eb3756ac23e84054942293c:sdk-rs/registry/tests/construction.rs:generic-api-key:943
+3115e24885bdd773819d14010be36077f41efc56:sdk-rs/registry/tests/construction.rs:generic-api-key:950
+# Synthetic redaction-test fixture, replaced by "fake9" in the next commit:
+# the literal "Ab12Cd34Ef56" was never a credential (TEAL-514, PR #4205).
+19f24c2925550469425406d502700e948f3265db:sdk-rs/hosts/wasm/js/request-failure.test.mjs:generic-api-key:36
+# ethers.js documentation test key used as the Lighter ECDSA signing vector
+# (lighter-go b1223ce oracle); never a credential (TEAL-515, PR #4210).
+53f6272e2788b2482e17ee0184f972d48c415298:packages/lighter-sdk/src/signer/fixtures/lighter-go-ecdsa.go.txt:generic-api-key:39
+53f6272e2788b2482e17ee0184f972d48c415298:packages/lighter-sdk/src/signer/fixtures/lighter-go-ecdsa.json:generic-api-key:11
+# Hyperliquid cold-start test: the public address of private key 1 (already the
+# file's account-0 key) in a variable named "key", renamed in the next commit
+# (TEAL-798, PR #4407). Exact historical fingerprint only.
+51084562b7e2c869660150ded267cfb91b321c73:packages/safe-cex/src/transport/hyperliquidColdStart.wasm.test.ts:generic-api-key:478

@@ -879,6 +879,8 @@ mod tests {
             pretty_symbol: None,
             is_perpetual: Some(true),
             is_read_only: None,
+            isolated_only: None,
+            reduce_only_market: true,
             is_spot: None,
             base: "BTC".into(),
             quote: "USDT".into(),

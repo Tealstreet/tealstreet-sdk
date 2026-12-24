@@ -314,7 +314,14 @@ describe('a signed request is never sent toward the public proxy', () => {
     const host = new EngineHost(engine as unknown as WasmEngineLike, routed);
     try {
       host.start();
-      await vi.waitFor(() => expect(failed).toHaveBeenCalledWith('p1', 'invalid', 42));
+      await vi.waitFor(() =>
+        expect(failed).toHaveBeenCalledWith(
+          'p1',
+          'invalid',
+          42,
+          'SignedPublicProxyRefusal: [lighter] refused: signed request to the public proxy (/api/v1/accountInactiveOrders)',
+        ),
+      );
       expect(failed).toHaveBeenCalledOnce();
       expect(claim).not.toHaveBeenCalled();
       expect(rawBind).not.toHaveBeenCalled();
@@ -325,6 +332,62 @@ describe('a signed request is never sent toward the public proxy', () => {
       routed.dispose?.();
     }
   });
+
+  // TEAL-514: a guarded stop/TP edit signs its nonce and approval reads (trading.rs `trade_read`).
+  // They were refused at bind, which reached users as "HTTP transport preparation failed".
+  it.each(['/api/v1/nextNonce?account_index=42&api_key_index=3', '/api/v1/account?by=index&value=42'])(
+    "lets a guarded edit's signed %s read reach the managed claim and send",
+    async (path) => {
+      const raw = makeRaw();
+      const dispatch = vi.fn(() => new Promise<never>(() => {}));
+      const rawBind = vi.fn(() => ({ ready: () => true, dispatch }));
+      const routed = createEngineTransport('lighter', options({ tealstreetProxy: false }), {
+        ...raw,
+        prepareHttp: async () => ({ bind: rawBind }),
+      });
+      const packet = {
+        request: 79,
+        method: 'GET',
+        route: 'primary',
+        url: `https://mainnet.zklighter.elliot.ai${path}`,
+        headers: [],
+        timeoutMs: 20_000,
+      };
+      const failed = vi.fn(() => '');
+      const claim = vi.fn(() => JSON.stringify({ status: 'released' }));
+      const engine = {
+        start: () =>
+          JSON.stringify([{ op: 'managedHttp', phase: 'prepare', preparation: 'p1', intent: 'primary', packet }]),
+        httpPreparationPending: () => true,
+        httpPrepared: () =>
+          JSON.stringify([
+            {
+              op: 'managedHttp',
+              phase: 'bind',
+              preparation: 'p1',
+              permit: 'r1',
+              packet: { ...packet, headers: [['authorization', LIGHTER_READ_TOKEN]] },
+            },
+          ]),
+        httpPreparationFailed: failed,
+        httpClaim: claim,
+        prepareDispatch: () => '',
+      };
+      const host = new EngineHost(engine as unknown as WasmEngineLike, routed);
+      try {
+        host.start();
+        await vi.waitFor(() => expect(dispatch).toHaveBeenCalledOnce());
+        expect(rawBind.mock.calls[0]).toMatchObject([
+          { url: `${getPublicCorsProxy()}/${packet.url}`, headers: { authorization: LIGHTER_READ_TOKEN } },
+        ]);
+        expect(claim).toHaveBeenCalledOnce();
+        expect(failed).not.toHaveBeenCalled();
+      } finally {
+        host.dispose();
+        routed.dispose?.();
+      }
+    },
+  );
 
   it('still binds and dispatches a managed Lighter payload-signed placement exactly once', async () => {
     const raw = makeRaw();
@@ -365,6 +428,8 @@ describe('a signed request is never sent toward the public proxy', () => {
     ['GET', '/api/v1/positionFunding'],
     ['GET', '/api/v1/accountLimits'],
     ['GET', '/api/v1/accountOrders'],
+    ['GET', '/api/v1/nextNonce'],
+    ['GET', '/api/v1/account'],
     ['POST', '/api/v1/changeAccountTier'],
   ])('preserves Lighter read-token Authorization for %s %s', async (method, path) => {
     const raw = makeRaw();
@@ -402,7 +467,10 @@ describe('a signed request is never sent toward the public proxy', () => {
   });
 
   it.each([
-    ['GET', '/api/v1/account'],
+    // TEAL-514 listed GET /api/v1/account (a guarded edit's approval read); POST stays refused.
+    ['POST', '/api/v1/account'],
+    ['GET', '/api/v1/apikeys'],
+    ['POST', '/api/v1/nextNonce'],
     ['POST', '/api/v1/accountInactiveOrders'],
     ['GET', '/api/v1/changeAccountTier'],
     ['DELETE', '/api/v1/accountLimits'],
@@ -597,7 +665,8 @@ describe('review3092 query and legacy binding controls', () => {
     return { routed, bind, cancel };
   };
   // sign.rs AuthPlacement::Query: account.rs:1092 accountActiveOrders appends auth=<token>.
-  it.each(['/api/v1/account?by=index&value=42', '/api/v1/sendTx'])(
+  // TEAL-514 listed /api/v1/account (a guarded edit's approval read), so /api/v1/apikeys is the unlisted example now.
+  it.each(['/api/v1/apikeys?account_index=42', '/api/v1/sendTx'])(
     'refuses a query-placed auth token on the unlisted path %s',
     async (path) => {
       const raw = makeRaw();
@@ -635,6 +704,8 @@ describe('review3092 query and legacy binding controls', () => {
     ['GET', '/api/v1/positionFunding'],
     ['GET', '/api/v1/accountLimits'],
     ['GET', '/api/v1/accountOrders'],
+    ['GET', '/api/v1/nextNonce'],
+    ['GET', '/api/v1/account'],
     ['POST', '/api/v1/changeAccountTier'],
   ])('preserves the native query token for %s %s', async (method, path) => {
     const raw = makeRaw();
@@ -668,8 +739,9 @@ describe('review3092 query and legacy binding controls', () => {
     ['binance', 'GET', 'https://mainnet.zklighter.elliot.ai/api/v1/accountActiveOrders', LIGHTER_READ_TOKEN, 'auth'],
     ['lighter', 'GET', 'https://other.invalid/api/v1/accountActiveOrders', LIGHTER_READ_TOKEN, 'auth'],
     ['lighter', 'POST', 'https://mainnet.zklighter.elliot.ai/api/v1/sendTx', LIGHTER_READ_TOKEN, 'auth'],
-    ['lighter', 'GET', 'https://mainnet.zklighter.elliot.ai/api/v1/account', LIGHTER_READ_TOKEN, 'a%75th'],
-    ['lighter', 'GET', 'https://mainnet.zklighter.elliot.ai/api/v1/account', LIGHTER_READ_TOKEN, 'AUTH'],
+    // TEAL-514 listed GET /api/v1/account, so these unlisted-path rows use /api/v1/apikeys.
+    ['lighter', 'GET', 'https://mainnet.zklighter.elliot.ai/api/v1/apikeys', LIGHTER_READ_TOKEN, 'a%75th'],
+    ['lighter', 'GET', 'https://mainnet.zklighter.elliot.ai/api/v1/apikeys', LIGHTER_READ_TOKEN, 'AUTH'],
     ['lighter', 'GET', 'https://mainnet.zklighter.elliot.ai/api/v1/accountActiveOrders', 'api-secret', 'auth'],
     ['lighter', 'GET', 'https://mainnet.zklighter.elliot.ai/api/v1/accountActiveOrders', '', 'auth'],
   ] as const)('refuses unapproved query credentials: %s %s %s %s %s', async (exchange, method, url, token, name) => {
@@ -764,7 +836,8 @@ describe('review3092 query and legacy binding controls', () => {
     const original = {
       request: 91,
       method: 'GET',
-      url: 'https://mainnet.zklighter.elliot.ai/api/v1/account?by=index&value=42',
+      // An unlisted path: TEAL-514 listed /api/v1/account, which this used before.
+      url: 'https://mainnet.zklighter.elliot.ai/api/v1/apikeys?account_index=42',
       headers: {},
     };
     try {

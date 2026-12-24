@@ -18,6 +18,7 @@ import { BitunixExchange } from '../reference/bitunix/bitunix.exchange';
 import { ENDPOINTS } from '../reference/bitunix/bitunix.types';
 
 const MARKET: Market = {
+  reduceOnlyMarket: true,
   id: 'BTC/USDT',
   symbol: 'BTCUSDT',
   base: 'BTC',

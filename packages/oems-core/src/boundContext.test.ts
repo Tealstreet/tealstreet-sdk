@@ -257,3 +257,61 @@ it.each([null, NaN, Infinity])('preserves unknown native quantity through boundi
   expect(boundOemsContext(bounded).positions[0].nativeContracts).toBeNull();
   expect(JSON.parse(JSON.stringify(bounded)).positions[0].nativeContracts).toBeNull();
 });
+
+describe('the option flag (TEAL-426)', () => {
+  const order = {
+    account: 'main',
+    id: '1',
+    symbol: 'BTC-27DEC26-100000-C',
+    side: 'buy' as const,
+    type: 'limit' as const,
+    amount: 1,
+    filled: 0,
+    remaining: 1,
+    nativeRemaining: 1,
+    price: 1,
+    reduceOnly: false,
+  };
+  const market = {
+    symbol: 'BTC-27DEC26-100000-C',
+    account: 'main',
+    lastPrice: 1,
+    amountStep: 0.01,
+    priceStep: 5,
+    minAmount: 0.01,
+    maxAmount: 1,
+    maxLeverage: 1,
+    contractSize: 1,
+    isInverse: false,
+    isSpot: false,
+  };
+
+  it('carries a true flag on positions, orders and markets through bounding and JSON', () => {
+    const bounded = boundOemsContext(
+      context({
+        positions: [{ ...position(0), isOption: true }],
+        orders: [{ ...order, isOption: true }],
+        markets: [{ ...market, isOption: true }],
+      }),
+    );
+    const again = JSON.parse(JSON.stringify(boundOemsContext(bounded))) as OemsContext;
+    expect(again.positions[0].isOption).toBe(true);
+    expect(again.orders[0].isOption).toBe(true);
+    expect(again.markets[0].isOption).toBe(true);
+  });
+
+  it('adds no key to a row that is not an option, so older contexts bound unchanged', () => {
+    for (const isOption of [undefined, false, 'true' as never, 1 as never]) {
+      const bounded = boundOemsContext(
+        context({
+          positions: [{ ...position(0), isOption }],
+          orders: [{ ...order, isOption }],
+          markets: [{ ...market, isOption }],
+        }),
+      );
+      expect(Object.keys(bounded.positions[0])).not.toContain('isOption');
+      expect(Object.keys(bounded.orders[0])).not.toContain('isOption');
+      expect(Object.keys(bounded.markets[0])).not.toContain('isOption');
+    }
+  });
+});

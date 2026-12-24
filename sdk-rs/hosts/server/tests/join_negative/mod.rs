@@ -251,6 +251,8 @@ impl Client {
                 token: Some(("synthetic-negative-join-token".into(), now_ms() + 120_000)),
                 resume_from: None,
                 resumable: false,
+                builder_fee_exempt: false,
+                blofin_broker_id: None,
             },
             out,
         );

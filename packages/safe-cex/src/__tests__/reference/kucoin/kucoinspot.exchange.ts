@@ -631,6 +631,7 @@ export class KucoinSpotExchange extends BaseExchange {
       }
 
       return data.data.map((m: Record<string, any>) => ({
+        reduceOnlyMarket: false,
         id: m.symbol,
         symbol: m.symbol,
         prettySymbol: `${m.baseCurrency}${m.quoteCurrency}`,

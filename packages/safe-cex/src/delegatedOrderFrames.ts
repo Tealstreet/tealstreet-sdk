@@ -15,6 +15,8 @@ export interface DelegatedOrderAckFrame {
   t: 'order.ack';
   d: DelegatedOrderBinding & { received: boolean };
 }
+export type DelegatedCapacityRefusal = { kind: 'rateLimited'; causeCode: 'PHEMEX_TRADING_CAPACITY' };
+
 export interface DelegatedOrderOutcomeFrame {
   t: 'order.outcome';
   d: DelegatedOrderBinding & {
@@ -23,7 +25,11 @@ export interface DelegatedOrderOutcomeFrame {
     venueOrderId: string | null;
     clientOrderId: string | null;
     /** `rejected`: the venue refused the whole order. Not notSent proof; the outbox keeps it unknown. */
-    error: { message: string; outcome?: 'notSent' | 'rejected' | 'unknown'; elements?: DelegatedLegResult[] } | null;
+    error: ({
+      message: string;
+      outcome?: 'notSent' | 'rejected' | 'unknown';
+      elements?: DelegatedLegResult[];
+    } & Partial<DelegatedCapacityRefusal>) | null;
   };
 }
 /**
