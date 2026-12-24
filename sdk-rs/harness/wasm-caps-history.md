@@ -5873,3 +5873,14 @@ This raise includes, from master `e0567c26253` at 3,178,415 B:
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | bitget | 3203357 | 3200000 | 3214336 | 10979 | `83f1f85455fbbb67b896a01903d353f1a32d4e8330e475d23607412f7e43029c` |
+
+## 2026-12-24 — Bitget whole-position stops (#4652)
+
+A full stop on a unified account is sent as Bitget's whole-position type and keeps the other leg (TEAL-1189).
+With #4628 merged in it is 2,092 B over its cap. Measured by CI at `9528021a88d`: Rust SDK run 51655665386,
+job 159673094164 (`Rust / wasm family (bitget)`); the replay outputs are identical. Rule 17 adds the 10,240 B
+reserve and rounds up to a KiB. #4620 is not included. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3216428 | 3214336 | 3227648 | 11220 | `f2da58da65c2de3a2f9da4eaf94427c3ddc02b4a03afc8cc10bd80452b8fe2fe` |
