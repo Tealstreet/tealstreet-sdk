@@ -6306,18 +6306,44 @@ async fn a_pending_side_is_judged_by_its_own_margin_currency() {
     }
 }
 
-// TEAL-1058's accepted difference from NX: with no finite account total every market waits
+// TEAL-1091: as on the page, an account total that is no finite number holds back only the markets
+// priced from it: one whose own currency reads goes on, and the other does once it has a row
 #[tokio::test]
-async fn a_bad_account_total_holds_back_a_market_whose_currency_is_fine() {
-    let mut world = world();
-    set_balances(&world, f64::NAN, &[("USDT", 10_000.0)]);
+async fn a_bad_account_total_holds_back_only_the_markets_priced_from_it() {
+    for bad in [f64::NAN, f64::INFINITY] {
+        let mut world = world_in_two_currencies();
+        set_balances(&world, bad, &[("USDT", 5_000.0)]);
+        let log = crate::state::log_capture::capture();
+        world.resident.deliver(&percent_delivery(1, json!({})));
+        world.rounds().await;
+        world.rounds().await;
+        assert_eq!(world.placed_on(), [SYMBOL], "{bad}");
+        let trigger = world.placed()[0].trigger_price.unwrap();
+        assert!((59_400.0..59_700.0).contains(&trigger), "{trigger}");
+        assert!(!world.resident.wakes(&Change::default()), "still bad");
+        assert_eq!(log.reports().len(), 1, "the total, once");
+        set_balances(&world, bad, &[("USDT", 5_000.0), ("USDC", 5_000.0)]);
+        assert!(world.resident.wakes(&Change::default()), "USDC has a row");
+        world.rounds().await;
+        assert_eq!(world.placed_on(), [SYMBOL, "ETHUSDT"]);
+    }
+}
+
+// TEAL-1091: a total that reads again resumes the market priced from it, and a bad row beside a bad
+// total holds its market back and is reported on its own
+#[tokio::test]
+async fn a_market_priced_from_a_bad_total_resumes_with_it() {
+    let mut world = world_in_two_currencies();
+    set_balances(&world, f64::NAN, &[("USDT", f64::NAN)]);
+    let log = crate::state::log_capture::capture();
     world.resident.deliver(&percent_delivery(1, json!({})));
     world.rounds().await;
     assert!(world.placed().is_empty());
-    set_balances(&world, 10_000.0, &[("USDT", 10_000.0)]);
+    assert_eq!(log.reports().len(), 2, "the total and USDT");
+    set_balances(&world, 10_000.0, &[("USDT", f64::NAN)]);
     assert!(world.resident.wakes(&Change::default()));
     world.rounds().await;
-    assert_eq!(world.placed().len(), 1);
+    assert_eq!(world.placed_on(), ["ETHUSDT"]);
 }
 
 /// Where the fixture's own auto stop goes.

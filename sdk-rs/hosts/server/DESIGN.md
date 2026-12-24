@@ -2112,16 +2112,16 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   `getBalanceSlice`): that currency's total plus unrealised PnL where the venue reports one
   (`AlgoStore::currency_balances`), else the account's. A currency that is no finite number holds back only its
   own markets, is reported once per spell of its own (the journal line names it, Sentry never does) and wakes a
-  round when it reads again. An account total that is no finite number holds back every market, though, where NX
-  goes on for one whose currency is fine: stricter on purpose.
+  round when it reads again. An account total that is no finite number holds back only the markets
+  priced from it, as in NX: one whose own currency reads goes on.
   **A coin with no row** on a venue that does list balances per currency (OKX in single-currency margin) is not
   read yet: its coin-margined markets wait, with a journal line and no Sentry event, and the row wakes a round.
   NX prices those from the account's total, which is other currencies' money. A venue that lists none, and a
   dollar currency with no row, still read the total, as in NX. Only markets Auto SL manages, under a percentage
   max loss, are waited for or reported.
 - **Not yet.** `risk.*` events (warnings go to the journal), sizing automated openings, running
-  chases/TWAPs in the book, and two store extras the CLI reads (`balance_info`, `contracts_native`). Each step re-reads the store and rebuilds the book on the engine
-  thread, and every DELEGATED account runs a task that wakes every 5 s, before any policy
+  chases/TWAPs in the book, and two store extras the CLI reads (`balance_info`, `contracts_native`).
+  Each step re-reads the store and rebuilds the book on the engine thread, and every DELEGATED account runs a task that wakes every 5 s, before any policy
   arrives too. Measured idle (1000 residents, debug build): about 0.08 ms CPU per resident per
   minute.
 

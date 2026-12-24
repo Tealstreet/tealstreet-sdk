@@ -86,7 +86,7 @@ pub struct StoreView<'a> {
     pub positions: &'a [HostPosition],
     /// `store.loaded?.positions === true`.
     pub positions_loaded: bool,
-    /// `store.loaded?.balance !== false`: false while `live_book`'s adjusted balance is no balance.
+    /// `store.loaded?.balance !== false`; one that is no finite number waits by `live_book`.
     pub balance_loaded: bool,
     /// `store.loaded?.positionsComplete === true`.
     pub positions_complete: bool,

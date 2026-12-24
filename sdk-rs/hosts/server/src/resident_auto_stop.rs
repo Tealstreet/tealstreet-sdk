@@ -459,10 +459,10 @@ impl BalanceRead {
 struct BalanceReads {
     account: BalanceRead,
     /// Margin currencies no finite number, of the managed markets with a position or an opening
-    /// order whose max loss is a share of the balance. Looked at only while the account's own
-    /// balance is a reading: without one every market waits.
+    /// order whose max loss is a share of the balance. Looked at only once a balance is loaded.
     not_finite: BTreeSet<String>,
-    /// Of the same markets, the coins the venue lists no row for yet (`lacks_margin_row`).
+    /// Of the same markets, those with nothing to price from: a coin the venue lists no row for yet
+    /// (`lacks_margin_row`), or no row of their own beside a total that is no finite number.
     missing: BTreeSet<String>,
 }
 
@@ -481,7 +481,7 @@ impl BalanceReads {
             AccountPolicy::Enforced(enforced)
                 if matches!(enforced.max_loss, MaxLoss::PercentOfAdjustedBalance { .. })
         );
-        if reads.account != BalanceRead::Read || !by_balance {
+        if reads.account == BalanceRead::Unread || !by_balance {
             return reads;
         }
         let extras = extras_of(store);
@@ -500,7 +500,10 @@ impl BalanceReads {
                 continue;
             }
             let slice = balance_slice(store.balance.as_ref(), &extras, &market);
-            let currencies = if lacks_margin_row(&extras, &market) {
+            let total_bad = reads.account == BalanceRead::NotFinite;
+            let currencies = if lacks_margin_row(&extras, &market)
+                || (total_bad && !has_margin_row(&extras, &market))
+            {
                 &mut reads.missing
             } else if slice.is_some_and(|slice| !(slice.total + slice.upnl).is_finite()) {
                 &mut reads.not_finite
@@ -517,6 +520,14 @@ impl BalanceReads {
     }
 }
 
+/// The venue lists a balance of the market's own margin currency, so the account's total prices
+/// nothing here.
+fn has_margin_row(extras: &StoreExtras, market: &Market) -> bool {
+    let currency = get_margin_currency(Some(market), "");
+    let rows = extras.currency_balances.as_ref();
+    rows.is_some_and(|rows| rows.iter().any(|row| row.currency == currency))
+}
+
 /// The venue lists balances per currency, but none for the coin this market is margined in: not
 /// read yet. The account's total is other currencies' money, so it prices nothing here (TEAL-1091).
 /// A dollar currency's missing row still reads the total, as in NX: both are dollars.
@@ -527,7 +538,8 @@ fn lacks_margin_row(extras: &StoreExtras, market: &Market) -> bool {
         && extras
             .currency_balances
             .as_ref()
-            .is_some_and(|rows| !rows.is_empty() && rows.iter().all(|r| r.currency != currency))
+            .is_some_and(|rows| !rows.is_empty())
+        && !has_margin_row(extras, market)
 }
 
 fn extras_of(store: &AlgoStore) -> StoreExtras {
@@ -586,7 +598,8 @@ impl Snapshot {
                 .filter_map(|o| Some((o.id.clone(), o.extra.as_ref()?.remaining_native?)))
                 .collect(),
             positions_loaded: loaded.positions,
-            balance_loaded: BalanceRead::of(store) == BalanceRead::Read,
+            // a total that is no finite number waits by the book it prices, not here (TEAL-1091)
+            balance_loaded: BalanceRead::of(store) != BalanceRead::Unread,
             positions_complete: loaded.positions_complete,
             orders_loaded: loaded.orders,
             orders_stale: loaded.orders_stale,
@@ -1825,7 +1838,7 @@ impl Resident {
             orders: &orders,
             positions: &positions,
             positions_loaded: loaded.positions,
-            balance_loaded: BalanceRead::of(&store) == BalanceRead::Read,
+            balance_loaded: loaded.balance,
             positions_complete: loaded.positions_complete,
             orders_loaded: loaded.orders,
             orders_stale: loaded.orders_stale,
@@ -1942,9 +1955,9 @@ impl Resident {
             );
         }
         // an account update still on its way, not an adapter's fault: the journal alone
-        for coin in self.balances.missing.difference(&before.missing) {
+        for currency in self.balances.missing.difference(&before.missing) {
             crate::state::Log::warn(&format!(
-                "{}: resident auto stop: no {coin} balance listed, its coin-margined markets wait",
+                "{}: resident auto stop: no {currency} balance to price from, its markets wait",
                 self.account
             ));
         }
@@ -1954,7 +1967,8 @@ impl Resident {
                 self.account
             )),
             BalanceRead::NotFinite if changed => {
-                let summary = "resident auto stop: balance is no finite number; read as not loaded";
+                let summary =
+                    "resident auto stop: balance is no finite number; markets priced from it wait";
                 crate::state::Log::error(
                     &format!("{summary} venue={venue}"),
                     &crate::telemetry::Report {
