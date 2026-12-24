@@ -2340,20 +2340,30 @@ pub fn side_ownership_pending(
     wait
 }
 
-/// TS: filledNativeOf. An order's fills in the unit an amend's amount is in. A row may show
-/// `filled` in base, so it is read only where the venue sent no native leaves.
+/// TS: sameNativeAmount.
+fn same_native_amount(a: f64, b: f64) -> bool {
+    a.is_finite()
+        && b.is_finite()
+        && (a - b).abs() <= f64::EPSILON * math_max(1.0, math_max(a.abs(), b.abs())) * 8.0
+}
+
+/// TS: orderNativeFilled. An order's fills in the unit an amend's amount is in. Beside native leaves
+/// `filled` is native only where the two add up to `amount`; else it is coins, and unknown (TEAL-1161).
 fn filled_native_of(view: &StoreView<'_>, order: &Order) -> Option<f64> {
     let known = order
         .extra
         .as_ref()
         .and_then(|extra| extra.filled_in_placement_units);
-    let filled = match (known, (view.remaining_native)(order)) {
-        (Some(filled), _) => filled,
-        (None, _) if order.filled == 0.0 => 0.0,
-        (None, None) => order.filled,
-        (None, Some(remaining)) => order.amount - remaining,
-    };
-    (filled.is_finite() && filled >= 0.0).then_some(filled)
+    let filled = known.unwrap_or(order.filled);
+    if !filled.is_finite() || filled < 0.0 {
+        return None;
+    }
+    match (view.remaining_native)(order) {
+        Some(remaining) if known.is_none() && filled != 0.0 => {
+            same_native_amount(filled + remaining, order.amount).then_some(filled)
+        }
+        _ => Some(filled),
+    }
 }
 
 /// TS: placementAmountOf. The amend amount that leaves `native_size` working: on every venue the

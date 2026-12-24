@@ -353,9 +353,9 @@ its amend sends. On every venue that amount is the order's new native total, fil
 native fills are added to the size wanted. It is never scaled by the row's `remaining`, which is
 base on contract-sized venues: that sent Coinbase a base amount where it reads contracts (TEAL-866).
 
-Fills come from the venue's native count (`filled_in_placement_units`), else from `amount` less the
-native leaves, else from `filled` on a row with no native fields. A stop whose fills cannot be read
-refuses the resize. The web's `placementAmountOf` follows the same rule.
+Fills come from the venue's native count (`filled_in_placement_units`), else from `filled`. Beside
+native leaves, `filled` counts only where the two add up to `amount`: otherwise the row is in coins,
+and its fills are unknown (TEAL-1161). A stop whose fills cannot be read refuses the resize. The web's `placementAmountOf` follows the same rule.
 
 `every_sized_venue_resizes_by_native_total` runs every venue with sized auto stops through a pass,
 each with rows in the form its engine writes; a new sized venue must be added to its table.

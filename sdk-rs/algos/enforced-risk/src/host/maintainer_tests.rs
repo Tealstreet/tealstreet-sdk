@@ -1976,6 +1976,15 @@ fn converts_a_placement_amount() {
     };
     let ten = |_: &Order| Some(10.0);
     assert_eq!(amount(&inverse, &ten, 2.0), Some(5.0));
+    // 12 contracts of 10 coins, 11 filled, no native fills: amount less leaves would mix the two (TEAL-1161)
+    let coins = Order {
+        amount: 120.0,
+        filled: 110.0,
+        remaining: 10.0,
+        ..inverse
+    };
+    let one = |_: &Order| Some(1.0);
+    assert_eq!(amount(&coins, &one, 2.0), None);
 }
 
 // TEAL-866: KuCoin Futures rows keep base amounts, but its replacement takes total contracts
