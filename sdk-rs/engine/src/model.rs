@@ -879,7 +879,10 @@ impl PlaceOrderOpts {
         entries: TriggerEntries,
     ) -> Option<String> {
         let venue = venue.unwrap_or("this exchange");
-        if matches!(self.kind, OrderType::Limit | OrderType::Market) {
+        if matches!(
+            self.kind,
+            OrderType::Limit | OrderType::Market | OrderType::Conditional
+        ) {
             return self.settle_trigger_entry(venue, entries);
         }
         self.stop_limit_price()?;
@@ -898,12 +901,16 @@ impl PlaceOrderOpts {
     }
 
     /// A limit or market order with a non-zero `triggerPrice` waits for the trigger, then goes
-    /// out at its limit price or at market: the order type `Conditional` already names.
+    /// out at its limit price or at market: the order type `Conditional` already names. One typed
+    /// `Conditional` is left to its adapter, unless that would drop its reduce-only flag.
     fn settle_trigger_entry(&mut self, venue: &str, entries: TriggerEntries) -> Option<String> {
         self.trigger_price.filter(|trigger| *trigger != 0.0)?;
         let market = self.kind == OrderType::Market;
+        let typed = self.kind == OrderType::Conditional;
         let (reduce_only, time_in_force) = match entries {
             TriggerEntries::AsTyped => return None,
+            // An adapter without opening triggers refuses the type itself.
+            TriggerEntries::Unsupported if typed => return None,
             TriggerEntries::Unsupported => {
                 let kind = if market { "Market" } else { "Limit" };
                 return Some(format!(
@@ -915,9 +922,18 @@ impl PlaceOrderOpts {
                 time_in_force,
             } => (reduce_only, time_in_force),
         };
-        if self.close == Some(true) || (self.reduce_only == Some(true) && !reduce_only) {
+        let closing = self.close == Some(true);
+        if (closing || self.reduce_only == Some(true)) && !reduce_only {
             return Some(format!(
-                "A reduce-only order can't wait for a trigger price on {venue}. Use a stop-loss or take-profit instead."
+                "{venue} can't hold a reduce-only order with a trigger price. Use a stop-loss or take-profit instead."
+            ));
+        }
+        if typed {
+            return None;
+        }
+        if closing {
+            return Some(format!(
+                "A closing order can't wait for a trigger price on {venue}. Use a stop-loss or take-profit instead."
             ));
         }
         if !market && !time_in_force && self.leaves_good_till_cancelled() {
@@ -1186,7 +1202,19 @@ mod tests {
         assert!(refusal.unwrap().contains("reduce-only"));
         let close = r#","price":90,"triggerPrice":110,"close":true"#;
         let (_, refusal) = settle("limit", close, conditional(true, true));
-        assert!(refusal.unwrap().contains("reduce-only"));
+        assert!(refusal.unwrap().contains("closing order"));
+
+        // A typed conditional is the adapter's own, except for a reduce-only flag it would drop.
+        for fields in [reduce, close] {
+            let (_, refusal) = settle("conditional", fields, conditional(false, false));
+            assert!(refusal.unwrap().contains("reduce-only"));
+            for entries in [conditional(true, false), TriggerEntries::Unsupported] {
+                let kept = settle("conditional", fields, entries);
+                assert_eq!(kept, (parse("conditional", fields), None));
+            }
+        }
+        let opening = settle("conditional", two, conditional(false, false));
+        assert_eq!(opening, (parse("conditional", two), None));
 
         let post = r#","price":90,"triggerPrice":110,"timeInForce":"PostOnly""#;
         let (order, refusal) = settle("limit", post, conditional(false, true));

@@ -227,7 +227,9 @@ the order straight on the book. `Venue::trigger_entries` says what a venue does 
 | Every other venue                         | refused `NotSent`                                                            |
 
 `close` with a trigger is refused everywhere the order would become a `conditional`. A flag the
-venue's trigger order cannot carry is refused, never dropped.
+venue's trigger order cannot carry is refused, never dropped. A typed `conditional` with
+`reduceOnly` is refused by the same rule where the table says so: OKX used to drop the flag,
+and the order could open a position.
 
 ## Journal-only Unknown telemetry
 

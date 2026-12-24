@@ -123,12 +123,18 @@ fn an_entry_with_a_trigger_waits_for_it() {
 /// OKX trigger orders take neither flag, so the order would open or rest differently than asked.
 #[test]
 fn an_entry_with_a_trigger_okx_cannot_hold_is_refused_unsent() {
-    for (field, value, says) in [
-        ("reduceOnly", json!(true), "reduce-only"),
-        ("timeInForce", json!("PostOnly"), "good till cancelled"),
-        ("stopLoss", json!(38000), "stop entry"),
+    for (kind, field, value, says) in [
+        ("limit", "reduceOnly", json!(true), "reduce-only"),
+        ("conditional", "reduceOnly", json!(true), "reduce-only"),
+        (
+            "limit",
+            "timeInForce",
+            json!("PostOnly"),
+            "good till cancelled",
+        ),
+        ("limit", "stopLoss", json!(38000), "stop entry"),
     ] {
-        let mut order = json!({"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.1,"price":39000,"triggerPrice":41000});
+        let mut order = json!({"symbol":"BTCUSDT","type":kind,"side":"buy","amount":0.1,"price":39000,"triggerPrice":41000});
         order[field] = value;
         let mut e = trading_engine();
         let out = place(&mut e, &order);
