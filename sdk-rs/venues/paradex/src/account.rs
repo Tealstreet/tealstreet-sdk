@@ -169,10 +169,14 @@ pub(crate) enum TriggerRead {
     Applied,
     /// The row as it stood before the edit, at the same venue version.
     Unchanged,
+    /// `Unchanged`, after the stream had shown the edit: one of the two is behind.
+    Contradicted,
     Ended,
 }
 struct AmendFence {
     target: AmendTarget,
+    /// The order's venue version when the edit began.
+    before: f64,
     floor: f64,
     pending: bool,
     sent: bool,
@@ -369,6 +373,7 @@ impl Account {
             id.into(),
             AmendFence {
                 target,
+                before: floor,
                 floor,
                 pending: true,
                 sent: false,
@@ -391,8 +396,13 @@ impl Account {
     pub(crate) fn trigger_read(&self, row: &NativeOrder) -> Option<TriggerRead> {
         let fence = self.amend_fences.get(&row.id)?;
         let version = OrderVersion::new(row).ok()?;
-        if !fence.target.same_identity(row) || self.stale_order(&row.id, version) {
+        if !fence.target.same_identity(row) {
             return None;
+        }
+        if self.stale_order(&row.id, version) {
+            let streamed = (self.native.get(&row.id)).is_some_and(|row| fence.target.matches(row));
+            return (streamed && row.status == "UNTRIGGERED" && version.updated == fence.before)
+                .then_some(TriggerRead::Contradicted);
         }
         if row.status != "UNTRIGGERED" {
             return Some(TriggerRead::Ended);
@@ -404,6 +414,17 @@ impl Account {
             .get(&row.id)
             .is_some_and(|known| known.updated == version.updated)
             .then_some(TriggerRead::Unchanged)
+    }
+    /// Takes a settled read-back of an edit Paradex dropped as the order's own version, so
+    /// neither the edit nor a row it replaces holds back what the stream shows next.
+    pub(crate) fn apply_dropped_edit(&mut self, cx: &mut Cx<'_, Pending>, row: NativeOrder) {
+        let Ok(version) = OrderVersion::new(&row) else {
+            return;
+        };
+        self.amend_fences.remove(&row.id);
+        self.native.remove(&row.id);
+        self.remember_order(&row.id, version);
+        self.apply_order(cx, row);
     }
     pub(crate) fn finish_amend(&mut self, id: &str, now: f64, rejected: bool) {
         let Some(mut fence) = self.amend_fences.remove(id) else {

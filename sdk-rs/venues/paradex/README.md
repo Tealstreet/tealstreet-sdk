@@ -63,7 +63,15 @@ elsewhere) are cancelled and placed anew, a stop loss as `STOP_LOSS_MARKET`. An 
 proof: Paradex answers 200 with the new trigger even when it then drops the edit, for a
 trigger past the market or a size above the position, and it reports no reason. The order
 is therefore re-read, up to three times. A row still at its old version is a refusal with
-the old stop open, and anything unproven is Unknown and never resent. Checked live 2026-12-24.
+the old stop open, and anything unproven is Unknown and never resent. That refusal is a
+read-back verdict, not an answer from Paradex.
+
+Checked live 2026-12-24: for a dropped edit `orders.ALL` sends the old row again within about
+30 ms, and that row and every read keep the old `last_updated_at`. The dropped trigger never
+showed on the stream. An applied edit sends one row with the new trigger and a newer
+`last_updated_at`. If the stream did show the edit but the reads keep the old version, the
+outcome is Unknown and the row goes back to what the reads show.
+
 Paradex accepts a stop or take profit whose trigger is already past the market, then closes
 it with `INVALID_TPSL_TRIGGER_PRICE`; that is reported as an `order.rejected` notice.
 `STOP_MARKET` would instead rest and trigger from the other side.
