@@ -52,6 +52,11 @@ where they are parsed. Conflicting side selectors such as
 conflicting modifiers and numeric operands with trailing text are refused. `po` requires `at PRICE` or `best`; it cannot be
 applied to a market order.
 
+On OKX an attached stop or target on the wrong side of the price is refused and
+nothing is sent. If an entry goes in but its stop or target is refused on any
+exchange that places them separately, the error says what is open without a stop
+and names the order ID. Do not send the order again: add the stop with `stop`.
+
 Use `stop PRICE` for an attached stop loss and `tp PRICE` for an attached
 take-profit on `buy`/`sell` (market, limit, or `best`). Relative prices use the
 current ticker, just like `at`. `sl=PRICE` and `tp=PRICE` are not supported:

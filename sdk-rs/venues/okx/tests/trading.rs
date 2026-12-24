@@ -405,6 +405,33 @@ fn split_brackets_batch_all_entries_and_stop_after_the_first_child_failure() {
 }
 
 #[test]
+fn an_attached_leg_on_the_wrong_side_refuses_the_whole_command_unsent() {
+    use safe_cex_engine::Outcome;
+    for legs in [
+        r#""side":"buy","takeProfit":39000"#,
+        r#""side":"sell","takeProfit":41000"#,
+        r#""side":"buy","stopLoss":41000,"slTriggerType":"last_price""#,
+        r#""side":"sell","stopLoss":39000,"slTriggerType":"last_price""#,
+    ] {
+        let mut e = trading_engine();
+        let plain = order(r#"{"symbol":"BTCUSDT","type":"market","side":"buy","amount":1}"#);
+        let bracket = order(&format!(
+            r#"{{"symbol":"BTCUSDT","type":"market","amount":1,{legs}}}"#
+        ));
+        let out = place(&mut e, vec![plain, bracket]);
+        assert!(!out.iter().any(|a| matches!(a, Action::Http(_))), "{legs}");
+        assert!(
+            out.iter().any(
+                |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 1, error })
+                    if error.legacy_text().contains("must be")
+                        && error.outcome == Some(Outcome::NotSent))
+            ),
+            "{legs}: {out:?}"
+        );
+    }
+}
+
+#[test]
 fn plain_orders_still_share_a_native_batch() {
     let mut e = trading_engine();
     let out = place(

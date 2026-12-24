@@ -1,7 +1,7 @@
 //! A stop or take-profit edit that cannot stand is refused before anything is
 //! canceled. Most venues amend these by cancel-then-place, so a replacement the
 //! venue refuses would leave the position without its protection.
-use crate::model::{OrderSide, OrderStatus, OrderType, StopTriggerType};
+use crate::model::{OrderSide, OrderStatus, OrderType, PlaceOrderOpts, StopTriggerType};
 use crate::store::Store;
 
 /// A ticker older than this does not count as the price the venue will check.
@@ -59,6 +59,81 @@ pub fn fresh_reference(
     (price.is_finite() && price > 0.0 && now - seen <= FRESH_TICKER_MS).then_some(price)
 }
 
+/// A sell closes a long: its stop fires at or below the price, its take profit at or above.
+fn fires(side: OrderSide, kind: OrderType, trigger: f64, reference: f64) -> bool {
+    match (side, kind) {
+        (OrderSide::Sell, OrderType::StopLoss) | (OrderSide::Buy, OrderType::TakeProfit) => {
+            trigger >= reference
+        }
+        _ => trigger <= reference,
+    }
+}
+
+/// Why an entry must not be sent with its attached stop-loss or take-profit: the leg would
+/// fire at once (TEAL-1173). For a venue that places the legs after the entry, where a
+/// refused leg leaves the position without it. `stop` and `profit` are the venue's default
+/// trigger references. A leg must hold at the price now, where the venue judges it, and at a
+/// resting limit entry's own price. Without a fresh price a market entry is not judged.
+pub fn attached_leg_refusal(
+    store: &Store,
+    order: &PlaceOrderOpts,
+    (stop, profit): (StopTriggerType, StopTriggerType),
+    now: f64,
+) -> Option<String> {
+    let limit = order
+        .price
+        .filter(|price| order.kind == OrderType::Limit && *price > 0.0);
+    [
+        (
+            "stop loss",
+            OrderType::StopLoss,
+            order.stop_loss,
+            order.sl_trigger_type.unwrap_or(stop),
+        ),
+        (
+            "take profit",
+            OrderType::TakeProfit,
+            order.take_profit,
+            order.tp_trigger_type.unwrap_or(profit),
+        ),
+    ]
+    .into_iter()
+    .find_map(|(name, kind, trigger, source)| {
+        let trigger = trigger.filter(|trigger| *trigger != 0.0)?;
+        let market = fresh_reference(store, &order.symbol, source, now);
+        let resting = limit.filter(|limit| {
+            market.is_none_or(|market| match order.side {
+                OrderSide::Buy => *limit <= market,
+                OrderSide::Sell => *limit >= market,
+            })
+        });
+        let fired = |reference: &f64| fires(order.side.opposite(), kind, trigger, *reference);
+        let (label, reference) = market
+            .filter(fired)
+            .map(|market| (source_label(source), market))
+            .or(resting.filter(fired).map(|limit| ("entry", limit)))?;
+        Some({
+            let (relation, side) = match (order.side, kind) {
+                (OrderSide::Buy, OrderType::StopLoss) => ("below", "buy"),
+                (OrderSide::Buy, _) => ("above", "buy"),
+                (OrderSide::Sell, OrderType::StopLoss) => ("above", "sell"),
+                (OrderSide::Sell, _) => ("below", "sell"),
+            };
+            format!(
+                "The {name} at {trigger} must be {relation} the {label} price {reference} for a {side} order"
+            )
+        })
+    })
+}
+
+fn source_label(source: StopTriggerType) -> &'static str {
+    match source {
+        StopTriggerType::MarkPrice => "mark",
+        StopTriggerType::LastPrice => "last",
+        StopTriggerType::IndexPrice => "index",
+    }
+}
+
 /// Why an amend of order `id` to `price` must not be sent, if it must not.
 /// Where the venue judges the trigger itself (`Venue::judges_protective_amend`),
 /// only the implausible-price guard applies here.
@@ -104,16 +179,9 @@ pub fn refusal(
         Some(IndexPrice) => &[("index", IndexPrice)],
         None => &[("mark", MarkPrice), ("last", LastPrice)],
     };
-    // A sell closes a long: its stop fires at or below the price, its take profit at or above.
-    let fires = |reference: f64| match (order.side, order.kind) {
-        (OrderSide::Sell, OrderType::StopLoss) | (OrderSide::Buy, OrderType::TakeProfit) => {
-            trigger >= reference
-        }
-        _ => trigger <= reference,
-    };
     references.iter().find_map(|(label, reference)| {
         let reference = fresh(*reference)?;
-        fires(reference).then(|| {
+        fires(order.side, order.kind, trigger, reference).then(|| {
             format!("A {name} at {trigger} would trigger at once against the {label} price {reference}; {unchanged}")
         })
     })
@@ -362,5 +430,82 @@ mod tests {
         let store = fixture(OrderType::StopLoss, OrderSide::Sell, None);
         assert!(refusal(&store, "o", None, 1_000.0, |_, _| false).is_none());
         assert!(refusal(&store, "missing", Some(100.0), 1_000.0, |_, _| false).is_none());
+    }
+
+    #[test]
+    fn an_attached_leg_that_would_fire_at_once_is_refused_before_its_entry() {
+        use StopTriggerType::{LastPrice, MarkPrice};
+        // Mark 100, last 101, seen at 1000 ms.
+        let store = fixture(OrderType::StopLoss, OrderSide::Sell, None);
+        let judge = |row: &str, now| {
+            let order: PlaceOrderOpts =
+                serde_json::from_str(&format!(r#"{{"symbol":"X","amount":1,{row}}}"#)).unwrap();
+            attached_leg_refusal(&store, &order, (MarkPrice, LastPrice), now)
+        };
+        for (row, refused) in [
+            (r#""type":"market","side":"buy","stopLoss":100"#, true),
+            (r#""type":"market","side":"buy","stopLoss":99"#, false),
+            (r#""type":"market","side":"buy","takeProfit":101"#, true),
+            (r#""type":"market","side":"buy","takeProfit":102"#, false),
+            (r#""type":"market","side":"sell","stopLoss":100"#, true),
+            (r#""type":"market","side":"sell","stopLoss":101"#, false),
+            (r#""type":"market","side":"sell","takeProfit":101"#, true),
+            (r#""type":"market","side":"sell","takeProfit":100"#, false),
+            // The order's own trigger source wins over the venue's default.
+            (
+                r#""type":"market","side":"buy","stopLoss":100,"slTriggerType":"last_price""#,
+                false,
+            ),
+            // A resting limit is judged at its own price and the market, one that fills at once
+            // only at the market.
+            (
+                r#""type":"limit","side":"buy","price":90,"stopLoss":95"#,
+                true,
+            ),
+            (
+                r#""type":"limit","side":"buy","price":90,"stopLoss":89"#,
+                false,
+            ),
+            (
+                r#""type":"limit","side":"buy","price":90,"takeProfit":95"#,
+                true,
+            ),
+            (
+                r#""type":"limit","side":"buy","price":90,"takeProfit":102"#,
+                false,
+            ),
+            (
+                r#""type":"limit","side":"buy","price":110,"takeProfit":105"#,
+                false,
+            ),
+            (
+                r#""type":"limit","side":"sell","price":110,"stopLoss":105"#,
+                true,
+            ),
+            (
+                r#""type":"limit","side":"sell","price":110,"stopLoss":111"#,
+                false,
+            ),
+            (
+                r#""type":"market","side":"buy","stopLoss":0,"takeProfit":0"#,
+                false,
+            ),
+        ] {
+            assert_eq!(judge(row, 1_000.0).is_some(), refused, "{row}");
+        }
+        assert_eq!(
+            judge(r#""type":"market","side":"buy","stopLoss":100"#, 1_000.0).unwrap(),
+            "The stop loss at 100 must be below the mark price 100 for a buy order"
+        );
+        // A stale price refuses nothing; a limit entry still has its own price.
+        let later = 1_000.0 + FRESH_TICKER_MS + 1.0;
+        assert!(judge(r#""type":"market","side":"buy","stopLoss":100"#, later).is_none());
+        assert!(
+            judge(
+                r#""type":"limit","side":"buy","price":90,"stopLoss":95"#,
+                later
+            )
+            .is_some()
+        );
     }
 }

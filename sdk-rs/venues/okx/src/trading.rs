@@ -1241,6 +1241,15 @@ impl Okx {
                 .store
                 .market(&o.symbol)
                 .ok_or_else(|| format!("Market {} not found on OKX", o.symbol))?;
+            // The legs go out after the entry, so OKX would refuse one with the position open.
+            if let Some(reason) = safe_cex_engine::protective_amend::attached_leg_refusal(
+                cx.store,
+                o,
+                (SL_TRIGGER, TP_TRIGGER),
+                cx.now,
+            ) {
+                return Err(reason);
+            }
             if let Some(id) = &o.client_order_id {
                 // A caller ID shaped as a bracket link would cascade to foreign legs.
                 if id.is_empty()
@@ -1680,13 +1689,13 @@ impl Okx {
                 if o.kind == OrderType::StopLoss {
                     p.sl_trigger_px = Some(price);
                     p.sl_ord_px = Some("-1");
-                    p.sl_trigger_px_type = Some(trigger_name(
-                        o.sl_trigger_type.or(Some(StopTriggerType::MarkPrice)),
-                    ));
+                    p.sl_trigger_px_type =
+                        Some(trigger_name(o.sl_trigger_type.or(Some(SL_TRIGGER))));
                 } else {
                     p.tp_trigger_px = Some(price);
                     p.tp_ord_px = Some("-1");
-                    p.tp_trigger_px_type = Some(trigger_name(o.tp_trigger_type));
+                    p.tp_trigger_px_type =
+                        Some(trigger_name(o.tp_trigger_type.or(Some(TP_TRIGGER))));
                 }
             }
             OrderType::TrailingStopLoss => {
@@ -4592,6 +4601,10 @@ fn native_id(id: &str) -> &str {
         .or_else(|| id.strip_suffix("_tsl"))
         .unwrap_or(id)
 }
+/// What an unnamed stop or take profit triggers on.
+const SL_TRIGGER: StopTriggerType = StopTriggerType::MarkPrice;
+const TP_TRIGGER: StopTriggerType = StopTriggerType::LastPrice;
+
 fn trigger_name(value: Option<StopTriggerType>) -> &'static str {
     match value {
         Some(StopTriggerType::MarkPrice) => "mark",

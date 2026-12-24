@@ -160,6 +160,18 @@ the TS reference does. Any algo entry (`conditional`, `stop_market`,
 be placed without it; the whole command now refuses before any write with the
 engine's shared `stop_entry_legs_refusal` copy. A zero leg still means "none".
 
+## Attached legs on the wrong side (TEAL-1173)
+
+An entry's stop-loss and take-profit go out after the entry, and OKX judges them at the
+price then. A leg past its reference is refused (51304, 51279, …) with the entry already
+filled or resting. `plan_place` refuses the whole command before any write, through the
+engine's shared `protective_amend::attached_leg_refusal`: against the leg's own trigger
+source (mark for a stop, last for a target, unless the order names one) and against a
+resting limit's price. So a target between a resting entry and the market is refused too;
+OKX does not take it (live, 51279). Only a price seen within 5 s refuses a market entry.
+A leg that fails for any other reason is `notSent` or `unknown` under its `role`, with the
+entry's ID kept.
+
 ## Entire-position TP/SL (AGT-68, AGT-98)
 
 OKX keeps one entire-position (`closeFraction=1`) TP/SL algo per position and
