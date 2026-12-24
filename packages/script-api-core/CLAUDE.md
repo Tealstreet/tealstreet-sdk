@@ -1192,7 +1192,7 @@ were bounded by the independent venue walk before refreshing the digests.
       trigger) is `restsUnfilled` and judged from its first fill: a frame that beats that fill counts twice until
       a read. An early journal every send left on the leg rests in is dropped; beside an add still in flight it
       stays for the add, and the resting send keeps its own start (`firstFillAt`). The ledger applies this, not
-      the hosts.
+      the hosts, but only to a journal opened with `openFillJournal`: one a host builds by hand gets no resting rule.
     - **Accepted edge, only for an order that fills at once** (same ruling). An unreserved order's frame that beats
       its own fill (against the premise below) and matches our heard fill makes the count LOW by our fill, until
       our own frame or the other order's fill. A host must not move a resting stop farther meanwhile: web
