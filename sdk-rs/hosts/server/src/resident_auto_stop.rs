@@ -2168,7 +2168,7 @@ impl Resident {
         match &action {
             Action::Pause { delay_ms } => {
                 let pause = Duration::from_millis(*delay_ms as u64);
-                let _ = self.await_answer(tokio::time::sleep(pause)).await;
+                let _ = self.await_answer(state, tokio::time::sleep(pause)).await;
                 self.after_write();
                 return SendResult::Done { ids: Vec::new() };
             }
