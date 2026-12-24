@@ -117,6 +117,14 @@ fn seed(e: &mut Engine<PhemexPerpetuals>, actions: &[Action]) {
         &envelope("USDC", 200., 19., ETH),
     );
 }
+fn listed<'a>(
+    e: &'a Engine<PhemexPerpetuals>,
+    currency: &str,
+) -> Option<&'a safe_cex_engine::model::Balance> {
+    let rows = e.store().currency_balances().unwrap_or_default();
+    let row = rows.iter().find(|row| row.currency == currency)?;
+    Some(&row.balance)
+}
 fn authenticate(e: &mut Engine<PhemexPerpetuals>, socket: SocketId) {
     e.handle(NOW, Event::WsOpened { socket });
     e.handle(
@@ -176,7 +184,7 @@ fn rest_and_ws_balance_conventions_match_across_currencies_and_pnl_signs() {
             &envelope("USDT", 1000., 69., &btc),
         );
         assert_eq!(
-            e.store().balance(),
+            listed(&e, "USDT").unwrap(),
             &Balance {
                 total: 1000. - btc_pnl,
                 free: 931.,
@@ -359,7 +367,8 @@ fn streamed_partial_success_never_publishes_before_valid_envelope() {
         200,
         &envelope("USDC", 200., 19., ETH),
     );
-    assert_eq!(e.store().balance().total, 100.);
+    assert_eq!(listed(&e, "USDC").unwrap().total, 100.);
+    assert_eq!(listed(&e, "USDT"), None);
     assert_eq!(e.store().positions()[0].symbol, "ETHUSDC");
 }
 #[test]
@@ -373,7 +382,7 @@ fn missing_positions_is_failure_but_a_bad_row_keeps_the_slice_balance() {
         r#"{"code":0,"data":{"account":{"currency":"USDT","accountBalanceRv":"1000","totalUsedBalanceRv":"0"}}}"#,
     );
     assert!(!e.store().loaded().positions);
-    assert_eq!(e.store().balance().total, 0.);
+    assert_eq!(e.store().currency_balances(), None);
     // A NaN row skips only that symbol; the USDC balance still updates.
     response(
         &mut e,
@@ -383,7 +392,7 @@ fn missing_positions_is_failure_but_a_bad_row_keeps_the_slice_balance() {
         &envelope("USDC", 200., 19., &ETH.replace("\"1\"", "\"NaN\"")),
     );
     assert!(e.store().position("ETHUSDC").is_none());
-    assert_eq!(e.store().balance().used, 19.);
+    assert_eq!(listed(&e, "USDC").unwrap().used, 19.);
 }
 #[test]
 fn bad_position_row_keeps_the_stored_position_and_still_refreshes_the_balance() {
@@ -532,7 +541,8 @@ fn deadline_revokes_late_generation_and_starts_fresh_reads() {
         200,
         &envelope("USDC", 999., 0., ETH),
     );
-    assert_eq!(e.store().balance().total, 990.);
+    assert_eq!(listed(&e, "USDT").unwrap().total, 990.);
+    assert_eq!(listed(&e, "USDC"), None);
     let a: Vec<_> = e.drain_actions().collect();
     e.handle(
         NOW + 22000.,
@@ -2779,4 +2789,159 @@ fn rejected_first_stream_position_fences_both_older_rest_slices() {
         );
     }
     assert!(!e.store().positions_complete());
+}
+
+/// TEAL-1133: a currency not read yet is no zero balance.
+#[test]
+fn a_slow_currency_leaves_the_balance_unloaded_and_unlisted() {
+    use safe_cex_engine::model::Balance;
+    for (first, last) in [("USDT", "USDC"), ("USDC", "USDT")] {
+        let (mut e, a, _) = started();
+        let answer = |e: &mut Engine<PhemexPerpetuals>, currency: &str| {
+            let body = if currency == "USDT" {
+                envelope("USDT", 1000., 69., BTC)
+            } else {
+                envelope("USDC", 200., 19., ETH)
+            };
+            let query = format!("currency={currency}");
+            response(e, NOW, request(&a, &query).id, 200, &body);
+        };
+        answer(&mut e, first);
+        let listed = e.store().currency_balances().unwrap();
+        assert_eq!(listed.len(), 1, "{last} is not read yet: {listed:?}");
+        assert_eq!(listed[0].currency, first);
+        assert!(listed[0].balance.total > 0.);
+        assert!(!e.store().loaded().balance, "{last} is not read yet");
+        assert_eq!(e.store().balance(), &Balance::default());
+
+        answer(&mut e, last);
+        assert!(e.store().loaded().balance);
+        assert_eq!(e.store().currency_balances().unwrap().len(), 2);
+        assert_eq!(e.store().balance().total, 1090.);
+    }
+}
+
+/// The next cycle's reads, whenever its backoff lets it start, that time, and what was logged.
+fn next_cycle(
+    e: &mut Engine<PhemexPerpetuals>,
+    mut actions: Vec<Action>,
+) -> (f64, Vec<Action>, Vec<String>) {
+    let mut timers: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((*at_ms, *timer)),
+            _ => None,
+        })
+        .collect();
+    timers.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut logs = Vec::new();
+    for (at, timer) in timers {
+        logs.extend(actions.iter().filter_map(|a| match a {
+            Action::Notice(Notice::Event(event)) => Some(event.message.clone()),
+            _ => None,
+        }));
+        e.handle(at, Event::TimerFired { timer });
+        actions = e.drain_actions().collect();
+        if requests(&actions)
+            .iter()
+            .any(|r| r.url.contains("accountPositions"))
+        {
+            logs.extend(actions.iter().filter_map(|a| match a {
+                Action::Notice(Notice::Event(event)) => Some(event.message.clone()),
+                _ => None,
+            }));
+            return (at, actions, logs);
+        }
+    }
+    panic!("no further account read");
+}
+
+/// The failed currency is named each time, asked again, and named by the startup watch
+/// too; the currency that was read stays listed. Its first answer loads the balance.
+#[test]
+fn a_failed_currency_is_reported_and_retried_until_it_is_read() {
+    let (mut e, mut a, _) = started();
+    e.set_account_startup(true); // As every host does for an account.
+    let mut now = NOW;
+    let mut failures = 0;
+    let mut watched = false;
+    while !watched {
+        assert!(now < NOW + 120_000., "the wait was never reported");
+        let usdt = request(&a, "currency=USDT").id;
+        response(&mut e, now, usdt, 200, &envelope("USDT", 1000., 69., BTC));
+        let usdc = request(&a, "currency=USDC").id;
+        response(&mut e, now, usdc, 503, "unavailable");
+        assert!(!e.store().loaded().balance);
+        assert_eq!(listed(&e, "USDT").unwrap().total, 990.);
+        assert_eq!(listed(&e, "USDC"), None);
+        let drained: Vec<_> = e.drain_actions().collect();
+        let (at, reads, logs) = next_cycle(&mut e, drained);
+        assert!(logs.iter().any(|m| m.contains("Phemex USDC account read")));
+        failures += 1;
+        watched = logs
+            .iter()
+            .any(|m| m.starts_with("Startup incomplete") && m.contains("balance"));
+        (now, a) = (at, reads);
+    }
+    assert!(failures > 1);
+    for (currency, total, used, rows) in [("USDT", 1000., 69., BTC), ("USDC", 200., 19., ETH)] {
+        let id = request(&a, &format!("currency={currency}")).id;
+        response(&mut e, now, id, 200, &envelope(currency, total, used, rows));
+    }
+    assert!(e.store().loaded().balance);
+    assert_eq!(e.store().balance().total, 1090.);
+}
+
+#[test]
+fn private_pushes_load_the_balance_only_with_every_currency() {
+    let (mut e, _, s) = started();
+    authenticate(&mut e, s);
+    // A position push says nothing about any balance.
+    ws(
+        &mut e,
+        s,
+        &format!(r#"{{"type":"incremental","sequence":1,"positions_p":[{BTC}]}}"#),
+    );
+    assert_eq!(e.store().positions().len(), 1);
+    assert!(!e.store().loaded().balance);
+    assert_eq!(e.store().currency_balances(), None);
+    let account = |sequence: u64, currency: &str| {
+        format!(
+            r#"{{"type":"incremental","sequence":{sequence},"timestamp":{},"accounts_p":[{{"currency":"{currency}","accountBalanceRv":"200","totalUsedBalanceRv":"19"}}]}}"#,
+            1_700_000_001_000_000_000 + sequence
+        )
+    };
+    ws(&mut e, s, &account(2, "USDT"));
+    assert!(!e.store().loaded().balance);
+    assert_eq!(listed(&e, "USDT").unwrap().used, 19.);
+    assert_eq!(listed(&e, "USDC"), None);
+    ws(&mut e, s, &account(3, "USDC"));
+    assert!(e.store().loaded().balance);
+    assert_eq!(e.store().balance().used, 38.);
+}
+
+/// A dropped private stream neither stands in for the missing currency nor loses a read one,
+/// and an engine for the next session starts from nothing.
+#[test]
+fn a_reconnect_does_not_load_a_half_read_balance() {
+    let (mut e, a, s) = started();
+    let usdt = request(&a, "currency=USDT").id;
+    response(&mut e, NOW, usdt, 200, &envelope("USDT", 1000., 69., BTC));
+    authenticate(&mut e, s);
+    e.handle(
+        NOW,
+        Event::WsClosed {
+            socket: s,
+            code: 1006,
+        },
+    );
+    assert!(!e.store().loaded().balance);
+    assert_eq!(listed(&e, "USDT").unwrap().total, 990.);
+    let usdc = request(&a, "currency=USDC").id;
+    response(&mut e, NOW, usdc, 200, &envelope("USDC", 200., 19., ETH));
+    assert!(e.store().loaded().balance);
+
+    let (next, _, _) = started();
+    assert!(!next.store().loaded().balance);
+    assert_eq!(next.store().currency_balances(), None);
 }

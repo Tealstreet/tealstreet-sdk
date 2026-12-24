@@ -42,7 +42,8 @@ const SOCKET: Config = Config {
 #[derive(Default)]
 struct Slice {
     positions_clean: bool,
-    balance: Balance,
+    /// `None` until a read or an account push carries this currency.
+    balance: Option<Balance>,
     revision: u64,
     last_timestamp: u64,
 }
@@ -1162,13 +1163,13 @@ impl PhemexPerpetuals {
             }
             // Derived over the committed slice, retained copies included, as WS pushes do.
             let upnl = currency_upnl(cx, currency);
-            self.account.slices[currency].balance = Balance {
+            self.account.slices[currency].balance = Some(Balance {
                 // Account pushes use the same raw field and subtract this currency's UPnL.
                 total: envelope.data.account.total - upnl,
                 used: envelope.data.account.used,
                 free: envelope.data.account.total - envelope.data.account.used,
                 upnl,
-            };
+            });
             self.account.slices[currency].revision += 1;
             self.account_publish_balance(cx);
             let key = currency as u8;
@@ -1205,25 +1206,31 @@ impl PhemexPerpetuals {
         self.account.fresh_positions.failed(cx, key, read, &fresh);
         self.account_finish(cx, request.currency, true);
     }
+    /// Lists each currency once it is read. The account's total, which marks the balance
+    /// loaded, waits for all of them: an unread currency is not a zero balance (TEAL-1133).
     fn account_publish_balance(&self, cx: &mut Cx<'_, Pending>) {
-        let mut balance = Balance::default();
-        for slice in &self.account.slices {
-            balance.total += slice.balance.total;
-            balance.used += slice.balance.used;
-            balance.free += slice.balance.free;
-            balance.upnl += slice.balance.upnl;
-        }
-        balance.upnl = (balance.upnl * 100.).round() / 100.;
-        cx.store.set_balance(balance);
-        // Unread slices publish as zeros, matching TS failing closed per currency.
-        let mut currencies: Vec<CurrencyBalance> = CURRENCIES
-            .iter()
-            .zip(&self.account.slices)
-            .map(|(currency, slice)| CurrencyBalance {
+        let mut total = Balance::default();
+        let mut currencies = Vec::with_capacity(CURRENCIES.len());
+        for (currency, slice) in CURRENCIES.iter().zip(&self.account.slices) {
+            let Some(balance) = &slice.balance else {
+                continue;
+            };
+            total.total += balance.total;
+            total.used += balance.used;
+            total.free += balance.free;
+            total.upnl += balance.upnl;
+            currencies.push(CurrencyBalance {
                 currency: (*currency).to_owned(),
-                balance: slice.balance.clone(),
-            })
-            .collect();
+                balance: balance.clone(),
+            });
+        }
+        if currencies.is_empty() {
+            return;
+        }
+        if currencies.len() == CURRENCIES.len() {
+            total.upnl = (total.upnl * 100.).round() / 100.;
+            cx.store.set_balance(total);
+        }
         currencies.sort_by(|a, b| a.currency.cmp(&b.currency));
         cx.store.set_currency_balances(currencies);
     }
@@ -1851,7 +1858,9 @@ impl PhemexPerpetuals {
                     cx.store.set_positions(keep);
                 }
                 self.account.slices[currency].revision += 1;
-                self.account.slices[currency].balance.upnl = currency_upnl(cx, currency);
+                if let Some(balance) = &mut self.account.slices[currency].balance {
+                    balance.upnl = currency_upnl(cx, currency);
+                }
             }
             self.account_publish_balance(cx);
         }
@@ -1869,12 +1878,12 @@ impl PhemexPerpetuals {
                 }
                 self.account.slices[currency].last_timestamp = message.timestamp;
                 let upnl = currency_upnl(cx, currency);
-                self.account.slices[currency].balance = Balance {
+                self.account.slices[currency].balance = Some(Balance {
                     used: row.used,
                     free: row.total - row.used,
                     total: row.total - upnl,
                     upnl,
-                };
+                });
                 self.account.slices[currency].revision += 1;
             }
             self.account_publish_balance(cx);

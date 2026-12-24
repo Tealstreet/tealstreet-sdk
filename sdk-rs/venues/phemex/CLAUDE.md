@@ -77,3 +77,15 @@ never trusted while a write is unfinished (`trading.settled()`): it may show eit
 and taken as the truth it lost a stop being moved. An unsafe list keeps rows it left out, so
 `loaded.ordersStale` stays set until the next reconnect. Do not reopen the stream to get a clean list:
 a stop being moved waits on that stream for its cancel.
+
+**The balance is loaded only once USDT and USDC have both been read (TEAL-1133).** Each is its own
+`accountPositions` read. A currency is listed in `currency_balances` from its first read or `accounts_p`
+row; until both are, the account total and `loaded.balance` wait, because a USDC position judged on an
+unread balance of 0 gets a stop far too tight. A position push alone reads no balance. A failed read is
+the `Phemex <currency> account read: …` warning, retried with backoff, and the startup watch names the
+missing balance after 60 s. Once read, a currency keeps its last value through failed refreshes and
+reconnects.
+Deliberate difference from the TypeScript reference (`fetchPositionsAndBalance`): it waits for both reads,
+but fills a failed currency it never read with zeros and still marks the balance loaded. Rust does not.
+No replay tape reproduces it, so `harness/accepted-differences.json`, which pins observed tape values,
+has no entry.
