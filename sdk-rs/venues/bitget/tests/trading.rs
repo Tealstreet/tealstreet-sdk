@@ -747,8 +747,8 @@ fn uta_entry_and_strategy_use_v3_shapes_and_actual_execution_side() {
         vec![json!({"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":80})],
     );
     let (_, p) = body(&mut h, "/place-strategy-order");
-    assert_eq!(p["tpslMode"], "partial");
-    assert_eq!(p["qty"], "1");
+    assert_eq!(p["tpslMode"], "full");
+    assert!(p.get("qty").is_none());
     assert_eq!(p["stopLoss"], "80");
 }
 
@@ -790,7 +790,8 @@ fn uta_zero_amend_resolves_full_position_and_failed_replace_rolls_back_once() {
     );
     assert_eq!(h.progress.len(), 1);
     let (request, p) = body(&mut h, "/place-strategy-order");
-    assert_eq!(p["qty"], "1");
+    assert_eq!(p["tpslMode"], "full");
+    assert!(p.get("qty").is_none());
     assert_eq!(h.progress[0].1[0].identity, p["clientOid"]);
     assert_eq!(p["stopLoss"], "85");
     h.reply(

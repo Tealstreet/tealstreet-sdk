@@ -344,7 +344,7 @@ fn failed_protective_replacement_restores_once_and_a_failed_restore_stops() {
         h.reply(cancel.id, 200, r#"{"code":"00000","data":{}}"#);
         let (replace, body) = take_write(&mut h, "/place-strategy-order");
         assert_eq!(body["stopLoss"], "85");
-        assert_eq!(body["qty"], "1");
+        assert_eq!(body["tpslMode"], "full");
         h.reply(replace.id, 200, REJECTED);
         let (restore, body) = take_write(&mut h, "/place-strategy-order");
         assert_eq!(body["stopLoss"], "80");

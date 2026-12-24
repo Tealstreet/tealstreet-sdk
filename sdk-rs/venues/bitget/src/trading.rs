@@ -1820,6 +1820,16 @@ impl BitgetFutures {
                     .orders()
                     .iter()
                     .filter(|o| native.contains(&native_id(o)))
+                    // One leg of a whole-position order is cancelled alone.
+                    .filter(|o| {
+                        o.amount != 0.0
+                            || self
+                                .account
+                                .plans
+                                .get(&o.id)
+                                .is_none_or(|p| p != "uta_tpsl")
+                            || ids.iter().any(|id| *id == o.id || *id == native_id(o))
+                    })
                     .cloned()
                     .collect();
                 orders.extend(lost);
@@ -3351,11 +3361,19 @@ impl BitgetFutures {
                 }
                 original.qty = Some(num::format(order.amount));
             }
-            let mut next = self.strategy_payload_with_trailing(
-                cx,
-                &opts,
-                if price.is_none() { retained } else { None },
-            )?;
+            let mut next = if whole_position(&opts) {
+                let mut next = self.whole_payload(cx, &opts, &[])?;
+                // This order's own legs go out below and end with it.
+                next.copied_from
+                    .take_if(|(from, _)| *from == native_id(&order));
+                next
+            } else {
+                self.strategy_payload_with_trailing(
+                    cx,
+                    &opts,
+                    if price.is_none() { retained } else { None },
+                )?
+            };
             if order.kind != OrderType::TrailingStopLoss {
                 original.tpsl_mode = Some(if order.amount > 0.0 {
                     "partial"
@@ -3363,6 +3381,9 @@ impl BitgetFutures {
                     "full"
                 });
                 original.qty = (order.amount > 0.0).then(|| num::format(order.amount));
+                if order.amount == 0.0 {
+                    original.client_oid = Some(mint_whole(cx)?);
+                }
             }
             if order.kind != OrderType::TrailingStopLoss {
                 for related in &linked {
@@ -5291,9 +5312,7 @@ pub(crate) fn is_whole_tag(client: &str) -> bool {
     client.starts_with(WHOLE_TAG)
 }
 fn mint_whole(cx: &Cx<'_, Pending>) -> Result<String, String> {
-    let mut id = format!("{WHOLE_TAG}{}", mint(cx)?.replace('-', ""));
-    id.truncate(32);
-    Ok(id)
+    Ok(format!("{WHOLE_TAG}{}", mint(cx)?))
 }
 /// Another caller ID (Auto SL's own) keeps the size held now, as it always had.
 fn whole_position(o: &PlaceOrderOpts) -> bool {

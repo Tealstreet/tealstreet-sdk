@@ -128,7 +128,8 @@ no trigger price other than its own price), sent on the venue's own conditional-
 mapped back from its REST and WS rows. `isStandaloneStopClientOrderShape` is the shared TS shape;
 `mintClientOrderId` returns an ID for it there. Brackets and trailing stops still refuse. Only the
 Rust adapters honor this shape; the retained TS references keep their regular-only guard. Bitget
-mints a fixed `ts` + 30 alphanumerics, so Auto SL can always rewrite the prefix in place. OKX and
+mints a fixed `ts` + 30 alphanumerics, so Auto SL can always rewrite the prefix in place; for a
+whole-position stop that mint starts `tsfullpos`, which is how the engine knows one again (TEAL-1189). OKX and
 BloFin mint the same `ts` form for a stop (`ClientOrderIdRule.mint` receives the order) and keep
 their broker-prefixed mints for every other shape; their `tag` / `brokerId` body field still carries
 attribution. OKX and BloFin merge a full-position leg with the opposite full leg into one order,
@@ -137,7 +138,8 @@ engine tells its own IDs by the broker prefix (on OKX, the account's code or the
 is why a stop's mint must not carry it; a caller that sends a broker-prefixed ID is read as the SDK.
 Because NX asks for a mint on every manual stop, the OKX and BloFin TS rules honor only sized stops:
 a whole-position stop gets no caller ID there, so it keeps an engine ID and still merges with the
-other full leg as before. Bitget never merges and honors both. An edit that the venue
+other full leg as before. Bitget unified accounts merge two marked full legs into one order that keeps
+the first one's ID (TEAL-1189); Classic never merges and honors both. An edit that the venue
 performs as cancel and re-place (giving a Bitget UTA full-position stop a size) gives the replacement a generated
 ID, as every cancel+replace does; NX still adopts untagged stops on an Auto SL side.
 

@@ -223,6 +223,28 @@ closes whatever is open when it triggers and holds no size. The close
 reservation (`reduceOrdersLockPositionSize`) therefore never counts it against a
 manual partial close (AGT-70); sized `loss_plan`/`profit_plan` rows keep their size.
 
+### Full stops on unified accounts (TEAL-1189)
+
+A stop or take profit with amount 0 is sent as `tpslMode: full` with no `qty`. Checked live 2026-12-24
+on XRPUSDT in hedge mode, long and short: it follows the position both ways, closes go through while it
+rests, and it ends with the position. One-way mode was not checked.
+
+- **Telling it apart.** Bitget's REST and stream rows leave `tpslMode` out and show the position's
+  current size. So its `clientOid` starts `tsfullpos`, minted by the engine and by `mintClientOrderId`,
+  and a row with that prefix is stored with amount 0. Any other row keeps the size Bitget shows,
+  including a whole-position stop placed in Bitget's own app.
+- **One per side.** Bitget keeps a single whole-position order per side for both legs. Placing another
+  answers success with the first one's `orderId` and `clientOid`, and removes any leg it leaves out. So
+  the other leg is always sent again: from the same command, one accepted in the last 10 s, or its row.
+- **A leg that may be whole-position.** A row Bitget named itself (`clientOid` equal to `orderId`) at the
+  position's size could be either kind. Its price goes along; if the answer names another order, one edit
+  takes the copy off again. With two or more such rows the stop is sent with the size held now.
+- **Cancelling one leg** edits it to `"0"` and resends the other; an empty value is ignored.
+- **Auto SL is unchanged.** Any other caller ID with amount 0 keeps the size held now (`partial`). Auto
+  SL's tag overwrites the mark, so its stop never shares the slot.
+
+TP/SL attached to an entry are separate orders with the entry's size, and a full stop leaves them alone.
+
 Inverse sizing and UTA bills/trailing remain outside the verified scope.
 Phase verification and review results live in `docs/plans/RUST_BITGET.md`.
 
