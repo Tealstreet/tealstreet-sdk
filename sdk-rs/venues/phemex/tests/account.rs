@@ -2073,7 +2073,10 @@ fn an_untriggered_stop_still_has_its_whole_size_to_go() {
         );
         push_orders(&mut e, s, "snapshot", 1, &row);
         let order = e.store().order("one").unwrap();
-        assert_eq!((order.amount, order.filled, order.remaining), (204., 0., 204.));
+        assert_eq!(
+            (order.amount, order.filled, order.remaining),
+            (204., 0., 204.)
+        );
     }
 }
 
