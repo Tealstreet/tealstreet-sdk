@@ -5795,3 +5795,18 @@ local build is therefore no guide to this family's cap.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | derive | 2241681 | 2249728 | 2252800 | 11119 | `4dd4a5f941f3ce07717fef308722f2c6e2208c685243c151b50239c27e3f0f97` |
+
+## 2026-12-24 — clearer reasons when a hosted account cannot connect (#4606)
+
+Commit `7db0ca9f420`, built by CI as merge `9bf3029`, measured by its own CI family artifact (run
+51554900310). GRVT is 7,798 B over its cap and 18,384 B above master `ba8b0e53f00` (2412198 B, run
+51553841589), the same base the merge was built on. The same change moves the other families that carry it
+by -9,530 B (Backpack), +2,079 B (Hyperliquid) and +60 B (Lighter), and leaves OKX, which does not carry it,
+at the same size. The combined package is 19954224 B, 31 B below master. The new text uses integer formatting only and adds no second formatting path. GRVT gained
+58 functions, most of them small, so most of its growth is attributed to different inlining rather than to
+the new text; the builds carry no names, so that was not measured separately. Rule 17 adds the 10,240 B
+reserve and rounds up to a KiB. Other families passed their caps and are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| grvt | 2430582 | 2422784 | 2441216 | 10634 | `5c11ed3850ec81d5f3cc2838f3e27a4e83afe52cb6cddbac659dbc17d0d08aaa` |
