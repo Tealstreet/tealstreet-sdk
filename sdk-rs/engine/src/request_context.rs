@@ -2975,6 +2975,15 @@ impl CommandWrites {
             })
     }
 
+    /// The read made for a retained pending identity proved nothing yet: another
+    /// read may follow it. A mutation stays refused until the identity settles.
+    pub(crate) fn can_reread_pending_identity(&self) -> bool {
+        self.stream
+            .as_ref()
+            .and_then(|stream| stream.reconciling_leg)
+            .is_some_and(|leg| self.can_read_pending_identity(leg))
+    }
+
     pub(crate) fn retain_serial_identity_for_read(&mut self, leg: u64) {
         self.stream
             .as_mut()
