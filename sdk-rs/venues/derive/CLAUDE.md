@@ -22,6 +22,10 @@ releases the request, so tests and tapes compute them from the dispatch clock. T
 allows a single Sign operation per step only under a result-header policy, so the order
 step keeps the default policy and adds its login headers itself.
 
+A reduce-only trigger's label starts with `CLOSING_MARK` (`tsro:`), the only sign on any Derive
+row that it closes (TEAL-1145). Read labels through `read_label`, so callers see their own id. Never
+infer closing from a trigger's side or size.
+
 History walks numbered pages. A page number past `num_pages` returns the last page again,
 so `src/history.rs` stops on `num_pages` and never on an empty page. In a scope where a
 `Cx` escapes, `scripts/check-request-context.py` counts any macro that names a variable

@@ -30,12 +30,17 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        let mut h = Self::priced();
+        h.subaccount();
+        h
+    }
+    /// Markets and prices loaded, the account reads next.
+    fn priced() -> Self {
         let mut h = Self::booted(WALLET);
         h.reply(
             "/public/get_tickers",
             r#"{"result":{"tickers":{"ETH-PERP":{"t":1796221963877,"b":"2999","a":"3001","M":"3000","I":"3000","f":"0.0000125","minp":"2940.004","maxp":"3059.996","stats":{"p":"0.01"}}}}}"#,
         );
-        h.subaccount();
         h
     }
     fn subaccount(&mut self) {
@@ -851,4 +856,120 @@ fn a_replace_reply_is_read_by_its_new_order_id() {
     );
     assert_eq!(h.done(62), Some(r#"["o-9"]"#));
     assert!(h.e.store().order("o-7").is_none());
+}
+
+/// Every field of Derive's documented `Order`, as `private/get_trigger_orders` returns it. None
+/// says reduce-only.
+fn trigger_row(label: &str) -> String {
+    serde_json::json!({
+        "order_id":"s-9","subaccount_id":9,"instrument_name":"ETH-PERP","direction":"sell",
+        "order_type":"market","order_status":"untriggered","time_in_force":"gtc","amount":"0.5",
+        "filled_amount":"0","average_price":"0","limit_price":"2744.01","signed_limit_price":null,
+        "max_fee":"1.84","order_fee":"0","extra_fee":"0","label":label,"mmp":false,
+        "is_transfer":false,"quote_id":null,"replaced_order_id":null,"cancel_reason":"",
+        "nonce":"1796221963877000000","signer":SESSION_KEY,"signature":"0x",
+        "signature_expiry_sec":1_801_405_963u64,"creation_timestamp":1_796_221_963_877u64,
+        "last_update_timestamp":1_796_221_963_877u64,"trigger_type":"stoploss",
+        "trigger_price_type":"mark","trigger_price":"2800","trigger_reject_message":null,
+        "algo_type":null,"algo_duration_sec":null,"algo_num_slices":null,
+        "algo_slices_completed":null
+    })
+    .to_string()
+}
+fn stop(extra: serde_json::Value) -> PlaceOrderOpts {
+    let mut stop = serde_json::json!({
+        "symbol":"ETHUSDC","type":"stop_market","side":"sell","amount":0.5,"triggerPrice":2800
+    });
+    stop.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    opts(stop)
+}
+/// The label `extra` is sent with, and the row as the next process reads it back, holding a long.
+fn sent_then_read(extra: serde_json::Value) -> (serde_json::Value, bool, Option<String>) {
+    let mut h = Harness::new();
+    h.command(Command::PlaceOrders {
+        command: 70,
+        orders: vec![stop(extra)],
+    });
+    let request = h.take("/private/order");
+    let body: serde_json::Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    let row = trigger_row(body["label"].as_str().unwrap_or_default());
+    h.answer(
+        &request,
+        200,
+        &format!(r#"{{"result":{{"order":{row},"trades":[]}}}}"#),
+    );
+    let placed = h.e.store().order("s-9").unwrap().clone();
+    let read = read_afresh(&row);
+    assert_eq!(
+        (placed.reduce_only, &placed.client_order_id),
+        (read.0, &read.1)
+    );
+    (body["label"].clone(), read.0, read.1)
+}
+fn read_afresh(row: &str) -> (bool, Option<String>) {
+    let mut h = Harness::priced();
+    h.reply(
+        "/private/get_trigger_orders",
+        &format!(r#"{{"result":{{"subaccount_id":9,"orders":[{row}]}}}}"#),
+    );
+    h.reply(
+        "/private/get_subaccount",
+        r#"{"result":{"subaccount_id":9,"subaccount_value":"10000","initial_margin":"8000","positions":[{"instrument_name":"ETH-PERP","instrument_type":"perp","amount":"0.5","average_price":"3000","mark_value":"1500","unrealized_pnl":"0","liquidation_price":"0","leverage":"5"}],"open_orders":[]}}"#,
+    );
+    assert_eq!(h.e.store().positions().len(), 1);
+    let order = h.e.store().order("s-9").unwrap();
+    (order.reduce_only, order.client_order_id.clone())
+}
+
+/// TEAL-1145: read as an entry, a long's own stop would block new orders and hide its cover.
+#[test]
+fn a_reduce_only_trigger_reads_back_as_closing_in_any_session() {
+    use serde_json::json;
+    assert_eq!(
+        sent_then_read(json!({"reduceOnly":true})),
+        (json!("tsro:"), true, None)
+    );
+    assert_eq!(
+        sent_then_read(json!({"close":true,"clientOrderId":"caller-9"})),
+        (json!("tsro:caller-9"), true, Some("caller-9".into()))
+    );
+    // 59 bytes still fit beside the mark; past that the id is kept and the mark is not sent.
+    let fits = "x".repeat(59);
+    assert_eq!(
+        sent_then_read(json!({"reduceOnly":true,"clientOrderId":fits})),
+        (json!(format!("tsro:{fits}")), true, Some(fits.clone()))
+    );
+    let full = "x".repeat(64);
+    assert_eq!(
+        sent_then_read(json!({"reduceOnly":true,"clientOrderId":full})),
+        (json!(full), false, Some(full.clone()))
+    );
+}
+
+/// Nothing on such a row proves it closes, even opposite a position of its own size: Derive keeps
+/// it when that position closes, and it then opens one.
+#[test]
+fn a_trigger_not_sent_reduce_only_is_not_called_closing() {
+    use serde_json::json;
+    assert_eq!(sent_then_read(json!({})), (json!(null), false, None));
+    assert_eq!(read_afresh(&trigger_row("")), (false, None));
+    assert_eq!(
+        read_afresh(&trigger_row("other-tool")),
+        (false, Some("other-tool".into()))
+    );
+}
+
+#[test]
+fn a_caller_cannot_forge_the_closing_mark() {
+    let mut h = Harness::new();
+    h.command(Command::PlaceOrders {
+        command: 71,
+        orders: vec![stop(serde_json::json!({"clientOrderId":"tsro:mine"}))],
+    });
+    let error = h.failed(71).unwrap();
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert!(error.message.contains("tsro:"), "{}", error.message);
+    assert!(!h.requests.iter().any(|r| r.url.ends_with("/private/order")));
 }

@@ -1,6 +1,7 @@
 //! Derive writes run one at a time through an engine serial plan. An order reply
 //! carries the venue order id; a reply that is not a definite result is Unknown
 //! and never resent. Spec: docs/plans/DERIVE_RUST_PORT.md "Trading".
+use crate::account::{CLOSING_MARK, read_label};
 use crate::order_sign::{self, OrderParams, Terms};
 use crate::venue::{Derive, Pending};
 use safe_cex_engine::credential_selection::{CredentialRole, Slots};
@@ -339,6 +340,11 @@ impl Derive {
                 if label.is_empty() || label.len() > MAX_LABEL_BYTES {
                     return Err("Derive clientOrderId must be 1 to 64 bytes".into());
                 }
+                if label.starts_with(CLOSING_MARK) {
+                    return Err(format!(
+                        "Derive clientOrderId can’t start with {CLOSING_MARK}: it marks a stop that only closes"
+                    ));
+                }
                 if !labels.insert(label.clone())
                     || cx
                         .store
@@ -349,6 +355,14 @@ impl Derive {
                     return Err(format!("Derive clientOrderId {label} is already in use"));
                 }
             }
+            let own = opts.client_order_id.as_deref().unwrap_or_default();
+            // An id that leaves no room goes unmarked: its row then reads as not known to close.
+            let marks = trigger && reduce_only && CLOSING_MARK.len() + own.len() <= MAX_LABEL_BYTES;
+            let label = if marks {
+                Some(format!("{CLOSING_MARK}{own}"))
+            } else {
+                opts.client_order_id.clone()
+            };
             let index = cx.store.ticker(&opts.symbol).map_or(0., |t| t.index);
             let max_fee = max_fee(identity, limit, index, amount)?;
             steps.push_back(Step {
@@ -367,7 +381,7 @@ impl Derive {
                         limit_price: decimal(limit)?,
                         max_fee,
                         reduce_only: reduce_only.then_some(true),
-                        label: opts.client_order_id.clone(),
+                        label,
                         referral_code: crate::REFERRAL_CODE,
                         trigger_type: trigger.then_some(if opts.kind == OrderType::StopLoss {
                             "stoploss"
@@ -699,14 +713,15 @@ impl Derive {
                         params
                             .label
                             .iter()
-                            .map(|label| OrderIdentityReceipt {
+                            .filter_map(|label| read_label(label).1)
+                            .map(|own_id| OrderIdentityReceipt {
                                 symbol: cx
                                     .store
                                     .market_by_id(&params.instrument_name)
                                     .map(|m| m.symbol.clone())
                                     .unwrap_or_default(),
                                 kind: OrderIdentityKind::ClientOrderId,
-                                identity: label.clone(),
+                                identity: own_id.to_owned(),
                             })
                             .collect(),
                     );

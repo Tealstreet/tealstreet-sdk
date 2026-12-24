@@ -81,6 +81,10 @@ const num = (value: DeriveDecimal) => deriveNumber(value) ?? 0;
 const side = (direction: string) =>
   direction === 'buy' ? OrderSide.Buy : direction === 'sell' ? OrderSide.Sell : undefined;
 
+/** Begins the label of every reduce-only trigger the SDK sends. Derive's order rows never say
+ * reduce-only but return the label, so any session can tell that stop closes (TEAL-1145). */
+export const DERIVE_CLOSING_MARK = 'tsro:';
+
 export const mapDeriveOrder = (row: DeriveWireOrder, market: Market): Order | undefined => {
   const orderSide = side(row.direction);
   if (!orderSide) return undefined;
@@ -113,6 +117,8 @@ export const mapDeriveOrder = (row: DeriveWireOrder, market: Market): Order | un
   }[row.time_in_force];
   const amount = num(row.amount);
   const filled = num(row.filled_amount);
+  const closes = row.label?.startsWith(DERIVE_CLOSING_MARK) === true;
+  const ownId = closes ? row.label!.slice(DERIVE_CLOSING_MARK.length) : row.label;
   return {
     id: row.order_id,
     status,
@@ -123,8 +129,8 @@ export const mapDeriveOrder = (row: DeriveWireOrder, market: Market): Order | un
     amount,
     filled,
     remaining: Math.max(amount - filled, 0),
-    reduceOnly: false,
-    ...(row.label ? { clientOrderId: row.label } : {}),
+    reduceOnly: closes,
+    ...(ownId ? { clientOrderId: ownId } : {}),
     ...(timeInForce ? { timeInForce } : {}),
     lastUpdate: row.last_update_timestamp,
   } as Order;
