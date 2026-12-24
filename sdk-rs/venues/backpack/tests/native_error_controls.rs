@@ -200,11 +200,12 @@ fn definitive_trigger_replacement_refusal_keeps_rejection_wording() -> Result {
     );
     let cancel = requests(&mut engine).pop().ok_or("missing cancel")?;
     assert_eq!(cancel.method, Method::Delete);
+    // Nothing is left to put back, so the refusal itself is the terminal (TEAL-866).
     reply(
         &mut engine,
         &cancel,
         200,
-        r#"{"id":"123","status":"Cancelled","executedQuantity":"1"}"#,
+        r#"{"id":"123","status":"Cancelled","executedQuantity":"5"}"#,
     );
     let replacement = requests(&mut engine).pop().ok_or("missing replacement")?;
     assert_eq!(replacement.method, Method::Post);

@@ -914,6 +914,61 @@ fn a_refused_stop_replacement_puts_the_exact_original_back_once() {
     assert_eq!(order_posts(&h), 0);
 }
 
+/// The 2-lot stop with 0.5 already filled: both the resize and the put-back carry only
+/// what is left. Paradex refused every edit of such a stop until TEAL-866.
+#[test]
+fn a_part_filled_stop_is_replaced_and_put_back_for_what_is_left() {
+    for (total, replaced) in [(None, "1.5"), (Some(1.2), "0.7"), (Some(3.), "2.5")] {
+        let mut h = with_stop_left("1.5");
+        h.command(Command::AmendOrder {
+            command: 13,
+            id: "123".into(),
+            price: Some(91.),
+            amount: total,
+        });
+        let cancel = take_method(&mut h, Method::Delete, "/orders/123");
+        h.respond(cancel, 204, "");
+        let row =
+            canceled_stop_row().replace(r#""remaining_size":"2""#, r#""remaining_size":"1.5""#);
+        confirm_cancel_row(&mut h, &row);
+        let place = h.take("/orders");
+        let payload: Payload = serde_json::from_str(place.body.as_deref().unwrap()).unwrap();
+        assert_eq!(payload.size.as_deref(), Some(replaced), "{total:?}");
+        assert_eq!(payload.trigger_price.as_deref(), Some("91"));
+        h.respond(place, 400, r#"{"error":"VALIDATION","message":"refused"}"#);
+        let restore = h.take("/orders");
+        let payload: Payload = serde_json::from_str(restore.body.as_deref().unwrap()).unwrap();
+        assert_eq!(payload.size.as_deref(), Some("1.5"), "{total:?}");
+        assert_eq!(payload.trigger_price.as_deref(), Some("90"));
+        assert_eq!(payload.flags, Some(vec!["REDUCE_ONLY".to_owned()]));
+        h.respond(
+            restore,
+            201,
+            &serde_json::json!({"id":"124","client_id":payload.client_id}).to_string(),
+        );
+        let error = h.result(13).unwrap_err();
+        assert!(error.contains("put back"), "{error}");
+        assert_eq!(
+            h.failures.last().unwrap().protection,
+            Some(safe_cex_engine::error::Protection::Restored)
+        );
+        assert_eq!(order_posts(&h), 0);
+    }
+}
+
+#[test]
+fn a_part_filled_stop_whose_total_is_already_filled_is_never_cancelled() {
+    let mut h = with_stop_left("1.5");
+    h.command(Command::AmendOrder {
+        command: 13,
+        id: "123".into(),
+        price: None,
+        amount: Some(0.5),
+    });
+    assert!(!h.pending.iter().any(|r| r.method == Method::Delete));
+    assert!(h.result(13).is_err());
+}
+
 #[test]
 fn a_refused_restore_is_visibly_unprotected_and_never_retried() {
     let mut h = with_untriggered_stop();
@@ -2664,6 +2719,9 @@ fn a_reduce_only_refusal_reads_as_the_engine_reason() {
 }
 
 fn with_untriggered_stop() -> Harness {
+    with_stop_left("2")
+}
+fn with_stop_left(left: &str) -> Harness {
     let mut h = private();
     let private = h
         .actions
@@ -2687,7 +2745,7 @@ fn with_untriggered_stop() -> Harness {
         },
     );
     h.collect();
-    h.e.handle(h.now,Event::WsMessage{socket:private,text:r#"{"jsonrpc":"2.0","method":"subscription","params":{"channel":"orders.ALL","data":{"id":"123","market":"BTC-USD-PERP","type":"STOP_LOSS_MARKET","status":"UNTRIGGERED","side":"SELL","size":"2","remaining_size":"2","price":"95","trigger_price":"90","flags":["REDUCE_ONLY"],"instruction":"GTC","created_at":1700000000000}}}"#});
+    h.e.handle(h.now,Event::WsMessage{socket:private,text:&r#"{"jsonrpc":"2.0","method":"subscription","params":{"channel":"orders.ALL","data":{"id":"123","market":"BTC-USD-PERP","type":"STOP_LOSS_MARKET","status":"UNTRIGGERED","side":"SELL","size":"2","remaining_size":"2","price":"95","trigger_price":"90","flags":["REDUCE_ONLY"],"instruction":"GTC","created_at":1700000000000}}}"#.replace(r#""remaining_size":"2""#, &format!(r#""remaining_size":"{left}""#))});
     h.collect();
     h
 }

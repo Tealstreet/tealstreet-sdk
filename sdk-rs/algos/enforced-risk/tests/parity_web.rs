@@ -14,7 +14,7 @@ use parity::wire::{Wire, diff};
 use safe_cex_enforced_risk::host::closed_trade::{SideAsk, SidePosition, TradesView};
 use safe_cex_enforced_risk::host::maintainer::{
     Action, AmountLimits, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult,
-    SidePass, StoreView, opening_on_its_way,
+    SidePass, StoreView, opening_on_its_way, placement_amount_of,
 };
 use safe_cex_enforced_risk::host::messages::{self, RuntimeMessage};
 use safe_cex_enforced_risk::host::opening::{
@@ -45,7 +45,7 @@ const ACCOUNT: &str = "main";
 const SYMBOL: &str = "SYM";
 const T0: f64 = 1_765_800_000_000.0;
 /// Every family the oracle prints; one printed by only one side fails.
-const FAMILIES: [&str; 16] = [
+const FAMILIES: [&str; 17] = [
     "web.ownedRecord",
     "web.ownership",
     "web.autoStopOptionsOf",
@@ -55,6 +55,7 @@ const FAMILIES: [&str; 16] = [
     "web.autoStopWorded",
     "web.attachedStopVenues",
     "web.pastMaxLossAlone",
+    "web.placementAmountOf",
     "web.maintainer",
     "web.closedTrade",
     "web.restingEntryStop",
@@ -380,6 +381,7 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
             &book::build(input.get("book")),
             side_of(input.get("side")),
         )),
+        "web.placementAmountOf" => placement_amount(input),
         "web.maintainer"
         | "web.restingEntryStop"
         | "web.maintainerBooks"
@@ -389,6 +391,35 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
         "web.closedTrade" => Replay::new(input).run_closed_trade(input.get("notes")),
         _ => return None,
     })
+}
+
+fn placement_amount(input: &Wire) -> Wire {
+    let row = input.get("order");
+    let order: Order = row.read();
+    let native = row
+        .get("extra")
+        .opt("remainingNative")
+        .and_then(Wire::maybe_number);
+    let remaining_native = |_: &Order| native;
+    let view = StoreView {
+        exchange_name: "kraken",
+        orders: &[],
+        positions: &[],
+        positions_loaded: true,
+        balance_loaded: true,
+        positions_complete: true,
+        positions_requested_at: None,
+        positions_undated: 0,
+        private_live: true,
+        orders_loaded: true,
+        orders_stale: false,
+        account_orders_read_at: None,
+        market: None,
+        amount_limits: AmountLimits::default(),
+        live_book: None,
+        remaining_native: &remaining_native,
+    };
+    placement_amount_of(&view, &order, input.get("size").num()).map_or(Wire::Null, Wire::Num)
 }
 
 /// Which of a pass's entry points a replay step calls.
@@ -1376,6 +1407,7 @@ web_family! {
     web_auto_stop_worded => "web.autoStopWorded";
     web_attached_stop_venues => "web.attachedStopVenues";
     web_past_max_loss_alone => "web.pastMaxLossAlone";
+    web_placement_amount_of => "web.placementAmountOf";
     web_maintainer_0 => "web.maintainer", shard 0 of 4;
     web_maintainer_1 => "web.maintainer", shard 1 of 4;
     web_maintainer_2 => "web.maintainer", shard 2 of 4;

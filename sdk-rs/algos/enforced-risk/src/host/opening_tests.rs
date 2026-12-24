@@ -209,6 +209,7 @@ fn a_stop_limit_does_not_hide_a_position_past_its_max_loss() {
         extra: Some(OrderExtra {
             stop_scope: None,
             conditional_order_price: Some(58_900.0),
+            filled_in_placement_units: None,
         }),
         ..stop_order("sl", PositionSide::Long, 59_000.0, 0.0)
     };
@@ -239,6 +240,7 @@ fn a_stop_limit_a_market_stop_would_replace_is_its_own_reason() {
                 extra: Some(OrderExtra {
                     stop_scope: None,
                     conditional_order_price: limit,
+                    filled_in_placement_units: None,
                 }),
                 ..stop_order("sl", side, trigger, 0.0)
             };

@@ -215,6 +215,9 @@ pub struct OrderExtra {
     pub stop_scope: Option<OrderStopScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conditional_order_price: Option<f64>,
+    /// Fills in the unit an amend's amount is in; `Order::filled` may be base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filled_in_placement_units: Option<f64>,
 }
 
 /// safe-cex `Position`: only the fields the policy reads. `notional` is required and nullable.

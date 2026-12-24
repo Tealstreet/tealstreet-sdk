@@ -27,6 +27,8 @@ export interface World {
   infos: { at: number; message: string }[];
   answer: (kind: Send['kind']) => Answer;
   current: boolean;
+  /** `enforcedRiskGate.ts`'s, set once the oracle has loaded the module. */
+  placementAmountOf: (order: Order, nativeSize: number) => number | undefined;
 }
 
 export const world: World = {
@@ -38,6 +40,9 @@ export const world: World = {
   infos: [],
   answer: () => ({}),
   current: true,
+  placementAmountOf: () => {
+    throw new Error('the web gate is not loaded');
+  },
 };
 
 export const answered = async (kind: Send['kind'], fields: Omit<Send, 'at' | 'kind'>): Promise<string[]> => {
