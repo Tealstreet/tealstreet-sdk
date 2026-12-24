@@ -116,6 +116,7 @@ export class RelayWebSocket extends EventTarget {
   private readonly inner: WebSocket;
   private readonly queue: SendData[] = [];
   private authSent = false;
+  private relaySent = false;
   private closeDispatched = false;
   private handshakeTimer: ReturnType<typeof setTimeout> | undefined;
   private keepaliveTimer: ReturnType<typeof setInterval> | undefined;
@@ -218,8 +219,11 @@ export class RelayWebSocket extends EventTarget {
     }
     switch (json?.type) {
       case 'rpc.auth':
-        if (!this.authSent) return; // an IP-whitelisted tunnel greets unprompted; wait for our own
+        // An IP-whitelisted tunnel greets unprompted; wait for our own. Once signed in, an auth
+        // error only asks for a renewal: a refused relay is answered with `rpc.relay`.
+        if (!this.authSent || this.relaySent) return;
         if (json.status === 'success') {
+          this.relaySent = true;
           this.inner.send(JSON.stringify({ type: 'rpc.relay', upstream: this.upstream }));
         } else {
           this.fail(`tunnel auth failed: ${json.error ?? 'unknown'}`);

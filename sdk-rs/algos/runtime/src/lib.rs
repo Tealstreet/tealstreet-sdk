@@ -4,6 +4,8 @@
 //! `!Send` and per-account work is serial by construction. The server adapts its
 //! account handle to [`AccountPort`]; algos see only this crate's surface.
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod cleanup;
 pub mod executor;
 #[cfg(feature = "host-executor")]
 pub mod host_executor;
@@ -16,6 +18,8 @@ mod store;
 pub use port::{
     AccountPort, Change, CommandFuture, amend_command, base_quantity_units, cancel_command,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use port::{AuthorityGuard, CommandAuthority};
 pub use registry::{AlgoFactory, Registry};
 pub use scope::{AlgoCx, Scope};
 #[cfg(feature = "product-semantics")]

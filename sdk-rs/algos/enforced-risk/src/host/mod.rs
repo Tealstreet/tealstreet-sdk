@@ -3,8 +3,11 @@
 pub mod client_order_id;
 #[cfg(test)]
 mod fixtures;
+#[cfg(test)]
+mod flat_side_tests;
 pub mod maintainer;
 pub mod messages;
 pub mod opening;
 pub mod owned_record;
 pub mod state;
+pub mod telemetry;

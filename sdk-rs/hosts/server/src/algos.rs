@@ -5,7 +5,7 @@ use safe_cex_algos::{AccountPort, AlgoCx, AlgoStore, Change, CommandFuture, Regi
 use safe_cex_chaser::ActiveChaser;
 use safe_cex_engine::engine::{Command, CommandId, Fill, VenueAction};
 use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome, VenueError};
-use safe_cex_engine::model::OrderStatus;
+use safe_cex_engine::model::{OrderStatus, OrderType};
 use safe_cex_native::{AccountHandle, Outgoing};
 use serde_json::Value;
 use std::cell::{Cell, Ref, RefCell};
@@ -63,6 +63,8 @@ pub enum AlgoInput {
     AutoStopHolders,
     /// A registration left (TEAL-838): the resident re-reads its writer at once.
     AutoStopHolderLeft,
+    /// A client's whole orders, for the resident's Auto SL (`watch_whole_orders`).
+    WholeOrders(crate::resident_auto_stop::Input),
     /// The account is going away: settle algos, then dispose the engine.
     /// The reason reaches the order audit log and the client. With no browser
     /// to tell, `stopped` keeps the notice for the account's next init.
@@ -1163,9 +1165,11 @@ struct Port {
     store: RefCell<AlgoStore>,
     subscribers: RefCell<Vec<mpsc::UnboundedSender<Change>>>,
     next: Cell<CommandId>,
-    pending: RefCell<HashMap<CommandId, oneshot::Sender<Result<String, VenueError>>>>,
-    /// The resident Auto SL's queued commands (`resident_completion`, `refused_before_dispatch`).
+    pending: RefCell<HashMap<CommandId, PendingAlgoCommand>>,
+    /// Resident Auto SL also retains native write evidence and pre-dispatch refusals.
     resident_commands: RefCell<std::collections::HashSet<CommandId>>,
+    /// The resident Auto SL's inputs, where the account runs one.
+    resident: std::cell::OnceCell<mpsc::UnboundedSender<crate::resident_auto_stop::Input>>,
     name: String,
     who: crate::audit::Who,
     emit: Emit,
@@ -1182,15 +1186,52 @@ struct Port {
     tap: Option<Rc<crate::algo_notify::Tap>>,
 }
 
-/// A nuke belongs to the registration that requested it, even while another
-/// holder keeps the account resident. Fence every native leg after an await;
-/// suppressing the final receipt alone would still permit new retired writes.
-struct ActionNukePort {
-    port: Rc<Port>,
-    guard: crate::order_actions::ActionGuard,
+struct PendingAlgoCommand {
+    sender: oneshot::Sender<Result<String, VenueError>>,
+    keep_partial_effects: bool,
 }
 
-impl AccountPort for ActionNukePort {
+/// Typed EXEC and nuke keep their initiating registration even when another
+/// holder keeps the account resident. Check the guard before every native leg.
+struct GuardedActionPort {
+    port: Rc<Port>,
+    guard: crate::order_actions::ActionGuard,
+    keep_partial_effects: bool,
+}
+
+/// Whether a cancel only removes risk, so it may still go out after the nuke's limit. One of
+/// an order that can only reduce a position does not, until that position is confirmed closed.
+fn cancel_removes_risk(store: &AlgoStore, command: &Command, reduces: Option<&str>) -> bool {
+    let ids: Vec<&str> = match command {
+        Command::CancelOrders { ids, .. } => ids.iter().map(String::as_str).collect(),
+        Command::CancelOrdersWithSymbols { orders, .. } => {
+            orders.iter().map(|order| order.id.as_str()).collect()
+        }
+        _ => return false,
+    };
+    let closed = |symbol: &str| {
+        store
+            .loaded
+            .as_ref()
+            .is_some_and(|loaded| loaded.positions && loaded.positions_complete)
+            && !store
+                .positions
+                .iter()
+                .any(|row| row.symbol == symbol && (row.contracts != 0. || row.notional != 0.))
+    };
+    reduces.is_none_or(closed)
+        && ids.iter().filter_map(|id| store.order(id)).all(|order| {
+            let protects = order.reduce_only
+                || order.close == Some(true)
+                || matches!(
+                    order.kind,
+                    OrderType::StopLoss | OrderType::TakeProfit | OrderType::TrailingStopLoss
+                );
+            !protects || closed(&order.symbol)
+        })
+}
+
+impl AccountPort for GuardedActionPort {
     fn store(&self) -> Ref<'_, AlgoStore> {
         self.port.store()
     }
@@ -1206,7 +1247,34 @@ impl AccountPort for ActionNukePort {
                 async move { Err(VenueError::new(message).outcome(Outcome::Unknown)) },
             );
         }
-        self.port.command(command)
+        let guard = self.guard.clone();
+        self.port.dispatch_command(
+            command,
+            self.keep_partial_effects,
+            None,
+            Some(Arc::new(move || guard.check())),
+        )
+    }
+    fn cancel_own_orders(&self, command: Command, reduces: Option<&str>) -> CommandFuture {
+        let removes_risk = cancel_removes_risk(&self.port.store.borrow(), &command, reduces);
+        let checked = if removes_risk {
+            self.guard.check_cleanup()
+        } else {
+            self.guard.check()
+        };
+        if let Err(message) = checked {
+            // Nothing left this server, so a later try may still be allowed.
+            return Box::pin(
+                async move { Err(VenueError::new(message).outcome(Outcome::NotSent)) },
+            );
+        }
+        let guard = self.guard.clone();
+        let fence: safe_cex_native::CommandFence = if removes_risk {
+            Arc::new(move || guard.check_cleanup())
+        } else {
+            Arc::new(move || guard.check())
+        };
+        self.port.dispatch_command(command, true, None, Some(fence))
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         self.port.capabilities()
@@ -1231,55 +1299,14 @@ impl AccountPort for Port {
         id
     }
     fn command(&self, command: Command) -> CommandFuture {
-        if !self.running.io_allowed() {
-            return Box::pin(async {
-                Err(
-                    VenueError::new("The server connection expired; no new orders were sent")
-                        .kind(ErrorKind::VenueUnavailable)
-                        .outcome(Outcome::NotSent),
-                )
-            });
-        }
-        if let Command::PlaceOrders { orders, .. } = &command {
-            self.placed
-                .record(orders.iter().map(|order| order.symbol.as_str()));
-        }
-        let audit = crate::audit::typed(&command).map(|fields| AuditLine {
-            who: self.who.clone(),
-            fields,
-            write: |line| println!("{line}"),
-        });
-        let id = command.completion_id();
-        let (tx, rx) = oneshot::channel();
-        if let Some(id) = id {
-            self.pending.borrow_mut().insert(id, tx);
-        }
-        let sent = self
-            .running
-            .send_algo_command(|| self.handle.command(self.client.get(), command));
-        if !sent && let Some(id) = id {
-            self.pending.borrow_mut().remove(&id);
-        }
-        Box::pin(async move {
-            let result = if !sent {
-                let mut error = VenueError::new("account is busy; command not sent");
-                error.outcome = Some(Outcome::NotSent);
-                Err(error)
-            } else {
-                match id {
-                    Some(_) => rx.await.unwrap_or_else(|_| {
-                        let mut error = VenueError::new("account stopped");
-                        error.outcome = Some(Outcome::Unknown);
-                        Err(error)
-                    }),
-                    None => Ok("null".into()),
-                }
-            };
-            if let Some(audit) = audit {
-                audit.settled(crate::audit::venue_result(&result));
-            }
-            result
-        })
+        self.dispatch_command(command, false, None, None)
+    }
+    fn command_with_authority(
+        &self,
+        command: Command,
+        authority: safe_cex_engine::CommandAuthority,
+    ) -> CommandFuture {
+        self.dispatch_command(command, false, Some(authority), None)
     }
     fn emit(&self, op: &str, data: String) {
         self.running
@@ -1312,6 +1339,97 @@ impl AccountPort for Port {
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         *self.handle.capabilities()
+    }
+}
+
+impl Port {
+    /// A command over the account handle; `authority` fences every request it owns (TEAL-872)
+    /// and `fence` stops its unsent writes at the caller's deadline (TEAL-930).
+    fn dispatch_command(
+        &self,
+        command: Command,
+        keep_partial_effects: bool,
+        authority: Option<safe_cex_engine::CommandAuthority>,
+        fence: Option<safe_cex_native::CommandFence>,
+    ) -> CommandFuture {
+        if !self.running.io_allowed() {
+            return Box::pin(async {
+                Err(
+                    VenueError::new("The server connection expired; no new orders were sent")
+                        .kind(ErrorKind::VenueUnavailable)
+                        .outcome(Outcome::NotSent),
+                )
+            });
+        }
+        if let Command::PlaceOrders { orders, .. } = &command {
+            self.placed
+                .record(orders.iter().map(|order| order.symbol.as_str()));
+        }
+        let audit = crate::audit::typed(&command).map(|fields| AuditLine {
+            who: self.who.clone(),
+            fields,
+            write: |line| println!("{line}"),
+        });
+        // the resident's own writes carry an authority and are its own
+        let watch = match (&command, self.resident.get()) {
+            (Command::PlaceOrders { orders, .. }, Some(resident)) if authority.is_none() => {
+                let resident = resident.clone();
+                crate::resident_auto_stop::watch_whole_orders(
+                    &self.who.venue,
+                    orders,
+                    move |input| {
+                        let _ = resident.send(input);
+                    },
+                )
+            }
+            _ => None,
+        };
+        let id = command.completion_id();
+        let (tx, rx) = oneshot::channel();
+        if let Some(id) = id {
+            self.pending.borrow_mut().insert(
+                id,
+                PendingAlgoCommand {
+                    sender: tx,
+                    keep_partial_effects,
+                },
+            );
+        }
+        let sent = self.running.send_algo_command(|| {
+            self.handle
+                .command_guarded(self.client.get(), command, authority, fence)
+        });
+        if !sent && let Some(id) = id {
+            self.pending.borrow_mut().remove(&id);
+        }
+        Box::pin(async move {
+            let result = if !sent {
+                let mut error = VenueError::new("account is busy; command not sent");
+                error.outcome = Some(Outcome::NotSent);
+                Err(error)
+            } else {
+                match id {
+                    Some(_) => rx.await.unwrap_or_else(|_| {
+                        let mut error = VenueError::new("account stopped");
+                        error.outcome = Some(Outcome::Unknown);
+                        Err(error)
+                    }),
+                    None => Ok("null".into()),
+                }
+            };
+            if let Some(watch) = watch {
+                match &result {
+                    Ok(ids) => watch.answered(&serde_json::from_str(ids).unwrap_or_default()),
+                    // `settle` drops a rejection's kept orders here, so only this proves nothing rests
+                    Err(error) if error.outcome == Some(Outcome::NotSent) => watch.had_no_effect(),
+                    Err(_) => {}
+                }
+            }
+            if let Some(audit) = audit {
+                audit.settled(crate::audit::venue_result(&result));
+            }
+            result
+        })
     }
 }
 
@@ -1647,13 +1765,18 @@ impl Port {
         else {
             return;
         };
-        // TEAL-835: only the resident's own writes read the account's pre-dispatch refusals and
-        // partial-effect evidence; every other algo keeps the answers it always had
         let resident = self.resident_commands.borrow().contains(&id);
+        let typed_exec = self
+            .pending
+            .borrow()
+            .get(&id)
+            .is_some_and(|pending| pending.keep_partial_effects);
         let settled = match notice["type"].as_str() {
-            Some("done") if resident => resident_completion(notice),
+            Some("done") if resident || typed_exec => {
+                completion_with_partial_effects(notice, typed_exec)
+            }
             Some("done") => completion(notice),
-            Some("error") if resident => match refused_before_dispatch(notice) {
+            Some("error") if resident || typed_exec => match refused_before_dispatch(notice) {
                 Some(refusal) => Err(refusal),
                 None => return,
             },
@@ -1663,14 +1786,16 @@ impl Port {
             return;
         };
         self.resident_commands.borrow_mut().remove(&id);
-        let _ = waiter.send(settled);
+        let _ = waiter.sender.send(settled);
     }
 }
 
-/// `completion` for a resident write, keeping the native evidence that part of it took effect
-/// (`partial_effects`, as a DELEGATED receipt reads it): a rejection that kept an order must not
-/// read as no effect, so it carries the kept ids and is unknown.
-pub(super) fn resident_completion(notice: &Value) -> Result<String, VenueError> {
+/// Preserve partial-effect evidence for resident writes and typed EXEC. A
+/// rejection that kept an order carries its ID without claiming no effect.
+pub(super) fn completion_with_partial_effects(
+    notice: &Value,
+    typed_exec: bool,
+) -> Result<String, VenueError> {
     completion(notice).map_err(|mut error| {
         let detail = &notice["detail"];
         if crate::session::order_frames::partial_effects(detail) {
@@ -1688,6 +1813,74 @@ pub(super) fn resident_completion(notice: &Value) -> Result<String, VenueError> 
                 failed_index: None,
             }));
             error.outcome = Some(Outcome::Unknown);
+        } else if detail["partial"].is_object()
+            && let Some(reason) = detail["message"].as_str()
+        {
+            // With counts attached, the `error` text is their JSON wrapper, not the reason.
+            error.message = reason.to_owned();
+        }
+        if !typed_exec {
+            return error;
+        }
+        use safe_cex_engine::write_plan::{
+            AppliedEffect, Element, ElementOutcome, ElementOutcomes, ElementResult,
+        };
+        let elements: Vec<_> = detail["elements"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| {
+                let index = usize::try_from(row["index"].as_u64()?).ok()?;
+                let result = match row["status"].as_str()? {
+                    "placed" => ElementResult::Placed {
+                        order_ids: row["orderIds"]
+                            .as_array()?
+                            .iter()
+                            .map(|id| id.as_str().map(str::to_owned))
+                            .collect::<Option<Vec<_>>>()?,
+                    },
+                    "applied" => ElementResult::Applied {
+                        effect: match row["effect"].as_str()? {
+                            "cancel" => AppliedEffect::Cancel,
+                            "amend" => AppliedEffect::Amend,
+                            "tradingStop" => AppliedEffect::TradingStop,
+                            "settings" => AppliedEffect::Settings,
+                            "deferredChild" => AppliedEffect::DeferredChild,
+                            "positionTrigger" => AppliedEffect::PositionTrigger,
+                            _ => return None,
+                        },
+                        target_order_id: row["targetOrderId"].as_str().map(str::to_owned),
+                        position_key: row["positionKey"].as_str().map(str::to_owned),
+                    },
+                    "notSent" => ElementResult::NotSent {
+                        error: row["error"]["message"]
+                            .as_str()
+                            .map(|message| Box::new(VenueError::new(message))),
+                    },
+                    "unknown" => ElementResult::Unknown {
+                        error: Box::new(
+                            VenueError::new(
+                                row["error"]["message"]
+                                    .as_str()
+                                    .unwrap_or("Order outcome unconfirmed"),
+                            )
+                            .outcome(Outcome::Unknown),
+                        ),
+                    },
+                    _ => return None,
+                };
+                Some(ElementOutcome {
+                    element: Element {
+                        index,
+                        client_order_id: None,
+                        role: None,
+                    },
+                    result,
+                })
+            })
+            .collect();
+        if !elements.is_empty() {
+            error.elements = Some(Box::new(ElementOutcomes(elements)));
         }
         error
     })
@@ -2027,6 +2220,8 @@ async fn run_algo_host(
     };
     let name = who.account.clone();
     handle.configure_store_frames(&name, &who.venue);
+    // TEAL-984: the resident's `risk.*` events go out on the same lane as its notifications
+    let risk_events = notify.clone();
     let tap =
         notify.map(|notify| Rc::new(crate::algo_notify::Tap::new(notify, handle.placements())));
     let port = Rc::new(Port {
@@ -2040,6 +2235,7 @@ async fn run_algo_host(
         next: Cell::new(0),
         pending: RefCell::default(),
         resident_commands: RefCell::default(),
+        resident: Default::default(),
         name: name.clone(),
         who: who.clone(),
         emit,
@@ -2194,7 +2390,25 @@ async fn run_algo_host(
             }),
             resident_stopped.clone(),
             resident_marker(&port),
+            Box::new(move |body| {
+                if let Some(notify) = &risk_events {
+                    notify.push_event(tealstreet_events::v1::Source::AutoStop, body);
+                }
+            }),
+            {
+                use safe_cex_enforced_risk::host::maintainer::Connection;
+                let handle = handle.clone();
+                Box::new(move || {
+                    let now = crate::accounts::now_ms();
+                    let summary = handle.socket_health().summary(now);
+                    Connection {
+                        connected: summary.private_initialized,
+                        closes: summary.private.close_count_total.into(),
+                    }
+                })
+            },
         );
+        let _ = port.resident.set(tx.clone());
         let account = name.clone();
         cx.spawn(async move {
             use futures_util::FutureExt;
@@ -2289,7 +2503,7 @@ async fn run_algo_host(
                     for (_, waiter) in port.pending.borrow_mut().drain() {
                         let mut error = VenueError::new("The account connection was interrupted. Check your open orders before trying again.");
                         error.outcome = Some(Outcome::Unknown);
-                        let _ = waiter.send(Err(error));
+                        let _ = waiter.sender.send(Err(error));
                     }
                 }
                 // One store read per batch, carrying every coalesced frame's fills.
@@ -2435,9 +2649,9 @@ async fn run_algo_host(
                         // and rechecks its fence before deferred factory handoffs.
                         let result = if op == "exec" && let Some(receipt) = action.as_ref() {
                             let guard = receipt.guard();
-                            let command_port = Rc::new(ActionNukePort { port: port.clone(), guard: guard.clone() });
+                            let command_port = Rc::new(GuardedActionPort { port: port.clone(), guard: guard.clone(), keep_partial_effects: true });
                             Some(exec.handle_guarded(&data, &cx, command_port,
-                                Rc::new(move || guard.check().map_err(str::to_owned))))
+                                Rc::new(move || guard.exec_fence())))
                         } else { registry.dispatch(&op, &data, &cx) };
                         running.refresh(&book.active_chasers(), &twap.active_twaps(&name), exec.pending_operations() + twap.pending_placements());
                         result
@@ -2557,7 +2771,7 @@ async fn run_algo_host(
                     let admission = running.user.get().map(|user| user.admit_cleanup());
                     let nuke_cx = match action.as_ref().map(|receipt| receipt.guard()) {
                         Some(guard) => AlgoCx::new(
-                            Rc::new(ActionNukePort { port: port.clone(), guard }),
+                            Rc::new(GuardedActionPort { port: port.clone(), guard, keep_partial_effects: false }),
                             cx.scope.clone(),
                         ),
                         None => cx.clone(),
@@ -2612,10 +2826,14 @@ async fn run_algo_host(
                     let (port, name, who) = (port.clone(), name.clone(), who.clone());
                     let action_started = action.is_some();
                     let settle = move |outcome: Result<Value, Value>| {
-                        let audit = match &outcome {
-                            Ok(_) => Value::from("ok"),
-                            Err(error) => error["message"].clone(),
+                        // A typed receipt has no place for a warning, so algo orders that may
+                        // still be open leave stopping the algos unconfirmed.
+                        let outcome = match outcome {
+                            Ok(done) if action.is_some() && mode == "algos" && done["warning"].is_string() =>
+                                Err(serde_json::json!({"message": done["warning"], "outcome": "unknown"})),
+                            outcome => outcome,
                         };
+                        let audit = nuke_audit(mode, &outcome);
                         crate::audit::log(&who, "callMethod", &crate::audit::algo_op("nuke", &Value::from(mode).to_string()), audit);
                         if let Some(receipt) = action { receipt.finish(outcome); return; }
                         let data = match outcome {
@@ -2657,6 +2875,7 @@ async fn run_algo_host(
                 Some(AlgoInput::RiskPolicy(delivery)) => {
                     tell_resident(crate::resident_auto_stop::Input::Deliver(delivery));
                 }
+                Some(AlgoInput::WholeOrders(input)) => tell_resident(input),
                 Some(AlgoInput::AutoStopHolders) => {
                     tell_resident(crate::resident_auto_stop::Input::Joined);
                 }
@@ -2795,7 +3014,7 @@ async fn run_algo_host(
                                 let mut error =
                                     VenueError::new("The account connection was interrupted. Check your open orders before trying again.");
                                 error.outcome = Some(Outcome::Unknown);
-                                let _ = waiter.send(Err(error));
+                                let _ = waiter.sender.send(Err(error));
                             }
                         }
                         if (batch.frames > 0 || batch.rejoined)
@@ -2950,11 +3169,40 @@ fn owed_on_rejoin(op: &str) -> bool {
 
 /// Marks a command as the resident's own on `port` (TEAL-835): `Port::settle` then reads the
 /// account's pre-dispatch refusal of it and keeps its partial-effect evidence.
-fn resident_marker(port: &Rc<Port>) -> Box<dyn Fn(CommandId)> {
+fn resident_marker(port: &Rc<Port>) -> Box<dyn Fn(CommandId) -> crate::resident_auto_stop::Mark> {
     let port = port.clone();
     Box::new(move |id| {
         port.resident_commands.borrow_mut().insert(id);
+        Box::new(Unmark(Rc::downgrade(&port), id))
     })
+}
+
+/// A resident command's mark: dropped once its write is over (answered, refused before the port
+/// queued it, timed out or drained on a rejoin), it unmarks the id, so none stays marked for a
+/// later chaser, TWAP or exec command reusing it (TEAL-898).
+struct Unmark(std::rc::Weak<Port>, CommandId);
+
+impl Drop for Unmark {
+    fn drop(&mut self) {
+        if let Some(port) = self.0.upgrade() {
+            port.resident_commands.borrow_mut().remove(&self.1);
+        }
+    }
+}
+
+/// What a nuke's audit line records: `ok`, or the scrubbed text of what went wrong.
+fn nuke_audit(mode: &str, outcome: &Result<Value, Value>) -> Value {
+    let text = match outcome {
+        // The browser's own reply carries this as a warning.
+        Ok(done) if mode == "algos" => &done["warning"],
+        Ok(_) => &Value::Null,
+        Err(error) => &error["message"],
+    };
+    match (text.as_str(), outcome) {
+        (Some(text), _) => safe_cex_engine::diagnostic::scrub(text).into(),
+        (None, Ok(_)) => "ok".into(),
+        (None, Err(_)) => text.clone(),
+    }
 }
 
 /// A chase's or TWAP's own end: without it a page reads the vanished row as lost.
@@ -2979,6 +3227,10 @@ fn error_kind(kind: &str) -> Option<ErrorKind> {
         _ => return None,
     })
 }
+
+#[cfg(test)]
+#[path = "nuke_cleanup_tests.rs"]
+mod nuke_cleanup_tests;
 
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #[cfg(test)]
@@ -3013,6 +3265,7 @@ mod tests {
             next: Cell::new(0),
             pending: RefCell::default(),
             resident_commands: RefCell::default(),
+            resident: Default::default(),
             name: "main".into(),
             who: crate::audit::Who {
                 user: "A".into(),
@@ -3055,11 +3308,12 @@ mod tests {
                     let holds = Holds::default();
                     let gate = Gate {
                         may_write: Arc::new(|| true),
-                        admit: Arc::new(|_, enqueue| {
+                        admit: Arc::new(|_, _, enqueue| {
                             enqueue();
                             Some(Box::new(()) as WriteHold)
                         }),
                         delivered: Arc::new(|| 0),
+                        authority: crate::resident_auto_stop::authorizing(),
                         holds: holds.clone(),
                     };
                     let resident = Resident::new(
@@ -3071,6 +3325,11 @@ mod tests {
                         Box::new(|_| {}),
                         Rc::new(Cell::new(false)),
                         resident_marker(&port),
+                        Box::new(|_| {}),
+                        Box::new(|| safe_cex_enforced_risk::host::maintainer::Connection {
+                            connected: true,
+                            closes: 0,
+                        }),
                     );
                     let (tx, rx) = mpsc::unbounded_channel();
                     tokio::task::spawn_local(resident.run(rx));
@@ -3106,12 +3365,34 @@ mod tests {
         }
     }
 
+    /// TEAL-898 (round-6 review of #4417): a resident command's mark lasts only as long as the
+    /// write the resident awaits: answered, refused before the port queued it, timed out or
+    /// drained on a rejoin, it is unmarked, so the id never stays marked for a later chaser, TWAP
+    /// or exec command to reuse. The control is a mark still held.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_resident_mark_ends_with_its_write() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (account, _inbox) = test_account();
+                let port = Rc::new(test_port(&account));
+                let mark = resident_marker(&port);
+                let held = mark(5);
+                let ended = mark(6);
+                drop(ended);
+                let marked = port.resident_commands.borrow().clone();
+                assert!(marked.contains(&5), "control: its write is still awaited");
+                assert!(!marked.contains(&6), "{marked:?}");
+                drop(held);
+                assert!(port.resident_commands.borrow().is_empty());
+            })
+            .await;
+    }
+
     /// CodeRabbit (#4417): the native host refuses a command it never queued (its pending limit,
     /// its command IDs exhausted) with an `error` notice naming it. The port settles a resident
     /// write's `NotSent`, not after a 60 s wait as an unknown. A duplicate ID names an earlier
-    /// command still in flight, so it settles nothing. Codex r4 7, 6: only the resident's own
-    /// writes read these, and a resident write's rejection that kept an order carries the kept
-    /// ids through the decoder and is unknown; every other algo's answers are unchanged.
+    /// command still in flight, so it settles nothing. Only resident writes read these refusals.
+    /// Resident writes and typed EXEC retain partial effects and settle them as unknown.
     #[tokio::test(flavor = "current_thread")]
     async fn the_port_settles_a_refusal_before_dispatch_as_not_sent() {
         tokio::task::LocalSet::new()
@@ -3120,7 +3401,13 @@ mod tests {
                 let port = test_port(&account);
                 let waiting = |id, resident: bool| {
                     let (tx, rx) = oneshot::channel();
-                    port.pending.borrow_mut().insert(id, tx);
+                    port.pending.borrow_mut().insert(
+                        id,
+                        PendingAlgoCommand {
+                            sender: tx,
+                            keep_partial_effects: false,
+                        },
+                    );
                     if resident {
                         port.resident_commands.borrow_mut().insert(id);
                     }
@@ -3170,6 +3457,54 @@ mod tests {
                 let settled = resident.try_recv().unwrap().unwrap_err();
                 assert_eq!(settled.outcome, Some(Outcome::Unknown));
                 assert_eq!(settled.partial.unwrap().order_ids, ["kept-1"]);
+                let mut refused_exec = waiting(8, false);
+                port.pending
+                    .borrow_mut()
+                    .get_mut(&8)
+                    .unwrap()
+                    .keep_partial_effects = true;
+                port.settle(&refused(8, "pending command limit reached"));
+                assert_eq!(
+                    refused_exec.try_recv().unwrap().unwrap_err().outcome,
+                    Some(Outcome::NotSent)
+                );
+
+                let mut exec = waiting(7, false);
+                port.pending
+                    .borrow_mut()
+                    .get_mut(&7)
+                    .unwrap()
+                    .keep_partial_effects = true;
+                port.settle(&kept(7));
+                let settled = exec.try_recv().unwrap().unwrap_err();
+                assert_eq!(settled.outcome, Some(Outcome::Unknown));
+                assert_eq!(settled.partial.unwrap().order_ids, ["kept-1"]);
+                // TEAL-1015: counts that name no order do not undo a proven `notSent`.
+                for (id, detail, expected) in [
+                    (9, json!({"outcome": "notSent"}), Outcome::NotSent),
+                    (10, json!({"outcome": "rejected"}), Outcome::Unknown),
+                    (11, json!({"outcome": "unknown"}), Outcome::Unknown),
+                ] {
+                    let mut unsent = waiting(id, false);
+                    port.pending
+                        .borrow_mut()
+                        .get_mut(&id)
+                        .unwrap()
+                        .keep_partial_effects = true;
+                    let mut detail = detail;
+                    detail["message"] = "refused before send".into();
+                    detail["partial"] = json!({"orderIds": [], "total": 1, "failedIndex": 0});
+                    detail["elements"] = json!([{"index": 0, "status": "notSent",
+                        "error": {"message": "refused before send"}}]);
+                    port.settle(&json!({"type": "done", "command": id, "detail": detail,
+                        "error": r#"{"message":"refused before send","partialOrderIds":[]}"#}));
+                    let settled = unsent.try_recv().unwrap().unwrap_err();
+                    assert_eq!(settled.outcome, Some(expected), "{id}");
+                    if expected == Outcome::NotSent {
+                        assert_eq!(settled.message, "refused before send");
+                        assert!(settled.partial.is_none());
+                    }
+                }
                 let mut other = waiting(6, false);
                 port.settle(&kept(6));
                 let settled = other.try_recv().unwrap().unwrap_err();
@@ -3178,6 +3513,162 @@ mod tests {
                     (Some(Outcome::Rejected), true),
                     "another algo's decoding is unchanged"
                 );
+                account.handle.dispose();
+            })
+            .await;
+    }
+
+    /// TEAL-571: once a fee change retires the account, no algo command is queued on it, whichever
+    /// way it reaches the port. The control is the same command before the fence.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_fee_retired_ports_commands_are_not_sent() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (account, _inbox) = test_account();
+                let port = test_port(&account);
+                let cancel = |command| Command::CancelOrders {
+                    command,
+                    ids: vec!["o-1".into()],
+                };
+                drop(port.command(cancel(1)));
+                assert!(port.pending.borrow().contains_key(&1), "control: queued");
+                account.running.fence_algo_commands();
+                let holds: safe_cex_engine::CommandAuthority =
+                    Arc::new(|| Some(Box::new(()) as safe_cex_engine::AuthorityGuard));
+                let fence: safe_cex_native::CommandFence = Arc::new(|| Ok(()));
+                for sent in [
+                    port.command(cancel(2)),
+                    port.command_with_authority(cancel(3), holds),
+                    port.dispatch_command(cancel(4), true, None, Some(fence)),
+                ] {
+                    assert_eq!(sent.await.unwrap_err().outcome, Some(Outcome::NotSent));
+                }
+                assert_eq!(port.pending.borrow().len(), 1);
+                account.handle.dispose();
+            })
+            .await;
+    }
+
+    /// TEAL-1060: a script's whole take profit on WOO is told to the resident before it goes out,
+    /// then the ids its answer names, or none when it failed. The resident's own writes are not.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_port_tells_the_resident_of_a_take_profit_and_its_answer() {
+        use crate::resident_auto_stop::{Input, WholeOrdersAnswer};
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (account, _inbox) = test_account();
+                let mut port = test_port(&account);
+                port.who.venue = "woo".into();
+                let (tell, mut told) = mpsc::unbounded_channel();
+                port.resident.set(tell).unwrap();
+                let place = |command| Command::PlaceOrders {
+                    command,
+                    orders: vec![
+                        serde_json::from_value(json!({"symbol":"BTCUSDT","type":"take_profit_market","side":"sell","amount":0.0,"price":70000.0}))
+                            .unwrap(),
+                    ],
+                };
+                let placed = WholeOrdersAnswer::Placed(vec!["88".into(), "89".into()]);
+                for (id, outcome, expected) in [
+                    (1, json!({"result":"[\"88\",\"89\"]"}), placed),
+                    (2, json!({"error":"refused","detail":{"outcome":"notSent"}}), WholeOrdersAnswer::NoEffect),
+                    (3, json!({"error":"refused","detail":{"outcome":"rejected"}}), WholeOrdersAnswer::Unknown),
+                ] {
+                    let sent = port.dispatch_command(place(id), false, None, None);
+                    let Input::WholeOrdersSent(key, orders) = told.try_recv().unwrap() else {
+                        panic!("told before it is sent");
+                    };
+                    assert_eq!(orders[0].symbol, "BTCUSDT");
+                    let mut answer = outcome;
+                    answer["type"] = "done".into();
+                    answer["command"] = id.into();
+                    port.settle(&answer);
+                    let _ = sent.await;
+                    let Input::WholeOrdersAnswered(answered, heard) = told.try_recv().unwrap()
+                    else {
+                        panic!("told of the answer");
+                    };
+                    assert_eq!((answered, heard), (key, expected));
+                }
+                let own: safe_cex_engine::CommandAuthority =
+                    Arc::new(|| Some(Box::new(()) as safe_cex_engine::AuthorityGuard));
+                drop(port.dispatch_command(place(4), false, Some(own), None));
+                assert!(told.try_recv().is_err(), "the resident's own write");
+                account.handle.dispose();
+            })
+            .await;
+    }
+
+    /// TEAL-872 (Claude r1): the algo port hands a command's host authority to the account with
+    /// it, so a placement whose authority already ended is never handled; its control is.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_port_sends_a_command_with_its_authority() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let placed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let (account, _inbox) = crate::accounts::testing::account_on(
+                    crate::accounts::testing::HeldLoad {
+                        placed: placed.clone(),
+                        load_after_ms: Some(0.),
+                        ticker: false,
+                    },
+                    ("A", "main", "bybit"),
+                    None,
+                    "fingerprint".into(),
+                    Arc::new(Running::new(Arc::new(tokio::sync::watch::channel(0).0))),
+                );
+                let mut link = account.handle.join(5, false).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let port = Port {
+                    handle: account.handle.clone(),
+                    client: Cell::new(5),
+                    store: RefCell::default(),
+                    subscribers: RefCell::default(),
+                    next: Cell::new(0),
+                    pending: RefCell::default(),
+                    resident_commands: RefCell::default(),
+                    resident: Default::default(),
+                    name: "main".into(),
+                    who: crate::audit::Who {
+                        user: "A".into(),
+                        account: "main".into(),
+                        venue: "bybit".into(),
+                    },
+                    emit: Box::new(|_| {}),
+                    broadcast: Box::new(|_| Holding::default()),
+                    placed: account.placed.clone(),
+                    unheard: RefCell::default(),
+                    devices: RefCell::default(),
+                    errors: Cell::new(0),
+                    running: account.running.clone(),
+                    tap: None,
+                };
+                let place = |command| Command::PlaceOrders {
+                    command,
+                    orders: vec![
+                        serde_json::from_value(json!({"symbol":"BTCUSDT","type":"limit","side":"sell","amount":0.001,"price":70000.0}))
+                            .unwrap(),
+                    ],
+                };
+                let ended: safe_cex_engine::CommandAuthority = Arc::new(|| None);
+                let holds: safe_cex_engine::CommandAuthority =
+                    Arc::new(|| Some(Box::new(()) as safe_cex_engine::AuthorityGuard));
+                drop(port.command_with_authority(place(1), ended));
+                drop(port.command_with_authority(place(2), holds));
+                let handled = tokio::time::timeout(Duration::from_secs(5), async {
+                    while placed.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await;
+                assert!(handled.is_ok(), "control: the held one is handled");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert_eq!(
+                    placed.load(std::sync::atomic::Ordering::SeqCst),
+                    1,
+                    "the ended one never reaches the venue"
+                );
+                while link.outgoing.try_recv().is_ok() {}
                 account.handle.dispose();
             })
             .await;

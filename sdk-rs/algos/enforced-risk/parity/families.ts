@@ -23,6 +23,12 @@ import {
   unknownBracketMessage,
 } from '../../../../packages/script-api-core/src/order/enforcedRisk';
 import {
+  enforcedRiskBook,
+  limitEntry,
+  openPosition,
+  stopOrder,
+} from '../../../../packages/script-api-core/src/order/enforcedRisk.fixtures';
+import {
   DEFAULT_MIN_STOP_DISTANCE_PCT,
   isValidMinStopDistancePct,
 } from '../../../../packages/script-api-core/src/order/enforcedRiskSettings';
@@ -91,7 +97,8 @@ const owned = <T extends { ownership?: Ownership }>(book: EnforcedRiskBook, opti
 /**
  * Order terms `genBook` never draws but hosts send: venue-proven position stops (`extra.stopScope`), whose sized set
  * `autoStopBook` completes with a remainder stop, stop-limits (`extra.conditionalOrderPrice`), which auto stop loss
- * cannot price, and a fine lot step, where `readEnforcedRiskBudget`'s billion-lot probe fits.
+ * answers `stopLimit` for where a market stop would fit, and a fine lot step, where `readEnforcedRiskBudget`'s
+ * billion-lot probe fits.
  */
 const withHostTerms = (rng: Rng, book: BookSpec): BookSpec => {
   const allPosition = rng.chance(0.6);
@@ -249,6 +256,41 @@ const edgeDraw = (rng: Rng) => {
   };
 };
 
+/**
+ * A flat short with two entries whose stops cannot be read, one filling past the whole stop: cancelling that one alone
+ * does not admit the opening and adding its stop does, the one repair `openingBlockerAdvice` offers. `genBook` almost
+ * never draws it, and `autoStopLoss` must word that refusal without changing its decision (TEAL-615).
+ */
+const entryStopRepairDraw = (rng: Rng): BookSpec => {
+  const book = genBook(rng);
+  const { center, tick, lot } = sceneOf(book);
+  const at = (percent: number) => Math.round((center * (1 + percent / 100)) / tick) * tick;
+  const entry = (id: string, price: number) => ({
+    ...limitEntry(PositionSide.Short, price, lot * rng.int(1, 9), { id }),
+    symbol: book.ctx.market.symbol,
+  });
+  return {
+    ...book,
+    policy: { kind: 'enforced', maxLoss: { kind: 'amount', value: 1e9 }, bufferBps: 0 },
+    positions: [],
+    positionsLoaded: true,
+    referencePrice: center,
+    orders: [
+      entry('read', at(-0.2)),
+      entry('bare', at(0.8)),
+      { ...stopOrder(PositionSide.Short, at(2.3), 0, { id: 'stop' }), symbol: book.ctx.market.symbol },
+    ],
+    farthestBrackets: { short: at(4) },
+    plannedStops: undefined,
+    extraEntries: undefined,
+    hooks: {
+      nativeRemaining: {},
+      worstFillOf: { bare: { price: at(10), marketFilled: false } },
+      entryStopReplacementOf: { bare: { scope: 'order', replacesPrevious: true } },
+    },
+  };
+};
+
 export const CORE_FAMILIES: Record<string, Family> = {
   isWorkingOpeningOrder: {
     cases: 400,
@@ -293,6 +335,12 @@ export const CORE_FAMILIES: Record<string, Family> = {
   enforceOpeningRisk: {
     cases: 2500,
     input: (rng) => {
+      if (rng.chance(0.04)) {
+        const book = entryStopRepairDraw(rng);
+        const { center, lot } = sceneOf(book);
+        const legs = [{ price: center, nativeSize: lot * rng.int(1, 50), marketFilled: true }];
+        return { book, candidate: { side: OrderSide.Sell, legs }, mode: rng.pick(['cap', 'refuse']) };
+      }
       const book = genBook(rng);
       return { book, candidate: genCandidate(rng, book), mode: rng.pick(['cap', 'refuse']) };
     },
@@ -480,14 +528,121 @@ export const CORE_FAMILIES: Record<string, Family> = {
         book,
         side,
         price: Math.round((scene.center * (1 + (sign * rng.range(0.2, 8)) / 100)) / scene.tick) * scene.tick,
+        ...(rng.chance(0.45) ? { ownership: ownershipOf(rng, book) } : {}),
       };
     },
-    run: ({ book, side, price }: { book: BookSpec; side: PositionSide; price: number }) =>
-      bookOut(autoStopBook(buildBook(book), side, price)),
+    run: ({
+      book,
+      side,
+      price,
+      ownership,
+    }: {
+      book: BookSpec;
+      side: PositionSide;
+      price: number;
+      ownership?: Ownership;
+    }) => {
+      const built = buildBook(book);
+      return bookOut(autoStopBook(built, side, price, owned(built, { ownership })?.ownsEntryBracket));
+    },
   },
   autoStopOpening: {
     cases: 1500,
     input: (rng) => {
+      // TEAL-736: ordinary random books rarely reach a stuck bracket plus an oversized add.
+      // Scale the reviewer's book and vary ownership, partial fills and leg count in the default corpus.
+      if (rng.chance(0.25)) {
+        const scale = rng.pick([0.5, 1, 2]);
+        const side = PositionSide.Long;
+        const trader = rng.chance(0.5);
+        const partly = rng.pick(['e1', 'e2']);
+        const terms = rng.pick([
+          'inline',
+          'inline',
+          'childOnly',
+          'childElsewhere',
+          'childUnreadable',
+          'unread',
+          'repeated',
+          'distinct',
+          'reserved',
+        ] as const);
+        const child = terms.startsWith('child');
+        const entries = [
+          limitEntry(side, 44_200, 0.5 * scale, { id: 'e1', stopLoss: 43_463.1 }),
+          limitEntry(side, 44_000, 0.538 * scale, { id: 'e2', stopLoss: 43_463.1 }),
+        ];
+        const partial = rng.chance(0.7);
+        const orders = [
+          stopOrder(side, 43_463.1, 0, {
+            id: 'whole',
+            close: true,
+            ...(rng.chance(0.2) && { extra: { conditionalOrderPrice: 43_400 } }),
+          }),
+          ...entries
+            .filter((order) => terms !== 'reserved' || order.id !== 'e2')
+            .map((order) => (terms === 'childOnly' && order.id === partly ? { ...order, stopLoss: undefined } : order))
+            .map((order) => (!trader && partial && order.id === partly ? { ...order, filled: 0.1 * scale } : order)),
+          ...entries
+            .filter((order) => child && order.id === partly)
+            .map((order) =>
+              stopOrder(
+                side,
+                terms === 'childOnly' ? 43_463.1 : terms === 'childElsewhere' ? 43_300 : NaN,
+                order.amount,
+                { id: `${order.id}__stop_loss`, parentId: order.id, reduceOnly: false },
+              ),
+            ),
+        ];
+        const extraEntries =
+          terms === 'reserved'
+            ? [
+                {
+                  side: OrderSide.Buy,
+                  price: 44_000,
+                  nativeSize: 0.538 * scale,
+                  marketFilled: false,
+                  id: 'e2',
+                  ...rng.pick([
+                    { stop: 43_463.1, knownStops: [43_463.1] },
+                    { stop: 43_463.1, knownStops: [43_463.1, 43_400] },
+                    { bracketUnread: true as const },
+                    {},
+                  ]),
+                },
+              ]
+            : undefined;
+        const { nativeRemaining: remaining, ...data } = enforcedRiskBook({
+          positions: [openPosition(side, 0.919 * scale, 44_512)],
+          orders,
+          referencePrice: 44_535,
+          maxLoss: { kind: 'amount', value: 1_729.2 * scale },
+          farthestBrackets: { long: 43_463.1 },
+          ...(extraEntries && { extraEntries }),
+        });
+        const book: BookSpec = {
+          ...data,
+          lotStep: 0.001 * scale,
+          hooks: {
+            nativeRemaining: Object.fromEntries(orders.map((order) => [order.id, remaining(order)])),
+            ...(terms === 'unread' && { bracketUnreadOf: { [partly]: true } }),
+            ...(terms === 'repeated' && { knownStopsOf: { [partly]: [43_463.1, 43_463.1] } }),
+            ...(terms === 'distinct' && { knownStopsOf: { [partly]: [43_463.1, 43_463.2] } }),
+            ...(terms === 'reserved' && { reservationOf: [{ index: 0, sendId: 'send0', orderId: 'e2' }] }),
+          },
+        };
+        const count = rng.pick([1, 2, 3]);
+        const size = rng.pick([0.136, 1.7, 5]) * scale * rng.range(1, 1.2);
+        return {
+          book,
+          side,
+          legs: Array.from({ length: count }, () => ({ price: 44_535, nativeSize: size / count, marketFilled: true })),
+          options: {
+            stopOrderId: 'whole',
+            ...(trader ? { ownership: { stops: ['whole'], entryOrders: [], entryIndexes: [] } } : {}),
+          },
+        };
+      }
       const book = withHostTerms(rng, genBook(rng));
       const side = sideOf(rng);
       const scene = sceneOf(book);
