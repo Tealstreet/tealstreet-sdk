@@ -3493,6 +3493,59 @@ async fn a_reprice_on_a_place_first_venue_cancels_once_the_new_stop_shows() {
     }
 }
 
+// TEAL-1087: a replacement the venue took and never listed is told once, and holds its side only
+// until a later orders read proves it absent; the third in a row stays held
+#[tokio::test]
+async fn an_unlisted_replacement_is_told_and_frees_its_side_on_a_later_read() {
+    let clock = ClockGuard::at(1_000_000.0);
+    for venue in ["hyperliquid", "bitrue"] {
+        let mut now = 1_000_000.0;
+        clock.set(now);
+        let (mut world, trigger) = placed_auto_1(venue).await;
+        let mut own = if venue == "bitrue" {
+            resting_stop("auto-1")
+        } else {
+            full_stop_at("auto-1", trigger)
+        };
+        own.price = trigger;
+        world.venue.store.borrow_mut().orders = vec![own];
+        world.settle_shown();
+        let next = Cell::new(1);
+        *world.venue.answer.borrow_mut() = Some(Box::new(move |command| match command {
+            Command::PlaceOrders { .. } => {
+                next.set(next.get() + 1);
+                Ok(format!(r#"["auto-{}"]"#, next.get()))
+            }
+            _ => Ok("null".to_owned()),
+        }));
+        let mut placed = Vec::new();
+        for step in 0..6 {
+            world.venue.store.borrow_mut().positions[0].entry_price =
+                59_500.0 - 100.0 * f64::from(step);
+            now += 60_000.0;
+            clock.set(now);
+            world.resident.round(true).await;
+            placed.push(world.writes().len());
+            // no read asked for after the answer: still held, and told once
+            now += 20_000.0;
+            clock.set(now);
+            world.resident.round(true).await;
+            assert_eq!(world.writes().len(), placed[placed.len() - 1], "{venue}");
+            assert_eq!(auto_stop_failures(&world).len(), 1, "{venue}: {step}");
+            world.venue.store.borrow_mut().account_orders_read_at = Some(now);
+        }
+        assert_eq!(
+            placed,
+            [2, 3, 4, 4, 4, 4],
+            "{venue}: three in a row at most"
+        );
+        assert!(
+            !world.writes().contains(&"cancel"),
+            "{venue}: the old stop stays"
+        );
+    }
+}
+
 /// The resident's Coinbase account, its rows as the venue's engine lists them, on a clock that
 /// steps past every wait.
 struct CoinbaseWorld {
@@ -6121,7 +6174,13 @@ async fn a_side_whose_placement_lands_alerts_again_on_a_later_refusal() {
         // the venue takes the retry
         refusing.set(false);
         let sent = world.placed().len();
-        timed_rounds(&mut world, &clock, 8).await;
+        // shown right after it lands: one still unlisted after 15 s is told since TEAL-1087
+        // (`an_unlisted_replacement_is_told_and_frees_its_side_on_a_later_read`)
+        for _ in 0..8 {
+            if world.placed().len() == sent {
+                timed_rounds(&mut world, &clock, 1).await;
+            }
+        }
         let landed = world.placed();
         assert!(landed.len() > sent, "{name}: the control, it was retried");
         let landed = landed.last().unwrap().clone();

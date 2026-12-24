@@ -1770,7 +1770,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   `{symbol, side, reason}` (T1 the stop price) through the account's host-notify lane
   (`AlgoNotify::push_event`, v1 ingest; `DELEGATED_RETENTION.md` "Host notification lane"). Reasons
   are closed: `notSent` (the engine proved it unsent), `venueRejected` (refused, no order kept) and
-  `unconfirmed` (no answer, an unreadable one, or one that may have rested: its side is held); the
+  `unconfirmed` (no answer, an unreadable one, one that may have rested, or a stop taken and not listed
+  15 s later: its side is held); the
   set is closed in the events crate (`AUTO_STOP_FAILED_REASONS`, enforced by `validate`). Once per
   position side, so a retry loop never pushes each attempt. The side is armed again when it holds
   its maintained stop again, whoever placed it: a placement the venue acknowledges, a held placement
@@ -1933,11 +1934,16 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   replacing TEAL-898 4):** Hyperliquid, Bitrue and Coinbase reprice by placing the new stop, then
   cancelling the old one. The resident cancels it only once a current order list shows the side
   covered without it, at the auto price or at least as near: an accepted answer does not prove a
-  stop rests. Two reduce-only stops for a moment are chosen over none. The placement holds the side
-  until its row shows (by id, tag or client id), so while one is unseen nothing else is really sent
-  there; past 10 s the old stop stays and `auto-stop-past` or `auto-move-unanswered` is logged. A
-  replacement that shows late and farther is cancelled only while a current list shows others covering
-  the whole position; a closed side's replaced stop only once the side is proven flat. A refused cancel keeps
+  stop rests. Two stops for a moment are chosen over none: Hyperliquid and Bitrue enforce reduce-only,
+  so there the second to trigger opens nothing (Coinbase US futures do not, below). The placement
+  holds the side until its row shows (by id, tag or client id), so while one is unseen nothing else
+  is really sent there. **A stop taken and never listed (TEAL-1087):** the old one stays, and 15 s
+  after the answer the trader is sent `risk.autoStop.failed` (`unconfirmed`), once. The hold ends
+  once an orders read asked for 10 s or more after the answer shows no row of it, so a changed target
+  can be tried: at most `MAX_UNSEEN_REPLACEMENTS` in a row, the last staying held until the side is
+  flat. A placement with no id or tag proves nothing by being absent and stays held. One that shows
+  late and farther is cancelled only while a current list shows others covering the whole position; a
+  closed side's replaced stop only once the side is proven flat. A refused cancel keeps
   both stops and is retried; an unknown one holds the side as above. An untagged placement cut short before
   its answer (its task ended mid-write) is reported as unresolved too; a tagged one is not, since
   its tag still finds it. **Coinbase (TEAL-1103)** refuses every stop amend, so there a stop is

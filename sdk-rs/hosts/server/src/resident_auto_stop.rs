@@ -22,8 +22,9 @@ use safe_cex_enforced_risk::host::client_order_id::{
     is_auto_stop_client_order_id, tag_auto_stop_client_order_id,
 };
 use safe_cex_enforced_risk::host::maintainer::{
-    Action, AmountLimits, Connection, CorePricing, Event, MaintainerState, PassContext, PassStep,
-    SendResult, SidePass, StoreView, side_open,
+    Action, AmountLimits, Connection, CorePricing, Event, MAX_UNSEEN_REPLACEMENTS,
+    MOVE_DEADLINE_MS, MaintainerState, PassContext, PassStep, SendResult, SidePass, StoreView,
+    WHOLE_PENDING_MS, side_open,
 };
 use safe_cex_enforced_risk::host::state::{
     AutoStopState, HostPosition, ScopedStop, is_loss_stop_for, pairs_by_replacement,
@@ -76,6 +77,11 @@ fn retry_key(k: &str) -> String {
 /// The `rechecks` key of the check on a stop still past its max loss on venue key `k` (TEAL-1080).
 fn past_loss_key(k: &str) -> String {
     format!("past-loss\u{0}{k}")
+}
+
+/// The `rechecks` key of the look for a placed stop no list has shown on side `key` (TEAL-1087).
+fn unlisted_key(key: &str) -> String {
+    format!("unlisted\u{0}{key}")
 }
 
 /// The account's policy as a client delivers it (§14), under the router's revision. Each member is
@@ -678,6 +684,8 @@ pub struct Unresolved {
     since: f64,
     /// Names the write that took it: a write's answer settles only its own holds (#4464 review J1).
     token: u64,
+    /// The price a placement was sent at, for its alert.
+    price: Option<f64>,
 }
 
 /// The write a hold waits on.
@@ -716,9 +724,11 @@ impl Unresolved {
         side: engine::OrderSide,
         ids: BTreeSet<String>,
         tag: Option<String>,
+        price: f64,
     ) -> Self {
         Unresolved {
             tag,
+            price: Some(price),
             ..Self::new(symbol, side, ids)
         }
     }
@@ -731,6 +741,7 @@ impl Unresolved {
             tag: None,
             write,
             restored: None,
+            price: None,
             since: executor::now_ms(),
             token: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -764,6 +775,25 @@ impl Unresolved {
                     && !matches!(order.status, Closed | Canceled)
                     && is_loss_stop_for(&order_of(order), &self.symbol, guards)
             })
+    }
+
+    /// A current orders read shows no row, live or ended, of a placement that names its stop. One
+    /// with no id or tag proves nothing by being absent, nor does one that filled.
+    fn unlisted(&self, store: &AlgoStore) -> bool {
+        matches!(self.write, Pending::Place { filled: false })
+            && !self.uncorrelated()
+            && store
+                .loaded
+                .is_some_and(|loaded| loaded.orders && !loaded.orders_stale)
+            && !store.orders.iter().any(|order| self.names(order))
+    }
+
+    /// It is not listed by a read asked for a while after its answer: it does not rest (TEAL-1087).
+    fn did_not_land(&self, store: &AlgoStore) -> bool {
+        self.unlisted(store)
+            && store
+                .account_orders_read_at
+                .is_some_and(|asked| asked >= self.since + WHOLE_PENDING_MS)
     }
 
     /// `order` is this placement's: under one of its ids, carrying its tag (TEAL-871), or, on a venue that answers with the
@@ -1001,11 +1031,14 @@ fn settle_shown(
         return false;
     }
     let mut group_filled = false;
+    let mut shown_sides = Vec::new();
     let now = executor::now_ms();
+    held.end_unlisted(now, store);
     held.retain(now, |placement| {
         match placement.learn_tagged_ids(store).reconciled(store) {
             None => !placement.restored_gone(store, now),
             Some(Reconciled::Resting(shown)) => {
+                shown_sides.push(side_key(&placement.symbol, placement.side));
                 let scope = (placement.symbol.as_str(), guarded(placement.side));
                 // the trader may have taken the slot while it was held
                 let held_at = placement.restored.unwrap_or(placement.since);
@@ -1016,13 +1049,17 @@ fn settle_shown(
                 alerted.remove(&(placement.symbol.clone(), scope.1 == PositionSide::Long));
                 false
             }
-            Some(Reconciled::Ended) => false,
+            Some(Reconciled::Ended) => {
+                shown_sides.push(side_key(&placement.symbol, placement.side));
+                false
+            }
             Some(Reconciled::GroupFilled) => {
                 group_filled = true;
                 false
             }
         }
     });
+    held.forget_unlisted(&shown_sides);
     group_filled
 }
 
@@ -1485,6 +1522,7 @@ impl Resident {
             self.note_whole_orders(&mut policy.state);
             self.keep_confirmed(&policy.state);
             self.rearm_protected_sides(&policy.state);
+            self.alert_unlisted(&policy.state);
             self.policy = Some(policy);
         }
         let held = self.held().keys().cloned().collect::<BTreeSet<_>>();
@@ -1540,10 +1578,12 @@ impl Resident {
     /// Holds `key`'s side. With no id or tag to correlate, the side stays the client's, so it is
     /// reported (throttled per box by the Sentry fingerprint).
     /// Settles the write holding `key` under `ours` into `placed`, unless another write holds it now.
-    fn hold(&self, key: String, ours: u64, placed: Unresolved) {
+    fn hold(&mut self, key: String, ours: u64, placed: Unresolved) {
         if placed.uncorrelated() {
             report_unresolved(&self.owner, &self.port.store().venue, PLACEMENT_UNRESOLVED);
         }
+        self.rechecks
+            .insert(unlisted_key(&key), placed.since + MOVE_DEADLINE_MS);
         self.held().hold_for(key, ours, placed, executor::now_ms());
     }
 
@@ -2047,6 +2087,10 @@ impl Resident {
         if changes.keys().any(|key| self.held().contains_key(key)) {
             return SendResult::AccountChanged;
         }
+        let placed_price = match &action {
+            Action::PlaceStop { price, .. } => *price,
+            _ => f64::NAN,
+        };
         let placement = match &action {
             Action::PlaceStop {
                 symbol,
@@ -2081,15 +2125,17 @@ impl Resident {
                 };
                 changes.insert(
                     key.clone(),
-                    Unresolved::placed(symbol, engine_side(*side), BTreeSet::new(), tag.clone()),
+                    Unresolved::placed(
+                        symbol,
+                        engine_side(*side),
+                        BTreeSet::new(),
+                        tag.clone(),
+                        placed_price,
+                    ),
                 );
                 Some((key, symbol.clone(), engine_side(*side), tag))
             }
             _ => None,
-        };
-        let placed_price = match &action {
-            Action::PlaceStop { price, .. } => *price,
-            _ => f64::NAN,
         };
         // an amend the venue performs as cancel and re-place answers with the replacement's id
         let amended = match &action {
@@ -2233,7 +2279,7 @@ impl Resident {
                     self.hold(
                         key,
                         token,
-                        Unresolved::placed(&symbol, side, BTreeSet::new(), tag),
+                        Unresolved::placed(&symbol, side, BTreeSet::new(), tag, placed_price),
                     );
                 }
                 // its provisional holds stay
@@ -2307,6 +2353,8 @@ impl Resident {
                 // or a newer revision arrived and the resident replans): not the stop failing
                 _ if fenced => {}
                 Some(reason) => self.auto_stop_failed(state, &symbol, side, placed_price, reason),
+                // the last one taken there was never listed: this answer proves no more
+                None if self.held().was_unlisted(&key) => {}
                 // its side holds its maintained stop again: a later failure is news
                 None => {
                     self.failed.remove(&(
@@ -2324,7 +2372,7 @@ impl Resident {
                 Some(ids) => self.hold(
                     key.clone(),
                     ours[&key],
-                    Unresolved::placed(&symbol, side, ids, tag),
+                    Unresolved::placed(&symbol, side, ids, tag, placed_price),
                 ),
                 // proven to have taken no effect: its provisional hold goes
                 None => {
@@ -2406,6 +2454,26 @@ impl Resident {
                 stop_price: positive(price),
             }),
         });
+    }
+
+    /// TEAL-1087: a stop the venue took and never listed is told like a failed one: until its hold
+    /// ends nothing is written on its side, so the old stop may stay past the max loss.
+    fn alert_unlisted(&mut self, state: &AutoStopState) {
+        if self.writer != Writer::Resident {
+            return;
+        }
+        let late = executor::now_ms() - MOVE_DEADLINE_MS;
+        let unlisted: Vec<_> = {
+            let store = self.port.store();
+            let held = self.held();
+            held.values()
+                .filter(|placement| placement.since <= late && placement.unlisted(&store))
+                .filter_map(|p| Some((p.symbol.clone(), p.side, p.price?)))
+                .collect()
+        };
+        for (symbol, side, price) in unlisted {
+            self.auto_stop_failed(state, &symbol, side, price, UNCONFIRMED);
+        }
     }
 
     /// A failed side holding its maintained stop again is armed again, whoever placed it (a page
