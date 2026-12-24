@@ -2447,6 +2447,7 @@ struct IoCore {
     delivered_slot: Option<CredentialSlot>,
     /// Each retried read's latest Error time and digit-normalised text, by call site.
     retried_failures: HashMap<&'static str, (f64, String)>,
+    exchange_cancels: crate::exchange_cancel::Reported,
     #[cfg(feature = "managed-sockets")]
     socket_driver: crate::socket_driver::Driver,
     #[cfg(feature = "managed-sockets")]
@@ -2735,6 +2736,7 @@ impl Default for IoCore {
             socket_backoffs: Vec::new(),
             delivered_slot: None,
             retried_failures: HashMap::new(),
+            exchange_cancels: Default::default(),
             #[cfg(feature = "managed-sockets")]
             socket_driver: Default::default(),
             #[cfg(feature = "managed-sockets")]
@@ -4291,6 +4293,22 @@ impl crate::engine::CoreCx<'_> {
     // Shared across venue pending types; no diagnostic work needs typed custody.
     #[inline(never)]
     fn notice_error(&mut self, level: Level, code: &'static str, error: &VenueError) {
+        self.notice_error_with(level, code, error, Vec::new())
+    }
+
+    pub(crate) fn exchange_cancels(&mut self) -> &mut crate::exchange_cancel::Reported {
+        &mut self.io.core.exchange_cancels
+    }
+
+    /// [`Self::notice_error`] whose event also carries `fields`, first.
+    #[inline(never)]
+    pub(crate) fn notice_error_with(
+        &mut self,
+        level: Level,
+        code: &'static str,
+        error: &VenueError,
+        mut fields: Vec<(&'static str, Value)>,
+    ) {
         let protective_refusal = error.cause_code
             == Some(crate::ErrorCause::ProtectiveAmendRefused)
             && error.unsent_without_effects();
@@ -4299,7 +4317,6 @@ impl crate::engine::CoreCx<'_> {
         } else {
             level
         };
-        let mut fields = Vec::new();
         let cause = match error.cause_code {
             Some(crate::ErrorCause::UnsupportedVenueRoute) => Some("UNSUPPORTED_VENUE_ROUTE"),
             Some(crate::ErrorCause::ProtectiveAmendRefused) if protective_refusal => {

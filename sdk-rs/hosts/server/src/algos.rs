@@ -1030,6 +1030,9 @@ impl AccountPort for GuardedActionPort {
     fn next_command_id(&self) -> CommandId {
         self.port.next_command_id()
     }
+    fn manages(&self, command: &Command) {
+        self.port.manages(command)
+    }
     fn command(&self, command: Command) -> CommandFuture {
         if let Err(message) = self.guard.check() {
             return Box::pin(
@@ -1086,6 +1089,9 @@ impl AccountPort for Port {
         let id = self.next.get().wrapping_add(1).max(1);
         self.next.set(id);
         id
+    }
+    fn manages(&self, command: &Command) {
+        self.handle.manage_orders(self.client.get(), command)
     }
     fn command(&self, command: Command) -> CommandFuture {
         self.dispatch_command(command, false, None, None)
