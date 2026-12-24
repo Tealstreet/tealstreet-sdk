@@ -93,7 +93,7 @@ const CAPABILITY_ENUMS = [
   ['leverageQuery', ['settings', 'onRead', 'onMetadata', 'onReadAndMetadata']],
   ['maxLeverage', ['market', 'query', 'rails', 'unsupported']],
   ['quantityUnits', QUANTITY_UNITS],
-  ['positionHistory', ['unsupported', 'fillsAccount', 'fillsSymbol', 'bybit', 'okx', 'blofin', 'wooOrders', 'bitunix']],
+  ['positionHistory', ['unsupported', 'fillsAccount', 'fillsSymbol', 'bybit', 'okx', 'blofin', 'wooOrders', 'bitunix', 'bybitLifecycles']],
   ['closedPositionFormat', ['unsupported', 'bybit', 'okx', 'blofin', 'bitunix']],
   ['fillHistoryTime', ['asProvided', 'secondsOrMilliseconds', 'nonnegativeSecondsOrMilliseconds']],
 ];

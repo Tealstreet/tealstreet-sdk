@@ -816,7 +816,7 @@
     "closedPositions": true,
     "balanceInfo": true,
     "marketRefresh": true,
-    "positionHistory": "bybit",
+    "positionHistory": "bybitLifecycles",
     "closedPositionFormat": "bybit",
     "fillHistoryTime": "asProvided",
     "stpControls": false,

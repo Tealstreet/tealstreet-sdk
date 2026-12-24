@@ -466,6 +466,14 @@ const BYBIT_LEG_SEARCH_SPANS_MS = [60 * 60_000, 24 * 60 * 60_000, 7 * 24 * 60 * 
  */
 const BYBIT_EMPTY_LEG_SEARCH_TTL_MS = 24 * 60 * 60_000;
 const BYBIT_EMPTY_LEG_SEARCHES_KEPT = 256;
+/**
+ * Bybit marks every order read older than a day `retentionLimit`: its unfilled orders expire.
+ * Those never opened or closed a position, and a missing filled order fails its own join.
+ */
+const filledOrderGap = (orders: HistoricalOrder[]) => {
+  const gap = historyCompletenessOf(orders);
+  return gap?.reason === 'retentionLimit' ? undefined : gap;
+};
 const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 const invalidCandleWindow = ({ from, to, limit }: OHLCVOptions, skipNonFinite: boolean): boolean => {
   if ([from, to, limit].some((value) => value !== undefined && !Number.isFinite(value))) return skipNonFinite;
@@ -1378,7 +1386,9 @@ export class RustEngineExchange extends BaseExchange {
       case 'fillsSymbol':
         return this.foldClosedPositionRecords(opts, { symbolScoped: true });
       case 'bybit':
-        return this.bybitJournal(opts);
+        return this.bybitJournal(opts, false);
+      case 'bybitLifecycles':
+        return this.bybitJournal(opts, true);
       case 'okx':
         return this.okxJournal(opts);
       case 'blofin':
@@ -4777,11 +4787,10 @@ export class RustEngineExchange extends BaseExchange {
    * Journal paths read the reported closed axis and THROW on a failed read, as TS does: an
    * under-counted history presented as complete is the failure the journal refuses.
    */
-  private bybitJournal = async (opts: { account: string; from?: number; to?: number }) => {
+  private bybitJournal = async (opts: { account: string; from?: number; to?: number }, joinedLifecycles: boolean) => {
     const to = opts.to ?? this.utcNow();
     const from = opts.from ?? to - 7 * 24 * 60 * 60 * 1000;
     if (this.isPublicDataOnly) return [];
-    const joinedLifecycles = this.name === 'bybit';
     const lookbackFrom = joinedLifecycles ? from - 14 * 24 * 60 * 60 * 1000 : from;
     const rows = await this.fetchClosedPositionRows({ from: lookbackFrom, to }, false);
     // Closed-PnL rows carry no hedge leg; the order axis does (see bybit.exchange.ts).
@@ -4795,8 +4804,8 @@ export class RustEngineExchange extends BaseExchange {
     } catch {
       throw new Error('bybit: could not read the order axis to resolve hedge legs');
     }
-    await this.searchBybitClosingOrders(rows, legs, lookbackFrom, to);
     if (!joinedLifecycles) {
+      await this.searchBybitClosingOrders(rows, legs, from, to);
       const records = aggregateBybitClosedPnl(rows, {
         account: opts.account,
         resolveSettleCurrency: (symbol: string) => this.store.marketsBySymbol[symbol]?.quote || 'USDT',
@@ -4804,7 +4813,9 @@ export class RustEngineExchange extends BaseExchange {
       });
       return copyHistoryCompleteness(orders, copyHistoryCompleteness(rows, records));
     }
-    const fills = await this.fetchHistoricalFills({ from: lookbackFrom, to, limit: 1000 });
+    // No limit: a capped read of the lookback would leave every busy account incomplete.
+    const fills = await this.fetchHistoricalFills({ from: lookbackFrom, to });
+    await this.searchBybitClosingOrders([...rows, ...fills], legs, lookbackFrom, to);
     const income = await this.fetchIncomeHistoryRange(lookbackFrom, to);
     const positionAfter = bybitExecutionEvidence(income);
     const records = aggregateBybitClosedLifecycles(rows, {
@@ -4815,7 +4826,7 @@ export class RustEngineExchange extends BaseExchange {
       resolveLeg: (orderId: string) => legs.get(orderId),
       lifecycles:
         historyCompletenessOf(fills) ||
-        historyCompletenessOf(orders) ||
+        filledOrderGap(orders) ||
         historyCompletenessOf(rows) ||
         historyCompletenessOf(income)
           ? []
@@ -4823,7 +4834,10 @@ export class RustEngineExchange extends BaseExchange {
     });
     return copyHistoryCompleteness(
       income,
-      copyHistoryCompleteness(fills, copyHistoryCompleteness(orders, copyHistoryCompleteness(rows, records))),
+      copyHistoryCompleteness(
+        fills,
+        withHistoryCompleteness(copyHistoryCompleteness(rows, records), filledOrderGap(orders)),
+      ),
     );
   };
 
@@ -4831,19 +4845,19 @@ export class RustEngineExchange extends BaseExchange {
   private emptyBybitLegSearches = new Map<string, number>();
 
   /**
-   * Join closing orders the window's order read missed, by symbol, over widening spans
-   * before and after it. Only the window read's completeness is reported: these reads look
+   * Join orders the window's order read missed (a close's, or any fill's on the lifecycle
+   * path), by symbol, over widening spans before and after it. Only the window read's completeness is reported: these reads look
    * up named orders, and one still missing leaves the fold `unresolvedHedgeLeg` as before.
    */
   private searchBybitClosingOrders = async (
-    rows: Array<Record<string, unknown>>,
+    rows: ReadonlyArray<{ orderId?: unknown; symbol?: unknown }>,
     legs: Map<string, PositionSide | 'both'>,
     from: number,
     to: number,
   ) => {
     const searchedAt = this.utcNow();
-    const keyOf = (row: Record<string, unknown>) => `${from}:${to}:${String(row.orderId)}`;
-    const searchedEmpty = (row: Record<string, unknown>) => {
+    const keyOf = (row: { orderId?: unknown }) => `${from}:${to}:${String(row.orderId)}`;
+    const searchedEmpty = (row: { orderId?: unknown }) => {
       const expiresAt = this.emptyBybitLegSearches.get(keyOf(row));
       if (expiresAt === undefined || expiresAt > searchedAt) return expiresAt !== undefined;
       this.emptyBybitLegSearches.delete(keyOf(row));
@@ -4868,7 +4882,7 @@ export class RustEngineExchange extends BaseExchange {
           try {
             // Unreported: a failure only leaves the window `unresolvedHedgeLeg`, which is already reported.
             const found = await this.fetchHistoricalOrders({ symbol, from: start, to: end, reportFailure: false });
-            if (historyCompletenessOf(found)) unsettled.add(symbol);
+            if (filledOrderGap(found)) unsettled.add(symbol);
             for (const order of found) {
               if (order?.id && order.positionSide) legs.set(String(order.id), order.positionSide);
             }

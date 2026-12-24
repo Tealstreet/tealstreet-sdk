@@ -345,7 +345,7 @@ describe('main-thread Rust trading routing', () => {
       { method: 'fetchEngineCapabilities', args: [] },
       { method: 'fetchClosedPositions', args: [{ ...window, from: window.from - 14 * 86400000 }] },
       { method: 'fetchHistoricalOrders', args: [{ ...window, from: window.from - 14 * 86400000 }] },
-      { method: 'fetchHistoricalFills', args: [{ ...window, from: window.from - 14 * 86400000, limit: 1000 }] },
+      { method: 'fetchHistoricalFills', args: [{ ...window, from: window.from - 14 * 86400000 }] },
       { method: 'fetchIncomeHistoryRange', args: [window.from - 14 * 86400000, window.to] },
     ]);
     expect(main!.hasStarted).toBe(false);

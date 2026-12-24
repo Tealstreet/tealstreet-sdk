@@ -1319,6 +1319,10 @@ to establish the initial signed size independently; a window that starts during 
 not assume it started flat. Missing or contradictory anchors keep it incomplete.
 The generic fill fold's original ordering remains the default; Bybit supplies
 the source order established from native post-trade sizes for equal-time fills.
+The engine's `positionHistory: 'bybitLifecycles'` capability selects this path; variants
+and older engines report `'bybit'` and keep the closed-PnL aggregate. Order reads older
+than a day always carry `retentionLimit` for expired unfilled orders; that marker alone
+does not block the join, because a missing filled order leaves its own symbol unresolved.
 The reader uses a bounded 14-day lookback for straddling lifecycles; average
 entry price and time gaps never establish identity. Keys use the `bybit-lifecycle-v2` namespace
 and canonical native opening/closing execution identities, so overlapping

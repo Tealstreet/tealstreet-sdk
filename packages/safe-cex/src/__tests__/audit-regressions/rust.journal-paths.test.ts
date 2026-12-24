@@ -226,6 +226,64 @@ describe('Rust journal paths follow the TS venue declarations', () => {
     expect(stored.size).toBe(2);
   });
 
+  describe('TEAL-7 Y1 the lifecycle order axis', () => {
+    const fills = [fill('1', 1100, 'buy', 'open'), fill('2', 1200, 'sell', 'c1')];
+    const legs = [
+      { id: 'open', positionSide: 'both' },
+      { id: 'c1', positionSide: 'both' },
+    ];
+    const retained = <T>(rows: T[]) =>
+      withHistoryCompleteness([...rows], { incomplete: true, reason: 'retentionLimit' });
+    const canonical = (orders: (command: Record<string, unknown>) => unknown) => {
+      const made = make('bybit', {
+        fetchClosedPositions: [close('c1', 1200)],
+        fetchFills: fills,
+        fetchIncome: positionEvidence(fills, [1, 0], [0, 10]),
+      });
+      const answer = made.command.getMockImplementation()!;
+      made.command.mockImplementation(async (c, options) =>
+        c.op === 'fetchOrderHistory' ? orders(c) : answer(c, options),
+      );
+      return made;
+    };
+    const window = { account: 'acct', from: 1000, to: 1500 };
+
+    it('publishes joined lifecycles although expired unfilled orders are unavailable', async () => {
+      const { exchange, command } = canonical(() => retained(legs));
+      const records = await exchange.fetchHistoricalPositions(window);
+      expect(records).toHaveLength(1);
+      expect(historyCompletenessOf(records)).toBeUndefined();
+      // A row cap on the 14-day lookback would leave a busy account incomplete for good.
+      const read = command.mock.calls.find(([c]) => c.op === 'fetchFills')![0];
+      expect(read.limit).toBeUndefined();
+    });
+
+    it('keeps any other order-axis gap incomplete', async () => {
+      const { exchange } = canonical(() =>
+        withHistoryCompleteness([...legs], { incomplete: true, reason: 'pageBudget' }),
+      );
+      const records = await exchange.fetchHistoricalPositions(window);
+      expect(records).toEqual([]);
+      expect(records).toHaveProperty('incompleteReason', 'pageBudget');
+    });
+
+    it.each(['open', 'c1'])('searches outside the lookback for the missed order %s', async (missed) => {
+      const { exchange } = canonical((c) =>
+        retained(c.symbol ? legs.filter((order) => order.id === missed) : legs.filter((order) => order.id !== missed)),
+      );
+      const records = await exchange.fetchHistoricalPositions(window);
+      expect(records).toHaveLength(1);
+      expect(historyCompletenessOf(records)).toBeUndefined();
+    });
+
+    it.each(['open', 'c1'])('stays incomplete when order %s is never found', async (missed) => {
+      const { exchange } = canonical((c) => retained(c.symbol ? [] : legs.filter((order) => order.id !== missed)));
+      const records = await exchange.fetchHistoricalPositions(window);
+      expect(records).toEqual([]);
+      expect(records).toHaveProperty('incompleteReason', 'unresolvedLifecycle');
+    });
+  });
+
   it('bybit folds the reported rows with hedge legs joined from the order axis', async () => {
     const rows = [
       {
@@ -527,6 +585,16 @@ describe('Rust journal paths follow the TS venue declarations', () => {
       reads.length = 0;
       await exchange.fetchHistoricalPositions(window(from));
       expect(reads).toHaveLength(7);
+    });
+
+    it('remembers an empty search whose reads only miss expired unfilled orders', async () => {
+      const { exchange, reads } = venue([unrelated, ancient], (_read, rows) =>
+        withHistoryCompleteness(rows, { incomplete: true, reason: 'retentionLimit' }),
+      );
+      await exchange.fetchHistoricalPositions(window(from));
+      reads.length = 0;
+      await exchange.fetchHistoricalPositions(window(from));
+      expect(reads).toHaveLength(1);
     });
 
     it('remembers a bounded number of empty searches, oldest forgotten first', async () => {
