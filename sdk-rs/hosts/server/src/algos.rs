@@ -1745,7 +1745,10 @@ async fn venue_answer(port: &Port, action: VenueAction) -> Result<Option<Value>,
     let _mark = ReadMark(port, id);
     let reply = tokio::time::timeout(
         VENUE_READ_LIMIT,
-        port.command(Command::Venue { command: id, action }),
+        port.command(Command::Venue {
+            command: id,
+            action,
+        }),
     )
     .await;
     let Ok(reply) = reply else {

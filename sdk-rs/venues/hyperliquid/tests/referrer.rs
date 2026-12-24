@@ -416,7 +416,11 @@ fn a_user_write_the_engine_sealed_restarts_the_quiet_window() {
     account.reply(&order, 503, "unavailable");
     account.pump();
     assert_eq!(account.ensure(7).as_deref(), Some(r#""pending""#));
-    assert_eq!(account.writes.len(), 1, "no referral right after the sealed write");
+    assert_eq!(
+        account.writes.len(),
+        1,
+        "no referral right after the sealed write"
+    );
     // Control: a full quiet window later it goes out.
     account.ensure_quiet(8);
     assert_eq!(account.writes.len(), 2);
