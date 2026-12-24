@@ -221,7 +221,13 @@ export abstract class TradingBaseCommand extends BaseCommand {
     roundDown = false,
   ): number {
     const parsed = parseOrderSize(size, { allowPercent: allowPercentage, defaultPercentScope });
-    if (!parsed.ok) throw new Error(parsed.message);
+    if (!parsed.ok) {
+      throw new Error(
+        parsed.reason === 'invalidPercentage'
+          ? `Invalid percentage: ${size}`
+          : `Invalid size "${size}". Use $1000, 1000$, or NN% (or NN%bal / NN%pos).`,
+      );
+    }
 
     if (parsed.size.kind === 'percent') {
       const { percent: pct, scope } = parsed.size;
@@ -329,7 +335,12 @@ export abstract class TradingBaseCommand extends BaseCommand {
     // on its linear swaps (1000 DOGE, 0.01 BTC), so the base amount has to be
     // divided by it to get the native contract count.
     const baseAmount = notional / conversionPrice;
-    return roundParsedSize(exchange, market, baseToNativeContracts(market ?? { contractSize: 1 }, baseAmount), roundDown);
+    return roundParsedSize(
+      exchange,
+      market,
+      baseToNativeContracts(market ?? { contractSize: 1 }, baseAmount),
+      roundDown,
+    );
   }
 
   /**

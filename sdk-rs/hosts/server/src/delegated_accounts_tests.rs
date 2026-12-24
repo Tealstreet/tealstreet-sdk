@@ -1,3 +1,5 @@
+// The protected signer store is Linux-only, so tests that need it are Linux-only too.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 use super::*;
 use crate::delegated::{DelegatedPair, prepare_delegated};
@@ -46,6 +48,7 @@ fn resident_account(registry: &Registry, user: &str) -> Arc<Account> {
     account
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn apply_settings_is_required_even_when_only_the_delegated_copy_holds_the_account() {
     tokio::task::LocalSet::new()
@@ -83,6 +86,7 @@ async fn apply_settings_is_required_even_when_only_the_delegated_copy_holds_the_
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cosigned_cannot_attach_to_or_rebuild_a_delegated_engine() {
     tokio::task::LocalSet::new().run_until(async {
@@ -110,6 +114,7 @@ async fn delegated_cannot_attach_to_or_rebuild_a_cosigned_engine() {
     }).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_reuses_the_same_users_matching_engine_without_a_signer_link() {
     tokio::task::LocalSet::new()
@@ -219,6 +224,7 @@ async fn every_unhosted_venue_refuses_before_mutating_a_running_cosigned_account
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cosigned_socket_receives_a_visible_mode_refusal_and_keeps_the_live_account() {
     tokio::task::LocalSet::new()
@@ -298,6 +304,7 @@ async fn a_deferred_delegated_build_keeps_its_original_user_and_init_generation(
     assert_eq!(registry.account_count(), 0);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn handed_over_key_is_checked_before_matching_delegated_reuse() {
     tokio::task::LocalSet::new()
@@ -320,6 +327,7 @@ async fn handed_over_key_is_checked_before_matching_delegated_reuse() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_public_reinit_cannot_replace_a_running_delegated_account() {
     tokio::task::LocalSet::new()

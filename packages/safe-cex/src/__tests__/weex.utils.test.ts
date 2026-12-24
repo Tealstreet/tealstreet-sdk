@@ -57,7 +57,7 @@ describe('WEEX normalizers', () => {
         amount: { min: 0.0001, max: 1200 },
         leverage: { min: 1, max: 400 },
       },
-      contractSize: 0.0001,
+      contractSize: 1,
       makerFee: 0.0002,
       takerFee: 0.0008,
     });

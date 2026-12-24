@@ -1,5 +1,5 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
-use safe_cex_exchange_server::accounts::{engine_options, prepare, refuse_unhosted};
+use safe_cex_exchange_server::accounts::{engine_options, prepare};
 use safe_cex_exchange_server::delegated::{DelegatedPair, prepare_delegated};
 use safe_cex_exchange_server::envelope::InitPayload;
 use safe_cex_remote_signer::{SignerLink, supports_remote_signing};
@@ -22,6 +22,7 @@ fn pair() -> DelegatedPair {
     )
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn delegated_uses_hosted_support_and_requires_a_server_origin() {
     assert!(prepare_delegated(&init("binance"), pair()).is_ok());
@@ -35,7 +36,10 @@ fn delegated_uses_hosted_support_and_requires_a_server_origin() {
         true
     );
     assert!(safe_cex_exchange_server::delegated::enabled("hyrotrader"));
-    assert_eq!(refuse_unhosted("hyrotrader"), Ok(()));
+    assert_eq!(
+        safe_cex_exchange_server::accounts::refuse_unhosted("hyrotrader"),
+        Ok(())
+    );
     assert!(prepare_delegated(&init("hyrotrader"), pair()).is_ok());
     assert!(!safe_cex_exchange_server::delegated::enabled("unknown"));
 }
@@ -60,6 +64,7 @@ fn delegated_support_matches_hosted_signing_and_server_origins() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn bybit_delegated_prepares_injected_private_provider_options() {
     let prepared =
@@ -159,6 +164,7 @@ fn cosigned_and_public_options_keep_their_original_bytes() {
     assert!(prepared.remote.is_some());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn delegated_and_local_providers_return_identical_credential_and_signature_bytes() {
     use safe_cex_engine::signing::{
@@ -226,6 +232,7 @@ fn delegated_pair_binding_and_empty_material_refuse_with_fixed_errors() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn prepared_delegated_options_build_a_real_bybit_engine_with_the_local_provider() {
     struct Inspect;
