@@ -19,6 +19,7 @@ import chalk from 'chalk';
 import type { CLISession, PromptConfig } from '../../../packages/cli-core/src/index';
 import { accountsToStart } from './accountsToStart';
 import { watchOneShotChases } from './chaseAbandoned';
+import { createPriceWait, type PriceWait } from './oneShotPrices';
 import type { CommandContext } from '../../../packages/cli-core/src/commands/Command';
 import {
   executeCommand as cliExecuteCommand,
@@ -2102,6 +2103,15 @@ async function runStep(step: import('@tealstreet/cli-core').PreprocessedStep): P
     return;
   }
 
+  if (oneShotPriceWait) {
+    try {
+      await oneShotPriceWait.beforeStep(resolvedCommand);
+    } catch (e) {
+      reportStepError(step, e as Error);
+      return;
+    }
+  }
+
   const fire = () => {
     const printed = { printed: 0 };
     return stepErrors.run(printed, async () => {
@@ -2748,6 +2758,21 @@ export function getSessionInfo(): {
   };
 }
 
+/** Set only for a one-shot run, so the REPL never waits; `runStep` uses it for later steps. */
+let oneShotPriceWait: PriceWait | null = null;
+
+async function waitForOneShotPrices(
+  exchange: NonNullable<typeof session.currentExchange>,
+  commandString: string,
+): Promise<void> {
+  oneShotPriceWait = createPriceWait(exchange, {
+    symbol: () => session.currentSymbol,
+    store: preprocessStore,
+    warn: (message) => adapter.printWarning(message),
+  });
+  await oneShotPriceWait.beforeChain(commandString);
+}
+
 export async function runSingleCommand(
   commandString: string,
   accountName?: string,
@@ -2803,6 +2828,8 @@ export async function runSingleCommand(
 
   // Setup event listeners
   setupExchangeListeners(session.currentExchange, exchangeListenerContext, session.currentAccountName);
+  // Before the key check, so a key rejected during the wait is still caught by it.
+  await waitForOneShotPrices(session.currentExchange, commandString);
 
   // A rejected key is terminal for anything that needs the venue — running it
   // anyway is what printed a zeroed balance table that read as an empty
@@ -2881,6 +2908,7 @@ async function runSingleCommandJson(commandString: string, accountName?: string,
         }
 
         setupExchangeListeners(session.currentExchange, exchangeListenerContext, session.currentAccountName);
+        await waitForOneShotPrices(session.currentExchange, commandString);
         ensureCommandsRegistered();
         const requestedCommand = commandRegistry.find(commandString.trim().split(/\s+/)[0]?.toLowerCase() ?? '');
         const needsKey = requestedCommand?.requiresConnection !== false;

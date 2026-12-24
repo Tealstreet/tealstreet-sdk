@@ -26,6 +26,7 @@ import {
 } from './config';
 import { interceptConsole, logger, printOutput } from './logger';
 import { formatAccountKeyLine } from './account-key-display';
+import { openDemoAccount } from './demo-account';
 
 import { cleanupStaleUpdate } from './windows-update';
 import { fireCheckin } from './checkin';
@@ -294,6 +295,33 @@ accountCmd
       setDefaultAccount(options.name);
       printOutput(chalk.gray(`Set as default account`));
     }
+  });
+
+// Open the built-in demo account
+accountCmd
+  .command('demo')
+  .description(`Add the ${BRAND.displayName} demo account (demo money; requires login)`)
+  .option('--default', 'Set as default account')
+  .action(async (options) => {
+    const opened = await openDemoAccount({ setDefault: Boolean(options.default) });
+    if (!opened.ok) {
+      printOutput(chalk.red(opened.error));
+      process.exit(1);
+    }
+    printOutput(
+      chalk.green(
+        opened.created
+          ? `Account "${opened.name}" added. Trades on it use demo money.`
+          : `Account "${opened.name}" is already set up; its key was refreshed.`,
+      ),
+    );
+    printOutput(
+      chalk.gray(
+        opened.isDefault
+          ? 'It is the default account'
+          : `Use it with: ${BRAND.binName} interactive -a "${opened.name}"`,
+      ),
+    );
   });
 
 // Remove account
