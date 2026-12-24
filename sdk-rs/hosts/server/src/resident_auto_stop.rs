@@ -73,6 +73,11 @@ fn retry_key(k: &str) -> String {
     format!("retry\u{0}{k}")
 }
 
+/// The `rechecks` key of the check on a stop still past its max loss on venue key `k` (TEAL-1080).
+fn past_loss_key(k: &str) -> String {
+    format!("past-loss\u{0}{k}")
+}
+
 /// The account's policy as a client delivers it (§14), under the router's revision. Each member is
 /// the stored settings value.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -1858,6 +1863,12 @@ impl Resident {
             }
             Event::CancelRetry { k } => {
                 self.rechecks.remove(&retry_key(&k));
+            }
+            Event::CheckPastLossAfter { k, delay_ms } => {
+                self.rechecks.insert(past_loss_key(&k), now + delay_ms);
+            }
+            Event::CancelPastLossCheck { k } => {
+                self.rechecks.remove(&past_loss_key(&k));
             }
             Event::CancelRecheck { k } => {
                 self.rechecks.remove(&k);
