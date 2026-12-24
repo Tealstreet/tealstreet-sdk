@@ -11,6 +11,8 @@ mod amend;
 pub mod factory;
 mod instance;
 mod math;
+#[cfg(not(target_arch = "wasm32"))]
+mod refusal;
 mod types;
 mod validate;
 
@@ -18,6 +20,8 @@ pub use validate::{MAX_ORDERS_COUNT, MAX_TWAPS_PER_ACCOUNT, RETIRED_IDS_KEPT, SC
 
 pub use amend::{TwapAmendment, TwapUpdate};
 pub use instance::TwapInstance;
+#[cfg(not(target_arch = "wasm32"))]
+pub use refusal::RefusalMarket;
 pub use types::{
     InFlightSlice, LimitSlice, OrderSide, PersistedTwap, SliceAction, TwapOptions, TwapOrigin,
     TwapOwner, TwapState, TwapStatus,
@@ -86,6 +90,11 @@ pub trait TwapMarketView {
         _reduce_only: bool,
         _slices: u32,
     ) -> Option<(f64, f64)> {
+        None
+    }
+    /// What a native start refusal says the amounts are worth; without it, amounts only.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn refusal_market(&self, _symbol: &str, _kind: OrderKind) -> Option<RefusalMarket> {
         None
     }
     /// The symbol is an option market (`AlgoStore::is_option`): a TWAP neither

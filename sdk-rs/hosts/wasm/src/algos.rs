@@ -765,8 +765,9 @@ impl WasmEngine {
         Ok(self.algos.run(&mut *self.inner, now_ms, wall_ms))
     }
 
-    /// `[step, minimum]` for each of `slices` orders of `symbol` now, in order units, as a TWAP start is
-    /// gated on it (`OrderMinimum::required`); `undefined` for an unknown market. A
+    /// `[step, minimum, contracts]` for each of `slices` orders of `symbol` now, in order units, as a
+    /// TWAP start is gated on it (`OrderMinimum::required`); `contracts` is 1 where those units are
+    /// contracts, else 0; `undefined` for an unknown market. A
     /// `frameFed` engine has no venue rows, so its minimum may be lower than the venue's.
     #[wasm_bindgen(js_name = sliceMinimum)]
     pub fn slice_minimum(
@@ -788,6 +789,7 @@ impl WasmEngine {
         Some(vec![
             minimum.step,
             minimum.required(market, price, reduce_only, slices),
+            f64::from(u8::from(minimum.contracts)),
         ])
     }
 
