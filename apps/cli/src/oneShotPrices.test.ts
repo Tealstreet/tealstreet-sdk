@@ -9,6 +9,7 @@ import { findKeyRejection, stripAnsi, summarizeOneShot } from './oneShotResult';
 
 const market = (base: string) => ({ symbol: `${base}USDT`, base, quote: 'USDT' });
 const fakeExchange = () => ({
+  name: 'bybit',
   store: {
     loaded: { tickers: false },
     markets: [market('BTC'), market('ETH')],
