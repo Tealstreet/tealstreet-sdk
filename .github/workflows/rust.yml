@@ -791,6 +791,8 @@ jobs:
       # The changed-integration step below runs this only when the file itself changes.
       - name: GRVT join proof on the combined engine
         run: corepack yarn -s node scripts/node-test.mjs sdk-rs/harness/grvt-join-proof.integration.mjs
+      - name: Paradex join proof on the combined engine
+        run: corepack yarn -s node scripts/node-test.mjs sdk-rs/harness/paradex-join-proof.integration.mjs
       - name: Check the shipped combined wasm size budget
         if: needs.selection.outputs.sizeRequired == 'true'
         run: corepack yarn -s rust:wasm-budget --combined

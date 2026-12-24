@@ -151,9 +151,14 @@ impl Port {
     #[cfg_attr(not(feature = "ticker-interest"), allow(unused_variables))]
     fn refresh(&self, engine: &dyn AnyEngine, now_ms: f64, fills: Vec<Fill>) {
         let Some(store) = engine.store() else { return };
+        let since = self.store.borrow().engine_read;
         #[cfg_attr(not(feature = "ticker-interest"), allow(unused_mut))]
-        let mut snapshot =
-            projection::project(store, &|market, kind| engine.order_minimum(market, kind));
+        let mut snapshot = projection::project(
+            store,
+            &|market, kind| engine.order_minimum(market, kind),
+            since,
+        );
+        // Read whole every time: a price grows old without a write, so no revision tells.
         #[cfg(feature = "ticker-interest")]
         {
             snapshot.stale_tickers = engine.stale_tickers(now_ms);

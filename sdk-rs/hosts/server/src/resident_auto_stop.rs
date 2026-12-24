@@ -655,11 +655,9 @@ fn stop_order(
     }
 }
 
-/// TEAL-1074: the Coinbase engine refuses every stop amend, and US futures do not enforce
-/// reduce-only. The maintainer resizes by amending, so there it would leave a grown position partly
-/// uncovered, or a stop that opens the opposite position. A client can place a first stop but its
-/// amends are refused too (TEAL-955, `venues/coinbase/CLAUDE.md`). Remove this once the maintainer
-/// can resize there without an amend.
+/// TEAL-1074: the Coinbase engine refuses every stop amend. The maintainer replaces a stop instead
+/// (TEAL-1103), but on US futures the engine still counts the old stop against the new one's
+/// reduce-only size and refuses it. Remove this once a replacement gets through there.
 fn refuses_stop_amends(venue: &str) -> bool {
     matches!(venue, "coinbase" | "coinbasespot")
 }
@@ -711,7 +709,9 @@ pub(crate) struct Resident {
     side_reads: FuturesUnordered<SideRead>,
     /// What the account's trades were last followed on.
     followed: Option<Followed>,
-    /// The venue refusal (`refuses_stop_amends`) was logged for this account.
+    /// The venues it writes nothing on (`refuses_stop_amends`); a test turns it off.
+    refuses_venue: fn(&str) -> bool,
+    /// That refusal was logged for this account.
     venue_refusal_logged: bool,
     /// Read by `run`, and by `send` so a delivery queued during a round ends that round.
     inputs: Option<mpsc::UnboundedReceiver<Input>>,
@@ -1223,6 +1223,7 @@ impl Resident {
             readvertise: false,
             side_reads: FuturesUnordered::new(),
             followed: None,
+            refuses_venue: refuses_stop_amends,
             venue_refusal_logged: false,
             inputs: None,
             queued: Vec::new(),
@@ -1250,7 +1251,7 @@ impl Resident {
 
     /// Who may write now. Read before every send, so a client that attaches mid-round stops it.
     fn writer_now(&self) -> Writer {
-        if self.would_write() && !refuses_stop_amends(&self.port.store().venue) {
+        if self.would_write() && !(self.refuses_venue)(&self.port.store().venue) {
             Writer::Resident
         } else {
             Writer::Client
@@ -1263,7 +1264,7 @@ impl Resident {
             return;
         }
         let venue = self.port.store().venue.clone();
-        if !refuses_stop_amends(&venue) {
+        if !(self.refuses_venue)(&venue) {
             return;
         }
         self.venue_refusal_logged = true;
@@ -2160,9 +2161,20 @@ impl Resident {
         state: &mut AutoStopState,
         answer: F,
     ) -> Result<F::Output, tokio::time::error::Elapsed> {
+        self.writing_out = true;
+        let waited = self.while_taking_inputs(state, answer).await;
+        self.writing_out = false;
+        waited
+    }
+
+    /// `answer` within its bound, with every input taken and every closed trade noted as it arrives.
+    async fn while_taking_inputs<F: std::future::Future>(
+        &mut self,
+        state: &mut AutoStopState,
+        answer: F,
+    ) -> Result<F::Output, tokio::time::error::Elapsed> {
         let mut inputs = self.inputs.take();
         let mut changes = self.port.subscribe();
-        self.writing_out = true;
         let waited = tokio::time::timeout(WRITE_ANSWER, async {
             tokio::pin!(answer);
             loop {
@@ -2187,7 +2199,6 @@ impl Resident {
             }
         })
         .await;
-        self.writing_out = false;
         if self.inputs.is_none() {
             self.inputs = inputs;
         }
@@ -2195,6 +2206,25 @@ impl Resident {
     }
 
     async fn send(&mut self, state: &mut AutoStopState, action: Action) -> SendResult {
+        match &action {
+            Action::Pause { delay_ms } => {
+                // nothing is out, so a page that joins or an account that stops is told at once
+                let pause = Duration::from_millis(*delay_ms as u64);
+                let _ = self
+                    .while_taking_inputs(state, tokio::time::sleep(pause))
+                    .await;
+                return SendResult::Done { ids: Vec::new() };
+            }
+            // only Coinbase asks, and its engine cannot prove an orders read (`refreshes_orders`)
+            Action::ReadOrders { .. } => {
+                return SendResult::Failed {
+                    message: "this venue cannot prove an orders read".into(),
+                    may_have_taken_effect: false,
+                    fields: FailureFields::default(),
+                };
+            }
+            Action::Amend { .. } | Action::PlaceStop { .. } | Action::Cancel { .. } => {}
+        }
         // a newer delivery or a stop that arrived during this round ends it before it writes
         if self.take_inputs()
             || (self.gate.delivered)() > self.round_revision
@@ -2227,6 +2257,7 @@ impl Resident {
                 .map(|order| side_key(&order.symbol, engine_side(order.side)))
                 .collect(),
             Action::PlaceStop { symbol, side, .. } => vec![side_key(symbol, engine_side(*side))],
+            Action::Pause { .. } | Action::ReadOrders { .. } => Vec::new(),
         };
         settle_shown(
             &self.unresolved,
@@ -2283,7 +2314,7 @@ impl Resident {
                         .insert(order.id.clone());
                 }
             }
-            Action::PlaceStop { .. } => {}
+            Action::PlaceStop { .. } | Action::Pause { .. } | Action::ReadOrders { .. } => {}
         }
         // a write that may be in effect unseen holds its side: nothing there is moved or
         // cancelled, since a stop it cannot tell from its own may be the trader's (Codex r3 2)
@@ -2395,6 +2426,9 @@ impl Resident {
                         .collect(),
                 ),
             ),
+            Action::Pause { .. } | Action::ReadOrders { .. } => {
+                unreachable!("answered above, before any write")
+            }
         };
         let ours: BTreeMap<String, u64> = changes
             .iter()

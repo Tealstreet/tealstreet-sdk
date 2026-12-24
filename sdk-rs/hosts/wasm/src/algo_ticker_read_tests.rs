@@ -549,6 +549,29 @@ fn a_price_that_grew_old_during_a_quiet_wait_is_read_before_the_order() {
     assert_eq!(placed(&commands), [(OrderType::Market, None, None, 2.5)]);
 }
 
+/// The store does not change at all between the two orders, and the second read finds the
+/// price where it was: it is still read, and the order still goes out.
+#[test]
+#[cfg(feature = "algos-exec")]
+fn an_unchanged_price_that_grew_old_again_is_read_again() {
+    OLD_FROM.set(5_000.0);
+    let (mut engine, commands, _) = unstreamed(
+        PriceRead::At(200.0),
+        "exec",
+        &exec("wait 10s; buy $500; wait 10s; buy $500"),
+    );
+    engine.algo_advance(10_000.0, WALL + 10_000.0);
+    assert_eq!((read_count(&commands), placed(&commands).len()), (1, 1));
+    UNSTREAMED.set(Some(PriceRead::At(200.0)));
+    OLD_FROM.set(15_000.0);
+    engine.algo_advance(12_000.0, WALL + 12_000.0);
+    assert_eq!((read_count(&commands), placed(&commands).len()), (1, 1));
+    engine.algo_advance(30_000.0, WALL + 30_000.0);
+    OLD_FROM.set(0.0);
+    assert_eq!(read_count(&commands), 2);
+    assert_eq!(placed(&commands), [(OrderType::Market, None, None, 2.5); 2]);
+}
+
 #[test]
 fn a_twap_paused_while_its_price_is_read_sends_after_the_resume_at_a_new_price() {
     let (mut engine, commands, said) =
