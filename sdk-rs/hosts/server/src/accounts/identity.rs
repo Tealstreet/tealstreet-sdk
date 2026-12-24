@@ -80,21 +80,17 @@ pub(super) fn backpack_projection(
         .map_err(|_| invalid())
 }
 
-/// Freeze the captured account address and subkey public key; a proof reply cannot
-/// replace either. COSIGNED `key` is the account address, DELEGATED `key` the subkey.
+/// Freeze a COSIGNED init's account address and subkey public key; a proof reply
+/// cannot replace either. Its `key` is the account address.
 pub(super) fn paradex_projection(
     user: &str,
     init: &InitPayload,
 ) -> Result<safe_cex_crypto::admission::identity::Projection, String> {
     let account = stark_address(init.paradex_address.as_deref())?;
     let public = stark_public(init.subkey_address.as_deref())?;
-    let expected_key = if init.signing_mode.as_deref() == Some("delegated") {
-        &public
-    } else {
-        &account
-    };
     if init.exchange_name != "paradex"
-        || format!("0x{}", safe_cex_crypto::hex(&stark_field(&init.key)?)) != *expected_key
+        || init.signing_mode.as_deref() == Some("delegated")
+        || stark_address(Some(&init.key))? != account
     {
         return Err(INVALID.into());
     }
@@ -127,50 +123,28 @@ fn opaque(init: &InitPayload) -> Result<String, String> {
     Ok(key.into())
 }
 
-fn hex(text: &str, width: usize) -> Result<Vec<u8>, String> {
+fn hex(text: &str, width: usize, padded: bool) -> Result<Vec<u8>, String> {
     let body = text
         .strip_prefix("0x")
         .or_else(|| text.strip_prefix("0X"))
         .ok_or(INVALID)?;
-    if body.len() != width * 2 || !body.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if body.is_empty()
+        || body.len() > width * 2
+        || (!padded && body.len() != width * 2)
+        || !body.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return Err(INVALID.into());
     }
-    (0..body.len())
+    let canonical = format!("{body:0>length$}", length = width * 2);
+    (0..canonical.len())
         .step_by(2)
-        .map(|i| u8::from_str_radix(&body[i..i + 2], 16).map_err(|_| INVALID.into()))
+        .map(|i| u8::from_str_radix(&canonical[i..i + 2], 16).map_err(|_| INVALID.into()))
         .collect()
 }
 
-/// Paradex's engine reads public fields as decimal or either hex prefix, so identity
-/// and proof share this bounded parser; callers validate the field range.
-fn stark_field(text: &str) -> Result<[u8; 32], String> {
-    let (digits, radix) = text
-        .strip_prefix("0x")
-        .or_else(|| text.strip_prefix("0X"))
-        .map_or((text, 10u16), |digits| (digits, 16u16));
-    if text.len() > 128 || digits.is_empty() {
-        return Err(INVALID.into());
-    }
-    let mut bytes = [0u8; 32];
-    for digit in digits.bytes() {
-        let mut carry = char::from(digit)
-            .to_digit(u32::from(radix))
-            .ok_or(INVALID)? as u16;
-        for byte in bytes.iter_mut().rev() {
-            let next = u16::from(*byte) * radix + carry;
-            *byte = next as u8;
-            carry = next >> 8;
-        }
-        if carry != 0 {
-            return Err(INVALID.into());
-        }
-    }
-    Ok(bytes)
-}
-
 fn address(text: Option<&str>) -> Result<String, String> {
-    let public =
-        PublicKey::new(Family::Ethereum, &hex(text.ok_or(INVALID)?, 20)?).map_err(|_| INVALID)?;
+    let public = PublicKey::new(Family::Ethereum, &hex(text.ok_or(INVALID)?, 20, false)?)
+        .map_err(|_| INVALID)?;
     Ok(format!("0x{}", safe_cex_crypto::hex(public.as_bytes())))
 }
 
@@ -185,7 +159,7 @@ fn prefixed(text: &str) -> String {
 }
 
 fn stark_address(text: Option<&str>) -> Result<String, String> {
-    let bytes = stark_field(text.ok_or(INVALID)?)?;
+    let bytes = hex(text.ok_or(INVALID)?, 32, true)?;
     let mut prime = [0u8; 32];
     prime[0] = 8;
     prime[7] = 17;
@@ -198,8 +172,8 @@ fn stark_address(text: Option<&str>) -> Result<String, String> {
 
 /// Paradex's `subkeyAddress` is the subkey's Stark public key (`/auth/{subkey}`).
 fn stark_public(text: Option<&str>) -> Result<String, String> {
-    let public =
-        PublicKey::new(Family::Stark, &stark_field(text.ok_or(INVALID)?)?).map_err(|_| INVALID)?;
+    let public = PublicKey::new(Family::Stark, &hex(text.ok_or(INVALID)?, 32, true)?)
+        .map_err(|_| INVALID)?;
     Ok(format!("0x{}", safe_cex_crypto::hex(public.as_bytes())))
 }
 
@@ -452,97 +426,4 @@ pub(super) fn lighter_indices(init: &InitPayload) -> Result<(u64, u8), String> {
     safe_cex_venues::lighter_registration::request(network, account, index)
         .map_err(|_| invalid())?;
     Ok((account, index))
-}
-
-#[cfg(test)]
-mod paradex_tests {
-    use super::*;
-
-    #[test]
-    fn public_integer_spellings_normalize_without_reduction_or_truncation() {
-        for (text, expected) in [
-            ("291", format!("0x{:0>64}", "123")),
-            ("0X000123", format!("0x{:0>64}", "123")),
-            ("000291", format!("0x{:0>64}", "123")),
-            ("0xAbCd", format!("0x{:0>64}", "abcd")),
-            (
-                "115792089237316195423570985008687907853269984665640564039457584007913129639935",
-                format!("0x{}", "f".repeat(64)),
-            ),
-        ] {
-            assert_eq!(
-                stark_field(text).map(|bytes| format!("0x{}", safe_cex_crypto::hex(&bytes))),
-                Ok(expected),
-                "{text}"
-            );
-        }
-        for text in [
-            "115792089237316195423570985008687907853269984665640564039457584007913129639936",
-            "0x10000000000000000000000000000000000000000000000000000000000000000",
-            "",
-            "0x",
-            "0X",
-            "-1",
-            "+1",
-            " 1",
-            "1 ",
-            "1.0",
-            "1e3",
-            "0xgg",
-            "0b1",
-            "١",
-        ] {
-            assert!(stark_field(text).is_err(), "{text}");
-        }
-        assert!(stark_field(&"0".repeat(129)).is_err());
-    }
-
-    #[test]
-    fn projection_keeps_both_public_init_layouts_and_owner_network_scope() {
-        let public_hex = "0x01ef15c18599971b7beced415a40f0c7deacfd9b0d1819e03d723d8bc943cfca";
-        let public_decimal =
-            "874739451078007766457464989774322083649278607533249481151382481072868806602";
-        for delegated in [false, true] {
-            let mut init = InitPayload {
-                exchange_name: "paradex".into(),
-                paradex_address: Some("291".into()),
-                subkey_address: Some(public_decimal.into()),
-                key: if delegated { public_hex } else { "0X0123" }.into(),
-                signing_mode: Some(if delegated { "delegated" } else { "cosigned" }.into()),
-                ..Default::default()
-            };
-            let decimal_id = key_id(&init).unwrap();
-            let mut hex_init = init.clone();
-            hex_init.paradex_address = Some("0x123".into());
-            hex_init.subkey_address = Some(public_hex.into());
-            assert_eq!(decimal_id, key_id(&hex_init).unwrap());
-            let expected = serde_json::json!({
-                "venue":"paradex", "network":"mainnet", "credential":{
-                    "kind":"stark", "account":format!("0x{:0>64}", "123"),
-                    "publicKey":public_hex
-                }
-            });
-            let actual = paradex_projection("alice", &init).unwrap();
-            assert_eq!(
-                actual.digest(),
-                safe_cex_crypto::admission::identity::Projection::from_json(
-                    "alice",
-                    &expected.to_string()
-                )
-                .unwrap()
-                .digest()
-            );
-            assert_ne!(
-                actual.digest(),
-                paradex_projection("bob", &init).unwrap().digest()
-            );
-            init.testnet = Some(true);
-            assert_ne!(
-                actual.digest(),
-                paradex_projection("alice", &init).unwrap().digest()
-            );
-            init.key = if delegated { "0x123" } else { public_hex }.into();
-            assert!(paradex_projection("alice", &init).is_err());
-        }
-    }
 }

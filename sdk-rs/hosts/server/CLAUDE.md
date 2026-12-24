@@ -390,12 +390,14 @@ rotation refuses without constructing an actor or changing a resident.
 Exact Backpack selects this strategy using its captured canonical base64
 Ed25519 API public key and authenticated owner; malformed keys refuse before
 signing, without falling back to private-startup reads.
-Exact Paradex selects this strategy using the captured account address and
-subkey public key, authenticated owner and network. Public decimal/hex spellings
-normalize before projection; invalid or mismatched fields refuse without a
-private-startup fallback. COSIGNED init.key must identify the account address;
-key-only DELEGATED init.key must identify the public subkey and retains its sealed
-scalar. Possession proof does not replace ordinary venue authorization at startup.
+COSIGNED Paradex selects this strategy using the captured account address and
+subkey public key, authenticated owner and network, once its catalog record is
+ready; until then it stays `proof-unavailable`. `init.key` must be the account
+address. Missing or invalid fields refuse as `signing-mode` and a mismatched `key`
+as `unverified`, never `proof-unavailable` and never through private startup.
+Hex spellings of one account share an identity and a fingerprint, so another
+spelling attaches or resumes the same resident; attachment refuses a resident of
+another account. DELEGATED Paradex joins are unchanged.
 The prepared Paradex family links the device recipe; its real-WASM Session
 controls use SAFE_CEX_PARADEX_JOIN_WASM and explicit --ignored selection. This
 WASM change does not remove either separate live Hosted test gate.

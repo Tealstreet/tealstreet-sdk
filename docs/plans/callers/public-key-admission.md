@@ -172,8 +172,8 @@ continue to verify the domain-separated messages with the existing providers.
 
 ## Pending local verification
 
-The native server has a shared pending local-proof strategy, with exact GRVT and
-Paradex activation. It uses the existing isolated SignerLink, one-active/four-waiting
+The native server has a shared pending local-proof strategy, with exact GRVT
+activation. It uses the existing isolated SignerLink, one-active/four-waiting
 identity queue, start pacer and final registry attachment. Canonical public facts
 are frozen from the captured credential construction before queueing; proof
 replies never supply an expected key or a verification decision. The production
@@ -181,12 +181,11 @@ resolver selects local proof for exact GRVT using its captured
 engine-construction signer and trading-account fields, rejecting missing or
 malformed facts before the challenge. The reply cannot replace either fact.
 Its API-key login remains normal startup authorization, never scalar proof.
-Exact Paradex also selects local proof, from its captured public account address and
-subkey public key, preserving native decimal/hex field spellings. The public init
-key must match the mode's existing account/subkey layout. Invalid facts refuse
-without selecting private startup. The existing device dispatcher signs the closed
-Stark recipe; DELEGATED verifies its temporary protected provider through the same
-strategy. Venue authorization remains ordinary startup's responsibility.
+Exact COSIGNED Paradex has the same resolver, from its captured account address
+and subkey public key, and stays off until its catalog record is ready. Its public
+init key must be the account address; invalid facts refuse without selecting
+private startup. DELEGATED joins are unchanged. Venue authorization remains
+ordinary startup's responsibility.
 Other families retain their existing strategy and require their own activation.
 
 ## Device challenge dispatch
