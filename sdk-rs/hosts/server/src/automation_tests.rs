@@ -158,11 +158,12 @@ fn dispatch_json(action: Value) -> Value {
         "v": 1,
         "owner": "user-1",
         "accountDigest": "ab".repeat(32),
+        "venue": "bybit",
         "triggerId": "trg_01",
         "automationId": "auto_01",
         "source": "webhook",
         "intentId": intent_id,
-        "fingerprint": fingerprint(&intent_id, &action).unwrap(),
+        "fingerprint": fingerprint(&intent_id, "bybit", &action).unwrap(),
         "limits": {"maxOrderUsd": 500},
         "riskRevision": 3,
         "expiresAtMs": NOW + 5_000,
@@ -171,7 +172,7 @@ fn dispatch_json(action: Value) -> Value {
 }
 
 fn market_buy() -> Value {
-    json!({"kind":"order","side":"buy","symbol":"BINANCE:BTCUSDT.P","size":{"kind":"usd","usd":100},
+    json!({"kind":"order","side":"buy","symbol":"BYBIT:BTCUSDT.P","size":{"kind":"usd","usd":100},
         "entry":{"kind":"market"},"reduceOnly":false,"postOnly":false})
 }
 
@@ -238,7 +239,7 @@ fn an_expired_or_far_future_envelope_and_an_old_intent_are_refused() {
 
     let mut old = dispatch_json(market_buy());
     let stale = intent(11_000);
-    old["fingerprint"] = fingerprint(&stale, &market_buy()).unwrap().into();
+    old["fingerprint"] = fingerprint(&stale, "bybit", &market_buy()).unwrap().into();
     old["intentId"] = stale.into();
     assert_eq!(
         verify(&signed(&old), &key(), NOW).unwrap_err(),
@@ -254,6 +255,34 @@ fn a_fingerprint_that_is_not_the_actions_own_is_refused() {
         verify(&signed(&other), &key(), NOW).unwrap_err(),
         Reason::FingerprintDiffers
     );
+    let mut moved = dispatch_json(market_buy());
+    moved["venue"] = "binance".into();
+    assert_eq!(
+        verify(&signed(&moved), &key(), NOW).unwrap_err(),
+        Reason::FingerprintDiffers
+    );
+}
+
+/// `fingerprints` in the shared fixture is computed by the TypeScript canonical form the router
+/// uses, and its first row is the literal the router's own test pins.
+#[test]
+fn the_fingerprint_matches_the_routers_byte_for_byte() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../tests/data/automation-dispatch-v1.json")).unwrap();
+    let rows = fixture["fingerprints"].as_array().unwrap();
+    assert!(rows.len() >= 4);
+    for row in rows {
+        assert_eq!(
+            fingerprint(
+                row["intentId"].as_str().unwrap(),
+                row["venue"].as_str().unwrap(),
+                &row["action"]
+            )
+            .as_deref(),
+            Ok(row["fingerprint"].as_str().unwrap()),
+            "{row}"
+        );
+    }
 }
 
 #[test]
@@ -262,6 +291,12 @@ fn an_envelope_naming_no_account_digest_or_carrying_unknown_fields_is_refused() 
     short["accountDigest"] = "ab".into();
     assert_eq!(
         verify(&signed(&short), &key(), NOW).unwrap_err(),
+        Reason::InvalidEnvelope
+    );
+    let mut anywhere = dispatch_json(market_buy());
+    anywhere.as_object_mut().unwrap().remove("venue");
+    assert_eq!(
+        verify(&signed(&anywhere), &key(), NOW).unwrap_err(),
         Reason::InvalidEnvelope
     );
     let mut extra = dispatch_json(market_buy());
@@ -276,18 +311,22 @@ fn an_envelope_naming_no_account_digest_or_carrying_unknown_fields_is_refused() 
 fn the_fingerprint_is_canonical_and_binds_intent_and_action() {
     let id = intent(0);
     let reordered: Value = serde_json::from_str(
-        r#"{"postOnly":false,"reduceOnly":false,"entry":{"kind":"market"},"size":{"usd":100,"kind":"usd"},"symbol":"BINANCE:BTCUSDT.P","side":"buy","kind":"order"}"#,
+        r#"{"postOnly":false,"reduceOnly":false,"entry":{"kind":"market"},"size":{"usd":100,"kind":"usd"},"symbol":"BYBIT:BTCUSDT.P","side":"buy","kind":"order"}"#,
     )
     .unwrap();
     assert_eq!(
-        fingerprint(&id, &market_buy()),
-        fingerprint(&id, &reordered)
+        fingerprint(&id, "bybit", &market_buy()),
+        fingerprint(&id, "bybit", &reordered)
     );
     assert_ne!(
-        fingerprint(&id, &market_buy()),
-        fingerprint(&intent(1), &market_buy())
+        fingerprint(&id, "bybit", &market_buy()),
+        fingerprint(&intent(1), "bybit", &market_buy())
     );
-    assert!(fingerprint("not-a-uuid", &market_buy()).is_err());
+    assert_ne!(
+        fingerprint(&id, "bybit", &market_buy()),
+        fingerprint(&id, "binance", &market_buy())
+    );
+    assert!(fingerprint("not-a-uuid", "bybit", &market_buy()).is_err());
 }
 
 #[test]
@@ -378,12 +417,12 @@ fn percent_sizes_follow_the_cli_scopes() {
 fn the_resident_resolves_the_symbol_and_records_input_and_market() {
     let book = Book::new();
     let planned = plan(
-        &buy_usd("BINANCE:BTCUSDT.P", 100.),
+        &buy_usd("BYBIT:BTCUSDT.P", 100.),
         &Limits::default(),
         &book.view("bybit"),
     )
     .unwrap();
-    assert_eq!(planned.symbol_input.as_deref(), Some("BINANCE:BTCUSDT.P"));
+    assert_eq!(planned.symbol_input.as_deref(), Some("BYBIT:BTCUSDT.P"));
     let market = planned.market.unwrap();
     assert_eq!(market.symbol, "BTCUSDT");
     assert_eq!(
@@ -400,6 +439,31 @@ fn the_resident_resolves_the_symbol_and_records_input_and_market() {
     assert_eq!(refused.reason, Reason::NoMarket);
     assert_eq!(refused.symbol_input.as_deref(), Some("DOGEUSDT"));
     assert_eq!(refused.market, None);
+}
+
+#[test]
+fn a_symbol_opens_only_the_market_it_names() {
+    let mut book = Book::new();
+    book.positions = vec![position("BTCUSDT", PositionSide::Long, 0.01, 50_000.)];
+    for symbol in [
+        "BINANCE:BTCUSDT.P",
+        "FX:BTCUSDT",
+        "BTCUSDC",
+        "ETHUSD.P",
+        "BYBIT:BTCUSDT",
+        "BTC/USDT:BTC",
+        "BTCUSDT-26MAR27",
+        "BTC",
+    ] {
+        let close = action(json!({"kind":"close","target":{"kind":"symbol","symbol":symbol}}));
+        let chase = action(json!({"kind":"chase","side":"buy","symbol":symbol,
+            "size":{"kind":"usd","usd":100},"reduceOnly":false,"maxAttempts":3}));
+        for action in [buy_usd(symbol, 100.), close, chase] {
+            let refused = plan(&action, &Limits::default(), &book.view("bybit")).unwrap_err();
+            assert_eq!(refused.reason, Reason::NoMarket, "{symbol}");
+            assert_eq!(refused.market, None);
+        }
+    }
 }
 
 #[test]
@@ -551,15 +615,36 @@ fn close_longs_is_one_action_expanded_per_position_and_flat_is_a_no_op() {
     );
     assert_eq!(sent[1]["amount"], 0.4);
 
-    // An allowlist limits a global close to the markets it names.
-    let only_btc = Limits {
-        max_order_usd: None,
-        symbols: Some(vec!["BTCUSDT".into()]),
+    // An allowlist limits every global close to the markets it names; with none of them
+    // open there is nothing to close.
+    let closed = |target: &str, symbols: &[&str]| {
+        let limits = Limits {
+            max_order_usd: None,
+            symbols: Some(symbols.iter().map(|&symbol| symbol.into()).collect()),
+        };
+        let close = action(json!({"kind":"close","target":{"kind":target}}));
+        let planned = plan(&close, &limits, &book.view("bybit")).unwrap();
+        match &planned.work {
+            Work::Nothing => Vec::new(),
+            _ => orders(&planned)
+                .iter()
+                .map(|order| {
+                    let field = |name: &str| order[name].as_str().unwrap().to_owned();
+                    (field("symbol"), field("side"))
+                })
+                .collect(),
+        }
     };
+    let leg = |symbol: &str, side: &str| (symbol.to_owned(), side.to_owned());
+    assert_eq!(closed("longs", &["BTCUSDT"]), [leg("BTCUSDT", "sell")]);
+    assert_eq!(closed("shorts", &["BTCUSDT"]), [leg("BTCUSDT", "buy")]);
+    assert_eq!(closed("shorts", &["ETHUSDT"]), []);
     assert_eq!(
-        orders(&plan(&longs, &only_btc, &book.view("bybit")).unwrap()).len(),
-        1
+        closed("all", &["BTCUSDT"]),
+        [leg("BTCUSDT", "sell"), leg("BTCUSDT", "buy")]
     );
+    assert_eq!(closed("all", &["ETHUSDT"]), [leg("ETHUSDT", "sell")]);
+    assert_eq!(closed("all", &["SOLUSDT"]), []);
 }
 
 #[test]
@@ -653,13 +738,13 @@ fn receipts_carry_the_trigger_input_market_and_a_named_refusal() {
     };
     let receipt = Receipt {
         dispatch: &dispatch,
-        symbol_input: Some("BINANCE:BTCUSDT.P"),
+        symbol_input: Some("BYBIT:BTCUSDT.P"),
         market: Some(&market),
     };
     let stale = receipt.refused(Reason::RiskPolicyStale);
     assert_eq!(stale["outcome"], "refused");
     assert_eq!(stale["triggerId"], "trg_01");
-    assert_eq!(stale["symbolInput"], "BINANCE:BTCUSDT.P");
+    assert_eq!(stale["symbolInput"], "BYBIT:BTCUSDT.P");
     assert_eq!(stale["market"]["symbol"], "BTCUSDT");
     assert_eq!(stale["error"]["outcome"], "notSent");
     assert_eq!(stale["error"]["reason"], "riskPolicyStale");
@@ -683,7 +768,7 @@ fn receipts_carry_the_trigger_input_market_and_a_named_refusal() {
     let fields = receipt.audit_fields();
     assert_eq!(fields["source"], "webhook");
     assert_eq!(fields["automationId"], "auto_01");
-    assert_eq!(fields["symbolInput"], "BINANCE:BTCUSDT.P");
+    assert_eq!(fields["symbolInput"], "BYBIT:BTCUSDT.P");
     assert_eq!(fields["market"]["step"], "tradingView");
 }
 
@@ -726,9 +811,17 @@ fn every_classified_teal_566_example_is_an_action_the_resident_runs() {
         for value in actions {
             let parsed: Action = serde_json::from_value(value.clone())
                 .unwrap_or_else(|e| panic!("{}: {e}", example["command"]));
-            assert!(fingerprint(&intent(0), value).is_ok());
-            plan(&parsed, &Limits::default(), &book.view("bybit"))
-                .unwrap_or_else(|e| panic!("{}: {:?}", example["command"], e.reason));
+            assert!(fingerprint(&intent(0), "bybit", value).is_ok());
+            let planned = plan(&parsed, &Limits::default(), &book.view("bybit"));
+            // Another exchange's ticker needs the user's own mapping in the router first.
+            if value["symbol"]
+                .as_str()
+                .is_some_and(|symbol| symbol.starts_with("BINANCE:"))
+            {
+                assert_eq!(planned.unwrap_err().reason, Reason::NoMarket);
+                continue;
+            }
+            planned.unwrap_or_else(|e| panic!("{}: {:?}", example["command"], e.reason));
         }
     }
 }
@@ -858,7 +951,7 @@ async fn an_unacknowledged_fold_refuses_the_opening_not_sent() {
 
     let receipt = Receipt {
         dispatch: &dispatch,
-        symbol_input: Some("BINANCE:BTCUSDT.P"),
+        symbol_input: Some("BYBIT:BTCUSDT.P"),
         market: None,
     }
     .refused(Reason::BracketUnacknowledged);

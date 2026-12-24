@@ -205,7 +205,7 @@ blocks or fails a trading path.
   - Query parameters: `proxyToken` (alias `token`), `resume`, `resumable=1`.
   - Without a token, the socket is an unauthenticated public-data socket.
   - An invalid or expired token gets a 401 before the upgrade.
-- **`POST /proof/automation/dispatch`:** the router DO's automation dispatch (TEAL-656, REALTIME_EVENTS_v1 §13.2b). Access-checked like every `/proof/*` route, and the body must also carry the router's Ed25519-signed envelope. It acts only on an existing DELEGATED resident found by owner and account digest, never constructing, reviving or renewing one. Contract: `docs/plans/callers/teal-656-automation-dispatch.md`.
+- **`POST /proof/automation/dispatch`:** the router DO's automation dispatch (TEAL-656, REALTIME_EVENTS_v1 §13.2b). Access-checked like every `/proof/*` route, and the body must also carry the router's Ed25519-signed envelope. It acts only on an existing DELEGATED resident found by owner and account digest and only on the exchange the envelope names, never constructing, reviving or renewing one. Contract: `docs/plans/callers/teal-656-automation-dispatch.md`.
 - **Any other request:** 426 if it is not a WebSocket, otherwise 404.
 
 ## Drain and roll

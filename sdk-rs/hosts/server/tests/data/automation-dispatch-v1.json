@@ -468,5 +468,79 @@
         }
       ]
     }
+  ],
+  "fingerprints": [
+    {
+      "venue": "bybit",
+      "intentId": "019bddfa-6400-7222-8222-222222222222",
+      "action": {
+        "kind": "close",
+        "target": {
+          "kind": "longs"
+        }
+      },
+      "fingerprint": "ac255a3bc092e13d6650fe78bffde46f96b3ba77ab65d6f2b7ff58cb36915ff3"
+    },
+    {
+      "venue": "binance",
+      "intentId": "019bddfa-6400-7222-8222-222222222222",
+      "action": {
+        "kind": "close",
+        "target": {
+          "kind": "longs"
+        }
+      },
+      "fingerprint": "a330f927bdf60820168cba1bbc726ab095f40a64b826f5d667bdcf53075ccbd4"
+    },
+    {
+      "venue": "bybit",
+      "intentId": "019bddfa-6400-7222-8222-222222222222",
+      "action": {
+        "kind": "order",
+        "side": "buy",
+        "symbol": "BYBIT:BTCUSDT.P",
+        "size": {
+          "kind": "usd",
+          "usd": 100
+        },
+        "entry": {
+          "kind": "limit",
+          "price": {
+            "kind": "absolute",
+            "price": 48210.5
+          }
+        },
+        "reduceOnly": false,
+        "postOnly": true,
+        "stopLoss": {
+          "kind": "relative",
+          "anchor": "last",
+          "offset": {
+            "kind": "percent",
+            "percent": -1
+          }
+        }
+      },
+      "fingerprint": "5c11de85b5100f11bed2b32b512ecf3bc4951de649a3c02fc1602eefcde54ba5"
+    },
+    {
+      "venue": "lighter-robinhood",
+      "intentId": "019bddfa-6400-7222-8222-222222222222",
+      "action": {
+        "kind": "order",
+        "side": "sell",
+        "symbol": "BTC",
+        "size": {
+          "kind": "usd",
+          "usd": 0.5
+        },
+        "entry": {
+          "kind": "market"
+        },
+        "reduceOnly": false,
+        "postOnly": false
+      },
+      "fingerprint": "f7023c84e33baad55e7d70c3a589c0b100e9a5dfa0fa7540131e4bb4e5de7bfb"
+    }
   ]
 }

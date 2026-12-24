@@ -18,20 +18,21 @@ it holds. Boxes hold the public half in `TEALSTREET_AUTOMATION_DISPATCH_PUBLIC_K
 
 The envelope (closed: an unknown field is refused):
 
-| Field           | Meaning                                                                          |
-| --------------- | -------------------------------------------------------------------------------- |
-| `v`             | `1`                                                                              |
-| `owner`         | The user id                                                                      |
-| `accountDigest` | The account join id (`account-signing-mode`'s `accountDigest`), 64 hex           |
-| `triggerId`     | The DO's trigger id                                                              |
-| `automationId`  | The automation's id                                                              |
-| `source`        | `webhook`, `alert` or `study`                                                    |
-| `intentId`      | The UUIDv7 the DO minted and claimed just before this dispatch                   |
-| `fingerprint`   | `sha256(tealstreet/automation-action/v1\0 + canonical({action, intentId}))`, hex |
-| `limits`        | `{ maxOrderUsd?: number, symbols?: string[] }` (resolved markets)                |
-| `riskRevision`  | The DO's newest risk-policy revision (§14)                                       |
-| `expiresAtMs`   | At most 10 s after the box's clock                                               |
-| `action`        | One `cli-core` `ClassifiedOrderAction`, or a chase start (below)                 |
+| Field           | Meaning                                                                                                          |
+| --------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `v`             | `1`                                                                                                              |
+| `owner`         | The user id                                                                                                      |
+| `accountDigest` | The account join id (`account-signing-mode`'s `accountDigest`), 64 hex                                           |
+| `venue`         | The exchange the automation was made for, as its `ExchangeName`                                                  |
+| `triggerId`     | The DO's trigger id                                                                                              |
+| `automationId`  | The automation's id                                                                                              |
+| `source`        | `webhook`, `alert` or `study`                                                                                    |
+| `intentId`      | The UUIDv7 the DO minted and claimed just before this dispatch                                                   |
+| `fingerprint`   | `sha256(tealstreet/automation-action/v1\0 + canonical({action, intentId, venue}))`, hex                          |
+| `limits`        | `{ maxOrderUsd?: number, symbols?: string[] }`: `symbols` are the account's own market symbols (`Market.symbol`) |
+| `riskRevision`  | The DO's newest risk-policy revision (§14)                                                                       |
+| `expiresAtMs`   | At most 10 s after the box's clock                                                                               |
+| `action`        | One `cli-core` `ClassifiedOrderAction`, or a chase start (below)                                                 |
 
 The canonical form is the delegated order fingerprint's (`order_contract::canonical_value`):
 sorted ASCII keys, ECMAScript number text, `-0` as `0`. The intent follows the socket's rules:
@@ -40,8 +41,9 @@ at most 10 s old and 5 s ahead.
 `action` is exactly what `classifyOrderCommand` returns per segment: `order` (`side`, `symbol`
 as written, `size`, `entry`, `reduceOnly`, `postOnly`, optional `stopLoss`/`takeProfit`) and
 `close` (`target`, optional `size`). `sdk-rs/hosts/server/tests/data/automation-dispatch-v1.json`
-holds the classifier's output for every TEAL-566 example; a cli-core test keeps it current and a
-Rust test runs each one. A chase start is `{ "kind": "chase", side, symbol, size, reduceOnly,
+holds the classifier's output for every TEAL-566 example, and `fingerprints`: one row per venue and
+action with the hash both sides must compute. A cli-core test keeps it current, a Rust test runs each
+example and recomputes each hash, and the router can read the same rows. A chase start is `{ "kind": "chase", side, symbol, size, reduceOnly,
 maxAttempts }`; the classifier carries none yet.
 
 ## Failures without a receipt
@@ -59,10 +61,13 @@ no answer at all proves nothing: the DO keeps the intent unknown and reconciles 
   "error": { "message", "outcome", "reason"?, "revision"? } | null, "orders"? }
 ```
 
-- `symbolInput` is the symbol token as written, `market` what the resident resolved
-  (`exact`, `tradingView`, `canonical` or `baseQuote`), `null` on `noMarket` or a global close.
+- `symbolInput` is the symbol token as written, `market` the market it named
+  (`exact`, `tradingView`, `canonical` or `baseQuote`), `null` on `noMarket`, on an account refusal
+  or on a global close.
 - One order's receipt is built by the socket's own builder (`intent_receipt`, split from
   `settle_intent`), so `placed`, `refused` and `unknown` mean what they mean on the socket.
+- With `limits.symbols` set, `close longs` / `shorts` / `all` closes only positions in those
+  markets and leaves the rest alone; none of them open is a close with nothing to close.
 - `close longs` / `shorts` / `all` and a symbol close are one action: one reduce-only market
   order per position under the one intent. `applied` when every order placed, `refused` when
   none was sent, else `unknown`; `orders` lists each. A close with nothing to close is
@@ -71,7 +76,7 @@ no answer at all proves nothing: the DO keeps the intent unknown and reconciles 
   the intent unknown, as it does every algo dispatch.
 
 Refusals carry `error.outcome: "notSent"` and a closed `error.reason`: `noSession` (no DELEGATED
-resident for the owner), `accountNotFound` (residents, none with that digest), `noMarket`,
+resident for the owner), `accountNotFound` (residents, none with that digest on that `venue`), `noMarket`,
 `symbolNotAllowed`, `overSizeCap`, `sizeUnavailable`, `invalidSize`, `invalidPrice`,
 `noPosition`, `ambiguousClose`, `notLoaded`, `riskPolicyStale` (with `revision`, the DO's),
 `enforcedRiskOn`, `bracketUnacknowledged` (a governed opening's farthest-bracket fold, TEAL-837:
@@ -80,14 +85,16 @@ round trip), `draining`, `fenced`, `busy`, `unavailable`.
 
 ## What the resident checks, in order
 
-1. The box is not draining; the owner has a DELEGATED resident; one has the digest; the venue
-   has the DELEGATED write capability; the router lease has not fenced it.
-2. Market (§13.7, `safe-cex-symbols`), then the allowlist, then the size: every CLI form (`$N`,
+1. The box is not draining; the owner has a DELEGATED resident; one has the digest; that account is
+   on the envelope's `venue` (else `accountNotFound`, before any symbol is read); the venue has the
+   DELEGATED write capability; the router lease has not fenced it.
+2. Market (`safe_cex_symbols::named_market`, below), then the allowlist, then the size: every CLI form (`$N`,
    `N$`, `N%`, `N%bal`, `N%pos`) converted as `parseSizeAndConvertIfUsd` converts it,
    `baseToNativeContracts` included, rounded as `roundParsedSize`. A limit converts at its own
    price, `best` and a chase at the side's best price, a market order at the last price.
 3. The size cap, on the rounded order's USD notional (inverse: contracts × contract size), every
-   close leg included (at the last price). It refuses the whole action; it never shrinks. A linear
+   close leg included (at the last price). It applies to each order by itself, never to their sum. It refuses the whole action; it never
+   shrinks, so a position larger than the cap is not closed by the automation. A linear
    market quoted in anything but a USD quote (`safe_cex_symbols::USD_QUOTES`) cannot be compared
    with it and refuses `sizeUnavailable` when a cap is set.
 4. The enforced-risk interim (§14), for openings only: reduce-only orders and closes pass. A
@@ -110,10 +117,26 @@ round trip), `draining`, `fenced`, `busy`, `unavailable`.
 #4425, `Running::automation_risk_policy`). Until that lands, `reported_risk_policy` returns
 none, so every automated opening refuses `riskPolicyStale`; closes and reduce-only orders run.
 
+## The exact market
+
+A symbol opens or closes only the market it names. Nobody is there to correct a guess, so this is
+stricter than the CLI's `resolve_market`, which aims for a match:
+
+- The account's own symbol or id always names its market, and is the only way to name a dated one.
+- A written quote must be the market's quote: `BTCUSDT` never lands on a USDC market.
+- `.P`, `-PERP`, `-SWAP` and a ccxt settle coin name a perp. This exchange's TradingView prefix with
+  a plain pair (`BYBIT:BTCUSDT`) names the spot pair, as it does on the chart.
+- An `EXCHANGE:` prefix must be the account's own exchange. The router maps other exchanges'
+  symbols before it signs; one that arrives unmapped is refused.
+- Text that fits several markets names none. A bare base (`BTC`) works only with one listing.
+
+Anything else is `noMarket`, never the closest match.
+
 ## Obligations
 
 - **NX router (checkbox 4):** sign every dispatch as above, compute the fingerprint with the
-  same canonical form (a parity test against this route's `fingerprint`), send outside
+  same canonical form (a parity test against the shared fixture's `fingerprints`), write a mapped
+  market and every `limits.symbols` entry as the account's own `Market.symbol`, send outside
   `exclusive()` with a 60 s deadline, and settle not-sent only on the refusals above (a 4xx or
   `503`), never on a `500` or a timeout. Provision
   `TEALSTREET_AUTOMATION_DISPATCH_PUBLIC_KEY` on every box before the front door opens.

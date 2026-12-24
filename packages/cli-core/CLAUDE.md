@@ -392,7 +392,8 @@ router Worker's DO runs it at admission (REALTIME_EVENTS_v1 §13.5, TEAL-656), s
   because a keyword read as a market is the misparse it exists to catch.
 - **The box runs exactly what it returns.** `orderCommandAllowlist.dispatchFixture.test.ts` keeps
   `sdk-rs/hosts/server/tests/data/automation-dispatch-v1.json` equal to its output for every
-  TEAL-566 example, and the box's automation route parses and plans each one. A changed action
+  TEAL-566 example, and the box's automation route parses and plans each one. Its `fingerprints` rows
+  are the action hashes the box and the router must both compute. A changed action
   shape fails here first; regenerate with `WRITE_DISPATCH_FIXTURE=1` and change the Rust wire with it.
 - **A price amount offset adds with safe-math `add` on both CLI paths**: `processPrice`
   (`at +0.005`) and the preprocessor's anchor fold (`$last +0.005`). The two forms

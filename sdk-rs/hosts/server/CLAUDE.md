@@ -659,8 +659,10 @@ See `docs/plans/callers/delegated-action-frames.md` and the shared synthetic
 
 `/proof/automation/dispatch` (`src/automation.rs`) runs a router-signed trigger action on an
 existing DELEGATED resident, found by owner and account digest; it never builds or revives one.
-Access is not enough: verify the Ed25519 envelope first. Market, allowlist, size, cap, then the
-enforced-risk interim, in that order; placements use the socket's translator and its receipt
+Access is not enough: verify the Ed25519 envelope first. The envelope and the action fingerprint
+carry `venue`; an account on another exchange is `accountNotFound` before anything runs. Markets
+come from `named_account_market`, never the closest-match `resolve_account_market`. Market,
+allowlist, size, cap, then the enforced-risk interim, in that order; placements use the socket's translator and its receipt
 builder (`intent_receipt`). Contract: `docs/plans/callers/teal-656-automation-dispatch.md`.
 A governed order opening reads the farthest-bracket record, folding in the farthest stop it carries,
 under every label the box knows for the account (`Account::known_labels`) through the web app's

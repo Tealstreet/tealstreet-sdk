@@ -21,7 +21,7 @@ pub struct BaseQuote {
     pub quote: Option<String>,
 }
 
-fn alias_base(base: &str) -> String {
+pub(crate) fn alias_base(base: &str) -> String {
     // Hyperliquid's lowercase `k` means 1000 (`kPEPE`); a capital K is a ticker (`KAVA`).
     if let Some(rest) = base.strip_prefix('k')
         && rest
@@ -44,13 +44,13 @@ fn alias_base(base: &str) -> String {
 
 /// Trims Unicode White_Space plus the BOM, the same set as TS `trimInput`: Rust's
 /// `trim` keeps U+FEFF and JS `trim` keeps U+0085, so neither alone gives parity.
-fn trim_input(symbol: &str) -> &str {
+pub(crate) fn trim_input(symbol: &str) -> &str {
     symbol.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
 }
 
 /// OKX USD-margined listings (`HYPEUSD_UM`, `HYPE-USD_UM-SWAP`, `AAPLUSD_UM_XPERP310613`)
 /// without that tag, or `None` when the symbol has none.
-fn without_okx_usd_margin_tag(upper: &str) -> Option<usize> {
+pub(crate) fn without_okx_usd_margin_tag(upper: &str) -> Option<usize> {
     let at = upper.find("_UM")?;
     let tail = &upper[at + 3..];
     let tail = match tail.strip_prefix("_XPERP") {
@@ -69,7 +69,7 @@ fn without_okx_usd_margin_tag(upper: &str) -> Option<usize> {
 
 /// Venue spelling noise no market symbol keeps: vendor scope, Kraken/Bitrue prefixes,
 /// perp tags and separators. Case is kept only for the Hyperliquid `k` marker.
-fn strip_decorations(symbol: &str) -> String {
+pub(crate) fn strip_decorations(symbol: &str) -> String {
     let mut s = trim_input(symbol);
     if let Some(i) = s.find('|') {
         s = &s[i + 1..];
@@ -134,7 +134,7 @@ fn appends_quote(venue: &str) -> bool {
 }
 
 /// A venue symbol's canonical (Binance) spelling, uppercased with aliases folded.
-fn canonical_of(symbol: &str, venue: &str) -> String {
+pub(crate) fn canonical_of(symbol: &str, venue: &str) -> String {
     let bq = split_quote(&strip_decorations(&to_binance(trim_input(symbol), venue)));
     format!("{}{}", bq.base, bq.quote.unwrap_or_default())
 }
@@ -150,7 +150,7 @@ fn thousand_base(market: &MarketFacts<'_>) -> Option<String> {
         .filter(|b| b.starts_with("1000"))
 }
 
-fn market_bases(market: &MarketFacts<'_>, venue: &str) -> Vec<String> {
+pub(crate) fn market_bases(market: &MarketFacts<'_>, venue: &str) -> Vec<String> {
     let split = base_quote(market.symbol, Some(venue));
     // A quote no symbol names (`ETHBTC`, `AAVE/GBP`): the market's own quote marks the split.
     let quote = alias_base(market.quote);
@@ -176,7 +176,7 @@ fn market_bases(market: &MarketFacts<'_>, venue: &str) -> Vec<String> {
     bases
 }
 
-fn market_canonicals(market: &MarketFacts<'_>, venue: &str) -> Vec<String> {
+pub(crate) fn market_canonicals(market: &MarketFacts<'_>, venue: &str) -> Vec<String> {
     let mut spellings = vec![canonical_of(market.symbol, venue)];
     spellings
         .extend(thousand_base(market).map(|b| format!("{b}{}", market.quote.to_ascii_uppercase())));
@@ -313,7 +313,7 @@ pub struct MarketFacts<'a> {
     pub volume_24h: Option<f64>,
 }
 
-fn is_dated(symbol: &str) -> bool {
+pub(crate) fn is_dated(symbol: &str) -> bool {
     let b = symbol.as_bytes();
     let n = b.len();
     // `-27DEC26` (Bybit dated), a futures month code `U26`, or a `_261225`/`-261225`
@@ -479,7 +479,7 @@ struct Query<'a> {
 }
 
 /// A ccxt perp id (`BTC/USDT:USDT`) without its settle coin, and whether it had one.
-fn without_ccxt_settle(raw: &str) -> (&str, bool) {
+pub(crate) fn without_ccxt_settle(raw: &str) -> (&str, bool) {
     match raw.rsplit_once(':') {
         Some((pair, settle))
             if pair.contains('/')
@@ -520,7 +520,7 @@ fn parse_query(raw: &str) -> Query<'_> {
 }
 
 /// The ticker without one TradingView perp suffix (`.P`, `.PM` or `.PI`).
-fn without_tv_suffix(ticker: &str) -> &str {
+pub(crate) fn without_tv_suffix(ticker: &str) -> &str {
     let upper = ticker.to_ascii_uppercase();
     [".PM", ".PI", ".P"]
         .iter()
@@ -528,13 +528,13 @@ fn without_tv_suffix(ticker: &str) -> &str {
         .map_or(ticker, |suffix| &ticker[..ticker.len() - suffix.len()])
 }
 
-fn eq(a: &str, b: &str) -> bool {
+pub(crate) fn eq(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
 /// The venue's own flag when it gives one: a perp may be spelled like a dated
 /// contract (`M87`, a month code). Only an unflagged market is judged by its symbol.
-fn is_dated_market(market: &MarketFacts<'_>) -> bool {
+pub(crate) fn is_dated_market(market: &MarketFacts<'_>) -> bool {
     market
         .expiring
         .unwrap_or_else(|| is_dated(&market.symbol.to_ascii_uppercase()))
@@ -596,7 +596,7 @@ fn pick(
     })
 }
 
-fn known_venues_for(prefix: &str) -> Vec<&'static str> {
+pub(crate) fn known_venues_for(prefix: &str) -> Vec<&'static str> {
     VENUES
         .iter()
         .copied()
@@ -773,7 +773,7 @@ fn resolve_known(
     })
 }
 
-fn canonical_generic(ticker: &str) -> String {
+pub(crate) fn canonical_generic(ticker: &str) -> String {
     let bq = split_quote(&strip_decorations(ticker));
     format!("{}{}", bq.base, bq.quote.unwrap_or_default())
 }

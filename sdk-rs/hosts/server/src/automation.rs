@@ -87,7 +87,7 @@ impl Reason {
         match self {
             Self::NoSession => "This account isn't running in the cloud",
             Self::AccountNotFound => "This account isn't running in the cloud under that name",
-            Self::NoMarket => "No market matches that symbol",
+            Self::NoMarket => "This account has no market with exactly that symbol",
             Self::SymbolNotAllowed => "This automation isn't allowed to trade that market",
             Self::OverSizeCap => "The order is larger than this automation's size cap",
             Self::RiskPolicyStale => "Enforced risk settings haven't reached the cloud yet",
@@ -147,6 +147,8 @@ pub struct Dispatch {
     pub v: u8,
     pub owner: String,
     pub account_digest: String,
+    /// The exchange the automation was made for, as its `ExchangeName`.
+    pub venue: String,
     pub trigger_id: String,
     pub automation_id: String,
     pub source: Source,
@@ -288,11 +290,11 @@ pub enum LegSide {
 }
 
 /// The canonical action hash the router stores beside the intent in its ledger.
-pub fn fingerprint(intent_id: &str, action: &Value) -> Result<String, &'static str> {
+pub fn fingerprint(intent_id: &str, venue: &str, action: &Value) -> Result<String, &'static str> {
     if crate::order_contract::key_time(intent_id).is_none() {
         return Err("invalid intent");
     }
-    let value = json!({"action": action, "intentId": intent_id});
+    let value = json!({"action": action, "intentId": intent_id, "venue": venue});
     let mut canonical = String::from(FINGERPRINT_DOMAIN);
     crate::order_contract::canonical_value(&value, &mut canonical, 0)?;
     Ok(safe_cex_crypto::hex(&safe_cex_crypto::sha256(
@@ -346,6 +348,7 @@ pub fn verify(body: &[u8], key: &[u8; 32], now_ms: u64) -> Result<(Dispatch, Act
             .account_digest
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || !bounded_id(&dispatch.venue)
         || !bounded_id(&dispatch.trigger_id)
         || !bounded_id(&dispatch.automation_id)
     {
@@ -355,7 +358,7 @@ pub fn verify(body: &[u8], key: &[u8; 32], now_ms: u64) -> Result<(Dispatch, Act
         return Err(Reason::Expired);
     }
     crate::order_contract::check_key(&dispatch.intent_id, now_ms).map_err(|_| Reason::Expired)?;
-    match fingerprint(&dispatch.intent_id, &dispatch.action) {
+    match fingerprint(&dispatch.intent_id, &dispatch.venue, &dispatch.action) {
         Ok(value) if value == dispatch.fingerprint => {}
         _ => return Err(Reason::FingerprintDiffers),
     }
@@ -587,14 +590,10 @@ pub fn plan(action: &Action, limits: &Limits, view: &View<'_>) -> Result<Plan, R
     };
     let resolved = match &input {
         Some(input) => {
-            let (market, step) = crate::symbols::resolve_account_market(
-                input,
-                view.venue,
-                view.markets,
-                view.tickers,
-                None,
-            )
-            .map_err(|_| refuse(Reason::NoMarket, None))?;
+            // Nobody is there to correct a guess, so the symbol names its market or none.
+            let (market, step) =
+                crate::symbols::named_account_market(input, view.venue, view.markets)
+                    .ok_or_else(|| refuse(Reason::NoMarket, None))?;
             let resolved = Resolved {
                 symbol: market.symbol.clone(),
                 step,
@@ -1296,6 +1295,9 @@ pub async fn run(
         account: account.name.clone(),
         venue: account.venue.clone(),
     };
+    if account.venue != dispatch.venue {
+        return refuse(&who, &receipt, Reason::AccountNotFound);
+    }
     if !crate::order_contract::enabled_for(&account.venue) {
         return refuse(&who, &receipt, Reason::Unavailable);
     }
@@ -1401,7 +1403,7 @@ pub async fn run(
         Err(_) => {
             let mut data = receipt.closes(Vec::new());
             data["outcome"] = "unknown".into();
-            data["error"] = json!({"message": "The account stopped before the order was confirmed. Check your open orders.", "outcome": "unknown"});
+            data["error"] = json!({"message": "The account stopped before the order was confirmed. It may still be open. Check your open orders.", "outcome": "unknown"});
             data
         }
     };

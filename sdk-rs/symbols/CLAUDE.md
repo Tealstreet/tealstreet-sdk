@@ -29,3 +29,8 @@ code (`M87`).
 `tests/fixtures/symbol-resolution.json` runs here (`tests/symbol_resolution.rs`) and
 against the TS parity copy `packages/safe-cex/src/utils/symbolResolver.ts`; change all
 three together.
+
+`named_market` (`named.rs`, TEAL-656) is the strict rule for an order nobody is watching: the one
+market the text names, or none. It never crosses quote, product or exchange and never picks among
+several. The box's automation route reads it through `named_account_market`; do not relax it to match
+`resolve_market`, which serves people who see the result.

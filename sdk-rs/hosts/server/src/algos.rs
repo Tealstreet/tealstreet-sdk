@@ -1198,7 +1198,7 @@ async fn run_automation_orders(
         };
         let answer = match port.dispatch(typed, false, authority.clone(), None, AUTOMATION_ORIGIN, audit.clone()).await {
             Ok(text) => serde_json::from_str(&text).map_err(|_| {
-                serde_json::json!({"message": "We couldn’t confirm this order. Check your open orders before trying again.", "outcome": "unknown"})
+                serde_json::json!({"message": "We couldn’t confirm this order. It may still be open. Check your open orders before trying again.", "outcome": "unknown"})
             }),
             Err(error) => Err(serde_json::to_value(&error)
                 .unwrap_or_else(|_| serde_json::json!({"message": "Order outcome unknown", "outcome": "unknown"}))),

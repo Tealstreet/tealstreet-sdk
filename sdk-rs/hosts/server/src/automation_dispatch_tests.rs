@@ -19,11 +19,15 @@ fn body(owner: &str, digest: &str, action: Value) -> Vec<u8> {
 }
 
 fn body_aged(owner: &str, digest: &str, action: Value, intent_age_ms: u64) -> Vec<u8> {
+    body_on("bybit", owner, digest, action, intent_age_ms)
+}
+
+fn body_on(venue: &str, owner: &str, digest: &str, action: Value, intent_age_ms: u64) -> Vec<u8> {
     let intent = intent_aged(intent_age_ms);
     let envelope = serde_json::to_vec(&json!({
-        "v": 1, "owner": owner, "accountDigest": digest, "triggerId": "trg_1",
+        "v": 1, "owner": owner, "accountDigest": digest, "venue": venue, "triggerId": "trg_1",
         "automationId": "auto_1", "source": "webhook", "intentId": intent,
-        "fingerprint": crate::automation::fingerprint(&intent, &action).unwrap(),
+        "fingerprint": crate::automation::fingerprint(&intent, venue, &action).unwrap(),
         "limits": {}, "riskRevision": 1,
         "expiresAtMs": crate::accounts::now_ms() + 5_000, "action": action,
     }))
@@ -84,6 +88,19 @@ async fn a_dispatch_needs_a_key_and_an_existing_resident_with_that_digest() {
             let own = account.notify_scope().account_digest;
             let (_, receipt) = dispatch(&registry, "B", &own, buy()).await;
             assert_eq!(receipt["error"]["reason"], "noSession");
+            // Made for another exchange: refused before its symbol is even read.
+            let everything = json!({"kind":"close","target":{"kind":"all"}});
+            for (venue, action) in [("binance", buy()), ("bybitspot", everything)] {
+                let elsewhere = body_on(venue, "A", &own, action, 0);
+                let now = crate::accounts::now_ms();
+                let (status, receipt) =
+                    crate::automation::run(registry.clone(), Some(key()), &elsewhere, now).await;
+                assert_eq!(status, 200);
+                assert_eq!(receipt["outcome"], "refused");
+                assert_eq!(receipt["error"]["reason"], "accountNotFound");
+                assert_eq!(receipt["error"]["outcome"], "notSent");
+                assert_eq!(receipt["market"], Value::Null);
+            }
             registry.dispose(&account, Disposal::PageDisposed);
         })
         .await;

@@ -5,11 +5,13 @@
 //! read one generically.
 //! No dependencies, so native hosts and the llt services link it directly.
 mod converter;
+mod named;
 mod resolver;
 
 pub use converter::{
     KNOWN_QUOTES, VENUES, convert_symbol, from_binance, parse_binance_symbol, to_binance,
 };
+pub use named::named_market;
 pub use resolver::{
     BaseQuote, MarketFacts, MatchStep, Resolution, ResolveRefusal, TradingViewUnmapped,
     TradingViewVenue, USD_QUOTES, base_quote, resolve_market, tradingview_symbol,
