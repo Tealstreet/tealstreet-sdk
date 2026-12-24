@@ -57,6 +57,10 @@ and parser-provenance scrubbing; other arrays retain credential-pair detection.
 Nested copies, alternate spellings and credential-shaped values remain redacted.
 Encoded aliases cannot overwrite an exact safe tag. Structured Sentry
 `contexts.request.url` keeps master's query-free request-location projection.
+A webhook URL's secret, the path segment after the id in `/hooks/v1/<id>/<secret>`
+(REALTIME_EVENTS_v1 §13.3, TEAL-656), is replaced in every string and in `diagnosticUrl`'s
+projection, whether its slashes are plain, JSON-escaped or percent-encoded; the id is kept.
+The secret is too short for the value-shape rules, so this path rule is what removes it.
 These rules live here and apply identically whichever sink invokes the function.
 
 The venue audit fixtures cover every supported beta venue and alias, plus Bitrue's

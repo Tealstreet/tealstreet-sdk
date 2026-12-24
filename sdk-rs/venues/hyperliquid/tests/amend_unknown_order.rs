@@ -245,3 +245,56 @@ fn an_unreadable_list_changes_nothing() {
     reply(&mut e, &list, 200, "{}");
     assert_not_sent(&run(&mut e), "unreadable");
 }
+
+/// TEAL-1185: the listed row also says what a plain limit has filled, so an edit never buys
+/// it again. A new total means nothing against an order another session already resized.
+#[test]
+fn a_partly_filled_limit_is_sized_by_its_open_row() {
+    let limit = |oid: u64, total: &str, open: &str| {
+        json!({"coin":"BTC","oid":oid,"cloid":CLOID,"side":"B","limitPx":"90","origSz":total,
+            "sz":open,"reduceOnly":false,"orderType":"Limit","tif":"Gtc","isTrigger":false,
+            "timestamp":1,"triggerCondition":"","triggerPx":"0","isPositionTpsl":false,
+            "children":[]})
+    };
+    for (listed, amount, sent) in [
+        (limit(50, "1", "0.4"), None, Some((50, "0.4"))),
+        (limit(50, "1", "0.4"), Some(0.9), Some((50, "0.3"))),
+        (limit(50, "1", "0.4"), Some(0.6), None),
+        (limit(51, "0.4", "0.4"), None, Some((51, "0.4"))),
+        (limit(51, "0.4", "0.4"), Some(0.9), None),
+    ] {
+        answer_listing_by_hand();
+        let (mut e, socket) = ready("disabled");
+        let subscribe = Command::SubscribeOrderBook {
+            symbol: "BTC-PERP".into(),
+        };
+        e.handle(1900., Event::Command(subscribe));
+        prepared_now(&mut e);
+        let side = |px: &str| json!({"px":px,"sz":"1","n":1});
+        let quote = json!({"channel":"bbo","data":{"coin":"BTC","time":1900,
+            "bbo":[side("99"), side("101")]}});
+        message(&mut e, socket, 1901., &quote.to_string());
+        let known = json!({"channel":"orderUpdates","data":[
+            {"order":limit(50, "1", "1"),"status":"open"}]});
+        message(&mut e, socket, 1902., &known.to_string());
+        prepared_now(&mut e);
+        let command = Command::AmendOrder {
+            command: 9,
+            id: "50".into(),
+            price: Some(89.),
+            amount,
+        };
+        e.handle(now(&e), Event::Command(command));
+        let actions = run(&mut e);
+        let actions = unknown_then(&mut e, &actions, &[listed]);
+        match sent {
+            Some((oid, size)) => {
+                let action = body(&one(&actions, "write"))["action"].clone();
+                assert_eq!(action["type"], "batchModify");
+                assert_eq!(action["modifies"][0]["oid"], oid);
+                assert_eq!(action["modifies"][0]["order"]["s"], size);
+            }
+            None => assert_not_sent(&actions, "Hyperliquid amendment not sent"),
+        }
+    }
+}

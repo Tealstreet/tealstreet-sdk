@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-#[cfg(feature = "product-semantics")]
+#[cfg(any(feature = "product-semantics", feature = "ticker-interest"))]
 use std::collections::HashSet;
 
 use safe_cex_engine::model::{
@@ -7,6 +7,8 @@ use safe_cex_engine::model::{
     UpdateIds,
 };
 use safe_cex_engine::order_minimum::OrderMinimums;
+
+use crate::projection::EngineRead;
 
 /// The account state an algo reads, decoded from engine frames by the port.
 /// It is a copy: an algo never mutates the engine's store.
@@ -19,6 +21,12 @@ pub struct AlgoStore {
     pub filled_stop_groups:
         Option<std::sync::Arc<std::collections::VecDeque<safe_cex_engine::model::FilledStopGroup>>>,
     pub positions: Vec<Position>,
+    /// The engine's `Store::positions_requested_at`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub positions_requested_at: Option<f64>,
+    /// The engine's `Store::positions_undated`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub positions_undated: u64,
     pub tickers: HashMap<String, Ticker>,
     pub markets: HashMap<String, Market>,
     pub update_ids: UpdateIds,
@@ -43,6 +51,12 @@ pub struct AlgoStore {
     /// carry it, so no other venue's wasm links the option code (TEAL-426).
     #[cfg(feature = "product-semantics")]
     pub option_symbols: HashSet<String>,
+    /// Symbols whose price may be old because nothing streams them
+    /// (engine `Venue::stale_tickers`).
+    #[cfg(feature = "ticker-interest")]
+    pub stale_tickers: HashSet<String>,
+    /// How far `projection` has read the engine store into this copy.
+    pub engine_read: Option<EngineRead>,
 }
 
 /// TEAL-426 (Sam, 2026-12-09): chase, TWAP and scaled orders refuse option
@@ -69,6 +83,21 @@ pub struct PrivateSocketHealth {
 impl AlgoStore {
     pub fn order(&self, id: &str) -> Option<&Order> {
         self.orders.iter().find(|order| order.id == id)
+    }
+
+    /// The stored price may be old: read it again (`AlgoCx::fresh_price`) before trading on it.
+    pub fn is_stale(&self, _symbol: &str) -> bool {
+        #[cfg(feature = "ticker-interest")]
+        return self.stale_tickers.contains(_symbol);
+        #[cfg(not(feature = "ticker-interest"))]
+        false
+    }
+
+    pub fn any_stale(&self) -> bool {
+        #[cfg(feature = "ticker-interest")]
+        return !self.stale_tickers.is_empty();
+        #[cfg(not(feature = "ticker-interest"))]
+        false
     }
 
     /// The symbol is an option market: nuke, chase and TWAP treat it differently.

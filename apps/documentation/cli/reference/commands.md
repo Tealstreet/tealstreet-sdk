@@ -34,6 +34,7 @@ optional reduce-only / post-only / bracket stop-loss and take-profit.
 | `buy $100 at +100` / `at 1%` | Limit at relative / percent offset        |
 | `buy $100 at 50000 reduce`   | Reduce-only limit                         |
 | `buy $100 at 50000 po`       | Post-only limit                           |
+| `buy $100 SYMBOL at 50000`   | Limit on a named market (the symbol may also follow the price) |
 | `buy $100 best`              | Limit at best bid (buy) / best ask (sell) |
 | `buy $100 stop 49500`        | Bracketed entry with attached stop loss   |
 | `buy $100 at 50000 stop 49500 tp 51000` | Entry with both attached brackets |
@@ -63,6 +64,12 @@ for a long, below the mark for a short.
 position they close, so the command is refused before anything is sent ("A
 stop-loss or take-profit can't be attached to a reduce-only order. Place it as
 its own order."). Place the stop separately with the `stop` command.
+
+On Paradex, a limit order that may rest cannot carry `stop` or `tp`: the exchange
+has no way to tie them to an order that has not filled, so the entry would fill
+without its stop. The whole command is refused before anything is sent, `best`
+and `po` orders included. Place the stop once the entry fills, or use a market
+order, which can still carry both.
 
 **`at` is required for a limit order.** `buy 100$ 50000` is not a limit — there
 is nothing for the price to attach to, so it would be a market order with a

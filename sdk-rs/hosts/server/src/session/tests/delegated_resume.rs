@@ -1,5 +1,7 @@
 //! AGT-54: a DELEGATED reconnect inside the resume grace re-attaches the resident
 //! account and signer without a fresh handover or venue probe.
+// The protected signer store is Linux-only, so tests that need it are Linux-only too.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 use super::delegated_e2e::{
     ACCOUNT, INSTANCE, USER, completed, mock, next, plaintext, sealed_init, snapshot, vectors, wire,
 };
@@ -113,6 +115,7 @@ async fn handover(
     started.elapsed()
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_resume_skips_handover_and_probe_on_reconnect() {
     let vector = vectors().remove(0);
@@ -199,6 +202,7 @@ async fn delegated_resume_skips_handover_and_probe_on_reconnect() {
     third.close();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_resume_binds_socket_owner_label_venue_and_identity() {
     let vector = vectors().remove(0);
@@ -293,6 +297,7 @@ async fn delegated_resume_binds_socket_owner_label_venue_and_identity() {
     late.close();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_resume_after_grace_requires_a_handover() {
     let vector = vectors().remove(0);

@@ -27,7 +27,7 @@ mod settings;
 use bounds::EARLY_TOPICS;
 use bounds::{SESSION_LABELS, SESSION_NAME_BYTES};
 use history_completeness::HistoryCompleteness;
-pub(crate) use order_frames::strip_roles;
+pub(crate) use order_frames::{delegated_intent_receipt, strip_roles};
 
 #[cfg(test)]
 mod history_completeness_tests;
@@ -1107,6 +1107,7 @@ impl Session {
     /// Exercise the trusted construction entry point from this authenticated
     /// socket without enabling a new socket operation.
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn delegated_test_build(
         &self,
         init: InitPayload,
@@ -4254,6 +4255,7 @@ mod tests {
     mod hyperliquid_local_proof;
     mod lighter_local_proof;
     mod local_proof;
+    mod paradex_local_proof;
     mod provider_handover_refusals;
     mod publish_interval;
     mod session_bounds;

@@ -14,4 +14,9 @@ impliedVolatility?: number,
  * Ask for the attached stop to cover the whole position rather than this order.
  * Absent keeps the venue's default (TEAL-644).
  */
-attachedStopScope?: AttachedStopScope, };
+attachedStopScope?: AttachedStopScope, 
+/**
+ * The resting stop this one replaces, by order id. Coinbase leaves it out of its reduce-only
+ * size check (TEAL-1122); other venues ignore it.
+ */
+replacesOrderId?: string, };
