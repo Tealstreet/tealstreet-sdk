@@ -50,6 +50,8 @@ pub struct HeldSides {
     /// When a resident last kept `confirmed` (epoch ms): the entry outlives its accounts until
     /// `DELEGATED_RETENTION` past it.
     confirmed_at: f64,
+    /// How many placements of a side in a row were taken and never listed, by `side_key`.
+    unlisted: BTreeMap<String, usize>,
 }
 
 /// How long an entry with confirmed stops and nothing held is kept with no account using it: a
@@ -226,6 +228,43 @@ impl HeldSides {
             .collect();
         for side in ended {
             self.release(&side, now);
+        }
+    }
+
+    /// Ends each hold whose stop a later read proves absent, so its side may be tried again. The
+    /// last of `MAX_UNSEEN_REPLACEMENTS` in a row stays held until the side is flat.
+    pub(super) fn end_unlisted(&mut self, now: f64, store: &super::AlgoStore) {
+        let absent: Vec<(String, bool)> = self
+            .sides
+            .iter()
+            .filter(|(_, held)| held.did_not_land(store))
+            .map(|(side, held)| {
+                let flat = held.guards_nothing(store, super::guarded(held.side));
+                (side.clone(), flat)
+            })
+            .collect();
+        for (side, flat) in absent {
+            let before = self.unlisted.get(&side).copied().unwrap_or(0);
+            if flat {
+                self.unlisted.remove(&side);
+            } else if before + 1 < super::MAX_UNSEEN_REPLACEMENTS {
+                self.unlisted.insert(side.clone(), before + 1);
+            } else {
+                continue;
+            }
+            self.release(&side, now);
+        }
+    }
+
+    /// Whether the last placement on `side` was taken and never listed.
+    pub(super) fn was_unlisted(&self, side: &str) -> bool {
+        self.unlisted.contains_key(side)
+    }
+
+    /// These sides show a placed stop: the next unlisted one there is the first again.
+    pub(super) fn forget_unlisted(&mut self, sides: &[String]) {
+        for side in sides {
+            self.unlisted.remove(side);
         }
     }
 
@@ -676,7 +715,13 @@ mod tests {
         let mut sides = HeldSides::default();
         sides.hold(
             key.clone(),
-            Unresolved::placed("BTCUSDT", SELL, BTreeSet::new(), Some("tsasltagged".into())),
+            Unresolved::placed(
+                "BTCUSDT",
+                SELL,
+                BTreeSet::new(),
+                Some("tsasltagged".into()),
+                1.0,
+            ),
             1_000.0,
         );
         sides.restore(&other_box(3_000.0, true, &[]), "main", NOW);
