@@ -20,6 +20,7 @@ use crate::model::{
 };
 use crate::public_feed::{PublicFeedPolicy, PublicFeedUpdate};
 use crate::store::Store;
+use crate::ticker_interest::TickerInterest;
 use crate::wire::{FrameWriter, section};
 use std::collections::HashMap;
 
@@ -703,6 +704,10 @@ pub enum VenueAction {
     RegisterCancelChecks {
         orders: Vec<crate::model::CancelOrderRef>,
     },
+    /// Reads one ticker into the store unless its price is already current
+    /// (`Venue::stale_tickers`). Fails when the price could not be read.
+    #[cfg(feature = "command-ticker-interest")]
+    ReadTicker { symbol: String },
     /// Succeeds only once a positions read issued after this command has
     /// committed to the store; `Capabilities::fresh_positions` advertises it.
     ReadPositions,
@@ -849,6 +854,10 @@ pub enum Command {
     SetTickerSymbols {
         symbols: Vec<String>,
     },
+    /// Which non-option tickers stream (TEAL-943); reaches `Venue::on_ticker_interest`.
+    SetTickerInterest {
+        interest: TickerInterest,
+    },
     SubscribeOrderBook {
         symbol: String,
     },
@@ -993,6 +1002,7 @@ impl Command {
             | Self::FetchOptionChains { .. }
             | Self::FetchAccountGreeks { .. }
             | Self::SetTickerSymbols { .. }
+            | Self::SetTickerInterest { .. }
             | Self::SubscribeOrderBook { .. }
             | Self::UnsubscribeOrderBook { .. }
             | Self::SubscribeCandles { .. }
@@ -5380,6 +5390,12 @@ pub trait Venue {
         None
     }
 
+    /// Tickers whose stored price may be old because nothing streams them
+    /// (`ticker_interest`). An algo reads one again before it prices an order from it.
+    fn stale_tickers(&self, _store: &Store, _now: f64) -> Vec<String> {
+        Vec::new()
+    }
+
     /// The smallest order on `market`, in this venue's order-amount units. The
     /// engine refuses a placement or amend whose rounded size is below it.
     fn order_minimum(
@@ -5669,6 +5685,9 @@ pub trait Venue {
         false
     }
     fn on_poll_scale(&mut self, _cx: &mut Cx<'_, Self::Pending>, _scale: f64) {}
+    /// The host named the tickers it reads. A venue that streams by interest must add
+    /// every symbol the account holds, works or has a feed open on; others ignore it.
+    fn on_ticker_interest(&mut self, _cx: &mut Cx<'_, Self::Pending>, _interest: TickerInterest) {}
     /// Revalue account-derived state after host-owned public prices change.
     fn on_public_feed(&mut self, _cx: &mut Cx<'_, Self::Pending>) {}
     fn on_timer(&mut self, cx: &mut Cx<'_, Self::Pending>, timer: TimerId);
@@ -6620,6 +6639,11 @@ impl<V: Venue> Engine<V> {
         self.venue.capabilities()
     }
 
+    /// The venue's [`Venue::stale_tickers`], for hosts whose algos price orders.
+    pub fn stale_tickers(&self, now: f64) -> Vec<String> {
+        self.venue.stale_tickers(&self.store, now)
+    }
+
     /// The venue's [`Venue::order_minimum`], for hosts whose algos size orders
     /// before the engine sees them. It can read venue state (Binance's LOT_SIZE).
     pub fn order_minimum(
@@ -7229,12 +7253,15 @@ impl<V: Venue> Engine<V> {
         }
         if self.public_feed_policy() != PublicFeedPolicy::Direct {
             match &event {
+                // It opens no feed there: it says which prices its source streams.
+                Event::Command(Command::SetTickerInterest { .. }) if self.io.core.frame_fed => {}
                 Event::Command(Command::UnsubscribeOrderBook { symbol }) => {
                     self.shared_books.remove(symbol);
                     return;
                 }
                 Event::Command(
                     Command::SetTickerSymbols { .. }
+                    | Command::SetTickerInterest { .. }
                     | Command::SubscribeOrderBook { .. }
                     | Command::SubscribeCandles { .. }
                     | Command::UnsubscribeCandles { .. },
@@ -7276,6 +7303,9 @@ impl<V: Venue> Engine<V> {
                 .on_background_read_admission(&mut cx, token, expires_at),
             Event::Command(Command::RepairSubscription(topic)) => {
                 self.repair_subscription(now, &topic);
+            }
+            Event::Command(Command::SetTickerInterest { interest }) => {
+                self.venue.on_ticker_interest(&mut cx, interest)
             }
             // Before the frame-fed refusal: an unimplemented read is Unsupported there too.
             Event::Command(Command::Venue {

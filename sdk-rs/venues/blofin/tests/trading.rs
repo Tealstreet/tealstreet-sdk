@@ -6223,7 +6223,7 @@ fn a_veto_of_the_first_chunk_names_every_order() {
 }
 
 /// Cancel chunks go in master's order: a chunk no placement waits on never overtakes an
-/// earlier one, so a refused first chunk leaves the later target in place (TEAL-868).
+/// earlier one (TEAL-868); a refused first chunk does not stop the later one (TEAL-1169).
 #[test]
 fn a_later_cancel_chunk_never_overtakes_an_earlier_one() {
     let mut h = alt_markets(1);
@@ -6249,23 +6249,39 @@ fn a_later_cancel_chunk_never_overtakes_an_earlier_one() {
         first,
         r#"{"code":"102015","msg":"cancel refused","data":null}"#,
     );
-    // Nothing was cancelled, and the put-backs not sent are still named.
+    // Refused for good, so the later chunk follows it, and no put-back duplicates a stop.
+    let (at, timer) = h
+        .actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            safe_cex_engine::Action::SetTimer { timer, at_ms } if *at_ms == h.now + 1000.0 => {
+                Some((*at_ms, *timer))
+            }
+            _ => None,
+        })
+        .expect("the later chunk is scheduled");
+    h.handle(at, Event::TimerFired { timer });
+    h.collect();
+    h.reply(
+        "cancel-tpsl",
+        r#"{"code":"0","data":[{"tpslId":"120","code":"0","msg":"success"}]}"#,
+    );
+    assert!(h.pending.is_empty(), "no put-back is sent");
     let message = &h.failures.last().unwrap().message;
-    assert!(
-        message.ends_with("; The other TP/SL orders for BTCUSDT were not placed again"),
-        "{message}"
+    assert_eq!(h.failures.last().unwrap().outcome, None, "{message}");
+    for id in 100..110 {
+        assert!(message.contains(&format!("order {id} ")), "{message}");
+    }
+    assert!(!message.contains("120"), "{message}");
+    let status = |id: &str| h.e.store().order(id).unwrap().status;
+    assert_eq!(
+        status("120__take_profit"),
+        safe_cex_engine::model::OrderStatus::Canceled
     );
     assert_eq!(
-        h.requests
-            .iter()
-            .filter(|(_, path)| path.contains("cancel-tpsl"))
-            .count(),
-        1
-    );
-    assert!(
-        h.e.store()
-            .order("120__take_profit")
-            .is_some_and(|o| o.status == safe_cex_engine::model::OrderStatus::Open)
+        status("100__take_profit"),
+        safe_cex_engine::model::OrderStatus::Open
     );
 }
 

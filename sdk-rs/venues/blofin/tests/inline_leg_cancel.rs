@@ -1,10 +1,11 @@
 //! A TP/SL attached inline to its entry has the entry as its native cancel target.
 //! Cancelling only the leg must never cancel the entry: it is refused unsent, while a
-//! leg named with its entry still rides the entry's one cancel.
+//! leg named with its entry still rides the entry's one cancel. Beside other orders the leg
+//! stays, the others go, and the command names every order that stayed (TEAL-1169).
 #[allow(dead_code)]
 mod support;
 use safe_cex_engine::model::{OrderStatus, OrderType};
-use safe_cex_engine::{Command, Event, Method, Outcome};
+use safe_cex_engine::{Action, Command, Event, Method, Outcome};
 use support::*;
 
 /// A limit entry carrying both attached legs, from the open-orders census.
@@ -94,4 +95,131 @@ fn an_inline_leg_named_with_its_entry_rides_the_entrys_single_cancel() {
     );
     assert_eq!(writes(&h).len(), 1, "{:?}", writes(&h));
     assert!(h.failures.is_empty(), "{:?}", h.failures);
+}
+
+/// Entry 13 with its legs, beside a standalone stop 91 and two waiting triggers.
+fn beside_others(ids: &[&str]) -> Harness {
+    let mut h = Harness::new();
+    attached(&mut h);
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[
+        {"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slOrderPrice":"-1","state":"live"}
+    ]}"#);
+    for id in ["501", "502"] {
+        h.ws(&format!(
+            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","algoId":"{id}","orderType":"trigger","side":"buy","marginMode":"cross","positionSide":"net","size":"4","orderPrice":"-1","triggerPrice":"61000","triggerPriceType":"last","state":"live"}}]}}"#
+        ));
+    }
+    h.requests.clear();
+    cancel(&mut h, ids);
+    h
+}
+
+fn pause(h: &mut Harness, millis: u32) {
+    let at = h.now + f64::from(millis);
+    let timer = h
+        .actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            Action::SetTimer { timer, at_ms } if *at_ms == at => Some(*timer),
+            _ => None,
+        })
+        .expect("the next cancel is scheduled");
+    h.handle(at, Event::TimerFired { timer });
+    h.collect();
+}
+
+fn status(h: &Harness, id: &str) -> Option<OrderStatus> {
+    h.e.store().order(id).map(|o| o.status)
+}
+
+const STOP_GONE: &str = r#"{"code":"0","data":[{"tpslId":"91","code":"0","msg":"success"}]}"#;
+
+#[test]
+fn a_leg_that_cannot_go_alone_does_not_hold_back_the_other_cancels() {
+    let mut h = beside_others(&["13__stop_loss", "91__stop_loss", "13__take_profit"]);
+    h.reply("cancel-tpsl", STOP_GONE);
+    assert_eq!(writes(&h).len(), 1, "{:?}", writes(&h));
+    let failure = h.failures.last().expect("the legs that stayed are named");
+    for part in [
+        "Order 13__stop_loss is attached to order 13",
+        "Order 13__take_profit is attached to order 13",
+        "Your other orders were cancelled",
+    ] {
+        assert!(failure.message.contains(part), "{}", failure.message);
+    }
+    assert_eq!(failure.outcome, None);
+    assert_eq!(status(&h, "91__stop_loss"), Some(OrderStatus::Canceled));
+    all_open(&h);
+}
+
+#[test]
+fn a_refused_cancel_does_not_stop_the_next_and_every_order_that_stayed_is_named() {
+    let row = r#"{"code":"0","data":{"algoId":"501","code":"102014","msg":"busy"}}"#;
+    let whole = r#"{"code":"102014","msg":"busy","data":null}"#;
+    for refusal in [row, whole] {
+        let mut h = beside_others(&["13__stop_loss", "501", "502"]);
+        h.reply("cancel-algo", refusal);
+        pause(&mut h, 350);
+        h.reply(
+            "cancel-algo",
+            r#"{"code":"0","data":{"algoId":"502","code":"0","msg":"success"}}"#,
+        );
+        assert_eq!(writes(&h).len(), 2, "{:?}", writes(&h));
+        let failure = h.failures.last().expect("the cancel failed");
+        for part in [
+            "Order 13__stop_loss is attached",
+            "Order 501 wasn’t cancelled",
+            "busy",
+        ] {
+            assert_eq!(
+                failure.message.matches(part).count(),
+                1,
+                "{}",
+                failure.message
+            );
+        }
+        assert!(!failure.message.contains("other orders were cancelled"));
+        assert_eq!(failure.outcome, None);
+        assert_eq!(status(&h, "501"), Some(OrderStatus::Open));
+        assert_eq!(status(&h, "502"), Some(OrderStatus::Canceled));
+        all_open(&h);
+    }
+}
+
+#[test]
+fn an_unclear_cancel_still_stops_the_rest_and_names_the_legs() {
+    let mut h = beside_others(&["13__stop_loss", "501", "502"]);
+    let request = h.take("cancel-algo");
+    h.respond_status(request, 503, "unavailable");
+    assert_eq!(writes(&h).len(), 1, "{:?}", writes(&h));
+    let failure = h.failures.last().expect("the cancel failed");
+    assert_eq!(failure.outcome, Some(Outcome::Unknown));
+    assert!(
+        failure.message.contains("Order 13__stop_loss is attached"),
+        "{}",
+        failure.message
+    );
+    all_open(&h);
+}
+
+#[test]
+fn a_dropped_leg_does_not_hold_back_the_others_either() {
+    let mut h = Harness::new();
+    attached(&mut h);
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[
+        {"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slOrderPrice":"-1","state":"live"}
+    ]}"#);
+    let stop = h.e.store().order("91__stop_loss").unwrap().clone();
+    h.e.store_mut().set_orders(vec![stop]);
+    assert!(h.e.store().lost_order("13__stop_loss").is_some());
+    h.requests.clear();
+    cancel(&mut h, &["13__stop_loss", "91__stop_loss"]);
+    h.reply("cancel-tpsl", STOP_GONE);
+    let failure = h.failures.last().expect("the leg that stayed is named");
+    assert!(
+        failure.message.contains("Order 13__stop_loss is attached"),
+        "{}",
+        failure.message
+    );
 }

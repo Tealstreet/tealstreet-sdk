@@ -131,7 +131,7 @@ test('write paths always run combined consumers, even when selection is otherwis
     'sdk-rs/hosts/server/src/accounts.rs', 'sdk-rs/hosts/server/src/http.rs',
     'sdk-rs/hosts/server/src/user_drain.rs', 'sdk-rs/hosts/server/src/algos.rs',
     'sdk-rs/hosts/server/src/order_actions.rs', 'sdk-rs/hosts/server/src/session_action_frames_tests.rs',
-    'sdk-rs/algos/exec/src/deadline.rs',
+    'sdk-rs/algos/exec/src/deadline.rs', 'sdk-rs/hosts/server/src/automation.rs', 'sdk-rs/hosts/server/src/automation_lanes.rs',
     'sdk-rs/venues/hyperliquid/tests/batched_placements.rs', 'sdk-rs/venues/bitget/benches/sign.rs',
     'packages/safe-cex/src/exchanges/rust/rust.exchange.ts',
     'packages/safe-cex/src/__tests__/audit-regressions/rust.beta-manual-write-routing.test.ts',
