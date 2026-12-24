@@ -84,12 +84,15 @@ impl Venue for TestVenue {
         action: safe_cex_engine::VenueAction,
     ) {
         assert!(
-            matches!(&action, safe_cex_engine::VenueAction::ReadTicker { symbol } if symbol == "BTCUSDT")
+            matches!(&action, safe_cex_engine::VenueAction::ReadTicker { symbol } if ticker_reads::reads(symbol))
         );
+        let stalls = matches!(&action, safe_cex_engine::VenueAction::ReadTicker { symbol } if symbol == "ATUSDT");
         self.commands
             .borrow_mut()
             .push(Command::Venue { command, action });
-        ticker_reads::read(cx, command);
+        if !stalls {
+            ticker_reads::read(cx, command);
+        }
     }
     fn on_command(&mut self, cx: &mut Cx<'_, ()>, command: Command) {
         match &command {

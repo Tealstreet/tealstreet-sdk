@@ -28,6 +28,7 @@ are easy to break:
   "every market" too, whose subscribes are paced. A read older than 5 s prices nothing, and
   without a price the order is refused `notSent`. A stop closing the whole position needs none.
   Moving a trailing stop counts too, and a kept read answers only the references it held.
+  A tick since the read was sent beats its answer.
 - After a partial-stop edit has cancelled the old stop, only a streamed price may veto the
   replacement, never one read over REST, for display or for an algo: that would leave the
   position without a stop.

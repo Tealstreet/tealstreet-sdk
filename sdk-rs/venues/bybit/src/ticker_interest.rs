@@ -73,6 +73,10 @@ impl State {
     }
 }
 
+fn priced(ticker: &Ticker) -> bool {
+    ticker.last.is_finite() && ticker.last > 0.0
+}
+
 impl BybitLinear {
     /// Whether this non-option ticker is in the desired stream set.
     pub(crate) fn ticker_streams(&self, symbol: &str) -> bool {
@@ -222,7 +226,7 @@ impl BybitLinear {
                     crate::ticker_as_streamed(row, inverse)
                 })
             })
-            .filter(|ticker| ticker.last.is_finite() && ticker.last > 0.0)
+            .filter(priced)
             .and_then(|ticker| self.listed_ticker(cx.store, ticker));
         // The stream may have answered while the read was out, and is newer.
         if !self.public.heard_tickers.contains(&symbol) {
@@ -453,8 +457,9 @@ impl BybitLinear {
             return;
         }
         for ticker in tickers {
-            // The stream has answered since the read went out, and is newer.
-            if self.public.heard_tickers.contains(&ticker.symbol) {
+            // The stream has answered since the read went out, and is newer. A row without a
+            // price keeps the stored one.
+            if self.public.heard_tickers.contains(&ticker.symbol) || !priced(&ticker) {
                 continue;
             }
             // So has an algo's own read of this one price.

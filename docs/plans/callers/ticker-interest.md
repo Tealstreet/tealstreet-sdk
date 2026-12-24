@@ -39,7 +39,8 @@ anything read them. `setTickerInterest` lets a host say what it reads.
   at a time. If the read fails the order is refused as not sent, with the reason, and a
   chaser's resting order stays where it is, though its length limit still ends it on the
   last known price. A wait whose price arrives after its timeout sends nothing, and one
-  already met by something else reads no price. A TWAP slice stays scheduled during its read,
+  already met by something else reads no price. A read does not break a `for=` hold; a
+  condition seen false meanwhile does. A TWAP slice stays scheduled during its read,
   so a pause, stop or restore treats it as unsent; after a resume it is priced again.
   One exception: a page engine fed by a worker counts the rows of a worker refresh, or of the
   full table sent after a frame gap, as just seen. For 5 s a conditional order there can use
@@ -47,4 +48,6 @@ anything read them. `setTickerInterest` lets a host say what it reads.
 - **Options** are not named here. They stream for `setActiveTickerSymbols` and
   `setOptionInterest`, as before (`option-tickers.md`).
 - **Hosted and shared-feed accounts** are not narrowed: a hosted client sending the command
-  is told it is unsupported, because one engine serves several clients.
+  is told it is unsupported, because one engine serves several clients. That covers only the
+  server's engine. A COSIGNED account also runs an engine in the page, which does narrow, so
+  a host must not name an interest there.

@@ -6,6 +6,8 @@ thread_local! {
     static UNSTREAMED: std::cell::Cell<Option<PriceRead>> = const { std::cell::Cell::new(None) };
     /// The stored price is old from this host time on.
     static OLD_FROM: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+    /// Nothing streams ATUSDT either, and no read of it is ever answered.
+    static ATUSDT_STALLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[derive(Clone, Copy)]
@@ -61,7 +63,13 @@ fn fail_read(cx: &mut Cx<'_, ()>, command: CommandId) {
 
 pub(super) fn stale(now: f64) -> Vec<String> {
     let old = UNSTREAMED.get().is_some() && now >= OLD_FROM.get();
-    old.then(|| "BTCUSDT".to_owned()).into_iter().collect()
+    let stalled = ATUSDT_STALLS.get().then(|| "ATUSDT".to_owned());
+    let old = old.then(|| "BTCUSDT".to_owned());
+    stalled.into_iter().chain(old).collect()
+}
+
+pub(super) fn reads(symbol: &str) -> bool {
+    symbol == "BTCUSDT" || symbol == "ATUSDT" && ATUSDT_STALLS.get()
 }
 
 pub(super) fn read(cx: &mut Cx<'_, ()>, command: CommandId) {
@@ -136,7 +144,7 @@ fn exec(command: &str) -> String {
     serde_json::json!({"symbol": "BTCUSDT", "command": command, "reqId": "r"}).to_string()
 }
 
-fn reads(commands: &RefCell<Vec<Command>>) -> usize {
+fn read_count(commands: &RefCell<Vec<Command>>) -> usize {
     let commands = commands.borrow();
     commands
         .iter()
@@ -185,7 +193,7 @@ fn every_exec_command_prices_an_unstreamed_symbol_from_a_fresh_read() {
         ("twap buy $400 into 2 over 1", (Market, None, None, 1.0)),
     ] {
         let (_, commands, said) = unstreamed(PriceRead::At(200.0), "exec", &exec(command));
-        assert_eq!(reads(&commands), 1, "{command}: {said:?}");
+        assert_eq!(read_count(&commands), 1, "{command}: {said:?}");
         let orders = placed(&commands);
         let first = orders
             .first()
@@ -213,7 +221,7 @@ fn every_exec_command_refuses_visibly_when_the_price_cannot_be_read() {
         "twap buy $400 into 2 over 1",
     ] {
         let (_, commands, said) = unstreamed(PriceRead::Fails, "exec", &exec(command));
-        assert_eq!(reads(&commands), 1, "{command}: {said:?}");
+        assert_eq!(read_count(&commands), 1, "{command}: {said:?}");
         assert_eq!(placed(&commands), [], "{command}");
         let told = said.iter().any(|emit| {
             emit["op"] == "exec-log"
@@ -232,7 +240,7 @@ fn every_exec_command_refuses_visibly_when_the_price_cannot_be_read() {
 fn a_command_that_uses_no_price_reads_none() {
     for (command, amount) in [("close", 10.0), ("close 50%", 5.0)] {
         let (_, commands, said) = unstreamed(PriceRead::Fails, "exec", &exec(command));
-        assert_eq!(reads(&commands), 0, "{command}: {said:?}");
+        assert_eq!(read_count(&commands), 0, "{command}: {said:?}");
         assert_eq!(placed(&commands), [(OrderType::Market, None, None, amount)]);
     }
 }
@@ -245,7 +253,7 @@ fn an_exec_chain_waits_for_the_read_and_then_runs_in_order() {
         "exec",
         &exec("buy $500 at 1%; lev 3"),
     );
-    assert_eq!((reads(&commands), commands.borrow().len()), (1, 1));
+    assert_eq!((read_count(&commands), commands.borrow().len()), (1, 1));
     engine.ws_message(1.0, "price 200", 100.0).unwrap();
     engine.algo_advance(100.0, WALL + 100.0);
     let commands = commands.borrow();
@@ -272,7 +280,7 @@ fn an_exec_wait_on_an_unstreamed_price_reads_it_before_deciding() {
     for now in (100..=2_500).step_by(100) {
         engine.algo_advance(f64::from(now), WALL + f64::from(now));
     }
-    assert!(reads(&commands) <= 4, "a failing read is not hammered");
+    assert!(read_count(&commands) <= 4, "a failing read is not hammered");
     assert_eq!(placed(&commands), []);
     let said = emits(&mut engine);
     assert!(
@@ -362,7 +370,7 @@ fn a_twap_started_after_a_quiet_spell_reads_the_price_first() {
         .algo_op("twap:start", &limit_twap(), 6_000.0, WALL + 6_000.0)
         .unwrap();
     OLD_FROM.set(0.0);
-    assert_eq!(reads(&commands), 1);
+    assert_eq!(read_count(&commands), 1);
     assert_eq!(
         placed(&commands),
         [(OrderType::Limit, Some(200.0), None, 0.5)]
@@ -382,7 +390,7 @@ fn a_twap_ignores_the_answer_to_a_read_it_no_longer_waits_on() {
         engine.algo_op(op, &id, now, WALL + now).unwrap();
     }
     engine.algo_advance(100.0, WALL + 100.0);
-    assert_eq!(reads(&commands), 2);
+    assert_eq!(read_count(&commands), 2);
     engine
         .ws_message(1.0, &format!("unpriced {first}"), 150.0)
         .unwrap();
@@ -451,7 +459,7 @@ fn an_exec_wait_already_met_ends_without_a_price() {
 fn an_exec_wait_sees_a_position_open_while_its_price_read_stalls() {
     let wait = exec("wait either (position ATUSDT) or (price > 150) timeout=1s; cancel all");
     let (mut engine, commands, _) = unstreamed(PriceRead::Held(None), "exec", &wait);
-    assert_eq!(reads(&commands), 1);
+    assert_eq!(read_count(&commands), 1);
     engine.ws_message(1.0, "long ATUSDT", 200.0).unwrap();
     for now in (300..=1_500).step_by(100) {
         engine.algo_advance(f64::from(now), WALL + f64::from(now));
@@ -534,10 +542,10 @@ fn a_price_that_grew_old_during_a_quiet_wait_is_read_before_the_order() {
     OLD_FROM.set(5_000.0);
     let (mut engine, commands, _) =
         unstreamed(PriceRead::At(200.0), "exec", &exec("wait 10s; buy $500"));
-    assert_eq!(reads(&commands), 0);
+    assert_eq!(read_count(&commands), 0);
     engine.algo_advance(10_000.0, WALL + 10_000.0);
     OLD_FROM.set(0.0);
-    assert_eq!(reads(&commands), 1);
+    assert_eq!(read_count(&commands), 1);
     assert_eq!(placed(&commands), [(OrderType::Market, None, None, 2.5)]);
 }
 
@@ -571,4 +579,69 @@ fn a_twap_paused_while_its_price_is_read_sends_after_the_resume_at_a_new_price()
         said.contains(r#""price":210"#),
         "the sent price is published: {said}"
     );
+}
+
+/// `for=` counts only an unbroken hold: a false seen while a price is read starts it again,
+/// and the read alone does not.
+#[test]
+#[cfg(feature = "algos-exec")]
+fn an_exec_wait_held_through_a_price_read_restarts_only_when_seen_false() {
+    for (closes, done_by) in [(false, 1_200), (true, 2_000)] {
+        OLD_FROM.set(500.0);
+        let wait = exec("wait both (position) and (price > 50) for=1s timeout=5s; lev 3");
+        let (mut engine, commands, _) = unstreamed(PriceRead::Held(None), "exec", &wait);
+        let mut done = None;
+        for now in (100..=3_000).step_by(100) {
+            let at = f64::from(now);
+            match now {
+                600 if closes => engine.ws_message(1.0, "long ATUSDT", at).map(drop),
+                800 if closes => engine.ws_message(1.0, "long BTCUSDT", at).map(drop),
+                900 => engine.ws_message(1.0, "price 200", at).map(drop),
+                _ => Ok(()),
+            }
+            .unwrap();
+            engine.algo_advance(at, WALL + at);
+            let set = |command: &Command| matches!(command, Command::SetLeverage { .. });
+            if done.is_none() && commands.borrow().iter().any(set) {
+                done = Some(now);
+            }
+        }
+        OLD_FROM.set(0.0);
+        assert_eq!(read_count(&commands), 1);
+        let done = done.expect("the wait ends");
+        assert!(
+            (done_by - 200..=done_by).contains(&done),
+            "{closes}: {done}"
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "algos-exec")]
+fn a_stalled_price_read_holds_up_no_other_branch_of_an_exec_wait() {
+    ATUSDT_STALLS.set(true);
+    let wait = exec("wait either (price > 150 ATUSDT) or (price > 150) timeout=2s; buy $500");
+    let (mut engine, commands, _) = unstreamed(PriceRead::At(200.0), "exec", &wait);
+    engine.algo_advance(200.0, WALL + 200.0);
+    ATUSDT_STALLS.set(false);
+    assert_eq!(placed(&commands), [(OrderType::Market, None, None, 2.5)]);
+}
+
+/// A nuke or a disposal runs what is due first: a slice due then must see its price grew old.
+#[test]
+fn a_twap_slice_due_when_everything_stops_is_never_sent_at_an_old_price() {
+    for dispose in [false, true] {
+        OLD_FROM.set(5_000.0);
+        let (mut engine, commands, _) =
+            unstreamed(PriceRead::Held(None), "twap:start", &limit_twap());
+        assert_eq!(placed(&commands).len(), 1);
+        let now = 60_000.0;
+        if dispose {
+            engine.algo_dispose(now, WALL + now, None);
+        } else {
+            engine.algo_stop_all(now, WALL + now, None).unwrap();
+        }
+        OLD_FROM.set(0.0);
+        assert_eq!(placed(&commands).len(), 1, "dispose: {dispose}");
+    }
 }

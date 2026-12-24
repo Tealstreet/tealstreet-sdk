@@ -228,8 +228,12 @@ impl Algos {
     }
 
     /// Move the algo clock first, so an op or a disposal reads the host's time.
-    fn advance(&self, now_ms: f64, wall_ms: f64) {
+    #[cfg_attr(not(feature = "ticker-interest"), allow(unused_variables))]
+    fn advance(&self, engine: &dyn AnyEngine, now_ms: f64, wall_ms: f64) {
         let _installed = self.install();
+        // A price can have grown old since the last run, with no frame to say so.
+        #[cfg(feature = "ticker-interest")]
+        self.port.refresh(engine, now_ms, Vec::new());
         self.executor.advance(now_ms, wall_ms);
     }
 
@@ -692,13 +696,7 @@ impl WasmEngine {
         if algos.disposing {
             return Err(JsError::new("algos are stopping"));
         }
-        // A price can have grown old since the last run, with no frame to say so.
-        #[cfg(feature = "ticker-interest")]
-        {
-            let _installed = algos.install();
-            algos.port.refresh(&*self.inner, now_ms, Vec::new());
-        }
-        algos.advance(now_ms, wall_ms);
+        algos.advance(&*self.inner, now_ms, wall_ms);
         algos
             .dispatch(op, data_json)
             .ok_or_else(|| JsError::new("unhandled op"))?;
@@ -739,7 +737,7 @@ impl WasmEngine {
         let Some(algos) = &mut self.algos.running else {
             return String::new();
         };
-        algos.advance(now_ms, wall_ms);
+        algos.advance(&*self.inner, now_ms, wall_ms);
         algos.dispose(reason.unwrap_or_else(|| "account disposed".to_owned()));
         self.algos.run(&mut *self.inner, now_ms, wall_ms)
     }
@@ -760,7 +758,7 @@ impl WasmEngine {
         if algos.disposing {
             return Err(JsError::new("algos are stopping"));
         }
-        algos.advance(now_ms, wall_ms);
+        algos.advance(&*self.inner, now_ms, wall_ms);
         algos.stop_all(reason.unwrap_or_else(|| "Stopped by nuke".to_owned()));
         Ok(self.algos.run(&mut *self.inner, now_ms, wall_ms))
     }

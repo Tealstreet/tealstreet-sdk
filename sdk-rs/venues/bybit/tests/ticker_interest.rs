@@ -325,6 +325,19 @@ fn a_row_nobody_declared_is_read_every_thirty_seconds() {
 }
 
 #[test]
+fn a_refreshed_row_without_a_price_keeps_the_stored_one() {
+    let v = Variant::Linear;
+    let mut h = ready(v, Some(symbols(&["ETHUSDT".into()])));
+    run(&mut h, v, 30_000.0);
+    refresh(&mut h, v, "3100");
+    for empty in ["", "0"] {
+        run(&mut h, v, 30_000.0);
+        refresh(&mut h, v, empty);
+        assert_eq!(last(&h, "SOLUSDT"), 3100.0, "{empty:?}");
+    }
+}
+
+#[test]
 fn a_position_in_an_unwatched_symbol_streams_from_its_first_event_until_it_closes() {
     for variant in [Variant::Linear, Variant::Inverse] {
         let eth = sym(variant, "SOL");
@@ -643,6 +656,29 @@ fn moving_a_trailing_stop_measures_from_a_fresh_price() {
     price(&mut h, "SOLUSDT", "3100");
     let body = h.take("/v5/position/trading-stop").body.unwrap();
     assert!(body.contains("\"trailingStop\":\"300\""), "{body}");
+}
+
+/// The stream's first tick may come while the read is out: it is newer than the answer.
+#[test]
+fn a_tick_during_an_orders_price_read_beats_the_answer() {
+    let v = Variant::Linear;
+    let mut h = ready(v, Some(symbols(&[])));
+    run(&mut h, v, 10_000.0);
+    position(&mut h, "SOLUSDT", "1");
+    h.message("/v5/private", r#"{"topic":"order","data":[{"category":"linear","symbol":"SOLUSDT","orderId":"trail","orderStatus":"Untriggered","orderType":"Market","stopOrderType":"TrailingStop","side":"Sell","price":"0","triggerPrice":"2900","qty":"1","cumExecQty":"0","leavesQty":"1","reduceOnly":true,"closeOnTrigger":true,"positionIdx":0}]}"#);
+    h.command(Command::AmendOrder {
+        command: 7,
+        id: "trail".into(),
+        price: Some(2_800.0),
+        amount: None,
+    });
+    h.flush_subscriptions();
+    h.advance(100.0);
+    snapshot(&mut h, v, "SOLUSDT", "3200");
+    h.advance(100.0);
+    price(&mut h, "SOLUSDT", "3100");
+    let body = h.take("/v5/position/trading-stop").body.unwrap();
+    assert!(body.contains("\"trailingStop\":\"400\""), "{body}");
 }
 
 #[test]

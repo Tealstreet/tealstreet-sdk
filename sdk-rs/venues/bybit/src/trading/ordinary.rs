@@ -82,6 +82,7 @@ enum Stage {
     Price {
         symbol: String,
         context: Context,
+        sent_at: f64,
     },
     Mode {
         symbol: String,

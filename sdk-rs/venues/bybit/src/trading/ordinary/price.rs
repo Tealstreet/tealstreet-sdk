@@ -18,6 +18,8 @@ pub(crate) struct PriceRead {
     last: f64,
     mark: f64,
     index: f64,
+    /// A stream update since then is newer than what the read says.
+    sent_at: f64,
     at: f64,
 }
 
@@ -136,7 +138,11 @@ impl BybitLinear {
         if !self.send_ordinary(cx, id, context.clone(), Method::Get, path, query) {
             return Err(unread(&symbol));
         }
-        Ok(Some(Stage::Price { symbol, context }))
+        Ok(Some(Stage::Price {
+            symbol,
+            context,
+            sent_at: cx.now,
+        }))
     }
 
     pub(super) fn on_price_response(
@@ -146,7 +152,11 @@ impl BybitLinear {
         mut entry: Ordinary,
         response: &Response<'_>,
     ) {
-        let Stage::Price { symbol, context } = std::mem::replace(&mut entry.stage, Stage::Idle)
+        let Stage::Price {
+            symbol,
+            context,
+            sent_at,
+        } = std::mem::replace(&mut entry.stage, Stage::Idle)
         else {
             return;
         };
@@ -154,11 +164,15 @@ impl BybitLinear {
             .validate_preflight_delivery(&entry.preflight, &context)
             .is_err()
         {
-            entry.stage = Stage::Price { symbol, context };
+            entry.stage = Stage::Price {
+                symbol,
+                context,
+                sent_at,
+            };
             self.park(id, entry);
             return;
         }
-        if !self.apply_price(cx, &entry.command, &symbol, response)
+        if !self.apply_price(cx, &entry.command, &symbol, sent_at, response)
             || cx
                 .finish_preflight_call(&entry.preflight, &context)
                 .is_err()
@@ -180,6 +194,7 @@ impl BybitLinear {
         cx: &Cx<'_, Pending>,
         command: &Command,
         symbol: &str,
+        sent_at: f64,
         response: &Response<'_>,
     ) -> bool {
         let read = ticker_row(response, symbol, |row| PriceRead {
@@ -187,6 +202,7 @@ impl BybitLinear {
             last: crate::float_of(&row.last_price),
             mark: crate::float_of(&row.mark_price),
             index: crate::float_of(&row.index_price),
+            sent_at,
             at: cx.now,
         });
         let Some(read) = read else {
@@ -229,7 +245,7 @@ impl BybitLinear {
     ) -> Option<f64> {
         let seen = cx.store.reference_seen_at(symbol, reference);
         let read = self.price_read(cx, symbol, reference);
-        if let Some(read) = read.filter(|read| seen.is_none_or(|seen| read.at > seen)) {
+        if let Some(read) = read.filter(|read| seen.is_none_or(|seen| read.sent_at > seen)) {
             return Some(read.price(reference));
         }
         let ticker = cx.store.ticker(symbol)?;
