@@ -888,6 +888,9 @@ fn only_reads_pending(h: &Harness) -> bool {
 
 #[test]
 fn a_native_stop_or_take_profit_moves_in_place_and_waits_for_the_order_to_show_it() {
+    // Legacy TS: updateOrder edits every trigger type in place, sends the row's derived
+    // price and resolves on the 200 alone (paradex.exchange.ts updateOrder).
+    // PARITY-EXCEPTION: trigger edits (TEAL-1158); live, a 200 also answers an edit Paradex drops.
     for (kind, from, to) in [
         ("STOP_LOSS_MARKET", "90", "91"),
         ("TAKE_PROFIT_MARKET", "110", "111"),
@@ -903,6 +906,9 @@ fn a_native_stop_or_take_profit_moves_in_place_and_waits_for_the_order_to_show_i
             let put = take_method(&mut h, Method::Put, "/orders/123");
             let body: serde_json::Value =
                 serde_json::from_str(put.body.as_deref().unwrap()).unwrap();
+            assert_eq!(body["id"], "123");
+            assert_eq!(body["market"], "BTC-USD-PERP");
+            assert_eq!(body["side"], "SELL");
             assert_eq!(body["type"], kind);
             assert_eq!(body["trigger_price"], to);
             assert_eq!(body["size"], if size.is_some() { "1.5" } else { "2" });
@@ -983,6 +989,140 @@ fn an_older_read_before_the_moved_stop_does_not_fail_the_edit() {
     answer_stop_read(&mut h, 200, MOVED_STOP);
     assert_eq!(h.result(13), Ok("[\"123\"]"));
     assert_eq!(h.e.store().order("123").unwrap().price, 91.);
+}
+
+use safe_cex_engine::model::OrderStatus;
+fn stop_trigger(h: &Harness) -> (OrderStatus, f64) {
+    let order = h.e.store().order("123").unwrap();
+    (order.status, order.price)
+}
+
+/// Live (2026-12-24): for a dropped edit `orders.ALL` sends the old row again, at its old
+/// `last_updated_at`, and every read shows the same.
+#[test]
+fn a_dropped_stop_edits_stream_row_keeps_the_old_stop_and_its_refusal() {
+    let (mut h, socket) = amendment_account(EDITABLE_STOP);
+    amend_stop(&mut h, 13);
+    acknowledge_stop_edit(&mut h);
+    amendment_update(&mut h, socket, EDITABLE_STOP);
+    assert_eq!(stop_trigger(&h), (OrderStatus::Open, 90.));
+    refuse_stop_edit(&mut h);
+    assert_eq!(
+        h.failures[0].outcome,
+        Some(safe_cex_engine::Outcome::Rejected)
+    );
+    assert_eq!(stop_trigger(&h), (OrderStatus::Open, 90.));
+    amend_stop(&mut h, 14);
+    take_method(&mut h, Method::Put, "/orders/123");
+}
+
+/// Answers every read-back with the stop as it stood before the edit.
+fn refuse_stop_edit(h: &mut Harness) {
+    answer_stop_read(h, 200, EDITABLE_STOP);
+    for _ in 0..2 {
+        assert!(h.failures.is_empty(), "one unchanged read proves nothing");
+        next_stop_read(h);
+        answer_stop_read(h, 200, EDITABLE_STOP);
+    }
+    assert!(h.result(13).is_err());
+    assert!(only_reads_pending(h), "the edit is never sent again");
+}
+
+/// The stream shows the new trigger first. A read that shows it too proves the edit; reads
+/// that keep showing the old one put the row back there, with the outcome unknown.
+#[test]
+fn a_stop_the_stream_moved_ends_where_the_reads_show_it() {
+    let (mut h, socket) = amendment_account(EDITABLE_STOP);
+    amend_stop(&mut h, 13);
+    acknowledge_stop_edit(&mut h);
+    amendment_update(&mut h, socket, MOVED_STOP);
+    answer_stop_read(&mut h, 200, EDITABLE_STOP);
+    assert!(h.failures.is_empty(), "an older replica proves nothing");
+    next_stop_read(&mut h);
+    answer_stop_read(&mut h, 200, MOVED_STOP);
+    assert_eq!(h.result(13), Ok("[\"123\"]"));
+    assert_eq!(stop_trigger(&h), (OrderStatus::Open, 91.));
+
+    let (mut h, socket) = amendment_account(EDITABLE_STOP);
+    amend_stop(&mut h, 13);
+    acknowledge_stop_edit(&mut h);
+    amendment_update(&mut h, socket, MOVED_STOP);
+    assert_eq!(stop_trigger(&h), (OrderStatus::Open, 91.));
+    refuse_stop_edit(&mut h);
+    assert_eq!(
+        h.failures[0].outcome,
+        Some(safe_cex_engine::Outcome::Unknown)
+    );
+    assert_eq!(stop_trigger(&h), (OrderStatus::Open, 90.));
+    // The full order read owed after an unknown outcome agrees, and lets the stop be edited.
+    h.reply("/orders", &format!(r#"{{"results":[{EDITABLE_STOP}]}}"#));
+    assert_eq!(stop_trigger(&h), (OrderStatus::Open, 90.));
+    amend_stop(&mut h, 14);
+    take_method(&mut h, Method::Put, "/orders/123");
+    // An edit that landed after all still shows.
+    amendment_update(&mut h, socket, MOVED_STOP);
+    assert_eq!(stop_trigger(&h), (OrderStatus::Open, 91.));
+}
+
+/// After a refusal the stream still decides: the old row changes nothing, and an edit that
+/// lands late moves the stop, also when an earlier edit had already succeeded.
+#[test]
+fn a_stream_row_after_a_refused_stop_edit_still_lands() {
+    for edited_before in [false, true] {
+        let (mut h, socket) = amendment_account(EDITABLE_STOP);
+        if edited_before {
+            // An earlier edit to 90 that succeeded leaves its own fence behind.
+            amendment_update(
+                &mut h,
+                socket,
+                &EDITABLE_STOP
+                    .replace(r#""trigger_price":"90""#, r#""trigger_price":"89""#)
+                    .replace(
+                        "00000,\"last_updated_at\":1700000000000",
+                        "00000,\"last_updated_at\":1700000000001",
+                    ),
+            );
+            amend(&mut h, 12, Some(90.), None);
+            let put = take_method(&mut h, Method::Put, "/orders/123");
+            h.respond(put, 200, EDITABLE_STOP);
+            answer_stop_read(&mut h, 200, &held_stop());
+            assert_eq!(h.result(12), Ok("[\"123\"]"));
+        }
+        let held = if edited_before {
+            held_stop()
+        } else {
+            EDITABLE_STOP.into()
+        };
+        amend_stop(&mut h, 13);
+        acknowledge_stop_edit(&mut h);
+        answer_stop_read(&mut h, 200, &held);
+        for _ in 0..2 {
+            next_stop_read(&mut h);
+            answer_stop_read(&mut h, 200, &held);
+        }
+        assert_eq!(
+            h.failures[0].outcome,
+            Some(safe_cex_engine::Outcome::Rejected)
+        );
+        amendment_update(&mut h, socket, &held);
+        assert_eq!(stop_trigger(&h), (OrderStatus::Open, 90.));
+        amendment_update(&mut h, socket, MOVED_STOP);
+        assert_eq!(
+            stop_trigger(&h),
+            (OrderStatus::Open, 91.),
+            "{edited_before}"
+        );
+        amend(&mut h, 14, Some(92.), None);
+        take_method(&mut h, Method::Put, "/orders/123");
+    }
+}
+
+/// The stop at 90 as an earlier successful edit left it.
+fn held_stop() -> String {
+    EDITABLE_STOP.replace(
+        r#""last_updated_at":1700000000000"#,
+        r#""last_updated_at":1700000000100"#,
+    )
 }
 
 #[test]

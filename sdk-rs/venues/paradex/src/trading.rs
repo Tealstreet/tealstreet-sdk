@@ -1361,7 +1361,8 @@ impl Trading {
         });
         self.advance(cx, account, job);
     }
-    /// `row` is what the re-read showed, `None` when it could not be read.
+    /// `row` is what the re-read showed, `None` when it could not be read. It is applied only
+    /// once the edit settles, since a pending edit fences the old row.
     fn trigger_read(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -1382,19 +1383,25 @@ impl Trading {
         match evidence {
             Some((TriggerRead::Applied, row)) => {
                 let id = row.id.clone();
-                self.settle_trigger(cx, account, job, Ok(vec![id]), Some(row));
+                self.settle_trigger(cx, account, job, Ok(vec![id]));
+                account.apply_order(cx, row);
             }
             Some((TriggerRead::Ended, row)) => {
                 let error = unproven("Paradex shows the order already triggered or closed");
-                self.settle_trigger(cx, account, job, Err(error), Some(row));
+                self.settle_trigger(cx, account, job, Err(error));
+                account.apply_order(cx, row);
             }
             // An older replica can answer first, so one unchanged read proves nothing.
             evidence if proof.polls >= TRIGGER_PROOF_POLLS => {
                 let (error, row) = match evidence {
                     Some((TriggerRead::Unchanged, row)) => (unchanged_trigger(&row), Some(row)),
+                    Some((TriggerRead::Contradicted, row)) => (unconfirmed_trigger(), Some(row)),
                     _ => (unconfirmed_trigger(), None),
                 };
-                self.settle_trigger(cx, account, job, Err(error), row);
+                self.settle_trigger(cx, account, job, Err(error));
+                if let Some(row) = row {
+                    account.apply_dropped_edit(cx, row);
+                }
             }
             _ => proof.retry = Some(cx.set_timer(1_000.)),
         }
@@ -1405,7 +1412,6 @@ impl Trading {
         account: &mut Account,
         job: u64,
         result: Result<Vec<String>, VenueError>,
-        row: Option<NativeOrder>,
     ) {
         let Some(proof) = self.trigger_proofs.remove(&job) else {
             return;
@@ -1418,10 +1424,6 @@ impl Trading {
             .as_ref()
             .is_err_and(|error| error.outcome == Some(Outcome::Rejected));
         self.complete(cx, account, proof.amend, result, rejected);
-        // Last: a refused target must stop fencing before the old row is evidence again.
-        if let Some(row) = row {
-            account.apply_order(cx, row);
-        }
     }
     pub(crate) fn on_timer(
         &mut self,
@@ -1435,7 +1437,7 @@ impl Trading {
             .find(|(_, proof)| proof.expires == timer || proof.retry == Some(timer))
         {
             if proof.expires == timer {
-                self.settle_trigger(cx, account, job, Err(unconfirmed_trigger()), None);
+                self.settle_trigger(cx, account, job, Err(unconfirmed_trigger()));
             } else {
                 proof.retry = None;
                 self.poll_trigger(cx, account, job);
