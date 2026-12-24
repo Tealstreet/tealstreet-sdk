@@ -237,10 +237,63 @@ fn an_unproven_removal_stays_unknown_and_names_the_leg_that_stays() {
     assert_eq!(error.outcome, Some(Outcome::Unknown));
 }
 
+/// An ended status proves a whole cancel (TEAL-1147), never that one leg was removed: only the
+/// list showing the kept leg alone does.
+#[test]
+fn an_ended_status_proves_a_whole_cancel_but_not_a_removed_leg() {
+    for status in ["CANCELED", "SYSTEM_CANCELED"] {
+        let row = |body: String| {
+            let mut row: serde_json::Value = serde_json::from_str(&body).unwrap();
+            row["data"][0]["status"] = status.into();
+            row
+        };
+        for drop in [TP, SL] {
+            let mut c = cancel(false, drop);
+            let mut actions = c.answer(c.write.id, NULL_ACK);
+            let both = row(listed(Some("90000"), Some("100000"))).to_string();
+            for _ in 0..3 {
+                actions = c.answer(read(&actions).id, &both);
+                actions = c.wait(&actions);
+            }
+            let actions = c.answer(read(&actions).id, &both);
+            let error = result(&actions).expect_err("both legs are still listed");
+            assert_eq!(error.outcome, Some(Outcome::Unknown), "{status} {drop}");
+        }
+
+        let (mut e, _) = startup();
+        prepared_now(&mut e);
+        let ids = vec![TP.into(), SL.into()];
+        e.handle(
+            1.0,
+            Event::Command(Command::CancelOrders { command: 1, ids }),
+        );
+        let write = requests(&mut e).remove(0);
+        assert!(write.url.ends_with("/tpsl/cancel_order"), "{}", write.url);
+        reply(&mut e, write.id, ID_ACK);
+        let read = requests(&mut e).remove(0);
+        assert!(
+            read.url.contains("/tpsl/get_history_orders?"),
+            "{}",
+            read.url
+        );
+        let ended = row(listed(Some("90000"), Some("100000")))["data"].clone();
+        let history = serde_json::json!({"code":0,"msg":"Success",
+            "data":{"total":"1","orderList":ended}});
+        reply(&mut e, read.id, &history.to_string());
+        let actions = prepared_now(&mut e);
+        assert!(result(&actions).is_ok(), "{status}: {actions:?}");
+    }
+}
+
 #[test]
 fn a_refused_or_unreadable_edit_leaves_both_legs() {
     for (body, outcome) in [
         (r#"{"code":30001,"msg":"refused"}"#, Outcome::Rejected),
+        // TEAL-1147 counts this as cancelled, but here the leg to keep would be gone too.
+        (
+            r#"{"code":20007,"msg":"Order not found"}"#,
+            Outcome::Rejected,
+        ),
         (r#"{"code":0,"data":null}"#, Outcome::Unknown),
         (r#"{"code":0,"data":{}}"#, Outcome::Unknown),
         (

@@ -10,6 +10,10 @@ a placement without a leg replaces it. The REST pending list has no `type`, so
 `full_position_ids` remembers ids learned from `POSITION_TPSL` pushes, position
 placements and the list's own shape (below); a push that adds a leg lists both legs under derived ids (AGT-71).
 
+Closing a position ends its TP/SL orders as `SYSTEM_CANCELED`, and cancelling one right after answers `20007`
+(order not found; live 2026-12-24). Both count as cancelled (TEAL-1147), but only when the command places
+nothing afterwards: an entry that is gone may have filled, so a rebuild without its leg stays refused.
+
 A position TP/SL the engine knows is listed at amount 0 and reduce-only, whatever size the REST list gives; web
 knows a whole stop by that (TEAL-939). The REST list also proves one by shape: only a position TP/SL
 sizes a leg it does not hold (a positive `tpQty` with a null `tpPrice`, or the SL alike; live 2026-12-21,

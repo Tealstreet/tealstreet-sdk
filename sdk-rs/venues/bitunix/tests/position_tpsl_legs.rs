@@ -1740,7 +1740,6 @@ fn an_unconfirmed_two_leg_cancel_leaves_both_legs_listed() {
             r#"{"code":0,"data":{"failureList":[{"orderId":"pos-tpsl","errorCode":20003}]}}"#,
         ),
         (200, r#"{"code":20003,"msg":"business refusal"}"#),
-        (200, r#"{"code":20007,"msg":"Order not found"}"#),
         (503, r#"{"code":20007,"msg":"Order not found"}"#),
     ] {
         let (mut e, socket) = startup();
@@ -1797,7 +1796,6 @@ fn an_unconfirmed_two_leg_cancel_leaves_both_legs_listed() {
             })
             .unwrap();
         let rejected = body.contains(r#""code":20003"#)
-            || (status == 200 && body.contains(r#""code":20007"#))
             || body
                 == r#"{"code":0,"data":{"failureList":[{"orderId":"pos-tpsl","errorCode":20003}]}}"#;
         assert_eq!(
