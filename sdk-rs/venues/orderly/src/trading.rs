@@ -57,7 +57,7 @@ struct Step {
     effect: Effect,
 }
 enum Effect {
-    Place(Order),
+    Place(Box<Order>),
     Pair {
         legs: usize,
         symbol: String,
@@ -594,7 +594,7 @@ impl Orderly {
                     method: Method::Post,
                     path: "/v1/order".into(),
                     body: Some(body),
-                    effect: Effect::Place(order),
+                    effect: Effect::Place(Box::new(order)),
                 });
             }
             if o.stop_loss.is_some() || o.take_profit.is_some() {
@@ -1164,7 +1164,7 @@ impl Orderly {
         match &mut step.effect {
             Effect::Place(order) => {
                 order.id = format!("pending:{command}");
-                cx.store.upsert_order(order.clone());
+                cx.store.upsert_order((**order).clone());
                 self.account.order_revisions[0] += 1;
                 self.account.positions_revision += 1;
             }
@@ -1254,7 +1254,7 @@ impl Orderly {
                     let r: Created = serde_json::from_str(data).map_err(|e| e.to_string())?;
                     native_id(&r.order_id.0)?;
                     cx.store.remove_orders(&[&order.id]);
-                    let mut placed = order.clone();
+                    let mut placed = (**order).clone();
                     placed.id = r.order_id.0.clone();
                     placed.status = OrderStatus::Open;
                     if !self.order_terminal(&placed.id)

@@ -471,6 +471,19 @@ All pages retain that request's original read root and deadline. The fold
 reconstructs intervals after native draining and refuses an incomplete source.
 Other venues retain their existing fill-read windows.
 
+## Hedge leg on order rows (TEAL-487)
+
+A hedge-mode order closes through its position side, and Binance reports it with
+`reduceOnly: false`. Every USD-M, COIN-M and Portfolio Margin order row, from REST
+lists and private streams, ordinary, conditional and algo alike, therefore keeps the
+venue's own `positionSide` / `ps`: `LONG` or `SHORT` becomes `Order.positionSide`,
+and `BOTH`, a missing or an unknown value leaves it unset. `reduceOnly` still says only
+what Binance said. Spot and Options have no leg.
+
+In the engine it is `OrderExtra::position_side`. It crosses hosts in bits 20-21 of the
+ORDERS trigger word (`order_trigger_word`), which older readers mask off and older
+writers leave zero, so either side of a mixed release reads "no leg", as before.
+
 ## Lost-row cancels
 
 `CancelOrdersWithSymbols` plans from the store's row or kept lost copy

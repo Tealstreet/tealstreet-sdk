@@ -388,6 +388,26 @@ fn position_side(ps: &str, signed_contracts: f64) -> PositionSide {
     }
 }
 
+/// An order row's extras: the hedge leg Binance names on it (LONG or SHORT, never BOTH), the
+/// coin-margined leaves and the algo route. None when the row carries none of them.
+fn order_extra(
+    ps: Option<&str>,
+    remaining_native: Option<f64>,
+    native_algo: bool,
+) -> Option<OrderExtra> {
+    let position_side = match ps {
+        Some("LONG") => Some(PositionSide::Long),
+        Some("SHORT") => Some(PositionSide::Short),
+        _ => None,
+    };
+    (position_side.is_some() || remaining_native.is_some() || native_algo).then(|| OrderExtra {
+        position_side,
+        remaining_native,
+        native_algo,
+        ..OrderExtra::default()
+    })
+}
+
 /// The leg a rejected positionRisk row names; an unknown side or symbol names none.
 fn rejected_position_key(symbol: &str, ps: &str) -> Option<String> {
     let mode = match ps {
@@ -1295,6 +1315,7 @@ impl BinanceFutures {
                 let mut position_sides = Vec::new();
                 let client_keyed = self.options.portfolio_margin || self.is_spot();
                 let spot = self.is_spot();
+                let inverse = self.is_inverse();
                 let mut trailing = HashMap::new();
                 let (parsed, undecodable) = each_decodable::<OpenOrder>(body, |o| {
                     // Before any check below may refuse the row (TEAL-178).
@@ -1382,7 +1403,11 @@ impl BinanceFutures {
                         trigger_type: trigger_type(kind, o.working_type.as_deref()),
                         take_profit: None,
                         stop_loss: None,
-                        extra: None,
+                        extra: order_extra(
+                            o.position_side.as_deref(),
+                            inverse.then_some(amount - filled),
+                            false,
+                        ),
                     });
                 });
                 // Each row, before the census decides whether it may replace any. A row
@@ -1420,14 +1445,6 @@ impl BinanceFutures {
                     self.account.regular_trailing = trailing;
                 }
                 let read = cx.order_read_mark();
-                if self.is_inverse() {
-                    for order in &mut orders {
-                        order.extra = Some(OrderExtra {
-                            remaining_native: Some(order.remaining),
-                            ..OrderExtra::default()
-                        });
-                    }
-                }
                 if let Some(join) = &mut self.account.orders
                     && join.generation == generation
                 {
@@ -1530,7 +1547,7 @@ impl BinanceFutures {
                         trigger_type: trigger_type(kind, o.working_type.as_deref()),
                         take_profit: None,
                         stop_loss: None,
-                        extra: None,
+                        extra: order_extra(o.position_side.as_deref(), None, false),
                     });
                 });
                 rejected.extend(undecodable);
@@ -1555,6 +1572,7 @@ impl BinanceFutures {
             }
             Request::OpenAlgoOrders { generation } => {
                 let now = cx.now;
+                let inverse = self.is_inverse();
                 let mut orders = Vec::new();
                 let mut rejected = Vec::new();
                 let mut limit_stops = Vec::new();
@@ -1616,21 +1634,16 @@ impl BinanceFutures {
                         trigger_type: trigger_type(kind, o.working_type.as_deref()),
                         take_profit: None,
                         stop_loss: None,
-                        extra: None,
+                        // COIN-M algo rows say so on the row itself, so the routing reaches a
+                        // frame-fed engine with the order (stops placed before the migration lack it).
+                        extra: order_extra(
+                            o.position_side.as_deref(),
+                            inverse.then_some(amount),
+                            inverse,
+                        ),
                     });
                 });
                 rejected.extend(undecodable);
-                // COIN-M algo rows say so on the row itself, so the routing reaches a
-                // frame-fed engine with the order (stops placed before the migration lack it).
-                if self.is_inverse() {
-                    for order in &mut orders {
-                        order.extra = Some(OrderExtra {
-                            remaining_native: Some(order.remaining),
-                            native_algo: true,
-                            ..OrderExtra::default()
-                        });
-                    }
-                }
                 if parsed.is_ok() {
                     self.account.trailing = trailing;
                 }
@@ -2654,10 +2667,11 @@ impl BinanceFutures {
                 trigger_type: trigger_type(kind, o.wt.as_deref()),
                 take_profit: None,
                 stop_loss: None,
-                extra: inverse.then(|| OrderExtra {
-                    remaining_native: Some((amount - filled).max(0.0)),
-                    ..OrderExtra::default()
-                }),
+                extra: order_extra(
+                    o.ps.as_deref(),
+                    inverse.then_some((amount - filled).max(0.0)),
+                    false,
+                ),
             });
         }
         if matches!(
@@ -2789,7 +2803,7 @@ impl BinanceFutures {
                     trigger_type: trigger_type(kind, o.wt.as_deref()),
                     take_profit: None,
                     stop_loss: None,
-                    extra: None,
+                    extra: order_extra(o.ps.as_deref(), None, false),
                 });
             }
             _ => {}
@@ -2855,11 +2869,11 @@ impl BinanceFutures {
                     trigger_type: trigger_type(kind, o.wt.as_deref()),
                     take_profit: None,
                     stop_loss: None,
-                    extra: self.is_inverse().then(|| OrderExtra {
-                        remaining_native: Some(amount),
-                        native_algo: true,
-                        ..OrderExtra::default()
-                    }),
+                    extra: order_extra(
+                        o.ps.as_deref(),
+                        self.is_inverse().then_some(amount),
+                        self.is_inverse(),
+                    ),
                 });
             }
             _ => {}
