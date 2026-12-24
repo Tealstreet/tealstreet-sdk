@@ -63,8 +63,8 @@ buy $100; stop at 49500 trigger 49550
 ```
 
 Limit stop, placed as its own `stop` command because `buy` has no `trigger`
-option. The order rests at 49500 but only activates when mark crosses 49550. On
-Bybit this currently rests as a market stop at the trigger. See [`stop`](../reference/commands.md#stop) for the trigger grammar.
+option. It activates when mark crosses 49550 and then rests as a limit at 49500.
+Exchanges other than OKX, Phemex and Bitget refuse it. See [`stop`](../reference/commands.md#stop) for the trigger grammar.
 
 ## Gotchas
 

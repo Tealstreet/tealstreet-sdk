@@ -77,3 +77,6 @@ never trusted while a write is unfinished (`trading.settled()`): it may show eit
 and taken as the truth it lost a stop being moved. An unsafe list keeps rows it left out, so
 `loaded.ordersStale` stays set until the next reconnect. Do not reopen the stream to get a clean list:
 a stop being moved waits on that stream for its cancel.
+
+A stop with a limit price goes out as `StopLimit` (stop-loss) or `LimitIfTouched` (take-profit): fires
+at `stopPxRp`, rests at `priceRp`. Phemex documents both on `/g-orders/create` (TEAL-1178).

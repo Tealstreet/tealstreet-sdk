@@ -200,6 +200,17 @@ the typed write handoff and consume its single-use binding through
 `Engine::claim_websocket_write` immediately before the physical send. The shared
 write lifecycle reports transport-neutral timeout and unproven-outcome errors.
 
+## Stops with a limit price (TEAL-1178)
+
+A standalone `stop_market` or `take_profit_market` order fires at `triggerPrice` and runs at
+market when `price` agrees with it or is absent. When the two differ it is a stop-limit:
+fire at `triggerPrice`, rest at `price`. An adapter that reads only one of them places a
+different order than the one asked for, so the engine refuses a two-price stop `NotSent`
+before any venue sees it (`PlaceOrderOpts::stop_limit_refusal`) unless the venue declares
+`Venue::places_stop_limits` and formats `PlaceOrderOpts::stop_limit_price`. OKX, Phemex
+perpetuals and Bitget futures do. They need a size (a whole-position stop runs at market only,
+OKX 51330) and good-till-cancelled.
+
 ## Journal-only Unknown telemetry
 
 Sometimes only the write journal makes a command Unknown: a released, answered

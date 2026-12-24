@@ -2358,6 +2358,34 @@ fn a_stop_or_trailing_entry_with_attached_legs_is_refused_before_any_request() {
     }
 }
 
+/// TEAL-1178: an adapter that knows one stop price never sees a stop with two; the engine
+/// refuses the whole command first, and a stop whose prices agree still goes out.
+#[test]
+fn a_limit_stop_is_refused_before_any_request_where_the_venue_cannot_place_one() {
+    for kind in [OrderType::StopLoss, OrderType::TakeProfit] {
+        for (trigger, refused) in [(58100.0, true), (58000.0, false)] {
+            let mut e = engine();
+            e.store_mut().set_positions(vec![position()]);
+            let mut stop = opts();
+            stop.kind = kind;
+            stop.side = OrderSide::Sell;
+            stop.price = Some(58000.0);
+            stop.trigger_price = Some(trigger);
+            stop.reduce_only = Some(true);
+            let a = placed(&mut e, vec![stop]);
+            let sent = a
+                .iter()
+                .any(|a| matches!(a, Action::Http(_) | Action::BoundedHttp { .. }));
+            assert_eq!(sent, !refused, "{kind:?}");
+            if refused {
+                let error = failure(&a);
+                assert!(error.message.contains("limit price aren't supported"));
+                assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+            }
+        }
+    }
+}
+
 // AGT-214: an entry whose positional take-profit is refused names each row. WOO sends
 // both legs as one positional algo, so a stop-loss and take-profit together are `other`.
 #[test]

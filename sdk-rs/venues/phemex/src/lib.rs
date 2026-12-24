@@ -466,6 +466,10 @@ fn apply(book: &mut Book, d: Depth) {
     }
 }
 impl Venue for PhemexPerpetuals {
+    fn places_stop_limits(&self) -> bool {
+        true
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some("Phemex")
     }

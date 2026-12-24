@@ -633,6 +633,17 @@ fn trigger(t: StopTriggerType) -> Result<&'static str, String> {
         StopTriggerType::IndexPrice => Ok("ByIndexPrice"),
     }
 }
+/// `limited`: a stop that rests at its own limit price once it fires (TEAL-1178).
+fn native_kind(kind: OrderType, limited: bool) -> &'static str {
+    match (kind, limited) {
+        (OrderType::Market, _) => "Market",
+        (OrderType::Limit, _) => "Limit",
+        (OrderType::TakeProfit, false) => "MarketIfTouched",
+        (OrderType::TakeProfit, true) => "LimitIfTouched",
+        (_, false) => "Stop",
+        (_, true) => "StopLimit",
+    }
+}
 fn plain(o: &PlaceOrderOpts) -> bool {
     matches!(o.kind, OrderType::Limit | OrderType::Market)
         && o.stop_loss.is_none()
@@ -736,7 +747,11 @@ impl PhemexPerpetuals {
             if o.kind == OrderType::Conditional {
                 return Err("Phemex opening trigger orders are disabled until stopPxRp and triggerType are verified".into());
             }
-            if o.trigger_price.is_some() && !o.redundant_protective_trigger() {
+            let stop_limit = o.stop_limit_price();
+            if o.trigger_price.is_some()
+                && !o.redundant_protective_trigger()
+                && stop_limit.is_none()
+            {
                 return Err("Phemex triggerPrice is unsupported for this order type".into());
             }
             if o.client_order_id.is_some() && o.amount > m.limits.amount.max {
@@ -755,8 +770,15 @@ impl PhemexPerpetuals {
                 .account
                 .pos_side(&o.symbol, o.side, reduce)
                 .ok_or("Phemex position side is unknown")?;
-            let p = o
-                .price
+            // A stop's level is its trigger; its limit price, when it has one, stands apart.
+            let p = if stop_limit.is_some() {
+                o.trigger_price
+            } else {
+                o.price
+            }
+            .map(|p| positive(p, m.precision.price))
+            .transpose()?;
+            let stop_limit = stop_limit
                 .map(|p| positive(p, m.precision.price))
                 .transpose()?;
             if o.kind != OrderType::Market && p.is_none() {
@@ -780,12 +802,7 @@ impl PhemexPerpetuals {
             if let Some(t) = brackets.sl {
                 trigger(t)?;
             }
-            let kind = match o.kind {
-                OrderType::Market => "Market",
-                OrderType::Limit => "Limit",
-                OrderType::TakeProfit => "MarketIfTouched",
-                _ => "Stop",
-            };
+            let kind = native_kind(o.kind, stop_limit.is_some());
             let full_close =
                 o.amount == 0.0 && matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit);
             let mut amount = if full_close || o.kind == OrderType::TrailingStopLoss {
@@ -911,9 +928,9 @@ impl PhemexPerpetuals {
                         params.push(("stopPxRp", num::format(p.unwrap())));
                     }
                     if o.kind != OrderType::Market {
-                        params.push(("priceRp", num::format(p.unwrap())));
+                        params.push(("priceRp", num::format(stop_limit.or(p).unwrap())));
                     }
-                    if o.kind == OrderType::Limit {
+                    if o.kind == OrderType::Limit || stop_limit.is_some() {
                         params.push((
                             "timeInForce",
                             match o.time_in_force.unwrap_or(TimeInForce::GoodTillCancel) {
@@ -980,7 +997,10 @@ impl PhemexPerpetuals {
                     },
                     take_profit: tp,
                     stop_loss: sl,
-                    extra: None,
+                    extra: stop_limit.map(|price| safe_cex_engine::model::OrderExtra {
+                        conditional_order_price: Some(price),
+                        ..Default::default()
+                    }),
                 };
                 steps.push_back(Step {
                     method: Method::Put,
@@ -2664,19 +2684,15 @@ impl PhemexPerpetuals {
                         })
                         || !row.pos_side.is_empty() && row.pos_side != pos_side.as_str()
                         || !matches!(
-                            row.kind.as_ref(),
-                            "Market" | "Limit" | "Stop" | "MarketIfTouched"
+                            (row.kind.as_ref(), order.extra.is_some()),
+                            ("Market" | "Limit" | "Stop" | "MarketIfTouched", false)
+                                | ("StopLimit" | "LimitIfTouched", true)
                         )
                     {
                         return Err("Phemex create response does not match submitted order".into());
                     }
                     if row.status.eq_ignore_ascii_case("Rejected") {
-                        let kind = match order.kind {
-                            OrderType::Market => "Market",
-                            OrderType::Limit => "Limit",
-                            OrderType::TakeProfit => "MarketIfTouched",
-                            _ => "Stop",
-                        };
+                        let kind = native_kind(order.kind, order.extra.is_some());
                         // Missing correlation is not evidence that our write failed.
                         if identity.client_id.as_ref() == order.client_order_id.as_ref()
                             && identity.client_id.is_some()

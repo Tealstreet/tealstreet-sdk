@@ -5102,6 +5102,14 @@ pub trait Venue {
         false
     }
 
+    /// Whether placement sends a stop-loss or take-profit whose `price` differs from its
+    /// `triggerPrice` as a native stop-limit (TEAL-1178). The engine refuses that order
+    /// `NotSent` elsewhere; a declaring venue formats `PlaceOrderOpts::stop_limit_price`.
+    #[inline]
+    fn places_stop_limits(&self) -> bool {
+        false
+    }
+
     /// Whether every write a command makes is a managed request owned by that command's entry
     /// (or an execution it joins), so a host send authority reaches it (TEAL-872). A venue with
     /// any unmanaged command write (`Cx::request` plus a legacy signing selection) keeps false,
@@ -7713,6 +7721,20 @@ impl<V: Venue> Engine<V> {
                             self.venue.display_name(),
                         ))
                         .outcome(crate::Outcome::NotSent),
+                    );
+                    return;
+                }
+                if let Command::PlaceOrders { command, orders } = &command
+                    && let Some(reason) = orders.iter().find_map(|order| {
+                        order.stop_limit_refusal(
+                            self.venue.display_name(),
+                            self.venue.places_stop_limits(),
+                        )
+                    })
+                {
+                    cx.refuse_before_entry(
+                        *command,
+                        VenueError::new(reason).outcome(crate::Outcome::NotSent),
                     );
                     return;
                 }

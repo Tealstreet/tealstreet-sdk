@@ -504,6 +504,28 @@ describe('StopCommand — Phase 3: limit stops via `trigger <abs>`', () => {
     expect(order.triggerPrice).toBe(49000);
   });
 
+  it('sizes a limit stop with no typed size to the position it closes', async () => {
+    const ex = makeExchange([
+      pos({ id: 'l', side: PositionSide.Long, contracts: 1 }),
+      pos({ id: 's', side: PositionSide.Short, contracts: 0.5 }),
+    ]);
+    await cmd.execute(ctx(['stop', 'sell', 'at', '48900', 'trigger', '49000'], ex));
+    expect(lastOrder(ex)).toMatchObject({ side: OrderSide.Sell, amount: 1, price: 48_900, triggerPrice: 49_000 });
+    await cmd.execute(ctx(['stop', 'buy', 'at', '51100', 'trigger', '51000'], ex));
+    expect(lastOrder(ex)).toMatchObject({ side: OrderSide.Buy, amount: 0.5, price: 51_100, triggerPrice: 51_000 });
+    // one price is still a market stop over the whole position
+    await cmd.execute(ctx(['stop', 'sell', 'at', '49000', 'trigger', '49000'], ex));
+    expect(lastOrder(ex)).toMatchObject({ amount: 0, price: 49_000, triggerPrice: 49_000 });
+  });
+
+  it('refuses an unsized limit stop when the side it closes is not open', async () => {
+    const ex = makeExchange([pos({ side: PositionSide.Long })]);
+    const r = await cmd.execute(ctx(['stop', 'buy', 'at', '51100', 'trigger', '51000'], ex));
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/No open short/);
+    expect(ex.placeOrder).not.toHaveBeenCalled();
+  });
+
   it('hedge mode trigger stop on the long side', async () => {
     const ex = makeExchange([
       pos({ id: 'l', side: PositionSide.Long, contracts: 1 }),

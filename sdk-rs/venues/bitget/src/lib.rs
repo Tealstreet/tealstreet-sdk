@@ -939,6 +939,10 @@ impl Venue for BitgetFutures {
         Some(telemetry::engine_unknown_outcome)
     }
 
+    fn places_stop_limits(&self) -> bool {
+        true
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some("Bitget")
     }

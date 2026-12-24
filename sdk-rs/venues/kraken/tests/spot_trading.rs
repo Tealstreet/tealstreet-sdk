@@ -654,7 +654,10 @@ fn market_entry_with_zero_brackets_places_only_the_entry() {
 
 #[test]
 fn trigger_price_is_refused_unless_it_repeats_the_stop_price() {
-    for (kind, trigger) in [("stop_market", 98.), ("limit", 99.)] {
+    for (kind, trigger, says) in [
+        ("stop_market", 98., "Stops with a limit price"),
+        ("limit", 99., "triggerPrice"),
+    ] {
         let (mut e, _, _) = ready(false);
         let mut o = opts(kind, 99.);
         o.trigger_price = Some(trigger);
@@ -667,7 +670,7 @@ fn trigger_price_is_refused_unless_it_repeats_the_stop_price() {
         );
         let actions = e.drain_plain().collect::<Vec<_>>();
         assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
-        assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 46, error: m }) if m.legacy_text().contains("triggerPrice"))));
+        assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 46, error: m }) if m.legacy_text().contains(says))));
     }
     let (mut e, _, _) = ready(false);
     let mut o = opts("stop_market", 99.);

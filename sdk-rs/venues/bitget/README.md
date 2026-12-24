@@ -319,6 +319,13 @@ never carry the order's own legs; they are position TP/SL or trailing closes. Su
 with an attached stop-loss/take-profit used to place without it (live, 2026-11-21); the
 whole command now refuses in `preflight` before any I/O with the engine's shared `stop_entry_legs_refusal` copy.
 
+## Stop-limits (TEAL-1178)
+
+A sized stop whose `price` differs from its `triggerPrice` runs at a limit: Classic sends
+`executePrice` on `place-tpsl-order`, UTA sends `slOrderType`/`tpOrderType` `limit` with
+`slLimitPrice`/`tpLimitPrice`. Without a seen position the plan would become a whole-position
+stop, so a stop-limit is refused unsent there.
+
 ## Refused native modifies (TEAL-31)
 
 A Classic plain limit amends with one `modify-order`. When Bitget refuses it, only
