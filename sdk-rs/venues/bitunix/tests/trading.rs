@@ -2674,3 +2674,35 @@ fn lost_or_inconclusive_rebuild_read_ends_known_without_an_unknown_event() {
         );
     }
 }
+
+/// An entry Bitunix no longer has may have filled, which puts its take profit on the position:
+/// removing that take profit is not done, and nothing is placed.
+#[test]
+fn a_leg_of_an_entry_already_gone_is_not_reported_removed() {
+    for body in [
+        r#"{"code":20007,"msg":"Order not found"}"#,
+        r#"{"code":0,"data":{"successList":[],"failureList":[{"orderId":"one","errorCode":20007,"errorMsg":"Order not found"}]}}"#,
+    ] {
+        let (mut e, _) = startup();
+        e.handle(
+            1.0,
+            Event::Command(Command::CancelOrders {
+                command: 1113,
+                ids: vec!["one__tp".into()],
+            }),
+        );
+        let cancel = requests(&mut e).remove(0);
+        assert!(cancel.url.ends_with("/cancel_orders"));
+        reply(&mut e, cancel.id, body);
+        let actions = after_failure_actions(&mut e);
+        assert!(after_failure_writes(&actions).is_empty(), "{body}");
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                Action::Notice(Notice::CommandFailed { command: 1113, error })
+                    if error.outcome == Some(safe_cex_engine::Outcome::Rejected)
+            )),
+            "{body}: {actions:?}"
+        );
+    }
+}

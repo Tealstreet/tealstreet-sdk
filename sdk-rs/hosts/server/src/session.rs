@@ -146,6 +146,8 @@ pub struct Session {
     proven_resume: Option<String>,
     out: Out,
     joined: HashMap<String, Joined>,
+    /// Links of accounts this page removed, open only for their algos' stop cancels.
+    stopping: Vec<Arc<safe_cex_remote_signer::SignerLink>>,
     /// Current fallback reply registration, independent of live account authority.
     registration_outputs: HashMap<String, Out>,
     /// A held client's account has loaded: `(account name, client id)`.
@@ -326,6 +328,7 @@ impl Session {
             proven_resume: None,
             out,
             joined: HashMap::new(),
+            stopping: Vec::new(),
             registration_outputs: HashMap::new(),
             loaded,
             loaded_rx: Some(loaded_rx),
@@ -1623,9 +1626,20 @@ impl Session {
                         return Ok(());
                     }
                 }
+                self.stopping.retain(|link| link.stop_open());
+                if self
+                    .stopping
+                    .iter()
+                    .any(|link| link.resolve(self.socket, response.clone()))
+                {
+                    return Ok(());
+                }
                 self.sign_responses.unmatched(&response);
             }
-            Inbound::Dispose { account_name } => {
+            Inbound::Dispose {
+                account_name,
+                sign_stop,
+            } => {
                 if account_name.len() > SESSION_NAME_BYTES {
                     self.refuse_session(&account_name, envelope::SessionRefusal::NameTooLong);
                     return Ok(());
@@ -1647,7 +1661,11 @@ impl Session {
                         self.socket
                     ));
                     self.metrics.note_dispose();
-                    self.leave(joined, Disposal::PageDisposed);
+                    if sign_stop && joined.account.delegated().is_none() {
+                        self.leave_signing_stop(joined);
+                    } else {
+                        self.leave(joined, Disposal::PageDisposed);
+                    }
                 }
             }
             Inbound::EchoRes(response) => {
@@ -2279,6 +2297,28 @@ impl Session {
         self.drop_unconfirmed_join(name, account);
         out.send(refusal);
         false
+    }
+
+    /// A page removal whose page still signs the cancels of the algos it stops, if any.
+    fn leave_signing_stop(&mut self, joined: Joined) {
+        let account = joined.account.clone();
+        let label = joined.out.account_label(&account.name).to_owned();
+        let page = crate::algos::LeavingPage::new(
+            self.socket,
+            account.name.clone(),
+            joined.out.after_dispose().outbox(),
+        );
+        Self::leave_engine(joined);
+        self.registry.release_page(
+            &account,
+            self.socket,
+            &label,
+            Disposal::PageDisposed,
+            Some(page),
+        );
+        self.stopping.retain(|link| link.stop_open());
+        self.stopping
+            .extend(account.link.clone().filter(|link| link.stop_open()));
     }
 
     fn leave_engine(joined: Joined) {
@@ -5515,6 +5555,95 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
         assert_eq!(registry.running_algos(), (1, 0), "the chase runs");
         (account, session, sent)
+    }
+
+    /// The one `account:stopped` a removing page hears.
+    async fn stop_report(sent: &mut crate::out::Receiver) -> Value {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let frame: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
+                if frame["d"]["op"] == "account:stopped" {
+                    return frame["d"].clone();
+                }
+            }
+        })
+        .await
+        .expect("the removal is answered")
+    }
+
+    const REMOVE: &str = r#"{"t":"dispose","d":{"accountName":"acct","signStop":true}}"#;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_last_pages_removal_stops_the_chase_and_names_the_order_left() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let (account, mut session, mut sent) = chasing_session(&registry).await;
+                // The fixture holds the account as socket 7 too.
+                registry.release(&account, 7, Disposal::PageDisposed);
+                assert_eq!(account.link.as_ref().unwrap().socket(), session.socket);
+                assert!(session.handle(REMOVE).await.is_ok());
+                assert!(!registry.holds(&account, session.socket));
+                let report = stop_report(&mut sent).await;
+                assert_eq!(report["accountName"], "acct");
+                // This venue refuses the cancel, so the page is told which order is left.
+                assert_eq!(
+                    report["data"],
+                    json!({"outcome": "stopped", "open": [
+                        {"symbol": "BTCUSDT", "side": "buy", "orderId": "o-0"}
+                    ]})
+                );
+                assert_eq!(registry.running_algos(), (0, 0));
+                assert!(!account.link.as_ref().unwrap().stop_open());
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_removal_leaves_another_tabs_chase_running_and_opens_no_window() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let (account, mut session, mut sent) = chasing_session(&registry).await;
+                let (mut other, _other_sent) = user_session(registry.clone(), "u");
+                assert!(other.init(acct_init()).await.is_ok());
+                assert!(session.handle(REMOVE).await.is_ok());
+                assert_eq!(
+                    stop_report(&mut sent).await["data"],
+                    json!({"outcome": "held", "open": []})
+                );
+                assert!(session.stopping.is_empty());
+                tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+                assert_eq!(registry.running_algos(), (1, 0), "the other tab's chase");
+                assert!(registry.holds(&account, other.socket));
+                assert!(other.handle(REMOVE).await.is_ok());
+            })
+            .await;
+    }
+
+    /// An older page: nothing new reaches it, and its account stops as before.
+    #[tokio::test(start_paused = true)]
+    async fn a_removal_without_sign_stop_gets_no_answer_and_no_window() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let (account, mut session, mut sent) = chasing_session(&registry).await;
+                registry.release(&account, 7, Disposal::PageDisposed);
+                while sent.try_recv().is_ok() {}
+                assert!(
+                    session
+                        .handle(r#"{"t":"dispose","d":{"accountName":"acct"}}"#)
+                        .await
+                        .is_ok()
+                );
+                assert!(session.stopping.is_empty());
+                tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+                assert_eq!(registry.running_algos(), (0, 0));
+                while let Ok(frame) = sent.try_recv() {
+                    assert!(!frame.contains("account:stopped"), "{frame}");
+                }
+            })
+            .await;
     }
 
     /// A key or routing edit rebuilds the account: the old one's algos stop on purpose,
