@@ -181,6 +181,11 @@ resolver selects local proof for exact GRVT using its captured
 engine-construction signer and trading-account fields, rejecting missing or
 malformed facts before the challenge. The reply cannot replace either fact.
 Its API-key login remains normal startup authorization, never scalar proof.
+Exact COSIGNED Paradex has the same resolver, from its captured account address
+and subkey public key, and stays off until its catalog record is ready. Its public
+init key must be the account address; invalid facts refuse without selecting
+private startup. DELEGATED joins are unchanged. Venue authorization remains
+ordinary startup's responsibility.
 Other families retain their existing strategy and require their own activation.
 
 ## Device challenge dispatch

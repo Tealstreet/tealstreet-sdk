@@ -196,6 +196,7 @@ async fn canceled_proof_task_and_timeout_return_the_users_admission_place() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn existing_delegated_public_join_waits_for_pacing_and_reuses_its_resident() {
     tokio::task::LocalSet::new()

@@ -1,3 +1,5 @@
+// The protected signer store is Linux-only, so tests that need it are Linux-only too.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 use super::*;
 use crate::accounts::{Account, testing};
 use std::future::Future;
@@ -207,11 +209,13 @@ async fn settings_expiry_case(expired: bool) {
     caller.close();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fixround_settings_expiry_during_placement_keeps_resident() {
     settings_expiry_case(true).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fixround_settings_valid_deadline_keeps_captured_owner() {
     settings_expiry_case(false).await;

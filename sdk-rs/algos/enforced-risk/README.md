@@ -267,6 +267,56 @@ steady minute. The host tells the connection with `note_connection`; without it 
 clock alone. A host that runs no round on every frame runs one when the wait ends
 (`stale_orders_wait_ends`).
 
+### A closed trade's max loss
+
+An open trade's frozen max loss ends when its position closes, so the next trade on that side is priced from its
+own balance (TEAL-1071), also on an account whose positions are never proven complete. **Only proof of a close ends
+it**: never time, what was sent from here, or a failed read. Dropping an open trade's record would freeze it again at
+another balance. The rule is the web's (`host/closed_trade.rs`, NX `autoStopClosedTrade.ts`). The proofs:
+
+- A position this host saw leaves a loaded list, whatever the order list says.
+- The exchange answers that the side is flat (`take_side_asks`, `note_side_answer`). It counts for the record it was
+  asked about, though a row shows by the time it arrives. `Open`, `Unlisted` and a failed read keep the record; the
+  host asks again after 15 s, doubling to 5 min.
+- A complete list without the side, on a live connection. A record held before this engine read its first list ends with
+  the first one asked for since, as after a restart. One that came later needs a list that lands 2 s or more after the
+  side was first seen empty, since an exchange can lag a trade that just opened, and that was asked for after the record
+  came or the row was last seen (`positions_requested_at`). A stream's list has no such date (`positions_undated`).
+
+A list whose balance is unread counts as unread: a restarted Hyperliquid engine publishes an empty one.
+
+Until a proof arrives, a side with no row is unsettled (`closed_trade_unsettled`): openings use the max loss set now.
+Its stops may move nearer, never farther, and that hold (`may_be_next_trade`) stays after a row shows, with no time
+limit, because the row may be the next trade's. A stop placed or resized meanwhile goes no farther than Auto SL's own
+nearest stop there (`held_stop_price`). With none resting, the first one takes the smaller of the frozen and the
+current max loss (`first_held_stop`), or the frozen one where no stop fits the current or where the current is a share
+of a balance that is unread or no finite number, which prices as 0. A working entry's own leg is
+not held and does not count as resting: it follows its entry. A leg that names its entry is told by that entry's row, one
+that names none (KuCoin, Hyperliquid) by `is_resting_entry_stop`. The hold outlives unread lists and, through
+`trade_memory` and `take_on_trades`, an account rebuilt on a new engine.
+
+The host calls `follow_closed_trades` when the settings arrive, before any list too, on every frame that brings a
+positions read or changes rows, what is loaded or the connection, and asks at `closed_trades_due`. Rust only, since a
+resident shares the account with a page and cannot save settings: only the writer asks the exchange, and only where the
+venue has the read; one read answers every side that waits; and a record it knows ended is dropped again from each
+delivery that still carries it. `note_auto_stop_trade` and `forget_frozen_max_loss_beyond` drop resting entries'
+records only.
+
+**Known limits**, all but the last keeping the record: a venue without the read, on an account never proven complete,
+keeps a trade that closed unwatched; the next trade there keeps its max loss, with its stop held as above. So does one
+whose next trade fills before the exchange was asked. A trade closed and reopened between two frames, or unwatched,
+looks like one trade. And the hold is memory: a host that restarts and finds the row in its first list has no doubt to
+hold on to, so that stop may then move to the record's max loss.
+
+`host/closed_trade_tests.rs` holds the web's cases and the `web.closedTrade` parity family runs both on seeded frames.
+Three scenes are scripted: the first complete list, asked for or not; a next trade held through an unread list and a
+rebuilt engine; and a next trade's first stop. Four known differences are left out. A web pass polls through an
+out-of-date order list, which this crate leaves to its host. On an unread balance the web's `noteAutoStopTrade` still
+drops an open record when its side is flat. The web cannot date a list, so for a record that came later the web
+takes any positions update, one row's too, that lands 2 s after the side was first seen empty. And a page counts a
+record from a settings read sent before its engine asked for the list. A delivery does not say when its settings were
+read, so it counts from its arrival.
+
 ### Auto SL resize amounts
 
 `host::maintainer::placement_amount_of` converts a sized stop's native target back to the amount
