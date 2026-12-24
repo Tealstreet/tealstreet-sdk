@@ -60,7 +60,8 @@ when you want to override the default.
 
 In hedge mode you can hold a long and a short on one symbol. A `reduce` order's
 percent is then taken from the side it closes: `swarm buy 50% into 2 reduce` buys
-back half of the **short**. An entry's `%pos` is taken from its own side.
+back half of the **short**. An entry's `%pos`, and the leverage behind its `%bal`,
+come from its own side when you hold it, else from the position you hold.
 
 ### Every price and size is rounded to the venue before it is sent
 

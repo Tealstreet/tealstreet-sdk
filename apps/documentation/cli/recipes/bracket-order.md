@@ -71,8 +71,8 @@ option. The order rests at 49500 but only activates when mark crosses 49550. See
 
 Not every exchange takes a limit stop:
 
-- **Phemex and Bitget** refuse it. The entry has already filled, so the position is
-  left **without a stop**.
+- **Phemex, Bitget, BingX, Bitunix, Bitrue and Kraken** (perps and spot) refuse it.
+  The entry has already filled, so the position is left **without a stop**.
 - **OKX** places a market stop at 49500 and ignores the trigger.
 - **Bybit** rests it as a market stop at the trigger.
 

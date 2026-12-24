@@ -1,6 +1,6 @@
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
-import { prepareCliOrder } from '../../order/prepareCliOrder';
+import { prepareCliAmendPrice, prepareCliOrder } from '../../order/prepareCliOrder';
 import { OrderSide, OrderTimeInForce, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 
 /**
@@ -128,6 +128,8 @@ export class StopCommand extends TradingBaseCommand {
         }
         triggerPrice = parsed;
       }
+      // The price the exchange gets decides between a stop and a take profit, not the typed one.
+      triggerPrice = prepareCliAmendPrice(exchange, targetSymbol, triggerPrice);
 
       // Use mark price if available, otherwise use last price
       const mark = ticker?.mark ?? currentPrice;
@@ -188,7 +190,7 @@ export class StopCommand extends TradingBaseCommand {
         const kind = triggerIdx !== -1 ? 'limit ' : '';
         placed.push(
           stopOrder.type === OrderType.TakeProfit
-            ? `Placing a ${kind}take profit order, not a stop: ${prepared.triggerPrice} is ${isLong ? 'above' : 'at or below'} the market`
+            ? `Placing a ${kind}take profit order, not a stop: ${triggerPrice} is ${isLong ? 'above' : 'at or below'} the market`
             : `Placing a ${kind}stop order`,
         );
       }

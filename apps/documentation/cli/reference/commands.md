@@ -205,6 +205,10 @@ Source: `TrailCommand.ts`.
 it closes the ones that are open and names the rest. The global variants still exit 0
 when there is nothing to close.
 
+Plain `close` closes both legs in hedge mode. In `close long; close short`, a missing long
+stops the chain and **leaves the short open**: use plain `close`, or start the line with
+`set ec` to keep going.
+
 Global variants (`longs`, `shorts`, `all`, `allpos`) honor the
 [whitelist](./safety.md#whitelist). Source: `CloseCommand.ts`.
 

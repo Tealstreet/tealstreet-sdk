@@ -121,6 +121,14 @@ describe('TwapCommand — twap chase parsing', () => {
     );
   });
 
+  it('refuses without a price, so it never shows $0.00', async () => {
+    const ex = makeExchange();
+    ex.store!.tickers = [];
+    const c = ctx(['twap', 'buy', '$1000', 'into', '2', 'over', '10'], ex);
+    expect(await cmd.execute(c)).toMatchObject({ success: false, error: expect.stringContaining('Price data') });
+    expect(c.adapter.printInfo).not.toHaveBeenCalled();
+  });
+
   describe('argument validation', () => {
     it('rejects missing side', async () => {
       const ex = makeExchange();

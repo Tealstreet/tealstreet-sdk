@@ -299,7 +299,7 @@ async function compare(line: string, account: string): Promise<string | undefine
       expected = expectedOrders(classified.actions, positions);
     } catch (error) {
       // The account cannot place it (no such market, no position to size from, a zero size,
-      // a price at or below zero): the resident refuses, and so must the CLI.
+      // a price at or below zero): the CLI must refuse.
       return cli.success
         ? `${account}: CLI sized what the account cannot (${(error as Error).message}): ${line}`
         : undefined;
