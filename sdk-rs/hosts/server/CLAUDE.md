@@ -668,6 +668,9 @@ One dispatch runs at a time per account, in arrival order (`src/automation_lanes
 `Turn` with the work in `automation::Run`, not only with the route: the work outlives the route.
 Match repeats before checking expiry, by intent and never by `triggerId`: "expired" is proof of
 not sent to the router. No other order path may take a turn.
+The route skips the shared `/proof/*` limiter: each signed owner has its own rate there, and a refusal
+is a remembered `busy` receipt, never a 429. `Action` and its nested types are closed; write a kind
+without fields as `{}`, since serde lets a unit variant carry unknown fields.
 A governed order opening reads the farthest-bracket record, folding in the farthest stop it carries,
 under every label the box knows for the account (`Account::known_labels`) through the web app's
 box route, forwarding the router's envelope unchanged. It is refused `bracketUnacknowledged`

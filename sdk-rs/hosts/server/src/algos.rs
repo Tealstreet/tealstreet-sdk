@@ -1074,10 +1074,20 @@ impl AccountPort for Port {
 }
 
 /// `automation::Run`'s send gates, carried to its order legs.
+/// Why `may_start` said no.
+fn not_started(deadline_ms: u64) -> crate::automation::Reason {
+    if crate::accounts::now_ms() >= deadline_ms {
+        crate::automation::Reason::Expired
+    } else {
+        crate::automation::Reason::NoSession
+    }
+}
+
 struct AutomationGates {
     deadline_ms: u64,
     may_start: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
     authority: Option<safe_cex_engine::CommandAuthority>,
+    running: Arc<Running>,
     /// The account's automation turn, let go when the last leg settles or the task is dropped.
     _turn: std::sync::Arc<crate::automation_lanes::Turn>,
 }
@@ -1098,6 +1108,7 @@ async fn run_automation_orders(
         deadline_ms,
         may_start,
         authority,
+        running,
         _turn,
     } = gates;
     let single = orders.len() == 1;
@@ -1109,16 +1120,11 @@ async fn run_automation_orders(
         // A leg starting past the envelope's life, or once the resident key stopped signing,
         // is not sent; earlier legs keep their outcome.
         if !may_start() {
-            let (reason, message) = if crate::accounts::now_ms() >= deadline_ms {
-                (
-                    crate::automation::Reason::Expired,
-                    "not sent: the automation expired",
-                )
+            let reason = not_started(deadline_ms);
+            let message = if reason == crate::automation::Reason::Expired {
+                "not sent: the automation expired"
             } else {
-                (
-                    crate::automation::Reason::NoSession,
-                    "not sent: the account is no longer Delegated",
-                )
+                "not sent: the account is no longer Delegated"
             };
             if receipts.is_empty() {
                 let _ = reply.send(crate::automation::RunResult::Refused(reason));
@@ -1199,7 +1205,38 @@ async fn run_automation_orders(
             ));
             continue;
         };
-        let answer = match port.dispatch(typed, false, authority.clone(), None, AUTOMATION_ORIGIN, audit.clone()).await {
+        // Held only through the hand-off, like every hand-placed start.
+        let sent = {
+            let admission = running.user.get().map(|user| user.admit());
+            if matches!(admission, Some(Err(_))) {
+                None
+            } else {
+                Some(port.dispatch(
+                    typed,
+                    false,
+                    authority.clone(),
+                    None,
+                    AUTOMATION_ORIGIN,
+                    audit.clone(),
+                ))
+            }
+        };
+        let Some(sent) = sent else {
+            if receipts.is_empty() {
+                let _ = reply.send(crate::automation::RunResult::Refused(
+                    crate::automation::Reason::Draining,
+                ));
+                return;
+            }
+            receipts.push(crate::session::delegated_intent_receipt(
+                &intent,
+                None,
+                0,
+                not_sent("not sent: the cloud server is moving this account"),
+            ));
+            continue;
+        };
+        let answer = match sent.await {
             Ok(text) => serde_json::from_str(&text).map_err(|_| {
                 serde_json::json!({"message": "We couldn’t confirm this order. It may still be open. Check your open orders before trying again.", "outcome": "unknown"})
             }),
@@ -2516,7 +2553,7 @@ pub(crate) async fn run_with_identity(
                 }
                 Some(AlgoInput::Automation(run)) => {
                     use crate::automation::{Reason, RunResult, Work};
-                    let crate::automation::Run { work, intent_id, deadline_ms, may_start, authority, audit, turn, reply } = *run;
+                    let crate::automation::Run { work, intent_id, deadline_ms, may_start, authority, audit, owner, turn, reply } = *run;
                     if !running.io_allowed() {
                         let _ = reply.send(RunResult::Refused(Reason::Fenced));
                         continue;
@@ -2534,8 +2571,15 @@ pub(crate) async fn run_with_identity(
                                 }
                                 admission => admission,
                             };
+                            // Admission can wait: re-check the resident and its owner after it.
+                            let changed = owner != twap_owner.snapshot();
+                            if changed || !may_start() {
+                                let reason = if changed { Reason::NoSession } else { not_started(deadline_ms) };
+                                let _ = reply.send(RunResult::Refused(reason));
+                                continue;
+                            }
                             let started = serde_json::from_value::<safe_cex_chaser::ChaserOptions>(options)
-                                .map_err(|error| format!("Chase was not started: {error}"))
+                                .map_err(|_| "The chase wasn't started".to_owned())
                                 .and_then(|options| book.start(options));
                             drop(admission);
                             running.refresh(&book.active_chasers(), &twap.active_twaps(&name), exec.pending_operations() + twap.pending_placements());
@@ -2552,7 +2596,7 @@ pub(crate) async fn run_with_identity(
                             });
                         }
                         Work::Orders(orders) => {
-                            cx.spawn(run_automation_orders(port.clone(), who.venue.clone(), orders, intent_id, AutomationGates { deadline_ms, may_start, authority, _turn: turn }, audit, reply));
+                            cx.spawn(run_automation_orders(port.clone(), who.venue.clone(), orders, intent_id, AutomationGates { deadline_ms, may_start, authority, running: running.clone(), _turn: turn }, audit, reply));
                         }
                         Work::Nothing => {
                             let _ = reply.send(RunResult::Orders(Vec::new()));

@@ -108,7 +108,7 @@ impl Reason {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Limits {
-    /// The per-order cap in USD notional. It refuses; it never shrinks.
+    /// The per-order cap in USD notional, required to open. It refuses; it never shrinks.
     #[serde(default)]
     pub max_order_usd: Option<f64>,
     /// Resolved markets of the target account (`Market.symbol`).
@@ -162,9 +162,10 @@ pub struct Dispatch {
     pub action: Value,
 }
 
-/// `cli-core`'s `ClassifiedOrderAction`, plus the chase start a trigger may carry.
+/// `cli-core`'s `ClassifiedOrderAction`, plus the chase start a trigger may carry. Closed like
+/// the envelope; a kind without fields is `{}`, since serde lets a unit one carry anything.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Action {
     #[serde(rename_all = "camelCase")]
     Order {
@@ -219,7 +220,7 @@ pub enum Scope {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum OrderSize {
     Usd {
         usd: f64,
@@ -243,14 +244,14 @@ pub enum Anchor {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Offset {
     Percent { percent: f64 },
     Amount { amount: f64 },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum PriceSpec {
     Absolute {
         price: f64,
@@ -263,19 +264,19 @@ pub enum PriceSpec {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Entry {
-    Market,
+    Market {},
     Limit { price: PriceSpec },
-    Best,
+    Best {},
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum CloseTarget {
-    All,
-    Longs,
-    Shorts,
+    All {},
+    Longs {},
+    Shorts {},
     Symbol {
         symbol: String,
         #[serde(default)]
@@ -314,7 +315,7 @@ pub fn parse_key(value: Option<&str>) -> Option<[u8; 32]> {
         .decode(value?.trim())
         .ok()?;
     let key: [u8; 32] = bytes.try_into().ok()?;
-    // A weak or malformed point verifies nothing: refuse it at load.
+    // A point that does not decode verifies nothing: refuse it at load.
     safe_cex_crypto::ed25519::verify(b"", &key, &[0; 64])
         .is_ok()
         .then_some(key)
@@ -527,6 +528,9 @@ pub struct View<'a> {
     pub balance: Option<&'a Balance>,
     pub markets_loaded: bool,
     pub positions_loaded: bool,
+    /// Whether the venue itself holds a reduce-only order on this symbol to reducing
+    /// (`Capabilities::reduce_only_enforced`).
+    pub reduce_only_enforced: &'a dyn Fn(&str) -> bool,
 }
 
 /// The market an action resolved to, for the receipt and the audit (§13.7).
@@ -562,7 +566,7 @@ pub enum Work {
 pub struct Plan {
     pub symbol_input: Option<String>,
     pub market: Option<Resolved>,
-    /// Whether enforced risk governs it: any order that is not reduce-only or a close.
+    /// Whether enforced risk governs it: an opening, on a market the mode covers (not spot).
     pub opening: bool,
     pub work: Work,
 }
@@ -624,6 +628,19 @@ pub fn plan(action: &Action, limits: &Limits, view: &View<'_>) -> Result<Plan, R
         work,
     };
     let market_ref = resolved.as_ref().map(|(_, r)| r);
+    // An opening needs its cap. Enforced risk leaves spot alone, as it does for hand-placed orders.
+    let governed = |market: &Market, side: Side, reduce_only: bool| {
+        let spot = market.is_spot == Some(true);
+        let opens = if spot {
+            side == Side::Buy
+        } else {
+            !reduce_only || !(view.reduce_only_enforced)(&market.symbol)
+        };
+        if opens && limits.max_order_usd.is_none() {
+            return Err(refuse(Reason::OverSizeCap, market_ref));
+        }
+        Ok(opens && !spot)
+    };
     match action {
         Action::Order {
             side,
@@ -636,13 +653,14 @@ pub fn plan(action: &Action, limits: &Limits, view: &View<'_>) -> Result<Plan, R
             ..
         } => {
             let (market, _) = resolved.as_ref().expect("an order names a market");
+            let opening = governed(market, *side, *reduce_only)?;
             let sizing = Sizing::new(market, view);
             let price = match entry {
-                Entry::Market => None,
+                Entry::Market {} => None,
                 Entry::Limit { price } => {
                     Some(sizing.price(price).map_err(|r| refuse(r, market_ref))?)
                 }
-                Entry::Best => Some(sizing.best(*side).map_err(|r| refuse(r, market_ref))?),
+                Entry::Best {} => Some(sizing.best(*side).map_err(|r| refuse(r, market_ref))?),
             };
             let reduce_side = reduce_only.then_some(match side {
                 Side::Buy => PositionSide::Short,
@@ -657,7 +675,7 @@ pub fn plan(action: &Action, limits: &Limits, view: &View<'_>) -> Result<Plan, R
                 .amount(size, reduce_side, default, price)
                 .map_err(|r| refuse(r, market_ref))?;
             sizing
-                .check_cap(amount, price, limits)
+                .check_cap(amount, *side, price, limits)
                 .map_err(|r| refuse(r, market_ref))?;
             let bracket = |spec: &Option<PriceSpec>| {
                 spec.as_ref()
@@ -690,7 +708,7 @@ pub fn plan(action: &Action, limits: &Limits, view: &View<'_>) -> Result<Plan, R
             if let Some(tp) = take_profit {
                 order["takeProfit"] = tp.into();
             }
-            Ok(with(Work::Orders(vec![order]), !reduce_only))
+            Ok(with(Work::Orders(vec![order]), opening))
         }
         Action::Chase {
             side,
@@ -700,6 +718,7 @@ pub fn plan(action: &Action, limits: &Limits, view: &View<'_>) -> Result<Plan, R
             ..
         } => {
             let (market, _) = resolved.as_ref().expect("a chase names a market");
+            let opening = governed(market, *side, *reduce_only)?;
             let sizing = Sizing::new(market, view);
             let reduce_side = reduce_only.then_some(match side {
                 Side::Buy => PositionSide::Short,
@@ -716,7 +735,7 @@ pub fn plan(action: &Action, limits: &Limits, view: &View<'_>) -> Result<Plan, R
                 .amount(size, reduce_side, default, Some(price))
                 .map_err(|r| refuse(r, market_ref))?;
             sizing
-                .check_cap(amount, Some(price), limits)
+                .check_cap(amount, *side, Some(price), limits)
                 .map_err(|r| refuse(r, market_ref))?;
             let chase = json!({
                 "symbol": market.symbol,
@@ -726,7 +745,7 @@ pub fn plan(action: &Action, limits: &Limits, view: &View<'_>) -> Result<Plan, R
                 "reduceOnly": reduce_only,
                 "origin": "automation",
             });
-            Ok(with(Work::Chase(chase), !reduce_only))
+            Ok(with(Work::Chase(chase), opening))
         }
         Action::Close { target, size } => {
             if !view.positions_loaded {
@@ -757,15 +776,15 @@ pub fn plan(action: &Action, limits: &Limits, view: &View<'_>) -> Result<Plan, R
                             None => full,
                         };
                         sizing
-                            .check_cap(amount, None, limits)
+                            .check_cap(amount, close_side(position.side), None, limits)
                             .map_err(|r| refuse(r, market_ref))?;
                         orders.push(close_order(&market.symbol, position.side, amount));
                     }
                 }
-                CloseTarget::All | CloseTarget::Longs | CloseTarget::Shorts => {
+                CloseTarget::All {} | CloseTarget::Longs {} | CloseTarget::Shorts {} => {
                     for position in open_positions(view.positions).filter(|p| match target {
-                        CloseTarget::Longs => p.side == PositionSide::Long,
-                        CloseTarget::Shorts => p.side == PositionSide::Short,
+                        CloseTarget::Longs {} => p.side == PositionSide::Long,
+                        CloseTarget::Shorts {} => p.side == PositionSide::Short,
                         _ => true,
                     }) {
                         // An allowlist limits what an automation touches, global closes included.
@@ -790,7 +809,7 @@ pub fn plan(action: &Action, limits: &Limits, view: &View<'_>) -> Result<Plan, R
                             None => full,
                         };
                         sizing
-                            .check_cap(amount, None, limits)
+                            .check_cap(amount, close_side(position.side), None, limits)
                             .map_err(|r| refuse(r, None))?;
                         orders.push(close_order(&market.symbol, position.side, amount));
                     }
@@ -815,6 +834,14 @@ fn leg_side(side: LegSide) -> PositionSide {
     }
 }
 
+fn close_side(leg: PositionSide) -> Side {
+    if leg == PositionSide::Long {
+        Side::Sell
+    } else {
+        Side::Buy
+    }
+}
+
 fn open_positions(positions: &[Position]) -> impl Iterator<Item = &Position> {
     positions.iter().filter(|p| p.contracts != 0.0)
 }
@@ -823,7 +850,7 @@ fn close_order(symbol: &str, side: PositionSide, amount: f64) -> Value {
     json!({
         "symbol": symbol,
         "type": "market",
-        "side": if side == PositionSide::Long { "sell" } else { "buy" },
+        "side": close_side(side).as_str(),
         "amount": amount,
         "reduceOnly": true,
     })
@@ -1055,8 +1082,26 @@ impl<'a> Sizing<'a> {
         }
     }
 
+    /// The price a cap is measured at. A sell counts at the higher of its limit and the current
+    /// bid, or the last price without a bid; with neither it cannot be measured.
+    fn cap_price(&self, side: Side, price: Option<f64>) -> Result<f64, Reason> {
+        if side == Side::Buy {
+            return self.conversion_price(price);
+        }
+        let now = self
+            .anchor(Anchor::Bid)
+            .or_else(|_| self.anchor(Anchor::Last))?;
+        Ok(price.map_or(now, |price| price.max(now)))
+    }
+
     /// The cap compares the converted, rounded order's USD notional; it refuses, never shrinks.
-    fn check_cap(&self, amount: f64, price: Option<f64>, limits: &Limits) -> Result<(), Reason> {
+    fn check_cap(
+        &self,
+        amount: f64,
+        side: Side,
+        price: Option<f64>,
+        limits: &Limits,
+    ) -> Result<(), Reason> {
         let Some(cap) = limits.max_order_usd else {
             return Ok(());
         };
@@ -1064,7 +1109,7 @@ impl<'a> Sizing<'a> {
         let notional = if self.market.is_inverse == Some(true) {
             amount * self.contract_size()
         } else if crate::symbols::USD_QUOTES.contains(&self.market.quote.as_str()) {
-            amount * self.contract_size() * self.conversion_price(price)?
+            amount * self.contract_size() * self.cap_price(side, price)?
         } else {
             return Err(Reason::SizeUnavailable);
         };
@@ -1232,6 +1277,8 @@ pub struct Run {
     pub authority: Option<safe_cex_engine::CommandAuthority>,
     /// Fields every order audit line of this dispatch carries (`Receipt::audit_fields`).
     pub audit: serde_json::Map<String, Value>,
+    /// The account's owner binding at the hand-off; a chase starts only while it still holds.
+    pub owner: safe_cex_algo_twap::TwapOwner,
     /// The account's automation turn, held until this work ends however it ends.
     pub turn: std::sync::Arc<crate::automation_lanes::Turn>,
     pub reply: tokio::sync::oneshot::Sender<RunResult>,
@@ -1345,6 +1392,7 @@ async fn run_in_turn(
         return refuse(&who, &receipt, Reason::Fenced);
     }
     let (limits, venue) = (dispatch.limits.clone(), account.venue.clone());
+    let capabilities = *account.handle.capabilities();
     let planning = action.clone();
     let read = account.handle.read(move |store| {
         let loaded = store.loaded();
@@ -1356,6 +1404,11 @@ async fn run_in_turn(
             balance: loaded.balance.then(|| store.balance()),
             markets_loaded: loaded.markets,
             positions_loaded: loaded.positions,
+            reduce_only_enforced: &|symbol| {
+                let order = serde_json::from_value(json!({"symbol": symbol, "type": "market",
+                    "side": "sell", "amount": 0, "reduceOnly": true}));
+                order.is_ok_and(|order| capabilities.reduce_only_enforced(store, &order))
+            },
         };
         plan(&planning, &limits, &view)
     });
@@ -1416,6 +1469,7 @@ async fn run_in_turn(
         may_start,
         authority,
         audit: receipt.audit_fields(),
+        owner: account.twap_owner.snapshot(),
         turn: turn.clone(),
         reply,
     };

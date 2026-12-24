@@ -45,6 +45,12 @@ fn spelled_product(ticker: &str) -> Option<Product> {
     (perp || upper.starts_with("E-")).then_some(Product::Perp)
 }
 
+/// The Hyperliquid builder DEXes a written `PREFIX:` may name: the router's own list
+/// (`symbolMapping.ts`), pinned by the server's `automation-symbols.json`.
+pub const HYPERLIQUID_BUILDERS: [&str; 10] = [
+    "xyz", "flx", "vntl", "hyna", "km", "abcd", "cash", "para", "mkts", "io",
+];
+
 /// Hyperliquid's builder DEX scope: `XYZ` in `XYZ|NFLX-PERP`.
 fn dex_of(symbol: &str) -> Option<&str> {
     symbol.split_once('|').map(|(dex, _)| dex)
@@ -65,17 +71,24 @@ fn only(markets: &[MarketFacts<'_>], mut found: Vec<usize>) -> Option<usize> {
 /// The one market `input` names on `venue`: its own symbol or id, this venue's TradingView
 /// ticker, or another spelling of the same base and quote. A written quote, product
 /// (`.P`, `-PERP`, a ccxt settle coin) or `EXCHANGE:` prefix must be the market's own, and
-/// text that fits several markets names none. A dated contract needs its own symbol or id.
+/// text that fits several markets names none. A dated contract needs its own symbol or id, and
+/// a market of a builder DEX outside `HYPERLIQUID_BUILDERS` its own symbol.
 pub fn named_market(input: &str, venue: &str, markets: &[MarketFacts<'_>]) -> Option<Resolution> {
     let text = trim_input(input);
     if text.is_empty() || !VENUES.contains(&venue) {
         return None;
     }
     let all = || 0..markets.len();
+    let listed_dex = |market: &MarketFacts<'_>| {
+        dex_of(market.symbol)
+            .is_none_or(|dex| HYPERLIQUID_BUILDERS.iter().any(|known| eq(known, dex)))
+    };
     let own: [Vec<usize>; 3] = [
         all().filter(|&i| markets[i].symbol == text).collect(),
         all().filter(|&i| eq(markets[i].symbol, text)).collect(),
-        all().filter(|&i| eq(markets[i].id, text)).collect(),
+        all()
+            .filter(|&i| listed_dex(&markets[i]) && eq(markets[i].id, text))
+            .collect(),
     ];
     if let Some(found) = own.into_iter().find(|found| !found.is_empty()) {
         let step = MatchStep::Exact;
@@ -140,7 +153,8 @@ pub fn named_market(input: &str, venue: &str, markets: &[MarketFacts<'_>]) -> Op
         .filter(|&i| {
             let market = &markets[i];
             let quote = alias_base(market.quote);
-            product.is_none_or(|product| fits(product, venue, market))
+            listed_dex(market)
+                && product.is_none_or(|product| fits(product, venue, market))
                 && match &dex {
                     Some(dex) => dex_of(market.symbol).is_some_and(|own| eq(own, dex)),
                     // A builder DEX's market has to be named with its DEX.

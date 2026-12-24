@@ -6,7 +6,7 @@ front door, index DO and ledger keyspace (checkbox 4, NX) are its only caller.
 
 ## Request
 
-Access-checked like every `/proof/*` route. Access alone is not enough: the body is
+Access-checked like every `/proof/*` route, but outside their shared rate limit (below). Access alone is not enough: the body is
 
 ```json
 { "envelope": "<base64 of the envelope JSON bytes>", "signature": "<base64 Ed25519 signature>" }
@@ -14,25 +14,25 @@ Access-checked like every `/proof/*` route. Access alone is not enough: the body
 
 The router Worker signs `tealstreet/automation-dispatch/v1\0 || envelope bytes` with a key only
 it holds. Boxes hold the public half in `TEALSTREET_AUTOMATION_DISPATCH_PUBLIC_KEY` (base64,
-32 bytes). Without a valid key the route answers 503 `unavailable`. Body limit 16 KiB.
+32 bytes). Without a key that decodes the route answers 503 `unavailable`. Body limit 16 KiB.
 
-The envelope (closed: an unknown field is refused):
+The envelope (closed: an unknown field is refused, in `action` and everything nested in it too):
 
-| Field           | Meaning                                                                                                          |
-| --------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `v`             | `1`                                                                                                              |
-| `owner`         | The user id                                                                                                      |
-| `accountDigest` | The account join id (`account-signing-mode`'s `accountDigest`), 64 hex                                           |
-| `venue`         | The exchange the automation was made for, as its `ExchangeName`                                                  |
-| `triggerId`     | The DO's trigger id                                                                                              |
-| `automationId`  | The automation's id                                                                                              |
-| `source`        | `webhook`, `alert` or `study`                                                                                    |
-| `intentId`      | The UUIDv7 the DO minted and claimed just before this dispatch                                                   |
-| `fingerprint`   | `sha256(tealstreet/automation-action/v1\0 + canonical({action, intentId, venue}))`, hex                          |
-| `limits`        | `{ maxOrderUsd?: number, symbols?: string[] }`: `symbols` are the account's own market symbols (`Market.symbol`) |
-| `riskRevision`  | The DO's newest risk-policy revision (§14)                                                                       |
-| `expiresAtMs`   | At most 10 s after the box's clock                                                                               |
-| `action`        | One `cli-core` `ClassifiedOrderAction`, or a chase start (below)                                                 |
+| Field           | Meaning                                                                                                                                                    |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `v`             | `1`                                                                                                                                                        |
+| `owner`         | The user id                                                                                                                                                |
+| `accountDigest` | The account join id (`account-signing-mode`'s `accountDigest`), 64 hex                                                                                     |
+| `venue`         | The exchange the automation was made for, as its `ExchangeName`                                                                                            |
+| `triggerId`     | The DO's trigger id                                                                                                                                        |
+| `automationId`  | The automation's id                                                                                                                                        |
+| `source`        | `webhook`, `alert` or `study`                                                                                                                              |
+| `intentId`      | The UUIDv7 the DO minted and claimed just before this dispatch                                                                                             |
+| `fingerprint`   | `sha256(tealstreet/automation-action/v1\0 + canonical({action, intentId, venue}))`, hex                                                                    |
+| `limits`        | `{ maxOrderUsd?: number, symbols?: string[] }`: an action that opens needs `maxOrderUsd`; `symbols` are the account's own market symbols (`Market.symbol`) |
+| `riskRevision`  | The DO's newest risk-policy revision (§14)                                                                                                                 |
+| `expiresAtMs`   | At most 10 s after the box's clock                                                                                                                         |
+| `action`        | One `cli-core` `ClassifiedOrderAction`, or a chase start (below)                                                                                           |
 
 The canonical form is the delegated order fingerprint's (`order_contract::canonical_value`):
 sorted ASCII keys, ECMAScript number text, `-0` as `0`. The intent follows the socket's rules:
@@ -49,8 +49,9 @@ maxAttempts }`; the classifier carries none yet.
 ## Failures without a receipt
 
 `400 {reason: "invalidEnvelope"}`, `403 {reason: "badSignature" | "expired" |
-"fingerprintDiffers"}` and `503 {reason: "unavailable"}`, and Access's own 4xx refusals. Nothing
-ran. The DO settles the intent not-sent. A `500 {reason: "unknown"}` (the route's task failed, or the
+"fingerprintDiffers"}` and `503 {reason: "unavailable"}`. Nothing ran, and the DO settles the intent
+not-sent. Access's own `403` and a `413` body carry no JSON reason: nothing ran, but the DO reads them
+as unknown. This route never answers `429`. A `500 {reason: "unknown"}` (the route's task failed, or the
 intent already belongs to another action) or
 no answer at all proves nothing: the DO keeps the intent unknown and reconciles it.
 
@@ -65,15 +66,25 @@ otherwise overlap a first still waiting on the exchange.
   them (at most 10 s). A dispatch that expired waiting is a 200 receipt, `refused` with
   `reason: "expired"` and `outcome: "notSent"`.
 - At most 8 dispatches wait per account. One beyond that is `refused` with `busy`, `notSent`.
+- **Rate.** Each owner has its own, counted on dispatches whose signature verified and which are not
+  repeats: 320 at once, then 80 a second, which covers 300 triggers a minute of 16 actions each. Past
+  it a dispatch is `refused` with `busy`, `notSent`, like one beyond the waiting limit.
 - The market, positions and every check below are read after the turn comes.
 - **A repeat** is the same `intentId` with the same `fingerprint`. While its first copy waits or runs,
   and for 60 s after it ended, it gets that copy's answer and runs nothing, even past its own expiry.
   If the first copy ended without an answer the repeat gets `500 unknown`. `triggerId` is not the key:
-  every action of one `;` chain carries the same one.
+  every action of one `;` chain carries the same one. Refusals are remembered too, `busy` included.
+  An account remembers 8192 intents, more than the rate admits in that time; when full, the oldest
+  finished one is forgotten, never one still running.
 - **The longest hold is 120 s** (`TURN_MAX`). No leg starts more than 10 s after the intent was
   minted, and each venue request ends by its own limit (20 s, a signature 5 s), so orders of one
   request each hold about 35 s at worst. The cap covers an order that chains several requests or a
   call that never answers. At the cap the receipt is `unknown` and the next dispatch may start.
+- **An order can leave the box after its deadline.** The deadline decides whether an order may start.
+  One that started in time can still wait behind others for the exchange connection and go out a
+  little later, unless the venue fences its writes. That is accepted. The dispatch then reports what
+  the exchange answered, or `unknown` if no answer came. It never reports `expired` or not sent, and
+  nothing is ever sent again.
 - The turn is held by the route and by the work it hands to the algo host, and ends when both are
   gone: finished, dropped, panicked, or the account disposed. A chase gives it back once started.
 - Turns and answers are in memory: a box restart forgets both, and the router's ledger stays the
@@ -119,11 +130,15 @@ round trip), `draining`, `fenced`, `busy`, `unavailable`.
    `baseToNativeContracts` included, rounded as `roundParsedSize`. A limit converts at its own
    price, `best` and a chase at the side's best price, a market order at the last price.
 3. The size cap, on the rounded order's USD notional (inverse: contracts × contract size), every
-   close leg included (at the last price). It applies to each order by itself, never to their sum. It refuses the whole action; it never
+   close leg included. A buy is measured at its own price, or the last price for a market order; a
+   sell at the higher of its limit and the current bid, or the last price without a bid. With neither
+   it is `sizeUnavailable`. An action that opens and names no `maxOrderUsd` is `overSizeCap`. It applies to each order by itself, never to their sum. It refuses the whole action; it never
    shrinks, so a position larger than the cap is not closed by the automation. A linear
    market quoted in anything but a USD quote (`safe_cex_symbols::USD_QUOTES`) cannot be compared
    with it and refuses `sizeUnavailable` when a cap is set.
-4. The enforced-risk interim (§14), for openings only: reduce-only orders and closes pass. A
+4. The enforced-risk interim (§14), for openings only. A close passes; a reduce-only order or chase
+   passes where the venue enforces reduce-only itself (`Capabilities::reduce_only_enforced`) and is an
+   opening elsewhere. Spot is outside enforced risk, as for hand-placed orders. A
    missing or older reported revision refuses `riskPolicyStale`; enforced risk on refuses
    `enforcedRiskOn`.
 5. A governed order opening (not yet reachable: step 4 refuses it) asks the farthest-bracket record
@@ -136,12 +151,14 @@ round trip), `draining`, `fenced`, `busy`, `unavailable`.
    `noSession`; a later close leg is that leg's `refused`/`notSent`, and the action is `unknown`
    if an earlier leg was sent. On a venue that fences its writes (`fences_command_writes`) each
    command also carries both as its send authority, so a leg queued past either is not signed.
+   Every order leg and chase start also passes the user's own drain check, as hand-placed ones do
+   (`draining`), and a chase start rechecks the deadline, the resident key and the account's owner.
    A chase is capped at its planning quote; it then reprices a fixed size, so its notional
    follows the market.
 
 **Interim placeholder.** The resident's reported policy comes from TEAL-656 checkbox 1 (SDK
 #4425, `Running::automation_risk_policy`). Until that lands, `reported_risk_policy` returns
-none, so every automated opening refuses `riskPolicyStale`; closes and reduce-only orders run.
+none, so every automated opening outside spot refuses `riskPolicyStale`; closes and reduce-only orders run.
 
 ## The exact market
 
@@ -150,7 +167,9 @@ stricter than the CLI's `resolve_market`, which aims for a match:
 
 - The account's own symbol or id always names its market, and is the only way to name a dated one.
 - A Hyperliquid builder market is listed as `XYZ|TSLA-PERP`. `action.symbol` may hold that `|`, so a
-  mapped builder market arrives as the account lists it. `tests/data/automation-symbols.json` is the
+  mapped builder market arrives as the account lists it. A written `PREFIX:` may name only the builder
+  DEXes in `safe_cex_symbols::HYPERLIQUID_BUILDERS`, the router's own list; any other is `noMarket`,
+  and its markets need their exact symbol. `tests/data/automation-symbols.json` is the
   router's own list of symbols and what each names, copied unchanged and checked by a Rust test.
 - A written quote must be the market's quote: `BTCUSDT` never lands on a USDC market.
 - `.P`, `-PERP`, `-SWAP` and a ccxt settle coin name a perp. This exchange's TradingView prefix with

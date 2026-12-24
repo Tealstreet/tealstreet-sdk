@@ -16,8 +16,14 @@ pub const TURN_MAX: Duration = Duration::from_secs(120);
 pub const WAITING_MAX: usize = 8;
 /// How long an answer is kept for a repeat after its dispatch ended: the router's own wait.
 const ANSWER_KEPT_MS: u64 = 60_000;
-/// Intents remembered per account.
-const SEEN_MAX: usize = 256;
+/// Intents remembered per account: more than `RATE` admits while an answer is kept, so only
+/// refusals past the rate can fill it. The oldest finished one then makes room.
+const SEEN_MAX: usize = 8192;
+/// Each owner's own dispatches: the router's 300 triggers a minute with 16 actions each, as
+/// `(burst, per second)`. The burst fits every action that waits for one account at a bar close.
+const RATE: (f64, f64) = (320., 80.);
+/// Owners whose rate is tracked at once.
+const OWNERS_MAX: usize = 65_536;
 
 pub type Answer = (u16, Value);
 type Key = (String, String);
@@ -37,8 +43,19 @@ struct Lane {
 }
 
 /// Every account's lane, by owner and account digest, so a rebuilt account keeps its turn.
-#[derive(Default)]
-pub struct Lanes(Mutex<HashMap<Key, Lane>>);
+pub struct Lanes {
+    lanes: Mutex<HashMap<Key, Lane>>,
+    rate: crate::access::Limiter<String>,
+}
+
+impl Default for Lanes {
+    fn default() -> Self {
+        Self {
+            lanes: Mutex::default(),
+            rate: crate::access::Limiter::keyed(RATE.0, RATE.1),
+        }
+    }
+}
 
 pub enum Entry {
     /// First sight of this intent: it waits for its turn with the ticket.
@@ -53,7 +70,7 @@ pub enum Entry {
 
 impl Lanes {
     fn lock(&self) -> MutexGuard<'_, HashMap<Key, Lane>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.lanes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Repeats are matched before expiry: one arriving late must hear what its first copy did,
@@ -84,21 +101,31 @@ impl Lanes {
         }
         let lane = lanes.entry(key.clone()).or_default();
         let (answer, heard) = watch::channel(None);
-        // A refusal is remembered too: the router settles it, so a repeat must not run.
-        let admitted = lane.waiting < WAITING_MAX && lane.seen.len() < SEEN_MAX;
+        let admitted =
+            self.rate.take(dispatch.owner.clone(), OWNERS_MAX) && lane.waiting < WAITING_MAX;
         lane.waiting += usize::from(admitted);
         let intent = dispatch.intent_id.clone();
-        if lane.seen.len() < SEEN_MAX {
-            lane.seen.insert(
-                intent.clone(),
-                Seen {
-                    fingerprint: dispatch.fingerprint.clone(),
-                    answer: heard,
-                    deadline_ms: deadline_ms(dispatch),
-                    ended_ms: None,
-                },
-            );
+        if lane.seen.len() >= SEEN_MAX {
+            let oldest = lane
+                .seen
+                .iter()
+                .filter_map(|(intent, seen)| Some((seen.ended_ms?, intent)))
+                .min()
+                .map(|(_, intent)| intent.clone());
+            if let Some(oldest) = oldest {
+                lane.seen.remove(&oldest);
+            }
         }
+        // A refusal is remembered too: the router settles it, so a repeat must not run.
+        lane.seen.insert(
+            intent.clone(),
+            Seen {
+                fingerprint: dispatch.fingerprint.clone(),
+                answer: heard,
+                deadline_ms: deadline_ms(dispatch),
+                ended_ms: None,
+            },
+        );
         Entry::Mine(Ticket {
             turn: lane.turn.clone(),
             deadline_ms: deadline_ms(dispatch),

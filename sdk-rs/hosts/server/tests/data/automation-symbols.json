@@ -4,6 +4,7 @@
     "`written`: a symbol in an alert, sent as written or refused by the router until the user maps it. On Hyperliquid only the builder DEXes in `HYPERLIQUID_BUILDERS` (`symbolMapping.ts`) are sent as written.",
     "`stored`: a mapping's `to` or an allowlist entry. The router has no market list, so it refuses only what can never be exact; the web form offers exact symbols only."
   ],
+  "hyperliquidBuilders": ["xyz", "flx", "vntl", "hyna", "km", "abcd", "cash", "para", "mkts", "io"],
   "markets": {
     "bybit": [
       { "id": "BTCUSDT", "symbol": "BTCUSDT", "base": "BTC", "quote": "USDT" },
@@ -14,7 +15,8 @@
       { "id": "BTC", "symbol": "BTC-PERP", "base": "BTC", "quote": "USDC" },
       { "id": "xyz:TSLA", "symbol": "XYZ|TSLA-PERP", "base": "TSLA", "quote": "USDC" },
       { "id": "flx:TSLA", "symbol": "FLX|TSLA-PERP", "base": "TSLA", "quote": "USDC" },
-      { "id": "para:BTCD", "symbol": "PARA|BTCD-PERP", "base": "BTCD", "quote": "USDC" }
+      { "id": "para:BTCD", "symbol": "PARA|BTCD-PERP", "base": "BTCD", "quote": "USDC" },
+      { "id": "nasdaq:TSLA", "symbol": "NASDAQ|TSLA-PERP", "base": "TSLA", "quote": "USDC" }
     ]
   },
   "written": [
@@ -28,6 +30,7 @@
     { "venue": "hyperliquid", "symbol": "TSLA", "market": null, "router": "asWritten" },
     { "venue": "hyperliquid", "symbol": "hyna:TSLA", "market": null, "router": "asWritten" },
     { "venue": "hyperliquid", "symbol": "NASDAQ:TSLA", "market": null, "router": "needsMapping" },
+    { "venue": "hyperliquid", "symbol": "nasdaq:TSLA", "market": null, "router": "needsMapping" },
     { "venue": "hyperliquid", "symbol": "HIP3NASDAQ:TSLAUSDC.P", "market": null, "router": "needsMapping" },
     { "venue": "hyperliquid", "symbol": "newdex:TSLA", "market": null, "router": "needsMapping" },
     { "venue": "hyperliquid", "symbol": "BYBIT:TSLAUSDT.P", "market": null, "router": "needsMapping" },
@@ -43,6 +46,7 @@
   "stored": [
     { "venue": "hyperliquid", "symbol": "XYZ|TSLA-PERP", "exact": true, "router": "stored" },
     { "venue": "hyperliquid", "symbol": "FLX|TSLA-PERP", "exact": true, "router": "stored" },
+    { "venue": "hyperliquid", "symbol": "NASDAQ|TSLA-PERP", "exact": true, "router": "stored" },
     { "venue": "hyperliquid", "symbol": "BTC-PERP", "exact": true, "router": "stored" },
     { "venue": "hyperliquid", "symbol": "HIP3XYZ:TSLAUSDC.P", "exact": false, "router": "refused" },
     { "venue": "hyperliquid", "symbol": "xyz:TSLA", "exact": false, "router": "refused" },

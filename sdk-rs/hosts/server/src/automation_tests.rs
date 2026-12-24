@@ -86,6 +86,8 @@ struct Book {
     tickers: Vec<Ticker>,
     positions: Vec<Position>,
     balance: Balance,
+    /// Whether the venue holds a reduce-only order to reducing.
+    enforced: bool,
 }
 
 impl Book {
@@ -106,6 +108,7 @@ impl Book {
                 free: 1_000.,
                 ..Balance::default()
             },
+            enforced: true,
         }
     }
 
@@ -118,7 +121,16 @@ impl Book {
             balance: Some(&self.balance),
             markets_loaded: true,
             positions_loaded: true,
+            reduce_only_enforced: if self.enforced { &|_| true } else { &|_| false },
         }
+    }
+}
+
+/// A cap no test order reaches: an opening needs one.
+fn roomy() -> Limits {
+    Limits {
+        max_order_usd: Some(1e9),
+        symbols: None,
     }
 }
 
@@ -322,7 +334,14 @@ fn the_routers_symbol_rows_name_the_same_markets_here() {
         fixture["written"].as_array().unwrap(),
         fixture["stored"].as_array().unwrap(),
     );
-    assert!(written.len() >= 19 && stored.len() >= 21);
+    assert!(written.len() >= 22 && stored.len() >= 22);
+    let builders: Vec<&str> = fixture["hyperliquidBuilders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|dex| dex.as_str().unwrap())
+        .collect();
+    assert_eq!(builders, crate::symbols::HYPERLIQUID_BUILDERS);
     for row in written {
         assert_eq!(named(row).as_deref(), row["market"].as_str(), "{row}");
     }
@@ -422,32 +441,17 @@ fn enforced_risk_interim_refuses_automated_openings_with_a_named_reason() {
 #[test]
 fn a_usd_size_converts_like_the_cli_including_base_to_native_contracts() {
     let mut book = Book::new();
-    let linear = plan(
-        &buy_usd("BTCUSDT", 100.),
-        &Limits::default(),
-        &book.view("bybit"),
-    )
-    .unwrap();
+    let linear = plan(&buy_usd("BTCUSDT", 100.), &roomy(), &book.view("bybit")).unwrap();
     assert_eq!(orders(&linear)[0]["amount"], 0.002);
     assert!(linear.opening);
 
     // OKX-shaped linear contract: 0.01 BTC each, so $100 at 50,000 is 0.2 contracts.
     book.markets[0].contract_size = Some(0.01);
-    let okx = plan(
-        &buy_usd("BTCUSDT", 100.),
-        &Limits::default(),
-        &book.view("okx"),
-    )
-    .unwrap();
+    let okx = plan(&buy_usd("BTCUSDT", 100.), &roomy(), &book.view("okx")).unwrap();
     assert_eq!(orders(&okx)[0]["amount"], 0.2);
 
     // Inverse: $1 contracts, the notional divided by contract size, no price.
-    let inverse = plan(
-        &buy_usd("BTCUSD", 100.),
-        &Limits::default(),
-        &book.view("bybit"),
-    )
-    .unwrap();
+    let inverse = plan(&buy_usd("BTCUSD", 100.), &roomy(), &book.view("bybit")).unwrap();
     assert_eq!(orders(&inverse)[0]["amount"], 100.);
 }
 
@@ -458,19 +462,19 @@ fn percent_sizes_follow_the_cli_scopes() {
     let balance = action(json!({"kind":"order","side":"buy","symbol":"BTCUSDT",
         "size":{"kind":"percent","percent":10,"scope":"balance","defaultScope":"balance"},
         "entry":{"kind":"market"},"reduceOnly":false,"postOnly":false}));
-    let sized = plan(&balance, &Limits::default(), &book.view("bybit")).unwrap();
+    let sized = plan(&balance, &roomy(), &book.view("bybit")).unwrap();
     assert_eq!(orders(&sized)[0]["amount"], 0.002);
 
     // With a 5x position open the balance notional uses its leverage.
     book.positions = vec![position("BTCUSDT", PositionSide::Short, 0.5, 50_000.)];
-    let levered = plan(&balance, &Limits::default(), &book.view("bybit")).unwrap();
+    let levered = plan(&balance, &roomy(), &book.view("bybit")).unwrap();
     assert_eq!(orders(&levered)[0]["amount"], 0.01);
 
     // A reduce-only buy sizes a bare % off the short it reduces and floors to the step.
     let reduce = action(json!({"kind":"order","side":"buy","symbol":"BTCUSDT",
         "size":{"kind":"percent","percent":33,"scope":"position","defaultScope":"position"},
         "entry":{"kind":"market"},"reduceOnly":true,"postOnly":false}));
-    let reduced = plan(&reduce, &Limits::default(), &book.view("bybit")).unwrap();
+    let reduced = plan(&reduce, &roomy(), &book.view("bybit")).unwrap();
     assert_eq!(orders(&reduced)[0]["amount"], 0.165);
     assert_eq!(orders(&reduced)[0]["reduceOnly"], true);
     assert!(!reduced.opening);
@@ -479,7 +483,7 @@ fn percent_sizes_follow_the_cli_scopes() {
         "size":{"kind":"percent","percent":50,"scope":"position","defaultScope":"position"},
         "entry":{"kind":"market"},"reduceOnly":true,"postOnly":false}));
     assert_eq!(
-        plan(&no_leg, &Limits::default(), &book.view("bybit"))
+        plan(&no_leg, &roomy(), &book.view("bybit"))
             .unwrap_err()
             .reason,
         Reason::NoPosition
@@ -491,7 +495,7 @@ fn the_resident_resolves_the_symbol_and_records_input_and_market() {
     let book = Book::new();
     let planned = plan(
         &buy_usd("BYBIT:BTCUSDT.P", 100.),
-        &Limits::default(),
+        &roomy(),
         &book.view("bybit"),
     )
     .unwrap();
@@ -503,12 +507,7 @@ fn the_resident_resolves_the_symbol_and_records_input_and_market() {
         json!({"symbol":"BTCUSDT","step":"tradingView"})
     );
 
-    let refused = plan(
-        &buy_usd("DOGEUSDT", 100.),
-        &Limits::default(),
-        &book.view("bybit"),
-    )
-    .unwrap_err();
+    let refused = plan(&buy_usd("DOGEUSDT", 100.), &roomy(), &book.view("bybit")).unwrap_err();
     assert_eq!(refused.reason, Reason::NoMarket);
     assert_eq!(refused.symbol_input.as_deref(), Some("DOGEUSDT"));
     assert_eq!(refused.market, None);
@@ -532,7 +531,7 @@ fn a_symbol_opens_only_the_market_it_names() {
         let chase = action(json!({"kind":"chase","side":"buy","symbol":symbol,
             "size":{"kind":"usd","usd":100},"reduceOnly":false,"maxAttempts":3}));
         for action in [buy_usd(symbol, 100.), close, chase] {
-            let refused = plan(&action, &Limits::default(), &book.view("bybit")).unwrap_err();
+            let refused = plan(&action, &roomy(), &book.view("bybit")).unwrap_err();
             assert_eq!(refused.reason, Reason::NoMarket, "{symbol}");
             assert_eq!(refused.market, None);
         }
@@ -550,7 +549,7 @@ fn the_allowlist_holds_resolved_markets_and_is_checked_before_the_size() {
     assert_eq!(refused.reason, Reason::SymbolNotAllowed);
     assert_eq!(refused.market.unwrap().symbol, "BTCUSDT");
     let allowed = Limits {
-        max_order_usd: None,
+        max_order_usd: Some(1_000.),
         symbols: Some(vec!["BTCUSDT".into()]),
     };
     assert!(plan(&buy_usd("BTCUSDT.P", 100.), &allowed, &book.view("bybit")).is_ok());
@@ -642,7 +641,7 @@ fn a_limit_with_a_relative_stop_is_a_venue_valid_place_order() {
         "entry":{"kind":"limit","price":{"kind":"absolute","price":48210.5}},
         "reduceOnly":false,"postOnly":true,
         "stopLoss":{"kind":"relative","anchor":"last","offset":{"kind":"percent","percent":-1}}}));
-    let planned = plan(&limit, &Limits::default(), &book.view("bybit")).unwrap();
+    let planned = plan(&limit, &roomy(), &book.view("bybit")).unwrap();
     let order = &orders(&planned)[0];
     assert_eq!(order["type"], "limit");
     assert_eq!(order["price"], 48210.5);
@@ -661,7 +660,7 @@ fn best_entry_rests_at_the_sides_best_price() {
         json!({"kind":"order","side":"sell","symbol":"ETHUSDT","size":{"kind":"usd","usd":100},
         "entry":{"kind":"best"},"reduceOnly":false,"postOnly":false}),
     );
-    let planned = plan(&best, &Limits::default(), &book.view("bybit")).unwrap();
+    let planned = plan(&best, &roomy(), &book.view("bybit")).unwrap();
     assert_eq!(orders(&planned)[0]["price"], 2500.5);
 }
 
@@ -669,7 +668,7 @@ fn best_entry_rests_at_the_sides_best_price() {
 fn close_longs_is_one_action_expanded_per_position_and_flat_is_a_no_op() {
     let mut book = Book::new();
     let longs = action(json!({"kind":"close","target":{"kind":"longs"}}));
-    let flat = plan(&longs, &Limits::default(), &book.view("bybit")).unwrap();
+    let flat = plan(&longs, &roomy(), &book.view("bybit")).unwrap();
     assert_eq!(flat.work, Work::Nothing);
     assert!(!flat.opening);
     assert_eq!(flat.symbol_input, None);
@@ -679,7 +678,7 @@ fn close_longs_is_one_action_expanded_per_position_and_flat_is_a_no_op() {
         position("ETHUSDT", PositionSide::Long, 0.4, 2_500.),
         position("BTCUSDT", PositionSide::Short, 0.02, 50_000.),
     ];
-    let planned = plan(&longs, &Limits::default(), &book.view("bybit")).unwrap();
+    let planned = plan(&longs, &roomy(), &book.view("bybit")).unwrap();
     let sent = orders(&planned);
     assert_eq!(sent.len(), 2);
     assert!(
@@ -692,7 +691,7 @@ fn close_longs_is_one_action_expanded_per_position_and_flat_is_a_no_op() {
     // open there is nothing to close.
     let closed = |target: &str, symbols: &[&str]| {
         let limits = Limits {
-            max_order_usd: None,
+            max_order_usd: roomy().max_order_usd,
             symbols: Some(symbols.iter().map(|&symbol| symbol.into()).collect()),
         };
         let close = action(json!({"kind":"close","target":{"kind":target}}));
@@ -732,7 +731,7 @@ fn a_sized_symbol_close_needs_a_side_when_both_legs_are_open() {
         "size":{"kind":"percent","percent":50,"scope":"position","defaultScope":"position"}}),
     );
     assert_eq!(
-        plan(&half, &Limits::default(), &book.view("bybit"))
+        plan(&half, &roomy(), &book.view("bybit"))
             .unwrap_err()
             .reason,
         Reason::AmbiguousClose
@@ -741,7 +740,7 @@ fn a_sized_symbol_close_needs_a_side_when_both_legs_are_open() {
         json!({"kind":"close","target":{"kind":"symbol","symbol":"BTCUSDT","side":"short"},
         "size":{"kind":"percent","percent":50,"scope":"position","defaultScope":"position"}}),
     );
-    let planned = plan(&short_half, &Limits::default(), &book.view("bybit")).unwrap();
+    let planned = plan(&short_half, &roomy(), &book.view("bybit")).unwrap();
     assert_eq!(
         orders(&planned)[0],
         json!({"symbol":"BTCUSDT","type":"market","side":"buy",
@@ -752,7 +751,7 @@ fn a_sized_symbol_close_needs_a_side_when_both_legs_are_open() {
         json!({"kind":"close","target":{"kind":"symbol","symbol":"BTCUSDT","side":"long"},
         "size":{"kind":"usd","usd":100000}}),
     );
-    let capped = plan(&all_usd, &Limits::default(), &book.view("bybit")).unwrap();
+    let capped = plan(&all_usd, &roomy(), &book.view("bybit")).unwrap();
     assert_eq!(orders(&capped)[0]["amount"], 0.01);
 }
 
@@ -762,7 +761,7 @@ fn a_store_still_loading_refuses_before_resolving() {
     let mut view = book.view("bybit");
     view.markets_loaded = false;
     assert_eq!(
-        plan(&buy_usd("BTCUSDT", 100.), &Limits::default(), &view)
+        plan(&buy_usd("BTCUSDT", 100.), &roomy(), &view)
             .unwrap_err()
             .reason,
         Reason::NotLoaded
@@ -771,7 +770,7 @@ fn a_store_still_loading_refuses_before_resolving() {
     view.positions_loaded = false;
     let longs = action(json!({"kind":"close","target":{"kind":"longs"}}));
     assert_eq!(
-        plan(&longs, &Limits::default(), &view).unwrap_err().reason,
+        plan(&longs, &roomy(), &view).unwrap_err().reason,
         Reason::NotLoaded
     );
 }
@@ -781,7 +780,7 @@ fn a_chase_start_is_sized_at_its_best_price_and_capped() {
     let book = Book::new();
     let chase = action(json!({"kind":"chase","side":"buy","symbol":"ETHUSDT",
         "size":{"kind":"usd","usd":100},"reduceOnly":false,"maxAttempts":20}));
-    let planned = plan(&chase, &Limits::default(), &book.view("bybit")).unwrap();
+    let planned = plan(&chase, &roomy(), &book.view("bybit")).unwrap();
     let Work::Chase(options) = &planned.work else {
         panic!("expected a chase")
     };
@@ -885,7 +884,7 @@ fn every_classified_teal_566_example_is_an_action_the_resident_runs() {
             let parsed: Action = serde_json::from_value(value.clone())
                 .unwrap_or_else(|e| panic!("{}: {e}", example["command"]));
             assert!(fingerprint(&intent(0), "bybit", value).is_ok());
-            let planned = plan(&parsed, &Limits::default(), &book.view("bybit"));
+            let planned = plan(&parsed, &roomy(), &book.view("bybit"));
             // Another exchange's ticker needs the user's own mapping in the router first.
             if value["symbol"]
                 .as_str()
@@ -1068,4 +1067,176 @@ async fn an_opening_without_a_stop_reads_a_chase_refuses_and_a_close_asks_nothin
         assert_eq!(none.await, Ok(None));
     }
     assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+fn sell(symbol: &str, usd: f64, reduce_only: bool) -> Action {
+    action(
+        json!({"kind":"order","side":"sell","symbol":symbol,"size":{"kind":"usd","usd":usd},
+        "entry":{"kind":"market"},"reduceOnly":reduce_only,"postOnly":false}),
+    )
+}
+
+fn chase(side: &str, reduce_only: bool) -> Action {
+    action(json!({"kind":"chase","side":side,"symbol":"BTCUSDT",
+        "size":{"kind":"usd","usd":100},"reduceOnly":reduce_only,"maxAttempts":5}))
+}
+
+#[test]
+fn an_order_or_chase_opens_unless_its_venue_enforces_reduce_only() {
+    for (enforced, reduce_only, opening) in [
+        (true, true, false),
+        (false, true, true),
+        (true, false, true),
+        (false, false, true),
+    ] {
+        let book = Book {
+            enforced,
+            ..Book::new()
+        };
+        for action in [
+            sell("BTCUSDT", 100., reduce_only),
+            chase("sell", reduce_only),
+        ] {
+            let planned = plan(&action, &roomy(), &book.view("bybit")).unwrap();
+            assert_eq!(
+                planned.opening, opening,
+                "{enforced} {reduce_only} {action:?}"
+            );
+        }
+    }
+    // A close is sized from the position the box just read.
+    let mut book = Book {
+        enforced: false,
+        ..Book::new()
+    };
+    book.positions = vec![position("BTCUSDT", PositionSide::Long, 0.01, 50_000.)];
+    let close = action(json!({"kind":"close","target":{"kind":"all"}}));
+    let planned = plan(&close, &roomy(), &book.view("bybit")).unwrap();
+    assert!(!planned.opening && planned.work != Work::Nothing);
+}
+
+#[test]
+fn spot_is_judged_as_a_hand_placed_order_and_held_coins_can_be_sold() {
+    let mut book = Book {
+        enforced: false,
+        ..Book::new()
+    };
+    for market in &mut book.markets {
+        market.is_spot = Some(true);
+    }
+    let view = book.view("bybitspot");
+    // Enforced risk covers no spot order, hand-placed or automated.
+    for action in [sell("BTCUSDT", 100., false), buy_usd("BTCUSDT", 100.)] {
+        assert!(!plan(&action, &roomy(), &view).unwrap().opening);
+    }
+    // Selling coins opens nothing, so it needs no cap; a buy does.
+    assert!(plan(&sell("BTCUSDT", 100., false), &Limits::default(), &view).is_ok());
+    let uncapped = plan(&buy_usd("BTCUSDT", 100.), &Limits::default(), &view);
+    assert_eq!(uncapped.unwrap_err().reason, Reason::OverSizeCap);
+}
+
+#[test]
+fn an_opening_without_a_cap_is_refused_and_a_reduction_is_not() {
+    let mut book = Book::new();
+    book.positions = vec![position("BTCUSDT", PositionSide::Long, 0.01, 50_000.)];
+    let none = Limits::default();
+    for action in [buy_usd("BTCUSDT", 100.), chase("buy", false)] {
+        let refused = plan(&action, &none, &book.view("bybit")).unwrap_err();
+        assert_eq!(refused.reason, Reason::OverSizeCap);
+    }
+    let close = action(json!({"kind":"close","target":{"kind":"longs"}}));
+    for action in [sell("BTCUSDT", 100., true), chase("sell", true), close] {
+        assert!(plan(&action, &none, &book.view("bybit")).is_ok());
+    }
+}
+
+#[test]
+fn a_sell_is_capped_at_the_higher_of_its_limit_and_the_bid() {
+    let limit = |side: &str, price: f64| {
+        action(json!({"kind":"order","side":side,"symbol":"BTCUSDT",
+            "size":{"kind":"usd","usd":100},"entry":{"kind":"limit","price":{"kind":"absolute","price":price}},
+            "reduceOnly":false,"postOnly":false}))
+    };
+    let cap = Limits {
+        max_order_usd: Some(150.),
+        symbols: None,
+    };
+    let reason = |action: &Action, book: &Book| {
+        plan(action, &cap, &book.view("bybit"))
+            .err()
+            .map(|refusal| refusal.reason)
+    };
+    let mut book = Book::new();
+    // 100 USD at 25,000 is 0.004 BTC, worth about 200 at the bid.
+    assert_eq!(
+        reason(&limit("sell", 25_000.), &book),
+        Some(Reason::OverSizeCap)
+    );
+    assert_eq!(reason(&limit("buy", 25_000.), &book), None);
+    assert_eq!(reason(&limit("sell", 100_000.), &book), None);
+    // Without a bid the last price counts; without either nothing is sent.
+    book.tickers[0].bid = 0.;
+    assert_eq!(
+        reason(&limit("sell", 25_000.), &book),
+        Some(Reason::OverSizeCap)
+    );
+    book.tickers[0].last = 0.;
+    assert_eq!(
+        reason(&limit("sell", 25_000.), &book),
+        Some(Reason::SizeUnavailable)
+    );
+    book.tickers.clear();
+    assert_eq!(
+        reason(&limit("sell", 100_000.), &book),
+        Some(Reason::SizeUnavailable)
+    );
+
+    // A close of a long is a sell too.
+    let mut book = Book::new();
+    book.positions = vec![position("BTCUSDT", PositionSide::Long, 0.0029, 50_000.)];
+    let close = action(json!({"kind":"close","target":{"kind":"all"}}));
+    assert_eq!(reason(&close, &book), None);
+    book.tickers[0].bid = 60_000.;
+    assert_eq!(reason(&close, &book), Some(Reason::OverSizeCap));
+}
+
+#[test]
+fn an_action_with_a_field_this_box_does_not_know_is_an_invalid_envelope() {
+    let limit = json!({"kind":"order","side":"buy","symbol":"BTCUSDT",
+        "size":{"kind":"percent","percent":10,"scope":"balance","defaultScope":"balance"},
+        "entry":{"kind":"limit","price":{"kind":"relative","anchor":"last","offset":{"kind":"percent","percent":-1}}},
+        "reduceOnly":false,"postOnly":false,"stopLoss":{"kind":"absolute","price":40_000}});
+    let close = json!({"kind":"close","target":{"kind":"symbol","symbol":"BTCUSDT"},"size":{"kind":"usd","usd":5}});
+    let chase = json!({"kind":"chase","side":"buy","symbol":"BTCUSDT","size":{"kind":"usd","usd":5},
+        "reduceOnly":false,"maxAttempts":5});
+    let all = json!({"kind":"close","target":{"kind":"all"}});
+    let check = |action: Value| verify(&signed(&dispatch_json(action)), &key(), NOW).err();
+    for (action, places) in [
+        (
+            limit,
+            vec![
+                "",
+                "/size",
+                "/entry",
+                "/entry/price",
+                "/entry/price/offset",
+                "/stopLoss",
+            ],
+        ),
+        (market_buy(), vec!["", "/size", "/entry"]),
+        (close, vec!["", "/target", "/size"]),
+        (all, vec!["", "/target"]),
+        (chase, vec!["", "/size"]),
+    ] {
+        assert_eq!(check(action.clone()), None, "{action}");
+        for place in places {
+            let mut extra = action.clone();
+            extra.pointer_mut(place).unwrap()["later"] = json!(1);
+            assert_eq!(
+                check(extra),
+                Some(Reason::InvalidEnvelope),
+                "{action} {place}"
+            );
+        }
+    }
 }

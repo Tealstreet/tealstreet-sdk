@@ -245,3 +245,97 @@ async fn an_idle_account_leaves_nothing_behind() {
     ));
     assert!(lanes.lock().is_empty());
 }
+
+/// One finished dispatch, minted at `now`, whose answer is its own number.
+async fn finished(lanes: &Arc<Lanes>, owner: &str, n: u32) -> Dispatch {
+    let dispatch = dispatch(owner, "a", n, 9_000);
+    let (answer, _) = mine(lanes, &dispatch).turn().await;
+    answer.answered((200, json!(n)));
+    dispatch
+}
+
+/// Lanes whose rate refuses nothing.
+fn unlimited() -> Arc<Lanes> {
+    Arc::new(Lanes {
+        rate: crate::access::Limiter::keyed(1e9, 1e9),
+        ..Lanes::default()
+    })
+}
+
+#[test]
+fn an_account_remembers_everything_its_rate_admits_while_answers_are_kept() {
+    let kept_s = (ANSWER_KEPT_MS + crate::automation::ENVELOPE_TTL_MS) as f64 / 1000.;
+    assert!(SEEN_MAX as f64 > RATE.0 + RATE.1 * kept_s);
+    // The router: 300 triggers a minute, 16 actions each.
+    assert!(RATE.1 * 60. >= 300. * 16.);
+}
+
+#[tokio::test]
+async fn a_full_memory_forgets_its_oldest_finished_call_and_never_a_running_one() {
+    let lanes = unlimited();
+    let running = dispatch("A", "a", 0, 9_000);
+    let (answer, turn) = mine(&lanes, &running).turn().await;
+    let key = (running.owner.clone(), running.account_digest.clone());
+    let now = now_ms();
+    for n in 1..SEEN_MAX as u32 {
+        let seen = Seen {
+            fingerprint: format!("fingerprint-{n}"),
+            answer: watch::channel(Some((200, json!(n)))).1,
+            deadline_ms: now + 9_000,
+            ended_ms: Some(now + u64::from(n)),
+        };
+        let intent = dispatch("A", "a", n, 9_000).intent_id;
+        lanes
+            .lock()
+            .get_mut(&key)
+            .unwrap()
+            .seen
+            .insert(intent, seen);
+    }
+    assert_eq!(lanes.lock()[&key].seen.len(), SEEN_MAX);
+
+    let next = dispatch("A", "a", 9_999_999, 9_000);
+    let waiting = mine(&lanes, &next);
+    let numbered = |n: usize| {
+        let suffix = format!("{n:012x}");
+        lanes.lock()[&key]
+            .seen
+            .keys()
+            .any(|intent| intent.ends_with(&suffix))
+    };
+    assert_eq!(lanes.lock()[&key].seen.len(), SEEN_MAX);
+    assert!(!numbered(1) && numbered(2) && numbered(SEEN_MAX - 1));
+    // The running one is older than all of them and still answers its repeat.
+    let again = repeat(&lanes, &running, now_ms());
+    answer.answered((200, json!("placed")));
+    assert_eq!(again.answer().await, Some((200, json!("placed"))));
+    drop(turn);
+    assert!(waiting.turn().await.1.is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_owner_past_its_rate_is_refused_busy_and_its_repeat_hears_the_same() {
+    let lanes = Arc::new(Lanes::default());
+    // A bar close: the whole burst at once, over several accounts' turns.
+    for n in 0..RATE.0 as u32 {
+        let dispatch = finished(&lanes, "A", n).await;
+        let answer = repeat(&lanes, &dispatch, now_ms()).answer().await;
+        assert_eq!(answer, Some((200, json!(n))), "repeats cost nothing");
+    }
+    let over = dispatch("A", "a", 1_000, 9_000);
+    let (answer, refused) = mine(&lanes, &over).turn().await;
+    assert_eq!(refused.err(), Some(Reason::Busy));
+    answer.answered((200, json!("busy")));
+    // Another owner has its own.
+    finished(&lanes, "B", 0).await;
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let again = repeat(&lanes, &over, now_ms()).answer().await;
+    assert_eq!(again, Some((200, json!("busy"))));
+    for n in 0..RATE.1 as u32 {
+        let (_, turn) = mine(&lanes, &dispatch("A", "a", 2_000 + n, 9_000))
+            .turn()
+            .await;
+        assert!(turn.is_ok(), "{n}");
+    }
+}

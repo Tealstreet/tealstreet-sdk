@@ -34,3 +34,5 @@ three together.
 market the text names, or none. It never crosses quote, product or exchange and never picks among
 several. The box's automation route reads it through `named_account_market`; do not relax it to match
 `resolve_market`, which serves people who see the result.
+A written builder `PREFIX:` may name only `HYPERLIQUID_BUILDERS`, the router's list; add one there,
+in the router and in the shared `automation-symbols.json` together.

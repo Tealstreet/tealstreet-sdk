@@ -30,7 +30,7 @@ fn body_on(venue: &str, owner: &str, digest: &str, action: Value, intent_age_ms:
         "v": 1, "owner": owner, "accountDigest": digest, "venue": venue, "triggerId": "trg_1",
         "automationId": "auto_1", "source": "webhook", "intentId": intent,
         "fingerprint": crate::automation::fingerprint(&intent, venue, &action).unwrap(),
-        "limits": {}, "riskRevision": 1,
+        "limits": {"maxOrderUsd": 1_000_000}, "riskRevision": 1,
         "expiresAtMs": crate::accounts::now_ms() + 5_000, "action": action,
     }))
     .unwrap();
@@ -305,12 +305,13 @@ async fn a_chase_gives_the_turn_back_once_it_has_started() {
             };
             let account = delegated_account_with_algos(&registry, "A", "bybit", tape.clone(), true);
             let (_session, _sent) = joined(registry.clone(), "A", account.clone()).await;
-            let chase = json!({"kind":"chase","side":"sell","symbol":"BTCUSDT.P",
-                "size":{"kind":"percent","percent":100,"scope":"position","defaultScope":"position"},"reduceOnly":true,"maxAttempts":5});
-            let digest = account.notify_scope().account_digest;
-            let (_, started) = dispatch(&registry, "A", &digest, chase).await;
-            assert_eq!(started["outcome"], "started", "{started}");
-            assert_eq!(account.running.jobs().0.len(), 1, "the chase is still running");
+            let started = handed_over(&registry, &account, |_| {}).await;
+            assert!(matches!(started, crate::automation::RunResult::Started(_)));
+            assert_eq!(
+                account.running.jobs().0.len(),
+                1,
+                "the chase is still running"
+            );
             let next = sent(&registry, &close_nothing("A", &account));
             let next = tokio::time::timeout(Duration::from_secs(2), next).await;
             assert_eq!(next.unwrap().unwrap().1["error"]["reason"], "noMarket");
@@ -342,6 +343,121 @@ async fn a_disposed_account_ends_its_call_unknown_and_frees_the_next() {
             let (_, next) = next.unwrap().unwrap();
             assert_eq!(next["error"]["outcome"], "notSent", "{next}");
             assert_eq!(tape.writes.lock().unwrap().len(), 1);
+        })
+        .await;
+}
+
+/// A reduce-only chase handed to the algo host with its account's turn, after `change`.
+#[cfg(feature = "delegated-order-frames")]
+async fn handed_over(
+    registry: &Arc<Registry>,
+    account: &Arc<Account>,
+    change: impl FnOnce(&mut crate::automation::Run),
+) -> crate::automation::RunResult {
+    use crate::automation_lanes::Entry;
+    let now = crate::accounts::now_ms();
+    let body = close_nothing("A", account);
+    let (dispatch, _) = crate::automation::verify(&body, &key(), now).unwrap();
+    let Entry::Mine(ticket) = registry.automation_lanes.enter(&dispatch, now) else {
+        panic!("a first copy");
+    };
+    let (_answering, turn) = ticket.turn().await;
+    let deadline_ms = now + 5_000;
+    let (may_start, authority) = account.automation_gates(deadline_ms);
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    let mut run = crate::automation::Run {
+        work: crate::automation::Work::Chase(json!({"symbol":"BTCUSDT","size":0.001,
+            "side":"sell","maxAttempts":5,"reduceOnly":true,"origin":"automation"})),
+        intent_id: dispatch.intent_id.clone(),
+        deadline_ms,
+        may_start,
+        authority,
+        audit: serde_json::Map::new(),
+        owner: account.twap_owner.snapshot(),
+        turn: turn.unwrap(),
+        reply,
+    };
+    change(&mut run);
+    let algos = account.algos.as_ref().unwrap();
+    assert!(
+        algos
+            .send(crate::algos::AlgoInput::Automation(Box::new(run)))
+            .is_ok()
+    );
+    tokio::time::timeout(Duration::from_secs(5), answer)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[cfg(feature = "delegated-order-frames")]
+#[tokio::test]
+async fn a_chase_starts_only_while_its_account_and_owner_are_unchanged() {
+    use crate::automation::{Reason, RunResult};
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let account =
+                delegated_account_with_algos(&registry, "A", "bybit", Tape::default(), true);
+            let (_session, _sent) = joined(registry.clone(), "A", account.clone()).await;
+            let stopped =
+                handed_over(&registry, &account, |run| run.may_start = Arc::new(|| false)).await;
+            assert!(matches!(stopped, RunResult::Refused(Reason::NoSession)));
+            let owner = handed_over(&registry, &account, |run| run.owner.generation += 1).await;
+            assert!(matches!(owner, RunResult::Refused(Reason::NoSession)));
+            // Its own settings never reach the receipt as parser text.
+            let malformed = handed_over(&registry, &account, |run| {
+                run.work = crate::automation::Work::Chase(json!({"size": "x"}));
+            })
+            .await;
+            assert!(
+                matches!(malformed, RunResult::AlgoRefused(message) if message == "The chase wasn't started")
+            );
+            assert!(account.running.jobs().0.is_empty());
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[cfg(feature = "delegated-order-frames")]
+#[tokio::test]
+async fn a_users_drain_refuses_an_automated_order_not_sent() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let tape = Tape::default();
+            let account = delegated_account_with_algos(&registry, "A", "bybit", tape.clone(), true);
+            account.running.attach(registry.user_drains.get("A"));
+            let (_session, _sent) = joined(registry.clone(), "A", account.clone()).await;
+            registry.start_user_drain("A", crate::user_drain::DEFAULT_CAP_MS);
+            let (_, refused) = sent(&registry, &close_btc("A", &account)).await.unwrap();
+            assert_eq!(refused["outcome"], "refused", "{refused}");
+            assert_eq!(refused["error"]["reason"], "draining");
+            assert_eq!(refused["error"]["outcome"], "notSent");
+            assert!(tape.writes.lock().unwrap().is_empty());
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[cfg(feature = "delegated-order-frames")]
+#[tokio::test]
+async fn a_reduce_only_order_runs_where_its_venue_enforces_it() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let tape = Tape::default();
+            let account = delegated_account_with_algos(&registry, "A", "bybit", tape.clone(), true);
+            let (_session, _sent) = joined(registry.clone(), "A", account.clone()).await;
+            assert!(account.handle.capabilities().enforces_reduce_only);
+            let digest = account.notify_scope().account_digest;
+            let mut order = buy();
+            order["side"] = "sell".into();
+            order["reduceOnly"] = true.into();
+            let (_, placed) = dispatch(&registry, "A", &digest, order).await;
+            assert_eq!(placed["outcome"], "placed", "{placed}");
+            assert_eq!(*tape.reduce_only.lock().unwrap(), [true]);
+            registry.dispose(&account, Disposal::PageDisposed);
         })
         .await;
 }
