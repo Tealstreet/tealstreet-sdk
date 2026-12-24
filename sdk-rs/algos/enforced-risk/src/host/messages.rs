@@ -131,7 +131,7 @@ pub const AUTO_STOP_LIMIT_CANCEL_DEFAULT: &str = "Cancel your stop-limit on {{sy
 /// Every message the crate can emit, as `(key, English default)`. The English is the web's
 /// `riskText` default; `en/trade.json` holds it only for keys the SDK wrote (the Auto SL distance
 /// copy, TEAL-737 and TEAL-844, and the TEAL-736 bounds). Other locales translate these keys.
-pub const RUNTIME_MESSAGES: [(&str, &str); 46] = [
+pub const RUNTIME_MESSAGES: [(&str, &str); 47] = [
     AUTO_STOP_DISTANCE_CAP,
     (NOT_SENT.0, NOT_SENT.1),
     (AUTO_MARKET.0, AUTO_MARKET.1),
@@ -175,6 +175,7 @@ pub const RUNTIME_MESSAGES: [(&str, &str); 46] = [
     (AUTO_LEFTOVER_STOP_MANUAL.0, AUTO_LEFTOVER_STOP_MANUAL.1),
     (AUTO_LEFTOVER_STOPS.0, AUTO_LEFTOVER_STOPS.1),
     (AUTO_LEFTOVER_STOPS_MANUAL.0, AUTO_LEFTOVER_STOPS_MANUAL.1),
+    (AUTO_UNNEEDED_STOP.0, AUTO_UNNEEDED_STOP.1),
     (AUTO_STOP_PAST.0, AUTO_STOP_PAST.1),
     (AUTO_TRADER_FULL_STOP_PAST.0, AUTO_TRADER_FULL_STOP_PAST.1),
     (AUTO_TIGHTEN_KEPT.0, AUTO_TIGHTEN_KEPT.1),
@@ -311,6 +312,10 @@ const AUTO_STOP_TOO_LARGE: Entry = (
 const AUTO_LEFTOVER_STOP: Entry = (
     "trade.enforced-risk-runtime-auto-leftover-stop",
     "{{symbol}} {{side}}: the position is closed, but its stop at {{price}} is still open{{reason}} and could open a new position. Auto stop loss keeps trying to cancel it.",
+);
+const AUTO_UNNEEDED_STOP: Entry = (
+    "trade.enforced-risk-runtime-auto-unneeded-stop",
+    "{{symbol}} {{side}}: the auto stop loss order at {{price}} is no longer needed but is still open{{reason}}. Auto stop loss keeps trying to cancel it.",
 );
 const AUTO_LEFTOVER_STOP_MANUAL: Entry = (
     "trade.enforced-risk-runtime-auto-leftover-stop-manual",
@@ -635,6 +640,25 @@ pub fn auto_leftover_stop(
     )
 }
 
+/// TS: riskMessages.autoUnneededStop.
+pub fn auto_unneeded_stop(
+    symbol: &str,
+    side: PositionSide,
+    price: f64,
+    reason: Param,
+) -> RuntimeMessage {
+    runtime(
+        AUTO_UNNEEDED_STOP.0,
+        AUTO_UNNEEDED_STOP.1,
+        [
+            ("symbol", text(symbol)),
+            ("side", risk_side(side).into()),
+            ("price", Param::Number(price)),
+            ("reason", reason),
+        ],
+    )
+}
+
 /// TS: riskMessages.autoLeftoverStopManual.
 pub fn auto_leftover_stop_manual(symbol: &str, side: PositionSide, price: f64) -> RuntimeMessage {
     runtime(
@@ -842,6 +866,7 @@ mod tests {
             auto_part_uncovered("S", side, 0.1, 0.3, reason()),
             auto_stop_too_large("S", side, reason()),
             auto_leftover_stop("S", side, 1.0, reason()),
+            auto_unneeded_stop("S", side, 1.0, reason()),
             auto_leftover_stop_manual("S", side, 1.0),
             auto_leftover_stops("S", side, 2, reason()),
             auto_leftover_stops_manual("S", side, 2),

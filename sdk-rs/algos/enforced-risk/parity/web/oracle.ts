@@ -629,6 +629,8 @@ const FAMILIES: Record<string, Family> = {
   // Coinbase's first stop beside one resting entry's
   'web.coinbaseEntryStop': { cases: 60, run: (rng) => maintainerCase(rng, ['coinbase'], COINBASE_ENTRY_KINDS) },
   'web.closedTrade': { cases: 400, run: (rng) => closedTradeCase(rng) },
+  // a replacement that shows late, in parts, too small, or goes again, beside a cancel often refused (TEAL-1087)
+  'web.lateReplacement': { cases: 400, run: (rng) => maintainerCase(rng, ['hyperliquid', 'bitrue'], LATE_KINDS) },
 };
 
 // --- the maintainer: seeded events on a clock ----------------------------------------------------------------
@@ -679,6 +681,21 @@ const ENTRY_KINDS = ['frame', 'entry', 'entryStatus', 'partFill', 'fill', 'cance
 const COINBASE_KINDS = ['frame', 'move', 'replace', 'entry', 'entryStatus', 'dropEntries', 'grow', 'resize', 'flat', 'reopen'];
 const COINBASE_ENTRY_KINDS = ['frame', 'entryStatus'];
 const BOOK_KINDS = [...KINDS, 'balance', 'balance', 'balance', 'send', 'send', 'incomplete', 'incomplete'];
+const LATE_KINDS = [
+  'frame',
+  'land',
+  'land',
+  'land',
+  'land',
+  'cancelled',
+  'cancelled',
+  'drop',
+  'move',
+  'grow',
+  'resize',
+  'flat',
+  'reopen',
+];
 const SLOT_KINDS = [
   'frame',
   'occupy',
@@ -842,7 +859,11 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
   const owned = rng.chance(0.4) ? { fresh: true } : rng.chance(0.5) ? undefined : { ids: {}, fresh: true };
   settle(mode, owned, T0);
   const sized = ['kraken', 'bitrue', 'hyperliquid', 'coinbase'].includes(venue);
-  const echo = rng.chance(0.7);
+  const late = kinds === LATE_KINDS;
+  const echo = !late && rng.chance(0.7);
+  /** The sends no list shows yet, each as the rows the venue's engine made of it, and the stops whose cancel it took. */
+  let unlisted: Order[][] = [];
+  let taken: string[] = [];
   const answers: Answer[] = [];
   world.engine = engine;
   world.book = book;
@@ -865,23 +886,53 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
     };
     setTimeout(withdrawRead, 1);
   };
+  /** Bybit refuses to move a part-filled entry's stop until the entry changes (TEAL-1086). */
+  const ofPartFilledEntry = (id: string) => {
+    const orders = engine.store.orders;
+    const entry = orders.find((o) => o.id === orders.find((stop) => stop.id === id)?.parentId);
+    return venue === 'bybit' && entry !== undefined && entry.filled > 0;
+  };
   world.answer = (kind: Send['kind']) => {
     if (oneSlot && filler && kind === 'place' && world.sends[world.sends.length - 1].amount === 0) {
       const refused = { error: 'the slot is taken', outcome: 'rejected', venueCode: '102114' };
       answers.push(refused);
       return refused;
     }
-    const roll = venue === 'coinbase' && kind === 'cancel' ? rng.next() / 6 : rng.next();
+    const roll = kind === 'cancel' && (venue === 'coinbase' || late) ? rng.next() / 6 : rng.next();
+    if (late && kind === 'place' && roll >= 0.08) {
+      const rows = engineRows();
+      if (rng.chance(0.85)) unlisted.push(rows);
+      const answer: Answer =
+        roll < 0.12
+          ? { error: 'place timed out', outcome: 'unknown' }
+          : { ids: rng.chance(0.7) ? rows.map((o) => (venue === 'hyperliquid' ? String(o.clientOrderId) : o.id)) : [] };
+      answers.push(answer);
+      return answer;
+    }
+    if (late && kind === 'cancel' && roll >= 0.08) taken.push(...world.sends[world.sends.length - 1].ids);
     if (proves && kind === 'cancel' && roll < 0.12) offerRead();
     const answer: Answer =
-      roll < 0.08
-        ? { error: `${kind} refused`, outcome: 'notSent' }
-        : roll < 0.12
-          ? { error: `${kind} timed out`, outcome: 'unknown' }
-          : { ids: kind === 'place' ? (rng.chance(0.7) ? [`p${++seq}`] : []) : [] };
+      kind === 'amend' && ofPartFilledEntry(world.sends[world.sends.length - 1].ids[0])
+        ? { error: 'you cannot modify StopLossX as this order in PartiallyFilled status', outcome: 'rejected' }
+        : roll < 0.08
+          ? { error: `${kind} refused`, outcome: 'notSent' }
+          : roll < 0.12
+            ? { error: `${kind} timed out`, outcome: 'unknown' }
+            : { ids: kind === 'place' ? (rng.chance(0.7) ? [`p${++seq}`] : []) : [] };
     answers.push(answer);
     if (echo && !('error' in answer)) echoed(kind, answer);
     return answer;
+  };
+  /** The last placement as the engine rests it: over the max lot Bitrue's makes several, rounded or short at times. */
+  const engineRows = (): Order[] => {
+    const { price = 0, amount = 0 } = world.sends[world.sends.length - 1];
+    const most = market.limits?.amount?.max ?? Infinity;
+    const lots = venue === 'bitrue' && amount > most ? Math.ceil(amount / most) : 1;
+    const each = Math.floor(amount / lots / lot + 1e-9) * lot;
+    const sizes = Array.from({ length: lots }, (_, i) => (i === 0 ? amount - each * (lots - 1) : each));
+    if (amount > 0 && rng.chance(0.15)) sizes[0] = Math.max(lot, sizes[0] - lot);
+    const tagged = rng.chance(venue === 'bitrue' ? 0.5 : 0.9);
+    return sizes.map((rests) => stopOrder(price, tagged || venue === 'hyperliquid', rests));
   };
   const echoed = (kind: Send['kind'], answer: Answer) => {
     const sent = world.sends[world.sends.length - 1];
@@ -957,6 +1008,26 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
           const target = any();
           const moved = at(target.price, rng.pick([-1.5, -0.5, -0.05, 0.05, 0.5, 1.5]));
           store.orders = store.orders.map((o) => (o === target ? ({ ...o, price: moved } as Order) : o));
+        }
+        break;
+      case 'land': {
+        if (unlisted.length === 0) break;
+        const rows = rng.pick(unlisted);
+        // the parts of one send may not all show at once
+        const now = rng.chance(0.8) ? rows : rows.slice(0, rng.int(1, rows.length));
+        unlisted = unlisted.map((left) => (left === rows ? left.filter((o) => !now.includes(o)) : left));
+        unlisted = unlisted.filter((left) => left.length > 0);
+        store.orders = [...store.orders, ...now];
+        break;
+      }
+      case 'cancelled':
+        store.orders = store.orders.filter((o) => !taken.includes(o.id));
+        taken = [];
+        break;
+      case 'drop':
+        if (stops.length > 0) {
+          const gone = any();
+          store.orders = store.orders.filter((o) => o !== gone);
         }
         break;
       case 'replace':
@@ -1171,14 +1242,14 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
         break;
     }
   };
-  const firstKind = oneSlot ? 'occupy' : kinds === KINDS || kinds === BOOK_KINDS || kinds === COINBASE_KINDS ? 'frame' : 'entry';
+  const firstKind = oneSlot ? 'occupy' : kinds === KINDS || kinds === BOOK_KINDS || kinds === COINBASE_KINDS || late ? 'frame' : 'entry';
   // a list that keeps dropping and showing the trader's order, which rests all along
   const flickers = oneSlot && rng.chance(0.5);
   const drawKind = () => {
     if (!flickers || rng.chance(0.1)) return rng.pick(kinds);
     return filler && engine.store.orders.includes(filler) ? 'hide' : 'show';
   };
-  const steps = oneSlot ? rng.int(10, 24) : rng.int(4, 10);
+  const steps = oneSlot || late ? rng.int(10, 24) : rng.int(4, 10);
   for (let i = 0; i < steps; i += 1) {
     // Coinbase starts closed at times: a leftover stop on a side never seen open is named, not cancelled
     const closed = i === 0 && kinds === COINBASE_KINDS && rng.chance(0.15);

@@ -129,6 +129,13 @@ fn begin(path: &str) -> (TestEngine, HttpRequest, f64, usize) {
                 now,
                 r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[]}}"#,
             );
+            let read = requests(&mut e).remove(0);
+            respond(
+                &mut e,
+                &read,
+                now,
+                r#"{"code":0,"data":{"symbol":"BTCUSDT","orderId":"one","qty":"3","tradeQty":"1","status":"CANCELED"}}"#,
+            );
             write = requests(&mut e).remove(0);
             assert_eq!(write.method, Method::Post);
             assert!(write.url.ends_with("place_order"));
