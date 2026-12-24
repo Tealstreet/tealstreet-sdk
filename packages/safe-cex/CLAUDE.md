@@ -1338,6 +1338,21 @@ record key, so old aggregates and new records for one close are different rows. 
 skipping replaced rows), the NX release, then this projection.** Nothing is deleted or replayed.
 Raw closing events stay available through `fetchClosedPositions`.
 
+Canonical Bybit also requires the lifecycle's native transaction cash-flow evidence
+and explicit closing-order fees before publishing financial context. Gross PnL
+excludes signed funding: `closedPnl + openFee + closeFee - funding` must agree
+with the independent native `tradeCashFlow` sum (bounded rounding tolerance of
+1e-8 per input term). Repeated flow/fee projections count each execution once.
+On missing or conflicting evidence or currency disagreement the position is not
+published: its closes keep their per-order records, whose PnL still contains any
+funding, and the window waits only while the close is under an hour old. A position
+valued from its own fills takes fees from them and skips the row check. An absent
+field never proves zero. A hedge leg with symbol funding in its lifetime is
+still published: native gross PnL, `funding: 0` and `fundingAttributed: false`,
+because the symbol ledger has no per-leg split. Only that leg skips the net check,
+since its closed PnL contains the funding we cannot attribute.
+The existing grade is not a claim of fresh live reconciliation.
+
 A successful partial Rust history read returns the available rows with a
 command-attributed `history.incomplete` notice. The JS host marks
 that command's array with non-enumerable `incomplete: true`, independently of

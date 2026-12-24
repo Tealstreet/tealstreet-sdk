@@ -2573,6 +2573,7 @@
     "24h-volume": "24h Volume",
     "market-last-price": "Last Price",
     "funding": "Funding",
+    "fundingNotIncluded": "Funding not included",
     "account-and-settings": "Account & settings",
     "check-for-updates": "Check for Updates",
     "login": "Log In",
