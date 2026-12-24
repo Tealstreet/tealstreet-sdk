@@ -7,6 +7,20 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-24 — #4548 raises the Phemex and WEEX ceilings
+
+#4568 left these two families under 1 KiB below their caps, and #4574 (TEAL-1066, a halted chase's landed order in a
+later nuke) then added 1367 B to Phemex and 1532 B to WEEX, so master itself fails the size check from `112be83ddf`.
+#4548 adds nothing: its [run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492558082) at `2cf3931077` merged with master `fa7c4217a3` measures the same bytes as
+[master's](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492528618) there, and as [master's](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851) at `dd09eaa6e2`. The size before is from
+[the run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492300656) at `75bc3b8b3d`, the commit before #4574.
+Each cap is rule 17 on the PR's size: plus the 10240 B reserve, rounded up to a KiB. The other caps are unchanged.
+
+| module | before #4574 B | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| phemex | 2437547 | [2438914](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492558082/job/159132454104) | 2438144 | 2449408 |
+| weex | 2308342 | [2309874](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492558082/job/159132454102) | 2309120 | 2320384 |
+
 ## 2026-12-24 — #4568 raises five family ceilings
 
 The swarm's combined result (TEAL-1082) first added about 7.4 KB to every family. Writing it with
