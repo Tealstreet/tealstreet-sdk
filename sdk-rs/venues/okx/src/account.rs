@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 
 pub const PRIVATE: usize = 1;
 const CONFIG_POLL_MS: f64 = 30_000.0;
-const ORDER_KINDS: [&str; 5] = ["", "oco", "conditional", "trigger", "move_order_stop"];
+pub(crate) const ORDER_KINDS: [&str; 5] = ["", "oco", "conditional", "trigger", "move_order_stop"];
 const SKIP_LOG_LIMIT: usize = 4_096;
 /// Store-id suffixes one native order row may expand into.
 const ORDER_SUFFIXES: [&str; 4] = ["", "_sl", "_tp", "_tsl"];
@@ -64,19 +64,19 @@ fn reserve_leverage(value: &str) -> f64 {
 /// What a list row that failed to decode still says about its identity.
 #[derive(serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
-struct RowIdentity {
+pub(crate) struct RowIdentity {
     #[serde(deserialize_with = "lenient")]
-    inst_id: String,
+    pub(crate) inst_id: String,
     #[serde(deserialize_with = "lenient")]
     inst_type: String,
     #[serde(deserialize_with = "lenient")]
-    ord_id: String,
+    pub(crate) ord_id: String,
     #[serde(deserialize_with = "lenient")]
-    algo_id: String,
+    pub(crate) algo_id: String,
     #[serde(deserialize_with = "lenient")]
-    state: String,
+    pub(crate) state: String,
     #[serde(deserialize_with = "lenient")]
-    ord_type: String,
+    pub(crate) ord_type: String,
 }
 
 /// A string field, or empty when it holds anything else; one bad field keeps the rest.
@@ -96,7 +96,7 @@ fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 
 /// `after` pages by the id its endpoint lists: a triggered order on orders-pending
 /// also carries its parent algoId, which is not a position in that list.
-fn page_cursor<'a>(kind: usize, ord_id: &'a str, algo_id: &'a str) -> &'a str {
+pub(crate) fn page_cursor<'a>(kind: usize, ord_id: &'a str, algo_id: &'a str) -> &'a str {
     if kind == 0 || algo_id.is_empty() {
         ord_id
     } else {
@@ -104,7 +104,7 @@ fn page_cursor<'a>(kind: usize, ord_id: &'a str, algo_id: &'a str) -> &'a str {
     }
 }
 
-fn terminal_state(state: &str) -> bool {
+pub(crate) fn terminal_state(state: &str) -> bool {
     matches!(
         state,
         "filled" | "canceled" | "mmp_canceled" | "order_failed" | "partially_failed" | "effective"
@@ -3049,7 +3049,7 @@ fn keep_client_order_id(store: &safe_cex_engine::Store, order: &mut Order) {
 /// on `algo-advance` and `orders-algo`): their rows are skipped, never unreadable, and no census
 /// lists them (`ORDER_KINDS`), so they leave the list current (TEAL-935 review B). An algo
 /// type not named here or in `valid_order` is still unreadable.
-fn unmodelled_algo(ord_type: &str) -> bool {
+pub(crate) fn unmodelled_algo(ord_type: &str) -> bool {
     matches!(ord_type, "iceberg" | "twap" | "chase")
 }
 

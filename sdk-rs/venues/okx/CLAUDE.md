@@ -13,7 +13,10 @@ decodes row by row, holds coverage and asks for a census, as it does for a worki
 through `orders.unreadable`; a readable row or a committed census without it sends `orders.readable`.
 Iceberg, TWAP and chase algo rows (`unmodelled_algo`) are out of scope: skipped, never
 unreadable, and no census lists them; any other unknown type still holds coverage.
-Symbol-wide cancels require a current list. An uncovered census retains acknowledged order IDs for cancellation.
+A symbol-wide cancel on a stale list first reads that symbol's pending orders and algos from OKX,
+then cancels what the read lists (known rows by store id, so legs and brackets follow; others by
+native id). A refused, unreadable or timed-out read cancels nothing and fails `NotSent`, saying the
+orders may still be open (TEAL-935 review B). An uncovered census retains acknowledged order IDs for cancellation.
 
 OKX amend and algo edit acks answer the command and move no row; each burst gets a census at
 250 ms and a confirming one at 2 s (TEAL-226). See

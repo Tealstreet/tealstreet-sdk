@@ -584,7 +584,14 @@ fn cancel_symbol_cannot_report_an_empty_stale_list_as_cleared() {
             symbol: "BTCUSDT".into(),
         }),
     );
-    assert!(prepared(&mut e, 6.).iter().any(|action| matches!(
+    let mut actions = prepared(&mut e, 6.);
+    assert!(
+        reads_before_cancelling(&actions),
+        "a stale list is read, never reported cleared"
+    );
+    let read = take_http(&mut actions);
+    reply(&mut e, &read, r#"{"code":"50001","msg":"busy","data":[]}"#, 6.5);
+    assert!(prepared(&mut e, 6.5).iter().any(|action| matches!(
         action, Action::Notice(Notice::CommandFailed { command: id, .. }) if *id == command
     )));
 
@@ -973,10 +980,8 @@ fn review_first_census_with_unreadable_regular_row_stays_stale_and_retries() {
         }),
     );
     assert!(
-        prepared(&mut e, 5.)
-            .iter()
-            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 90, .. }))),
-        "bulk cancel on an uncovered list must refuse"
+        reads_before_cancelling(&prepared(&mut e, 5.)),
+        "bulk cancel on an uncovered list reads OKX's list first"
     );
     assert_census_retries(&mut e, 4., &effects);
 }
@@ -1162,7 +1167,7 @@ fn review_streamed_stop_survives_an_uncovered_empty_census() {
     close_business(&mut e, business);
     refresh(&mut e, 5., "");
     assert!(e.store().loaded().orders_stale);
-    // REST read after the push may drop the row; the list must stay stale and bulk cancel refuse.
+    // REST read after the push may drop the row; the list stays stale and bulk cancel reads first.
     e.handle(
         6.,
         Event::Command(Command::CancelSymbolOrders {
@@ -1170,11 +1175,7 @@ fn review_streamed_stop_survives_an_uncovered_empty_census() {
             symbol: "BTCUSDT".into(),
         }),
     );
-    assert!(
-        prepared(&mut e, 6.)
-            .iter()
-            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 91, .. })))
-    );
+    assert!(reads_before_cancelling(&prepared(&mut e, 6.)));
     assert!(e.store().loaded().orders_stale);
 }
 
@@ -1214,4 +1215,221 @@ fn review_a_persistent_unreadable_stop_keeps_the_account_stale_indefinitely() {
     }
     assert!(censuses.len() >= 8, "the retry chain ended: {censuses:?}");
     assert!(e.store().loaded().orders_stale);
+}
+
+const STALE_LIST_ORDER: &str = r#"{"instId":"BTC-USDT-SWAP","ordId":"123","clOrdId":"","state":"live","side":"buy","ordType":"limit","px":"38000","sz":"4","accFillSz":"0"}"#;
+const UNSTORED_ORDER: &str = r#"{"instId":"BTC-USDT-SWAP","ordId":"124","clOrdId":"","state":"live","side":"sell","ordType":"limit","px":"42000","sz":"2","accFillSz":"0"}"#;
+const UNSTORED_STOP: &str = r#"{"instId":"BTC-USDT-SWAP","algoId":"77","ordType":"conditional","state":"live","side":"sell","sz":"1","slTriggerPx":"30000","slOrdPx":"-1"}"#;
+
+fn store_open_order(e: &mut Engine<Okx>) {
+    let order = serde_json::from_value(serde_json::json!({
+        "id": "123", "status": "open", "symbol": "BTCUSDT", "type": "limit",
+        "side": "buy", "price": 38000, "amount": 0.04, "remaining": 0.04,
+        "filled": 0, "reduceOnly": false, "lastUpdate": 4,
+    }))
+    .unwrap();
+    e.store_mut().upsert_order(order);
+}
+
+/// Answers a Cancel All's reads from `listed` and acknowledges every cancel it sends, recording
+/// each request as (path, body).
+fn answer_cancel_all(
+    e: &mut Engine<Okx>,
+    now: f64,
+    actions: Vec<Action>,
+    listed: impl Fn(&HttpRequest) -> Option<String>,
+) -> (Vec<(String, String)>, Vec<Action>) {
+    let mut sent = Vec::new();
+    let effects = census_with(e, now, actions, |_, http| {
+        let path = http.url.split("/api/v5").nth(1).unwrap_or(&http.url).to_owned();
+        let body = http.body.clone().unwrap_or_default();
+        sent.push((path.clone(), body.clone()));
+        if let Some(rows) = listed(http) {
+            return rows;
+        }
+        let requested: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap_or_default();
+        let acks: Vec<String> = requested
+            .iter()
+            .map(|r| {
+                format!(
+                    r#"{{"ordId":"{}","algoId":"{}","sCode":"0","sMsg":""}}"#,
+                    r["ordId"].as_str().unwrap_or(""),
+                    r["algoId"].as_str().unwrap_or("")
+                )
+            })
+            .collect();
+        if path.starts_with("/trade/order?") {
+            envelope(&STALE_LIST_ORDER.replace(r#""state":"live""#, r#""state":"canceled""#))
+        } else {
+            envelope(&acks.join(","))
+        }
+    });
+    (sent, effects)
+}
+
+fn pending_rows(http: &HttpRequest) -> Option<String> {
+    if http.url.contains("/trade/orders-pending?") {
+        Some(envelope(&format!("{STALE_LIST_ORDER},{UNSTORED_ORDER}")))
+    } else if http.url.contains("/trade/orders-algo-pending?") {
+        Some(if http.url.contains("ordType=conditional") {
+            envelope(UNSTORED_STOP)
+        } else {
+            envelope("")
+        })
+    } else {
+        None
+    }
+}
+
+/// TEAL-935 review B: Cancel All on a stale list reads the symbol's orders from OKX, then cancels
+/// every working order that read lists, known to the store or not.
+#[test]
+fn cancel_all_on_a_stale_list_cancels_what_okx_lists() {
+    let (mut e, business) = engine_with_business();
+    store_open_order(&mut e);
+    close_business(&mut e, business);
+    e.handle(
+        6.,
+        Event::Command(Command::CancelSymbolOrders {
+            command: 40,
+            symbol: "BTCUSDT".into(),
+        }),
+    );
+    let actions = prepared(&mut e, 6.);
+    let (sent, effects) = answer_cancel_all(&mut e, 6., actions, pending_rows);
+    let paths: Vec<&str> = sent.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(
+        paths[..6],
+        [
+            "/trade/orders-pending?instId=BTC-USDT-SWAP",
+            "/trade/orders-algo-pending?instId=BTC-USDT-SWAP&ordType=oco",
+            "/trade/orders-algo-pending?instId=BTC-USDT-SWAP&ordType=conditional",
+            "/trade/orders-algo-pending?instId=BTC-USDT-SWAP&ordType=trigger",
+            "/trade/orders-algo-pending?instId=BTC-USDT-SWAP&ordType=move_order_stop",
+            "/trade/cancel-batch-orders",
+        ],
+        "every list is read before any write"
+    );
+    let regular: Vec<serde_json::Value> = serde_json::from_str(&sent[5].1).unwrap();
+    let ids: Vec<_> = regular.iter().map(|r| r["ordId"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["123", "124"]);
+    let algos: Vec<_> = sent
+        .iter()
+        .filter(|(path, _)| path == "/trade/cancel-algos")
+        .collect();
+    assert_eq!(algos.len(), 1);
+    assert!(algos[0].1.contains(r#""algoId":"77""#), "{}", algos[0].1);
+    assert!(
+        effects
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 40, .. }))),
+        "{effects:?}"
+    );
+}
+
+/// A refused or lost read cancels nothing and says the orders may still be open.
+#[test]
+fn cancel_all_whose_read_fails_cancels_nothing_and_says_so() {
+    for lost in [false, true] {
+        let (mut e, business) = engine_with_business();
+        store_open_order(&mut e);
+        close_business(&mut e, business);
+        e.handle(
+            6.,
+            Event::Command(Command::CancelSymbolOrders {
+                command: 41,
+                symbol: "BTCUSDT".into(),
+            }),
+        );
+        let mut actions = prepared(&mut e, 6.);
+        let read = take_http(&mut actions);
+        let Action::Http(http) = &read else { unreachable!() };
+        assert!(http.url.contains("/trade/orders-pending?instId=BTC-USDT-SWAP"));
+        if lost {
+            e.handle(
+                7.,
+                Event::HttpFailed {
+                    request: http.id,
+                    error: "timed out",
+                },
+            );
+        } else {
+            reply(
+                &mut e,
+                &read,
+                r#"{"code":"50001","msg":"Service temporarily unavailable","data":[]}"#,
+                7.,
+            );
+        }
+        let after = prepared(&mut e, 7.);
+        assert!(
+            !after.iter().any(|a| matches!(a, Action::Http(_))),
+            "no write follows an unread list: {after:?}"
+        );
+        let error = after
+            .iter()
+            .find_map(|a| match a {
+                Action::Notice(Notice::CommandFailed { command: 41, error }) => Some(error),
+                _ => None,
+            })
+            .expect("the command fails");
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::NotSent),
+            "{lost}"
+        );
+        assert!(error.message.contains("none were cancelled"), "{}", error.message);
+        assert!(error.message.ends_with("They may still be open."), "{}", error.message);
+        assert_eq!(e.store().order("123").map(|o| o.status), Some(safe_cex_engine::model::OrderStatus::Open));
+    }
+}
+
+/// Control: a current list cancels every stored order exactly once, with no read first.
+#[test]
+fn cancel_all_on_a_current_list_cancels_each_order_once_without_reading() {
+    let (mut e, _) = engine_with_business();
+    store_open_order(&mut e);
+    e.handle(
+        6.,
+        Event::Command(Command::CancelSymbolOrders {
+            command: 42,
+            symbol: "BTCUSDT".into(),
+        }),
+    );
+    let actions = prepared(&mut e, 6.);
+    let (sent, effects) = answer_cancel_all(&mut e, 6., actions, |_| None);
+    assert!(
+        !sent.iter().any(|(path, _)| path.contains("pending")),
+        "{sent:?}"
+    );
+    let cancels: Vec<_> = sent
+        .iter()
+        .filter(|(path, _)| path.starts_with("/trade/cancel"))
+        .collect();
+    assert_eq!(cancels.len(), 1, "{sent:?}");
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&cancels[0].1).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["ordId"], "123");
+    assert!(
+        effects
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 42, .. })))
+    );
+}
+
+/// The command's only request so far is the read of the symbol's pending orders.
+fn reads_before_cancelling(actions: &[Action]) -> bool {
+    let requests: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Http(http) => Some(http.url.as_str()),
+            _ => None,
+        })
+        .filter(|url| url.contains("/trade/"))
+        .collect();
+    !actions
+        .iter()
+        .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { .. } | Notice::CommandDone { .. })))
+        && requests.len() == 1
+        && requests[0].contains("/trade/orders-pending?instId=BTC-USDT-SWAP")
 }
