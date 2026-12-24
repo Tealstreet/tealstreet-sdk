@@ -1173,11 +1173,32 @@ mod tests {
         );
         let mut packet = request("https://venue.invalid/private");
         packet.timeout_ms = Some(1_000);
-        let task = tokio::spawn(transport.prepare_http(packet, RoutingIntent::Primary));
-        // Accept TCP, but never answer the WebSocket upgrade.
-        let (_socket, _) = listener.accept().await.unwrap();
+        // A running blocking task stops the paused clock advancing on its own, which would
+        // otherwise pass the deadline while the real loopback connection is still opening.
+        let (release_clock, held) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || held.recv_timeout(Duration::from_secs(10)));
+        let mut task = tokio::spawn(transport.prepare_http(packet, RoutingIntent::Primary));
+        // Receive the whole WebSocket upgrade, but never answer it.
+        let upgrade = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            while !bytes.ends_with(b"\r\n\r\n") {
+                assert!(socket.read_buf(&mut bytes).await.unwrap() > 0);
+            }
+            assert!(bytes.starts_with(b"GET /tunnel"));
+            socket
+        };
+        let _socket = tokio::select! {
+            socket = upgrade => socket,
+            ended = &mut task => panic!("preparation ended before the upgrade stalled: {ended:?}"),
+        };
         tokio::time::advance(Duration::from_millis(999)).await;
+        // `advance` returns before a task it woke has run, so an early expiry needs turns to show.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
         assert!(!task.is_finished());
+        drop(release_clock);
         tokio::time::advance(Duration::from_millis(1)).await;
         let error = task.await.unwrap().unwrap_err();
         assert!(matches!(error, HttpPrepareError::ExpiredWithBudget(_)));

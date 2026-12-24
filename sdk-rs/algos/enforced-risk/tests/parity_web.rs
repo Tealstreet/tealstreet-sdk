@@ -31,7 +31,9 @@ use safe_cex_enforced_risk::types::{
     AutoStopOpening, BracketEntry, Candidate, GateMode, Market, Order, Position, PositionSide,
     WorkingEntry,
 };
-use safe_cex_enforced_risk::venues::{attached_stop_held_by, attaches_stop_on_resting};
+use safe_cex_enforced_risk::venues::{
+    attached_stop_held_by, attaches_stop_on_resting, cannot_amend_stops, is_coinbase_drb_perp,
+};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -363,6 +365,11 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
                     )),
                 ),
                 ("heldBy", Wire::of(&attached_stop_held_by(venue))),
+                ("cannotAmend", Wire::Bool(cannot_amend_stops(venue))),
+                (
+                    "drbPerp",
+                    Wire::Bool(is_coinbase_drb_perp("coinbase", input.get("symbol").str())),
+                ),
             ])
         }
         "web.pastMaxLossAlone" => Wire::Bool(past_max_loss_alone(
@@ -391,9 +398,9 @@ enum Timer {
     Debounce,
     Recheck(String),
     Retry(String),
-    PastLoss(String),
     /// A pass waiting on a pause or an orders read goes on.
     Resume(String),
+    PastLoss(String),
 }
 
 /// The oracle's `ownTag`: Hyperliquid's tag is hex, and marks a stop that may be a resting entry's.

@@ -586,6 +586,13 @@ fn stop_order(
     }
 }
 
+/// TEAL-1074: the Coinbase engine refuses every stop amend. The maintainer replaces a stop instead
+/// (TEAL-1103), but on US futures the engine still counts the old stop against the new one's
+/// reduce-only size and refuses it. Remove this once a replacement gets through there.
+fn refuses_stop_amends(venue: &str) -> bool {
+    matches!(venue, "coinbase" | "coinbasespot")
+}
+
 /// The resident's Auto SL maintainer for one account, run on its algo host's thread.
 pub(crate) struct Resident {
     port: Rc<dyn AccountPort>,
@@ -627,6 +634,10 @@ pub(crate) struct Resident {
     maintaining_seen: Option<u64>,
     /// A socket joined since the writer was last sent: send it even if it did not change.
     readvertise: bool,
+    /// The venues it writes nothing on (`refuses_stop_amends`); a test turns it off.
+    refuses_venue: fn(&str) -> bool,
+    /// That refusal was logged for this account.
+    venue_refusal_logged: bool,
     /// Read by `run`, and by `send` so a delivery queued during a round ends that round.
     inputs: Option<mpsc::UnboundedReceiver<Input>>,
     /// Deliveries taken during a round, applied before the next.
@@ -1161,6 +1172,8 @@ impl Resident {
             // from zero: a maintaining client that came and went before the first read still counts
             maintaining_seen: Some(0),
             readvertise: false,
+            refuses_venue: refuses_stop_amends,
+            venue_refusal_logged: false,
             inputs: None,
             queued: Vec::new(),
             unresolved,
@@ -1177,17 +1190,37 @@ impl Resident {
         }
     }
 
-    /// Who may write now. Read before every send, so a client that attaches mid-round stops it.
-    fn writer_now(&self) -> Writer {
-        if !self.stopped.get()
+    /// Whether the account leaves the writing to the resident, whatever its venue.
+    fn would_write(&self) -> bool {
+        !self.stopped.get()
             && self.delivered
             && (self.gate.may_write)()
             && !(self.held_live)().writing
-        {
+    }
+
+    /// Who may write now. Read before every send, so a client that attaches mid-round stops it.
+    fn writer_now(&self) -> Writer {
+        if self.would_write() && !(self.refuses_venue)(&self.port.store().venue) {
             Writer::Resident
         } else {
             Writer::Client
         }
+    }
+
+    /// Logs, once per account host, that the resident would write but its venue is refused.
+    fn log_venue_refusal(&mut self) {
+        if self.venue_refusal_logged || !self.would_write() {
+            return;
+        }
+        let venue = self.port.store().venue.clone();
+        if !(self.refuses_venue)(&venue) {
+            return;
+        }
+        self.venue_refusal_logged = true;
+        crate::state::Log::warn(&format!(
+            "{}: resident auto stop: {venue} refuses stop amends, so the resident writes nothing; an open client can place a first stop but not amend it (TEAL-955)",
+            self.account
+        ));
     }
 
     fn deliver(&mut self, delivery: &Delivery) {
@@ -1532,6 +1565,7 @@ impl Resident {
         if woken {
             self.note_shared_stops();
         }
+        self.log_venue_refusal();
         let writer = self.writer_now();
         let became = writer == Writer::Resident && self.acting != Writer::Resident;
         self.note_maintainers();
@@ -1945,8 +1979,18 @@ impl Resident {
         &mut self,
         answer: F,
     ) -> Result<F::Output, tokio::time::error::Elapsed> {
-        let mut inputs = self.inputs.take();
         self.writing_out = true;
+        let waited = self.while_taking_inputs(answer).await;
+        self.writing_out = false;
+        waited
+    }
+
+    /// `answer` within its bound, with every input taken as it arrives.
+    async fn while_taking_inputs<F: std::future::Future>(
+        &mut self,
+        answer: F,
+    ) -> Result<F::Output, tokio::time::error::Elapsed> {
+        let mut inputs = self.inputs.take();
         let waited = tokio::time::timeout(WRITE_ANSWER, async {
             tokio::pin!(answer);
             loop {
@@ -1966,7 +2010,6 @@ impl Resident {
             }
         })
         .await;
-        self.writing_out = false;
         if self.inputs.is_none() {
             self.inputs = inputs;
         }
@@ -1976,9 +2019,9 @@ impl Resident {
     async fn send(&mut self, state: &mut AutoStopState, action: Action) -> SendResult {
         match &action {
             Action::Pause { delay_ms } => {
+                // nothing is out, so a page that joins or an account that stops is told at once
                 let pause = Duration::from_millis(*delay_ms as u64);
-                let _ = self.await_answer(tokio::time::sleep(pause)).await;
-                self.after_write();
+                let _ = self.while_taking_inputs(tokio::time::sleep(pause)).await;
                 return SendResult::Done { ids: Vec::new() };
             }
             // only Coinbase asks, and its engine cannot prove an orders read (`refreshes_orders`)

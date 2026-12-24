@@ -238,6 +238,7 @@ let exclusion: Web;
 let record: Web;
 let maintainer: Web;
 let owner: Web;
+let marketEntry: Web;
 let settingsAtom: unknown;
 let diagnosticLogAtom: unknown;
 let createStore: () => { set: (atom: unknown, update: unknown) => void };
@@ -584,12 +585,19 @@ const FAMILIES: Record<string, Family> = {
   'web.attachedStopVenues': {
     cases: 400,
     run: (rng) => {
-      const input = { venue: rng.pick([...Object.keys(exchangeMetadata), 'notavenue']), conditional: rng.chance(0.3) };
+      const input = {
+        venue: rng.pick([...Object.keys(exchangeMetadata), 'notavenue']),
+        conditional: rng.chance(0.3),
+        symbol: rng.pick(['BTC-PERP-INTX', 'BTC_USDC-PERPETUAL', 'BTC-CDE', 'BTC-USD', 'BTCUSDT']),
+      };
       return {
         input,
         output: {
           attaches: (gate.attachesStopOnResting as (...a: unknown[]) => boolean)(input.venue, input.conditional),
           heldBy: (state.attachedStopHeldBy as (...a: unknown[]) => unknown)(input.venue) ?? null,
+          cannotAmend: (state.cannotAmendStops as (...a: unknown[]) => boolean)(input.venue),
+          // the web asks it of a Coinbase market only, by either name
+          drbPerp: (marketEntry.isCoinbaseDrbPerp as (...a: unknown[]) => boolean)({ id: input.symbol, symbol: '' }),
         },
       };
     },
@@ -1227,7 +1235,7 @@ const main = async () => {
   Object.defineProperty(globalThis.navigator, 'locks', { value: undefined, configurable: true });
   (i18nController as unknown as { getInstance: () => unknown }).getInstance = () => recorder;
   const load = (name: string) => import(join(ORDER_DIR, `${name}.ts`)) as Promise<Web>;
-  [state, gate, opening, exclusion, record, maintainer, owner] = await Promise.all(
+  [state, gate, opening, exclusion, record, maintainer, owner, marketEntry] = await Promise.all(
     [
       'enforcedRiskAutoStopState',
       'enforcedRiskGate',
@@ -1236,6 +1244,7 @@ const main = async () => {
       'autoStopOwnedRecord',
       'enforcedRiskAutoStop',
       'ownerBinding',
+      'marketEntryStopSupport',
     ].map(load),
   );
   settingsAtom = ((await import(join(NX, 'apps/web/src/atoms/settings.atoms.ts'))) as { appSettingsAtom: unknown })
