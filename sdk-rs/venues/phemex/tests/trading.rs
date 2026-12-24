@@ -5442,3 +5442,46 @@ fn review_b_d_a_lost_brackets_cancel_answered_filled_forgets_its_legs() {
         assert!(e.store().lost_order(leg).is_none(), "{leg} kept");
     }
 }
+
+/// TEAL-1165: a negative new total was clamped to 0, so the replacement covered the
+/// whole position.
+#[test]
+fn a_stop_resized_to_a_tiny_or_negative_size_is_refused_before_its_cancel() {
+    let resize = |amount: f64| {
+        let (mut e, _) = authenticated("OneWay");
+        let mut stop = order("old");
+        stop.kind = OrderType::StopLoss;
+        stop.side = OrderSide::Sell;
+        stop.reduce_only = true;
+        stop.trigger_type = Some(StopTriggerType::MarkPrice);
+        stop.time_in_force = Some(TimeInForce::GoodTillCancel);
+        stop.price = 68000.;
+        e.store_mut().upsert_order(stop);
+        protected_long(&mut e);
+        let actions = command(
+            &mut e,
+            Command::AmendOrder {
+                command: 1,
+                id: "old".into(),
+                price: None,
+                amount: Some(amount),
+            },
+        );
+        (e, actions)
+    };
+    for amount in [1e-9, -1e-9, -0.1] {
+        let (_, actions) = resize(amount);
+        assert!(writes(&actions).is_empty(), "{amount}");
+        assert!(done(&actions).is_err(), "{amount}");
+    }
+    let (mut e, actions) = resize(0.0);
+    let cancel = writes(&actions)[0].clone();
+    let actions = respond(
+        &mut e,
+        &cancel,
+        json!({"code":0,"data":{"orderID":"old","ordStatus":"Canceled"}}),
+    );
+    let whole = &writes(&actions)[0];
+    assert_eq!(p(whole, "orderQtyRq"), None);
+    assert_eq!(p(whole, "closeOnTrigger").as_deref(), Some("true"));
+}

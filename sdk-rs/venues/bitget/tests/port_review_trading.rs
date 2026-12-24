@@ -562,3 +562,61 @@ fn uta_isolated_hedge_margin_write_sends_side_leverage_and_cross_sends_plain() {
     let payload: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
     assert!(payload.get("leverage").is_some() && payload.get("longLeverage").is_none());
 }
+
+/// TEAL-1165: beside a sendable order, a stop size that rounds to 0 became a
+/// whole-position plan (Classic `pos_loss`, UTA the position's full quantity).
+#[test]
+fn a_tiny_stop_in_a_batch_is_refused_whole_and_never_covers_the_position() {
+    for uta_account in [false, true] {
+        let batch = |amount: f64| {
+            let mut h = if uta_account {
+                uta()
+            } else {
+                Harness::classic()
+            };
+            h.command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![
+                    serde_json::from_value(json!({
+                        "symbol": "BTCUSDT", "type": "stop_market", "side": "sell",
+                        "amount": amount, "price": 80, "reduceOnly": true
+                    }))
+                    .unwrap(),
+                    order(0.002, None),
+                ],
+            });
+            h
+        };
+        let h = batch(0.0001);
+        assert!(h.requests.iter().all(|r| r.method == Method::Get));
+        let failure = h.failures.last().expect("refused");
+        assert_eq!(
+            failure.message,
+            "Order size 0.0001 BTC is below Bitget's smallest order step of 0.001 BTC."
+        );
+        assert_eq!(failure.outcome, Some(safe_cex_engine::Outcome::NotSent));
+
+        let mut h = batch(0.0);
+        let entry = h.take(if uta_account {
+            "/place-order"
+        } else {
+            "/batch-place-order"
+        });
+        h.reply(
+            entry.id,
+            200,
+            r#"{"code":"00000","data":{"orderId":"1","successList":[{"orderId":"1"}]}}"#,
+        );
+        let stop = h.take(if uta_account {
+            "/place-strategy-order"
+        } else {
+            "/place-tpsl-order"
+        });
+        let body: Value = serde_json::from_str(stop.body.as_deref().unwrap()).unwrap();
+        if uta_account {
+            assert_eq!(body["qty"], "1", "the whole position: {body}");
+        } else {
+            assert_eq!(body["planType"], "pos_loss", "{body}");
+        }
+    }
+}
