@@ -2,10 +2,13 @@ import type { Transport } from '@tealstreet/safe-cex-wasm/host';
 
 import { afterEach, expect, it, vi } from 'vitest';
 
+import { downSizeReduceOrder } from '../../../script-api-core/src/order/downSizeReduceOrder';
+import { roundPercentageCloseSize } from '../../../script-api-core/src/order/orderPricing';
 import { loadNodeEngine } from '../exchanges/rust/loadNodeEngine';
 import { RustEngineExchange, setRustEngineTransport, setWasmEngineLoader } from '../exchanges/rust/rust.exchange';
 import { FrameStore } from '../store/frameStore';
 import { LogSeverity, OrderSide, OrderType } from '../types';
+import { nativePositionSize } from '../utils/nativePositionSize';
 import { convertFromNativeSizeToQuote, convertFromQuoteSizeToNative } from '../utils/sizing';
 import { prepareRecordedHttp } from './support/managedHttp';
 
@@ -22,7 +25,7 @@ afterEach(() => {
 
 // Documented WEEX shapes, delivered through the real native engine and host.
 // No synthetic SDK frames, store writes or live requests supply the answer.
-const setup = async (publicDataOnly = false) => {
+const setup = async (publicDataOnly = false, positions: unknown[] = []) => {
   const requests: string[] = [];
   const placed: Array<Record<string, unknown>> = [];
   const state = { scopedReads: 0, malformed: false };
@@ -86,10 +89,16 @@ const setup = async (publicDataOnly = false) => {
           } else body = config(20);
           break;
         case 'balance':
-        case 'allPosition':
         case 'openOrders':
         case 'openAlgoOrders':
           body = '[]';
+          break;
+        case 'allPosition':
+          body = JSON.stringify(positions);
+          break;
+        case 'order':
+          placed.push(JSON.parse(sent!));
+          body = '{"code":-2019,"msg":"Margin is insufficient."}';
           break;
         case 'batchOrders':
           placed.push(...JSON.parse(sent!).batchOrders);
@@ -152,6 +161,35 @@ it('puts a $1,000 order on the wire as 0.0111 BTC (TEAL-1126)', async () => {
     exchange.placeOrder({ symbol: 'BTCUSDT', type: OrderType.Limit, side: OrderSide.Buy, amount, price }),
   ).rejects.toThrow();
   expect(placed).toEqual([expect.objectContaining({ symbol: 'BTCUSDT', quantity: '0.0111', price: '90000' })]);
+});
+
+it.each([
+  { percent: 100, quantity: '0.02' },
+  { percent: 50, quantity: '0.01' },
+])('closes $percent percent of a 0.02 BTC position as $quantity BTC (TEAL-1126)', async ({ percent, quantity }) => {
+  const { exchange, placed } = await setup(false, [
+    { symbol: 'BTCUSDT', side: 'LONG', size: '0.02', openValue: '1800', leverage: '20' },
+  ]);
+  const { store } = exchange;
+  const market = store.markets.find(({ symbol }) => symbol === 'BTCUSDT')!;
+  await vi.waitFor(() => expect(store.positions).toHaveLength(1));
+  const size = nativePositionSize(store.positions[0], market);
+  const close = downSizeReduceOrder(
+    market,
+    {
+      symbol: 'BTCUSDT',
+      type: OrderType.Market,
+      side: OrderSide.Sell,
+      amount: roundPercentageCloseSize(size, percent, market, 'weex'),
+      reduceOnly: true,
+    },
+    store.positions,
+    store.orders,
+    90_000,
+    { exchangeName: 'weex' },
+  );
+  await expect(exchange.placeOrder(close)).rejects.toThrow();
+  expect(placed).toEqual([expect.objectContaining({ symbol: 'BTCUSDT', side: 'SELL', quantity })]);
 });
 
 it('warns on malformed WEEX metadata without replacing the last good rails', async () => {

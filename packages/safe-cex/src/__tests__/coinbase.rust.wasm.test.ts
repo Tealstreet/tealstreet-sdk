@@ -5,12 +5,15 @@ import { createPrivateKey, createPublicKey, verify } from 'node:crypto';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { downSizeReduceOrder } from '../../../script-api-core/src/order/downSizeReduceOrder';
+import { roundPercentageCloseSize } from '../../../script-api-core/src/order/orderPricing';
 import { BaseExchange } from '../exchanges/base';
 import { loadNodeEngine } from '../exchanges/rust/loadNodeEngine';
 import { RustEngineExchange, setRustEngineTransport, setWasmEngineLoader } from '../exchanges/rust/rust.exchange';
 import { createExchange } from '../index';
 import { FrameStore } from '../store/frameStore';
 import { OrderSide, OrderTimeInForce, OrderType } from '../types';
+import { nativePositionSize } from '../utils/nativePositionSize';
 import { convertFromQuoteSizeToNative } from '../utils/sizing';
 import { coinbaseDrbPublicResponse } from './support/coinbaseDrb';
 import { prepareRecordedHttp } from './support/managedHttp';
@@ -667,7 +670,7 @@ describe('retained Coinbase Rust family oracle', () => {
   }, 20000);
 
   // The captured catalogue's BTC row has a contract size of 0.0001, but its amounts are BTC.
-  it('sends a $1,000 USDC perp order as coin, whatever lot the catalogue names (TEAL-1126)', async () => {
+  const startUsdcPerps = async (positions: unknown[] = []) => {
     const tape = transport();
     const originalRequest = tape.native.request;
     const orders: Array<Record<string, unknown>> = [];
@@ -695,8 +698,9 @@ describe('retained Coinbase Rust family oracle', () => {
           futures_session_upl: 0,
           margin_model: 'cross_sm',
         });
-      if (method === 'private/buy') {
-        orders.push(params);
+      if (method === 'private/get_positions') return rpc(positions);
+      if (method === 'private/buy' || method === 'private/sell') {
+        orders.push({ method, ...params });
         return reply({ jsonrpc: '2.0', id, error: { code: 10009, message: 'not_enough_funds' } });
       }
       return rpc([]);
@@ -704,17 +708,82 @@ describe('retained Coinbase Rust family oracle', () => {
     setWasmEngineLoader(loadNodeEngine);
     setRustEngineTransport(() => tape.native);
     const store = new FrameStore();
-    exchange = new RustEngineExchange('coinbase', { key: downloaded, secret: '', tealstreetTunnel: false }, store);
-    await exchange.start();
+    const started = new RustEngineExchange('coinbase', { key: downloaded, secret: '', tealstreetTunnel: false }, store);
+    exchange = started;
+    await started.start();
     const market = store.marketsBySymbol['BTC_USDC-PERPETUAL'];
     expect(market.precision.amount).toBe(0.0001);
+    return { started, store, market, orders };
+  };
+
+  it('sends a $1,000 USDC perp order as coin, whatever lot the catalogue names (TEAL-1126)', async () => {
+    const { started, market, orders } = await startUsdcPerps();
     const price = 90_000;
     const amount = convertFromQuoteSizeToNative(1000, market, price);
     await expect(
-      exchange.placeOrder({ symbol: market.symbol, type: OrderType.Limit, side: OrderSide.Buy, amount, price }),
+      started.placeOrder({ symbol: market.symbol, type: OrderType.Limit, side: OrderSide.Buy, amount, price }),
     ).rejects.toThrow();
-    expect(orders).toEqual([expect.objectContaining({ instrument_name: 'BTC_USDC-PERPETUAL', amount: 0.0111, price })]);
+    expect(orders).toEqual([
+      expect.objectContaining({
+        method: 'private/buy',
+        instrument_name: 'BTC_USDC-PERPETUAL',
+        amount: 0.0111,
+        price,
+      }),
+    ]);
   }, 20000);
+
+  // The same steps a close takes in the app: size the position, take the share, trim to what is held.
+  it.each([
+    { percent: 100, amount: 0.02 },
+    { percent: 50, amount: 0.01 },
+  ])(
+    'closes $percent percent of a 0.02 BTC USDC perp as $amount BTC (TEAL-1126)',
+    async ({ percent, amount }) => {
+      const { started, store, market, orders } = await startUsdcPerps([
+        {
+          instrument_name: 'BTC_USDC-PERPETUAL',
+          kind: 'future',
+          direction: 'buy',
+          size: 1800,
+          size_currency: 0.02,
+          average_price: 90_000,
+          mark_price: 90_000,
+          floating_profit_loss: 0,
+          realized_profit_loss: 0,
+          initial_margin: 180,
+          maintenance_margin: 90,
+          leverage: 10,
+        },
+      ]);
+      await vi.waitFor(() => expect(store.positions).toHaveLength(1));
+      const size = nativePositionSize(store.positions[0], market);
+      const close = downSizeReduceOrder(
+        market,
+        {
+          symbol: market.symbol,
+          type: OrderType.Market,
+          side: OrderSide.Sell,
+          amount: roundPercentageCloseSize(size, percent, market, 'coinbase'),
+          reduceOnly: true,
+        },
+        store.positions,
+        store.orders,
+        90_000,
+        { exchangeName: 'coinbase' },
+      );
+      await expect(started.placeOrder(close)).rejects.toThrow();
+      expect(orders).toEqual([
+        expect.objectContaining({
+          method: 'private/sell',
+          instrument_name: 'BTC_USDC-PERPETUAL',
+          amount,
+          reduce_only: true,
+        }),
+      ]);
+    },
+    20000,
+  );
 
   it.each(names)(
     '%s honors explicit public-only despite downloaded credentials',
