@@ -37,6 +37,59 @@ impl HttpPrepareError {
     }
 }
 
+/// Why a request was refused before any of it was handed to a socket. Constructing one is
+/// the claim that nothing was sent: a send that began, or may have, is `HttpFailed`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendRefusal {
+    /// The command behind the write lost its send authority.
+    Authority(&'static str),
+    AccountAuthority,
+    Expired,
+    /// The tunnel had no open socket to hand the request to.
+    Tunnel,
+}
+impl SendRefusal {
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::Authority(message) => message,
+            Self::AccountAuthority => "account IO authority expired",
+            Self::Expired => "transport request timed out",
+            Self::Tunnel => "HTTP tunnel handoff failed",
+        }
+    }
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        safe_cex_engine::request_context::Error,
+        safe_cex_engine::VenueError,
+    ) {
+        use safe_cex_engine::ErrorKind;
+        use safe_cex_engine::request_context::Error;
+        let error = safe_cex_engine::VenueError::new(self.message());
+        match self {
+            Self::Authority(_) | Self::AccountAuthority => (Error::Revoked, error),
+            Self::Expired => (Error::TimedOut, error.kind(ErrorKind::Timeout)),
+            Self::Tunnel => (Error::State, error.kind(ErrorKind::Network)),
+        }
+    }
+}
+
+/// How a dispatched request ended without an answer.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SendFailure {
+    NotSent(SendRefusal),
+    /// The send began, or may have.
+    Unconfirmed(String),
+}
+impl SendFailure {
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::NotSent(refusal) => refusal.message(),
+            Self::Unconfirmed(message) => message,
+        }
+    }
+}
+
 pub type HttpPrepareFuture =
     Pin<Box<dyn Future<Output = Result<Box<dyn PreparedHttp>, HttpPrepareError>> + Send>>;
 
@@ -53,15 +106,16 @@ pub trait BoundHttp: Send + fmt::Debug {
     fn dispatch(self: Box<Self>, events: Events) -> AbortHandle;
 
     /// Carry command authority to the last controllable send for deferred transports.
+    /// An error means nothing was sent and no event will follow.
     fn dispatch_with_fence(
         self: Box<Self>,
         events: Events,
         fence: Option<crate::CommandFence>,
-    ) -> Option<AbortHandle> {
-        if fence.as_ref().is_some_and(|check| check().is_err()) {
-            return None;
+    ) -> Result<AbortHandle, SendRefusal> {
+        if let Some(check) = fence {
+            check().map_err(SendRefusal::Authority)?;
         }
-        Some(self.dispatch(events))
+        Ok(self.dispatch(events))
     }
 }
 
@@ -117,8 +171,6 @@ struct Bound {
     arms: bool,
     bans: &'static Table,
     guard: Option<super::IoGuard>,
-    /// An unmanaged request has no release claim, so its fence refusal is typed not sent.
-    managed: bool,
     fence_refusal: std::sync::Arc<std::sync::OnceLock<&'static str>>,
     venue: Option<std::sync::Arc<str>>,
     report_user: Option<crate::report::ReportUser>,
@@ -469,7 +521,6 @@ impl PreparedHttp for Prepared {
             arms,
             bans: self.bans,
             guard: self.guard.clone(),
-            managed: self.managed,
             fence_refusal: Default::default(),
             venue: self.venue.clone(),
             report_user: self.report_user.clone(),
@@ -492,11 +543,9 @@ impl BoundHttp for Bound {
         mut self: Box<Self>,
         events: Events,
         fence: Option<crate::CommandFence>,
-    ) -> Option<AbortHandle> {
+    ) -> Result<AbortHandle, SendRefusal> {
         if let Some(check) = fence {
-            if check().is_err() {
-                return None;
-            }
+            check().map_err(SendRefusal::Authority)?;
             let account_guard = self.guard.take();
             let refusal = self.fence_refusal.clone();
             self.guard = Some(std::sync::Arc::new(move || {
@@ -508,7 +557,7 @@ impl BoundHttp for Bound {
                         .is_ok()
             }));
         }
-        Some(self.dispatch(events))
+        Ok(self.dispatch(events))
     }
 
     fn dispatch(self: Box<Self>, events: Events) -> AbortHandle {
@@ -528,7 +577,6 @@ impl BoundHttp for Bound {
             arms,
             bans,
             guard,
-            managed,
             fence_refusal,
             venue,
             report_user,
@@ -550,22 +598,21 @@ impl BoundHttp for Bound {
         let response_events = events.clone();
         let response = async move {
             if !super::io_allowed(&guard) {
-                return Err("account IO authority expired".to_owned());
+                return Err(SendFailure::NotSent(SendRefusal::AccountAuthority));
             }
             if Instant::now() >= deadline || !before_engine_deadline(engine_deadline_ms) {
-                return Err("transport request timed out".to_owned());
+                return Err(SendFailure::NotSent(SendRefusal::Expired));
             }
             match packet {
-                Packet::Direct(http, packet) => {
-                    direct_response(
-                        http.execute(*packet),
-                        request,
-                        response_events,
-                        proxied,
-                        egress.filter(|_| arms).map(|egress| (egress, bans)),
-                    )
-                    .await
-                }
+                Packet::Direct(http, packet) => direct_response(
+                    http.execute(*packet),
+                    request,
+                    response_events,
+                    proxied,
+                    egress.filter(|_| arms).map(|egress| (egress, bans)),
+                )
+                .await
+                .map_err(SendFailure::Unconfirmed),
                 Packet::How(tunnel, packet) => {
                     let deadline_guard: super::IoGuard = std::sync::Arc::new(move || {
                         Instant::now() < deadline
@@ -584,30 +631,43 @@ impl BoundHttp for Bound {
                 _ = events.closed() => return,
                 result = tokio::time::timeout_at(deadline, response) => result,
             };
-            let error = match result {
+            let failure = match result {
                 Ok(Ok(())) => return,
-                Ok(Err(error)) => error,
-                Err(_) => format!(
+                Ok(Err(SendFailure::NotSent(refusal))) => {
+                    // The tunnel runs every guard as one, so name the one that refused.
+                    let expired =
+                        Instant::now() >= deadline || !before_engine_deadline(engine_deadline_ms);
+                    SendFailure::NotSent(match fence_refusal.get() {
+                        Some(message) => SendRefusal::Authority(message),
+                        None if refusal == SendRefusal::AccountAuthority && expired => {
+                            SendRefusal::Expired
+                        }
+                        None => refusal,
+                    })
+                }
+                Ok(Err(failure)) => failure,
+                // The send may have begun, even if it only sat in the tunnel's queue.
+                Err(_) => SendFailure::Unconfirmed(format!(
                     "HTTP request timed out ({})",
                     class.diagnostic(budget_ms, request_started.elapsed().as_millis())
-                ),
+                )),
             };
             super::log_request_failure(
                 &route,
                 route_mode,
                 class.as_str(),
                 &format!(
-                    "{error} ({})",
+                    "{} ({})",
+                    failure.message(),
                     class.diagnostic(budget_ms, request_started.elapsed().as_millis())
                 ),
                 started.elapsed(),
                 venue.as_deref(),
                 report_user.as_ref(),
             );
-            // Every guard refusal precedes the send, so nothing reached the venue.
-            let _ = events.send(match fence_refusal.get() {
-                Some(message) if !managed => HostEvent::HttpNotSent(request, message),
-                _ => HostEvent::HttpFailed(request, error),
+            let _ = events.send(match failure {
+                SendFailure::NotSent(refusal) => HostEvent::HttpNotSent(request, refusal),
+                SendFailure::Unconfirmed(error) => HostEvent::HttpFailed(request, error),
             });
         })
         .abort_handle()
@@ -835,9 +895,10 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(
-                matches!(failure, HostEvent::HttpFailed(_, ref text) if text == "account IO authority expired")
-            );
+            assert!(matches!(
+                failure,
+                HostEvent::HttpNotSent(_, SendRefusal::AccountAuthority)
+            ));
             assert!(!server.is_finished());
             server.abort();
             assert!(server.await.unwrap_err().is_cancelled());
@@ -887,14 +948,17 @@ mod tests {
         });
         let (events, mut replies) = mpsc::unbounded_channel();
 
-        assert!(bound.dispatch_with_fence(events, Some(fence)).is_some());
+        assert!(bound.dispatch_with_fence(events, Some(fence)).is_ok());
         expired.store(true, Ordering::Release);
 
         let event = tokio::time::timeout(Duration::from_secs(2), replies.recv())
             .await
             .unwrap()
             .unwrap();
-        assert!(matches!(event, HostEvent::HttpFailed(_, _)));
+        assert!(matches!(
+            event,
+            HostEvent::HttpNotSent(_, SendRefusal::Authority("deadline expired"))
+        ));
         assert!(!server.is_finished());
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
@@ -937,7 +1001,7 @@ mod tests {
                 continue;
             }
             assert!(
-                matches!(event, HostEvent::HttpNotSent(request, "deadline expired") if request == id),
+                matches!(event, HostEvent::HttpNotSent(request, SendRefusal::Authority("deadline expired")) if request == id),
                 "{passes}"
             );
             assert!(replies.recv().await.is_none(), "one terminal event");
@@ -1001,7 +1065,7 @@ mod tests {
                 assert_eq!(Instant::now(), before);
                 assert!(matches!(
                     replies.recv().await,
-                    Some(HostEvent::HttpFailed(..))
+                    Some(HostEvent::HttpNotSent(_, SendRefusal::Expired))
                 ));
             }
             assert!(!server.is_finished());
@@ -1109,11 +1173,32 @@ mod tests {
         );
         let mut packet = request("https://venue.invalid/private");
         packet.timeout_ms = Some(1_000);
-        let task = tokio::spawn(transport.prepare_http(packet, RoutingIntent::Primary));
-        // Accept TCP, but never answer the WebSocket upgrade.
-        let (_socket, _) = listener.accept().await.unwrap();
+        // A running blocking task stops the paused clock advancing on its own, which would
+        // otherwise pass the deadline while the real loopback connection is still opening.
+        let (release_clock, held) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || held.recv_timeout(Duration::from_secs(10)));
+        let mut task = tokio::spawn(transport.prepare_http(packet, RoutingIntent::Primary));
+        // Receive the whole WebSocket upgrade, but never answer it.
+        let upgrade = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            while !bytes.ends_with(b"\r\n\r\n") {
+                assert!(socket.read_buf(&mut bytes).await.unwrap() > 0);
+            }
+            assert!(bytes.starts_with(b"GET /tunnel"));
+            socket
+        };
+        let _socket = tokio::select! {
+            socket = upgrade => socket,
+            ended = &mut task => panic!("preparation ended before the upgrade stalled: {ended:?}"),
+        };
         tokio::time::advance(Duration::from_millis(999)).await;
+        // `advance` returns before a task it woke has run, so an early expiry needs turns to show.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
         assert!(!task.is_finished());
+        drop(release_clock);
         tokio::time::advance(Duration::from_millis(1)).await;
         let error = task.await.unwrap().unwrap_err();
         assert!(matches!(error, HttpPrepareError::ExpiredWithBudget(_)));
@@ -1677,7 +1762,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            matches!(failure, HostEvent::HttpFailed(_, ref text) if text == "account IO authority expired"),
+            matches!(
+                failure,
+                HostEvent::HttpNotSent(_, SendRefusal::AccountAuthority)
+            ),
             "{failure:?}"
         );
     }

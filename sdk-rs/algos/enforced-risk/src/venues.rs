@@ -165,6 +165,18 @@ pub fn auto_stop_places_before_cancel(exchange_name: &str) -> bool {
     exchange_name == "bitrue"
 }
 
+/// TS: cannotAmendStops. The engine refuses every stop amend, size or price (TEAL-1074): the side's
+/// own sized stops count as one, grown by one more stop and moved or shrunk by a replacement.
+pub fn cannot_amend_stops(exchange_name: &str) -> bool {
+    exchange_name == "coinbase"
+}
+
+/// TS: isCoinbaseDrbPerp. Coinbase enforces reduce-only on these, not on its US futures.
+pub fn is_coinbase_drb_perp(exchange_name: &str, symbol: &str) -> bool {
+    exchange_name == "coinbase"
+        && (symbol.ends_with("-PERP-INTX") || symbol.ends_with("_USDC-PERPETUAL"))
+}
+
 /// TS: autoStopUnavailableMessage.
 pub fn auto_stop_unavailable_message(
     venue_label: &str,
@@ -202,9 +214,43 @@ pub fn auto_stop_unavailable_message_info(
 pub fn attaches_stop_on_resting(exchange_name: &str, conditional: bool) -> bool {
     let limit = matches!(
         exchange_name,
-        "hyperliquid" | "bitunix" | "blofin" | "kucoin" | "mexc" | "lighter"
+        "hyperliquid"
+            | "bitunix"
+            | "blofin"
+            | "kucoin"
+            | "mexc"
+            | "lighter"
+            | "bybit"
+            | "bybitinverse"
     );
     limit && !conditional
+}
+
+/// TS: AttachedStopHeld.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AttachedStopHeld {
+    /// The venue or its engine refuses to move a stop attached to a resting entry.
+    AttachedStop,
+    /// It would take the change, but the engine's rows give auto stop loss nothing to move.
+    AttachedStopUnread,
+}
+
+/// TS: attachedStopHeldBy. Why auto stop loss cannot move a resting entry's attached stop on this
+/// venue (TEAL-1004); `None` where it can. The reason for each venue is beside its TS entry.
+pub fn attached_stop_held_by(exchange_name: &str) -> Option<AttachedStopHeld> {
+    match exchange_name {
+        "hyperliquid" | "bitrue" | "coinbase" | "lighter" => Some(AttachedStopHeld::AttachedStop),
+        "mexc" | "bitunix" | "blofin" | "kucoin" => Some(AttachedStopHeld::AttachedStopUnread),
+        _ => None,
+    }
+}
+
+/// TS: leavesEntryStops. No pass moves a resting entry's stop here: the venue refuses it, or on KuCoin
+/// the engine's amend cancels the entry and places it again untagged (TEAL-1076).
+pub fn leaves_entry_stops(exchange_name: &str) -> bool {
+    exchange_name == "kucoin"
+        || attached_stop_held_by(exchange_name) == Some(AttachedStopHeld::AttachedStop)
 }
 
 /// TS: placesRealStopWhileFlat. No venue has met the bar yet (2026-12-12 probes).

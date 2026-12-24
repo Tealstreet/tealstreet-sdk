@@ -5439,6 +5439,10 @@ pub trait Venue {
     ) {
         self.on_signing_receipt(target, release.receipt());
     }
+    /// The host proved this released request never left it (`Engine::http_not_sent`).
+    /// Undo what `on_signing_release` recorded; `on_http_preparation_failed` follows.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn on_release_withdrawn(&mut self, _request: RequestId, _pending: &mut Self::Pending) {}
     /// Shared dispatch signing failure, typed before transport. Composite jobs
     /// retain earlier attempt outcomes when projecting this attempted notSent.
     fn on_sign_error(
@@ -7997,6 +8001,8 @@ impl<V: Venue> Engine<V> {
         {
             self.io.core.order_response_token = None;
             self.io.core.order_response_read = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            self.store.note_read_landing(None);
         }
         self.io.core.auth_failure_counted = false;
     }
@@ -8306,6 +8312,9 @@ impl<V: Venue> Engine<V> {
             let read = self.io.core.order_read_tokens.remove(&request);
             self.io.core.order_response_token = read.map(|(epoch, _)| epoch);
             self.io.core.order_response_read = read;
+            #[cfg(not(target_arch = "wasm32"))]
+            self.store
+                .note_read_landing(read.map(|(_, read)| read.sent));
         }
         let (Some(incoming), Some(pending)) = (
             self.io.core.incoming.remove(&request),
