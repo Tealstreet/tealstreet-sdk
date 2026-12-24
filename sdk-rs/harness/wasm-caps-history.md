@@ -5919,3 +5919,13 @@ are unchanged.
 Master's #4659 raised the Bitunix cap to 2,372,608 B on its own measurement. This merge keeps #4636's higher cap,
 2,373,632 B. Master measures 2,362,332 B and #4636 adds about 5,583 B, so the two together should come to about
 2,367,915 B, under the cap. CI on this merge measures the real number. Other families take master's caps.
+
+## 2026-12-24 — combined cap for #4636 after its master merge
+
+With master `b33f0ae1e6` merged in at `263dcdd842`, the combined module is 3,523 B over its cap. Rust SDK run job
+159732582623 (`Rust / combined consumers`) measures 20,082,115 B; job 159732582700 measures the same bytes. Rule 17 adds
+the 10,240 B reserve and rounds up to a KiB. The per-family caps are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | 20082115 | 20078592 | 20092928 | 10813 | `867b639ef13aad7eb389e7a36c9ff946f922dcda334cf334edbde7d4c1fc88dc` |
