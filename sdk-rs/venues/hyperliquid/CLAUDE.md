@@ -17,6 +17,13 @@ after the cancel is a known partial, unfenced (F23). A GTC price that may execut
 cancel-then-replace; a post-only one, or an ALO row of unknown intent after a reload, is
 refused `notSent`, never switched to GTC. See `sdk-rs/venues/hyperliquid/README.md` "Native limit amends".
 
+**Never size a limit amend from `orderStatus` while the order is open (TEAL-1185).** HL keeps
+the placement-time `sz` there, so the filled part was bought again. `trading/partial_fill.rs`
+sizes from `frontendOpenOrders`, then reads the ended order's final `orderStatus` after the
+modify or cancel and cuts the new order for any fill in between. README "Native limit amends".
+In tests `support::reply` answers both reads; opt out with `answer_listing_by_hand` and
+`answer_final_by_hand`.
+
 Hyperliquid pre-send `/info` admission diagnostics retain timeout/NotSent with the
 closed `info_admission` cause. The relay/post-handoff boundary is documented in
 `sdk-rs/README.md` under Browser request-failure diagnostics.
