@@ -2582,6 +2582,8 @@ pub struct SidePass {
     moving: bool,
     /// TS landed. Every stop the loop saw is known to rest where it should, or nearer.
     landed: bool,
+    /// The price the stop now being replaced moves to, for what is said of it.
+    replacing_at: f64,
     replaced: BTreeSet<String>,
     claimed: BTreeSet<String>,
     /// TS EntryStopFailure. What a resting entry's stop refused its move with, said only once the
@@ -2615,6 +2617,7 @@ impl SidePass {
             stop_ids: Vec::new(),
             moving: true,
             landed: true,
+            replacing_at: 0.0,
             replaced: BTreeSet::new(),
             claimed: BTreeSet::new(),
             entry_stop_failure: None,
@@ -3442,12 +3445,8 @@ impl SidePass {
                     // both rest, so the side is covered: the old one is only a stop it does not need, and holds nothing up
                     let key = side_entry(&k, &stop.id);
                     ctx.maintainer.replaced_pending_cancel.remove(&key);
-                    let price = match self.fresh(ctx) {
-                        Some((_, price)) => price,
-                        None => stop_trigger_of(&stop).unwrap_or(stop.price),
-                    };
-                    let reason = Param::reason(error);
-                    let said = messages::auto_cancel_failed(&self.symbol, self.side, price, reason);
+                    let (at, reason) = (self.replacing_at, Param::reason(error));
+                    let said = messages::auto_cancel_failed(&self.symbol, self.side, at, reason);
                     if self.cancel_not_taken(ctx, &stop, said, gone, unknown) {
                         return self.read_orders(Some(after));
                     }
@@ -3536,15 +3535,16 @@ impl SidePass {
                             let reason = Param::reason(Param::Text(message));
                             let (symbol, side) = (self.symbol.clone(), self.side);
                             let replaced = ctx.maintainer.replacement_ids.contains_key(&key);
-                            let price = self.fresh(ctx).filter(|_| replaced);
-                            let said = match price {
-                                Some((_, price)) => {
-                                    messages::auto_cancel_failed(&symbol, side, price, reason)
-                                }
-                                None => {
-                                    let at = stop_trigger_of(&stop).unwrap_or(stop.price);
-                                    messages::auto_unneeded_stop(&symbol, side, at, reason)
-                                }
+                            let said = if replaced {
+                                messages::auto_cancel_failed(
+                                    &symbol,
+                                    side,
+                                    self.replacing_at,
+                                    reason,
+                                )
+                            } else {
+                                let at = stop_trigger_of(&stop).unwrap_or(stop.price);
+                                messages::auto_unneeded_stop(&symbol, side, at, reason)
                             };
                             if self.cancel_not_taken(ctx, &stop, said, gone, may_have_taken_effect)
                             {
@@ -4266,6 +4266,7 @@ impl SidePass {
             ctx.maintainer.recheck_after(&k, wait);
             return Ok(None);
         }
+        self.replacing_at = price;
         self.stage = Stage::AwaitUnneeded(Rc::clone(&stop), keys);
         Ok(Some(Action::Cancel { orders: vec![stop] }))
     }
@@ -4281,6 +4282,7 @@ impl SidePass {
         size: Option<f64>,
         after: After,
     ) -> Result<Option<Action>, PassError> {
+        self.replacing_at = price;
         let k = self.k.clone();
         let pending_key = side_entry(&k, &stop.id);
         let view = ctx.view;

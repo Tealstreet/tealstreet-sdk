@@ -194,7 +194,7 @@ pub fn book(orders: &[Rc<Order>], max_loss: MaxLoss) -> Book {
 
 /// TS's mocked core: `{ kind: 'price', price: autoPrice }`, and no budget.
 pub struct FixedPrice {
-    pub price: Cell<f64>,
+    pub price: Rc<Cell<f64>>,
     pub clamped: Cell<bool>,
     /// Prices answered before falling back to `price` (TS `mockReturnValueOnce`).
     pub once: RefCell<Vec<f64>>,
@@ -316,7 +316,7 @@ impl World {
             market: market(),
             amount_limits: AmountLimits::default(),
             pricing: FixedPrice {
-                price: Cell::new(58_000.0),
+                price: Rc::new(Cell::new(58_000.0)),
                 clamped: Cell::new(false),
                 once: RefCell::new(Vec::new()),
                 committed_loss: Cell::new(None),
