@@ -274,13 +274,14 @@ async fn same_owner_resume_updates_the_connection_id() {
         .run_until(async {
             let (account, session, mut old_sent) = fixture(Some("before-resume")).await;
             let registry = session.registry.clone();
-            let resume = session.resume_id.clone();
+            let (resume, proof) = (session.resume_id.clone(), session.resume_proof.clone());
             session.close();
             while old_sent.try_recv().is_ok() {}
             drop(old_sent);
             let (mut next, mut sent) = user_session(registry, "u");
             next.identity.resume_from = Some(resume);
             next.open().await;
+            next.present_resume_proof(&proof).await;
             next.init(init(Some("after-resume"))).await.unwrap();
             assert!(Arc::ptr_eq(&account, &next.joined["acct"].account));
             let frame = envelope::msg("acct", "exec-result", json!({"reqId":"resumed"}));
@@ -426,11 +427,12 @@ async fn resumed_pending_sign_request_uses_the_new_registration() {
             let work = signing(&account);
             let before = sign_request(&mut first_sent).await;
             let registry = first.registry.clone();
-            let resume = first.resume_id.clone();
+            let (resume, proof) = (first.resume_id.clone(), first.resume_proof.clone());
             first.close();
             let (mut next, mut sent) = user_session(registry, "u");
             next.identity.resume_from = Some(resume);
             next.open().await;
+            next.present_resume_proof(&proof).await;
             next.init(init(Some("after-resume"))).await.unwrap();
             let after = sign_request(&mut sent).await;
             assert_eq!(
