@@ -78,6 +78,10 @@ merges landed close together.
 - A release that builds takes about 8 minutes; a superseded or already-published
   one takes about 1. In a burst, a commit waits for those ahead of it. A roster
   job that stays pending is waiting its turn: leave it, do not re-run it.
+- A hung release blocks the queue, so every job has a timeout: roster 15 minutes,
+  each family build 45, publish 20. Runner wait does not count. The slowest of
+  recent successful jobs took 1.4, 8.2 and 5.3 minutes. Each guard request fails
+  after 30 seconds, naming the request; a stalled staged-ref lookup grants no exception.
 - Re-running a Rust SDK run for a commit from before this change uses that commit's
   old workflow file, which lacks `queue: max`, so it may still cancel a waiting release.
   The cancelled commit's completion fallback, which always uses master's file,

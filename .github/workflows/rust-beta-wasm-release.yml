@@ -56,6 +56,8 @@ jobs:
       (github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_branch == 'master')
     runs-on: ubuntu-latest
+    # A hung job holds up every release queued behind it.
+    timeout-minutes: 15
     outputs:
       families: ${{ steps.roster.outputs.families }}
       sdk_sha: ${{ steps.source.outputs.sdk_sha }}
@@ -125,6 +127,7 @@ jobs:
           try {
             const response = await fetch(`https://api.github.com/repos/${repo}/git/ref/heads/copybara/sdk-import-staged`, {
               headers: { Authorization: `Bearer ${process.env.GH_TOKEN}`, Accept: 'application/vnd.github+json' },
+              signal: AbortSignal.timeout(30_000),
             });
             const ref = response.status === 200 ? await response.json() : null;
             if (response.status !== 200 && response.status !== 404)
@@ -231,6 +234,7 @@ jobs:
     needs: [roster, build]
     if: needs.roster.outputs.publish == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:

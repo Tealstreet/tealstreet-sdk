@@ -125,6 +125,11 @@ test('every commit and trigger waits in one release queue that never cancels a w
   assert.equal(workflow.match(/^\s*concurrency:/gm).length, 1, 'the one group covers the superseded check through publish');
 });
 
+test('every release job has a timeout, so a hung one cannot hold the queue for GitHub\'s 6-hour default', () => {
+  for (const [name, minutes] of [['roster', 15], ['build', 45], ['release', 20]])
+    assert.match(job(name), new RegExp(`\\n {4}timeout-minutes: ${minutes}\\n`), name);
+});
+
 test('the release queue cannot be the group its caller already holds', () => {
   const group = rustWorkflow.match(/\nconcurrency:\n {2}group: \$\{\{ (.*) \}\}\n/)?.[1];
   assert.ok(group);
@@ -253,6 +258,7 @@ const lookupStage = async (reply, { throws = false } = {}) => {
   await runInNewContext(`(async () => { ${stagedProgram} })()`, {
     process: { argv: ['node', '-', 'Tealstreet/tealstreet-sdk', stagedSdk], env: { GH_TOKEN: 'synthetic-read-token' } },
     console: { log: value => logs.push(value), error: value => errors.push(value) },
+    AbortSignal,
     fetch: async (url, init) => {
       calls.push({ url, init });
       if (throws) throw new Error('synthetic-private-network-error');
@@ -269,6 +275,7 @@ test('the actual inline lookup grants only an exact commit ref using the existin
   assert.equal(valid.calls.length, 1);
   assert.equal(valid.calls[0].url, 'https://api.github.com/repos/Tealstreet/tealstreet-sdk/git/ref/heads/copybara/sdk-import-staged');
   assert.equal(valid.calls[0].init.method, undefined, 'default GET, never write');
+  assert.ok(valid.calls[0].init.signal instanceof AbortSignal, 'the lookup cannot hang');
   for (const invalid of [{}, { ...ref, ref: 'refs/heads/master' },
     { ...ref, object: { type: 'tag', sha: stagedSdk } }, { ...ref, object: { type: 'commit', sha: 'a'.repeat(40) } }]) {
     assert.deepEqual((await lookupStage({ status: 200, json: invalid })).logs, []);
