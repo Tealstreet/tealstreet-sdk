@@ -72,6 +72,9 @@ struct Job {
     live: Option<Request>,
     /// Set while a replacement waits for its accepted cancel to end.
     cancel_wait: Option<safe_cex_engine::request_context::ConditionWait>,
+    /// A moved stop whose accepted trigger is not proven yet: its id and the wait that holds
+    /// this command's answer, so no caller sees the old trigger and sends the move again.
+    stop_move: Option<(String, safe_cex_engine::request_context::ConditionWait)>,
     /// The amended order, once its cancel is proven and its replacement is issued.
     replacing: Option<(String, OrderSide, OrderType)>,
     /// The amended stop's put-back, taken from its replacement when issued.
@@ -263,6 +266,8 @@ pub(crate) enum Outcome {
 const CLOCK_SKEW_MS: f64 = 5_000.;
 /// How long an amend waits for the socket to end the order its cancel moved to PendingCancel.
 const CANCEL_CONFIRM_MS: u32 = 10_000;
+/// Past the amend's own deadline, which always releases a stop move's wait first.
+const STOP_MOVE_WAIT_MS: u32 = crate::account::AMEND_DEADLINE_MS as u32 + 5_000;
 struct Step {
     method: Method,
     path: &'static str,
@@ -2186,6 +2191,7 @@ impl PhemexPerpetuals {
                         signed_until: None,
                         live: None,
                         cancel_wait: None,
+                        stop_move: None,
                         replacing: None,
                         protect: None,
                         restoring: false,
@@ -2948,6 +2954,35 @@ impl PhemexPerpetuals {
                     .command
                     .and_then(|id| self.trading.jobs.get(&id))
                     .is_some_and(|job| !job.steps.is_empty());
+                let moved_stop = match &request.call {
+                    Call::Amend { before, .. }
+                        if !has_next
+                            && is_stop(before.kind)
+                            && self.stop_move_unproven(cx, &before.id, None) =>
+                    {
+                        Some(before.id.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(id) = moved_stop {
+                    match cx.serial_plan_settle_wait(plan, slot, context, STOP_MOVE_WAIT_MS) {
+                        Ok(wait) => {
+                            if let Some(job) = request
+                                .command
+                                .and_then(|id| self.trading.jobs.get_mut(&id))
+                            {
+                                job.stop_move = Some((id, wait));
+                                job.effective = true;
+                            }
+                            self.account_write(cx);
+                            self.account_refresh(cx);
+                        }
+                        Err(error) => {
+                            self.finish_failed_trade(cx, request, error.venue_error(), true);
+                        }
+                    }
+                    return;
+                }
                 let wait_for_cancel = request
                     .command
                     .and_then(|id| self.trading.jobs.get(&id))
@@ -3252,6 +3287,26 @@ impl PhemexPerpetuals {
                 job.cancel_wait = None;
             }
         }
+        self.wake_moved_stops(cx, None);
+    }
+    /// Answers each stop move whose trigger is now proven, or that nothing will prove.
+    pub(crate) fn wake_moved_stops(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: Option<crate::account::AmendRead<'_>>,
+    ) {
+        let settled: Vec<_> = (self.trading.jobs.iter())
+            .filter_map(|(command, job)| Some((*command, &job.stop_move.as_ref()?.0)))
+            .filter(|(_, id)| !self.stop_move_unproven(cx, id, read))
+            .map(|(command, _)| command)
+            .collect();
+        for command in settled {
+            if let Some(job) = self.trading.jobs.get_mut(&command)
+                && let Some((_, wait)) = job.stop_move.take()
+            {
+                let _ = cx.release_condition_wait(&wait);
+            }
+        }
     }
     pub(crate) fn replacement_wait_expired(
         &mut self,
@@ -3270,6 +3325,16 @@ impl PhemexPerpetuals {
             return;
         };
         let job = self.trading.jobs.remove(&id).unwrap();
+        if job.stop_move.is_some() {
+            let mut error = VenueError::new(
+                "Phemex accepted your stop change but hasn’t shown it. Check your open orders before trying again.",
+            )
+            .outcome(safe_cex_engine::Outcome::Unknown);
+            error.presents = true;
+            let _ = cx.fail_plan(&job.plan, error.partial_ids(&job.ids));
+            self.orders_reconcile(cx);
+            return;
+        }
         let error = "Phemex cancel was accepted but not confirmed within 10 s; replacement was not sent. Check the order and any position it protected";
         cx.command_error(id, error);
         let _ = cx.fail_plan(&job.plan, error);
@@ -3284,6 +3349,11 @@ impl PhemexPerpetuals {
         else {
             return;
         };
+        // A settled stop move has no further call: only its answer is left.
+        if self.trading.jobs[&id].steps.is_empty() {
+            self.trade_next(cx, id);
+            return;
+        }
         let Some(slot) = cx
             .plan_slots(plan)
             .ok()
@@ -3521,6 +3591,7 @@ mod tests {
                     signed_until: None,
                     live: None,
                     cancel_wait: None,
+                    stop_move: None,
                     replacing: None,
                     protect: None,
                     restoring: false,

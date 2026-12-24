@@ -5,7 +5,7 @@ mod support;
 #[path = "support/unknown_fields.rs"]
 mod unknown_fields;
 use safe_cex_engine::model::*;
-use safe_cex_engine::{Action, Command, Event, HttpRequest, Notice, Response};
+use safe_cex_engine::{Action, Command, Event, HttpRequest, Notice, Response, SocketId};
 use safe_cex_venue_phemex::PhemexPerpetuals;
 use serde_json::{Value, json};
 use support::{Options, PreparedEngine as Engine};
@@ -204,6 +204,10 @@ fn source(mode: &str) -> Engine<PhemexPerpetuals> {
 
 /// A normal (data-source) engine whose USDT account read returns `rows`.
 fn source_with(rows: Vec<Value>) -> Engine<PhemexPerpetuals> {
+    source_actions(rows).0
+}
+
+fn source_actions(rows: Vec<Value>) -> (Engine<PhemexPerpetuals>, Vec<Action>) {
     let mut e = support::prepared_engine(keyed());
     e.start(0.);
     let a: Vec<_> = e.drain_actions().collect();
@@ -227,14 +231,15 @@ fn source_with(rows: Vec<Value>) -> Engine<PhemexPerpetuals> {
         } else {
             vec![]
         };
-        respond(
+        let read = respond(
             &mut e,
             &r,
             &json!({"code":0,"data":{"account":{"currency":currency,"accountBalanceRv":"1000","totalUsedBalanceRv":"0"},"positions":rows}}).to_string(),
         );
+        a.extend(read);
     }
-    e.drain_actions().for_each(drop);
-    e
+    a.extend(e.drain_actions());
+    (e, a)
 }
 
 #[test]
@@ -906,4 +911,138 @@ fn a_frame_fed_accepted_price_never_shown_is_reported_at_its_deadline() {
         1,
         "the retired amend no longer holds the resize"
     );
+}
+
+/// A hedged long's data source with its private stream logged in.
+fn streaming_source() -> (Engine<PhemexPerpetuals>, SocketId) {
+    let (mut e, actions) = source_actions(vec![json!({
+        "symbol":"BTCUSDT","currency":"USDT","posMode":"Hedged","posSide":"Long","side":"Buy",
+        "size":"0.1","avgEntryPriceRp":"69000","leverageRr":"-10","crossMargin":true
+    })]);
+    let socket = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::WsConnect {
+                socket,
+                channel: Some(safe_cex_engine::SocketChannel::Private),
+                ..
+            } => Some(*socket),
+            _ => None,
+        })
+        .expect("private socket");
+    e.handle(1001., Event::WsOpened { socket });
+    e.handle(
+        1001.,
+        Event::WsMessage {
+            socket,
+            text: r#"{"id":999,"result":{"status":"success"}}"#,
+        },
+    );
+    e.drain_actions().for_each(drop);
+    (e, socket)
+}
+
+/// Frame-fed, a moved stop's command waits for the source frame that shows the new trigger:
+/// one open row under one id throughout, one write, and no unconfirmed report. The source
+/// reads the live rows `tests/trading/native_amend.rs` documents.
+#[test]
+fn a_moved_stop_answers_once_a_frame_shows_its_trigger() {
+    let live: Value = serde_json::from_str(include_str!("trading/stop_move_frames.json")).unwrap();
+    for (kind, from, to) in [
+        ("sized", 68000., 67900.),
+        ("wholePosition", 68000., 67900.),
+        ("takeProfit", 71000., 71100.),
+    ] {
+        let mut e = frame_fed();
+        let (mut source, socket) = streaming_source();
+        let mut relay = |e: &mut Engine<PhemexPerpetuals>, now: f64, step: &str| {
+            let text = json!({
+                "type":"incremental","timestamp":2_000_000_000_u64,"orders_p":[live[kind][step]]
+            })
+            .to_string();
+            source.handle(
+                now,
+                Event::WsMessage {
+                    socket,
+                    text: &text,
+                },
+            );
+            source.drain_actions().for_each(drop);
+            e.apply_frame(now, source.snapshot_frame(now), true)
+                .unwrap();
+            e.drain_actions().collect::<Vec<_>>()
+        };
+        relay(&mut e, 1002., "created");
+        assert_one_open(&e, from);
+        let sent = command(
+            &mut e,
+            Command::AmendOrder {
+                command: 1,
+                id: "old".into(),
+                price: Some(to),
+                amount: None,
+            },
+        );
+        assert!(refused(&sent).is_none(), "{:?}", refused(&sent));
+        let sent = requests(&sent);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(
+            sent[0].url.contains("/g-orders/replace?"),
+            "{}",
+            sent[0].url
+        );
+        assert_eq!(param(&sent[0], "posSide").as_deref(), Some("Long"));
+        let mut seen = respond(
+            &mut e,
+            &sent[0],
+            r#"{"code":0,"msg":"","data":{"bizError":0,"orderID":"","clOrdID":"","symbol":"UNSPECIFIED","side":"None","actionTimeNs":0,"transactTimeNs":0,"orderType":"UNSPECIFIED","priceRp":"","orderQtyRq":"","timeInForce":"UNSPECIFIED","cumQtyRq":"","leavesQtyRq":"","stopDirection":"UNSPECIFIED","stopPxRp":"","trigger":"UNSPECIFIED","execStatus":"Init","ordStatus":"Created","execInst":"None"}}"#,
+        );
+        assert!(!answered(&seen), "{kind}: the old trigger still shows");
+        assert_one_open(&e, from);
+        // A frame from before the move proves nothing.
+        seen.extend(relay(&mut e, 1003., "created"));
+        assert!(!answered(&seen), "{kind}");
+        assert_one_open(&e, from);
+        seen.extend(relay(&mut e, 1004., "moved"));
+        assert!(answered(&seen), "{kind}: {seen:?}");
+        assert_one_open(&e, to);
+        for timer in timers(&seen) {
+            e.handle(40_000., Event::TimerFired { timer });
+            seen.extend(e.drain_actions());
+        }
+        assert!(requests(&seen).is_empty(), "{kind}: one write, no read");
+        assert!(
+            !seen.iter().any(|a| matches!(a,
+                Action::Notice(Notice::Event(event)) if event.message.contains("order old was amended"))),
+            "{kind}: {seen:?}"
+        );
+        assert_one_open(&e, to);
+    }
+}
+
+fn answered(actions: &[Action]) -> bool {
+    actions
+        .iter()
+        .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 1, .. })))
+}
+
+fn timers(actions: &[Action]) -> Vec<safe_cex_engine::TimerId> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::SetTimer { timer, .. } => Some(*timer),
+            _ => None,
+        })
+        .collect()
+}
+
+#[track_caller]
+fn assert_one_open(e: &Engine<PhemexPerpetuals>, trigger: f64) {
+    let rows: Vec<_> = e
+        .store()
+        .orders()
+        .iter()
+        .map(|order| (order.id.as_str(), order.status, order.price))
+        .collect();
+    assert_eq!(rows, [("old", OrderStatus::Open, trigger)]);
 }

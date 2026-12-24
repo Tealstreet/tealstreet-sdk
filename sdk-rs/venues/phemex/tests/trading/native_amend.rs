@@ -1601,12 +1601,13 @@ fn a_stops_blank_answer_is_accepted_and_its_census_proves_the_trigger() {
     stop(&mut e, OrderType::StopLoss, 0.1);
     let w = writes(&amend(&mut e, Some(67900.), None));
     let a = respond(&mut e, &w[0], blank_ack());
-    assert_eq!(done(&a).as_deref(), Ok(r#"["old"]"#));
+    assert!(!answered(&a), "no answer before the trigger shows: {a:?}");
     assert!(writes(&a).is_empty());
     assert_eq!(e.store().order("old").unwrap().price, 68000.);
     let (census, _) = census_timers(&a, 1001.);
     let read = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
-    reply(&mut e, 1300., &read[0], 200, &listed_stop("67900"));
+    let a = reply(&mut e, 1300., &read[0], 200, &listed_stop("67900"));
+    assert_eq!(done(&a).as_deref(), Ok(r#"["old"]"#));
     let stored = e.store().order("old").unwrap();
     assert_eq!(stored.price, 67900.);
     assert_eq!(stored.status, OrderStatus::Open);
@@ -1684,4 +1685,211 @@ fn a_stop_answer_that_is_not_the_blank_template_is_unknown() {
     let w = writes(&amend(&mut e, Some(67900.), None));
     let a = respond(&mut e, &w[0], blank_ack());
     assert_eq!(failure(&a).outcome, Some(safe_cex_engine::Outcome::Unknown));
+}
+
+/// Whether command 1 has its answer, success or failure.
+fn answered(actions: &[Action]) -> bool {
+    actions.iter().any(|a| {
+        matches!(
+            a,
+            Action::Notice(
+                Notice::CommandDone { command: 1, .. } | Notice::CommandFailed { command: 1, .. }
+            )
+        )
+    })
+}
+
+/// Live order rows (2026-12-24) of a hedged long's stops: created, moved by a replace, and
+/// ended by the position closing. Ids are replaced, account fields dropped, and the symbol,
+/// size, triggers and times are the tests' own.
+fn stop_frame(kind: &str, step: &str) -> Value {
+    let frames: Value = serde_json::from_str(include_str!("stop_move_frames.json")).unwrap();
+    let row = frames[kind][step].clone();
+    assert!(row.is_object(), "{kind} {step}");
+    row
+}
+
+const LIVE_STOPS: [(&str, f64, f64); 3] = [
+    ("sized", 68000., 67900.),
+    ("wholePosition", 68000., 67900.),
+    ("takeProfit", 71000., 71100.),
+];
+
+fn push_stop(
+    e: &mut Engine<PhemexPerpetuals>,
+    socket: SocketId,
+    now: f64,
+    row: &Value,
+) -> Vec<Action> {
+    let text =
+        json!({"type":"incremental","timestamp":2_000_000_000_u64,"orders_p":[row]}).to_string();
+    at(
+        e,
+        now,
+        Event::WsMessage {
+            socket,
+            text: &text,
+        },
+    )
+}
+
+/// A hedged long whose stop arrived on the stream, as Phemex sent it.
+fn live_stop(kind: &str) -> (Engine<PhemexPerpetuals>, SocketId) {
+    let (mut e, socket) = authenticated("Hedged");
+    protected_long(&mut e);
+    let mut long = e.store().positions()[0].clone();
+    long.position_mode = Some(PositionMode::Hedged);
+    e.store_mut().set_positions(vec![long]);
+    push_stop(&mut e, socket, 1000., &stop_frame(kind, "created"));
+    (e, socket)
+}
+
+#[track_caller]
+fn assert_one_open_stop(e: &Engine<PhemexPerpetuals>, trigger: f64) {
+    let rows: Vec<_> = e
+        .store()
+        .orders()
+        .iter()
+        .map(|order| (order.id.as_str(), order.status, order.price))
+        .collect();
+    assert_eq!(rows, [("old", OrderStatus::Open, trigger)]);
+}
+
+/// The one live frame a move sends proves it alone, before or after the answer: one open
+/// row under one id throughout, no read answered, nothing reported and nothing sent again.
+#[test]
+fn a_moved_stops_live_frame_alone_proves_it() {
+    for (kind, from, to) in LIVE_STOPS {
+        for frame_first in [false, true] {
+            let (mut e, socket) = live_stop(kind);
+            assert_one_open_stop(&e, from);
+            let w = writes(&amend(&mut e, Some(to), None));
+            assert_eq!(w.len(), 1, "{kind}");
+            assert!(w[0].url.contains("/g-orders/replace?"), "{}", w[0].url);
+            assert_eq!(p(&w[0], "posSide").as_deref(), Some("Long"));
+            assert_one_open_stop(&e, from);
+            let moved = stop_frame(kind, "moved");
+            let mut seen = Vec::new();
+            if frame_first {
+                seen.extend(push_stop(&mut e, socket, 1001., &moved));
+                assert_one_open_stop(&e, to);
+                assert!(!answered(&seen), "{kind}: the answer is still due");
+                seen.extend(respond(&mut e, &w[0], blank_ack()));
+            } else {
+                seen.extend(respond(&mut e, &w[0], blank_ack()));
+                assert_one_open_stop(&e, from);
+                assert!(!answered(&seen), "{kind}: the old trigger still shows");
+                seen.extend(push_stop(&mut e, socket, 1002., &moved));
+            }
+            assert_eq!(done(&seen).as_deref(), Ok(r#"["old"]"#), "{kind}");
+            assert_one_open_stop(&e, to);
+            // A repeated move sends the same frame again.
+            seen.extend(push_stop(&mut e, socket, 1003., &moved));
+            assert_one_open_stop(&e, to);
+            let (_, later) = drive_answering(&mut e, seen, 1003., 60_000., |_, _, _| vec![]);
+            assert!(!amend_unconfirmed(&later), "{kind} {frame_first}");
+            assert!(writes(&later).is_empty(), "{kind} {frame_first}");
+            assert_one_open_stop(&e, to);
+        }
+    }
+}
+
+/// The position closing ends a moved stop, and ends one whose move still waits: that
+/// answers the command, since nothing is left to prove.
+#[test]
+fn a_moved_stop_that_ends_leaves_no_open_row_and_no_waiting_command() {
+    for (kind, _, to) in LIVE_STOPS {
+        for shown in [false, true] {
+            let (mut e, socket) = live_stop(kind);
+            let w = writes(&amend(&mut e, Some(to), None));
+            let mut seen = respond(&mut e, &w[0], blank_ack());
+            assert!(!answered(&seen), "{kind}");
+            if shown {
+                seen.extend(push_stop(&mut e, socket, 1002., &stop_frame(kind, "moved")));
+                assert_one_open_stop(&e, to);
+            }
+            seen.extend(push_stop(&mut e, socket, 1003., &stop_frame(kind, "ended")));
+            assert!(answered(&seen), "{kind} {shown}");
+            assert!(writes(&seen).is_empty(), "{kind} {shown}");
+            assert!(
+                (e.store().order("old")).is_none_or(|order| order.status != OrderStatus::Open),
+                "{kind} {shown}"
+            );
+        }
+    }
+}
+
+/// A read sent before the answer may still list the old trigger, so it releases nothing;
+/// the next one, asked for after the answer, does, whatever it lists.
+#[test]
+fn only_a_read_asked_for_after_the_answer_releases_a_moved_stop() {
+    let mut e = engine();
+    plain(&mut e);
+    let mut limit = e.store().order("old").unwrap().clone();
+    limit.id = "limit".into();
+    limit.client_order_id = None;
+    e.store_mut().upsert_order(limit);
+    stop(&mut e, OrderType::StopLoss, 0.1);
+    let w = writes(&command(
+        &mut e,
+        Command::AmendOrder {
+            command: 2,
+            id: "limit".into(),
+            price: Some(67800.),
+            amount: None,
+        },
+    ));
+    let mut ack = replaced("67800", "0.1");
+    ack["data"]["orderID"] = json!("limit");
+    ack["data"]["clOrdID"] = json!("");
+    let a = respond(&mut e, &w[0], ack);
+    let (census, _) = census_timers(&a, 1001.);
+    let early = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
+    assert_eq!(early.len(), 1, "a read is in flight before the move");
+
+    let w = writes(&at(
+        &mut e,
+        1252.,
+        Event::Command(Command::AmendOrder {
+            command: 1,
+            id: "old".into(),
+            price: Some(67900.),
+            amount: None,
+        }),
+    ));
+    let mut seen = reply(&mut e, 1300., &w[0], 200, &blank_ack().to_string());
+    seen.extend(reply(&mut e, 1301., &early[0], 200, &listed_stop("68000")));
+    assert!(!answered(&seen), "the earlier read proves nothing");
+    let mut released = 0;
+    let (reads, seen) = drive_answering(&mut e, seen, 1301., 60_000., |e, now, read| {
+        let a = reply(e, now, read, 200, &listed_stop("68000"));
+        released += usize::from(answered(&a));
+        a
+    });
+    assert!(!reads.is_empty());
+    assert_eq!(released, 1, "a later read answers it, once");
+    assert!(writes(&seen).is_empty(), "never sent again");
+}
+
+/// With no frame and no read, the command ends as unknown at the amend's deadline.
+#[test]
+fn a_moved_stop_nothing_shows_ends_at_its_deadline() {
+    let (mut e, _) = live_stop("sized");
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], blank_ack());
+    let (_, seen) = drive_answering(&mut e, a, 1001., 60_000., |_, _, _| vec![]);
+    assert!(answered(&seen), "the command never hangs");
+    assert!(amend_unconfirmed(&seen));
+    assert!(writes(&seen).is_empty(), "never sent again");
+    assert_one_open_stop(&e, 68000.);
+}
+
+/// Only a Rejected row is a refused replace; a live one is the order itself.
+#[test]
+fn a_live_row_after_a_refused_replace_is_still_read() {
+    let (mut e, socket) = live_stop("sized");
+    let mut row = stop_frame("sized", "moved");
+    row["execStatus"] = json!("ReplaceRejected");
+    push_stop(&mut e, socket, 1001., &row);
+    assert_one_open_stop(&e, 67900.);
 }

@@ -156,7 +156,9 @@ const AMEND_CONFIRM_MS: f64 = 2_000.;
 const AMEND_UNPROVEN_READS: u32 = 4;
 /// How long an accepted amend may stay unproven, across failed and outrun reads or
 /// frame-fed silence, before it is reported unconfirmed and its wait retires.
-const AMEND_DEADLINE_MS: f64 = 30_000.;
+pub(crate) const AMEND_DEADLINE_MS: f64 = 30_000.;
+/// An open-order read with the rows it listed for amended orders.
+pub(crate) type AmendRead<'a> = (&'a OrdersRead, &'a HashMap<String, (Order, u64)>);
 /// Reads with rows this engine cannot map before giving up on a symbol.
 const INCOMPLETE_READS: u32 = 3;
 const RESTING_ROWS_READ_MS: f64 = 60_000.;
@@ -2327,6 +2329,7 @@ impl PhemexPerpetuals {
         self.cancel_late_orders(cx, &read, complete);
         if !outran {
             self.apply_amend_census(cx, &read, &amended_prices);
+            self.wake_moved_stops(cx, Some((&read, &amended_prices)));
         } else {
             self.amend_census_outran(cx, &read);
         }
@@ -2346,6 +2349,7 @@ impl PhemexPerpetuals {
             entry.abandoned = true;
             let owed = std::mem::take(&mut entry.amended);
             Self::amend_unconfirmed(cx, &symbol, owed.into_iter().map(|(id, _)| id));
+            self.wake_moved_stops(cx, None);
             cx.notice(Level::Error, code::CHILD_LEG_FAILED,
                 format!(
                     "Phemex {symbol} open orders include rows this engine cannot read; \
@@ -2594,6 +2598,27 @@ impl PhemexPerpetuals {
             Self::amend_unconfirmed(cx, &symbol, std::iter::once(id));
         }
         true
+    }
+    /// Whether a moved stop's command still waits: its row shows neither the new trigger
+    /// nor an end, and no open-order read asked for after the answer has listed it.
+    pub(crate) fn stop_move_unproven(
+        &self,
+        cx: &Cx<'_, Pending>,
+        id: &str,
+        read: Option<AmendRead<'_>>,
+    ) -> bool {
+        let answered = read.is_some_and(|(read, listed)| {
+            listed.contains_key(id)
+                && (self.account.amend_census.get(&read.symbol))
+                    .is_none_or(|burst| burst.census.is_none())
+                && (self.account.reconcile.get(&read.symbol)).is_none_or(|entry| {
+                    !(entry.amended.iter())
+                        .any(|(owed, generation)| owed == id && *generation > read.generation)
+                })
+        });
+        !answered
+            && !Self::amend_ended(cx, id)
+            && (cx.store.order(id)).is_some_and(|order| self.amend_price_unproven(order))
     }
     fn amend_owed(&self, id: &str) -> bool {
         self.account
@@ -2929,6 +2954,7 @@ impl PhemexPerpetuals {
             return true;
         }
         if self.amend_census_due(cx, timer) || self.amend_deadline(cx, timer) {
+            self.wake_moved_stops(cx, None);
             return true;
         }
         if self.account.refresh == Some(timer) {
