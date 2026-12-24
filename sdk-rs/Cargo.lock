@@ -4343,6 +4343,7 @@ name = "safe-cex-venue-bingx"
 version = "0.1.0"
 dependencies = [
  "safe-cex-crypto",
+ "safe-cex-enforced-risk",
  "safe-cex-engine",
  "serde",
  "serde_json",

@@ -7,6 +7,8 @@ use safe_cex_engine::{
     SocketId, TimerId, wire,
 };
 use safe_cex_venue_bingx::Bingx;
+#[path = "../../../algos/enforced-risk/tests/support/hedge_closer.rs"]
+mod hedge_closer;
 mod support;
 use support::Options;
 
@@ -6363,4 +6365,74 @@ fn readable_rest_attachment_absence_clears_stream_uncertainty() {
             );
         }
     }
+}
+
+/// Native side, `positionSide`, and the leg the row must name (TEAL-487).
+const LEG_CASES: [(&str, Option<&str>, Option<PositionSide>); 5] = [
+    ("SELL", Some("LONG"), Some(PositionSide::Long)),
+    ("BUY", Some("SHORT"), Some(PositionSide::Short)),
+    ("SELL", Some("BOTH"), None),
+    ("SELL", Some("SIDEWAYS"), None),
+    ("SELL", None, None),
+];
+fn named_leg(h: &Harness, id: &str) -> Option<PositionSide> {
+    let order = h.engine.store().order(id).unwrap_or_else(|| panic!("{id}"));
+    order.extra.as_ref().and_then(|extra| extra.position_side)
+}
+
+#[test]
+fn a_hedge_closer_names_its_leg_and_does_not_block_the_other_legs_stop() {
+    let price = |side: &str| if side == "SELL" { "60500" } else { "59500" };
+    let listed: Vec<String> = LEG_CASES
+        .into_iter()
+        .enumerate()
+        .flat_map(|(i, (side, leg, _))| {
+            let leg = leg.map_or(String::new(), |leg| format!(r#","positionSide":"{leg}""#));
+            [
+                format!(r#"{{"orderId":{},"symbol":"BTC-USDT","type":"LIMIT","side":"{side}","status":"NEW","origQty":"0.05","executedQty":"0","price":"{}","timeInForce":"GTC","reduceOnly":false{leg}}}"#, 700 + i, price(side)),
+                format!(r#"{{"orderId":{},"symbol":"BTC-USDT","type":"STOP_MARKET","side":"{side}","status":"NEW","origQty":"0.05","executedQty":"0","price":"0","stopPrice":"58000","workingType":"MARK_PRICE","reduceOnly":false{leg}}}"#, 720 + i),
+            ]
+        })
+        .collect();
+    let mut h = Harness::ready_with_orders(&format!(
+        r#"{{"code":0,"data":{{"orders":[{}]}}}}"#,
+        listed.join(",")
+    ));
+    let update = |id: usize, side: &str, filled: &str, status: &str, leg: Option<&str>| {
+        let leg = leg.map_or(String::new(), |leg| format!(r#","ps":"{leg}""#));
+        format!(
+            r#"{{"e":"ORDER_TRADE_UPDATE","E":1001,"o":{{"i":{id},"s":"BTC-USDT","o":"LIMIT","S":"{side}","X":"{status}","q":"0.05","z":"{filled}","p":"{}","f":"GTC","ro":false{leg}}}}}"#,
+            price(side)
+        )
+    };
+    for (i, (side, leg, _)) in LEG_CASES.into_iter().enumerate() {
+        h.message(&update(740 + i, side, "0", "NEW", leg));
+    }
+    for (i, (_, _, expected)) in LEG_CASES.into_iter().enumerate() {
+        for base in [700, 720, 740] {
+            assert_eq!(
+                named_leg(&h, &(base + i).to_string()),
+                expected,
+                "{base}+{i}"
+            );
+        }
+    }
+    for id in ["700", "740"] {
+        hedge_closer::assert_leg_unblocks_the_other_stop(h.engine.store(), id, PositionSide::Long);
+    }
+    for id in ["701", "741"] {
+        hedge_closer::assert_leg_unblocks_the_other_stop(h.engine.store(), id, PositionSide::Short);
+    }
+    // An update that omits `ps` keeps the leg the order already named; one that says BOTH does not.
+    h.message(&update(740, "SELL", "0.01", "PARTIALLY_FILLED", None));
+    assert_eq!(h.engine.store().order("740").unwrap().filled, 0.01);
+    assert_eq!(named_leg(&h, "740"), Some(PositionSide::Long));
+    h.message(&update(
+        740,
+        "SELL",
+        "0.02",
+        "PARTIALLY_FILLED",
+        Some("BOTH"),
+    ));
+    assert_eq!(named_leg(&h, "740"), None);
 }

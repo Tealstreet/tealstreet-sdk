@@ -16,8 +16,8 @@ use safe_cex_engine::fresh_positions::FreshPositions;
 use safe_cex_engine::log::code;
 use safe_cex_engine::metadata::{Observation, ObservedSetting};
 use safe_cex_engine::model::{
-    Balance, MarginType, Order, OrderSide, OrderStatus, OrderType, Position, PositionMode,
-    PositionSide, StopTriggerType, TimeInForce,
+    Balance, MarginType, Order, OrderExtra, OrderSide, OrderStatus, OrderType, Position,
+    PositionMode, PositionSide, StopTriggerType, TimeInForce,
 };
 use safe_cex_engine::request_context::{Session, SessionPolicy};
 use safe_cex_engine::selected_read::ReadRole;
@@ -2490,6 +2490,16 @@ pub(crate) fn map_order(native: &NativeOrder<'_>, cx: &Cx<'_, Pending>) -> Optio
     } else {
         None
     };
+    // Hedge mode takes no `reduceOnly`, so only the row's own leg says what it closes (TEAL-487).
+    // An order's leg never changes: a stream row that omits it keeps the one already named.
+    let position_side = match native.position_side.as_ref() {
+        "LONG" => Some(PositionSide::Long),
+        "SHORT" => Some(PositionSide::Short),
+        "" => existing
+            .and_then(|o| o.extra.as_ref())
+            .and_then(|extra| extra.position_side),
+        _ => None,
+    };
     Some(Order {
         id: id.to_owned(),
         parent_id: native
@@ -2518,7 +2528,10 @@ pub(crate) fn map_order(native: &NativeOrder<'_>, cx: &Cx<'_, Pending>) -> Optio
         trigger_type,
         take_profit: None,
         stop_loss: None,
-        extra: None,
+        extra: position_side.map(|side| OrderExtra {
+            position_side: Some(side),
+            ..OrderExtra::default()
+        }),
     })
 }
 

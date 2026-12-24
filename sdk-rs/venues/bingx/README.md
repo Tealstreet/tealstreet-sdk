@@ -579,3 +579,10 @@ See [protective edits](../../../../docs/plans/callers/bingx-protective-edits.md)
 for the native classes, proof requirements and frame-state version contract.
 The genuine <=5 s per-source proof is intentionally stricter than legacy TS,
 which optionally checked Store Mark without a receipt-age gate.
+
+## Hedge leg on order rows (TEAL-487)
+
+BingX takes no `reduceOnly` in hedge mode. Every swap order row therefore carries BingX's own
+`positionSide` / `ps` as `Order.positionSide`: `LONG` or `SHORT` only, else unset. A stream row
+that omits the field keeps the leg an earlier row of the same order named. Contract and
+frame bits: `sdk-rs/venues/binance/README.md` "Hedge leg on order rows".
