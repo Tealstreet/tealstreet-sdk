@@ -199,8 +199,9 @@ pub struct Trading {
     /// Published `buyLimitPriceRatio`/`sellLimitPriceRatio` by symbol; zero is unpublished.
     pub(crate) price_limits: HashMap<String, (f64, f64)>,
     acknowledged: HashMap<String, (String, Planned)>,
-    /// The last accepted whole-position TP/SL: its row may not have streamed yet.
-    whole_placed: Option<WholePlaced>,
+    /// Whole-position TP/SL accepted moments ago, whose rows may not have streamed yet, by
+    /// symbol and `posSide`. This state belongs to one account.
+    whole_placed: HashMap<(String, &'static str), WholePlaced>,
     /// Commands behind the active job, each a Preflight parked with no I/O.
     queue: VecDeque<Queued>,
     active: Option<Job>,
@@ -2722,9 +2723,7 @@ impl BitgetFutures {
         let sized = payload.clone();
         payload.tpsl_mode = Some("full");
         payload.qty = None;
-        if o.client_order_id.is_none() {
-            payload.client_oid = Some(mint_whole(cx)?);
-        }
+        payload.client_oid.clone_from(&o.client_order_id);
         let other = if o.kind == OrderType::StopLoss {
             OrderType::TakeProfit
         } else {
@@ -2739,11 +2738,11 @@ impl BitgetFutures {
             payload.copy_leg(&earlier.payload, other);
             return Ok(payload);
         }
-        let recent = self.trading.whole_placed.as_ref().filter(|placed| {
-            cx.now - placed.at < WHOLE_ROW_WAIT_MS
-                && same_slot(&placed.payload)
-                && !self.order_terminal(&placed.id)
-        });
+        let recent = whole_slot(&payload)
+            .and_then(|slot| self.trading.whole_placed.get(&slot))
+            .filter(|placed| {
+                cx.now - placed.at < WHOLE_ROW_WAIT_MS && !self.order_terminal(&placed.id)
+            });
         if let Some(recent) = recent {
             payload.copy_leg(&recent.payload, other);
             return Ok(payload);
@@ -2779,6 +2778,8 @@ impl BitgetFutures {
             return Ok(payload);
         }
         // One Bitget named itself (its app, or an entry's own TP/SL) never says which kind it is.
+        // Limit: only a size exactly equal to the position's counts. If the position changes before
+        // the row does, a whole-position leg is missed here and Bitget drops it.
         let mut unmarked = resting.iter().filter(|row| {
             row.amount == contracts
                 && row
@@ -2868,7 +2869,13 @@ impl BitgetFutures {
             tpsl_mode: Some(if size > 0.0 { "partial" } else { "full" }),
             qty: (size > 0.0).then(|| num::format(size)),
             reduce_only: Some("yes"),
-            client_oid: Some(o.client_order_id.clone().map_or_else(|| mint(cx), Ok)?),
+            // The mark reads back as amount 0, so only `whole_payload` may send it.
+            client_oid: Some(
+                o.client_order_id
+                    .clone()
+                    .filter(|client| !is_whole_tag(client))
+                    .map_or_else(|| mint(cx), Ok)?,
+            ),
             // Without it an isolated position is not found: 31008.
             margin_mode: (cx.store.setting(&o.symbol).and_then(|s| s.margin_type)
                 == Some(MarginType::Isolated))
@@ -3434,19 +3441,11 @@ impl BitgetFutures {
                 }
                 original.qty = Some(num::format(order.amount));
             }
-            let mut next = if whole_position(&opts) {
-                let mut next = self.whole_payload(cx, &opts, &[])?;
-                // This order's own legs go out below and end with it.
-                next.copied_from
-                    .take_if(|(from, _)| *from == native_id(&order));
-                next
-            } else {
-                self.strategy_payload_with_trailing(
-                    cx,
-                    &opts,
-                    if price.is_none() { retained } else { None },
-                )?
-            };
+            let mut next = self.strategy_payload_with_trailing(
+                cx,
+                &opts,
+                if price.is_none() { retained } else { None },
+            )?;
             if order.kind != OrderType::TrailingStopLoss {
                 original.tpsl_mode = Some(if order.amount > 0.0 {
                     "partial"
@@ -3454,8 +3453,10 @@ impl BitgetFutures {
                     "full"
                 });
                 original.qty = (order.amount > 0.0).then(|| num::format(order.amount));
-                if order.amount == 0.0 {
-                    original.client_oid = Some(mint_whole(cx)?);
+                // Put back as the caller marked it, under an ID Bitget has not seen.
+                if order.amount == 0.0 && order.client_order_id.as_deref().is_some_and(is_whole_tag)
+                {
+                    original.client_oid = Some(format!("{WHOLE_TAG}{}", mint(cx)?));
                 }
             }
             if order.kind != OrderType::TrailingStopLoss {
@@ -4556,7 +4557,7 @@ impl BitgetFutures {
                     });
                 }
                 if !request.call.trims_copied_leg() {
-                    self.trading.whole_placed = None;
+                    self.forget_whole(&native_id);
                 }
                 if !job.ids.contains(&native_id) {
                     job.ids.push(native_id.clone());
@@ -4564,8 +4565,12 @@ impl BitgetFutures {
                 answer = Answer::Accepted(vec![native_id]);
             }
             Effect::Cancel { orders, .. } if !confirming => {
-                self.trading.whole_placed = None;
+                // A symbol-wide cancel names no orders.
+                if orders.is_empty() {
+                    self.trading.whole_placed.clear();
+                }
                 for order in orders {
+                    self.forget_whole(&native_id(order));
                     job.settled_if_absent.insert(native_id(order));
                     self.mark_canceled(cx, &order.id);
                 }
@@ -4763,7 +4768,6 @@ impl BitgetFutures {
         (refusal, grant, unknown)
     }
 
-    /// A settled order's placement custody ends under its native and client ids alike.
     /// Remembers an accepted whole-position TP/SL until its row streams. Returns the edit that
     /// removes a copied leg when the row it came from turned out to be a separate order.
     fn whole_accepted(&mut self, sent: &Payload, ids: &[String], now: f64) -> Option<Planned> {
@@ -4800,14 +4804,31 @@ impl BitgetFutures {
                 },
             }
         });
-        self.trading.whole_placed = Some(WholePlaced {
-            id: id.clone(),
-            payload,
-            at: now,
-        });
+        self.trading
+            .whole_placed
+            .retain(|_, placed| now - placed.at < WHOLE_ROW_WAIT_MS);
+        if let Some(slot) = whole_slot(&payload) {
+            let id = id.clone();
+            self.trading.whole_placed.insert(
+                slot,
+                WholePlaced {
+                    id,
+                    payload,
+                    at: now,
+                },
+            );
+        }
         trim
     }
 
+    /// Its legs were edited or cancelled, so the accepted ones no longer speak for it.
+    fn forget_whole(&mut self, id: &str) {
+        self.trading.whole_placed.retain(|_, placed| {
+            placed.id != id && placed.payload.client_oid.as_deref() != Some(id)
+        });
+    }
+
+    /// A settled order's placement custody ends under its native and client ids alike.
     fn retire_acknowledged(&mut self, order: &Order) {
         self.trading.acknowledged.remove(&native_id(order));
         if let Some(client) = &order.client_order_id {
@@ -5465,14 +5486,15 @@ const WHOLE_TAG: &str = "tsfullpos";
 pub(crate) fn is_whole_tag(client: &str) -> bool {
     client.starts_with(WHOLE_TAG)
 }
-fn mint_whole(cx: &Cx<'_, Pending>) -> Result<String, String> {
-    Ok(format!("{WHOLE_TAG}{}", mint(cx)?))
+fn whole_slot(payload: &Payload) -> Option<(String, &'static str)> {
+    Some((payload.symbol.clone()?, payload.pos_side?))
 }
-/// Another caller ID (Auto SL's own) keeps the size held now, as it always had.
+/// Only the caller's mark asks for one. Without it, or under Auto SL's own ID, an amount of 0
+/// keeps the size held now: an unmarked stop may be Auto SL's, which must stay a separate order.
 fn whole_position(o: &PlaceOrderOpts) -> bool {
     matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit)
         && o.amount == 0.0
-        && o.client_order_id.as_deref().is_none_or(is_whole_tag)
+        && o.client_order_id.as_deref().is_some_and(is_whole_tag)
 }
 fn side_text(side: OrderSide) -> &'static str {
     if side == OrderSide::Buy {

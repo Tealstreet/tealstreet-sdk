@@ -246,25 +246,30 @@ example capped to a smaller position. Such an edit would be reported as a kept s
 
 ### Full stops on unified accounts (TEAL-1189)
 
-A stop or take profit with amount 0 is sent as `tpslMode: full` with no `qty`. Checked live 2026-12-24
+A stop or take profit with amount 0 whose caller ID starts `tsfullpos` is sent as `tpslMode: full` with no
+`qty`. Checked live 2026-12-24
 on XRPUSDT in hedge mode, long and short: it follows the position both ways, closes go through while it
 rests, and it ends with the position. In one-way mode a long's stop was placed, moved and ended with
 its position; following a size change was not checked there. A one-way row for a long reads
 `posSide: short`, `side: sell`, so one-way goes by `side`.
 
 - **Telling it apart.** Bitget's REST and stream rows leave `tpslMode` out and show the position's
-  current size. So its `clientOid` starts `tsfullpos`, minted by the engine and by `mintClientOrderId`,
-  and a row with that prefix is stored with amount 0. Any other row keeps the size Bitget shows,
-  including a whole-position stop placed in Bitget's own app.
+  current size. So its `clientOid` starts `tsfullpos`, minted by `mintClientOrderId`, and a row with that
+  prefix is stored with amount 0. The engine never adds the mark, except to put back an order that had it,
+  and never sends it on a stop with a size. Any other row keeps the size Bitget shows, including a
+  whole-position stop placed in Bitget's own app, and a full stop that joined one (Bitget keeps its ID).
 - **One per side.** Bitget keeps a single whole-position order per side for both legs. Placing another
   answers success with the first one's `orderId` and `clientOid`, and removes any leg it leaves out. So
   the other leg is always sent again: from the same command, one accepted in the last 10 s, or its row.
 - **A leg that may be whole-position.** A row Bitget named itself (`clientOid` equal to `orderId`) at the
   position's size could be either kind. Its price goes along; if the answer names another order, one edit
-  takes the copy off again. With two or more such rows the stop is sent with the size held now.
+  takes the copy off again. With two or more such rows the stop is sent with the size held now, under an
+  unmarked ID. Limit: only a size exactly equal to the position's counts, so if the position changes
+  before the row does, a whole-position leg is missed and Bitget drops it.
 - **Cancelling one leg** edits it to `"0"` and resends the other; an empty value is ignored.
-- **Auto SL is unchanged.** Any other caller ID with amount 0 keeps the size held now (`partial`). Auto
-  SL's tag overwrites the mark, so its stop never shares the slot.
+- **Without the mark it is sized.** Amount 0 with any other caller ID, or none, keeps the size held now
+  (`partial`), as before. Auto SL's tag overwrites the mark, and a caller that sends no ID cannot say
+  whose stop it is, so neither ever shares the slot. An edit to amount 0 is sized too.
 
 TP/SL attached to an entry are separate orders with the entry's size, and a full stop leaves them alone.
 

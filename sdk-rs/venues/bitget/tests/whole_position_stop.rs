@@ -11,18 +11,26 @@ const MARK: &str = "tsfullpos608e4c9d6e5b47dda2c3e5a";
 const AUTO_SL: &str = "tsaslOyf5ZhzsOZVnDm8PJ89fS3cA5Hk";
 
 fn uta() -> Harness {
-    let mut h = Harness::private_started();
+    let mut contracts: Value = serde_json::from_str(CONTRACTS).unwrap();
+    let mut eth = contracts["data"][0].clone();
+    eth["symbol"] = json!("ETHUSDT");
+    eth["baseCoin"] = json!("ETH");
+    contracts["data"].as_array_mut().unwrap().push(eth);
+    let mut h = Harness::private_started_with(&contracts.to_string());
     h.respond(
         "/account/settings",
         200,
         r#"{"code":"00000","data":{"holdMode":"hedge_mode"}}"#,
     );
+    let position: Value = serde_json::from_str(POSITION).unwrap();
+    let long = &position["data"][0];
+    let (mut short, mut eth) = (long.clone(), long.clone());
+    short["holdSide"] = json!("short");
+    eth["symbol"] = json!("ETHUSDT");
     h.respond(
         "/current-position",
         200,
-        &POSITION
-            .replace("\"data\":[", "\"data\":{\"list\":[")
-            .replace("]}", "]}}"),
+        &json!({"code":"00000","data":{"list":[long, short, eth]}}).to_string(),
     );
     h.respond(
         "/account/assets",
@@ -71,8 +79,19 @@ fn row(h: &mut Harness, id: &str, client: &str, qty: f64, sl: &str, tp: &str) {
     );
 }
 
-fn order(kind: &str, price: f64) -> Value {
+fn unmarked(kind: &str, price: f64) -> Value {
     json!({"symbol":"BTCUSDT","type":kind,"side":"sell","amount":0,"price":price})
+}
+
+/// An ID as the web mints it, one per order.
+fn marked(price: f64) -> String {
+    format!("{}{price:04}", &MARK[..28])
+}
+
+fn order(kind: &str, price: f64) -> Value {
+    let mut order = unmarked(kind, price);
+    order["clientOrderId"] = json!(marked(price));
+    order
 }
 
 fn place(h: &mut Harness, orders: Vec<Value>) {
@@ -128,10 +147,7 @@ fn a_full_stop_is_sent_as_whole_position_and_reads_back_as_one() {
         assert_eq!(body[field], price.to_string());
         assert!(body.get("copiedFrom").is_none());
         let client = body["clientOid"].as_str().unwrap().to_owned();
-        assert!(
-            client.starts_with("tsfullpos") && client.len() <= 32,
-            "{client}"
-        );
+        assert_eq!(client, marked(price), "the web mint goes out verbatim");
         accept(&mut h, request, "whole");
         assert!(h.failures.is_empty(), "{:?}", h.failures);
         let (sl, tp) = if kind == "stop_market" {
@@ -150,53 +166,113 @@ fn a_full_stop_is_sent_as_whole_position_and_reads_back_as_one() {
     }
 }
 
-/// The web mint carries the mark, so its ID goes out verbatim.
+/// Only the mark means whole-position. Auto SL's stop, tagged or not, and a full stop without an
+/// ID go out at the size held now, so none can replace or join a trader's resting full order.
 #[test]
-fn a_marked_caller_id_is_a_full_stop() {
+fn a_full_stop_without_the_mark_stays_a_separate_sized_order() {
+    for client in [Some(AUTO_SL), None] {
+        for beside in [false, true] {
+            let mut h = uta();
+            let size = held(&h);
+            if beside {
+                row(&mut h, "whole", MARK, size, "", "120");
+            }
+            let mut stop = unmarked("stop_market", 80.0);
+            if let Some(client) = client {
+                stop["clientOrderId"] = json!(client);
+            }
+            place(&mut h, vec![stop]);
+            let (request, body) = sent(&mut h, "/place-strategy-order");
+            assert_eq!(
+                (&body["tpslMode"], &body["qty"]),
+                (&json!("partial"), &json!(size.to_string()))
+            );
+            assert!(body.get("takeProfit").is_none(), "{body}");
+            let used = body["clientOid"].as_str().unwrap().to_owned();
+            match client {
+                Some(client) => assert_eq!(used, client),
+                None => assert!(!used.starts_with("tsfullpos"), "{used}"),
+            }
+            accept(&mut h, request, "auto");
+            row(&mut h, "auto", &used, size, "80", "");
+            let stored = h.engine.store().order("auto").unwrap();
+            assert_eq!(
+                (stored.amount, stored.client_order_id.as_deref()),
+                (size, Some(used.as_str()))
+            );
+            let whole = beside.then_some((OrderType::TakeProfit, 120.0, 0.0));
+            assert_eq!(
+                legs(&h),
+                std::iter::once((OrderType::StopLoss, 80.0, size))
+                    .chain(whole)
+                    .collect::<Vec<_>>()
+            );
+            h.command(Command::AmendOrder {
+                command: 901,
+                id: "auto".into(),
+                price: Some(85.0),
+                amount: None,
+            });
+            let (_, body) = sent(&mut h, "/modify-strategy-order");
+            assert_eq!(
+                (&body["orderId"], &body["qty"], &body["stopLoss"]),
+                (&json!("auto"), &json!(size.to_string()), &json!("85"))
+            );
+        }
+    }
+}
+
+/// Giving a full stop a size replaces it. When Bitget refuses that, the full one goes back marked.
+#[test]
+fn a_refused_size_edit_puts_the_marked_full_stop_back() {
     let mut h = uta();
-    let mut stop = order("stop_market", 80.0);
-    stop["clientOrderId"] = json!(MARK);
-    place(&mut h, vec![stop]);
+    let size = held(&h);
+    h.private_message(
+        &json!({"arg":{"topic":"strategy-order"},"data":[{
+            "category":"USDT-FUTURES","orderId":"whole","clientOid":MARK,"symbol":"BTCUSDT",
+            "qty":size.to_string(),"side":"sell","posSide":"long","stopLoss":"80",
+            "slTriggerBy":"market","slOrderType":"market","status":"pending"
+        }]})
+        .to_string(),
+    );
+    h.command(Command::AmendOrder {
+        command: 904,
+        id: "whole".into(),
+        price: Some(85.0),
+        amount: Some(size / 2.0),
+    });
+    h.respond(
+        "/cancel-strategy-order",
+        200,
+        r#"{"code":"00000","data":null}"#,
+    );
+    let (request, body) = sent(&mut h, "/place-strategy-order");
+    assert_eq!(body["qty"], (size / 2.0).to_string());
+    assert!(!body["clientOid"].as_str().unwrap().starts_with("tsfullpos"));
+    h.reply(
+        request,
+        200,
+        r#"{"code":"40762","msg":"refused","data":null}"#,
+    );
     let (_, body) = sent(&mut h, "/place-strategy-order");
+    let client = body["clientOid"].as_str().unwrap();
     assert_eq!(
-        (&body["tpslMode"], &body["clientOid"]),
-        (&json!("full"), &json!(MARK))
+        (&body["tpslMode"], &body["stopLoss"]),
+        (&json!("full"), &json!("80"))
+    );
+    assert!(
+        client.starts_with("tsfullpos") && client != MARK && client.len() <= 32,
+        "{client}"
     );
 }
 
-/// Auto SL's stop is sent and stored as before: the size held now, never whole-position,
-/// so it can neither replace nor be replaced by a trader's full stop.
+/// A row Bitget named itself keeps the size Bitget shows, even at the position's own size.
 #[test]
-fn an_auto_sl_stop_is_unchanged_even_beside_a_full_order() {
-    for beside in [false, true] {
-        let mut h = uta();
-        let size = held(&h);
-        if beside {
-            row(&mut h, "whole", MARK, size, "", "120");
-        }
-        let mut stop = order("stop_market", 80.0);
-        stop["clientOrderId"] = json!(AUTO_SL);
-        place(&mut h, vec![stop]);
-        let (request, body) = sent(&mut h, "/place-strategy-order");
-        assert_eq!(body["tpslMode"], "partial", "{body}");
-        assert_eq!(body["qty"], size.to_string());
-        assert_eq!(body["clientOid"], AUTO_SL);
-        assert!(body.get("takeProfit").is_none(), "{body}");
-        accept(&mut h, request, "auto");
-        row(&mut h, "auto", AUTO_SL, size, "80", "");
-        assert_eq!(h.engine.store().order("auto").unwrap().amount, size);
-        h.command(Command::AmendOrder {
-            command: 901,
-            id: "auto".into(),
-            price: Some(85.0),
-            amount: None,
-        });
-        let (_, body) = sent(&mut h, "/modify-strategy-order");
-        assert_eq!(
-            (&body["qty"], &body["stopLoss"]),
-            (&json!(size.to_string()), &json!("85"))
-        );
-    }
+fn a_row_bitget_named_keeps_its_size() {
+    let mut h = uta();
+    let size = held(&h);
+    row(&mut h, "1520", "1520", size, "80", "");
+    assert_eq!(legs(&h), [(OrderType::StopLoss, 80.0, size)]);
 }
 
 /// Bitget drops the leg a new whole-position order leaves out, and answers success.
@@ -291,19 +367,74 @@ fn an_unmarked_leg_is_never_lost_or_left_twice() {
     }
 }
 
-/// Two candidates cannot be told apart, so neither is risked: the stop keeps the size held now.
+/// Two candidates cannot be told apart, so neither is risked: the stop keeps the size held now,
+/// and reads back as that sized stop whatever ID the caller gave.
 #[test]
 fn several_unmarked_legs_keep_the_sized_stop() {
+    for stop in [unmarked("stop_market", 80.0), order("stop_market", 80.0)] {
+        let mut h = uta();
+        let size = held(&h);
+        row(&mut h, "1520", "1520", size, "", "120");
+        row(&mut h, "1521", "1521", size, "", "130");
+        place(&mut h, vec![stop]);
+        let (request, body) = sent(&mut h, "/place-strategy-order");
+        assert_eq!(
+            (&body["tpslMode"], &body["qty"]),
+            (&json!("partial"), &json!(size.to_string()))
+        );
+        let client = body["clientOid"].as_str().unwrap().to_owned();
+        assert!(!client.starts_with("tsfullpos"), "{client}");
+        accept(&mut h, request, "sized");
+        row(&mut h, "sized", &client, size, "80", "");
+        let stored = h.engine.store().order("sized").unwrap();
+        assert_eq!((stored.amount, stored.remaining), (size, size));
+        // A later full take profit must not copy it into a second stop loss.
+        place(&mut h, vec![order("take_profit_market", 140.0)]);
+        let (_, body) = sent(&mut h, "/place-strategy-order");
+        assert_eq!(
+            (&body["tpslMode"], &body["takeProfit"]),
+            (&json!("full"), &json!("140"))
+        );
+        assert!(body.get("stopLoss").is_none(), "{body}");
+    }
+}
+
+/// The mark means whole-position, so a stop given a size never goes out under it.
+#[test]
+fn a_sized_stop_never_carries_the_mark() {
     let mut h = uta();
-    let size = held(&h);
-    row(&mut h, "1520", "1520", size, "", "120");
-    row(&mut h, "1521", "1521", size, "", "130");
-    place(&mut h, vec![order("stop_market", 80.0)]);
+    let mut stop = order("stop_market", 80.0);
+    stop["amount"] = json!(held(&h));
+    place(&mut h, vec![stop]);
     let (_, body) = sent(&mut h, "/place-strategy-order");
-    assert_eq!(
-        (&body["tpslMode"], &body["qty"]),
-        (&json!("partial"), &json!(size.to_string()))
-    );
+    assert_eq!(body["tpslMode"], "partial");
+    assert!(!body["clientOid"].as_str().unwrap().starts_with("tsfullpos"));
+}
+
+/// A full stop elsewhere, accepted before this one's row streams, does not displace it.
+#[test]
+fn a_leg_placed_moments_ago_survives_a_full_stop_on_another_symbol_or_side() {
+    for (symbol, side) in [("ETHUSDT", "sell"), ("BTCUSDT", "buy")] {
+        let mut h = uta();
+        place(&mut h, vec![order("stop_market", 80.0)]);
+        let (request, _) = sent(&mut h, "/place-strategy-order");
+        accept(&mut h, request, "whole");
+        let mut other = order("stop_market", 150.0);
+        other["symbol"] = json!(symbol);
+        other["side"] = json!(side);
+        place(&mut h, vec![other]);
+        let (request, body) = sent(&mut h, "/place-strategy-order");
+        assert_eq!(body["tpslMode"], "full", "{body}");
+        assert!(body.get("takeProfit").is_none(), "{body}");
+        accept(&mut h, request, "other");
+        place(&mut h, vec![order("take_profit_market", 120.0)]);
+        let (_, body) = sent(&mut h, "/place-strategy-order");
+        assert_eq!(
+            (&body["takeProfit"], &body["stopLoss"]),
+            (&json!("120"), &json!("80")),
+            "{symbol} {side}"
+        );
+    }
 }
 
 #[test]

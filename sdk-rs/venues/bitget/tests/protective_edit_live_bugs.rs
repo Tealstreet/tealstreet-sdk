@@ -246,8 +246,7 @@ fn strategy_size_edit_puts_back_original_venue_quantity_not_position_capacity() 
         r#"{"code":"00000","data":null}"#,
     );
     let (replace, p) = body(&mut h, "/place-strategy-order");
-    assert_eq!(p["tpslMode"], "full");
-    assert!(p.get("qty").is_none());
+    assert_eq!(p["qty"], "0.25");
     h.reply(
         replace,
         200,

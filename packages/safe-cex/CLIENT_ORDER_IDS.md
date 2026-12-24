@@ -129,7 +129,8 @@ mapped back from its REST and WS rows. `isStandaloneStopClientOrderShape` is the
 `mintClientOrderId` returns an ID for it there. Brackets and trailing stops still refuse. Only the
 Rust adapters honor this shape; the retained TS references keep their regular-only guard. Bitget
 mints a fixed `ts` + 30 alphanumerics, so Auto SL can always rewrite the prefix in place; for a
-whole-position stop that mint starts `tsfullpos`, which is how the engine knows one again (TEAL-1189). OKX and
+whole-position stop that mint starts `tsfullpos`, the only thing that makes the engine send and read it as
+one (TEAL-1189). A stop that is given a size never goes out under that prefix: the engine mints another. OKX and
 BloFin mint the same `ts` form for a stop (`ClientOrderIdRule.mint` receives the order) and keep
 their broker-prefixed mints for every other shape; their `tag` / `brokerId` body field still carries
 attribution. OKX and BloFin merge a full-position leg with the opposite full leg into one order,
