@@ -2336,6 +2336,28 @@ fn a_resident_never_takes_a_traders_stop_for_its_replacement() {
     }
 }
 
+// an entry's attached stop resting at the sent price and size is that entry's, never the replacement
+#[test]
+fn an_entrys_attached_stop_is_never_taken_for_the_replacement() {
+    for attached in [true, false] {
+        let mut world = replacing("bitrue", MaintainerState::default());
+        // taken with no id, so its row is known by price and size alone
+        world.venue = Box::new(|_, _| SendResult::Done { ids: Vec::new() });
+        world.pass();
+        let row = Order {
+            parent_id: attached.then(|| "entry".into()),
+            ..untagged(on("bitrue", "leg", 58_000.0))
+        };
+        world.set_orders(vec![on("bitrue", "old", 57_000.0), row]);
+        for _ in 0..3 {
+            world.pass();
+            world.advance(WHOLE_PENDING_MS + 100.0);
+        }
+        let cancelled = if attached { vec![] } else { vec!["old"] };
+        assert_eq!(world.cancelled(), cancelled, "attached: {attached}");
+    }
+}
+
 // TEAL-1080: the venue took the move and the stop never moved
 #[test]
 fn an_accepted_move_that_never_shows_is_warned_about_and_retried() {

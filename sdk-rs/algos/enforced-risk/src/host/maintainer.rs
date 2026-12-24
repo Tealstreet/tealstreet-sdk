@@ -2834,7 +2834,7 @@ impl SidePass {
             return Some(PassStep::Finished);
         }
         if !maintainer.seen_open.contains(&k) {
-            if !is_coinbase_drb_perp(&plan.market.symbol) {
+            if !is_coinbase_drb_perp(view.exchange_name, &plan.market.symbol) {
                 let message =
                     messages::auto_leftover_stop_manual(&self.symbol, self.side, first.price);
                 maintainer.warn_once(&m, message, now);
@@ -2873,7 +2873,10 @@ impl SidePass {
             .insert(k.clone(), (delay, now + delay));
         maintainer.record_retry(&k, WriteAction::Cancel, delay, now);
         maintainer.recheck_after(&k, delay);
-        if !is_coinbase_drb_perp(ctx.view.market.map_or("", |market| &market.symbol)) {
+        if !is_coinbase_drb_perp(
+            ctx.view.exchange_name,
+            ctx.view.market.map_or("", |market| &market.symbol),
+        ) {
             let reason = Param::reason(Param::Text(message));
             let message =
                 messages::auto_leftover_stop(&self.symbol, self.side, left[0].price, reason);
@@ -3269,7 +3272,9 @@ impl SidePass {
                         Err(PassError::OldStopKept(error))
                     }
                     // reduce-only is enforced there: two stops open nothing
-                    Some(error) if self.drb_perp() => Err(self.both_rest(ctx, error)),
+                    Some(error) if self.drb_perp(ctx.view.exchange_name) => {
+                        Err(self.both_rest(ctx, error))
+                    }
                     Some(error) => {
                         self.stage = Stage::AwaitCancelPause { stop, after, error };
                         return PassStep::Send(Action::Pause {
@@ -3632,10 +3637,10 @@ impl SidePass {
         }
     }
 
-    fn drb_perp(&self) -> bool {
+    fn drb_perp(&self, exchange_name: &str) -> bool {
         self.initial
             .as_ref()
-            .is_some_and(|plan| is_coinbase_drb_perp(&plan.market.symbol))
+            .is_some_and(|plan| is_coinbase_drb_perp(exchange_name, &plan.market.symbol))
     }
 
     /// TS sizeToCover. The native size the side's sized stop covers: 0 where it keeps a whole one,
@@ -3689,8 +3694,8 @@ impl SidePass {
     }
 
     /// TS stillBoth.
-    fn still_both(&self, reason: Param) -> PassError {
-        if self.drb_perp() {
+    fn still_both(&self, exchange_name: &str, reason: Param) -> PassError {
+        if self.drb_perp(exchange_name) {
             PassError::OldStopKept(reason)
         } else {
             PassError::StopsTooLarge(reason)
@@ -3707,7 +3712,7 @@ impl SidePass {
             reason.clone(),
             ctx.now,
         );
-        self.still_both(reason)
+        self.still_both(ctx.view.exchange_name, reason)
     }
 
     /// The old stop's cancel landed, or it is gone. The record stays until a frame drops the row.
@@ -4214,7 +4219,7 @@ impl SidePass {
             let since = ctx.maintainer.replace_retry.get(&self.m);
             let reason = since.map_or(Param::Text(String::new()), |retry| retry.message.clone());
             if ctx.maintainer.replacement_held(&self.k, &self.m, ctx.now) {
-                return Err(self.still_both(reason));
+                return Err(self.still_both(ctx.view.exchange_name, reason));
             }
         }
         if ctx.maintainer.arrivals_by_id
@@ -4955,7 +4960,7 @@ impl SidePass {
                         let reason = Param::reason(reason);
                         messages::auto_part_uncovered(&self.symbol, side, uncovered, size, reason)
                     }
-                    PassError::StopsTooLarge(reason) if !self.drb_perp() => {
+                    PassError::StopsTooLarge(reason) if !self.drb_perp(ctx.view.exchange_name) => {
                         messages::auto_stop_too_large(&self.symbol, side, Param::reason(reason))
                     }
                     PassError::Move(reason)
