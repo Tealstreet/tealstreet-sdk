@@ -1935,7 +1935,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   covered without it, at the auto price or at least as near: an accepted answer does not prove a
   stop rests. Two reduce-only stops for a moment are chosen over none. The placement holds the side
   until its row shows (by id, tag or client id), so while one is unseen nothing else is really sent
-  there; past 10 s the old stop stays and `auto-stop-past` or `auto-move-unanswered` is logged. A refused cancel keeps
+  there; past 10 s the old stop stays and `auto-stop-past` or `auto-move-unanswered` is logged. A
+  replacement that shows late and farther is cancelled only while a current list shows others covering
+  the whole position; a closed side's replaced stop only once the side is proven flat. A refused cancel keeps
   both stops and is retried; an unknown one holds the side as above. An untagged placement cut short before
   its answer (its task ended mid-write) is reported as unresolved too; a tagged one is not, since
   its tag still finds it. **Coinbase (TEAL-1103)** refuses every stop amend, so there a stop is

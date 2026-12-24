@@ -42,7 +42,7 @@ const ACCOUNT: &str = "main";
 const SYMBOL: &str = "SYM";
 const T0: f64 = 1_765_800_000_000.0;
 /// Every family the oracle prints; one printed by only one side fails.
-const FAMILIES: [&str; 15] = [
+const FAMILIES: [&str; 16] = [
     "web.ownedRecord",
     "web.ownership",
     "web.autoStopOptionsOf",
@@ -58,6 +58,7 @@ const FAMILIES: [&str; 15] = [
     "web.maintainerBooks",
     "web.blofinSlot",
     "web.coinbaseEntryStop",
+    "web.lateReplacement",
 ];
 const MAX_REPORTED_PER_FAMILY: usize = 5;
 
@@ -1243,6 +1244,10 @@ web_family! {
     web_blofin_slot_0 => "web.blofinSlot", shard 0 of 2;
     web_blofin_slot_1 => "web.blofinSlot", shard 1 of 2;
     web_coinbase_entry_stop => "web.coinbaseEntryStop";
+    web_late_replacement_0 => "web.lateReplacement", shard 0 of 4;
+    web_late_replacement_1 => "web.lateReplacement", shard 1 of 4;
+    web_late_replacement_2 => "web.lateReplacement", shard 2 of 4;
+    web_late_replacement_3 => "web.lateReplacement", shard 3 of 4;
 }
 
 #[test]
