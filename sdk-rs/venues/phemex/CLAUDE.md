@@ -90,5 +90,5 @@ An IP-whitelisted key authenticated from an unlisted IP: WS auth does not enforc
 subscription sent right after the login, so only an order change after that makes it unsafe. It is
 never trusted while a write is unfinished (`trading.settled()`): it may show either side of that write,
 and taken as the truth it lost a stop being moved. An unsafe list keeps rows it left out, so
-`loaded.ordersStale` stays set until the next reconnect. Do not reopen the stream to get a clean list:
-a resized stop, or a moved attached leg, waits on that stream for its cancel.
+`loaded.ordersStale` stays set until the next reconnect. Do not reopen the stream to get a clean list: in a resize or an attached-leg move,
+a stop being moved waits on that stream for its cancel.
