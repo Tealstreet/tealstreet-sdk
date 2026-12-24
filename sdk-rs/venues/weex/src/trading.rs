@@ -44,6 +44,11 @@ struct Job {
     hedged: Option<bool>,
     /// An amend's symbol, once its cancel is proven and its replacement is issued.
     replacing: Option<String>,
+    /// Named orders to cancel: a refused one does not stop the ones after it.
+    cancels_named: bool,
+    /// What stayed: the attached legs never sent, then each order WEEX refused to cancel.
+    stayed: Vec<String>,
+    refused: bool,
     journal: WritePlan,
     next_element: usize,
     native_unknown: Option<(safe_cex_engine::RequestId, u16)>,
@@ -84,6 +89,7 @@ impl Job {
             .as_deref()
             .filter(|_| self.native_ids.is_empty())
             .map(|symbol| safe_cex_engine::error::order_gone_text(symbol, unknown))
+            .or_else(|| (!self.stayed.is_empty()).then(|| self.stayed.join_with(" ")))
     }
 }
 pub(crate) struct Request {
@@ -101,6 +107,39 @@ struct ReplacementGuard {
     symbol: String,
     amount: f64,
     filled: f64,
+}
+/// Attached legs a cancel named without their entry: they stay, the other orders are cancelled.
+struct KeptLegs {
+    entry: String,
+    legs: Vec<String>,
+}
+fn kept_text(kept: &[KeptLegs]) -> String {
+    kept.iter()
+        .map(|KeptLegs { entry, legs }| {
+            let named = legs.join_with(", ");
+            if legs.len() == 1 {
+                format!("Order {named} is attached to order {entry}, so it wasn’t cancelled: WEEX would cancel the whole order with it. To remove it, cancel order {entry} and place it again.")
+            } else {
+                format!("Orders {named} are attached to order {entry}, so they weren’t cancelled: WEEX would cancel the whole order with them. To remove them, cancel order {entry} and place it again.")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join_with(" ")
+}
+fn refused_text(call: &Call, reason: &str) -> String {
+    let reason = reason.trim_end_matches('.');
+    match call {
+        Call::Cancel { native, .. } if native.len() == 1 => {
+            let id = &native[0];
+            let own = reason
+                .strip_prefix(id.as_str())
+                .and_then(|rest| rest.strip_prefix(": "))
+                .unwrap_or(reason);
+            format!("Order {id} wasn’t cancelled: {own}.")
+        }
+        // A batch's reasons name their own orders.
+        _ => format!("Some orders weren’t cancelled: {reason}."),
+    }
 }
 struct Step {
     replacement: Option<ReplacementGuard>,
@@ -813,8 +852,9 @@ impl WeexFutures {
         &self,
         cx: &Cx<'_, Pending>,
         ids: Vec<String>,
-    ) -> Result<VecDeque<Step>, String> {
+    ) -> Result<(VecDeque<Step>, Vec<KeptLegs>), String> {
         let mut steps = VecDeque::new();
+        let mut kept: Vec<KeptLegs> = Vec::new();
         let mut normal = Vec::new();
         let mut algo_orders = Vec::new();
         let mut seen = HashSet::new();
@@ -830,9 +870,14 @@ impl WeexFutures {
             // TEAL-1128: the leg has no id of its own and no request removes it alone, so
             // cancelling it would end its entry and the other leg too.
             if id != base && !named.contains(&base) {
-                return Err(format!(
-                    "Order {id} is attached to order {base}, so it wasn’t cancelled: WEEX would cancel the whole order with it. To remove it, cancel order {base} and place it again."
-                ));
+                match kept.iter_mut().find(|k| k.entry == base) {
+                    Some(k) => k.legs.push(id),
+                    None => kept.push(KeptLegs {
+                        entry: base,
+                        legs: vec![id],
+                    }),
+                }
+                continue;
             }
             if order.as_ref().is_some_and(algo) || id.contains("__") {
                 algo_orders.push((id, base.clone(), order));
@@ -883,7 +928,7 @@ impl WeexFutures {
                 },
             });
         }
-        Ok(steps)
+        Ok((steps, kept))
     }
 
     pub(crate) fn trade_command(
@@ -937,12 +982,24 @@ impl WeexFutures {
                 .order(id)
                 .is_some_and(|o| !matches!(o.status, OrderStatus::Canceled | OrderStatus::Closed))
         });
+        let mut kept = Vec::new();
+        let mut cancels_named = false;
         let mut continue_on_error = false;
         let mut refresh = false;
         let mut hedged = None;
         let (id, planned) = match command {
             Command::PlaceOrders { command, orders } => (command, self.plan_orders(cx, orders)),
-            Command::CancelOrders { command, ids } => (command, self.plan_cancel(cx, ids)),
+            Command::CancelOrders { command, ids } => {
+                cancels_named = true;
+                let planned = self.plan_cancel(cx, ids).and_then(|(steps, legs)| {
+                    kept = legs;
+                    if steps.is_empty() && !kept.is_empty() {
+                        return Err(kept_text(&kept));
+                    }
+                    Ok(steps)
+                });
+                (command, planned)
+            }
             Command::AmendOrder {
                 command,
                 id,
@@ -1052,7 +1109,7 @@ impl WeexFutures {
                                 filled: o.filled,
                             });
                         }
-                        let mut cancel = self.plan_cancel(cx, vec![o.id])?;
+                        let (mut cancel, _) = self.plan_cancel(cx, vec![o.id])?;
                         cancel.extend(replacement);
                         Ok(cancel)
                     }
@@ -1270,10 +1327,15 @@ impl WeexFutures {
             return None;
         }
         let plan = entry.admit(cx, steps.len())?;
-        let journal = WritePlan::new(
+        let sent = steps
+            .iter()
+            .map(|step| step.call.element_count())
+            .sum::<usize>();
+        let mut journal = WritePlan::new(
             steps
                 .iter()
                 .flat_map(|step| step.call.element_clients())
+                .chain(kept.iter().map(|_| None))
                 .enumerate()
                 .map(|(index, client_order_id)| Element {
                     index,
@@ -1282,9 +1344,25 @@ impl WeexFutures {
                 })
                 .collect(),
         );
+        for (index, legs) in kept.iter().enumerate() {
+            let error = not_sent(kept_text(std::slice::from_ref(legs)));
+            let _ = journal.record(
+                sent + index,
+                ElementResult::NotSent {
+                    error: Some(Box::new(error)),
+                },
+            );
+        }
         self.trading.jobs.insert(
             id,
             Job {
+                cancels_named,
+                refused: false,
+                stayed: if kept.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![kept_text(&kept)]
+                },
                 steps,
                 plan,
                 native_ids: Vec::new(),
@@ -1441,6 +1519,11 @@ impl WeexFutures {
                     },
                 );
             }
+            // An unclear answer the engine seals itself must still name what stayed.
+            if !job.stayed.is_empty() {
+                let words = format!("{} {UNKNOWN_OUTCOME_TEXT}", job.stayed.join_with(" "));
+                let _ = cx.present_plan_failure(&plan, words);
+            }
             let pending = Pending {
                 task: Task::Trade(Request {
                     command,
@@ -1477,7 +1560,16 @@ impl WeexFutures {
             if let Some(hedged) = hedged {
                 cx.store.set_hedged(hedged);
             }
-            let _ = cx.done_plan(&plan, result);
+            let _ = if job.stayed.is_empty() {
+                cx.done_plan(&plan, result)
+            } else {
+                let mut words = job.stayed.join_with(" ");
+                if !job.refused {
+                    words.push_str(" Your other orders were cancelled.");
+                }
+                let _ = cx.override_plan_failure_message(&plan, &words);
+                cx.fail_plan(&plan, job.journal.attach(not_sent(words)))
+            };
             if refresh {
                 self.refresh_account(cx);
             }
@@ -1646,6 +1738,14 @@ impl WeexFutures {
         }
         match assessed {
             Ok(ids) => job.native_ids.extend(ids),
+            Err(error)
+                if job.cancels_named
+                    && unknown_indices.is_empty()
+                    && error.outcome != Some(Outcome::Unknown) =>
+            {
+                job.refused = true;
+                job.stayed.push(refused_text(&request.call, &error.message));
+            }
             Err(error) if !job.continue_on_error => {
                 let error = job.journal.attach(error);
                 let gone = job.gone_note(error.outcome == Some(Outcome::Unknown));

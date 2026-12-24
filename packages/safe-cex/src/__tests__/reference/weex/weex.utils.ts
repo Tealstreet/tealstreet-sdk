@@ -267,7 +267,8 @@ export const normalizeAlgoOrder = (raw: Record<string, any>, market?: Market): O
         status: normalizeOrderStatus(raw.algoStatus ?? raw.status),
         symbol,
         type: suffix === 'tp' ? OrderType.TakeProfit : OrderType.StopLoss,
-        side,
+        // The row carries the entry's side; its stop and take profit close what it opens.
+        side: isProtective ? side : side === OrderSide.Buy ? OrderSide.Sell : OrderSide.Buy,
         price,
         amount: Math.abs(toNumber(raw.quantity ?? raw.size)),
         filled: 0,
