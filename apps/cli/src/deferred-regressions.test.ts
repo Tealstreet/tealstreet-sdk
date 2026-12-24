@@ -236,6 +236,7 @@ it.each(switches)('keeps daemon shutdown out of the new audit owner: %s', async 
       G: {},
       BRAND: {},
       process: { once: (signal: string, fn: () => void) => handlers.set(signal, fn) },
+      onTerminalGone: () => () => {},
       createStandalonePlatformAdapter: () => ({ setExchangeManager() {} }),
       listAccounts: () => [],
       recordCrossTradeEvent: audit.recordCrossTradeEvent,

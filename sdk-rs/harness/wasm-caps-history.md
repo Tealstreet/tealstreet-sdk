@@ -7,6 +7,59 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-24 — #4568 raises five family ceilings
+
+The swarm's combined result (TEAL-1082) first added about 7.4 KB to every family. Writing it with
+fewer inlined map operations left 4.7 to 4.8 KB (6.2 KB on WOO), which still passes the cap on the five
+families master had left with the least room. Sizes are from
+[the PR's run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51439765151) at `dad9927f68`
+and [master's](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51437531246) at `a42e6305fc`.
+Each cap is rule 17 on the PR's size: plus the 10240 B reserve, rounded up to a KiB. The other caps
+are unchanged.
+
+| module | master B | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| binance | 2750824 | [2755581](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51439765151/job/158956198114) | 2754560 | 2765824 |
+| kucoin | 2157987 | [2162745](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51439765151/job/158956198264) | 2162688 | 2173952 |
+| lighter | 2598491 | [2603188](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51439765151/job/158956198621) | 2603008 | 2614272 |
+| mexc | 2240154 | [2244915](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51439765151/job/158956198333) | 2244608 | 2255872 |
+| txflow | 2429845 | [2434596](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51439765151/job/158956198594) | 2434048 | 2445312 |
+
+## 2026-12-23 — thirteen family ceilings with under 4 KiB of room on master `95ec9b300`
+
+Master's own [Rust SDK run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541)
+at `95ec9b30053a` left these families under 4 KiB below their caps, so unrelated PRs failed the
+size check and each would have raised its own cap here. The room went to that day's merges:
+
+- #4530 (TWAP minimum order value): about 1.4 to 2.0 KB on each of the five families traced run by run
+  (Bitrue, Bybit, Coinbase, Hyperliquid, KuCoin spot).
+- #4528 (late cancels in a nuke): 673 B on KuCoin spot.
+- #4529 (Hyperliquid market orders): 1934 B on Hyperliquid.
+- #4525 and #4532 (Bybit attached-stop cancels): 824 B and 4159 B on Bybit.
+
+Each cap is rule 17 on master's measurement: plus the 10240 B reserve, rounded up to a KiB.
+Bybit's is rule 17 on #4507 (TEAL-943) instead, whose algo price reads and ticker interest
+exceed master's reserve. #4507's sizes are from
+[its run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268848102) at `434a35053ff8`
+merged with this master. The replay jobs read the same caps. The combined cap is unchanged:
+master measured 19906753 B and #4507 19948746 B, against 19953664 B.
+
+| module | master B | room before | #4507 B | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bingx | [2617808](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369525718) | 2608 |  | 2620416 | 2628608 |
+| bitget | [3168334](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369525790) | 1970 |  | 3170304 | 3179520 |
+| bitrue | [2187590](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369525825) | 698 | 2189207 | 2188288 | 2198528 |
+| bitunix | [2333023](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369525723) | 1697 |  | 2334720 | 2343936 |
+| bybit | [2967359](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369525735) | 193 | 3021860 | 2967552 | 3033088 |
+| coinbase | [2617120](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369525777) | 2272 |  | 2619392 | 2627584 |
+| grvt | [2404714](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369526094) | 2710 |  | 2407424 | 2415616 |
+| hyperliquid | [2667670](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369526145) | 874 | 2669224 | 2668544 | 2678784 |
+| kucoinspot | [2880720](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369525988) | 816 | 2882451 | 2881536 | 2891776 |
+| okx | [2412837](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369526169) | 2779 |  | 2415616 | 2423808 |
+| paradex | [2596804](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369526221) | 3132 |  | 2599936 | 2607104 |
+| polymarket | [1907406](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369525978) | 3378 |  | 1910784 | 1917952 |
+| woo | [3150315](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369526095) | 1557 | 3152084 | 3151872 | 3161088 |
+
 ## 2026-12-18 — #4391 raises the combined ceiling after merging master `b8a3960`
 
 At merge head `d4f81da631c98b59539af8f63e699d364a461ab8`, both optimized targets in
@@ -5632,3 +5685,51 @@ families passed their caps and are unchanged.
 | --- | ---: | ---: | ---: | ---: | --- |
 | apexomni | 2399888 | 2392064 | 2410496 | 10608 | `fb25d0449d0f608c6125be6bc2f75ba7c1266c30d5d26c77aa38fe4b38be2876` |
 | asterdex | 2604406 | 2593792 | 2615296 | 10890 | `a5197d775827cdfcc9ceb4c7ae08438d56b466aa686f6915cfa29463785e0013` |
+
+## 2026-12-23 — TEAL-1006 causal open-orders read on Crypto.com and Backpack (#4520)
+
+Commit `03d897217d1`, built by CI as merge `34254e6`, measured by its own CI family artifacts
+(run 51228050639). Backpack is 8,126 B and Crypto.com 7,422 B over its cap; both now commit their orders
+reads through the shared read covers. They grew 16,269 B and 15,911 B, close to what WEEX (17,240 B) and
+Bitrue (15,159 B) measured in run 51222360337, so most of it is attributed to the engine's shared cover
+code, which each family links on its first use; it was not measured separately. Trimming came first: it
+took 501 B off Backpack. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other families passed
+their caps and are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| backpack | 2429886 | 2421760 | 2440192 | 10306 | `879bb08eb86b3c70900a9bbdce24b4ca1e27cde6049af4e4ae96865608e60faa` |
+| cryptocom | 2101502 | 2094080 | 2112512 | 11010 | `661675ddf98faf9a7b6c2f03f2f84696b39e48919db3d5a8c162480f3936906e` |
+
+## 2026-12-23 — TEAL-1006 causal open-orders read on Derive and Bitrue (#4522)
+
+Commit `b4da715612a`, built by CI as merge `9534f5b`, measured by its own CI family artifacts
+(run 51230750659). Derive is 39,422 B and Bitrue 13,016 B over its cap; both now commit their orders reads
+through the shared read covers. Against run 51217036400, Derive grew 50,285 B and Bitrue 15,159 B. Derive
+is larger because it now builds with the engine's `order-locks` feature, which the causal read needs and
+it did not have; that share is attributed, not measured separately. Rule 17 adds the 10,240 B reserve and
+rounds up to a KiB. Other families passed their caps and are unchanged.
+
+This corrects the #4520 entry above, which attributes most of that growth to shared engine code. Comparing
+function sizes before and after shows at least 5,873 B of added functions common to Backpack, Crypto.com,
+WEEX and Bitrue; the builds carry no names, so the rest is not split between engine and venue code.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| derive | 2238974 | 2199552 | 2249728 | 10754 | `e14e72d80b876e8779d9d8cbe0608b302d7da24f9e67c48982bb73748ac393d2` |
+| bitrue | 2201304 | 2188288 | 2211840 | 10536 | `5a1987cd9d2cddcaa932f3e0fbeb26b5bdc6bcf462b88c555faa696e647be5d8` |
+
+## 2026-12-23 — TEAL-1006 Derive read order and rate-limit wait (#4522)
+
+Commit `b841d492a3b`, measured by its own CI family artifact (run 51281263311). Derive was 2262809 B at
+`a9a8fec7ed9` (run 51275488371), 13,081 B over its cap. Sharing the trading reply type instead of adding a
+second one brought it to 2241681 B, 2,707 B above `8de7143608a` (run 51240993343). That is under the old
+cap, but leaves less than the reserve. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other
+families are unchanged.
+
+The CI drop is 21,128 B; the same change measured 4,115 B on macOS, where this code links to 2260594 B. A
+local build is therefore no guide to this family's cap.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| derive | 2241681 | 2249728 | 2252800 | 11119 | `4dd4a5f941f3ce07717fef308722f2c6e2208c685243c151b50239c27e3f0f97` |
