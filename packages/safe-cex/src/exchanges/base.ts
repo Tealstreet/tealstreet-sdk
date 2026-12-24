@@ -328,6 +328,13 @@ export type ExchangeCapabilities = Record<keyof typeof CAPABILITY_METHODS, boole
 export const enforcesReduceOnly = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
   capabilities?.enforcesReduceOnly === true;
 
+/**
+ * Whether a limit order that may rest is refused, unsent, when it carries a stop-loss or take-profit
+ * (TEAL-1181). Send it without one and place the stop after the fill. Unknown and older engines read false.
+ */
+export const refusesRestingEntryLegs = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
+  capabilities?.refusesRestingEntryLegs === true;
+
 /** Unknown and older market metadata never grants closing credit. */
 export const reduceOnlyMarket = (market: Partial<Market> | undefined): boolean => market?.reduceOnlyMarket === true;
 
