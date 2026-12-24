@@ -5846,3 +5846,14 @@ reserve and rounds up to a KiB. Every other family fits master's limits; combine
 | --- | ---: | ---: | ---: | ---: | --- |
 | okx | 2430918 | 2423808 | 2441216 | 10298 | `8584a72ee3e58ea65edc032a87b28e1caaf26f80fd14798ad0598c424578231a` |
 | paradex | 2607390 | 2607104 | 2618368 | 10978 | `097912a8d5c9dd3231f7a50789203d3ffc8fab0298fc25ec5d914d4c0ac3cef4` |
+
+## 2026-12-24 — TEAL-935 phemex after taking master's caps (#4482)
+
+Head `33a02eba59`, measured by its own CI family artifacts (run 51506676966, merge ref `49c187e3c4`). Phemex
+measures 2,453,460 B (web and Node), 4,052 B over master's 2,449,408 B cap, from this PR's Phemex coverage
+holds and shared engine growth. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Every other family
+in that run fits its cap; combined is unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| phemex | 2453460 | 2449408 | 2463744 | 10284 | `c97249267f418fdbe671fc99a5ced49e44d61700eccd3baa2078dd285f440990` |
