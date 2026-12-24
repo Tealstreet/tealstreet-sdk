@@ -74,11 +74,14 @@ A `reduce`-only market close is the one exception to the last row: a residual
 position smaller than one lot step keeps its raw size, so dust can still be
 closed rather than becoming uncloseable.
 
-Two rules follow from the venue rather than from your input:
+Three rules follow from the venue rather than from your input:
 
 - **Hyperliquid spot sizes round DOWN**, not to nearest, so a buy can never ask
   for more base than the wallet holds. Perps on the same connection still round
   to nearest.
+- **On MEXC, an order that closes rounds DOWN to whole contracts.** This covers
+  `close`, `reduce` and a stop with a size, in dollars or percent. Opening orders
+  still round to nearest.
 - **On nine venues a `reduce`-only order is shrunk** against the reduce-only
   orders already resting ahead of it, which they would otherwise reject:
   bitunix, weex, mexc, bitget, bitrue, woo, hyperliquid, grvt and coinbase.

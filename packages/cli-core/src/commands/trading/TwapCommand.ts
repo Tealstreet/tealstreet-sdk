@@ -438,7 +438,14 @@ export class TwapCommand extends TradingBaseCommand {
       totalSize = gateCliAlgoStart(exchange, {
         symbol,
         side,
-        nativeSize: this.parseSizeAndConvertIfUsd(exchange, symbol, sizeArg),
+        nativeSize: this.parseSizeAndConvertIfUsd(
+          exchange,
+          symbol,
+          sizeArg,
+          false,
+          undefined,
+          reduceOnly ? 'position' : 'balance',
+        ),
         reduceOnly,
         kind: 'TWAP',
       });

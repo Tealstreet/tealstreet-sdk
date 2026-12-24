@@ -165,7 +165,7 @@ export class StopCommand extends TradingBaseCommand {
       }
 
       const explicitAmount = hasExplicitSize
-        ? this.notionalToSize(exchange, targetSymbol, this.parseUsdAmount(args[sizePosition]), limitPrice)
+        ? this.notionalToSize(exchange, targetSymbol, this.parseUsdAmount(args[sizePosition]), limitPrice, false, true)
         : 0;
       // Zero is the Full/Infinity sentinel; an explicit sub-lot size must not
       // silently become a stop for the entire position.
