@@ -7,6 +7,8 @@ publish = false
 [dependencies]
 safe-cex-algos = { path = "../runtime", default-features = false }
 safe-cex-engine.workspace = true
+# which stop rows are an entry's attached legs, one rule with the Auto SL maintainer
+safe-cex-enforced-risk = { path = "../enforced-risk" }
 safe-cex-position-math.workspace = true
 getrandom.workspace = true
 safe-cex-chaser = { path = "../chaser" }

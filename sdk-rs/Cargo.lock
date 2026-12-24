@@ -4168,6 +4168,7 @@ dependencies = [
  "safe-cex-algo-twap",
  "safe-cex-algos",
  "safe-cex-chaser",
+ "safe-cex-enforced-risk",
  "safe-cex-engine",
  "safe-cex-position-math",
  "serde_json",

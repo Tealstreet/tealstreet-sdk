@@ -1,7 +1,13 @@
 //! Close, native protective orders and price-only amendments.
 use crate::placement::{Placement, n, native_position, nearest, number, prepare_order, price};
 use crate::{Action, Evaluation, done, failed, resolve, rows};
+use safe_cex_algos::{AlgoCx, AlgoStore, amend_command, cancel_command};
+use safe_cex_enforced_risk::attached_legs::attached_leg_entry;
+use safe_cex_enforced_risk::port::order_of;
+use safe_cex_enforced_risk::types::{Order, OrderSide, OrderStatus, OrderType};
+use safe_cex_engine::model::{CancelOrderRef, PositionSide};
 use serde_json::{Value, json};
+use std::rc::Rc;
 fn target(symbol: &str, args: &[String], store: &Value, skip: &[&str]) -> String {
     args.iter()
         .skip(1)
@@ -324,34 +330,20 @@ fn breakeven(symbol: &str, args: &[String], store: &Value) -> Result<Evaluation,
         ));
     }
     let side = if p["side"] == "long" { "sell" } else { "buy" };
-    let stops: Vec<_> = rows(store, "orders")
-        .iter()
-        .filter(|o| o["symbol"] == target && o["type"] == "stop_market" && o["side"] == side)
-        .cloned()
-        .collect();
-    let order = protective(&target, side, mark, value, value, 0.);
-    let tp = order["type"] == "take_profit_market";
-    let actions = if stops.is_empty() {
-        vec![Action::Order(order)]
-    } else {
-        // An order we would refuse ourselves must not cost the position its stops.
-        prepare_order(order.clone(), store)?;
-        vec![
-            Action::Call("cancelOrders", json!([stops])),
-            Action::Replacement { order, stops },
-        ]
-    };
+    let order = prepare_order(protective(&target, side, mark, value, value, 0.), store)?;
     let suffix = offset
         .map(|s| format!(" (break-even {base}, offset {s})"))
         .unwrap_or_default();
-    let success = if tp {
-        format!(
-            "Stop moved to {value}{suffix}\nBreak-even for {target} is on the far side of the market, so that is a reduce-only take-profit at {value}, not a stop — the position has no stop loss now."
-        )
-    } else {
-        format!("Stop moved to {value}{suffix}")
-    };
-    Ok(sequence(actions, success, false))
+    // Without a known size only a whole-position stop counts as covering the position.
+    let size = rows(store, "markets")
+        .iter()
+        .find(|m| m["symbol"] == target)
+        .and_then(|market| native_position(p, market).ok());
+    Ok(Evaluation::Call {
+        method: crate::MOVE_STOP,
+        args: json!([order, {"size":size,"suffix":suffix}]),
+        success: String::new(),
+    })
 }
 fn trail(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Evaluation, String> {
     let venue = store["venue"].as_str().unwrap_or("");
@@ -485,4 +477,324 @@ pub(crate) fn amend_price(order: &Value, price: f64, store: &Value) -> Result<f6
         ));
     }
     Ok(rounded)
+}
+
+/// How long an accepted order may take to appear among the open orders.
+const LISTED_WAIT_MS: f64 = 10_000.;
+const LISTED_POLL_MS: u64 = 100;
+
+/// The break-even order `be` wants in place, and the position it closes.
+struct Target {
+    order: Value,
+    symbol: String,
+    price: f64,
+    side: OrderSide,
+    kind: OrderType,
+    size: Option<f64>,
+}
+enum Listing {
+    Listed(Rc<Order>),
+    PositionClosed,
+    Missing,
+}
+impl Target {
+    fn new(args: &Value) -> Self {
+        let order = args[0].clone();
+        Self {
+            symbol: order["symbol"].as_str().unwrap_or_default().into(),
+            price: n(&order, "price"),
+            side: if order["side"] == "sell" {
+                OrderSide::Sell
+            } else {
+                OrderSide::Buy
+            },
+            kind: if order["type"] == "take_profit_market" {
+                OrderType::TakeProfit
+            } else {
+                OrderType::StopLoss
+            },
+            size: args[1]["size"].as_f64(),
+            order,
+        }
+    }
+    /// Live orders of `kind` that close this position. One attached to an entry that is still
+    /// open protects that entry's fill, so it is not the position's.
+    fn closing(&self, store: &AlgoStore, kind: OrderType) -> Vec<Rc<Order>> {
+        let live: Vec<_> = store
+            .orders
+            .iter()
+            .map(|order| Rc::new(order_of(order)))
+            .filter(|o| !matches!(o.status, OrderStatus::Closed | OrderStatus::Canceled))
+            .collect();
+        live.iter()
+            .filter(|o| o.symbol == self.symbol && o.side == self.side && o.order_type == kind)
+            .filter(|o| attached_leg_entry(o, &live).is_none())
+            .cloned()
+            .collect()
+    }
+    fn stops(&self, cx: &AlgoCx) -> Vec<Rc<Order>> {
+        self.closing(&cx.port.store(), OrderType::StopLoss)
+    }
+    /// A stop with a limit price can miss a fast move, so it doesn't count. OKX lists -1 for none.
+    fn covers(&self, order: &Order) -> bool {
+        let limit = order.extra.as_ref().and_then(|e| e.conditional_order_price);
+        limit.is_none_or(|price| price <= 0.)
+            && (is_whole(order)
+                || self
+                    .size
+                    .is_some_and(|size| order.amount >= size * (1. - 1e-9)))
+    }
+    fn in_place(&self, store: &AlgoStore) -> Option<Rc<Order>> {
+        let tick = store
+            .markets
+            .get(&self.symbol)
+            .map_or(0., |m| m.precision.price);
+        self.closing(store, self.kind).into_iter().find(|o| {
+            o.status == OrderStatus::Open
+                && (o.price - self.price).abs() <= tick / 2.
+                && self.covers(o)
+        })
+    }
+    /// False only on a loaded position list: an account still loading shows none.
+    fn position_open(&self, store: &AlgoStore) -> bool {
+        let closes = match self.side {
+            OrderSide::Sell => PositionSide::Long,
+            OrderSide::Buy => PositionSide::Short,
+        };
+        store
+            .loaded
+            .as_ref()
+            .is_some_and(|loaded| !loaded.positions)
+            || store
+                .positions
+                .iter()
+                .any(|p| p.symbol == self.symbol && p.side == closes && p.contracts != 0.)
+    }
+    async fn wait_until_listed(
+        &self,
+        cx: &AlgoCx,
+        may_send: &impl Fn() -> Result<(), Value>,
+    ) -> Listing {
+        let start = safe_cex_algos::executor::Instant::now();
+        loop {
+            {
+                let store = cx.port.store();
+                if let Some(order) = self.in_place(&store) {
+                    return Listing::Listed(order);
+                }
+                if !self.position_open(&store) {
+                    return Listing::PositionClosed;
+                }
+            }
+            if may_send().is_err() || start.elapsed().as_secs_f64() * 1000. >= LISTED_WAIT_MS {
+                return Listing::Missing;
+            }
+            cx.sleep_ms(LISTED_POLL_MS).await;
+        }
+    }
+    /// What protects the position after a refused or unanswered move, read from the order list.
+    fn refused(&self, cx: &AlgoCx, edited: bool, error: Value) -> Value {
+        let Self { symbol, price, .. } = self;
+        let left = self.stops(cx);
+        let definite = matches!(error["outcome"].as_str(), Some("notSent" | "rejected"));
+        let unlisted = "No stop is listed, so the position may be unprotected";
+        let summary = if error["protection"] == "unprotected" && left.is_empty() {
+            format!("{symbol}: position unprotected; no stop is in place")
+        } else if !definite {
+            let now = if left.is_empty() {
+                unlisted.into()
+            } else {
+                format!("Stops listed now: {}", named(&left))
+            };
+            format!(
+                "{symbol}: moving the stop to {price} was not confirmed. {now}. Check your open orders"
+            )
+        } else if left.is_empty() {
+            let now = if edited {
+                unlisted
+            } else {
+                "The position has no stop loss"
+            };
+            format!("{symbol}: the stop at {price} was refused. {now}")
+        } else {
+            let kept = if error["protection"] == "restored" {
+                "Your old stop was put back"
+            } else {
+                "Your stop is unchanged"
+            };
+            format!(
+                "{symbol}: the stop was not moved to {price}. {kept}: {}",
+                named(&left)
+            )
+        };
+        explained(error, &summary)
+    }
+}
+fn is_whole(order: &Order) -> bool {
+    order.amount == 0. || order.close == Some(true)
+}
+fn named(stops: &[Rc<Order>]) -> String {
+    let names: Vec<_> = stops
+        .iter()
+        .map(|o| format!("{} ({})", o.price, o.id))
+        .collect();
+    names.join(", ")
+}
+/// Keeps the venue details of `error` and puts what it means for the position first.
+fn explained(mut error: Value, summary: &str) -> Value {
+    if !error.is_object() {
+        error = json!({});
+    }
+    error["message"] = json!(format!("{summary}: {}", crate::message_of(&error)));
+    error
+}
+fn unconfirmed(message: String) -> Value {
+    json!({"message":message,"outcome":"unknown"})
+}
+
+/// Break-even without ever leaving the position bare (TEAL-1179), as cli-core's `moveStop` does.
+///
+/// A stop that covers the position is edited: many venues hold one such stop, and their engine
+/// edits it in place or puts it back when the new one is refused. Otherwise the new stop goes
+/// first, and the old ones are cancelled only once the venue lists it. Nothing is ever resent.
+pub(crate) async fn move_stop(
+    args: &Value,
+    cx: &AlgoCx,
+    may_send: impl Fn() -> Result<(), Value>,
+) -> Result<Value, Value> {
+    let target = Target::new(args);
+    let Target { symbol, price, .. } = &target;
+    let suffix = args[1]["suffix"].as_str().unwrap_or_default();
+    let stop = target.kind == OrderType::StopLoss;
+    let old = target.stops(cx);
+    // BingX edits a stop by cancelling it, and never puts it back (#3828).
+    let edited = old
+        .iter()
+        .filter(|o| stop && cx.port.store().venue != "bingx" && target.covers(o))
+        .max_by_key(|o| is_whole(o));
+    let already = target.in_place(&cx.port.store()).is_some();
+    if !already {
+        let sent = match edited {
+            Some(order) => {
+                let command = amend_command(
+                    &cx.port.capabilities(),
+                    cx.port.next_command_id(),
+                    order.id.clone(),
+                    symbol.clone(),
+                    Some(*price),
+                    None,
+                );
+                send(cx, command).await
+            }
+            None => {
+                let command = crate::native::translate(
+                    "placeOrder",
+                    &json!([target.order]),
+                    cx.port.next_command_id(),
+                    &cx.port.capabilities(),
+                )
+                .map_err(|message| json!({"message":message,"outcome":"notSent"}))?;
+                send(cx, command).await
+            }
+        };
+        if let Err(error) = sent {
+            return Err(if stop {
+                target.refused(cx, edited.is_some(), error)
+            } else {
+                let kept = kept_stops(&target.stops(cx));
+                explained(
+                    error,
+                    &format!(
+                        "{symbol}: break-even is beyond the market, and the take profit at {price} was not confirmed. {kept}"
+                    ),
+                )
+            });
+        }
+    }
+    let listing = target.wait_until_listed(cx, &may_send).await;
+    if let Listing::PositionClosed = listing {
+        return Ok(
+            json!({"summary":format!("The {symbol} position has closed, so there is nothing left to protect")}),
+        );
+    }
+    if !stop {
+        // A take profit protects nothing, so every stop stays.
+        let beyond = format!(
+            "Break-even for {symbol} is on the far side of the market, so it can't be a stop. {}",
+            kept_stops(&target.stops(cx))
+        );
+        return match listing {
+            Listing::Listed(_) => {
+                Ok(json!({"summary":format!("Take profit placed at {price}{suffix}\n{beyond}")}))
+            }
+            _ => Err(unconfirmed(format!(
+                "{symbol}: the exchange took a take profit at {price} but doesn't list it yet. {beyond} Check your open orders"
+            ))),
+        };
+    }
+    let Listing::Listed(new) = listing else {
+        let left = target.stops(cx);
+        return Err(unconfirmed(if left.is_empty() {
+            format!(
+                "{symbol}: the exchange took the stop at {price} but lists no stop, so the position may be unprotected. Check your open orders and positions"
+            )
+        } else {
+            format!(
+                "{symbol}: the exchange took the stop at {price} but doesn't list it yet. Stops listed now: {}. Check your open orders",
+                named(&left)
+            )
+        }));
+    };
+    // Only stops that were there at the start: one the trader added meanwhile stays.
+    let still_open = || -> Vec<Rc<Order>> {
+        let mut open = target.stops(cx);
+        open.retain(|o| o.id != new.id && old.iter().any(|was| was.id == o.id));
+        open
+    };
+    let extras = still_open();
+    if !extras.is_empty() {
+        let refs = extras
+            .iter()
+            .map(|o| CancelOrderRef {
+                id: o.id.clone(),
+                symbol: symbol.clone(),
+            })
+            .collect();
+        let cancelled = match may_send() {
+            Ok(()) => {
+                let command =
+                    cancel_command(&cx.port.capabilities(), cx.port.next_command_id(), refs);
+                send(cx, command).await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = cancelled {
+            let open = still_open();
+            let open = if open.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", named(&open))
+            };
+            let mut error = explained(
+                error,
+                &format!(
+                    "{symbol}: the new stop at {price} is in place, but old stops may still be open{open}"
+                ),
+            );
+            error["outcome"] = json!("unknown");
+            return Err(error);
+        }
+    }
+    Ok(json!({"summary":format!("Stop moved to {price}{suffix}")}))
+}
+async fn send(cx: &AlgoCx, command: safe_cex_engine::engine::Command) -> Result<(), Value> {
+    let reply = cx.port.command(command).await;
+    reply.map(drop).map_err(crate::native::serialize_error)
+}
+fn kept_stops(stops: &[Rc<Order>]) -> String {
+    if stops.is_empty() {
+        return "The position has no stop loss.".into();
+    }
+    let prices: Vec<_> = stops.iter().map(|o| o.price.to_string()).collect();
+    format!("Your stop stays at {}.", prices.join(", "))
 }
