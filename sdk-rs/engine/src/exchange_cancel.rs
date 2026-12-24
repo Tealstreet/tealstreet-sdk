@@ -71,12 +71,13 @@ impl Reported {
     }
 }
 
-/// Whether a terminal row's venue time is recent enough to tell the user about.
-pub fn is_fresh(now: f64, at: f64) -> bool {
-    now - at <= FRESH_MS
-}
-
 impl<P> Cx<'_, P> {
+    /// Whether a terminal row's venue time is recent enough to tell the user about. Only for a
+    /// venue that calibrates the protocol clock: without that, a wrong computer clock decides.
+    pub fn is_fresh(&self, venue_at: f64) -> bool {
+        self.protocol_now() - venue_at <= FRESH_MS
+    }
+
     /// Tells the user the exchange ended `order` by itself, once per order. `error` is what the
     /// venue said; its message is the text older apps show. The caller has already ruled out a
     /// cancel anyone asked for, and passes the venue's own order, never a derived leg.
@@ -119,7 +120,15 @@ impl CoreCx<'_> {
             fields.push(("clientOrderId", id.as_str().into()));
         }
         for (name, value) in [
-            ("price", order.price),
+            // A market order has none.
+            (
+                "price",
+                if order.price > 0. {
+                    order.price
+                } else {
+                    f64::NAN
+                },
+            ),
             ("amount", order.amount),
             ("filled", order.filled),
             // In the unit of the two above; a venue row's own `remaining` can be in another.

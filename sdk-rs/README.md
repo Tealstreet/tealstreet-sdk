@@ -539,13 +539,17 @@ The UI chooses warning colour; SDK error levels and write authority stay unchang
 per order. The event stays `order.rejected` at `error` with its usual message, and adds
 `fields.exchangeCancel` (a `CancelReason` word), `orderId`, `clientOrderId`, `symbol`, `side`,
 `orderType`, `price`, `amount`, `filled` and `remaining`; `amount`, `filled` and `remaining` share
-one unit. Apps build their own text from the fields and show the venue's (`venueCode`,
+one unit, and a market order has no `price`. Apps build their own text from the fields and show the venue's (`venueCode`,
 `venueMessage`) when the word is `other` or unknown to them.
 
 - The venue crate decides what counts, in its own `exchange_cancel.rs` where it has one: never a
   cancel somebody asked for, an IOC or FOK ending as its terms say, or a stop, target or reduce-only
   order that ended with its position or partner. A row that disappears without a terminal status
   (reconnect, fresh list) proves nothing and raises nothing.
+- A feed can replay an old terminal row. A venue that feeds `observe_protocol_time` drops it with
+  `Cx::is_fresh`, which reads the calibrated clock; never compare venue time with `cx.now`, which
+  is wrong on a computer with a wrong clock. A venue that does not calibrate asks its own store
+  instead: tell only an order still open there.
 - An order a chase or TWAP placed is lowered to `info` by both hosts (`ManagedOrders`): the algo
   tells the port through `AccountPort::manages` before it sends. A stop is never lowered.
 - The hosted server still sends the message as an `error` op for apps that predate the fields, with
