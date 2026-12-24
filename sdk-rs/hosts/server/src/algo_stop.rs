@@ -101,7 +101,7 @@ impl OwnOrdersPort {
         &self,
         command: &Command,
     ) -> Option<safe_cex_engine::CommandAuthority> {
-        (cancels_by_id(command) && self.0.page_signs && self.0.handle.fences_commands()).then(
+        (cancels_by_id(command) && self.0.page_signs && self.0.handle.fences_command_writes()).then(
             || {
                 Arc::new(|| {
                     Some(Box::new(safe_cex_remote_signer::StopCancel)

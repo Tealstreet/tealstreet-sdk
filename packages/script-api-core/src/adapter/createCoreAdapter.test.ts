@@ -646,6 +646,49 @@ describe('createCoreAdapter', () => {
     expect(raw).not.toHaveBeenCalled();
   });
 
+  describe('a resized stop never becomes the whole position (TEAL-1165)', () => {
+    const resize = async (type: OrderType, amount: number, hosted: boolean) => {
+      const updateOrder = vi.fn(async () => undefined);
+      const submitOrderAmend = vi.fn(async () => undefined);
+      const { host } = fakeHost({
+        getExchange: fixedExchange({ name: 'bitget', updateOrder } as never),
+        getStore: () => ({ orders: [order({ type, reduceOnly: true })], markets: [market()] }) as never,
+        ...(hosted ? { submitOrderAmend } : {}),
+      });
+      const done = createCoreAdapter(host).updateOrder('o1', { update: { amount } } as never, 'main');
+      return { done, sent: hosted ? submitOrderAmend : updateOrder };
+    };
+    const stops = [OrderType.StopLoss, OrderType.TakeProfit, OrderType.TrailingStopLoss];
+
+    it.each(stops.flatMap((type) => [0.04, 1e-9, -0.04, -1, NaN, Infinity].map((amount) => [type, amount] as const)))(
+      'refuses a %s resized to %s and sends nothing',
+      async (type, amount) => {
+        for (const hosted of [false, true]) {
+          const { done, sent } = await resize(type, amount, hosted);
+          await expect(done).rejects.toThrow(`order size ${amount} rounds to `);
+          expect(sent).not.toHaveBeenCalled();
+        }
+      },
+    );
+
+    it.each(stops)('still sends an explicit 0 on a %s, and a size that rounds up to one lot', async (type) => {
+      for (const [asked, amount] of [
+        [0, 0],
+        [0.06, 0.1],
+      ]) {
+        const { done, sent } = await resize(type, asked, false);
+        await done;
+        expect(sent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ update: { amount } }));
+      }
+    });
+
+    it('refuses 0 on an order that has no whole-position meaning', async () => {
+      const { done, sent } = await resize(OrderType.Limit, 0, false);
+      await expect(done).rejects.toThrow('below the venue lot step');
+      expect(sent).not.toHaveBeenCalled();
+    });
+  });
+
   describe('amendEntryStop (TEAL-541)', () => {
     const entry = () => order({ id: 'entry', type: OrderType.Limit, side: 'buy' as never, amount: 1 });
     const leg = () =>

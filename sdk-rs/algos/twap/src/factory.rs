@@ -6,13 +6,14 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use safe_cex_algos::{AlgoCx, AlgoFactory};
+use safe_cex_algos::{AlgoCx, AlgoFactory, AlgoStore};
 use safe_cex_chaser::{ChaserBook, ChaserOptions, ClientIdMinter, cancels_lost_rows_by_symbol};
 use safe_cex_engine::engine::Command;
 use safe_cex_engine::error::{Outcome, VenueError};
 use safe_cex_engine::model::{
-    CancelOrderRef, OrderSide as EngineSide, OrderStatus, OrderType, PlaceOrderOpts,
+    CancelOrderRef, Market, OrderSide as EngineSide, OrderStatus, OrderType, PlaceOrderOpts,
 };
+use safe_cex_engine::order_minimum::OrderMinimum;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
@@ -504,18 +505,44 @@ impl Inner {
         if Self::refresh_owner(inner, cx) {
             return;
         }
-        let effects = {
-            let mut env = inner.env.borrow_mut();
-            env.now = cx.now_ms().max(due_at);
-            let view = CxView {
-                cx,
-                chasers: &*inner.chasers,
-                client_ids: &inner.client_ids,
-                chaser_dispatched: Cell::new(false),
-            };
-            inner.book.borrow_mut().wake(&mut *env, &view)
-        };
+        let now = cx.now_ms().max(due_at);
+        let effects = Self::drive(inner, cx, now, |book, host, view| book.wake(host, view));
         Self::run(inner, cx, effects);
+    }
+
+    fn drive(
+        inner: &Rc<Self>,
+        cx: &AlgoCx,
+        now: f64,
+        step: impl FnOnce(&mut TwapBook, &mut CxEnv, &CxView<'_>) -> Vec<TwapEffect>,
+    ) -> Vec<TwapEffect> {
+        let mut host = inner.env.borrow_mut();
+        host.now = now;
+        let view = CxView {
+            cx,
+            chasers: &*inner.chasers,
+            client_ids: &inner.client_ids,
+            chaser_dispatched: Cell::new(false),
+        };
+        step(&mut inner.book.borrow_mut(), &mut host, &view)
+    }
+
+    #[cfg(feature = "ticker-interest")]
+    fn read_price(inner: &Rc<Self>, cx: &AlgoCx, twap_id: String, read: u64, symbol: String) {
+        let owner = inner.owner_snapshot();
+        let (inner, cx) = (inner.clone(), cx.clone());
+        cx.clone().spawn(async move {
+            let outcome = cx.fresh_price(&symbol).await;
+            let outcome = outcome.map_err(|error| error.message);
+            if Self::refresh_owner(&inner, &cx) | (inner.owner_snapshot() != owner) {
+                return;
+            }
+            let effects = Self::drive(&inner, &cx, cx.now_ms(), |book, host, view| {
+                book.price_read(&twap_id, read, outcome, host, view)
+            });
+            Self::run(&inner, &cx, effects);
+            inner.rescheduled.notify_one();
+        });
     }
 
     fn run(inner: &Rc<Self>, cx: &AlgoCx, effects: Vec<TwapEffect>) -> bool {
@@ -585,6 +612,15 @@ impl Inner {
                         &request,
                         &mut refused,
                     );
+                }
+                #[cfg(feature = "ticker-interest")]
+                TwapEffect::ReadPrice {
+                    twap_id,
+                    read,
+                    symbol,
+                } => {
+                    Self::read_price(inner, cx, twap_id, read, symbol);
+                    dispatched = true;
                 }
                 TwapEffect::RemoveChaser { chaser_id, .. } => inner.chasers.remove(cx, &chaser_id),
                 TwapEffect::CancelSlices {
@@ -963,6 +999,19 @@ struct CxView<'a> {
     chaser_dispatched: Cell<bool>,
 }
 
+/// The venue's own minimum, in order units: OKX, BloFin and MEXC count
+/// contracts, and Binance holds market orders to MARKET_LOT_SIZE.
+fn order_minimum(store: &AlgoStore, market: &Market, kind: OrderKind) -> OrderMinimum {
+    let kind = match kind {
+        OrderKind::Limit => OrderType::Limit,
+        OrderKind::Market => OrderType::Market,
+    };
+    store.order_minimums.get(&market.symbol).map_or_else(
+        || OrderMinimum::of_market(market),
+        |minimums| minimums.of_kind(kind),
+    )
+}
+
 impl TwapMarketView for CxView<'_> {
     fn ticker(&self, symbol: &str) -> Option<TickerQuote> {
         self.cx
@@ -975,6 +1024,11 @@ impl TwapMarketView for CxView<'_> {
                 ask: Some(ticker.ask),
                 last: Some(ticker.last),
             })
+    }
+
+    #[cfg(feature = "ticker-interest")]
+    fn is_stale(&self, symbol: &str) -> bool {
+        self.cx.port.store().is_stale(symbol)
     }
 
     fn chaser(&self, chaser_id: &str) -> Option<ChaserProgress> {
@@ -1001,21 +1055,25 @@ impl TwapMarketView for CxView<'_> {
     ) -> Option<(f64, f64)> {
         let store = self.cx.port.store();
         let market = store.markets.get(symbol)?;
-        // The venue's own minimum, in order units: OKX, BloFin and MEXC count
-        // contracts, and Binance holds market orders to MARKET_LOT_SIZE.
-        let kind = match kind {
-            OrderKind::Limit => OrderType::Limit,
-            OrderKind::Market => OrderType::Market,
-        };
-        let minimum = store.order_minimums.get(symbol).map_or_else(
-            || safe_cex_engine::order_minimum::OrderMinimum::of_market(market),
-            |minimums| minimums.of_kind(kind),
-        );
+        let minimum = order_minimum(&store, market, kind);
         let price = store.tickers.get(symbol).map_or(0.0, |ticker| ticker.last);
         Some((
             minimum.step,
             minimum.required(market, price, reduce_only, slices),
         ))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn refusal_market(&self, symbol: &str, kind: OrderKind) -> Option<crate::RefusalMarket> {
+        let store = self.cx.port.store();
+        let market = store.markets.get(symbol)?;
+        Some(crate::RefusalMarket {
+            contract: market.contract_size,
+            contracts: order_minimum(&store, market, kind).contracts,
+            inverse: market.is_inverse == Some(true),
+            quote: market.quote.clone(),
+            price: store.tickers.get(symbol).map_or(0.0, |ticker| ticker.last),
+        })
     }
 
     /// As the chaser's: only the account's markets, never an order the venue would split.

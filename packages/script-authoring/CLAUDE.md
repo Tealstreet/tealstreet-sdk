@@ -86,6 +86,14 @@ prototype-pollution `block` rule silently stops firing. Adding the
 `hasOwnProperty` guard broke exactly this, and the "blocks prototype pollution"
 test is what caught it — keep that test.
 
+## The screen judges the code, not its name
+
+`buildScreenPrompt` takes no name or description, so one piece of code always
+gets one question and a host can store and reuse the answer. Do not add a field
+the author can change without changing the code. A host that wants to compare
+listing text with the code does that in a separate check. Bump
+`SCREEN_PROMPT_VERSION` with every wording change, so stored answers are asked again.
+
 ## The compiler host has three load-bearing properties
 
 Each is pinned by a test; breaking any one is silent:
