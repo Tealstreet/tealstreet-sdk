@@ -61,6 +61,9 @@ polling-control = []
 command-tracking = []
 # Hyperliquid signed account-wide dead-man switch decoder.
 command-schedule-cancel = []
+# Hyperliquid's once-per-start referral code: its op decoder and the silent
+# terminal of a write no user asked for.
+command-referrer = []
 book-deltas = []
 command-order-book = []
 command-asterdex = ["command-order-book"]
@@ -75,6 +78,8 @@ any-field-envelope = []
 # omit option-query deserialization and semantic frame storage/writers.
 # Public Command variants and unsupported-IV guards remain available everywhere.
 command-options = []
+# Bybit opts in the same way; other venues narrow tickers by `setTickerSymbols` alone.
+command-ticker-interest = []
 product-semantics = []
 # Hyperliquid opts in: the token behind a wrapped spot pair (UBTC behind BTC/USDC).
 underlying-tokens = []

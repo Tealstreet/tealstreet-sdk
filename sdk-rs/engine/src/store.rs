@@ -53,6 +53,42 @@ impl PositionNativeExtras {
     }
 }
 
+/// When the reads behind the positions list were asked for. A venue may build one list from several reads and commit
+/// it as another lands, so a proof is as old as the oldest request that landed since the last one.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct PositionsAsked {
+    /// The request whose response is being handled. A proof outside one, from a stream, has no date.
+    landing: Option<f64>,
+    oldest: f64,
+    proven: Option<f64>,
+    undated: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Default for PositionsAsked {
+    fn default() -> Self {
+        Self {
+            landing: None,
+            oldest: f64::INFINITY,
+            proven: None,
+            undated: 0,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PositionsAsked {
+    fn proved(&mut self) {
+        let Some(sent) = self.landing else {
+            self.undated += 1;
+            return;
+        };
+        self.proven = Some(self.oldest.min(sent));
+        self.oldest = f64::INFINITY;
+    }
+}
+
 #[derive(Default)]
 pub struct Store {
     markets: Vec<Market>,
@@ -73,6 +109,11 @@ pub struct Store {
     market_by_id: HashMap<Box<str>, u32>,
     tickers: Vec<Ticker>,
     ticker_revision: u64,
+    /// `ticker_revision` when each row last changed, and when the table was last replaced.
+    ticker_row_revisions: Vec<u64>,
+    ticker_table_revision: u64,
+    /// Advances with every change to the markets or their metadata.
+    catalogue_revision: u64,
     ticker_by_symbol: HashMap<Box<str>, u32>,
     orders: Vec<Order>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -106,6 +147,8 @@ pub struct Store {
     /// absent values; venue-owned rows compute their metadata at output time.
     position_native_extras: Vec<PositionNativeExtras>,
     position_ids: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    positions_asked: PositionsAsked,
     balance: Balance,
     request_stats: [u32; 5],
     public_message_stats: Option<PublicMessageStats>,
@@ -224,7 +267,62 @@ pub struct Pending {
     ticker_deltas: Vec<(u32, u16)>,
 }
 
+/// How far a consumer that keeps its own copy of a [`Store`] has read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadMark {
+    catalogue: u64,
+    tickers: u64,
+    ticker_rows: usize,
+}
+
 impl Store {
+    pub fn read_mark(&self) -> ReadMark {
+        ReadMark {
+            catalogue: self.catalogue_revision,
+            tickers: self.ticker_revision,
+            ticker_rows: self.tickers.len(),
+        }
+    }
+
+    /// Whether the markets or their metadata changed since `mark`.
+    pub fn catalogue_changed_since(&self, mark: ReadMark) -> bool {
+        self.catalogue_revision != mark.catalogue
+    }
+
+    /// The rows changed or added since `mark`, and whether they are the whole
+    /// table: nothing was read before, or it was replaced since.
+    pub fn tickers_since(&self, mark: Option<ReadMark>) -> (bool, Vec<Ticker>) {
+        let (since, read) = match mark {
+            Some(mark) if self.ticker_table_revision <= mark.tickers => {
+                (Some(mark.tickers), mark.ticker_rows)
+            }
+            _ => (None, 0),
+        };
+        let mut rows = Vec::new();
+        if since != Some(self.ticker_revision) || read != self.tickers.len() {
+            for (index, ticker) in self.tickers.iter().enumerate() {
+                if (index >= read || Some(self.ticker_row_revisions[index]) > since)
+                    // Of duplicate symbols only the last row is the symbol's ticker.
+                    && self.ticker_index(&ticker.symbol) == Some(index as u32)
+                {
+                    rows.push(ticker.clone());
+                }
+            }
+        }
+        (since.is_none(), rows)
+    }
+
+    fn catalogue_changed(&mut self) {
+        self.catalogue_revision += 1;
+        self.changes.markets = true;
+    }
+
+    /// A venue rule read by `Venue::order_minimum` changed while the markets did not.
+    /// Readers of `catalogue_changed_since` read again; no MARKETS frame is due.
+    pub fn order_minimums_changed(&mut self) {
+        self.catalogue_revision += 1;
+    }
+
     /// Every market's quantity convention, written into its MARKETS flags.
     pub fn set_quantity_units(&mut self, units: crate::QuantityUnits) {
         self.quantity_units = units as u32;
@@ -302,7 +400,7 @@ impl Store {
                 self.changes.positions = true;
             }
         }
-        self.changes.markets = true;
+        self.catalogue_changed();
         if reindexed {
             self.changes.tickers_replaced |= !self.tickers.is_empty();
             self.changes.orders |= !self.orders.is_empty();
@@ -337,7 +435,7 @@ impl Store {
     ) {
         if self.instrument_classifications.as_ref() != Some(&classifications) {
             self.instrument_classifications = Some(classifications);
-            self.changes.markets = true;
+            self.catalogue_changed();
         }
     }
 
@@ -351,7 +449,7 @@ impl Store {
     pub fn set_underlying_tokens(&mut self, tokens: Vec<crate::model::UnderlyingToken>) {
         if self.underlying_tokens.as_ref() != Some(&tokens) {
             self.underlying_tokens = Some(tokens);
-            self.changes.markets = true;
+            self.catalogue_changed();
         }
     }
 
@@ -381,7 +479,7 @@ impl Store {
     pub fn set_derivative_products(&mut self, products: Vec<DerivativeProduct>) {
         if self.derivative_products.as_ref() != Some(&products) {
             self.derivative_products = Some(products);
-            self.changes.markets = true;
+            self.catalogue_changed();
         }
     }
 
@@ -428,7 +526,7 @@ impl Store {
     pub fn set_prediction_markets(&mut self, markets: Vec<PredictionMarket>) {
         if self.prediction_markets.as_ref() != Some(&markets) {
             self.prediction_markets = Some(markets);
-            self.changes.markets = true;
+            self.catalogue_changed();
             // Existing holdings derive condition identity from their market metadata.
             if !self.positions.is_empty() {
                 self.changes.positions = true;
@@ -512,6 +610,8 @@ impl Store {
         self.ticker_observed_at = observed;
         self.changes.tickers_replaced = true;
         self.ticker_masks = vec![0; self.tickers.len()];
+        self.ticker_table_revision = self.ticker_revision;
+        self.ticker_row_revisions = vec![self.ticker_revision; self.tickers.len()];
         self.dirty_tickers.clear();
         self.set_loaded(|loaded| loaded.tickers = true);
     }
@@ -635,6 +735,7 @@ impl Store {
         let index = self.tickers.len() as u32;
         self.tickers.push(ticker);
         self.ticker_masks.push(0);
+        self.ticker_row_revisions.push(self.ticker_revision);
         self.ticker_seen_at.push([f64::NEG_INFINITY; 3]);
         self.ticker_observed_at.push([f64::NEG_INFINITY; 3]);
         self.ticker_by_symbol.insert(symbol.into(), index);
@@ -671,6 +772,30 @@ impl Store {
             }
         };
         self.update_ticker_at(index, update);
+    }
+
+    /// The host time rows are dated by, for ages against `reference_seen_at`.
+    pub fn clock(&self) -> f64 {
+        self.clock
+    }
+
+    /// Replace a row with a price just read, which counts as seen now even when unchanged.
+    pub fn read_ticker(&mut self, ticker: Ticker) {
+        const REFERENCES: u16 = 0b11100;
+        if let Some(index) = self.ticker_index(&ticker.symbol) {
+            self.update_ticker_at_observed(index, REFERENCES, |row| *row = ticker);
+        }
+    }
+
+    /// Replace a row with a price to show, not to trade on: unlike a live update it never
+    /// counts as a fresh reference (`protective_amend::fresh_reference`).
+    pub fn show_ticker(&mut self, ticker: Ticker) {
+        let symbol = ticker.symbol.clone();
+        self.update_ticker(&symbol, |row| *row = ticker);
+        if let Some(index) = self.ticker_index(&symbol) {
+            self.ticker_seen_at[index as usize] = [f64::NEG_INFINITY; 3];
+            self.set_observation_times(index, [f64::NEG_INFINITY; 3]);
+        }
     }
 
     /// Mutate a row of the current ticker table; rebuild cached indexes on replacement.
@@ -715,6 +840,7 @@ impl Store {
             return;
         }
         self.ticker_revision = self.ticker_revision.wrapping_add(1);
+        self.ticker_row_revisions[index as usize] = self.ticker_revision;
         let slot = &mut self.ticker_masks[index as usize];
         if *slot == 0 {
             self.dirty_tickers.push(index);
@@ -745,6 +871,16 @@ impl Store {
 
     pub fn order(&self, id: &str) -> Option<&Order> {
         self.orders.iter().find(|order| order.id == id)
+    }
+
+    /// The one open row carrying this client ID. A venue need not keep client IDs
+    /// unique, so two rows sharing it name neither.
+    pub fn order_by_client_id(&self, client_id: &str) -> Option<&Order> {
+        let mut rows = self
+            .orders
+            .iter()
+            .filter(|order| order.client_order_id.as_deref() == Some(client_id));
+        rows.next().filter(|_| rows.next().is_none())
     }
 
     /// Last open row: the latest 64 confirmed losses or pending reset candidates for at
@@ -1192,6 +1328,10 @@ impl Store {
         self.loaded.orders_stale = false;
         self.loaded.positions = false;
         self.loaded.positions_complete = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.positions_asked.proven = None;
+        }
         self.changes.orders = true;
         self.changes.positions = true;
         self.changes.balance = true;
@@ -1326,6 +1466,29 @@ impl Store {
         &self.positions
     }
 
+    /// When the last read that proved the positions complete was asked for, on the engine's clock, or earlier:
+    /// what a list says holds only from then. None while no read has proved them since the account was reset.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn positions_requested_at(&self) -> Option<f64> {
+        self.positions_asked.proven
+    }
+
+    /// How many lists proved the positions complete with no request to date them by, as a stream's do.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn positions_undated(&self) -> u64 {
+        self.positions_asked.undated
+    }
+
+    /// The response being handled answers a request sent at `sent`; None once it is handled.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "order-locks"))]
+    pub(crate) fn note_read_landing(&mut self, sent: Option<f64>) {
+        self.positions_asked.landing = sent;
+        self.positions_asked.oldest = self
+            .positions_asked
+            .oldest
+            .min(sent.unwrap_or(f64::INFINITY));
+    }
+
     /// Absence is meaningful only after a clean account-wide reconciliation.
     pub fn positions_complete(&self) -> bool {
         self.loaded.positions && self.loaded.positions_complete
@@ -1352,6 +1515,10 @@ impl Store {
         if self.loaded.positions_complete != complete {
             self.loaded.positions_complete = complete;
             self.changes.status = true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if complete {
+            self.positions_asked.proved();
         }
     }
 
@@ -1762,7 +1929,7 @@ impl Store {
         for market in &mut self.markets {
             update(market);
         }
-        self.changes.markets = true;
+        self.catalogue_changed();
     }
 
     /// Preserve venue-defined position identity when symbol/mode cannot derive it.
@@ -4561,6 +4728,35 @@ mod tests {
         store.reconcile_positions(true);
         store.reset_account();
         assert!(!store.positions_complete());
+    }
+
+    /// TEAL-1071: a list built from several reads is as old as the first of them that was asked for.
+    #[cfg(all(feature = "order-locks", not(target_arch = "wasm32")))]
+    #[test]
+    fn a_list_built_from_several_reads_is_dated_by_the_oldest() {
+        let mut store = Store::default();
+        let land = |store: &mut Store, sent: f64, proves: bool| {
+            store.note_read_landing(Some(sent));
+            if proves {
+                store.set_positions(Vec::new());
+                store.reconcile_positions(true);
+            }
+            store.note_read_landing(None);
+            store.positions_requested_at()
+        };
+        assert_eq!(land(&mut store, 10., false), None);
+        assert_eq!(land(&mut store, 40., true), Some(10.));
+        assert_eq!(land(&mut store, 50., true), Some(50.));
+        // a list from a stream keeps the date of the last read that proved one, and is counted
+        assert_eq!(store.positions_undated(), 0);
+        store.set_positions(Vec::new());
+        store.reconcile_positions(false);
+        assert_eq!(store.positions_undated(), 0);
+        store.reconcile_positions(true);
+        assert_eq!(store.positions_requested_at(), Some(50.));
+        assert_eq!(store.positions_undated(), 1);
+        store.reset_account();
+        assert_eq!(store.positions_requested_at(), None);
     }
 
     #[test]

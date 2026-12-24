@@ -16880,7 +16880,7 @@
     },
     {
       "venue": "hyperliquid",
-      "tapeSha256": "f46ae0d235713de3afce674d2bed60b1727344d8fc14a8cf44f1eabffac5552e",
+      "tapeSha256": "ecb4bb13147e746fefe8401f1c2d44ebcc02b21e2410d1f049041575fce78bf5",
       "tape": "sdk-rs/harness/tapes/hyperliquid-private.jsonl",
       "diagnostics": [
         {
@@ -16913,7 +16913,7 @@
     },
     {
       "venue": "hyperliquid",
-      "tapeSha256": "c96a52768a8e5e57baffe724d02822e7c8939850906a5aadd35203a0d4e73400",
+      "tapeSha256": "6c72bb6a05f2415ad55839b1f54caf79dfee0ff3288d9d89c9d090c2d0772d0d",
       "tape": "sdk-rs/harness/tapes/hyperliquid-spot-private.jsonl",
       "diagnostics": [
         {
@@ -48376,7 +48376,7 @@
     },
     {
       "venue": "bitunix",
-      "tapeSha256": "fc56199e65164e1fa3b7181be36423d333b61769786fda41c982816de7af5d7e",
+      "tapeSha256": "22a25ac475da60879463320bff1f7b9aebba5ad3da5afb3b51848d66869f640c",
       "tape": "sdk-rs/harness/tapes/bitunix-private.jsonl",
       "diagnostics": [
         {

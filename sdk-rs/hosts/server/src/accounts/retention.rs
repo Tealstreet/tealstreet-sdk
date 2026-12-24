@@ -15,6 +15,7 @@ pub(super) struct Retention {
 }
 
 #[cfg(test)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl Retention {
     pub(super) fn abort_cleanup_for_test(&self) {
         self.task.abort();
@@ -92,7 +93,7 @@ impl Registry {
         let deadline_ms = now_ms().saturating_add(interval.as_millis() as u64);
         // AGT-37: armed with, and aborted by, the retention task; never when off
         // or when the interval is shorter than the lead.
-        let warn_at = (self.host_notify.is_some() && interval >= crate::host_notify::WARNING_LEAD)
+        let warn_at = (self.events.is_some() && interval >= crate::host_notify::WARNING_LEAD)
             .then(|| deadline - crate::host_notify::WARNING_LEAD);
         let registry = Arc::downgrade(self);
         let captured = Arc::downgrade(account);
@@ -152,7 +153,7 @@ impl Registry {
             crate::host_notify::shutdown_warning(retention.proxy_expired, retention.deadline_ms);
         drop(holders);
         drop(accounts);
-        self.host_notify(account, draft);
+        self.emit_event(account, draft);
     }
 
     fn expire_delegated(&self, account: &Arc<Account>, generation: u64) {
@@ -196,7 +197,7 @@ impl Registry {
         drop(holders);
         drop(accounts);
         if let Some(shutdown) = shutdown {
-            self.host_notify(account, shutdown);
+            self.emit_event(account, shutdown);
         }
         let stopped = self.keep_notice(account, "delegated-retention");
         self.dispose_for(account, disposal, reason, Some(stopped));

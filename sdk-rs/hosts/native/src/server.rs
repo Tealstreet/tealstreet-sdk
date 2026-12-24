@@ -437,6 +437,8 @@ pub struct AccountHandle {
     config: ServerConfig,
     capabilities: safe_cex_engine::Capabilities,
     reports_unreadable_orders: bool,
+    /// `Venue::fences_command_writes`: only then does `command_with_authority` take an authority.
+    fences_command_writes: bool,
     events: crate::Events,
     sockets: Arc<std::sync::Mutex<crate::SocketHealth>>,
     store_inputs: Arc<std::sync::Mutex<safe_cex_store_frames::Inputs>>,
@@ -518,6 +520,7 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
         config,
         capabilities,
         reports_unreadable_orders,
+        fences_command_writes: V::fences_command_writes(),
         events,
         sockets,
         store_inputs,
@@ -635,6 +638,11 @@ impl AccountHandle {
     /// The venue's engine capabilities, fixed at construction.
     pub fn capabilities(&self) -> &safe_cex_engine::Capabilities {
         &self.capabilities
+    }
+
+    /// Whether this venue fences every command write, so a send authority is taken, not refused.
+    pub fn fences_command_writes(&self) -> bool {
+        self.fences_command_writes
     }
 
     /// Per-channel socket state the host has observed, for `store.socketHealth`.
@@ -2179,6 +2187,18 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 self.tickers();
                 return;
             }
+            // One engine serves every client, and hosted clients name tickers with
+            // `SetTickerSymbols`: one client's interest must not narrow another's.
+            Command::SetTickerInterest { .. } => {
+                self.send(
+                    client,
+                    Outgoing::Text(encode_notice(ServerNotice::Error {
+                        command: None,
+                        error: "ticker interest is not supported on a shared account",
+                    })),
+                );
+                return;
+            }
             // Shared and intent-neutral: the engine warns when nothing is live.
             Command::RepairSubscription(_) => {
                 self.handle(command);
@@ -2502,6 +2522,7 @@ fn command_id(command: &mut Command) -> Option<&mut u32> {
         | Command::FetchCandles { command, .. }
         | Command::Venue { command, .. } => Some(command),
         Command::SetTickerSymbols { .. }
+        | Command::SetTickerInterest { .. }
         | Command::SubscribeOrderBook { .. }
         | Command::UnsubscribeOrderBook { .. }
         | Command::SubscribeCandles { .. }

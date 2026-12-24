@@ -22,7 +22,7 @@ use crate::types::{
 };
 
 type PricedAnswer = Box<dyn Fn(&Book) -> AutoStopOrRefused>;
-type VenueAnswer = Box<dyn FnMut(&Action, &mut Vec<Rc<Order>>) -> SendResult>;
+pub(super) type VenueAnswer = Box<dyn FnMut(&Action, &mut Vec<Rc<Order>>) -> SendResult>;
 
 pub const ACCOUNT: &str = "main";
 pub const SYMBOL: &str = "BTCUSDT";
@@ -194,7 +194,7 @@ pub fn book(orders: &[Rc<Order>], max_loss: MaxLoss) -> Book {
 
 /// TS's mocked core: `{ kind: 'price', price: autoPrice }`, and no budget.
 pub struct FixedPrice {
-    pub price: Cell<f64>,
+    pub price: Rc<Cell<f64>>,
     pub clamped: Cell<bool>,
     /// Prices answered before falling back to `price` (TS `mockReturnValueOnce`).
     pub once: RefCell<Vec<f64>>,
@@ -316,7 +316,7 @@ impl World {
             market: market(),
             amount_limits: AmountLimits::default(),
             pricing: FixedPrice {
-                price: Cell::new(58_000.0),
+                price: Rc::new(Cell::new(58_000.0)),
                 clamped: Cell::new(false),
                 once: RefCell::new(Vec::new()),
                 committed_loss: Cell::new(None),
@@ -365,6 +365,9 @@ impl World {
             positions_loaded: true,
             balance_loaded: self.balance_loaded,
             positions_complete: self.positions_complete,
+            positions_requested_at: None,
+            positions_undated: 0,
+            private_live: true,
             orders_loaded: true,
             orders_stale: self.orders_stale,
             account_orders_read_at: self.orders_read_at,

@@ -6,6 +6,7 @@ import { loadNodeEngine } from '../exchanges/rust/loadNodeEngine';
 import { RustEngineExchange, setRustEngineTransport, setWasmEngineLoader } from '../exchanges/rust/rust.exchange';
 import { FrameStore } from '../store/frameStore';
 import { LogSeverity } from '../types';
+import { convertFromNativeSizeToQuote, convertFromQuoteSizeToNative } from '../utils/sizing';
 import { prepareRecordedHttp } from './support/managedHttp';
 
 vi.mock('../exchanges/rust/betaVenues', async (importOriginal) => {
@@ -127,6 +128,14 @@ it('refreshes cached WEEX rails for a flat symbol on every metadata hook and exp
     sellLeverage: 43,
   });
   expect(state.scopedReads).toBe(3);
+});
+
+it('sizes a dollar order in coin whatever contractVal the catalogue names (TEAL-1113)', async () => {
+  const { exchange } = await setup(true);
+  const market = exchange.store.markets.find(({ symbol }) => symbol === 'BTCUSDT')!;
+  expect(market.contractSize).toBe(1);
+  expect(convertFromQuoteSizeToNative(900, market, 90_000)).toBe(0.01);
+  expect(convertFromNativeSizeToQuote(0.01, market, 90_000)).toBe(900);
 });
 
 it('warns on malformed WEEX metadata without replacing the last good rails', async () => {

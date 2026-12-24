@@ -62,6 +62,13 @@ of the shared order seed so missing-evidence controls retain their meaning.
 Amend-read deadline controls likewise seed a fresh quote before submitting their
 short-lived intent, so quote admission does not mask the deadline assertions.
 
+**Never size a limit amend from `orderStatus` while the order is open (TEAL-1185).** HL keeps
+the placement-time `sz` there, so the filled part was bought again. `trading/partial_fill.rs`
+sizes from `frontendOpenOrders`, then reads the ended order's final `orderStatus` after the
+modify or cancel and cuts the new order for any fill in between. README "Native limit amends".
+In tests `support::reply` answers both reads; opt out with `answer_listing_by_hand` and
+`answer_final_by_hand`.
+
 A perp position TP/SL (`amount: 0`, `positionTpsl`) always sends `r: true`, even when
 reduce-only is not requested (TEAL-486). See `sdk-rs/venues/hyperliquid/README.md`.
 
@@ -117,6 +124,8 @@ which still decide placements from it.
 settles `builder_approved` as refused at construction: no action carries `builder`, no
 `maxBuilderFee` read is issued (startup, recheck or amend), nothing waits on the
 approval, and a frame source's VENUE_STATE approval is ignored.
+`tests/trading.rs` checks builder omission on exempt taker orders and restoration on the
+same order when exemption is off (TEAL-571).
 
 A market order is an `Ioc` limit at the 5% price cap, never `Gtc` (TEAL-1057): it fills what the cap
 allows, the venue cancels the rest and nothing rests. A no-match row fails the command with
@@ -125,3 +134,49 @@ compares `totalSz` with the size sent and raises `order.partially_filled`, which
 warning. An attached bracket keeps its legs at the full size after a partial entry (live 2026-12-22).
 The cap is measured from mid (spot) or mark (perps), so a book whose best price is further away
 refuses a market order. `isMarket` triggers carry no `tif` to set.
+
+**Referral code (`ensureReferrer`, capability `referrer`, perps only, Rust engine only: the
+legacy TS venue never set it).** It is a signed write no user asked for, so `trading/referrer.rs`
+holds four rules; do not relax one without the lead.
+- **Positive proof only.** It sends only when the bootstrap `referral` read (chained after
+  `userFees`, so startup never holds a third ancillary read) returned an object whose
+  `referredBy` key is present and `null`. A missing key, a non-object, a failed, refused or
+  unanswered read is `Referral::Unknown`/`Unread`: never a send. Standalone spot reads no
+  fees, so it reads no referral and does not advertise the capability. The proof covers the
+  configured address (`referrer_master`), while `setReferrer` acts on the signer's master
+  account; where those differ and that master already has a referrer, the venue refuses it
+  ("Referrer already set") and nothing is overwritten.
+- **Never ahead of a user write.** The venue answers `"pending"` until the read has settled and
+  the trade queue has been idle for `QUIET_MS`; hosts ask again (safe-cex `ensureReferrer`,
+  the server's `algos::ensure_referrer`, both bounded). It is enqueued only into an empty queue,
+  with its own 2 s bound (`referrer::TIMEOUT_MS`): a user write arriving while it is out waits
+  at most that plus the domain's 334 ms write gap, once per engine. A write the engine retires
+  itself (a 5xx it seals) restarts the quiet window too (`retired_unstamped`, stamped in
+  `finish_deferred_commands`), so a caller's retry never waits behind the referral. The server's
+  ask goes through `algos::venue_answer`: a pre-dispatch refusal settles it NotSent at once (asked
+  again within the tries, never resent once sent) and a lost answer ends at the backstop limit.
+- **Silent.** Every outcome is quiet: no rejection report (`report_trade_failure`), no
+  `order.outcome_unknown` (the engine's `background_write` mark, and the venue's own report is
+  skipped for a job with `result`), no order reconcile, no credential evidence and no Warn.
+  Each outcome logs once per engine at Info, never Warn: `referrer.set`, `referrer.unset` with
+  HL's own words for any proven refusal (listed or not), `referrer.unconfirmed`, and a failed
+  `referral` read as `request.failed`. None reaches the user.
+- **Only where it is ours to set, signed by our own key.** `referrer_eligible` is the one gate
+  every host reaches: skipped for vaults, sub-accounts (`userRole` subAccount), testnet,
+  public, frame-fed engines, any second call in one engine, and any engine whose signer is not
+  local (`Cx::signs_locally`: false for a COSIGNED link, a browser `remoteSigner` or
+  `payloadSigner`), which also never reads the record. No device is ever asked to sign it.
+  Bootstrap marks such an engine `Referral::Deferred`; once it signs for itself (a COSIGNED
+  account upgraded in place to DELEGATED) the first ask issues the read and answers
+  `pending`, so the code is still set once. The server counts only its real asks toward its
+  30 tries; either host logs one Info line, naming no account, when its tries run out.
+  The device statement still admits only `{type, code: "TEALSTREET"}` with no vault
+  (`statement::derive`), and the server holds the resident signer while it asks and sends the ask
+  under the resident's command authority (TEAL-872), so a mode switch waits until it settles.
+- **Per engine, not per wallet.** Two engines on one wallet (two tabs, LOCAL plus the box) may
+  each send once; HL's atomic "Referrer already set" makes the extra one a silent no-op.
+
+HL's three proven refusals are `REFUSALS`, all Rejected: a wallet HL does not know yet is not
+an auth failure and is retried by the next account start (one signed write per start until it
+deposits, accepted). On mainnet 2026-12-22 HL evaluated an agent-signed setReferrer against the
+master (refused: already set); the success path is covered offline only.

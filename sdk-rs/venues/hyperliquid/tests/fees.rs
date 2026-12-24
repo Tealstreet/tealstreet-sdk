@@ -77,6 +77,7 @@ impl Fees {
                             "maxBuilderFee" => "30",
                             "clearinghouseState" => support::STATE,
                             "frontendOpenOrders" => "[]",
+                            "referral" => r#"{"referredBy":null}"#,
                             other => panic!("unexpected read {other}"),
                         };
                         self.reply(

@@ -550,6 +550,7 @@ fn amend_read_receipts_use_the_shorter_caller_bound_before_any_timer_delivery() 
         e.handle(NOW + delay, Event::HttpResponse { request:read.id, response:safe_cex_engine::Response {
             status:200, headers:"", body:r#"{"status":"order","order":{"order":{"coin":"BTC","oid":9,"side":"B","limitPx":"90","origSz":"1","sz":"1","reduceOnly":false,"orderType":"Limit","children":[]},"status":"open"}}"#,
         }});
+        support::answer_listing(&mut e, "9", 1., 1.);
         let actions = prepared_now(&mut e);
         assert_eq!(!writes(&actions).is_empty(), allowed, "receipt at {delay}");
         if !allowed {

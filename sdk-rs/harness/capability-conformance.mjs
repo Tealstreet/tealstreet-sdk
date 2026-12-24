@@ -21,6 +21,7 @@ const policies = new Set([
   'finiteHistoryBounds', 'rejectOrderHistoryFilters', 'publicCatalogueValidation',
   'isolatedBookSubscriptions', 'inverseClosedPositions', 'orderHistoryNeedsSymbol',
   'symbolCancelMissesUnseen', 'orderReadCovers', 'enforcesReduceOnly', 'reduceOnlyMarket',
+  'refusesRestingEntryLegs',
 ]);
 const conditional = {
   account: (v) => v !== 'unsupported' ? [{ op: 'fetchAccount' }] : [],
@@ -50,6 +51,7 @@ const conditional = {
   scheduleCancel: () => [{ op: 'scheduleCancel', time: 5000 }, { op: 'scheduleCancel', time: null }],
   freshPositions: () => [{ op: 'readPositions' }],
   nukeAccountCancel: () => [{ op: 'cancelAccountOrders' }],
+  referrer: () => [{ op: 'ensureReferrer' }],
 };
 // Option order detail: an object exactly when `options` is true, null otherwise; adds no op.
 const records = new Set(['optionCapabilities']);
