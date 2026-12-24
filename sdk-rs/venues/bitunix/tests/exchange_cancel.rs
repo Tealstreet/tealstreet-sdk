@@ -101,3 +101,21 @@ fn an_order_cancelled_from_here_is_silent() {
     );
     assert!(told(&mut e).is_empty());
 }
+
+#[test]
+fn a_wrong_computer_clock_changes_nothing() {
+    let at_once = 1798130343368.;
+    // This computer two minutes fast, then two minutes slow.
+    for offset in [120_000., -120_000.] {
+        let (mut e, socket) = created("POST_ONLY", "");
+        // Unanswered, the time jump below would reconnect the socket.
+        event(&mut e, socket, r#"{"op":"login","data":{"result":true}}"#);
+        let close = row("CLOSE", "POST_ONLY", "CANCELED", AT_ONCE, "0", "");
+        // The second is a replay.
+        for _ in 0..2 {
+            let text = close.as_str();
+            e.handle(at_once + offset, Event::WsMessage { socket, text });
+        }
+        assert_eq!(told(&mut e).len(), 1, "{offset}");
+    }
+}

@@ -79,13 +79,22 @@ fn every_status_hyperliquid_cancels_with_has_its_reason() {
 }
 
 #[test]
-fn asked_for_replayed_and_protective_cancels_are_silent() {
+fn asked_for_and_protective_cancels_are_silent() {
     for status in ["canceled", "siblingFilledCanceled", "scheduledCancel"] {
         assert!(ended(LIMIT, status, 3000.).is_empty(), "{status}");
     }
-    assert!(ended(LIMIT, "marginCanceled", 3000. - 60_001.).is_empty());
     let stop = r#","orderType":"Stop Market","triggerPx":"80","reduceOnly":true,"isTrigger":true"#;
     assert!(ended(stop, "reduceOnlyCanceled", 3000.).is_empty());
+}
+
+#[test]
+fn a_wrong_computer_clock_changes_nothing() {
+    // Hyperliquid's time two minutes behind this computer's, then two minutes ahead. `ended`
+    // sends the row twice, so a replay is still silent.
+    for offset in [-120_000., 120_000.] {
+        let events = ended(LIMIT, "marginCanceled", 3000. + offset);
+        assert_eq!(events.len(), 1, "{offset} {events:?}");
+    }
 }
 
 #[test]
