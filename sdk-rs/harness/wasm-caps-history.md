@@ -5914,3 +5914,13 @@ also sets for its own growth, so the two PRs agree. Other families are unchanged
 
 Merged with master `5efe90cc2d`: Bitunix keeps 2361344 above, the higher of this cap and the 2360320 from
 #4567, and Hyperliquid takes the cap from #4655.
+
+## 2026-12-24 — WEEX for hosted break-even (#4651)
+
+Merged with master `e0d52f1952`, WEEX is 36 B over the cap; the other 27 families fit. Measured by CI at
+`c902cb973f` in the `Rust / wasm family (weex)` job linked below. Rule 17 adds the 10,240 B reserve and
+rounds up to a KiB. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| weex | [2320420](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51654515271/job/159669623438) | 2320384 | 2331648 | 11228 | `835f20538e9b66cc6d41f5d77218d799b26a0526f0dd2bf17da9ae6b923fe20f` |
