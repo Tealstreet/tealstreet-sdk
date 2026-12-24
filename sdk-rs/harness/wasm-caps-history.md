@@ -5806,3 +5806,13 @@ the 10,240 B reserve and rounds up to a KiB. Other families are unchanged.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | paradex | 2641155 | 2607104 | 2652160 | 11005 | `b4b20844188a1142648159db440e3161dcb50667e0c334186ed8096ec498ab63` |
+
+## 2026-12-24 — TEAL-1158 Bitget kept-size read-back (#4628)
+
+Commit `8438863a959` reads a stop back after an edit of both its price and size. Measured by CI in Rust SDK run
+51592636803, job 159462476484 (`Rust / wasm family (bitget)`), 2,251 B over the cap; the web, Node and replay
+outputs are identical. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3188939 | 3186688 | 3200000 | 11061 | `c34fcd6c235d5b6f49b74f8913070e796d9ea67cc62ac37120b2c775a8cf7761` |
