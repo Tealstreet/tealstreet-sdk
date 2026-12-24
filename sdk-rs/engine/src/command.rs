@@ -140,6 +140,10 @@ enum CommandIn {
     FetchBalanceInfo {
         command: u32,
     },
+    #[cfg(feature = "command-referrer")]
+    EnsureReferrer {
+        command: u32,
+    },
     RefreshSettings {
         command: u32,
         symbol: Option<String>,
@@ -269,6 +273,8 @@ enum Op {
     FetchAccountTier,
     SetAccountTier,
     FetchBalanceInfo,
+    #[cfg(feature = "command-referrer")]
+    EnsureReferrer,
     RefreshSettings,
     RefreshOrders,
     #[cfg(feature = "command-bitget")]
@@ -507,6 +513,13 @@ struct SetAccountTierIn {
 #[derive(Deserialize)]
 #[serde(expecting = "struct variant CommandIn::FetchBalanceInfo with 1 element")]
 struct FetchBalanceInfoIn {
+    command: u32,
+}
+
+#[cfg(feature = "command-referrer")]
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::EnsureReferrer with 1 element")]
+struct EnsureReferrerIn {
     command: u32,
 }
 
@@ -869,6 +882,11 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
             let FetchBalanceInfoIn { command } = payload(json)?;
             CommandIn::FetchBalanceInfo { command }
         }
+        #[cfg(feature = "command-referrer")]
+        Op::EnsureReferrer => {
+            let EnsureReferrerIn { command } = payload(json)?;
+            CommandIn::EnsureReferrer { command }
+        }
         Op::RefreshSettings => {
             let RefreshSettingsIn { command, symbol } = payload(json)?;
             CommandIn::RefreshSettings { command, symbol }
@@ -1166,6 +1184,11 @@ impl From<CommandIn> for Command {
             CommandIn::FetchBalanceInfo { command } => Self::Venue {
                 command,
                 action: crate::VenueAction::FetchBalanceInfo,
+            },
+            #[cfg(feature = "command-referrer")]
+            CommandIn::EnsureReferrer { command } => Self::Venue {
+                command,
+                action: crate::VenueAction::EnsureReferrer,
             },
             CommandIn::RefreshSettings { command, symbol } => Self::Venue {
                 command,
@@ -1685,6 +1708,17 @@ mod tests {
             Command::Venue {
                 command: 6,
                 action: crate::VenueAction::FetchAccountTier,
+            }
+        );
+    }
+    #[cfg(feature = "command-referrer")]
+    #[test]
+    fn ensure_referrer_op_decodes_to_a_venue_action() {
+        assert_eq!(
+            decode_command(r#"{"op":"ensureReferrer","command":9}"#).unwrap(),
+            Command::Venue {
+                command: 9,
+                action: crate::VenueAction::EnsureReferrer,
             }
         );
     }

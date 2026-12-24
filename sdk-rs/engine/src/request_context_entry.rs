@@ -514,6 +514,8 @@ impl crate::engine::CoreCx<'_> {
             self.io.core.active_commands.remove(&command);
         }
         self.io.core.setting_commands.remove(&command);
+        #[cfg(feature = "command-referrer")]
+        self.io.core.background_writes.remove(&command);
         self.io
             .core
             .visible_cancel_commands

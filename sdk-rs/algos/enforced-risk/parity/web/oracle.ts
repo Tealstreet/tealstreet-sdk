@@ -205,7 +205,11 @@ type Web = Record<string, (...args: never[]) => unknown>;
 const spoken = new Map<string, { key: string; params: Record<string, unknown> }>();
 const recorder = {
   t: (key: string, options: Record<string, unknown> = {}) => {
-    const { defaultValue, interpolation: _interpolation, ...params } = options;
+    const { defaultValue, interpolation: _interpolation, ...values } = options;
+    // only those the text uses: `spoken` is keyed by the text, so an unused one could be a later call's (TEAL-1074)
+    const params = Object.fromEntries(
+      Object.entries(values).filter(([name]) => String(defaultValue ?? key).includes(`{{${name}}}`)),
+    );
     const text = String(defaultValue ?? key).replace(/{{(\w+)}}/g, (_, name: string) => String(params[name]));
     spoken.set(text, { key, params });
     return text;

@@ -2731,23 +2731,7 @@ impl BitgetFutures {
                     let Some(order) = orders.first() else {
                         continue;
                     };
-                    // post_only_cancel: native cancelReason on the private order channel.
-                    // https://www.bitget.com/api-doc/contract/websocket/private/Orders-Channel
-                    if raw.cancel_reason == "post_only_cancel"
-                        && order.status == OrderStatus::Canceled
-                        && !self
-                            .account
-                            .terminal
-                            .get(&order.id)
-                            .is_some_and(|until| *until > cx.now)
-                    {
-                        let error = VenueError::post_only_refused(
-                            "Bitget post-only order cancelled",
-                            raw.cancel_reason.as_ref(),
-                        )
-                        .venue_code("post_only_cancel");
-                        cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
-                    }
+                    self.note_exchange_cancel(cx, &raw, order);
                     useful = true;
                     let status = raw_status(&raw);
                     let explicit_fill = matches!(
@@ -3042,6 +3026,13 @@ impl BitgetFutures {
             .ws_order_revisions
             .insert(id.to_owned(), self.account.ws_order_clock);
         self.account.opened.insert(id.to_owned(), now + 5_000.0);
+    }
+
+    pub(crate) fn order_terminal_now(&self, id: &str, now: f64) -> bool {
+        self.account
+            .terminal
+            .get(id)
+            .is_some_and(|until| *until > now)
     }
 
     pub(crate) fn order_terminal(&self, id: &str) -> bool {
@@ -3673,7 +3664,7 @@ impl BitgetFutures {
             }),
         };
         let mut base = base;
-        if raw.cancel_reason == "post_only_cancel" {
+        if crate::exchange_cancel::post_only(&raw.cancel_reason) {
             base.extra
                 .get_or_insert_with(OrderExtra::default)
                 .reject_reason = Some(RejectReason::PostOnly);

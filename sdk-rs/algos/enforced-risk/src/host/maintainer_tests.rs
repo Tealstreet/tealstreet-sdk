@@ -3710,6 +3710,40 @@ fn one_whole_stop_venues_wait_for_the_balance_and_the_judgement() {
     }
 }
 
+// TEAL-1058: NaN or infinity is no reading, so it waits as an unread balance does; 0 or less is one
+#[test]
+fn a_balance_that_is_no_finite_number_waits_as_an_unread_one() {
+    for orders in [Vec::new(), vec![stop("a", 57_000.0)]] {
+        for balance in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut world = unread_balance();
+            world.balance_loaded = true;
+            world.adjusted_balance = balance;
+            world.set_orders(orders.clone());
+            world.pricing.committed_loss.set(Some(0.0));
+            let frozen = world.state.frozen().clone();
+            look(&mut world);
+            assert!(world.sent.is_empty(), "{balance}: {:?}", world.sent);
+            assert_eq!(world.state.frozen(), &frozen, "{balance}");
+            world.adjusted_balance = 10_000.0;
+            world.pass();
+            assert_eq!(world.sent.len(), 1, "{balance}: {:?}", world.sent);
+        }
+        for balance in [0.0, -50.0] {
+            let mut world = unread_balance();
+            world.balance_loaded = true;
+            world.adjusted_balance = balance;
+            world.set_orders(orders.clone());
+            world.pass();
+            assert_eq!(world.sent.len(), 1, "{balance} is a reading");
+        }
+    }
+    let mut fixed = unread_balance();
+    fixed.state.mode.max_loss = MaxLoss::Amount { value: 100.0 };
+    fixed.adjusted_balance = f64::NAN;
+    fixed.pass();
+    assert!(!fixed.sent.is_empty(), "a fixed amount needs no balance");
+}
+
 const CLOID: &str = "0x74736173000000000000000000000001";
 
 /// An own resting entry of `status` and its stop, as `exchange`'s engine lists them (TEAL-1076).
@@ -4152,4 +4186,61 @@ fn a_closed_coinbase_side_loses_its_own_stops_and_keeps_a_resting_entrys() {
     // a perp's reduce-only is enforced, so a stop left there opens nothing
     let perp = closed(false, "BTC_USDC-PERPETUAL");
     assert!(perp.sent.is_empty() && perp.warnings().is_empty());
+}
+
+// TEAL-1074: a trader told of one stop could miss the rest
+#[test]
+fn several_leftover_coinbase_stops_are_counted_and_the_last_is_named() {
+    let closed = |seen_open: bool, symbol: &str| {
+        let own = [("a", 1.0, 58_000.0), ("b", 2.0, 58_000.0)];
+        let mut world = coinbase(resident(), 3.0, &own);
+        world.market.symbol = symbol.into();
+        world.venue = Box::new(|_, _| fail("cancel refused"));
+        if seen_open {
+            world.pass();
+        }
+        world.positions = Vec::new();
+        for _ in 0..6 {
+            world.pass();
+            world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
+        }
+        world
+    };
+    let said = |world: &World| -> Vec<(String, String)> {
+        let key = |key: &str| key.replace("trade.enforced-risk-runtime-auto-leftover-", "");
+        let warnings = world.warnings();
+        let said = warnings.iter().map(|w| (key(w.key), w.text.clone()));
+        said.collect()
+    };
+    for (seen_open, key, text) in [
+        (
+            true,
+            "stops",
+            "but 2 of its stops are still open (cancel refused) and could",
+        ),
+        (
+            false,
+            "stops-manual",
+            "but 2 auto stop loss orders are still open and could",
+        ),
+    ] {
+        let mut world = closed(seen_open, SYMBOL);
+        let counted = said(&world);
+        assert_eq!(counted.len(), 1, "said once, not on every retry");
+        assert_eq!(counted[0].0, key);
+        assert!(counted[0].1.contains(text), "{}", counted[0].1);
+        assert_eq!(world.cancelled().len() > 2, seen_open);
+
+        world.set_orders(vec![sized("b", 2.0, 58_000.0)]);
+        for _ in 0..12 {
+            world.pass();
+            world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
+        }
+        let named = said(&world);
+        assert_eq!(named.len(), 2);
+        assert_eq!(named[1].0, key.replace("stops", "stop"));
+        assert!(named[1].1.contains("at 58000"), "{}", named[1].1);
+    }
+    let perp = closed(true, "BTC_USDC-PERPETUAL");
+    assert!(perp.cancelled().len() > 2 && perp.warnings().is_empty());
 }

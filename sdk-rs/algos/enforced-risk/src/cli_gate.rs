@@ -139,7 +139,7 @@ pub fn fill_event_units(exchange_name: &str) -> Option<FillEventUnits> {
     match exchange_name {
         "bybit" | "bybitdemo" | "bybitinverse" | "bybitspot" | "hyrotrader" | "paper"
         | "bitrue" | "binance" | "binancepm" | "binancespot" | "hyperliquid"
-        | "hyperliquidspot" | "grvt" | "asterdex" | "weex" | "backpack" => {
+        | "hyperliquidspot" | "grvt" | "asterdex" | "weex" | "backpack" | "paradex" => {
             Some(FillEventUnits::Native)
         }
         "okx" | "okxeu" | "okxdemo" | "okxeudemo" | "kucoin" | "blofin" | "mexc" => {
@@ -761,6 +761,7 @@ mod tests {
     #[test]
     fn only_verified_fill_events_count() {
         assert_eq!(fill_event_units("binance"), Some(FillEventUnits::Native));
+        assert_eq!(fill_event_units("paradex"), Some(FillEventUnits::Native));
         assert_eq!(fill_event_units("okx"), Some(FillEventUnits::Base));
         assert_eq!(fill_event_units("phemex"), None);
     }
