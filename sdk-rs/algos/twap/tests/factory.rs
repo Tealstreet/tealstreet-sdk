@@ -1352,7 +1352,8 @@ async fn halt_real_chaser_keeps_order(answer_ms: u64) {
             assert_eq!(placed_amounts(&port), [1.0]);
             let id = chasers.active_chasers()[0].id.clone();
             TwapChasers::halt(&chasers, &cx, &id);
-            for _ in 0..8 {
+            // A chase halted with its order on the way ends once that and the fills read answer.
+            for _ in 0..12 {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 settle().await;
             }
@@ -1364,6 +1365,14 @@ async fn halt_real_chaser_keeps_order(answer_ms: u64) {
                 )),
                 "Unknown halt must retain even a late accepted order: {:?}",
                 port.commands.borrow()
+            );
+            let named = port.emits.borrow().iter().any(|(op, text)| {
+                op == "error" && text.to_string().contains("order-1 may still be open")
+            });
+            assert_eq!(
+                named,
+                answer_ms > 0,
+                "an order landing after the halt is named"
             );
             assert!(chasers.active_chasers().is_empty());
             assert_eq!(
@@ -1637,9 +1646,6 @@ fn port_with_minimums(
     port
 }
 
-const BELOW_MINIMUM: &str =
-    "TWAP BTCUSDT rejected: a slice is below the market minimum; use fewer slices or a larger size";
-
 #[tokio::test(start_paused = true)]
 async fn the_start_gate_reads_the_venues_minimum_in_contracts() {
     // OKX/BloFin `limits.amount.min` keeps `minSz * ctVal` in base while orders count
@@ -1667,8 +1673,25 @@ async fn the_start_gate_reads_the_venues_minimum_in_contracts() {
             let below = serde_json::from_str(&twap_options(json!({ "size": 1 }))).unwrap();
             assert_eq!(
                 factory.start(below).unwrap_err().message,
-                BELOW_MINIMUM,
+                "TWAP BTCUSDT rejected: each slice would be 500, below the minimum 1000; use 1 slice or a larger size",
                 "half a contract per slice is still below one contract"
+            );
+
+            // Bitrue: `contract_size` is the multiplier, but amounts are already in coin.
+            let port = port_with_minimums(
+                |market| {
+                    market.contract_size = Some(0.0001);
+                    market.precision.amount = 0.0001;
+                    market.limits.amount.min = 0.0001;
+                },
+                |market, _| OrderMinimum::of_market(market),
+            );
+            let cx = AlgoCx::new(port, Scope::new());
+            let factory = TwapFactory::new("a", cx, Rc::new(Chasers::default()));
+            let below = serde_json::from_str(&twap_options(json!({ "size": 0.0001 }))).unwrap();
+            assert_eq!(
+                factory.start(below).unwrap_err().message,
+                "TWAP BTCUSDT rejected: each slice would be 0.00005, below the minimum 0.0001; use 1 slice or a larger size"
             );
         })
         .await;
@@ -1700,6 +1723,94 @@ async fn review_a_mexc_gate_counts_the_step_in_contracts() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_start_gate_holds_slices_to_the_minimum_order_value() {
+    // TEAL-121: Bybit's `minNotionalValue` is $5. At $100, two 0.04 slices are worth $4
+    // each: the venue refuses every one although each clears the 0.001 amount minimum.
+    LocalSet::new()
+        .run_until(async {
+            let port = port_with_minimums(
+                |_| {},
+                |market, _| OrderMinimum {
+                    value: 5.0,
+                    ..OrderMinimum::of_market(market)
+                },
+            );
+            let ticker = safe_cex_engine::model::Ticker {
+                symbol: "BTCUSDT".into(),
+                last: 100.0,
+                ..Default::default()
+            };
+            let cx = AlgoCx::new(port.clone(), Scope::new());
+            let factory = TwapFactory::new("a", cx, Rc::new(Chasers::default()));
+            let plan = |extra: Value| serde_json::from_str(&twap_options(extra)).unwrap();
+            let set_price = |last: f64| {
+                port.store.borrow_mut().tickers.insert(
+                    "BTCUSDT".to_owned(),
+                    safe_cex_engine::model::Ticker {
+                        last,
+                        ..ticker.clone()
+                    },
+                );
+            };
+            set_price(100.0);
+            for extra in [json!({}), json!({ "useLimitOrders": true })] {
+                let mut below = extra;
+                below["size"] = json!(0.08);
+                assert_eq!(
+                    factory.start(plan(below)).unwrap_err().message,
+                    "TWAP BTCUSDT rejected: each slice would be 0.04, below the minimum 0.05; use 1 slice or a larger size. Slices average about $4.00; the minimum is about $5.00"
+                );
+            }
+            assert!(port.commands.borrow().is_empty(), "nothing was sent");
+            // $5 a slice is enough, a small position may still close, and no price is no gate.
+            factory.start(plan(json!({ "size": 0.1 }))).unwrap();
+            factory
+                .start(plan(json!({ "size": 0.08, "reduceOnly": true })))
+                .unwrap();
+            set_price(0.0);
+            factory.start(plan(json!({ "size": 0.08 }))).unwrap();
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reduce_plan_is_held_to_the_value_only_where_the_venue_holds_partial_reduces() {
+    // Hyperliquid, live: three $8 reduce-only slices were each refused; one $8 whole close filled.
+    LocalSet::new()
+        .run_until(async {
+            let port = port_with_minimums(
+                |_| {},
+                |market, _| OrderMinimum {
+                    value: 10.0,
+                    value_binds_reduces: true,
+                    ..OrderMinimum::of_market(market)
+                },
+            );
+            port.store.borrow_mut().tickers.insert(
+                "BTCUSDT".to_owned(),
+                safe_cex_engine::model::Ticker {
+                    symbol: "BTCUSDT".into(),
+                    last: 100.0,
+                    ..Default::default()
+                },
+            );
+            let cx = AlgoCx::new(port.clone(), Scope::new());
+            let factory = TwapFactory::new("a", cx, Rc::new(Chasers::default()));
+            let reduce = |size: f64, count: u32| {
+                let extra = json!({ "size": size, "ordersCount": count, "reduceOnly": true });
+                serde_json::from_str(&twap_options(extra)).unwrap()
+            };
+            assert_eq!(
+                factory.start(reduce(0.24, 3)).unwrap_err().message,
+                "TWAP BTCUSDT rejected: each slice would be 0.08, below the minimum 0.1; use at most 2 slices or a larger size. Slices average about $8.00; the minimum is about $10.00"
+            );
+            factory.start(reduce(0.08, 1)).unwrap();
+            factory.start(reduce(0.3, 3)).unwrap();
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn market_slices_are_gated_on_the_market_order_minimum() {
     // Binance futures: limit orders hold to LOT_SIZE (0.001), market orders to the
     // merged MARKET_LOT_SIZE minimum (0.01). 0.005-BTC slices pass only as limits.
@@ -1721,7 +1832,7 @@ async fn market_slices_are_gated_on_the_market_order_minimum() {
             let market_plan = serde_json::from_str(&twap_options(json!({ "size": 0.01 }))).unwrap();
             assert_eq!(
                 factory.start(market_plan).unwrap_err().message,
-                BELOW_MINIMUM
+                "TWAP BTCUSDT rejected: each slice would be 0.005, below the minimum 0.01; use 1 slice or a larger size"
             );
             assert!(
                 port.commands.borrow().is_empty(),

@@ -27,6 +27,9 @@ mod own_cancel_frame;
 #[path = "partial_stops/native_amend.rs"]
 mod native_amend;
 
+#[path = "partial_stops/not_open.rs"]
+mod not_open;
+
 use safe_cex_engine::model::{OrderStatus, OrderType};
 use safe_cex_engine::{Command, Event, HttpRequest};
 use safe_cex_venue_bybit::{Endpoints, Variant};

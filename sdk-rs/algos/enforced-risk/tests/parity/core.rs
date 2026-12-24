@@ -32,6 +32,7 @@ pub const FAMILIES: &[&str] = &[
     "decideEntryStopAmend",
     "decideStopEdit",
     "decideStopCloser",
+    "decideStopSmaller",
     "decideOpeningAmend",
     "unknownBracketMessage",
     "beyondUnknownMessage",
@@ -39,12 +40,14 @@ pub const FAMILIES: &[&str] = &[
 
 pub fn run(family: &str, input: &Wire) -> Option<Wire> {
     Some(match family {
-        "decideStopEdit" | "decideStopCloser" => Wire::of(&er::decide_stop_edit(
-            &book::build(input.get("book")),
-            input.get("side").read(),
-            &input.get("edit").read(),
-            input.get("mode").read(),
-        )),
+        "decideStopEdit" | "decideStopCloser" | "decideStopSmaller" => {
+            Wire::of(&er::decide_stop_edit(
+                &book::build(input.get("book")),
+                input.get("side").read(),
+                &input.get("edit").read(),
+                input.get("mode").read(),
+            ))
+        }
         "decideOpeningAmend" => Wire::of(&er::decide_opening_amend(
             &book::build(input.get("book")),
             &input.get("amend").read(),
@@ -141,10 +144,13 @@ pub fn run(family: &str, input: &Wire) -> Option<Wire> {
         }
         "autoStopBook" => {
             let side: PositionSide = input.get("side").read();
+            let built = book::build(input.get("book"));
+            let (_, owns_entry_bracket) = ownership(&built, input);
             book::out(&er::auto_stop_book(
-                &book::build(input.get("book")),
+                &built,
                 side,
                 input.get("price").num(),
+                owns_entry_bracket.as_ref(),
             ))
         }
         "autoStopOpening" => {

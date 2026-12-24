@@ -969,6 +969,26 @@ fn market_from_wire(row: SymbolInfo<'_>) -> (Market, MarketRule) {
 }
 
 impl Venue for AsterDex {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
+    /// The market's MIN_NOTIONAL filter.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum {
+            value: self
+                .market_rules
+                .get(&market.symbol)
+                .map_or(0.0, |rule| rule.min_notional),
+            ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        }
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some("AsterDEX")
     }
@@ -1010,6 +1030,11 @@ impl Venue for AsterDex {
         self.reconcile_orders(cx);
     }
 
+    // Every accepted open-orders read commits its cover (`ORDERS_READ`).
+    fn refreshes_orders(&self) -> bool {
+        true
+    }
+
     type Pending = Pending;
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {
         use safe_cex_engine::startup::Sections as S;
@@ -1033,6 +1058,7 @@ impl Venue for AsterDex {
             cancel_with_symbols: true,
             order_book_query: true,
             fresh_positions: true,
+            order_read_covers: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
