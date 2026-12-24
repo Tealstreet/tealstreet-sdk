@@ -16,7 +16,7 @@ export interface AmendFatFingerInput {
   readonly reduceOnly: boolean;
   /** A stop on the whole position, which can only close. */
   readonly closesPosition: boolean;
-  /** The size in contracts of the resting entry this stop is attached to; NaN when unknown, absent when to none. */
+  /** The size in contracts of the resting entry this stop or take profit is attached to; NaN when unknown, absent when to none. */
   readonly entryTotal?: number;
   readonly current: AmendTerms;
   readonly next: AmendTerms;
@@ -34,12 +34,13 @@ export type AmendFatFingerProblem =
  * The fat finger limit for one edit (TEAL-1167, TEAL-1177), used by the Agent's plan and by the host as it sends.
  *
  * Refuses only an edit that raises the order's value past the limit, so an order over it can be lowered. Exempt:
- * reduce-only orders, take profits, whole-position stops, and an attached stop that stays within its entry's size.
- * Any other stop opens a position: raising its size is checked, moving its trigger never is.
+ * reduce-only orders, standalone take profits, whole-position stops, and an attached stop or take profit that stays
+ * within its entry's size (Bitget and ApeX Omni resize the entry with it). Moving a trigger is never refused.
  */
 export const amendFatFingerProblem = (input: AmendFatFingerInput): AmendFatFingerProblem | undefined => {
   const { limit, type, current, next, entryTotal, markPrice, isInverse, notionalOf } = input;
-  if (!(limit > 0) || input.reduceOnly || input.closesPosition || type === OrderTypes.TakeProfit) return undefined;
+  if (!(limit > 0) || input.reduceOnly || input.closesPosition) return undefined;
+  if (type === OrderTypes.TakeProfit && entryTotal === undefined) return undefined;
   const isStop = isStopLikeOrderType(type as OrderType);
   // From an unknown size, any size edit may be a raise; a price edit leaves both unknown.
   const raisesSize = !Object.is(next.total, current.total) && !(next.total <= current.total);

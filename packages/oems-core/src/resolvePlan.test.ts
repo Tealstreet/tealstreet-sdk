@@ -635,7 +635,7 @@ describe('amend_order', () => {
 
     it.each<[string, Partial<Order>]>([
       ['a reduce-only order', { reduceOnly: true }],
-      ['a take profit', { type: 'take_profit_market' }],
+      ['a standalone take profit', { type: 'take_profit_market' }],
       ['a stop that can only close', { type: 'stop_market', closesPosition: true }],
     ])('never refuses %s', (_name, row) => {
       for (const step of [{ amount: 12 }, { price: 45 }]) expect(amend([step], 1, row).rejections).toEqual([]);
@@ -702,6 +702,17 @@ describe('amend_order', () => {
         expect(amendLeg([{ amount: 10 }], 1, { leg: small }).rejections).toEqual([]);
         expect(amendLeg([{ amount: 11 }], 1, { leg: small }).rejections[0].reason).toMatch(/about 440 notional/);
         expect(amendLeg([{ amount: 11 }], 440, { leg: small }).rejections).toEqual([]);
+      });
+
+      it('holds an attached take profit to the same size, and never its trigger', () => {
+        const leg = { ...small, type: 'take_profit_market' as const, price: 50 };
+        expect(amendLeg([{ amount: 10 }], 1, { leg }).rejections).toEqual([]);
+        expect(amendLeg([{ amount: 11 }], 1, { leg }).rejections[0].reason).toMatch(/about 550 notional/);
+        const unknown = { leg, entry: { nativeRemaining: null } };
+        expect(amendLeg([{ amount: 6 }], 1, unknown).commands).toEqual([]);
+        expect(amendLeg([{ price: 60 }], 1, unknown).rejections).toEqual([]);
+        const twice = amendLeg([{ amount: 10 }, { amount: 11 }], 1, { leg });
+        expect(twice.commands.map((command) => command.step)).toEqual([0]);
       });
 
       it('counts what its entry has already filled', () => {

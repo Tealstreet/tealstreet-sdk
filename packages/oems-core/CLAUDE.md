@@ -313,8 +313,8 @@ large would be the protection working backwards.
 `script-api-core/src/order/amendFatFinger.ts`, which the web host also runs on
 the live order as it sends: refused only when it raises the order's value and
 the result is over the limit, so an order already over it can be lowered.
-Exempt: reduce-only orders, take profits, whole-position stops
-(`closesPosition`), and a stop attached to a resting entry (`attachedTo`) while
+Exempt: reduce-only orders, standalone take profits, whole-position stops
+(`closesPosition`), and a stop or take profit attached to a resting entry (`attachedTo`) while
 its size stays within that entry's (TEAL-1177). Any other stop opens a position:
 raising its size is checked, at the higher of its trigger and the mark; moving
 its trigger never is. A raise with an unknown size or price is refused. Steps on

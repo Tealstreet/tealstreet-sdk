@@ -153,7 +153,7 @@ export interface OemsOrderRef extends OemsOrderAddress {
   readonly reduceOnly: boolean;
   /** True only on a stop on the whole position, which can only close though its row may not say reduce-only. */
   readonly closesPosition?: boolean;
-  /** The id of the resting entry on the same account that a stop is attached to. Absent when it is attached to none. */
+  /** The id of the resting entry on the same account a stop or take profit is attached to. Absent when it is attached to none. */
   readonly attachedTo?: string;
   /**
    * True only on an option market (a call or a put). Optional so producers
