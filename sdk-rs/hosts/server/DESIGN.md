@@ -2286,8 +2286,9 @@ stopped it); without an accepted order ID, an effect or an unsettled row they ar
 not partial evidence (`order_frames::partial_effects`), for EXEC and typed receipts.
 An EXEC command that reaches its time limit keeps `notSent` as its own outcome only when
 its first step was the only one begun, that step's one reply proves nothing was sent, and
-no earlier request in it was answered or failed. Anything else is `unknown`, always
-including a later step, an `@` step, a swarm and a nuke (`safe_cex_exec` `deadline.rs`).
+no earlier request in it was answered or failed. A swarm needs that proof from every one of
+its orders. Anything else is `unknown`, always including a later step, an `@` step and a nuke
+(`safe_cex_exec` `deadline.rs`).
 
 This deadline guard is separate from a resident write's send authority (TEAL-872):
 the authority is a revocable signing lease that only venues with fenced writes
