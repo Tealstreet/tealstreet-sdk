@@ -1367,6 +1367,65 @@ async fn an_in_place_only_release_still_returns_an_upgraded_account_in_place() {
         .await;
 }
 
+// #4501 review: the referral ask holds the switch to the browser off while it is awaited. A feed
+// rejoin ends that wait unknown while the engine may still hold the ask, so it was sent under
+// the resident's authority: the switch that follows ends it, and nothing of it is signed after.
+#[tokio::test]
+async fn a_referral_ask_cut_short_by_a_rejoin_ends_with_the_resident() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            f.account.running.set_resident_signer(
+                resident_holder(&f.account.signing),
+                resident_authority(&f.account.signing),
+            );
+            let port = std::rc::Rc::new(crate::algos::Port::on(&f.account));
+            let asking = port.clone();
+            let ask =
+                tokio::task::spawn_local(async move { crate::algos::ask_referrer(&asking).await });
+            while !port.is_waiting() {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                matches!(
+                    f.account.signing.return_to_browser(9, Arc::new(|_| true)),
+                    Err(crate::envelope::ModeTransitionRefusal::Busy)
+                ),
+                "the switch waits while the ask is awaited"
+            );
+
+            port.interrupt_pending();
+            let answer = ask.await.unwrap().expect("asked while the resident signs");
+            assert_eq!(
+                answer.unwrap_err().outcome,
+                Some(safe_cex_engine::Outcome::Unknown)
+            );
+            let sent_under = port.dispatched_authorities();
+            let [authority] = sent_under.as_slice() else {
+                panic!(
+                    "the ask carries the resident's authority: {}",
+                    sent_under.len()
+                );
+            };
+            assert!(authority().is_some(), "still the resident's");
+
+            let (joined, _browser) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+            assert!(Arc::ptr_eq(&joined, &f.account), "returned in place");
+            assert!(
+                authority().is_none(),
+                "the ask the engine may still hold signs and sends nothing"
+            );
+            assert!(
+                crate::algos::ask_referrer(&port).await.is_none(),
+                "never asked while the browser signs"
+            );
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
 // TEAL-872: a resident's command signs and sends only under the authority it was admitted
 // with, which the engine reads before each signature and IO handoff.
 #[tokio::test]

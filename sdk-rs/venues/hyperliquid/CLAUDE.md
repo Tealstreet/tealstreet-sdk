@@ -133,7 +133,10 @@ holds four rules; do not relax one without the lead.
   `userFees`, so startup never holds a third ancillary read) returned an object whose
   `referredBy` key is present and `null`. A missing key, a non-object, a failed, refused or
   unanswered read is `Referral::Unknown`/`Unread`: never a send. Standalone spot reads no
-  fees, so it reads no referral and does not advertise the capability.
+  fees, so it reads no referral and does not advertise the capability. The proof covers the
+  configured address (`referrer_master`), while `setReferrer` acts on the signer's master
+  account; where those differ and that master already has a referrer, the venue refuses it
+  ("Referrer already set") and nothing is overwritten.
 - **Never ahead of a user write.** The venue answers `"pending"` until the read has settled and
   the trade queue has been idle for `QUIET_MS`; hosts ask again (safe-cex `ensureReferrer`,
   the server's `algos::ensure_referrer`, both bounded). It is enqueued only into an empty queue,
@@ -159,7 +162,8 @@ holds four rules; do not relax one without the lead.
   `pending`, so the code is still set once. The server counts only its real asks toward its
   30 tries; either host logs one Info line, naming no account, when its tries run out.
   The device statement still admits only `{type, code: "TEALSTREET"}` with no vault
-  (`statement::derive`), and the server additionally holds the resident signer while it asks.
+  (`statement::derive`), and the server holds the resident signer while it asks and sends the ask
+  under the resident's command authority (TEAL-872), so a mode switch waits until it settles.
 - **Per engine, not per wallet.** Two engines on one wallet (two tabs, LOCAL plus the box) may
   each send once; HL's atomic "Referrer already set" makes the extra one a silent no-op.
 

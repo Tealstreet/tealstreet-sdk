@@ -145,6 +145,17 @@ impl Account {
         self.done(owner)
     }
 
+    /// `ensure_quiet` under a host's send authority (TEAL-872), as the server asks.
+    fn ensure_under(&mut self, owner: u32, authority: safe_cex_engine::CommandAuthority) {
+        self.now += QUIET + 1.0;
+        assert!(
+            self.engine
+                .set_command_authority(self.now, owner, authority)
+        );
+        self.now -= 1.0;
+        self.ensure_quiet(owner);
+    }
+
     /// Asks once the read and the trade queue have been quiet long enough.
     fn ensure_quiet(&mut self, owner: u32) -> Option<String> {
         self.now += QUIET;
@@ -331,6 +342,45 @@ fn an_unreferred_account_gets_the_tealstreet_code_once_trading_is_quiet() {
     );
     assert_eq!(account.ensure_quiet(8).as_deref(), Some(r#""alreadySet""#));
     assert_eq!(account.writes.len(), 1);
+}
+
+/// A server's ask carries the resident's authority: once signing has left the resident (the
+/// authority is revoked), the referral is neither signed nor sent, and never asked again.
+#[test]
+fn a_referral_ask_whose_authority_was_revoked_sends_nothing_and_is_never_resent() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for revoked in [false, true] {
+        let mut account = Account::start(Account::main(), UNREFERRED);
+        let live = std::sync::Arc::new(AtomicBool::new(!revoked));
+        let gate = live.clone();
+        account.ensure_under(
+            7,
+            std::sync::Arc::new(move || {
+                gate.load(Ordering::SeqCst)
+                    .then(|| Box::new(()) as safe_cex_engine::AuthorityGuard)
+            }),
+        );
+        if !revoked {
+            assert_eq!(account.writes.len(), 1, "control: the resident sends it");
+            continue;
+        }
+        assert!(account.writes.is_empty());
+        assert!(
+            !account
+                .actions
+                .iter()
+                .any(|action| matches!(action, Action::Sign { .. })),
+            "nothing is signed"
+        );
+        assert_eq!(
+            account.failed(7).and_then(|error| error.outcome),
+            Some(safe_cex_engine::Outcome::NotSent)
+        );
+        account.assert_silent();
+        live.store(true, Ordering::SeqCst);
+        assert_eq!(account.ensure_quiet(8).as_deref(), Some(r#""skipped""#));
+        assert!(account.writes.is_empty(), "never asked again");
+    }
 }
 
 #[test]

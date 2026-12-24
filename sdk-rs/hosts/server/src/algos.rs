@@ -191,6 +191,8 @@ pub struct Running {
     /// Holds the resident (DELEGATED) signer for one background write; None while the
     /// browser signs, so a COSIGNED browser is never asked to sign the referral code.
     resident_signer: OnceLock<ResidentSigner>,
+    /// The resident's send authority (TEAL-872) for that write, ended by a change of signer.
+    resident_authority: OnceLock<ResidentAuthority>,
     #[cfg(all(test, feature = "delegated-order-frames"))]
     nuke_read_pause: Mutex<Option<NukeReadPause>>,
 }
@@ -198,6 +200,10 @@ pub struct Running {
 /// `AccountSigner::hold_resident` for one account, without keeping its signer alive.
 pub(crate) type ResidentSigner =
     Arc<dyn Fn() -> Option<crate::resident_auto_stop::WriteHold> + Send + Sync>;
+
+/// `AccountSigner::resident_authority` for one account, without keeping its signer alive.
+pub(crate) type ResidentAuthority =
+    Arc<dyn Fn() -> Option<safe_cex_engine::CommandAuthority> + Send + Sync>;
 
 impl Running {
     pub fn new(ended: Arc<tokio::sync::watch::Sender<u64>>) -> Self {
@@ -216,17 +222,25 @@ impl Running {
             unheard_budget: &UNHEARD,
             risk_revision: std::sync::atomic::AtomicU64::new(0),
             resident_signer: OnceLock::new(),
+            resident_authority: OnceLock::new(),
             #[cfg(all(test, feature = "delegated-order-frames"))]
             nuke_read_pause: Mutex::default(),
         }
     }
 
-    pub(crate) fn set_resident_signer(&self, hold: ResidentSigner) {
+    pub(crate) fn set_resident_signer(&self, hold: ResidentSigner, authority: ResidentAuthority) {
         let _ = self.resident_signer.set(hold);
+        let _ = self.resident_authority.set(authority);
     }
 
     fn hold_resident_signer(&self) -> Option<crate::resident_auto_stop::WriteHold> {
         self.resident_signer.get().and_then(|hold| hold())
+    }
+
+    fn resident_authority(&self) -> Option<safe_cex_engine::CommandAuthority> {
+        self.resident_authority
+            .get()
+            .and_then(|authority| authority())
     }
 
     pub(crate) fn note_risk_revision(&self, revision: u64) {
@@ -902,7 +916,7 @@ pub const OPS: [&str; 12] = [
     "exec",
 ];
 
-struct Port {
+pub(crate) struct Port {
     handle: AccountHandle,
     /// Changes when the feed rejoins after the account dropped it.
     client: Cell<u64>,
@@ -929,6 +943,8 @@ struct Port {
     running: Arc<Running>,
     /// AGT-37 host notifications; `None` when the lane is off.
     tap: Option<Rc<crate::algo_notify::Tap>>,
+    #[cfg(test)]
+    dispatched_authorities: RefCell<Vec<safe_cex_engine::CommandAuthority>>,
 }
 
 struct PendingAlgoCommand {
@@ -1087,7 +1103,60 @@ impl AccountPort for Port {
     }
 }
 
+#[cfg(test)]
 impl Port {
+    /// The algo host's port on `account`, as `run` builds it, with no tab attached.
+    pub(crate) fn on(account: &crate::accounts::Account) -> Self {
+        Self {
+            handle: account.handle.clone(),
+            client: Cell::new(5),
+            store: RefCell::default(),
+            subscribers: RefCell::default(),
+            next: Cell::new(0),
+            pending: RefCell::default(),
+            resident_commands: RefCell::default(),
+            resident: Default::default(),
+            name: "main".into(),
+            who: crate::audit::Who {
+                user: "A".into(),
+                account: "main".into(),
+                venue: "bybit".into(),
+            },
+            emit: Box::new(|_| {}),
+            broadcast: Box::new(|_| Holding::default()),
+            placed: account.placed.clone(),
+            unheard: RefCell::default(),
+            devices: RefCell::default(),
+            errors: Cell::new(0),
+            running: account.running.clone(),
+            tap: None,
+            dispatched_authorities: RefCell::default(),
+        }
+    }
+
+    pub(crate) fn is_waiting(&self) -> bool {
+        !self.pending.borrow().is_empty()
+    }
+
+    /// The authorities commands were handed to the engine under, in order.
+    pub(crate) fn dispatched_authorities(&self) -> Vec<safe_cex_engine::CommandAuthority> {
+        self.dispatched_authorities.borrow().clone()
+    }
+}
+
+impl Port {
+    /// A feed that rejoined sent its commands' completions to the dropped client: each
+    /// still awaited ends unknown.
+    pub(crate) fn interrupt_pending(&self) {
+        for (_, waiter) in self.pending.borrow_mut().drain() {
+            let mut error = VenueError::new(
+                "The account connection was interrupted. Check your open orders before trying again.",
+            );
+            error.outcome = Some(Outcome::Unknown);
+            let _ = waiter.sender.send(Err(error));
+        }
+    }
+
     /// A command over the account handle; `authority` fences every request it owns (TEAL-872)
     /// and `fence` stops its unsent writes at the caller's deadline (TEAL-930).
     fn dispatch_command(
@@ -1129,6 +1198,12 @@ impl Port {
             }
             _ => None,
         };
+        #[cfg(test)]
+        if let Some(authority) = &authority {
+            self.dispatched_authorities
+                .borrow_mut()
+                .push(authority.clone());
+        }
         let id = command.completion_id();
         let (tx, rx) = oneshot::channel();
         if let Some(id) = id {
@@ -1734,23 +1809,28 @@ const BALANCE_INFO_RESEND_TICKS: u32 = 15;
 /// One read through the account port: its JSON result, or nothing on failure
 /// (the engine reports read failures itself; the last payload stays).
 async fn venue_read(port: &Port, action: VenueAction) -> Option<Value> {
-    venue_answer(port, action).await.ok().flatten()
+    venue_answer(port, action, None).await.ok().flatten()
 }
 
 /// Marked so a refusal before dispatch settles it `NotSent` at once, and bounded past the
 /// engine's own command wait, so a lost answer cannot hold the caller (or its signer hold) forever.
-async fn venue_answer(port: &Port, action: VenueAction) -> Result<Option<Value>, VenueError> {
+async fn venue_answer(
+    port: &Port,
+    action: VenueAction,
+    authority: Option<safe_cex_engine::CommandAuthority>,
+) -> Result<Option<Value>, VenueError> {
     let id = port.next_command_id();
     port.resident_commands.borrow_mut().insert(id);
     let _mark = ReadMark(port, id);
-    let reply = tokio::time::timeout(
-        VENUE_READ_LIMIT,
-        port.command(Command::Venue {
-            command: id,
-            action,
-        }),
-    )
-    .await;
+    let command = Command::Venue {
+        command: id,
+        action,
+    };
+    let command = match authority {
+        Some(authority) => port.command_with_authority(command, authority),
+        None => port.command(command),
+    };
+    let reply = tokio::time::timeout(VENUE_READ_LIMIT, command).await;
     let Ok(reply) = reply else {
         port.pending.borrow_mut().remove(&id);
         return Err(VenueError::new("the venue read was not answered").outcome(Outcome::Unknown));
@@ -1800,7 +1880,15 @@ const REFERRER_EVERY: Duration = Duration::from_millis(400);
 const REFERRER_TRIES: u32 = 30;
 
 /// DELEGATED only: each ask holds the resident signer until it settles, so a return to
-/// COSIGNED waits for it and a browser, which may predate the action, never signs it.
+/// COSIGNED waits for it, and is sent under the resident's authority (TEAL-872), so one
+/// still outstanding after its answer was lost (a feed rejoin) signs and sends nothing once
+/// the account returns. `None` while the browser signs.
+pub(crate) async fn ask_referrer(port: &Port) -> Option<Result<Option<Value>, VenueError>> {
+    let _hold = port.running.hold_resident_signer()?;
+    let authority = port.running.resident_authority()?;
+    Some(venue_answer(port, VenueAction::EnsureReferrer, Some(authority)).await)
+}
+
 /// Only asks count toward the tries, so a COSIGNED account upgraded in place later is
 /// still asked. The venue sends at most one `setReferrer` per engine; nothing is reported.
 async fn ensure_referrer(port: Rc<Port>) {
@@ -1812,11 +1900,11 @@ async fn ensure_referrer(port: Rc<Port>) {
         if !port.store().loaded.is_some_and(|loaded| loaded.balance) {
             continue;
         }
-        let Some(_hold) = port.running.hold_resident_signer() else {
+        let Some(answer) = ask_referrer(&port).await else {
             continue;
         };
         asked += 1;
-        match venue_answer(&port, VenueAction::EnsureReferrer).await {
+        match answer {
             Ok(answer) if answer.as_ref().and_then(Value::as_str) == Some("pending") => {}
             // Proven never sent (the account was busy): ask again, within the same tries.
             Err(error) if error.outcome == Some(Outcome::NotSent) => {}
@@ -1961,6 +2049,8 @@ pub(crate) async fn run_with_identity(
         errors: Cell::new(0),
         running: running.clone(),
         tap: tap.clone(),
+        #[cfg(test)]
+        dispatched_authorities: RefCell::default(),
     });
     let scope = Scope::new();
     let cx = AlgoCx::new(port.clone(), scope.clone());
@@ -2192,12 +2282,7 @@ pub(crate) async fn run_with_identity(
                 if batch.rejoined {
                     crate::state::Log::warn(&format!("{name}: algo feed was dropped; rejoined with a fresh snapshot"));
                     port.client.set(feed.client());
-                    // Their completions went to the dropped client: the outcome is unknown.
-                    for (_, waiter) in port.pending.borrow_mut().drain() {
-                        let mut error = VenueError::new("The account connection was interrupted. Check your open orders before trying again.");
-                        error.outcome = Some(Outcome::Unknown);
-                        let _ = waiter.sender.send(Err(error));
-                    }
+                    port.interrupt_pending();
                 }
                 // One store read per batch, carrying every coalesced frame's fills.
                 if (batch.frames > 0 || batch.rejoined)
@@ -2640,12 +2725,7 @@ pub(crate) async fn run_with_identity(
                     }
                     if batch.rejoined {
                         port.client.set(feed.client());
-                        for (_, waiter) in port.pending.borrow_mut().drain() {
-                            let mut error =
-                                VenueError::new("The account connection was interrupted. Check your open orders before trying again.");
-                            error.outcome = Some(Outcome::Unknown);
-                            let _ = waiter.sender.send(Err(error));
-                        }
+                        port.interrupt_pending();
                     }
                     if (batch.frames > 0 || batch.rejoined)
                         && let Some(snapshot) = handle.read_with_minimum(projection::project).await
@@ -2879,30 +2959,7 @@ mod tests {
 
     /// The algo host's port on `account`, as `run` builds it, with no tab attached.
     fn test_port(account: &crate::accounts::Account) -> Port {
-        Port {
-            handle: account.handle.clone(),
-            client: Cell::new(5),
-            store: RefCell::default(),
-            subscribers: RefCell::default(),
-            next: Cell::new(0),
-            pending: RefCell::default(),
-            resident_commands: RefCell::default(),
-            resident: Default::default(),
-            name: "main".into(),
-            who: crate::audit::Who {
-                user: "A".into(),
-                account: "main".into(),
-                venue: "bybit".into(),
-            },
-            emit: Box::new(|_| {}),
-            broadcast: Box::new(|_| Holding::default()),
-            placed: account.placed.clone(),
-            unheard: RefCell::default(),
-            devices: RefCell::default(),
-            errors: Cell::new(0),
-            running: account.running.clone(),
-            tap: None,
-        }
+        Port::on(account)
     }
 
     /// Codex r5 5, Claude r5 (#4417): a resident write goes through the marker the algo host
@@ -3000,7 +3057,7 @@ mod tests {
                 let asked = |port: &Rc<Port>| {
                     let port = port.clone();
                     tokio::task::spawn_local(async move {
-                        venue_answer(&port, VenueAction::EnsureReferrer).await
+                        venue_answer(&port, VenueAction::EnsureReferrer, None).await
                     })
                 };
                 let sent = |port: &Rc<Port>| loop {
@@ -3276,6 +3333,7 @@ mod tests {
                     errors: Cell::new(0),
                     running: account.running.clone(),
                     tap: None,
+                    dispatched_authorities: RefCell::default(),
                 };
                 let place = |command| Command::PlaceOrders {
                     command,
