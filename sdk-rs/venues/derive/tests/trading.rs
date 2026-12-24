@@ -40,12 +40,12 @@ impl Harness {
     }
     fn subaccount(&mut self) {
         self.reply(
-            "/private/get_subaccount",
-            r#"{"result":{"subaccount_id":9,"subaccount_value":"10000","initial_margin":"8000","positions":[],"open_orders":[]}}"#,
-        );
-        self.reply(
             "/private/get_trigger_orders",
             r#"{"result":{"subaccount_id":9,"orders":[]}}"#,
+        );
+        self.reply(
+            "/private/get_subaccount",
+            r#"{"result":{"subaccount_id":9,"subaccount_value":"10000","initial_margin":"8000","positions":[],"open_orders":[]}}"#,
         );
     }
     /// Markets loaded, the startup ticker read still in flight.
@@ -452,7 +452,7 @@ fn a_placement_reply_with_only_an_id_completes_the_command() {
     assert_eq!(h.done(42), Some(r#"["o-7"]"#));
     // The row did not decode, so the follow-up snapshot settles it.
     assert!(h.e.store().order("o-7").is_none());
-    h.take("/private/get_subaccount");
+    h.take("/private/get_trigger_orders");
 
     h.command(Command::PlaceOrders {
         command: 43,
@@ -476,15 +476,15 @@ fn an_owner_wallet_without_its_prefix_signs_and_logs_in() {
         "/public/get_tickers",
         r#"{"result":{"tickers":{"ETH-PERP":{"t":1796221963877,"b":"2999","a":"3001","M":"3000","I":"3000","f":"0.0000125","minp":"2940.004","maxp":"3059.996","stats":{"p":"0.01"}}}}}"#,
     );
+    h.reply(
+        "/private/get_trigger_orders",
+        r#"{"result":{"subaccount_id":9,"orders":[]}}"#,
+    );
     let request = h.reply(
         "/private/get_subaccount",
         r#"{"result":{"subaccount_id":9,"subaccount_value":"10000","initial_margin":"8000","positions":[],"open_orders":[]}}"#,
     );
     assert_eq!(header(&request, "X-DeriveWallet"), WALLET);
-    h.reply(
-        "/private/get_trigger_orders",
-        r#"{"result":{"subaccount_id":9,"orders":[]}}"#,
-    );
     h.command(Command::PlaceOrders {
         command: 44,
         orders: vec![opts(serde_json::json!({
@@ -678,12 +678,12 @@ fn stop_loss_is_a_mark_trigger_with_a_band_scaled_limit() {
 
     // The follow-up snapshot keeps it: open_orders leaves triggers out, get_trigger_orders has it.
     h.reply(
-        "/private/get_subaccount",
-        r#"{"result":{"subaccount_id":9,"subaccount_value":"10000","initial_margin":"8000","positions":[],"open_orders":[]}}"#,
-    );
-    h.reply(
         "/private/get_trigger_orders",
         &format!(r#"{{"result":{{"subaccount_id":9,"orders":[{STOP}]}}}}"#),
+    );
+    h.reply(
+        "/private/get_subaccount",
+        r#"{"result":{"subaccount_id":9,"subaccount_value":"10000","initial_margin":"8000","positions":[],"open_orders":[]}}"#,
     );
     assert!(h.e.store().order("s-1").is_some());
 
@@ -825,15 +825,15 @@ fn a_replace_reply_is_read_by_its_new_order_id() {
     assert_eq!(h.failed(61).unwrap().outcome, Some(Outcome::Unknown));
     assert!(h.e.store().order("o-7").is_some());
     h.reply(
+        "/private/get_trigger_orders",
+        r#"{"result":{"subaccount_id":9,"orders":[]}}"#,
+    );
+
+    h.reply(
         "/private/get_subaccount",
         &PLACED
             .replace(r#"{"result":{"order":"#, r#"{"result":{"subaccount_id":9,"subaccount_value":"10000","initial_margin":"8000","positions":[],"open_orders":["#)
             .replace(r#","trades":[]}}"#, "]}}"),
-    );
-
-    h.reply(
-        "/private/get_trigger_orders",
-        r#"{"result":{"subaccount_id":9,"orders":[]}}"#,
     );
 
     // An id whose row does not decode still completes the command; the snapshot settles the row.

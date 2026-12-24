@@ -6,6 +6,7 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import type { ExchangeLike, ExchangeAccountConfig } from '@tealstreet/cli-core';
 import type { ScriptRecord } from '@tealstreet/script-api-core';
+import { isReplExitCommand } from './repl-session-end';
 
 vi.mock('./logger', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -110,6 +111,12 @@ describe('actual readline callbacks', () => {
         newRl: { prompt() {}, setPrompt() {} },
         isMonitorMode: false,
         getPrompt: () => '',
+        // Both readlines end the session through repl-session-end; Goodbye is printed first, as there.
+        isReplExitCommand,
+        sayGoodbyeAndEnd: async () => {
+          messages.push('Goodbye!');
+          teardown();
+        },
         connectionMonitor: null,
         networkMonitor: null,
         stopListener: teardown,
@@ -141,6 +148,7 @@ describe('actual readline callbacks', () => {
       newRl: { prompt() {}, setPrompt() {} },
       isMonitorMode: false,
       getPrompt: () => '',
+      isReplExitCommand,
     };
     evaluate(`${functionText('processCommand')}\n(${lineCallback(receiver)})(input);`, scope);
     await scope.commandQueue;

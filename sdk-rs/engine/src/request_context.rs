@@ -1202,6 +1202,14 @@ impl Lifecycle {
         }
     }
 
+    /// The host proved the released request never reached its transport: forget the release,
+    /// leaving the attempt as if its claim had been refused. The pacing gap stays spent.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn withdraw_release(&mut self) {
+        debug_assert!(self.accepts_response());
+        self.state = State::Settled(None);
+    }
+
     /// Returns false for duplicate completion/cancellation. Retained release
     /// facts let the owner reconcile a late ACK without reopening the command.
     pub fn settle(&mut self) -> bool {
@@ -1988,6 +1996,25 @@ impl CommandWrites {
             return Err(Error::State);
         }
         Ok(&mut attempt.released)
+    }
+
+    /// Undo one release whose request provably never left the host. Refused once the
+    /// journal is sealed or holds any result for it: those facts are already in use.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn withdraw_release(&mut self, id: RequestId) -> Result<(), Error> {
+        if self.sealed {
+            return Err(Error::State);
+        }
+        let attempt = self
+            .attempts
+            .iter_mut()
+            .find(|attempt| attempt.id == id)
+            .ok_or(Error::Invalid)?;
+        if !attempt.released || attempt.result.is_some() || attempt.status.is_some() {
+            return Err(Error::State);
+        }
+        attempt.released = false;
+        Ok(())
     }
 
     pub(super) fn pending_placement(&mut self, id: RequestId) -> Result<(), Error> {

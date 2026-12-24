@@ -5439,6 +5439,10 @@ pub trait Venue {
     ) {
         self.on_signing_receipt(target, release.receipt());
     }
+    /// The host proved this released request never left it (`Engine::http_not_sent`).
+    /// Undo what `on_signing_release` recorded; `on_http_preparation_failed` follows.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn on_release_withdrawn(&mut self, _request: RequestId, _pending: &mut Self::Pending) {}
     /// Shared dispatch signing failure, typed before transport. Composite jobs
     /// retain earlier attempt outcomes when projecting this attempted notSent.
     fn on_sign_error(

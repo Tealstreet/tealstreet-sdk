@@ -2993,3 +2993,16 @@ fn a_list_that_still_holds_an_ended_order_never_covers() {
     );
     assert!(!covered(&mut h));
 }
+/// The cover speaks only for carried markets; an unreadable row naming none might be on one.
+#[test]
+fn an_uncarried_market_leaves_the_carried_ones_covered_and_an_unnamed_one_does_not() {
+    let unreadable = COVER_STOP.replace(r#""origQty":"1""#, r#""origQty":"bad""#);
+    for (symbol, proves) in [("GONEUSDT", true), ("", false)] {
+        let mut h = H::new();
+        ask_for_cover(&mut h);
+        let other = unreadable.replace("BTCUSDT", symbol);
+        h.reply("/openOrders", &format!("[{COVER_LIMIT},{other}]"));
+        assert_eq!(covered(&mut h), proves, "{symbol}");
+        assert!(h.engine.store().order("200").is_some());
+    }
+}
