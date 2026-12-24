@@ -60,9 +60,6 @@ fn unknown_inventory_row(
 struct Payload {
     #[serde(skip)]
     closing_side: Option<OrderSide>,
-    /// An entry placed again: the stop loss and take profit it had before, at their old prices.
-    #[serde(skip)]
-    had: (Option<f64>, Option<f64>),
     #[serde(skip_serializing_if = "Option::is_none")]
     symbol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -105,6 +102,9 @@ struct Payload {
     sl_order_price: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sl_qty: Option<String>,
+    /// An entry placed again: the stop loss and take profit it had before, at their old prices.
+    #[serde(skip)]
+    had: (Option<f64>, Option<f64>),
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
