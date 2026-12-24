@@ -2300,6 +2300,9 @@ impl Lighter {
         for (client_index, id, symbol) in census.observed {
             if !refused.contains(&symbol) {
                 self.note_client_order(&client_index, &id);
+                if self.group_pending(&client_index) {
+                    cx.order_accepted(&client_index);
+                }
                 self.trade_group_observed(cx, &client_index);
             }
         }
@@ -2795,6 +2798,9 @@ impl Lighter {
         if meaningful || frame.kind.starts_with("subscribed") {
             self.account.baselined = true;
         }
+        if frame.kind.starts_with("subscribed") && channel.starts_with("account_all_orders") {
+            cx.order_stream_live();
+        }
         if meaningful {
             self.account.connection.last_payload = Some(cx.now);
             self.account.connection.recovery_started = None;
@@ -2844,12 +2850,34 @@ impl Lighter {
                         self.note_order_write(&order.id, venue_time);
                     }
                     let client_index = client_order_index(row);
+                    let group_leg = client_index
+                        .as_deref()
+                        .filter(|index| self.group_pending(index));
+                    let mut proves_leg = true;
+                    if let Some(index) = group_leg {
+                        // The placement returned the client index, so its decision names that.
+                        match crate::trading::leg_decision(row) {
+                            Some(Ok(())) => cx.order_accepted(index),
+                            Some(Err(error)) if !self.account.suppressed.contains(&order.id) => cx
+                                .order_rejected(
+                                    &Order {
+                                        id: index.into(),
+                                        ..order.clone()
+                                    },
+                                    &error,
+                                ),
+                            Some(Err(_)) => {}
+                            None => proves_leg = false,
+                        }
+                    }
+                    let group_leg = group_leg.is_some();
                     self.trade_order_observed(
                         cx,
                         &order.id,
                         client_index.as_deref(),
                         order.filled,
                         order.status,
+                        proves_leg,
                     );
                     if self.account.suppressed.contains(&order.id) {
                         return;
@@ -2866,6 +2894,7 @@ impl Lighter {
                         .order_revision
                         .insert(order.id.clone(), self.account.revision);
                     if order.status == OrderStatus::Canceled
+                        && !group_leg
                         && cx.now - order.last_update <= 5_000.0
                         && cx.now - self.account.connection.connected_at > 5_000.0
                         && let Some(error) = rejection_error(row, &order)

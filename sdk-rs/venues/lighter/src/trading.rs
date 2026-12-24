@@ -4,6 +4,7 @@ pub(crate) mod protection;
 mod reference;
 use crate::{Lighter, Pending, sign};
 pub use placement::ProofRead;
+pub(crate) use placement::leg_decision;
 pub use reference::ReferenceRead;
 use safe_cex_engine::classify::{CodeTable, Key, Native, NativeCode, Row, Verdict, WriteFact};
 use safe_cex_engine::model::*;
@@ -295,7 +296,8 @@ fn protection_unknown_text(message: &str) -> String {
 
 impl Lighter {
     /// An authoritative stream row. `client_index` is the row's own client order
-    /// index when present; only it can prove a grouped leg.
+    /// index when present; only it can prove a grouped leg, once `proves_leg` says its
+    /// status is a decision.
     pub(crate) fn trade_order_observed(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -303,6 +305,7 @@ impl Lighter {
         client_index: Option<&str>,
         filled: f64,
         status: OrderStatus,
+        proves_leg: bool,
     ) {
         for job in self
             .trading
@@ -318,7 +321,9 @@ impl Lighter {
         }
         if let Some(client_index) = client_index {
             self.note_client_order(client_index, id);
-            self.trade_group_observed(cx, client_index);
+            if proves_leg {
+                self.trade_group_observed(cx, client_index);
+            }
         }
     }
 
@@ -985,7 +990,7 @@ impl Lighter {
     }
 
     /// A leg of a grouped placement whose job has not finished.
-    fn group_pending(&self, id: &str) -> bool {
+    pub(crate) fn group_pending(&self, id: &str) -> bool {
         self.trading
             .active
             .iter()

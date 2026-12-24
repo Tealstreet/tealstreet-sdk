@@ -39,6 +39,25 @@ pub(super) fn http_venue_code(body: &str) -> Option<u64> {
 }
 
 // TS public mappers use toNumber(value, fallback); private financial rows remain strict.
+/// 1 long, 2 short. Order pushes name it in words, while reads and position pushes number it.
+fn position_type<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Input<'a> {
+        Number(f64),
+        #[serde(borrow)]
+        Text(Str<'a>),
+    }
+    Ok(match Option::<Input<'_>>::deserialize(d)? {
+        Some(Input::Number(n)) => n,
+        Some(Input::Text(text)) => match text.as_ref() {
+            "long" => 1.0,
+            "short" => 2.0,
+            other => other.parse().unwrap_or(0.0),
+        },
+        None => 0.0,
+    })
+}
 fn public_optional_number<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
@@ -342,7 +361,7 @@ pub struct PositionRow<'a> {
     pub position_id: Str<'a>,
     #[serde(borrow)]
     pub symbol: Str<'a>,
-    #[serde(default, deserialize_with = "number")]
+    #[serde(default, deserialize_with = "position_type")]
     pub position_type: f64,
     #[serde(deserialize_with = "number")]
     pub hold_vol: f64,
@@ -400,7 +419,7 @@ pub struct OrderRow<'a> {
     pub trigger_price: f64,
     #[serde(default, deserialize_with = "number")]
     pub trigger_type: f64,
-    #[serde(default, deserialize_with = "number")]
+    #[serde(default, deserialize_with = "position_type")]
     pub position_type: f64,
     #[serde(default, deserialize_with = "number")]
     pub vol_type: f64,

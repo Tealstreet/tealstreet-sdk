@@ -219,6 +219,8 @@ pub mod code {
     /// The venue's decision to take the acknowledged order named by `orderId`. Only a venue
     /// that decides after its placement answer sends it (`Cx::order_accepted`).
     pub const ORDER_ACCEPTED: &str = "order.accepted";
+    /// The account's order stream is subscribed (`Cx::order_stream_live`).
+    pub const ORDER_STREAM_LIVE: &str = "orders.stream_live";
     /// A market order filled in part and the venue cancelled the rest. Hosts show it to the user.
     pub const ORDER_PARTIALLY_FILLED: &str = "order.partially_filled";
     /// One leg of a multi-order command (bracket, close, replace) failed.

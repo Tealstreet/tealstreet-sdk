@@ -858,6 +858,7 @@ impl Account {
     /// Events before the last subscribe ack were never delivered, the first open
     /// included. A read still running may predate the stream: repeat it afterwards.
     fn private_ready(&mut self, cx: &mut Cx<'_, Pending>) {
+        cx.order_stream_live();
         self.read_again = true;
         self.account_read_again(cx);
     }

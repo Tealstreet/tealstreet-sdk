@@ -168,7 +168,7 @@ import {
   PageCandleSources,
 } from './pageCandleSources';
 import { mapParadexSignerSetup } from './paradexSignerSetup';
-import { decidesAfterAnswer, placementFailure, PlacementWatch } from './placementConfirmation';
+import { decidesAfterAnswer, ORDER_STREAM_WAIT_MS, placementFailure, PlacementWatch } from './placementConfirmation';
 import {
   IN_PROCESS_PUBLIC_FEED_TIMEOUT_MS,
   inProcessPortPair,
@@ -3300,6 +3300,7 @@ export class RustEngineExchange extends BaseExchange {
   };
 
   private readonly placementWatches = new Set<PlacementWatch>();
+  private isOrderStreamLive = false;
 
   private receiveEvent = (event: EngineEvent) => {
     if (event.code === 'bitget.account.mode') {
@@ -3361,8 +3362,9 @@ export class RustEngineExchange extends BaseExchange {
     }
     for (const watch of this.placementWatches) watch.receiveEvent(event);
     this.emitter.emit('engine-event', event);
-    // A signal for whoever waits on the placement, not a line for the log.
-    if (event.code === 'order.accepted') return;
+    // Signals for whoever waits on a placement, not lines for the log.
+    if (event.code === 'orders.stream_live') this.isOrderStreamLive = true;
+    if (event.code === 'orders.stream_live' || event.code === 'order.accepted') return;
     // Only an explicit clock-advice listener replaces the generic info log.
     if (event.code === 'bybit.clock.corrected' && event.level === 'info' && this.emitter.hasListeners('clock-advice')) {
       this.emitter.emit('clock-advice', event);
@@ -3789,12 +3791,36 @@ export class RustEngineExchange extends BaseExchange {
     for (const order of orders) this.attemptedPlacementSymbols.add(order.symbol);
     assertCurrent();
     const send = () => this.writeCommand<string[]>(timing, { op: 'placeOrders', orders });
-    return this.options.confirmPlacements && decidesAfterAnswer(this.name) ? this.confirmPlaced(orders, send) : send();
+    return this.options.confirmPlacements && decidesAfterAnswer(this.name)
+      ? this.confirmPlaced(orders, send, assertCurrent)
+      : send();
   };
 
+  /** Resolves once the order stream has connected, or the wait is over: the order is sent either way. */
+  private orderStreamReady = () =>
+    new Promise<void>((resolve) => {
+      if (this.isOrderStreamLive) return resolve();
+      const done = () => {
+        clearTimeout(timer);
+        this.emitter.off('engine-event', onEvent);
+        resolve();
+      };
+      const onEvent = ({ code }: EngineEvent) => {
+        if (code === 'orders.stream_live') done();
+      };
+      const timer = setTimeout(done, ORDER_STREAM_WAIT_MS);
+      this.emitter.on('engine-event', onEvent);
+    });
+
   /** Holds a placement's result until the venue has accepted or refused each order it acknowledged. */
-  private confirmPlaced = async (orders: PlaceOrderOpts[], send: () => Promise<string[]>): Promise<string[]> => {
-    const watch = new PlacementWatch();
+  private confirmPlaced = async (
+    orders: PlaceOrderOpts[],
+    send: () => Promise<string[]>,
+    assertCurrent: () => void,
+  ): Promise<string[]> => {
+    await this.orderStreamReady();
+    assertCurrent();
+    const watch = new PlacementWatch(this.name, orders);
     this.placementWatches.add(watch);
     this.emitter.on('fill', watch.receiveFill);
     try {

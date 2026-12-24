@@ -1,6 +1,7 @@
 use crate::wire::{Envelope, Number};
 use crate::{Kucoin, Pending};
 use safe_cex_engine::Level;
+use safe_cex_engine::error::{ErrorKind, Outcome};
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
@@ -108,14 +109,22 @@ pub(crate) struct Account {
     incomplete_orders: HashSet<String>,
     // REST rows may omit submitted brackets; retain them until terminal proof.
     placed_orders: HashMap<String, Order>,
-    /// Client order IDs of reduce-only market closes with no terminal event yet, newest last.
-    market_closes: VecDeque<String>,
+    /// Placements with no order event yet, newest last.
+    undecided: VecDeque<Undecided>,
     position_versions: HashMap<String, u64>,
     closures: HashMap<String, f64>,
     executions: HashSet<String>,
     execution_queue: VecDeque<String>,
     /// Unified symbols (empty when unreadable) of rejected position rows already logged.
     position_skips: HashSet<String>,
+}
+
+/// A placement KuCoin has not decided, with what its refusal must say.
+pub(crate) struct Undecided {
+    pub client_order_id: String,
+    pub market: bool,
+    pub reduce_only: bool,
+    pub post_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -624,38 +633,44 @@ impl Kucoin {
         self.account.placed_orders.insert(id.into(), order);
     }
 
-    pub(crate) fn account_market_close_sent(&mut self, client_order_id: &str) {
-        let closes = &mut self.account.market_closes;
+    pub(crate) fn account_placement_sent(&mut self, sent: Undecided) {
+        let undecided = &mut self.account.undecided;
         // A retried placement keeps its client order ID; two copies would report one cancel twice.
-        if closes.iter().any(|id| id == client_order_id) {
+        if undecided
+            .iter()
+            .any(|own| own.client_order_id == sent.client_order_id)
+        {
             return;
         }
-        closes.push_back(client_order_id.to_owned());
-        // A refused placement gets no terminal event, so the list is bounded.
-        if closes.len() > 256 {
-            closes.pop_front();
+        undecided.push_back(sent);
+        // A placement refused in its answer gets no event, so the list is bounded.
+        if undecided.len() > 256 {
+            undecided.pop_front();
         }
     }
-    /// KuCoin accepts a reduce-only market order larger than the position, then cancels it
-    /// unfilled with no reason. The placement already succeeded, so only this event can tell the trader.
-    fn account_market_close_ended(
+    /// KuCoin answers a placement it goes on to refuse as placed, then cancels it unfilled with
+    /// no reason. An order's first event decides it; a later cancel is not a refusal.
+    fn account_order_decided(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         row: &OrderRow<'_>,
         order: &Order,
     ) {
-        let closes = &mut self.account.market_closes;
-        let Some(index) = row
+        let undecided = &mut self.account.undecided;
+        let sent = row
             .client_oid
-            .and_then(|sent| closes.iter().position(|id| id == sent))
-        else {
-            return;
-        };
-        closes.remove(index);
-        if self.account.terminal.contains(&order.id)
-            || row.event != "canceled"
+            .and_then(|id| undecided.iter().position(|own| own.client_order_id == id))
+            .and_then(|index| undecided.remove(index));
+        if !matches!(order.status, OrderStatus::Canceled)
             || self.account_order_filled(&order.id) > 0.0
         {
+            cx.order_accepted(&order.id);
+            return;
+        }
+        let Some(sent) = sent else {
+            return;
+        };
+        if self.account.terminal.contains(&order.id) || row.event != "canceled" {
             return;
         }
         let side = if order.side == OrderSide::Buy {
@@ -663,15 +678,28 @@ impl Kucoin {
         } else {
             "sell"
         };
-        cx.notice_error(
-            Level::Error,
-            code::ORDER_REJECTED,
-            &VenueError::new(format!(
-                "KuCoin cancelled your {} reduce-only market {side} without filling it, so it did \
+        let kind = if sent.market { "market" } else { "limit" };
+        let error = if sent.reduce_only {
+            VenueError::new(format!(
+                "KuCoin cancelled your {} reduce-only {kind} {side} without filling it, so it did \
                  not close anything. KuCoin does this when the order is larger than the open \
                  position. Check the position size and try again.",
                 order.symbol
-            )),
+            ))
+        } else if sent.post_only {
+            VenueError::post_only_refused(
+                format!("KuCoin cancelled your {} post-only {side}", order.symbol),
+                row.event,
+            )
+        } else {
+            VenueError::new(format!(
+                "KuCoin cancelled your {} {kind} {side} without filling it.",
+                order.symbol
+            ))
+        };
+        cx.order_rejected(
+            order,
+            &error.kind(ErrorKind::Rejected).outcome(Outcome::Rejected),
         );
     }
     pub(crate) fn account_order_terminal(&mut self, cx: &mut Cx<'_, Pending>, parent: &str) {
@@ -1448,11 +1476,11 @@ impl Kucoin {
                 }
             }
             self.account.revision += 1;
+            self.account_order_decided(cx, &row, &orders[0]);
             if matches!(
                 orders[0].status,
                 OrderStatus::Canceled | OrderStatus::Closed
             ) {
-                self.account_market_close_ended(cx, &row, &orders[0]);
                 self.account_order_terminal(cx, &orders[0].id);
                 return;
             }
