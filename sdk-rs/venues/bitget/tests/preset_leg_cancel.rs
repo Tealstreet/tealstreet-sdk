@@ -387,3 +387,97 @@ fn a_sibling_the_entry_carries_without_a_live_child_refuses_unsent() {
     refused(&h, "isn’t confirmed");
     no_write_sent(&h);
 }
+
+/// The entry `1` partly filled, so its legs stay, beside two orders that can go.
+fn beside_others() -> (Harness, safe_cex_engine::RequestId) {
+    let mut h = Harness::classic();
+    h.private_message(
+        &ENTRY
+            .replace(r#""baseVolume":"0""#, r#""baseVolume":"1""#)
+            .replace("\"live\"", "\"partially_filled\""),
+    );
+    for (id, symbol) in [("2", "BTCUSDT"), ("3", "ETHUSDT")] {
+        let mut order = h.engine.store().order("1").unwrap().clone();
+        order.id = id.into();
+        order.symbol = symbol.into();
+        order.client_order_id = None;
+        order.stop_loss = None;
+        order.take_profit = None;
+        order.status = OrderStatus::Open;
+        h.engine.store_mut().upsert_order(order);
+    }
+    h.requests.clear();
+    cancel(&mut h, &["1__stop_loss", "2", "3", "1__take_profit"]);
+    let (request, p) = parsed(&mut h, "/batch-cancel-orders");
+    assert_eq!(p["orderIdList"], serde_json::json!([{"orderId":"2"}]));
+    (h, request)
+}
+
+fn cancelled(id: &str) -> String {
+    format!(
+        r#"{{"code":"00000","data":{{"successList":[{{"orderId":"{id}"}}],"failureList":[]}}}}"#
+    )
+}
+
+#[test]
+fn a_leg_that_cannot_go_alone_does_not_hold_back_the_other_cancels() {
+    let (mut h, request) = beside_others();
+    h.reply(request, 200, &cancelled("2"));
+    let (request, p) = parsed(&mut h, "/batch-cancel-orders");
+    assert_eq!(p["orderIdList"], serde_json::json!([{"orderId":"3"}]));
+    h.reply(request, 200, &cancelled("3"));
+    let failure = h.failures.last().expect("the legs that stayed are named");
+    assert_eq!(failure.outcome, None, "{failure:?}");
+    assert!(
+        failure
+            .message
+            .contains("The take-profit and stop-loss on order 1 wasn’t cancelled")
+            && failure
+                .message
+                .ends_with("Your other orders were cancelled."),
+        "{}",
+        failure.message
+    );
+    no_write_sent(&h);
+    for id in ["2", "3"] {
+        assert_eq!(status(&h, id), OrderStatus::Canceled);
+    }
+    for id in ["1", "1__stop_loss", "1__take_profit"] {
+        assert_ne!(status(&h, id), OrderStatus::Canceled);
+    }
+}
+
+#[test]
+fn a_refused_cancel_does_not_stop_the_next_and_every_order_that_stayed_is_named() {
+    let coded = r#"{"code":"40017","msg":"busy","data":null}"#;
+    let row = r#"{"code":"00000","data":{"successList":[],"failureList":[{"orderId":"2","errorMsg":"busy","errorCode":"40017"}]}}"#;
+    for refusal in [coded, row] {
+        let (mut h, request) = beside_others();
+        h.reply(request, 200, refusal);
+        let (request, _) = parsed(&mut h, "/batch-cancel-orders");
+        h.reply(request, 200, &cancelled("3"));
+        let failure = h.failures.last().expect("the cancel failed");
+        assert_eq!(failure.outcome, None, "{failure:?}");
+        for part in ["on order 1 wasn’t", "Order 2 wasn’t cancelled", "busy"] {
+            assert!(failure.message.contains(part), "{}", failure.message);
+        }
+        assert!(!failure.message.contains("other orders were cancelled"));
+        assert_eq!(status(&h, "2"), OrderStatus::Open);
+        assert_eq!(status(&h, "3"), OrderStatus::Canceled);
+    }
+}
+
+#[test]
+fn an_unclear_cancel_still_stops_the_rest_and_names_the_legs() {
+    let (mut h, request) = beside_others();
+    h.reply(request, 503, "unavailable");
+    let failure = h.failures.last().expect("the cancel failed");
+    assert_eq!(failure.outcome, Some(Outcome::Unknown), "{failure:?}");
+    assert!(
+        failure.message.contains("on order 1 wasn’t cancelled"),
+        "{}",
+        failure.message
+    );
+    no_cancel_sent(&h);
+    assert_eq!(status(&h, "3"), OrderStatus::Open);
+}

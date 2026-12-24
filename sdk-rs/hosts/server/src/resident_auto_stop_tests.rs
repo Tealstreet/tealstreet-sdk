@@ -1252,6 +1252,22 @@ async fn a_long_recheck_never_holds_back_a_moves_retry() {
     assert_eq!(due, vec![2_100.0, 2_100.0]);
 }
 
+// TS recheckAfter: a side's earliest wait wins, whichever was asked for last (TEAL-1086)
+#[tokio::test]
+async fn a_later_recheck_never_puts_off_a_nearer_one() {
+    let mut world = world();
+    for delays in [[2_000.0, 180_000.0], [180_000.0, 2_000.0]] {
+        world.resident.rechecks.clear();
+        for delay_ms in delays {
+            let k = "k".to_owned();
+            world
+                .resident
+                .on_event(Event::RecheckAfter { k, delay_ms }, 0.0);
+        }
+        assert_eq!(world.resident.rechecks.get("k"), Some(&2_100.0));
+    }
+}
+
 // The same through the resident: a first stop refused until its backoff is 180 s, then a move that fails
 #[tokio::test]
 async fn a_refused_first_stop_never_holds_back_a_failed_move() {
@@ -3778,15 +3794,69 @@ async fn admission_refuses_a_side_held_since_the_outside_check() {
     assert_eq!(placements(true).await, (0, vec!["first-1".to_owned()]));
 }
 
-// TEAL-898 4 (Codex r5): on Hyperliquid and Bitrue the resident reprices its own stop by
-// cancelling it first, and places the new one only once the store no longer shows the old: two
-// stops are never live. The crate's `cancelling_first_never_places_beside_the_stop_it_reprices`
-// holds TS's place-then-cancel control.
+// TEAL-1087: on Hyperliquid and Bitrue the resident reprices its own stop by placing the new one
+// first, and cancels the old one only once a current order list shows the new one resting.
 #[tokio::test]
-async fn a_reprice_on_a_place_first_venue_cancels_before_it_places() {
+async fn a_reprice_on_a_place_first_venue_cancels_once_the_new_stop_shows() {
     let clock = ClockGuard::at(1_000_000.0);
     for venue in ["hyperliquid", "bitrue"] {
         clock.set(1_000_000.0);
+        let (mut world, trigger) = placed_auto_1(venue).await;
+        let row = |id: &str, at: f64| {
+            let mut row = if venue == "bitrue" {
+                resting_stop(id)
+            } else {
+                full_stop_at(id, at)
+            };
+            row.price = at;
+            row
+        };
+        world.venue.store.borrow_mut().orders = vec![row("auto-1", trigger)];
+        world.settle_shown();
+        world.venue.store.borrow_mut().positions[0].entry_price = 59_500.0;
+        *world.venue.answer.borrow_mut() = Some(Box::new(|command| match command {
+            Command::PlaceOrders { .. } => Ok(r#"["auto-2"]"#.to_owned()),
+            _ => Ok("null".to_owned()),
+        }));
+        clock.set(1_200_000.0);
+        world.resident.round(true).await;
+        assert_eq!(world.writes(), ["place", "place"], "{venue}");
+        for at in [1_400_000.0, 1_600_000.0] {
+            clock.set(at);
+            world.resident.round(true).await;
+            assert_eq!(world.writes(), ["place", "place"], "{venue}: never listed");
+        }
+        let Some(Command::PlaceOrders { orders, .. }) = world.venue.sent.borrow().last().cloned()
+        else {
+            panic!("a placement");
+        };
+        // under the venue's own id, with the client id the resident sent
+        let mut shown = row("venue-2", orders[0].trigger_price.unwrap());
+        shown.client_order_id = orders[0].client_order_id.clone();
+        world.venue.store.borrow_mut().orders.push(shown);
+        clock.set(1_800_000.0);
+        world.resident.round(true).await;
+        assert_eq!(world.writes(), ["place", "place", "cancel"], "{venue}");
+        let sent = world.venue.sent.borrow();
+        let old = match sent.last().unwrap() {
+            Command::CancelOrders { ids, .. } => ids.clone(),
+            Command::CancelOrdersWithSymbols { orders, .. } => {
+                orders.iter().map(|order| order.id.clone()).collect()
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(old, ["auto-1"], "{venue}");
+    }
+}
+
+// TEAL-1087: a replacement the venue took and never listed is told once, and holds its side only
+// until a later orders read proves it absent; the third in a row stays held
+#[tokio::test]
+async fn an_unlisted_replacement_is_told_and_frees_its_side_on_a_later_read() {
+    let clock = ClockGuard::at(1_000_000.0);
+    for venue in ["hyperliquid", "bitrue"] {
+        let mut now = 1_000_000.0;
+        clock.set(now);
         let (mut world, trigger) = placed_auto_1(venue).await;
         let mut own = if venue == "bitrue" {
             resting_stop("auto-1")
@@ -3796,22 +3866,445 @@ async fn a_reprice_on_a_place_first_venue_cancels_before_it_places() {
         own.price = trigger;
         world.venue.store.borrow_mut().orders = vec![own];
         world.settle_shown();
-        world.venue.store.borrow_mut().positions[0].entry_price = 59_500.0;
-        *world.venue.answer.borrow_mut() = Some(Box::new(|command| match command {
-            Command::PlaceOrders { .. } => Ok(r#"["auto-2"]"#.to_owned()),
+        let next = Cell::new(1);
+        *world.venue.answer.borrow_mut() = Some(Box::new(move |command| match command {
+            Command::PlaceOrders { .. } => {
+                next.set(next.get() + 1);
+                Ok(format!(r#"["auto-{}"]"#, next.get()))
+            }
             _ => Ok("null".to_owned()),
         }));
-        clock.set(1_200_000.0);
-        world.resident.round(true).await;
-        assert_eq!(world.writes(), ["place", "cancel"], "{venue}");
-        clock.set(1_400_000.0);
-        world.resident.round(true).await;
-        assert_eq!(world.writes(), ["place", "cancel"], "{venue}: still shown");
-        world.venue.store.borrow_mut().orders.clear();
-        clock.set(1_600_000.0);
-        world.resident.round(true).await;
-        assert_eq!(world.writes(), ["place", "cancel", "place"], "{venue}");
+        let mut placed = Vec::new();
+        for step in 0..6 {
+            world.venue.store.borrow_mut().positions[0].entry_price =
+                59_500.0 - 100.0 * f64::from(step);
+            now += 60_000.0;
+            clock.set(now);
+            world.resident.round(true).await;
+            placed.push(world.writes().len());
+            // no read asked for after the answer: still held, and each missed stop is told once
+            now += 20_000.0;
+            clock.set(now);
+            world.resident.round(true).await;
+            assert_eq!(world.writes().len(), placed[placed.len() - 1], "{venue}");
+            assert_eq!(
+                auto_stop_failures(&world).len(),
+                placed[placed.len() - 1] - 1,
+                "{venue}: {step}"
+            );
+            world.venue.store.borrow_mut().account_orders_read_at = Some(now);
+        }
+        assert_eq!(
+            placed,
+            [2, 3, 4, 4, 4, 4],
+            "{venue}: three in a row at most"
+        );
+        assert!(
+            !world.writes().contains(&"cancel"),
+            "{venue}: the old stop stays"
+        );
     }
+}
+
+/// A resident on `venue` with its stop resting and a replacement accepted as `auto-2` at 1,060 s, unlisted.
+async fn replacement_accepted(clock: &ClockGuard, venue: &str) -> World {
+    clock.set(1_000_000.0);
+    let (mut world, trigger) = placed_auto_1(venue).await;
+    let mut own = if venue == "bitrue" {
+        resting_stop("auto-1")
+    } else {
+        full_stop_at("auto-1", trigger)
+    };
+    own.price = trigger;
+    world.venue.store.borrow_mut().orders = vec![own];
+    world.settle_shown();
+    *world.venue.answer.borrow_mut() = Some(Box::new(|command| match command {
+        Command::PlaceOrders { .. } => Ok(r#"["auto-2"]"#.to_owned()),
+        _ => Ok("null".to_owned()),
+    }));
+    world.venue.store.borrow_mut().positions[0].entry_price = 59_500.0;
+    clock.set(1_060_000.0);
+    world.resident.round(true).await;
+    assert_eq!(world.writes(), ["place", "place"], "{venue}");
+    assert!(auto_stop_failures(&world).is_empty(), "{venue}");
+    world
+}
+
+// TEAL-1087: a stop never seen is told once, whether its hold ends before the 15 s look or after it.
+#[tokio::test]
+async fn a_missed_stop_is_told_once_whenever_the_read_lands() {
+    let clock = ClockGuard::at(1_000_000.0);
+    for venue in ["hyperliquid", "bitrue"] {
+        for (read_after, shows, told) in [
+            (12_000.0, false, 1),
+            (20_000.0, false, 1),
+            (12_000.0, true, 0),
+        ] {
+            let case = format!("{venue}: read at {read_after}, shown {shows}");
+            let mut world = replacement_accepted(&clock, venue).await;
+            let sent = world.placed().last().cloned().unwrap();
+            for after in [5_000.0, 12_000.0, 15_100.0, 20_000.0, 40_000.0] {
+                clock.set(1_060_000.0 + after);
+                if after == read_after {
+                    let mut store = world.venue.store.borrow_mut();
+                    store.account_orders_read_at = Some(1_060_000.0 + after);
+                    if shows {
+                        let mut row = store.orders[0].clone();
+                        row.id = "auto-2".into();
+                        row.client_order_id = sent.client_order_id.clone();
+                        row.price = sent.trigger_price.unwrap();
+                        store.orders.push(row);
+                    }
+                }
+                world.resident.round(false).await;
+                if after < read_after.min(15_000.0) {
+                    assert!(auto_stop_failures(&world).is_empty(), "{case}: {after}");
+                }
+                if after == read_after {
+                    assert!(world.resident.held().is_empty(), "{case}: the hold ends");
+                    assert_eq!(auto_stop_failures(&world).len(), told, "{case}");
+                }
+            }
+            let failures = auto_stop_failures(&world);
+            assert_eq!(failures.len(), told, "{case}: {failures:?}");
+            for (_, _, reason, price) in failures {
+                assert_eq!(
+                    (reason.as_str(), price),
+                    ("unconfirmed", sent.trigger_price)
+                );
+            }
+        }
+    }
+}
+
+// TEAL-1087: the ownership record keeps no price, so a hold a restart restores is told without one
+#[tokio::test]
+async fn a_hold_restored_in_the_middle_is_told_once_without_a_price() {
+    let clock = ClockGuard::at(1_000_000.0);
+    // a read that proves it absent early, one after the 15 s look, and none at all
+    for read_after in [Some(12_000.0), Some(20_000.0), None] {
+        for named in [true, false] {
+            let mut first = replacement_accepted(&clock, "hyperliquid").await;
+            clock.set(1_065_000.0);
+            let mut record = first.joined_record().await;
+            if !named {
+                let account = first.resident.account.clone();
+                for side in record["holds"][account]
+                    .as_object_mut()
+                    .unwrap()
+                    .values_mut()
+                {
+                    side["ids"] = json!([]);
+                }
+            }
+            let mut restarted = world();
+            *restarted.venue.store.borrow_mut() = first.venue.store.borrow().clone();
+            clock.set(1_070_000.0);
+            restarted.resident.deliver(&delivery_with(&record));
+            for after in [0.0, 12_000.0, 15_100.0, 20_000.0, 40_000.0] {
+                clock.set(1_070_000.0 + after);
+                if Some(after) == read_after {
+                    restarted.venue.store.borrow_mut().account_orders_read_at =
+                        Some(1_070_000.0 + after);
+                }
+                restarted.resident.round(false).await;
+                if after == 0.0 {
+                    assert_eq!(restarted.resident.held().len(), 1);
+                    let mut due = restarted.resident.rechecks.values();
+                    assert!(due.any(|at| *at == 1_085_000.0), "it wakes to look");
+                }
+            }
+            let failures = auto_stop_failures(&restarted);
+            assert_eq!(failures.len(), 1, "{read_after:?} {named}: {failures:?}");
+            assert_eq!(
+                (failures[0].2.as_str(), failures[0].3),
+                ("unconfirmed", None)
+            );
+        }
+    }
+}
+
+// TEAL-1087: with nothing at all resting on its side, a restored hold ends on the resident's first
+// round, before the 15 s look, and that is told too
+#[tokio::test]
+async fn a_restored_hold_ending_on_the_first_round_is_told() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut first = replacement_accepted(&clock, "hyperliquid").await;
+    let record = first.joined_record().await;
+    let mut restarted = world();
+    *restarted.venue.store.borrow_mut() = first.venue.store.borrow().clone();
+    restarted.venue.store.borrow_mut().orders.clear();
+    clock.set(1_060_000.0 + WRITE_ANSWER.as_millis() as f64 + 1_000.0);
+    restarted.resident.deliver(&delivery_with(&record));
+    restarted.resident.round(false).await;
+    assert_eq!(restarted.placed().len(), 1, "it ended: a new stop goes out");
+    let failures = auto_stop_failures(&restarted);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(failures[0].3, None);
+}
+
+/// The resident's Coinbase account, its rows as the venue's engine lists them, on a clock that
+/// steps past every wait.
+struct CoinbaseWorld {
+    world: World,
+    clock: ClockGuard,
+    at: f64,
+}
+
+impl CoinbaseWorld {
+    fn new() -> Self {
+        let clock = ClockGuard::at(1_000_000.0);
+        let next = Cell::new(0);
+        let answer: Answer = Box::new(move |command| match command {
+            Command::PlaceOrders { .. } => {
+                next.set(next.get() + 1);
+                Ok(format!(r#"["cb-{}"]"#, next.get()))
+            }
+            Command::CancelOrders { .. } | Command::CancelOrdersWithSymbols { .. } => {
+                Ok("null".to_owned())
+            }
+            _ => panic!("Coinbase refuses every stop amend"),
+        });
+        let mut world = world_on("coinbase", answer);
+        world.resident.refuses_venue = |_| false;
+        CoinbaseWorld {
+            world,
+            clock,
+            at: 1_000_000.0,
+        }
+    }
+
+    /// Applies the writes since `from` to the store, as the venue's next frame would.
+    fn shown(&self, from: usize) {
+        let sent = self.world.venue.sent.borrow();
+        let mut store = self.world.venue.store.borrow_mut();
+        for command in &sent[from..] {
+            match command {
+                Command::PlaceOrders { orders, .. } => {
+                    let placed = sent
+                        .iter()
+                        .position(|other| std::ptr::eq(other, command))
+                        .map(|at| {
+                            let placements =
+                                |c: &&Command| matches!(c, Command::PlaceOrders { .. });
+                            sent[..=at].iter().filter(placements).count()
+                        })
+                        .unwrap();
+                    let mut row = resting_stop(&format!("cb-{placed}"));
+                    row.price = orders[0].trigger_price.unwrap();
+                    row.amount = orders[0].amount;
+                    row.remaining = orders[0].amount;
+                    row.reduce_only = true;
+                    // every row names its client id as its parent (venues/coinbase/CLAUDE.md)
+                    row.parent_id = Some(format!("tealstreet-ro-{placed}"));
+                    row.extra = Some(engine::OrderExtra {
+                        stop_scope: Some(engine::StopScope::Standalone),
+                        ..Default::default()
+                    });
+                    store.orders.push(row);
+                }
+                Command::CancelOrders { ids, .. } => {
+                    store.orders.retain(|row| !ids.contains(&row.id))
+                }
+                Command::CancelOrdersWithSymbols { orders, .. } => store
+                    .orders
+                    .retain(|row| !orders.iter().any(|order| order.id == row.id)),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    /// Rounds until nothing more is sent, each write shown before the next round.
+    async fn settle(&mut self) -> Vec<&'static str> {
+        let before = self.world.writes().len();
+        for _ in 0..8 {
+            let from = self.world.writes().len();
+            self.at += 15_000.0;
+            self.clock.set(self.at);
+            self.world.resident.round(true).await;
+            let sent = &self.world.writes()[from..];
+            assert!(sent.len() <= 1, "one write a frame: {sent:?}");
+            self.shown(from);
+        }
+        self.world.writes().split_off(before)
+    }
+
+    fn resting(&self) -> Vec<(String, f64)> {
+        let store = self.world.venue.store.borrow();
+        let rows = store.orders.iter();
+        rows.map(|row| (row.id.clone(), row.amount)).collect()
+    }
+
+    fn hold(&self, contracts: f64) {
+        self.world.venue.store.borrow_mut().positions[0].contracts = contracts;
+    }
+}
+
+// TEAL-1103: Coinbase refuses every stop amend, so the resident follows the position with new stops
+// and cancels, the new one first, and leaves none behind a closed one
+#[tokio::test]
+async fn the_resident_follows_a_coinbase_position_without_an_amend() {
+    let mut coinbase = CoinbaseWorld::new();
+    assert_eq!(coinbase.settle().await, ["place"]);
+    assert_eq!(coinbase.resting(), [("cb-1".to_owned(), 0.1)]);
+
+    // the auto price moves: the new stop shows before the old one goes
+    {
+        let mut store = coinbase.world.venue.store.borrow_mut();
+        store.positions[0].entry_price = 59_500.0;
+    }
+    assert_eq!(coinbase.settle().await, ["place", "cancel"]);
+    assert_eq!(coinbase.resting(), [("cb-2".to_owned(), 0.1)]);
+
+    coinbase.hold(0.04);
+    let shrunk = coinbase.settle().await;
+    assert!(!shrunk.contains(&"amend"), "{shrunk:?}");
+    let covered: f64 = coinbase.resting().iter().map(|(_, size)| size).sum();
+    assert!((covered - 0.04).abs() < 1e-9, "{:?}", coinbase.resting());
+
+    // a resting entry's own stop stays when the position closes
+    {
+        let mut store = coinbase.world.venue.store.borrow_mut();
+        store.positions.clear();
+        let mut entry = resting_stop("entry");
+        entry.kind = engine::OrderType::Limit;
+        entry.side = engine::OrderSide::Buy;
+        entry.price = 59_000.0;
+        entry.reduce_only = false;
+        let mut child = resting_stop("child");
+        child.parent_id = Some("entry".into());
+        child.price = 57_000.0;
+        store.orders.extend([entry, child]);
+    }
+    assert_eq!(coinbase.settle().await, ["cancel"]);
+    let left: Vec<String> = coinbase.resting().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(left, ["entry", "child"]);
+}
+
+// two stops for a while beat none: a refused cancel of the old one is sent once more after the
+// pause, and with no orders read to prove it the new one is never taken back
+#[tokio::test(start_paused = true)]
+async fn a_refused_coinbase_cancel_keeps_both_stops() {
+    let mut coinbase = CoinbaseWorld::new();
+    coinbase.settle().await;
+    coinbase.world.venue.store.borrow_mut().positions[0].entry_price = 59_500.0;
+    coinbase.at += 15_000.0;
+    coinbase.clock.set(coinbase.at);
+    let from = coinbase.world.writes().len();
+    coinbase.world.resident.round(true).await;
+    coinbase.shown(from);
+    assert_eq!(coinbase.world.writes()[from..], ["place"]);
+    *coinbase.world.venue.answer.borrow_mut() =
+        Some(Box::new(|_| Err(refusal(Some(Outcome::Rejected), &[]))));
+    coinbase.at += 15_000.0;
+    coinbase.clock.set(coinbase.at);
+    coinbase.world.resident.round(true).await;
+    assert_eq!(
+        coinbase.world.writes()[from..],
+        ["place", "cancel", "cancel"]
+    );
+    let sent = coinbase.world.venue.sent.borrow();
+    for command in &sent[from + 1..] {
+        let ids: Vec<&str> = match command {
+            Command::CancelOrders { ids, .. } => ids.iter().map(String::as_str).collect(),
+            Command::CancelOrdersWithSymbols { orders, .. } => {
+                orders.iter().map(|order| order.id.as_str()).collect()
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(ids, ["cb-1"], "only ever the old stop");
+    }
+}
+
+/// Its writes over the rounds after `answer` was given, with the store's rows left as they are.
+async fn after_unknown(
+    coinbase: &mut CoinbaseWorld,
+    unknown: fn(&Command) -> bool,
+) -> Vec<&'static str> {
+    coinbase.world.venue.store.borrow_mut().positions[0].entry_price = 59_500.0;
+    let next = Cell::new(10);
+    *coinbase.world.venue.answer.borrow_mut() = Some(Box::new(move |command| {
+        if unknown(command) {
+            return Err(refusal(Some(Outcome::Unknown), &[]));
+        }
+        next.set(next.get() + 1);
+        Ok(match command {
+            Command::PlaceOrders { .. } => format!(r#"["cb-{}"]"#, next.get()),
+            _ => "null".to_owned(),
+        })
+    }));
+    let from = coinbase.world.writes().len();
+    for _ in 0..12 {
+        coinbase.at += 200_000.0;
+        coinbase.clock.set(coinbase.at);
+        coinbase.world.resident.round(true).await;
+    }
+    coinbase.world.writes().split_off(from)
+}
+
+// an unknown answer is never followed by the same write, and the old stop is left where it rests
+#[tokio::test]
+async fn an_unknown_coinbase_place_is_not_sent_again_and_keeps_the_old_stop() {
+    let mut coinbase = CoinbaseWorld::new();
+    coinbase.settle().await;
+    let sent = after_unknown(&mut coinbase, |command| {
+        matches!(command, Command::PlaceOrders { .. })
+    })
+    .await;
+    assert_eq!(sent, ["place"]);
+    assert_eq!(coinbase.resting().len(), 1);
+    assert_eq!(coinbase.resting()[0].0, "cb-1");
+}
+
+#[tokio::test]
+async fn an_unknown_coinbase_cancel_is_not_sent_again_while_the_old_stop_shows() {
+    let mut coinbase = CoinbaseWorld::new();
+    coinbase.settle().await;
+    coinbase.world.venue.store.borrow_mut().positions[0].entry_price = 59_500.0;
+    let from = coinbase.world.writes().len();
+    coinbase.at += 15_000.0;
+    coinbase.clock.set(coinbase.at);
+    coinbase.world.resident.round(true).await;
+    coinbase.shown(from);
+    assert_eq!(coinbase.world.writes()[from..], ["place"]);
+    let sent = after_unknown(&mut coinbase, |command| {
+        !matches!(command, Command::PlaceOrders { .. })
+    })
+    .await;
+    assert_eq!(sent, ["cancel"]);
+    let resting: Vec<String> = coinbase.resting().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(resting, ["cb-1", "cb-2"], "both still rest");
+    // the list no longer showing the old one is what frees the side
+    {
+        let mut store = coinbase.world.venue.store.borrow_mut();
+        store.orders.retain(|row| row.id != "cb-1");
+        store.positions[0].entry_price = 59_000.0;
+    }
+    assert!(!coinbase.settle().await.is_empty());
+}
+
+// TEAL-1087: an accepted stop the list never shows is told once and never followed by another
+#[tokio::test]
+async fn an_unlisted_coinbase_replacement_holds_its_side_until_it_is_flat() {
+    let mut coinbase = CoinbaseWorld::new();
+    coinbase.settle().await;
+    let from = coinbase.world.writes().len();
+    for step in 1..6 {
+        coinbase.world.venue.store.borrow_mut().positions[0].entry_price =
+            60_000.0 - 500.0 * f64::from(step);
+        coinbase.at += 60_000.0;
+        coinbase.clock.set(coinbase.at);
+        coinbase.world.resident.round(true).await;
+        coinbase
+            .world
+            .venue
+            .store
+            .borrow_mut()
+            .account_orders_read_at = Some(coinbase.at);
+    }
+    assert_eq!(coinbase.world.writes()[from..], ["place"]);
+    assert_eq!(coinbase.resting().len(), 1, "the old stop stays");
+    assert_eq!(auto_stop_failures(&coinbase.world).len(), 1);
 }
 
 // TEAL-871: only venues whose adapter keeps a caller id on one standalone stop get the tag, in the
@@ -6351,7 +6844,13 @@ async fn a_side_whose_placement_lands_alerts_again_on_a_later_refusal() {
         // the venue takes the retry
         refusing.set(false);
         let sent = world.placed().len();
-        timed_rounds(&mut world, &clock, 8).await;
+        // shown right after it lands: one still unlisted after 15 s is told since TEAL-1087
+        // (`an_unlisted_replacement_is_told_and_frees_its_side_on_a_later_read`)
+        for _ in 0..8 {
+            if world.placed().len() == sent {
+                timed_rounds(&mut world, &clock, 1).await;
+            }
+        }
         let landed = world.placed();
         assert!(landed.len() > sent, "{name}: the control, it was retried");
         let landed = landed.last().unwrap().clone();

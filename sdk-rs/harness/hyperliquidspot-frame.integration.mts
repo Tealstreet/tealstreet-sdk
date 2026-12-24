@@ -17,21 +17,24 @@ function rig({ nativePurr = false, mismatchedStatusCoin = false } = {}) {
   let rejectCancel = false;
   // What the venue lists: a read after the ack must show the order it just accepted.
   const open = new Map();
+  // An ended order leaves the listing, but `orderStatus` still answers for it.
+  const ended = new Map();
+  const cancel = (id) => { ended.set(id, open.get(id)); open.delete(id); };
   const r = spotRig('hyperliquidspot', HYPERLIQUID_SPOT_REPLAY, (request) => {
     validateHyperliquidSpotRequest({ ...request, now: 1792454400000 });
     const body = JSON.parse(request.body);
     if (body.type === 'spotMetaAndAssetCtxs') return spotResponse(meta);
     if (body.type === 'spotClearinghouseState') return spotResponse(hyperliquidSpotBalance);
     if (body.type === 'frontendOpenOrders') return spotResponse([...open.values()]);
-    if (body.type === 'orderStatus') return spotResponse({ status: 'order', order: { status: 'open', statusTimestamp: 1792454400000, order: { ...open.get(body.oid), ...(mismatchedStatusCoin && { coin: 'HYPE/USDC' }) } } });
+    if (body.type === 'orderStatus') return spotResponse({ status: 'order', order: { status: open.has(body.oid) ? 'open' : 'canceled', statusTimestamp: 1792454400000, order: { ...(open.get(body.oid) ?? ended.get(body.oid)), ...(mismatchedStatusCoin && { coin: 'HYPE/USDC' }) } } });
     assert(new URL(request.url).pathname === '/exchange');
-    if (body.action.type === 'cancel' && !rejectCancel) for (const { o } of body.action.cancels) open.delete(o);
+    if (body.action.type === 'cancel' && !rejectCancel) for (const { o } of body.action.cancels) cancel(o);
     if (body.action.type === 'cancel') return spotResponse({ status: 'ok', response: { type: 'cancel', data: { statuses: rejectCancel ? [{ error: 'Order was never placed' }] : ['success'] } } });
     // An accepted modify cancels the original and rests the new order under a new oid (TEAL-29).
     if (body.action.type === 'batchModify') {
       const statuses = body.action.modifies.map(({ oid: original, order }) => {
         const row = open.get(original);
-        open.delete(original);
+        cancel(original);
         const moved = { ...row, oid: ++oid, limitPx: order.p, sz: order.s, origSz: order.s, tif: 'Alo', cloid: order.c ?? null };
         open.set(moved.oid, moved);
         return { resting: { oid: moved.oid, ...(order.c && { cloid: order.c }) } };

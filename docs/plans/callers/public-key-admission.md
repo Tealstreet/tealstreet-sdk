@@ -182,7 +182,7 @@ engine-construction signer and trading-account fields, rejecting missing or
 malformed facts before the challenge. The reply cannot replace either fact.
 Its API-key login remains normal startup authorization, never scalar proof.
 Exact COSIGNED Paradex has the same resolver, from its captured account address
-and subkey public key, and stays off until its catalog record is ready. Its public
+and subkey public key. Its public
 init key must be the account address; invalid facts refuse without selecting
 private startup. DELEGATED joins are unchanged. Venue authorization remains
 ordinary startup's responsibility.
@@ -219,7 +219,7 @@ constructor/custody and compiled-feature restrictions still apply; a generic
 method's presence is not proof of venue readiness.
 
 The reusable `hosted-join-proof` WASM feature is linked by default in the
-Backpack, Lighter, GRVT and Hyperliquid families (and therefore the combined
+Backpack, Lighter, GRVT, Hyperliquid and Paradex families (and therefore the combined
 build). Other standalone families retain their existing size-critical composition.
 Their activation slices
 must explicitly opt into the feature and certify their own optimized size before
