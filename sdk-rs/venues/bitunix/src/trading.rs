@@ -24,6 +24,7 @@ const PLACE: &str = "/api/v1/futures/trade/place_order";
 const BATCH: &str = "/api/v1/futures/trade/batch_order";
 const TPSL: &str = "/api/v1/futures/tpsl/place_order";
 const FULL_TPSL: &str = "/api/v1/futures/tpsl/position/place_order";
+const ORDER_DETAIL: &str = "/api/v1/futures/trade/get_order_detail";
 const CANCEL: &str = "/api/v1/futures/trade/cancel_orders";
 const CANCEL_ALL: &str = "/api/v1/futures/trade/cancel_all_orders";
 const CANCEL_TPSL: &str = "/api/v1/futures/tpsl/cancel_order";
@@ -163,6 +164,8 @@ enum Call {
     ReconcileReplacement {
         parent: String,
         payload: Box<Payload>,
+        /// The edit this replacement carries out: its order id and attached leg.
+        amend: Option<(String, Option<&'static str>)>,
     },
     /// A TP/SL cancel's receipt, proven only by its exact row CANCELED in history (TEAL-919).
     ConfirmProtectionCancel {
@@ -204,6 +207,26 @@ impl Step {
                 | Call::ReconcilePositionProtection { .. }
                 | Call::ConfirmProtectionCancel { .. }
         )
+    }
+    /// An edit whose canceled order's fill could not be read: nothing was placed, and how
+    /// much of the order filled is unknown.
+    fn unplaced_edit(&self, cause: &str) -> Option<VenueError> {
+        let Call::ReconcileReplacement {
+            payload,
+            amend: Some(_),
+            ..
+        } = &self.call
+        else {
+            return None;
+        };
+        let message = format!(
+            "Bitunix didn’t confirm how much of your {} order filled before it was cancelled for this edit, so the rest was not placed again. Check your open orders and position before trying again.",
+            payload.symbol.as_deref().unwrap_or_default()
+        );
+        Some(error::malformed(
+            safe_cex_engine::error::with_detail(&message, cause),
+            true,
+        ))
     }
     fn single_place(&self) -> bool {
         matches!(self.call, Call::Place { batch: false, .. })
@@ -1371,11 +1394,12 @@ impl BitunixFutures {
         for (parent, p) in replacements {
             job.steps.push_back(Step {
                 protection: None,
-                path: "/api/v1/futures/trade/get_order_detail",
+                path: ORDER_DETAIL,
                 body: String::new(),
                 call: Call::ReconcileReplacement {
                     parent,
                     payload: Box::new(p),
+                    amend: None,
                 },
                 delay: 0.0,
             });
@@ -1672,7 +1696,6 @@ impl BitunixFutures {
                     return Err("Bitunix attached amend requires trigger price".into());
                 }
                 if let Ok(Some(mut replace)) = self.replacement(cx, parent, n) {
-                    replace.qty = p.qty.clone();
                     replace.tp_price = p.tp_price.clone();
                     replace.sl_price = p.sl_price.clone();
                     fallback = Some(Box::new(replace));
@@ -2243,7 +2266,8 @@ impl BitunixFutures {
         if let Some(live) = self.trading.live.get_mut(&command) {
             live.current = Some((request.slot.clone(), request.context.clone()));
         }
-        // TS fallback checks the cancellation code, then places the prepared replacement.
+        // The cancel's answer says nothing about fills, and Bitunix also accepts the cancel of
+        // a filled order: the replacement waits for a read of what was left (TEAL-1166).
         let symbol = p.symbol.clone().unwrap_or_default();
         let ids: Vec<_> = cx
             .store
@@ -2262,13 +2286,12 @@ impl BitunixFutures {
         if let Some(live) = self.trading.live.get_mut(&command) {
             live.job.steps.push_front(Step {
                 protection: None,
-                path: PLACE,
-                body: text(p),
-                call: Call::Amend {
-                    id: id.clone(),
+                path: ORDER_DETAIL,
+                body: String::new(),
+                call: Call::ReconcileReplacement {
                     parent: parent.clone(),
-                    leg: *leg,
-                    fallback: None,
+                    payload: p.clone(),
+                    amend: Some((id.clone(), *leg)),
                 },
                 delay: 0.0,
             });
@@ -2332,6 +2355,9 @@ impl BitunixFutures {
         if let Some(plan) = self.trading.plan(request.command).cloned() {
             let _ = cx.finish_plan_failed_call(&plan, &request.slot, &request.context);
         }
+        if let Some(error) = request.step.unplaced_edit(message) {
+            return self.end(cx, request.command, error);
+        }
         // A lost in-job read leaves earlier facts selected; its text follows.
         if !write && let Some(live) = self.trading.live.get_mut(&request.command) {
             live.note = Some(message.to_owned());
@@ -2363,6 +2389,9 @@ impl BitunixFutures {
                 Self::cleanup(cx, &live.job);
             }
             return self.debounce(cx, Axis::Orders);
+        }
+        if let Some(unplaced) = request.step.unplaced_edit(&error.message) {
+            error = unplaced;
         }
         self.end(cx, request.command, error);
     }
@@ -3821,8 +3850,8 @@ impl BitunixFutures {
         );
     }
 
-    /// An ordinary cancellation rebuild reconciles its canceled parent before
-    /// re-placing the remainder. The TS amend fallback has no extra Read.
+    /// A cancellation rebuild or a refused attached edit reconciles its canceled
+    /// parent before re-placing the remainder.
     fn replacement_answer(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -3830,7 +3859,12 @@ impl BitunixFutures {
         response: Response<'_>,
     ) {
         let command = request.command;
-        let Call::ReconcileReplacement { parent, payload } = &request.step.call else {
+        let Call::ReconcileReplacement {
+            parent,
+            payload,
+            amend,
+        } = &request.step.call
+        else {
             return;
         };
         let result = (|| {
@@ -3855,7 +3889,9 @@ impl BitunixFutures {
             }
             let status = row.status.to_ascii_uppercase();
             if !matches!(status.as_str(), "CANCELED" | "CANCELLED" | "FILLED") {
-                return Err("Bitunix cancel not final; replacement was not placed".into());
+                return Err(
+                    "The order may still be open: Bitunix hasn’t finished cancelling it".into(),
+                );
             }
             let m = cx
                 .store
@@ -3889,13 +3925,26 @@ impl BitunixFutures {
                 protection: None,
                 path: PLACE,
                 body: text(&p),
-                call: Call::Place {
-                    clients: p.client_id.into_iter().collect(),
-                    batch: false,
+                call: match amend {
+                    Some((id, leg)) => Call::Amend {
+                        id: id.clone(),
+                        parent: parent.clone(),
+                        leg: *leg,
+                        fallback: None,
+                    },
+                    None => Call::Place {
+                        clients: p.client_id.into_iter().collect(),
+                        batch: false,
+                    },
                 },
                 delay: 0.0,
             }))
         })();
+        let unplaced = result
+            .as_ref()
+            .err()
+            .filter(|message| !message.contains(FILLED_BEFORE_EDIT))
+            .and_then(|message| request.step.unplaced_edit(message));
         let Some(live) = self.trading.live.get_mut(&command) else {
             return;
         };
@@ -3909,7 +3958,7 @@ impl BitunixFutures {
             }
             Err(message) => {
                 // A filled parent says why the edit was not applied, not the first leg's refusal.
-                let mut error = VenueError::new(message.clone());
+                let mut error = unplaced.unwrap_or_else(|| VenueError::new(message.clone()));
                 error.presents = message.contains(FILLED_BEFORE_EDIT);
                 self.end(cx, command, error)
             }
@@ -4276,10 +4325,11 @@ mod serial_auth_tests {
             delay: 0.0,
         };
         let read = step(
-            "/api/v1/futures/trade/get_order_detail",
+            ORDER_DETAIL,
             Call::ReconcileReplacement {
                 parent: "one".into(),
                 payload: Box::default(),
+                amend: None,
             },
         );
         let write = step(
