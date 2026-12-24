@@ -66,6 +66,11 @@ refuses it `NotSent` unless the venue declares `Venue::places_stop_limits` (TEAL
 A `limit` or `market` order with a `triggerPrice` becomes `conditional` where `Venue::trigger_entries`
 says so and is refused `NotSent` elsewhere, by the same rule (TEAL-1194).
 
+The capability `refusesRestingEntryLegs` (TEAL-1181, extension word bit 1) says the venue cannot tie
+a stop-loss or take-profit to a limit that may rest. The engine refuses such an order whole, `NotSent`,
+on that flag alone, so forms and the refusal cannot disagree. Unknown or older records read `false`.
+A host that adds its own stop to entries must read it and place that stop after the fill.
+
 The capability `enforcesReduceOnly` (`Capabilities::enforces_reduce_only`, flag bit 31, TEAL-486) says
 the venue itself refuses or clips a reduce-only order that would open or grow a position. It is
 `true` only where the SDK sends reduce-only as a real flag on every shape AND the venue's own docs say

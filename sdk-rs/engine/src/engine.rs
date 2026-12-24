@@ -7703,6 +7703,22 @@ impl<V: Venue> Engine<V> {
                     );
                     return;
                 }
+                // TEAL-1181: the entry would fill later with no stop, so nothing is sent.
+                if let Command::PlaceOrders { command, orders } = &command
+                    && self.venue.capabilities().refuses_resting_entry_legs
+                    && orders
+                        .iter()
+                        .any(crate::model::PlaceOrderOpts::resting_entry_with_attached_legs)
+                {
+                    cx.refuse_before_entry(
+                        *command,
+                        VenueError::new(crate::model::resting_entry_legs_refusal(
+                            self.venue.display_name(),
+                        ))
+                        .outcome(crate::Outcome::NotSent),
+                    );
+                    return;
+                }
                 let mut command = command;
                 if let Command::PlaceOrders { command, orders } = &mut command
                     && let Some(reason) = orders.iter_mut().find_map(|order| {
