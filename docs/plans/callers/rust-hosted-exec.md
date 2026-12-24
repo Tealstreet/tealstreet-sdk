@@ -72,6 +72,17 @@ Global close all/longs/shorts deliberately attempts each independent position
 after another position's failure, including Unknown, matching TS; no physical
 write is retried. Scoped close and protective operations stop on failure.
 
+`close` is one host call, `closePositions` (TEAL-1180; `native/close.rs`, the twin of cli-core's
+`CloseCommand` and `confirmClosed`). Acceptance is not a close: a full close succeeds only once a
+current position list shows the side flat. The proof is nuke's: `readPositions` where the venue
+has it, else the store with `loaded.positionsComplete`, so a store emptied by a resync proves
+nothing. It waits 5 s, up to 10 s for a read still out, and ends early at a hosted action's
+deadline. Otherwise it fails naming what is still open or not confirmed, always Unknown once a
+close was accepted. Derive never completes its list, so its full closes end unconfirmed. A size
+cut by resting close orders is always printed. A close that matches no position fails with
+"Nothing was closed"; only a complete list may say there is none. Failures also reach `error`,
+because a macro button reads no reply.
+
 Break-even never leaves the position without a stop it had (TEAL-1179; `protection::move_stop`,
 the rules of cli-core's `moveStop`). It replaces only this position's own stop losses, never
 take-profits, another side's or market's stops, or one attached to an entry still open.

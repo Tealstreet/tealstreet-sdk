@@ -1,5 +1,5 @@
 // Rule 5 (Sam, 2026-11-20): display pins move; outcome and no-resend assertions stay.
-use safe_cex_exec::{Exec, Host};
+use safe_cex_exec::{Exec, Host, close_orders};
 use serde_json::{Value, json};
 #[derive(Default)]
 struct Port {
@@ -268,10 +268,8 @@ fn a_full_market_close_is_not_cut_by_resting_orders_where_measured() {
             json!([{"symbol":"BTCUSDT","side":"long","contracts":0.01,"positionMode":mode}]);
         p.calls.clear();
         Exec::default().handle(&request(command), &mut p);
-        assert_eq!(
-            p.calls[0].2[0]["amount"], amount,
-            "{venue} {mode} {command}"
-        );
+        let order = close_orders(&p.calls[0].2, &p.store).remove(0).unwrap();
+        assert_eq!(order["amount"], amount, "{venue} {mode} {command}");
     }
 }
 #[test]

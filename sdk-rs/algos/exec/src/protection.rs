@@ -1,5 +1,7 @@
 //! Close, native protective orders and price-only amendments.
-use crate::placement::{Placement, n, native_position, nearest, number, prepare_order, price};
+use crate::placement::{
+    Placement, n, native_position, nearest, number, prepare_order, prepare_order_and_cut, price,
+};
 use crate::{Action, Evaluation, done, failed, priced, resolve, rows};
 use safe_cex_algos::{AlgoCx, AlgoStore, amend_command, cancel_command};
 use safe_cex_engine::model::{
@@ -14,11 +16,11 @@ fn target(symbol: &str, args: &[String], store: &Value, skip: &[&str]) -> String
         .find_map(|s| resolve(store, s))
         .unwrap_or_else(|| symbol.into())
 }
-fn sequence(actions: Vec<Action>, success: impl Into<String>, attempt_all: bool) -> Evaluation {
+fn sequence(actions: Vec<Action>, success: impl Into<String>) -> Evaluation {
     Evaluation::Sequence {
         actions: actions.into(),
         success: success.into(),
-        attempt_all,
+        attempt_all: false,
         failure_summary: None,
     }
 }
@@ -89,66 +91,120 @@ fn close(symbol: &str, args: &[String], store: &Value) -> Result<Evaluation, Str
     if symbols.is_empty() {
         symbols.push(symbol.into());
     }
-    let mut actions = Vec::new();
+    let proven = store["loaded"]["positionsComplete"] == true;
+    let mut selected = Vec::new();
+    let mut missing = None;
     if global {
-        for position in rows(store, "positions").iter().filter(|p| {
+        selected.extend(rows(store, "positions").iter().filter(|p| {
             n(p, "contracts") != 0.
                 && (head != "longs" || p["side"] == "long")
                 && (head != "shorts" || p["side"] == "short")
-        }) {
-            actions.push(Action::Close {
-                position: position.clone(),
-                size: size.clone(),
+        }));
+        if selected.is_empty() {
+            let kind = head.strip_suffix('s').unwrap_or("open");
+            if !proven {
+                return Err(format!(
+                    "No {kind} positions are listed, {MAY_BE_OPEN}. Nothing was closed. Check your positions."
+                ));
+            }
+            return Ok(Evaluation::Text {
+                message: format!("(no {kind} positions to close)"),
+                result: json!({"handled":true,"success":true}),
             });
         }
     } else {
-        for symbol in symbols {
-            let selected: Vec<_> = positions(store, &symbol)
-                .into_iter()
-                .filter(|p| {
-                    (!long && !short)
-                        || (long && p["side"] == "long")
-                        || (short && p["side"] == "short")
-                })
-                .collect();
-            if size.is_some() && selected.len() > 1 {
+        let mut unmatched = Vec::new();
+        for (at, symbol) in symbols.iter().enumerate() {
+            if symbols[..at].contains(symbol) {
+                continue;
+            }
+            let mut held = positions(store, symbol);
+            held.retain(|p| {
+                (!long && !short)
+                    || (long && p["side"] == "long")
+                    || (short && p["side"] == "short")
+            });
+            if size.is_some() && held.len() > 1 {
                 return Err(format!(
                     "Multiple positions on {symbol} — use 'close long <size>' or 'close short <size>' to disambiguate"
                 ));
             }
-            for position in selected {
-                actions.push(Action::Close {
-                    position: position.clone(),
-                    size: size.clone(),
-                });
+            if held.is_empty() {
+                unmatched.push(symbol.as_str());
             }
+            selected.extend(held);
+        }
+        if !unmatched.is_empty() {
+            let side = if long {
+                "long "
+            } else if short {
+                "short "
+            } else {
+                ""
+            };
+            let on = unmatched.join(", ");
+            let text = if proven {
+                format!("No {side}position open on {on}")
+            } else {
+                format!("No {side}position is listed on {on}, {MAY_BE_OPEN}")
+            };
+            if selected.is_empty() {
+                let check = if proven { "" } else { " Check your positions." };
+                return Err(format!("{text}. Nothing was closed.{check}"));
+            }
+            missing = Some(text);
+        }
+        // Refused before anything is sent, as every other command is.
+        if let Err(message) = prepare_close(selected[0], size.as_deref(), store) {
+            return Ok(Evaluation::Done(json!({
+                "handled":true, "success":false, "error":message,
+                "errorDetails":{"message":message,"outcome":"notSent"}
+            })));
         }
     }
-    let success = if global {
-        let label = if head == "longs" {
-            "long"
-        } else if head == "shorts" {
-            "short"
-        } else {
-            "open"
+    let (closed, partial) = if global {
+        let label = match head {
+            "longs" => "long",
+            "shorts" => "short",
+            _ => "open",
         };
-        if size.is_some() {
-            format!("Partial close placed on {{ok}} {label} position(s)")
-        } else {
-            format!("Closing {{ok}} {label} position(s)")
-        }
-    } else if size.is_some() {
-        "Partial close placed".into()
+        (
+            format!("Closed {{ok}} {label} position(s)"),
+            format!("Partial close placed on {{ok}} {label} position(s)"),
+        )
     } else {
-        "Positions closed".into()
+        ("Positions closed".into(), "Partial close placed".into())
     };
-    Ok(sequence(actions, success, global))
+    Ok(Evaluation::Call {
+        method: crate::CLOSE_POSITIONS,
+        args: json!([selected, {
+            "size":size, "all":global, "closed":closed, "partial":partial,
+            "missing":missing, "unproven":!proven
+        }]),
+        success: String::new(),
+    })
+}
+const MAY_BE_OPEN: &str = "but the position list isn’t complete, so one may still be open";
+/// One leg of a close, sized from the store as it is now.
+pub(crate) struct CloseLeg {
+    pub order: Value,
+    /// It asks for the whole position, so it is only done once the position is gone.
+    pub full: bool,
+    pub cut: Option<String>,
+}
+/// What `closePositions` sends for its `args`, leg by leg.
+pub fn close_orders(args: &Value, store: &Value) -> Vec<Result<Value, String>> {
+    let size = args[1]["size"].as_str();
+    let positions = args[0].as_array().into_iter().flatten();
+    positions
+        .map(|position| prepare_close(position, size, store).map(|leg| leg.order))
+        .collect()
 }
 pub(crate) fn prepare_close(
     position: &Value,
     size: Option<&str>,
     store: &Value,
-) -> Result<Value, String> {
+) -> Result<CloseLeg, String> {
     let symbol = position["symbol"]
         .as_str()
         .ok_or("Missing position symbol")?;
@@ -178,10 +234,12 @@ pub(crate) fn prepare_close(
     } else {
         full
     };
-    prepare_order(
+    let (order, cut) = prepare_order_and_cut(
         json!({"symbol":symbol,"side":side,"type":"market","amount":amount,"reduceOnly":true}),
         store,
-    )
+    )?;
+    let full = amount >= full;
+    Ok(CloseLeg { order, full, cut })
 }
 fn stop(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Evaluation, String> {
     let target = target(symbol, args, store, &["buy", "sell", "at", "trigger"]);
@@ -288,7 +346,6 @@ fn stop(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Evalu
         } else {
             "Placing a stop order"
         },
-        false,
     ))
 }
 fn breakeven(symbol: &str, args: &[String], store: &Value) -> Result<Evaluation, String> {
@@ -391,7 +448,6 @@ fn trail(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Eval
             json!({"symbol":target,"side":if long{"sell"}else{"buy"},"type":"trailing_stop_market","timeInForce":"GoodTillCancel","reduceOnly":true,"price":price,"amount":0}),
         )],
         format!("Trailing stop {distance} behind {last} (currently {price})"),
-        false,
     ))
 }
 
@@ -439,7 +495,6 @@ fn move_order(args: &[String], store: &Value) -> Result<Evaluation, String> {
             json!([{"order":order,"update":{"price":rounded}}]),
         )],
         format!("Order moved to {price}"),
-        false,
     ))
 }
 

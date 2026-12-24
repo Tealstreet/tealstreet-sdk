@@ -774,8 +774,8 @@ read still out (Bitget holds one for up to 5 s after a fill), then fails naming 
 open or could not be confirmed, always `unknown`: an accepted close never reads as having had
 no effect. Derive never sets `positionsComplete`, so its full closes end unconfirmed.
 A close of several positions also fails when any leg was refused, `notSent` only when nothing
-was accepted or in doubt. This is the CLI on the user's own
-machine only: the typed `close` that runs in Rust (web terminal, hosted) does none of it yet (TEAL-1180).
+was accepted or in doubt. The typed `close` that runs in Rust (web terminal, hosted) is its twin
+(`sdk-rs/algos/exec/src/native/close.rs`, TEAL-1180): change the proof or the words in both.
 Every `prepareCliOrder` caller passes `cutNotice`, so a reduced order is always printed.
 Swarm returns `errorDetails` for all its orders (`order/swarmOutcome.ts`, TEAL-1082),
 the twin of `swarm::settle` in `sdk-rs/algos/exec/src/swarm.rs`: `notSent` only when

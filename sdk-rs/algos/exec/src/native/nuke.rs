@@ -126,7 +126,7 @@ impl Adapter {
                     let result = match protection::prepare_close(&position, None, &self.snapshot())
                     {
                         Err(message) => Err(json!({"message":message,"outcome":"notSent"})),
-                        Ok(order) => self.nuke_command("placeOrder", json!([order])).await,
+                        Ok(leg) => self.nuke_command("placeOrder", json!([leg.order])).await,
                     };
                     let failure = match result {
                         Ok(value) => {
@@ -488,14 +488,14 @@ impl Adapter {
         }
         cancels
     }
-    async fn nuke_command(&self, method: &str, args: Value) -> Result<Value, Value> {
+    pub(super) async fn nuke_command(&self, method: &str, args: Value) -> Result<Value, Value> {
         let capabilities = self.cx.port.capabilities();
         let command = translate(method, &args, self.cx.port.next_command_id(), &capabilities)
             .map_err(|message| json!({"message":message,"outcome":"notSent"}))?;
         self.run_command(command).await
     }
     /// A read issued now. Malformed or old answers are errors: never confirmed flat.
-    async fn read_fresh_positions(&self) -> Result<FreshRead, Value> {
+    pub(super) async fn read_fresh_positions(&self) -> Result<FreshRead, Value> {
         let command = json!({"op":"readPositions","command":self.cx.port.next_command_id()});
         let command = decode_command(&command.to_string())
             .map_err(|error| json!({"message":error.to_string()}))?;

@@ -61,8 +61,8 @@ commands, nuke) as well as the hosted server, and reads the mode from `Store::un
 which the Bitget venue sets whenever its detected mode changes (unknown reads false).
 **In TypeScript no cut is silent**: `onLocked` fires for held size and for orders ahead
 alike, `cutText` words it, and `placeOrder`/`placeOrders` results carry it as `cut`/`cuts`.
-The Rust `clamp` (`sdk-rs/algos/exec/src/placement.rs`) still cuts without saying so, and
-its `close` still reports success on acceptance (TEAL-1180).
+The Rust `close` shows its cuts in the same words (TEAL-1180); a reduce-only `buy`/`sell`
+there is still cut without saying so (`clamp` in `sdk-rs/algos/exec/src/placement.rs`).
 
 **Enforced risk mode's policy is here** (TEAL-452,
 `docs/plans/ENFORCED_RISK_MODE_v1.md` in tealstreet-next):
