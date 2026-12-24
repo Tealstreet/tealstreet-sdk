@@ -432,6 +432,8 @@ pub struct Trading {
     /// Set by this engine's own evidence: `Some(true)` read or written, `Some(false)`
     /// refused by BingX, so the stored mode is unknown until read again.
     mode_change: Option<bool>,
+    /// Completed mode writes: a read sent before the latest one may answer with the old mode.
+    mode_writes: u64,
     /// tradeMinUSDT by contract id. Market limits carry no value minimum.
     min_order_value: HashMap<String, f64>,
     /// tradingRules limit-price ratios by contract id, with their receipt time.
@@ -2206,9 +2208,7 @@ impl Trading {
             .store
             .market(&o.symbol)
             .ok_or_else(|| format!("Market {} not found", o.symbol))?;
-        if !market.active {
-            return Err("Market is not active".into());
-        }
+        position_mode::takes_orders(market, cx.store.hedged())?;
         if [o.trigger_type, o.tp_trigger_type, o.sl_trigger_type]
             .contains(&Some(StopTriggerType::IndexPrice))
         {
@@ -2225,11 +2225,6 @@ impl Trading {
         let amount = num::adjust(o.amount, market.precision.amount);
         if !amount.is_finite() {
             return Err("Normalized order quantity must be finite".into());
-        }
-        if !cx.store.hedged() && position_mode::hedge_only(market) {
-            return Err(
-                "BingX OpenAPI requires Hedged position mode for non-crypto symbols".into(),
-            );
         }
         let stop = matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit);
         let full = stop && (o.close == Some(true) || amount == 0.0);
@@ -2521,6 +2516,10 @@ impl Trading {
         let market = cx.store.market(&o.symbol).ok_or("Market not found")?;
         if price.is_some() && position_mode::contradicts(&meta.position_side, cx.store.hedged()) {
             return Err("BingX’s position mode doesn’t match this order; order unchanged. Refresh open orders, then try again".into());
+        }
+        // Every price move cancels first, so refuse here what the new order would be refused for.
+        if price.is_some() {
+            position_mode::takes_orders(market, cx.store.hedged())?;
         }
         if price.is_some() && (self.native_protection.contains(id) || o.parent_id.is_some()) {
             return Err("BingX cannot safely replace an order with native linked protection; order unchanged".into());
@@ -3144,6 +3143,7 @@ fn apply(trading: &mut Trading, cx: &mut Cx<'_, Pending>, call: &Call, canceled:
             cx.hold_setting(SettingKey::MarginType(symbol.clone()));
         }
         Call::Mode { hedged } => {
+            trading.mode_writes += 1;
             trading.learn_mode(cx, *hedged);
         }
     }

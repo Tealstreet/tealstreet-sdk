@@ -12,21 +12,24 @@ pub struct ModeEnvelope {
 }
 #[derive(Deserialize)]
 pub struct Mode {
+    /// `None` when BingX answered with blank or null, which names no mode.
     #[serde(rename = "dualSidePosition", deserialize_with = "dual_side")]
-    pub dual: bool,
+    pub dual: Option<bool>,
 }
-/// Only an explicit true or false is a mode; blank and null stay unread.
-fn dual_side<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+fn dual_side<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Flag<'a> {
         Bare(bool),
         Text(#[serde(borrow)] Str<'a>),
     }
-    match Flag::deserialize(d)? {
-        Flag::Bare(dual) => Ok(dual),
-        Flag::Text(text) => text
+    match Option::<Flag>::deserialize(d)? {
+        None => Ok(None),
+        Some(Flag::Bare(dual)) => Ok(Some(dual)),
+        Some(Flag::Text(text)) if text.is_empty() => Ok(None),
+        Some(Flag::Text(text)) => text
             .parse()
+            .map(Some)
             .map_err(|_| serde::de::Error::custom("invalid position mode")),
     }
 }

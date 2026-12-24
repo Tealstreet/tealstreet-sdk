@@ -170,17 +170,23 @@ and an accepted subset is described as a partially placed entry.
 `Trading::needs_mode` is the one test before a write picks a side or `reduceOnly`:
 orders, leverage and price moves with an unread or refused mode first sign one
 `GET /openApi/swap/v1/positionSide/dual` in their own preflight. A failed or blank
-answer refuses the command `notSent`. A price move also reads it when its order's
+answer refuses the command `notSent`. The account's own read is laxer: a blank answer at
+startup shows the account as one-way and loads its positions, but writes still treat the
+mode as unread (`Account::mode_known`). A read that a completed `SetPositionMode` overtook
+is ignored: the write's mode is newer. A price move also reads it when its order's
 `positionSide` contradicts the stored mode, and is refused if they still disagree,
 since a wrong side would lose a stop after its cancel. Cancels, size changes and margin
 type never wait.
 
 BingX takes API orders on a non-crypto contract (`<NAME>USD-USDT`) only in hedge mode, and
 the user may have just switched on BingX's site. An order, close or price move there with a
-saved one-way mode therefore reads the mode once and is refused only on that fresh answer.
+saved one-way mode therefore reads the mode once and is refused only on that fresh answer,
+before anything is cancelled: `amend` runs placement's own market check
+(`position_mode::takes_orders`) ahead of every price move.
 Leverage has no such local refusal: BingX's own refusal re-reads the mode, as below.
 
-A 109400 starting "In the Hedge mode," or "In the One-way mode," proves the stored mode
+A 109400 starting "In the Hedge mode," or "In the One-way mode," or any refusal saying a
+"non-crypto symbol with one-way mode" isn't supported, proves the stored mode
 wrong, so it is unknown until read again; in a frame-fed engine that outlasts source
 frames repeating it. The refused write set nothing. Leverage sent as `BOTH` then
 re-reads the mode in the same Plan and repeats once if it is hedged; otherwise BingX's

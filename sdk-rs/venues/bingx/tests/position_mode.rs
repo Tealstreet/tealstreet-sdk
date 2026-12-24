@@ -18,7 +18,7 @@ const OK: &str = r#"{"code":0,"msg":"","data":{}}"#;
 const HEDGE_REFUSAL: &str = r#"{"code":109400,"msg":"In the Hedge mode, the 'side' field can only be set to LONG, SHORT or ALL","data":{}}"#;
 const ONE_WAY_ORDER_REFUSAL: &str = r#"{"code":109400,"msg":"In the One-way mode, the 'PositionSide' field can only be set to BOTH.","data":{}}"#;
 const HEDGE_ORDER_REFUSAL: &str = r#"{"code":109400,"msg":"In the Hedge mode, the 'PositionSide' field can only be set to LONG or SHORT.","data":{}}"#;
-const MARKETS: &str = r#"{"code":0,"data":[{"symbol":"BTC-USDT","asset":"BTC","currency":"USDT","status":1,"quantityPrecision":4,"pricePrecision":1,"tradeMinLimit":"0.0001","maxLongLeverage":125},{"symbol":"GOLDUSD-USDT","asset":"GOLDUSD","currency":"USDT","status":1,"quantityPrecision":4,"pricePrecision":1,"tradeMinLimit":"0.0001","maxLongLeverage":125}]}"#;
+const MARKETS: &str = r#"{"code":0,"data":[{"symbol":"BTC-USDT","asset":"BTC","currency":"USDT","status":1,"quantityPrecision":4,"pricePrecision":1,"tradeMinLimit":"0.0001","maxLongLeverage":125},{"symbol":"GOLDUSD-USDT","asset":"GOLDUSD","currency":"USDT","status":1,"quantityPrecision":4,"pricePrecision":1,"tradeMinLimit":"0.0001","maxLongLeverage":125},{"symbol":"SHUT-USDT","asset":"SHUT","currency":"USDT","status":25,"quantityPrecision":4,"pricePrecision":1,"tradeMinLimit":"0.0001","maxLongLeverage":125}]}"#;
 const HEDGED_LIMIT: &str = r#"{"code":0,"data":{"orders":[{"orderId":77,"symbol":"BTC-USDT","type":"LIMIT","side":"BUY","status":"NEW","origQty":"0.2","executedQty":"0","price":"59000","positionSide":"LONG","timeInForce":"GTC"}]}}"#;
 
 struct Rig {
@@ -28,6 +28,7 @@ struct Rig {
     socket: Option<SocketId>,
     timers: Vec<(TimerId, f64)>,
     done: Vec<Result<String, VenueError>>,
+    malformed: usize,
 }
 
 impl Rig {
@@ -47,6 +48,7 @@ impl Rig {
             socket: None,
             timers: Vec::new(),
             done: Vec::new(),
+            malformed: 0,
         };
         rig.engine.start(rig.now);
         rig.collect();
@@ -84,6 +86,11 @@ impl Rig {
                 Action::WsConnect { socket, .. } => self.socket = Some(socket),
                 Action::SetTimer { timer, at_ms } => self.timers.push((timer, at_ms)),
                 Action::ClearTimer { timer } => self.timers.retain(|(id, _)| *id != timer),
+                Action::Notice(Notice::Event(event))
+                    if event.code == safe_cex_engine::log::code::STREAM_MALFORMED =>
+                {
+                    self.malformed += 1;
+                }
                 Action::Notice(Notice::CommandDone { result, .. }) => self.done.push(Ok(result)),
                 Action::Notice(Notice::CommandFailed { error, .. }) => self.done.push(Err(error)),
                 _ => {}
@@ -144,6 +151,17 @@ impl Rig {
         self.now += 1.;
         self.engine.handle(self.now, Event::Command(command));
         self.collect();
+    }
+    /// The account's next poll, two seconds on.
+    fn poll(&mut self) {
+        let due = self.now + 2_000.;
+        while let Some(at) = self.timers.iter().position(|(_, at)| *at <= due) {
+            let (timer, at) = self.timers.remove(at);
+            self.now = self.now.max(at);
+            self.engine.handle(self.now, Event::TimerFired { timer });
+            self.collect();
+        }
+        self.now = due;
     }
     fn leverage(&mut self, side: Option<PositionSide>) {
         self.command(Command::SetLeverage {
@@ -554,6 +572,122 @@ fn only_a_saved_one_way_mode_on_a_non_crypto_market_is_read_again() {
 }
 
 #[test]
+fn a_non_crypto_limit_on_a_one_way_account_is_never_cancelled_for_a_refused_move() {
+    for reduce_only in [false, true] {
+        let mut rig = Rig::account_with_orders(
+            Some(ONE_WAY),
+            &format!(
+                r#"{{"code":0,"data":{{"orders":[{{"orderId":78,"symbol":"GOLDUSD-USDT","type":"LIMIT","side":"SELL","status":"NEW","origQty":"0.2","executedQty":"0","price":"4100","positionSide":"BOTH","reduceOnly":{reduce_only},"timeInForce":"GTC"}}]}}}}"#
+            ),
+        );
+        rig.command(Command::AmendOrder {
+            command: 1,
+            id: "78".into(),
+            price: Some(4_200.),
+            amount: None,
+        });
+        assert_eq!((rig.count(MODE), rig.requests.len()), (1, 1));
+        rig.answer(MODE, ONE_WAY);
+        let sent: Vec<_> = rig.requests.iter().map(|r| &r.url).collect();
+        assert!(sent.is_empty(), "reduce-only {reduce_only}: {sent:?}");
+        let error = rig.failure();
+        assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+        assert!(error.message.contains("non-crypto"), "{error:?}");
+        assert_eq!(
+            rig.engine.store().order("78").unwrap().status,
+            OrderStatus::Open
+        );
+    }
+}
+
+#[test]
+fn a_blank_startup_mode_loads_positions_quietly_but_writes_read_it_again() {
+    for blank in [r#""""#, "null"] {
+        let body = format!(r#"{{"code":0,"msg":"","data":{{"dualSidePosition":{blank}}}}}"#);
+        let mut rig = Rig::account(None);
+        rig.answer(MODE, &body);
+        rig.answer(
+            POSITIONS,
+            r#"{"code":0,"data":[{"symbol":"BTC-USDT","positionAmt":"0.1","positionSide":"BOTH","avgPrice":"60000","unrealizedProfit":"10","leverage":20,"isolated":false,"liquidationPrice":50000,"initialMargin":"300"}]}"#,
+        );
+        assert_eq!(rig.engine.store().positions().len(), 1, "{blank}");
+        assert!(!rig.engine.store().hedged());
+        for _ in 0..5 {
+            rig.poll();
+        }
+        assert_eq!((rig.malformed, rig.count(MODE)), (0, 0), "{blank}");
+
+        rig.place(1, LIMIT);
+        assert_eq!((rig.count(PLACE), rig.count(MODE)), (0, 1), "{blank}");
+        rig.answer(MODE, &body);
+        assert_eq!(rig.failure().outcome, Some(Outcome::NotSent));
+        rig.leverage(None);
+        assert_eq!((rig.count(LEVERAGE), rig.count(MODE)), (0, 1), "{blank}");
+        rig.answer(MODE, HEDGED);
+        assert_eq!(rig.write(LEVERAGE, OK)["side"], "LONG");
+        assert_eq!(rig.write(LEVERAGE, OK)["side"], "SHORT");
+        rig.place(2, LIMIT);
+        assert_eq!((rig.count(PLACE), rig.count(MODE)), (1, 0), "now read");
+        assert_eq!(rig.malformed, 0);
+    }
+}
+
+#[test]
+fn a_blank_reread_keeps_the_stored_mode_but_no_longer_trusts_it() {
+    let mut rig = Rig::account(Some(HEDGED));
+    rig.command(Command::Venue {
+        command: 9,
+        action: safe_cex_engine::VenueAction::RefreshSettings { symbol: None },
+    });
+    rig.answer(MODE, r#"{"code":0,"data":{"dualSidePosition":""}}"#);
+    assert!(rig.engine.store().hedged());
+    rig.place(1, LIMIT);
+    assert_eq!((rig.count(PLACE), rig.count(MODE)), (0, 1));
+}
+
+#[test]
+fn a_mode_read_overtaken_by_a_mode_write_never_replaces_it() {
+    for mut rig in saved_one_way() {
+        rig.place(1, NON_CRYPTO[0].0);
+        let read = rig.take_last(MODE);
+        rig.command(Command::SetPositionMode {
+            command: 2,
+            hedged: true,
+            symbol: None,
+        });
+        rig.answer(MODE, OK);
+        rig.requests.retain(|r| !r.url.contains(MODE));
+        rig.requests.push(read);
+        rig.answer(MODE, ONE_WAY);
+        assert!(rig.engine.store().hedged(), "the write is newer");
+        let sent = rig.write(PLACE, r#"{"code":0,"data":{"orderId":1}}"#);
+        assert_eq!(sent["positionSide"], "LONG", "{sent}");
+        assert!(rig.done.iter().all(Result::is_ok), "{:?}", rig.done);
+    }
+}
+
+#[test]
+fn bingxs_non_crypto_refusal_makes_the_saved_hedge_mode_unknown() {
+    for code in [100400, 109400] {
+        let mut rig = Rig::account(Some(HEDGED));
+        rig.place(1, NON_CRYPTO[0].0);
+        rig.write(
+            PLACE,
+            &format!(
+                r#"{{"code":{code},"msg":"Non-crypto symbol with one-way mode not support openapi and copy trade","data":{{}}}}"#
+            ),
+        );
+        assert_eq!(rig.count(PLACE), 0, "never resent");
+        assert_eq!(rig.failure().outcome, Some(Outcome::Rejected));
+        rig.place(2, LIMIT);
+        assert_eq!((rig.count(PLACE), rig.count(MODE)), (0, 1), "{code}");
+        rig.answer(MODE, ONE_WAY);
+        let sent = rig.write(PLACE, r#"{"code":0,"data":{"orderId":1}}"#);
+        assert_eq!(sent["positionSide"], "BOTH", "{sent}");
+    }
+}
+
+#[test]
 fn a_mode_the_account_learned_from_a_command_loads_positions() {
     let mut rig = Rig::account(None);
     rig.lose(MODE);
@@ -574,4 +708,43 @@ fn cancels_and_size_changes_never_wait_for_the_mode() {
         amount: Some(0.3),
     });
     assert_eq!((rig.count("/trade/amend"), rig.count(MODE)), (1, 0));
+}
+
+#[test]
+fn a_leverage_reread_overtaken_by_a_mode_write_uses_the_written_mode() {
+    for mut rig in saved_one_way() {
+        rig.leverage(None);
+        rig.write(LEVERAGE, HEDGE_REFUSAL);
+        let read = rig.take_last(MODE);
+        rig.command(Command::SetPositionMode {
+            command: 2,
+            hedged: true,
+            symbol: None,
+        });
+        rig.answer(MODE, OK);
+        rig.requests.retain(|r| !r.url.contains(MODE));
+        rig.requests.push(read);
+        rig.answer(MODE, ONE_WAY);
+        assert!(rig.engine.store().hedged(), "the write is newer");
+        assert_eq!(rig.write(LEVERAGE, OK)["side"], "LONG");
+        assert_eq!(rig.write(LEVERAGE, OK)["side"], "SHORT");
+        assert!(rig.done.iter().all(Result::is_ok), "{:?}", rig.done);
+    }
+}
+
+#[test]
+fn a_limit_on_a_closed_market_is_never_cancelled_for_a_refused_move() {
+    let mut rig =
+        Rig::account_with_orders(Some(HEDGED), &HEDGED_LIMIT.replace("BTC-USDT", "SHUT-USDT"));
+    rig.command(Command::AmendOrder {
+        command: 1,
+        id: "77".into(),
+        price: Some(58_000.),
+        amount: None,
+    });
+    let sent: Vec<_> = rig.requests.iter().map(|r| &r.url).collect();
+    assert!(sent.is_empty(), "{sent:?}");
+    let error = rig.failure();
+    assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+    assert!(error.message.contains("not active"), "{error:?}");
 }

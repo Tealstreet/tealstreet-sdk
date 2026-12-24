@@ -124,6 +124,8 @@ pub struct Account {
     pub(crate) slots: Slots<Identity>,
     started: bool,
     mode_known: bool,
+    /// The last answer was blank: enough to load positions, never to choose a write's side.
+    mode_blank: bool,
     mode_in_flight: bool,
     epoch: u64,
     key_in_flight: bool,
@@ -925,8 +927,9 @@ impl Account {
         }
     }
 
+    /// Whether a write may trust the stored mode.
     pub(crate) fn mode_known(&self) -> bool {
-        self.mode_known
+        self.mode_known && !self.mode_blank
     }
 
     /// A command read or set the mode, or BingX refused the stored one, which the
@@ -937,7 +940,10 @@ impl Account {
         credentials: &Credentials,
         known: bool,
     ) {
-        if !std::mem::replace(&mut self.mode_known, known) && known {
+        let trusted = self.mode_known();
+        self.mode_known = known;
+        self.mode_blank = false;
+        if known && !trusted {
             self.bump_positions();
             self.fetch_positions(cx, credentials);
         }
@@ -1417,11 +1423,15 @@ impl Account {
                 }
                 match serde_json::from_str::<ModeEnvelope>(response.body) {
                     Ok(row) => {
-                        if !self.mode_known || cx.store.hedged() != row.data.dual {
+                        // Blank reads as one-way at startup, and later changes no stored mode.
+                        let stored = self.mode_known && cx.store.hedged();
+                        let hedged = row.data.dual.unwrap_or(stored);
+                        if !self.mode_known || cx.store.hedged() != hedged {
                             self.bump_positions();
                         }
                         self.mode_known = true;
-                        cx.store.set_hedged(row.data.dual);
+                        self.mode_blank = row.data.dual.is_none();
+                        cx.store.set_hedged(hedged);
                         self.fetch_positions(cx, credentials);
                     }
                     Err(_) => cx.notice(
