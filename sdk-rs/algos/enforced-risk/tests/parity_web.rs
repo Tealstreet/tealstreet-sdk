@@ -374,6 +374,7 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
         | "web.restingEntryStop"
         | "web.maintainerBooks"
         | "web.blofinSlot"
+        | "web.lateReplacement"
         | "web.coinbase"
         | "web.coinbaseEntryStop" => Replay::new(input).run(),
         _ => return None,
