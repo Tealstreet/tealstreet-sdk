@@ -219,25 +219,29 @@ impl Adapter {
         }
     }
 
-    /// Acceptance is not a close: waits for proof, and leaves in `left` what is not proven gone.
-    async fn confirm_closed(&self, left: &mut Vec<Sent>) {
+    /// Acceptance is not a close: waits until one read shows every side flat, and leaves in `sent`
+    /// what is not proven gone. A side seen flat before is asked again with the others.
+    async fn confirm_closed(&self, sent: &mut Vec<Sent>) {
         let started = Instant::now();
         let elapsed = || started.elapsed().as_secs_f64() * 1000.;
-        while !left.is_empty() && !self.cx.scope.is_disposed() {
+        let gone = |close: &Sent| close.proven == Some(0.);
+        while !sent.iter().all(gone) && !self.cx.scope.is_disposed() {
             let last = elapsed() >= CONFIRM_MS || self.past_deadline();
             // Until the store shows them gone, a read could only repeat that they are open.
-            let looks_closed = left.iter().all(|close| self.stored(close) == 0.);
+            let looks_closed = sent
+                .iter()
+                .all(|close| gone(close) || self.stored(close) == 0.);
             if looks_closed || last {
-                self.prove(left, READ_LIMIT_MS - elapsed()).await;
-                left.retain(|close| close.proven != Some(0.));
+                self.prove(sent, READ_LIMIT_MS - elapsed()).await;
             }
             if last {
-                return;
+                break;
             }
-            if !left.is_empty() {
+            if !sent.iter().all(gone) {
                 sleep_ms(if looks_closed { READ_AGAIN_MS } else { POLL_MS }).await;
             }
         }
+        sent.retain(|close| !gone(close));
     }
 
     /// Proof that nothing else the close covers is open: the engine's complete list, else a read

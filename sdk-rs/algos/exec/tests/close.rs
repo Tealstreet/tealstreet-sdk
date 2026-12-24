@@ -35,6 +35,8 @@ struct Venue {
     resync: bool,
     refuse: Vec<(&'static str, Outcome)>,
     null_reply: bool,
+    /// What the reads answer in turn, before `read` decides; the last one stays.
+    answers: RefCell<Vec<Value>>,
     sent: RefCell<Vec<(String, f64)>>,
     reads: Cell<u32>,
     events: RefCell<Vec<(String, Value)>>,
@@ -142,6 +144,7 @@ impl Venue {
             resync: false,
             refuse: Vec::new(),
             null_reply: false,
+            answers: Default::default(),
             sent: Default::default(),
             reads: Default::default(),
             events: Default::default(),
@@ -150,6 +153,14 @@ impl Venue {
         }
     }
     fn answer(&self) -> String {
+        let mut answers = self.answers.borrow_mut();
+        if !answers.is_empty() {
+            let next = match answers.len() {
+                1 => answers[0].clone(),
+                _ => answers.remove(0),
+            };
+            return next.to_string();
+        }
         let truth = self.truth.borrow();
         let open: Vec<_> = truth
             .iter()
@@ -350,6 +361,24 @@ async fn an_emptied_store_or_a_read_that_proves_nothing_is_not_a_close() {
         let (venue, result) = run(venue, "close").await;
         failed_with(&result, UNCONFIRMED, "unknown");
         assert_eq!(venue.sent.borrow().len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_side_seen_flat_is_asked_again_with_the_others() {
+    let row = |symbol: &str| json!({"symbol":symbol,"side":"long","contracts":100.});
+    for last in [
+        json!({"skipped":[],"open":[row("XLMUSDT")]}),
+        json!({"skipped":["XLMUSDT"],"open":[]}),
+    ] {
+        let mut venue = Venue::new(&["XLMUSDT", "ADAUSDT"]);
+        venue.read = Read::Answers;
+        let first = json!({"skipped":[],"open":[row("ADAUSDT")]});
+        venue.answers = RefCell::new(vec![first, last]);
+        let (venue, result) = run(venue, "close XLMUSDT,ADAUSDT").await;
+        failed_with(&result, "XLMUSDT long", "unknown");
+        assert!(!said(&venue).contains("Positions closed"));
+        assert_eq!(venue.sent.borrow().len(), 2);
     }
 }
 
