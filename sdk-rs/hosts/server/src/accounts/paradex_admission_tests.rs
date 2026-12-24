@@ -22,9 +22,7 @@ fn cosigned(account: &str) -> InitPayload {
 }
 
 fn registry() -> Arc<Registry> {
-    let mut registry = testing::probe_registry(RoutingPlan::default());
-    testing::ready_paradex_proof(Arc::get_mut(&mut registry).unwrap());
-    registry
+    testing::probe_registry(RoutingPlan::default())
 }
 
 #[test]
