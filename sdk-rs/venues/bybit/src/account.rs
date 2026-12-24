@@ -2964,12 +2964,12 @@ impl BybitLinear {
                 {
                     // EC_PostOnlyWillTakeLiquidity: native post-only cancellation.
                     // https://bybit-exchange.github.io/docs/v5/enum#rejectreason
-                    if reason == POST_ONLY_REJECT_REASON {
-                        let error = VenueError::post_only_refused(reason, reason);
-                        cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
+                    let error = if reason == POST_ONLY_REJECT_REASON {
+                        VenueError::post_only_refused(reason, reason)
                     } else {
-                        cx.notice(Level::Error, code::ORDER_REJECTED, reason.to_owned());
-                    }
+                        VenueError::new(reason)
+                    };
+                    cx.exchange_cancelled_row(mapped.orders.first(), &error);
                 }
                 let final_status = if status == "Filled" {
                     OrderStatus::Closed

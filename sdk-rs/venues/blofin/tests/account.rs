@@ -2778,7 +2778,10 @@ fn rejections(h: &mut Harness) -> Vec<String> {
         .into_iter()
         .filter_map(|a| match a {
             Action::Notice(safe_cex_engine::Notice::Event(event))
-                if event.code == "order.rejected" =>
+                if event.code == "order.rejected"
+                    && event
+                        .fields
+                        .contains(&("exchangeCancel", "reduceOnly".into())) =>
             {
                 Some(event.message)
             }

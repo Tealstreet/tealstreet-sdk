@@ -1399,7 +1399,8 @@ fn a_failed_algo_is_reported_once_and_ends() {
         ws(&mut e, business, &frame(&failed));
         let notices = actions(&mut e)
             .iter()
-            .filter(|a| matches!(a, Action::Notice(Notice::Event(event)) if event.level == Level::Error && event.message.contains("algo5")))
+            .filter(|a| matches!(a, Action::Notice(Notice::Event(event)) if event.level == Level::Error && event.message.contains("algo5")
+                && event.fields.contains(&("orderType", "stop_market".into()))))
             .count();
         assert_eq!(notices, 1, "{state}");
         assert_eq!(

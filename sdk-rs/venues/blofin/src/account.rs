@@ -7,6 +7,7 @@ use safe_cex_engine::coverage::{RowReports, SnapshotBuilder};
 use safe_cex_engine::credential_selection::{
     CredentialRole, CredentialUnavailable, PrimaryReason, SlotPolicy, Slots,
 };
+use safe_cex_engine::exchange_cancel::CancelReason;
 use safe_cex_engine::execution::{
     Arithmetic, CumulativePrice, Cursor, ExecutionRounding, Rejection, Report,
 };
@@ -2425,9 +2426,9 @@ impl Blofin {
                                          no position to reduce.",
                                         order.symbol, order.id
                                     );
-                                    cx.notice_error(
-                                        Level::Error,
-                                        code::ORDER_REJECTED,
+                                    cx.exchange_cancelled(
+                                        &order,
+                                        CancelReason::ReduceOnly,
                                         &VenueError::new(message).venue_message(row.state.as_ref()),
                                     );
                                 }

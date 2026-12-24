@@ -1494,6 +1494,7 @@ fn native_expiry_reasons_reach_the_host_as_closed_refusal_causes() {
         if let Some(cause) = cause {
             assert_eq!(causes.len(), 1);
             assert!(causes[0].contains(&("causeCode", cause.into())));
+            assert!(causes[0].contains(&("orderId", "123".into())));
         } else {
             assert!(causes.is_empty());
         }

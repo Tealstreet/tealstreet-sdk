@@ -389,11 +389,12 @@ impl MexcFutures {
                 let error = raw.error_code;
                 if let Some(order) = self.map_order(cx, &raw, scope) {
                     if order.status == OrderStatus::Canceled && error > 0.0 && order.filled == 0.0 {
-                        cx.notice(
-                            Level::Error,
-                            code::ORDER_REJECTED,
-                            format!("MEXC canceled order {}: errorCode {error}", order.id),
-                        );
+                        let error = safe_cex_engine::VenueError::new(format!(
+                            "MEXC canceled order {}: errorCode {error}",
+                            order.id
+                        ))
+                        .venue_message(format!("errorCode {error}"));
+                        cx.exchange_cancelled_row(Some(&order), &error);
                     }
                     self.apply_order(cx, order, scope, revision);
                 }

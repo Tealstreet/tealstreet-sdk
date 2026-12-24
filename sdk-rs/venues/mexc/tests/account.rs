@@ -2141,3 +2141,37 @@ fn startup_key_refusal_notice_carries_the_venue_code_and_kind() {
         assert_eq!(field("kind"), Some(&Value::from(kind)), "{body}");
     }
 }
+
+#[test]
+fn an_order_mexc_cancels_with_an_error_code_is_told_with_its_order() {
+    let (mut e, socket, _, _) = private_started();
+    let row = ORDER
+        .replace("\"state\":2", "\"state\":4,\"errorCode\":7")
+        .replace("\"dealVol\":10", "\"dealVol\":0");
+    let frame = format!(r#"{{"channel":"push.personal.order","data":{row}}}"#);
+    ws(&mut e, socket, &frame);
+    ws(&mut e, socket, &frame);
+    let told: Vec<_> = e
+        .drain_actions()
+        .filter_map(|action| match action {
+            Action::Notice(safe_cex_engine::Notice::Event(event))
+                if event.code == "order.rejected" =>
+            {
+                Some(event)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(
+        told[0].message,
+        "MEXC canceled order 739113577038255617: errorCode 7"
+    );
+    for field in [
+        ("exchangeCancel", "other".into()),
+        ("orderId", "739113577038255617".into()),
+        ("venueMessage", "errorCode 7".into()),
+    ] {
+        assert!(told[0].fields.contains(&field), "{field:?} {told:?}");
+    }
+}

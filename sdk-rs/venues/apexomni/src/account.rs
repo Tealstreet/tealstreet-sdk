@@ -1997,11 +1997,8 @@ impl ApexOmni {
                         "" | "UNKNOWN_ORDER_CANCEL_REASON" | "INTERNAL_FAILED" | "USER_CANCELED"
                     )
                 {
-                    cx.notice(
-                        Level::Error,
-                        code::ORDER_REJECTED,
-                        raw.cancel_reason.as_ref(),
-                    );
+                    let error = safe_cex_engine::VenueError::new(raw.cancel_reason.as_ref());
+                    cx.exchange_cancelled_row(Some(order), &error);
                 }
             }
             OrderStatus::Closed => {

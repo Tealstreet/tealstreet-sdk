@@ -470,3 +470,32 @@ fn one_malformed_order_keeps_its_stored_copy_while_valid_peers_commit() {
     heal_orders(&mut e, socket, 3000.0, &list(&[&changed]));
     assert_eq!(order_ids(&e), ["fresh"]);
 }
+
+#[test]
+fn an_order_apex_cancels_itself_is_told_once_with_its_order() {
+    let (mut e, socket) = ready(&list(&[FRESH]));
+    ws(&mut e, socket, 30.0, r#"{"op":"login","success":true}"#);
+    e.prepared(30.0).for_each(drop);
+    let row = FRESH.replace(
+        r#""status":"OPEN""#,
+        r#""status":"CANCELED","cancelReason":"COULD_NOT_FILL","updatedAt":9000"#,
+    );
+    let frame = frame(&format!(r#"{{"orders":[{row}]}}"#));
+    ws(&mut e, socket, 9_000.0, &frame);
+    ws(&mut e, socket, 9_000.0, &frame);
+    let told: Vec<_> = e
+        .prepared(9_000.0)
+        .filter_map(|action| match action {
+            Action::Notice(Notice::Event(event)) if event.code == "order.rejected" => Some(event),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].message, "COULD_NOT_FILL");
+    for field in [
+        ("exchangeCancel", "other".into()),
+        ("orderId", "fresh".into()),
+    ] {
+        assert!(told[0].fields.contains(&field), "{field:?} {told:?}");
+    }
+}
