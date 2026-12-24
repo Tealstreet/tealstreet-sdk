@@ -3,7 +3,7 @@ import type { Order } from '@tealstreet/safe-cex/src/types';
 import { describe, expect, it } from 'vitest';
 
 import { OrderSide, OrderStatus, OrderStopScope, OrderType } from '@tealstreet/safe-cex/src/types';
-import { attachedLegEntry, attachedStopLegOf, isAttachedOrder } from './attachedLegs';
+import { attachedLegEntry, attachedStopLegOf, isAttachedOrder, isRestingEntryLeg } from './attachedLegs';
 
 const order = (overrides: Partial<Order>): Order =>
   ({
@@ -58,4 +58,36 @@ it('reads a stop its venue marks as standalone as not attached, though a group i
   expect(isAttachedOrder({ ...stop, parentId: 'group' })).toBe(true);
   expect(isAttachedOrder({ ...stop, parentId: 'group', extra: { stopScope: OrderStopScope.Position } })).toBe(true);
   expect(isAttachedOrder({ ...stop, parentId: 'group', extra: { stopScope: OrderStopScope.Standalone } })).toBe(false);
+});
+
+describe('isRestingEntryLeg', () => {
+  const entry = order({ id: 'e' });
+  const leg = order({ id: 'e__sl', type: OrderType.StopLoss, side: OrderSide.Sell, reduceOnly: true });
+
+  it.each([
+    ['Bitunix, named only by id', leg],
+    ['its take profit', { ...leg, id: 'e__tp', type: OrderType.TakeProfit }],
+    ['KuCoin, named only by id', { ...leg, id: 'e__stop_loss' }],
+    ["the SDK's copy of the entry", { ...leg, id: 'e__stop_loss', parentId: 'e', reduceOnly: false }],
+    ["the venue's own child order", { ...leg, id: 'native', parentId: 'e' }],
+  ])('knows %s', (_name, row) => {
+    expect(isRestingEntryLeg(row, [entry, row])).toBe(true);
+  });
+
+  it.each([
+    ['the entry is gone', { id: 'other' }],
+    ['the entry has filled', { status: OrderStatus.Closed }],
+    ['the entry is on the same side', { side: OrderSide.Sell }],
+    ['the entry is on another symbol', { symbol: 'ETHUSDT' }],
+    ['the parent only reduces', { reduceOnly: true }],
+    ['the parent is itself a child', { parentId: 'group' }],
+  ])('is false when %s', (_name, change) => {
+    expect(isRestingEntryLeg(leg, [{ ...entry, ...change }, leg])).toBe(false);
+  });
+
+  it('is false for a standalone stop and for a child order that could open a position', () => {
+    expect(isRestingEntryLeg({ ...leg, id: 'own' }, [entry])).toBe(false);
+    expect(isRestingEntryLeg({ ...leg, id: '__sl' }, [entry])).toBe(false);
+    expect(isRestingEntryLeg({ ...leg, id: 'native', parentId: 'e', reduceOnly: false }, [entry])).toBe(false);
+  });
 });

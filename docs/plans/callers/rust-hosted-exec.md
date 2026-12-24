@@ -72,7 +72,9 @@ Global close all/longs/shorts deliberately attempts each independent position
 after another position's failure, including Unknown, matching TS; no physical
 write is retried. Scoped close and protective operations stop on failure, except
 break-even's cancel. Break-even cancels only same-side stop losses, never
-take-profits, and waits for that cancel before replacement. A failed or Unknown
+take-profits, and waits for that cancel before replacement. A stop attached to an
+entry still waiting is that entry's, not the position's, so it stays: on Bitunix
+cancelling it cancels the entry (TEAL-1183). A failed or Unknown
 cancel may already have removed some stops, so the replacement is still sent
 once and the result fails, saying whether the new stop was placed and which old
 stops are still listed as open (TEAL-922). It fails as Unknown unless both calls
