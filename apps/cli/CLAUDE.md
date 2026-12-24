@@ -4,7 +4,7 @@ Terminal-based crypto trading interface built on Bun. Interactive REPL for direc
 
 **Remote signing lives in `services/exchange-server/`.** The legacy in-CLI `serve` mode + `serve-config.ts` (instance keypair, paired sessions, relay config) was deleted in the listener rebuild — only `src/tasks-store.ts` survives from that subtree for `~/.tealstreet/tasks.json` persistence. **The local loopback listener (`src/listener/`) is the WS+HTTP surface the browser talks to** on `127.0.0.1:53219`. Bound when the REPL launches, closed on REPL exit. See [`operations/listener.md`](../documentation/cli/operations/listener.md) for the end-to-end spec — wire shapes, auth, kill switches, ops.
 
-TradingView webhook delivery is unavailable on the current Tealstreet service. The standalone CLI still contains the old relay client pending its removal. Local HTTP hooks and browser-to-CLI loopback pairing are available.
+TradingView webhook delivery is unavailable on the current Tealstreet service. The hosted relay client was removed from the CLI (TEAL-565). Local HTTP hooks and browser-to-CLI loopback pairing are available.
 
 ## ⚠️ RULE — keep the user-facing docs in sync
 
@@ -167,8 +167,6 @@ src/
 │   ├── tasks-broadcast.ts   # state:tasks + fs.watch
 │   ├── hooks-store.ts       # hooks.json + secret/token plumbing
 │   ├── hook-repl.ts         # REPL `hook list/create/revoke/rotate/show`
-│   ├── webhook-relay.ts     # Hosted webhooks: outbound WS to news-gateway, ack-gated delivery runner
-│   ├── webhook-repl.ts      # REPL `webhook [status]/claim/release`
 │   ├── adapter-context.ts   # AsyncLocalStorage adapter override
 │   ├── config.ts            # 3 kill-switch readers
 │   └── handlers/
@@ -303,7 +301,7 @@ All relative to the active user directory under `~/.tealstreet/profiles/<profile
   cli-core's `prepareCliOrder` gates with it (see `packages/cli-core/CLAUDE.md`).
 - `cli-export.json` — Default target for the `export` / `import` REPL
   commands (vars + aliases + reserved `binds`).
-- `listener.json` — Persistent `listenerId` UUID (web clients pin it; webhook claims route by it)
+- `listener.json` — Persistent `listenerId` UUID (web clients pin it)
 - `pairing.json` — Owner-only `pairingSecret` the startup checkin registers; `welcome` answers a browser's challenge with an HMAC under it, never the secret itself. One readable by others that cannot be chmodded is replaced, never registered; state files are written through a fresh exclusive temp file
 - `trusted-clients.json` — Approved web `clientId` → `{label, origin, approvedAt, paired}`. An entry without `paired` predates pairing and is approved once more before it is trusted (`isTrusted`)
 - `hooks.json` — Webhook registry (id + secret + command). **Contains shared secrets.**
@@ -510,7 +508,7 @@ epoch; never copy accounts or credentials from the previous user's config.
 Exchange output listeners capture that epoch when attached and drop old-session
 events before classification, logging, auditing or watch delivery.
 Every command-producing queue in `repl.ts` uses `enqueueSessionWork` at enqueue
-time, including initial/recreated readline, hosted webhooks and armed triggers.
+time, including initial/recreated readline and armed triggers.
 Do not rely on starting a scope only when a pending command is dispatched.
 Use `captureStorageSession` for callbacks invoked outside ALS (timers, watchers,
 exchange events); check it on execution and after awaits before publishing results.
@@ -806,29 +804,14 @@ name}` footer segment auto-runs the named script ~1×/sec
   web side treats missing-from-snapshot as "ignore" (not "deleted"),
   so a physical drop would not propagate the delete and could
   silently desync.
-- **Hosted webhooks run ONLY after the relay's ack.** `webhook-relay.ts`
-  sends `webhook.ack received` and runs the body only on
-  `webhook.acked accepted:true`; a refusal, a 10 s timeout or a dropped
-  socket means it never runs here. That ack is the at-most-once guarantee
-  (`fn_webhook_ack` in `supabase/webhook_relay.sql`), so do not add a path that
-  runs first and acks after. The body goes onto the REPL's `commandQueue` (the
-  same queue typed input uses) so an alert never interleaves with a chain the
-  user is mid-way through. Started from `startRepl` only — one-shot commands
-  must never hold that socket open. Design: `docs/plans/WEBHOOK_RELAY_v1.md`.
-- **`webhookRefusal` (`packages/cli-core/src/webhook/webhookGuard.ts`) is the
-  trust boundary for webhook bodies**, shared with the web listener. A hosted
-  body is text from whoever holds the URL, so `runStep` refuses any step whose
-  verb reconfigures the terminal or changes saved state when the ALS `source`
-  is `'webhook'` (local hook fires share it). It resolves the verb through the
-  command registry, so a command's aliases (`sim`, `use`) are refused with it,
-  and it runs AFTER user-alias expansion. `account`/`symbol` are refused, so a
-  webhook trades on the REPL's current account. A new command that changes
-  credentials, access, safety limits, files or persistent state belongs on
-  that list in the same commit.
-- **A webhook run drains its whole chain before acking** (`processCommand(body,
-{ drainFinalInFlight: true })`), or a one-step `buy` would report `done`
-  before the order existed. A refused sign-in is never retried with the same
-  token; the relay re-reads the token every minute so `login` revives it.
+- **There is no hosted webhook relay in the CLI** (removed with TEAL-565).
+  TradingView alerts no longer reach a CLI or browser listener and are unavailable
+  until hosted webhooks run on the user's DELEGATED session (TEAL-566).
+  `packages/cli-core/src/webhook/webhookGuard.ts` (`webhookRefusal`) stays in
+  cli-core as the trust boundary for that front door, but the CLI itself no
+  longer applies it: local hooks (`POST /hook/<id>`) run a command the user
+  saved, not text from whoever holds a URL. Do not reintroduce an outbound
+  webhook socket from the REPL.
 - **`X-Hook-Token` length-guard.**
   `apps/cli/src/listener/hooks-store.ts:verifyHookToken`
   short-circuits on `token.length !== hook.secret.length` BEFORE
