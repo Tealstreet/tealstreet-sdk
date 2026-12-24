@@ -293,6 +293,39 @@ fn stop(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Evalu
         false,
     ))
 }
+/// TS: isRestingEntryLeg. The stop or take profit of an entry still waiting in `orders` protects
+/// that entry, not the position (TEAL-1183). Bitunix and KuCoin name the entry only in the leg's id.
+fn resting_entry_leg(leg: &Value, orders: &[Value]) -> bool {
+    fn parent(order: &Value) -> Option<&str> {
+        order["parentId"].as_str().filter(|p| order["id"] != *p)
+    }
+    let id = leg["id"].as_str().unwrap_or("");
+    let named = || id.rsplit_once("__").map(|(entry, _)| entry);
+    let Some(entry_id) = parent(leg).or_else(named).filter(|e| !e.is_empty()) else {
+        return false;
+    };
+    let copy = matches!(
+        id.strip_prefix(entry_id),
+        Some("__stop_loss" | "__take_profit")
+    );
+    if leg["reduceOnly"] != true && !copy {
+        return false;
+    }
+    orders
+        .iter()
+        .find(|o| o["id"] == entry_id)
+        .is_some_and(|entry| {
+            parent(entry).is_none()
+                && matches!(
+                    entry["status"].as_str(),
+                    Some("open" | "creating" | "updating")
+                )
+                && entry["symbol"] == leg["symbol"]
+                && entry["side"] != leg["side"]
+                && entry["reduceOnly"] != true
+                && entry["close"] != true
+        })
+}
 fn breakeven(symbol: &str, args: &[String], store: &Value) -> Result<Evaluation, String> {
     let target = target(symbol, args, store, &[]);
     let selected = positions(store, &target);
@@ -324,9 +357,11 @@ fn breakeven(symbol: &str, args: &[String], store: &Value) -> Result<Evaluation,
         ));
     }
     let side = if p["side"] == "long" { "sell" } else { "buy" };
-    let stops: Vec<_> = rows(store, "orders")
+    let orders = rows(store, "orders");
+    let stops: Vec<_> = orders
         .iter()
         .filter(|o| o["symbol"] == target && o["type"] == "stop_market" && o["side"] == side)
+        .filter(|o| !resting_entry_leg(o, orders))
         .cloned()
         .collect();
     let order = protective(&target, side, mark, value, value, 0.);

@@ -164,6 +164,64 @@ fn breakeven_cancels_only_protective_stop_before_replacement() {
     assert_eq!(p.calls[1].2[0]["price"], 49490.);
     assert_eq!(p.calls[1].2[0]["amount"], 0.);
 }
+// Cancelling a waiting entry's stop cancels the entry on Bitunix (TEAL-1183).
+#[test]
+fn breakeven_leaves_the_stop_of_a_waiting_entry() {
+    let entry = json!({"symbol":"BTCUSDT","id":"e","status":"open","type":"limit","side":"buy","reduceOnly":false});
+    let own = json!({"symbol":"BTCUSDT","id":"own","status":"open","type":"stop_market","side":"sell","reduceOnly":true});
+    let cancelled = |entry: &Value, leg: Value| {
+        let mut row = json!({"symbol":"BTCUSDT","status":"open","type":"stop_market","side":"sell","reduceOnly":true});
+        row.as_object_mut()
+            .unwrap()
+            .extend(leg.as_object().unwrap().clone());
+        let mut p = port();
+        p.store["orders"] = json!([entry, row, own]);
+        Exec::default().handle(&req("be"), &mut p);
+        assert_eq!(p.calls[0].1, "cancelOrders");
+        p.calls[0].2[0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    for leg in [
+        json!({"id":"e__sl"}),
+        json!({"id":"e__stop_loss","reduceOnly":false}),
+        json!({"id":"native","parentId":"e"}),
+    ] {
+        assert_eq!(cancelled(&entry, leg.clone()), ["own"], "{leg}");
+    }
+    // The entry is gone, filled, or on the same side: the stop is the position's.
+    for (field, value) in [
+        ("id", json!("other")),
+        ("status", json!("closed")),
+        ("side", json!("sell")),
+        ("symbol", json!("ETHUSDT")),
+        ("reduceOnly", json!(true)),
+    ] {
+        let mut entry = entry.clone();
+        entry[field] = value;
+        assert_eq!(
+            cancelled(&entry, json!({"id":"e__sl"})),
+            ["e__sl", "own"],
+            "{field}"
+        );
+    }
+    let native = json!({"id":"native","parentId":"e","reduceOnly":false});
+    assert_eq!(cancelled(&entry, native), ["native", "own"]);
+}
+#[test]
+fn breakeven_with_only_a_waiting_entrys_stop_cancels_nothing() {
+    let mut p = port();
+    p.store["orders"] = json!([
+        {"symbol":"BTCUSDT","id":"e","status":"open","type":"limit","side":"buy"},
+        {"symbol":"BTCUSDT","id":"e__sl","status":"open","type":"stop_market","side":"sell","reduceOnly":true}
+    ]);
+    Exec::default().handle(&req("be"), &mut p);
+    assert_eq!(p.calls.len(), 1);
+    assert_eq!(p.calls[0].1, "placeOrder");
+}
 // Until TEAL-922 a failed cancel sent no replacement, which could leave the position
 // with no stop. The replacement now goes out once; late cancel replies still change nothing.
 #[test]

@@ -155,6 +155,21 @@ describe('BreakevenCommand', () => {
     expect(cancelled.map((o) => o.id)).not.toContain('tp2');
   });
 
+  // Cancelling a waiting entry's stop cancels the entry on Bitunix (TEAL-1183).
+  it("leaves a waiting entry's own stop alone", async () => {
+    const entry = order({ id: 'e', type: OrderType.Limit, side: OrderSide.Buy, status: OrderStatus.Open });
+    const leg = order({ id: 'e__sl', reduceOnly: true, status: OrderStatus.Open });
+    const stop = order({ id: 'sl', reduceOnly: true, status: OrderStatus.Open });
+    const ex = makeExchange([pos()], [entry, leg, stop]);
+    await cmd.execute(ctx(['be'], ex));
+    expect(ex.cancelOrders).toHaveBeenCalledWith([stop]);
+
+    const onlyLeg = makeExchange([pos()], [entry, leg]);
+    await cmd.execute(ctx(['be'], onlyLeg));
+    expect(onlyLeg.cancelOrders).not.toHaveBeenCalled();
+    expect(placed(onlyLeg)).toMatchObject({ triggerPrice: 50_000 });
+  });
+
   it('buys to close a short, at its entry', async () => {
     const ex = makeExchange([pos({ side: PositionSide.Short, realizedPnl: 1_000, contracts: 1 })]);
     await cmd.execute(ctx(['be'], ex));

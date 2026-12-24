@@ -1,6 +1,7 @@
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { prepareCliOrder } from '../../order/prepareCliOrder';
+import { isRestingEntryLeg } from '@tealstreet/script-api-core/src/order/attachedLegs';
 import { breakevenPrice } from '@tealstreet/script-api-core/src/order/breakevenPrice';
 import { OrderSide, OrderStatus, OrderTimeInForce, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import type { CommandOutcome } from '@tealstreet/safe-cex/src/commandOutcome';
@@ -107,10 +108,16 @@ export class BreakevenCommand extends TradingBaseCommand {
     const orderSide = isLong ? OrderSide.Sell : OrderSide.Buy;
 
     // Cancel the protective stop we are replacing. Take-profits are left alone
-    // on purpose -- see the class comment.
-    const existingStops = (exchange.store?.orders ?? []).filter(
+    // on purpose -- see the class comment. A waiting entry's own stop is not
+    // the position's, and on Bitunix cancelling it cancels the entry (TEAL-1183).
+    const storeOrders = exchange.store?.orders ?? [];
+    const existingStops = storeOrders.filter(
       (order: Order) =>
-        isLive(order) && order.symbol === targetSymbol && order.type === OrderType.StopLoss && order.side === orderSide,
+        isLive(order) &&
+        order.symbol === targetSymbol &&
+        order.type === OrderType.StopLoss &&
+        order.side === orderSide &&
+        !isRestingEntryLeg(order, storeOrders),
     );
 
     // Same rule as `stop`: what the order IS depends on which side of the mark
