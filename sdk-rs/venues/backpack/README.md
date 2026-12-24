@@ -45,6 +45,15 @@ open for editing on Backpack. Later REST or stream omissions do not clear that
 fence during the session. SDK-created standalone limit brackets keep their
 existing client-ID linkage and amend behavior.
 
+## Moved stops keep their trigger source (TEAL-1158)
+
+Moving a stop-loss or take-profit (price, size or both) re-places it with the
+`triggerBy` it rested on, read from REST `triggerBy` or stream `B`. Backpack's
+[order API](https://docs.backpack.exchange/#tag/Order) lists `MarkPrice`,
+`LastPrice` and `IndexPrice`. An order with no known source is placed on mark, the
+venue default. PARITY-EXCEPTION: legacy TS never read the source back, so it
+re-placed every moved stop on mark.
+
 ## Limit amends (TEAL-239)
 
 Backpack's [order API](https://docs.backpack.exchange/#tag/Order) documents execute,
@@ -74,15 +83,6 @@ older limits alongside markets retained by a partial refresh. Prices can move
 after this check, so a later ambiguous replacement reply remains Unknown and is
 never retried. This is a deliberate parity exception: legacy TS cancels without
 checking the published limit band.
-
-## Moved stops keep their trigger source (TEAL-1158)
-
-Moving a stop-loss or take-profit (price, size or both) re-places it with the
-`triggerBy` it rested on, read from REST `triggerBy` or stream `B`. Backpack's
-[order API](https://docs.backpack.exchange/#tag/Order) lists `MarkPrice`,
-`LastPrice` and `IndexPrice`. An order with no known source is placed on mark, the
-venue default. PARITY-EXCEPTION: legacy TS never read the source back, so it
-re-placed every moved stop on mark.
 
 ## Entry-cancel TP/SL cascade (TEAL-180)
 
