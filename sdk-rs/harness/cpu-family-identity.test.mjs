@@ -247,6 +247,12 @@ test('family comparison source authority refuses retries and a different physica
     const data = await fixture(); change(data);
     await assert.rejects(familyComparisonAuthority(data.options));
   }
+  // TEAL-1206: an approved run measures as attempt 2, and its records say so.
+  const data = await fixture();
+  data.state.run.run_attempt = data.state.job.run_attempt = 2;
+  assert.equal((await familyComparisonAuthority({ ...data.options, attempt: 2 })).attempt, 2);
+  data.state.job.run_attempt = 1;
+  await assert.rejects(familyComparisonAuthority({ ...data.options, attempt: 2 }));
 });
 
 test('BingX fixture workflow archives the measured candidate before CPU-miss collection', async t => {
@@ -374,7 +380,7 @@ writeFileSync(out+'/build.json',JSON.stringify({sourceHead:execFileSync('git',['
 `);
   git('add', '.'); git('commit', '-qm', 'base'); const baseline = git('rev-parse', 'HEAD');
   put('candidate.txt', 'candidate'); git('add', '.'); git('commit', '-qm', 'candidate'); const candidate = git('rev-parse', 'HEAD');
-  const authority = { candidate, baseline, candidateTree: git('rev-parse', 'HEAD^{tree}'), runId: '10', suite: 'binancepm', family: 'binance' };
+  const authority = { candidate, baseline, candidateTree: git('rev-parse', 'HEAD^{tree}'), runId: '10', attempt: 1, suite: 'binancepm', family: 'binance' };
   put('candidate.txt', 'generated tracked change');
   put('generated.json', '{"replayGenerated":true}');
   put('sdk-rs/target/candidate-cache', 'original target cache');

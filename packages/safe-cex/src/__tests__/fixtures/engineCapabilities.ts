@@ -174,6 +174,7 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
       'bybit', 'bybitdemo', 'bybitinverse', 'cryptocom', 'grvt', 'hyperliquid', 'kraken', 'lighter',
       'lighter-robinhood', 'paradex', 'woo',
     ),
+    referrer: is('hyperliquid'),
     ...overrides,
   };
   // The engine reports a record exactly when `options` is on; an override may name its own.

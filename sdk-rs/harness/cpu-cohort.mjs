@@ -376,6 +376,7 @@ export function createGithubReader({ repository, token, fetch: fetchImpl = globa
     getRun: (runId, attempt) => get(`actions/runs/${id(runId)}${attempt === undefined ? '' : `/attempts/${id(attempt)}`}`),
     getJob: async (jobId) => (noteJobs([await get(`actions/jobs/${id(jobId)}`)]))[0],
     listJobs: async (runId) => noteJobs(await list(`actions/runs/${id(runId)}/jobs`, 'jobs', 'filter=all&')),
+    listAttemptJobs: (runId, attempt) => list(`actions/runs/${id(runId)}/attempts/${id(attempt)}/jobs`, 'jobs'),
     listArtifacts: (runId) => list(`actions/runs/${id(runId)}/artifacts`, 'artifacts'),
     getArtifact: (artifactId) => get(`actions/artifacts/${id(artifactId)}`),
     getArtifactBytes: (artifactId, kind = 'artifact') => {

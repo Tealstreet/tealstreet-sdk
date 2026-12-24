@@ -5413,6 +5413,18 @@ fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {
         )
     }
 }
+impl BitgetFutures {
+    /// A Classic edit in progress here: Bitget ends the old order and opens a new id, and the old
+    /// one's row can arrive before the reply that names the new one.
+    pub(crate) fn replaced_by_edit(&self, id: &str) -> bool {
+        !self.account.uta
+            && self.trading.active.as_ref().is_some_and(|job| {
+                job.planned
+                    && matches!(job.intent, Command::AmendOrder { .. })
+                    && job.original.as_ref().is_some_and(|o| native_id(o) == id)
+            })
+    }
+}
 fn native_id(order: &Order) -> String {
     order.parent_id.clone().unwrap_or_else(|| order.id.clone())
 }
