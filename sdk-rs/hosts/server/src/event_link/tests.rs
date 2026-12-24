@@ -3,6 +3,7 @@
 use super::*;
 use safe_cex_engine::model::{Position, PositionSide};
 use serde_json::{Value, json};
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::WebSocketStream;
@@ -109,7 +110,12 @@ async fn start_polling(tick: Duration) -> (TcpListener, EventLink, Arc<Book>) {
         current: AtomicBool::new(true),
         committable: AtomicBool::new(true),
     });
-    let link = EventLink::start_with(config, source(book.clone()), tick);
+    let link = EventLink::start_with(
+        config,
+        source(book.clone()),
+        Outbox::new("exchange-01"),
+        tick,
+    );
     (listener, link, book)
 }
 
@@ -398,6 +404,110 @@ async fn a_gap_is_resent_on_each_link_until_acked() {
     assert!(
         within(Duration::from_millis(500), &mut hub).await.is_none(),
         "acked: never sent again"
+    );
+}
+
+fn transition(key: &str) -> tealstreet_events::v1::AccountEventV1 {
+    use tealstreet_events::v1::{AlgoStopCause, AlgoStoppedT0, AlgoType};
+    let mut event = crate::host_notify::Draft::new(
+        tealstreet_events::v1::AccountBody::AlgoStopped {
+            t0: AlgoStoppedT0 {
+                algo: AlgoType::Chase,
+                cause: AlgoStopCause::Error,
+                symbol: Some("BTCUSDT".into()),
+                side: None,
+            },
+            t1: T1::Absent,
+        },
+        key.into(),
+        tealstreet_events::v1::Source::Algo,
+    )
+    .build(
+        &crate::host_notify::Scope::new(OWNER, "bybit", "synthetic-main", "v"),
+        false,
+        1,
+    );
+    event.meta.account.as_mut().unwrap().digest = digest();
+    event
+}
+
+/// Transitions and `epoch` frames go on the link as soon as they are queued,
+/// in order, again on each new link until the hub acks or refuses their ids;
+/// a `kinds` lease asks for their T1 (§6.5, §7).
+#[tokio::test]
+async fn transitions_and_epochs_go_until_acked_or_refused() {
+    let (listener, link, _book) = start().await;
+    let mut hub = accept(&listener).await;
+    tell(
+        &mut hub,
+        json!({"type":"interest","owner":OWNER,"account":"*","kinds":["algo.stopped"],
+            "cadenceMs":1_000,"t1":true,"leaseMs":120_000}),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let who: Arc<dyn std::any::Any + Send + Sync> = Arc::new(());
+    let account = AccountRef {
+        digest: digest(),
+        venue: "bybit".into(),
+    };
+    let epoch = link
+        .outbox
+        .resident(OWNER, account, &who, 2, Some(3), Vec::new)
+        .unwrap();
+    link.outbox.push(transition("one"), Some(&epoch));
+    let start = next(&mut hub).await;
+    assert_eq!(start["type"], "epoch");
+    assert_eq!(
+        (start["status"].as_str(), start["revision"].as_u64()),
+        (Some("running"), Some(1))
+    );
+    let events = next(&mut hub).await;
+    assert_eq!(events["type"], "events");
+    let event = &events["events"][0];
+    assert_eq!(
+        event["stream"],
+        json!({"epoch": epoch, "ownerEpoch": 3, "seq": 1})
+    );
+    assert_eq!(
+        event["t1"],
+        Value::Null,
+        "asked for under the lease, not captured"
+    );
+    link.outbox
+        .end(&epoch, tealstreet_events::v1::EpochEnd::Stop, Vec::new(), 9);
+    let end = next(&mut hub).await;
+    assert_eq!(
+        (end["status"].as_str(), end["clean"].as_bool()),
+        (Some("ended"), Some(true))
+    );
+    drop(hub);
+
+    let mut hub = accept(&listener).await;
+    let mut resent = Vec::new();
+    for _ in 0..3 {
+        resent.push(next(&mut hub).await);
+    }
+    assert_eq!(
+        resent.iter().map(|f| f["type"].clone()).collect::<Vec<_>>(),
+        vec![json!("epoch"), json!("events"), json!("epoch")],
+        "unacked: all again, in order"
+    );
+    tell(
+        &mut hub,
+        json!({"type":"ack","ids":[start["id"], event["id"]],
+            "refused":[{"id": end["id"], "reason": "epochUnknown"}]}),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        link.outbox.flush(Duration::from_millis(10)).await,
+        "all retired"
+    );
+    drop(hub);
+    let mut hub = accept(&listener).await;
+    assert!(
+        within(Duration::from_millis(500), &mut hub).await.is_none(),
+        "retired: never sent again"
     );
 }
 
@@ -703,7 +813,7 @@ fn run_polling(
     let socket = Duplex(gate.clone(), wire.clone());
     tokio::spawn(async move {
         let mut leases = Leases::default();
-        let gaps = Mutex::new(Gaps::default());
+        let gaps = Outbox::new("exchange-01");
         Session::new(socket)
             .drive(&source, &mut leases, &gaps, tick)
             .await
@@ -932,7 +1042,7 @@ async fn through_the_real_socket_adapter_a_downgrade_read_while_blocked_wins() {
     let source = source(book);
     let link = tokio::spawn(async move {
         let mut leases = Leases::default();
-        let gaps = Mutex::new(Gaps::default());
+        let gaps = Outbox::new("exchange-01");
         Session::new(box_side)
             .drive(&source, &mut leases, &gaps, TICK)
             .await
@@ -1005,15 +1115,19 @@ async fn a_resident_from_a_retired_grant_is_not_current_under_a_new_one() {
     old_resident.attach_lease(registry.router_leases.get("u").unwrap().permit());
     assert!(old_resident.lease_current());
     assert_eq!(
-        lease_custody(&registry, "u").map(|(epoch, _)| epoch),
+        lease_custody(&registry.router_leases, "u").map(|(epoch, _)| epoch),
         Some(1)
     );
 
     tokio::time::advance(Duration::from_secs(46)).await;
-    assert_eq!(lease_custody(&registry, "u"), None, "the old grant lapsed");
+    assert_eq!(
+        lease_custody(&registry.router_leases, "u"),
+        None,
+        "the old grant lapsed"
+    );
     grant(&registry, 2);
     assert_eq!(
-        lease_custody(&registry, "u").map(|(epoch, _)| epoch),
+        lease_custody(&registry.router_leases, "u").map(|(epoch, _)| epoch),
         Some(2),
         "the owner's new grant is live"
     );
@@ -1049,7 +1163,7 @@ async fn in_shadow_mode_a_resident_from_an_older_owner_epoch_is_not_current() {
     assert!(old_resident.lease_current());
     grant(&registry, 2);
     assert_eq!(
-        lease_custody(&registry, "u").map(|(epoch, _)| epoch),
+        lease_custody(&registry.router_leases, "u").map(|(epoch, _)| epoch),
         Some(2)
     );
     assert!(old_resident.io_allowed(), "shadow mode never fences IO");
@@ -1251,7 +1365,7 @@ async fn a_never_empty_input_queue_starves_neither_polls_nor_pings() {
     let source = source(book.clone());
     let link = tokio::spawn(async move {
         let mut leases = Leases::default();
-        let gaps = Mutex::new(Gaps::default());
+        let gaps = Outbox::new("exchange-01");
         Session::new(socket)
             .drive(&source, &mut leases, &gaps, TICK)
             .await
@@ -1341,7 +1455,7 @@ async fn through_the_real_adapter_a_blocked_write_ends_at_its_deadline_despite_a
     let started = Instant::now();
     let link = tokio::spawn(async move {
         let mut leases = Leases::default();
-        let gaps = Mutex::new(Gaps::default());
+        let gaps = Outbox::new("exchange-01");
         Session::new(box_side)
             .drive(&source, &mut leases, &gaps, TICK)
             .await
@@ -1379,7 +1493,7 @@ async fn endless_input_costs_one_catch_up_limit_per_poll_not_per_account() {
     let source = counted(accounts(5), polls.clone());
     let link = tokio::spawn(async move {
         let mut leases = Leases::default();
-        let gaps = Mutex::new(Gaps::default());
+        let gaps = Outbox::new("exchange-01");
         Session::new(socket)
             .drive(&source, &mut leases, &gaps, TICK)
             .await
@@ -1458,7 +1572,7 @@ async fn input_under_the_read_budget_still_lets_frames_be_decided() {
     let source = accounts(3);
     let link = tokio::spawn(async move {
         let mut leases = Leases::default();
-        let gaps = Mutex::new(Gaps::default());
+        let gaps = Outbox::new("exchange-01");
         Session::new(socket)
             .drive(&source, &mut leases, &gaps, TICK)
             .await
@@ -1551,7 +1665,7 @@ async fn a_leased_frame_without_coverage_fails_closed_at_the_hand_over() {
     let observation = accounts(1)(OWNER.into(), None).await.remove(0);
     let mut leases = Leases::default();
     leases.apply(&lease(interest(false, 120_000)), Instant::now());
-    let gaps = Mutex::new(Gaps::default());
+    let gaps = Outbox::new("exchange-01");
     let mut session = Session::new(Duplex(gate.clone(), wire));
     let mut frame = Uncovered(StateFrame {
         owner: OWNER,
@@ -1578,7 +1692,7 @@ async fn custody_lost_between_prepare_and_still_skips_the_frame() {
     };
     let mut leases = Leases::default();
     leases.apply(&lease(interest(false, 120_000)), Instant::now());
-    let gaps = Mutex::new(Gaps::default());
+    let gaps = Outbox::new("exchange-01");
     let mut session = Session::new(Duplex(gate.clone(), wire));
     let mut frame = StateFrame {
         owner: OWNER,
@@ -1667,7 +1781,7 @@ fn run_recording(gate: &Gate, wire: &Wire, polls: &Polls) -> tokio::task::JoinHa
     let source = source(book());
     tokio::spawn(async move {
         let mut leases = Leases::default();
-        let gaps = Mutex::new(Gaps::default());
+        let gaps = Outbox::new("exchange-01");
         Session::new(socket)
             .drive(&source, &mut leases, &gaps, TICK)
             .await

@@ -244,6 +244,55 @@ fn control_an_amend_behind_an_in_flight_cancel_of_its_order_keeps_the_conflict_r
     assert_eq!(errors[0].outcome, Some(crate::Outcome::NotSent));
 }
 
+/// TEAL-1121: a client id names the same order as the venue id, so its cancel conflicts.
+#[test]
+fn a_cancel_by_client_id_conflicts_with_an_in_flight_amend_of_its_order() {
+    use crate::model::{Order, OrderSide, OrderStatus, OrderType};
+    let mut e = started();
+    e.store.upsert_order(Order {
+        id: "x".into(),
+        parent_id: None,
+        status: OrderStatus::Open,
+        symbol: "BTCUSDT".into(),
+        kind: OrderType::Limit,
+        side: OrderSide::Buy,
+        price: 1.,
+        amount: 1.,
+        filled: 0.,
+        remaining: 1.,
+        reduce_only: false,
+        close: None,
+        client_order_id: Some("mine".into()),
+        time_in_force: None,
+        last_update: 0.,
+        trigger_type: None,
+        take_profit: None,
+        stop_loss: None,
+        extra: None,
+    });
+    e.handle(
+        1.,
+        Event::Command(Command::AmendOrder {
+            command: 1,
+            id: "x".into(),
+            price: Some(2.),
+            amount: None,
+        }),
+    );
+    e.drain_actions().for_each(drop);
+    e.handle(
+        2.,
+        Event::Command(Command::CancelOrders {
+            command: 2,
+            ids: vec!["mine".into()],
+        }),
+    );
+    let actions = e.drain_actions().collect::<Vec<_>>();
+    let errors = failures(&actions, 2);
+    assert_eq!(errors.len(), 1, "{actions:?}");
+    assert_eq!(errors[0].legacy_text(), CONFLICT_MESSAGE);
+}
+
 #[test]
 fn control_placements_take_no_scope_without_guard_pending_placements() {
     let mut e = started_with(Held {

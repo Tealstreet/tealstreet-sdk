@@ -59,6 +59,15 @@ fn body(r: &HttpRequest) -> Value {
 fn statuses(rows: Value) -> String {
     json!({"status":"ok","response":{"type":"order","data":{"statuses":rows}}}).to_string()
 }
+fn action_write(actions: &[Action]) -> HttpRequest {
+    actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.ends_with("/exchange") => Some(r.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("one write: {actions:?}"))
+}
 fn exchange_writes(actions: &[Action]) -> usize {
     actions
         .iter()
@@ -1537,6 +1546,7 @@ fn terminal_parent_link_evidence_still_fences_its_live_child() {
 #[test]
 fn linkage_after_a_sent_cancel_never_vetoes_its_replacement_and_reports_unknown_protection() {
     use safe_cex_engine::request_context::{Claim, HttpAction, Prepared};
+    support::answer_final_by_hand();
     for after_bind in [false, true] {
         let (mut e, socket) = ready("disabled");
         resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
@@ -1555,6 +1565,8 @@ fn linkage_after_a_sent_cancel_never_vetoes_its_replacement_and_reports_unknown_
             200,
             r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#,
         );
+        let read = order_status_read(&prepared_now(&mut e)).expect("final fills");
+        support::answer_final(&mut e, &read, "canceled", 1., 1.);
         let replacement = if after_bind {
             let at = safe_cex_engine::test_support::dispatch_now(&e) + 1000.0;
             e.prepare_dispatch(at);
@@ -2321,6 +2333,71 @@ fn a_price_only_amend_of_an_unfilled_linked_entry_is_one_native_modify() {
         refused.message.contains("unfilled order's price"),
         "{refused:?}"
     );
+}
+
+/// The entry's TP/SL keep their own size, so a fill between the read and the modify only
+/// shrinks the entry (TEAL-1185).
+#[test]
+fn a_fill_in_the_gap_cuts_a_linked_entry_and_keeps_its_children() {
+    support::answer_final_by_hand();
+    let (mut e, _) = linked_entry();
+    amend_linked(&mut e, "9", 85.0, None);
+    let issued = fire_timers(&mut e);
+    answer_linked_sizing(&mut e, &issued, "1");
+    let mut request = action_write(&fire_timers(&mut e));
+    for (oid, open, size) in [(12, 0.6, Some("0.6")), (13, 0.6, None)] {
+        reply(
+            &mut e,
+            &request,
+            200,
+            &statuses(json!([{"resting":{"oid":oid}}])),
+        );
+        let read = order_status_read(&prepared_now(&mut e)).expect("final fills");
+        let orig = if size.is_some() { 1. } else { 0.6 };
+        support::answer_final(&mut e, &read, "canceled", orig, open);
+        let actions = fire_timers(&mut e);
+        match size {
+            Some(size) => {
+                request = action_write(&actions);
+                let modify = &body(&request)["action"]["modifies"][0];
+                assert_eq!(
+                    (&modify["oid"], &modify["order"]["s"]),
+                    (&json!(12), &json!(size))
+                );
+            }
+            None => {
+                let result = done(&actions).unwrap_or_else(|| panic!("applied: {actions:?}"));
+                assert_eq!(result["orderIds"], json!(["13"]));
+            }
+        }
+    }
+    assert!(e.store().order("10").is_some(), "the leg stays");
+}
+
+/// A listing that shows an entry already partly filled refuses, whatever its status says.
+#[test]
+fn a_partly_filled_linked_entry_is_refused_by_the_listing() {
+    support::answer_listing_by_hand();
+    let (mut e, _) = linked_entry();
+    amend_linked(&mut e, "9", 85.0, None);
+    let issued = fire_timers(&mut e);
+    answer_linked_sizing(&mut e, &issued, "1");
+    let listing = fire_timers(&mut e)
+        .into_iter()
+        .find_map(|a| match a {
+            Action::Http(r) if kind(&r) == "frontendOpenOrders" => Some(r),
+            _ => None,
+        })
+        .expect("listing");
+    reply(
+        &mut e,
+        &listing,
+        200,
+        r#"[{"coin":"BTC","oid":9,"origSz":"1","sz":"0.6"}]"#,
+    );
+    let actions = fire_timers(&mut e);
+    assert_eq!(exchange_writes(&actions), 0);
+    assert_linked_warning(&failed(&actions).expect("refused"));
 }
 
 #[test]

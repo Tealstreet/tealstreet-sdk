@@ -30,6 +30,7 @@ impl Venue for RetirementProbe {
                 context: None,
                 ready: false,
                 wait: None,
+                settled: false,
             }),
             command,
             steps: VecDeque::new(),
@@ -54,7 +55,9 @@ impl Venue for RetirementProbe {
             protection: None,
             linked_entry: false,
             entry_link: None,
+            fills: None,
             batch: None,
+            result: None,
         };
         if self.0.trading.active.is_none() {
             self.0.trading.active = Some(job);

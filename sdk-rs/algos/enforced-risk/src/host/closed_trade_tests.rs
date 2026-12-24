@@ -623,6 +623,41 @@ fn a_resident_keeps_the_nearer_stop_when_the_trade_may_be_the_next_one() {
     }
 }
 
+// The same for a cancel the venue refused before: it goes again only while the replacement is as near as the stop held.
+#[test]
+fn a_refused_cancel_is_not_sent_again_for_a_farther_stop_when_the_trade_may_be_the_next_one() {
+    for next in [false, true] {
+        let sized = |id: &str, price: f64| {
+            Rc::new(Order {
+                amount: 0.1,
+                remaining: 0.1,
+                close: None,
+                ..Order::clone(&stop(id, price))
+            })
+        };
+        let mut trade = Trade::open(percent(1.0));
+        trade.scene.exchange = "bitrue".into();
+        trade.scene.cancels_refused = true;
+        trade.frame(vec![long(0.1)], vec![sized("old", 58_500.0)]);
+        let sent = trade.scene.placed.clone();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        near(sent[0], 59_000.0);
+        let rows = vec![sized("old", 58_500.0), sized("new", sent[0])];
+        trade.frame(vec![long(0.1)], rows.clone());
+        assert_eq!(trade.scene.cancels, 1);
+        if next {
+            let maintainer = std::mem::take(&mut trade.scene.maintainer);
+            trade.restart(true, rows);
+            trade.scene.maintainer = maintainer;
+            trade.tick(STEP);
+        }
+        // half the position is planned at 58,000, and the replacement was moved to 58,200
+        let rows = vec![sized("old", 58_500.0), sized("new", 58_200.0)];
+        trade.frame(vec![long(0.05)], rows);
+        assert_eq!(trade.scene.cancels, 1 + usize::from(!next), "next: {next}");
+    }
+}
+
 // An unread list and an engine built again leave the doubt where it was.
 #[test]
 fn the_hold_survives_an_engine_built_again() {

@@ -35,6 +35,15 @@ Usage is in [`README.md`](README.md).
   the socket instead: that parks the account, and its algos, for 60 seconds. `owedRemovals.ts` keeps
   this for every host; pass its `has` to the responder as `removalOwed`, and drop frames for an owed
   name that carry no `instanceId`.
+- **An account removed while an algo runs keeps its signer for up to 10 s** (`signingStops.ts`,
+  TEAL-1102). The removal says `signStop`, and the page signs only requests the server marks
+  `stopCancel`, looked up by `instanceId`, so the same account added again is never affected. The
+  server's `account:stopped`, a lost connection or the time limit wipes it. A removal repeated on
+  a later socket never says `signStop`, so an account removed while disconnected is wiped at once,
+  reported `unknown`, and nobody signs its algos' cancels. A start counts as running until an
+  account frame arrives 10 s or more after it (`createSentAlgoStarts`): before that the server may
+  not have listed it. Never stop the algos from the page instead: another tab or
+  device may hold the account, and only the server knows.
 - On a resumed socket the `resume` proof is the first frame. A `4100` close released the session,
   so the next connection starts a new one.
 - A Hyperliquid account needs `applicationId`, the wallet holding the funds. With only the API wallet

@@ -59,12 +59,19 @@ sell $100 stop +1%
 Short entry with stop 1% above the fill. The stop side flips automatically.
 
 ```text
-buy $100; stop at 49500 trigger 49550
+buy $100; wait position; stop at 49500 trigger 49550
 ```
 
+`wait position` holds the line until the entry shows up as a position. Without it
+`stop` can run first and fail with "No position found", leaving you with no stop.
+
 Limit stop, placed as its own `stop` command because `buy` has no `trigger`
-option. It activates when mark crosses 49550 and then rests as a limit at 49500.
-Exchanges other than OKX, Phemex and Bitget refuse it. See [`stop`](../reference/commands.md#stop) for the trigger grammar.
+option. It activates when mark crosses 49550 and then rests as a limit at 49500. See
+[`stop`](../reference/commands.md#stop) for the trigger grammar.
+
+Only OKX, Phemex and Bitget take a limit stop. Every other exchange refuses it. The entry
+has already filled by then, so the position is left **without a stop**. There, use a
+market stop: `buy $100; wait position; stop 49500`.
 
 ## Gotchas
 
