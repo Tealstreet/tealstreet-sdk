@@ -20,12 +20,29 @@ Master `dd09eaa6e2` is 770 B over on Phemex and 754 B over on WEEX in
 | #4574 (late chase landings before a nuke) | +1367 | +1532 |
 
 The later merges (#4558, #4559, #4561, #4547) changed neither size. Each cap is rule 17 on master's size:
-plus the 10240 B reserve, rounded up to a KiB. Every other family passed, and its cap is unchanged.
+plus the 10240 B reserve, rounded up to a KiB. Every other family passed.
 
 | module | `15788b04f9` B | master B | cap before | cap after |
 | --- | ---: | ---: | ---: | ---: |
 | phemex | 2432436 | [2438914](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136200347) | 2438144 | 2449408 |
 | weex | 2303205 | [2309874](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136200289) | 2309120 | 2320384 |
+
+The same run left ten more families under 2 KiB below their caps, so the next shared change would turn
+master red again. They are raised by the same rule. The remaining family caps and the combined cap are
+unchanged.
+
+| module | master B | room before | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| kraken | [2567112](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136200130) | 56 | 2567168 | 2577408 |
+| blofin | [2437483](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136199948) | 661 | 2438144 | 2448384 |
+| woo | [3160005](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136200269) | 1083 | 3161088 | 3170304 |
+| backpack | [2438918](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136199999) | 1274 | 2440192 | 2449408 |
+| kucoinspot | [2890395](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136200160) | 1381 | 2891776 | 2900992 |
+| asterdex | [2613724](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136199985) | 1572 | 2615296 | 2624512 |
+| apexomni | [2408907](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136200150) | 1589 | 2410496 | 2419712 |
+| bitrue | [2210011](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136200003) | 1829 | 2211840 | 2221056 |
+| orderly | [2045031](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136200315) | 1945 | 2046976 | 2056192 |
+| cryptocom | [2110529](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51492767851/job/159136199987) | 1983 | 2112512 | 2121728 |
 
 ## 2026-12-24 — #4568 raises five family ceilings
 
