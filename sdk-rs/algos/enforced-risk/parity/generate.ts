@@ -215,7 +215,7 @@ const genOrders = (rng: Rng, scene: Scene, side: PositionSide, anchor: number): 
   return out;
 };
 
-const genEntry = (rng: Rng, scene: Scene): EnforcedRiskWorkingEntry => {
+export const genEntry = (rng: Rng, scene: Scene): EnforcedRiskWorkingEntry => {
   const side = rng.chance(0.5) ? OrderSide.Buy : OrderSide.Sell;
   const positionSide = side === OrderSide.Buy ? PositionSide.Long : PositionSide.Short;
   const price = priceAt(scene, scene.center, rng.range(-1, 5), lossSign(positionSide));

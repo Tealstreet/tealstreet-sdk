@@ -766,6 +766,33 @@ fn a_nukes_audit_text_is_scrubbed_on_every_path() {
 }
 
 #[tokio::test]
+async fn a_released_slices_order_that_landed_before_the_nuke_is_cancelled_by_it() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            // The TWAP halts about 1.1 s in; the second slice's order lands about 0.8 s later,
+            // and the nuke comes after that chase has finished.
+            let run = |mode| {
+                let script = Script {
+                    place_ms: HashMap::from([("order-0.05-2".to_owned(), 900.)]),
+                    market_ms: 600.,
+                    ..Script::default()
+                };
+                nuke_after(3_000, true, mode, script, vec![chasing_twap()])
+            };
+            let (all, algos) = tokio::join!(run("all"), run("algos"));
+            for (name, ended) in [("all", all), ("algos only", algos)] {
+                assert!(
+                    ended.told.contains("order-0.05-2 may still be open"),
+                    "{name}"
+                );
+                assert_eq!(ended.sends("cancel order-0.05-2"), 1, "{name}");
+                assert!(!ended.message().contains("may still be open"), "{name}");
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn an_unconfirmed_stop_through_the_browser_call_is_audited_as_unconfirmed() {
     tokio::task::LocalSet::new()
         .run_until(async {
