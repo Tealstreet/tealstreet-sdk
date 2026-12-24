@@ -2354,7 +2354,7 @@ impl BitunixFutures {
         &mut self,
         cx: &mut Cx<'_, Pending>,
         request: Request,
-        error: VenueError,
+        mut error: VenueError,
     ) {
         self.cancel_failure(&request, &error);
         // Never released: a settings scope ends with the job.
