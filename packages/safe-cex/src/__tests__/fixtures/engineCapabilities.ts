@@ -28,6 +28,7 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
   const noHistory = is('hyperliquidspot', 'krakenspot', 'binancespot', 'binanceinverse');
   const noOrdersOrIncome = noHistory || is('apexomni', 'bitrue', 'kucoinspot');
   const record: EngineCapabilities = {
+    refusesRestingEntryLegs: is('paradex'),
     reduceOnlyMarket: is(
       'bingx',
       'weex',

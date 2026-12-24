@@ -78,6 +78,11 @@ export interface EngineCapabilities {
   /** Conservative default for reduce-only MARKET support; individual Market records take precedence. */
   reduceOnlyMarket: boolean;
   /**
+   * The engine refuses, unsent, a limit order that may rest with a stop-loss or take-profit attached:
+   * the venue cannot tie one to the entry (TEAL-1181). Market, IOC and FOK entries still carry legs.
+   */
+  refusesRestingEntryLegs: boolean;
+  /**
    * The `ensureReferrer` op (Hyperliquid perps): sets Tealstreet's referral code on an account
    * with none. Only the engine that reads and signs for the account asks, again while it answers `pending`.
    */

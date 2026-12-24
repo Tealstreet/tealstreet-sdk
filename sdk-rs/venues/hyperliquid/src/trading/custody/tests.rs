@@ -30,6 +30,7 @@ impl Venue for RetirementProbe {
                 context: None,
                 ready: false,
                 wait: None,
+                settled: false,
             }),
             command,
             steps: VecDeque::new(),
@@ -54,6 +55,7 @@ impl Venue for RetirementProbe {
             protection: None,
             linked_entry: false,
             entry_link: None,
+            fills: None,
             batch: None,
             result: None,
         };

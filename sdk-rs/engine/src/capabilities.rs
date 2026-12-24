@@ -82,6 +82,10 @@ pub struct Capabilities {
     pub enforces_reduce_only: bool,
     /// Conservative default for reduce-only MARKET support; individual Market records take precedence.
     pub reduce_only_market: bool,
+    /// A stop-loss or take-profit cannot ride a limit order that may rest: the venue ties none to
+    /// the entry and refuses it while flat. The engine refuses such an order whole, unsent
+    /// (TEAL-1181); market, IOC and FOK entries still carry legs. Unknown venues read `false`.
+    pub refuses_resting_entry_legs: bool,
     /// The `EnsureReferrer` venue action (Hyperliquid). Not in frames: only the
     /// engine that reads and signs for the account sends it, never a mirror.
     pub referrer: bool,
@@ -343,6 +347,7 @@ impl Capabilities {
         order_read_covers: false,
         enforces_reduce_only: false,
         reduce_only_market: false,
+        refuses_resting_entry_legs: false,
         referrer: false,
     };
 
@@ -379,7 +384,8 @@ impl Capabilities {
                 .is_some_and(|market| market.is_spot != Some(true))
     }
 
-    /// Flags, enums, options, then extra flags (bit 0: reduce-only MARKET).
+    /// Flags, enums, options, then extra flags (bit 0: reduce-only MARKET,
+    /// bit 1: refuses legs on a resting entry).
     /// The fourth word was zero padding, so old frames default to false and
     /// old readers ignore it. Option layout is documented in wire.mjs.
     pub fn write(&self, w: &mut FrameWriter<'_>) {
@@ -430,7 +436,9 @@ impl Capabilities {
             | (self.fill_history_time as u32) << 28;
         let options = self.options.as_ref().map_or(0, OptionCapabilities::word);
         w.begin(section::CAPABILITIES);
-        w.u32s([flags, enums, options, u32::from(self.reduce_only_market)]);
+        let extra =
+            u32::from(self.reduce_only_market) | u32::from(self.refuses_resting_entry_legs) << 1;
+        w.u32s([flags, enums, options, extra]);
         w.end();
     }
 }
@@ -712,6 +720,24 @@ mod tests {
                 enabled
             );
         }
+    }
+
+    #[test]
+    fn refuses_resting_entry_legs_defaults_false_and_takes_extension_bit_one() {
+        assert!(!Capabilities::default().refuses_resting_entry_legs);
+        let record = Capabilities {
+            refuses_resting_entry_legs: true,
+            ..Capabilities::BASE
+        };
+        let mut writer = FrameWriter::new(vec![], 0.0);
+        record.write(&mut writer);
+        let frame = writer.finish();
+        let (_, bytes) = sections(&frame).next().unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 2);
+        assert_eq!(
+            serde_json::to_value(record).unwrap()["refusesRestingEntryLegs"],
+            true
+        );
     }
 
     #[test]

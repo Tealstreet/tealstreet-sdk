@@ -1181,6 +1181,7 @@ test('capabilities decode the words engine/src/capabilities.rs pins', () => {
     orderReadCovers: false,
     enforcesReduceOnly: false,
     reduceOnlyMarket: false,
+    refusesRestingEntryLegs: false,
     referrer: false,
     account: 'afterLoad',
     cancelAll: 'eachPlacedSymbol',
@@ -1669,19 +1670,20 @@ test('position greeks read trailing rho and convention, and an older section rea
   assert.equal(older.units(0), 'units');
 });
 
-test('reduce-only MARKET capability uses the fourth word and defaults false on older frames', () => {
+test('the fourth-word capabilities default false on older frames', () => {
   for (const length of [8, 12, 16]) {
-    for (const enabled of [false, true]) {
+    for (const extra of [0, 1, 2, 3]) {
       const frame = numericFrame([
         {
           kind: SECTION.CAPABILITIES,
           length,
           write: (view, at) => {
-            if (length >= 16) view.setUint32(at + 12, enabled ? 1 : 0, true);
+            if (length >= 16) view.setUint32(at + 12, extra, true);
           },
         },
       ]);
-      assert.equal(frame.capabilities().reduceOnlyMarket, length >= 16 && enabled);
+      assert.equal(frame.capabilities().reduceOnlyMarket, length >= 16 && (extra & 1) !== 0);
+      assert.equal(frame.capabilities().refusesRestingEntryLegs, length >= 16 && (extra & 2) !== 0);
     }
   }
 });

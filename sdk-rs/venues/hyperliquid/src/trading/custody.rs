@@ -52,8 +52,13 @@ pub(super) struct Custody {
     context: Option<Context>,
     ready: bool,
     wait: Option<ConditionWait>,
+    /// The last write is settled with nothing after it yet: the plan may end or continue.
+    settled: bool,
 }
 impl Custody {
+    pub(super) fn settled(&self) -> bool {
+        self.settled
+    }
     pub(super) fn owner(&self) -> safe_cex_engine::request_context::Owner {
         self.preflight.owner()
     }
@@ -150,6 +155,7 @@ impl Hyperliquid {
             context: None,
             ready,
             wait: None,
+            settled: false,
         });
         self.trading.queue.push_back(job);
         self.pump_trades(cx);
@@ -186,6 +192,13 @@ impl Hyperliquid {
             .as_ref()
             .is_none_or(|plan| plan.owner() != owner.owner())
         {
+            return;
+        }
+        if custody.settled {
+            match self.trading.active.as_mut().and_then(Job::take_unplaced) {
+                Some(error) => self.finish_trade(cx, Err(error)),
+                None => self.pump_trades(cx),
+            }
             return;
         }
         match cx.plan_slots(owner).and_then(|slots| {
@@ -265,6 +278,31 @@ impl Hyperliquid {
             custody.context = None;
             custody.slot = None;
         }
+        Ok(())
+    }
+    /// Settle the accepted write and park, before knowing whether another one follows.
+    pub(super) fn settle_trade_write(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        context: &Context,
+    ) -> Result<(), VenueError> {
+        let custody = self
+            .trading
+            .active
+            .as_mut()
+            .and_then(|job| job.custody.as_mut())
+            .ok_or_else(|| safe_cex_engine::request_context::Error::State.venue_error())?;
+        let (Some(plan), Some(slot)) = (&custody.plan, &custody.slot) else {
+            return Err(safe_cex_engine::request_context::Error::State.venue_error());
+        };
+        // The amend's own bound ends first; the engine's only backs it up.
+        let bound = AMEND_READ_MS as u32 + 1_000;
+        let wait = cx
+            .serial_plan_settle_wait(plan, slot, context, bound)
+            .map_err(|e| e.venue_error())?;
+        custody.wait = Some(wait);
+        custody.slot = None;
+        custody.settled = true;
         Ok(())
     }
     pub(super) fn release_trade_builder(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -466,6 +504,18 @@ impl Hyperliquid {
                     .map_err(|e| e.venue_error())?;
                 custody.plan = Some(plan);
                 custody.slot = Some(slot);
+            }
+            Some(plan) if custody.settled => {
+                let context = custody
+                    .context
+                    .as_ref()
+                    .ok_or_else(|| safe_cex_engine::request_context::Error::State.venue_error())?;
+                custody.slot = Some(
+                    cx.continue_settled_serial_plan(plan, context, call())
+                        .map_err(|e| e.venue_error())?,
+                );
+                custody.context = None;
+                custody.settled = false;
             }
             Some(plan) => {
                 if let Some(context) = custody.context.take() {
