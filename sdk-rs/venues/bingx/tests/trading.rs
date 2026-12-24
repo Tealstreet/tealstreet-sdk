@@ -2669,6 +2669,35 @@ fn a_failed_bracket_replacement_says_the_original_was_cancelled() {
     assert!(!h.done[0].as_ref().unwrap_err().contains("original bracket"));
 }
 
+/// A stop above today's market maximum is replaced in parts. One part put back would
+/// protect less than the original while claiming it unchanged, so none is.
+#[test]
+fn a_refused_split_replacement_reports_unprotected_instead_of_a_partial_put_back() {
+    let mut stop = order();
+    stop.kind = OrderType::StopLoss;
+    stop.side = OrderSide::Sell;
+    stop.price = 90.0;
+    stop.reduce_only = true;
+    stop.client_order_id = None;
+    stop.trigger_type = Some(StopTriggerType::MarkPrice);
+    let mut native = market();
+    native.limits.amount.max = stop.amount / 2.0;
+    let mut h = Harness::new(Some((stop, "TRIGGER_MARKET")));
+    h.engine.store_mut().set_markets(vec![native]);
+    h.engine.store_mut().set_positions(vec![position()]);
+    h.command(Command::AmendOrder {
+        command: 1,
+        id: order().id,
+        price: Some(91.0),
+        amount: None,
+    });
+    cancel_stop(&mut h);
+    h.reply(r#"{"code":101204,"msg":"insufficient margin"}"#);
+    assert!(h.requests.is_empty(), "{}", h.body());
+    let error = h.done[0].as_ref().unwrap_err();
+    assert!(error.contains("position is unprotected"), "{error}");
+}
+
 #[test]
 fn write_failures_are_classified_without_changing_their_text() {
     use safe_cex_engine::{ErrorKind, Outcome};

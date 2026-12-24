@@ -2655,14 +2655,19 @@ impl Trading {
                 }
                 replacement[0].params = params.num("stopPrice", next);
             }
-            let restore = replacement.first().map(|step| Step {
-                receipts: step.receipts.clone(),
-                method: step.method,
-                path: step.path,
-                params: step.params.clone().num("stopPrice", o.price),
-                call: Call::Place,
-                role: step.role,
-            });
+            // Only a one-order replacement can be put back whole; one part of a split
+            // would protect less than the original.
+            let restore = match replacement.as_slice() {
+                [step] => Some(Step {
+                    receipts: step.receipts.clone(),
+                    method: step.method,
+                    path: step.path,
+                    params: step.params.clone().num("stopPrice", o.price),
+                    call: Call::Place,
+                    role: step.role,
+                }),
+                _ => None,
+            };
             let mut job = self.cancel(cx, &[id.into()])?;
             job.amend_source = Some(id.into());
             job.guard = Some(guard);
