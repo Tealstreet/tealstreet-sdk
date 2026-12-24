@@ -2092,6 +2092,58 @@ fn arriving_by_id_never_owns_a_stop_at_the_sent_price() {
     assert!(amended.is_empty(), "{amended:?}");
 }
 
+/// Hyperliquid answers a whole stop with its client id and lists it under another (TEAL-1124).
+/// Seconds until the hosted maintainer next writes, once that stop is listed.
+fn seconds_to_next_write(answered: &'static str, after: impl Fn(&mut World)) -> Option<u32> {
+    let mut world = World::new();
+    world.exchange = "hyperliquid".into();
+    world.maintainer = MaintainerState::arriving_by_id();
+    world.state.mark_auto_stop_ownership_fresh();
+    world.set_orders(Vec::new());
+    world.venue = Box::new(move |action, _| SendResult::Done {
+        ids: match action {
+            Action::PlaceStop { .. } => vec![answered.into()],
+            _ => Vec::new(),
+        },
+    });
+    world.pass();
+    assert_eq!(writes(&world), ["place"]);
+    world.set_orders(vec![listed("50", LISTED_CLIENT_ID)]);
+    world.pass();
+    world.clear();
+    after(&mut world);
+    (0..=12).find(|_| {
+        world.pass();
+        world.advance(1_000.0);
+        !world.sent.is_empty()
+    })
+}
+const LISTED_CLIENT_ID: &str = "0x74736173aaaaaaaaaaaaaaaaaaaaaaaa";
+fn listed(id: &str, client_order_id: &str) -> Order {
+    Order {
+        client_order_id: Some(client_order_id.into()),
+        ..full(id, 58_000.0)
+    }
+}
+
+#[test]
+fn a_stop_answered_with_its_client_id_is_recognised_once_listed() {
+    let second = "0x74736173bbbbbbbbbbbbbbbbbbbbbbbb";
+    let waits = |answered| {
+        [
+            // the trader cancelled it, so the side needs a new one
+            seconds_to_next_write(answered, |world| world.set_orders(Vec::new())),
+            // a second own stop beside it is an extra to cancel
+            seconds_to_next_write(answered, |world| {
+                world.set_orders(vec![listed("50", LISTED_CLIENT_ID), listed("51", second)]);
+            }),
+            seconds_to_next_write(answered, |world| world.pricing.price.set(58_500.0)),
+        ]
+    };
+    assert_eq!(waits(LISTED_CLIENT_ID), waits("50"));
+    assert_eq!(waits("50"), [Some(0), Some(3), Some(0)]);
+}
+
 fn writes(world: &World) -> Vec<&'static str> {
     world
         .sent
