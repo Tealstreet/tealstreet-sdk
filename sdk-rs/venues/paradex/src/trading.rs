@@ -345,7 +345,7 @@ pub struct Trading {
 /// above the position), so only a re-read of the order settles one.
 struct TriggerProof {
     /// The acknowledged edit, completed once the re-read settles it.
-    request: Request,
+    amend: Request,
     expires: TimerId,
     retry: Option<TimerId>,
     polls: u8,
@@ -1117,7 +1117,10 @@ impl Trading {
                 }
                 self.amend_locks.insert(id.clone());
             }
-            if !matches!(operation.kind, Kind::CancelProof { .. }) {
+            if !matches!(
+                operation.kind,
+                Kind::CancelProof { .. } | Kind::TriggerProof
+            ) {
                 account.bump_orders(cx);
                 account.bump_positions();
             }
@@ -1340,24 +1343,23 @@ impl Trading {
         let Some(proof) = self.trigger_proofs.get_mut(&job) else {
             return;
         };
-        let Some(id) = proof.request.amend_id() else {
+        let Some(id) = proof.amend.amend_id() else {
             return;
         };
         let path = format!("/orders/{}", encode(id));
         proof.polls += 1;
-        account.request(
-            cx,
-            Method::Get,
+        let Some(state) = self.jobs.get_mut(&job) else {
+            return;
+        };
+        state.operations.push_front(Operation {
+            receipts: Vec::new(),
+            hash: None,
+            method: Method::Get,
             path,
-            None,
-            None,
-            Pending::Trade(Request {
-                progress: None,
-                hash: None,
-                job,
-                kind: Kind::TriggerProof,
-            }),
-        );
+            body: None,
+            kind: Kind::TriggerProof,
+        });
+        self.advance(cx, account, job);
     }
     /// `row` is what the re-read showed, `None` when it could not be read.
     fn trigger_read(
@@ -1370,7 +1372,7 @@ impl Trading {
         let Some(proof) = self.trigger_proofs.get_mut(&job) else {
             return;
         };
-        let Some(id) = proof.request.amend_id() else {
+        let Some(id) = proof.amend.amend_id() else {
             return;
         };
         let evidence = row.filter(|row| row.id == id).and_then(|row| {
@@ -1415,7 +1417,7 @@ impl Trading {
         let rejected = result
             .as_ref()
             .is_err_and(|error| error.outcome == Some(Outcome::Rejected));
-        self.complete(cx, account, proof.request, result, rejected);
+        self.complete(cx, account, proof.amend, result, rejected);
         // Last: a refused target must stop fencing before the old row is evidence again.
         if let Some(row) = row {
             account.apply_order(cx, row);
@@ -1594,7 +1596,7 @@ impl Trading {
                 self.trigger_proofs.insert(
                     job,
                     TriggerProof {
-                        request,
+                        amend: request,
                         expires,
                         retry: None,
                         polls: 0,
