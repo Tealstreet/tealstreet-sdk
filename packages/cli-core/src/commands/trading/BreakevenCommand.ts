@@ -139,6 +139,7 @@ export class BreakevenCommand extends TradingBaseCommand {
         triggerPrice: price,
         amount: wholeStopAmount(exchange, position),
       },
+      this.cutNotice(ctx),
       existingStops,
     );
     // A failed cancel may already have removed some stops, so the replacement is still sent.

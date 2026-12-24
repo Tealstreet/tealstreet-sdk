@@ -1,11 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import { executeCommand } from './CommandExecutor';
 import { MemoryPreprocessStore } from '../preprocess';
+import { fillCloses } from '../order/fillingExchange.fixtures';
 import type { CLIPlatformAdapter, ExchangeLike } from '../types';
 
 function exchange() {
   const called = (value: unknown) => vi.fn().mockResolvedValue(value);
-  return {
+  const mock = {
     name: 'binance',
     store: {
       markets: [
@@ -79,7 +80,6 @@ function exchange() {
       ],
     },
     emitter: { on: vi.fn(), off: vi.fn(), emit: vi.fn() },
-    placeOrder: called(['id']),
     placeOrders: called(['a', 'b']),
     updateOrder: called(undefined),
     cancelOrders: called(undefined),
@@ -88,6 +88,7 @@ function exchange() {
     setLeverage: called(undefined),
     changeMarginType: called(undefined),
   };
+  return fillCloses(mock, ['id']);
 }
 const WRITES = [
   'placeOrder',

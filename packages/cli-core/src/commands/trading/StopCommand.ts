@@ -197,7 +197,7 @@ export class StopCommand extends TradingBaseCommand {
           triggerPrice,
           amount,
         };
-        const prepared = prepareCliOrder(exchange, stopOrder);
+        const prepared = prepareCliOrder(exchange, stopOrder, this.cutNotice(ctx));
         await exchange.placeOrder(prepared);
         if (!hasExplicitSize) note = sizedStopNote(prepared.amount);
       }

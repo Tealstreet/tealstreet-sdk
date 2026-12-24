@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   type ExchangeName,
@@ -11,7 +11,7 @@ import {
   PositionMode,
   PositionSide,
 } from '@tealstreet/safe-cex/src/types';
-import { ReduceOrderLockedError } from './downSizeReduceOrder';
+import { cutText, ReduceOrderLockedError, type ReduceOrderLock } from './downSizeReduceOrder';
 import { clampReduceOnlyOrder } from './prepareOrder';
 
 const market = {
@@ -57,6 +57,7 @@ const clamp = (exchangeName: ExchangeName, held = restingOrders, bitgetAccountMo
     restingOrders: held,
     ticker: { mark: 50000, last: 50000 } as never,
     bitgetAccountMode,
+    onCut: vi.fn(),
   } as never);
 
 describe('the scripts/OEMS reduce-only clamp on a venue whose close orders lock position size', () => {
@@ -98,6 +99,7 @@ describe.each([PositionMode.Hedged, PositionMode.OneWay])('Bitget stops beside a
       positions: held,
       restingOrders,
       ticker: { mark: 50000, last: 50000 } as never,
+      onCut: vi.fn(),
       ...mode,
     }).amount;
 
@@ -117,17 +119,17 @@ describe.each([PositionMode.Hedged, PositionMode.OneWay])('Bitget stops beside a
     });
   });
 
-  it('still counts resting reduce-only limits on a unified account, and names only them', () => {
+  it('still counts resting reduce-only limits for a limit close on a unified account, and names only them', () => {
     const uta = { bitgetAccountMode: 'uta' };
-    expect(send('bitget', OrderType.Market, [...stops, limit(0.2)], uta)).toBeCloseTo(0.2872, 9);
-    expect(() => send('bitget', OrderType.Market, [...stops, limit(size)], uta)).toThrow(
+    expect(send('bitget', OrderType.Limit, [...stops, limit(0.2)], uta)).toBeCloseTo(0.2872, 9);
+    expect(() => send('bitget', OrderType.Limit, [...stops, limit(size)], uta)).toThrow(
       '0.4872 of your BTCUSDT position is reserved by 1 open close order; cancel them first',
     );
   });
 
   // Not proven free: the venue refused a trailing stop on the unified test key.
   it.each([OrderType.TrailingStopLoss, OrderType.Conditional])('still counts a %s on a unified account', (type) => {
-    expect(send('bitget', OrderType.Market, [plan('x', type, 0.2)], { bitgetAccountMode: 'uta' })).toBeCloseTo(
+    expect(send('bitget', OrderType.Limit, [plan('x', type, 0.2)], { bitgetAccountMode: 'uta' })).toBeCloseTo(
       0.2872,
       9,
     );
@@ -135,5 +137,83 @@ describe.each([PositionMode.Hedged, PositionMode.OneWay])('Bitget stops beside a
 
   it('never counted stops on bitgetinverse', () => {
     expect(send('bitgetinverse', OrderType.Market, stops, {})).toBeCloseTo(size, 9);
+  });
+});
+
+// TEAL-1174: Bitget and Bitunix fill a full-size market close and cancel the resting reduce-only limits themselves,
+// but the app sent only the part it thought free and called the position closed.
+describe('a full market close beside resting reduce-only orders', () => {
+  const size = 0.4872;
+  const limit = (amount: number, price = 60000) => ({ ...plan('limit', OrderType.Limit, amount), price }) as Order;
+  const send = (
+    exchangeName: string,
+    restingOrders: Order[],
+    {
+      amount = size,
+      mode,
+      positionMode = PositionMode.Hedged,
+    }: { amount?: number; mode?: 'classic' | 'uta'; positionMode?: PositionMode } = {},
+  ) => {
+    const cuts: ReduceOrderLock[] = [];
+    const sent = clampReduceOnlyOrder(
+      { ...close, amount },
+      {
+        market,
+        exchangeName: exchangeName as ExchangeName,
+        positions: [{ ...positions[0], positionMode }],
+        restingOrders,
+        ticker: { mark: 50000, last: 50000 } as never,
+        bitgetAccountMode: mode,
+        onCut: (cut) => cuts.push(cut),
+      },
+    ).amount;
+    return { sent, cuts };
+  };
+
+  it.each([
+    ['bitget', 'uta'],
+    ['bitgetusdc', 'uta'],
+    ['bitunix', undefined],
+  ] as const)('sends the whole %s position in hedge mode, whatever rests', (name, mode) => {
+    for (const held of [
+      [limit(size / 2)],
+      [limit(size)],
+      [limit(size / 2, 49000)],
+      [plan('x', OrderType.TrailingStopLoss, 0.2), limit(0.1)],
+    ]) {
+      expect(send(name, held, { mode })).toEqual({ sent: size, cuts: [] });
+    }
+  });
+
+  it('never sends more than the position', () => {
+    expect(send('bitget', [limit(0.2)], { mode: 'uta', amount: 2 }).sent).toBeCloseTo(size, 9);
+  });
+
+  it.each([
+    ['a partial close', { mode: 'uta', amount: 0.4 }, 0.2872],
+    ['a Classic account', { mode: 'classic' }, 0.2872],
+    ['an unknown account mode', {}, 0.2872],
+    ['one-way mode, which is unmeasured', { mode: 'uta', positionMode: PositionMode.OneWay }, 0.2872],
+  ] as const)('leaves room for the limit, and says so, on %s', (_name, options, expected) => {
+    const { sent, cuts } = send('bitget', [limit(0.2)], options);
+    expect(sent).toBeCloseTo(expected, 9);
+    expect(cuts).toHaveLength(1);
+    expect(cutText(cuts[0], 0.0001)).toBe(
+      `Reduced from ${'amount' in options ? options.amount : size} to 0.2872: ` +
+        '0.2 of your BTCUSDT position is reserved by 1 open close order',
+    );
+  });
+
+  it.each(['weex', 'bitrue', 'woo', 'hyperliquid', 'grvt', 'coinbase'])(
+    'says when an order that fills first cuts a %s close',
+    (name) => {
+      const { sent, cuts } = send(name, [limit(0.2, 49000)]);
+      expect(sent).toBeCloseTo(0.2872, 9);
+      expect(cuts).toEqual([expect.objectContaining({ locked: 0.2, orders: 1 })]);
+    },
+  );
+
+  it('reports no cut when only the position limits the order', () => {
+    expect(send('hyperliquid', [limit(0.2)], { amount: 2 }).cuts).toEqual([]);
   });
 });

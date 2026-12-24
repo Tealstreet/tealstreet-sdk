@@ -200,6 +200,7 @@ export class ScaleCommand extends TradingBaseCommand {
         ...(!allowTaker ? { timeInForce: OrderTimeInForce.PostOnly } : {}),
         reduceOnly: order.reduceOnly,
       })),
+      this.cutNotice(ctx),
     );
 
     // Check each prepared rung at its own rounded price before the batch write.

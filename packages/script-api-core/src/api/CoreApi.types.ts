@@ -254,9 +254,20 @@ export interface OpeningOrderSizing {
   readonly reason: string;
 }
 
+/** Resting orders cut a reduce-only order, so it went out smaller than asked. Sizes are NATIVE. */
+export interface ReducedOrderCut {
+  readonly symbol: string;
+  readonly requestedSize: number;
+  readonly sentSize: number;
+  /** "Reduced from 1 to 0.5: 0.5 of your BTCUSDT position is reserved by 1 open close order" */
+  readonly reason: string;
+}
+
 export interface PlaceOrderResult {
   readonly orderIds: readonly string[];
   readonly sizing?: OpeningOrderSizing;
+  /** Present only when a reduce-only order was sent smaller than asked. */
+  readonly cut?: ReducedOrderCut;
   /** Present under an acknowledged host policy; a flip reports its close and opening separately. */
   readonly parts?: readonly OrderPartResult[];
 }
@@ -282,6 +293,8 @@ export interface PlaceOrdersResult {
   readonly orderIds: readonly string[];
   /** One per sized-down group: a same-symbol, same-side ladder is sized as one. */
   readonly sizing?: readonly OpeningOrderSizing[];
+  /** One per reduce-only order sent smaller than asked. */
+  readonly cuts?: readonly ReducedOrderCut[];
   /** Present under an acknowledged host policy. Includes every input in its original order. */
   readonly results?: readonly BatchOrderResult[];
 }

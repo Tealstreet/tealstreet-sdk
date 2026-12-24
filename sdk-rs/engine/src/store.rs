@@ -158,6 +158,7 @@ pub struct Store {
     #[cfg(feature = "metadata-freshness")]
     metadata: Option<Box<crate::metadata::State>>,
     hedged: bool,
+    unified_account: bool,
     loaded: Loaded,
     latency: Option<f64>,
     changes: Changes,
@@ -1903,6 +1904,15 @@ impl Store {
             self.hedged = hedged;
             self.changes.status = true;
         }
+    }
+
+    /// The venue knows this is a unified account (Bitget UTA); false while unknown.
+    pub fn unified_account(&self) -> bool {
+        self.unified_account
+    }
+
+    pub fn set_unified_account(&mut self, unified: bool) {
+        self.unified_account = unified;
     }
 
     /// Change market rows in place (indexes and symbols must not change).

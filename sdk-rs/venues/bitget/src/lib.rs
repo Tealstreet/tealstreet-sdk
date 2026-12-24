@@ -1028,6 +1028,7 @@ impl Venue for BitgetFutures {
         };
         self.account.detected = state.detected;
         self.account.uta = state.uta;
+        self.publish_account_mode(cx);
         self.account.plans = state.plans;
         self.account.trailing = state.trailing;
         self.account.execution_prices = state.execution_prices;

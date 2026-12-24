@@ -246,6 +246,35 @@ fn reduce_only_clamp_subtracts_resting_orders_and_preserves_other_venues() {
     assert_eq!(p.calls[1].2[0]["amount"], 0.02);
 }
 #[test]
+fn a_full_market_close_is_not_cut_by_resting_orders_where_measured() {
+    let mut p = port();
+    p.store["orders"] = json!([{"symbol":"BTCUSDT","side":"sell","type":"limit","status":"open","amount":0.004,"price":49000,"reduceOnly":true}]);
+    let (unified, classic, absent) = (json!(true), json!(false), Value::Null);
+    for (venue, account, mode, command, amount) in [
+        ("bitget", &unified, "hedged", "close", 0.01),
+        ("bitgetusdc", &unified, "hedged", "close", 0.01),
+        ("bitget", &unified, "hedged", "close 80%", 0.004),
+        ("bitget", &unified, "oneway", "close", 0.006),
+        ("bitget", &classic, "hedged", "close", 0.006),
+        ("bitget", &absent, "hedged", "close", 0.006),
+        ("bitunix", &classic, "hedged", "close", 0.01),
+        ("bitunix", &classic, "hedged", "close 80%", 0.004),
+        ("bitunix", &classic, "oneway", "close", 0.006),
+        ("weex", &unified, "hedged", "close", 0.006),
+    ] {
+        p.store["venue"] = json!(venue);
+        p.store["unifiedAccount"] = account.clone();
+        p.store["positions"] =
+            json!([{"symbol":"BTCUSDT","side":"long","contracts":0.01,"positionMode":mode}]);
+        p.calls.clear();
+        Exec::default().handle(&request(command), &mut p);
+        assert_eq!(
+            p.calls[0].2[0]["amount"], amount,
+            "{venue} {mode} {command}"
+        );
+    }
+}
+#[test]
 fn classified_noncrypto_refuses_and_innovation_remains_crypto() {
     let mut p = port();
     p.store["venue"] = json!("bybit");

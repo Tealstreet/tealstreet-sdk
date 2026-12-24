@@ -36,6 +36,12 @@ import {
  * the leading market) are stricter than the CLI.
  */
 
+// This compares the orders sent; the mock's positions never move, so do not wait for them to close.
+vi.mock('./confirmClosed', async (original) => ({
+  ...(await original<typeof import('./confirmClosed')>()),
+  confirmClosed: vi.fn(async () => undefined),
+}));
+
 const TICKERS: Record<string, { symbol: string; last: number; bid: number; ask: number; mark: number; index: number }> =
   {
     BTCUSDT: { symbol: 'BTCUSDT', last: 50_000, bid: 49_990, ask: 50_010, mark: 50_005, index: 50_001 },

@@ -33,6 +33,7 @@ const fixture = (bitgetAccountMode?: 'classic' | 'uta') => {
   const exchange = { name: 'bitget', bitgetAccountMode, placeOrder, store };
   const adapter = createCoreAdapter({ getExchange: () => exchange, getStore: () => store } as never);
   return {
+    store,
     placeOrder,
     close: () =>
       adapter.placeOrder(
@@ -57,4 +58,48 @@ describe('CoreAdapter close beside two full-size Bitget stops', () => {
       expect(placeOrder).not.toHaveBeenCalled();
     },
   );
+});
+
+// TEAL-1174: a script that asked for 10 and got 6 sent was told nothing.
+describe('CoreAdapter reduce-only orders cut by a resting order', () => {
+  const limit = {
+    id: 'limit',
+    symbol: 'ETHUSDT',
+    type: OrderType.Limit,
+    side: OrderSide.Sell,
+    price: 0.06,
+    amount: 4,
+    filled: 0,
+    status: OrderStatus.Open,
+    reduceOnly: true,
+  };
+  const cut = {
+    symbol: 'ETHUSDT',
+    requestedSize: 10,
+    sentSize: 6,
+    reason: 'Reduced from 10 to 6: 4 of your ETHUSDT position is reserved by 1 open close order',
+  };
+
+  it('returns and logs the cut on placeOrder and placeOrders', async () => {
+    const { store } = fixture();
+    const onWrite = vi.fn();
+    const exchange = {
+      name: 'bitget',
+      placeOrder: vi.fn(async () => ['one']),
+      placeOrders: vi.fn(async () => ['two']),
+      store: { ...store, orders: [limit] },
+    };
+    const adapter = createCoreAdapter({
+      getExchange: () => exchange,
+      getStore: () => exchange.store,
+      onWrite,
+    } as never);
+    const order = { symbol: 'ETHUSDT', side: OrderSide.Sell, type: OrderType.Market, amount: 10, reduceOnly: true };
+    expect(await adapter.placeOrder(order as never, 'bitget')).toEqual({ orderIds: ['one'], cut });
+    expect(await adapter.placeOrders([order] as never, 'bitget')).toEqual({ orderIds: ['two'], cuts: [cut] });
+    expect(onWrite.mock.calls.map(([event]) => event.summary)).toEqual([
+      expect.stringContaining(cut.reason),
+      expect.stringContaining(cut.reason),
+    ]);
+  });
 });
