@@ -451,7 +451,15 @@ export class TwapCommand extends TradingBaseCommand {
     const rules = exchange.sliceMinimum?.(symbol, { market: !chases, reduceOnly, slices });
     const unplaceable =
       rules &&
-      twapSliceMinimumError({ symbol, size: totalSize, ordersCount: slices, randomnessPercentage: 0, ...rules });
+      twapSliceMinimumError({
+        symbol,
+        size: totalSize,
+        ordersCount: slices,
+        randomnessPercentage: 0,
+        ...rules,
+        market,
+        price: exchange.store?.tickers?.find((ticker) => ticker.symbol === symbol)?.last,
+      });
     if (unplaceable) return this.error(unplaceable);
 
     // Fatfinger — gate on per-slice size. Total / slices is the

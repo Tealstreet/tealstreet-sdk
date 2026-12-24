@@ -964,12 +964,12 @@ fn a_read_released_before_the_ask_does_not_answer_it() {
 #[test]
 fn a_failed_or_partly_unreadable_orders_read_never_covers() {
     let unreadable = ORDERS.replace("PARTIALLY_FILLED", "UNKNOWN_STATUS");
-    let foreign = ORDERS.replace("BTC-261225-85000-C", "BTC-261225-1-C");
+    let unnamed = ORDERS.replace("BTC-261225-85000-C", "");
     for (status, body) in [
         (503, "Service Unavailable"),
         (200, r#"{"code":-1000,"msg":"unknown"}"#),
         (200, unreadable.as_str()),
-        (200, foreign.as_str()),
+        (200, unnamed.as_str()),
     ] {
         let mut h = started(true);
         h.respond("/eapi/v1/openOrders", 200, "[]");
@@ -999,4 +999,15 @@ fn an_order_placed_after_the_read_started_leaves_it_without_a_cover() {
     );
     assert!(covered(&mut h), "the next read lists it");
     assert!(h.engine.store().order("4611875134427365001").is_some());
+}
+/// The cover speaks only for carried contracts, so an order on another neither blocks it nor counts.
+#[test]
+fn an_order_on_an_uncarried_contract_leaves_the_carried_ones_covered() {
+    let mut h = started(true);
+    h.respond("/eapi/v1/openOrders", 200, "[]");
+    ask_for_cover(&mut h);
+    let uncarried = ORDERS.replace("BTC-261225-85000-C", "BTC-261225-1-C");
+    h.respond("/eapi/v1/openOrders", 200, &uncarried);
+    assert!(covered(&mut h));
+    assert!(h.engine.store().orders().is_empty(), "never claimed");
 }
