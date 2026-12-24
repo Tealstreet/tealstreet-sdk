@@ -2855,6 +2855,13 @@ impl Okx {
                         } else {
                             None
                         },
+                        // Hedge mode ignores `reduceOnly`, so only the row's own leg says what
+                        // it closes (TEAL-487). Net-mode rows name `net`.
+                        position_side: match o.pos_side {
+                            "long" => Some(PositionSide::Long),
+                            "short" => Some(PositionSide::Short),
+                            _ => None,
+                        },
                         ..OrderExtra::default()
                     }),
                 }

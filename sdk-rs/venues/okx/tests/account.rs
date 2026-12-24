@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+#[path = "../../../algos/enforced-risk/tests/support/hedge_closer.rs"]
+mod hedge_closer;
 mod support;
 use crate::support::FixtureOptions as Options;
 use crate::support::*;
@@ -1610,4 +1612,64 @@ fn losing_the_stop_order_socket_marks_loaded_orders_stale() {
     );
     handoff_actions(&mut e, at);
     assert!(e.store().loaded().orders_stale);
+}
+
+/// TEAL-487: OKX documents `reduceOnly` for net mode only, so in long/short mode a closer reads
+/// false and only the row's `posSide` says which leg it closes.
+#[test]
+fn a_hedge_closer_names_its_leg_and_does_not_block_the_other_legs_stop() {
+    use safe_cex_engine::model::PositionSide;
+    let cases = [
+        ("sell", r#","posSide":"long""#, Some(PositionSide::Long)),
+        ("buy", r#","posSide":"short""#, Some(PositionSide::Short)),
+        ("sell", r#","posSide":"net""#, None),
+        ("sell", r#","posSide":"sideways""#, None),
+        ("sell", "", None),
+    ];
+    let limit = |id: usize, side: &str, leg: &str| {
+        let px = if side == "sell" { "60500" } else { "59500" };
+        format!(
+            r#"{{"instId":"BTC-USDT-SWAP","ordId":"{id}","ordType":"limit","state":"live","side":"{side}","sz":"5","accFillSz":"0","px":"{px}","lever":"10","reduceOnly":"false"{leg}}}"#
+        )
+    };
+    let algo = |id: usize, side: &str, leg: &str| {
+        format!(
+            r#"{{"instId":"BTC-USDT-SWAP","algoId":"{id}","ordType":"oco","state":"live","side":"{side}","sz":"5","slTriggerPx":"58000","slOrdPx":"-1","slTriggerPxType":"last","tpTriggerPx":"62000","tpOrdPx":"-1","tpTriggerPxType":"last","reduceOnly":"false"{leg}}}"#
+        )
+    };
+    let rows = |row: &dyn Fn(usize, &str, &str) -> String, base: usize| {
+        let rows: Vec<_> = cases
+            .iter()
+            .enumerate()
+            .map(|(i, (side, leg, _))| row(base + i, side, leg))
+            .collect();
+        rows.join(",")
+    };
+    let (mut e, private, business, pending) = startup();
+    complete(&mut e, pending, &rows(&limit, 700), 5.0);
+    for (socket, channel, data) in [
+        (private, "orders", rows(&limit, 740)),
+        (business, "orders-algo", rows(&algo, 760)),
+    ] {
+        let frame = format!(r#"{{"arg":{{"channel":"{channel}"}},"data":[{data}]}}"#);
+        ws(&mut e, socket, &frame);
+    }
+    for (i, (_, _, expected)) in cases.into_iter().enumerate() {
+        for id in [
+            format!("{}", 700 + i),
+            format!("{}", 740 + i),
+            format!("{}_sl", 760 + i),
+            format!("{}_tp", 760 + i),
+        ] {
+            let order = e.store().order(&id).unwrap_or_else(|| panic!("{id}"));
+            let leg = order.extra.as_ref().and_then(|extra| extra.position_side);
+            assert_eq!(leg, expected, "{id}");
+        }
+    }
+    for id in ["700", "740"] {
+        hedge_closer::assert_leg_unblocks_the_other_stop(e.store(), id, PositionSide::Long);
+    }
+    for id in ["701", "741"] {
+        hedge_closer::assert_leg_unblocks_the_other_stop(e.store(), id, PositionSide::Short);
+    }
 }
