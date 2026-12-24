@@ -303,7 +303,13 @@ export const tools: Tool[] = [
         .positive()
         .optional()
         .describe('Limit price; required for limit orders unless an option order gives impliedVolatility'),
-      triggerPrice: z.number().positive().optional().describe('Trigger price for conditional and stop orders'),
+      triggerPrice: z
+        .number()
+        .positive()
+        .optional()
+        .describe(
+          'Trigger price for conditional and stop orders. A limit or market order with one waits for it, or is refused where the exchange cannot',
+        ),
       triggerType: z.enum(OrderStopTriggerType).optional(),
       stopLoss: z.number().positive().optional(),
       takeProfit: z.number().positive().optional(),

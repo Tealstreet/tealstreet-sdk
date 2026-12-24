@@ -982,9 +982,9 @@ fn a_native_stop_amend_refusal_never_prepares_a_replacement() {
 fn a_lost_create_fences_a_reduce_only_close_of_every_kind() {
     // TEAL-488: OKX's published capability does not say the venue enforces
     // reduce-only (its trigger orders carry no such flag), so a reduce-only order
-    // of any kind waits behind the uncertain-placement fence like any other.
+    // of any kind waits behind the uncertain-placement fence like any other. A
+    // reduce-only trigger never reaches it: TEAL-1194 refuses that unsent.
     for (kind, extra) in [
-        ("conditional", r#","triggerPrice":30000"#),
         ("market", ""),
         ("limit", r#","price":30000"#),
         ("stop_market", r#","price":30000"#),

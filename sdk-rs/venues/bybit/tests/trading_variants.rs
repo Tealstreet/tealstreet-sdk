@@ -8819,3 +8819,31 @@ fn a_released_cancel_that_never_left_the_host_is_not_sent() {
     assert_eq!((partial.total, partial.failed_index), (Some(1), Some(0)));
     assert!(!h.has_request("/v5/order/cancel"), "never sent again");
 }
+
+// TEAL-1194: Bybit already took the trigger; the limit, flag and source must survive.
+#[test]
+fn an_entry_with_a_trigger_keeps_its_limit_and_reduce_only() {
+    for (kind, native, price) in [
+        (OrderType::Limit, "Limit", true),
+        (OrderType::Market, "Market", false),
+    ] {
+        let mut h = ready(Variant::Demo);
+        let mut opts = order("BTCUSDT", 1.0);
+        opts.kind = kind;
+        opts.price = Some(60000.0);
+        opts.trigger_price = Some(70000.0);
+        opts.reduce_only = Some(true);
+        place(&mut h, 1, vec![opts]);
+        resolve_mode(&mut h, "BTCUSDT");
+        let create = h.take("/v5/order/create");
+        let sent = body(&create);
+        for field in [
+            &format!("\"orderType\":\"{native}\""),
+            "\"triggerPrice\":\"70000\"",
+            "\"reduceOnly\":true",
+        ] {
+            assert!(sent.contains(field), "{field}: {sent}");
+        }
+        assert_eq!(sent.contains("\"price\":\"60000\""), price, "{sent}");
+    }
+}

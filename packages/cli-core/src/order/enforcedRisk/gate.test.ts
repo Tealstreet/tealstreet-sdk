@@ -291,6 +291,18 @@ describe('openings cap through the shared core (Sam, 2026-12-11)', () => {
     expect(resting).not.toThrow(/This venue/);
   });
 
+  it.each([OrderType.Limit, OrderType.Market])('gates a %s order with a trigger as a resting opening', (type) => {
+    const triggered = {
+      ...marketBuy(0.01),
+      type,
+      triggerPrice: 61_000,
+      ...(type === OrderType.Limit && { price: 61_100 }),
+    };
+    expect(() => prepareCliOrder(exchangeWith(), triggered)).toThrow(/can't attach a stop loss to a resting order yet/);
+    // reduce-only as typed still passes: it can't open anything
+    expect(prepareCliOrder(exchangeWith(), { ...triggered, reduceOnly: true }).reduceOnly).toBe(true);
+  });
+
   it('sends only the close of a flip whose new part fits nothing, and says why in one sentence', () => {
     settings = { ...settings, plannedStops: {} } as typeof settings;
     const exchange = exchangeWith({ positions: [openPosition(PositionSide.Short, 0.01, 60_000)] });
