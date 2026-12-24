@@ -29,12 +29,10 @@ fn body(r: &HttpRequest) -> serde_json::Value {
     serde_json::from_str(r.body.as_deref().unwrap()).unwrap()
 }
 
-/// Cancels the TP leg, acks the cancel, and returns the follow-up writes and actions.
-fn cancel_tp_leg(sized: bool) -> (TestEngine, Vec<HttpRequest>, Vec<Action>) {
+/// Cancels a sized order's TP leg, acks it, and returns the follow-up writes and actions.
+fn cancel_tp_leg() -> (TestEngine, Vec<HttpRequest>, Vec<Action>) {
     let (mut e, socket) = startup();
-    if sized {
-        event(&mut e, socket, TPSL_SIZED);
-    }
+    event(&mut e, socket, TPSL_SIZED);
     prepared_now(&mut e);
     e.handle(
         1.0,
@@ -60,7 +58,7 @@ fn cancel_tp_leg(sized: bool) -> (TestEngine, Vec<HttpRequest>, Vec<Action>) {
 
 #[test]
 fn cancelling_one_leg_of_a_position_tpsl_replaces_the_other() {
-    let (mut e, follow, after) = cancel_tp_leg(true);
+    let (mut e, follow, after) = cancel_tp_leg();
     let place = follow
         .iter()
         .find(|r| r.url.ends_with("/tpsl/place_order"))
@@ -80,30 +78,51 @@ fn cancelling_one_leg_of_a_position_tpsl_replaces_the_other() {
     assert!(matches!(outcome(&prepared_now(&mut e), 1), Some(Ok(_))));
 }
 
-/// After a reload the kept stop of a whole position TP/SL goes back whole, never sized (TEAL-972).
+/// Nothing has proven this two-leg order whole, and putting its stop back as either kind could
+/// change it, so a lone unproven order keeps both legs. Its first edit's push settles the kind.
 #[test]
-fn cancelling_one_leg_after_a_reload_puts_the_whole_stop_back_whole() {
-    let (_, follow, _) = cancel_tp_leg(false);
-    let place = &follow[0];
-    assert!(
-        place.url.ends_with("/tpsl/position/place_order"),
-        "{}",
-        place.url
+fn one_leg_of_an_unproven_tpsl_is_not_cancelled_until_its_kind_is_known() {
+    let cancel = |e: &mut TestEngine, command| {
+        e.handle(
+            101.0,
+            Event::Command(Command::CancelOrders {
+                command,
+                ids: vec!["protect__position-1__tp".into()],
+            }),
+        );
+        prepared_now(e)
+    };
+    let (mut e, socket) = startup();
+    prepared_now(&mut e);
+    let actions = cancel(&mut e, 1);
+    assert!(writes(&actions).is_empty(), "{:?}", writes(&actions));
+    let error = outcome(&actions, 1).unwrap().unwrap_err();
+    assert!(error.contains("covers the whole position"), "{error}");
+    for leg in ["tp", "sl"] {
+        let row = e.store().order(&format!("protect__position-1__{leg}"));
+        assert_eq!(row.unwrap().status, OrderStatus::Open);
+    }
+    event(
+        &mut e,
+        socket,
+        &TPSL_SIZED.replace(r#""type":"TPSL""#, r#""type":"POSITION_TPSL""#),
     );
-    let p = body(place);
-    assert_eq!(
-        (&p["slPrice"], &p["positionId"]),
-        (&"100000".into(), &"position-1".into())
+    prepared_now(&mut e);
+    let sent = writes(&cancel(&mut e, 2));
+    assert!(sent[0].url.ends_with("/tpsl/cancel_order"));
+    reply(
+        &mut e,
+        sent[0].id,
+        r#"{"code":0,"data":{"successList":[{"orderId":"protect"}],"failureList":[]}}"#,
     );
-    assert!(
-        p.get("slQty").is_none() && p.get("tpPrice").is_none(),
-        "{p}"
-    );
+    let place = &writes(&prepared_now(&mut e))[0];
+    assert!(place.url.ends_with("/tpsl/position/place_order"));
+    assert_eq!(body(place)["slPrice"], "100000");
 }
 
 #[test]
 fn a_refused_kept_leg_says_the_position_has_no_stop() {
-    let (mut e, follow, _) = cancel_tp_leg(true);
+    let (mut e, follow, _) = cancel_tp_leg();
     let place = follow
         .iter()
         .find(|r| r.url.ends_with("/tpsl/place_order"))

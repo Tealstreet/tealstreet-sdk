@@ -62,7 +62,11 @@ fn probe(status: u16, code: i64, unknown: bool) {
         "leverage",
         "margin",
     ] {
-        let (mut e, _) = startup();
+        let (mut e, socket) = startup();
+        if case == "protective cancel" {
+            event(&mut e, socket, TPSL_SIZED);
+            requests(&mut e);
+        }
         e.handle(100.0, Event::Command(command(case)));
         let writes = requests(&mut e);
         assert_eq!(
