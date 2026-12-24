@@ -93,27 +93,14 @@ fn close(symbol: &str, args: &[String], store: &Value) -> Result<Evaluation, Str
     }
     let proven = store["loaded"]["positionsComplete"] == true;
     let mut selected = Vec::new();
-    let mut missing = None;
+    let mut unmatched = Vec::new();
     if global {
         selected.extend(rows(store, "positions").iter().filter(|p| {
             n(p, "contracts") != 0.
                 && (head != "longs" || p["side"] == "long")
                 && (head != "shorts" || p["side"] == "short")
         }));
-        if selected.is_empty() {
-            let kind = head.strip_suffix('s').unwrap_or("open");
-            if !proven {
-                return Err(format!(
-                    "No {kind} positions are listed, {MAY_BE_OPEN}. Nothing was closed. Check your positions."
-                ));
-            }
-            return Ok(Evaluation::Text {
-                message: format!("(no {kind} positions to close)"),
-                result: json!({"handled":true,"success":true}),
-            });
-        }
     } else {
-        let mut unmatched = Vec::new();
         for (at, symbol) in symbols.iter().enumerate() {
             if symbols[..at].contains(symbol) {
                 continue;
@@ -134,52 +121,72 @@ fn close(symbol: &str, args: &[String], store: &Value) -> Result<Evaluation, Str
             }
             selected.extend(held);
         }
-        if !unmatched.is_empty() {
-            let side = if long {
-                "long "
-            } else if short {
-                "short "
-            } else {
-                ""
-            };
-            let on = unmatched.join(", ");
-            let text = if proven {
-                format!("No {side}position open on {on}")
-            } else {
-                format!("No {side}position is listed on {on}, {MAY_BE_OPEN}")
-            };
-            if selected.is_empty() {
-                let check = if proven { "" } else { " Check your positions." };
-                return Err(format!("{text}. Nothing was closed.{check}"));
-            }
-            missing = Some(text);
-        }
         // Refused before anything is sent, as every other command is.
-        if let Err(message) = prepare_close(selected[0], size.as_deref(), store) {
+        if let Some(Err(message)) = selected
+            .first()
+            .map(|position| prepare_close(position, size.as_deref(), store))
+        {
             return Ok(Evaluation::Done(json!({
                 "handled":true, "success":false, "error":message,
                 "errorDetails":{"message":message,"outcome":"notSent"}
             })));
         }
     }
-    let (closed, partial) = if global {
-        let label = match head {
-            "longs" => "long",
-            "shorts" => "short",
-            _ => "open",
-        };
+    let side = match head {
+        "longs" => "long ",
+        "shorts" => "short ",
+        _ if long => "long ",
+        _ if short => "short ",
+        _ => "",
+    };
+    let on = unmatched.join(", ");
+    let (closed, partial, none, may_be_open) = if global {
+        let label = if side.is_empty() { "open " } else { side };
         (
-            format!("Closed {{ok}} {label} position(s)"),
-            format!("Partial close placed on {{ok}} {label} position(s)"),
+            format!("Closed {{ok}} {label}position(s)"),
+            format!("Partial close placed on {{ok}} {label}position(s)"),
+            format!("No open {side}positions"),
+            if selected.is_empty() {
+                format!("No {label}positions are listed, {MAY_BE_OPEN}.")
+            } else {
+                format!(
+                    "Other {side}positions may still be open: the position list isn’t complete."
+                )
+            },
         )
     } else {
-        ("Positions closed".into(), "Partial close placed".into())
+        (
+            "Positions closed".into(),
+            "Partial close placed".into(),
+            format!("No open {side}position on {on}"),
+            if unmatched.is_empty() {
+                format!(
+                    "Another position on {} may still be open: the position list isn’t complete.",
+                    symbols.join(", ")
+                )
+            } else {
+                format!("No {side}position is listed on {on}, {MAY_BE_OPEN}.")
+            },
+        )
+    };
+    if proven && selected.is_empty() {
+        return Ok(Evaluation::Text {
+            message: none,
+            result: json!({"handled":true,"success":true}),
+        });
+    }
+    // A partial close names one position, so only a symbol with none can be missing from the list.
+    let scope = match (global, size.is_some()) {
+        (true, _) => Value::Null,
+        (_, true) => json!(unmatched),
+        _ => json!(symbols),
     };
     Ok(Evaluation::Call {
         method: crate::CLOSE_POSITIONS,
         args: json!([selected, {
             "size":size, "all":global, "closed":closed, "partial":partial,
-            "missing":missing, "unproven":!proven
+            "none":(selected.is_empty() || !unmatched.is_empty()).then_some(none),
+            "mayBeOpen":may_be_open, "proven":proven, "symbols":scope, "side":side.trim_end()
         }]),
         success: String::new(),
     })

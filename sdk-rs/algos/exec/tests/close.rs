@@ -311,6 +311,10 @@ async fn an_unfinished_close_fails_names_what_is_open_and_is_never_resent() {
         ),
         (0., "we haven’t seen it fill. 100 may still be open."),
         (0.997, "is only partly closed: 0.2"),
+        (
+            -0.5,
+            "still open, and larger than before: 150, up from 100.",
+        ),
     ] {
         for command in ["close", "close all", "close 100%"] {
             let mut venue = Venue::new(&["XLMUSDT"]);
@@ -447,45 +451,86 @@ async fn an_empty_reply_is_unknown() {
     failed_with(&result, "didn’t confirm this order", "unknown");
 }
 
+/// A list that is loaded but not proven complete.
+fn incomplete(symbols: &[&str], read: Read) -> Venue {
+    let mut venue = Venue::new(symbols);
+    venue.read = read;
+    venue.store.borrow_mut().loaded = Some(Loaded {
+        positions: true,
+        positions_complete: false,
+        ..Default::default()
+    });
+    venue
+}
+
 #[tokio::test(start_paused = true)]
-async fn a_close_that_matches_nothing_says_so() {
-    for (command, complete, text) in [
-        (
-            "close",
-            true,
-            "No position open on XLMUSDT. Nothing was closed.",
-        ),
-        (
-            "close short",
-            true,
-            "No short position open on XLMUSDT. Nothing was closed.",
-        ),
-        (
-            "close",
-            false,
-            "so one may still be open. Nothing was closed. Check your positions.",
-        ),
-        ("close all", false, "No open positions are listed"),
+async fn a_close_that_matches_nothing_says_so_only_on_proof() {
+    for (command, none) in [
+        ("close", "No open position on XLMUSDT"),
+        ("close 50%", "No open position on XLMUSDT"),
+        ("close short", "No open short position on XLMUSDT"),
+        ("close all", "No open positions"),
+        ("close longs", "No open long positions"),
     ] {
-        let venue = Venue::new(&[]);
-        venue.store.borrow_mut().loaded = Some(Loaded {
-            positions_complete: complete,
-            ..Default::default()
-        });
-        let (venue, result) = run(venue, command).await;
-        assert_eq!(result["success"], false, "{command}");
-        assert!(result["error"].as_str().unwrap().contains(text), "{result}");
-        assert!(venue.sent.borrow().is_empty());
+        for venue in [Venue::new(&[]), incomplete(&[], Read::Answers)] {
+            let (venue, result) = run(venue, command).await;
+            assert_eq!(result["success"], true, "{command}: {result}");
+            assert_eq!(said(&venue), none);
+            assert!(venue.sent.borrow().is_empty());
+        }
+        for read in [Read::None, Read::Fails, Read::Hangs, Read::Skips] {
+            let (venue, result) = run(incomplete(&[], read), command).await;
+            let text = "so one may still be open. Nothing was closed. Check your positions.";
+            failed_with(&result, text, "notSent");
+            assert!(venue.sent.borrow().is_empty());
+        }
     }
-    let (venue, result) = run(Venue::new(&[]), "close all").await;
-    assert_eq!(result["success"], true);
-    assert_eq!(said(&venue), "(no open positions to close)");
+    // The read shows a position the store has not listed.
+    let venue = incomplete(&[], Read::Answers);
+    venue.truth.borrow_mut().push(("XLMUSDT".into(), 100.));
+    let (_, result) = run(venue, "close").await;
+    failed_with(&result, "Nothing was closed", "notSent");
     let (venue, result) = run(Venue::new(&["XLMUSDT"]), "close XLMUSDT,ADAUSDT").await;
     assert_eq!(result["success"], true, "{result}");
     assert_eq!(
         said(&venue),
-        "Positions closed\nNo position open on ADAUSDT"
+        "Positions closed\nNo open position on ADAUSDT"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_incomplete_list_closes_what_it_shows_then_says_others_may_be_open() {
+    let ada = |read| {
+        let venue = incomplete(&["XLMUSDT"], read);
+        venue.truth.borrow_mut().push(("ADAUSDT".into(), 100.));
+        venue
+    };
+    for (command, read, text) in [
+        ("close", Read::None, "Another position on XLMUSDT may"),
+        ("close all", Read::None, "Other positions may still be open"),
+        ("close longs", Read::None, "Other long positions may"),
+        ("close all 50%", Read::None, "Other positions may"),
+        ("close all", Read::Answers, "Other positions may"),
+        (
+            "close 50% XLMUSDT,ADAUSDT",
+            Read::None,
+            "No position is listed on ADAUSDT, but",
+        ),
+    ] {
+        let (venue, result) = run(ada(read), command).await;
+        failed_with(&result, text, "unknown");
+        let ids = &result["errorDetails"]["partialOrderIds"];
+        assert_eq!(ids, &json!(["XLMUSDT-id"]), "{command}");
+        assert_eq!(venue.sent.borrow().len(), 1);
+    }
+    for (venue, command) in [
+        (incomplete(&["XLMUSDT"], Read::Answers), "close all"),
+        (ada(Read::Answers), "close"),
+        (ada(Read::None), "close 50%"),
+    ] {
+        let (_, result) = run(venue, command).await;
+        assert_eq!(result["success"], true, "{command}: {result}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

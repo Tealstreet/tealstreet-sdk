@@ -35,6 +35,11 @@ impl Sent {
                 amount(size, step),
                 amount(self.before, step)
             ),
+            Some(size) if size > self.before => format!(
+                "Your {name} is still open, and larger than before: {}, up from {}.",
+                amount(size, step),
+                amount(self.before, step)
+            ),
             Some(size) => format!(
                 "The close for {name} was accepted, but we haven’t seen it fill. {} may still be open.",
                 amount(size, step)
@@ -67,7 +72,7 @@ fn amount(value: f64, step: f64) -> String {
 }
 
 impl Adapter {
-    /// `args`: the positions, then `{size, all, closed, partial, missing, unproven}` from `protection::close`.
+    /// `args`: the positions, then the words to say and the `{symbols, side}` it covers, from `protection::close`.
     pub(super) async fn run_close(&self, args: &Value) -> Result<Value, Value> {
         let (positions, options) = (args[0].as_array().cloned().unwrap_or_default(), &args[1]);
         let size = options["size"].as_str();
@@ -111,20 +116,32 @@ impl Adapter {
         if !said.is_empty() {
             said.push('\n');
         }
+        let may_be_open = options["mayBeOpen"].as_str().unwrap_or_default();
+        // Nothing the close covers can be missing from the list it was read from.
+        let settled =
+            options["proven"] == true || options["symbols"].as_array().is_some_and(Vec::is_empty);
         if failures.is_empty() && sent.is_empty() {
             let success = &options[if whole { "closed" } else { "partial" }];
             let success = success.as_str().unwrap_or_default();
             said += &success.replace("{ok}", &placed.to_string());
-            let Some(missing) = options["missing"].as_str() else {
-                return Ok(json!({"summary":said}));
-            };
-            if options["unproven"] != true {
-                return Ok(json!({"summary":format!("{said}\n{missing}")}));
+            let none = options["none"].as_str();
+            if !settled && !self.none_open(&positions, options).await {
+                if placed == 0 {
+                    return Err(json!({
+                        "message":format!("{may_be_open} Nothing was closed. Check your positions."),
+                        "outcome":"notSent"
+                    }));
+                }
+                return Err(json!({
+                    "message":format!("{said}. {may_be_open} Check your positions."),
+                    "outcome":"unknown","partialOrderIds":ids,"partialOrderCount":placed
+                }));
             }
-            return Err(json!({
-                "message":format!("{said}. {missing}. Check your positions."),
-                "outcome":"unknown","partialOrderIds":ids,"partialOrderCount":placed
-            }));
+            return Ok(json!({"summary":match none {
+                Some(none) if placed == 0 => none.into(),
+                Some(none) => format!("{said}\n{none}"),
+                None => said,
+            }}));
         }
         if placed == 0
             && let [(_, error)] = failures.as_mut_slice()
@@ -167,7 +184,11 @@ impl Adapter {
             }));
             parts.push("Check your positions before trying again.".into());
         }
-        let outcome = if unknown > 0 || !sent.is_empty() {
+        let others = !settled && placed > 0;
+        if others {
+            parts.push(may_be_open.into());
+        }
+        let outcome = if unknown > 0 || !sent.is_empty() || others {
             "unknown"
         } else if placed > 0 || outcomes.contains(&"rejected") {
             "rejected"
@@ -217,6 +238,39 @@ impl Adapter {
                 sleep_ms(if looks_closed { READ_AGAIN_MS } else { POLL_MS }).await;
             }
         }
+    }
+
+    /// Proof that nothing else the close covers is open: the engine's complete list, else a read
+    /// issued now. A symbol the read skipped counts as open.
+    async fn none_open(&self, closed: &[Value], options: &Value) -> bool {
+        let covers = |symbol: &str, side: Option<&str>| {
+            let symbols = options["symbols"].as_array();
+            symbols.is_none_or(|symbols| symbols.iter().any(|s| s == symbol))
+                && (options["side"] == "" || side.is_none_or(|side| options["side"] == side))
+                && !closed
+                    .iter()
+                    .any(|p| p["symbol"] == symbol && side.is_some_and(|side| p["side"] == side))
+        };
+        {
+            let store = self.cx.port.store();
+            if store.loaded.is_some_and(|loaded| loaded.positions_complete) {
+                return !store
+                    .positions
+                    .iter()
+                    .any(|p| p.contracts != 0. && covers(&p.symbol, Some(side_text(p.side))));
+            }
+        }
+        if !self.cx.port.capabilities().fresh_positions || self.past_deadline() {
+            return false;
+        }
+        let read = within(self.read_fresh_positions(), READ_LIMIT_MS as u64).await;
+        read.and_then(Result::ok).is_some_and(|read| {
+            !read.skipped.iter().any(|symbol| covers(symbol, None))
+                && !read
+                    .open
+                    .iter()
+                    .any(|r| r.contracts != 0. && covers(&r.symbol, Some(r.side.as_str())))
+        })
     }
 
     /// Reads a complete current list: one issued now, or the store with the engine's own proof

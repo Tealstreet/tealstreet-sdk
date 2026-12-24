@@ -48,6 +48,7 @@ const fixture = ({
   read = undefined as undefined | ((open: ReturnType<typeof long>[]) => unknown),
   /** The store loses its rows and its proof when the close is sent, as in a resync. */
   resync = false,
+  loaded = { positions: true, positionsComplete: true },
   /** The store learns of a fill only when the command synchronizes it. */
   lag = false,
 } = {}) => {
@@ -56,12 +57,12 @@ const fixture = ({
     tickers: ['XLMUSDT', 'ADAUSDT'].map((symbol) => ({ symbol, last: 0.12, mark: 0.12 })),
     orders,
     positions,
-    loaded: { positionsComplete: true },
+    loaded,
   };
   let open = positions;
   const placeOrder = vi.fn(async (order: PlaceOrderOpts) => {
     if (refuse[order.symbol]) throw refuse[order.symbol];
-    if (resync) Object.assign(store, { positions: [], loaded: { positionsComplete: false } });
+    if (resync) Object.assign(store, { positions: [], loaded: { positions: true, positionsComplete: false } });
     setTimeout(() => {
       open = open
         .map((p) => (p.symbol === order.symbol ? { ...p, contracts: p.contracts - fill(order.amount) } : p))
@@ -238,5 +239,72 @@ describe('close claims success only when the position is gone', () => {
     const { result } = await run('close all');
     expect(placeOrder).not.toHaveBeenCalled();
     expect(result).toMatchObject({ success: false, errorDetails: { outcome: 'notSent' } });
+  });
+
+  // A loaded table is not a complete one: a position missing from it may still be open.
+  describe('on a list that is loaded but not proven complete', () => {
+    const loaded = { positions: true, positionsComplete: false };
+    const ada = long('ADAUSDT');
+
+    it.each([
+      ['close', 'No open position on XLMUSDT'],
+      ['close short', 'No open short position on XLMUSDT'],
+      ['close all', 'No open positions'],
+      ['close longs', 'No open long positions'],
+    ])('%s with nothing open takes a fresh read, not the list, as proof', async (command, said) => {
+      const proven = fixture({ positions: [], loaded, read: answer });
+      expect(await proven.run(command)).toMatchObject({ result: { success: true }, printed: said });
+      for (const read of [undefined, () => undefined, () => ({ skipped: ['XLMUSDT'], open: [] })]) {
+        const { run, placeOrder } = fixture({ positions: [], loaded, read });
+        const { result, printed } = await run(command);
+        expect(result).toMatchObject({ success: false, error: expect.stringContaining('may still be open') });
+        expect(printed).not.toMatch(/No open|closed$/im);
+        expect(placeOrder).not.toHaveBeenCalled();
+      }
+    });
+
+    it('does not say nothing is open when the read shows it', async () => {
+      const { run } = fixture({ positions: [], loaded, read: () => ({ skipped: [], open: [long('XLMUSDT')] }) });
+      expect((await run('close')).result.success).toBe(false);
+      expect((await run('close all')).result.success).toBe(false);
+    });
+
+    it.each([
+      ['close', 'Another position on XLMUSDT may still be open'],
+      ['close all', 'Other positions may still be open'],
+      ['close longs', 'Other long positions may still be open'],
+      ['close all 50%', 'Other positions may still be open'],
+    ])('%s closes what is listed, then says others may be open', async (command, others) => {
+      const { run, placeOrder } = fixture({ loaded });
+      const { result } = await run(command);
+      expect(placeOrder).toHaveBeenCalledOnce();
+      expect(result).toMatchObject({
+        success: false,
+        error: expect.stringContaining(others),
+        errorDetails: { outcome: 'unknown' },
+      });
+    });
+
+    it('a fresh read settles whether others are open', async () => {
+      const alone = fixture({ loaded, read: answer });
+      expect((await alone.run('close all')).result.success).toBe(true);
+      const { run, placeOrder } = fixture({
+        loaded,
+        read: (open) => ({ skipped: [], open: [...open, ada] }),
+      });
+      const { result, printed } = await run('close all');
+      expect(placeOrder).toHaveBeenCalledOnce();
+      expect(printed).toContain('Closed 1 open position(s)');
+      expect(result).toMatchObject({ success: false, error: expect.stringContaining('Other positions') });
+      expect(
+        (await fixture({ loaded, read: (open) => ({ skipped: [], open: [...open, ada] }) }).run('close')).result
+          .success,
+      ).toBe(true);
+    });
+  });
+
+  it('says so when the position grew instead', async () => {
+    const { result } = await fixture({ fill: () => -50 }).run('close');
+    expect(result.error).toContain('Your XLMUSDT long is still open, and larger than before: 150, up from 100.');
   });
 });

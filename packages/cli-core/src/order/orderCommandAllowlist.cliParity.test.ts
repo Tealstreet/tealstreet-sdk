@@ -103,6 +103,7 @@ function makeExchange(positions: Position[]): ExchangeLike {
       tickers: Object.values(TICKERS),
       orders: [],
       positions,
+      loaded: { positions: true, positionsComplete: true },
       balance: { free: 1000, used: 0, total: 1000, upnl: 0 },
     },
     emitter: { on: vi.fn(), off: vi.fn(), emit: vi.fn() },
@@ -162,6 +163,9 @@ class SizeConverter extends TradingBaseCommand {
   async execute(_ctx: CommandContext): Promise<CommandResult> {
     return this.success();
   }
+  override sizingSide(...args: Parameters<TradingBaseCommand['sizingSide']>) {
+    return super.sizingSide(...args);
+  }
   convert(exchange: ExchangeLike, symbol: string, size: OrderSize, side: PositionSide | undefined, price?: number) {
     // A USD size goes straight to the notional conversion: `${usd}` turns exponential at 1e21.
     if (size.kind === 'usd') return this.notionalToSize(exchange, symbol, size.usd, price);
@@ -206,11 +210,7 @@ function expectedOrders(actions: ClassifiedOrderAction[], positions: Position[])
               ? TICKERS[symbol].bid
               : TICKERS[symbol].ask
             : undefined;
-      const reduceSide = action.reduceOnly
-        ? side === OrderSide.Buy
-          ? PositionSide.Short
-          : PositionSide.Long
-        : undefined;
+      const sizedOn = converter.sizingSide(exchange, symbol, side, action.reduceOnly);
       return [
         prepared({
           symbol,
@@ -221,7 +221,7 @@ function expectedOrders(actions: ClassifiedOrderAction[], positions: Position[])
           price,
           stopLoss: action.stopLoss && resolvePrice(action.stopLoss, symbol),
           takeProfit: action.takeProfit && resolvePrice(action.takeProfit, symbol),
-          amount: positive(converter.convert(exchange, symbol, action.size, reduceSide, price)),
+          amount: positive(converter.convert(exchange, symbol, action.size, sizedOn, price)),
         }),
       ];
     }
@@ -305,7 +305,7 @@ async function compare(line: string, account: string): Promise<string | undefine
       expected = expectedOrders(classified.actions, positions);
     } catch (error) {
       // The account cannot place it (no such market, no position to size from, a zero size,
-      // a price at or below zero): the resident refuses, and so must the CLI.
+      // a price at or below zero): the CLI must refuse.
       return cli.success
         ? `${account}: CLI sized what the account cannot (${(error as Error).message}): ${line}`
         : undefined;

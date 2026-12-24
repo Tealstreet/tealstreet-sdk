@@ -80,6 +80,27 @@ const currentPositions = async (
   }
 };
 
+/**
+ * Proof that nothing in scope is open: the engine's complete list, else a read issued now. The store alone never
+ * counts, since a row can drop out of a loaded list for a moment. `inScope` gets no side for a symbol a read skipped.
+ */
+export const noneOpen = async (
+  exchange: ExchangeLike,
+  inScope: (symbol: string, side?: PositionSide) => boolean,
+): Promise<boolean> => {
+  syncStore(exchange);
+  const { loaded, positions = [] } = exchange.store ?? {};
+  const current =
+    loaded?.positionsComplete === true
+      ? { open: positions, skipped: [] }
+      : await currentPositions(exchange, READ_LIMIT_MS);
+  return (
+    current !== undefined &&
+    !current.skipped.some((symbol) => inScope(symbol)) &&
+    !current.open.some((row) => row.contracts !== 0 && inScope(row.symbol, row.side))
+  );
+};
+
 /** Acceptance is not a close: waits for proof that each position is gone, and returns the rest as one error. */
 export const confirmClosed = async (
   exchange: ExchangeLike,
@@ -119,6 +140,8 @@ export const confirmClosed = async (
     }
     if (size < close.before)
       return `Your ${name} is only partly closed: ${text(size)} of ${text(close.before)} is still open.`;
+    if (size > close.before)
+      return `Your ${name} is still open, and larger than before: ${text(size)}, up from ${text(close.before)}.`;
     return `The close for ${name} was accepted, but we haven’t seen it fill. ${text(size)} may still be open.`;
   });
   return deserializeCommandError({

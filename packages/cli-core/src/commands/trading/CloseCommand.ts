@@ -1,11 +1,13 @@
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
-import { combineCloseFailures, confirmClosed, sentClose, type SentClose } from '../../order/confirmClosed';
+import { combineCloseFailures, confirmClosed, noneOpen, sentClose, type SentClose } from '../../order/confirmClosed';
 import { nativeCloseSize, prepareCliOrder } from '../../order/prepareCliOrder';
 import { OrderSide, OrderType, PlaceOrderOpts, PositionSide, type Position } from '@tealstreet/safe-cex/src/types';
 import { assertCloseLikeOrderAmount } from '@tealstreet/script-api-core/src/order/orderPricing';
 import { serializeCommandError, type SerializedCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
 import { closeSelectorOf, isSizeToken } from '../../order/orderTokens';
+
+const MAY_BE_OPEN = "but the position list isn't complete, so one may still be open";
 
 /**
  * Close command - closes positions, optionally partial.
@@ -111,6 +113,10 @@ export class CloseCommand extends TradingBaseCommand {
     }
 
     const positions = exchange.store?.positions ?? [];
+    const complete = exchange.store?.loaded?.positionsComplete === true;
+    const side = onlyLongs ? PositionSide.Long : onlyShorts ? PositionSide.Short : undefined;
+    const kind = side ? `${side} position` : 'position';
+    const unmatched: string[] = [];
     const targets: Position[] = [];
     for (const symbol of possibleSymbols) {
       const symbolPositions = positions.filter(
@@ -126,6 +132,7 @@ export class CloseCommand extends TradingBaseCommand {
                 : false),
       );
 
+      if (symbolPositions.length === 0) unmatched.push(symbol);
       if (sizeArg && symbolPositions.length > 1) {
         return this.error(
           `Multiple positions on ${symbol} — use 'close long <size>' or 'close short <size>' to disambiguate`,
@@ -183,17 +190,45 @@ export class CloseCommand extends TradingBaseCommand {
       }
     }
     const stillOpen = await confirmClosed(exchange, fullCloses);
-    if (refused) {
-      const failure = combineCloseFailures([refused], stillOpen, placed);
-      if (failure) return { ...this.error(failure.message), errorDetails: failure };
-    }
-    if (stillOpen) throw stillOpen;
+    const failure = combineCloseFailures(refused ? [refused] : [], stillOpen, placed);
+    const mayBeOpen =
+      unmatched.length > 0
+        ? `No ${kind} is listed on ${unmatched.join(', ')}, ${MAY_BE_OPEN}.`
+        : `Another position on ${possibleSymbols.join(', ')} may still be open: the position list isn't complete.`;
+    if (failure) return this.failed(failure, complete || (sizeArg && unmatched.length === 0) ? '' : mayBeOpen);
 
-    this.printSuccess(
-      ctx,
-      !sizeArg || (placed > 0 && fullCloses.length === placed) ? 'Positions closed' : 'Partial close placed',
-    );
+    // A partial close names one position, so only a symbol with none, or a full close's other leg, can be missing.
+    const proven =
+      complete ||
+      (sizeArg && unmatched.length === 0) ||
+      (await noneOpen(
+        exchange,
+        (symbol, open) =>
+          (sizeArg ? unmatched : possibleSymbols).includes(symbol) &&
+          (!side || !open || open === side) &&
+          !targets.some((target) => target.symbol === symbol && target.side === open),
+      ));
+    const none = `No open ${kind} on ${unmatched.join(', ')}`;
+    if (targets.length === 0) {
+      if (!proven) return this.error(`${mayBeOpen} Nothing was closed. Check your positions.`);
+      this.printInfo(ctx, none);
+      return this.success();
+    }
+
+    this.printSuccess(ctx, sizeArg && fullCloses.length < placed ? 'Partial close placed' : 'Positions closed');
+    if (!proven) return this.failed(undefined, mayBeOpen);
+    if (unmatched.length > 0) this.printWarning(ctx, none);
     return this.success();
+  }
+
+  /** `mayBeOpen` names what an incomplete list may have left out: the listed closes alone don't settle the command. */
+  private failed(failure: SerializedCommandError | undefined, mayBeOpen: string): CommandResult {
+    const unsent = failure?.outcome === 'notSent';
+    const message = [failure?.message, mayBeOpen && !unsent ? `${mayBeOpen} Check your positions.` : '']
+      .filter(Boolean)
+      .join(' ');
+    const outcome = mayBeOpen && !unsent ? 'unknown' : failure?.outcome;
+    return { ...this.error(message), errorDetails: { ...failure, message, outcome } };
   }
 
   /** Returns the first arg that looks like a USD size or percent. */
@@ -232,6 +267,7 @@ export class CloseCommand extends TradingBaseCommand {
       return this.error('Exchange does not support placing orders');
     }
     const sizeArg = this.findSizeToken(args);
+    const complete = exchange.store?.loaded?.positionsComplete === true;
     const allOpen = (exchange.store?.positions ?? []).filter((p) => p.contracts !== 0);
 
     let targets = allOpen;
@@ -259,13 +295,26 @@ export class CloseCommand extends TradingBaseCommand {
       });
     }
 
+    const label = head === 'longs' ? 'long' : head === 'shorts' ? 'short' : 'open';
+    const nothingElseOpen = async () =>
+      complete ||
+      (await noneOpen(
+        exchange,
+        (symbol, side) =>
+          (label === 'open' || !side || side === label) &&
+          !store?.isWhitelisted(symbol) &&
+          !targets.some((target) => target.symbol === symbol && target.side === side),
+      ));
+
     if (targets.length === 0) {
       const skippedNote =
         skipped.length > 0 ? ` (skipped whitelisted: ${[...new Set(skipped)].sort().join(', ')})` : '';
-      this.printInfo(
-        ctx,
-        `(no ${head === 'allpos' || head === 'all' ? 'open' : head} positions to close)${skippedNote}`,
-      );
+      if (!(await nothingElseOpen())) {
+        return this.error(
+          `No ${label} positions are listed, ${MAY_BE_OPEN}. Nothing was closed. Check your positions.${skippedNote}`,
+        );
+      }
+      this.printInfo(ctx, `No open ${label === 'open' ? '' : `${label} `}positions${skippedNote}`);
       return this.success();
     }
     if (skipped.length > 0) {
@@ -316,15 +365,16 @@ export class CloseCommand extends TradingBaseCommand {
     }
 
     const failure = combineCloseFailures(failures, await confirmClosed(exchange, fullCloses), placed);
-    if (failure) return { ...this.error(failure.message), errorDetails: failure };
+    const others = `Other ${label === 'open' ? '' : `${label} `}positions may still be open: the position list isn't complete.`;
+    if (failure) return this.failed(failure, complete ? '' : others);
 
-    const label = head === 'longs' ? 'long' : head === 'shorts' ? 'short' : 'open';
     this.printSuccess(
       ctx,
       fullCloses.length === placed
         ? `Closed ${placed} ${label} position(s)`
         : `Partial close placed on ${placed} ${label} position(s)`,
     );
+    if (!(await nothingElseOpen())) return this.failed(undefined, others);
     return this.success();
   }
 }

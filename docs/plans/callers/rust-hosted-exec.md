@@ -79,8 +79,10 @@ has it, else the store with `loaded.positionsComplete`, so a store emptied by a 
 nothing. It waits 5 s, up to 10 s for a read still out, and ends early at a hosted action's
 deadline. Otherwise it fails naming what is still open or not confirmed, always Unknown once a
 close was accepted. Derive never completes its list, so its full closes end unconfirmed. A size
-cut by resting close orders is always printed. A close that matches no position fails with
-"Nothing was closed"; only a complete list may say there is none. Failures also reach `error`,
+cut by resting close orders is always printed. With nothing open it says "No open position on X" and
+succeeds, but only on proof (a complete list or a fresh read); unproven, it fails with "Nothing was
+closed". On a list never proven complete it closes what is listed, then ends Unknown because others
+may still be open. Failures also reach `error`,
 because a macro button reads no reply.
 
 Break-even never leaves the position without a stop it had (TEAL-1179; `protection::move_stop`,

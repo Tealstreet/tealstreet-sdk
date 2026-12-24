@@ -32,6 +32,7 @@ function createMockExchange(
       ],
       orders: [],
       positions,
+      loaded: { positions: true, positionsComplete: true },
     },
     emitter: {
       on: vi.fn(),
@@ -330,12 +331,14 @@ describe('CloseCommand', () => {
       expect(exchange.placeOrder).toHaveBeenCalledTimes(2);
     });
 
-    it('does nothing when no matching positions', async () => {
+    it('says so when nothing matches', async () => {
       const exchange = createMockExchange([{ symbol: 'ETHUSDT', side: PositionSide.Long, contracts: 1.0 }]);
       const ctx = createMockContext(['close'], exchange, 'BTCUSDT');
       const result = await command.execute(ctx);
 
       expect(result.success).toBe(true);
+      expect(ctx.adapter.printInfo).toHaveBeenCalledWith('No open position on BTCUSDT');
+      expect(ctx.adapter.printSuccess).not.toHaveBeenCalled();
       expect(exchange.placeOrder).not.toHaveBeenCalled();
     });
 
@@ -345,7 +348,71 @@ describe('CloseCommand', () => {
       const result = await command.execute(ctx);
 
       expect(result.success).toBe(true);
+      expect(ctx.adapter.printInfo).toHaveBeenCalledWith('No open position on BTCUSDT');
+      expect(ctx.adapter.printSuccess).not.toHaveBeenCalled();
       expect(exchange.placeOrder).not.toHaveBeenCalled();
+    });
+  });
+
+  // TEAL-1175: `close long` while short said "Positions closed".
+  describe('when a named position is not open', () => {
+    const short = [{ symbol: 'BTCUSDT', side: PositionSide.Short, contracts: 1 }];
+
+    it.each([
+      [['close', 'long'], short, 'No open long position on BTCUSDT'],
+      [['close', 'long', '50%'], short, 'No open long position on BTCUSDT'],
+      [['close', 'short'], [], 'No open short position on BTCUSDT'],
+      [['close', '50%'], [], 'No open position on BTCUSDT'],
+    ])('%j says so and sends nothing', async (args, positions, says) => {
+      const exchange = createMockExchange(positions);
+      const ctx = createMockContext(args, exchange, 'BTCUSDT');
+      expect((await command.execute(ctx)).success).toBe(true);
+      expect(ctx.adapter.printInfo).toHaveBeenCalledWith(says);
+      expect(exchange.placeOrder).not.toHaveBeenCalled();
+      expect(ctx.adapter.printSuccess).not.toHaveBeenCalled();
+    });
+
+    it('closes what is open and names the rest', async () => {
+      const exchange = createMockExchange([{ symbol: 'ETHUSDT', side: PositionSide.Long, contracts: 1 }]);
+      const ctx = createMockContext(['close', 'BTCUSDT,ETHUSDT'], exchange, 'BTCUSDT');
+      expect((await command.execute(ctx)).success).toBe(true);
+      expect(exchange.placeOrder).toHaveBeenCalledTimes(1);
+      expect(ctx.adapter.printWarning).toHaveBeenCalledWith('No open position on BTCUSDT');
+    });
+
+    // A loaded table alone proves nothing: a row can be missing from it for a moment.
+    describe.each([[{ positions: true, positionsComplete: false }], [{ positions: true }]])('while %j', (loaded) => {
+      const incomplete = (positions: Parameters<typeof createMockExchange>[0]) => {
+        const exchange = createMockExchange(positions);
+        exchange.store!.loaded = loaded as never;
+        return exchange;
+      };
+
+      it.each([
+        [['close'], [], 'No position is listed on BTCUSDT'],
+        [['close', 'long'], short, 'No long position is listed on BTCUSDT'],
+        [['close', 'all'], [], 'No open positions are listed'],
+        [['close', 'longs'], short, 'No long positions are listed'],
+      ])('%j does not call it closed', async (args, positions, says) => {
+        const exchange = incomplete(positions);
+        const ctx = createMockContext(args, exchange, 'BTCUSDT');
+        const result = await command.execute(ctx);
+        expect(result.success).toBe(false);
+        expect(result.error).toContain(says);
+        expect(result.error).toContain('may still be open. Nothing was closed. Check your positions.');
+        expect(exchange.placeOrder).not.toHaveBeenCalled();
+      });
+
+      it('closes what is listed, then fails for the rest', async () => {
+        const exchange = incomplete([{ symbol: 'ETHUSDT', side: PositionSide.Long, contracts: 1 }]);
+        const ctx = createMockContext(['close', '50%', 'BTCUSDT,ETHUSDT'], exchange, 'BTCUSDT');
+        exchange.placeOrder = vi.fn(async () => ['order-id']);
+        const result = await command.execute(ctx);
+        expect(exchange.placeOrder).toHaveBeenCalledTimes(1);
+        expect(ctx.adapter.printSuccess).toHaveBeenCalledWith('Partial close placed');
+        expect(result).toMatchObject({ success: false, errorDetails: { outcome: 'unknown' } });
+        expect(result.error).toContain('No position is listed on BTCUSDT');
+      });
     });
   });
 
@@ -505,7 +572,7 @@ describe('CloseCommand', () => {
       const r = await command.execute(ctx);
       expect(r.success).toBe(true);
       expect(exchange.placeOrder).not.toHaveBeenCalled();
-      expect(ctx.adapter.printInfo).toHaveBeenCalledWith('(no shorts positions to close)');
+      expect(ctx.adapter.printInfo).toHaveBeenCalledWith('No open short positions');
     });
 
     it('one symbol with no loaded market does not abort the sweep', async () => {
@@ -584,9 +651,7 @@ describe('CloseCommand', () => {
       const r = await command.execute(ctx);
       expect(r.success).toBe(true);
       expect(exchange.placeOrder).not.toHaveBeenCalled();
-      expect(ctx.adapter.printInfo).toHaveBeenCalledWith(
-        '(no longs positions to close) (skipped whitelisted: BTCUSDT)',
-      );
+      expect(ctx.adapter.printInfo).toHaveBeenCalledWith('No open long positions (skipped whitelisted: BTCUSDT)');
     });
 
     it('symbol-scoped close still fires on a whitelisted symbol (whitelist only gates the global path)', async () => {
