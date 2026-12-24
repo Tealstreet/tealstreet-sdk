@@ -1250,6 +1250,22 @@ async fn a_long_recheck_never_holds_back_a_moves_retry() {
     assert_eq!(due, vec![2_100.0, 2_100.0]);
 }
 
+// TS recheckAfter: a side's earliest wait wins, whichever was asked for last (TEAL-1086)
+#[tokio::test]
+async fn a_later_recheck_never_puts_off_a_nearer_one() {
+    let mut world = world();
+    for delays in [[2_000.0, 180_000.0], [180_000.0, 2_000.0]] {
+        world.resident.rechecks.clear();
+        for delay_ms in delays {
+            let k = "k".to_owned();
+            world
+                .resident
+                .on_event(Event::RecheckAfter { k, delay_ms }, 0.0);
+        }
+        assert_eq!(world.resident.rechecks.get("k"), Some(&2_100.0));
+    }
+}
+
 // The same through the resident: a first stop refused until its backoff is 180 s, then a move that fails
 #[tokio::test]
 async fn a_refused_first_stop_never_holds_back_a_failed_move() {
