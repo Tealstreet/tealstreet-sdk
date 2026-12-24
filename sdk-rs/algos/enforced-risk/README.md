@@ -171,6 +171,17 @@ of one: all must show, their sum is compared, and they count as one when the sid
 cancels only on a current order list (`replacement_covers`). `web.lateReplacement` draws all of this: rows that land late, in parts,
 too small or never, and cancels often refused.
 
+**On Hyperliquid one whole-position stop takes the place of all Auto SL's own sized ones** (`gathers_own_stops`, TEAL-1205, the
+web's `gathersOwnStops`): each buy brings its own stop, and moving them one by one took many writes. A stop that has to move is
+replaced by one of size 0; while that one is on its way, or was never shown, no other old stop sends its own (`gathering_for`).
+Once a current list shows it, the stop it was placed for and every other own sized stop it covers at least as tightly go in one
+cancel (`gathered_with`). Never cancelled: the trader's stops; any sized one while an opening of the side is sent and not known
+to have filled (`Adds`), as its own stop may be listed first; and a nearer one inside the 15 s hold (`may_gather`). An algo's
+rest does not count as an add, or a TWAP would hold them all. A stop already at the right price is not replaced to change its
+kind. A refused or unknown placement changes nothing. `web.gatheredStops` draws several own stops beside buys on their way;
+`web.repeatedAdds` plays the nine rounds the web pins, then drawn ones, against a simulated venue with late lists and answers. Its
+oracle throws if the web itself leaves the side bare, cancels early, or does not end on one whole stop at the max loss.
+
 A move the venue accepted and that never shows is told as well (TEAL-1080): 15 s after the side's stop is first seen past the auto
 price with nothing left to send (`Event::CheckPastLossAfter`), it warns `auto_stop_past` and retries like a failed move.
 

@@ -8,6 +8,8 @@ mod closed_trade_tests;
 mod fixtures;
 #[cfg(test)]
 mod flat_side_tests;
+#[cfg(test)]
+mod gathered_stops_tests;
 pub mod maintainer;
 pub mod messages;
 pub mod opening;

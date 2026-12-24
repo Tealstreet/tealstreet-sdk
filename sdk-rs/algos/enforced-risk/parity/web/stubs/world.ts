@@ -13,14 +13,17 @@ export interface Send {
   readonly amount?: number;
 }
 
-/** What the venue answers the next write of a kind: ids for a placement, or an error's message and outcome. */
-export type Answer =
+/** What the venue answers the next write of a kind, `delay` ms later: a placement's ids, or an error and its outcome. */
+export type Answer = { readonly delay?: number } & (
   | { readonly ids?: readonly string[] }
-  | { readonly error: string; readonly outcome: string; readonly venueCode?: string };
+  | { readonly error: string; readonly outcome: string; readonly venueCode?: string }
+);
 
 export interface World {
   engine: { name: string; store: Record<string, unknown> & { orders: Order[] } };
   book: () => unknown;
+  /** The openings sent and not yet listed, as the send ledger holds them. */
+  opening: () => readonly { readonly symbol: string; readonly side: string }[];
   policy: (account: string) => unknown;
   sends: Send[];
   warnings: { at: number; message: string }[];
@@ -32,6 +35,7 @@ export interface World {
 export const world: World = {
   engine: { name: 'bybit', store: { orders: [] } },
   book: () => undefined,
+  opening: () => [],
   policy: () => ({ kind: 'off' }),
   sends: [],
   warnings: [],
@@ -42,7 +46,8 @@ export const world: World = {
 
 export const answered = async (kind: Send['kind'], fields: Omit<Send, 'at' | 'kind'>): Promise<string[]> => {
   world.sends.push({ at: Date.now(), kind, ...fields });
-  const answer = world.answer(kind);
+  const { delay, ...answer } = world.answer(kind);
+  if (delay !== undefined) await new Promise((resolve) => setTimeout(resolve, delay));
   if ('error' in answer) {
     const { error, ...fields } = answer;
     throw Object.assign(new Error(error), fields);
