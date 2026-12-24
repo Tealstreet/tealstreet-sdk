@@ -3055,6 +3055,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         absorbedNative: 0,
         filledBeforeReserved: expect.closeTo(0.02, 12),
         filledUnconfirmed: true,
+        restsUnfilled: true,
       });
       expect(state.sends[2]).toMatchObject({ side: OrderSide.Sell, leg: 'net', nativeSize: 0.02 });
       expect(state.sends[2]).not.toHaveProperty('filledUnconfirmed');

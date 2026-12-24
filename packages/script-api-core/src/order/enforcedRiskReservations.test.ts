@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 
 import { OrderSide, OrderStatus, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { autoStopPrice } from './enforcedRisk';
-import { enforcedRiskBook, openPosition } from './enforcedRisk.fixtures';
+import { enforcedRiskBook, limitEntry, openPosition } from './enforcedRisk.fixtures';
 import { DEFAULT_ENFORCED_RISK_BUFFER_BPS } from './enforcedRiskSettings';
 import {
   absorbFills,
@@ -16,6 +16,7 @@ import {
   openFillJournal,
   recordFill,
   reserveAmend,
+  reserveRestingEntries,
   reserveSend,
   withReservations,
 } from './enforcedRiskReservations';
@@ -101,7 +102,7 @@ const hostOf = ({ side, leg, sign }: Direction, held: number) => {
   };
   const trade = { account: ACCOUNT, symbol: SYMBOL, leg };
   return {
-    send: (sendId: string, nativeSize: number) => {
+    send: (sendId: string, nativeSize: number, marketFilled = true) => {
       const reserved = reserveSend(state, {
         ...trade,
         sendId,
@@ -109,7 +110,7 @@ const hostOf = ({ side, leg, sign }: Direction, held: number) => {
         side,
         price: PRICE,
         nativeSize,
-        marketFilled: true,
+        marketFilled,
       });
       settle(openFillJournal(reserved, { ...trade, position, at: ++clock }));
     },
@@ -402,5 +403,175 @@ describe.each(DIRECTIONS)('TEAL-1150: $name, nothing unproven is taken as includ
     expect(openFillJournal(NO_RESERVATIONS, { ...trade, position: null, at: 1 })).toBe(NO_RESERVATIONS);
     const opened = openFillJournal(NO_RESERVATIONS, { ...trade, position: 1, at: 1 });
     expect(openFillJournal(opened, { ...trade, position: 2, at: 2 })).toBe(opened);
+  });
+});
+
+/**
+ * Lead ruling, 2026-12-24: the early journal is for the seconds an order that fills at once is in flight. One that
+ * rests unfilled is judged from its first fill, so another order's move before it never passes for that fill.
+ */
+describe.each(DIRECTIONS)('TEAL-1150: $name, an order that rests is judged from its first fill', (direction) => {
+  const rowOf = (id: string, size: number) => limitEntry(positionSideOf(direction), PRICE, size, { id });
+  const atGate = (rows: ReturnType<typeof rowOf>[]) => (state: EnforcedRiskReservations) =>
+    reserveRestingEntries(state, enforcedRiskBook({ orders: rows }), ACCOUNT, SYMBOL, {
+      at: 50,
+      hedged: direction.leg !== 'net',
+    });
+
+  it.each(['its answer', 'its row', 'a timeout', 'an amend of its row'] as const)(
+    "another order's move before its first fill never hides it, once %s shows it resting",
+    (way) => {
+      const host = hostOf(direction, 0);
+      host.send('s0', 0.05, false);
+      if (way === 'its answer') host.ack('s0', 'v0');
+      if (way === 'a timeout') host.apply((state) => acknowledgeSend(state, 's0', { readAfter: 9 }));
+      if (way === 'its row') {
+        // the row beats the answer, which then names it: the row's id is the only tie before
+        host.apply((state) => ({
+          ...state,
+          sends: state.sends.map((r) => ({ ...r, venueOrderIds: ['v0'] })),
+        }));
+        host.apply(atGate([rowOf('v0', 0.05)]));
+      }
+      if (way === 'an amend of its row') {
+        host.apply((state) => ({ ...state, sends: state.sends.map((r) => ({ ...r, clientIds: ['c0'] })) }));
+        host.apply((state) =>
+          reserveAmend(state, {
+            amendId: 'a0',
+            venueOrderId: 'v0',
+            clientOrderId: 'c0',
+            account: ACCOUNT,
+            symbol: SYMBOL,
+            side: direction.side,
+            leg: direction.leg,
+            price: PRICE,
+            marketFilled: false,
+            nativeFilled: 0,
+            nativeRemaining: 0.05,
+          }),
+        );
+      }
+      expect(host.state().journals).toEqual([]);
+      host.frame(0.05); // another device's, its fill unheard
+      host.fill('v0', 0.05);
+      expect(host.counted()).toBeGreaterThanOrEqual(0.1 - 1e-9);
+      host.frame(0.05);
+      if (way === 'its answer' || way === 'its row') expect(host.counted()).toBeCloseTo(0.1, 9);
+    },
+  );
+
+  it('a frame that beats its first fill counts twice until the next read', () => {
+    const host = hostOf(direction, 0);
+    host.send('s0', 1, false);
+    host.ack('s0', 'v0');
+    host.frame(1);
+    host.fill('v0', 1);
+    expect(host.counted()).toBe(2);
+    host.read(direction.sign, []);
+    expect(host.counted()).toBe(1);
+    expect(host.state()).toEqual(NO_RESERVATIONS);
+  });
+
+  it('a fill heard before the answer keeps the early start: it was filling, not resting', () => {
+    const host = hostOf(direction, 0);
+    host.send('s0', 1, false);
+    host.frame(1);
+    host.fill('v0', 1);
+    host.ack('s0', 'v0');
+    expect(host.counted()).toBe(1);
+  });
+
+  it('a market add keeps its protection beside an order that comes to rest', () => {
+    for (const order of ['add first', 'add last'] as const) {
+      const host = hostOf(direction, 0);
+      if (order === 'add first') host.send('add', 0.3);
+      host.send('rest', 1, false);
+      if (order === 'add last') host.send('add', 0.3);
+      host.ack('rest', 'v-rest');
+      host.ack('add', 'v-add');
+      host.frame(0.3);
+      host.fill('v-add', 0.3);
+      // the resting order may have filled 0.3 unheard, so the move is not proven the add's yet
+      expect(host.counted()).toBeGreaterThanOrEqual(1.3 - 1e-9);
+      host.read(direction.sign * 0.3, ['v-rest']);
+      expect(host.counted()).toBeCloseTo(1.3, 9);
+    }
+  });
+
+  it('beside an add in flight, a resting order is not hidden by a move from before its first fill', () => {
+    const host = hostOf(direction, 0);
+    host.send('rest', 0.05, false);
+    host.send('add', 0.3);
+    host.ack('rest', 'v-rest');
+    host.frame(0.05); // another device's
+    host.fill('v-rest', 0.05);
+    // position 0.05, the resting order's own 0.05 still to land, the add's 0.3
+    expect(host.counted()).toBeCloseTo(0.4, 9);
+    host.frame(0.3);
+    host.fill('v-add', 0.3);
+    host.ack('add', 'v-add');
+    expect(host.counted()).toBeGreaterThanOrEqual(0.4 - 1e-9);
+    host.frame(0.05);
+    expect(host.counted()).toBeCloseTo(0.4, 9);
+    expect(host.state()).toEqual(NO_RESERVATIONS);
+  });
+
+  it('never counts low over 4,000 drawn mixes of a resting order, an add and another device', () => {
+    const random = rngOf(1205);
+    const failures: string[] = [];
+    for (let run = 0; run < 4_000; run += 1) {
+      const size = () => (1 + Math.floor(random() * 4)) / 20;
+      const [rest, add, other] = [size(), size(), size()];
+      const parts = random() < 0.5 ? [rest] : [rest / 2, rest / 2];
+      const otherFirst = random() < 0.5;
+      // an add in flight beside another device's unheard fill is the accepted edge, tested on its own
+      const withAdd = !otherFirst && random() < 0.5;
+      const host = hostOf(direction, 1);
+      host.send('rest', rest, false);
+      host.ack('rest', 'v-rest');
+      const log: string[] = [];
+      let truth = 1 + rest;
+      // each queue keeps its own order; the other device's frame may beat its fill only before our first fill
+      const queues: [string, () => void][][] = [
+        parts.map((part) => ['rest fill', () => host.fill('v-rest', part)]),
+        parts.map((part) => ['rest frame', () => host.frame(part)]),
+        otherFirst
+          ? []
+          : [
+              ['other fill', () => ((truth += other), host.fill('elsewhere', other))],
+              ['other frame', () => host.frame(other)],
+            ],
+      ];
+      if (withAdd)
+        queues.push(
+          [
+            ['add send', () => ((truth += add), host.send('add', add))],
+            ['add answer', () => host.ack('add', 'v-add')],
+            ['add fill', () => host.fill('v-add', add)],
+          ],
+          [['add frame', () => host.frame(add)]],
+        );
+      if (otherFirst) {
+        truth += other;
+        host.frame(other);
+        log.push('other frame');
+      }
+      while (queues.some((queue) => queue.length > 0)) {
+        const open = queues.filter(
+          (queue) => queue.length > 0 && !(queue[0][0] === 'add frame' && !log.includes('add send')),
+        );
+        const [name, arrive] = open[Math.floor(random() * open.length)].shift()!;
+        arrive();
+        log.push(name);
+        if (host.counted() < truth - 1e-9) {
+          failures.push(`${host.counted()} of ${truth} after ${log.join(', ')}`);
+          break;
+        }
+      }
+      if (host.counted() < truth - 1e-9) continue;
+      host.read(direction.sign * truth, []);
+      if (Math.abs(host.counted() - truth) > 1e-9) failures.push(`a read leaves ${host.counted()} of ${truth}: ${log}`);
+    }
+    expect(failures.slice(0, 5)).toEqual([]);
   });
 });

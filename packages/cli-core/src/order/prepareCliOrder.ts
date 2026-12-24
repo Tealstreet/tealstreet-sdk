@@ -34,7 +34,7 @@ import { gateCliOrder, releaseUnsentCliOrders } from './enforcedRisk/gate';
 export const prepareCliOrder = <T extends { symbol: string; type: PlaceOrderOpts['type']; amount: number }>(
   exchange: ExchangeLike,
   opts: T,
-  // Orders this one replaces: cancelled first, so they reserve no position size.
+  // Orders this one replaces, so they reserve no position size. `be` keeps them open until this one is listed.
   replacing: readonly Order[] = [],
 ): PlaceOrderOpts => {
   const market = exchange.store?.markets?.find((m) => m.symbol === opts.symbol);
