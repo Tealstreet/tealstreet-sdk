@@ -71,6 +71,13 @@ the orders whose cancellation is still unconfirmed.
 DELEGATED receipts preserve the classification on a proven whole-command refusal.
 The Rust chaser's capacity handling links into the Phemex WASM family.
 
+**A moved stop answers its command only once the move shows (TEAL-1158).** Phemex accepts the replace
+with a blank template, then sends one order row under the same id: `Untriggered`/`Registered`,
+`tradeType: Replace`, the new `stopPxRp`, and no ending row for the old version (live 2026-12-24, sized,
+whole-position and take-profit stops). Repeating the same move is accepted again, not refused. So the
+command waits (`Job::stop_move`) for that row, the order's end, or an open-order read asked for after the
+answer; answering earlier would let a caller see the old trigger and send the move twice.
+
 A refused private `user.auth` (id 999) keeps Phemex's numeric error code as `venueCode` and claims no
 auth kind, so it stays an unclassified `error` (TEAL-806, TEALSTREET-NEXT-ETN). Phemex documents no auth
 failure, and live (2026-12-16) `6012 invalid login token` answered a wrong key, a wrong secret AND an
@@ -85,10 +92,3 @@ never trusted while a write is unfinished (`trading.settled()`): it may show eit
 and taken as the truth it lost a stop being moved. An unsafe list keeps rows it left out, so
 `loaded.ordersStale` stays set until the next reconnect. Do not reopen the stream to get a clean list:
 a resized stop, or a moved attached leg, waits on that stream for its cancel.
-
-**A moved stop answers its command only once the move shows (TEAL-1158).** Phemex accepts the replace
-with a blank template, then sends one order row under the same id: `Untriggered`/`Registered`,
-`tradeType: Replace`, the new `stopPxRp`, and no ending row for the old version (live 2026-12-24, sized,
-whole-position and take-profit stops). Repeating the same move is accepted again, not refused. So the
-command waits (`Job::stop_move`) for that row, the order's end, or an open-order read asked for after the
-answer; answering earlier would let a caller see the old trigger and send the move twice.
