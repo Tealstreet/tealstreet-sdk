@@ -16,6 +16,39 @@ fn sized(id: &str, size: f64, price: f64) -> Order {
     }
 }
 
+/// [`ok_venue`] whose order list shows each move, and each placed stop as `stop`, `stop-2`, …, at once
+fn listing_venue() -> VenueAnswer {
+    let mut placed = 0;
+    Box::new(move |action, orders| {
+        let (price, amount) = match action {
+            Action::PlaceStop { price, amount, .. } => (price, amount),
+            Action::Amend { order, price, .. } => {
+                for row in orders.iter_mut().filter(|row| row.id == order.id) {
+                    let price = price.unwrap_or(row.price);
+                    *row = Rc::new(Order {
+                        price,
+                        ..(**row).clone()
+                    });
+                }
+                return ok_venue(action, orders);
+            }
+            _ => return ok_venue(action, orders),
+        };
+        placed += 1;
+        let id = if placed == 1 {
+            "stop".to_owned()
+        } else {
+            format!("stop-{placed}")
+        };
+        orders.push(Rc::new(if *amount == 0.0 {
+            stop(&id, *price)
+        } else {
+            sized(&id, *amount, *price)
+        }));
+        SendResult::Done { ids: vec![id] }
+    })
+}
+
 fn placed_ids(world: &World) -> Vec<String> {
     world.amends().into_iter().map(|(id, _, _)| id).collect()
 }
@@ -277,7 +310,7 @@ fn a_failed_move_is_retried_with_a_doubling_wait_until_it_lands() {
         ]
     );
     assert_eq!(world.amends().len(), 7);
-    world.venue = Box::new(ok_venue);
+    world.venue = listing_venue();
     world.pass();
     assert!(
         world
@@ -380,7 +413,7 @@ fn a_landed_move_leaves_the_refused_first_stops_warning() {
     ]);
     world.venue = Box::new(|_, _| fail("amend refused"));
     world.pass();
-    world.venue = Box::new(ok_venue);
+    world.venue = listing_venue();
     world.pass();
     let said: Vec<String> = world.warnings().into_iter().map(|w| w.text).collect();
     assert_eq!(said.len(), 3);
@@ -544,6 +577,8 @@ fn an_unanswered_replacement_warns_until_it_shows() {
     world.pass();
     assert_eq!(world.placed().len(), 1);
     assert_eq!(world.cancelled(), vec!["a".to_owned()]);
+    world.set_orders(vec![sized("new", 1.0, 58_000.0)]);
+    world.pass();
     assert!(cleared(&world));
 }
 
@@ -1893,6 +1928,9 @@ fn view_of<'a>(
         positions_loaded: true,
         balance_loaded: true,
         positions_complete: true,
+        positions_requested_at: None,
+        positions_undated: 0,
+        private_live: true,
         orders_loaded: true,
         orders_stale: false,
         account_orders_read_at: None,
@@ -1994,6 +2032,9 @@ fn a_tighten_moves_only_looser_own_stops() {
         positions_loaded: true,
         balance_loaded: true,
         positions_complete: true,
+        positions_requested_at: None,
+        positions_undated: 0,
+        private_live: true,
         orders_loaded: true,
         orders_stale: false,
         account_orders_read_at: None,
@@ -2167,6 +2208,32 @@ fn cancelling_first_never_places_beside_the_stop_it_reprices() {
             );
         }
     }
+}
+
+// TEAL-1080: the venue took the move and the stop never moved
+#[test]
+fn an_accepted_move_that_never_shows_is_warned_about_and_retried() {
+    let mut world = World::new();
+    world.set_orders(vec![stop("a", 57_000.0)]);
+    world.pass();
+    assert_eq!(world.amends().len(), 1);
+    let check = |e: &Event| matches!(e, Event::CheckPastLossAfter { delay_ms, .. } if *delay_ms == MOVE_DEADLINE_MS);
+    assert!(world.events.iter().any(check));
+    world.advance(MOVE_DEADLINE_MS - 1.0);
+    world.pass();
+    assert!(world.warnings().is_empty(), "a list may lag the answer");
+    world.advance(1.0);
+    world.pass();
+    let said = messages::auto_stop_past(SYMBOL, PositionSide::Long, 58_000.0);
+    assert_eq!(world.warnings(), [said]);
+    let retry = |e: &Event| matches!(e, Event::RetryAfter { .. });
+    assert!(world.events.iter().any(retry));
+
+    world.clear();
+    world.set_orders(vec![stop("a", 58_000.0)]);
+    world.pass();
+    let cleared = |e: &Event| matches!(e, Event::ClearWarning { .. });
+    assert!(world.events.iter().any(cleared));
 }
 
 // TS: "protects the side by itself when none comes" (TEAL-939): only its take profit was cancelled,
@@ -2405,6 +2472,9 @@ fn a_failed_pre_entry_tighten_records_the_gate_refusal_behind_it() {
             positions_loaded: true,
             balance_loaded: true,
             positions_complete: true,
+            positions_requested_at: None,
+            positions_undated: 0,
+            private_live: true,
             orders_loaded: true,
             orders_stale: false,
             account_orders_read_at: None,
@@ -3218,6 +3288,7 @@ fn the_sides_own_stop_moves_and_the_entrys_is_left_alone() {
         world.exchange = exchange.into();
         let [resting, attached] = entry_with_stop(exchange, status, 57_000.0);
         world.set_orders(vec![resting, attached.clone(), stop("own", 57_000.0)]);
+        world.venue = listing_venue();
         world.pass();
         assert!(!world.sent.is_empty(), "{exchange} {status:?}");
         assert!(world.sent.iter().all(|action| match action {
