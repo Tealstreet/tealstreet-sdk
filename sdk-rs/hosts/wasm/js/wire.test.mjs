@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 import { Frame, GREEK_CONVENTIONS, NONE, ORDER_COLUMNS, ORDER_TRIGGER_WORD, SECTION, TICKER_FIELDS, TickerState, marketQuantityUnits, orderEnums, positionEnums } from './wire.mjs';
+import { Frame as ReleasedFrame } from './wire-reference.fixture.mjs';
 
 test('account read markers survive transfer and do not change legacy frames', () => {
   const buffer = new ArrayBuffer(24);
@@ -833,6 +834,34 @@ test("the venue's no-stop-loss bit (TEAL-963) is additive to triggers and scope"
   assert.equal(frame.orders().stopScope(0), 'position');
   assert.equal(frame.orders().tpTriggerType(0), 'mark_price');
   assert.equal(frame.orders().slTriggerType(0), 'index_price');
+});
+
+test('the hedge leg (TEAL-487) reads both ways across releases', () => {
+  const frame = withStrings(numericFrame([revisedTable(SECTION.ORDERS)]));
+  const count = 2;
+  const data = Math.ceil((frame.first(SECTION.ORDERS).offset + 4 + count * 20) / 8) * 8;
+  const words = data + count * ORDER_COLUMNS.length * 8 + count * 32;
+  const view = new DataView(frame.buffer);
+  // A reader from before the field, and everything the current one read before it.
+  const older = () => {
+    const table = new ReleasedFrame(frame.buffer).orders();
+    return [0, 1].map((i) => [table.tpTriggerType(i), table.slTriggerType(i), table.enums[i], table.price[i]]);
+  };
+  const others = () => {
+    const table = frame.orders();
+    return [0, 1].map((i) => [table.tpTriggerType(i), table.slTriggerType(i), table.stopScope(i), table.stopLossAbsent(i)]);
+  };
+  // An older server leaves the bits clear: the leg is unknown, never guessed.
+  const original = view.getUint32(words, true) | ORDER_TRIGGER_WORD.STOP_LOSS_ABSENT | (2 << ORDER_TRIGGER_WORD.STOP_SCOPE_SHIFT);
+  view.setUint32(words, original, true);
+  assert.equal(frame.orders().positionSide(0), undefined);
+  const before = [older(), others()];
+  for (const [bits, side] of [[1, 'long'], [2, 'short'], [3, undefined]]) {
+    view.setUint32(words, original | (bits << ORDER_TRIGGER_WORD.POSITION_SIDE_SHIFT), true);
+    assert.equal(frame.orders().positionSide(0), side);
+    assert.equal(frame.orders().positionSide(1), undefined);
+    assert.deepEqual([older(), others()], before);
+  }
 });
 
 test('revised table extensions cannot borrow bytes from a later section', () => {

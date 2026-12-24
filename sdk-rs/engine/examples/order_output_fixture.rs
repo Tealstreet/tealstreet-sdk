@@ -2,8 +2,8 @@
 #[path = "../src/order_output.rs"]
 mod order_output;
 use safe_cex_engine::model::{
-    Limits, Market, MinMax, Order, OrderExtra, OrderSide, OrderStatus, OrderType, Precision,
-    RejectReason, StopScope, StopTriggerType,
+    Limits, Market, MinMax, Order, OrderExtra, OrderSide, OrderStatus, OrderType, PositionSide,
+    Precision, RejectReason, StopScope, StopTriggerType,
 };
 use safe_cex_engine::{QuantityUnits, store::Store, wire::FrameWriter};
 use safe_cex_engine::{model, num, wire};
@@ -144,6 +144,40 @@ fn main() {
     let mut bare = order("BTC", "bare", absent.clone());
     (bare.take_profit, bare.stop_loss) = (None, None);
     store.set_orders(vec![bare, order("BTC", "priced", absent)]);
+    let mut writer = FrameWriter::new(Vec::new(), 1000.);
+    order_output::write(
+        store.orders(),
+        |symbol| store.market(symbol),
+        |symbol| store.market_index(symbol).unwrap_or(wire::NONE),
+        QuantityUnits::Base as u32,
+        &mut writer,
+    );
+    frames.push(writer.finish());
+    // Frame 9 (TEAL-487): Binance hedge-mode closers, plain limits on their own leg, and a
+    // one-way row.
+    let mut store = Store::default();
+    store.set_markets(vec![market("BTCUSDT", None)]);
+    let closer = |id: &str, side, price, leg: Option<PositionSide>| {
+        let extra = leg.map(|leg| OrderExtra {
+            position_side: Some(leg),
+            ..Default::default()
+        });
+        let mut row = order("BTCUSDT", id, extra);
+        (row.side, row.price) = (side, price);
+        (row.amount, row.filled, row.remaining) = (0.05, 0., 0.05);
+        (row.take_profit, row.stop_loss) = (None, None);
+        row
+    };
+    store.set_orders(vec![
+        closer("longTp", OrderSide::Sell, 60_500., Some(PositionSide::Long)),
+        closer(
+            "shortTp",
+            OrderSide::Buy,
+            59_500.,
+            Some(PositionSide::Short),
+        ),
+        closer("oneway", OrderSide::Sell, 60_500., None),
+    ]);
     let mut writer = FrameWriter::new(Vec::new(), 1000.);
     order_output::write(
         store.orders(),

@@ -548,12 +548,16 @@ pub struct OrderExtra {
     /// it as bit 16 of the trigger word, which older decoders mask away.
     #[serde(skip)]
     pub native_algo: bool,
+    /// The hedge leg the venue's own row names, published as `Order.positionSide`. None for a
+    /// one-way or unknown row: enforced risk trusts a set leg in any position mode (TEAL-487).
+    #[serde(skip)]
+    pub position_side: Option<PositionSide>,
 }
 
 /// ORDERS' per-row trigger word: bits 0-7 the take-profit trigger and 8-15 the
 /// stop-loss trigger (0 none, else the type + 1), bit 16 `OrderExtra::native_algo`,
-/// bits 17-18 the stop scope (0 unknown, 1 position, 2 standalone) and bit 19
-/// `OrderExtra::stop_loss_absent`.
+/// bits 17-18 the stop scope (0 unknown, 1 position, 2 standalone), bit 19
+/// `OrderExtra::stop_loss_absent` and bits 20-21 the hedge leg (0 none, 1 long, 2 short).
 /// Decoders mask each field, so a bit an older build does not know is ignored.
 pub mod order_trigger_word {
     pub const TP_SHIFT: u32 = 0;
@@ -563,6 +567,8 @@ pub mod order_trigger_word {
     pub const STOP_SCOPE_SHIFT: u32 = 17;
     pub const STOP_SCOPE_MASK: u32 = 3;
     pub const STOP_LOSS_ABSENT: u32 = 1 << 19;
+    pub const POSITION_SIDE_SHIFT: u32 = 20;
+    pub const POSITION_SIDE_MASK: u32 = 3;
 
     pub fn stop_scope(word: u32) -> Option<super::StopScope> {
         match (word >> STOP_SCOPE_SHIFT) & STOP_SCOPE_MASK {
@@ -576,12 +582,25 @@ pub mod order_trigger_word {
         scope.map_or(0, |scope| scope as u32) << STOP_SCOPE_SHIFT
     }
 
+    pub fn position_side(word: u32) -> Option<super::PositionSide> {
+        match (word >> POSITION_SIDE_SHIFT) & POSITION_SIDE_MASK {
+            1 => Some(super::PositionSide::Long),
+            2 => Some(super::PositionSide::Short),
+            _ => None,
+        }
+    }
+
+    pub fn position_side_word(side: Option<super::PositionSide>) -> u32 {
+        side.map_or(0, |side| side as u32 + 1) << POSITION_SIDE_SHIFT
+    }
+
     /// The word for one order's extra fields.
     pub fn encode(extra: &super::OrderExtra) -> u32 {
         let trigger = |t: Option<super::StopTriggerType>| t.map_or(0, |t| t as u32 + 1);
         (trigger(extra.tp_trigger_type) << TP_SHIFT)
             | (trigger(extra.sl_trigger_type) << SL_SHIFT)
             | scope_word(extra.stop_scope)
+            | position_side_word(extra.position_side)
             | if extra.native_algo { NATIVE_ALGO } else { 0 }
             | if extra.stop_loss_absent {
                 STOP_LOSS_ABSENT
