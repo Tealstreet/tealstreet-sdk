@@ -55,6 +55,7 @@ import {
   stopEntryWithAttachedLegs,
 } from '../stopEntryLegs';
 import { createAPI } from './hyperliquid.api';
+import { hyperliquidPartialFillNotice, parseHyperliquidOrderResponse } from './hyperliquid.order-response';
 import {
   orderRequestToOrderWire,
   orderWiresToNormalTPSLAction,
@@ -827,7 +828,8 @@ export class HyperliquidSpotExchange extends BaseExchange {
           limit_px: +this.priceToPrecision(ticker.symbol, limitPx),
           order_type: {
             limit: {
-              tif: 'Gtc' as any,
+              // It takes what the 5% cap allows and never rests (TEAL-1057).
+              tif: 'Ioc',
             },
           },
           reduce_only: false,
@@ -850,10 +852,14 @@ export class HyperliquidSpotExchange extends BaseExchange {
         },
       });
       this.requestSpotBalanceRefresh(true);
-      return data.response.data.statuses.flatMap((status: any) => {
-        const oid = status?.resting?.oid ?? status?.filled?.oid;
-        return oid === undefined || oid === null ? [] : [String(oid)];
+      const { orderIds } = parseHyperliquidOrderResponse(data);
+      const partial = hyperliquidPartialFillNotice(data, {
+        symbol: market.symbol,
+        side: opts.side,
+        amount: opts.amount,
       });
+      if (partial) this.emitter.emit('warning', partial);
+      return orderIds;
     } else if (opts.type === OrderType.Limit) {
       // Limit with TP & SL
       //   {

@@ -62,7 +62,7 @@ pub fn run(family: &str, input: &Wire) -> Option<Wire> {
                             .iter()
                             .map(|order| {
                                 Wire::Bool(attached_legs::is_working_opening_row(
-                                    order, side, orders,
+                                    order, side, orders, None,
                                 ))
                             })
                             .collect(),
@@ -103,6 +103,10 @@ pub fn run(family: &str, input: &Wire) -> Option<Wire> {
                         venue,
                         input.get("conditional").is_true(),
                     )),
+                ),
+                (
+                    "attachedStopHeldBy",
+                    Wire::of(&venues::attached_stop_held_by(venue)),
                 ),
                 (
                     "realStopWhileFlat",

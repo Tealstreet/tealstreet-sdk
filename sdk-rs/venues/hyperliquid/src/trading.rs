@@ -50,6 +50,7 @@ use crate::{
     account::{Placement, valid_cloid},
     sign,
 };
+use safe_cex_engine::log::{Level, code};
 use safe_cex_engine::model::*;
 use safe_cex_engine::request_context::Operation;
 use safe_cex_engine::{
@@ -340,7 +341,7 @@ const BUILDER_UNAPPROVED: &str = "Builder fee has not been approved.";
 const BUILDER_UNCONFIRMED: &str =
     "the builder fee approval is not confirmed; approve the builder fee, then retry";
 /// Hyperliquid refuses an order worth less than this.
-const MIN_ORDER_VALUE: f64 = 10.0;
+pub(crate) const MIN_ORDER_VALUE: f64 = 10.0;
 /// Batched order actions weigh `1 + floor(n / 40)`, so 40 orders still cost one request.
 /// https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits
 const MAX_BATCH: usize = 40;
@@ -510,6 +511,9 @@ enum Status {
 #[derive(Deserialize)]
 struct Oid {
     oid: u64,
+    /// The filled size, on a `filled` row only.
+    #[serde(default, rename = "totalSz")]
+    total_size: Option<String>,
 }
 impl Hyperliquid {
     pub(crate) fn trade_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
@@ -1108,9 +1112,10 @@ impl Hyperliquid {
         } else {
             WireType::Limit {
                 limit: LimitWire {
-                    tif: if opts.time_in_force == Some(TimeInForce::PostOnly)
-                        && opts.kind == OrderType::Limit
-                    {
+                    // A market order takes what its price cap allows and never rests (TEAL-1057).
+                    tif: if opts.kind == OrderType::Market {
+                        "Ioc"
+                    } else if opts.time_in_force == Some(TimeInForce::PostOnly) {
                         "Alo"
                     } else {
                         "Gtc"
@@ -1919,6 +1924,9 @@ impl Hyperliquid {
                         Status::Error { .. } => continue,
                         Status::Resting { resting } => (Some(resting.oid.to_string()), true),
                         Status::Filled { filled } => {
+                            if let Some(record) = records.get(index) {
+                                notice_partial_fill(cx, &record.order, &filled);
+                            }
                             if !self.spot
                                 && let Some(record) = records.get(index)
                                 && cx
@@ -2757,6 +2765,33 @@ pub(crate) fn tp_projection_reference(t: &safe_cex_engine::model::Ticker) -> Opt
         .iter()
         .all(|p| (p - reference).abs() / reference <= 0.25)
         .then_some(reference)
+}
+
+/// Hyperliquid answers a partly filled IOC as plainly `filled`; only `totalSz` tells.
+fn notice_partial_fill(cx: &mut Cx<'_, Pending>, order: &Order, row: &Oid) {
+    let Some(filled) = row.total_size.as_deref().map(num::parse) else {
+        return;
+    };
+    if order.time_in_force != Some(TimeInForce::ImmediateOrCancel)
+        || !filled.is_finite()
+        || filled >= order.amount * (1.0 - 1e-9)
+    {
+        return;
+    }
+    cx.notice(
+        Level::Warn,
+        code::ORDER_PARTIALLY_FILLED,
+        format!(
+            "Only {filled} of {} {} was filled by your market {}. The rest was cancelled.",
+            order.amount,
+            order.symbol,
+            if order.side == OrderSide::Buy {
+                "buy"
+            } else {
+                "sell"
+            },
+        ),
+    );
 }
 
 /// The pending store rows for one order's wires, in wire order.

@@ -30,15 +30,15 @@ pub use routing::{
 #[cfg(feature = "venues")]
 pub use server::spawn_venue_account;
 pub use server::{
-    AccountHandle, BookLevels, ClientLink, DisposalCause, FrameServer, InputRefused, Outgoing,
-    ServerConfig, spawn_account,
+    AccountHandle, BookLevels, ClientLink, CommandFence, DisposalCause, FrameServer, InputRefused,
+    Outgoing, ServerConfig, spawn_account,
 };
 pub use socket_health::{
     SOCKET_STALE_MS, SocketDiagnostics, SocketHealth, SocketStats, SocketSummary,
 };
 pub use transport::{
     BoundHttp, HttpPrepareError, HttpPrepareFuture, NetworkTransport, PreparedHttp, RequestBudget,
-    SocketConnection, Transport, WebSocketWriteError, WebSocketWriter,
+    SendRefusal, SocketConnection, Transport, WebSocketWriteError, WebSocketWriter,
 };
 #[cfg(feature = "nonce-drain")]
 pub use transport::{DrainFuture, Drained};
@@ -72,6 +72,8 @@ pub enum HostEvent {
     HttpEnd(RequestId),
     HttpFailed(RequestId, String),
     HttpBudgetRefused(RequestId),
+    /// The transport refused this request before handing any of it to a socket.
+    HttpNotSent(RequestId, SendRefusal),
     HttpPrepared(
         safe_cex_engine::request_context::Preparation,
         Result<Box<dyn PreparedHttp>, HttpPrepareError>,
@@ -148,6 +150,7 @@ pub struct Host<V: Venue, T: Transport> {
     timers: HashMap<TimerId, AbortHandle>,
     managed_http: managed_http::Requests,
     signing_tasks: HashMap<RequestId, managed_http::Task>,
+    command_fences: HashMap<safe_cex_engine::CommandId, CommandFence>,
     clock: fn() -> f64,
     terminal: Option<VenueError>,
     terminal_reported: bool,
@@ -218,6 +221,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
             timers: HashMap::new(),
             managed_http: Default::default(),
             signing_tasks: HashMap::new(),
+            command_fences: HashMap::new(),
             clock: now_ms,
             terminal: None,
             terminal_reported: false,
@@ -550,6 +554,10 @@ impl<V: Venue, T: Transport> Host<V, T> {
             HostEvent::HttpEnd(request) => engine.handle(now, Event::HttpEnd { request }),
             HostEvent::HttpBudgetRefused(request) => {
                 engine.legacy_http_budget_refused(now, request, transport::REQUEST_BUDGET_MESSAGE)
+            }
+            HostEvent::HttpNotSent(request, refusal) => {
+                let (reason, error) = refusal.into_parts();
+                engine.http_not_sent(now, request, reason, error)
             }
             HostEvent::HttpFailed(request, error) => engine.handle(
                 now,

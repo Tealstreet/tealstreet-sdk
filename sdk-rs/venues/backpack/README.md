@@ -249,3 +249,19 @@ Tests use documented payloads and public deterministic signing keys. Generate
 the private replay tape with `corepack yarn -s rust:private-tape-backpack`; the
 public fixture comes from a read-only live recording. Gate corrections for TS
 mapping and throttling defects are declared in `../../harness/gate.mjs`.
+
+## Causal open-orders read (TEAL-1006)
+
+`refreshes_orders` is true: an accepted [`GET /api/v1/orders`](https://docs.backpack.exchange/)
+commits an account cover. Without a symbol it returns every open order in one unpaged answer, and
+its rows carry the trigger fields. The cover speaks only for markets the client carries: an order
+on any other market (spot, hidden, delisted) is skipped, does not block the cover and is never
+claimed as absent. A failed read, a carried row that does not map, a row naming no market, a
+working order on a market whose catalogue row was malformed, or an order change or placement
+answer while the read was out leaves it without a cover; an overtaken refresh reads again after
+one second.
+
+A read that proposes or settles a trigger repair commits its cover first, so uncertain-order holds
+lift meanwhile. Only a read that starts a repair, or retires one whose order has gone, then withdraws
+its causal token, and the next read answers the ask. A repair that just waits for its order withdraws
+nothing. An uncertain write starts no extra read, as before.

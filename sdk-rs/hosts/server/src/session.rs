@@ -69,6 +69,8 @@ struct Pending {
     incomplete: Option<Box<HistoryCompleteness>>,
     /// Order-affecting commands are logged with their result when they settle.
     audit: Option<Audit>,
+    /// Tells the account's resident Auto SL how the whole orders this placed ended.
+    whole_orders: Option<crate::resident_auto_stop::WholeOrdersWatch>,
 }
 
 struct Audit {
@@ -1209,7 +1211,9 @@ impl Session {
             _ => Vec::new(),
         };
         if let Some(user) = &self.identity.user {
-            self.taken_over = self.registry.open_session(&self.resume_id, user);
+            self.taken_over = self
+                .registry
+                .open_session(&self.resume_id, user, self.socket);
         }
         self.send(envelope::session_with_delegated(
             &self.resume_id,
@@ -1583,7 +1587,9 @@ impl Session {
                     return Ok(());
                 }
                 self.forget_disposed();
-                if !self.joined.contains_key(&account_name) {
+                if !self.joined.contains_key(&account_name)
+                    && !self.dispose_unresumed(&account_name)
+                {
                     self.refuse_session(&account_name, envelope::SessionRefusal::NotAdmitted);
                 }
                 self.drop_early(&account_name);
@@ -1638,7 +1644,44 @@ impl Session {
         Ok(())
     }
 
+    /// A `dispose` for a label the session this socket named still holds, because the
+    /// resume found that session already resumed, or still open. False when it holds none.
+    fn dispose_unresumed(&self, name: &str) -> bool {
+        let Some(from) = self.identity.resume_from.as_deref() else {
+            return false;
+        };
+        let released = self.identity.resumable
+            && self.identity.user.is_some()
+            && self
+                .registry
+                .release_unresumed_label(from, self.user(), self.socket, name);
+        if released {
+            Log::info(&format!(
+                "dispose label {name} of the session socket {} could not resume",
+                self.socket
+            ));
+            self.metrics.note_dispose();
+        }
+        released
+    }
+
+    fn refuse_delegated_not_offered(&mut self, name: &str) {
+        self.handovers.forget(name);
+        self.drop_early(name);
+        self.handover_out(name)
+            .send(envelope::delegated_not_offered(name));
+    }
+
+    /// An init's settings as this socket's user may choose them.
+    fn permitted_settings(&self, mut init: InitPayload) -> InitPayload {
+        if crate::auth::is_flowstack_user(self.user()) {
+            init.drop_client_broker();
+        }
+        init
+    }
+
     async fn init(&mut self, init: InitPayload) -> Result<(), Close> {
+        let init = self.permitted_settings(init);
         let out = self.out.with_instance_id(init.instance_id.as_deref());
         if init.account_name.len() > SESSION_NAME_BYTES {
             out.send(envelope::session_refused(
@@ -1697,6 +1740,17 @@ impl Session {
             ));
             return Ok(());
         }
+        // Before any proof or slot, for every init: private, public-only, join and resume.
+        if let Some(refusal) = self
+            .registry
+            .exchange_refusal(self.user(), &init.exchange_name)
+        {
+            self.cancel_verification(&init.account_name);
+            self.handovers.forget(&init.account_name);
+            self.drop_early(&init.account_name);
+            out.send(envelope::exchange_not_offered(&init.account_name, &refusal));
+            return Ok(());
+        }
         if !self.registration_outputs.contains_key(&init.account_name)
             && self.registration_outputs.len() >= SESSION_LABELS
         {
@@ -1718,6 +1772,10 @@ impl Session {
         ));
         self.cancel_verification(&init.account_name);
         if init.signing_mode.as_deref() == Some("delegated") {
+            if crate::auth::is_flowstack_user(self.user()) {
+                self.refuse_delegated_not_offered(&init.account_name);
+                return Ok(());
+            }
             if init.resume == Some(true) {
                 self.resume_delegated(init, out, interval).await;
             } else {
@@ -1963,6 +2021,8 @@ impl Session {
                         envelope::InitRefusalReasonClass::Unknown,
                         ProbeRefusal::CAPACITY.into(),
                     )
+                } else if let Some(reason) = envelope::ResidentRefusal::from_message(&error) {
+                    envelope::init_resident_refused(&init.account_name, reason)
                 } else {
                     envelope::error(Some(&init.account_name), &error)
                 });
@@ -2299,6 +2359,10 @@ impl Session {
         };
         if msg.op == "delegated-key-req" {
             self.cancel_verification(&name);
+            if crate::auth::is_flowstack_user(self.user()) {
+                self.refuse_delegated_not_offered(&name);
+                return;
+            }
             let venue = self.handover_venue(&name, &msg.data);
             if let Some(venue) = venue
                 .as_ref()
@@ -2510,12 +2574,20 @@ impl Session {
         let interval = self.joined[name].client.publication.borrow().clone();
         let result = match serde_json::from_value::<InitPayload>(data["settings"].clone()) {
             Ok(init) if init.account_name == name => {
+                let init = self.permitted_settings(init);
                 let joined = &self.joined[name];
                 let account = joined.account.clone();
                 let admitted_mode = joined.admitted_mode;
-                self.settings_change(init, account)
-                    .await
-                    .map(|account| (account, admitted_mode))
+                match self
+                    .registry
+                    .exchange_refusal(self.user(), &init.exchange_name)
+                {
+                    Some(refusal) => Err(refusal),
+                    None => self
+                        .settings_change(init, account)
+                        .await
+                        .map(|account| (account, admitted_mode)),
+                }
             }
             _ => Err("Apply settings requires settings for this account label".into()),
         };
@@ -3171,6 +3243,7 @@ impl Session {
             group: group.clone(),
             incomplete: None,
             audit: None,
+            whole_orders: None,
         };
         if !self.joined[name].account.running.io_allowed() {
             self.command_failure(
@@ -3239,6 +3312,7 @@ impl Session {
             },
         });
         completion.audit = audit;
+        completion.whole_orders = joined.account.watch_whole_orders(&command);
         joined.client.pending.lock().unwrap().insert(id, completion);
         let (client, handle) = (joined.client.id, joined.account.handle.clone());
         let (pending, out, name) = (joined.client.pending.clone(), out, name.to_owned());
@@ -3546,7 +3620,27 @@ fn after_load_pool<'a>(
     }
 }
 
+/// TS: not mayHaveTakenEffect.
+fn proven_no_effect(error: &Value) -> bool {
+    error["outcome"] == "notSent"
+        || (error["outcome"] == "rejected"
+            && !error["partial"].is_object()
+            && error["partialOrderIds"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+            && error["partialOrderCount"]
+                .as_u64()
+                .is_none_or(|kept| kept == 0))
+}
+
 fn settle(out: &Out, name: &str, mut pending: Pending, outcome: Result<Value, Value>) {
+    if let Some(watch) = pending.whole_orders.take() {
+        match &outcome {
+            Ok(ids) => watch.answered(ids),
+            Err(error) if proven_no_effect(error) => watch.had_no_effect(),
+            Err(_) => {}
+        }
+    }
     let audit = pending.audit.take().map(|mut audit| {
         if let Err(error) = &outcome
             && error["outcome"] == "notSent"
@@ -4034,6 +4128,8 @@ fn notice_to_msg(
             let _ = out.send(envelope::msg(name, "engine-event", notice.clone()));
             if notice["code"] == "order.rejected" && notice["level"] == "error" {
                 let _ = out.send(envelope::msg(name, "error", json!([notice["message"]])));
+            } else if notice["code"] == "order.partially_filled" {
+                let _ = out.send(envelope::msg(name, "warning", json!([notice["message"]])));
             }
         }
         ("deactivate", _) => {
@@ -4466,6 +4562,7 @@ mod tests {
     mod delegated_instance_id;
     mod delegated_venue_admission;
     mod instance_id;
+    mod offline_removal;
 
     const WEB_CHASE: &str = r#"{"symbol":"BTCUSDT","size":0.01,"side":"buy","maxAttempts":1000,"reduceOnly":false,"delay":500,"origin":"web"}"#;
     const WEB_TWAP: &str = r#"{"accountName":"acct","activeMarket":{"id":"BTCUSDT","symbol":"BTCUSDT","base":"BTC","quote":"USDT","active":true,"precision":{"amount":0.001,"price":0.1},"limits":{"amount":{"min":0.001,"max":1000},"leverage":{"min":1,"max":100}},"isPerpetual":true},"size":0.1,"duration":600,"ordersCount":10,"side":"buy","chaserDelay":500,"reduceOnly":false,"randomnessPercentage":0,"useLimitOrders":false,"useChaserOrders":false,"origin":"web"}"#;
@@ -4553,6 +4650,222 @@ mod tests {
         };
         let session = Session::new(registry, Arc::new(Metrics::default()), identity, out);
         (session, sent)
+    }
+
+    #[tokio::test]
+    async fn only_a_flowstack_socket_loses_its_own_broker_and_builder_choice() {
+        let registry = crate::accounts::tests::registry();
+        let chosen = |venue: &str| InitPayload {
+            exchange_name: venue.into(),
+            hyperliquid_builder: Some(envelope::HyperliquidBuilder {
+                address: format!("0x{}", "1".repeat(40)),
+                fee_tenths_bps: 50.0,
+            }),
+            okx_broker_id: Some("SyntheticSub1".into()),
+            ..acct_init()
+        };
+        let (flowstack, _sent) = user_session(registry.clone(), "fs:app:u");
+        let (tealstreet, _sent) = user_session(registry.clone(), "u");
+        for (venue, field) in [("hyperliquid", "hyperliquidBuilder"), ("okx", "extra")] {
+            let options = |session: &Session| {
+                let init = session.permitted_settings(chosen(venue));
+                crate::accounts::engine_options(&init, false)
+            };
+            let kept = options(&flowstack);
+            assert!(kept.get(field).is_none(), "{venue}");
+            assert_eq!(kept["brokerAttribution"], true);
+            assert!(options(&tealstreet).get(field).is_some(), "{venue}");
+        }
+    }
+
+    /// The first refusal reason and whether a handover key was offered.
+    fn delegated_answer(sent: &mut crate::out::Receiver) -> (Option<String>, bool) {
+        let (mut reason, mut offered) = (None, false);
+        while let Ok(frame) = sent.try_recv() {
+            let frame: Value = serde_json::from_str(&frame).unwrap();
+            offered |= frame["d"]["op"] == "delegated-key";
+            if frame["d"]["op"] == "error" {
+                reason = reason.or(frame["d"]["data"][1]["reason"].as_str().map(str::to_owned));
+            }
+        }
+        (reason, offered)
+    }
+
+    #[tokio::test]
+    async fn a_flowstack_user_is_refused_every_delegated_request() {
+        let registry = crate::accounts::tests::registry();
+        let key_req = r#"{"t":"msg","d":{"op":"delegated-key-req","accountName":"acct","data":{"exchangeName":"hyperliquid"}}}"#;
+        let init = |extra: Value| {
+            let mut data = json!({"accountName": "acct", "exchangeName": "hyperliquid", "key": "k",
+                "signingMode": "delegated"});
+            data.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            json!({"t": "init", "d": data}).to_string()
+        };
+        let requests = [
+            key_req.to_owned(),
+            init(json!({})),
+            init(json!({"claimDelegated": true})),
+            init(json!({"resume": true, "resumeProof": "p"})),
+        ];
+        let not_offered = Some("delegated_not_offered".to_owned());
+        let (mut flowstack, mut sent) = user_session(registry.clone(), "fs:app:u");
+        for request in &requests {
+            flowstack.handle(request).await.unwrap();
+            let answer = delegated_answer(&mut sent);
+            assert_eq!(answer, (not_offered.clone(), false), "{request}");
+        }
+        assert_eq!(registry.account_count(), 0);
+        // Tealstreet's users are offered the handover key as before.
+        let (mut tealstreet, mut sent) = user_session(registry.clone(), "u");
+        tealstreet.handle(key_req).await.unwrap();
+        assert_eq!(delegated_answer(&mut sent), (None, true));
+        for request in &requests[1..] {
+            tealstreet.handle(request).await.unwrap();
+            assert_ne!(delegated_answer(&mut sent).0, not_offered, "{request}");
+        }
+        flowstack.close();
+        tealstreet.close();
+    }
+
+    fn hyperliquid_init() -> InitPayload {
+        InitPayload {
+            exchange_name: "hyperliquid".into(),
+            key: format!("0x{}", "1".repeat(40)),
+            hyperliquid_signer_address: Some(format!("0x{}", "2".repeat(40))),
+            ..acct_init()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_flowstack_user_opens_hyperliquid_accounts_only() {
+        let refused = Some("exchange_not_offered".to_owned());
+        // With the possession proof on, a private refusal must come before it starts.
+        let mut registry = Registry::new(
+            crate::threads::EngineThreads::start(1).unwrap(),
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_secs(60),
+        );
+        crate::accounts::testing::set_join_admission(&mut registry, true);
+        let registry = Arc::new(registry);
+        let (mut flowstack, mut sent) = user_session(registry.clone(), "fs:app:u");
+        let (mut tealstreet, mut teal_sent) = user_session(registry.clone(), "u");
+        let public = |init: InitPayload| InitPayload {
+            public_only: Some(true),
+            ..init
+        };
+        for init in [
+            acct_init(),
+            public(acct_init()),
+            InitPayload {
+                resume: Some(true),
+                ..acct_init()
+            },
+            InitPayload {
+                signing_mode: Some("delegated".into()),
+                ..acct_init()
+            },
+        ] {
+            flowstack.init(init).await.unwrap();
+            assert_eq!(delegated_answer(&mut sent).0, refused);
+            assert!(flowstack.pending_verifications.is_empty(), "no proof began");
+        }
+        assert_eq!(registry.account_count(), 0);
+        flowstack.init(public(hyperliquid_init())).await.unwrap();
+        assert_eq!(delegated_answer(&mut sent).0, None);
+        assert_eq!(registry.account_count(), 1);
+        // Moving that account to another exchange is refused, and leaves it running.
+        let settings = json!({"accountName": "acct", "exchangeName": "bybit", "publicOnly": true});
+        flowstack
+            .apply_settings("acct", json!({"requestId": 1, "settings": settings}))
+            .await;
+        let mut answered = false;
+        while let Ok(frame) = sent.try_recv() {
+            answered |= format!("{frame:?}").contains("This app supports Hyperliquid only");
+        }
+        assert!(answered);
+        assert_eq!(flowstack.joined["acct"].account.venue, "hyperliquid");
+        // Tealstreet's users open any exchange, as before.
+        tealstreet.init(public(acct_init())).await.unwrap();
+        assert_ne!(delegated_answer(&mut teal_sent).0, refused);
+        assert_eq!(registry.account_count(), 2);
+        flowstack.close();
+        tealstreet.close();
+    }
+
+    #[tokio::test]
+    async fn a_flowstack_user_still_opens_a_cosigned_account() {
+        let registry = crate::accounts::tests::registry();
+        let (mut session, mut sent) = user_session(registry.clone(), "fs:app:u");
+        for mode in [None, Some("cosigned".to_owned())] {
+            session
+                .init(InitPayload {
+                    signing_mode: mode,
+                    ..hyperliquid_init()
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(delegated_answer(&mut sent).0, None);
+        assert_eq!(registry.account_count(), 1);
+        assert!(session.joined["acct"].account.delegated().is_none());
+        session.close();
+    }
+
+    #[tokio::test]
+    async fn the_registry_itself_installs_no_flowstack_key() {
+        let registry = crate::accounts::tests::registry();
+        let pair = || crate::delegated::DelegatedPair::new("k".into(), "s".into(), None);
+        let init = InitPayload {
+            signing_mode: Some("delegated".into()),
+            exchange_name: "bybit".into(),
+            ..acct_init()
+        };
+        let open = |user: &'static str| {
+            registry.obtain_delegated(user, &init, 1, None, Arc::new(|_| true), pair())
+        };
+        assert_eq!(
+            open("fs:app:u").await.err().as_deref(),
+            Some(envelope::DELEGATED_NOT_OFFERED)
+        );
+        assert_ne!(
+            open("u").await.err().as_deref(),
+            Some(envelope::DELEGATED_NOT_OFFERED)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_flowstack_init_over_the_cap_gets_the_typed_refusal() {
+        let mut registry = Registry::new(
+            crate::threads::EngineThreads::start(1).unwrap(),
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_secs(60),
+        )
+        .with_flowstack_limits(crate::config::FlowstackLimits {
+            per_box: 1,
+            per_app: 1,
+            per_user: 1,
+            ..Default::default()
+        });
+        crate::accounts::testing::set_join_admission(&mut registry, false);
+        let registry = Arc::new(registry);
+        let public = |name: &str| InitPayload {
+            account_name: name.into(),
+            public_only: Some(true),
+            ..hyperliquid_init()
+        };
+        let (mut session, mut sent) = user_session(registry.clone(), "fs:app:u");
+        session.init(public("one")).await.unwrap();
+        while sent.try_recv().is_ok() {}
+        session.init(public("two")).await.unwrap();
+        let mut refused = false;
+        while let Ok(frame) = sent.try_recv() {
+            refused |= format!("{frame:?}").contains("flowstack-user-limit");
+        }
+        assert!(refused);
+        assert_eq!(registry.account_count(), 1);
+        session.close();
     }
 
     #[tokio::test]
@@ -7305,7 +7618,16 @@ mod tests {
         assert_eq!(error["d"]["op"], "error");
         assert_eq!(error["d"]["data"], json!(["EC_PostOnlyWillTakeLiquidity"]));
 
-        // A warning, and any other code, stays on `engine-event` only.
+        // A partial market fill is a warning the user must see (TEAL-1057).
+        let partial =
+            json!({"type":"event","level":"warn","code":"order.partially_filled","message":"m"});
+        notice_to_msg(&out, "acct", &partial, &pending);
+        sent.try_recv().unwrap();
+        let warning: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(warning["d"]["op"], "warning");
+        assert_eq!(warning["d"]["data"], json!(["m"]));
+
+        // Any other warning or code stays on `engine-event` only.
         for event in [
             json!({"type":"event","level":"warn","code":"order.rejected","message":"m"}),
             json!({"type":"event","level":"error","code":"ws.closed","message":"m"}),
@@ -7362,6 +7684,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 audit: None,
+                whole_orders: None,
             },
         );
         notice_to_msg(&out, "acct", &json!({"type":"event","command":1}), &pending);
@@ -7399,6 +7722,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 audit: None,
+                whole_orders: None,
             },
         );
         let event = json!({"type":"event","level":"info","code":"history.incomplete","message":"partial","fields":{"command":3}});
@@ -7472,6 +7796,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 audit: None,
+                whole_orders: None,
             },
         );
         let notice =
@@ -7499,6 +7824,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 audit: None,
+                whole_orders: None,
             },
         );
         let message = "Your BTCUSDT edit was sent before the old stop’s cancellation was confirmed ({}). Check your open orders for a second stop.";
@@ -7508,6 +7834,78 @@ mod tests {
         let reply: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert_eq!(reply["d"]["data"]["success"], false);
         assert_eq!(reply["d"]["data"]["result"]["message"], message);
+    }
+
+    /// TEAL-1060: the resident hears the ids a client's take profit was answered with, or
+    /// whether its failure proves nothing rests; a client that left before the answer proves nothing.
+    #[test]
+    fn a_clients_take_profit_tells_the_resident_its_answer() {
+        use crate::resident_auto_stop::{Input, WholeOrdersAnswer, watch_whole_orders};
+        let take_profit: safe_cex_engine::model::PlaceOrderOpts = serde_json::from_value(json!({
+            "symbol": "BTCUSDT", "type": "take_profit_market", "side": "sell", "amount": 0.0,
+            "price": 70_000.0}))
+        .unwrap();
+        let (out, _sent, _) = Out::channel(16);
+        for (notice, expected) in [
+            (
+                Some(json!({"type":"done","command":3,"result":"[\"88\",\"89\"]"})),
+                WholeOrdersAnswer::Placed(vec!["88".to_owned(), "89".to_owned()]),
+            ),
+            (
+                Some(
+                    json!({"type":"done","command":3,"error":"refused","detail":{"outcome":"notSent"}}),
+                ),
+                WholeOrdersAnswer::NoEffect,
+            ),
+            (
+                Some(
+                    json!({"type":"done","command":3,"error":"refused","detail":{"outcome":"rejected"}}),
+                ),
+                WholeOrdersAnswer::NoEffect,
+            ),
+            (
+                Some(
+                    json!({"type":"done","command":3,"error":"refused","detail":{
+                    "outcome":"rejected","partialOrderIds":["88"]}}),
+                ),
+                WholeOrdersAnswer::Unknown,
+            ),
+            (
+                Some(json!({"type":"done","command":3,"error":"no answer"})),
+                WholeOrdersAnswer::Unknown,
+            ),
+            (None, WholeOrdersAnswer::Unknown),
+        ] {
+            let (tell, told) = std::sync::mpsc::channel();
+            let watch =
+                watch_whole_orders("woo", std::slice::from_ref(&take_profit), move |input| {
+                    tell.send(input).unwrap();
+                });
+            let pending = Arc::new(Mutex::new(HashMap::from([(
+                3,
+                Pending {
+                    request_id: json!(9),
+                    method: "placeOrder".into(),
+                    reply: methods::Reply::Result,
+                    group: None,
+                    incomplete: None,
+                    audit: None,
+                    whole_orders: watch,
+                },
+            )])));
+            assert!(matches!(
+                told.try_recv().unwrap(),
+                Input::WholeOrdersSent(..)
+            ));
+            match notice {
+                Some(notice) => notice_to_msg(&out, "acct", &notice, &pending),
+                None => drop(pending),
+            }
+            let Input::WholeOrdersAnswered(_, answer) = told.try_recv().unwrap() else {
+                panic!("told of the answer");
+            };
+            assert_eq!(answer, expected);
+        }
     }
 
     #[test]
@@ -7525,6 +7923,7 @@ mod tests {
                 group: None,
                 incomplete: None,
                 audit: None,
+                whole_orders: None,
             },
         );
         let notice = json!({"type":"done","command":3,"result":"[\"o1\"]"});

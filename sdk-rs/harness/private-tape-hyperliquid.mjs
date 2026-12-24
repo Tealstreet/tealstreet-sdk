@@ -168,7 +168,7 @@ frontendOrders([]);
 update(stop, 'canceled');
 
 // HIP-3 asset index is 110000 for the first deployed DEX. Caller IDs also
-// survive a normal standalone trigger and a market-as-Gtc order.
+// survive a normal standalone trigger and a market-as-Ioc order.
 command({ op: 'placeOrders', orders: [{ symbol: 'XYZ|FOO-PERP', type: 'take_profit_market', side: 'sell', amount: 1, price: 60, reduceOnly: true, clientOrderId: cloid(3) }] });
 reply({ type: 'order', orders: [trigger(110000, false, '47.5', '1', true, '60', 'tp', cloid(3))], grouping: 'na', builder: BUILDER }, [{ resting: { oid: 3003 } }]);
 const hipStop = order('xyz:FOO', 3003, 'A', 47.5, 1, { cloid: cloid(3), reduceOnly: true, isTrigger: true, triggerPx: '60', orderType: 'Take Profit Market', tif: '' });
@@ -179,7 +179,7 @@ reply({ type: 'cancel', cancels: [{ a: 110000, o: 3003 }] }, ['success']);
 frontendOrders([], 'xyz');
 update(hipStop, 'canceled');
 command({ op: 'placeOrders', orders: [{ symbol: 'ETH-PERP', type: 'market', side: 'buy', amount: 0.1, clientOrderId: cloid(4) }] });
-reply({ type: 'order', orders: [limit(1, true, '210', '0.1', false, cloid(4))], grouping: 'na', builder: BUILDER }, [{ filled: { oid: 3004, totalSz: '0.1', avgPx: '200' } }]);
+reply({ type: 'order', orders: [limit(1, true, '210', '0.1', false, cloid(4), 'Ioc')], grouping: 'na', builder: BUILDER }, [{ filled: { oid: 3004, totalSz: '0.1', avgPx: '200' } }]);
 update(order('ETH', 3004, 'B', 210, 0, { cloid: cloid(4), origSz: '0.1' }), 'filled');
 
 if (SPOT) {
