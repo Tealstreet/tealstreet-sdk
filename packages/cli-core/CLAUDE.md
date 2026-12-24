@@ -327,6 +327,9 @@ registers one, so the web worker and `exchange-mcp` never gate here (web refuses
 placement. Position percentages use the same wrapper, so neither full nor
 percentage closes can turn unknown evidence into a guessed quantity.
 
+Pass a percent size its position side through `TradingBaseCommand.sizingSide`: a hedge
+account can hold both legs of a symbol, and without a side the first one listed wins.
+
 Position percentages for close-like commands use shared `roundPercentageCloseSize`:
 under 100% floors to the native step and refuses a zero result with size/step;
 100% preserves the full native size. Explicit notional/native amounts keep their

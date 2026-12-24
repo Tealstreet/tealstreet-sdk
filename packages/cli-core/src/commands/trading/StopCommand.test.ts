@@ -573,3 +573,21 @@ describe('StopCommand — suffix-USD size regression', () => {
     expect(order.amount).toBeCloseTo(0.02);
   });
 });
+
+describe('StopCommand — says what it placed (TEAL-1175)', () => {
+  it.each([
+    [['stop', '49000'], PositionSide.Long, 'Placing a stop order'],
+    [['stop', '1%'], PositionSide.Long, 'Placing a take profit order, not a stop: 50500 is above the market'],
+    [['stop', '49000'], PositionSide.Short, 'Placing a take profit order, not a stop: 49000 is at or below the market'],
+    [['stop', '48900', 'trigger', '49000'], PositionSide.Long, 'Placing a limit stop order'],
+    [
+      ['stop', '51000', 'trigger', '50900'],
+      PositionSide.Long,
+      'Placing a limit take profit order, not a stop: 50900 is above the market',
+    ],
+  ])('%j on a %s', async (args, side, message) => {
+    const c = ctx(args, makeExchange([pos({ side })]));
+    expect((await new StopCommand().execute(c)).success).toBe(true);
+    expect(vi.mocked(c.adapter.printSuccess).mock.calls).toEqual([[message]]);
+  });
+});

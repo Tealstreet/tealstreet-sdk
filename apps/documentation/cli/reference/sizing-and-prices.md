@@ -58,6 +58,10 @@ resolves against the **open position** (e.g. `sell 50% reduce` closes
 half your position), not free balance. Use `%bal` or `%pos` explicitly
 when you want to override the default.
 
+In hedge mode you can hold a long and a short on one symbol. A `reduce` order's
+percent is then taken from the side it closes: `swarm buy 50% into 2 reduce` buys
+back half of the **short**. An entry's `%pos` is taken from its own side.
+
 ### Every price and size is rounded to the venue before it is sent
 
 Whatever you type is snapped to the market's real tick size and lot step

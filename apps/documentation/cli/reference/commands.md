@@ -79,6 +79,8 @@ Source: `packages/cli-core/src/commands/trading/BuyCommand.ts`, `SellCommand.ts`
 ### `stop`
 
 Reduce-only stop loss or take-profit. Decided by trigger price vs mark.
+A trigger on the profit side of the market is a take profit, not a stop, and the
+command says so: on a long, `stop 1%` prints `Placing a take profit order, not a stop`.
 
 `at` is optional — `stop 18500` and `stop at 18500` do the same thing.
 
@@ -197,6 +199,11 @@ Source: `TrailCommand.ts`.
 | `close all` / `allpos`     | Every open position                  |
 | `close 50%` / `close $100` | Partial close of focused             |
 | `close longs 50%`          | Partial close of every long globally |
+
+**If the position you name isn't open, `close` says so and exits 1.** That covers
+`close`, `close long` and `close short`, and it stops a `;` chain. With several symbols,
+it closes the ones that are open and names the rest. The global variants still exit 0
+when there is nothing to close.
 
 Global variants (`longs`, `shorts`, `all`, `allpos`) honor the
 [whitelist](./safety.md#whitelist). Source: `CloseCommand.ts`.

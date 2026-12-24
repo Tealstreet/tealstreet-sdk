@@ -134,7 +134,7 @@ export class SwarmCommand extends TradingBaseCommand {
         symbol,
         sizeArg,
         true,
-        undefined,
+        this.sizingSide(exchange, symbol, side, reduceOnly),
         reduceOnly ? 'position' : 'balance',
       );
     } catch (e) {

@@ -1,7 +1,7 @@
 import { BaseCommand } from '../BaseCommand';
 import type { CommandContext, CommandResult } from '../Command';
 import type { ExchangeLike } from '../../types';
-import { PositionSide } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { add, adjust } from '@tealstreet/safe-cex/src/utils/safe-math';
 import { roundToNearestMultipleDown } from '@tealstreet/math/src/roundToNearestMultiple';
 import { amountPrecisionOf } from '../../utils/marketPrecision';
@@ -186,6 +186,25 @@ export abstract class TradingBaseCommand extends BaseCommand {
   }
 
   /**
+   * The leg a percentage size is measured on. An order that reduces closes the opposite side; an entry uses its own
+   * side when a hedge account holds it, else the only position there is.
+   */
+  protected sizingSide(
+    exchange: ExchangeLike,
+    symbol: string,
+    side: OrderSide,
+    reduceOnly: boolean,
+  ): PositionSide | undefined {
+    const [opens, closes] =
+      side === OrderSide.Buy ? [PositionSide.Long, PositionSide.Short] : [PositionSide.Short, PositionSide.Long];
+    if (reduceOnly) return closes;
+    const holdsOwnSide = (exchange.store?.positions ?? []).some(
+      (position) => position.symbol === symbol && position.side === opens && position.contracts !== 0,
+    );
+    return holdsOwnSide ? opens : undefined;
+  }
+
+  /**
    * Parse a size argument and convert to contract size.
    *
    * Accepted forms (Phase 0 decision 1):
@@ -257,7 +276,9 @@ export abstract class TradingBaseCommand extends BaseCommand {
       if (!balance) {
         throw new Error('Balance not available yet, try again');
       }
-      const positionForLev = (exchange.store?.positions ?? []).find((p) => p.symbol === symbol && p.contracts !== 0);
+      const positionForLev = (exchange.store?.positions ?? []).find(
+        (p) => p.symbol === symbol && p.contracts !== 0 && (side === undefined || p.side === side),
+      );
       const leverage = positionForLev?.leverage ?? 1;
       const notional = (balance.free * leverage * pct * sizeFraction) / 100;
       // Inverse contracts are USD-denominated: each contract is

@@ -109,6 +109,8 @@ export class CloseCommand extends TradingBaseCommand {
     }
 
     const positions = exchange.store?.positions ?? [];
+    const held = onlyLongs ? 'long position' : onlyShorts ? 'short position' : 'position';
+    const unmatched: string[] = [];
 
     for (const symbol of possibleSymbols) {
       const symbolPositions = positions.filter(
@@ -123,6 +125,8 @@ export class CloseCommand extends TradingBaseCommand {
                 ? position.side === PositionSide.Long
                 : false),
       );
+
+      if (symbolPositions.length === 0) unmatched.push(symbol);
 
       if (sizeArg && symbolPositions.length > 1) {
         return this.error(
@@ -158,7 +162,10 @@ export class CloseCommand extends TradingBaseCommand {
       }
     }
 
+    const missing = `No ${held} open on ${unmatched.join(', ')}`;
+    if (unmatched.length === possibleSymbols.length) return this.error(`${missing}. Nothing was closed.`);
     this.printSuccess(ctx, sizeArg ? 'Partial close placed' : 'Positions closed');
+    if (unmatched.length > 0) this.printWarning(ctx, missing);
     return this.success();
   }
 

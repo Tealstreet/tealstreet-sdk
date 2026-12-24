@@ -162,6 +162,7 @@ export class StopCommand extends TradingBaseCommand {
         );
       }
 
+      const placed: string[] = [];
       for (const { side } of positionSides) {
         const isLong = side === PositionSide.Long;
         // TP vs SL is decided by trigger vs mark — that's when the
@@ -182,10 +183,17 @@ export class StopCommand extends TradingBaseCommand {
           triggerPrice,
           amount,
         };
-        await exchange.placeOrder(prepareCliOrder(exchange, stopOrder));
+        const prepared = prepareCliOrder(exchange, stopOrder);
+        await exchange.placeOrder(prepared);
+        const kind = triggerIdx !== -1 ? 'limit ' : '';
+        placed.push(
+          stopOrder.type === OrderType.TakeProfit
+            ? `Placing a ${kind}take profit order, not a stop: ${prepared.triggerPrice} is ${isLong ? 'above' : 'at or below'} the market`
+            : `Placing a ${kind}stop order`,
+        );
       }
 
-      this.printSuccess(ctx, triggerIdx !== -1 ? 'Placing a limit stop order' : 'Placing a stop order');
+      for (const message of placed) this.printSuccess(ctx, message);
       return this.success();
     }
 

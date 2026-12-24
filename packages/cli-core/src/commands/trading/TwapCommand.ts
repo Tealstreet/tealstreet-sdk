@@ -478,7 +478,7 @@ export class TwapCommand extends TradingBaseCommand {
 
     this.printInfo(
       ctx,
-      `Starting TWAP ${side} ${formatPrice(totalSizeNum, market.precision.amount)} ${symbol} over ${formatDuration(durationMs)} in ${slices} slices${useChaserOrders ? ' (using chaser orders)' : ''}`,
+      `Starting TWAP ${side} ${formatPrice(this.sizeToNotional(exchange, symbol, totalSizeNum), 0.01)} of ${symbol} over ${formatDuration(durationMs)} in ${slices} slices${useChaserOrders ? ' (using chaser orders)' : ''}`,
     );
 
     return {

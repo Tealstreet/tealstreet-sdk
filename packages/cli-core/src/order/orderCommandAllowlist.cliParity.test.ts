@@ -156,6 +156,9 @@ class SizeConverter extends TradingBaseCommand {
   async execute(_ctx: CommandContext): Promise<CommandResult> {
     return this.success();
   }
+  override sizingSide(...args: Parameters<TradingBaseCommand['sizingSide']>) {
+    return super.sizingSide(...args);
+  }
   convert(exchange: ExchangeLike, symbol: string, size: OrderSize, side: PositionSide | undefined, price?: number) {
     // A USD size goes straight to the notional conversion: `${usd}` turns exponential at 1e21.
     if (size.kind === 'usd') return this.notionalToSize(exchange, symbol, size.usd, price);
@@ -200,11 +203,7 @@ function expectedOrders(actions: ClassifiedOrderAction[], positions: Position[])
               ? TICKERS[symbol].bid
               : TICKERS[symbol].ask
             : undefined;
-      const reduceSide = action.reduceOnly
-        ? side === OrderSide.Buy
-          ? PositionSide.Short
-          : PositionSide.Long
-        : undefined;
+      const sizedOn = converter.sizingSide(exchange, symbol, side, action.reduceOnly);
       return [
         prepared({
           symbol,
@@ -215,7 +214,7 @@ function expectedOrders(actions: ClassifiedOrderAction[], positions: Position[])
           price,
           stopLoss: action.stopLoss && resolvePrice(action.stopLoss, symbol),
           takeProfit: action.takeProfit && resolvePrice(action.takeProfit, symbol),
-          amount: positive(converter.convert(exchange, symbol, action.size, reduceSide, price)),
+          amount: positive(converter.convert(exchange, symbol, action.size, sizedOn, price)),
         }),
       ];
     }
@@ -231,6 +230,7 @@ function expectedOrders(actions: ClassifiedOrderAction[], positions: Position[])
           (target.kind === 'shorts' && p.side === PositionSide.Short) ||
           (target.kind === 'symbol' && p.symbol === target.symbol && (!target.side || p.side === target.side))),
     );
+    if (target.kind === 'symbol' && targets.length === 0) throw new Error('no position to close');
     // A sized close on a symbol holding both legs needs a side (CloseCommand refuses it).
     if (target.kind === 'symbol' && action.size && targets.length > 1) throw new Error('two legs, no side');
     return targets.map((p) =>
@@ -310,7 +310,7 @@ async function compare(line: string, account: string): Promise<string | undefine
     }
     return undefined;
   }
-  // A refusal only has to stop an order: on a flat account `close BTCUSDT 0%` succeeds by placing nothing.
+  // A refusal only has to stop an order.
   if (GRAMMAR_REFUSALS.has(classified.refusal.reason) && cli.orders.length > 0 && !keywordAsMarket(line)) {
     return `${account}: refused ${classified.refusal.reason}, CLI accepted: ${line}`;
   }

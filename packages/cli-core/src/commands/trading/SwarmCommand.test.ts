@@ -244,6 +244,41 @@ describe('SwarmCommand — slice distribution', () => {
     expect(orders.every((o) => o.amount === 0.1)).toBe(true);
   });
 
+  // TEAL-1175: with both legs open, the first one listed set the size.
+  it.each([
+    ['buy', PositionSide.Short, 0.2],
+    ['sell', PositionSide.Long, 1],
+  ] as const)('sizes a reducing %s from the side it closes', async (side, closes, held) => {
+    const legs = [
+      pos({ id: 'l', side: PositionSide.Long, contracts: 1, positionMode: PositionMode.Hedge }),
+      pos({ id: 's', side: PositionSide.Short, contracts: 0.2, positionMode: PositionMode.Hedge }),
+    ];
+    for (const positions of [legs, [...legs].reverse()]) {
+      const ex = makeExchange({ positions });
+      await cmd.execute(ctx(['swarm', side, '50%', 'into', '2', 'reduce'], ex));
+      expect(placedOrders(ex).map((o) => o.amount)).toEqual([held / 4, held / 4]);
+    }
+    const other = makeExchange({ positions: legs.filter((leg) => leg.side !== closes) });
+    const refused = await cmd.execute(ctx(['swarm', side, '50%', 'into', '2', 'reduce'], other));
+    expect(refused).toMatchObject({
+      success: false,
+      error: expect.stringMatching(new RegExp(`No ${closes} position`)),
+    });
+  });
+
+  it('sizes an entry from its own side, or from the only position there is', async () => {
+    const long = pos({ id: 'l', side: PositionSide.Long, contracts: 1, leverage: 2 });
+    const short = pos({ id: 's', side: PositionSide.Short, contracts: 0.2, leverage: 10 });
+    const amounts = async (positions: Position[], size: string) => {
+      const ex = makeExchange({ positions, balance: bal({ free: 10_000 }) });
+      await cmd.execute(ctx(['swarm', 'sell', size, 'into', '2'], ex));
+      return placedOrders(ex).map((o) => o.amount);
+    };
+    expect(await amounts([long, short], '50%pos')).toEqual([0.05, 0.05]);
+    expect(await amounts([long, short], '10%bal')).toEqual([0.1, 0.1]);
+    expect(await amounts([long], '50%pos')).toEqual([0.25, 0.25]);
+  });
+
   it('uses balance-scoped % for non-reduce entries', async () => {
     const ex = makeExchange({ balance: bal({ free: 100_000 }) });
     // 10% of 100000 USD = 10000 → /50000 = 0.2 BTC → /5 slices = 0.04 each

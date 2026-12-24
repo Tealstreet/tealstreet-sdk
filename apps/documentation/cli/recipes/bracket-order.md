@@ -59,8 +59,11 @@ sell $100 stop +1%
 Short entry with stop 1% above the fill. The stop side flips automatically.
 
 ```text
-buy $100; stop at 49500 trigger 49550
+buy $100; wait position; stop at 49500 trigger 49550
 ```
+
+`wait position` holds the line until the entry shows up as a position. Without it
+`stop` can run first and fail with "No position found", leaving you with no stop.
 
 Limit stop, placed as its own `stop` command because `buy` has no `trigger`
 option. The order rests at 49500 but only activates when mark crosses 49550. On
