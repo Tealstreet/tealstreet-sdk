@@ -5806,3 +5806,13 @@ the 10,240 B reserve and rounds up to a KiB. Other families are unchanged.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | paradex | 2641155 | 2607104 | 2652160 | 11005 | `b4b20844188a1142648159db440e3161dcb50667e0c334186ed8096ec498ab63` |
+
+## 2026-12-24 — TEAL-1189 Bitget whole-position stops (#4652)
+
+Commit `557bfcdbd03` sends a full stop as Bitget's whole-position TP/SL and keeps its other leg. Measured by CI in
+Rust SDK run 51618442471, job 159549006785 (`Rust / wasm family (bitget)`), 4,736 B over the cap; the replay jobs
+measured the same size. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3191424 | 3186688 | 3202048 | 10624 | `b043661b63c4ac9dd87d4f62be58cffed754f7df28c4337c644be4799a3b3e7d` |
