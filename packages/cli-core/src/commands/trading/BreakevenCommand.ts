@@ -2,8 +2,9 @@ import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { failed, moveStop, named, positionStops, watchForListing } from '../../order/moveStop';
 import { nativeCloseSize, prepareCliOrder } from '../../order/prepareCliOrder';
+import { sizedStopNote, wholeStopAmount } from '../../order/wholeStop';
 import { breakevenPrice } from '@tealstreet/script-api-core/src/order/breakevenPrice';
-import { OrderSide, OrderTimeInForce, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import type { Order } from '@tealstreet/safe-cex/src/types';
 
 /**
@@ -118,18 +119,19 @@ export class BreakevenCommand extends TradingBaseCommand {
         ? OrderType.TakeProfit
         : OrderType.StopLoss;
 
-    // Amount 0 is the whole position, resolved when the order is sent, so it can't go stale.
+    // Amount 0 is the whole position, resolved when the order is sent, so it can't go stale. A venue with only sized
+    // stops gets the size held now; left over from a larger position it still only closes, as it is reduce-only.
     const target = prepareCliOrder(
       exchange,
       {
         symbol: targetSymbol,
         side: orderSide,
         type,
-        timeInForce: OrderTimeInForce.GoodTillCancel,
+        // No timeInForce: see StopCommand.
         reduceOnly: true,
         price,
         triggerPrice: price,
-        amount: 0,
+        amount: wholeStopAmount(exchange, position),
       },
       existingStops,
     );
@@ -138,10 +140,12 @@ export class BreakevenCommand extends TradingBaseCommand {
     const covers = (order: Order): boolean =>
       !(Number(order.extra?.conditionalOrderPrice) > 0) && (order.amount === 0 || order.amount >= size * (1 - 1e-9));
     const offset = price === base ? '' : ` (break-even ${base}, offset ${offsetArg})`;
+    const sized = sizedStopNote(target.amount);
+    const note = sized && `.${sized}`;
 
     if (type === OrderType.StopLoss) {
       if ((await moveStop(exchange, target, existingStops, covers)) === 'closed') return this.closed(ctx, targetSymbol);
-      this.printSuccess(ctx, `Stop moved to ${target.price}${offset}`);
+      this.printSuccess(ctx, `Stop moved to ${target.price}${offset}${note}`);
       return this.success();
     }
 
@@ -171,7 +175,7 @@ export class BreakevenCommand extends TradingBaseCommand {
         'unknown',
       );
     }
-    this.printSuccess(ctx, `Take profit placed at ${target.price}${offset}`);
+    this.printSuccess(ctx, `Take profit placed at ${target.price}${offset}${note}`);
     this.printWarning(ctx, beyond);
     return this.success();
   }

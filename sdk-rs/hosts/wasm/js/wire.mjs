@@ -25,6 +25,7 @@ export const SECTION = {
   CAPABILITIES: 19,
   UNDERLYING_TOKENS: 20,
   ACCOUNT_READ: 21,
+  VENUE_STATE: 22,
   ORDERS_READ: 23,
   TICKER_OBSERVATIONS: 24,
   MESSAGE_HANDLER_STATS: 25,
@@ -50,8 +51,8 @@ export const TICKER_FIELDS = [
 
 const LEGACY_TICKER_FIELDS = TICKER_FIELDS.slice(0, 11);
 const REVISED_SECTIONS = new Set([SECTION.MARKETS, SECTION.TICKERS, SECTION.TICKER_DELTAS, SECTION.ORDERS, SECTION.POSITIONS, SECTION.FILLS, SECTION.SETTINGS, SECTION.SOCKET_HEALTH, SECTION.ACTIVE_CHASERS, SECTION.ACTIVE_TWAPS, SECTION.ORDERS_RISK, SECTION.DISPLAYED_POSITIONS, SECTION.DISPLAYED_MARGIN, SECTION.BALANCE_INFO, SECTION.MANAGED_ORDERS]);
-// ORDERS_READ is read leniently, as in the Rust ingest: another revision is absent, not a frame error.
-const KNOWN_SECTIONS = new Set(Object.values(SECTION).filter((kind) => kind !== SECTION.ORDERS_READ && kind !== SECTION.ORDERS_READ_TOKEN));
+// ORDERS_READ and VENUE_STATE are read leniently: another revision is absent, not a frame error.
+const KNOWN_SECTIONS = new Set(Object.values(SECTION).filter((kind) => kind !== SECTION.ORDERS_READ && kind !== SECTION.ORDERS_READ_TOKEN && kind !== SECTION.VENUE_STATE));
 /** Native-store sections a negotiated client may receive as revision-2 patches (TEAL-406). */
 const DELTA_SECTIONS = new Set([SECTION.SOCKET_HEALTH, SECTION.ACTIVE_CHASERS, SECTION.ACTIVE_TWAPS, SECTION.ORDERS_RISK, SECTION.DISPLAYED_POSITIONS, SECTION.DISPLAYED_MARGIN, SECTION.BALANCE_INFO, SECTION.MANAGED_ORDERS]);
 export const NATIVE_DELTA_REVISION = 2;
@@ -586,6 +587,15 @@ export class Frame {
 
   first(kind) {
     for (const section of this.sections) if (section.kind === kind) return section;
+  }
+
+  /** VENUE_STATE: a copy of the venue's own encoding; undefined when absent, malformed or another revision. */
+  venueState() {
+    const section = this.first(SECTION.VENUE_STATE);
+    if (!section || section.revision !== 0 || section.length < 4) return undefined;
+    const length = this.view.getUint32(section.offset, true);
+    if (length > section.length - 4) return undefined;
+    return this.bytes.slice(section.offset + 4, section.offset + 4 + length);
   }
 
   string(index) {

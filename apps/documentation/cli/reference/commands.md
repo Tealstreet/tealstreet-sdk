@@ -146,7 +146,9 @@ edited. `be` places the new stop first and then removes the old ones when:
 
 - you only have smaller stops;
 - your stop has a limit price; or
-- you trade on BingX, where an edit can lose the stop.
+- you trade on BingX, where an edit can lose the stop, or on Derive, which can't edit one.
+
+On Derive the stop covers the size you hold now. If you add to the position, run `be` again.
 
 It removes them only once the exchange's own open orders show the new stop, and only
 then says "Stop moved". `be` exits 1, and names the stops it knows of, when:

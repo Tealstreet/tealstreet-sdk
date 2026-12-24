@@ -62,6 +62,7 @@ export const prepareCliOrder = <T extends { symbol: string; type: PlaceOrderOpts
     positions: exchange.store?.positions ?? [],
     restingOrders: (exchange.store?.orders ?? []).filter((order) => !replacing.some(({ id }) => id === order.id)),
     ticker: exchange.store?.tickers?.find((t) => t.symbol === opts.symbol),
+    bitgetAccountMode: exchange.bitgetAccountMode,
   });
 
   // Enforced risk mode (TEAL-471): last, on the rounded size, so the cap is never rounded back up. The core caps

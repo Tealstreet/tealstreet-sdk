@@ -4,6 +4,7 @@ import type { Order, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 
 import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { hasFreshPositionsRead } from './enforcedRisk/ledger';
+import { hasOnlySizedMarketStops } from './wholeStop';
 import { attachedLegEntry } from '@tealstreet/script-api-core/src/order/attachedLegs';
 
 /** How long an accepted stop may take to appear among the open orders, as in auto stop loss (TEAL-1087). */
@@ -13,7 +14,9 @@ const LISTED_POLL_MS = 100;
 const READ_AGAIN_MS = 1_000;
 
 // BingX edits a stop by cancelling it, and never puts it back when the replacement fails (#3828).
-const editsSafely = (exchange: ExchangeLike): boolean => Boolean(exchange.updateOrder) && exchange.name !== 'bingx';
+// Derive edits only limit orders.
+const editsSafely = (exchange: ExchangeLike): boolean =>
+  Boolean(exchange.updateOrder) && exchange.name !== 'bingx' && !hasOnlySizedMarketStops(exchange);
 
 const isLive = (order: Order): boolean => order.status !== OrderStatus.Closed && order.status !== OrderStatus.Canceled;
 const ordersOf = (exchange: ExchangeLike): Order[] => exchange.store?.orders ?? [];

@@ -634,7 +634,7 @@ mark, so exchanges refuse it often, and a cancelled stop was then gone.
 OKX, Bitunix and the Binance family hold one whole-position stop. The engine edits in
 place, or cancels and places again; when it can't put the old stop back it reports
 `unprotected`, and `be` then never says the stop is unchanged. BingX never puts it
-back, so there, and where no market stop covers the position, the new stop goes first.
+back and Derive edits only limit orders, so there, and where no market stop covers the position, the new stop goes first.
 An edit sends only the price, so the stop keeps its trigger type and its reduce-only flag.
 
 **A stored row is not proof that the exchange lists an order.** Bybit and MEXC add an

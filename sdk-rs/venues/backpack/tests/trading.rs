@@ -1260,6 +1260,84 @@ fn to_replacement(e: &mut Driver) -> safe_cex_engine::HttpRequest {
     );
     place
 }
+/// TEAL-1158: every move path re-places the trigger with the source it rested on.
+#[test]
+fn a_moved_stop_or_take_profit_keeps_its_trigger_source() -> Result<(), Box<dyn std::error::Error>>
+{
+    use safe_cex_engine::model::OrderType;
+    for (kind, trigger, moved) in [
+        (OrderType::StopLoss, "130", 125.0),
+        (OrderType::TakeProfit, "150", 145.0),
+    ] {
+        for source in ["LastPrice", "IndexPrice", "MarkPrice"] {
+            for (price, amount) in [
+                (Some(moved), None),
+                (None, Some(3.0)),
+                (Some(moved), Some(3.0)),
+            ] {
+                for stream in [false, true] {
+                    let mut row: serde_json::Value = serde_json::from_str(ORDER)?;
+                    row["side"] = "Ask".into();
+                    row["orderType"] = "Market".into();
+                    row["triggerPrice"] = trigger.into();
+                    row["triggerQuantity"] = "5".into();
+                    row["triggerBy"] = source.into();
+                    row["reduceOnly"] = true.into();
+                    let (mut e, socket) = if stream {
+                        ready()
+                    } else {
+                        ready_orders(&format!("[{row}]"))
+                    };
+                    e.handle(1000.0, Event::WsOpened { socket });
+                    actions(&mut e);
+                    fresh(&mut e, 140.0);
+                    if stream {
+                        let event = serde_json::json!({"e":"triggerPlaced","i":"123","E":2000000,"X":"TriggerPending","s":"SOL_USDC_PERP","o":"Market","S":"Ask","q":"5","z":"0","f":"GTC","r":true,"P":trigger,"Y":"5","B":source});
+                        ws(&mut e, socket, "account.orderUpdate", &event.to_string());
+                        actions(&mut e);
+                    }
+                    assert_eq!(e.store().order("123").ok_or("stop missing")?.kind, kind);
+                    e.handle(
+                        2000.0,
+                        Event::Command(Command::AmendOrder {
+                            command: 1,
+                            id: "123".into(),
+                            price,
+                            amount,
+                        }),
+                    );
+                    let cancel = requests(&mut e).pop().ok_or("cancel missing")?;
+                    assert_eq!(cancel.method, Method::Delete);
+                    reply(
+                        &mut e,
+                        &cancel,
+                        200,
+                        r#"{"id":"123","status":"Cancelled","executedQuantity":"0"}"#,
+                    );
+                    let place = posts(&actions(&mut e)).pop().ok_or("replacement missing")?;
+                    let body: serde_json::Value =
+                        serde_json::from_str(place.body.as_deref().ok_or("missing body")?)?;
+                    let trigger_price =
+                        price.map_or(format!("{trigger}.00"), |p| format!("{p:.2}"));
+                    assert_eq!(
+                        body,
+                        serde_json::json!({
+                            "symbol": "SOL_USDC_PERP",
+                            "side": "Ask",
+                            "orderType": "Market",
+                            "triggerPrice": trigger_price,
+                            "triggerQuantity": if amount.is_some() { "3.00" } else { "5.00" },
+                            "triggerBy": source,
+                            "reduceOnly": true,
+                        }),
+                        "{kind:?} {source} price={price:?} amount={amount:?} stream={stream}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
 const REFUSED: &str = r#"{"code":"INVALID_ORDER","message":"bad"}"#;
 fn assert_failed_stop(out: &[Action]) -> Result<(), Box<dyn std::error::Error>> {
     use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};

@@ -297,6 +297,12 @@ impl Host for Adapter {
     fn parallel_in_flight(&self) -> usize {
         self.parallel.get()
     }
+    fn any_stale(&self) -> bool {
+        self.cx.port.store().any_stale()
+    }
+    fn is_stale(&self, symbol: &str) -> bool {
+        self.cx.port.store().is_stale(symbol)
+    }
     fn snapshot(&self) -> Value {
         let store = self.cx.port.store();
         let markets: Vec<Value> = store.markets.values().map(|market| {
@@ -317,8 +323,14 @@ impl Host for Adapter {
             .iter()
             .filter(|order| !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled))
             .collect();
-        json!({"venue":store.venue,"accountName":self.account_name,"markets":markets,"instrumentClassificationsReady":store.instrument_classifications.is_some(),
-            "tickers":store.tickers.values().collect::<Vec<_>>(),"orders":live_orders,"positions":store.positions,"balance":store.balance,"coins":store.coins,"loaded":store.loaded,"socketHealth":{"privateInitialized":store.private_socket.initialized,"privateHealthy":store.private_socket.healthy}})
+        #[cfg_attr(not(feature = "ticker-interest"), allow(unused_mut))]
+        let mut snapshot = json!({"venue":store.venue,"accountName":self.account_name,"markets":markets,"instrumentClassificationsReady":store.instrument_classifications.is_some(),
+            "tickers":store.tickers.values().collect::<Vec<_>>(),"orders":live_orders,"positions":store.positions,"balance":store.balance,"coins":store.coins,"loaded":store.loaded,"socketHealth":{"privateInitialized":store.private_socket.initialized,"privateHealthy":store.private_socket.healthy}});
+        #[cfg(feature = "ticker-interest")]
+        {
+            snapshot["staleTickers"] = json!(store.stale_tickers);
+        }
+        snapshot
     }
     fn call(&mut self, token: u64, method: &str, args: Value) -> Result<(), Value> {
         self.call_scoped(token, method, args, false)
@@ -363,7 +375,13 @@ impl Host for Adapter {
         } else {
             None
         };
-        let command = if wait.is_none() && nuke_mode.is_none() {
+        let read = (crate::READS && method == crate::READ_PRICES).then(|| {
+            let symbols = args.as_array().into_iter().flatten();
+            symbols
+                .filter_map(|symbol| symbol.as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        });
+        let command = if wait.is_none() && nuke_mode.is_none() && read.is_none() {
             Some(
                 translate(
                     method,
@@ -419,6 +437,12 @@ impl Host for Adapter {
             }
             let result = if let Some(mode) = nuke_mode {
                 adapter.run_nuke(&mode).await
+            } else if let Some(symbols) = read {
+                for symbol in symbols {
+                    // Unread, the symbol stays stale and whatever needs its price refuses.
+                    let _ = adapter.cx.fresh_price(&symbol).await;
+                }
+                Ok(Value::Null)
             } else if let Some(wait) = wait {
                 crate::waits::run(wait, &adapter.cx, || adapter.snapshot()).await
             } else {
