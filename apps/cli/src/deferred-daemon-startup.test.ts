@@ -168,6 +168,7 @@ async function fixture(heldAccount: string, heldStep: string, fail = false) {
       G: {},
       BRAND: {},
       process: { once: (name: string, fn: () => void) => signals.set(name, fn) },
+      onTerminalGone: () => () => {},
       recordCrossTradeEvent() {},
       writeHeartbeat: () => running.resolve(),
       clearHeartbeat() {},
