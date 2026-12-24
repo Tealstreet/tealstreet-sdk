@@ -53,6 +53,7 @@ const positionOpen = (exchange: ExchangeLike, { symbol, side }: PlaceOrderOpts):
 /** The position is flat in the exchange's current list, not only missing from the store. */
 const positionClosed = async (exchange: ExchangeLike, order: PlaceOrderOpts): Promise<boolean> => {
   if (positionOpen(exchange, order)) return false;
+  // Not before the send: the row was listed then, and only the flag of the list that lost it proves anything.
   const leftOut = await answered(provePositions(exchange)(), performance.now() + LISTED_WAIT_MS);
   return leftOut !== undefined && !leftOut.includes(order.symbol) && !positionOpen(exchange, order);
 };
