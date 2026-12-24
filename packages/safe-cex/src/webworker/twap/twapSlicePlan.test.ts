@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import refusals from '../../__tests__/fixtures/twap-slice-refusals.json';
 import { twapSliceMinimumError } from './twapSlicePlan';
 
 const error = (plan: Partial<Parameters<typeof twapSliceMinimumError>[0]>) =>
@@ -41,5 +42,10 @@ describe('twapSliceMinimumError', () => {
   it('passes a plan when the limits are unknown', () => {
     expect(error({ step: 0, minimum: 0 })).toBeNull();
     expect(error({ step: Number.NaN, minimum: Number.NaN })).toBeNull();
+  });
+
+  // The hosted server's native text runs the same file (`sdk-rs/algos/twap/tests/twap.rs`).
+  it.each(refusals)('says what a hosted server says: $refusal', ({ plan, refusal }) => {
+    expect(twapSliceMinimumError(plan)).toBe(refusal);
   });
 });
