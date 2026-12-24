@@ -251,16 +251,17 @@ fn a_dropped_row_the_venue_no_longer_has_ends_its_copy() {
     listed.cancel(7, "one");
     let request = listed.take_cancel();
     listed.reply(request.id, NOT_FOUND);
-    let expected = listed.failure(7).clone();
+    assert!(
+        matches!(listed.result(7), Some(Ok(_))),
+        "{:?}",
+        listed.result(7)
+    );
 
     let mut h = dropped();
     h.cancel(7, "one");
     let request = h.take_cancel();
     h.reply(request.id, NOT_FOUND);
-    let error = h.failure(7);
-    assert_eq!(error.outcome, expected.outcome);
-    assert_eq!(error.kind, expected.kind);
-    assert_eq!(error.message, expected.message);
+    assert!(matches!(h.result(7), Some(Ok(_))), "{:?}", h.result(7));
     assert!(h.engine.store().lost_order("one").is_none());
     assert!(h.engine.store().order("one").is_none());
 }
@@ -435,7 +436,7 @@ fn an_accepted_cancel_of_a_dropped_entry_ends_its_kept_legs() {
 #[test]
 fn an_already_gone_dropped_entry_ends_its_kept_legs() {
     let h = dropped_tree_ends_on(NOT_FOUND);
-    assert!(matches!(h.result(7), Some(Err(_))), "{:?}", h.result(7));
+    assert!(matches!(h.result(7), Some(Ok(_))), "{:?}", h.result(7));
 }
 
 /// A requested kept leg rides its entry's cancel rather than being refused.

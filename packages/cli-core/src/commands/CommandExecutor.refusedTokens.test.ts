@@ -79,7 +79,11 @@ function exchange() {
       ],
     },
     emitter: { on: vi.fn(), off: vi.fn(), emit: vi.fn() },
-    placeOrder: called(['id']),
+    // Lists what it accepts under the id it returns: `be` succeeds only once that id is listed.
+    placeOrder: vi.fn(async function (this: ExchangeLike, order: object) {
+      this.store.orders = [...this.store.orders, { ...order, id: 'listed', status: 'open' }];
+      return ['listed'];
+    }),
     placeOrders: called(['a', 'b']),
     updateOrder: called(undefined),
     cancelOrders: called(undefined),

@@ -13623,7 +13623,7 @@ mod placement_ack_tests {
         fn start(&mut self, _cx: &mut Cx<'_, ()>) {}
         fn on_open(&mut self, _cx: &mut Cx<'_, ()>, _socket: SocketId) {}
         /// The private stream reports the order named by the message, a group
-        /// child (`child@group`), or a fill of an unstored order (`fill:id`).
+        /// child (`child@group`), a row with its client id (`id#client`), or a fill of an unstored order (`fill:id`).
         fn on_message(&mut self, cx: &mut Cx<'_, ()>, _socket: SocketId, text: &str) {
             if let Some(id) = text.strip_prefix("remove:") {
                 cx.store.remove_orders(&[id]);
@@ -13636,6 +13636,10 @@ mod placement_ack_tests {
                     price: 1.,
                     amount: 1.,
                 });
+            } else if let Some((id, client)) = text.split_once('#') {
+                let mut row = order(id);
+                row.client_order_id = Some(client.into());
+                cx.store.upsert_order(row);
             } else if let Some((child, group)) = text.split_once('@') {
                 let mut row = order(child);
                 row.parent_id = Some(group.into());
@@ -13847,6 +13851,28 @@ mod placement_ack_tests {
             },
         );
         assert_eq!(engine.venue.sent, ["amend 7"]);
+    }
+
+    /// TEAL-1121: a placement answered with its client id is stored under the venue's.
+    #[test]
+    fn a_cancel_by_client_id_is_released_when_its_row_is_stored() {
+        let mut engine = engine(true);
+        place(&mut engine, 0.);
+        engine.drain_actions().for_each(drop);
+        cancel(&mut engine, 1., 2, "7");
+        assert!(results(&mut engine).is_empty(), "held");
+        engine.handle(
+            2.,
+            Event::WsMessage {
+                socket: SocketId(1),
+                text: "900#7",
+            },
+        );
+        // Dispatched to the venue, which resolves client ids itself.
+        assert_eq!(
+            results(&mut engine),
+            [(2, Err("Order 7 not found".to_owned()))]
+        );
     }
 
     #[test]
