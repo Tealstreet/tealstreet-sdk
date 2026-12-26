@@ -333,6 +333,8 @@ their own clocks, with 5 s future tolerance, so an ACK can land after 10 s. An
 `acknowledged` intent is admitted and may be waiting in the venue's write queue,
 so it waits for its outcome until `DELEGATED_ACKNOWLEDGED_MAX_AGE_MS` (160 s): the
 receipt bound + the engine's 120 s `DEFAULT_COMMAND_WAIT_MS` + a 20 s venue write.
+That wait grows only past 32 orders in one command, the most a box admits, so it stays 120 s here
+(TEAL-1227); raising the box's cap means deriving this window again.
 That age never proves the box is done: a write plan's own span can exceed the command
 wait (a 32-target Bybit cancel), so hosts must not infer "not placed" from it (NX gates
 those verdicts on the outcome or a disconnect). Each then becomes
