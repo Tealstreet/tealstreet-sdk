@@ -1,7 +1,9 @@
 // TEAL-429: option tickers stream only for what is held, worked or on screen.
+// TEAL-943: so does every other ticker, once the host names what it reads.
 // @vitest-environment node
 import type { Transport, WasmEngineLike } from '@tealstreet/safe-cex-wasm/host';
 import type { WasmEngineModule } from '../../exchanges/rust/rust.exchange';
+import type { Market } from '../../types';
 
 import { MessageChannel } from 'node:worker_threads';
 
@@ -18,7 +20,7 @@ import {
 } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
 import { consumerFrame } from '../cutover/consumerFrame';
-import { nativeStoreFrame } from '../cutover/nativeFixture';
+import { nativeFixture, nativeStoreFrame } from '../cutover/nativeFixture';
 import { engineCapabilities } from '../fixtures/engineCapabilities';
 import { installNativeStartupFrames } from './rust.native-startup.fixtures';
 
@@ -41,14 +43,18 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-/** A started Bybit engine whose `setTickerSymbols` commands are recorded. */
-async function started() {
+/** A started engine, Bybit unless named, whose ticker commands are recorded. */
+async function started(
+  before: (exchange: RustEngineExchange) => void = () => {},
+  venue: ConstructorParameters<typeof RustEngineExchange>[0] = 'bybit',
+) {
   vi.useFakeTimers();
   vi.spyOn(console, 'warn').mockImplementation(() => {});
   const tickerSymbols: string[][] = [];
+  const interests: Array<string[] | null> = [];
   const idle = () => '[]';
   const native: WasmEngineLike = {
-    capabilities: () => engineCapabilities('bybit'),
+    capabilities: () => engineCapabilities(venue),
     start: idle,
     wsOpen: idle,
     wsClose: idle,
@@ -62,6 +68,7 @@ async function started() {
     command(json) {
       const command = JSON.parse(json);
       if (command.op === 'setTickerSymbols') tickerSymbols.push(command.symbols);
+      if (command.op === 'setTickerInterest') interests.push(command.symbols);
       return command.command === undefined
         ? '[]'
         : JSON.stringify([{ op: 'done', command: command.command, result: '[]' }]);
@@ -88,11 +95,12 @@ async function started() {
     clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
   }));
   const exchange = new RustEngineExchange(
-    'bybit',
+    venue,
     { key: '', secret: '', publicDataOnly: true, enableOptionMarkets: true, tuning: { consoleLogging: false } },
     store,
   );
   accounts.push(exchange);
+  before(exchange);
   const startup = exchange.start();
   await vi.advanceTimersByTimeAsync(250);
   await startup;
@@ -101,7 +109,11 @@ async function started() {
     await vi.advanceTimersByTimeAsync(0);
     return tickerSymbols.at(-1);
   };
-  return { exchange, tickerSymbols, sent };
+  const named = async () => {
+    await vi.advanceTimersByTimeAsync(0);
+    return interests.splice(0);
+  };
+  return { exchange, store, tickerSymbols, sent, named };
 }
 
 describe('setOptionInterest', () => {
@@ -134,6 +146,103 @@ describe('setOptionInterest', () => {
     const window = Array.from({ length: OPTION_VIEW_WINDOW + 10 }, (_, index) => `BTC-25DEC26-${index}-C-USDT`);
     exchange.setOptionInterest('chain', [window[0], ...window]);
     expect(await sent()).toEqual(window.slice(0, OPTION_VIEW_WINDOW));
+  });
+});
+
+describe('setTickerInterest', () => {
+  const BTC = 'BTCUSDT';
+  const ETH = 'ETHUSDT';
+  const SOL = 'SOLUSDT';
+
+  it('says nothing until a host names an interest, so every ticker streams as before', async () => {
+    const { exchange, named } = await started();
+    exchange.setActiveTickerSymbols([BTC]);
+    expect(await named()).toEqual([]);
+    expect(exchange.getTickerInterest()).toBeUndefined();
+  });
+
+  it('names an interest set before startup as the engine starts', async () => {
+    const { named } = await started((exchange) => exchange.setTickerInterest([BTC]));
+    expect((await named()).at(-1)).toEqual([BTC]);
+  });
+
+  it('narrows, opens to every market and closes again, sending each change once', async () => {
+    const { exchange, named, tickerSymbols } = await started();
+    exchange.setTickerInterest([ETH, BTC, BTC, '']);
+    exchange.setTickerInterest([BTC, ETH]);
+    expect(await named()).toEqual([[BTC, ETH]]);
+    exchange.setTickerInterest('all');
+    exchange.setTickerInterest('all');
+    expect(await named()).toEqual([null]);
+    exchange.setTickerInterest([]);
+    expect(await named(), 'nothing on screen is not every market').toEqual([[]]);
+    expect(tickerSymbols, 'the active set belongs to options, which this never touches').toEqual([]);
+  });
+
+  // None of these reads an old price again before trading on it, so none may be narrowed.
+  it.each(['kraken', 'mexc', 'weex', 'bingxspot'] as const)(
+    'leaves the tickers %s streams exactly as they were, whatever is named',
+    async (venue) => {
+      const { exchange, store, named, sent, tickerSymbols } = await started(
+        (starting) => starting.setTickerInterest([SOL]),
+        venue,
+      );
+      expect(tickerSymbols, 'nothing sent by naming one before startup').toEqual([]);
+      exchange.setActiveTickerSymbols([BTC, ETH]);
+      expect(await sent()).toEqual([BTC, ETH]);
+      for (const interest of [[SOL], [], 'all', [BTC]] as const) exchange.setTickerInterest(interest);
+      store.apply(nativeFixture({ activeTWAPs: [{ id: 't', symbol: SOL, status: 'running' }] as never }));
+      await sent();
+      expect(tickerSymbols, 'no interest reaches the engine as a ticker set').toEqual([[BTC, ETH]]);
+      expect(await named(), 'nor as the command it cannot decode').toEqual([]);
+      expect(exchange.getTickerInterest()).toEqual([BTC]);
+    },
+  );
+
+  it('keeps the symbol of a running TWAP until it ends, whatever the page names', async () => {
+    const { exchange, store, named } = await started();
+    const twap = (status: string) =>
+      store.apply(nativeFixture({ activeTWAPs: [{ id: 't', symbol: SOL, status }] as never }));
+    exchange.setTickerInterest([BTC]);
+    twap('running');
+    expect(await named()).toEqual([[BTC], [BTC, SOL]]);
+    exchange.setTickerInterest([ETH]);
+    expect(await named()).toEqual([[ETH, SOL]]);
+    twap('completed');
+    expect(await named()).toEqual([[ETH]]);
+  });
+
+  it('keeps accounts on one page apart', async () => {
+    const first = await started();
+    const others = [await started(), await started()];
+    for (const { exchange } of [first, ...others]) exchange.setTickerInterest([BTC]);
+    for (const { named } of [first, ...others]) expect(await named()).toEqual([[BTC]]);
+    first.exchange.setTickerInterest('all');
+    expect(await first.named()).toEqual([null]);
+    for (const { named } of others) expect(await named(), 'one open list widens only its account').toEqual([]);
+    first.exchange.dispose();
+    others[0].exchange.setTickerInterest([ETH]);
+    expect(await others[0].named()).toEqual([[ETH]]);
+    expect(await others[1].named()).toEqual([]);
+  });
+
+  it('reaches the worker from its page mirror, every time, as ui:state', () => {
+    const mirror = new RustEngineExchange(
+      'bybit',
+      { key: '', secret: '', publicDataOnly: true, workerMirror: true, tuning: { consoleLogging: false } } as never,
+      new FrameStore(),
+    );
+    accounts.push(mirror);
+    const uiState = vi.fn();
+    mirror.on('ui:state', uiState);
+    mirror.setTickerInterest([ETH, BTC]);
+    mirror.setTickerInterest([ETH, BTC]);
+    mirror.setTickerInterest('all');
+    expect(uiState.mock.calls.map(([data]) => data)).toEqual([
+      { tickerInterest: [BTC, ETH] },
+      { tickerInterest: [BTC, ETH] },
+      { tickerInterest: 'all' },
+    ]);
   });
 });
 

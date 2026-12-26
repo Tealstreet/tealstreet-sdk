@@ -70,32 +70,30 @@ metadata venue list instead of only Hyperliquid and Woo.
 
 Global close all/longs/shorts deliberately attempts each independent position
 after another position's failure, including Unknown, matching TS; no physical
-write is retried. Scoped close and protective operations stop on failure, except
-break-even's cancel. Break-even cancels only same-side stop losses, never
-take-profits, and waits for that cancel before replacement. A failed or Unknown
-cancel may already have removed some stops, so the replacement is still sent
-once and the result fails, saying whether the new stop was placed and which old
-stops are still listed as open (TEAL-922). It fails as Unknown unless both calls
-definitely failed. Two guards can hold that send, and neither is bypassed. An
-"order not found" cancel reply fences the symbol until a fresh orders read; the
-engine refuses with `ORDER_FENCED`, which proves nothing was sent, so only that
-refusal is tried again, every 250 ms for up to 6 s (TEAL-929). An expired hosted
-action (10 s) sends nothing further. Placing first is not safe:
-on venues with one position stop the later cancel would remove the new one. A
-replacement that cannot be prepared is refused before the cancel. After a confirmed cancel, any replacement
-refusal or preparation failure explicitly reports that the position is
-unprotected, and an Unknown one that it may be; this is an intentional native safety message addition, without
-retry. An underwater break-even that becomes a TP warns there is no stop loss.
+write is retried. Scoped close and protective operations stop on failure.
+
+Break-even never leaves the position without a stop it had (TEAL-1179; `protection::move_stop`,
+the rules of cli-core's `moveStop`). It replaces only this position's own stop losses, never
+take-profits, another side's or market's stops, or one attached to an entry still open.
+A stop that covers the position is moved with the engine's order edit, because many venues
+hold one such stop; the engine edits in place or puts the old stop back. Otherwise, and always
+on BingX (its edit never puts a stop back, #3828), the new stop goes first and the old ones are
+cancelled only once the venue lists it, within 10 s. Nothing is resent. A refused order fails
+and names the stop still in place. An unanswered one, or one never listed, fails as Unknown
+with every old stop kept. "Stop moved" needs the stop listed at the new price. When break-even
+is beyond the market it can only be a take profit: that is placed, every stop stays, and the
+result says where the stop is or that there is none. An expired hosted action (10 s) cancels
+nothing.
+
 Move requires exactly one open limit matching the real ID prefix and sends
 only a rounded price amend, retaining size/side/reduce-only in the engine.
 
 Protective/close scope tokens fail closed: an unrecognized explicit symbol
 never becomes the focused position. Move and trigger prices require the entire
 numeric token; native deliberately refuses TS parseFloat-prefix inputs such as
-61k, 61,000 or 6100O rather than amending at a truncated price. Unprotected
-break-even replacement errors name the actual symbol and say no stop is in
-place (or, when Unknown, that there may be none) in both the failed exec-result and the existing error notice channel,
-not only the diagnostic exec-log. Duplicate completion cannot repeat the notice.
+61k, 61,000 or 6100O rather than amending at a truncated price. A failed break-even names the
+symbol and what protects the position in both the failed exec-result and the existing error
+notice channel, not only the diagnostic exec-log. Duplicate completion cannot repeat the notice.
 
 Order tools add cancel top/bottom/first/last, limit price ranges and side stops;
 selector keywords cannot be captured by a listed market with the same base.

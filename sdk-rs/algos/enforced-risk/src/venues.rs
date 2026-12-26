@@ -177,6 +177,11 @@ pub fn is_coinbase_drb_perp(exchange_name: &str, symbol: &str) -> bool {
         && (symbol.ends_with("-PERP-INTX") || symbol.ends_with("_USDC-PERPETUAL"))
 }
 
+/// Whether the venue keeps a reduce-only stop from opening a position, so a second one is harmless.
+pub fn enforces_reduce_only(exchange_name: &str, symbol: &str) -> bool {
+    !cannot_amend_stops(exchange_name) || is_coinbase_drb_perp(exchange_name, symbol)
+}
+
 /// TS: autoStopUnavailableMessage.
 pub fn auto_stop_unavailable_message(
     venue_label: &str,

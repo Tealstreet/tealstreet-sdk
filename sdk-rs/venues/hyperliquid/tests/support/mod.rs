@@ -19,6 +19,18 @@ pub fn reply(e: &mut Engine<Hyperliquid>, r: &HttpRequest, status: u16, body: &s
             },
         },
     );
+    // An open plain limit's status is followed by the open-orders listing (TEAL-1185).
+    if r.body.is_some()
+        && kind(r) == "orderStatus"
+        && status == 200
+        && let Ok(answer) = serde_json::from_str::<serde_json::Value>(body)
+        && answer["order"]["status"] == "open"
+        && answer["order"]["order"]["isTrigger"] != true
+    {
+        let row = &answer["order"]["order"];
+        let size = |key: &str| row[key].as_str().and_then(|v| v.parse().ok()).unwrap_or(0.);
+        answer_listing(e, &row["oid"].to_string(), size("origSz"), size("sz"));
+    }
 }
 pub fn kind(r: &HttpRequest) -> String {
     serde_json::from_str::<serde_json::Value>(r.body.as_deref().unwrap()).unwrap()["type"]
@@ -236,7 +248,7 @@ fn ready_identity_timers(
                         !(skip_builder_fee && kind(&r) == "maxBuilderFee"),
                         "a builder-fee exempt account read its approval"
                     );
-                    let body=match kind(&r).as_str(){"metaAndAssetCtxs" if dex.is_some()=>hip_meta.into(),"metaAndAssetCtxs"=>META.to_owned(),"perpDexs"=>if hip{r#"[null,{"name":"xyz"}]"#.into()}else{"[null]".into()},"userAbstraction"=>format!("\"{mode}\""),"maxBuilderFee"=>approval.into(),"userFees"=>r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#.into(),"clearinghouseState" if dex.is_some()=>r#"{"assetPositions":[],"time":1000}"#.into(),"clearinghouseState"=>STATE.into(),"frontendOpenOrders"=>"[]".into(),"spotClearinghouseState"=>r#"{"balances":[{"coin":"USDC","total":"1100","hold":"0"}],"tokenToAvailableAfterMaintenance":[[0,"1050"]]}"#.into(),other=>panic!("unexpected read {other}")};
+                    let body=match kind(&r).as_str(){"metaAndAssetCtxs" if dex.is_some()=>hip_meta.into(),"metaAndAssetCtxs"=>META.to_owned(),"perpDexs"=>if hip{r#"[null,{"name":"xyz"}]"#.into()}else{"[null]".into()},"userAbstraction"=>format!("\"{mode}\""),"maxBuilderFee"=>approval.into(),"userFees"=>r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#.into(),"clearinghouseState" if dex.is_some()=>r#"{"assetPositions":[],"time":1000}"#.into(),"clearinghouseState"=>STATE.into(),"frontendOpenOrders"=>"[]".into(),"spotClearinghouseState"=>r#"{"balances":[{"coin":"USDC","total":"1100","hold":"0"}],"tokenToAvailableAfterMaintenance":[[0,"1050"]]}"#.into(),"referral"=>r#"{"referredBy":null}"#.into(),other=>panic!("unexpected read {other}")};
                     reply(&mut e, &r, 200, &body);
                 }
                 Action::WsConnect { socket: s, .. } => {
@@ -401,7 +413,7 @@ pub fn prepared_now<V: safe_cex_engine::Venue>(engine: &mut Engine<V>) -> Vec<Ac
     let now = safe_cex_engine::test_support::dispatch_now(engine);
     engine.prepare_dispatch(now);
     let mut queue = std::collections::VecDeque::from(engine.drain_actions().collect::<Vec<_>>());
-    let mut output = Vec::new();
+    let mut output = AMEND_READS.with_borrow_mut(|reads| std::mem::take(&mut reads.held));
     let mut visits = 0;
     while let Some(action) = queue.pop_front() {
         visits += 1;
@@ -428,7 +440,20 @@ pub fn prepared_now<V: safe_cex_engine::Venue>(engine: &mut Engine<V>) -> Vec<Ac
                 HttpAction::Bind {
                     permit, request, ..
                 } => match engine.claim_http(now, permit) {
-                    Ok(Claim::Released(_)) => output.push(Action::Http(request)),
+                    Ok(Claim::Released(_)) => match final_fills_answer(engine, &request) {
+                        Some(body) => engine.handle(
+                            now,
+                            Event::HttpResponse {
+                                request: request.id,
+                                response: Response {
+                                    status: 200,
+                                    headers: "",
+                                    body: &body,
+                                },
+                            },
+                        ),
+                        None => output.push(Action::Http(request)),
+                    },
                     Ok(Claim::WaitUntil(_)) => {
                         panic!("use the explicit held-Claim oracle for a host wait")
                     }
@@ -485,7 +510,90 @@ pub fn advance_packet_timers<V: safe_cex_engine::Venue>(
     panic!("native packet timers did not settle");
 }
 
-/// The fresh read an amend makes first, answered from the stored row.
+/// What an amend's own reads were answered with, so tests about other things need not
+/// spell out the open-orders listing and the ended order's final status (TEAL-1185).
+#[derive(Default)]
+struct AmendReads {
+    /// Actions drained while answering the listing, handed to the next `prepared_now`.
+    held: Vec<Action>,
+    /// A sized order's `(id, original, filled)`.
+    sized: Vec<(String, f64, f64)>,
+    listing_by_hand: bool,
+    final_by_hand: bool,
+}
+thread_local! {
+    static AMEND_READS: std::cell::RefCell<AmendReads> = Default::default();
+}
+/// Leaves the open-orders listing an amend reads to the test.
+#[allow(dead_code)]
+pub fn answer_listing_by_hand() {
+    AMEND_READS.with_borrow_mut(|reads| reads.listing_by_hand = true);
+}
+/// Leaves the ended order's final status to the test.
+#[allow(dead_code)]
+pub fn answer_final_by_hand() {
+    AMEND_READS.with_borrow_mut(|reads| reads.final_by_hand = true);
+}
+/// Answers an amended order's outstanding `orderStatus` with this status and sizes.
+#[allow(dead_code)]
+pub fn answer_final(
+    e: &mut Engine<Hyperliquid>,
+    r: &HttpRequest,
+    status: &str,
+    orig: f64,
+    open: f64,
+) {
+    assert_eq!(kind(r), "orderStatus");
+    let body: serde_json::Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+    let answer = serde_json::json!({"status":"order","order":{"order":{
+        "coin":"BTC","oid":body["oid"],"side":"B","limitPx":"1",
+        "origSz":orig.to_string(),"sz":open.to_string(),
+    },"status":status}});
+    reply(e, r, 200, &answer.to_string());
+}
+/// The ended order's final status: cancelled with the fills it was sized with.
+fn final_fills_answer<V: safe_cex_engine::Venue>(e: &Engine<V>, r: &HttpRequest) -> Option<String> {
+    let body: serde_json::Value = serde_json::from_str(r.body.as_deref()?).ok()?;
+    if body["type"] != "orderStatus" {
+        return None;
+    }
+    let id = body["oid"].to_string();
+    if e.store().order(&id).is_some() {
+        return None;
+    }
+    AMEND_READS.with_borrow(|reads| {
+        let (_, orig, filled) = reads.sized.iter().rev().find(|row| row.0 == id)?;
+        (!reads.final_by_hand).then(|| {
+            serde_json::json!({"status":"order","order":{"order":{
+                "coin":"BTC","oid":id.parse::<u64>().unwrap(),"side":"B","limitPx":"1",
+                "origSz":orig.to_string(),"sz":(orig - filled).to_string(),
+            },"status":"canceled"}})
+            .to_string()
+        })
+    })
+}
+/// The open-orders listing that follows a plain limit's status, from the same row.
+pub fn answer_listing(e: &mut Engine<Hyperliquid>, id: &str, orig: f64, open: f64) {
+    AMEND_READS.with_borrow_mut(|reads| reads.sized.push((id.to_owned(), orig, orig - open)));
+    if AMEND_READS.with_borrow(|reads| reads.listing_by_hand) {
+        return;
+    }
+    let mut actions = prepared_now(e);
+    let listing = actions
+        .iter()
+        .rposition(|a| matches!(a, Action::Http(r) if kind(r) == "frontendOpenOrders"));
+    if let Some(index) = listing {
+        let Action::Http(r) = actions.remove(index) else {
+            unreachable!()
+        };
+        let row = serde_json::json!([{"coin":"BTC","oid":id.parse::<u64>().unwrap(),"side":"B",
+            "origSz":orig.to_string(),"sz":open.to_string(),"children":[]}]);
+        reply(e, &r, 200, &row.to_string());
+    }
+    AMEND_READS.with_borrow_mut(|reads| reads.held = actions);
+}
+
+/// The fresh reads an amend sizes itself with, answered from the stored row.
 pub fn answer_order_status(e: &mut Engine<Hyperliquid>, r: &HttpRequest) {
     let body: serde_json::Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
     let id = body["oid"].to_string();
