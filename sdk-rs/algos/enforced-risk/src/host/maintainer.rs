@@ -147,7 +147,7 @@ pub enum Event {
     /// the earliest asked for: a later one never puts it off (TEAL-1086).
     RecheckAfter { k: String, delay_ms: f64 },
     /// The same for a failed move (TEAL-1049), on a timer of its own: a recheck of `k` may be 180 s
-    /// away, and neither replaces nor holds back the other. A retry of `k` already set stays.
+    /// away, and neither replaces nor holds back the other. Of several retries of `k` the earliest wins.
     RetryAfter { k: String, delay_ms: f64 },
     /// The retry of `k` is no longer wanted.
     CancelRetry { k: String },
@@ -308,6 +308,8 @@ struct ReplaceRetry {
     retry_at: f64,
     /// The last pass still needed a replacement, so its warning stays.
     wanted: bool,
+    /// It began with a refused resize, which says nothing about a nearer price (TEAL-1176).
+    of_resize: bool,
     message: Param,
 }
 
@@ -428,6 +430,20 @@ struct RefusedMove {
     /// The side's position when it was asked, where it was read.
     position: Option<f64>,
     error: Param,
+}
+
+/// How long a refused move waits, doubling while that same move stays refused.
+#[derive(Clone, Debug)]
+struct MoveHold {
+    delay: f64,
+    retry_at: f64,
+    refused: RefusedMove,
+}
+
+/// A stop's price moves and its resizes are held apart: a refusal of one says nothing of the other.
+fn move_key(k: &str, id: &str, price: Option<f64>) -> String {
+    let kind = if price.is_some() { "price" } else { "size" };
+    format!("{}\u{0}{kind}", side_entry(k, id))
 }
 
 /// Which backoff the write a pass just had refused began.
@@ -579,10 +595,11 @@ pub struct MaintainerState {
     /// TS: failedStopMoves. Sides whose last move failed or got no answer, none confirmed since.
     failed_moves: BTreeSet<String>,
     /// TS: moveRetries. The wait after a side's failed moves, and whether the side was open then.
-    move_retries: BTreeMap<String, (f64, Option<bool>)>,
-    /// Each refused move and when it may be sent again, by the stop's `side_entry`. Every pass
-    /// waits for it, not only the retry (TEAL-1176).
-    move_holds: BTreeMap<String, (f64, RefusedMove)>,
+    /// The wait is `None` while only refused moves failed: each of those has its own.
+    move_retries: BTreeMap<String, (Option<f64>, Option<bool>)>,
+    /// Each refused move or resize and its own wait, by [`move_key`]. Every pass waits for it, not
+    /// only the retry (TEAL-1176).
+    move_holds: BTreeMap<String, MoveHold>,
     /// TS: pastMaxLoss.
     past_max_loss: BTreeMap<String, PastMaxLoss>,
     /// TS: partFilledRefusals, by the entry stop's `side_entry`. The venue refuses its move until the
@@ -1132,19 +1149,21 @@ impl MaintainerState {
     }
 
     /// No order waits for a move and no frame need follow it (TEAL-1049): try again until it lands.
-    /// Returns the wait before that try.
-    fn retry_move(&mut self, k: &str, open: Option<bool>) -> f64 {
-        let last = self.move_retries.get(k).copied();
-        // positions not read when it failed: the side is what it was, not a new trade
-        let open = open.or(last.and_then(|(_, open)| open));
-        let last = last.map(|(delay, _)| delay);
-        let delay_ms = next_retry_delay(last);
-        self.move_retries.insert(k.to_owned(), (delay_ms, open));
+    fn retry_move(&mut self, k: &str, open: Option<bool>) {
+        self.note_failed_side(k, open);
+        let side = self.move_retries.entry(k.to_owned()).or_default();
+        let delay_ms = next_retry_delay(side.0);
+        side.0 = Some(delay_ms);
         self.events.push(Event::RetryAfter {
             k: k.to_owned(),
             delay_ms,
         });
-        delay_ms
+    }
+
+    /// Positions not read when it failed: the side is what it was, not a new trade.
+    fn note_failed_side(&mut self, k: &str, open: Option<bool>) {
+        let side = self.move_retries.entry(k.to_owned()).or_default();
+        side.1 = open.or(side.1);
     }
 
     /// TS forgetMoveRetry. The next failure starts from the shortest wait, and no retry still set
@@ -1691,6 +1710,7 @@ impl MaintainerState {
                 delay,
                 retry_at: now + delay,
                 wanted: true,
+                of_resize: false,
                 message,
             },
         );
@@ -3576,6 +3596,11 @@ impl SidePass {
                         let message = Param::Text(message);
                         if cannot_amend_stops(ctx.view.exchange_name) {
                             self.back_off_replacement(ctx, message.clone());
+                            let resize = self.refused_moves.last();
+                            let resize = resize.is_some_and(|(_, refused)| refused.price.is_none());
+                            if let Some(retry) = ctx.maintainer.replace_retry.get_mut(&m) {
+                                retry.of_resize = resize;
+                            }
                         }
                         Err(PassError::Move(message))
                     }
@@ -4290,7 +4315,8 @@ impl SidePass {
         self.refused_moves.push((key, refused));
     }
 
-    fn note_asking(&mut self, ctx: &PassContext<'_, '_>, key: String, price: Option<f64>) {
+    fn note_asking(&mut self, ctx: &PassContext<'_, '_>, id: &str, price: Option<f64>) {
+        let key = move_key(&self.k, id, price);
         self.asking = Some((key, price, self.position_now(ctx)));
     }
 
@@ -4298,38 +4324,44 @@ impl SidePass {
         self.position_size(&ctx.view, &self.initial.as_ref()?.market)
     }
 
-    /// The position grew since `key`'s move was refused, and `price` is tighter than the one refused.
-    /// A resize (`None`) needs only the growth.
-    fn outgrew_refusal(&self, ctx: &PassContext<'_, '_>, key: &str, price: Option<f64>) -> bool {
-        let Some((_, refused)) = ctx.maintainer.move_holds.get(key) else {
-            return false;
-        };
-        let grew = matches!(
-            (refused.position, self.position_now(ctx)),
+    /// The position grew since the move held under `key` was asked.
+    fn grew_since(&self, ctx: &PassContext<'_, '_>, key: &str) -> bool {
+        let held = ctx.maintainer.move_holds.get(key);
+        matches!(
+            (held.and_then(|held| held.refused.position), self.position_now(ctx)),
             (Some(then), Some(now)) if now > then * (1.0 + 1e-9)
-        );
-        let tighter = |price| {
-            let was = refused.price;
-            was.is_none_or(|was| loosens(self.side, Some(price), was))
-        };
-        grew && price.is_none_or(tighter)
+        )
+    }
+
+    /// The position grew since stop `id`'s move was refused, and `price` is tighter than the one
+    /// refused. A resize (`None`) needs only the growth.
+    fn outgrew_refusal(&self, ctx: &PassContext<'_, '_>, id: &str, price: Option<f64>) -> bool {
+        let key = move_key(&self.k, id, price);
+        let held = ctx.maintainer.move_holds.get(&key);
+        let was = held.and_then(|held| held.refused.price);
+        let tighter = price
+            .zip(was)
+            .is_none_or(|(price, was)| loosens(self.side, Some(price), was));
+        tighter && self.grew_since(ctx, &key)
     }
 
     /// Whether a refused move or resize still waits (TEAL-1176). A held one keeps the side's warning
     /// and its growing wait. An opening's tighten is not held: its answer decides that opening.
-    fn move_held(&mut self, ctx: &mut PassContext<'_, '_>, key: &str, price: Option<f64>) -> bool {
-        if self.tighten.is_some() || self.outgrew_refusal(ctx, key, price) {
+    fn move_held(&mut self, ctx: &mut PassContext<'_, '_>, id: &str, price: Option<f64>) -> bool {
+        if self.tighten.is_some() || self.outgrew_refusal(ctx, id, price) {
             return false;
         }
-        let Some((retry_at, refused)) = ctx.maintainer.move_holds.get(key) else {
+        let key = move_key(&self.k, id, price);
+        let Some(held) = ctx.maintainer.move_holds.get(&key) else {
             return false;
         };
-        let left = *retry_at - ctx.now;
+        let left = held.retry_at - ctx.now;
         if left <= 0.0 {
             return false;
         }
-        self.held_error.get_or_insert_with(|| refused.error.clone());
-        // a retry still set stays when it was; one an earlier wait used up is asked for again
+        let error = &held.refused.error;
+        self.held_error.get_or_insert_with(|| error.clone());
+        // an earlier wait may have used up the retry this one needs
         ctx.maintainer.events.push(Event::RetryAfter {
             k: self.k.clone(),
             delay_ms: left,
@@ -4342,11 +4374,26 @@ impl SidePass {
         true
     }
 
-    /// The side is tried again after a growing wait, and the moves just refused are held until then.
+    /// Each move just refused is held for its own growing wait, so an entry's stop never stretches the
+    /// wait of the position's own. A pass that failed at anything else waits as the side does.
     fn hold_refused_moves(&mut self, ctx: &mut PassContext<'_, '_>, open: Option<bool>) {
-        let retry_at = ctx.now + ctx.maintainer.retry_move(&self.k, open);
+        if self.refused_moves.is_empty() {
+            return ctx.maintainer.retry_move(&self.k, open);
+        }
+        ctx.maintainer.note_failed_side(&self.k, open);
         for (key, refused) in self.refused_moves.drain(..) {
-            ctx.maintainer.move_holds.insert(key, (retry_at, refused));
+            let last = ctx.maintainer.move_holds.get(&key).map(|held| held.delay);
+            let delay = next_retry_delay(last);
+            let held = MoveHold {
+                delay,
+                retry_at: ctx.now + delay,
+                refused,
+            };
+            ctx.maintainer.move_holds.insert(key, held);
+            ctx.maintainer.events.push(Event::RetryAfter {
+                k: self.k.clone(),
+                delay_ms: delay,
+            });
         }
     }
 
@@ -4483,13 +4530,17 @@ impl SidePass {
             {
                 return Ok(None);
             }
+            let of_resize = ctx.maintainer.replace_retry.get(&self.m);
+            let of_resize = of_resize.is_some_and(|retry| retry.of_resize);
+            let tighter = at.is_some_and(|at| loosens(self.side, Some(price), at));
             if ctx.maintainer.replacement_held(&k, &self.m, now)
-                && !self.outgrew_refusal(ctx, &pending_key, Some(price))
+                && !(of_resize && tighter)
+                && !self.outgrew_refusal(ctx, &stop.id, Some(price))
             {
                 self.landed = false;
                 return Ok(None);
             }
-        } else if self.move_held(ctx, &pending_key, Some(price)) {
+        } else if self.move_held(ctx, &stop.id, Some(price)) {
             self.own_move_held |= !of_entry;
             return Ok(None);
         }
@@ -4510,7 +4561,7 @@ impl SidePass {
         }
         ctx.maintainer.part_filled_refusals.remove(&pending_key);
         ctx.maintainer.note_own_write(&k, price, now);
-        self.note_asking(ctx, pending_key, Some(price));
+        self.note_asking(ctx, &stop.id, Some(price));
         let after = After::Stop(index + 1);
         self.stage = if of_entry {
             Stage::AwaitEntryStopAmend {
@@ -4637,6 +4688,7 @@ impl SidePass {
         let k = self.k.clone();
         let pending_key = side_entry(&k, &stop.id);
         let view = ctx.view;
+        let resize = size.is_some();
         let size = size.unwrap_or_else(|| self.replacement_size_of(ctx, &stop, plan));
         if !size.is_finite() || size < 0.0 || (size == 0.0 && !is_full_stop(&stop)) {
             return Err(PassError::Move(messages::auto_stop_size_unknown().into()));
@@ -4692,7 +4744,7 @@ impl SidePass {
                 price,
                 amount: size,
             };
-            self.note_asking(ctx, pending_key, Some(price));
+            self.note_asking(ctx, &stop.id, (!resize).then_some(price));
             self.stage = Stage::AwaitReplacement {
                 stop,
                 price,
@@ -5302,11 +5354,10 @@ impl SidePass {
             (grown > rests + tolerance && lots.within_max(amount)).then(|| (Rc::clone(o), amount))
         });
         if let Some((order, amount)) = room {
-            let key = side_entry(&k, &order.id);
-            if self.move_held(ctx, &key, None) {
+            if self.move_held(ctx, &order.id, None) {
                 return self.done(ctx);
             }
-            self.note_asking(ctx, key, None);
+            self.note_asking(ctx, &order.id, None);
             self.stage = Stage::AwaitAmend(After::Done);
             return Ok(Some(Action::Amend {
                 order,
@@ -5560,14 +5611,19 @@ impl SidePass {
                 let Some(amount) = placement_amount_of(&view, &kept, sized) else {
                     return Err(PassError::Move(messages::auto_size_conversion().into()));
                 };
-                let key = side_entry(&k, &kept.id);
-                if self.move_held(ctx, &key, None) {
+                // a replacement would ask for the refused price again, so it waits for that too
+                let price_key = move_key(&k, &kept.id, Some(price));
+                let price_waits = places_before_cancel(view.exchange_name)
+                    && self.own_move_held
+                    && ctx.maintainer.move_holds.contains_key(&price_key)
+                    && !self.grew_since(ctx, &price_key);
+                if price_waits || self.move_held(ctx, &kept.id, None) {
                     return self.done(ctx);
                 }
                 if places_before_cancel(view.exchange_name) {
                     return self.replace(ctx, kept, price, &plan, Some(sized), After::Done);
                 }
-                self.note_asking(ctx, key, None);
+                self.note_asking(ctx, &kept.id, None);
                 self.stage = Stage::AwaitAmend(After::Done);
                 return Ok(Some(Action::Amend {
                     order: kept,

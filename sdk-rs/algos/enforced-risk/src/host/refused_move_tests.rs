@@ -298,3 +298,77 @@ fn a_held_move_asks_for_what_is_left_of_its_wait() {
         .collect();
     assert_eq!(left, vec![1_500.0]);
 }
+
+/// Every retry asked for since the last look.
+fn retries(world: &mut World) -> Vec<f64> {
+    let events = std::mem::take(&mut world.events).into_iter();
+    let delays = events.filter_map(|event| match event {
+        Event::RetryAfter { delay_ms, .. } => Some(delay_ms),
+        _ => None,
+    });
+    delays.collect()
+}
+
+// Bitrue resizes by a replacement; Coinbase only ever replaces, and here its stop is too large.
+#[test]
+fn a_refused_resize_never_holds_a_nearer_price() {
+    for (exchange, size) in [("weex", 2.0), ("bitrue", 2.0), ("coinbase", 0.5)] {
+        let mut world = World::new();
+        world.exchange = exchange.into();
+        world.set_orders(vec![own_stop()]);
+        world.positions = vec![long(size)];
+        world.venue = Box::new(|_, _| refused("not now"));
+        world.pass();
+        world.advance(3_500.0);
+        if exchange == "coinbase" {
+            world.pass(); // a shrink waits for a settled picture
+        }
+        assert_eq!(world.sent.len(), 1, "{exchange}");
+        world.clear();
+        if exchange != "coinbase" {
+            world.pass(); // its first wait is over: refused again, and held for 4 s
+        }
+        world.clear();
+        world.pass();
+        assert!(world.sent.is_empty(), "{exchange}: held");
+        world.pricing.price.set(58_500.0);
+        world.pass();
+        let price = match world.sent.as_slice() {
+            [Action::Amend { price, amount, .. }] => amount.is_none().then_some(*price).flatten(),
+            [Action::PlaceStop { price, amount, .. }] => (*amount == 1.0).then_some(*price),
+            sent => panic!("{exchange}: {sent:?}"),
+        };
+        assert_eq!(price, Some(58_500.0), "{exchange}");
+    }
+}
+
+#[test]
+fn an_entrys_refusals_never_stretch_the_wait_of_the_sides_own_stop() {
+    for message in ["not now", "this order in PartiallyFilled status"] {
+        let mut world = World::new();
+        world.set_orders(vec![
+            entry("e1", Some("tsaslentryaaaaaaaaaaaa")),
+            leg("e1__stop_loss", "e1", 57_000.0),
+            full("own", 58_000.0),
+        ]);
+        world.venue = Box::new(move |_, _| refused(message));
+        for _ in 0..8 {
+            world.pass();
+            world.advance(60_000.0);
+        }
+        world.pass(); // the entry's stop has just started a wait of a minute
+        assert!(world.amends().iter().all(|(id, ..)| id == "e1__stop_loss"));
+        world.clear();
+        world.pricing.price.set(58_500.0);
+        world.pass();
+        let own = |world: &World| world.amends().iter().filter(|(id, ..)| id == "own").count();
+        assert_eq!(own(&world), 1, "{message}");
+        assert!(retries(&mut world).contains(&2_000.0), "{message}");
+        world.advance(1_900.0);
+        world.pass();
+        assert_eq!(own(&world), 1, "{message}: held");
+        world.advance(100.0);
+        world.pass();
+        assert_eq!(own(&world), 2, "{message}: its own wait is over");
+    }
+}

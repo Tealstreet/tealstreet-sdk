@@ -1253,6 +1253,22 @@ async fn a_long_recheck_never_holds_back_a_moves_retry() {
     assert_eq!(due, vec![2_100.0, 2_100.0]);
 }
 
+// Each refused move has its own wait, so a side's nearest retry is the one that counts (TEAL-1176)
+#[tokio::test]
+async fn a_later_retry_never_puts_off_a_nearer_one() {
+    let mut world = world();
+    for delays in [[2_000.0, 60_000.0], [60_000.0, 2_000.0]] {
+        world.resident.rechecks.clear();
+        for delay_ms in delays {
+            let k = "k".to_owned();
+            let retry = Event::RetryAfter { k, delay_ms };
+            world.resident.on_event(retry, 0.0);
+        }
+        let due: Vec<f64> = world.resident.rechecks.values().copied().collect();
+        assert_eq!(due, vec![2_100.0]);
+    }
+}
+
 // TS recheckAfter: a side's earliest wait wins, whichever was asked for last (TEAL-1086)
 #[tokio::test]
 async fn a_later_recheck_never_puts_off_a_nearer_one() {

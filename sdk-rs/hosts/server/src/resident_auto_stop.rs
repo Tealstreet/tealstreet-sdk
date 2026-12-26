@@ -2215,9 +2215,9 @@ impl Resident {
                 *at = at.min(due);
             }
             Event::RetryAfter { k, delay_ms } => {
-                self.rechecks
-                    .entry(retry_key(&k))
-                    .or_insert(now + delay_ms + 100.0);
+                let due = now + delay_ms + 100.0;
+                let at = self.rechecks.entry(retry_key(&k)).or_insert(due);
+                *at = at.min(due);
             }
             Event::CancelRetry { k } => {
                 self.rechecks.remove(&retry_key(&k));
