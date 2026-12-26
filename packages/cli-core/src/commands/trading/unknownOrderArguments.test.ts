@@ -126,6 +126,7 @@ function fixture(extraMarkets = false) {
       markets: symbols.map(market),
       tickers: symbols.map(ticker),
       positions: [position()],
+      loaded: { positions: true, positionsComplete: true },
       orders: [openOrder()],
       balance: { free: 1000, total: 1000, used: 0, upnl: 0 },
     },
@@ -517,6 +518,12 @@ describe('resolved target and selector validation', () => {
     const { run, write, exchange, placedOrders } = fixture(true);
     const positions = exchange.store.positions;
     positions.push({ ...positions[0], side: PositionSide.Short });
+    write.mockImplementation(async (order) => {
+      const closed = (order as PlaceOrderOpts).side === OrderSide.Sell ? PositionSide.Long : PositionSide.Short;
+      exchange.store.positions = exchange.store.positions.filter(({ side }) => side !== closed);
+      Object.assign(exchange.store, { loaded: { positionsComplete: true } });
+      return ['close'];
+    });
     expect((await run('close all')).success).toBe(true);
     expect(placedOrders().map((order) => [order.symbol, order.side])).toEqual([
       ['BTCUSDT', 'sell'],

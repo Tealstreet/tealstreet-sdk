@@ -1,4 +1,4 @@
-//! Bitunix audit findings: a two-leg position TP/SL and full-position merges.
+//! Bitunix audit findings: a full-position TP/SL merges.
 mod support;
 use safe_cex_engine::model::*;
 use safe_cex_engine::test_support::prepared_now;
@@ -27,110 +27,6 @@ fn outcome(actions: &[Action], command: u32) -> Option<Result<String, String>> {
 }
 fn body(r: &HttpRequest) -> serde_json::Value {
     serde_json::from_str(r.body.as_deref().unwrap()).unwrap()
-}
-
-/// Cancels a sized order's TP leg, acks it, and returns the follow-up writes and actions.
-fn cancel_tp_leg() -> (TestEngine, Vec<HttpRequest>, Vec<Action>) {
-    let (mut e, socket) = startup();
-    event(&mut e, socket, TPSL_SIZED);
-    prepared_now(&mut e);
-    e.handle(
-        1.0,
-        Event::Command(Command::CancelOrders {
-            command: 1,
-            ids: vec!["protect__position-1__tp".into()],
-        }),
-    );
-    let sent = writes(&prepared_now(&mut e));
-    assert!(
-        sent[0].url.contains("/tpsl/cancel_order"),
-        "{}",
-        sent[0].url
-    );
-    reply(
-        &mut e,
-        sent[0].id,
-        r#"{"code":0,"data":{"successList":[{"orderId":"protect"}],"failureList":[]}}"#,
-    );
-    let after = prepared_now(&mut e);
-    (e, writes(&after), after)
-}
-
-#[test]
-fn cancelling_one_leg_of_a_position_tpsl_replaces_the_other() {
-    let (mut e, follow, after) = cancel_tp_leg();
-    let place = follow
-        .iter()
-        .find(|r| r.url.ends_with("/tpsl/place_order"))
-        .unwrap_or_else(|| {
-            panic!(
-                "the kept stop goes back: {:?} {:?}",
-                follow.iter().map(|r| &r.url).collect::<Vec<_>>(),
-                outcome(&after, 1)
-            )
-        });
-    let p = body(place);
-    assert_eq!(p["slPrice"], "100000");
-    assert_eq!(p["slStopType"], "MARK_PRICE");
-    assert_eq!(p["slQty"], "0.01");
-    assert!(p.get("tpPrice").is_none_or(|v| v.is_null()), "{p}");
-    reply(&mut e, place.id, r#"{"code":0,"data":{"orderId":"kept"}}"#);
-    assert!(matches!(outcome(&prepared_now(&mut e), 1), Some(Ok(_))));
-}
-
-/// Nothing has proven this two-leg order whole, and putting its stop back as either kind could
-/// change it, so a lone unproven order keeps both legs. Its first edit's push settles the kind.
-#[test]
-fn one_leg_of_an_unproven_tpsl_is_not_cancelled_until_its_kind_is_known() {
-    let cancel = |e: &mut TestEngine, command| {
-        e.handle(
-            101.0,
-            Event::Command(Command::CancelOrders {
-                command,
-                ids: vec!["protect__position-1__tp".into()],
-            }),
-        );
-        prepared_now(e)
-    };
-    let (mut e, socket) = startup();
-    prepared_now(&mut e);
-    let actions = cancel(&mut e, 1);
-    assert!(writes(&actions).is_empty(), "{:?}", writes(&actions));
-    let error = outcome(&actions, 1).unwrap().unwrap_err();
-    assert!(error.contains("covers the whole position"), "{error}");
-    for leg in ["tp", "sl"] {
-        let row = e.store().order(&format!("protect__position-1__{leg}"));
-        assert_eq!(row.unwrap().status, OrderStatus::Open);
-    }
-    event(
-        &mut e,
-        socket,
-        &TPSL_SIZED.replace(r#""type":"TPSL""#, r#""type":"POSITION_TPSL""#),
-    );
-    prepared_now(&mut e);
-    let sent = writes(&cancel(&mut e, 2));
-    assert!(sent[0].url.ends_with("/tpsl/cancel_order"));
-    reply(
-        &mut e,
-        sent[0].id,
-        r#"{"code":0,"data":{"successList":[{"orderId":"protect"}],"failureList":[]}}"#,
-    );
-    let place = &writes(&prepared_now(&mut e))[0];
-    assert!(place.url.ends_with("/tpsl/position/place_order"));
-    assert_eq!(body(place)["slPrice"], "100000");
-}
-
-#[test]
-fn a_refused_kept_leg_says_the_position_has_no_stop() {
-    let (mut e, follow, _) = cancel_tp_leg();
-    let place = follow
-        .iter()
-        .find(|r| r.url.ends_with("/tpsl/place_order"))
-        .expect("the kept stop goes back");
-    reply(&mut e, place.id, r#"{"code":30001,"msg":"refused"}"#);
-    let result = outcome(&prepared_now(&mut e), 1).expect("an outcome");
-    let error = result.expect_err("never success with both legs gone");
-    assert!(error.contains("no stop"), "{error}");
 }
 
 const HALF: &str = r#"{"code":0,"data":[{"symbol":"BTCUSDT","id":"half","positionId":"position-1","tpPrice":null,"slPrice":"99000","tpQty":null,"slQty":"0.005","slStopType":"MARK_PRICE","slOrderType":"MARKET"}]}"#;

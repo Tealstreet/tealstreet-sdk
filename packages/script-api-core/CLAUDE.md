@@ -51,6 +51,18 @@ fills only the free part. The mode comes from the VENUE_STATE frame section
 (`FrameStore.bitgetAccountMode`), never the once-only `bitget.account.mode` event.
 A whole-position TP/SL reaches here with amount 0 (the Bitget venue maps it so)
 and holds nothing; keep `unfilled(o) > 0` in the holding filter (AGT-70).
+**A full market close is not cut where the venue was measured to fill it whole**
+(`fullCloseIgnoresResting`, TEAL-1174): a hedged position on a unified Bitget account
+or on Bitunix closes entirely beside a sized stop and a reduce-only limit, and the
+venue then cancels those orders itself. One-way mode and Bitget Classic are unmeasured
+and keep the cut. The Rust twin, `full_close_ignores_resting` in
+`sdk-rs/algos/exec/src/capabilities.rs`, serves the web terminal's wasm (typed commands, hotkey
+commands, nuke) as well as the hosted server, and reads the mode from `Store::unified_account`,
+which the Bitget venue sets whenever its detected mode changes (unknown reads false).
+**In TypeScript no cut is silent**: `onLocked` fires for held size and for orders ahead
+alike, `cutText` words it, and `placeOrder`/`placeOrders` results carry it as `cut`/`cuts`.
+The Rust `clamp` (`sdk-rs/algos/exec/src/placement.rs`) still cuts without saying so, and
+its `close` still reports success on acceptance (TEAL-1180).
 
 **Enforced risk mode's policy is here** (TEAL-452,
 `docs/plans/ENFORCED_RISK_MODE_v1.md` in tealstreet-next):
@@ -797,9 +809,10 @@ entries } }` names every entry the trader can cancel (working rows and
   cancels once part has filled), every order of what fills at once (the last
   one's bracket can govern every lot; `withReservations` gives reservation
   order, not execution order), each bracket scope (closing its own size, or
-  replacing the whole stops, earlier brackets and any set of the sized stops)
-  and what a flat drops (nothing, position-scoped Full brackets, or every
-  bracket), each walked in every order at each tied price, a fired stop
+  replacing the whole stops, earlier Full brackets, any set of the sized stops
+  and earlier Partial brackets unless it keeps them) and what a flat drops
+  (nothing, position-scoped Full brackets, or every bracket), each walked in
+  every order at each tied price, a fired stop
   gone. Standalone stops survive a flat. A filled entry's per-order bracket
   may survive it or go with it: Bybit cancels Partial TP/SL when the position
   closes (TEAL-587: held 1 @ 100 beside a Full stop at 90 and a stopless buy at
@@ -843,15 +856,22 @@ entries } }` names every entry the trader can cancel (working rows and
   world is walked in every fill configuration at once, every entry that may
   fill in part filled wholly, then each alone at one lot. Where every branch
   agrees across them at every fill size, each order's loss is affine in the
-  fills, so its worst is at a corner and these bound it. Where one may go
-  either way (a sized stop, or a bracket left standing once flat, flattens
-  some fills and not others), where a resting entry that may fill in part
+  fills, so its worst is at a corner and these bound it. Where a sized stop, or
+  a bracket left standing once flat, flattens some fills and not others, the
+  walk splits the fills there and each part goes on alone (`ExactFills`,
+  TEAL-559). Where a resting entry that may fill in part
   rests at a stop's or bracket's own price (a part may fill before it fires
   and the rest after), or on an inverse market valued in quote (the loss then
   depends on which lots a stop closes), the listing is undefined and the strict
   walk decides alone. Every bracket independently chooses its scope (the
   opening's attached stop included): Bybit's `tpslMode` is per order, and a
   Full position stop set elsewhere may sit beside our Partial brackets.
+  A later Full bracket either replaces earlier Partial brackets or leaves them
+  working beside it, as Bybit does (TEAL-559): the surviving Partial can
+  flatten the trade and take the Full bracket with the position
+  (`listExactVenueWorlds` exposes the listing to tests). A world is walked only
+  where it makes a choice no walked world made the same way (`met`); it is
+  charged one step otherwise.
   The listing includes every combination within the same work budget; a world
   mixing scopes can refuse what uniform scopes would admit (review A of #4223, B3:
   long 0.03 @ 60,000, a whole stop at 58,700, a sized stop for 0.06 at 58,900,
@@ -888,8 +908,11 @@ entries } }` names every entry the trader can cancel (working rows and
   `exceedsMaxLoss`, `overRisked`) or snaps passes as asked where, in every
   world (the same entries kept, order of fills at once, scope and drop), the
   trade after it is bounded and, at every fill size, loses no more than the
-  max loss, or no more than that world before (some order before at least
-  every order after, at each configuration's corner); a stop moved closer at
+  max loss, or no more than that world before: each outcome after (one order
+  of the ties, over the fills it stands for) is matched by some outcome before
+  that loses at least as much at every one of those fills. Different outcomes
+  after may be matched by different ones before (TEAL-559: one outcome before
+  no longer has to cover them all); a stop moved closer at
   its size (or larger and not farther) may also leave a world unbounded that
   already was, where no kept entry may fill in part, leaving no lot more open and its stops realizing no more than the
   larger of the max loss and what they realized before. A stop resized
@@ -921,7 +944,8 @@ entries } }` names every entry the trader can cancel (working rows and
   buys for 1 in flight stopped at 80 and 95, moving the sized stop to 85 takes
   the world where the one stopped at 80 executes last from 48 to 55. The
   oracle's `walkVenue` independently varies each bracket's replaced sized-stop
-  subset and cancellation of position-scoped Full stops on flat. It fills
+  subset, whether a Full bracket keeps earlier Partial brackets (`mixed`), and
+  cancellation of position-scoped Full stops on flat. It fills
   each entry wholly, one lot or half (the rest
   never, or later at its price), and the opening property walks the opening
   and the send in flight wholly or in part, its brackets in every order. Both
@@ -1173,9 +1197,31 @@ were bounded by the independent venue walk before refreshing the digests.
     position (round 12, review A, CodeRabbit), so while one is held any move
     its way may be that close's alone: nothing that could explain it is
     absorbed until rule 1, 4 or 5 releases the close, and a release or Clear
-    of it blinds a leg that cannot resync. More than 14 unabsorbed fills on a
-    leg absorb nothing until a venue read. Hosts call it on every frame while
+    of it blinds a leg that cannot resync. Past 14 unabsorbed fills on
+    a leg subsets are not enumerated: a fill is absorbed only where every fill its way explains
+    the move and all the others with every unheard fill fall short of it. Hosts call it on every frame while
     the trade holds a send or a journal.
+  - **Arrivals come in any order (TEAL-1150).** A fill keeps its venue `orderId`. Heard before the
+    answer names its order, it counts beside the send, and `acknowledgeSend` (or `reserveAmend`, from the
+    row's id) claims it once that exact id is bound, on the same leg and side; never by size, price or
+    time. A venue read keeps such fills as `landedFills` while an answer is pending. Hosts call
+    `openFillJournal` beside each `reserveSend`, with the store position then (null while positions are not
+    loaded, and for a leg that reads zero on an incomplete list: a missing row is not flat), so a frame that
+    beats the fill is not taken for the position before it, and call `absorbFills` after every fill and answer
+    too, since no later frame need come. Unproven, both count, bar the accepted edge below: that puts a stop too
+    near, where the opposite would put it past the max loss. `enforcedRiskReservations.test.ts` plays every
+    arrival order.
+    - **An order that rests leaves the early journal** (lead ruling, 2026-12-24). Once its answer, a timeout or a
+      row comes and none of its fills was heard, a send that can rest (anything but a market order with no
+      trigger) is `restsUnfilled` and judged from its first fill: a frame that beats that fill counts twice until
+      a read. An early journal every send left on the leg rests in is dropped; beside an add still in flight it
+      stays for the add, and the resting send keeps its own start (`firstFillAt`). The ledger applies this, not
+      the hosts, but only to a journal opened with `openFillJournal`: one a host builds by hand gets no resting rule.
+    - **Accepted edge, only for an order that fills at once** (same ruling). An unreserved order's frame that beats
+      its own fill (against the premise below) and matches our heard fill makes the count LOW by our fill, until
+      our own frame or the other order's fill. A host must not move a resting stop farther meanwhile: web
+      loosens nothing for 15 s after each opening (`enforcedRiskFirstStop.arrivalOrders.test.ts` in
+      tealstreet-next checks it). Past that, with neither having come, the stop can move farther.
   - Rule 4, `applyVenueRead`: an open-orders read issued no earlier than the send's
     `readAfter` (set by `acknowledgeSend` at the ack or timeout, at least one
     venue round trip later) that proves its order gone, applied once the

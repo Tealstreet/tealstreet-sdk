@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import { OrderSide, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { fillCloses } from '../../order/fillingExchange.fixtures';
 import { CloseCommand } from './CloseCommand';
 
 const fixture = (side: PositionSide, global: boolean) => {
-  const placeOrder = vi.fn(async () => ['close']);
   const printError = vi.fn();
   const market = {
     reduceOnlyMarket: false,
@@ -15,17 +15,21 @@ const fixture = (side: PositionSide, global: boolean) => {
     precision: { amount: 100, price: 0.00001 },
     limits: { amount: { min: 100, max: 44500000 } },
   };
-  const exchange = {
-    name: 'mexc',
-    placeOrder,
-    store: {
-      markets: [market],
-      positions: [{ symbol: market.symbol, side, contracts: 13000, extra: { contractsNative: 130 } }],
-      orders: [],
-      tickers: [{ symbol: market.symbol, last: 0.1 }],
+  const exchange = fillCloses(
+    {
+      name: 'mexc',
+      store: {
+        markets: [market],
+        positions: [{ symbol: market.symbol, side, contracts: 13000, extra: { contractsNative: 130 } }],
+        orders: [],
+        loaded: { positions: true, positionsComplete: true },
+        tickers: [{ symbol: market.symbol, last: 0.1 }],
+      },
+      emitter: { emit: vi.fn() },
     },
-    emitter: { emit: vi.fn() },
-  };
+    ['close'],
+  );
+  const { placeOrder } = exchange as unknown as { placeOrder: ReturnType<typeof vi.fn> };
   return {
     placeOrder,
     run: async (size: string) => {

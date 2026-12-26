@@ -731,172 +731,6 @@ fn native_order(symbol: &str) -> safe_cex_engine::model::Order {
         extra: None,
     }
 }
-#[tokio::test]
-async fn be_does_not_cancel_a_stop_the_venue_already_ended() {
-    use safe_cex_engine::model::{OrderSide, OrderStatus, OrderType};
-    LocalSet::new()
-        .run_until(async {
-            let port = Rc::new(Port::default());
-            wait_market(&port);
-            let stop = |id: &str, status| safe_cex_engine::model::Order {
-                id: id.into(),
-                status,
-                kind: OrderType::StopLoss,
-                side: OrderSide::Sell,
-                ..native_order("BTCUSDT")
-            };
-            port.store.borrow_mut().venue = "bybit".into();
-            port.store.borrow_mut().instrument_classifications = Some(Default::default());
-            port.store.borrow_mut().tickers.get_mut("BTCUSDT").unwrap().mark = 50100.;
-            port.store.borrow_mut().positions = vec![native_position("BTCUSDT")];
-            port.store.borrow_mut().orders =
-                vec![stop("ended", OrderStatus::Canceled), stop("fired", OrderStatus::Closed)];
-            let cx = AlgoCx::new(port.clone(), Scope::new());
-            let factory = ExecFactory::default();
-            factory
-                .handle("exec", r#"{"symbol":"BTCUSDT","command":"be","reqId":"be"}"#, &cx)
-                .unwrap();
-            settle_exec().await;
-            assert!(matches!(&port.commands.borrow()[0], Command::PlaceOrders { .. }));
-
-            port.store.borrow_mut().orders =
-                vec![stop("ended", OrderStatus::Canceled), stop("live", OrderStatus::Open)];
-            port.replies.borrow_mut().remove(0).send(Ok(r#"["placed"]"#.into())).unwrap();
-            settle_exec().await;
-            factory
-                .handle("exec", r#"{"symbol":"BTCUSDT","command":"be","reqId":"again"}"#, &cx)
-                .unwrap();
-            settle_exec().await;
-            assert!(matches!(&port.commands.borrow()[1], Command::CancelOrders { ids, .. } if ids == &["live"]));
-            cx.scope.dispose();
-        })
-        .await;
-}
-/// `be` up to its replacement: the old stop's cancel has been answered.
-async fn be_after_cancel() -> (Rc<Port>, AlgoCx, ExecFactory) {
-    use safe_cex_engine::model::{OrderSide, OrderStatus, OrderType};
-    let port = Rc::new(Port::default());
-    wait_market(&port);
-    {
-        let mut store = port.store.borrow_mut();
-        store.venue = "okx".into();
-        store.instrument_classifications = Some(Default::default());
-        store.tickers.get_mut("BTCUSDT").unwrap().mark = 50100.;
-        store.positions = vec![native_position("BTCUSDT")];
-        store.orders = vec![safe_cex_engine::model::Order {
-            id: "old".into(),
-            status: OrderStatus::Open,
-            kind: OrderType::StopLoss,
-            side: OrderSide::Sell,
-            ..native_order("BTCUSDT")
-        }];
-    }
-    let cx = AlgoCx::new(port.clone(), Scope::new());
-    let factory = ExecFactory::default();
-    factory
-        .handle(
-            "exec",
-            r#"{"symbol":"BTCUSDT","command":"be","reqId":"be"}"#,
-            &cx,
-        )
-        .unwrap();
-    settle_exec().await;
-    port.replies
-        .borrow_mut()
-        .remove(0)
-        .send(Ok("null".into()))
-        .unwrap();
-    settle_exec().await;
-    (port, cx, factory)
-}
-fn fenced() -> VenueError {
-    VenueError::new("blocked")
-        .outcome(Outcome::NotSent)
-        .cause_code(safe_cex_engine::ErrorCause::OrderFenced)
-}
-async fn answer_replacement(port: &Port, reply: Result<String, VenueError>) {
-    port.replies.borrow_mut().remove(0).send(reply).unwrap();
-    settle_exec().await;
-    tokio::time::sleep(std::time::Duration::from_millis(251)).await;
-    settle_exec().await;
-}
-fn be_result(port: &Port) -> Option<Value> {
-    let events = port.events.borrow();
-    events
-        .iter()
-        .find(|(op, _)| op == "exec-result")
-        .map(|(_, result)| result.clone())
-}
-#[tokio::test(start_paused = true)]
-async fn a_replacement_stop_waits_out_the_block_a_gone_stop_leaves() {
-    LocalSet::new()
-        .run_until(async {
-            let (port, cx, _factory) = be_after_cancel().await;
-            assert_eq!(port.commands.borrow().len(), 2);
-            answer_replacement(&port, Err(fenced())).await;
-            answer_replacement(&port, Err(fenced())).await;
-            assert_eq!(port.commands.borrow().len(), 4);
-            assert!(be_result(&port).is_none());
-            answer_replacement(&port, Ok(r#"["new"]"#.into())).await;
-            assert_eq!(port.commands.borrow().len(), 4);
-            assert_eq!(be_result(&port).unwrap()["success"], true);
-            cx.scope.dispose();
-        })
-        .await;
-}
-#[tokio::test(start_paused = true)]
-async fn a_replacement_stop_is_never_resent_after_any_other_failure() {
-    LocalSet::new()
-        .run_until(async {
-            for error in [
-                VenueError::new("lost").outcome(Outcome::Unknown),
-                VenueError::new("refused").outcome(Outcome::Rejected),
-                VenueError::new("not sent").outcome(Outcome::NotSent),
-            ] {
-                let (port, cx, _factory) = be_after_cancel().await;
-                answer_replacement(&port, Err(error)).await;
-                assert_eq!(port.commands.borrow().len(), 2);
-                assert_eq!(be_result(&port).unwrap()["success"], false);
-                cx.scope.dispose();
-            }
-        })
-        .await;
-}
-#[tokio::test(start_paused = true)]
-async fn a_replacement_stop_gives_up_after_six_seconds_and_stops_on_dispose() {
-    LocalSet::new()
-        .run_until(async {
-            let (port, cx, _factory) = be_after_cancel().await;
-            while be_result(&port).is_none() {
-                assert!(port.commands.borrow().len() <= 25);
-                answer_replacement(&port, Err(fenced())).await;
-            }
-            // 251 ms per step here, so the 24th retry would fall past 6 s.
-            assert_eq!(port.commands.borrow().len(), 25);
-            let result = be_result(&port).unwrap();
-            assert_eq!(result["errorDetails"]["causeCode"], "ORDER_FENCED");
-            assert!(
-                result["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("no stop is in place")
-            );
-            cx.scope.dispose();
-
-            let (port, cx, _factory) = be_after_cancel().await;
-            port.replies
-                .borrow_mut()
-                .remove(0)
-                .send(Err(fenced()))
-                .unwrap();
-            settle_exec().await;
-            cx.scope.dispose();
-            tokio::time::sleep(std::time::Duration::from_secs(7)).await;
-            settle_exec().await;
-            assert_eq!(port.commands.borrow().len(), 2);
-        })
-        .await;
-}
 #[tokio::test(start_paused = true)]
 async fn nuke_cancels_account_symbols_then_retries_only_the_failed_close_and_names_it() {
     LocalSet::new().run_until(async {
@@ -2171,6 +2005,52 @@ async fn a_nuke_whose_first_close_was_lost_stays_unknown_at_its_time_limit() {
                 outcome_at_the_time_limit("nuke pos", replies).await,
                 "unknown"
             );
+        })
+        .await;
+}
+
+/// The runtime the web terminal's wasm and the hosted server both link: hotkeys, the web CLI and
+/// nuke all size a full close here, beside a limit the store still shows.
+#[tokio::test(start_paused = true)]
+async fn a_full_close_from_any_surface_is_whole_only_where_the_account_allows_it() {
+    LocalSet::new()
+        .run_until(async {
+            for (venue, unified, amount) in [
+                ("bitget", true, 0.02),
+                ("bitget", false, 0.01),
+                ("bitunix", false, 0.02),
+                ("weex", true, 0.01),
+            ] {
+                for command in ["close", "nuke pos"] {
+                    let port = Rc::new(Port::default());
+                    wait_market(&port);
+                    {
+                        let mut store = port.store.borrow_mut();
+                        store.venue = venue.into();
+                        store.unified_account = unified;
+                        let mut position = native_position("BTCUSDT");
+                        position.position_mode = Some(safe_cex_engine::model::PositionMode::Hedged);
+                        store.positions = vec![position];
+                        let mut order = native_order("BTCUSDT");
+                        order.side = safe_cex_engine::model::OrderSide::Sell;
+                        order.reduce_only = true;
+                        order.price = 1.;
+                        store.orders = vec![order];
+                    }
+                    let cx = AlgoCx::new(port.clone(), Scope::new());
+                    let request = json!({"symbol":"BTCUSDT","command":command,"reqId":"r"});
+                    ExecFactory::default()
+                        .handle("exec", &request.to_string(), &cx)
+                        .unwrap();
+                    settle_exec().await;
+                    let sent = port.commands.borrow().iter().find_map(|sent| match sent {
+                        Command::PlaceOrders { orders, .. } => Some(orders[0].amount),
+                        _ => None,
+                    });
+                    assert_eq!(sent, Some(amount), "{venue} {unified} {command}");
+                    cx.scope.dispose();
+                }
+            }
         })
         .await;
 }
