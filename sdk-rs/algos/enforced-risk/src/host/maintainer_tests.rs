@@ -1416,7 +1416,7 @@ fn blofin_refuted_world() -> World {
 }
 
 // TEAL-1063: closed and reopened between two views, so never seen flat. Its entry moved and it did not grow, which no
-// add or partial close does: the new trade does not wait out the old one's refusal.
+// add or partial close does: the new trade waits 10 s from the old one's refusal, not its backoff. No relist is needed.
 #[test]
 fn blofin_a_reopened_position_does_not_wait_out_the_last_trades_refusal() {
     for contracts in [0.002, 0.001] {
@@ -1426,12 +1426,56 @@ fn blofin_a_reopened_position_does_not_wait_out_the_last_trades_refusal() {
         reopened.position.entry_price = 59_900.0;
         world.positions = vec![reopened];
         world.pass();
+        assert_eq!(world.placed().len(), sent, "{contracts}: not at once");
+        let wait = world.recheck().expect("a recheck is asked for");
+        assert!(wait <= WHOLE_PENDING_MS, "{wait}");
+        world.advance(wait - 1.0);
+        world.pass();
+        assert_eq!(world.placed().len(), sent, "{contracts}: not before");
+        world.advance(1.0);
+        world.events.clear();
+        world.pass();
         assert_eq!(world.placed().len(), sent + 1, "{contracts}");
         assert_eq!(
             world.recheck(),
             Some(WHOLE_PENDING_MS),
             "and a refusal of its own starts at 10 s"
         );
+    }
+}
+
+// An add with a partial close, an entry REST and the WebSocket round differently, and a row with no average price:
+// each moves the entry at the same size, again and again.
+#[test]
+fn blofin_an_entry_that_keeps_moving_never_sends_sooner_than_ten_seconds_after_a_refusal() {
+    let entries: [fn(i32) -> f64; 3] = [
+        |update| 60_000.0 - f64::from(update),
+        |update| if update % 2 == 0 { 60_000.0 } else { 60_000.01 },
+        |update| if update % 2 == 0 { 60_000.0 } else { 0.0 },
+    ];
+    for (case, entry_at) in entries.into_iter().enumerate() {
+        let mut world = blofin_refuted_world();
+        let refused_at = world.now - 4_000.0;
+        let mut sent_at = vec![refused_at];
+        for update in 1..=60 {
+            let mut moved = long(0.002);
+            moved.position.entry_price = entry_at(update);
+            world.positions = vec![moved];
+            world.orders_read_at = Some(world.now);
+            let before = world.placed().len();
+            world.pass();
+            if world.placed().len() > before {
+                sent_at.push(world.now);
+            }
+            world.advance(1_000.0);
+        }
+        assert!(
+            sent_at
+                .windows(2)
+                .all(|sent| sent[1] - sent[0] >= WHOLE_PENDING_MS),
+            "{case}: {sent_at:?}"
+        );
+        assert!(sent_at.len() >= 4, "{case}: {sent_at:?}");
     }
 }
 
@@ -1470,8 +1514,56 @@ fn blofin_a_partial_close_keeps_the_backoff() {
     let mut world = blofin_refuted_world();
     let sent = world.placed().len();
     world.positions = vec![long(0.001)];
-    world.pass();
+    for _ in 0..20 {
+        world.orders_read_at = Some(world.now);
+        world.pass();
+        world.advance(1_000.0);
+    }
     assert_eq!(world.placed().len(), sent);
+}
+
+// TEAL-1063: a position that grew may still be the trade BloFin refused, so only a relist frees its slot.
+#[test]
+fn blofin_a_position_that_grew_still_waits_for_a_relist() {
+    let mut world = blofin_refuted_world();
+    let sent = world.placed().len();
+    let mut grown = long(0.004);
+    grown.position.entry_price = 59_900.0;
+    world.positions = vec![grown];
+    for _ in 0..20 {
+        world.pass();
+        world.advance(1_000.0);
+    }
+    assert_eq!(world.placed().len(), sent);
+    world.orders_read_at = Some(world.now);
+    world.pass();
+    assert_eq!(world.placed().len(), sent + 1);
+}
+
+// TEAL-1063: only the slot's own refusal is cut short: one for another reason since keeps its backoff.
+#[test]
+fn blofin_a_moved_entry_keeps_the_backoff_of_another_refusal() {
+    let mut world = blofin_refuted_world();
+    let sent = world.placed().len();
+    world.venue = Box::new(|_, _| SendResult::Failed {
+        message: "Insufficient margin.".into(),
+        may_have_taken_effect: false,
+        fields: FailureFields::default(),
+    });
+    for _ in 0..90 {
+        world.orders_read_at = Some(world.now);
+        world.pass();
+        world.advance(1_000.0);
+    }
+    assert_eq!(world.placed().len(), sent + 1, "refused for margin once");
+    let mut moved = long(0.002);
+    moved.position.entry_price = 59_900.0;
+    world.positions = vec![moved];
+    for _ in 0..12 {
+        world.pass();
+        world.advance(1_000.0);
+    }
+    assert_eq!(world.placed().len(), sent + 1);
 }
 
 // TEAL-995: the slot's backoff wakes the side by itself, held or with a sized stop kept: no frame need come.
@@ -1977,6 +2069,7 @@ fn view_of<'a>(
         orders_loaded: true,
         orders_stale: false,
         account_orders_read_at: None,
+        orders_read: &|_| OrdersRead::Pending,
         market: Some(market),
         amount_limits: AmountLimits::default(),
         live_book: None,
@@ -2081,6 +2174,7 @@ fn a_tighten_moves_only_looser_own_stops() {
         orders_loaded: true,
         orders_stale: false,
         account_orders_read_at: None,
+        orders_read: &|_| OrdersRead::Pending,
         market: Some(&world.market),
         amount_limits: AmountLimits::default(),
         live_book: Some(&book),
@@ -2856,6 +2950,171 @@ fn bitunix_counts_the_put_back_from_the_old_stop_gone_and_waits_20_s_at_most() {
     assert_eq!(world.placed().len(), 1);
 }
 
+/// The numbers of the orders reads a world's passes asked for.
+fn reads(world: &World) -> Vec<u64> {
+    world
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::ReadOrders { read, .. } => Some(*read),
+            _ => None,
+        })
+        .collect()
+}
+
+fn unproven(world: &World) -> usize {
+    world
+        .events
+        .iter()
+        .filter(|event| matches!(event, Event::FirstStopUnproven { .. }))
+        .count()
+}
+
+fn reading_world() -> World {
+    let mut world = World::new();
+    world.maintainer = MaintainerState::default().reading_before_first_stop();
+    world.set_orders(Vec::new());
+    world
+}
+
+fn covering(read: u64) -> Box<dyn Fn(u64) -> OrdersRead> {
+    Box::new(move |asked| {
+        if asked == read {
+            OrdersRead::Covers
+        } else {
+            OrdersRead::Pending
+        }
+    })
+}
+
+/// Looks at the side as its own rechecks do, until it writes: how long that took.
+fn wait_for_the_stop(world: &mut World, step_ms: f64) -> f64 {
+    let from = world.now;
+    for _ in 0..100 {
+        world.pass();
+        if !writes(world).is_empty() {
+            return world.now - from;
+        }
+        world.advance(step_ms);
+    }
+    panic!("no stop after {} ms", world.now - from);
+}
+
+// TEAL-1002, NX #11900: a first stop waits for a read asked for once the side was empty. The
+// control places on its first pass.
+#[test]
+fn reading_before_first_stop_places_once_its_read_covers() {
+    let mut control = World::new();
+    control.set_orders(Vec::new());
+    control.pass();
+    assert_eq!(writes(&control), ["place"]);
+    assert!(reads(&control).is_empty());
+
+    let mut world = reading_world();
+    world.pass();
+    world.advance(FIRST_STOP_LOOK_MS + 100.0);
+    world.pass();
+    assert!(writes(&world).is_empty());
+    assert_eq!(world.recheck(), Some(FIRST_STOP_LOOK_MS));
+    world.orders_read = covering(reads(&world)[0]);
+    world.pass();
+    assert_eq!(writes(&world), ["place"]);
+    assert_eq!(unproven(&world), 0);
+}
+
+// TEAL-1006: no side waits for a read without end. A read that never covers costs 3 s and two asks
+// under one token; one the host can never prove costs nothing.
+#[test]
+fn a_first_stop_is_placed_when_no_read_ever_covers_it() {
+    let mut world = reading_world();
+    let waited = wait_for_the_stop(&mut world, FIRST_STOP_LOOK_MS + 100.0);
+    assert!(
+        (FIRST_STOP_READ_WAIT_MS..FIRST_STOP_READ_WAIT_MS + 700.0).contains(&waited),
+        "{waited}"
+    );
+    assert_eq!(reads(&world), [1, 1], "asked again under one token");
+    assert_eq!(unproven(&world), 1);
+
+    let mut world = reading_world();
+    world.orders_read = Box::new(|_| OrdersRead::Unprovable);
+    assert_eq!(wait_for_the_stop(&mut world, 1.0), 0.0);
+    assert!(reads(&world).is_empty());
+    assert_eq!(unproven(&world), 1);
+}
+
+// Passes too far apart to watch the side, or a clock set back, cannot stretch the wait: the first
+// break reads again and the second places.
+#[test]
+fn breaks_in_the_watch_cannot_hold_a_first_stop_for_good() {
+    let mut slow = reading_world();
+    assert_eq!(wait_for_the_stop(&mut slow, 60_000.0), 120_000.0);
+    assert_eq!(reads(&slow), [1, 2]);
+
+    let mut set_back = reading_world();
+    set_back.pass();
+    set_back.advance(-3_600_000.0);
+    let waited = wait_for_the_stop(&mut set_back, FIRST_STOP_LOOK_MS + 100.0);
+    assert!(waited < FIRST_STOP_READ_WAIT_MS + 700.0, "{waited}");
+}
+
+// Every wait before the gate still comes first: a refused first stop backs off, then its next one
+// reads again rather than reusing the spent bound.
+#[test]
+fn a_refused_unproven_stop_still_waits_out_its_backoff() {
+    let mut world = reading_world();
+    world.venue = Box::new(|_, _| fail("refused"));
+    wait_for_the_stop(&mut world, FIRST_STOP_LOOK_MS + 100.0);
+    world.advance(WHOLE_PENDING_MS - 1.0);
+    world.pass();
+    assert_eq!(writes(&world), ["place"], "backing off");
+    world.advance(2.0);
+    world.pass();
+    assert_eq!(writes(&world), ["place"], "reads first");
+    for _ in 0..6 {
+        world.advance(FIRST_STOP_LOOK_MS + 100.0);
+        world.pass();
+    }
+    assert_eq!(writes(&world), ["place", "place"]);
+}
+
+// A read asked for before the side was unwatched, before it last had a stop, or before another
+// writer acted proves nothing: a stop may have been placed since that the store has not shown.
+#[test]
+fn a_first_stop_read_speaks_only_for_one_watched_emptiness() {
+    type Between = fn(&mut World);
+    let cases: [(&str, Between); 4] = [
+        ("a break in the watch", |world| {
+            world.advance(FIRST_STOP_GAP_MS + 1.0);
+        }),
+        ("a stop on the side", |world| {
+            world.set_orders(vec![stop("a", 58_000.0)]);
+            world.pass();
+            world.set_orders(Vec::new());
+        }),
+        ("the side flat", |world| {
+            world.positions = Vec::new();
+            world.pass();
+            world.positions = vec![long(1.0)];
+        }),
+        ("another writer", |world| {
+            world.maintainer.forget_orders_reads();
+        }),
+    ];
+    for (case, between) in cases {
+        let mut world = reading_world();
+        world.pass();
+        assert_eq!(reads(&world), [1], "{case}");
+        between(&mut world);
+        world.orders_read = covering(1);
+        world.pass();
+        assert!(writes(&world).is_empty(), "{case}");
+        assert_eq!(reads(&world), [1, 2], "{case}: asks a read of its own");
+        world.orders_read = covering(2);
+        world.pass();
+        assert_eq!(writes(&world), ["place"], "{case}");
+    }
+}
+
 // TEAL-631 telemetry, as the TS maintainer test "records the rejected first stop with its venue
 // code and the window from start through overdue to stopLive" runs it
 
@@ -3038,6 +3297,7 @@ fn a_failed_pre_entry_tighten_records_the_gate_refusal_behind_it() {
             orders_loaded: true,
             orders_stale: false,
             account_orders_read_at: None,
+            orders_read: &|_| OrdersRead::Pending,
             market: Some(&world.market),
             amount_limits: AmountLimits::default(),
             live_book: Some(&book),
@@ -3314,6 +3574,23 @@ fn places_a_sized_stop_beside_the_traders_whole_take_profit() {
         world.pass();
         assert_eq!(world.placed(), vec![(58_000.0, 0.0)], "{venue}");
         assert!(world.cancelled().is_empty(), "{venue}: placed first");
+    }
+}
+
+// TEAL-1002: the whole stop replacing a sized one there is a first stop too. The sized one still
+// showing must not start its wait over each pass, or it would never go out
+#[test]
+fn a_whole_stop_replacing_a_sized_one_waits_once_for_its_read() {
+    for venue in ["woo", "blofin"] {
+        let mut world = world_on(venue, 0.002, vec![sized("own", 0.002, 58_000.0)]);
+        world.maintainer = MaintainerState::default().reading_before_first_stop();
+        let waited = wait_for_the_stop(&mut world, FIRST_STOP_LOOK_MS + 100.0);
+        assert!(
+            (FIRST_STOP_READ_WAIT_MS..FIRST_STOP_READ_WAIT_MS + 700.0).contains(&waited),
+            "{venue}: {waited}"
+        );
+        assert_eq!(reads(&world), [1, 1], "{venue}: one read, asked twice");
+        assert_eq!(world.placed(), vec![(58_000.0, 0.0)], "{venue}");
     }
 }
 
