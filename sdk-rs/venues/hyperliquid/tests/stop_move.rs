@@ -1,0 +1,459 @@
+//! TEAL-1158: a whole-position stop moves by placing the new one first, and the old one is
+//! cancelled only once an order list shows the new one.
+mod support;
+use safe_cex_engine::model::OrderStatus;
+use safe_cex_engine::{
+    Action, Command, Engine, Event, HttpRequest, Notice, Outcome, SocketId, VenueError,
+};
+use safe_cex_venue_hyperliquid::Hyperliquid;
+use serde_json::{Value, json};
+use support::*;
+
+const TAGGED: &str = "0x74736173aaaaaaaaaaaaaaaaaaaaaaaa";
+const TRADERS: &str = "0x11111111111111111111111111111111";
+const WAITING: &str =
+    r#"{"status":"ok","response":{"type":"order","data":{"statuses":["waitingForTrigger"]}}}"#;
+const CANCELLED: &str =
+    r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#;
+
+fn stop(oid: u64, trigger: &str, size: &str, cloid: &Value) -> Value {
+    json!({"coin":"BTC","oid":oid,"side":"A","limitPx":"70","triggerPx":trigger,
+        "origSz":size,"sz":size,"reduceOnly":true,"orderType":"Stop Market",
+        "children":[],"isTrigger":true,"isPositionTpsl":size=="0","cloid":cloid})
+}
+fn stream(e: &mut Engine<Hyperliquid>, s: SocketId, row: &Value, status: &str) -> Vec<Action> {
+    let now = safe_cex_engine::test_support::dispatch_now(e);
+    let frame = json!({"channel":"orderUpdates","data":[{"order":row,"status":status}]});
+    message(e, s, now, &frame.to_string());
+    prepared_now(e)
+}
+fn writes(actions: &[Action]) -> Vec<&HttpRequest> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Http(r) if r.url.ends_with("/exchange") => Some(r),
+            _ => None,
+        })
+        .collect()
+}
+fn action(r: &HttpRequest) -> Value {
+    serde_json::from_str::<Value>(r.body.as_deref().unwrap()).unwrap()["action"].clone()
+}
+fn failure(actions: &[Action]) -> Option<&VenueError> {
+    actions.iter().find_map(|a| match a {
+        Action::Notice(Notice::CommandFailed { command: 90, error }) => Some(error),
+        _ => None,
+    })
+}
+fn show_error(error: &VenueError) -> String {
+    serde_json::to_string(error).unwrap()
+}
+fn done(actions: &[Action]) -> bool {
+    actions
+        .iter()
+        .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 90, .. })))
+}
+/// Fires every timer set so far that is due by `until`, and those they set.
+struct Clock(Vec<Action>);
+impl Clock {
+    fn run(&mut self, e: &mut Engine<Hyperliquid>, more: Vec<Action>, until: f64) -> Vec<Action> {
+        self.0.extend(more);
+        let mut seen = Vec::new();
+        loop {
+            let due = self
+                .0
+                .iter()
+                .enumerate()
+                .filter_map(|(i, a)| match a {
+                    Action::SetTimer { timer, at_ms } if *at_ms <= until => {
+                        Some((i, *timer, *at_ms))
+                    }
+                    _ => None,
+                })
+                .min_by(|a, b| a.2.total_cmp(&b.2));
+            let Some((index, timer, at)) = due else {
+                return seen;
+            };
+            self.0.remove(index);
+            e.handle(
+                at.max(safe_cex_engine::test_support::dispatch_now(e)),
+                Event::TimerFired { timer },
+            );
+            for next in prepared_now(e) {
+                match next {
+                    Action::SetTimer { .. } => self.0.push(next),
+                    _ => seen.push(next),
+                }
+            }
+        }
+    }
+}
+struct Moving {
+    e: Engine<Hyperliquid>,
+    s: SocketId,
+    clock: Clock,
+    place: HttpRequest,
+}
+fn moving(cloid: &Value) -> Moving {
+    let row = stop(9, "80", "0", cloid);
+    let (mut e, s) = ready("disabled");
+    let mut clock = Clock(Vec::new());
+    clock.0.extend(stream(&mut e, s, &row, "open"));
+    e.handle(
+        2000.,
+        Event::Command(Command::AmendOrder {
+            command: 90,
+            id: "9".into(),
+            price: Some(75.),
+            amount: None,
+        }),
+    );
+    let actions = prepared_now(&mut e);
+    let read = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if kind(r) == "orderStatus" => Some(r.clone()),
+            _ => None,
+        })
+        .unwrap();
+    clock.0.extend(actions);
+    let text = json!({"status":"order","order":{"order":row,"status":"open"}}).to_string();
+    reply(&mut e, &read, 200, &text);
+    let actions = prepared_now(&mut e);
+    let place = writes(&actions)[0].clone();
+    clock.0.extend(actions);
+    let sent = action(&place);
+    assert_eq!(sent["type"], "order", "the new stop goes first");
+    assert_eq!(sent["grouping"], "positionTpsl");
+    assert_eq!(sent["orders"][0]["t"]["trigger"]["triggerPx"], "75");
+    assert_eq!(sent["orders"][0]["s"], "0");
+    assert_eq!(e.store().order("9").unwrap().status, OrderStatus::Open);
+    Moving { e, s, clock, place }
+}
+impl Moving {
+    fn cloid(&self) -> Value {
+        action(&self.place)["orders"][0]["c"].clone()
+    }
+    fn answer(&mut self, request: &HttpRequest, body: &str) -> Vec<Action> {
+        reply(&mut self.e, request, 200, body);
+        prepared_now(&mut self.e)
+    }
+    fn accept(&mut self) {
+        let place = self.place.clone();
+        let actions = self.answer(&place, WAITING);
+        assert!(
+            writes(&actions).is_empty(),
+            "an answer proves nothing rests"
+        );
+        assert!(!done(&actions));
+        self.clock.0.extend(actions);
+    }
+    fn show(&mut self) {
+        let row = stop(12, "75", "0", &self.cloid());
+        let actions = stream(&mut self.e, self.s, &row, "open");
+        self.clock.0.extend(actions);
+    }
+    fn until(&mut self, at: f64) -> Vec<Action> {
+        self.clock.run(&mut self.e, Vec::new(), at)
+    }
+    fn positions(&mut self, at: f64, open: bool) {
+        let state = state(at, open);
+        let frame = json!({"channel":"clearinghouseState","data":{
+            "user":"0x14791697260e4c9a71f18484c9f997b308e59325","dex":"","clearinghouseState":state}});
+        message(&mut self.e, self.s, at, &frame.to_string());
+        let actions = prepared_now(&mut self.e);
+        self.clock.0.extend(actions);
+    }
+}
+fn state(at: f64, open: bool) -> Value {
+    let rows = if open {
+        json!([{"position":{"coin":"BTC","szi":"2","entryPx":"100","positionValue":"200",
+            "unrealizedPnl":"0","liquidationPx":"50","marginUsed":"20",
+            "leverage":{"type":"cross","value":10}}}])
+    } else {
+        json!([])
+    };
+    json!({"assetPositions":rows,"marginSummary":{"accountValue":"1000","totalMarginUsed":"0"},"time":at})
+}
+
+#[test]
+fn the_old_stop_is_cancelled_only_once_a_list_shows_the_new_one() {
+    for (cloid, tagged) in [
+        (json!(TAGGED), true),
+        (json!(TRADERS), false),
+        (Value::Null, false),
+    ] {
+        let mut m = moving(&cloid);
+        let new = m.cloid();
+        assert_eq!(new.as_str().unwrap().starts_with("0x74736173"), tagged);
+        assert_ne!(new, cloid);
+        m.accept();
+        assert!(writes(&m.until(4000.)).is_empty());
+        assert_eq!(m.e.store().order("9").unwrap().status, OrderStatus::Open);
+        m.show();
+        let actions = m.until(5000.);
+        let sent = writes(&actions);
+        assert_eq!(sent.len(), 1, "{actions:?}");
+        assert_eq!(
+            action(sent[0]),
+            json!({"type":"cancel","cancels":[{"a":0,"o":9}]})
+        );
+        let cancel = sent[0].clone();
+        let actions = m.answer(&cancel, CANCELLED);
+        assert!(done(&actions), "{actions:?}");
+        assert!(m.e.store().order("9").is_none());
+        assert_eq!(m.e.store().order("12").unwrap().price, 75.);
+    }
+}
+
+#[test]
+fn a_native_answer_naming_the_new_stop_is_not_a_list() {
+    let mut m = moving(&json!(TRADERS));
+    let place = m.place.clone();
+    let resting = r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":12}}]}}}"#;
+    let actions = m.answer(&place, resting);
+    m.clock.0.extend(actions);
+    assert!(writes(&m.until(4000.)).is_empty());
+    m.show();
+    assert_eq!(writes(&m.until(5000.)).len(), 1);
+}
+
+#[test]
+fn a_refused_new_stop_leaves_the_old_one_untouched() {
+    let mut m = moving(&json!(TAGGED));
+    let before = m.e.store().order("9").unwrap().clone();
+    let place = m.place.clone();
+    let actions = m.answer(
+        &place,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Invalid TP/SL price."}]}}}"#,
+    );
+    let error = failure(&actions).expect("told");
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(error.protection, None);
+    assert_eq!(
+        error.message,
+        "Invalid TP/SL price; Your BTC-PERP stop was not moved, and the old stop at 80 is still in place"
+    );
+    m.clock.0.extend(actions);
+    assert!(
+        writes(&m.until(20_000.)).is_empty(),
+        "no cancel and no put-back"
+    );
+    assert_eq!(m.e.store().order("9"), Some(&before));
+}
+
+#[test]
+fn an_unknown_answer_or_a_stop_never_listed_keeps_the_old_one() {
+    for lost in [true, false] {
+        let mut m = moving(&json!(TRADERS));
+        let actions = if lost {
+            m.e.handle(
+                2334.,
+                Event::HttpFailed {
+                    request: m.place.id,
+                    error: "reply lost after send",
+                },
+            );
+            prepared_now(&mut m.e)
+        } else {
+            m.accept();
+            assert!(failure(&m.until(11_000.)).is_none());
+            m.until(13_000.)
+        };
+        let error = failure(&actions).expect("told").clone();
+        // Accepted and never listed is the engine's partial: no outcome, and its id is named.
+        let outcome = lost.then_some(Outcome::Unknown);
+        assert_eq!(error.outcome, outcome, "{}", show_error(&error));
+        assert_eq!(error.partial.is_none(), lost);
+        for part in ["80", "75", "may still be open", "heck your open orders"] {
+            assert!(
+                error.message.contains(part),
+                "lost={lost}: {}",
+                error.message
+            );
+        }
+        m.clock.0.extend(actions);
+        m.show();
+        assert!(writes(&m.until(30_000.)).is_empty(), "lost={lost}");
+        assert_eq!(m.e.store().order("9").unwrap().status, OrderStatus::Open);
+    }
+}
+
+#[test]
+fn a_cancel_that_fails_names_both_stops() {
+    for lost in [true, false] {
+        let mut m = moving(&json!(TRADERS));
+        m.accept();
+        m.show();
+        let actions = m.until(5000.);
+        let cancel = writes(&actions)[0].clone();
+        let actions = if lost {
+            m.e.handle(
+                5000.,
+                Event::HttpFailed {
+                    request: cancel.id,
+                    error: "reply lost after send",
+                },
+            );
+            prepared_now(&mut m.e)
+        } else {
+            m.answer(
+                &cancel,
+                r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":[{"error":"Cancel refused."}]}}}"#,
+            )
+        };
+        let error = failure(&actions).expect("told");
+        assert_eq!(
+            error.outcome,
+            Some(Outcome::Unknown),
+            "{}",
+            show_error(error)
+        );
+        let told = "The new stop at 75 is open, and the old one at 80 may still be open too";
+        assert!(error.message.contains(told), "{}", show_error(error));
+        assert!(m.e.store().order("12").is_some());
+        m.clock.0.extend(actions);
+        assert!(
+            writes(&m.until(30_000.)).is_empty(),
+            "never resent or put back"
+        );
+    }
+}
+
+#[test]
+fn a_closed_position_is_cleaned_up_only_on_a_fresh_read() {
+    for still_open in [false, true] {
+        let mut m = moving(&json!(TRADERS));
+        m.accept();
+        m.show();
+        m.positions(2400., false);
+        assert!(m.e.store().positions().is_empty());
+        let actions = m.until(3000.);
+        assert!(
+            writes(&actions).is_empty(),
+            "a stream frame alone proves nothing"
+        );
+        let read = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Http(r) if kind(r) == "clearinghouseState" => Some(r.clone()),
+                _ => None,
+            })
+            .expect("a fresh position read");
+        let body = state(3100., still_open).to_string();
+        let actions = m.answer(&read, &body);
+        m.clock.0.extend(actions);
+        let actions = m.until(4000.);
+        let cancel = writes(&actions)[0].clone();
+        let mut oids = vec![json!({"a":0,"o":9})];
+        if !still_open {
+            oids.push(json!({"a":0,"o":12}));
+        }
+        assert_eq!(action(&cancel), json!({"type":"cancel","cancels":oids}));
+        let two = r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success","success"]}}}"#;
+        let actions = m.answer(&cancel, if still_open { CANCELLED } else { two });
+        assert_eq!(done(&actions), still_open);
+        if !still_open {
+            let error = failure(&actions).expect("told");
+            assert!(
+                error
+                    .message
+                    .contains("position closed while its stop was moving")
+            );
+        }
+    }
+}
+
+#[test]
+fn other_orders_go_out_while_a_new_stop_is_awaited() {
+    let mut m = moving(&json!(TRADERS));
+    m.accept();
+    let now = safe_cex_engine::test_support::dispatch_now(&m.e);
+    m.e.handle(
+        now,
+        Event::Command(Command::PlaceOrders {
+            command: 91,
+            orders: vec![
+                serde_json::from_str(
+                    r#"{"symbol":"BTC-PERP","type":"limit","side":"sell","price":110,"amount":1,"reduceOnly":true}"#,
+                )
+                .unwrap(),
+            ],
+        }),
+    );
+    let mut actions = prepared_now(&mut m.e);
+    let later = m.clock.run(&mut m.e, actions.clone(), 3000.);
+    actions.extend(later);
+    let close = writes(&actions)[0].clone();
+    assert_eq!(action(&close)["orders"][0]["p"], "110");
+    let resting = r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":20}}]}}}"#;
+    let actions = m.answer(&close, resting);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 91, .. })))
+    );
+    m.clock.0.extend(actions);
+    m.show();
+    let actions = m.until(5000.);
+    let cancel = writes(&actions)[0].clone();
+    assert_eq!(action(&cancel)["cancels"][0]["o"], 9);
+    // Already gone when the cancel lands: the move still ends cleanly.
+    let gone = r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":[{"error":"Order was never placed, already canceled, or filled."}]}}}"#;
+    assert!(done(&m.answer(&cancel, gone)));
+}
+
+#[test]
+fn a_new_stop_gone_before_the_cancel_keeps_the_old_one() {
+    let mut m = moving(&json!(TRADERS));
+    m.accept();
+    m.show();
+    let gone = stop(12, "75", "0", &m.cloid());
+    let actions = stream(&mut m.e, m.s, &gone, "canceled");
+    m.clock.0.extend(actions);
+    let actions = m.until(20_000.);
+    assert!(writes(&actions).is_empty());
+    assert!(
+        failure(&actions)
+            .unwrap()
+            .message
+            .contains("The old stop at 80 was kept")
+    );
+}
+
+/// Sized stops keep cancel-then-place, and a hand move keeps the tag there too: where an amend
+/// keeps the order (Bybit, OKX) the stop stays Auto SL's.
+#[test]
+fn a_sized_stop_still_cancels_first_and_keeps_its_tag() {
+    for (cloid, tagged) in [(json!(TAGGED), true), (json!(TRADERS), false)] {
+        let row = stop(9, "80", "1", &cloid);
+        let (mut e, s) = ready("disabled");
+        stream(&mut e, s, &row, "open");
+        let amend = Command::AmendOrder {
+            command: 90,
+            id: "9".into(),
+            price: Some(75.),
+            amount: None,
+        };
+        e.handle(2000., Event::Command(amend));
+        let actions = prepared_now(&mut e);
+        let read = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Http(r) if kind(r) == "orderStatus" => Some(r),
+                _ => None,
+            })
+            .unwrap();
+        let text = json!({"status":"order","order":{"order":row,"status":"open"}}).to_string();
+        reply(&mut e, read, 200, &text);
+        let actions = prepared_now(&mut e);
+        let cancel = writes(&actions)[0].clone();
+        assert_eq!(action(&cancel)["type"], "cancel");
+        reply(&mut e, &cancel, 200, CANCELLED);
+        let actions = prepared_now(&mut e);
+        let actions = advance_packet_timers(&mut e, actions, 2334.);
+        let new = action(writes(&actions)[0])["orders"][0]["c"].clone();
+        assert_eq!(new.as_str().unwrap().starts_with("0x74736173"), tagged);
+        assert_ne!(new, cloid);
+    }
+}
