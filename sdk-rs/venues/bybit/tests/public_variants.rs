@@ -857,3 +857,16 @@ fn hyro_refused_pair_frees_its_slots_for_the_next_newest_book() {
     assert!(has_book(&live, "M0USDT"), "{live:?}");
     assert!(live.contains("tickers.M0USDT"), "{live:?}");
 }
+
+#[test]
+fn spot_publishes_its_minimum_order_amount_as_the_value_minimum() {
+    let mut h = started(Variant::Spot);
+    load(&mut h, "spot", SPOT, TICKERS, false);
+    let value = |symbol: &str| {
+        let market = h.engine.store().market(symbol).unwrap();
+        h.engine
+            .order_minimum(market, safe_cex_engine::model::OrderType::Market)
+            .value
+    };
+    assert_eq!((value("BTCUSDT"), value("ETHBTC")), (5.0, 0.0));
+}

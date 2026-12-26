@@ -1,6 +1,6 @@
 use safe_cex_engine::model::{OrderSide, OrderStatus, OrderType, PositionSide};
 use safe_cex_engine::signing::{Identities, Provider};
-use safe_cex_engine::{Action, Engine, Event, HttpRequest, Notice, Response, SocketId};
+use safe_cex_engine::{Action, Engine, Event, HttpRequest, Notice, Response, SocketId, TimerId};
 use safe_cex_venue_derive::sign::login_digest;
 use safe_cex_venue_derive::{Derive, Options};
 
@@ -89,6 +89,31 @@ impl Harness {
         self.collect();
         request
     }
+    /// Answers with a rate-limit refusal and returns the timer that ends the wait.
+    fn limit(&mut self, needle: &str, response: Response<'_>, wait: f64) -> TimerId {
+        let i = self
+            .requests
+            .iter()
+            .position(|r| r.url.ends_with(needle))
+            .unwrap_or_else(|| panic!("no request {needle}"));
+        let request = self.requests.remove(i);
+        self.actions.clear();
+        self.e.handle(
+            NOW,
+            Event::HttpResponse {
+                request: request.id,
+                response,
+            },
+        );
+        self.collect();
+        self.actions
+            .iter()
+            .find_map(|a| match a {
+                Action::SetTimer { timer, at_ms } if *at_ms == NOW + wait => Some(*timer),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no timer in {wait} ms"))
+    }
     fn seed_public(&mut self) {
         let body = format!(
             r#"{{"result":{{"instruments":[{MARKET}],"pagination":{{"count":1,"num_pages":1}}}}}}"#
@@ -175,14 +200,14 @@ fn single_subaccount_snapshot_and_signed_reads() {
         Some(r#"{"wallet":"0x1111111111111111111111111111111111111111"}"#)
     );
     assert_login_headers(&request);
-    let request = h.reply("/private/get_subaccount", &snapshot(ORDER, POSITION));
-    assert_eq!(request.body.as_deref(), Some(r#"{"subaccount_id":9}"#));
-    assert_login_headers(&request);
     let trigger = h.reply(
         "/private/get_trigger_orders",
         r#"{"result":{"subaccount_id":9,"orders":[]}}"#,
     );
     assert_eq!(trigger.body.as_deref(), Some(r#"{"subaccount_id":9}"#));
+    let request = h.reply("/private/get_subaccount", &snapshot(ORDER, POSITION));
+    assert_eq!(request.body.as_deref(), Some(r#"{"subaccount_id":9}"#));
+    assert_login_headers(&request);
     let store = h.e.store();
     assert!(store.loaded().balance && store.loaded().orders && store.loaded().positions);
     let balance = store.balance();
@@ -260,7 +285,7 @@ fn a_session_key_address_must_name_the_signing_key() {
         assert_eq!(
             h.requests
                 .iter()
-                .any(|r| r.url.ends_with("/private/get_subaccount")),
+                .any(|r| r.url.ends_with("/private/get_trigger_orders")),
             starts,
             "{claimed} verified: {verify}"
         );
@@ -276,11 +301,11 @@ fn login_frame_then_stream_orders_and_fills() {
             .iter()
             .all(|r| !r.url.ends_with("/private/get_subaccounts"))
     );
-    h.reply("/private/get_subaccount", &snapshot("", ""));
     h.reply(
         "/private/get_trigger_orders",
         r#"{"result":{"subaccount_id":9,"orders":[]}}"#,
     );
+    h.reply("/private/get_subaccount", &snapshot("", ""));
     let sockets: Vec<_> = h.sockets().into_iter().map(|(s, _)| s).collect();
     assert_eq!(sockets.len(), 2, "public and private sockets");
     let private = sockets[1];
@@ -320,6 +345,259 @@ fn login_frame_then_stream_orders_and_fills() {
     assert!(
         h.requests
             .iter()
-            .any(|r| r.url.ends_with("/private/get_subaccount"))
+            .any(|r| r.url.ends_with("/private/get_trigger_orders"))
     );
+}
+
+const STOP: &str = r#"{"result":{"subaccount_id":9,"orders":[{"order_id":"t-1","instrument_name":"ETH-PERP","direction":"sell","order_type":"market","order_status":"untriggered","time_in_force":"gtc","amount":"1","filled_amount":"0","limit_price":"1500","trigger_price":"1550","trigger_type":"stoploss","last_update_timestamp":1796221963000}]}}"#;
+const NO_STOPS: &str = r#"{"result":{"subaccount_id":9,"orders":[]}}"#;
+
+fn covered(h: &mut Harness) -> bool {
+    use safe_cex_engine::wire::{section, sections};
+    sections(h.e.snapshot_frame(NOW)).any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+}
+/// A loaded account with a causal ask out; only a pair released after it can answer.
+fn asked() -> Harness {
+    let mut h = Harness::new(Some(9));
+    h.seed_public();
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    h.reply("/private/get_subaccount", &snapshot("", ""));
+    assert!(!covered(&mut h));
+    h.e.handle(
+        NOW,
+        Event::Command(safe_cex_engine::Command::Venue {
+            command: 900,
+            action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+                symbols: Some(vec!["ETHUSDC".into()]),
+                token: "01234567-89ab-4def-8123-456789abcdef-000000000001".into(),
+            },
+        }),
+    );
+    h.collect();
+    h
+}
+#[test]
+fn book_and_trigger_orders_together_answer_a_causal_ask() {
+    let mut h = asked();
+    h.reply("/private/get_trigger_orders", STOP);
+    assert!(!covered(&mut h), "the book orders are still out");
+    h.reply("/private/get_subaccount", &snapshot(ORDER, ""));
+    assert!(h.e.store().order("o-1").is_some());
+    assert_eq!(h.e.store().order("t-1").unwrap().kind, OrderType::StopLoss);
+    assert!(covered(&mut h));
+}
+/// `STOP`'s row as a stop-limit, with the given status.
+fn stop_limit(status: &str) -> String {
+    let start = STOP.find("[{").unwrap() + 1;
+    STOP[start..STOP.len() - "]}}".len()]
+        .replace(r#""order_type":"market""#, r#""order_type":"limit""#)
+        .replace("untriggered", status)
+}
+/// No frame reports the fire, as in a stream gap. A trigger only ever moves to the book, so
+/// reading the trigger list first finds it in at least one of the two.
+#[test]
+fn a_stop_limit_that_fires_between_the_two_reads_is_never_missed() {
+    let mut h = asked();
+    let trigger_list = STOP.replace(r#""order_type":"market""#, r#""order_type":"limit""#);
+    h.reply("/private/get_trigger_orders", &trigger_list);
+    let fired = stop_limit("open").replace(
+        r#""last_update_timestamp":1796221963000"#,
+        r#""last_update_timestamp":1796221963500"#,
+    );
+    h.reply("/private/get_subaccount", &snapshot(&fired, ""));
+    assert!(covered(&mut h));
+    let rows: Vec<_> =
+        h.e.store()
+            .orders()
+            .iter()
+            .filter(|o| o.id == "t-1")
+            .collect();
+    assert_eq!(rows.len(), 1, "listed twice, kept once");
+    assert_eq!(rows[0].last_update, 1_796_221_963_500., "the book row wins");
+
+    // It fired before the trigger list went out: only the book has it.
+    let mut h = asked();
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    h.reply(
+        "/private/get_subaccount",
+        &snapshot(&stop_limit("open"), ""),
+    );
+    assert!(covered(&mut h));
+    assert!(h.e.store().order("t-1").is_some());
+}
+/// A held stop in neither list has ended: with the trigger list read first, it had nowhere else
+/// to go. The cover says so, or a fired and filled stop would block the market for good.
+#[test]
+fn a_held_stop_in_neither_list_has_ended_and_the_market_is_covered() {
+    let mut h = asked();
+    h.reply("/private/get_trigger_orders", STOP);
+    h.reply("/private/get_subaccount", &snapshot("", ""));
+    assert!(h.e.store().order("t-1").is_some());
+    h.e.handle(
+        NOW,
+        Event::Command(safe_cex_engine::Command::Venue {
+            command: 902,
+            action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+                symbols: Some(vec!["ETHUSDC".into()]),
+                token: "01234567-89ab-4def-8123-456789abcdef-000000000002".into(),
+            },
+        }),
+    );
+    h.collect();
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    h.reply("/private/get_subaccount", &snapshot("", ""));
+    assert!(h.e.store().order("t-1").is_none());
+    assert!(covered(&mut h));
+}
+/// Neither the rest of the pair nor a read asked for meanwhile goes out during the wait.
+#[test]
+fn a_rate_limited_read_waits_out_its_retry_delay_before_the_next_pair() {
+    // The documented reply; its HTTP status is not documented.
+    let named = r#"{"jsonrpc":"2.0","id":42,"error":{"code":-32000,"message":"Rate limit exceeded","data":"Retry after 3120 ms"}}"#;
+    let unnamed = r#"{"error":{"code":-32000,"message":"Rate limit exceeded"}}"#;
+    let first = "/private/get_trigger_orders";
+    let second = "/private/get_subaccount";
+    for (failed, status, headers, body, wait) in [
+        (first, 200, "", named, 3_120.),
+        (second, 429, "", named, 3_120.),
+        (first, 200, "", unnamed, 10_000.),
+        (second, 429, "Retry-After: 30", "", 30_000.),
+        (first, 429, "", "", 10_000.),
+    ] {
+        let mut h = asked();
+        if failed == second {
+            h.reply(first, STOP);
+        }
+        let timer = h.limit(
+            failed,
+            Response {
+                status,
+                headers,
+                body,
+            },
+            wait,
+        );
+        h.e.handle(
+            NOW,
+            Event::Command(safe_cex_engine::Command::Venue {
+                command: 903,
+                action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+            }),
+        );
+        h.collect();
+        let reads = |h: &Harness| {
+            let reads = h.requests.iter().filter(|r| r.url.contains("/private/"));
+            reads.count()
+        };
+        assert_eq!(reads(&h), 0, "{failed}");
+        assert!(!covered(&mut h), "{failed}");
+
+        h.e.handle(NOW, Event::TimerFired { timer });
+        h.collect();
+        assert_eq!(reads(&h), 1, "{failed}");
+        h.reply("/private/get_trigger_orders", STOP);
+        h.reply("/private/get_subaccount", &snapshot(ORDER, ""));
+        assert!(covered(&mut h), "{failed}");
+        assert_eq!(h.e.store().orders().len(), 2, "{failed}");
+    }
+}
+/// The order of release is the whole guarantee, so it is pinned.
+#[test]
+fn the_book_is_read_only_after_the_trigger_list_answers() {
+    let mut h = asked();
+    let out = |h: &Harness, path: &str| h.requests.iter().any(|r| r.url.ends_with(path));
+    assert!(out(&h, "/private/get_trigger_orders"));
+    assert!(!out(&h, "/private/get_subaccount"));
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    assert!(out(&h, "/private/get_subaccount"));
+}
+#[test]
+fn a_failed_or_partly_unreadable_list_never_covers() {
+    let refused = r#"{"error":{"code":-32603,"message":"unavailable"}}"#;
+    let odd = STOP.replace("untriggered", "unheard_of");
+    for body in [refused, "{}", odd.as_str()] {
+        let mut h = asked();
+        h.reply("/private/get_trigger_orders", body);
+        h.reply("/private/get_subaccount", &snapshot(ORDER, POSITION));
+        assert!(!covered(&mut h), "{body}");
+        assert_eq!(h.e.store().positions().len(), 1, "positions still land");
+    }
+    let mut h = asked();
+    h.reply("/private/get_trigger_orders", STOP);
+    h.reply("/private/get_subaccount", refused);
+    assert!(!covered(&mut h));
+}
+/// Without the trigger list the book alone would drop every resting stop.
+#[test]
+fn a_failed_trigger_list_keeps_the_stored_orders() {
+    let mut h = asked();
+    h.reply("/private/get_trigger_orders", STOP);
+    h.reply("/private/get_subaccount", &snapshot("", ""));
+    assert!(h.e.store().order("t-1").is_some());
+    h.e.handle(
+        NOW,
+        Event::Command(safe_cex_engine::Command::Venue {
+            command: 901,
+            action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+        }),
+    );
+    h.collect();
+    h.reply("/private/get_trigger_orders", "{}");
+    h.reply("/private/get_subaccount", &snapshot(ORDER, ""));
+    assert!(h.e.store().order("t-1").is_some());
+    assert!(h.e.store().order("o-1").is_none());
+}
+#[test]
+fn an_order_placed_after_the_pair_went_out_is_covered_only_by_the_next_pair() {
+    let mut h = Harness::new(Some(9));
+    h.seed_public();
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    h.reply("/private/get_subaccount", &snapshot("", ""));
+    let socket = h
+        .sockets()
+        .into_iter()
+        .map(|(socket, _)| socket)
+        .collect::<Vec<_>>();
+    socket.iter().for_each(|socket| h.open(*socket));
+    h.e.handle(
+        NOW,
+        Event::Command(safe_cex_engine::Command::Venue {
+            command: 900,
+            action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+                symbols: Some(vec!["ETHUSDC".into()]),
+                token: "01234567-89ab-4def-8123-456789abcdef-000000000001".into(),
+            },
+        }),
+    );
+    h.collect();
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    let update = format!(
+        r#"{{"method":"subscription","params":{{"channel":"9.orders","data":[{ORDER}]}}}}"#
+    );
+    socket.iter().for_each(|socket| h.ws(*socket, &update));
+    h.reply("/private/get_subaccount", &snapshot("", ""));
+    assert!(h.e.store().order("o-1").is_some());
+    assert!(!covered(&mut h));
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    h.reply("/private/get_subaccount", &snapshot(ORDER, ""));
+    assert!(covered(&mut h));
+}
+/// The cover speaks only for carried markets; a row naming none might be on a carried one.
+#[test]
+fn an_uncarried_market_leaves_the_carried_ones_covered_and_an_unnamed_one_does_not() {
+    for (name, proves) in [
+        ("DOGE-PERP", true),
+        ("ETH-20261225-2000-C", true),
+        ("", false),
+    ] {
+        let mut h = asked();
+        h.reply(
+            "/private/get_trigger_orders",
+            &STOP.replace("ETH-PERP", name),
+        );
+        h.reply("/private/get_subaccount", &snapshot(ORDER, ""));
+        assert_eq!(covered(&mut h), proves, "{name}");
+        assert!(h.e.store().order("o-1").is_some());
+        assert!(h.e.store().order("t-1").is_none(), "never claimed");
+    }
 }

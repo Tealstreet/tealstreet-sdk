@@ -747,3 +747,47 @@ fn a_shared_consumer_refusal_is_typed_not_sent_under_command_authority() {
     assert_eq!(failures[0].kind, Some(ErrorKind::Unsupported));
     assert_eq!(failures[0].outcome, Some(Outcome::NotSent));
 }
+
+#[test]
+fn the_minimum_order_value_follows_the_catalogue_and_its_refresh() {
+    let mut h = Harness::started(support::Options::default());
+    h.load_public();
+    let value = |h: &Harness, symbol: &str| {
+        let market = h.engine.store().market(symbol).unwrap();
+        h.engine.order_minimum(market, OrderType::Market).value
+    };
+    assert_eq!(value(&h, "BTCUSDT"), 5.0);
+    assert_eq!(value(&h, "ETHUSDT"), 0.0, "the row publishes none");
+    refresh(&mut h, 30);
+    h.respond("status=PreLaunch", 200, PRELAUNCH);
+    h.respond(
+        "/v5/market/instruments-info",
+        200,
+        &page(&["BTCUSDT", "NEWUSDT"], "", "")
+            .replace(r#""minNotionalValue":"5""#, r#""minNotionalValue":"7""#),
+    );
+    assert!(h.result(30).unwrap().is_ok());
+    assert_eq!(value(&h, "BTCUSDT"), 7.0);
+    assert_eq!(value(&h, "NEWUSDT"), 7.0, "listed by the refresh");
+
+    // The same rows again, then only the value moves: the market table stays, and
+    // algos, which keep the minimums until the catalogue changes, must still see it.
+    for (command, published, changed) in [(31, "7", false), (32, "9", true)] {
+        let mark = h.engine.store().read_mark();
+        let markets = h.engine.store().markets().to_vec();
+        refresh(&mut h, command);
+        h.respond("status=PreLaunch", 200, PRELAUNCH);
+        h.respond(
+            "/v5/market/instruments-info",
+            200,
+            &page(&["BTCUSDT", "NEWUSDT"], "", "").replace(
+                r#""minNotionalValue":"5""#,
+                &format!(r#""minNotionalValue":"{published}""#),
+            ),
+        );
+        assert!(h.result(command).unwrap().is_ok());
+        assert_eq!(h.engine.store().markets(), markets);
+        assert_eq!(h.engine.store().catalogue_changed_since(mark), changed);
+    }
+    assert_eq!(value(&h, "BTCUSDT"), 9.0);
+}

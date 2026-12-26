@@ -82,6 +82,28 @@ describe('normal CLI worker command failure attribution', () => {
     expect(result.errorDetails).not.toHaveProperty('outcome');
     expect(result.errorDetails).not.toHaveProperty('clientOrderIds');
   });
+
+  it('raises no error event for a lost order outside a swarm', async () => {
+    const { exchange, emit } = fixture(Object.assign(new Error('lost'), { outcome: 'unknown' }));
+    await routeCommands(exchange, 'BTCUSDT', 'buy 100$');
+    expect(emit.mock.calls.some(([event]) => event === 'error')).toBe(false);
+  });
+
+  it.each([
+    ['one accepted and one lost', [['a'], { outcome: 'unknown' }], 1],
+    ['one accepted and one refused', [['a'], { outcome: 'rejected' }], 0],
+  ])('shows a macro swarm with %s to a caller that reads no reply', async (_name, answers, shown) => {
+    const { exchange, emit, placeOrder } = fixture(new Error('unused'));
+    for (const answer of answers) {
+      if (Array.isArray(answer)) placeOrder.mockResolvedValueOnce(answer);
+      else placeOrder.mockRejectedValueOnce(Object.assign(new Error('no'), answer));
+    }
+    await routeCommands(exchange, 'BTCUSDT', 'swarm buy 1000$ into 2');
+    expect(placeOrder).toHaveBeenCalledTimes(2);
+    const errors = emit.mock.calls.filter(([event]) => event === 'error');
+    expect(errors).toHaveLength(shown);
+    if (shown) expect(errors[0][1]).toMatch(/1 placed \(order IDs a\), 1 BTCUSDT buy .*We couldn’t confirm this order\./);
+  });
 });
 
 function fixture(error: Error) {

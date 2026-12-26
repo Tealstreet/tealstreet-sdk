@@ -127,6 +127,11 @@ user limit. It cannot change side, type, reduce-only, TIF or expiry. Price-only 
 retain the original venue amount. A stale/missing mark or any source/position
 change vetoes the final managed Claim. Frame-fed edits still refuse stale.
 
+A position-tied stop (native amount 0, standalone links) is a valid original and
+moves by tx17 with BaseAmount 0, Lighter's nil amount, as its own site moves it
+(TEAL-942). Its edits are price-only, and without MARK waiting it refuses rather
+than being replaced, since a put-back could not restore it whole-position.
+
 Market-stop edits recover their effective slippage percentage from the accepted
 original native execution bound and trigger. Both guarded replacements and tx17
 apply that percentage to the new trigger using the existing placement rounding.

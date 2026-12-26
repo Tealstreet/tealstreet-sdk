@@ -10,12 +10,16 @@ mod hyperliquid_fixture;
 #[path = "join_negative/transport.rs"]
 mod transport_tests;
 
+#[cfg(target_os = "linux")]
 use bybit_fixture::{Bybit, BybitCase};
+#[cfg(target_os = "linux")]
 use hyperliquid_fixture::Hyperliquid;
+#[cfg(target_os = "linux")]
 use join_negative::*;
 
 macro_rules! suite {
     ($module:ident, $venue:ty) => {
+        #[cfg(target_os = "linux")]
         mod $module {
             use super::*;
             #[tokio::test]

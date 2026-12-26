@@ -24,6 +24,8 @@ const FILL_EVENT_UNITS: Partial<Record<ExchangeName, 'native' | 'base'>> = {
   asterdex: 'native',
   weex: 'native',
   backpack: 'native',
+  // each `fills.ALL` row is one execution in base units, contract size 1; seen live on a two-part fill (TEAL-1181)
+  paradex: 'native',
   okx: 'base',
   okxeu: 'base',
   okxdemo: 'base',

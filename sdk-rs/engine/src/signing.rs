@@ -1204,6 +1204,11 @@ impl<T: ?Sized> SetupExecutionBounds for T {}
 /// Hosts enforce cancellation/timeout independently of the signing future settling.
 pub trait Signer: ProviderBounds {
     fn sign(&self, request: SignRequest) -> SignFuture;
+    /// `sign`, also shown the guards of the command the work belongs to. The host keeps the lease.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sign_under(&self, request: SignRequest, _lease: &crate::SigningLease) -> SignFuture {
+        self.sign(request)
+    }
     /// Trusted native setup, before sharing this provider. Unsupported providers
     /// refuse; there is no unprotected fallback and no material export API.
     #[cfg(not(target_arch = "wasm32"))]

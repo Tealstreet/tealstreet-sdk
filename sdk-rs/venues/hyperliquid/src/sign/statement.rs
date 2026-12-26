@@ -16,7 +16,12 @@ pub const ALLOWED_ACTIONS: &[&str] = &[
     "updateLeverage",
     "updateIsolatedMargin",
     "scheduleCancel",
+    // Sets the account's referral code; moves no funds (HL python SDK `set_referrer`, an L1 action).
+    // `derive` admits only Tealstreet's own code, for the account itself (`referral_admitted`).
+    "setReferrer",
 ];
+/// The one referral code a device signs: a referrer is set once and never changes.
+const REFERRAL_CODE: &str = "TEALSTREET";
 const MAX_STATEMENT: usize = 256 * 1024;
 
 #[derive(Serialize)]
@@ -123,12 +128,26 @@ pub fn derive(statement: &str, account: &Account<'_>) -> Result<[u8; 32], SignEr
     };
     let kinds: Vec<_> = fields.iter().filter(|(key, _)| key == "type").collect();
     match kinds.as_slice() {
+        [(_, Node::Str(kind))] if kind == "setReferrer" => {
+            if !referral_admitted(fields, decoded.vault_address) {
+                return Err(SignError::Unsupported);
+            }
+        }
         [(_, Node::Str(kind))] if ALLOWED_ACTIONS.contains(&kind.as_str()) => {}
         _ => return Err(SignError::Unsupported),
     }
     let hash = action_hash_encoded(&action.msgpack(), decoded.vault_address, decoded.nonce)
         .map_err(|_| SignError::InvalidRequest)?;
     Ok(agent_digest(hash, decoded.is_mainnet))
+}
+
+/// Exactly `{type: "setReferrer", code: "TEALSTREET"}`, and never on a vault's behalf.
+fn referral_admitted(fields: &[(String, Node)], vault: Option<&str>) -> bool {
+    vault.is_none()
+        && fields.len() == 2
+        && fields.iter().any(|(key, value)| {
+            key == "code" && matches!(value, Node::Str(code) if code == REFERRAL_CODE)
+        })
 }
 
 /// The venue's msgpack of an action serialized to `json`: rmp_serde's encoding

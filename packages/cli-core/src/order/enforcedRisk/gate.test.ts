@@ -1,5 +1,5 @@
 import type { ExchangeLike } from '../../types';
-import type { Market, Order, PlaceOrderOpts, Position } from '@tealstreet/safe-cex/src/types';
+import type { Market, Order, OrderFillEvent, PlaceOrderOpts, Position } from '@tealstreet/safe-cex/src/types';
 import type { EnforcedRiskModeSettings } from '@tealstreet/script-api-core/src/order/enforcedRiskSettings';
 import type { CliEnforcedRiskSettingsRead } from './host';
 
@@ -14,6 +14,7 @@ import {
   openPosition,
   stopOrder,
 } from '@tealstreet/script-api-core/src/order/enforcedRisk.fixtures';
+import { attachedStopHeldBy } from '@tealstreet/script-api-core/src/order/enforcedRiskPlannedStopVenues';
 import { DEFAULT_ENFORCED_RISK_MODE } from '@tealstreet/script-api-core/src/order/enforcedRiskSettings';
 import { prepareCliOrder, prepareCliOrders } from '../prepareCliOrder';
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
@@ -22,10 +23,11 @@ import {
   EnforcedRiskRefusalError,
   gateCliAlgoStart,
   installCliEnforcedRiskSettlement,
+  noteCliEnforcedRiskFill,
   resetCliEnforcedRiskLedgers,
 } from './gate';
 import { setCliEnforcedRiskHost } from './host';
-import { cliLedgerOf } from './ledger';
+import { cliLedgerOf, noteCliPositions } from './ledger';
 
 /**
  * TEAL-471: the CLI gates openings through the shared core, in cap mode, exactly as web does. These pin the
@@ -375,6 +377,54 @@ describe('reservations price the next order beside the last', () => {
     expect(cliLedgerOf(ACCOUNT).sends[0]?.venueOrderIds).toEqual(['venue-1']);
   });
 
+  it.each([
+    { positionsComplete: true, held: [], left: 0 },
+    { positionsComplete: true, held: [openPosition(PositionSide.Long, 0.01, 60_000)], left: 0 },
+    // a missing row on an incomplete list is no proof of flat: the order stays counted beside the position
+    { positionsComplete: false, held: [], left: 1 },
+  ])(
+    'counts an order once when its position and fill beat its answer: complete $positionsComplete, $held.length held',
+    async ({ positionsComplete, held, left }) => {
+      const size = 0.05;
+      const orders = held.length > 0 ? [stopOrder(PositionSide.Long, 59_000, 0, { id: 'stop' })] : [];
+      const exchange = exchangeWith({ positions: held, orders });
+      Object.assign(exchange.store!.loaded!, { positionsComplete });
+      const sent = prepareCliOrder(exchange, marketBuy(size));
+      const before = held[0]?.contracts ?? 0;
+      exchange.store!.positions = [openPosition(PositionSide.Long, before + sent.amount, 60_000)];
+      noteCliEnforcedRiskFill(exchange, {
+        symbol: MARKET.symbol,
+        side: OrderSide.Buy,
+        price: 60_000,
+        amount: sent.amount,
+        orderId: 'venue-1',
+      } as OrderFillEvent);
+      await exchange.placeOrder!(sent);
+      noteCliPositions(ACCOUNT, exchange, MARKET.symbol);
+      expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(left);
+    },
+  );
+
+  it('never takes a position missing from an incomplete list for one that opened when it shows', async () => {
+    const exchange = exchangeWith();
+    Object.assign(exchange.store!.loaded!, { positionsComplete: false });
+    const sent = prepareCliOrder(exchange, marketBuy(0.05));
+    await exchange.placeOrder!(sent);
+    noteCliEnforcedRiskFill(exchange, {
+      symbol: MARKET.symbol,
+      side: OrderSide.Buy,
+      price: 60_000,
+      amount: sent.amount,
+      orderId: 'venue-1',
+    } as OrderFillEvent);
+    noteCliPositions(ACCOUNT, exchange, MARKET.symbol);
+    // the row was there all along and shows now, without our fill: the order is still to land
+    exchange.store!.positions = [openPosition(PositionSide.Long, sent.amount, 60_000)];
+    Object.assign(exchange.store!.loaded!, { positionsComplete: true });
+    noteCliPositions(ACCOUNT, exchange, MARKET.symbol);
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(1);
+  });
+
   const timingOut = () =>
     exchangeWith({
       placeOrder: vi.fn(async () => {
@@ -592,5 +642,66 @@ describe('scripts are gated through the host binding', () => {
       EnforcedRiskRefusalError,
     );
     expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+  });
+});
+
+/**
+ * TEAL-1004: the web sends an add first and lets auto stop loss move the stops after it, so it must refuse where an
+ * entry's attached stop cannot follow. The CLI moves no stop: it judges an add with every stop where it rests, so the
+ * same add is refused on every venue, before anything is sent.
+ */
+describe("an add that needs a resting entry's attached stop moved", () => {
+  // 0.1 long from 60,000 and 0.05 resting at 59,500, both stopped at 59,166.7: $100 of max loss, all of it used
+  const tag = 'tsasl0123456789abcdef';
+  const AT = 59_166.7;
+  const book = () => ({
+    positions: [openPosition(PositionSide.Long, 0.1, 60_000)],
+    orders: [
+      stopOrder(PositionSide.Long, AT, 0, { id: 'auto', clientOrderId: tag, close: true }),
+      limitEntry(PositionSide.Long, 59_500, 0.05, { id: 'entry', clientOrderId: tag, stopLoss: AT }),
+    ],
+  });
+  const VENUES = ['hyperliquid', 'bitrue', 'lighter', 'mexc', 'bitunix', 'blofin', 'kucoin', 'bybit'];
+
+  it('covers every held venue, and one that is not', () => {
+    expect(VENUES.filter((venue) => attachedStopHeldBy(venue) === undefined)).toEqual(['bybit']);
+  });
+
+  it.each(VENUES)('is refused on %s with nothing sent, whatever the auto stop loss switch says', (name) => {
+    for (const autoStopLoss of [true, false]) {
+      settings = {
+        status: 'known',
+        settings: { ...ENABLED, autoStopLoss } as EnforcedRiskModeSettings,
+        plannedStops: {},
+      };
+      const placeOrder = vi.fn(async () => ['venue-1']);
+      const exchange = Object.assign(exchangeWith({ ...book(), placeOrder }), {
+        name,
+        capabilities: { freshPositions: true },
+        readPositions: vi.fn(async () => []),
+      }) as unknown as ExchangeLike;
+      const orders = [marketBuy(0.05)];
+      expect(() => prepareCliOrders(exchange, orders)).toThrow(EnforcedRiskRefusalError);
+      expect(() => admitCliOpeningOrders(exchange, orders)).toThrow(/max loss/);
+      expect(() =>
+        gateCliAlgoStart(exchange, {
+          symbol: MARKET.symbol,
+          side: OrderSide.Buy,
+          nativeSize: 0.05,
+          reduceOnly: false,
+          kind: 'chase',
+        }),
+      ).toThrow(/max loss/);
+      expect(placeOrder).not.toHaveBeenCalled();
+      resetCliEnforcedRiskLedgers();
+    }
+  });
+
+  it('sends the same add once the entry is gone and there is room for it', () => {
+    settings = { status: 'known', settings: ENABLED, plannedStops: {} };
+    const { positions, orders } = book();
+    const near = { ...orders[0], price: 59_500 };
+    const exchange = exchangeWith({ positions, orders: [near] });
+    expect(prepareCliOrder(exchange, marketBuy(0.05)).amount).toBe(0.05);
   });
 });

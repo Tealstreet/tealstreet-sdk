@@ -89,6 +89,8 @@ pub enum Request {
         startup: bool,
     },
     Fees,
+    /// The master account's `referral` record: whether a referrer is already set.
+    Referral,
     AmendSource {
         id: String,
         amend: crate::trading::AmendRead,
@@ -105,6 +107,11 @@ pub enum Request {
     },
     /// Frame-fed: the open orders, read to learn whether an entry holds this TP/SL.
     AmendLinks {
+        id: String,
+        amend: crate::trading::AmendRead,
+    },
+    /// An amend's ended order, whose final status settles how much of it filled.
+    AmendFinal {
         id: String,
         amend: crate::trading::AmendRead,
     },
@@ -133,7 +140,9 @@ impl Request {
                 (ReadPriority::Core, true)
             }
             Self::State { .. } | Self::Orders { .. } => (ReadPriority::Financial, true),
-            Self::Fees | Self::Builder { startup: true } => (ReadPriority::Background, true),
+            Self::Fees | Self::Referral | Self::Builder { startup: true } => {
+                (ReadPriority::Background, true)
+            }
             // A placement waits on this approval read; it must not queue behind staging.
             Self::Builder { startup: false } => (ReadPriority::Background, false),
             Self::Asset { .. }
@@ -141,6 +150,7 @@ impl Request {
             | Self::AmendQuote { .. }
             | Self::AmendRole { .. }
             | Self::AmendLinks { .. }
+            | Self::AmendFinal { .. }
             | Self::AmendMark { .. } => (ReadPriority::Foreground, false),
         };
         ReadClass { priority, staged }
@@ -156,10 +166,12 @@ impl Request {
             Self::Asset { .. } => "asset",
             Self::Builder { .. } => "builder",
             Self::Fees => "fees",
+            Self::Referral => "referral",
             Self::AmendSource { .. } => "amendSource",
             Self::AmendQuote { .. } => "amendQuote",
             Self::AmendRole { .. } => "amendRole",
             Self::AmendLinks { .. } => "amendLinks",
+            Self::AmendFinal { .. } => "amendFinal",
             Self::AmendMark { .. } => "amendMark",
         }
     }
@@ -167,6 +179,7 @@ impl Request {
         match self {
             Self::AmendRole { id, amend }
             | Self::AmendLinks { id, amend }
+            | Self::AmendFinal { id, amend }
             | Self::AmendSource { id, amend }
             | Self::AmendQuote { id, amend, .. }
             | Self::AmendMark { id, amend, .. } => Some((id, *amend)),
@@ -262,6 +275,11 @@ fn backoff_ms(tries: u32) -> f64 {
     2_000.0 * f64::from(1u32 << tries.min(4).saturating_sub(1))
 }
 
+/// Coin, total, hold and the venue's available amount, `None` while unknown. A coin missing from
+/// `tokenToAvailableAfterMaintenance` has no such limit, only its hold, but the venue always lists
+/// USDC: a list without it was not reported, so every coin is unknown.
+type SpotHolding = (String, f64, f64, Option<f64>);
+
 #[derive(Default)]
 pub struct Account {
     pub started: bool,
@@ -306,6 +324,8 @@ pub struct Account {
     state_revision: HashMap<String, u64>,
     /// Numbers each dex's state reads, so `readPositions` can name one it may trust.
     state_reads: HashMap<String, u32>,
+    /// The newest position read each dex committed.
+    state_committed: HashMap<String, u32>,
     pub(crate) fresh_positions: safe_cex_engine::fresh_positions::FreshPositions,
     fresh_positions_timer: Option<TimerId>,
     /// The typed cause of the read failure being delivered, for its waiters.
@@ -341,9 +361,13 @@ pub struct Account {
     spot_filled: HashMap<String, (String, f64)>,
     spot_fill_orders: VecDeque<String>,
     spot_fill_tids: HashSet<u64>,
-    /// Merged spot holdings (coin, total, hold) from the last spot state.
-    spot_holdings: Option<Vec<(String, f64, f64)>>,
+    /// Merged spot holdings from the last spot state.
+    spot_holdings: Option<Vec<SpotHolding>>,
     published_coins: Option<Vec<CoinBalance>>,
+    /// Token 0's `tokenToAvailableAfterMaintenance` from that same state.
+    spot_usdc_available: Option<f64>,
+    /// `spot_holdings` or the account mode changed since its per-coin free amounts were last published.
+    spot_free_due: bool,
     spot_fill_queue: VecDeque<u64>,
     notify_fills: HashSet<u64>,
     notify_queue: VecDeque<u64>,
@@ -355,6 +379,16 @@ pub struct Account {
     valuation_warned: bool,
     /// `position:coin` / `order:coin` keys already warned as on an unknown market.
     unknown_warned: HashSet<String>,
+    /// The bootstrap `referral` read's answer for the master account.
+    pub(crate) referral: crate::trading::Referral,
+    /// This engine already sent `setReferrer`; another start retries, never this one.
+    pub(crate) referrer_sent: bool,
+    /// The sent write's outcome has been logged (`referrer_answered`).
+    pub(crate) referrer_logged: bool,
+    /// The engine sealed the write without the venue seeing it; logged next turn.
+    pub(crate) referrer_sealed: bool,
+    /// The saved address is a sub-account (`userRole`), whose referral is its master's.
+    pub(crate) sub_account: bool,
 }
 #[derive(Default, PartialEq, Eq)]
 enum Mode {
@@ -413,6 +447,7 @@ impl Hyperliquid {
                 "user" => self.options.application_id = self.options.key.clone(),
                 "agent" => self.options.application_id = role.data.user.map(|v| v.into_owned()),
                 "subAccount" => {
+                    self.account.sub_account = true;
                     self.options.application_id = role.data.master.map(|v| v.into_owned())
                 }
                 "vault" => self.options.vault = self.options.key.clone(),
@@ -473,6 +508,7 @@ impl Hyperliquid {
                 | Request::AmendQuote { .. }
                 | Request::AmendRole { .. }
                 | Request::AmendLinks { .. }
+                | Request::AmendFinal { .. }
                 | Request::AmendMark { .. } => {}
                 _ => return,
             }
@@ -482,6 +518,7 @@ impl Hyperliquid {
             Request::State { .. }
             | Request::Spot { .. }
             | Request::AmendSource { .. }
+            | Request::AmendFinal { .. }
             | Request::AmendQuote { .. } => 2,
             _ => 20,
         };
@@ -608,7 +645,9 @@ impl Hyperliquid {
             .filter(|(_, read)| {
                 let ancillary = matches!(
                     &read.continuation,
-                    ReadContinuation::Account(Request::Fees | Request::Builder { startup: true })
+                    ReadContinuation::Account(
+                        Request::Fees | Request::Referral | Request::Builder { startup: true }
+                    )
                 );
                 // Startup-only work follows the financial census before its 20 s
                 // deadline starts. A live placement may promote its queued builder read.
@@ -1072,6 +1111,16 @@ impl Hyperliquid {
         }
         self.request_builder(cx, false)
     }
+    /// Follows the fee read, so startup never holds more than two ancillary reads:
+    /// a third would take the last background slot a fence's order read needs.
+    /// `referrer_master` excludes vaults, so the read names the master account.
+    pub(crate) fn read_referral(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.referrer_eligible(cx) {
+            self.account_read(cx, "referral", None, Request::Referral, false);
+        } else if self.referrer_master().is_some() && !cx.frame_fed() {
+            self.account.referral = crate::trading::Referral::Deferred;
+        }
+    }
     fn request_builder(&mut self, cx: &mut Cx<'_, Pending>, startup: bool) -> bool {
         let user = self.options.application_id.as_deref();
         let Some(user) = user.filter(|_| !self.options.skip_builder_fee) else {
@@ -1105,12 +1154,6 @@ impl Hyperliquid {
     ) {
         if !self.amend_read_pending(cx, id, amend) {
             return;
-        }
-        #[derive(Serialize)]
-        struct Read<'a> {
-            r#type: &'static str,
-            user: &'a str,
-            oid: u64,
         }
         let Ok(oid) = id.parse::<u64>() else {
             self.amend_source_read(cx, id, amend, Err("the order ID is not numeric".to_owned()));
@@ -1148,7 +1191,8 @@ impl Hyperliquid {
             self.account.fence_read = false;
             return;
         };
-        if self.amend_entry_link_unread(cx, id) {
+        // The listing also says what is left of a plain limit, which its status does not.
+        if self.amend_entry_link_unread(cx, id) || self.amend_fills_unread() {
             let mut body = serde_json::json!({"type": "frontendOpenOrders", "user": user});
             let symbol = cx.store.order(id).map(|order| order.symbol.clone());
             let dex = symbol
@@ -1169,17 +1213,34 @@ impl Hyperliquid {
             self.account.fence_read = false;
             return;
         }
-        let body = serde_json::to_string(&Read {
-            r#type: "orderStatus",
-            user,
-            oid,
-        })
-        .unwrap();
+        let body = order_status_body(user, oid);
         self.account.fence_read = true;
         self.read_body(
             cx,
             body,
             Request::AmendSource {
+                id: id.to_owned(),
+                amend,
+            },
+        );
+        self.account.fence_read = false;
+    }
+    pub(crate) fn read_amend_final(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        id: &str,
+        amend: crate::trading::AmendRead,
+    ) {
+        let (Some(user), Ok(oid)) = (self.user(), id.parse::<u64>()) else {
+            self.final_fills_read(cx, id, amend, Err("the account is not resolved"));
+            return;
+        };
+        let body = order_status_body(user, oid);
+        self.account.fence_read = true;
+        self.read_body(
+            cx,
+            body,
+            Request::AmendFinal {
                 id: id.to_owned(),
                 amend,
             },
@@ -1718,6 +1779,8 @@ impl Hyperliquid {
                     return;
                 }
                 self.account.mode = mode;
+                self.account.spot_free_due = true;
+                self.publish_spot_free(cx);
                 self.mode_ready(cx);
             }
             Request::Builder { .. } => {
@@ -1758,7 +1821,14 @@ impl Hyperliquid {
                     oid: u64,
                 }
                 #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
                 struct Row {
+                    #[serde(default)]
+                    oid: Option<u64>,
+                    #[serde(default, deserialize_with = "crate::wire::optional_number")]
+                    orig_sz: Option<f64>,
+                    #[serde(default, deserialize_with = "crate::wire::optional_number")]
+                    sz: Option<f64>,
                     #[serde(default)]
                     children: Option<Vec<Child>>,
                 }
@@ -1769,8 +1839,20 @@ impl Hyperliquid {
                             .iter()
                             .flat_map(|row| row.children.iter().flatten())
                             .any(|child| child.oid == oid);
-                        self.set_amend_entry_link(linked);
-                        self.read_amend_source(cx, &id, amend);
+                        if self.amend_entry_link_unread(cx, &id) {
+                            self.set_amend_entry_link(linked);
+                        }
+                        let listed = rows
+                            .iter()
+                            .find(|row| row.oid == Some(oid))
+                            .and_then(|row| Some((row.orig_sz?, row.sz?)));
+                        self.set_amend_fills(listed);
+                        match self.amend_status_held() {
+                            Some((total, left)) => {
+                                self.amend_source_read(cx, &id, amend, Ok(("open", total, left)))
+                            }
+                            None => self.read_amend_source(cx, &id, amend),
+                        }
                     }
                     _ => self.amend_source_read(
                         cx,
@@ -1820,6 +1902,22 @@ impl Hyperliquid {
                     Err(error) => self.amend_source_read(cx, &id, amend, Err(error)),
                 }
             }
+            Request::AmendFinal { id, amend } => {
+                #[derive(serde::Deserialize)]
+                struct Lookup<'a> {
+                    #[serde(default, borrow)]
+                    order: Option<crate::wire::OrderUpdate<'a>>,
+                }
+                let row = serde_json::from_str::<Lookup>(raw)
+                    .ok()
+                    .and_then(|lookup| lookup.order)
+                    .filter(|row| row.order.oid.to_string() == id);
+                let read = row
+                    .as_ref()
+                    .map(|row| (row.status.as_ref(), row.order.orig_sz, row.order.sz))
+                    .ok_or("the order read was unreadable");
+                self.final_fills_read(cx, &id, amend, read);
+            }
             Request::AmendMark {
                 id,
                 amend,
@@ -1844,6 +1942,9 @@ impl Hyperliquid {
                     .ok_or_else(|| "the mark read was unreadable".to_owned());
                 self.amend_mark_answered(cx, &id, amend, &symbol, read);
             }
+            Request::Referral => {
+                self.account.referral = crate::trading::Referral::answered(raw, cx.now);
+            }
             Request::Fees => {
                 #[derive(serde::Deserialize)]
                 #[serde(rename_all = "camelCase")]
@@ -1859,6 +1960,7 @@ impl Hyperliquid {
                         m.maker_fee = Some(f.user_add_rate);
                     });
                 }
+                self.read_referral(cx);
             }
             Request::State {
                 dex,
@@ -2278,10 +2380,26 @@ impl Hyperliquid {
                 }
                 self.amend_mark_answered(cx, &id, amend, &symbol, Err(error.to_owned()));
             }
+            Request::AmendFinal { id, amend } => {
+                if self.amend_read_current(&id, amend) {
+                    self.final_fills_read(cx, &id, amend, Err(error));
+                }
+            }
             Request::AmendQuote { id, amend, symbol } => {
                 self.amend_quote_answered(cx, &id, amend, &symbol, None);
             }
-            Request::Fees => {}
+            Request::Fees => self.read_referral(cx),
+            // Never sent on an unread answer, so its failure is no account fault.
+            Request::Referral => {
+                self.account.referral = crate::trading::Referral::Unknown;
+                cx.event(
+                    Level::Info,
+                    code::REQUEST_FAILED,
+                    error,
+                    vec![("readKind", read_kind.into())],
+                );
+                return;
+            }
         }
         if let Some(kind) = kind {
             self.private_read_failed(cx, kind, error);
@@ -2331,6 +2449,28 @@ impl Hyperliquid {
             }
         }
     }
+    /// The number of the next position read of `symbol`'s dex: one issued from now on.
+    pub(crate) fn next_state_read(&self, cx: &Cx<'_, Pending>, symbol: &str) -> u32 {
+        let dex = self.dex_of(cx, symbol);
+        self.account.state_reads.get(dex).copied().unwrap_or(0) + 1
+    }
+    pub(crate) fn state_read_committed(
+        &self,
+        cx: &Cx<'_, Pending>,
+        symbol: &str,
+        read: u32,
+    ) -> bool {
+        let dex = self.dex_of(cx, symbol);
+        self.account
+            .state_committed
+            .get(dex)
+            .is_some_and(|committed| *committed >= read)
+    }
+    /// Reads `symbol`'s dex unless a read of it is already out.
+    pub(crate) fn read_state_of(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
+        let dex = self.dex_of(cx, symbol).to_owned();
+        self.refresh_state(cx, &dex);
+    }
     fn dex_key(&self, dex: &str) -> u8 {
         self.dex_names
             .iter()
@@ -2347,6 +2487,7 @@ impl Hyperliquid {
         let key = self.dex_key(dex);
         match applied {
             StateApplied::Committed(unlisted) => {
+                self.account.state_committed.insert(dex.to_owned(), read);
                 self.account
                     .fresh_positions
                     .committed(cx, key, read, &unlisted);
@@ -2968,15 +3109,76 @@ impl Hyperliquid {
         cx.store.set_balance(balance);
         self.publish_spot_holdings(cx);
     }
+    /// TS `balance.info.spotCollateralCurrencies`: what each coin holds and has free, by venue
+    /// token name. Not `currencies`: perp sizing reads `currencies.USDC` as its margin.
+    /// Unified and portfolio USDC also backs perps: its free is the lower of `total - hold` and what
+    /// the venue reports available, which alone ignores resting spot buys. It is left out (unknown)
+    /// when the venue reports none.
+    fn publish_spot_free(&mut self, cx: &mut Cx<'_, Pending>) {
+        if !self.account.spot_free_due || !cx.store.loaded().balance {
+            return;
+        }
+        let Some(holdings) = &self.account.spot_holdings else {
+            return;
+        };
+        #[derive(Serialize)]
+        struct Coin {
+            total: f64,
+            used: f64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            free: Option<f64>,
+            upnl: f64,
+        }
+        struct Wallet<'a>(&'a [SpotHolding], bool, Option<f64>);
+        impl Serialize for Wallet<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let Self(holdings, shared, available) = *self;
+                let unlisted = (shared && holdings.iter().all(|(coin, ..)| coin != "USDC"))
+                    .then_some(("USDC", 0.0, 0.0, available));
+                let rows = holdings
+                    .iter()
+                    .map(|(coin, total, hold, cap)| (coin.as_str(), *total, *hold, *cap));
+                serializer.collect_map(rows.chain(unlisted).map(|(coin, total, used, cap)| {
+                    let cap = if shared { cap } else { Some(f64::INFINITY) };
+                    let free = cap.map(|cap| (total - used).min(cap).max(0.0));
+                    (
+                        coin,
+                        Coin {
+                            total,
+                            used,
+                            free,
+                            upnl: 0.0,
+                        },
+                    )
+                }))
+            }
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Info<'a> {
+            spot_collateral_currencies: Wallet<'a>,
+        }
+        let info = serde_json::to_string(&Info {
+            spot_collateral_currencies: Wallet(
+                holdings,
+                self.account.mode != Mode::Standard,
+                self.account.spot_usdc_available,
+            ),
+        })
+        .unwrap();
+        cx.store.set_balance_info_json(info);
+        self.account.spot_free_due = false;
+    }
     /// TS publishes merged spot holdings as `balance.coins`, valued on each balance
     /// update; only a changed valuation reaches the store.
     fn publish_spot_holdings(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.publish_spot_free(cx);
         let Some(holdings) = &self.account.spot_holdings else {
             return;
         };
         let coins: Vec<CoinBalance> = holdings
             .iter()
-            .map(|(coin, total, _)| CoinBalance {
+            .map(|(coin, total, ..)| CoinBalance {
                 base: coin.clone(),
                 amount: *total,
                 notional: total * self.spot_mark_price(cx, coin),
@@ -3101,11 +3303,15 @@ impl Hyperliquid {
             self.account.spot_revision += 1;
             return;
         }
-        let available = state
-            .token_to_available_after_maintenance
-            .iter()
-            .find(|(token, _)| *token == 0)
-            .map(|(_, n)| n.0);
+        let listed = |id: u32| {
+            state
+                .token_to_available_after_maintenance
+                .iter()
+                .find(|(token, _)| *token == id)
+                .map(|(_, n)| n.0)
+        };
+        let available = listed(0);
+        let usdc_available = available.filter(|free| free.is_finite());
         if self.account.spot_authoritative_ws && (!ws || available.is_none()) {
             return;
         }
@@ -3117,9 +3323,23 @@ impl Hyperliquid {
                     .filter(|b| {
                         !b.coin.trim().is_empty() && b.total.is_finite() && b.hold.is_finite()
                     })
-                    .map(|b| (b.coin.trim().to_owned(), b.total, b.hold))
+                    .map(|b| {
+                        let coin = b.coin.trim();
+                        let cap = if coin == "USDC" {
+                            usdc_available
+                        } else {
+                            usdc_available
+                                .and(b.token)
+                                .map(|id| listed(id).unwrap_or(f64::INFINITY))
+                                .filter(|cap| !cap.is_nan())
+                        };
+                        (coin.to_owned(), b.total, b.hold, cap)
+                    })
                     .collect(),
             );
+            self.account.spot_usdc_available = usdc_available;
+            self.account.spot_free_due = true;
+            self.publish_spot_free(cx);
             if self.account.mode == Mode::Standard {
                 // Standard spot is holdings only, never collateral (TS).
                 self.account.spot_revision += 1;
@@ -3891,6 +4111,7 @@ pub(crate) fn tif(tif: &str) -> Option<TimeInForce> {
     match tif {
         "Alo" => Some(TimeInForce::PostOnly),
         "Gtc" => Some(TimeInForce::GoodTillCancel),
+        "Ioc" => Some(TimeInForce::ImmediateOrCancel),
         _ => None,
     }
 }
@@ -3939,6 +4160,20 @@ pub(crate) fn infer(row: &OrderRow<'_>) -> (OrderType, f64) {
     } else {
         (OrderType::Market, 0.0)
     }
+}
+fn order_status_body(user: &str, oid: u64) -> String {
+    #[derive(Serialize)]
+    struct Read<'a> {
+        r#type: &'static str,
+        user: &'a str,
+        oid: u64,
+    }
+    serde_json::to_string(&Read {
+        r#type: "orderStatus",
+        user,
+        oid,
+    })
+    .unwrap()
 }
 pub(crate) fn terminal(status: &str) -> bool {
     status == "filled"
@@ -4068,6 +4303,7 @@ mod read_class_tests {
             (state("xyz"), Financial, true),
             (orders("xyz"), Financial, true),
             (Request::Fees, Background, true),
+            (Request::Referral, Background, true),
             (Request::Builder { startup: true }, Background, true),
             (Request::Builder { startup: false }, Background, false),
             (
@@ -4105,6 +4341,14 @@ mod read_class_tests {
             ),
             (
                 Request::AmendLinks {
+                    id: id(),
+                    amend: AmendRead::unowned(),
+                },
+                Foreground,
+                false,
+            ),
+            (
+                Request::AmendFinal {
                     id: id(),
                     amend: AmendRead::unowned(),
                 },

@@ -121,22 +121,73 @@ async fn token_expiry_does_not_consume_a_parked_resume() {
             let (mut first, _sent) = user_session(registry.clone(), "alice");
             first.init(init).await.unwrap();
             let resume = first.resume_id.clone();
+            let proof = first.resume_proof.clone();
             first.close();
             let (mut expired, _sent) = user_session(registry.clone(), "alice");
             expired.identity.resume_from = Some(resume.clone());
             expire(&mut expired);
             expired.open().await;
+            expired.present_resume_proof(&proof).await;
             assert!(expired.joined.is_empty(), "expired socket cannot resume");
             assert!(!registry.holds(&account, expired.socket));
+            // Valid at `open()`, expired by the time its proof frame arrives.
+            let (mut late, _sent) = user_session(registry.clone(), "alice");
+            late.identity.resume_from = Some(resume.clone());
+            late.open().await;
+            expire(&mut late);
+            late.present_resume_proof(&proof).await;
+            assert!(
+                late.joined.is_empty(),
+                "expired before its proof cannot resume"
+            );
+            assert!(!registry.holds(&account, late.socket));
+            late.close();
             let (mut fresh, _sent) = user_session(registry.clone(), "alice");
             fresh.identity.resume_from = Some(resume);
             fresh.open().await;
+            fresh.present_resume_proof(&proof).await;
             assert!(
                 fresh.joined.contains_key("acct"),
                 "valid resume remains available"
             );
             expired.close();
             fresh.close();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_router_fence_before_the_proof_frame_resumes_nothing() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut registry = crate::accounts::tests::registry();
+            Arc::get_mut(&mut registry).unwrap().router_leases = Arc::new(
+                crate::router_lease::Users::new(crate::router_lease::Config {
+                    enforce: true,
+                    box_id: Some("01".into()),
+                    enable_grace_until: Some(now_ms() + 10_000),
+                    ..Default::default()
+                }),
+            );
+            let init = acct_init();
+            let account = crate::accounts::testing::trading_account(&registry, "alice", &init);
+            let (mut first, _sent) = user_session(registry.clone(), "alice");
+            first.init(init).await.unwrap();
+            let (resume, proof) = (first.resume_id.clone(), first.resume_proof.clone());
+            first.close();
+            let (mut next, _sent) = user_session(registry.clone(), "alice");
+            next.identity.resume_from = Some(resume);
+            next.open().await;
+            tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_secs(11)).await;
+            assert!(registry.user_lease_fenced("alice"));
+            next.present_resume_proof(&proof).await;
+            assert!(
+                next.joined.is_empty(),
+                "a fenced user resumes nothing (TEAL-376)"
+            );
+            assert!(!registry.holds(&account, next.socket));
+            next.close();
         })
         .await;
 }
@@ -152,12 +203,14 @@ async fn token_expiry_is_rechecked_after_waiting_for_resume_takeover() {
             first.open().await;
             first.init(init).await.unwrap();
             let resume = first.resume_id.clone();
+            let proof = first.resume_proof.clone();
             let taken_over = first.taken_over();
             let (mut next, _sent) = user_session(registry.clone(), "alice");
             next.identity.resume_from = Some(resume.clone());
             next.identity.token.as_mut().unwrap().1 = now_ms() + 100;
+            next.open().await;
             {
-                let open = next.open();
+                let open = next.present_resume_proof(&proof);
                 tokio::pin!(open);
                 tokio::select! {
                     _ = &mut open => panic!("resume must wait for the first socket"),
@@ -174,9 +227,50 @@ async fn token_expiry_is_rechecked_after_waiting_for_resume_takeover() {
             let (mut fresh, _sent) = user_session(registry, "alice");
             fresh.identity.resume_from = Some(resume);
             fresh.open().await;
+            fresh.present_resume_proof(&proof).await;
             assert!(fresh.joined.contains_key("acct"));
             next.close();
             fresh.close();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_user_drain_during_the_takeover_wait_resumes_nothing() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let init = acct_init();
+            crate::accounts::testing::trading_account(&registry, "alice", &init);
+            let (mut first, _sent) = user_session(registry.clone(), "alice");
+            first.open().await;
+            first.init(init).await.unwrap();
+            let resume = first.resume_id.clone();
+            let proof = first.resume_proof.clone();
+            let taken_over = first.taken_over();
+            let (mut next, _sent) = user_session(registry.clone(), "alice");
+            next.identity.resume_from = Some(resume.clone());
+            next.open().await;
+            {
+                let open = next.present_resume_proof(&proof);
+                tokio::pin!(open);
+                tokio::select! {
+                    _ = &mut open => panic!("resume must wait for the first socket"),
+                    _ = taken_over.notified() => {}
+                }
+                registry.start_user_drain("alice", crate::user_drain::DEFAULT_CAP_MS);
+                first.close();
+                open.await;
+            }
+            assert!(
+                next.joined.is_empty(),
+                "a move decided during the wait wins"
+            );
+            assert!(
+                registry.resume_proven(&resume, "alice", Some(&proof)),
+                "the parked session is left unconsumed"
+            );
+            next.close();
         })
         .await;
 }
@@ -238,8 +332,10 @@ async fn token_expiry_stops_a_nuke_waiting_for_startup() {
             let (account, placed) = crate::accounts::tests::held_load_account(link, Some(500.));
             crate::accounts::tests::register(&registry, &account);
             registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+            registry.bind_resume_proof("r1", "proof-r1");
             let (mut session, mut sent) = sign_silent_session(registry);
             session.open().await;
+            session.present_resume_proof("proof-r1").await;
             session.identity.token.as_mut().unwrap().1 = now_ms() + 100;
             session.handle(NUKE_CALL).await.unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
@@ -372,8 +468,10 @@ async fn token_expiry_stops_an_action_nuke_waiting_for_startup() {
             let (account, placed) = crate::accounts::tests::held_load_account(link, Some(500.));
             crate::accounts::tests::register(&registry, &account);
             registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+            registry.bind_resume_proof("r1", "proof-r1");
             let (mut session, mut sent) = sign_silent_session(registry);
             session.open().await;
+            session.present_resume_proof("proof-r1").await;
             session.joined.get_mut("acct").unwrap().out = session.out.account("acct");
             assert!(session.account_out("acct").action_active());
             let timestamp = format!("{:012x}", now_ms());
