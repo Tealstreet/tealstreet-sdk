@@ -3187,7 +3187,10 @@ impl BitgetFutures {
                     .is_none_or(|at| cx.now - at >= SAFETY_RECONCILE_MS)
                     // A rate-limit pause sends nothing: keep the turn for after it.
                     && cx.now >= self.account.rest_paused_until;
-                if reconcile || cx.store.positions().iter().any(|p| p.contracts > 0.0) {
+                if reconcile
+                    || cx.store.loaded().positions_stale
+                    || cx.store.positions().iter().any(|p| p.contracts > 0.0)
+                {
                     self.refresh_positions(cx);
                 }
                 if reconcile {

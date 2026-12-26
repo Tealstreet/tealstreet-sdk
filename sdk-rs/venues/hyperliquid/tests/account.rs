@@ -1483,3 +1483,28 @@ fn a_list_in_flight_at_a_reopen_is_followed_by_another() {
     answer(&mut e, next);
     assert!(!e.store().loaded().orders_stale);
 }
+
+/// TEAL-1099: each dex lists its own positions, so the core dex alone does not end a gap.
+#[test]
+fn stale_positions_wait_for_every_dex_to_be_listed() {
+    let (mut e, s) = ready_with_dex("disabled", true);
+    assert!(e.store().loaded().positions && !e.store().loaded().positions_stale);
+    reconnect(&mut e, s, 2000.0);
+    assert!(e.store().loaded().positions_stale);
+    let (core, dexes): (Vec<_>, Vec<_>) = prepared_now(&mut e)
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::Http(request) if kind(&request) == "clearinghouseState" => Some(request),
+            _ => None,
+        })
+        .partition(|r| !String::from_utf8_lossy(r.body.as_ref().unwrap().as_ref()).contains("xyz"));
+    assert!(!core.is_empty() && !dexes.is_empty());
+    for request in core {
+        reply(&mut e, &request, 200, STATE);
+    }
+    assert!(e.store().loaded().positions_stale, "a dex is still out");
+    for request in dexes {
+        reply(&mut e, &request, 200, STATE);
+    }
+    assert!(!e.store().loaded().positions_stale);
+}

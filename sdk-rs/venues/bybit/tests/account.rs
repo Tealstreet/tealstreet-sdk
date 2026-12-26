@@ -5733,3 +5733,41 @@ fn a_list_refused_for_one_market_after_a_reconnect_is_read_again() {
     assert_eq!(h.socket("/v5/private"), Some(socket), "never reconnected");
     assert!(!h.engine.store().loaded().orders_stale);
 }
+
+/// TEAL-1099: an account with nothing open is otherwise not listed again for minutes.
+#[test]
+fn a_position_list_that_fails_after_a_reopen_is_asked_for_again() {
+    const SUBSCRIBED: &str = r#"{"success":true,"ret_msg":"","op":"subscribe"}"#;
+    let mut h = ready();
+    let answer = |h: &mut Harness| {
+        while !h.requests.is_empty() {
+            let request = h.requests.remove(0);
+            let body = match request.url.contains("wallet-balance") {
+                true => WALLET,
+                false => EMPTY_LIST,
+            };
+            h.reply(request.id, 200, body);
+        }
+    };
+    h.message("/v5/private", SUBSCRIBED);
+    answer(&mut h);
+    assert!(!h.engine.store().loaded().positions_stale);
+    let socket = h.socket("/v5/private").unwrap();
+    h.event(Event::WsClosed { socket, code: 1006 });
+    assert!(h.engine.store().loaded().positions_stale);
+    h.advance(2_000.);
+    let socket = h.socket("/v5/private").unwrap();
+    h.event(Event::WsOpened { socket });
+    h.message(
+        "/v5/private",
+        r#"{"success":true,"ret_msg":"","op":"auth"}"#,
+    );
+    h.message("/v5/private", SUBSCRIBED);
+    while h.has_request("/v5/position/list") {
+        h.respond("/v5/position/list", 500, "{}");
+    }
+    assert!(h.engine.store().loaded().positions_stale, "listed nothing");
+    h.advance(6_000.);
+    answer(&mut h);
+    assert!(!h.engine.store().loaded().positions_stale);
+}
