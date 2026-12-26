@@ -797,6 +797,23 @@ entries } }` names every entry the trader can cancel (working rows and
   resting rider reserved with `bracketStop: null` before round 16 is still
   read as having no stop: flat, every opening on its side refuses
   (`beyondLastStop`) until it leaves.
+- **A send in flight may land late** (TEAL-801). Every walk fills a send at
+  its own level before price passes it; it may instead land after price
+  crossed that level and stops past it fired, then fill at its terms or
+  better. Rows cannot: the matching engine fills a resting order before price
+  passes it. A send with its own stop is bounded wherever it lands: the
+  bracket attaches at the fill, fires at once where price already passed it,
+  and the lot loses no more than in time. Every resting send carries one
+  (above), so TEAL-695's independent single-term reservations need no late
+  listing. The TEAL-801 properties land each send at its level, after any
+  later stop or bracket, or past them all, beside closer edits, riders and
+  openings: admitted edits and openings stay within the larger of the max
+  loss and the worst before (`TEAL_801_EDIT_RUNS`, `TEAL_801_OPEN_RUNS`).
+  A stopless at-once rider (`bracketStop: null`) rests on the at-once
+  premise: landing after the stop it rides fired, nothing closes it. Listing
+  that world would refuse every stopless market add, so the premise stays,
+  pinned long and short; such a book is already unbounded late, and an edit
+  beside it raises no late worst case.
 - **The venue's listed worlds may clear what the strict walk refuses**
   (TEAL-491). The strict walk is an upper bound: the whole-position view
   prices every lot at the farthest stop or bracket and lets sized stops
