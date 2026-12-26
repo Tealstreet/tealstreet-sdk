@@ -291,7 +291,12 @@ fn rule(value: &Rule) -> String {
         None => "None".into(),
     };
     let bridge = &value.bridge;
-    let helpers = if cfg!(any(feature = "phemex", feature = "okx", feature = "bybit")) {
+    let helpers = if cfg!(any(
+        feature = "phemex",
+        feature = "okx",
+        feature = "bybit",
+        feature = "bitget"
+    )) {
         let value = match &bridge.helpers {
             None => "None".to_owned(),
             Some(helpers) => format!(

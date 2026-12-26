@@ -8,18 +8,15 @@ use crate::wire::TickerRow;
 use crate::{BybitLinear, Category, Pending, Query, Rest, Then, Variant};
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{StopTriggerType, Ticker};
-use safe_cex_engine::protective_amend::FRESH_TICKER_MS;
 use safe_cex_engine::request_context::{Context, Policy};
-use safe_cex_engine::ticker_interest::{TickerInterest, account_symbols};
-use safe_cex_engine::{Cx, ErrorKind, Level, Outcome, Response, Store, TimerId, VenueError};
-use std::collections::{HashMap, HashSet};
+use safe_cex_engine::ticker_interest::{
+    StreamedTickers, TickerInterest, account_symbols, price_is_old, priced,
+};
+use safe_cex_engine::{Cx, ErrorKind, Level, Response, Store, TimerId, VenueError};
+use std::collections::HashSet;
 
-/// A released ticker keeps streaming this long, so a list opened and closed, or an
-/// order replaced, costs no unsubscribe and resubscribe.
-const LINGER_MS: f64 = 30_000.0;
 /// How often the tickers that do not stream are read.
 const REFRESH_MS: f64 = 30_000.0;
-const WANTED: f64 = f64::INFINITY;
 
 const PRICE_READ_TIMEOUT_MS: u32 = 5_000;
 
@@ -44,10 +41,7 @@ pub(crate) fn ticker_row<T>(
 }
 
 pub(crate) fn unread(symbol: &str) -> VenueError {
-    VenueError::new(format!(
-        "Couldn't read the current {symbol} price from Bybit, so the order wasn't sent. Try again."
-    ))
-    .outcome(Outcome::NotSent)
+    safe_cex_engine::ticker_interest::unread("Bybit", symbol)
 }
 
 #[derive(Default)]
@@ -57,30 +51,24 @@ pub(crate) struct State {
     narrowed: bool,
     /// Released symbols. The engine may not have unsubscribed one yet when it returns.
     dropped: HashSet<String>,
-    /// The streamed symbols under a named interest and when each one stops: `WANTED`
-    /// until it is released.
-    streamed: HashMap<String, f64>,
-    release_timer: Option<TimerId>,
+    /// The streamed symbols under a named interest.
+    streamed: StreamedTickers,
     refresh_timer: Option<TimerId>,
 }
 
 impl State {
     fn named(&self) -> Option<&[String]> {
         match &self.interest {
-            TickerInterest::All => None,
+            TickerInterest::All(_) => None,
             TickerInterest::Symbols(symbols) => Some(symbols),
         }
     }
 }
 
-fn priced(ticker: &Ticker) -> bool {
-    ticker.last.is_finite() && ticker.last > 0.0
-}
-
 impl BybitLinear {
     /// Whether this non-option ticker is in the desired stream set.
     pub(crate) fn ticker_streams(&self, symbol: &str) -> bool {
-        self.ticker_interest.named().is_none() || self.ticker_interest.streamed.contains_key(symbol)
+        self.ticker_interest.named().is_none() || self.ticker_interest.streamed.contains(symbol)
     }
 
     fn ticker_interest_named(&self) -> bool {
@@ -116,6 +104,11 @@ impl BybitLinear {
         cx: &mut Cx<'_, Pending>,
         interest: TickerInterest,
     ) {
+        // Every ticker streams under `All`, so what it names changes nothing here.
+        let interest = match interest {
+            TickerInterest::All(_) => TickerInterest::default(),
+            named => named,
+        };
         if self.variant.is_hyro() || interest == self.ticker_interest.interest {
             return;
         }
@@ -134,14 +127,8 @@ impl BybitLinear {
             self.sync_ticker_streams(cx);
             return;
         }
-        self.ticker_interest.streamed.clear();
-        for timer in [
-            self.ticker_interest.release_timer.take(),
-            self.ticker_interest.refresh_timer.take(),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        self.ticker_interest.streamed.clear(cx);
+        if let Some(timer) = self.ticker_interest.refresh_timer.take() {
             cx.clear_timer(timer);
         }
         self.sync_ticker_feeds(cx);
@@ -151,10 +138,7 @@ impl BybitLinear {
 
     /// The stored price is old and nothing streams it.
     pub(crate) fn ticker_stale(&self, store: &Store, symbol: &str, now: f64) -> bool {
-        self.ticker_unstreamed(symbol)
-            && store
-                .reference_seen_at(symbol, StopTriggerType::LastPrice)
-                .is_some_and(|seen| now - seen > FRESH_TICKER_MS)
+        self.ticker_unstreamed(symbol) && price_is_old(store, symbol, now)
     }
 
     pub(crate) fn stale_tickers(&self, store: &Store, now: f64) -> Vec<String> {
@@ -199,15 +183,10 @@ impl BybitLinear {
         if !self.ticker_interest_named() || cx.frame_fed() {
             return;
         }
-        let until = cx.now + LINGER_MS;
-        let streamed = &mut self.ticker_interest.streamed;
-        if let Some(known) = streamed.get_mut(symbol) {
-            *known = known.max(until);
-            return;
+        if self.ticker_interest.streamed.hold(symbol, cx.now) {
+            self.sync_ticker_feeds(cx);
+            self.sync_ticker_streams(cx);
         }
-        streamed.insert(symbol.to_owned(), until);
-        self.sync_ticker_feeds(cx);
-        self.sync_ticker_streams(cx);
     }
 
     /// `None`: the read got no answer.
@@ -241,7 +220,6 @@ impl BybitLinear {
 
     /// Every ticker was streaming: each one lingers before the named set takes over.
     fn release_every_ticker(&mut self, cx: &Cx<'_, Pending>) {
-        let until = cx.now + LINGER_MS;
         let selected = self.category;
         for category in self.ticker_categories() {
             self.select_category(category);
@@ -255,8 +233,7 @@ impl BybitLinear {
                 .filter(|market| self.owns_symbol(&market.symbol))
                 .map(|market| market.symbol.clone())
                 .collect();
-            let streamed = &mut self.ticker_interest.streamed;
-            streamed.extend(released.into_iter().map(|symbol| (symbol, until)));
+            self.ticker_interest.streamed.release(released, cx.now);
         }
         self.select_category(selected);
     }
@@ -315,35 +292,8 @@ impl BybitLinear {
             return;
         }
         let wanted = self.wanted_tickers(cx);
-        let State {
-            streamed, dropped, ..
-        } = &mut self.ticker_interest;
-        let mut changed = false;
-        for (symbol, until) in streamed.iter_mut() {
-            if wanted.contains(symbol) {
-                *until = WANTED;
-            } else {
-                *until = until.min(cx.now + LINGER_MS);
-            }
-        }
-        streamed.retain(|symbol, until| {
-            let keep = *until > cx.now;
-            if !keep {
-                changed = true;
-                dropped.insert(symbol.clone());
-            }
-            keep
-        });
-        for symbol in wanted {
-            streamed.entry(symbol).or_insert_with(|| {
-                changed = true;
-                WANTED
-            });
-        }
-        let next = streamed.values().copied().fold(WANTED, f64::min);
-        if next < WANTED && self.ticker_interest.release_timer.is_none() {
-            self.ticker_interest.release_timer = Some(cx.set_timer((next - cx.now).max(1.0)));
-        }
+        let (changed, dropped) = self.ticker_interest.streamed.follow(cx, wanted);
+        self.ticker_interest.dropped.extend(dropped);
         if changed {
             self.sync_ticker_feeds(cx);
         }
@@ -362,10 +312,10 @@ impl BybitLinear {
                 let public = &mut self.public;
                 public
                     .heard_tickers
-                    .retain(|symbol| symbols.contains_key(symbol));
+                    .retain(|symbol| symbols.contains(symbol));
                 public
                     .ticker_references
-                    .retain(|symbol, _| symbols.contains_key(symbol));
+                    .retain(|symbol, _| symbols.contains(symbol));
             }
             self.sync_public_interests(cx);
             self.resubscribe_returned(cx);
@@ -399,8 +349,7 @@ impl BybitLinear {
         cx: &mut Cx<'_, Pending>,
         timer: TimerId,
     ) -> bool {
-        if self.ticker_interest.release_timer == Some(timer) {
-            self.ticker_interest.release_timer = None;
+        if self.ticker_interest.streamed.on_timer(timer) {
             self.sync_ticker_streams(cx);
             return true;
         }

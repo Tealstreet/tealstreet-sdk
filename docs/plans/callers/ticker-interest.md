@@ -1,41 +1,50 @@
 # Tickers by interest (TEAL-943)
 
-A Bybit account streamed `tickers.<symbol>` for every listed market, whether or not
+A Bybit or Bitget account streamed a ticker for every listed market, whether or not
 anything read them. `setTickerInterest` lets a host say what it reads.
 
-| Call                                | Streams                                                          |
-| ----------------------------------- | ---------------------------------------------------------------- |
-| never                               | Every ticker, as before (CLI, mobile, hosted)                    |
-| `setTickerInterest(['BTCUSDT', …])` | Those, plus everything in the next table                         |
-| `setTickerInterest([])`             | Only what is in the next table                                   |
-| `setTickerInterest('all')`          | Every ticker. Use it while something listing all markets is open |
+| Call                                | Streams                                                         |
+| ----------------------------------- | --------------------------------------------------------------- |
+| never                               | Every ticker, as before (CLI, mobile, hosted)                   |
+| `setTickerInterest(['BTCUSDT', …])` | Those, plus everything in the next table                        |
+| `setTickerInterest([])`             | Only what is in the next table                                  |
+| `setTickerInterest('all', visible)` | Bybit: every ticker. Bitget: `visible`, the rest read every 2 s |
 
 | Always streamed                              | Added by                           |
 | -------------------------------------------- | ---------------------------------- |
 | Open positions and live orders               | The engine                         |
 | Symbols with an open book, candles or trades | The engine                         |
 | Running chasers and TWAPs                    | `RustEngineExchange`               |
-| The feed's busiest market, beside any other  | The engine, to keep the feed alive |
+| The feed's busiest market (Bybit)            | The engine, to keep the feed alive |
 
 - **Call it on the page's exchange.** A worker mirror sends it on as `ui:state`
-  `{ tickerInterest }`, and the worker keeps it for a recovered engine. Name every symbol
-  read, including alerts, favourites, conversion pairs and anything a script reads.
+  `{ tickerInterest, visibleTickers }`, and the worker keeps it for a recovered engine. Name
+  every symbol read, including alerts, favourites, conversion pairs and anything a script reads.
+- **It returns whether the venue follows it.** `false` means every ticker streams as before, so a
+  host has nothing to keep naming.
 - **A host sends changes at once.** A newly named ticker is subscribed straight away, and a
   released one is kept for 30 s, so naming it again within that time moves nothing.
-- **Naming `'all'` prices the list from one REST read** while hundreds of subscribes are
+- **Say `'all'` only while something lists every market**, and pass as `visible` the rows on
+  screen plus every symbol you would name without the list. Bybit ignores `visible`. Bitget
+  sends about 9 full rows a second for each symbol, 0.32 MB a minute, so all 922 USDT markets
+  would be 300 MB a minute: it streams `visible` and reads the other rows together every 2 s.
+  Name rows once scrolling settles; each one streams for 30 s after it leaves the list.
+- **On Bybit, naming `'all'` prices the list from one REST read** while hundreds of subscribes are
   paced out. A row the stream has already delivered keeps its streamed price. Naming symbols
   makes no such read: each is priced by its own stream's first message.
-- **An undeclared symbol is not frozen.** Its row is read over REST every 30 s. That is a
-  display price: it never counts as a fresh reference for a protective order.
-- **Only Bybit linear, inverse and spot read this**: they declare `helpers.tickerInterest`
+- **An undeclared symbol is not frozen.** Its row is read over REST every 30 s on Bybit and
+  every 5 s on Bitget. That is a display price: it never counts as a fresh reference for a
+  protective order. Bitget reads nothing for a public engine that names no symbol at all.
+- **Only Bybit linear, inverse and spot, and Bitget USDT, USDC and coin-margined futures (classic
+  and unified accounts) read this**: they declare `helpers.tickerInterest`
   in `construction-rules.json`, and only their builds decode the command. Every other venue,
   HyroTrader included, streams exactly what it did before whatever is named, `'all'`
   included. Kraken, MEXC, WEEX and BingX spot still follow `setActiveTickerSymbols` alone:
   they have neither the 30 s read nor the price read below, so a narrower set would let an
   order be priced from an old row.
 - **An order reads an old price again before using it.** Once an interest was named, a conditional
-  order, an `exec` command, a chaser and a TWAP limit slice read a price nothing streams
-  before using it. An `exec wait` on a price does too, and the symbol then streams for 30 s
+  order on Bybit, a trailing stop on Bitget, an `exec` command, a chaser and a TWAP limit slice
+  read a price nothing streams before using it. An `exec wait` on a price does too, and the symbol then streams for 30 s
   at a time. If the read fails the order is refused as not sent, with the reason, and a
   chaser's resting order stays where it is, though its length limit still ends it on the
   last known price. A wait whose price arrives after its timeout sends nothing, and one
@@ -47,6 +56,12 @@ anything read them. `setTickerInterest` lets a host say what it reads.
   a row the worker itself had not heard lately.
 - **Options** are not named here. They stream for `setActiveTickerSymbols` and
   `setOptionInterest`, as before (`option-tickers.md`).
+- **Hosts that name nothing keep every ticker.** The CLI, exchange-mcp and the hosted server
+  price orders and algos straight from the stored tickers, so a narrower default there could
+  price one from an old row. Mobile runs no engine of its own (DELEGATED).
+- **Two public engines name an empty interest themselves**, since they only answer candle or
+  book reads: the page's candle source (`fetchPageCandles`), which used to stream every ticker
+  a second time beside the account's own engine, and the CLI's order-book recorder.
 - **Hosted and shared-feed accounts** are not narrowed: a hosted client sending the command
   is told it is unsupported, because one engine serves several clients. That covers only the
   server's engine. A COSIGNED account also runs an engine in the page, which does narrow, so

@@ -154,7 +154,7 @@ export class ExchangeWorker {
    * construction and once recovery ends.
    */
   private readonly _optionInterest = new Map<string, string[]>();
-  private _tickerInterest?: string[] | 'all';
+  private _tickerInterest?: ReturnType<typeof tickerInterestOf>;
   private _latestUiState: StoreWorkerPayload | null = null;
 
   private readonly _handlerClasses = [
@@ -947,11 +947,13 @@ export class ExchangeWorker {
     for (const [viewId] of exchange.getOptionInterest())
       if (!this._optionInterest.has(viewId)) exchange.setOptionInterest(viewId, []);
     for (const [viewId, symbols] of this._optionInterest) exchange.setOptionInterest(viewId, symbols);
-    if (this._tickerInterest) exchange.setTickerInterest(this._tickerInterest);
+    if (this._tickerInterest) exchange.setTickerInterest(...this._tickerInterest);
   }
 
   private _recordInterest(
-    data: { optionInterest?: { viewId?: unknown; symbols?: unknown }; tickerInterest?: unknown } | undefined,
+    data:
+      | { optionInterest?: { viewId?: unknown; symbols?: unknown }; tickerInterest?: unknown; visibleTickers?: unknown }
+      | undefined,
   ) {
     this._tickerInterest = tickerInterestOf(data) ?? this._tickerInterest;
     const interest = data?.optionInterest;

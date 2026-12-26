@@ -766,6 +766,8 @@ export class RustEngineExchange extends BaseExchange {
   private readonly optionViews = new Map<string, readonly string[]>();
   /** What the host reads, once it has said; until then the engine streams every ticker. */
   private declaredTickers?: readonly string[] | 'all';
+  /** Under `'all'`, the symbols that need a live price. */
+  private visibleTickers: readonly string[] = [];
   private accountTickers: readonly string[] = [];
   private stopAccountTickers?: () => void;
   /** The held and working options last named to the shared public feed. */
@@ -1469,23 +1471,31 @@ export class RustEngineExchange extends BaseExchange {
   /**
    * Streams tickers only for these symbols, beside whatever the account holds, works or
    * runs an algo on; `'all'` streams every market, for a host with a list of them open
-   * (TEAL-943). Never called, every ticker streams. Only an engine that reads an old price
-   * again before trading on it is told (`helpers.tickerInterest`: Bybit); every other venue
-   * streams what it did before, and options follow `setOptionInterest` and active symbols.
+   * (TEAL-943). Never called, every ticker streams. Bitget cannot afford to stream a whole
+   * list: under `'all'` it streams `visible` and reads the other rows every 2 s, so name the
+   * rows on screen and everything else that needs a live price. Only an engine that reads an
+   * old price again before trading on it is told (`helpers.tickerInterest`: Bybit, Bitget);
+   * every other venue streams what it did before, and options follow `setOptionInterest` and
+   * active symbols. Returns whether the venue follows it.
    */
-  setTickerInterest = (interest: readonly string[] | 'all') => {
-    const next =
-      interest === 'all'
-        ? interest
-        : [...new Set(interest.filter((symbol) => typeof symbol === 'string' && symbol.trim()))].sort();
+  setTickerInterest = (interest: readonly string[] | 'all', visible: readonly string[] = []): boolean => {
+    const followed = this.helperCapabilities.tickerInterest === true;
+    const clean = (symbols: readonly string[]) =>
+      [...new Set(symbols.filter((symbol) => typeof symbol === 'string' && symbol.trim()))].sort();
+    const next = interest === 'all' ? interest : clean(interest);
+    const shown = interest === 'all' ? clean(visible) : [];
     // Sent every time: a worker that attached since the last call has not heard it.
-    if (this.isWorkerMirror) this.emitter.emit('ui:state', { tickerInterest: next });
+    if (this.isWorkerMirror)
+      this.emitter.emit('ui:state', { tickerInterest: next, ...(shown.length && { visibleTickers: shown }) });
     const previous = this.declaredTickers;
-    if (previous === next || (Array.isArray(previous) && next !== 'all' && sameSymbols(previous, next))) return;
+    const same = previous === next || (Array.isArray(previous) && next !== 'all' && sameSymbols(previous, next));
+    if (same && sameSymbols(this.visibleTickers, shown)) return followed;
     this.declaredTickers = next;
-    if (this.helperCapabilities.tickerInterest !== true) return;
+    this.visibleTickers = shown;
+    if (!followed) return false;
     this.watchAccountTickers();
     this.sendTickerInterest();
+    return true;
   };
 
   /** What `setTickerInterest` last named; undefined while every ticker streams by default. */
@@ -1493,9 +1503,10 @@ export class RustEngineExchange extends BaseExchange {
 
   private sendTickerInterest() {
     if (this.declaredTickers === undefined || this.helperCapabilities.tickerInterest !== true) return;
-    const symbols =
-      this.declaredTickers === 'all' ? null : [...new Set([...this.declaredTickers, ...this.accountTickers])];
-    this.subscriptionCommand({ op: 'setTickerInterest', symbols });
+    const all = this.declaredTickers === 'all';
+    const named = this.declaredTickers === 'all' ? this.visibleTickers : this.declaredTickers;
+    const symbols = [...new Set([...named, ...this.accountTickers])];
+    this.subscriptionCommand({ op: 'setTickerInterest', symbols, ...(all && { all }) });
   }
 
   /** Algos live in the host, not the venue, so a TWAP between slices is known only here. */
@@ -1513,7 +1524,7 @@ export class RustEngineExchange extends BaseExchange {
       const next = [...symbols].sort();
       if (sameSymbols(this.accountTickers, next)) return;
       this.accountTickers = next;
-      if (this.declaredTickers !== 'all') this.sendTickerInterest();
+      this.sendTickerInterest();
     };
     this.stopAccountTickers = this.store.subscribe(sync);
     sync();
@@ -4654,6 +4665,8 @@ export class RustEngineExchange extends BaseExchange {
       source = lease.source(() => {
         const built = new RustEngineExchange(this.name, options, new FrameStore());
         built.pageCandleSource = true;
+        // It only answers candle reads: unnamed, it would stream every ticker a second time.
+        built.setTickerInterest([]);
         return built;
       });
     } catch (error) {

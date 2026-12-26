@@ -81,7 +81,15 @@ it('the shared construction declaration enables a helper only on the venues that
   expect(construction.deriveBridgeConstruction('phemex', { key: '', secret: '' }).helpers).toEqual({
     resolveLeverageContext: true,
   });
-  for (const name of ['bybit', 'bybitinverse', 'bybitspot', 'bybitdemo'] as const)
+  for (const name of [
+    'bybit',
+    'bybitinverse',
+    'bybitspot',
+    'bybitdemo',
+    'bitget',
+    'bitgetusdc',
+    'bitgetinverse',
+  ] as const)
     expect(construction.deriveBridgeConstruction(name, { key: '', secret: '' }).helpers).toEqual({
       tickerInterest: true,
     });

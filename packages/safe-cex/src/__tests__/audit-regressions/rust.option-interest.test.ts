@@ -51,7 +51,7 @@ async function started(
   vi.useFakeTimers();
   vi.spyOn(console, 'warn').mockImplementation(() => {});
   const tickerSymbols: string[][] = [];
-  const interests: Array<string[] | null> = [];
+  const interests: Array<string[] | { all: string[] }> = [];
   const idle = () => '[]';
   const native: WasmEngineLike = {
     capabilities: () => engineCapabilities(venue),
@@ -68,7 +68,7 @@ async function started(
     command(json) {
       const command = JSON.parse(json);
       if (command.op === 'setTickerSymbols') tickerSymbols.push(command.symbols);
-      if (command.op === 'setTickerInterest') interests.push(command.symbols);
+      if (command.op === 'setTickerInterest') interests.push(command.all ? { all: command.symbols } : command.symbols);
       return command.command === undefined
         ? '[]'
         : JSON.stringify([{ op: 'done', command: command.command, result: '[]' }]);
@@ -173,11 +173,26 @@ describe('setTickerInterest', () => {
     expect(await named()).toEqual([[BTC, ETH]]);
     exchange.setTickerInterest('all');
     exchange.setTickerInterest('all');
-    expect(await named()).toEqual([null]);
+    expect(await named()).toEqual([{ all: [] }]);
     exchange.setTickerInterest([]);
     expect(await named(), 'nothing on screen is not every market').toEqual([[]]);
     expect(tickerSymbols, 'the active set belongs to options, which this never touches').toEqual([]);
   });
+
+  it.each(['bybit', 'bitget', 'bitgetusdc', 'bitgetinverse'] as const)(
+    'names the rows on screen, and a running TWAP, beside an open list on %s',
+    async (venue) => {
+      const { exchange, store, named } = await started(undefined, venue);
+      expect(exchange.setTickerInterest('all', [ETH, BTC, BTC])).toBe(true);
+      expect(exchange.setTickerInterest('all', [BTC, ETH])).toBe(true);
+      expect(await named(), 'an unchanged window sends nothing').toEqual([{ all: [BTC, ETH] }]);
+      exchange.setTickerInterest('all', [ETH]);
+      store.apply(nativeFixture({ activeTWAPs: [{ id: 't', symbol: SOL, status: 'running' }] as never }));
+      expect(await named()).toEqual([{ all: [ETH] }, { all: [ETH, SOL] }]);
+      exchange.setTickerInterest([ETH]);
+      expect(await named()).toEqual([[ETH, SOL]]);
+    },
+  );
 
   // None of these reads an old price again before trading on it, so none may be narrowed.
   it.each(['kraken', 'mexc', 'weex', 'bingxspot'] as const)(
@@ -190,7 +205,8 @@ describe('setTickerInterest', () => {
       expect(tickerSymbols, 'nothing sent by naming one before startup').toEqual([]);
       exchange.setActiveTickerSymbols([BTC, ETH]);
       expect(await sent()).toEqual([BTC, ETH]);
-      for (const interest of [[SOL], [], 'all', [BTC]] as const) exchange.setTickerInterest(interest);
+      for (const interest of [[SOL], [], 'all', [BTC], [BTC]] as const)
+        expect(exchange.setTickerInterest(interest), 'the host is told').toBe(false);
       store.apply(nativeFixture({ activeTWAPs: [{ id: 't', symbol: SOL, status: 'running' }] as never }));
       await sent();
       expect(tickerSymbols, 'no interest reaches the engine as a ticker set').toEqual([[BTC, ETH]]);
@@ -218,7 +234,7 @@ describe('setTickerInterest', () => {
     for (const { exchange } of [first, ...others]) exchange.setTickerInterest([BTC]);
     for (const { named } of [first, ...others]) expect(await named()).toEqual([[BTC]]);
     first.exchange.setTickerInterest('all');
-    expect(await first.named()).toEqual([null]);
+    expect(await first.named()).toEqual([{ all: [] }]);
     for (const { named } of others) expect(await named(), 'one open list widens only its account').toEqual([]);
     first.exchange.dispose();
     others[0].exchange.setTickerInterest([ETH]);
@@ -238,10 +254,12 @@ describe('setTickerInterest', () => {
     mirror.setTickerInterest([ETH, BTC]);
     mirror.setTickerInterest([ETH, BTC]);
     mirror.setTickerInterest('all');
+    mirror.setTickerInterest('all', [ETH]);
     expect(uiState.mock.calls.map(([data]) => data)).toEqual([
       { tickerInterest: [BTC, ETH] },
       { tickerInterest: [BTC, ETH] },
       { tickerInterest: 'all' },
+      { tickerInterest: 'all', visibleTickers: [ETH] },
     ]);
   });
 });

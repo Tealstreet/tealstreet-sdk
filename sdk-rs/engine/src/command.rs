@@ -36,8 +36,10 @@ enum CommandIn {
     },
     #[cfg(feature = "command-ticker-interest")]
     /// `null` streams every ticker; a list, even an empty one, streams only what it names.
+    /// `all` beside a list also says a list of every market is open.
     SetTickerInterest {
         symbols: Option<Vec<String>>,
+        all: bool,
     },
     SubscribeOrderBook {
         symbol: String,
@@ -329,9 +331,11 @@ struct SetTickerSymbolsIn {
 
 #[cfg(feature = "command-ticker-interest")]
 #[derive(Deserialize)]
-#[serde(expecting = "struct variant CommandIn::SetTickerInterest with 1 element")]
+#[serde(expecting = "struct variant CommandIn::SetTickerInterest with 2 elements")]
 struct SetTickerInterestIn {
     symbols: Option<Vec<String>>,
+    #[serde(default)]
+    all: bool,
 }
 
 #[derive(Deserialize)]
@@ -725,8 +729,8 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
         }
         #[cfg(feature = "command-ticker-interest")]
         Op::SetTickerInterest => {
-            let SetTickerInterestIn { symbols } = payload(json)?;
-            CommandIn::SetTickerInterest { symbols }
+            let SetTickerInterestIn { symbols, all } = payload(json)?;
+            CommandIn::SetTickerInterest { symbols, all }
         }
         Op::SubscribeOrderBook => {
             let SubscribeOrderBookIn { symbol } = payload(json)?;
@@ -1084,8 +1088,11 @@ impl From<CommandIn> for Command {
             },
             CommandIn::SetTickerSymbols { symbols } => Self::SetTickerSymbols { symbols },
             #[cfg(feature = "command-ticker-interest")]
-            CommandIn::SetTickerInterest { symbols } => Self::SetTickerInterest {
-                interest: symbols.map_or(TickerInterest::All, TickerInterest::Symbols),
+            CommandIn::SetTickerInterest { symbols, all } => Self::SetTickerInterest {
+                interest: match symbols {
+                    Some(symbols) if !all => TickerInterest::Symbols(symbols),
+                    symbols => TickerInterest::All(symbols.unwrap_or_default()),
+                },
             },
             CommandIn::SubscribeOrderBook { symbol } => Self::SubscribeOrderBook { symbol },
             CommandIn::UnsubscribeOrderBook { symbol } => Self::UnsubscribeOrderBook { symbol },
