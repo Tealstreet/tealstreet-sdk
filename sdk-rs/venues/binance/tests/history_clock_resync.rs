@@ -328,6 +328,7 @@ fn a_rejected_order_placement_never_enters_read_clock_recovery() {
             close: None,
             stp_mode: None,
             attached_stop_scope: None,
+            replaces_order_id: None,
         }],
     }));
     let order = h.take("/fapi/v1/order");

@@ -1,4 +1,5 @@
 //! Borrowed BloFin payloads; unknown fields never enter the store.
+use crate::trading::{http_failure_text, venue_reason};
 use serde::{Deserialize, Deserializer};
 use std::borrow::Cow;
 pub type Str<'a> = Cow<'a, str>;
@@ -145,17 +146,23 @@ pub fn stale_timestamp(body: &str) -> Option<safe_cex_engine::VenueError> {
 
 pub fn check(response: &safe_cex_engine::Response<'_>) -> Result<(), String> {
     if !(200..300).contains(&response.status) {
-        return Err(format!(
-            "BloFin HTTP {}: {}",
-            response.status, response.body
-        ));
+        let envelope = serde_json::from_str::<Envelope<'_>>(response.body).ok();
+        let detail = envelope
+            .as_ref()
+            .filter(|envelope| envelope.code != "0" && !envelope.code.is_empty())
+            .map(|envelope| (&*envelope.code, &*envelope.msg));
+        return Err(http_failure_text(response.status, detail, response.body));
     }
     let envelope: Envelope<'_> = serde_json::from_str(response.body).map_err(|e| e.to_string())?;
     if envelope.code == STALE_TIMESTAMP_CODE {
         return Err(STALE_TIMESTAMP_TEXT.into());
     }
     if envelope.code != "0" {
-        return Err(format!("BloFin {}: {}", envelope.code, envelope.msg));
+        return Err(format!(
+            "BloFin {}: {}",
+            envelope.code,
+            venue_reason(&envelope.msg, &envelope.code)
+        ));
     }
     Ok(())
 }

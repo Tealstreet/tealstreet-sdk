@@ -543,7 +543,7 @@ struct Builder {
     taker: String,
 }
 fn builder(options: &Options) -> Result<Option<Builder>, String> {
-    if options.builder_fee_exempt {
+    if options.skip_builder_fee {
         return Ok(None);
     }
     let maker = fee_rate(
@@ -2666,6 +2666,7 @@ fn empty_order() -> PlaceOrderOpts {
         bybit_slippage_tolerance_ticks: None,
         implied_volatility: None,
         attached_stop_scope: None,
+        replaces_order_id: None,
     }
 }
 /// One native step: a Mutation with its one classified V1 -1022 resend.

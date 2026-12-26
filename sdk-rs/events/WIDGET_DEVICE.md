@@ -20,13 +20,25 @@ tealstreet-next, §9.4 (widget adapter), §10.3 (budget), §18 (privacy), §19 D
   not (it is null before iOS 26 and rotates).
 - `pushToken` is the WidgetKit push token (iOS 26+, delivered to the widget
   extension by `WidgetPushHandler`), lowercase hex, or null.
-- `accounts` are account digests from the Phase 0 account join: the
-  `accountDigest` field of the box's `account-signing-mode` acknowledgement, 64
-  lowercase hex, at most 64, in display order. Labels never go to the server;
-  the widget maps digests to labels itself.
+- `accounts` are `{digest, venue}` pairs, at most 64, in display order. `digest`
+  is the Phase 0 account join's `accountDigest` from the box's
+  `account-signing-mode` acknowledgement, 64 lowercase hex; `venue` is the
+  account's exchange id. The summary names an account no box has reported yet
+  with this venue; once a box reports it, the box's venue is shown. Labels never
+  go to the server; the widget maps digests to labels itself.
 - `privacy` is the device's report (below).
 - The server checks every frame with `WidgetClientFrame::validate` and answers
   `widget.error` `invalid` when it fails.
+- **Caps.** One socket registers at most 16 widgets; past that a new `widgetId`
+  answers `widget.error` `rate_limited` (re-registering one already on the
+  socket still works, and a new socket starts again). One login holds at most
+  64 unexpired registrations across devices; at that cap a new `widgetId`
+  registers and the least recently kept one is revoked, as a reinstall leaves
+  its old `widgetId` behind until it expires. A revoked credential reads 401;
+  an evicted app recovers by registering with `newCredential: true` on its next
+  foreground. A socket may also send 60 widget frames a minute, past which
+  they answer `rate_limited`; `widget.unregister` is exempt, so a sign-out is
+  never refused by it.
 
 ## The widget credential
 
@@ -42,12 +54,22 @@ tealstreet-next, §9.4 (widget adapter), §10.3 (budget), §18 (privacy), §19 D
   still authed) deletes the registration, its push token and its credential. A
   registration of the same `widgetId` by another login revokes the previous
   login's credential (owner change). Minting a new one revokes the old one.
+  `widget.unregister` reaches only registrations made on the same socket (a
+  stale socket must not remove a newer registration). An unregister sent on a
+  socket that never registered that `widgetId` answers `widget.unregistered`
+  without deleting anything, and any other reply (`unavailable`, or
+  `rate_limited` from a hub that predates the exemption above) means it was
+  not completed. In both cases fall back to the bearer `DELETE` below.
+  **Simplest rule: on sign-out, always send the bearer `DELETE` too.**
   A revoked credential reads 401.
 - **Sign-out without a session** (the socket already dropped, or offline):
   `DELETE /widget/v1/credential` with `Authorization: Bearer <credential>`
   revokes that credential and its registration. Send it from the app's sign-out
   path whenever `widget.unregister` could not be sent; it answers 204, and 401
-  for a credential already revoked.
+  for a credential already revoked. A **503** means the hub could not complete
+  it (a store failure, or no capacity within 8 s; sign-outs have capacity of
+  their own, so summary traffic cannot cause it): retry it, since the
+  credential stays live until a revoke succeeds or it expires.
 - **Every credential expires 30 days after the last authed `widget.register`
   that kept it.** That bounds every revocation the server never heard (an
   uninstall, an offline sign-out, an iOS before 26 with no dead-token signal):
@@ -71,7 +93,11 @@ true`, server-side, below) or when the box sent no amounts. Show `****`, never
   stablecoins, else null.
 - Errors: **401** revoked, expired or unknown credential (fall back to the
   app's snapshot until the app registers again), **429** over 30 reads a minute,
-  **503** the hub cannot answer yet. Treat any non-200 as unreachable and keep
+  or more than 2 reads in flight for one credential or 4 for one login,
+  **503** the hub cannot answer yet. Every widget instance on a device shares
+  one `widgetId` and credential, so the extension must share one in-flight
+  read across its instances (a push reload that starts a read per instance
+  would have its third refused). Treat any non-200 as unreachable and keep
   the app snapshot's rule: whichever value is newer by its own `observedAt`.
 
 ## Privacy mode (§18)
@@ -96,10 +122,26 @@ true`, server-side, below) or when the box sent no amounts. Show `****`, never
 widgets`, topic `io.tealstreet.mobile.push-type.widgets`, body
   `{"aps":{"content-changed":true}}`. A push carries no data; the reload's read
   gets it.
-- Budget: a position opening or closing pushes at once (still counted); other
-  changes, uPnL included, at most once per 15 minutes (§10.3, tuned after
-  measuring Apple's widget budget). A quiet book is refreshed by the widget's own
-  timeline policy, not by pushes.
+- Budget: each registered `widgetId` has one bucket of reload tokens. It earns
+  one every 36 minutes (40 a day), holds at most 3 and starts full. Every push
+  spends one, and nothing bypasses the bucket. Re-registering or a new push token
+  keeps the bucket; an unregister, an owner change or a hub restart starts a full
+  one.
+  - These spend a held token at once, or go when the next token is earned if none
+    is held:
+    - a position opening or closing;
+    - privacy mode turning on while the widget may still show amounts;
+    - a known account view losing its amounts for any other reason, such as the
+      box sending none;
+    - an account's view going from unknown to known with positions in it, such as
+      the first one after registering.
+  - Any other change, uPnL included while privacy mode is off, waits until the bucket is full, so it never
+    spends the reserve kept for opens and closes. With changes always waiting,
+    that is one push every 36 minutes; after opens and closes have spent the
+    reserve, it is longer.
+  - A push carries no data, so a waiting change is never stale: the reload reads
+    the latest summary. A quiet book is refreshed by the widget's own timeline
+    policy, not by pushes.
 - A token APNs calls dead deletes its registration's push token; the app's next
   `widget.register` restores it.
 

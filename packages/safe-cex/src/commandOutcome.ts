@@ -216,6 +216,12 @@ export const deserializeCommandError = (value: unknown): Error & SerializedComma
   return Object.assign(new Error(details.message), details);
 };
 
+export const isPhemexTradingCapacityRefusal = (value: unknown): value is Error => {
+  if (!(value instanceof Error)) return false;
+  const { causeCode, kind, outcome } = value as Error & Partial<SerializedCommandError>;
+  return causeCode === 'PHEMEX_TRADING_CAPACITY' && kind === 'rateLimited' && outcome === 'notSent';
+};
+
 const isOrderIdentityReceipt = (value: unknown): value is OrderIdentityReceipt => {
   if (value === null || typeof value !== 'object') return false;
   const row = value as Record<string, unknown>;
@@ -248,6 +254,13 @@ export const exchangeErrorCategory = (value: unknown): ErrorCategory | undefined
   return typeof kind === 'string' && KINDS.includes(kind) ? CATEGORIES[kind as ExchangeErrorKind] : undefined;
 };
 
+const AUTH_REFUSALS = ['lapsed', 'keyInvalid', 'unrecognised'] as const;
+export type AuthRefusal = (typeof AUTH_REFUSALS)[number];
+const authRefusalOf = (value: unknown): AuthRefusal | undefined => {
+  const { authRefusal } = value as { authRefusal?: unknown };
+  return AUTH_REFUSALS.find((refusal) => refusal === authRefusal);
+};
+
 /** The classified fields of an engine error, for the `'error'` event payload. */
 export type ClassifiedError = {
   causeCode?: OrderRefusalCause | 'UNSUPPORTED_VENUE_ROUTE' | 'PROTECTIVE_AMEND_REFUSED';
@@ -257,6 +270,8 @@ export type ClassifiedError = {
   command?: string;
   /** The read command that failed; `command` names writes only. */
   readCommand?: string;
+  /** How the engine read a code-less private auth refusal (Bybit); never the venue's words. */
+  authRefusal?: AuthRefusal;
   bingxWriteShape?: BingxWriteShapeDetail;
   timeoutEvidence?: CommandTimeoutEvidence;
   amendTarget?: AmendTargetDetail;
@@ -282,6 +297,8 @@ export const classifiedError = (value: unknown): ClassifiedError | undefined => 
   if (typeof kind === 'string' && KINDS.includes(kind)) result.kind = kind as ExchangeErrorKind;
   if (typeof outcome === 'string' && OUTCOMES.includes(outcome)) result.outcome = outcome as CommandOutcome;
   if (typeof venueCode === 'string' && venueCode) result.venueCode = venueCode;
+  const authRefusal = authRefusalOf(value);
+  if (authRefusal) result.authRefusal = authRefusal;
   const bingxWriteShape = bingxWriteShapeFromError(value);
   if (bingxWriteShape) result.bingxWriteShape = bingxWriteShape;
   const timeoutEvidence = commandTimeoutEvidenceFromError(value);
@@ -324,6 +341,8 @@ export const engineEventClassified = (event: {
 const ERROR_CAUSES: readonly string[] = [
   'UNSUPPORTED_VENUE_ROUTE',
   'ORDER_GONE',
+  'STALE_NONCE',
+  'ORDER_FENCED',
   'PROTECTIVE_AMEND_REFUSED',
   'REDUCE_ONLY_NO_POSITION',
   'POST_ONLY_WOULD_TAKE',
@@ -382,6 +401,8 @@ export const exchangeErrorTags = (value: unknown): Record<string, string> => {
   }
   if (typeof outcome === 'string' && OUTCOMES.includes(outcome)) tags.error_outcome = outcome;
   if (typeof venueCode === 'string' && /^[\w.-]{1,32}$/.test(venueCode)) tags.venue_code = venueCode;
+  const authRefusal = authRefusalOf(value);
+  if (authRefusal) tags.auth_refusal = authRefusal;
   const shape = bingxWriteShapeFromError(value);
   if (shape) {
     tags.bingx_endpoint = shape.endpointFamily;

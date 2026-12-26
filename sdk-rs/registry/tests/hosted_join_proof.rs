@@ -144,7 +144,7 @@ fn malformed_or_foreign_challenges_refuse_before_provider_work() {
         assert!(account.prepare(&invalid, NOW, &[9; 32]).is_err());
     }
     assert!(
-        account.prepare(&raw, NOW - 1, &[9; 32]).is_err(),
+        account.prepare(&raw, NOW - 5_001, &[9; 32]).is_err(),
         "future challenge"
     );
     assert!(

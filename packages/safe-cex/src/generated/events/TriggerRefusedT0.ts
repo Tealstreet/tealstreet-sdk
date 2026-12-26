@@ -6,4 +6,8 @@ export type TriggerRefusedT0 = { automationId: string,
  * A limit, `duplicate`, `noSession`, `accountNotFound`, `ledgerFull`,
  * `tooLarge`, or the first refused action's reason (§6.3).
  */
-reason: string, actions: Array<TriggerActionT0>, };
+reason: string, actions: Array<TriggerActionT0>, 
+/**
+ * How many refusals for this reason the event stands for; absent means 1.
+ */
+count?: number, };

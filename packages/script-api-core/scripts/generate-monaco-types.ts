@@ -34,6 +34,8 @@ const ENTRY = path.join(PACKAGE_ROOT, 'src', 'script.ts');
 // `tsconfig.json` only includes `src/**/*` (typecheck scope), but the
 // bundler must trace safe-cex's transitive imports — see
 // `bundle.tsconfig.json` in this directory.
+// It keeps `types` empty: the bundler searches every ambient `@types/node` module
+// for uses, which was most of the run. Needing one still fails its diagnostics.
 const TSCONFIG = path.join(__dirname, 'bundle.tsconfig.json');
 
 /**

@@ -10,6 +10,10 @@ use support::{Harness, Options, untimed};
 const HOST_SLOW_MS: f64 = 30_000.0;
 const REFUSED: &str =
     r#"{"success":false,"ret_msg":"Params Error","op":"auth","conn_id":"cejreaspqfh3sjdnldmg-p"}"#;
+/// Bybit's words for an invalid key on the private stream, which also carry no code.
+const KEY_INVALID: &str = r#"{"success":false,"ret_msg":"API key is invalid.","op":"auth","conn_id":"cejreaspqfh3sjdnldmg-p"}"#;
+/// A code-less refusal whose words this adapter does not recognise.
+const UNRECOGNISED: &str = r#"{"success":false,"ret_msg":"Request not authorized","op":"auth"}"#;
 
 #[test]
 fn an_auth_notice_preserves_a_supplied_integer_code_and_leaves_missing_codes_absent() {
@@ -24,8 +28,9 @@ fn an_auth_notice_preserves_a_supplied_integer_code_and_leaves_missing_codes_abs
     ] {
         let mut h = startup(Variant::Linear, None);
         let socket = open_private(&mut h);
-        let frame =
-            format!(r#"{{"success":false,"ret_msg":"Params Error","op":"auth"{metadata}}}"#);
+        let frame = format!(
+            r#"{{"success":false,"ret_msg":"Request not authorized","op":"auth"{metadata}}}"#
+        );
         h.message("/v5/private", &frame);
         assert_eq!(time_reads(&h), 1, "existing clock repair remains");
         if expected.is_none() {
@@ -46,7 +51,7 @@ fn an_auth_notice_preserves_a_supplied_integer_code_and_leaves_missing_codes_abs
                 _ => None,
             });
         assert_eq!(code, expected, "{notice:?}");
-        assert_eq!(notice.message, "[WS]auth:Params Error");
+        assert_eq!(notice.message, "[WS]auth:Request not authorized");
     }
 }
 
@@ -111,25 +116,49 @@ fn a_codeless_auth_refusal_reauths_before_it_is_reported_as_a_key_refusal() {
     }
 }
 
+/// The value of `field` on `event`, when it is text.
+fn field<'a>(event: &'a LogEvent, field: &str) -> Option<&'a str> {
+    event
+        .fields
+        .iter()
+        .find_map(|(name, value)| match (*name, value) {
+            (name, safe_cex_engine::log::Value::Str(value)) if name == field => {
+                Some(value.as_str())
+            }
+            _ => None,
+        })
+}
+
+/// Refuse the private auth on each reconnect with `frame`, every time read
+/// answering with Bybit's time, `refusals` times in all.
+fn refuse_on_bybit_clock(h: &mut Harness, frame: &str, refusals: usize) {
+    let mut refused = refuse_first_with(h, frame);
+    for _ in 1..refusals {
+        let read = h.take("/v5/market/time");
+        h.reply(read.id, 200, &market_time(h.now + HOST_SLOW_MS));
+        for _ in 0..60 {
+            if h.socket("/v5/private") != Some(refused) {
+                break;
+            }
+            h.advance(1_000.0);
+        }
+        refused = open_private(h);
+        h.message("/v5/private", frame);
+    }
+}
+
+/// An unrecognised code-less refusal of a re-auth on Bybit's clock is the key's.
 #[test]
-fn a_refused_reauth_on_bybit_clock_is_the_key_refusal() {
+fn an_unrecognised_refusal_of_a_reauth_on_bybit_clock_is_the_key_refusal() {
     let mut h = startup(Variant::Linear, None);
-    let refused = refuse_first_auth(&mut h);
-    let read = h.take("/v5/market/time");
-    h.reply(read.id, 200, &market_time(h.now + HOST_SLOW_MS));
-    reconnect(&mut h, refused);
-    h.message("/v5/private", REFUSED);
+    refuse_on_bybit_clock(&mut h, UNRECOGNISED, 2);
     let rejected = notices(&h, code::AUTH_REJECTED);
     assert_eq!(rejected.len(), 1, "{rejected:?}");
     assert_eq!(rejected[0].level, Level::Error);
-    assert_eq!(rejected[0].message, "[WS]auth:Params Error");
-    assert!(
-        !rejected[0]
-            .fields
-            .iter()
-            .any(|(name, _)| *name == "venueCode"),
-        "no code was sent"
-    );
+    assert_eq!(rejected[0].message, "[WS]auth:Request not authorized");
+    assert_eq!(field(&rejected[0], "venueCode"), None, "no code was sent");
+    assert_eq!(field(&rejected[0], "kind"), None, "the words prove nothing");
+    assert_eq!(field(&rejected[0], "authRefusal"), Some("unrecognised"));
     assert_eq!(
         notices(&h, code::STREAM_UNAVAILABLE).len(),
         1,
@@ -137,42 +166,143 @@ fn a_refused_reauth_on_bybit_clock_is_the_key_refusal() {
     );
 }
 
+/// TEALSTREET-NEXT-ERT: "Params Error" is Bybit's answer to a lapsed `expires`,
+/// checked before the key is read. Refusals of re-auths signed on Bybit's own
+/// clock mean the auth kept arriving late (a waking page or stalled relay),
+/// never that the key was refused: the stream reports itself unavailable.
+#[test]
+fn a_lapsed_auth_is_never_the_key_refusal_even_on_bybit_clock() {
+    for variant in [
+        Variant::Linear,
+        Variant::Demo,
+        Variant::Inverse,
+        Variant::Spot,
+    ] {
+        let mut h = startup(variant, None);
+        refuse_on_bybit_clock(&mut h, REFUSED, 2);
+        assert!(
+            notices(&h, code::AUTH_REJECTED).is_empty(),
+            "{variant:?}: a verified clock is no evidence against the key"
+        );
+        let unavailable = notices(&h, code::STREAM_UNAVAILABLE);
+        assert_eq!(unavailable.len(), 2, "{variant:?}");
+        assert!(
+            unavailable.iter().all(|notice| notice.level == Level::Warn),
+            "{variant:?}: still recovering"
+        );
+        assert!(
+            unavailable
+                .iter()
+                .all(|notice| field(notice, "authRefusal") == Some("lapsed")),
+            "{variant:?}: telemetry reads the lapse without the venue's words"
+        );
+
+        let mut h = startup(variant, None);
+        refuse_on_bybit_clock(&mut h, REFUSED, 4);
+        assert!(notices(&h, code::AUTH_REJECTED).is_empty(), "{variant:?}");
+        let levels: Vec<_> = notices(&h, code::STREAM_UNAVAILABLE)
+            .iter()
+            .map(|notice| (notice.level, notice.message.clone()))
+            .collect();
+        let warn = (Level::Warn, "[WS]auth:Params Error".to_owned());
+        let error = (Level::Error, "[WS]auth:Params Error".to_owned());
+        assert_eq!(
+            levels,
+            [warn.clone(), warn.clone(), error, warn],
+            "{variant:?}: the stream that stays down is reported once, never as the key"
+        );
+        // The stream keeps re-authenticating; an accepted auth ends the run.
+        let read = h.take("/v5/market/time");
+        h.reply(read.id, 200, &market_time(h.now + HOST_SLOW_MS));
+        h.advance(1_000.0);
+        open_private(&mut h);
+        h.message(
+            "/v5/private",
+            r#"{"success":true,"ret_msg":"","op":"auth"}"#,
+        );
+        assert!(notices(&h, code::AUTH_REJECTED).is_empty(), "{variant:?}");
+    }
+}
+
+/// Bybit names an invalid key on the private stream without a code: that is the
+/// key's refusal at once, classified like REST's 10003.
+#[test]
+fn an_invalid_key_refusal_is_the_key_refusal_at_once() {
+    for variant in [
+        Variant::Linear,
+        Variant::Demo,
+        Variant::Inverse,
+        Variant::Spot,
+    ] {
+        let mut h = startup(variant, None);
+        refuse_first_with(&mut h, KEY_INVALID);
+        let rejected = notices(&h, code::AUTH_REJECTED);
+        assert_eq!(rejected.len(), 1, "{variant:?}: {rejected:?}");
+        assert_eq!(rejected[0].level, Level::Error);
+        assert_eq!(rejected[0].message, "[WS]auth:API key is invalid.");
+        assert_eq!(field(&rejected[0], "kind"), Some("authInvalid"));
+        assert_eq!(field(&rejected[0], "authRefusal"), Some("keyInvalid"));
+        assert_eq!(field(&rejected[0], "venueCode"), None, "none was sent");
+        assert!(
+            notices(&h, code::STREAM_UNAVAILABLE).is_empty(),
+            "{variant:?}: not a recoverable stream failure"
+        );
+    }
+}
+
 /// A re-auth after a failed time read is signed on the same clock, so its
-/// refusal is no evidence against the key; only the third refusal in a row is.
+/// unrecognised refusal is no evidence against the key; only the third in a row
+/// is. A lapsed auth stays the stream's, reported at error on the third.
 #[test]
 fn a_refused_reauth_after_a_failed_time_read_is_not_yet_the_key_refusal() {
-    for failure in ["status", "transport"] {
-        let mut h = startup(Variant::Linear, None);
-        let mut refused = refuse_first_auth(&mut h);
-        for attempt in 2..=3 {
-            let read = h.take("/v5/market/time");
-            if failure == "status" {
-                h.reply(
-                    read.id,
-                    403,
-                    "<html>blocked access from your country</html>",
-                );
-            } else {
-                h.event(Event::HttpFailed {
-                    request: read.id,
-                    error: "network",
-                });
-            }
-            for _ in 0..60 {
-                if h.socket("/v5/private") != Some(refused) {
-                    break;
+    for (frame, third) in [
+        (UNRECOGNISED, code::AUTH_REJECTED),
+        (REFUSED, code::STREAM_UNAVAILABLE),
+    ] {
+        for failure in ["status", "transport"] {
+            let mut h = startup(Variant::Linear, None);
+            let mut refused = refuse_first_with(&mut h, frame);
+            for attempt in 2..=3 {
+                let read = h.take("/v5/market/time");
+                if failure == "status" {
+                    h.reply(
+                        read.id,
+                        403,
+                        "<html>blocked access from your country</html>",
+                    );
+                } else {
+                    h.event(Event::HttpFailed {
+                        request: read.id,
+                        error: "network",
+                    });
                 }
-                h.advance(1_000.0);
+                for _ in 0..60 {
+                    if h.socket("/v5/private") != Some(refused) {
+                        break;
+                    }
+                    h.advance(1_000.0);
+                }
+                refused = open_private(&mut h);
+                h.message("/v5/private", frame);
+                let errors: Vec<_> = h
+                    .notices
+                    .iter()
+                    .filter_map(|notice| match notice {
+                        safe_cex_engine::Notice::Event(event) if event.level == Level::Error => {
+                            Some(event.code)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if attempt < 3 {
+                    assert!(errors.is_empty(), "{failure}: unverified clock");
+                    assert_eq!(notices(&h, code::STREAM_UNAVAILABLE).len(), attempt);
+                } else {
+                    assert_eq!(errors, [third], "{failure}: a stream never silent");
+                }
             }
-            refused = open_private(&mut h);
-            h.message("/v5/private", REFUSED);
-            let rejected = notices(&h, code::AUTH_REJECTED);
-            if attempt < 3 {
-                assert!(rejected.is_empty(), "{failure}: unverified clock");
-                assert_eq!(notices(&h, code::STREAM_UNAVAILABLE).len(), attempt);
-            } else {
-                assert_eq!(rejected.len(), 1, "{failure}: a stream never silent");
-                assert_eq!(rejected[0].level, Level::Error);
+            if third == code::STREAM_UNAVAILABLE {
+                assert!(notices(&h, code::AUTH_REJECTED).is_empty(), "{failure}");
             }
         }
     }
@@ -267,10 +397,14 @@ fn auth_expires(h: &Harness) -> f64 {
 
 /// Refuse the first auth; the reconnect is due a second later.
 fn refuse_first_auth(h: &mut Harness) -> safe_cex_engine::SocketId {
+    refuse_first_with(h, REFUSED)
+}
+
+fn refuse_first_with(h: &mut Harness, frame: &str) -> safe_cex_engine::SocketId {
     let socket = open_private(h);
     assert_eq!(auth_expires(h), h.now + 10_000.0, "uncalibrated first auth");
     h.requests.clear();
-    h.message("/v5/private", REFUSED);
+    h.message("/v5/private", frame);
     assert!(h.closed.contains(&socket));
     socket
 }

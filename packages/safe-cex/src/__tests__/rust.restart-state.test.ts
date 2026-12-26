@@ -55,7 +55,7 @@ describe('restart state', () => {
     expect(saveRestartState(engine(), scope, saved)).toBe(saved);
     expect(setItem).not.toHaveBeenCalled();
     const next = engine();
-    expect(restoreRestartState(next, scope)).toBe(true);
+    expect(restoreRestartState(next, scope)).toBe('restored');
     expect(next.restored).toHaveLength(1);
     expect([...next.restored[0][1].slice(-3)]).toEqual([1, 2, 250]);
   });
@@ -67,15 +67,15 @@ describe('restart state', () => {
     const b = restartStateScope('bingx', 'api-key-b')!;
     saveRestartState(engine(), a);
     const other = engine();
-    expect(restoreRestartState(other, b)).toBe(false);
+    expect(restoreRestartState(other, b)).toBe('none');
     expect(other.restored).toHaveLength(0);
     // A record stored under this scope that the engine refuses is removed.
     tab.setItem(`tealstreet.restartState\n${b}`, tab.getItem(`tealstreet.restartState\n${a}`)!);
-    expect(restoreRestartState(other, b)).toBe(false);
+    expect(restoreRestartState(other, b)).toBe('refused');
     expect(tab.getItem(`tealstreet.restartState\n${b}`)).toBeNull();
     expect(tab.getItem(`tealstreet.restartState\n${a}`)).not.toBeNull();
     tab.setItem(`tealstreet.restartState\n${b}`, '%%not base64');
-    expect(restoreRestartState(other, b)).toBe(false);
+    expect(restoreRestartState(other, b)).toBe('refused');
     expect(tab.getItem(`tealstreet.restartState\n${b}`)).toBeNull();
   });
 
@@ -114,6 +114,6 @@ describe('restart state', () => {
     vi.stubGlobal('sessionStorage', undefined);
     const scope = restartStateScope('bingx', 'api-key-a')!;
     expect(saveRestartState(engine(), scope)).toBeUndefined();
-    expect(restoreRestartState(engine(), scope)).toBe(false);
+    expect(restoreRestartState(engine(), scope)).toBe('unavailable');
   });
 });

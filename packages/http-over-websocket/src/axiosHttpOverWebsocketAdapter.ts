@@ -402,6 +402,68 @@ const refreshBadAuthOnce = (howWebSocket: HOWWebSocket, refresh: () => Promise<s
   return refreshPromise;
 };
 
+const authFrame = (token: string) => {
+  // Use runtime globals that webpack/SWC don't constant-fold.
+  // `typeof window` is statically replaced in Next.js client bundles
+  // (including worker chunks), so it always evaluated to 'object' and
+  // mis-tagged browser workers as 'frontend'.
+  // `importScripts` is a worker-only global; main thread doesn't have it.
+  // Accessing it via `self` (cast to any) avoids TS needing the webworker lib.
+  const isBrowserWorker = typeof self !== 'undefined' && typeof (self as any).importScripts === 'function';
+  const isNodeOrBunServer =
+    typeof process !== 'undefined' && (Boolean(process.versions?.node) || Boolean((process as any).isBun));
+  const source = isBrowserWorker || isNodeOrBunServer ? 'worker' : 'frontend';
+  return { type: 'rpc.auth', token, source };
+};
+
+/**
+ * The tunnel asks for a new token shortly before the accepted one ends. Renews once on the
+ * same socket; if that fails, the accepted token keeps serving until it ends. Never rejects,
+ * and belongs to no request, so one caller's deadline or cancellation cannot end it.
+ */
+const renewBeforeExpiry = async (howWebSocket: HOWWebSocket, getToken: () => Promise<string>): Promise<string> => {
+  const previous = howWebSocket.acceptedToken;
+  const sendAndWait = async (token: string) => {
+    howWebSocket.sendToken(authFrame(token));
+    const { tokenSentAt } = howWebSocket;
+    while (
+      howWebSocket.authState === HOWWebSocketAuthState.Unknown &&
+      howWebSocket.tokenSentAt === tokenSentAt &&
+      howWebSocket.isOpen &&
+      Date.now() - tokenSentAt < AUTH_REPLY_TIMEOUT_MS
+    )
+      await sleep(25);
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const token = await Promise.race([
+      getToken(),
+      new Promise<string>((resolve) => {
+        timer = setTimeout(() => resolve(''), AUTH_REPLY_TIMEOUT_MS);
+      }),
+    ]);
+    // The socket may have closed, or reached the token's end, during that fetch.
+    const isStillDue = howWebSocket.isRenewalDue() && howWebSocket.acceptedToken === previous;
+    if (isStillDue && token && token !== previous && !isTokenExpired(token)) {
+      await sendAndWait(token);
+      // A refused token ends the session on the tunnel; the previous one opens it again.
+      if (howWebSocket.authState === HOWWebSocketAuthState.Bad && !isTokenExpired(previous))
+        await sendAndWait(previous);
+    }
+  } catch {
+    // Reported below: a failed fetch and a refused token leave the same state.
+  } finally {
+    clearTimeout(timer);
+  }
+  if (howWebSocket.authState === HOWWebSocketAuthState.Good && howWebSocket.acceptedToken === previous) {
+    howWebSocket.renewal = 'failed';
+    console.error('[HOW] Could not renew the proxy token; using the current one until it expires');
+  } else if (howWebSocket.authState !== HOWWebSocketAuthState.Good) {
+    howWebSocket.renewal = undefined;
+  }
+  return howWebSocket.acceptedToken;
+};
+
 function requestPacket(config: InternalAxiosRequestConfig, exact = false) {
   if (exact && (config.params !== undefined || (config.data !== undefined && typeof config.data !== 'string')))
     throw new TradeTunnelPreparationError('HTTP_PREPARATION_UNSUPPORTED');
@@ -456,6 +518,9 @@ function requestPacket(config: InternalAxiosRequestConfig, exact = false) {
 }
 
 export interface BoundTunnelRequest {
+  /** Diagnostic evidence that the socket accepted this request frame. */
+  wasHandedOff?(): boolean;
+  handedOffAt?(): number | undefined;
   ready(): boolean;
   /** Calls raw WebSocket.send synchronously, without route/authentication waits. */
   dispatch(): Promise<AxiosResponse>;
@@ -765,18 +830,8 @@ const createAxiosHttpOverWebsocketAdapter = (
             while (!connected() || !howWebSocket.isTimeSynced) {
               await sleepWithinDeadline(25);
             }
-            // Use runtime globals that webpack/SWC don't constant-fold.
-            // `typeof window` is statically replaced in Next.js client bundles
-            // (including worker chunks), so it always evaluated to 'object' and
-            // mis-tagged browser workers as 'frontend'.
-            // `importScripts` is a worker-only global; main thread doesn't have it.
-            // Accessing it via `self` (cast to any) avoids TS needing the webworker lib.
-            const isBrowserWorker = typeof self !== 'undefined' && typeof (self as any).importScripts === 'function';
-            const isNodeOrBunServer =
-              typeof process !== 'undefined' && (Boolean(process.versions?.node) || Boolean((process as any).isBun));
-            const source = isBrowserWorker || isNodeOrBunServer ? 'worker' : 'frontend';
             if (remainingTime() <= 0) throw createTimeoutError();
-            howWebSocket.sendToken({ type: 'rpc.auth', token, source });
+            howWebSocket.sendToken(authFrame(token));
           } catch (err: any) {
             if (err?.name === 'WebSocketNotReadyError' && retries < MAX_RETRIES) {
               // WebSocket closed between our check and send, wait for reconnect
@@ -803,6 +858,11 @@ const createAxiosHttpOverWebsocketAdapter = (
           }
         };
         await waitForConnection();
+        if (howWebSocket.isRenewalDue?.())
+          await awaitWithinDeadline(
+            // Whatever this leaves, the checks below decide whether the session can send.
+            refreshBadAuthOnce(howWebSocket, () => renewBeforeExpiry(howWebSocket, getProxyToken)).catch(() => ''),
+          );
 
         // IP-whitelisted connections are authenticated by TradeTunnel itself,
         // which sends rpc.auth success immediately after the WebSocket opens.
@@ -831,6 +891,8 @@ const createAxiosHttpOverWebsocketAdapter = (
           if (isBad || isUnanswered) {
             if (isBad) {
               await sleepWithinDeadline(500);
+              // Another request may have renewed during that sleep: wait for its answer.
+              if (howWebSocket.authState !== HOWWebSocketAuthState.Bad) continue;
 
               // If token is NOT expired but auth still fails, it means user auth is broken
               // (not just an expired token issue), so increment retries to eventually fail out
@@ -918,7 +980,10 @@ const createAxiosHttpOverWebsocketAdapter = (
             // and serialize before claim, then use the same raw send executor.
             const frame = legacy ? undefined : JSON.stringify(framePacket);
             let sent = false;
+            let handedOffAt: number | undefined;
             return {
+              wasHandedOff: () => handedOffAt !== undefined,
+              handedOffAt: () => handedOffAt,
               ready: () => {
                 const remaining = remainingTime();
                 if (!usable()) throw new TradeTunnelPreparationError('HTTP_PREPARATION_STALE');
@@ -1010,8 +1075,9 @@ const createAxiosHttpOverWebsocketAdapter = (
 
                   try {
                     if (remainingTime() <= 0) throw createTimeoutError(routeContext);
-                    if (frame === undefined) howWebSocket.send(framePacket);
-                    else howWebSocket.sendPrepared(frame, websocketRequest.url);
+                    if (frame === undefined) {
+                      handedOffAt = howWebSocket.send(framePacket);
+                    } else handedOffAt = howWebSocket.sendPrepared(frame, websocketRequest.url);
                     // Diagnostics follow the physical API handoff; never sit between claim and send.
                     logTradeTunnelRequest(
                       {

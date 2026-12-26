@@ -17,21 +17,24 @@ function rig({ nativePurr = false, mismatchedStatusCoin = false } = {}) {
   let rejectCancel = false;
   // What the venue lists: a read after the ack must show the order it just accepted.
   const open = new Map();
+  // An ended order leaves the listing, but `orderStatus` still answers for it.
+  const ended = new Map();
+  const cancel = (id) => { ended.set(id, open.get(id)); open.delete(id); };
   const r = spotRig('hyperliquidspot', HYPERLIQUID_SPOT_REPLAY, (request) => {
     validateHyperliquidSpotRequest({ ...request, now: 1792454400000 });
     const body = JSON.parse(request.body);
     if (body.type === 'spotMetaAndAssetCtxs') return spotResponse(meta);
     if (body.type === 'spotClearinghouseState') return spotResponse(hyperliquidSpotBalance);
     if (body.type === 'frontendOpenOrders') return spotResponse([...open.values()]);
-    if (body.type === 'orderStatus') return spotResponse({ status: 'order', order: { status: 'open', statusTimestamp: 1792454400000, order: { ...open.get(body.oid), ...(mismatchedStatusCoin && { coin: 'HYPE/USDC' }) } } });
+    if (body.type === 'orderStatus') return spotResponse({ status: 'order', order: { status: open.has(body.oid) ? 'open' : 'canceled', statusTimestamp: 1792454400000, order: { ...(open.get(body.oid) ?? ended.get(body.oid)), ...(mismatchedStatusCoin && { coin: 'HYPE/USDC' }) } } });
     assert(new URL(request.url).pathname === '/exchange');
-    if (body.action.type === 'cancel' && !rejectCancel) for (const { o } of body.action.cancels) open.delete(o);
+    if (body.action.type === 'cancel' && !rejectCancel) for (const { o } of body.action.cancels) cancel(o);
     if (body.action.type === 'cancel') return spotResponse({ status: 'ok', response: { type: 'cancel', data: { statuses: rejectCancel ? [{ error: 'Order was never placed' }] : ['success'] } } });
     // An accepted modify cancels the original and rests the new order under a new oid (TEAL-29).
     if (body.action.type === 'batchModify') {
       const statuses = body.action.modifies.map(({ oid: original, order }) => {
         const row = open.get(original);
-        open.delete(original);
+        cancel(original);
         const moved = { ...row, oid: ++oid, limitPx: order.p, sz: order.s, origSz: order.s, tif: 'Alo', cloid: order.c ?? null };
         open.set(moved.oid, moved);
         return { resting: { oid: moved.oid, ...(order.c && { cloid: order.c }) } };
@@ -66,7 +69,32 @@ test('compiled Hyperliquid Spot keeps accepted native IDs for cancel and validat
     const writes = r.requests.filter((request) => new URL(request.url).pathname === '/exchange').map((request) => JSON.parse(request.body).action);
     assert.deepEqual(writes[1], { type: 'cancel', cancels: [{ a: 10001, o: 901 }] });
     assert.equal(writes[0].orders[0].r, false);
+    // A spot order never needs the approval, and this account confirms none (TEAL-950).
     assert.equal(writes[0].builder, undefined);
+  } finally { r.dispose(); }
+});
+// A sell only reduces, and a standalone spot account never confirms an approval at startup.
+test('compiled Hyperliquid Spot sells without the builder', async () => {
+  const r = rig();
+  try {
+    await r.start();
+    await r.command({ op: 'placeOrders', orders: [{ symbol: 'PURR/USDC', type: 'limit', side: 'sell', amount: 0.25, price: 110 }] });
+    const [write] = r.requests.filter((request) => new URL(request.url).pathname === '/exchange').map((request) => JSON.parse(request.body).action);
+    assert.equal(write.orders[0].b, false);
+    assert.equal(write.builder, undefined);
+  } finally { r.dispose(); }
+});
+// A spot buy's cancel-then-replace amend reads no approval and is never refused for one.
+test('compiled Hyperliquid Spot amends an unapproved buy without the builder', async () => {
+  const r = rig();
+  try {
+    await r.start();
+    await r.command({ op: 'placeOrders', orders: [{ symbol: 'PURR/USDC', type: 'limit', side: 'buy', amount: 0.25, price: 90 }] });
+    await r.command({ op: 'amendOrder', id: '901', price: 101 });
+    const writes = r.requests.filter((request) => new URL(request.url).pathname === '/exchange').map((request) => JSON.parse(request.body).action);
+    assert.deepEqual(writes.map((action) => action.type), ['order', 'cancel', 'order']);
+    assert.equal(writes[2].builder, undefined);
+    assert.equal(r.requests.some((request) => request.body?.includes('maxBuilderFee')), false);
   } finally { r.dispose(); }
 });
 // Above the 100 mid an amend may execute, so it cancels then replaces.

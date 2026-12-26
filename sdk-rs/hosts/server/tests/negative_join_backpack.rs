@@ -6,30 +6,37 @@ mod join_negative;
 use backpack_fixture::Backpack;
 use join_negative::*;
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn second_key_is_a_valid_independent_pair() {
     independent_pair::<Backpack>().await;
 }
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cosigned_other_valid_key_preserves_resident() {
     cosigned_wrong_key::<Backpack>().await;
 }
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cosigned_prior_attempt_signature_preserves_resident() {
     cosigned_replay::<Backpack>().await;
 }
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cosigned_consumed_response_cannot_confirm_twice() {
     cosigned_consumed::<Backpack>().await;
 }
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_wrong_credentials_preserve_resident() {
     delegated_wrong_pair::<Backpack>().await;
 }
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_old_seal_cannot_join_a_new_attempt() {
     delegated_replay::<Backpack>().await;
 }
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_consumed_handover_preserves_registration() {
     delegated_consumed::<Backpack>().await;

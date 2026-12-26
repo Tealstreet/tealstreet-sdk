@@ -566,9 +566,11 @@ fn queued_leverage_uses_margin_mode_from_preceding_command() {
     assert_eq!(b["action"]["leverage"], 5);
     assert!(!second.body.as_ref().unwrap().contains("5.0"));
 }
+// TEAL-950: the (50, approved 30) row used to place without a builder; every
+// configured pair now rides the order and Hyperliquid enforces the approved rate.
 #[test]
-fn configured_builder_pair_requires_the_configured_approval_rate() {
-    for (fee, expected) in [(30, true), (50, false)] {
+fn configured_builder_pair_rides_every_order_whatever_the_approved_rate() {
+    for fee in [30, 50] {
         let (mut e, _) = ready_custom(
             "disabled",
             false,
@@ -589,11 +591,64 @@ fn configured_builder_pair_requires_the_configured_approval_rate() {
         );
         let r = write(&mut e);
         let b = body(&r);
-        assert_eq!(!b["action"]["builder"].is_null(), expected);
-        if expected {
-            assert_eq!(b["action"]["builder"]["f"], fee);
-        }
+        assert_eq!(b["action"]["builder"]["f"], fee, "{b}");
     }
+}
+
+/// TEAL-950: an account with no current approval (added before the add-account
+/// gate, revoked later, or never approved from the CLI) still carries the builder,
+/// so Hyperliquid refuses the order instead of filling it fee-free.
+#[test]
+fn an_account_without_a_current_approval_still_carries_the_builder() {
+    // "0": never approved or revoked; "5": approved below the 1 bp rate; "x": unreadable.
+    for approval in ["0", "5", "x"] {
+        let (mut e, _) = ready_custom("disabled", false, None, approval);
+        e.handle(
+            2000.0,
+            Event::Command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![opts(
+                    r#"{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1}"#,
+                )],
+            }),
+        );
+        // `write` advances only 334 ms: no placement waits on an approval read.
+        let b = body(&write(&mut e));
+        assert_eq!(b["action"]["builder"]["f"], 10, "{approval}: {b}");
+        assert_eq!(
+            b["action"]["builder"]["b"], "0xea629e1e8534b82f704a818643f2daf38cb7fd4d",
+            "{approval}"
+        );
+    }
+}
+
+/// Mainnet reply, 2026-12-21, for an order naming a builder the user has not approved.
+#[test]
+fn the_venue_refusing_an_unapproved_builder_fails_the_order_with_its_text() {
+    let (mut e, _) = ready_custom("disabled", false, None, "0");
+    e.handle(
+        2000.0,
+        Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![opts(
+                r#"{"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":1}"#,
+            )],
+        }),
+    );
+    let r = write(&mut e);
+    reply(
+        &mut e,
+        &r,
+        200,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Builder fee has not been approved."}]}}}"#,
+    );
+    let [error] = failures(&mut e).try_into().unwrap();
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Rejected));
+    assert!(
+        error.message.contains("Builder fee has not been approved."),
+        "{}",
+        error.message
+    );
 }
 
 /// Off case: `bracket_honors_caller_id_and_mints_unique_leg_ids` (default builder, `f` 10).
@@ -606,6 +661,33 @@ fn a_builder_fee_exempt_account_places_without_a_builder_or_an_approval_read() {
     let b = body(&r);
     assert_eq!(b["action"]["grouping"], "normalTpsl");
     assert!(b["action"].get("builder").is_none(), "{b}");
+}
+
+#[test]
+fn builder_fee_exemption_omits_the_builder_on_taker_orders_and_restores_it_when_off() {
+    for exempt in [false, true] {
+        let (mut e, _) = if exempt {
+            ready_builder_fee_exempt()
+        } else {
+            ready("disabled")
+        };
+        e.handle(
+            2000.0,
+            Event::Command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![opts(
+                    r#"{"symbol":"BTC-PERP","type":"market","side":"buy","amount":1}"#,
+                )],
+            }),
+        );
+        let request = write(&mut e);
+        let action = &body(&request)["action"];
+        assert_eq!(
+            action["orders"][0]["p"], "105",
+            "marketable buy above the 100 mid"
+        );
+        assert_eq!(action.get("builder").is_none(), exempt, "{action}");
+    }
 }
 
 #[test]
@@ -837,6 +919,7 @@ fn missing_installed_signer_refuses_cancel_without_changing_order_status() {
                 "frontendOpenOrders" => {
                     r#"[{"coin":"BTC","oid":9,"side":"B","limitPx":"90","origSz":"1","sz":"1","orderType":"Limit","tif":"Gtc"}]"#
                 }
+                "referral" => r#"{"referredBy":null}"#,
                 other => panic!("unexpected read {other}"),
             };
             reply(&mut e, &request, 200, fixture);
@@ -1297,8 +1380,19 @@ fn terminal_cancel_miss_allows_amend_and_regular_cancel_as_ts() {
     }
 }
 
+fn find_final(e: &mut Engine<Hyperliquid>) -> safe_cex_engine::HttpRequest {
+    prepared_now(e)
+        .into_iter()
+        .find_map(|a| match a {
+            Action::Http(r) if kind(&r) == "orderStatus" => Some(r),
+            _ => None,
+        })
+        .expect("the ended order's final status is read")
+}
+
 #[test]
 fn filled_source_aborts_inflight_amend_but_own_cancel_frame_allows_replacement() {
+    support::answer_final_by_hand();
     for terminal in ["filled", "canceled"] {
         let (mut e, socket) = ready("disabled");
         open_order(&mut e, socket, 1900.0);
@@ -1326,6 +1420,9 @@ fn filled_source_aborts_inflight_amend_but_own_cancel_frame_allows_replacement()
             2002.0,
             r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#,
         );
+        let read = find_final(&mut e);
+        let open = if terminal == "filled" { 0. } else { 1. };
+        support::answer_final(&mut e, &read, terminal, 1., open);
         let actions = fire_timers(&mut e);
         if terminal == "filled" {
             assert!(
@@ -1335,7 +1432,7 @@ fn filled_source_aborts_inflight_amend_but_own_cancel_frame_allows_replacement()
             );
             assert!(actions.iter().any(|a| matches!(a,
                 Action::Notice(Notice::CommandFailed { command: 1, error })
-                if error.legacy_text().contains("source was filled"))));
+                if error.legacy_text().contains("had already filled before it could be changed"))));
         } else {
             let replacement = action_write(&actions);
             assert_eq!(body(replacement)["action"]["orders"][0]["p"], "105");
@@ -1721,7 +1818,7 @@ fn market_entry_attaches_its_legs_under_normal_tpsl() {
         assert_eq!(wires.len(), 3, "{side}");
         assert_eq!(wires[0]["c"], CLOID);
         assert_eq!(wires[0]["p"], parent_p);
-        assert_eq!(wires[0]["t"]["limit"]["tif"], "Gtc");
+        assert_eq!(wires[0]["t"]["limit"]["tif"], "Ioc");
         assert_eq!(wires[0]["r"], false);
         for (wire, (kind, trigger)) in wires[1..].iter().zip([("sl", "80"), ("tp", "120")]) {
             assert_eq!(wire["a"], wires[0]["a"]);

@@ -10,7 +10,7 @@ use safe_cex_num::{
 
 use super::auto_stop::auto_stop_opening;
 use super::decide::decide_with_bracket;
-use super::exact::exact_venue_worlds;
+use super::exact::{ExactOptions, exact_venue_worlds};
 use super::exposure::{
     conversion_ready, costs_ready, entry_side_of, model_trade, side_position, valid_price,
 };
@@ -73,6 +73,11 @@ pub fn read_enforced_risk_budget(
         },
     );
     let committed_loss = listed_committed_loss(book, side, policy, &position, &model, None);
+    let committed_loss = if committed_loss.is_finite() {
+        committed_loss
+    } else {
+        exact_closer_committed_loss(book, side, policy, &position, None).unwrap_or(committed_loss)
+    };
     let bounded = committed_loss.is_finite();
     let mut available_size = None;
     let mut available_size_is_lower_bound = None;
@@ -224,7 +229,8 @@ pub(crate) fn listed_committed_loss(
             None => return model.committed_loss,
         },
     };
-    let Some(exact) = exact_venue_worlds(&landed, side, policy, position, None, None, None) else {
+    let Some(exact) = exact_venue_worlds(&landed, side, policy, position, ExactOptions::default())
+    else {
         return model.committed_loss;
     };
     if exact.worlds.is_empty() {
@@ -236,6 +242,31 @@ pub(crate) fn listed_committed_loss(
     } else {
         model.committed_loss
     }
+}
+
+/// The worst finite loss across the exact worlds used for same-size closer proofs.
+pub(crate) fn exact_closer_committed_loss(
+    book: &Book,
+    side: PositionSide,
+    policy: &EnforcedPolicy,
+    position: &SidePosition,
+    stop_override: Option<&StopOverride>,
+) -> Option<f64> {
+    let exact = exact_venue_worlds(
+        book,
+        side,
+        policy,
+        position,
+        ExactOptions {
+            stop_override,
+            closer_terms: true,
+            ..ExactOptions::default()
+        },
+    )?;
+    if exact.worlds.is_empty() || exact.worlds.iter().any(|world| !world.loss.is_finite()) {
+        return None;
+    }
+    Some(math_max_of(exact.worlds.iter().map(|world| world.loss)))
 }
 
 /// TS: readEnforcedRiskVenueFloor. The trade's venue floor as the book stands; null when unmodelled.

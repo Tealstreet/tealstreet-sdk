@@ -16,6 +16,7 @@ pub mod de;
 pub mod engine;
 pub mod entropy;
 pub mod error;
+pub mod exchange_cancel;
 pub mod execution;
 pub mod execution_group;
 #[cfg(feature = "serial-plans")]
@@ -70,6 +71,7 @@ pub mod signing_policy;
 mod signing_release;
 mod store_output;
 pub mod text;
+pub mod ticker_interest;
 pub use signing_dispatch::{DispatchContext, SignStep};
 pub use signing_release::{SigningRelease, StampFloor};
 pub mod frame_fed;
@@ -82,6 +84,7 @@ mod socket_driver;
 pub mod socket_lifecycle;
 pub mod startup;
 mod startup_causes;
+pub mod stop_move;
 pub mod store;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -106,6 +109,8 @@ pub use engine::{
     UnknownOutcomeTelemetry, Venue, VenueAction, WebSocketCommit, WebSocketHandoff, WebSocketWrite,
     WebSocketWriteBinding, unsupported_venue_action,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use engine::{AuthorityGuard, CommandAuthority, SigningLease};
 pub use error::{
     BuilderAuthorization, BuilderAuthorizationReason, ErrorCause, ErrorKind, Outcome, Partial,
     VenueError,
@@ -132,5 +137,4 @@ pub mod store_frame_wire;
 mod test_alloc;
 
 /// Diagnostic-only copies; never apply to a live transport packet.
-#[cfg(not(target_arch = "wasm32"))]
 pub mod diagnostic;

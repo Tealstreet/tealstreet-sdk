@@ -27,7 +27,7 @@ import uniq from 'lodash/uniq';
 import { nanoid } from 'nanoid';
 import { forEachSeries, mapSeries } from 'p-iteration';
 
-import { Frame } from '@tealstreet/safe-cex-wasm/wire';
+import { Frame, SECTION } from '@tealstreet/safe-cex-wasm/wire';
 import { sleep } from '@tealstreet/sleep/src/sleep';
 import { classifiedError, deserializeCommandError, exchangeErrorTags, markErrorReported } from '../commandOutcome';
 import { createApiWithSecondaryKey } from '../createApiWithSecondaryKey';
@@ -328,6 +328,13 @@ export type ExchangeCapabilities = Record<keyof typeof CAPABILITY_METHODS, boole
 export const enforcesReduceOnly = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
   capabilities?.enforcesReduceOnly === true;
 
+/**
+ * Whether a limit order that may rest is refused, unsent, when it carries a stop-loss or take-profit
+ * (TEAL-1181). Send it without one and place the stop after the fill. Unknown and older engines read false.
+ */
+export const refusesRestingEntryLegs = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
+  capabilities?.refusesRestingEntryLegs === true;
+
 /** Unknown and older market metadata never grants closing credit. */
 export const reduceOnlyMarket = (market: Partial<Market> | undefined): boolean => market?.reduceOnlyMarket === true;
 
@@ -401,6 +408,8 @@ export const WORKER_OPTIONAL_METHODS = [
   'refreshAccountSettings',
   // ...and, while it holds an uncertain write, for orders from a fresh read.
   'refreshAccountOrders',
+  // Account shutdown closes order admission on the engine that sends the writes.
+  'stopAcceptingNewOrders',
 ] as const;
 
 const WORKER_READ_METHODS: ReadonlySet<string> = new Set([
@@ -432,6 +441,8 @@ const WORKER_READ_METHODS: ReadonlySet<string> = new Set([
   'fetchOptionChain',
   'fetchOptionChains',
   'fetchAccountGreeks',
+  // Closes local order admission; it sends nothing to the venue.
+  'stopAcceptingNewOrders',
 ]);
 
 /** Worker RPCs that dispatch venue writes: an interrupted one has an unknown outcome. */
@@ -571,6 +582,8 @@ export interface Exchange {
   setActiveTickerSymbols: (symbols: string[]) => void;
   /** Rust engines only: one chain view's on-screen option rows; an empty list closes the view (TEAL-429). */
   setOptionInterest?: (viewId: string, symbols: readonly string[]) => void;
+  /** Rust engines only: the symbols the host reads, or 'all' while it lists every market (TEAL-943). */
+  setTickerInterest?: (interest: readonly string[] | 'all') => void;
   listenOHLCV: (
     o: OHLCVOptions,
     c: (c: Candle) => void,
@@ -1837,22 +1850,53 @@ export class BaseExchange implements Exchange {
    * object messages are emitted, so subscribers cannot tell the difference.
    */
   applyWorkerFrame(buffer: ArrayBuffer, snapshot = false): boolean {
-    return this.applyWorkerFrameBuffer(buffer, true, snapshot);
+    return this.applyDisplayWorkerFrame(buffer, true, snapshot);
   }
 
   /** A frame-recovery snapshot from the worker; a frame-fed mirror also hands it to its page engine. */
-  protected applyWorkerRecoverySnapshot(buffer: ArrayBuffer): void {
-    this.applyWorkerFrameBuffer(buffer, false, true);
+  protected applyWorkerRecoverySnapshot(buffer: ArrayBuffer): boolean {
+    return this.applyDisplayWorkerFrame(buffer, false, true);
   }
 
-  private applyWorkerFrameBuffer(buffer: ArrayBuffer, recover: boolean, snapshot = false): boolean {
+  private applyDisplayWorkerFrame(buffer: ArrayBuffer, recover: boolean, snapshot: boolean): boolean {
+    const recoveringSections = this.workerFrameRejectedSections.size > 0;
+    const accepted = this.store.withOrdersReadProof(
+      () => this.applyWorkerFrameBuffer(buffer, recover, snapshot).displayAccepted,
+    );
+    if (accepted) this.settleWorkerFrameRecovery(recoveringSections);
+    return accepted;
+  }
+
+  protected settleWorkerFrameRecovery(recoveredSections = false): void {
+    if (this.workerFrameRecoveryAttempts === 0 || this.workerFrameRejectedSections.size > 0) return;
+    const needsProof = this.store.needsOrdersProofSnapshot;
+    if (needsProof && (!recoveredSections || this.workerFrameRecoveryPending)) return;
+    clearTimeout(this.workerFrameRecoveryTimer);
+    this.workerFrameRecoveryTimer = undefined;
+    this.workerFrameRecoveryAttempts = 0;
+    this.workerFrameRecoveryAt = 0;
+    if (needsProof) {
+      this.requestWorkerFrameRecovery();
+    } else {
+      this.workerFrameRecoveryQueued = false;
+      this.workerFrameRecoveryRevision++;
+    }
+  }
+
+  protected applyWorkerFrameBuffer(
+    buffer: ArrayBuffer,
+    recover: boolean,
+    snapshot: boolean,
+    display = true,
+  ): { frame?: Frame; displayAccepted: boolean } {
     const applier = this.store;
     let frame: Frame | undefined;
+    let sourceAccepted = false;
     let needsSnapshot = false;
-    const recovering = this.workerFrameRejectedSections.size > 0;
     const notified = new Set<string>();
     const rejected = (section: 'frame' | 'books' | 'candles' | 'fills', error: unknown) => {
       needsSnapshot = true;
+      applier.invalidateOrdersReadProof();
       const signal = this.workerFrameRejectedSections.reject(
         section,
         error,
@@ -1867,25 +1911,37 @@ export class BaseExchange implements Exchange {
         this.dispatchFrameEvent(() => this.emitter.emit('workerCandleFrameRejected', signal));
     };
     try {
-      frame = new Frame(buffer);
+      const decoded = (frame = new Frame(buffer));
+      this.noteWorkerFrameTime(decoded.time);
+      const capabilities = this.validateSourceFrameMetadata(decoded);
+      if (display && capabilities) this.adoptEngineCapabilities(capabilities);
+      sourceAccepted = true;
     } catch (error) {
-      applier.invalidateMarketIdentity();
+      this.invalidateFrameMarketIdentity();
       rejected('frame', error);
       diagnosticConsole.error('Invalid engine frame', error);
     }
-    if (frame) {
-      const decoded = frame;
-      // A partially rejected frame can still publish newer account sections.
-      this.noteWorkerFrameTime(decoded.time);
+    const deliver = <T>(
+      read: () => T[],
+      event: string,
+      section: 'books' | 'candles' | 'fills',
+      accept: (rows: T[]) => void,
+    ) => {
+      let rows: T[];
       try {
-        const capabilities = decoded.capabilities();
-        if (capabilities) this.adoptEngineCapabilities(capabilities);
+        rows = read();
+        if (applier.hasMarketIdentity) accept(rows);
       } catch (error) {
-        diagnosticConsole.error('Engine capabilities section failed', error);
+        rejected(section, error);
+        diagnosticConsole.error('Engine frame section failed', error);
+        return;
       }
+      for (const row of rows) this.dispatchFrameEvent(() => this.emitter.emit(event, row));
+    };
+    if (frame && display && sourceAccepted) {
+      const decoded = frame;
       try {
         applier.ingest(decoded, { snapshot });
-        if (applier.hasMarketIdentity && decoded.markets()) this.workerFrameRejectedSections.acceptMarketSnapshot();
       } catch (error) {
         if (error instanceof FrameApplyError) {
           needsSnapshot = true;
@@ -1894,23 +1950,8 @@ export class BaseExchange implements Exchange {
         }
         diagnosticConsole.error('Engine frame apply failed', error);
       }
-      const deliver = <T>(
-        read: () => T[],
-        event: string,
-        section: 'books' | 'candles' | 'fills',
-        accept: (rows: T[]) => void,
-      ) => {
-        let rows: T[];
-        try {
-          rows = read();
-          if (applier.hasMarketIdentity) accept(rows);
-        } catch (error) {
-          rejected(section, error);
-          diagnosticConsole.error('Engine frame section failed', error);
-          return;
-        }
-        for (const row of rows) this.dispatchFrameEvent(() => this.emitter.emit(event, row));
-      };
+      if (!needsSnapshot && applier.hasMarketIdentity && decoded.markets())
+        this.workerFrameRejectedSections.acceptMarketSnapshot();
       deliver(
         () => applier.books(decoded),
         'listenOrderBook',
@@ -1923,27 +1964,45 @@ export class BaseExchange implements Exchange {
         'candles',
         (rows) => this.workerFrameRejectedSections.acceptCandles(rows),
       );
+    }
+    if (frame) {
+      const decoded = frame;
       deliver(
         () => applier.fills(decoded),
         'fill',
         'fills',
         (rows) => this.workerFrameRejectedSections.acceptFills(rows.length > 0),
       );
-      if (recovering && !needsSnapshot && this.workerFrameRejectedSections.size === 0) {
-        clearTimeout(this.workerFrameRecoveryTimer);
-        this.workerFrameRecoveryTimer = undefined;
-        this.workerFrameRecoveryQueued = false;
-        this.workerFrameRecoveryAttempts = 0;
-        this.workerFrameRecoveryAt = 0;
-        this.workerFrameRecoveryRevision++;
-      }
     }
-    if (needsSnapshot && recover) this.requestWorkerFrameRecovery();
-    return !needsSnapshot;
+    if (needsSnapshot) {
+      applier.invalidateOrdersReadProof();
+      if (recover) this.requestWorkerFrameRecovery();
+    }
+    return { frame: sourceAccepted ? frame : undefined, displayAccepted: display && !needsSnapshot };
+  }
+
+  protected validateSourceFrameMetadata(frame: Frame): EngineCapabilities | undefined {
+    if (!Number.isFinite(frame.time)) throw new Error('Invalid source frame time');
+    for (const kind of [SECTION.STATUS, SECTION.CAPABILITIES]) {
+      const sections = frame.of(kind);
+      sections.next();
+      if (!sections.next().done) throw new Error(`Duplicate source metadata section ${kind}`);
+    }
+    frame.status();
+    frame.accountRead();
+    return frame.capabilities();
+  }
+
+  protected invalidateFrameMarketIdentity(): void {
+    try {
+      this.store.invalidateMarketIdentity();
+    } catch (error) {
+      diagnosticConsole.error('Engine frame market invalidation subscriber failed', error);
+    }
   }
 
   private requestWorkerFrameRecovery() {
-    if (this.isDisposed || this.workerFrameRejectedSections.size === 0) return;
+    if (this.isDisposed || (this.workerFrameRejectedSections.size === 0 && !this.store.needsOrdersProofSnapshot)) return;
     if (this.workerFrameRecoveryPending) {
       this.workerFrameRecoveryQueued = true;
       return;
@@ -1988,7 +2047,10 @@ export class BaseExchange implements Exchange {
       })
       .finally(() => {
         this.workerFrameRecoveryPending = false;
-        if (this.workerFrameRecoveryQueued) {
+        if (
+          this.workerFrameRecoveryQueued ||
+          (revision === this.workerFrameRecoveryRevision && applier.needsOrdersProofSnapshot)
+        ) {
           this.workerFrameRecoveryQueued = false;
           this.requestWorkerFrameRecovery();
         }
@@ -2062,7 +2124,7 @@ export class BaseExchange implements Exchange {
     });
   };
 
-  protected workerCommandTimeoutMs = (_method: CallableMethodsInWorker) => 5000;
+  protected workerCommandTimeoutMs = (_method: CallableMethodsInWorker, _args: unknown[]) => 5000;
 
   protected workerCommandTimeoutError = (_method: CallableMethodsInWorker, _args: unknown[]): Error =>
     new Error('Timeout callMethodInWorker');
@@ -2103,7 +2165,7 @@ export class BaseExchange implements Exchange {
         this.emitter.off('callMethod:done', handleDone);
         if (timing) emitWriteTiming(this, timing, 'error');
         reject(this.workerCommandTimeoutError(method, args));
-      }, this.workerCommandTimeoutMs(method));
+      }, this.workerCommandTimeoutMs(method, args));
       const handleDone = (event: any) => {
         if (event.requestId === requestId) {
           clearTimeout(timeout);

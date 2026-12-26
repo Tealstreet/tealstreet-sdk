@@ -6,6 +6,7 @@ use crate::config::Config;
 use crate::out::{OUTBOUND_CAPACITY, Out};
 use crate::session::{Close, Identity, Session};
 use crate::state::{Log, Metrics};
+use crate::user_drain::IdleReleasePurpose;
 use axum::Router;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
@@ -131,6 +132,12 @@ fn routes(app: Arc<App>, proof: Arc<Proof>) -> Router {
             post(live_activity_algos)
                 .with_state(proof.clone())
                 .layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/proof/automation/dispatch",
+            post(automation_dispatch).with_state(proof.clone()).layer(
+                axum::extract::DefaultBodyLimit::max(crate::automation::BODY_MAX),
+            ),
         )
         .route(
             "/lease/router-heartbeat",
@@ -308,6 +315,10 @@ struct UserDrainRequest {
     user_id: String,
     drain_id: Option<String>,
     cap_ms: Option<u64>,
+    #[serde(default)]
+    protect_residents: bool,
+    #[serde(default, deserialize_with = "deserialize_rebalance_attempt")]
+    rebalance_attempt: Option<crate::user_drain::RebalanceAttempt>,
 }
 
 struct Proof {
@@ -323,6 +334,10 @@ impl Proof {
         if !self.limiter.allow(peer.ip()) {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
+        self.access(headers).await
+    }
+
+    async fn access(&self, headers: &HeaderMap) -> Result<(), StatusCode> {
         let token = headers
             .get("Cf-Access-Jwt-Assertion")
             .and_then(|token| token.to_str().ok())
@@ -339,6 +354,8 @@ impl Proof {
 struct IdleReleaseRequest {
     user_id: String,
     request_id: String,
+    #[serde(default)]
+    purpose: IdleReleasePurpose,
 }
 
 fn idle_request(body: &[u8]) -> Result<IdleReleaseRequest, StatusCode> {
@@ -376,11 +393,19 @@ async fn user_idle_release(
         Ok(request) => request,
         Err(status) => return status.into_response(),
     };
-    let (status, body) = match proof.registry.user_drains.idle_release(
-        &request.user_id,
-        &request.request_id,
-        proof.idle_release_ttl,
-    ) {
+    let answer = match request.purpose {
+        IdleReleasePurpose::Recovery => proof.registry.user_drains.idle_release(
+            &request.user_id,
+            &request.request_id,
+            proof.idle_release_ttl,
+        ),
+        IdleReleasePurpose::ReturnHome => proof.registry.return_home_release(
+            &request.user_id,
+            &request.request_id,
+            proof.idle_release_ttl,
+        ),
+    };
+    let (status, body) = match answer {
         Ok(proof) => (StatusCode::OK, proof),
         Err(crate::user_drain::IdleReleaseError::Refused(refusal)) => {
             (StatusCode::CONFLICT, refusal)
@@ -472,6 +497,46 @@ async fn live_activity_algos(
     }
     let answer = crate::live_algos::read(proof.registry.clone(), request.user_id).await;
     let mut response = axum::Json(answer).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// The router DO's signed automation dispatch (REALTIME_EVENTS_v1 §13.2b, TEAL-656). Access
+/// alone is not enough: the envelope must carry the router's own Ed25519 signature. The work
+/// runs to completion even if the router's fetch disconnects. Its rate is each signed owner's
+/// own (`automation_lanes`), not the `/proof/*` budget the router's one address shares.
+async fn automation_dispatch(
+    State(proof): State<Arc<Proof>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    dispatch_with(proof, headers, body, crate::automation::dispatch_key()).await
+}
+
+async fn dispatch_with(
+    proof: Arc<Proof>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+    key: Option<[u8; 32]>,
+) -> Response {
+    if let Err(status) = proof.access(&headers).await {
+        return status.into_response();
+    }
+    let registry = proof.registry.clone();
+    let task = tokio::spawn(async move {
+        crate::automation::run(registry, key, &body, crate::accounts::now_ms()).await
+    });
+    let (status, answer) = match task.await {
+        Ok(answered) => answered,
+        Err(_) => (500, serde_json::json!({"reason": "unknown"})),
+    };
+    let mut response = (
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        axum::Json(answer),
+    )
+        .into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -698,6 +763,47 @@ async fn router_lease_status(
     axum::Json(status).into_response()
 }
 
+fn deserialize_rebalance_attempt<'de, D>(
+    deserializer: D,
+) -> Result<Option<crate::user_drain::RebalanceAttempt>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use crate::user_drain::RebalanceAttempt;
+    use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+
+    struct AttemptObject;
+
+    impl<'de> Visitor<'de> for AttemptObject {
+        type Value = RebalanceAttempt;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a rebalance attempt object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+            RebalanceAttempt::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    let attempt = deserializer.deserialize_map(AttemptObject)?;
+    if [&attempt.boot_id, &attempt.start_token, &attempt.attempt_id]
+        .iter()
+        .any(|id| {
+            id.is_empty()
+                || id.len() > 64
+                || !id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        })
+    {
+        return Err(serde::de::Error::custom(
+            "invalid rebalance attempt identifier",
+        ));
+    }
+    Ok(Some(attempt))
+}
+
 fn user_request(body: &[u8]) -> Result<UserDrainRequest, StatusCode> {
     if body.len() > 2048 {
         return Err(StatusCode::BAD_REQUEST);
@@ -726,7 +832,12 @@ async fn admin_users(
         return StatusCode::FORBIDDEN.into_response();
     }
     match app.registry.user_drains.list() {
-        Ok(users) => axum::Json(users).into_response(),
+        Ok(mut users) => {
+            users["rebalanceStartV1"] = true.into();
+            users["rebalanceRefusalSpendsToken"] = true.into();
+            users["bootId"] = app.registry.router_leases.boot_id().into();
+            axum::Json(users).into_response()
+        }
         Err(message) => (
             StatusCode::SERVICE_UNAVAILABLE,
             axum::Json(json!({"error":message})),
@@ -801,6 +912,9 @@ async fn user_drain_force(
 
 async fn user_admin_action(app: Arc<App>, request: UserDrainRequest, action: &str) -> Response {
     let user = request.user_id.as_str();
+    if request.rebalance_attempt.is_some() && (action != "start" || request.drain_id.is_some()) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     match action {
         "start" => {
             if *app.closing.borrow() {
@@ -814,7 +928,26 @@ async fn user_admin_action(app: Arc<App>, request: UserDrainRequest, action: &st
                 "admin user drain start user_tag={}",
                 crate::accounts::user_tag(user)
             ));
-            axum::Json(app.registry.start_user_drain(user, cap)).into_response()
+            let guarded = if let Some(attempt) = request.rebalance_attempt {
+                app.registry.start_rebalance_user_drain(
+                    user,
+                    cap,
+                    request.protect_residents,
+                    attempt,
+                )
+            } else if request.protect_residents {
+                app.registry.start_protected_user_drain(user, cap)
+            } else {
+                return axum::Json(app.registry.start_user_drain(user, cap)).into_response();
+            };
+            match guarded {
+                Ok(status) => axum::Json(status).into_response(),
+                Err(reason) => (
+                    StatusCode::CONFLICT,
+                    axum::Json(json!({"released":false,"reason":reason})),
+                )
+                    .into_response(),
+            }
         }
         "cancel" => {
             if *app.closing.borrow()
@@ -973,6 +1106,9 @@ async fn trusted_interruption(
     crate::interruption::Marker::parse(raw, now_ms())
 }
 
+/// Flowstack's sockets may take one in this many of the box's connections.
+const FLOWSTACK_CONNECTION_SHARE: usize = 8;
+
 async fn upgrade(
     State(app): State<Arc<App>>,
     axum::Extension(access): axum::Extension<Arc<crate::access::Verifier>>,
@@ -1008,6 +1144,7 @@ async fn upgrade(
                 resume_from: query.resume,
                 resumable: query.resumable.as_deref() == Some("1"),
                 builder_fee_exempt: verified.builder_fee_exempt,
+                blofin_broker_id: verified.blofin_broker_id,
             }
         }
         None => Identity {
@@ -1017,7 +1154,18 @@ async fn upgrade(
             resume_from: None,
             resumable: false,
             builder_fee_exempt: false,
+            blofin_broker_id: None,
         },
+    };
+    let Ok(flowstack_socket) = app.registry.open_flowstack_socket(
+        identity.user.as_deref().unwrap_or_default(),
+        app.config.max_connections / FLOWSTACK_CONNECTION_SHARE,
+    ) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many Flowstack connections",
+        )
+            .into_response();
     };
     let pending_socket = match identity
         .user
@@ -1059,6 +1207,7 @@ async fn upgrade(
             .max_message_size(MAX_MESSAGE_BYTES)
             .on_upgrade(move |socket| async move {
                 serve(app.clone(), identity, socket, pending_socket).await;
+                drop(flowstack_socket);
                 if let Some(ip) = public_ip {
                     let mut counts = app.public_per_ip.lock().unwrap();
                     if let Some(count) = counts.get_mut(&ip) {
@@ -1724,6 +1873,109 @@ mod tests {
             .await;
     }
 
+    const DISPATCH_SEED: [u8; 32] = [7; 32];
+
+    /// A router-signed close for `owner`, who has no account here.
+    fn signed_dispatch(owner: &str, n: u32) -> Vec<u8> {
+        use base64::Engine as _;
+        let now = now_ms();
+        let ms = format!("{now:012x}");
+        let intent = format!("{}-{}-7000-8000-{n:012x}", &ms[..8], &ms[8..]);
+        let action = json!({"kind":"close","target":{"kind":"all"}});
+        let envelope = json!({"v":1,"owner":owner,"accountDigest":"a".repeat(64),"venue":"bybit",
+            "triggerId":"trg_1","automationId":"auto_1","source":"webhook","intentId":intent,
+            "fingerprint":crate::automation::fingerprint(&intent, "bybit", &action).unwrap(),
+            "limits":{"maxOrderUsd":100},"riskRevision":1,"expiresAtMs":now + 9_000,"action":action})
+        .to_string();
+        let message = [crate::automation::ENVELOPE_DOMAIN, envelope.as_bytes()].concat();
+        let signature = safe_cex_crypto::ed25519::sign(&message, &DISPATCH_SEED).unwrap();
+        let standard = base64::engine::general_purpose::STANDARD;
+        json!({"envelope":standard.encode(envelope),"signature":standard.encode(signature)})
+            .to_string()
+            .into_bytes()
+    }
+
+    /// One request to the dispatch route: its status and JSON body, `Null` when it has none.
+    async fn dispatched(
+        proof: &Arc<Proof>,
+        access: bool,
+        key: bool,
+        body: Vec<u8>,
+    ) -> (u16, serde_json::Value) {
+        let mut headers = HeaderMap::new();
+        if access {
+            headers.insert(
+                "Cf-Access-Jwt-Assertion",
+                HeaderValue::from_str(&crate::access::tests::token(json!({}), "test")).unwrap(),
+            );
+        }
+        let key = key.then(|| safe_cex_crypto::ed25519::public_key(&DISPATCH_SEED).unwrap());
+        let response = dispatch_with(proof.clone(), headers, body.into(), key).await;
+        let status = response.status().as_u16();
+        if access {
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+        let body = axum::body::to_bytes(response.into_body(), 16 * 1024).await;
+        (
+            status,
+            serde_json::from_slice(&body.unwrap()).unwrap_or_default(),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_dispatch_route_answers_each_refusal_as_the_router_reads_it() {
+        let proof = heartbeat_test_proof(false).await;
+        assert_eq!(
+            dispatched(&proof, false, true, signed_dispatch("A", 1)).await,
+            (403, serde_json::Value::Null)
+        );
+        assert_eq!(
+            dispatched(&proof, true, false, signed_dispatch("A", 1)).await,
+            (503, json!({"reason":"unavailable"}))
+        );
+        assert_eq!(
+            dispatched(&proof, true, true, b"{}".to_vec()).await,
+            (400, json!({"reason":"invalidEnvelope"}))
+        );
+        let mut forged: serde_json::Value =
+            serde_json::from_slice(&signed_dispatch("A", 1)).unwrap();
+        let other: serde_json::Value = serde_json::from_slice(&signed_dispatch("B", 1)).unwrap();
+        forged["signature"] = other["signature"].clone();
+        assert_eq!(
+            dispatched(&proof, true, true, forged.to_string().into_bytes()).await,
+            (403, json!({"reason":"badSignature"}))
+        );
+        let (status, receipt) = dispatched(&proof, true, true, signed_dispatch("A", 1)).await;
+        assert_eq!(status, 200);
+        assert_eq!(receipt["error"]["reason"], "noSession");
+    }
+
+    #[tokio::test]
+    async fn each_signed_user_has_its_own_dispatch_rate_and_past_it_hears_busy_not_sent() {
+        let proof = heartbeat_test_proof(false).await;
+        let mut busy = None;
+        // Well past the 40 at once that `/proof/*` allows one address.
+        for n in 0..2_000 {
+            let body = signed_dispatch("A", n);
+            let (status, receipt) = dispatched(&proof, true, true, body.clone()).await;
+            assert_eq!(status, 200, "never a bare 429");
+            if receipt["error"]["reason"] == "busy" {
+                busy = Some((n, body, receipt));
+                break;
+            }
+            assert_eq!(receipt["error"]["reason"], "noSession");
+        }
+        let (admitted, body, refused) = busy.expect("the rate is bounded");
+        assert!(admitted >= 300, "{admitted}");
+        assert_eq!(refused["outcome"], "refused");
+        assert_eq!(refused["error"]["outcome"], "notSent");
+        assert_eq!(dispatched(&proof, true, true, body).await.1, refused);
+        // Neither another user nor the other proof routes paid for it.
+        let (_, other) = dispatched(&proof, true, true, signed_dispatch("B", 0)).await;
+        assert_eq!(other["error"]["reason"], "noSession");
+        assert!(proof.limiter.allow("127.0.0.1".parse().unwrap()));
+    }
+
     #[tokio::test]
     async fn interruption_header_is_trusted_only_with_a_valid_access_assertion() {
         let verifier = crate::access::tests::verifier().await;
@@ -2007,9 +2259,10 @@ mod tests {
         assert!(!state.fenced);
     }
 
-    #[tokio::test]
-    async fn idle_release_uses_real_access_proofs_and_socket_admission_and_admin_cancel() {
-        let registry = crate::accounts::tests::registry();
+    /// The real routes on a loopback listener, so admin and proof routes see an on-box peer.
+    async fn serve_fixture(
+        registry: Arc<crate::accounts::Registry>,
+    ) -> (Arc<App>, SocketAddr, tokio::task::JoinHandle<()>) {
         let ttl = Duration::from_millis(crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS);
         let app = Arc::new(App {
             registry: registry.clone(),
@@ -2051,6 +2304,96 @@ mod tests {
             .await
             .unwrap();
         });
+        (app, address, server)
+    }
+
+    #[tokio::test]
+    async fn rebalance_start_over_http_advertises_its_contract_and_maps_refusals() {
+        let registry = crate::accounts::tests::registry();
+        let (_app, address, server) = serve_fixture(registry.clone()).await;
+        let client = reqwest::Client::new();
+        let post = |path: &str, body: serde_json::Value| {
+            client
+                .post(format!("http://{address}{path}"))
+                .body(body.to_string())
+                .send()
+        };
+        let socket = registry.user_drains.reserve_socket("u").unwrap();
+        let inventory: serde_json::Value = post("/admin/users", json!({}))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(inventory["rebalanceStartV1"], true);
+        assert_eq!(inventory["rebalanceRefusalSpendsToken"], true);
+        let boot = registry.router_leases.boot_id();
+        assert_eq!(inventory["bootId"], boot);
+        let token = inventory["users"][0]["rebalanceStartToken"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        drop(socket);
+        let start = |attempt: serde_json::Value| {
+            post(
+                "/admin/user-drain/start",
+                json!({"userId":"u","rebalanceAttempt":attempt}),
+            )
+        };
+        let attempt =
+            |boot: &str, id: &str| json!({"bootId":boot,"startToken":token,"attemptId":id});
+        for invalid in [
+            serde_json::Value::Null,
+            json!({}),
+            attempt("not a boot", "abcd"),
+        ] {
+            assert_eq!(
+                start(invalid).await.unwrap().status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let status = post(
+            "/admin/user-drain/status",
+            json!({"userId":"u","rebalanceAttempt":attempt(boot, "abcd")}),
+        );
+        assert_eq!(status.await.unwrap().status(), StatusCode::BAD_REQUEST);
+        let restarted = start(attempt("00000000-0000-4000-8000-000000000000", "abcd"))
+            .await
+            .unwrap();
+        assert_eq!(restarted.status(), StatusCode::CONFLICT);
+        let restarted: serde_json::Value = restarted.json().await.unwrap();
+        assert_eq!(restarted["reason"], "source-restarted");
+        assert!(registry.user_drains.status("u")["drainId"].is_null());
+        let started = start(attempt(boot, "abcd")).await.unwrap();
+        assert_eq!(started.status(), StatusCode::OK);
+        let started: serde_json::Value = started.json().await.unwrap();
+        let replayed: serde_json::Value = start(attempt(boot, "abcd"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(replayed["drainId"], started["drainId"]);
+        let foreign = start(attempt(boot, "ef01")).await.unwrap();
+        assert_eq!(foreign.status(), StatusCode::CONFLICT);
+        let foreign: serde_json::Value = foreign.json().await.unwrap();
+        assert_eq!(foreign["reason"], "already-draining");
+        let latched: serde_json::Value = post("/admin/users", json!({}))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(latched["users"][0]["rebalanceStartToken"].is_null());
+        assert_eq!(latched["users"][0]["drain"]["drainId"], started["drainId"]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_release_uses_real_access_proofs_and_socket_admission_and_admin_cancel() {
+        let registry = crate::accounts::tests::registry();
+        let ttl = Duration::from_millis(crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS);
+        let (app, address, server) = serve_fixture(registry.clone()).await;
         let client = reqwest::Client::new();
         let url = format!("http://{address}/proof/user-idle-release");
         let request = json!({"userId":"u","requestId":"12345678-1234-4234-8234-123456789abc"});
@@ -2432,5 +2775,73 @@ mod tests {
             client_ip(&headers, edge6),
             "9.9.9.9".parse::<IpAddr>().unwrap()
         );
+    }
+}
+
+#[cfg(test)]
+mod resident_movement_request_tests {
+    use super::*;
+
+    #[test]
+    fn rebalance_start_parser_distinguishes_legacy_from_null_or_malformed_attempts() {
+        assert!(
+            user_request(br#"{"userId":"fixture","protectResidents":true}"#)
+                .unwrap()
+                .rebalance_attempt
+                .is_none()
+        );
+        for invalid in [
+            serde_json::Value::Null,
+            json!([crate::state::boot_id(), "abcd", "abcd"]),
+            json!({}),
+            json!({"bootId":"bad boot","startToken":"abcd","attemptId":"abcd"}),
+            json!({"bootId":"abcd","startToken":"","attemptId":"abcd"}),
+        ] {
+            let body = json!({"userId":"fixture","rebalanceAttempt":invalid}).to_string();
+            assert_eq!(
+                user_request(body.as_bytes()).err(),
+                Some(StatusCode::BAD_REQUEST)
+            );
+        }
+        let body = json!({"userId":"fixture","rebalanceAttempt":{
+            "bootId":crate::state::boot_id(),"startToken":"abcd","attemptId":"abcd"
+        }})
+        .to_string();
+        assert!(
+            user_request(body.as_bytes())
+                .unwrap()
+                .rebalance_attempt
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn return_home_purpose_is_explicit_and_recovery_is_the_default() {
+        let raw = br#"{"userId":"fixture","requestId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}"#;
+        assert!(matches!(
+            idle_request(raw).unwrap().purpose,
+            IdleReleasePurpose::Recovery
+        ));
+        for (purpose, valid) in [
+            ("recovery", true),
+            ("return-home", true),
+            ("unknown", false),
+        ] {
+            let raw = format!(
+                r#"{{"userId":"fixture","requestId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","purpose":"{purpose}"}}"#
+            );
+            assert_eq!(idle_request(raw.as_bytes()).is_ok(), valid);
+        }
+        assert!(
+            !user_request(br#"{"userId":"fixture"}"#)
+                .unwrap()
+                .protect_residents
+        );
+        assert!(
+            user_request(br#"{"userId":"fixture","protectResidents":true}"#)
+                .unwrap()
+                .protect_residents
+        );
+        assert!(user_request(br#"{"userId":"fixture","protectResidents":"true"}"#).is_err());
     }
 }

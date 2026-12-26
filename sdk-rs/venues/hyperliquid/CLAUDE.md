@@ -1,5 +1,9 @@
 # Hyperliquid agent notes
 
+Perp accounts use one `openOrders` subscription (`ALL_DEXS`) for native trailing
+triggers. `orderUpdates` still owns terminal events and `frontendOpenOrders`
+still owns the REST order census. See the README's order stream guidance.
+
 Hyperliquid candle reads retain their original deadline while a requested public
 catalogue row is pending and its discovery is reading or retrying; stalled
 discovery refuses at once as unavailable. Known markets stay immediate; settled
@@ -58,6 +62,13 @@ of the shared order seed so missing-evidence controls retain their meaning.
 Amend-read deadline controls likewise seed a fresh quote before submitting their
 short-lived intent, so quote admission does not mask the deadline assertions.
 
+**Never size a limit amend from `orderStatus` while the order is open (TEAL-1185).** HL keeps
+the placement-time `sz` there, so the filled part was bought again. `trading/partial_fill.rs`
+sizes from `frontendOpenOrders`, then reads the ended order's final `orderStatus` after the
+modify or cancel and cuts the new order for any fill in between. README "Native limit amends".
+In tests `support::reply` answers both reads; opt out with `answer_listing_by_hand` and
+`answer_final_by_hand`.
+
 A perp position TP/SL (`amount: 0`, `positionTpsl`) always sends `r: true`, even when
 reduce-only is not requested (TEAL-486). See `sdk-rs/venues/hyperliquid/README.md`.
 
@@ -74,7 +85,98 @@ native length and charset limits are unchanged. This guarantees bracket-local di
 not global uniqueness against arbitrary unrelated user-selected venue IDs. Short minted output is padded
 within those limits before the full namespace and leg marker are applied.
 
-`Options::builder_fee_exempt` (set only by the registry's `builderFeeExempt`, TEAL-571)
+**Every non-exempt perp order that opens or increases carries the builder, whatever
+`maxBuilderFee` says (TEAL-950).** Hyperliquid itself refuses an order whose builder
+the user has not approved at that rate (`Builder fee has not been approved.`, mainnet
+2026-12-21), so an account added before the add-account gate, a revoked approval or a CLI
+account can no longer open fee-free. Do not reintroduce "attach only when approved" for an
+opening order: that read was the hole. **A trader is never blocked from reducing risk** (lead
+decision, TEAL-950 item 5): an action whose every row only reduces (perp `r`;
+`placement_builder`) carries the builder only when `builder_approved` is `Some(true)`, so
+reduce-only, close, TP/SL, Auto SL, enforced-risk stops and protective restores go out
+fee-free rather than refused. The builder is per ACTION, so `batch_class` splits reducing rows
+from opening ones only when the two decisions differ; an approved account batches as before.
+**Spot never needs the approval** (lead decision, TEAL-950): Hyperliquid takes the builder fee
+only on spot sells, and selling a holding is the spot form of closing, so every spot action,
+buy or sell, merged into the perp account or on the standalone spot venue, carries the builder
+only on a confirmed approval and is never refused or gated for a missing one. The standalone
+spot venue does not read the approval at all, so its orders carry no builder (as the TS
+reference); a merged spot pair follows the perp account's approval read.
+Placements never read or wait on the approval. **A cancel-then-replace amend whose
+perp replacement opens still needs it**: that replacement would be refused only after the source
+is cancelled, so unless `builder_approved` is `Some(true)` it asks for a fresh read beside its
+sizing read (a read issued from a reply callback is revoked), waits for it within the amend's
+own bound, and is refused unsent if the approval is still unconfirmed. A reducing replacement (a
+reduce-only or positional stop or TP move) is never gated; a closing-side TP/SL that is not
+reduce-only and carries a size classifies as opening, by its wire `r`. The wait ends 250 ms before the amend's bound so the
+refusal names the approval, not an expired amend. A page with no account address reads the
+approval after the amend's role read resolves one (`builder_after_role`). **With no way to
+read it at all** (a vault saved with no applicationId) the amend is `ApprovalRead::Unreadable`
+and goes through ungated: the venue decides, and its refusal reopens the banner. No path may
+depend on an approval read it cannot issue. A source VENUE_STATE confirming the approval
+releases the wait, and the venue's own `Builder fee has not been approved.` refusal sets
+`builder_approved` to `Some(false)` (held like an own read), so a revoked approval is re-read
+before the next opening amend. The startup read and VENUE_STATE `[1, builder]` stay for that,
+for the reducing decision, and for page engines pinned before this change,
+which still decide placements from it.
+
+`Options::skip_builder_fee` (the registry's resolved builder-fee decision)
 settles `builder_approved` as refused at construction: no action carries `builder`, no
-`maxBuilderFee` read is issued (startup, recheck or first placement), nothing waits on the
-8 s approval timer, and a frame source's VENUE_STATE approval is ignored.
+`maxBuilderFee` read is issued (startup, recheck or amend), nothing waits on the
+approval, and a frame source's VENUE_STATE approval is ignored.
+`tests/trading.rs` checks builder omission on exempt taker orders and restoration on the
+same order when exemption is off (TEAL-571).
+
+A market order is an `Ioc` limit at the 5% price cap, never `Gtc` (TEAL-1057): it fills what the cap
+allows, the venue cancels the rest and nothing rests. A no-match row fails the command with
+`MARKET_UNFILLED`. The venue answers a partial fill as plainly `filled`, so `notice_partial_fill`
+compares `totalSz` with the size sent and raises `order.partially_filled`, which every host shows as a
+warning. An attached bracket keeps its legs at the full size after a partial entry (live 2026-12-22).
+The cap is measured from mid (spot) or mark (perps), so a book whose best price is further away
+refuses a market order. `isMarket` triggers carry no `tif` to set.
+
+**Referral code (`ensureReferrer`, capability `referrer`, perps only, Rust engine only: the
+legacy TS venue never set it).** It is a signed write no user asked for, so `trading/referrer.rs`
+holds four rules; do not relax one without the lead.
+- **Positive proof only.** It sends only when the bootstrap `referral` read (chained after
+  `userFees`, so startup never holds a third ancillary read) returned an object whose
+  `referredBy` key is present and `null`. A missing key, a non-object, a failed, refused or
+  unanswered read is `Referral::Unknown`/`Unread`: never a send. Standalone spot reads no
+  fees, so it reads no referral and does not advertise the capability. The proof covers the
+  configured address (`referrer_master`), while `setReferrer` acts on the signer's master
+  account; where those differ and that master already has a referrer, the venue refuses it
+  ("Referrer already set") and nothing is overwritten.
+- **Never ahead of a user write.** The venue answers `"pending"` until the read has settled and
+  the trade queue has been idle for `QUIET_MS`; hosts ask again (safe-cex `ensureReferrer`,
+  the server's `algos::ensure_referrer`, both bounded). It is enqueued only into an empty queue,
+  with its own 2 s bound (`referrer::TIMEOUT_MS`): a user write arriving while it is out waits
+  at most that plus the domain's 334 ms write gap, once per engine. A write the engine retires
+  itself (a 5xx it seals) restarts the quiet window too (`retired_unstamped`, stamped in
+  `finish_deferred_commands`), so a caller's retry never waits behind the referral. The server's
+  ask goes through `algos::venue_answer`: a pre-dispatch refusal settles it NotSent at once (asked
+  again within the tries, never resent once sent) and a lost answer ends at the backstop limit.
+- **Silent.** Every outcome is quiet: no rejection report (`report_trade_failure`), no
+  `order.outcome_unknown` (the engine's `background_write` mark, and the venue's own report is
+  skipped for a job with `result`), no order reconcile, no credential evidence and no Warn.
+  Each outcome logs once per engine at Info, never Warn: `referrer.set`, `referrer.unset` with
+  HL's own words for any proven refusal (listed or not), `referrer.unconfirmed`, and a failed
+  `referral` read as `request.failed`. None reaches the user.
+- **Only where it is ours to set, signed by our own key.** `referrer_eligible` is the one gate
+  every host reaches: skipped for vaults, sub-accounts (`userRole` subAccount), testnet,
+  public, frame-fed engines, any second call in one engine, and any engine whose signer is not
+  local (`Cx::signs_locally`: false for a COSIGNED link, a browser `remoteSigner` or
+  `payloadSigner`), which also never reads the record. No device is ever asked to sign it.
+  Bootstrap marks such an engine `Referral::Deferred`; once it signs for itself (a COSIGNED
+  account upgraded in place to DELEGATED) the first ask issues the read and answers
+  `pending`, so the code is still set once. The server counts only its real asks toward its
+  30 tries; either host logs one Info line, naming no account, when its tries run out.
+  The device statement still admits only `{type, code: "TEALSTREET"}` with no vault
+  (`statement::derive`), and the server holds the resident signer while it asks and sends the ask
+  under the resident's command authority (TEAL-872), so a mode switch waits until it settles.
+- **Per engine, not per wallet.** Two engines on one wallet (two tabs, LOCAL plus the box) may
+  each send once; HL's atomic "Referrer already set" makes the extra one a silent no-op.
+
+HL's three proven refusals are `REFUSALS`, all Rejected: a wallet HL does not know yet is not
+an auth failure and is retried by the next account start (one signed write per start until it
+deposits, accepted). On mainnet 2026-12-22 HL evaluated an agent-signed setReferrer against the
+master (refused: already set); the success path is covered offline only.

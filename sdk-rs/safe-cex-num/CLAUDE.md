@@ -355,6 +355,9 @@ wire assertions, and pin independent feeder/compared counts. The scripts use
 `SAFE_CEX_TYPESCRIPT_PATH` with the existing source loader. Deliberate compiled
 regressions are restored by `scripts/order-policy-controls.py`; failures must
 include the named native assertion, never only a compiler diagnostic.
+CI runs these, get_key, get_key_unknown and both lodash targets in rust.yml's
+`candle-cache` lane; `harness/affected-ci-workflow.test.mjs` pins that list (TEAL-744).
+A new ExchangeName row moves the order_policy_market counts, so bump them with it.
 
 get_balance_slice returns a borrowed BalanceSlice containing the source account or exact currency row. An available/locked row remains that shape; get_total_balance_from_balance sees its absent total and applies the source zero default. Do not fall back to the account total merely because a present currency row has a different runtime shape.
 
@@ -403,3 +406,8 @@ The pure policy lives in the dependency-free `safe-cex-position-math` crate,
 re-exported through `sizing` and the native-size API. Engines and algos share
 that implementation without depending on this compatibility crate or bypassing
 the AccountPort boundary to access engine internals.
+
+`sizing`'s currency and risk conversions take any `SizingMarket`, not only
+`safe_cex_types::Market`: the enforced-risk algo crate sizes through its own
+narrow `Market` projection, so it implements the trait rather than keeping a
+second copy of the conversions or building a full `Market` per call.

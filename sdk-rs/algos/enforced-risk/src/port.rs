@@ -6,9 +6,9 @@ use std::rc::Rc;
 
 use safe_cex_algos::AlgoStore;
 use safe_cex_engine::model as engine;
+use safe_cex_num::sizing::get_margin_currency;
 use serde_json::Value;
 
-use crate::currency::get_margin_currency;
 use crate::types::{
     Market, Order, OrderExtra, OrderHook, OrderSide, OrderStatus, OrderStopScope, OrderType,
     Position, PositionExtra, PositionMode, PositionSide, Precision,
@@ -196,7 +196,7 @@ pub fn balance_slice(
     if margin_currency.is_empty() {
         return Some(balance.clone());
     }
-    if let Some(slice) = currency_balance(extras, &margin_currency) {
+    if let Some(slice) = currency_balance(extras, margin_currency) {
         return Some(slice.clone());
     }
     if market.is_inverse == Some(true) && truthy(info_field(extras, "coinMargined")) {
@@ -224,7 +224,7 @@ pub fn balance_in_quote(
         return false;
     }
     let margin_currency = get_margin_currency(Some(market), &market.quote);
-    margin_currency != market.quote && currency_balance(extras, &margin_currency).is_none()
+    margin_currency != market.quote && currency_balance(extras, margin_currency).is_none()
 }
 
 /// TS: cliNativeLotStep (`nativeAmountRules`' step). Undefined where the venue's units are unknown

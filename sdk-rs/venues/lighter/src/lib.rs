@@ -54,7 +54,7 @@ pub struct Options {
     pub integrator_account_index: Option<u64>,
     /// Builder-fee exempt: orders carry no integrator, with no tier check or approval read.
     /// Set only by the registry from `EngineOptions::builder_fee_exempt`.
-    pub builder_fee_exempt: bool,
+    pub skip_builder_fee: bool,
     pub stop_slippage_pct: f64,
     /// The host sends this account's sockets through Tealstreet's WS route, where
     /// read-only promotion does not apply: legacy promoted the direct route only.
@@ -75,7 +75,7 @@ impl Default for Options {
             application_id: None,
             api_key_index: None,
             integrator_account_index: None,
-            builder_fee_exempt: false,
+            skip_builder_fee: false,
             stop_slippage_pct: 1.0,
             ws_routed: false,
         }
@@ -271,8 +271,8 @@ fn supported(interval: Interval) -> bool {
 }
 impl Lighter {
     /// Whether the registry built this account builder-fee exempt (`builderFeeExempt`).
-    pub fn builder_fee_exempt(&self) -> bool {
-        self.options.builder_fee_exempt
+    pub fn skip_builder_fee(&self) -> bool {
+        self.options.skip_builder_fee
     }
     /// What the venue applies to `market` until the account sets a leverage.
     pub(crate) fn default_leverage(&self, market: &Market) -> f64 {
@@ -1041,6 +1041,11 @@ impl Lighter {
     }
 }
 impl Venue for Lighter {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some("Lighter")
     }
@@ -1057,7 +1062,13 @@ impl Venue for Lighter {
                 ..minimum
             }
         } else {
-            minimum
+            safe_cex_engine::order_minimum::OrderMinimum {
+                value: self
+                    .metadata
+                    .get(&market.symbol)
+                    .map_or(0.0, |meta| meta.min_quote),
+                ..minimum
+            }
         }
     }
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {

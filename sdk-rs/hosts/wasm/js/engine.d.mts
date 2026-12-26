@@ -13,6 +13,7 @@ export class WasmEngine implements WasmEngineLike {
   setSigningEntropy(source: EntropyProvider): void;
   /** JSON-encoded health counters. */
   health(): string;
+  backgroundReadAdmission(token: number, expiresAt: number, now: number): string;
   start(now: number): string;
   command(json: string, now: number): string;
   takeFrame(now: number, marketOnly: boolean): Uint8Array | undefined;

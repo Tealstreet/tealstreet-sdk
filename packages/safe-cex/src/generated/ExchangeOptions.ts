@@ -84,6 +84,7 @@ export type ExchangeOptions = {
             readonly verify?: boolean;
         };
         okxBrokerId?: string;
+        blofinBrokerId?: string;
     };
     /**
      * Typed extension consumed by the Polymarket source constructor.

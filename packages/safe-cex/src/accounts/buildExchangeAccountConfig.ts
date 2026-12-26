@@ -100,7 +100,7 @@ export function getSupportedExchangeAccountCredentialSchemas(): ExchangeAccountC
     .filter((schema): schema is ExchangeAccountCredentialSchema => {
       if (!schema) return false;
       const metadata = getExchangeMetadata(schema.exchange);
-      return metadata.enabled && !metadata.hiddenFromNewAccountPicker;
+      return (metadata.enabledInCli ?? metadata.enabled) && !metadata.hiddenFromNewAccountPicker;
     });
 }
 

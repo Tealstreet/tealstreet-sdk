@@ -308,6 +308,13 @@ impl Out {
         };
         let mut text = crate::envelope::order_frame(kind, name, data.clone());
         let mut size = size_of(&text);
+        if size > crate::order_contract::OUTCOME_MAX
+            && let Some(error) = data["error"].as_object_mut()
+            && error.remove("causeCode").is_some()
+        {
+            text = crate::envelope::order_frame(kind, name, data.clone());
+            size = size_of(&text);
+        }
         // A placement's leg list is display data (AGT-185): shed its roles (AGT-214),
         // then the list, never the outcome.
         if kind == "order.outcome"
@@ -401,6 +408,15 @@ impl Out {
     /// This socket's delivery ledger, shared by every account's output on it.
     pub fn delivery(&self) -> Arc<Delivery> {
         self.delivery.clone()
+    }
+
+    /// This registration's output, not silenced when the socket retires the account.
+    pub(crate) fn after_dispose(&self) -> Self {
+        Self {
+            owner: None,
+            pending_signs: None,
+            ..self.clone()
+        }
     }
 
     pub(crate) fn outbox(&self) -> safe_cex_remote_signer::Outbox {

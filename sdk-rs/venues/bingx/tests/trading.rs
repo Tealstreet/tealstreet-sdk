@@ -4089,6 +4089,29 @@ fn cancel_replies_with_foreign_symbols_or_ids_are_unknown_and_place_nothing() {
 }
 
 #[test]
+fn stop_price_edit_without_a_position_on_its_closing_side_is_a_typed_refusal() {
+    let mut h = guarded_stop(true);
+    let mut short = position();
+    short.side = PositionSide::Short;
+    h.engine.store_mut().set_positions(vec![short]);
+
+    edit_stop(&mut h);
+
+    assert!(h.requests.is_empty());
+    let error = &h.failures[0];
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::InvalidInput));
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert_eq!(
+        error.cause_code,
+        Some(safe_cex_engine::ErrorCause::ProtectiveAmendRefused)
+    );
+    assert_eq!(
+        h.engine.store().order(&order().id).unwrap().status,
+        OrderStatus::Open
+    );
+}
+
+#[test]
 fn unsupported_stop_size_edit_never_cancels_the_original() {
     let mut h = guarded_stop(true);
     h.command(Command::AmendOrder {

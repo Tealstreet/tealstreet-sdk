@@ -82,6 +82,8 @@ export function commandTimeoutEvidenceOf(value: unknown): CommandTimeoutEvidence
 export function commandTimeoutEvidenceFromError(value: unknown): CommandTimeoutEvidence | undefined;
 
 export const DEFAULT_COMMAND_TIMEOUT_MS: 120000;
+/** The wait for a command placing `orders` orders: `baseMs`, plus 2 s for each order past 32. */
+export function commandWaitMs(baseMs: number, orders?: number): number;
 /** Closed caller write names only; never a payload, URL or native endpoint inference. */
 export function writeCommandOf(value: unknown): string | undefined;
 
@@ -122,6 +124,8 @@ export interface HttpPacket {
   signal?: AbortSignal;
   /** Host-only observation; never serialized or used for admission authority. */
   onPreparationStage?(stage: HttpPreparationStage, route?: 'direct' | 'proxy' | 'tunnel'): void;
+  /** Diagnostic-only observation after invoking fetch; never grants admission. */
+  onHttpHandoff?(): void;
 }
 export type HttpPreparationStage = 'route_resolve' | 'proxy_token' | 'tunnel' | 'transport_prepare' | 'catalogue_wait' | 'budget_wait';
 
@@ -142,7 +146,11 @@ export interface BoundHttp {
   cancel?(): void;
 }
 
+/** Remaining lease lifetime on its monotonic clock, sampled immediately before native issuance. */
+export interface BackgroundReadSlot { remainingMs(): number; release(): Promise<void>; }
 export interface Transport {
+  /** Queue an unissued venue read; this grants no HTTP or mutation authority. */
+  backgroundReadAdmission?(url: string, weight: number, core: boolean, signal: AbortSignal): Promise<BackgroundReadSlot>;
   /** Default account HTTP adapter, resolved by the routing host. */
   httpMode?: 'direct' | 'how';
   /** Host-derived protocol options; apply after caller options when constructing the engine. */
@@ -482,6 +490,7 @@ export interface EngineHostOptions {
    * Deterministic signing requires this explicit override, intended for fixtures. */
   signingEntropy?: EntropyProvider;
   /** Whole-command waiting deadline, including pagination; default 120000 ms.
+   * A placement of more than 32 orders waits longer (`commandWaitMs`).
    * Positive safe integer <= 2147483647. Long history queries may need a larger value.
    * Expiry does not cancel venue work or retry it. */
   commandTimeoutMs?: number;
@@ -555,6 +564,7 @@ export interface EngineHealth {
 export interface EngineHelperCapabilities {
   resolveLeverageContext?: boolean;
   fetchAlgoOrders?: boolean;
+  tickerInterest?: boolean;
 }
 
 /** The subset of the wasm-bindgen engine the host drives. */
@@ -596,6 +606,7 @@ export interface WasmEngineLike {
   /** JSON of the venue's capability record. */
   capabilities(): string;
   syncHostTime?(now: number, utc: number): boolean;
+  backgroundReadAdmission?(token: number, expiresAt: number, now: number): string;
   start(now: number): string;
   command(json: string, now: number): string;
   /** `algos` builds: `now` is the engine clock, `wall` epoch ms. */
@@ -617,6 +628,8 @@ export interface WasmEngineLike {
   exportRestartState?(scope: string): Uint8Array | undefined;
   /** Restore an earlier engine's export for the same scope; false applies nothing. */
   restoreRestartState?(scope: string, record: Uint8Array): boolean;
+  /** `[step, minimum, contracts]` for each slice now, in order units; absent on older builds. */
+  sliceMinimum?(symbol: string, marketOrder: boolean, reduceOnly: boolean, slices: number): Float64Array | undefined;
   takeFrame(now: number, marketOnly: boolean): Uint8Array | undefined;
   snapshotFrame(now: number): Uint8Array;
   /** Full private sections and unflushed catalog; absence is unsupported. */
@@ -701,6 +714,12 @@ export class EngineHost {
   exportRestartState(scope: string): Uint8Array | undefined;
   /** Restore an earlier engine's export for the same scope; false applies nothing. */
   restoreRestartState(scope: string, record: ArrayBuffer | Uint8Array): boolean;
+  /** The step and smallest order the venue takes now, as a TWAP start is gated on them, and
+   * whether they count contracts (`Market.contractSize` coin each) rather than coin. */
+  sliceMinimum(
+    symbol: string,
+    order?: { market?: boolean; reduceOnly?: boolean; slices?: number },
+  ): { step: number; minimum: number; contracts: boolean } | undefined;
   snapshot(): ArrayBuffer;
   accountSnapshot(): ArrayBuffer;
   socketHealth(): Record<EngineSocketChannel, EngineSocketStats>;

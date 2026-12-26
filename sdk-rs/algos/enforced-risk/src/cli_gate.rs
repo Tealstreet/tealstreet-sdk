@@ -139,7 +139,7 @@ pub fn fill_event_units(exchange_name: &str) -> Option<FillEventUnits> {
     match exchange_name {
         "bybit" | "bybitdemo" | "bybitinverse" | "bybitspot" | "hyrotrader" | "paper"
         | "bitrue" | "binance" | "binancepm" | "binancespot" | "hyperliquid"
-        | "hyperliquidspot" | "grvt" | "asterdex" | "weex" | "backpack" => {
+        | "hyperliquidspot" | "grvt" | "asterdex" | "weex" | "backpack" | "paradex" => {
             Some(FillEventUnits::Native)
         }
         "okx" | "okxeu" | "okxdemo" | "okxeudemo" | "kucoin" | "blofin" | "mexc" => {
@@ -477,6 +477,7 @@ pub fn build_cli_enforced_risk_book(
         reservation_of: None,
         frozen_max_loss: None,
         auto_stop_max_adverse_move_bps: None,
+        auto_stop_loss: false,
     }
 }
 
@@ -484,26 +485,42 @@ pub fn build_cli_enforced_risk_book(
 /// first, as web does. `at` stamps those reservations (`Date.now()`).
 fn read_book(exchange: &CliExchange, trade: &TradeRead, governed: &Governed, at: f64) -> Book {
     let symbol = trade.market.symbol.as_str();
-    let base = build_cli_enforced_risk_book(
+    read_store_book(
         trade,
         governed.account,
         AccountPolicy::Enforced(governed.policy.clone()),
         Some(governed.planned_stops),
-        PerSide::default(),
         running_cli_algo_entries(exchange, symbol, trade.reference_price),
+        at,
+    )
+}
+
+/// The book of a host that knows only the account's store and its running algos: the CLI gate's,
+/// and the resident's Auto SL maintainer's (TEAL-835). Every resting opening order is reserved on
+/// a fresh ledger stamped `at`.
+pub fn read_store_book(
+    trade: &TradeRead,
+    account: &str,
+    policy: AccountPolicy,
+    planned_stops: Option<&PlannedStops>,
+    extra_entries: Vec<Rc<WorkingEntry>>,
+    at: f64,
+) -> Book {
+    let symbol = trade.market.symbol.as_str();
+    let base = build_cli_enforced_risk_book(
+        trade,
+        account,
+        policy,
+        planned_stops,
+        PerSide::default(),
+        extra_entries,
     );
     let options = RestingOptions {
         at,
         hedged: is_hedged(&base),
     };
-    let ledger = reserve_resting_entries(
-        &no_reservations(),
-        &base,
-        governed.account,
-        symbol,
-        &options,
-    );
-    with_reservations(&base, &ledger, governed.account, symbol)
+    let ledger = reserve_resting_entries(&no_reservations(), &base, account, symbol, &options);
+    with_reservations(&base, &ledger, account, symbol)
 }
 
 /// TS: Sizing. What a capped outcome reports.
@@ -744,6 +761,7 @@ mod tests {
     #[test]
     fn only_verified_fill_events_count() {
         assert_eq!(fill_event_units("binance"), Some(FillEventUnits::Native));
+        assert_eq!(fill_event_units("paradex"), Some(FillEventUnits::Native));
         assert_eq!(fill_event_units("okx"), Some(FillEventUnits::Base));
         assert_eq!(fill_event_units("phemex"), None);
     }

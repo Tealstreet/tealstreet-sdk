@@ -35,6 +35,21 @@ describe('command outcome serialization', () => {
     expect(exchangeErrorTags(restored)).toMatchObject({ cause_code: 'UNSUPPORTED_VENUE_ROUTE' });
   });
 
+  // TEALSTREET-NEXT-ERT: Bybit's code-less private auth refusals reach Sentry as a closed reading.
+  it('tags how the engine read a code-less auth refusal, and only its closed readings', () => {
+    const lapsed = { code: 'stream.unavailable', fields: { authRefusal: 'lapsed' } };
+    expect(engineEventClassified(lapsed)).toEqual({ authRefusal: 'lapsed' });
+    expect(exchangeErrorTags(engineEventClassified(lapsed))).toEqual({ auth_refusal: 'lapsed' });
+    const invalid = { code: 'auth.rejected', fields: { authRefusal: 'keyInvalid', kind: 'authInvalid' } };
+    expect(exchangeErrorTags(engineEventClassified(invalid))).toMatchObject({
+      auth_refusal: 'keyInvalid',
+      error_kind: 'authInvalid',
+    });
+    expect(exchangeErrorTags(classifiedError({ authRefusal: 'unrecognised' }))).toEqual({ auth_refusal: 'unrecognised' });
+    expect(classifiedError({ authRefusal: 'Params Error' })).toBeUndefined();
+    expect(exchangeErrorTags({ authRefusal: 'API key is invalid.' })).toEqual({});
+  });
+
   it('preserves reporting state through the shared worker and CLI allowlist', () => {
     const original = new Error('reported');
     markErrorReported(original);
@@ -303,6 +318,8 @@ it('keeps closed history row evidence through worker serialization without extra
 describe('closed history diagnostic tags', () => {
   it.each([
     'ORDER_GONE',
+    'STALE_NONCE',
+    'ORDER_FENCED',
     'PROTECTIVE_AMEND_REFUSED',
     'REDUCE_ONLY_NO_POSITION',
     'POST_ONLY_WOULD_TAKE',

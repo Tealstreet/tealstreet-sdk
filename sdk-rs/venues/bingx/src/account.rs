@@ -2293,10 +2293,15 @@ fn observation(order: Order, native: &NativeOrder<'_>, rest: bool) -> OrderMeta 
 pub(crate) fn proves_unprotected(item: &str, id: &str, cx: &Cx<'_, crate::Pending>) -> bool {
     open_order::protection_evidence(item)
         .is_some_and(|evidence| !evidence.linked && evidence.id == id)
-        && open_order::parse(item, cx).is_ok_and(|parsed| {
-            parsed.order.id == id
-                && parsed.fields.is_empty()
-                && parsed.metadata.is_some_and(|meta| meta.3 == Some(false))
+        && open_order::parse(item, cx)
+            .is_ok_and(|parsed| parsed.order.id == id && parsed.fields.is_empty())
+        // Not `observation`'s attachment: replaying a stop's native flags needs it
+        // still open, but the source a re-read returns is CANCELLED (F94).
+        && serde_json::from_str::<NativeOrder<'_>>(item).is_ok_and(|native| {
+            native.id() == Some(id)
+                && native.complete_metadata()
+                && !native_protection(&native)
+                && map_order(&native, cx).is_some()
         })
 }
 

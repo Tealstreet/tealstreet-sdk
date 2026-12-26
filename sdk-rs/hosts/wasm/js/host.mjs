@@ -139,6 +139,12 @@ const socketStats = () => ({
 const CHUNK_BYTES = 16 * 1024;
 const MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
+const COMMAND_WAIT_ORDERS = 32;
+const COMMAND_WAIT_PER_ORDER_MS = 2_000;
+const MAX_COMMAND_WAIT_MS = 2_147_483_647;
+/** `baseMs`, plus time for each order past the 32 it covers: many venues send them one at a time. */
+export const commandWaitMs = (baseMs, orders = 0) =>
+  Math.min(MAX_COMMAND_WAIT_MS, baseMs + Math.max(0, orders - COMMAND_WAIT_ORDERS) * COMMAND_WAIT_PER_ORDER_MS);
 const commandTimeout = (value) => {
   if (!Number.isSafeInteger(value) || value <= 0 || value > 2_147_483_647) {
     throw new RangeError('Command timeout must be a positive safe integer <= 2147483647');
@@ -566,6 +572,9 @@ export class EngineHost {
     this.receiptSession = undefined;
     this.disposed = false;
     this.started = false;
+    this.backgroundAdmission = new AbortController();
+    this.backgroundSlots = new Map();
+    this.backgroundRequests = new Map();
     this.deadError = undefined;
     this.wsEncoder = undefined;
     this.wsScratch = undefined;
@@ -581,6 +590,8 @@ export class EngineHost {
     this.assertHttpHandoffIdle();
     if (this.disposed || this.started) return;
     this.started = true;
+    if (typeof this.transport.backgroundReadAdmission === 'function' && typeof this.engine.backgroundReadAdmission === 'function')
+      this.run(this.invoke(this.engine.backgroundReadAdmission, 0, 0, this.transport.now()));
     this.run(this.invoke(this.engine.start, this.transport.now()));
   }
 
@@ -697,7 +708,9 @@ export class EngineHost {
         throw new ExchangeError('scheduleCancel time must be a nonnegative safe integer UTC timestamp in milliseconds',
           { kind: 'invalidInput', outcome: 'notSent' });
       }
-      timeoutMs = commandTimeout(options?.timeoutMs === undefined ? this.commandTimeoutMs : options.timeoutMs);
+      timeoutMs = options?.timeoutMs === undefined
+        ? commandWaitMs(this.commandTimeoutMs, command.op === 'placeOrders' ? command.orders?.length : 0)
+        : commandTimeout(options.timeoutMs);
       onEvent = options?.onEvent;
       if (onEvent !== undefined && typeof onEvent !== 'function') throw new TypeError('Command event observer must be a function');
       onStage = options?.onStage;
@@ -896,6 +909,14 @@ export class EngineHost {
     this.assertHttpHandoffIdle();
     if (this.disposed || typeof this.engine.exportRestartState !== 'function') return undefined;
     return this.invoke(this.engine.exportRestartState, scope) ?? undefined;
+  }
+
+  /** `{ step, minimum, contracts }` for each of `slices` orders of `symbol` now, in order units, as a
+   * TWAP start is gated on it; `contracts` when those units are contracts rather than coin; `undefined` for an unknown market, a disposed engine or an older build. */
+  sliceMinimum(symbol, { market = true, reduceOnly = false, slices = 1 } = {}) {
+    if (this.disposed || typeof this.engine.sliceMinimum !== 'function') return undefined;
+    const rules = this.invoke(this.engine.sliceMinimum, symbol, market, reduceOnly, slices);
+    return rules ? { step: rules[0], minimum: rules[1], contracts: rules[2] === 1 } : undefined;
   }
 
   /** Restore what an earlier engine for the same `scope` exported. `false`, applying
@@ -1165,6 +1186,12 @@ export class EngineHost {
 
   cleanup() {
     this.assertHttpHandoffIdle();
+    this.backgroundAdmission.abort();
+    for (const request of this.backgroundRequests.values()) request.abort();
+    this.backgroundRequests.clear();
+    for (const slot of this.backgroundSlots.values()) void slot.release().catch(() => undefined);
+    this.backgroundSlots.clear();
+
     const attempt = (fn) => {
       try { fn(); } catch { /* A broken transport must not strand the remaining resources. */ }
     };
@@ -1842,6 +1869,42 @@ export class EngineHost {
         try { this.handlers.onStartupFailed?.(action.detail); }
         catch (cause) { throw new HostObserverCallbackError(cause, 'onStartupFailed'); }
         break;
+      case 'backgroundRead': {
+        const { token, weight, url, core } = action;
+        if (url === null) {
+          this.backgroundRequests.get(token)?.abort();
+          this.backgroundRequests.delete(token);
+          const slot = this.backgroundSlots.get(token);
+          this.backgroundSlots.delete(token);
+          if (slot) void slot.release().catch(() => undefined);
+          break;
+        }
+        const controller = new AbortController();
+        this.backgroundRequests.set(token, controller);
+        const signal = AbortSignal.any([controller.signal, this.backgroundAdmission.signal]);
+        const retire = () => {
+          if (this.backgroundRequests.get(token) === controller) this.backgroundRequests.delete(token);
+          controller.abort();
+        };
+        void Promise.resolve().then(() => this.transport.backgroundReadAdmission(url, weight, core, signal)).then(slot => {
+          if (this.disposed || controller.signal.aborted) { void slot.release().catch(() => undefined); retire(); return; }
+          this.backgroundSlots.set(token, slot);
+          this.run(this.invoke(this.engine.backgroundReadAdmission, token,
+            this.transport.now() + slot.remainingMs(), this.transport.now()));
+          retire();
+        }, () => {
+          if (this.disposed || controller.signal.aborted) { retire(); return; }
+          this.transport.setTimeout(() => {
+            if (!this.disposed && !controller.signal.aborted)
+              this.run(this.invoke(this.engine.backgroundReadAdmission, token, this.transport.now(), this.transport.now()));
+            retire();
+          }, 1000);
+        }).catch(error => {
+          retire();
+          try { this.failEngine(error); } catch { /* Retirement already owns cleanup. */ }
+        });
+        break;
+      }
       case 'event': {
         const { level, code, message, fields = {} } = action;
         // Registering the per-call handler before dispatch also covers synchronous events.

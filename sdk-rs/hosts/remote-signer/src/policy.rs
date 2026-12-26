@@ -35,7 +35,6 @@ pub enum ExtraData {
 pub struct Wire {
     pub exchange_name: String,
     pub extra_data: Option<ExtraData>,
-    pub request_id: Option<String>,
     /// `(method, path)` of a seconds login stamp's signed suffix.
     pub seconds_suffix: Option<(String, String)>,
 }
@@ -85,7 +84,6 @@ pub fn policy(venue: &str) -> Option<Policy> {
                 Some("secondsTimestamp") => Some(ExtraData::SecondsTimestamp),
                 Some(_) => return None,
             },
-            request_id: text(wire, "requestId"),
             seconds_suffix: match wire.get("secondsSuffix") {
                 None => None,
                 Some(suffix) => Some((text(suffix, "method")?, text(suffix, "path")?)),

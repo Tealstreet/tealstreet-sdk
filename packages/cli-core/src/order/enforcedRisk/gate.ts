@@ -1,5 +1,5 @@
 import type { ExchangeLike } from '../../types';
-import type { Market, OrderFillEvent, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
+import type { ExchangeName, Market, OrderFillEvent, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 import type {
   EnforcedRiskBook,
   EnforcedRiskCandidate,
@@ -12,7 +12,8 @@ import type { EnforcedRiskAccountPolicy } from '@tealstreet/script-api-core/src/
 import type { OpeningOrderSizing } from '@tealstreet/script-api-core/src/api/CoreApi.types';
 import type { HostOpeningAdmission } from '@tealstreet/script-api-core/src/adapter/HostBindings';
 
-import { OrderSide, OrderType, PositionMode } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderStopTriggerType, OrderType, PositionMode } from '@tealstreet/safe-cex/src/types';
+import { getExchangeMetadata, resolveEnforcedRiskStopTrigger } from '@tealstreet/safe-cex/src/exchangeMetadata';
 import { fillEventUnits } from '@tealstreet/safe-cex/src/exchanges/fillEventUnits';
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
 import { enforceOpeningRisk } from '@tealstreet/script-api-core/src/order/enforcedRisk';
@@ -315,6 +316,8 @@ interface Admitted {
   readonly sizing?: OpeningOrderSizing;
 }
 
+const BITGET_VENUES: readonly string[] = ['bitget', 'bitgetusdc', 'bitgetinverse'];
+
 /**
  * One governed opening, decided and reserved. Undefined when the mode does not govern the order (R3: a reduce-only
  * order or close always passes and reserves nothing). Throws `EnforcedRiskRefusalError` when nothing may be sent.
@@ -343,11 +346,39 @@ const admitGated = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpt
   const sizing = sizingOf(decisionBook, candidate, outcome, outcome.sends);
   assertAboveMinimum(sizing, market, exchange.name);
 
+  // Native Bitget refuses an Index trigger on every product and account mode. Refuse an Index stop here, before
+  // Mark replaces it; an Index take-profit is passed through for the native refusal.
+  if (
+    BITGET_VENUES.includes(exchange.name) &&
+    stopLoss !== undefined &&
+    order.slTriggerType === OrderStopTriggerType.IndexPrice
+  ) {
+    refuse('Bitget TP/SL cannot trigger from Index price. Choose Last or Mark price.');
+  }
+
+  // Only an opening carries the enforced-risk stop; a reducing part keeps the caller's sources. KuCoin
+  // encodes one source for both attached legs, so a bracket with a TP keeps the caller's pair as sent.
+  const opening = !part.reduceOnly;
+  const kucoinBracket = exchange.name === 'kucoin' && order.takeProfit !== undefined;
+  const slTriggerType =
+    stopLoss === undefined
+      ? undefined
+      : opening && !kucoinBracket
+        ? (resolveEnforcedRiskStopTrigger(
+            getExchangeMetadata(exchange.name as ExchangeName, { bitgetAccountMode: exchange.bitgetAccountMode }),
+            order.slTriggerType,
+          ) ?? order.slTriggerType)
+        : order.slTriggerType;
+
+  // KuCoin sends the TP's source when one is set, so a stop without a TP drops a stray TP source.
+  const strayKucoinTpSource =
+    opening && exchange.name === 'kucoin' && stopLoss !== undefined && order.takeProfit === undefined;
+  const { tpTriggerType: _strayTpSource, ...unbracketed } = order;
   const sent: PlaceOrderOpts = {
-    ...order,
+    ...(strayKucoinTpSource ? unbracketed : order),
     amount: part.nativeSize,
     ...(part.reduceOnly ? { reduceOnly: true } : {}),
-    ...(stopLoss !== undefined ? { stopLoss } : {}),
+    ...(stopLoss !== undefined ? { stopLoss, slTriggerType } : {}),
   };
   const sendIds: string[] = [];
   if (part.reserve) {

@@ -25,6 +25,8 @@ pub(crate) mod decide;
 pub(crate) mod entry_stop;
 pub(crate) mod exact;
 pub(crate) mod exposure;
+pub(crate) mod opening_amend;
+pub(crate) mod stop_edit;
 pub(crate) mod walk_trade;
 
 /// Taker rate when the venue publishes none: the highest default-tier taker among graded perp venues.
@@ -229,9 +231,6 @@ impl From<ModelUnknown> for StopEditRefusal {
 /// place), since `newlyBeyond` iterates it: a `Vec` of `(view, causes)`, one row per view.
 #[derive(Clone, Debug)]
 pub(crate) struct TradeModel {
-    // `side`, `override_stop_protects_nothing` and `entry_fills` are read only by the stop-edit and
-    // opening-amend decisions, ported in a later TEAL-657 row
-    #[allow(dead_code)]
     pub(crate) side: PositionSide,
     pub(crate) stop_state: StopState,
     /// Infinity when the trade's loss is unbounded (no stop, or part of it unstopped).
@@ -248,13 +247,11 @@ pub(crate) struct TradeModel {
     pub(crate) beyond_by_view: Option<Vec<(String, Vec<Rc<BeyondCause>>)>>,
     pub(crate) mixed_brackets: bool,
     pub(crate) override_stop_priced: bool,
-    #[allow(dead_code)]
     pub(crate) override_stop_protects_nothing: bool,
     pub(crate) worlds_unpriced: bool,
     pub(crate) flat_dropped_stops: bool,
     pub(crate) riding_bracket: Option<f64>,
     pub(crate) venue_floor: f64,
-    #[allow(dead_code)]
     pub(crate) entry_fills: Option<Vec<(f64, f64)>>,
 }
 

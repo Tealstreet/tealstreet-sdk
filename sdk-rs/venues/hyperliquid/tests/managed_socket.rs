@@ -464,8 +464,8 @@ fn private_reconnect_hands_subscriptions_off_before_account_refresh() {
         .collect();
     assert_eq!(
         private.len(),
-        7,
-        "seven fixed private; activeAssetData only for a selection or open order"
+        8,
+        "eight fixed private topics, including all-dex openOrders"
     );
     assert!(
         private.iter().all(|index| *index < refresh),
@@ -569,8 +569,11 @@ fn mode_after_open_hands_private_topics_off_before_spot_read() {
             _ => None,
         })
         .collect();
-    // Eight fixed private; activeAssetData only for a selection or open order.
-    assert_eq!(private.len(), 8);
+    assert_eq!(
+        private.len(),
+        9,
+        "nine fixed private topics, including all-dex openOrders and spotState"
+    );
     let wake = actions
         .iter()
         .find_map(|a| match a {

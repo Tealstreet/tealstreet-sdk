@@ -20,6 +20,11 @@ pub const REDUCE_ONLY_REFUSED: &str = "the reduce-only order would not reduce a 
 /// it, because it would have taken liquidity. Consumers test `message.ends_with` it (TEAL-209).
 pub const POST_ONLY_REFUSED: &str = "the post-only order would have taken liquidity";
 
+/// What an order with no confirmed outcome tells the user, bracket-cancel notes included. NX
+/// keeps this exact text on screen (`UNKNOWN_ORDER_OUTCOME_MESSAGE`), as it does "may still be open".
+pub const UNCONFIRMED_ORDER: &str =
+    "We couldn’t confirm this order. Check Open Orders and Positions before trying again.";
+
 /// `message` with its closing full stop dropped and [`POST_ONLY_REFUSED`] appended, for a site
 /// whose kind and outcome are not a plain refusal (a venue that cancelled the resting order).
 pub fn post_only_refused_text(message: &str) -> String {
@@ -118,7 +123,24 @@ pub enum ErrorCause {
     /// The venue says the target order was already filled or cancelled, and this
     /// write changed nothing: an expected refusal, never set on an Unknown outcome.
     OrderGone,
+    /// The venue refused the signed transaction's sequence number (nonce) even after a
+    /// fresh resync, so it was not accepted: an expected refusal, never on an Unknown.
+    /// A tag on an ordinary refusal, not `classify::Verdict::NonceRefused` (NotSent, no resend).
+    StaleNonce,
+    /// Refused before entry: an earlier order on the symbol waits for a fresh orders read,
+    /// after which the same order may be sent. Nothing went out.
+    OrderFenced,
+    /// The Phemex trading table is full. The refused write was never dispatched.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
+    PhemexTradingCapacity,
     ProtectiveAmendRefused,
+    #[serde(rename = "WRITE_HTTP_4XX")]
+    WriteHttp4xx,
+    #[serde(rename = "WRITE_HTTP_5XX")]
+    WriteHttp5xx,
+    WriteTimeout,
+    WriteDecodeUnproven,
+    WriteInterrupted,
     HistoryRateLimited,
     HistoryAuthInvalid,
     HistoryAuthPermission,
@@ -134,6 +156,22 @@ pub enum ErrorCause {
 }
 
 impl ErrorCause {
+    pub fn unproven_write_http(status: u16) -> Option<Self> {
+        match status {
+            400..=499 => Some(Self::WriteHttp4xx),
+            500..=599 => Some(Self::WriteHttp5xx),
+            _ => None,
+        }
+    }
+
+    pub fn interrupted_write(kind: ErrorKind) -> Self {
+        match kind {
+            ErrorKind::Timeout => Self::WriteTimeout,
+            ErrorKind::Internal => Self::WriteDecodeUnproven,
+            _ => Self::WriteInterrupted,
+        }
+    }
+
     pub fn order_refusal_str(self) -> Option<&'static str> {
         match self {
             Self::ReduceOnlyNoPosition => Some("REDUCE_ONLY_NO_POSITION"),
@@ -143,7 +181,7 @@ impl ErrorCause {
     }
 
     pub(crate) fn expected_refusal(self) -> bool {
-        self == Self::OrderGone || self.order_refusal_str().is_some()
+        matches!(self, Self::OrderGone | Self::StaleNonce) || self.order_refusal_str().is_some()
     }
 }
 

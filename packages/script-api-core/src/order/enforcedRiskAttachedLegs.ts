@@ -10,9 +10,9 @@ import { isWorkingOpeningOrder } from './enforcedRisk';
  * as an opening and folds it into its entry's bracket. Lifted from web's `enforcedRiskAttachedLegs.ts` so the CLI
  * host (TEAL-471) reads books the same way; web still carries its own copy until it imports this one.
  *
- * `parentId` alone does not make a leg: Coinbase sets it to the client id on every order and WOO to the row's own id
- * on algo roots. A leg is a stop or take profit, neither reduce-only nor close, the same size as its entry, whose
- * entry is in the same book on the same symbol and the other side. Anything else keeps counting as the core reads it.
+ * `parentId` alone does not make a leg: Coinbase sets it to the client id on every order, Orderly to the group's
+ * id on every algo order, and WOO set a lone stop's own id until TEAL-936. A leg is a stop or take profit, neither reduce-only nor close, the same size as its
+ * entry, whose entry is in the same book on the same symbol and the other side. Anything else keeps counting as the core reads it.
  */
 const LEG_TYPES = new Set<string>([OrderType.StopLoss, OrderType.TakeProfit]);
 // the core's WORKING_STOP: a leg being cancelled protects nothing, so it gives its entry no level

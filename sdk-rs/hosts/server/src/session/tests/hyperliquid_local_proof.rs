@@ -189,7 +189,7 @@ async fn reconnect_after_retirement(disposed_before_close: bool) {
             let completed = verified.recv().await.unwrap();
             first.verification_completed(completed).await.unwrap();
             let original = first.joined["acct"].account.clone();
-            let resume_id = first.resume_id.clone();
+            let (resume_id, proof) = (first.resume_id.clone(), first.resume_proof.clone());
             assert!(registry.holds(&original, first.socket));
 
             tokio::time::pause();
@@ -230,6 +230,7 @@ async fn reconnect_after_retirement(disposed_before_close: bool) {
             let (mut reconnect, mut sent) = user_session(registry.clone(), "alice");
             reconnect.identity.resume_from = Some(resume_id);
             reconnect.open().await;
+            reconnect.present_resume_proof(&proof).await;
             let session: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
             assert_eq!(session["t"], "session");
             assert_eq!(session["d"]["resumed"], false);
@@ -268,6 +269,44 @@ async fn cosigned_hyperliquid_reconnect_after_resume_expiry_builds_a_fresh_accou
 #[tokio::test]
 async fn cosigned_hyperliquid_reconnect_after_disposal_races_close_builds_a_fresh_account() {
     reconnect_after_retirement(true).await;
+}
+
+/// TEAL-965: a fresh resident asks the device for its address while it is still being
+/// built; that request must reach the joining socket, not be dropped with the label's
+/// retired output generation and time out 15 s later with no private subscriptions.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cosigned_hyperliquid_fresh_resident_delivers_its_first_sign_request() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mock = MockVenue::for_hyperliquid(address(8), scalar(7));
+            let registry = crate::accounts::testing::e2e_registry("alice", mock);
+            let (mut session, mut sent) = user_session(registry.clone(), "alice");
+            let mut verified = session.take_verified();
+            session.init(init("hyperliquid")).await.unwrap();
+            let request = challenge(&mut sent).await;
+            session.handle(&response(&request, 7)).await.unwrap();
+            let completed = verified.recv().await.unwrap();
+            session.verification_completed(completed).await.unwrap();
+            assert!(session.joined.contains_key("acct"), "fresh resident joins");
+            let ws_auth = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let frame: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
+                    if frame["t"] == "sign-req" && frame["d"]["type"] == "ws-auth" {
+                        break frame;
+                    }
+                }
+            })
+            .await
+            .expect("the resident's first device sign request reaches the socket");
+            assert_eq!(
+                ws_auth["d"]["wsAuth"]["outputFormat"],
+                "hyperliquid-address"
+            );
+            session.identity.resumable = false;
+            session.close();
+        })
+        .await;
 }
 
 #[tokio::test]

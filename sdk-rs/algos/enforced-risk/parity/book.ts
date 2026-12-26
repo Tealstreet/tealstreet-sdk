@@ -65,6 +65,13 @@ export const buildBook = (spec: BookSpec): EnforcedRiskBook => {
   return book;
 };
 
+/** Keep the seeded Auto SL parity cases on the same legacy tick bound as the Rust harness. */
+export const buildLegacyAutoStopBook = (spec: BookSpec): EnforcedRiskBook =>
+  buildBook({
+    ...spec,
+    policy: spec.policy.kind === 'enforced' ? { ...spec.policy, minStopDistancePct: 2 ** -1022 } : spec.policy,
+  });
+
 const pick = (value: object | undefined, keys: readonly string[]) =>
   value === undefined
     ? undefined

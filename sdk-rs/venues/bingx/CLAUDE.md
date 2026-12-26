@@ -1,5 +1,8 @@
 # BingX agent notes
 
+Protective amend admission preserves the guard's `PROTECTIVE_AMEND_REFUSED` cause
+alongside `invalidInput` / `notSent` so callers can warn based on the typed refusal (TEAL-784).
+
 BingX swap LIMIT price moves use `cancelReplace`, which has no mode that keeps the original
 when the new order is refused. Quantity bounds and `tradeMinUSDT` are refused `notSent` first;
 a reply that cancelled without a replacement says so, and other backend refusals say the order

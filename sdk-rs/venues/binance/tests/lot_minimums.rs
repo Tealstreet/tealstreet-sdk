@@ -141,3 +141,19 @@ fn a_rejected_reread_row_does_not_replace_the_lot_size_minimum() {
     );
     limit_of_two_is_sent(&mut h);
 }
+
+#[test]
+fn every_order_kind_carries_the_minimum_order_value() {
+    let row = row("BTCUSDT", "0.1", Some("1"), Some("3")).replace(
+        r#""filters":["#,
+        r#""filters":[{"filterType":"MIN_NOTIONAL","notional":"5"},"#,
+    );
+    let h = ready_with(&[row]);
+    let market = h.engine.store().market("BTCUSDT").unwrap();
+    for kind in [
+        safe_cex_engine::model::OrderType::Market,
+        safe_cex_engine::model::OrderType::Limit,
+    ] {
+        assert_eq!(h.engine.order_minimum(market, kind).value, 5.0, "{kind:?}");
+    }
+}
