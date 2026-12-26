@@ -448,7 +448,7 @@ const HyrotraderMetadata: ExchangeMetadata = {
   supportsTunnel: false,
   privateProxyIps: [],
   privateProxyRegions: {},
-  latencyDomain: 'sim-tealstreet.hyro.site',
+  latencyDomain: 'sim-bybit.hyro.trade',
 };
 
 // Tealstreet's own paper venue (TEAL-553): a Bybit V5 linear subset served by

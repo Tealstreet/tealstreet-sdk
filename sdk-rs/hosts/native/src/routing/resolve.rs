@@ -403,7 +403,7 @@ pub fn rest_base_url(name: &str, testnet: bool) -> Result<&'static str, RoutingE
             "https://api-testnet.bybit.com",
         ),
         // Match the TS challenge default, never a Bybit or production-as-testnet fallback.
-        "hyrotrader" if !testnet => "https://sim-tealstreet.hyro.site",
+        "hyrotrader" if !testnet => "https://sim-bybit.hyro.trade",
         // The paper venue has no testnet; its address is compiled in like the venue's.
         "paper" => "https://paper-tyo.tealstreet.io",
         // Hosted Coinbase engines do not select sandbox endpoints.

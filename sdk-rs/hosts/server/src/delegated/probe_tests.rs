@@ -189,7 +189,7 @@ pub(crate) fn assert_variant_startup(venue: &str, seen: &Seen) {
         return;
     }
     if venue == "hyrotrader" {
-        let origin = "https://sim-tealstreet.hyro.site";
+        let origin = "https://sim-bybit.hyro.trade";
         assert!(
             seen.urls
                 .iter()
@@ -200,22 +200,22 @@ pub(crate) fn assert_variant_startup(venue: &str, seen: &Seen) {
         assert!(
             seen.sockets
                 .iter()
-                .any(|url| url == "wss://sim-tealstreet.hyro.site/v5/public/linear")
+                .any(|url| url == "wss://sim-bybit.hyro.trade/v5/public/linear")
         );
         assert!(
             seen.sockets
                 .iter()
-                .any(|url| url == "wss://sim-tealstreet.hyro.site/v5/private")
+                .any(|url| url == "wss://sim-bybit.hyro.trade/v5/private")
         );
         assert!(
             seen.sockets
                 .iter()
-                .all(|url| url.starts_with("wss://sim-tealstreet.hyro.site/"))
+                .all(|url| url.starts_with("wss://sim-bybit.hyro.trade/"))
         );
     }
     let (origin, private, product) = match venue {
         "hyrotrader" => (
-            "https://sim-tealstreet.hyro.site",
+            "https://sim-bybit.hyro.trade",
             "/v5/account/wallet-balance",
             "category=linear",
         ),

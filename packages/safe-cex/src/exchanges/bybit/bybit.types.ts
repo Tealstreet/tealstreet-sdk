@@ -45,75 +45,28 @@ export const DEMO_WS_URL = {
   },
 };
 
-const normalizeConfiguredOrigin = (origin: string | undefined) => origin?.trim().replace(/\/+$/, '') || '';
-const restOriginToWsUrl = (origin: string, path: string) => {
-  if (!origin) return '';
-  return `${origin.replace(/^http/i, 'ws')}${path}`;
+/**
+ * HyroTrader's only two hosts. Fixed in code, with no build override, so an account
+ * key can never be sent anywhere else. Real (challenge) accounts use production.
+ */
+export const HYROTRADER_PROD_REST_ORIGIN = 'https://sim-bybit.hyro.trade';
+/** The shared demo simulator: only for accounts marked `hyrotraderDemo`; it does not know challenge keys. */
+export const HYROTRADER_SIMULATOR_REST_ORIGIN = 'https://sim-tealstreet.hyro.site';
+
+// HyroTrader has no testnet; both network names resolve to the same host.
+const bothNetworks = (url: string) => ({ livenet: url, testnet: url });
+const hyrotraderWsUrls = (origin: string) => {
+  const socketOrigin = origin.replace(/^https/, 'wss');
+  return {
+    public: { linear: bothNetworks(`${socketOrigin}/v5/public/linear`), inverse: bothNetworks('') },
+    private: bothNetworks(`${socketOrigin}/v5/private`),
+  };
 };
 
-const HYROTRADER_SIMULATOR_REST_ORIGIN = normalizeConfiguredOrigin(
-  process.env.NEXT_PUBLIC_HYROTRADER_SIMULATOR_REST_URL,
-);
-const HYROTRADER_SIMULATOR_PUBLIC_WS_URL = normalizeConfiguredOrigin(
-  process.env.NEXT_PUBLIC_HYROTRADER_SIMULATOR_PUBLIC_WS_URL,
-);
-const HYROTRADER_SIMULATOR_PRIVATE_WS_URL = normalizeConfiguredOrigin(
-  process.env.NEXT_PUBLIC_HYROTRADER_SIMULATOR_PRIVATE_WS_URL,
-);
-export const HYROTRADER_DEFAULT_PROD_REST_ORIGIN = 'https://sim-tealstreet.hyro.site';
-const HYROTRADER_PROD_REST_ORIGIN =
-  normalizeConfiguredOrigin(process.env.NEXT_PUBLIC_HYROTRADER_PROD_REST_URL) ||
-  HYROTRADER_DEFAULT_PROD_REST_ORIGIN;
-const HYROTRADER_PROD_PUBLIC_WS_URL = normalizeConfiguredOrigin(process.env.NEXT_PUBLIC_HYROTRADER_PROD_PUBLIC_WS_URL);
-const HYROTRADER_PROD_PRIVATE_WS_URL = normalizeConfiguredOrigin(
-  process.env.NEXT_PUBLIC_HYROTRADER_PROD_PRIVATE_WS_URL,
-);
-
-export const HYROTRADER_SIMULATOR_URL = {
-  livenet: HYROTRADER_SIMULATOR_REST_ORIGIN,
-  testnet: HYROTRADER_SIMULATOR_REST_ORIGIN,
-};
-
-export const HYROTRADER_SIMULATOR_WS_URL = {
-  public: {
-    linear: {
-      livenet:
-        HYROTRADER_SIMULATOR_PUBLIC_WS_URL || restOriginToWsUrl(HYROTRADER_SIMULATOR_REST_ORIGIN, '/v5/public/linear'),
-      testnet:
-        HYROTRADER_SIMULATOR_PUBLIC_WS_URL || restOriginToWsUrl(HYROTRADER_SIMULATOR_REST_ORIGIN, '/v5/public/linear'),
-    },
-    inverse: {
-      livenet: '',
-      testnet: '',
-    },
-  },
-  private: {
-    livenet: HYROTRADER_SIMULATOR_PRIVATE_WS_URL || restOriginToWsUrl(HYROTRADER_SIMULATOR_REST_ORIGIN, '/v5/private'),
-    testnet: HYROTRADER_SIMULATOR_PRIVATE_WS_URL || restOriginToWsUrl(HYROTRADER_SIMULATOR_REST_ORIGIN, '/v5/private'),
-  },
-};
-
-export const HYROTRADER_PROD_URL = {
-  livenet: HYROTRADER_PROD_REST_ORIGIN,
-  testnet: HYROTRADER_PROD_REST_ORIGIN,
-};
-
-export const HYROTRADER_PROD_WS_URL = {
-  public: {
-    linear: {
-      livenet: HYROTRADER_PROD_PUBLIC_WS_URL || restOriginToWsUrl(HYROTRADER_PROD_REST_ORIGIN, '/v5/public/linear'),
-      testnet: HYROTRADER_PROD_PUBLIC_WS_URL || restOriginToWsUrl(HYROTRADER_PROD_REST_ORIGIN, '/v5/public/linear'),
-    },
-    inverse: {
-      livenet: '',
-      testnet: '',
-    },
-  },
-  private: {
-    livenet: HYROTRADER_PROD_PRIVATE_WS_URL || restOriginToWsUrl(HYROTRADER_PROD_REST_ORIGIN, '/v5/private'),
-    testnet: HYROTRADER_PROD_PRIVATE_WS_URL || restOriginToWsUrl(HYROTRADER_PROD_REST_ORIGIN, '/v5/private'),
-  },
-};
+export const HYROTRADER_PROD_URL = bothNetworks(HYROTRADER_PROD_REST_ORIGIN);
+export const HYROTRADER_PROD_WS_URL = hyrotraderWsUrls(HYROTRADER_PROD_REST_ORIGIN);
+export const HYROTRADER_SIMULATOR_URL = bothNetworks(HYROTRADER_SIMULATOR_REST_ORIGIN);
+export const HYROTRADER_SIMULATOR_WS_URL = hyrotraderWsUrls(HYROTRADER_SIMULATOR_REST_ORIGIN);
 
 export const ENDPOINTS = {
   ACCOUNT_MARGIN: '/v5/account/info',

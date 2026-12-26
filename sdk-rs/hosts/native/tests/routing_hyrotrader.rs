@@ -23,7 +23,7 @@ fn assert_native_sockets(plan: &safe_cex_native::RoutingPlan) {
 fn hyrotrader_origin_matches_the_ts_challenge_default_without_bybit_fallback() {
     let source = include_str!("../../../../packages/safe-cex/src/exchanges/bybit/bybit.types.ts");
     let expected = source
-        .split("export const HYROTRADER_DEFAULT_PROD_REST_ORIGIN = '")
+        .split("export const HYROTRADER_PROD_REST_ORIGIN = '")
         .nth(1)
         .unwrap()
         .split('\'')

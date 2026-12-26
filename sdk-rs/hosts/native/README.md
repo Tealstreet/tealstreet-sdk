@@ -23,7 +23,7 @@ independently of Futures' `https://api-futures.kucoin.com`. Both exact names
 refuse testnet rather than falling through to a production origin.
 
 Native HyroTrader routing resolves the TS production/challenge default
-`https://sim-tealstreet.hyro.site`, independently of Bybit's REST hosts, and
+`https://sim-bybit.hyro.trade`, independently of Bybit's REST hosts, and
 refuses hosted testnet with `NoBaseUrl`. The existing table keeps direct defaults,
 the opt-in regional REST proxy and Singapore HOW for a saved tunnel flag; native
 socket endpoint configuration is unchanged. This origin lookup does not provision

@@ -2138,19 +2138,15 @@ export const axiosClients = (exchange) =>
     ...Object.values(value && typeof value === 'object' ? value : {}),
   ]))].filter((value) => value?.defaults && value?.interceptors);
 
-/** Native Hyro callers supply endpoints; the harness uses the same public config as TS. */
-export const configuredOptions = (name) => {
+/** Native Hyro callers supply endpoints; the harness records from the same production host as TS. */
+export const configuredOptions = async (name) => {
   if (name !== 'hyrotrader') return { ...venueOf(name).options };
-  const env = process.env;
-  const mode = env.NEXT_PUBLIC_HYROTRADER_PROD_REST_URL ? 'PROD' : 'SIMULATOR';
-  const rest = env[`NEXT_PUBLIC_HYROTRADER_${mode}_REST_URL`]?.trim().replace(/\/+$/, '');
-  if (!rest) throw new Error('HyroTrader endpoints are not configured');
-  const ws = rest.replace(/^http/i, 'ws');
+  const { HYROTRADER_PROD_URL, HYROTRADER_PROD_WS_URL } = await import('../../packages/safe-cex/src/exchanges/bybit/bybit.types.ts');
   return {
     endpoints: {
-      rest,
-      publicWs: env[`NEXT_PUBLIC_HYROTRADER_${mode}_PUBLIC_WS_URL`] || `${ws}/v5/public/linear`,
-      privateWs: env[`NEXT_PUBLIC_HYROTRADER_${mode}_PRIVATE_WS_URL`] || `${ws}/v5/private`,
+      rest: HYROTRADER_PROD_URL.livenet,
+      publicWs: HYROTRADER_PROD_WS_URL.public.linear.livenet,
+      privateWs: HYROTRADER_PROD_WS_URL.private.livenet,
     },
   };
 };

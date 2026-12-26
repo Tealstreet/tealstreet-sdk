@@ -8625,9 +8625,9 @@ pub(crate) mod tests {
         assert_eq!(
             options["endpoints"],
             json!({
-                "rest":"https://sim-tealstreet.hyro.site",
-                "publicWs":"wss://sim-tealstreet.hyro.site/v5/public/linear",
-                "privateWs":"wss://sim-tealstreet.hyro.site/v5/private"
+                "rest":"https://sim-bybit.hyro.trade",
+                "publicWs":"wss://sim-bybit.hyro.trade/v5/public/linear",
+                "privateWs":"wss://sim-bybit.hyro.trade/v5/private"
             })
         );
         assert!(!options.to_string().contains("client.invalid"));

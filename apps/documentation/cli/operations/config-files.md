@@ -131,26 +131,10 @@ tealstreet`) or for keeping multiple identity configs on one machine.
 
 ---
 
-## Exchange endpoint overrides
+## Exchange endpoints
 
-Most exchange URLs are built into the CLI through safe-cex. HyroTrader defaults
-to Hyro's hosted simulator at `https://sim-tealstreet.hyro.site`, and the standalone
-CLI reads optional overrides from environment variables at process start:
-
-- `NEXT_PUBLIC_HYROTRADER_PROD_REST_URL` — HyroTrader production REST
-  origin override for ordinary `hyrotrader` challenge accounts.
-- `NEXT_PUBLIC_HYROTRADER_PROD_PUBLIC_WS_URL` — optional public
-  WebSocket URL. Defaults to REST origin + `/v5/public/linear`.
-- `NEXT_PUBLIC_HYROTRADER_PROD_PRIVATE_WS_URL` — optional private
-  WebSocket URL. Defaults to REST origin + `/v5/private`.
-
-Use the REST origin only, for example `https://example.hyrotrader.invalid`,
-not a `/v5/...` endpoint path. These variables must be set in the shell that
-launches `tealstreet`, or persisted in your shell profile if you want them
-available every time.
-`NEXT_PUBLIC_HYROTRADER_SIMULATOR_*` is reserved for the shared Tealstreet
-demo/development simulator account and should not be used as a production
-challenge template.
+Exchange URLs are built into the CLI through safe-cex. HyroTrader challenge accounts
+always connect to `https://sim-bybit.hyro.trade`; there is nothing to configure.
 
 ---
 

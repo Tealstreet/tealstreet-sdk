@@ -37,7 +37,7 @@ if (values['options-env']) {
 }
 if (venue.recordSession === true && !values['options-env'])
   throw new Error('Session-only recording requires explicit credentials through --options-env');
-const options = { ...configuredOptions(values.venue), ...venue.publicOptions, ...venue.recordOptions, ...suppliedOptions, publicDataOnly: true };
+const options = { ...(await configuredOptions(values.venue)), ...venue.publicOptions, ...venue.recordOptions, ...suppliedOptions, publicDataOnly: true };
 if (venue.recordSession === true && (!suppliedOptions.key || !suppliedOptions.secret))
   throw new Error('Session-only recording requires explicit username and password in the options environment variable');
 const policy = createRecordingPolicy(venue, options, Boolean(values['options-env']));
