@@ -38,6 +38,9 @@ struct Tape {
     closing_limit: bool,
     close_unknown: bool,
     full_stop: bool,
+    /// A stop on half the position, which `be` must replace rather than edit.
+    half_stop: bool,
+    private_socket: Arc<Mutex<Option<(SocketId, Events)>>>,
     closed_positions: Arc<std::sync::atomic::AtomicBool>,
     defer_positions: Arc<std::sync::atomic::AtomicBool>,
     held_positions: Arc<Mutex<Vec<(RequestId, Events)>>>,
@@ -64,13 +67,32 @@ impl Tape {
             answer(&events, id, synthetic_positions().to_string());
         }
     }
+    /// An order update on the account's private stream.
+    #[cfg(feature = "delegated-order-frames")]
+    fn push_order(&self, mut row: Value) {
+        row["category"] = "linear".into();
+        row["updatedTime"] = "2000".into();
+        let (socket, events) = self.private_socket.lock().unwrap().clone().unwrap();
+        let frame = json!({"topic":"order","creationTime":2000,"data":[row]});
+        events
+            .send(HostEvent::WsMessage(socket, frame.to_string()))
+            .unwrap();
+    }
     fn finish_unknown(&self) {
+        self.finish(json!({}));
+    }
+    #[cfg(feature = "delegated-order-frames")]
+    fn finish_placed(&self) {
+        let link = self.client_order_ids.lock().unwrap().last().cloned();
+        self.finish(json!({"list":[
+            {"orderId":"native-one","orderLinkId":link,"symbol":"BTCUSDT"}
+        ]}));
+    }
+    fn finish(&self, result: Value) {
         for (id, events) in self.waiting.lock().unwrap().drain(..) {
-            answer(
-                &events,
-                id,
-                json!({"retCode":0,"retMsg":"OK","result":{}}).to_string(),
-            );
+            let reply = json!({"retCode":0,"retMsg":"OK","result":result,
+                "retExtInfo":{"list":[{"code":0,"msg":"OK"}]}});
+            answer(&events, id, reply.to_string());
         }
     }
 }
@@ -88,11 +110,14 @@ impl Transport for Tape {
     fn connect(
         &self,
         socket: SocketId,
-        _: String,
+        url: String,
         events: Events,
     ) -> mpsc::UnboundedSender<String> {
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let _ = events.send(HostEvent::WsOpened(socket));
+        if url.contains("/private") {
+            *self.private_socket.lock().unwrap() = Some((socket, events.clone()));
+        }
         tokio::task::spawn_local(async move {
             while let Some(text) = rx.recv().await {
                 let value: Value = serde_json::from_str(&text).unwrap();
@@ -233,18 +258,17 @@ impl Transport for Tape {
                 result["result"]["list"][0]["reduceOnly"] = true.into();
             }
             if self.full_stop && request.url.contains("settleCoin=USDT") {
-                // Bybit's Full position stop: a position setting with no own order quantity.
-                result["result"]["list"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!({
-                    "orderId":"full-stop","orderLinkId":"","symbol":"BTCUSDT",
-                    "orderType":"Market","stopOrderType":"StopLoss","tpslMode":"Full",
-                    "createType":"CreateByStopLoss","side":"Sell","orderStatus":"Untriggered",
-                    "price":"0","qty":"0","cumExecQty":"0","leavesQty":"0",
-                    "triggerPrice":"49000","triggerBy":"MarkPrice","reduceOnly":true,
-                    "closeOnTrigger":true,"timeInForce":"IOC","positionIdx":0,
-                    "createdTime":"1000","updatedTime":"1000"}));
+                let list = result["result"]["list"].as_array_mut().unwrap();
+                list.push(full_stop_row("full-stop", "49000"));
+            }
+            if self.half_stop && request.url.contains("settleCoin=USDT") {
+                let mut row = full_stop_row("half-stop", "49000");
+                row["createType"] = "CreateByPartialStopLoss".into();
+                row["tpslMode"] = "Partial".into();
+                row["qty"] = "0.0005".into();
+                row["leavesQty"] = "0.0005".into();
+                let list = result["result"]["list"].as_array_mut().unwrap();
+                list.push(row);
             }
             if self.paced_cancel_orders != 0 && request.url.contains("settleCoin=USDT") {
                 let list = result["result"]["list"].as_array_mut().unwrap();
@@ -290,6 +314,17 @@ impl Transport for Tape {
         };
         answer(&events, request.id, result.to_string());
     }
+}
+
+/// Bybit's Full position stop: a position setting with no own order quantity.
+fn full_stop_row(id: &str, trigger: &str) -> Value {
+    json!({"orderId":id,"orderLinkId":"","symbol":"BTCUSDT",
+        "orderType":"Market","stopOrderType":"StopLoss","tpslMode":"Full",
+        "createType":"CreateByStopLoss","side":"Sell","orderStatus":"Untriggered",
+        "price":"0","qty":"0","cumExecQty":"0","leavesQty":"0",
+        "triggerPrice":trigger,"triggerBy":"MarkPrice","reduceOnly":true,
+        "closeOnTrigger":true,"timeInForce":"IOC","positionIdx":0,
+        "createdTime":"1000","updatedTime":"1000"})
 }
 
 fn synthetic_positions() -> Value {
