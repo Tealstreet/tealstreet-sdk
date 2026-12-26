@@ -1214,3 +1214,57 @@ fn moving_one_leg_of_a_whole_position_pair_keeps_the_other() {
     assert_eq!(p["tpTriggerBy"], "market");
     assert!(p.get("qty").is_none());
 }
+
+/// A new full leg resends the other one, so a change to that one stops the request leaving.
+#[test]
+fn a_full_leg_placement_rechecks_the_other_leg_at_final_claim() {
+    let row = r#"{"arg":{"topic":"strategy-order"},"data":[{"category":"USDT-FUTURES","orderId":"whole","clientOid":"tsfullpos608e4c9d6e5b47dda2c3e5a","symbol":"BTCUSDT","qty":"0.5","side":"sell","posSide":"long","stopLoss":"80","slTriggerBy":"market","slOrderType":"market","status":"pending"}]}"#;
+    let moved = row.replace("\"80\"", "\"85\"");
+    let cancelled = row.replace("pending", "cancelled");
+    for (update, sent) in [
+        (row, true),
+        (moved.as_str(), false),
+        (cancelled.as_str(), false),
+    ] {
+        let mut h = uta();
+        h.private_message(row);
+        let order = serde_json::from_value(serde_json::json!({
+            "symbol":"BTCUSDT","type":"take_profit_market","side":"sell","amount":0,"price":120,
+            "clientOrderId":"tsfullpos608e4c9d6e5b47dda2c3e5b"
+        }))
+        .unwrap();
+        h.engine.handle(
+            h.now,
+            Event::Command(Command::PlaceOrders {
+                command: 802,
+                orders: vec![order],
+            }),
+        );
+        let (permit, request) = held_call(&mut h, "/place-strategy-order");
+        let payload: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["stopLoss"], "80");
+        h.now += 1.0;
+        let socket = h
+            .sockets
+            .iter()
+            .find(|(_, url)| url.ends_with("/private"))
+            .unwrap()
+            .0;
+        h.engine.handle(
+            h.now,
+            Event::WsMessage {
+                socket,
+                text: update,
+            },
+        );
+        let claim = h.engine.claim_http(h.now, permit);
+        assert_eq!(matches!(claim, Ok(Claim::Released(_))), sent, "{claim:?}");
+        if !sent {
+            h.collect();
+            let error = h.failures.last().expect("the order is refused");
+            assert_eq!(error.outcome, Some(Outcome::NotSent));
+            assert!(error.legacy_text().contains("was not placed"));
+            assert!(!h.requests.iter().any(|r| r.method == Method::Post));
+        }
+    }
+}

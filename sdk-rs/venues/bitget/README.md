@@ -261,6 +261,7 @@ its position; following a size change was not checked there. A one-way row for a
 - **One per side.** Bitget keeps a single whole-position order per side for both legs. Placing another
   answers success with the first one's `orderId` and `clientOid`, and removes any leg it leaves out. So
   the other leg is always sent again: one accepted in the last 10 s, or its row, read when the order is sent.
+  If it changes before the request leaves, the order is refused `NotSent`.
   The accepted one is a stand-in until its own row streams; after that, newer rows replace it.
 - **A leg that may be whole-position.** A row Bitget named itself (`clientOid` equal to `orderId`) at the
   position's size could be either kind. Its price goes along; if the answer names another order, one edit

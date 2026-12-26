@@ -439,7 +439,7 @@ struct Payload {
     /// Set when the other leg was copied from a row that may not be whole-position.
     #[serde(skip)]
     copied_from: Option<(String, OrderType)>,
-    /// The whole-position TP/SL this places, until it is sent.
+    /// The whole-position TP/SL this places, whose other leg is read again up to its release.
     #[serde(skip)]
     whole: Option<Box<PlaceOrderOpts>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -966,9 +966,14 @@ impl BitgetFutures {
         match job.calls.pop_front() {
             Some(mut call) => {
                 // The leg sent along is read now: it may have changed since this was planned.
-                if let Some(order) = call.payload.whole.take() {
-                    match self.whole_payload(cx, &order) {
-                        Ok(payload) => call.payload = payload,
+                if let Some(whole) = call.payload.whole.take() {
+                    match self.whole_payload(cx, &whole) {
+                        Ok(payload) => {
+                            call.payload = Payload {
+                                whole: Some(whole),
+                                ..payload
+                            }
+                        }
                         Err(error) => return Step::Fail(not_sent(error)),
                     }
                 }
@@ -2739,32 +2744,45 @@ impl BitgetFutures {
         payload.tpsl_mode = Some("full");
         payload.qty = None;
         payload.client_oid.clone_from(&o.client_order_id);
+        Ok(if self.add_other_leg(cx.store, cx.now, o, &mut payload)? {
+            payload
+        } else {
+            sized
+        })
+    }
+
+    /// False when the resting orders cannot be told apart, so none may be replaced.
+    fn add_other_leg(
+        &self,
+        store: &safe_cex_engine::Store,
+        now: f64,
+        o: &PlaceOrderOpts,
+        payload: &mut Payload,
+    ) -> Result<bool, String> {
         let other = if o.kind == OrderType::StopLoss {
             OrderType::TakeProfit
         } else {
             OrderType::StopLoss
         };
-        let recent = whole_slot(&payload)
+        let recent = whole_slot(payload)
             .and_then(|slot| self.trading.whole_placed.get(&slot))
             .filter(|placed| {
-                cx.now - placed.at < WHOLE_ROW_WAIT_MS && !self.order_terminal(&placed.id)
+                now - placed.at < WHOLE_ROW_WAIT_MS && !self.order_terminal(&placed.id)
             });
         if let Some(recent) = recent {
             payload.copy_leg(&recent.payload, other);
-            return Ok(payload);
+            return Ok(true);
         }
-        let contracts = cx
-            .store
+        let contracts = store
             .positions()
             .iter()
             .find(|p| {
                 p.symbol == o.symbol
-                    && (!cx.store.hedged() || p.side == protected_position(o.side))
+                    && (!store.hedged() || p.side == protected_position(o.side))
                     && p.contracts > 0.0
             })
             .map_or(0.0, |p| p.contracts);
-        let resting: Vec<_> = cx
-            .store
+        let resting: Vec<_> = store
             .orders()
             .iter()
             .filter(|row| {
@@ -2780,8 +2798,8 @@ impl BitgetFutures {
             })
             .collect();
         if let Some(leg) = resting.iter().find(|row| row.amount == 0.0) {
-            strategy_leg(&mut payload, leg)?;
-            return Ok(payload);
+            strategy_leg(payload, leg)?;
+            return Ok(true);
         }
         // One Bitget named itself (its app, or an entry's own TP/SL) never says which kind it is.
         // Limit: only a size exactly equal to the position's counts. If the position changes before
@@ -2795,12 +2813,12 @@ impl BitgetFutures {
         });
         if let Some(leg) = unmarked.next() {
             if unmarked.next().is_some() {
-                return Ok(sized);
+                return Ok(false);
             }
-            strategy_leg(&mut payload, leg)?;
+            strategy_leg(payload, leg)?;
             payload.copied_from = Some((native_id(leg), other));
         }
-        Ok(payload)
+        Ok(true)
     }
 
     fn strategy_payload_with_trailing(
@@ -3080,6 +3098,29 @@ impl BitgetFutures {
                 )
                 .kind(ErrorKind::InvalidInput)
                 .outcome(Outcome::NotSent));
+            }
+        }
+        let payload = &request.call.payload;
+        if let Some(order) = payload.whole.as_deref()
+            && payload.tpsl_mode == Some("full")
+        {
+            let mut now = payload.clone();
+            now.forget_leg(if order.kind == OrderType::StopLoss {
+                OrderType::TakeProfit
+            } else {
+                OrderType::StopLoss
+            });
+            if self.add_other_leg(store, release.time.raw_ms, order, &mut now) != Ok(true)
+                || now.legs() != payload.legs()
+            {
+                let mut error = VenueError::new(format!(
+                    "Your {} order was not placed: the position's other stop or take profit changed at the same time. Try again",
+                    order.symbol
+                ))
+                .kind(ErrorKind::InvalidInput)
+                .outcome(Outcome::NotSent);
+                error.presents = true;
+                return Err(error);
             }
         }
         // Sizing one leg of a whole-position pair takes it off by an edit, not a cancel.
@@ -5783,6 +5824,18 @@ impl Payload {
     }
     fn forget_leg(&mut self, leg: OrderType) {
         self.copy_leg(&Payload::default(), leg);
+    }
+    fn legs(&self) -> [Option<&str>; 8] {
+        [
+            self.stop_loss.as_deref(),
+            self.sl_trigger_by,
+            self.sl_order_type,
+            self.sl_limit_price.as_deref(),
+            self.take_profit.as_deref(),
+            self.tp_trigger_by,
+            self.tp_order_type,
+            self.tp_limit_price.as_deref(),
+        ]
     }
     fn same_legs(&self, rows: &[Order]) -> bool {
         let price = |kind| {
