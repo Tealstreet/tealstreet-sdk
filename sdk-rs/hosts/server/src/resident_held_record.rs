@@ -25,13 +25,17 @@ const MAX_TEXT: usize = 128;
 type Side = (String, &'static str);
 
 /// Whether a side was held or released at `at`, the venue ids its placement returned, and whether
-/// the trader was told Auto SL paused on it and not yet that it resumed (TEAL-935).
+/// the trader was told Auto SL paused on it and not yet that it resumed (TEAL-935). The mark has
+/// its own time, `paused_at`, and merges by it alone: marking or clearing it never moves `at`, which
+/// a successor reads as when the stop was held (review of c8f98082).
 #[derive(Clone, Debug, PartialEq)]
 struct Entry {
     at: f64,
     held: bool,
     ids: BTreeSet<String>,
     paused: bool,
+    /// When the mark was last set or cleared; 0 when it never was.
+    paused_at: f64,
 }
 
 impl Entry {
@@ -123,6 +127,10 @@ fn parse_entry(value: &Value, now: f64) -> Option<Entry> {
         held,
         ids,
         paused: value["paused"].as_bool().unwrap_or(false),
+        paused_at: value["pausedAt"]
+            .as_f64()
+            .filter(|at| at.is_finite() && *at >= 0.0)
+            .map_or(0.0, |at| at.min(now)),
     })
 }
 
@@ -160,30 +168,18 @@ fn join(own: &mut Unresolved, entry: &mut Entry, held_at: f64) -> bool {
         held: true,
         ids: BTreeSet::new(),
         paused: entry.paused,
+        paused_at: entry.paused_at,
     };
     true
 }
 
 impl HeldSides {
-    /// Writes a side's new state strictly after its last one, so the two never tie. A pause told on
-    /// the side stays marked.
+    /// Writes a side's new state strictly after its last one, so the two never tie. Its pause mark
+    /// and that mark's time are kept as they are.
     fn write(&mut self, side: Side, held: bool, ids: BTreeSet<String>, now: f64) {
-        let paused = self.record.get(&side).is_some_and(|last| last.paused);
-        self.write_entry(side, held, ids, paused, now);
-    }
-
-    fn write_entry(
-        &mut self,
-        side: Side,
-        held: bool,
-        ids: BTreeSet<String>,
-        paused: bool,
-        now: f64,
-    ) {
-        let at = self
-            .record
-            .get(&side)
-            .map_or(now, |last| now.max(last.at + 1.0));
+        let (at, paused, paused_at) = self.record.get(&side).map_or((now, false, 0.0), |last| {
+            (now.max(last.at + 1.0), last.paused, last.paused_at)
+        });
         self.record.insert(
             side,
             Entry {
@@ -191,6 +187,7 @@ impl HeldSides {
                 held,
                 ids,
                 paused,
+                paused_at,
             },
         );
         self.changes += 1;
@@ -199,7 +196,8 @@ impl HeldSides {
 
     /// Marks or unmarks a pause told on the side a stop of `stop` guards on `symbol` (TEAL-935).
     /// The mark rides the side's entry, so a successor on this box, or on another that restores a
-    /// client's saved copy, sends the all-clear.
+    /// client's saved copy, sends the all-clear. Only the mark and its time change: a side with no
+    /// entry gets a released one at time 0, which any recorded hold outranks.
     pub(super) fn set_paused(
         &mut self,
         symbol: &str,
@@ -208,13 +206,22 @@ impl HeldSides {
         now: f64,
     ) {
         let side = (symbol.to_owned(), side_word(stop));
-        let (held, ids) = match self.record.get(&side) {
-            Some(last) if last.paused == paused => return,
-            Some(last) => (last.held, last.ids.clone()),
+        let entry = match self.record.get_mut(&side) {
+            Some(entry) if entry.paused == paused => return,
+            Some(entry) => entry,
             None if !paused => return,
-            None => (false, BTreeSet::new()),
+            None => self.record.entry(side).or_insert(Entry {
+                at: 0.0,
+                held: false,
+                ids: BTreeSet::new(),
+                paused: false,
+                paused_at: 0.0,
+            }),
         };
-        self.write_entry(side, held, ids, paused, now);
+        entry.paused = paused;
+        entry.paused_at = now.max(entry.paused_at + 1.0);
+        self.changes += 1;
+        self.prune();
     }
 
     /// The sides told a pause and not yet its all-clear: symbol and the side of the stop guarding it.
@@ -224,6 +231,16 @@ impl HeldSides {
             .filter(|(_, entry)| entry.paused)
             .map(|((symbol, side), _)| (symbol.clone(), order_side(side)))
             .collect()
+    }
+
+    /// Clears every pause mark and returns the sides it was on, in one step, so two residents
+    /// sharing the entry (a predecessor not yet disposed) never both answer one mark.
+    pub(super) fn take_paused(&mut self, now: f64) -> Vec<(String, engine::OrderSide)> {
+        let paused = self.paused();
+        for (symbol, stop) in &paused {
+            self.set_paused(symbol, *stop, false, now);
+        }
+        paused
     }
 
     /// Drops the oldest released sides over the cap. A held side, or one told a pause, is never
@@ -358,7 +375,21 @@ impl HeldSides {
         for (side, mut entry) in incoming {
             let key = side_key(&side.0, order_side(side.1));
             let known = self.record.get(&side);
+            // the pause mark merges by its own time, apart from the hold's
+            let pause = match known {
+                Some(known) if known.paused_at >= entry.paused_at => {
+                    (known.paused, known.paused_at)
+                }
+                _ => (entry.paused, entry.paused_at),
+            };
+            (entry.paused, entry.paused_at) = pause;
             if known.is_some_and(|known| !entry.beats(known)) {
+                if let Some(known) = self.record.get_mut(&side)
+                    && (known.paused, known.paused_at) != pause
+                {
+                    (known.paused, known.paused_at) = pause;
+                    self.changes += 1;
+                }
                 continue;
             }
             if let Some(own) = self.sides.get_mut(&key) {
@@ -450,6 +481,8 @@ impl HeldSides {
     /// or open trade kept within `CONFIRMED_FOR_MS`.
     pub(crate) fn idle(&self, now: f64) -> bool {
         self.sides.is_empty()
+            // a told pause keeps the entry, or a same-box rebuild would lose its all-clear
+            && !self.record.values().any(|entry| entry.paused)
             && (self.confirmed.is_empty() && self.trades.is_empty()
                 || now - self.kept_at > CONFIRMED_FOR_MS)
     }
@@ -472,6 +505,10 @@ impl HeldSides {
                     let mut value = json!({ "at": entry.at, "held": entry.held, "ids": entry.ids });
                     if entry.paused {
                         value["paused"] = json!(true);
+                    }
+                    // a cleared mark keeps its time, so an older marked copy cannot bring it back
+                    if entry.paused_at > 0.0 {
+                        value["pausedAt"] = json!(entry.paused_at);
                     }
                     value
                 })
@@ -543,6 +580,43 @@ mod tests {
             stale.paused().is_empty(),
             "an older copy never revives a cleared pause"
         );
+    }
+
+    // review of c8f98082: a pause mark keeps its own time, so marking or clearing it never moves
+    // the hold's `at`, which a successor reads as when the stop was held
+    #[test]
+    fn a_pause_mark_never_moves_the_holds_time() {
+        let mut sides = HeldSides::default();
+        held(&mut sides, "BTCUSDT", &["7"], 1.0);
+        let at = |sides: &HeldSides| {
+            sides.record("main").unwrap()["holds"]["main"]["[\"BTCUSDT\",\"sell\"]"]["at"].clone()
+        };
+        sides.set_paused("BTCUSDT", SELL, true, 50.0);
+        assert_eq!(at(&sides), 1.0);
+        assert_eq!(
+            restarted(&sides.record("main").unwrap())[&side_key("BTCUSDT", SELL)].restored,
+            Some(1.0)
+        );
+        sides.set_paused("BTCUSDT", SELL, false, 60.0);
+        assert_eq!(at(&sides), 1.0);
+        // a copy marked later, though its hold is older, still brings the mark, and only the mark
+        let marked = json!({ "holds": { "main": { "[\"BTCUSDT\",\"sell\"]":
+            { "at": 0.0, "held": false, "ids": [], "paused": true, "pausedAt": 70.0 } } } });
+        sides.restore(&marked, "main", NOW);
+        assert_eq!(sides.paused(), [("BTCUSDT".to_owned(), SELL)]);
+        assert_eq!(at(&sides), 1.0);
+        assert!(sides.contains_key(&side_key("BTCUSDT", SELL)), "still held");
+    }
+
+    // review of c8f98082: a same-box rebuild keeps an entry that holds only a told pause
+    #[test]
+    fn an_entry_holding_only_a_told_pause_is_not_idle() {
+        let mut sides = HeldSides::default();
+        assert!(sides.idle(NOW));
+        sides.set_paused("BTCUSDT", SELL, true, NOW);
+        assert!(!sides.idle(NOW));
+        sides.set_paused("BTCUSDT", SELL, false, NOW + 1.0);
+        assert!(sides.idle(NOW + 1.0));
     }
 
     #[test]

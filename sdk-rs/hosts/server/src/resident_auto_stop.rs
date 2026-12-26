@@ -2522,10 +2522,8 @@ impl Resident {
         {
             return;
         }
-        let paused = self.held().paused();
-        let now = executor::now_ms();
+        let paused = self.held().take_paused(executor::now_ms());
         for (symbol, stop) in paused {
-            self.held().set_paused(&symbol, stop, false, now);
             let excluded = self.policy.as_ref().is_none_or(|policy| {
                 policy
                     .state
@@ -2552,10 +2550,8 @@ impl Resident {
     /// Ends every told pause with no notice: Auto SL is off, so no stop is being updated and the
     /// all-clear would be untrue (TEAL-935 review B). The client turned it off itself.
     fn end_pauses_silently(&mut self, why: &str) {
-        let paused = self.held().paused();
-        let now = executor::now_ms();
+        let paused = self.held().take_paused(executor::now_ms());
         for (symbol, stop) in paused {
-            self.held().set_paused(&symbol, stop, false, now);
             self.log_pause_ended(&symbol, stop, why);
         }
     }

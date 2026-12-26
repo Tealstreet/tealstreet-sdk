@@ -1761,10 +1761,18 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   are not), through `AlgoNotify::push_risk` like `risk.autoStop.failed`. A shorter wait sends
   nothing. A told side is marked `paused: true` on its entry in the holds record (`HeldSides`), so
   the mark crosses a same-box rebuild in memory and a move with the client's saved copy, and no
-  second pause is told for it. `risk.autoStop.resumed` goes once per marked side, and clears the
+  second pause is told for it. The mark has its own time, `pausedAt`, and merges by it alone:
+  marking or clearing it never moves the entry's `at`, which a successor reads as when the stop was
+  held, so it can never claim a stop the trader took after that. An entry holding only a mark is
+  not idle, so a same-box rebuild keeps it. `risk.autoStop.resumed` goes once per marked side, and clears the
   mark, from whichever resident first writes on a current list: the one that told the pause or any
   successor (rebuild, reconnect, handover, a router fence's new owner). An abort or crash with no
-  successor sends nothing; the next owner clears the mark if the record survived. An exit that
+  successor sends nothing; the next owner clears the mark if the record survived. The record
+  reaches another box only through a client's saved copy, and the box sends it only to live holders,
+  so two gaps remain (as for holds): a pause told while no page is connected, then a box restart or
+  move, ends with no `resumed` (the client has the stored `paused`, the next box no mark); and an
+  all-clear sent and cleared while no page is connected, then a move, leaves the client's copy
+  marked, so the next box sends a second `resumed`. An exit that
   stops the server updating the stop never sends `resumed`, which would be untrue; it ends the
   pause without a notice, and the client learns of it otherwise:
   - Auto SL turned off (a delivered policy with it off, or the side excluded): the client's own
