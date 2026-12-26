@@ -119,6 +119,12 @@ test('scripted cleanup recognizes old and new cancel-all fences without admittin
   assert.equal(waiting({ message: 'Other refusal', outcome: 'notSent' }, Infinity), false);
 });
 
+// The engine's `with_detail` for our guided sentences: the detail joins what happened, the action stays last.
+function withDetail(text, detail) {
+  assert.ok(text.endsWith(`. ${guidance}`), text);
+  return `${text.slice(0, -guidance.length - 2)}: ${detail.replace(/\.+$/, '')}. ${guidance}`;
+}
+
 // Rule 5 (#3726): exercise the actual Rust display predicate/template; native unit tests cover the full functions in CI.
 function rustDisplayDecorator(venue, functionName) {
   const source = readFileSync(new URL(`../../../venues/${venue}/src/trading.rs`, import.meta.url), 'utf8');
@@ -130,10 +136,11 @@ function rustDisplayDecorator(venue, functionName) {
   const condition = guard[1].replaceAll('Some(Outcome::Unknown)', "'unknown'").replaceAll('.contains(', '.includes(');
   const constant = (name) => new RegExp(`const ${name}: &str =\\s*"([^"\\n]+)"`).exec(source)?.[1];
   const decorate = new Function('error', 'UNKNOWN_TEXT', 'UNKNOWN_WRITE', `return (${condition});`);
-  const template = /format!\(\s*"([^"\n]+)"/.exec(tail.slice(guard.index + guard[0].length))?.[1];
-  assert.ok(template);
+  const [, template, joined] = /format!\(\s*"([^"\n]+)"|error::with_detail\((\w+), &error\.message\)/
+    .exec(tail.slice(guard.index + guard[0].length)) ?? [];
+  assert.ok(template || constant(joined));
   return (error) => decorate(error, constant('UNKNOWN_TEXT'), constant('UNKNOWN_WRITE'))
-    ? template.replace('{UNKNOWN_TEXT}', constant('UNKNOWN_TEXT')).replace('{UNKNOWN_WRITE}', constant('UNKNOWN_WRITE')).replace('{}', error.message)
+    ? joined ? withDetail(constant(joined), error.message) : template.replace('{UNKNOWN_TEXT}', constant('UNKNOWN_TEXT')).replace('{UNKNOWN_WRITE}', constant('UNKNOWN_WRITE')).replace('{}', error.message)
     : error.message;
 }
 
@@ -190,11 +197,10 @@ function bybitUnknownDisplay(error) {
   const canonical = /let canonical =\s*"([^"\n]+)"/.exec(body)?.[1];
   const outer = /if (error\.outcome[^\n{]+)\{/.exec(body)?.[1];
   const inner = /if (!error\.message[\s\S]*?)\{/.exec(body)?.[1];
-  const template = /format!\(\s*"([^"\n]+)"/.exec(body)?.[1];
-  assert.ok(canonical && outer && inner && template);
+  assert.ok(canonical && outer && inner && body.includes('error::with_detail(canonical, &error.message)'));
   const condition = `(${outer}) && (${inner})`.replaceAll('Some(Outcome::Unknown)', "'unknown'").replaceAll('.contains(', '.includes(');
   return new Function('error', 'canonical', `return (${condition});`)(error, canonical)
-    ? template.replace('{canonical}', canonical).replace('{}', error.message) : error.message;
+    ? withDetail(canonical, error.message) : error.message;
 }
 
 function bitunixFinalDisplay(detail) {
