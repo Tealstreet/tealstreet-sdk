@@ -7,6 +7,26 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-26 — #4682 raises the combined ceiling
+
+The long scaled order fix (TEAL-1219) on a master already 10847 B under the combined cap. CI measured
+`89b9a83c80` at the size below. The cap is rule 17 on that: plus the 10240 B reserve, rounded up to a
+KiB. No family cap changes.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [20104162](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52001943180/job/160784652355) | 20101120 | 20114432 |
+
+## 2026-12-26 — #4682 raises the Phemex ceiling
+
+Long scaled orders finishing inside the minute limit (TEAL-1219) add the leg spacing, the two honest
+early stops and the single read after the last leg. CI measured `1bbc47dc85` at the size below. The cap
+is rule 17 on that: plus the 10240 B reserve, rounded up to a KiB. The combined cap is unchanged.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| phemex | [2459495](https://github.com/Tealstreet/tealstreet-sdk/commit/1bbc47dc8540da7da1f484ff30e2e6102b4724ba) | 2457600 | 2469888 |
+
 ## 2026-12-24 — #4567 raises the Bitunix ceiling
 
 Telling a whole-position TP/SL from a sized one after a reload (TEAL-972) adds a fills read and its
@@ -5982,3 +6002,14 @@ unchanged. CI kept no combined module, so that row has no hash.
 | polymarket | [1930888](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859563) | 1926144 | 1941504 | 10616 | `3f068abb335a4a2bcc99000784961e6824af9cf488eb3f6d19dfad289c237478` |
 | txflow | [2450103](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859536) | 2447360 | 2460672 | 10569 | `c298d32316fcb5e661051b39cac67a710f2687ec522122247c8d57489d52f831` |
 | combined | [20090273](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859116) | 20078592 | 20101120 | 10847 | n/a |
+
+## 2026-12-26 — Paradex for the cancel-during-replacement fix (#4542)
+
+At `16f3ecf7` the Paradex family measures 2660490 B, 138 B over its 2660352 B cap; `e8865887` (cancel the order
+that replaces or puts back a stop cancelled meanwhile) adds the code. Rule 17 adds the 10,240 B reserve and rounds
+up to a KiB. Combined consumers passed at the same head, so the combined cap is unchanged. The family job keeps
+no hash.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| paradex | [2660490](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52001036129/job/160781809385) | 2660352 | 2671616 | 11126 | n/a |
