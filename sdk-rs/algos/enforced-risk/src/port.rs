@@ -133,6 +133,7 @@ pub fn order_of(order: &engine::Order) -> Order {
                 engine::StopScope::Standalone => OrderStopScope::Standalone,
             }),
             conditional_order_price: extra.conditional_order_price,
+            filled_in_placement_units: extra.filled_in_placement_units,
         }),
     }
 }
@@ -430,6 +431,7 @@ mod tests {
             stop_scope: Some(engine::StopScope::Position),
             conditional_order_price: Some(58_900.0),
             remaining_native: Some(0.25),
+            filled_in_placement_units: Some(0.75),
             ..Default::default()
         });
         let order = order_of(&row);
@@ -442,6 +444,7 @@ mod tests {
             Some(OrderExtra {
                 stop_scope: Some(OrderStopScope::Position),
                 conditional_order_price: Some(58_900.0),
+                filled_in_placement_units: Some(0.75),
             })
         );
         assert!(order_of(&engine_order("o2", "BTCUSDT")).extra.is_none());
