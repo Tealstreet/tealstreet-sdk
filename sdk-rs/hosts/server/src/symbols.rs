@@ -45,6 +45,17 @@ pub fn resolve_account_market<'a>(
     resolve_market(input, venue, &facts, default_quote).map(|r| (&markets[r.index], r.step))
 }
 
+/// The one of the session's `markets` that `input` names, for an unattended order (TEAL-656):
+/// never another quote, product or exchange, and none when several fit (`named_market`).
+pub fn named_account_market<'a>(
+    input: &str,
+    venue: &str,
+    markets: &'a [Market],
+) -> Option<(&'a Market, MatchStep)> {
+    let facts: Vec<MarketFacts<'_>> = markets.iter().map(|m| market_facts(m, None)).collect();
+    named_market(input, venue, &facts).map(|r| (&markets[r.index], r.step))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

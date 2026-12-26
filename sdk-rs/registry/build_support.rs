@@ -233,6 +233,7 @@ struct BridgeRule {
 struct HelperCapabilities {
     resolve_leverage_context: Option<bool>,
     fetch_algo_orders: Option<bool>,
+    ticker_interest: Option<bool>,
 }
 
 /// What trusted setup does with a family's read key; absent installs it.
@@ -290,12 +291,14 @@ fn rule(value: &Rule) -> String {
         None => "None".into(),
     };
     let bridge = &value.bridge;
-    let helpers = if cfg!(any(feature = "phemex", feature = "okx")) {
+    let helpers = if cfg!(any(feature = "phemex", feature = "okx", feature = "bybit")) {
         let value = match &bridge.helpers {
             None => "None".to_owned(),
             Some(helpers) => format!(
-                "Some(HelperCapabilities {{ resolve_leverage_context: {:?}, fetch_algo_orders: {:?} }})",
-                helpers.resolve_leverage_context, helpers.fetch_algo_orders
+                "Some(HelperCapabilities {{ resolve_leverage_context: {:?}, fetch_algo_orders: {:?}, ticker_interest: {:?} }})",
+                helpers.resolve_leverage_context,
+                helpers.fetch_algo_orders,
+                helpers.ticker_interest
             ),
         };
         format!(", helpers: {value}")

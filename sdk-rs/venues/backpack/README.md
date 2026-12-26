@@ -45,6 +45,15 @@ open for editing on Backpack. Later REST or stream omissions do not clear that
 fence during the session. SDK-created standalone limit brackets keep their
 existing client-ID linkage and amend behavior.
 
+## Moved stops keep their trigger source (TEAL-1158)
+
+Moving a stop-loss or take-profit (price, size or both) re-places it with the
+`triggerBy` it rested on, read from REST `triggerBy` or stream `B`. Backpack's
+[order API](https://docs.backpack.exchange/#tag/Order) lists `MarkPrice`,
+`LastPrice` and `IndexPrice`. An order with no known source is placed on mark, the
+SDK default. PARITY-EXCEPTION: legacy TS never read the source back, so it
+re-placed every moved stop on mark.
+
 ## Limit amends (TEAL-239)
 
 Backpack's [order API](https://docs.backpack.exchange/#tag/Order) documents execute,
@@ -74,6 +83,19 @@ older limits alongside markets retained by a partial refresh. Prices can move
 after this check, so a later ambiguous replacement reply remains Unknown and is
 never retried. This is a deliberate parity exception: legacy TS cancels without
 checking the published limit band.
+
+## Amend size and put-back (TEAL-866)
+
+An amend's size is the order's new total, fills included, and Backpack has no order modify.
+So the replacement carries the total less the fills known when the edit is planned; a total
+already filled is refused before the cancel. This departs from legacy TS, which placed the
+whole total again. A fill that lands during the cancel does not shrink the replacement.
+
+A stop, take profit or trigger order whose replacement is refused is put back for what the
+cancel's `executedQuantity` leaves unfilled, once an open-orders read shows no replacement
+resting. The new stop is not placed first: that Backpack accepts a second reduce-only stop
+beside the old one is unproven. With no cancel proof, a lost read or a refused put-back, the
+error says the stop was removed and must be placed again.
 
 ## Entry-cancel TP/SL cascade (TEAL-180)
 

@@ -1454,6 +1454,7 @@ impl Venue for BinanceFutures {
     }
     // Futures `limits.amount.min` is max(LOT_SIZE, MARKET_LOT_SIZE) minQty; MARKET_LOT_SIZE
     // binds market orders only, so other kinds take LOT_SIZE, or the step where it is unknown.
+    // Spot's NOTIONAL has `applyMinToMarket` true on every symbol (live, 2026-12-22): not read.
     fn order_minimum(
         &self,
         market: &safe_cex_engine::model::Market,

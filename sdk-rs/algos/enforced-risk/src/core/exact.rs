@@ -2,15 +2,16 @@
 //! `exactVenueWorlds`: the opening gate and the listed committed loss consult them.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
-use safe_cex_num::{js_number_string, math_max, math_min};
+use safe_cex_num::{math_max, math_min};
 
 use super::exposure::{
     LOSS_SIDE_STOP, WORKING_STOP, entry_side_of, is_working_opening_order, resolve_max_loss,
     taker_fee_of, valid_or_undefined, valid_price, valid_size,
 };
-use super::{EPSILON, SidePosition, StopOverride};
+use super::{EPSILON, LOSS_EPSILON, SidePosition, StopOverride};
 use crate::currency::{pnl_in_risk_currency, position_value_in_risk_currency};
 use crate::settings::EnforcedPolicy;
 use crate::types::{Book, Leg, OrderStopScope, OrderType, PositionSide, StopSize};
@@ -59,11 +60,15 @@ pub(crate) struct ExactEntry {
     pub(crate) bracket: Option<f64>,
 }
 
-/// TS: ExactScope (`'perOrder' | ReadonlySet<string>`): the sized stop ids in insertion order.
+/// TS: ExactScope. `replaces`: the sized stop ids in insertion order. `keeps_partials`: earlier Partial brackets keep
+/// working beside this Full one, as on Bybit (TEAL-559).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ExactScope {
     PerOrder,
-    Replaces(Vec<String>),
+    Full {
+        replaces: Vec<String>,
+        keeps_partials: bool,
+    },
 }
 
 /// TS: ExactDrop.
@@ -77,6 +82,28 @@ pub(crate) enum ExactDrop {
 /// TS: ExactConfigs. A quantity in each of a world's fill configurations.
 pub(crate) type ExactConfigs = Vec<f64>;
 
+/// One corner of an `ExactFills`: what reads an affine quantity there, and the sides it lies on.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ExactCorner {
+    weights: ExactConfigs,
+    tight: u32,
+}
+
+/// TS: ExactFills. The part of the fill box a walk stands for once a sized stop has flattened some fills and not others;
+/// `None` beside it is every fill.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ExactFills {
+    corners: Vec<ExactCorner>,
+    cuts: u32,
+}
+
+/// TS: ExactLeaf.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ExactLeaf {
+    pub(crate) total: ExactConfigs,
+    pub(crate) fills: Option<Rc<ExactFills>>,
+}
+
 /// TS: ExactWorld. The TS `Map`s are insertion-ordered `Vec`s of pairs.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ExactWorld {
@@ -86,10 +113,12 @@ pub(crate) struct ExactWorld {
     pub(crate) scopes: Vec<(String, ExactScope)>,
     pub(crate) drop: ExactDrop,
     pub(crate) loss: f64,
-    pub(crate) leaves: Vec<ExactConfigs>,
+    pub(crate) leaves: Rc<Vec<ExactLeaf>>,
     pub(crate) partial: bool,
     pub(crate) closed: f64,
     pub(crate) stranded: Vec<(String, f64)>,
+    /// The choices the walk met, as bits (`choices_of`): a world that makes the same of these walks the same.
+    pub(crate) met: u32,
 }
 
 /// `exactVenueWorlds`'s result (`sized` is a TS `ReadonlySet<string>`, insertion order).
@@ -116,7 +145,7 @@ pub(crate) struct ExactOptions<'a> {
     pub(crate) closer_terms: bool,
 }
 
-/// A `RangeError` thrown inside the listing: past its budget, or a walk that branches within a fill.
+/// The `RangeError` thrown inside the listing past its budget.
 struct Abort;
 
 /// `Set.prototype.has` on numbers.
@@ -124,36 +153,28 @@ fn same_value_zero(a: f64, b: f64) -> bool {
     a == b || (a.is_nan() && b.is_nan())
 }
 
-/// TS: bracketScopes. Each filled bracketed entry's scope, the later entries' choices outermost.
-fn bracket_scopes(
-    filled: &[Rc<ExactEntry>],
-    choices: &[ExactScope],
-) -> Vec<Vec<(String, ExactScope)>> {
-    let bracketed: Vec<&Rc<ExactEntry>> = filled
+/// TS: bracketScopes. Each filled bracketed entry's scope, the first entry's choice varying fastest and its row last.
+fn bracket_scopes<'a>(
+    filled: &'a [Rc<ExactEntry>],
+    choices: &'a [ExactScope],
+) -> impl Iterator<Item = Vec<(&'a ExactEntry, &'a ExactScope)>> {
+    let bracketed: Vec<&ExactEntry> = filled
         .iter()
+        .map(Rc::as_ref)
         .filter(|entry| entry.bracket.is_some())
         .collect();
-    fn scopes_of(
-        bracketed: &[&Rc<ExactEntry>],
-        choices: &[ExactScope],
-    ) -> Vec<Vec<(String, ExactScope)>> {
-        let Some((entry, rest)) = bracketed.split_first() else {
-            return vec![Vec::new()];
-        };
-        let mut all = Vec::new();
-        for remaining in scopes_of(rest, choices) {
-            for scope in choices {
-                let mut map = remaining.clone();
-                match map.iter_mut().find(|(id, _)| *id == entry.id) {
-                    Some(row) => row.1 = scope.clone(),
-                    None => map.push((entry.id.clone(), scope.clone())),
-                }
-                all.push(map);
-            }
-        }
-        all
-    }
-    scopes_of(&bracketed, choices)
+    (0..choices.len().pow(bracketed.len() as u32)).map(move |mut nth| {
+        let mut scopes: Vec<_> = bracketed
+            .iter()
+            .map(|entry| {
+                let scope = &choices[nth % choices.len()];
+                nth /= choices.len();
+                (*entry, scope)
+            })
+            .collect();
+        scopes.reverse();
+        scopes
+    })
 }
 
 /// TS: WalkStop (exact): a venue stop or a filled entry's bracket, sized per configuration.
@@ -176,6 +197,11 @@ struct WalkLot {
     id: String,
 }
 
+/// A world's choices as bits: whether a flat drops Full brackets and Partial ones, then for each bracketed entry
+/// (`Venue::scope_bit`) whether its bracket is Full, whether it keeps Partial brackets, and each sized stop it replaces.
+const DROPS_FULL: u32 = 1;
+const DROPS_PARTIAL: u32 = 2;
+
 /// What every world of one listing walks beside.
 struct Venue<'a> {
     ctx: &'a crate::currency::RiskCurrencyContext,
@@ -188,6 +214,9 @@ struct Venue<'a> {
     buffer: f64,
     /// At-once fills join the event queue, preserving their world's relative order.
     at_once_reference: Option<f64>,
+    sized_ids: &'a [String],
+    /// The bracketed entries' ids, in the book's order.
+    bracketed: &'a [String],
 }
 
 /// One world's walk state (`walkWorld`'s closures).
@@ -200,7 +229,8 @@ struct WorldWalk<'v, 'a> {
     worst: f64,
     closed_most: f64,
     stranded: Vec<(String, f64)>,
-    leaves: Vec<(String, ExactConfigs)>,
+    leaves: Vec<ExactLeaf>,
+    met: u32,
 }
 
 impl Venue<'_> {
@@ -224,6 +254,34 @@ impl Venue<'_> {
 
     fn event_price(&self, entry: &ExactEntry) -> Option<f64> {
         entry.price.or(self.at_once_reference)
+    }
+
+    fn scope_bit(&self, entry: &str) -> usize {
+        let nth = self.bracketed.iter().position(|id| id == entry);
+        2 + nth.expect("a bracketed entry") * (2 + self.sized_ids.len())
+    }
+
+    /// TS: choicesOf.
+    fn choices_of(&self, scopes: &[(String, ExactScope)], drop: ExactDrop) -> u32 {
+        let drops = match drop {
+            ExactDrop::None => 0,
+            ExactDrop::Position => DROPS_FULL,
+            ExactDrop::All => DROPS_FULL | DROPS_PARTIAL,
+        };
+        scopes.iter().fold(drops, |choices, (id, scope)| {
+            let ExactScope::Full {
+                replaces,
+                keeps_partials,
+            } = scope
+            else {
+                return choices;
+            };
+            let sized = self.sized_ids.iter().enumerate();
+            let replaced = sized.fold(0, |bits, (i, id)| {
+                bits | if replaces.contains(id) { 4 << i } else { 0 }
+            });
+            choices | (1 | if *keeps_partials { 2 } else { 0 } | replaced) << self.scope_bit(id)
+        })
     }
 
     /// TS: walkWorld (exact).
@@ -251,6 +309,7 @@ impl Venue<'_> {
             closed_most: 0.0,
             stranded: Vec::new(),
             leaves: Vec::new(),
+            met: 0,
         };
         let initial_order = if self.at_once_reference.is_some() {
             &[]
@@ -309,7 +368,7 @@ impl Venue<'_> {
             .chain(order.iter().filter(|_| self.at_once_reference.is_some()))
             .cloned()
             .collect();
-        world.walk(lots, total, live, queue)?;
+        world.walk(lots, total, live, queue, None)?;
         Ok(ExactWorld {
             kept,
             order: order
@@ -320,10 +379,11 @@ impl Venue<'_> {
             scopes: world.scopes,
             drop,
             loss: world.worst,
-            leaves: world.leaves.into_iter().map(|(_, leaf)| leaf).collect(),
+            leaves: Rc::new(world.leaves),
             partial: configs > 1,
             closed: world.closed_most,
             stranded: world.stranded,
+            met: world.met,
         })
     }
 }
@@ -348,19 +408,8 @@ impl WorldWalk<'_, '_> {
             .collect()
     }
 
-    /// Whether an affine quantity is at most nothing at every fill; it may not vary.
-    fn surely_none(values: &[f64]) -> Result<bool, Abort> {
-        if affine_most(values) <= EPSILON {
-            return Ok(true);
-        }
-        if affine_least(values) > EPSILON {
-            return Ok(false);
-        }
-        Err(Abort)
-    }
-
     /// A filled entry's bracket joins the stops: its own size, or the whole trade in place of the stops it replaces.
-    fn bracket_on(&self, live: &[Rc<LiveStop>], entry: &Rc<ExactEntry>) -> Vec<Rc<LiveStop>> {
+    fn bracket_on(&mut self, live: &[Rc<LiveStop>], entry: &Rc<ExactEntry>) -> Vec<Rc<LiveStop>> {
         let Some(bracket) = entry.bracket else {
             return live.to_vec();
         };
@@ -369,6 +418,19 @@ impl WorldWalk<'_, '_> {
             .iter()
             .find(|(id, _)| *id == entry.id)
             .map(|(_, scope)| scope);
+        let at = self.venue.scope_bit(&entry.id);
+        self.met |= 1 << at;
+        if matches!(scope, Some(ExactScope::Full { .. })) {
+            for stop in live {
+                if stop.bracket {
+                    self.met |= if stop.position { 0 } else { 2 << at };
+                    continue;
+                }
+                for (i, id) in self.venue.sized_ids.iter().enumerate() {
+                    self.met |= if *id == stop.id { 4 << (at + i) } else { 0 };
+                }
+            }
+        }
         let own = |size: Option<ExactConfigs>, position: bool| LiveStop {
             id: format!("bracket:{}", entry.id),
             price: bracket,
@@ -378,9 +440,18 @@ impl WorldWalk<'_, '_> {
             position,
         };
         match scope {
-            Some(ExactScope::Replaces(replaced)) => live
+            Some(ExactScope::Full {
+                replaces,
+                keeps_partials,
+            }) => live
                 .iter()
-                .filter(|stop| !stop.bracket && stop.size.is_some() && !replaced.contains(&stop.id))
+                .filter(|stop| {
+                    if stop.bracket {
+                        *keeps_partials && !stop.position
+                    } else {
+                        stop.size.is_some() && !replaces.contains(&stop.id)
+                    }
+                })
                 .cloned()
                 .chain(std::iter::once(Rc::new(own(None, true))))
                 .collect(),
@@ -401,6 +472,7 @@ impl WorldWalk<'_, '_> {
         total: ExactConfigs,
         live: Vec<Rc<LiveStop>>,
         queue: Vec<Rc<ExactEntry>>,
+        fills: Option<Rc<ExactFills>>,
     ) -> Result<(), Abort> {
         let venue = self.venue;
         venue
@@ -422,7 +494,7 @@ impl WorldWalk<'_, '_> {
         }
         let Some(price) = price else {
             self.closed_most = math_max(self.closed_most, total[0]);
-            if !Self::surely_none(&self.sum(&lots))? {
+            if affine_most(&self.sum(&lots), fills.as_deref()) > EPSILON {
                 for held in &lots {
                     if held.sizes[0] > EPSILON {
                         match self.stranded.iter_mut().find(|(id, _)| *id == held.id) {
@@ -436,16 +508,11 @@ impl WorldWalk<'_, '_> {
                 self.worst = f64::INFINITY;
                 return Ok(());
             }
-            let key = total
-                .iter()
-                .map(|value| js_number_string(*value))
-                .collect::<Vec<_>>()
-                .join(",");
-            match self.leaves.iter_mut().find(|(seen, _)| *seen == key) {
-                Some(row) => row.1 = total.clone(),
-                None => self.leaves.push((key, total.clone())),
+            self.worst = math_max(self.worst, affine_most(&total, fills.as_deref()));
+            let leaf = ExactLeaf { total, fills };
+            if !self.leaves.contains(&leaf) {
+                self.leaves.push(leaf);
             }
-            self.worst = math_max(self.worst, affine_most(&total));
             return Ok(());
         };
         for entry in &queue {
@@ -478,91 +545,193 @@ impl WorldWalk<'_, '_> {
                 .filter(|other| !Rc::ptr_eq(other, entry))
                 .cloned()
                 .collect();
-            self.walk(next_lots, next_total, next_live, next_queue)?;
+            self.walk(next_lots, next_total, next_live, next_queue, fills.clone())?;
         }
         for stop in &live {
             if stop.price != price {
                 continue;
             }
             let held_sizes = self.sum(&lots);
-            // closing all it holds flattens the trade; the stop's size decides that alike at every fill
-            let flat = match &stop.size {
-                None => true,
-                Some(size) => Self::surely_none(
-                    &held_sizes
-                        .iter()
-                        .enumerate()
-                        .map(|(c, held)| held - size[c])
-                        .collect::<Vec<_>>(),
-                )?,
-            };
-            let mut held = lots.clone();
-            let closed: Vec<f64> = total
-                .iter()
-                .enumerate()
-                .map(|(c, value)| {
-                    let mut left = match (&stop.size, flat) {
-                        (Some(size), false) => size[c],
-                        _ => held_sizes[c],
-                    };
-                    let mut sum = value + venue.fee(left, stop.exit);
-                    for lot in held.iter_mut() {
-                        if left <= EPSILON {
-                            break;
-                        }
-                        let take = math_min(lot.sizes[c], left);
-                        sum += venue.loss(take, lot.price, stop.exit);
-                        lot.sizes[c] -= take;
-                        left -= take;
-                    }
-                    sum
-                })
-                .collect();
-            let mut rest: Vec<Rc<LiveStop>> = live
-                .iter()
-                .filter(|other| !Rc::ptr_eq(other, stop))
-                .cloned()
-                .collect();
-            if flat {
-                let drop = self.drop;
-                rest.retain(|other| {
-                    if other.bracket {
-                        drop == ExactDrop::None || (drop == ExactDrop::Position && !other.position)
+            // closing all it holds flattens the trade; where the stop's size does that at some fills only, each part is walked
+            let over: Option<Vec<f64>> = stop.size.as_ref().map(|size| {
+                held_sizes
+                    .iter()
+                    .zip(size)
+                    .map(|(held, size)| held - size)
+                    .collect()
+            });
+            let branches = match over {
+                Some(over) if affine_most(&over, fills.as_deref()) > EPSILON => {
+                    if affine_least(&over, fills.as_deref()) > EPSILON {
+                        vec![(false, fills.clone())]
                     } else {
-                        !other.position
+                        let part = |sign| Some(Rc::new(fills_where(&over, sign, fills.as_deref())));
+                        vec![(true, part(1.0)), (false, part(-1.0))]
                     }
-                });
+                }
+                _ => vec![(true, fills.clone())],
+            };
+            for (flat, fills) in branches {
+                let mut held = lots.clone();
+                let last = held.len().wrapping_sub(1);
+                // a configuration outside `fills` may close more than it holds: the last lot goes below nothing, so every
+                // quantity stays affine and its corners read true
+                let closed: Vec<f64> = total
+                    .iter()
+                    .enumerate()
+                    .map(|(c, value)| {
+                        let mut left = match (&stop.size, flat) {
+                            (Some(size), false) => size[c],
+                            _ => held_sizes[c],
+                        };
+                        let mut sum = value + left.signum() * venue.fee(left, stop.exit);
+                        for (i, lot) in held.iter_mut().enumerate() {
+                            let take = if flat {
+                                lot.sizes[c]
+                            } else if i == last {
+                                left
+                            } else {
+                                math_min(lot.sizes[c], left)
+                            };
+                            sum += venue.loss(take, lot.price, stop.exit);
+                            lot.sizes[c] -= take;
+                            left -= take;
+                        }
+                        sum
+                    })
+                    .collect();
+                let mut rest: Vec<Rc<LiveStop>> = live
+                    .iter()
+                    .filter(|other| !Rc::ptr_eq(other, stop))
+                    .cloned()
+                    .collect();
+                if flat {
+                    for other in rest.iter().filter(|other| other.bracket) {
+                        self.met |= if other.position {
+                            DROPS_FULL
+                        } else {
+                            DROPS_PARTIAL
+                        };
+                    }
+                    let drop = self.drop;
+                    rest.retain(|other| {
+                        if other.bracket {
+                            drop == ExactDrop::None
+                                || (drop == ExactDrop::Position && !other.position)
+                        } else {
+                            !other.position
+                        }
+                    });
+                }
+                let held: Vec<WalkLot> = held
+                    .into_iter()
+                    .filter(|lot| lot.sizes.iter().any(|size| size.abs() > EPSILON))
+                    .collect();
+                self.walk(held, closed, rest, queue.clone(), fills)?;
             }
-            let held: Vec<WalkLot> = held
-                .into_iter()
-                .filter(|lot| lot.sizes.iter().any(|size| *size > EPSILON))
-                .collect();
-            self.walk(held, closed, rest, queue.clone())?;
         }
         Ok(())
     }
 }
 
-/// TS: affineMost. The most an affine quantity reaches over the fill box.
-pub(crate) fn affine_most(values: &[f64]) -> f64 {
+/// TS: affineAt.
+fn affine_at(values: &[f64], weights: &[f64]) -> f64 {
     values
         .iter()
-        .enumerate()
-        .skip(1)
-        .fold(values[0], |most, (_, value)| {
+        .zip(weights)
+        .fold(0.0, |sum, (value, weight)| sum + value * weight)
+}
+
+/// TS: affineMost. The most an affine quantity reaches over `fills`.
+pub(crate) fn affine_most(values: &[f64], fills: Option<&ExactFills>) -> f64 {
+    match fills {
+        Some(fills) => fills
+            .corners
+            .iter()
+            .fold(f64::NEG_INFINITY, |most, corner| {
+                math_max(most, affine_at(values, &corner.weights))
+            }),
+        None => values[1..].iter().fold(values[0], |most, value| {
             most + math_max(0.0, value - values[0])
-        })
+        }),
+    }
 }
 
 /// TS: affineLeast.
-pub(crate) fn affine_least(values: &[f64]) -> f64 {
-    values
-        .iter()
-        .enumerate()
-        .skip(1)
-        .fold(values[0], |least, (_, value)| {
+pub(crate) fn affine_least(values: &[f64], fills: Option<&ExactFills>) -> f64 {
+    match fills {
+        Some(fills) => fills.corners.iter().fold(f64::INFINITY, |least, corner| {
+            math_min(least, affine_at(values, &corner.weights))
+        }),
+        None => values[1..].iter().fold(values[0], |least, value| {
             least + math_min(0.0, value - values[0])
+        }),
+    }
+}
+
+/// TS: everyFill. Every fill of `parts` entries, each at its size or one lot.
+fn every_fill(parts: usize) -> ExactFills {
+    let corners = (0..1u32 << parts)
+        .map(|lots| {
+            let in_part = |i: usize| (lots >> i) & 1;
+            ExactCorner {
+                weights: std::iter::once(1.0 - f64::from(lots.count_ones()))
+                    .chain((0..parts).map(|i| f64::from(in_part(i))))
+                    .collect(),
+                tight: (0..parts).fold(0, |sides, i| sides | (1 << (2 * i as u32 + in_part(i)))),
+            }
         })
+        .collect();
+    ExactFills { corners, cuts: 0 }
+}
+
+/// TS: fillsWhere. The part of `fills` where an affine quantity is at most nothing (`sign` 1) or at least nothing (-1).
+fn fills_where(values: &[f64], sign: f64, fills: Option<&ExactFills>) -> ExactFills {
+    let parts = values.len() - 1;
+    let every;
+    let fills = match fills {
+        Some(fills) => fills,
+        None => {
+            every = every_fill(parts);
+            &every
+        }
+    };
+    let cut = 1 << (2 * parts as u32 + fills.cuts);
+    let (inside, outside): (Vec<_>, Vec<_>) = fills
+        .corners
+        .iter()
+        .map(|corner| (corner, sign * affine_at(values, &corner.weights)))
+        .partition(|(_, at)| *at <= EPSILON);
+    let mut corners: Vec<ExactCorner> = inside
+        .iter()
+        .map(|(corner, at)| ExactCorner {
+            weights: corner.weights.clone(),
+            tight: corner.tight | if *at < -EPSILON { 0 } else { cut },
+        })
+        .collect();
+    for (from, from_at) in inside.iter().filter(|(_, at)| *at < -EPSILON) {
+        for (to, to_at) in &outside {
+            // only an edge crosses at a corner: its ends share every side but one
+            let shared = from.tight & to.tight;
+            if (shared.count_ones() as usize) < parts - 1 {
+                continue;
+            }
+            let share = from_at / (from_at - to_at);
+            corners.push(ExactCorner {
+                weights: from
+                    .weights
+                    .iter()
+                    .zip(&to.weights)
+                    .map(|(weight, to)| weight + (to - weight) * share)
+                    .collect(),
+                tight: shared | cut,
+            });
+        }
+    }
+    ExactFills {
+        corners,
+        cuts: fills.cuts + 1,
+    }
 }
 
 /// TS: orderings. Every order of `items`.
@@ -968,7 +1137,10 @@ pub(crate) fn exact_venue_worlds(
                     replaces.push(id.clone());
                 }
             }
-            scope_choices.push(ExactScope::Replaces(replaces));
+            scope_choices.extend([false, true].map(|keeps_partials| ExactScope::Full {
+                replaces: replaces.clone(),
+                keeps_partials,
+            }));
         }
     }
     let drops: &[ExactDrop] = if bracketed {
@@ -987,6 +1159,11 @@ pub(crate) fn exact_venue_worlds(
         .reduce(math_min)
         .unwrap_or(f64::NAN);
     let entries: Vec<Rc<ExactEntry>> = entries.into_iter().map(Rc::new).collect();
+    let bracketed_ids: Vec<String> = entries
+        .iter()
+        .filter(|entry| entry.bracket.is_some())
+        .map(|entry| entry.id.clone())
+        .collect();
     let venue = Venue {
         ctx,
         is_long,
@@ -997,9 +1174,11 @@ pub(crate) fn exact_venue_worlds(
         stops: &stops,
         buffer,
         at_once_reference,
+        sized_ids: &sized_ids,
+        bracketed: &bracketed_ids,
     };
     let mut worlds: Vec<ExactWorld> = Vec::new();
-    for kept in 0..1u32 << optional {
+    'worlds: for kept in 0..1u32 << optional {
         let filled: Vec<Rc<ExactEntry>> = entries
             .iter()
             .filter(|entry| entry.index.is_none_or(|index| kept & (1 << index) != 0))
@@ -1011,26 +1190,64 @@ pub(crate) fn exact_venue_worlds(
             .cloned()
             .collect();
         for order in orderings(&at_once) {
+            // the worlds walked, by the choices each met and what it made of them
+            let mut walked: Vec<(u32, HashMap<u32, usize>)> = Vec::new();
             for scopes in bracket_scopes(&filled, &scope_choices) {
+                let scopes: Vec<(String, ExactScope)> = scopes
+                    .into_iter()
+                    .map(|(entry, scope)| (entry.id.clone(), scope.clone()))
+                    .collect();
                 // with no per-order bracket filled, dropping every bracket is the position world again
                 let per_order = scopes
                     .iter()
                     .any(|(_, scope)| *scope == ExactScope::PerOrder);
                 for drop in drops {
-                    if *drop != ExactDrop::All || per_order {
-                        match venue.walk_world(kept, &order, &filled, scopes.clone(), *drop) {
-                            Ok(world) => worlds.push(world),
-                            Err(Abort) => return None,
+                    if *drop == ExactDrop::All && !per_order {
+                        continue;
+                    }
+                    let choices = venue.choices_of(&scopes, *drop);
+                    let same = walked
+                        .iter()
+                        .find_map(|(met, made)| made.get(&(choices & met)).copied());
+                    let world = if let Some(same) = same {
+                        budget.steps.set(budget.steps.get() - 1);
+                        if budget.steps.get() < 0 {
+                            return None;
                         }
+                        ExactWorld {
+                            scopes: scopes.clone(),
+                            drop: *drop,
+                            ..worlds[same].clone()
+                        }
+                    } else {
+                        let Ok(world) =
+                            venue.walk_world(kept, &order, &filled, scopes.clone(), *drop)
+                        else {
+                            return None;
+                        };
+                        let made = (choices & world.met, worlds.len());
+                        match walked.iter_mut().find(|(met, _)| *met == world.met) {
+                            Some((_, seen)) => {
+                                seen.insert(made.0, made.1);
+                            }
+                            None => walked.push((world.met, HashMap::from([made]))),
+                        }
+                        world
+                    };
+                    let loss = world.loss;
+                    worlds.push(world);
+                    // an opening past the max loss in one world does not fit, whatever the rest read
+                    if opening.is_some() && loss > max_loss + LOSS_EPSILON {
+                        break 'worlds;
                     }
                 }
             }
         }
     }
     let mut sized: Vec<String> = Vec::new();
-    for id in sized_ids {
-        if !sized.contains(&id) {
-            sized.push(id);
+    for id in &sized_ids {
+        if !sized.contains(id) {
+            sized.push(id.clone());
         }
     }
     Some(ExactWorlds {

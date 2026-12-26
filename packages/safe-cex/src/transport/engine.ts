@@ -60,7 +60,7 @@ import { HyperliquidStartupFacts } from './hyperliquidStartupFacts';
 import { payloadSignedViaPublicProxy, refuseSignedPublicProxy } from './publicProxyGuard';
 import { getTransport } from './registry';
 import { proxyFleetForwards } from './tealstreet/proxyFleetAllowlist';
-import { PUBLIC_PROXY_READ_HOSTS, readsViaPublicProxy } from './tealstreet/publicCorsAllowlist';
+import { PUBLIC_CORS_HOSTS, PUBLIC_PROXY_READ_HOSTS, readsViaPublicProxy } from './tealstreet/publicCorsAllowlist';
 import {
   isTealstreetProxyAuthFailureBody,
   proxyAuthorizationHeader,
@@ -707,7 +707,11 @@ const httpTransport = (
     // The public proxy needs no proxy token, which a signed-out visitor cannot get (EH5),
     // and keeps public weight off the trading fleet's IPs; other hosts keep the exchange proxy.
     const publicProxy = provider.publicCorsProxy();
-    if (!publicProxy || !readsViaPublicProxy(exchange, request.url)) return exchangeProxyRoute(request, intent);
+    // Binance public reads bypass account routing, so the exchange proxy never carries them (EM9/EPW).
+    const binancePublic =
+      isPublicBinanceRead(exchange, request, intent) && PUBLIC_CORS_HOSTS.includes(new URL(request.url).host);
+    if (!publicProxy || !(binancePublic || readsViaPublicProxy(exchange, request.url)))
+      return exchangeProxyRoute(request, intent);
     return (
       (publicProxyFailed && exchangeProxyToken ? exchangeProxyRoute(request, intent) : undefined) ?? {
         baseURL: `${publicProxy}/${request.url}`,

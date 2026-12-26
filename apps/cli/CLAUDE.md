@@ -4,7 +4,7 @@ Terminal-based crypto trading interface built on Bun. Interactive REPL for direc
 
 **Remote signing lives in `services/exchange-server/`.** The legacy in-CLI `serve` mode + `serve-config.ts` (instance keypair, paired sessions, relay config) was deleted in the listener rebuild — only `src/tasks-store.ts` survives from that subtree for `~/.tealstreet/tasks.json` persistence. **The local loopback listener (`src/listener/`) is the WS+HTTP surface the browser talks to** on `127.0.0.1:53219`. Bound when the REPL launches, closed on REPL exit. See [`operations/listener.md`](../documentation/cli/operations/listener.md) for the end-to-end spec — wire shapes, auth, kill switches, ops.
 
-TradingView webhook delivery is unavailable on the current Tealstreet service. The standalone CLI still contains the old relay client pending its removal. Local HTTP hooks and browser-to-CLI loopback pairing are available.
+TradingView webhook delivery is unavailable on the current Tealstreet service. The hosted relay client was removed from the CLI (TEAL-565). Local HTTP hooks and browser-to-CLI loopback pairing are available.
 
 ## ⚠️ RULE — keep the user-facing docs in sync
 
@@ -167,8 +167,6 @@ src/
 │   ├── tasks-broadcast.ts   # state:tasks + fs.watch
 │   ├── hooks-store.ts       # hooks.json + secret/token plumbing
 │   ├── hook-repl.ts         # REPL `hook list/create/revoke/rotate/show`
-│   ├── webhook-relay.ts     # Hosted webhooks: outbound WS to news-gateway, ack-gated delivery runner
-│   ├── webhook-repl.ts      # REPL `webhook [status]/claim/release`
 │   ├── adapter-context.ts   # AsyncLocalStorage adapter override
 │   ├── config.ts            # 3 kill-switch readers
 │   └── handlers/
@@ -201,6 +199,13 @@ because every REPL exit path already calls `process.exit`. Shipped 0.10.5 hung
 on every `tealstreet <command>` that touched an exchange; a user had to Ctrl-C
 out of `balance`. `src/one-shot-teardown.test.ts` pins the wiring.
 
+Private startup resolves before the public ticker seed, so `buy $100` and `chase` were refused with "Price data
+is not available yet". `src/oneShotPrices.ts` waits (one 10 s budget per run, then a warning naming the market),
+but only for commands that cannot run without a price: a new one that needs `ticker.last` goes on its list, and
+anything that cancels, closes or only reads must never be on it. Both paths call `beforeChain` BEFORE the
+key-rejection checks, so a key rejected during the wait is still terminal; `runStep` calls `beforeStep` for an
+order later in a chain (`cancel; buy $100` cancels at once).
+
 A rejected API key is TERMINAL on this path (exit 1) for any command whose
 `requiresConnection` is not `false` — `start()` has no auth gate, so a venue
 that rejected the key still "starts", and running the command anyway is what
@@ -231,6 +236,32 @@ Load-bearing details:
 - **A closed stdout or stderr reader is not a crash** (`tealstreet ... | head`,
   TEALSTREET-CLI-9). `endQuietlyOnClosedOutput` (`src/broken-pipe.ts`) exits on an EPIPE
   from those two streams only, with the `--json` document's code; nothing is printed or reported.
+- **Nor is a terminal that went away** (a closed SSH session or pty under a running TUI,
+  TEALSTREET-CLI-A/B). Bun reports it three ways, all verified in a real pty: SIGHUP, EIO on
+  stdout's `'error'` event, and `setRawMode failed with errno: 5` on stdin's, which has no
+  listener and so reaches the crash handlers. All three call `endOnDeadTerminal`: every
+  long-running mode's `onTerminalGone` stop runs (the REPL's `stopSession`, each recorder, the
+  cross-trade daemon), then the run exits with that same code, after at most 10 s; a terminal
+  lost before a `--json` run's document exits 129, as a SIGHUP's default action did. **The SIGHUP
+  listener is what lets the stops run at all**: Bun's default kills the process. **It is
+  installed only when stdout is a terminal**, because a listener replaces an inherited ignore:
+  `nohup` ignores SIGHUP and moves stdout off the terminal (GNU's moves stdin too; BSD's on
+  macOS leaves it), so a recorder or `cross-trade run` under `nohup` must outlive the SSH
+  session. A run whose stdout is redirected without `nohup` keeps the default and dies
+  unstopped on a hangup, as before this change. **Every end of the REPL session goes through
+  `src/repl-session-end.ts`**: `startRepl`'s readline and each one `recreateReadline` rebuilds
+  after a watch screen close through `endReplSessionOnClose`, and `exit`/`quit` in either through
+  `endReplSession`, all awaiting the one `stopSession`. The rebuilt readline used to exit on close
+  without it and ignore `exit`. Each
+  stop is shared by every caller (`stopOnce`, or the daemon's `stopping ??=`), because a
+  hung-up pty also ends readline at once, and a second instant run would let its caller exit
+  mid-cleanup. Sentry's own uncaught-exception integration sees the raw-mode error before the
+  CLI's handler, so `beforeSend` drops it by `isDeadTerminalError`. A new long-running mode
+  registers its stop there, or a dead terminal ends it unstopped. `terminal-gone.test.ts`
+  drives a pty and fails if any of the three parts is removed, runs the fixture under GNU
+  `nohup` and an emulated BSD one to pin the gate, and hangs up or types `exit` after a real
+  watch screen and `recreateReadline`. Watch mode's own SIGTERM exit (143) still skips the stop;
+  outside a watch the REPL has no SIGTERM handler at all.
 - **This binary runs on user machines against their own accounts**, so the
   shared restrictive Sentry `dataCollection` baseline is used, `server_name` is
   deleted, and the HTTP/fetch integrations are filtered out (`Http` plus
@@ -270,7 +301,7 @@ All relative to the active user directory under `~/.tealstreet/profiles/<profile
   cli-core's `prepareCliOrder` gates with it (see `packages/cli-core/CLAUDE.md`).
 - `cli-export.json` — Default target for the `export` / `import` REPL
   commands (vars + aliases + reserved `binds`).
-- `listener.json` — Persistent `listenerId` UUID (web clients pin it; webhook claims route by it)
+- `listener.json` — Persistent `listenerId` UUID (web clients pin it)
 - `pairing.json` — Owner-only `pairingSecret` the startup checkin registers; `welcome` answers a browser's challenge with an HMAC under it, never the secret itself. One readable by others that cannot be chmodded is replaced, never registered; state files are written through a fresh exclusive temp file
 - `trusted-clients.json` — Approved web `clientId` → `{label, origin, approvedAt, paired}`. An entry without `paired` predates pairing and is approved once more before it is trusted (`isTrusted`)
 - `hooks.json` — Webhook registry (id + secret + command). **Contains shared secrets.**
@@ -312,6 +343,15 @@ that. Any future account-creation surface must expose the same fields.
 
 Note the proxy/tunnel path then requires `login` — an account can be added
 non-interactively but not _used_ through the proxy until the OAuth flow has run.
+
+### `account demo` opens the built-in demo account (TEAL-593)
+
+`src/demo-account.ts` mints with safe-cex `accounts/demoAccount.ts` (`mintDemoKey`) and the CLI login, then saves
+venue `paper` as that module's `DEMO_ACCOUNT_NAME`. The web app must use the same name, or two devices end up with
+two accounts on one key. It still carries its own copy (`apps/web/src/utils/demoAccount/mintDemoKey.ts`) until its
+cutover to this module; add no third one. A live `paper` account keeps its
+name and gets the fresh key; a real account holding the name is never replaced (`freeDemoAccountName`). A login
+change while the request is out saves nothing. Every failure is printed and exits 1.
 
 ### `account list` never prints signing material
 
@@ -468,7 +508,7 @@ epoch; never copy accounts or credentials from the previous user's config.
 Exchange output listeners capture that epoch when attached and drop old-session
 events before classification, logging, auditing or watch delivery.
 Every command-producing queue in `repl.ts` uses `enqueueSessionWork` at enqueue
-time, including initial/recreated readline, hosted webhooks and armed triggers.
+time, including initial/recreated readline and armed triggers.
 Do not rely on starting a scope only when a pending command is dispatched.
 Use `captureStorageSession` for callbacks invoked outside ALS (timers, watchers,
 exchange events); check it on execution and after awaits before publishing results.
@@ -764,29 +804,14 @@ name}` footer segment auto-runs the named script ~1×/sec
   web side treats missing-from-snapshot as "ignore" (not "deleted"),
   so a physical drop would not propagate the delete and could
   silently desync.
-- **Hosted webhooks run ONLY after the relay's ack.** `webhook-relay.ts`
-  sends `webhook.ack received` and runs the body only on
-  `webhook.acked accepted:true`; a refusal, a 10 s timeout or a dropped
-  socket means it never runs here. That ack is the at-most-once guarantee
-  (`fn_webhook_ack` in `supabase/webhook_relay.sql`), so do not add a path that
-  runs first and acks after. The body goes onto the REPL's `commandQueue` (the
-  same queue typed input uses) so an alert never interleaves with a chain the
-  user is mid-way through. Started from `startRepl` only — one-shot commands
-  must never hold that socket open. Design: `docs/plans/WEBHOOK_RELAY_v1.md`.
-- **`webhookRefusal` (`packages/cli-core/src/webhook/webhookGuard.ts`) is the
-  trust boundary for webhook bodies**, shared with the web listener. A hosted
-  body is text from whoever holds the URL, so `runStep` refuses any step whose
-  verb reconfigures the terminal or changes saved state when the ALS `source`
-  is `'webhook'` (local hook fires share it). It resolves the verb through the
-  command registry, so a command's aliases (`sim`, `use`) are refused with it,
-  and it runs AFTER user-alias expansion. `account`/`symbol` are refused, so a
-  webhook trades on the REPL's current account. A new command that changes
-  credentials, access, safety limits, files or persistent state belongs on
-  that list in the same commit.
-- **A webhook run drains its whole chain before acking** (`processCommand(body,
-{ drainFinalInFlight: true })`), or a one-step `buy` would report `done`
-  before the order existed. A refused sign-in is never retried with the same
-  token; the relay re-reads the token every minute so `login` revives it.
+- **There is no hosted webhook relay in the CLI** (removed with TEAL-565).
+  TradingView alerts no longer reach a CLI or browser listener and are unavailable
+  until hosted webhooks run on the user's DELEGATED session (TEAL-566).
+  `packages/cli-core/src/webhook/webhookGuard.ts` (`webhookRefusal`) stays in
+  cli-core as the trust boundary for that front door, but the CLI itself no
+  longer applies it: local hooks (`POST /hook/<id>`) run a command the user
+  saved, not text from whoever holds a URL. Do not reintroduce an outbound
+  webhook socket from the REPL.
 - **`X-Hook-Token` length-guard.**
   `apps/cli/src/listener/hooks-store.ts:verifyHookToken`
   short-circuits on `token.length !== hook.secret.length` BEFORE
