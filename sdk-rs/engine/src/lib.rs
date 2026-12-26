@@ -89,6 +89,7 @@ pub mod store;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod time;
+mod unknown_cause;
 pub mod url;
 pub mod wire;
 pub mod write_plan;

@@ -4551,11 +4551,16 @@ impl crate::engine::CoreCx<'_> {
                 }
                 let mut error = error;
                 if let Some(present) = self.io.core.write_failure_text {
-                    error.message = present(&error);
+                    let text = present(&error);
+                    error = error.unconfirmed(text);
                 }
                 Err(error)
             }
         };
+        // An Unknown terminal and its Unknown legs name the exchange's own reason (TEAL-1221).
+        if let Err(error) = &mut result {
+            crate::unknown_cause::present(error);
+        }
         // Presentation sees the final journal outcome, including engine-owned
         // failures; it cannot change evidence, partial IDs or reconciliation.
         if let Err(error) = &mut result
@@ -10460,8 +10465,8 @@ mod streaming_tests {
         )
         .unwrap();
         let mut presented = expected;
-        presented.message = format!("Bitunix couldn’t confirm this change.\nContext: {detail}");
-        let guided = presented.message.clone();
+        presented.message = "Bitunix couldn’t confirm this change.\nContext: The exchange reply didn’t confirm this change: native diagnostic (native-code). Check your open orders before trying again.".into();
+        let guided = format!("Bitunix couldn’t confirm this change.\nContext: {detail}");
         let raw = "Bitunix couldn’t confirm this change. Check your open orders before trying again.\nContext: raw warning";
         assert!(
             matches!(engine.drain_actions().collect::<Vec<_>>().as_slice(), [

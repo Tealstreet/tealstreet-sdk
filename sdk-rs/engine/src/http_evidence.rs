@@ -117,6 +117,30 @@ impl UnprovenEvidence {
         }
     }
 
+    /// The common error body's code and text, when the venue's hook kept neither, also on
+    /// the unknown rows its write plan already copied (TEAL-1221).
+    pub(crate) fn common_body(&mut self, body: &str) {
+        if self.error.venue_code.is_some() || self.error.venue_message.is_some() {
+            return;
+        }
+        let (code, message) = crate::unknown_cause::envelope(body);
+        if let Some(code) = &code {
+            self.venue_code(code);
+        }
+        if let Some(message) = &message {
+            self.venue_message(message);
+        }
+        let Some(rows) = self.error.elements.as_mut() else {
+            return;
+        };
+        for row in &mut rows.0 {
+            if let crate::write_plan::ElementResult::Unknown { error } = &mut row.result {
+                error.venue_code.clone_from(&self.error.venue_code);
+                error.venue_message.clone_from(&self.error.venue_message);
+            }
+        }
+    }
+
     /// Venue context the sealed terminal must still carry, such as protective
     /// orders a multi-step command leaves unresolved. Budgeted like other text.
     pub fn note(&mut self, text: &str) {

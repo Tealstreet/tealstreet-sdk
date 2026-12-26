@@ -928,6 +928,20 @@ impl VenueError {
         self
     }
 
+    /// Replaces the message. When a bare unconfirmed sentence takes its place, what it said
+    /// moves to an empty `venue_message`, so the engine can still name it (TEAL-1221).
+    pub fn unconfirmed(mut self, guidance: impl Into<String>) -> Self {
+        let said = std::mem::replace(&mut self.message, guidance.into());
+        if self.venue_message.is_none()
+            && crate::unknown_cause::generic(&self.message)
+            && !said.trim().is_empty()
+            && !crate::unknown_cause::generic(&said)
+        {
+            self.venue_message = Some(said.into());
+        }
+        self
+    }
+
     /// A reduce-only order the venue refused, at send or by cancelling it after
     /// acceptance. Every venue uses this one text so both read the same;
     /// the venue's own words stay in `venue_message`.

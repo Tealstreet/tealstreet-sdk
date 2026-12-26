@@ -3124,6 +3124,7 @@ impl<V: Venue> Engine<V> {
                     |evidence| {
                         evidence.retry_after_ms(crate::classify::retry_after_ms(&response));
                         venue.unproven_http_evidence(&pending.value, response, evidence);
+                        evidence.common_body(response.body);
                     },
                 );
                 if recorded.is_ok() {
