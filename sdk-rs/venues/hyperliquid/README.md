@@ -389,7 +389,11 @@ that cloid (or the cloid of any open order): it is matched to the row carrying i
 sent by that row's oid. A cancel sent before the row is listed is held by the engine
 (`placement_acks`, at most ten seconds) and goes out when the row arrives. If it never
 does, the refusal says HL hasn't listed the order yet, not that it isn't open. Two open
-rows sharing a cloid cancel neither. An amend still needs the oid.
+rows sharing a cloid cancel neither.
+
+An amend by cloid works the same way (TEAL-1124). The engine swaps the cloid for the listed
+row's oid once (`Venue::orders_named_by_client_id`), after that wait and before its stop
+checks, order minimum, locks and this adapter, so each of them judges the real order.
 
 Decoded failed cancellation batches retain an indexed logical journal beside
 the engine's native classification and partial metadata. Confirmed rows report

@@ -1857,7 +1857,12 @@ impl MaintainerState {
         full_only: bool,
         now: f64,
     ) -> bool {
-        let in_store: BTreeSet<&str> = view.orders.iter().map(|o| o.id.as_str()).collect();
+        let mut in_store: BTreeSet<&str> = view.orders.iter().map(|o| o.id.as_str()).collect();
+        if self.arrivals_by_id {
+            // Hyperliquid answers a whole stop with its client id, never its row's id (TEAL-1124)
+            let client_ids = view.orders.iter().map(|o| o.client_order_id.as_deref());
+            in_store.extend(client_ids.flatten().filter(|id| !id.is_empty()));
+        }
         let mut own_shown = false;
         if let Some(awaiting) = self.awaiting_frame.get_mut(k) {
             awaiting.retain(|id| {

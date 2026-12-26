@@ -5425,6 +5425,11 @@ pub trait Venue {
     fn cancel_needs_stored_order(&self) -> bool {
         false
     }
+    /// A placement may answer with its client id, so a cancel or amend may name one. It is
+    /// swapped for the listed row's id before any check, lock or venue sees it (TEAL-1124).
+    fn orders_named_by_client_id(&self) -> bool {
+        false
+    }
     /// The venue judges this stop or take profit edit's trigger itself: it may turn
     /// the order into the other kind by where the new price lies, or check a native
     /// kind the stored one does not show. The engine then keeps only its implausible-price guard.
@@ -7278,6 +7283,11 @@ impl<V: Venue> Engine<V> {
                     Err(command) => event = Event::Command(command),
                 }
             }
+        }
+        if self.venue.orders_named_by_client_id()
+            && let Event::Command(command) = &mut event
+        {
+            crate::placement_acks::resolve_client_ids(&self.store, command);
         }
         if self.public_feed_policy() != PublicFeedPolicy::Direct
             && matches!(&event, Event::WsOpened { socket } | Event::WsBinary { socket, .. }

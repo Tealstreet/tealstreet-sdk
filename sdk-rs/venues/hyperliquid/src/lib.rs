@@ -1464,6 +1464,11 @@ impl Venue for Hyperliquid {
         true
     }
 
+    /// A full-position trigger is answered with no oid, so its caller holds only its cloid.
+    fn orders_named_by_client_id(&self) -> bool {
+        true
+    }
+
     fn guard_order_mutations(&self) -> bool {
         true
     }
