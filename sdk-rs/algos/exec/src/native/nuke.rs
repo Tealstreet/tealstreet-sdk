@@ -536,19 +536,20 @@ fn unseen_orders_warning(capabilities: &safe_cex_engine::Capabilities) -> Option
         .then_some(NUKE_UNSEEN_ORDERS)
 }
 
-struct FreshRead {
-    skipped: Vec<String>,
-    open: Vec<OpenRow>,
+/// The account's positions as a read issued now answered. `skipped`: symbols whose rows it could not map.
+pub struct FreshRead {
+    pub skipped: Vec<String>,
+    pub open: Vec<OpenRow>,
 }
 
-struct OpenRow {
-    symbol: String,
-    side: String,
-    contracts: f64,
+pub struct OpenRow {
+    pub symbol: String,
+    pub side: String,
+    pub contracts: f64,
 }
 
 /// The `readPositions` answer; `None` for anything but its exact object shape.
-fn parse_fresh_read(answer: &Value) -> Option<FreshRead> {
+pub fn parse_fresh_read(answer: &Value) -> Option<FreshRead> {
     let skipped = answer["skipped"]
         .as_array()?
         .iter()

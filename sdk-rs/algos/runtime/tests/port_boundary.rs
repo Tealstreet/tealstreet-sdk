@@ -13,6 +13,8 @@ const ALLOWED: &[&str] = &[
     "engine::CommandId",
     "engine::Fill",
     "engine::Query",
+    // The one venue action the port offers: `AlgoCx::fresh_price`.
+    "engine::VenueAction::ReadTicker",
     "error",
     "write_plan",
     "command::decode_command",

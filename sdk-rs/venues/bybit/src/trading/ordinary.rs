@@ -34,6 +34,7 @@ use std::collections::VecDeque;
 
 mod cancellations;
 mod placements;
+pub(crate) mod price;
 mod protective;
 mod write_plan;
 use cancellations::Cancellations;
@@ -56,6 +57,8 @@ pub(crate) struct Ordinary {
     command: Command,
     stage: Stage,
     protection: Option<Box<partial::Readiness>>,
+    /// Symbols whose current price this command has read (`price.rs`).
+    priced: Vec<String>,
     hyro: Option<HyroCall>,
 }
 
@@ -75,6 +78,11 @@ enum Stage {
     Idle,
     ProtectiveRead {
         context: Context,
+    },
+    Price {
+        symbol: String,
+        context: Context,
+        sent_at: f64,
     },
     Mode {
         symbol: String,
@@ -531,6 +539,7 @@ impl BybitLinear {
                 command,
                 stage: Stage::Idle,
                 protection: None,
+                priced: Vec::new(),
                 hyro: None,
             },
         );
@@ -691,6 +700,19 @@ impl BybitLinear {
             };
             self.trading.ordinary.insert(id, entry);
             return;
+        }
+        match self.prepare_price(cx, id, &entry) {
+            Ok(Some(stage)) => {
+                entry.stage = stage;
+                self.trading.ordinary.insert(id, entry);
+                return;
+            }
+            Err(error) => {
+                cx.command_error(id, error.message.clone());
+                let _ = cx.fail_preflight(&entry.preflight, error);
+                return;
+            }
+            Ok(None) => {}
         }
         let job = match self.plan_job(cx, &entry.command) {
             Some(Ok(job)) => job,
@@ -1280,6 +1302,9 @@ impl BybitLinear {
         match &mut entry.stage {
             Stage::ProtectiveRead { context } if *context == request.context => {
                 self.on_protective_read(cx, request.command, entry, &response)
+            }
+            Stage::Price { context, .. } if *context == request.context => {
+                self.on_price_response(cx, request.command, entry, &response)
             }
             Stage::Mode { context, .. } if *context == request.context => {
                 self.on_mode_response(cx, request.command, entry, &response)
@@ -2010,7 +2035,9 @@ impl BybitLinear {
                     .front()
                     .is_some_and(|leg| matches!(leg.planned.call, Call::PartialStop { .. }))
             })
-            .and_then(|flow| flow.replacement_refusal(cx.store))
+            .and_then(|flow| {
+                flow.replacement_refusal(cx.store, !self.ticker_unstreamed(flow.symbol()))
+            })
         else {
             return;
         };
@@ -2037,7 +2064,7 @@ impl BybitLinear {
             return false;
         };
         if self.trading.gone_before_cancel.contains(replaced)
-            || flow.validate(cx.store, true).is_err()
+            || flow.validate(cx.store, false).is_err()
         {
             return false;
         }
@@ -2295,7 +2322,7 @@ impl BybitLinear {
             self.after_hyro(cx, &key, request.command);
             return;
         }
-        if let Stage::ProtectiveRead { context } = &entry.stage
+        if let Stage::ProtectiveRead { context } | Stage::Price { context, .. } = &entry.stage
             && *context == request.context
         {
             let _ = cx.fail_preflight(&entry.preflight, error.outcome(Outcome::NotSent));
@@ -2370,7 +2397,9 @@ impl BybitLinear {
             let refusal = run
                 .partial
                 .as_ref()
-                .and_then(|flow| flow.replacement_refusal(cx.store))
+                .and_then(|flow| {
+                    flow.replacement_refusal(cx.store, !self.ticker_unstreamed(flow.symbol()))
+                })
                 .unwrap_or_else(|| error.message.clone());
             let swapped = self.swap_replacement_for_put_back(cx, request.command, run, refusal);
             self.trading.gone_before_cancel.remove(&replaced);
@@ -2508,8 +2537,10 @@ impl BybitLinear {
         }
         if let Some(flow) = &run.partial {
             match active.leg.planned.call {
-                Call::PartialStop { .. } => flow.validate(store, false)?,
-                Call::RestorePartialStop { .. } => flow.validate(store, true)?,
+                Call::PartialStop { .. } => {
+                    flow.validate(store, !self.ticker_unstreamed(flow.symbol()))?
+                }
+                Call::RestorePartialStop { .. } => flow.validate(store, false)?,
                 _ => {}
             }
         }
@@ -2909,7 +2940,11 @@ impl BybitLinear {
     fn satisfied_effects(&mut self, cx: &mut Cx<'_, Pending>, call: &Call) {
         match call {
             Call::Leverage { symbol, leverage } => self.apply_leverage(cx, symbol, *leverage),
-            Call::PositionMode { hedged } => self.apply_position_mode(cx, *hedged),
+            // Bybit's "not modified" proves nothing about symbols it would skip.
+            Call::PositionMode { hedged } => {
+                let kept = self.mode_switch_kept(cx);
+                self.apply_position_mode(cx, *hedged, &kept);
+            }
             Call::MarginMode { isolated } => self.apply_margin_mode(cx, *isolated),
             Call::PartialStop { .. } => self.schedule_partial_stop_refresh(cx),
             // Already gone when we canceled it: a refused replacement never puts it back.
@@ -2963,11 +2998,12 @@ impl BybitLinear {
         self.fetch_positions(cx);
     }
 
-    fn apply_position_mode(&mut self, cx: &mut Cx<'_, Pending>, hedged: bool) {
+    /// `kept`: symbols a partial switch left on their old mode.
+    fn apply_position_mode(&mut self, cx: &mut Cx<'_, Pending>, hedged: bool, kept: &[String]) {
         cx.store.set_hedged(hedged);
         self.trading.mode_version += 1;
         if cx.frame_fed() {
-            self.hold_position_mode(cx, hedged);
+            self.hold_position_mode(cx, hedged, kept);
             return;
         }
         self.refresh_after_mode_change(cx);
@@ -3419,19 +3455,27 @@ impl BybitLinear {
                 if !Self::accepted(cx, context, Vec::new()) {
                     return Decision::Lost;
                 }
-                self.apply_position_mode(cx, *hedged);
                 // Symbols with open orders or positions stay on the old mode; retCode is 0.
                 #[derive(serde::Deserialize)]
                 struct Answer {
                     #[serde(rename = "retMsg")]
                     message: Option<String>,
                 }
-                if let Some(message) = serde_json::from_str::<Answer>(response.body)
+                let partial = serde_json::from_str::<Answer>(response.body)
                     .ok()
                     .and_then(|body| body.message)
-                    .filter(|message| message.starts_with("Partial symbols"))
-                {
-                    cx.command_error(context_command(context), message);
+                    .is_some_and(|message| message.starts_with("Partial symbols"));
+                let kept = if partial {
+                    self.mode_switch_kept(cx)
+                } else {
+                    Vec::new()
+                };
+                self.apply_position_mode(cx, *hedged, &kept);
+                if partial {
+                    cx.command_error(
+                        context_command(context),
+                        partial_mode_switch_message(*hedged, &kept),
+                    );
                 }
                 Decision::Next(Vec::new())
             }
@@ -3464,6 +3508,21 @@ impl BybitLinear {
         }
         self.select_category(selected);
     }
+}
+
+/// Bybit's partial reply names no symbols; the kept ones are what this
+/// engine saw with open orders or a position.
+fn partial_mode_switch_message(hedged: bool, kept: &[String]) -> String {
+    const NAMED: usize = 5;
+    let mode = if hedged { "Hedge" } else { "One-way" };
+    let except = match kept.len() {
+        0 => "symbols with open orders or a position".to_owned(),
+        n if n <= NAMED => kept.join(", "),
+        n => format!("{} and {} more", kept[..NAMED].join(", "), n - NAMED),
+    };
+    format!(
+        "{mode} mode is on, except for {except}: Bybit keeps a symbol's position mode while it has open orders or a position. Close them, then switch again."
+    )
 }
 
 fn context_command(context: &Context) -> CommandId {
