@@ -1006,6 +1006,12 @@ async fn blofin_stale_signature_slice_halts_without_replacing_it() {
             assert_eq!(error["elements"][1]["status"], "unknown");
             assert_eq!(error["elements"][2]["status"], "notSent");
             assert_eq!(error["elements"][1]["error"]["venueCode"], "152405");
+            // The cause the engine named stays in the slice's text (TEAL-1221).
+            assert!(
+                error["elements"][1]["error"]["message"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("(152405)"))
+            );
         })
         .await;
 }

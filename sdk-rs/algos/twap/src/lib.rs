@@ -127,8 +127,12 @@ pub struct TwapOrderRequest {
 pub type SliceFailure = safe_cex_engine::error::VenueError;
 
 fn unknown_outcome(mut error: SliceFailure) -> SliceFailure {
-    error.message =
-        "We couldn’t confirm this change. Check your open orders before trying again.".to_owned();
+    const TEXT: &str =
+        "We couldn’t confirm this change. Check your open orders before trying again.";
+    // The engine already named the cause inside this sentence (TEAL-1221).
+    if !safe_cex_engine::error::carries_guidance(&error.message, TEXT) {
+        error.message = TEXT.to_owned();
+    }
     error.outcome = Some(safe_cex_engine::error::Outcome::Unknown);
     error
 }
