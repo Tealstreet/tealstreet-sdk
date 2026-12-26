@@ -7,6 +7,16 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-26 — #4682 raises the Phemex ceiling
+
+Long scaled orders finishing inside the minute limit (TEAL-1219) add the leg spacing, the two honest
+early stops and the single read after the last leg. CI measured `1bbc47dc85` at the size below. The cap
+is rule 17 on that: plus the 10240 B reserve, rounded up to a KiB. The combined cap is unchanged.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| phemex | [2459495](https://github.com/Tealstreet/tealstreet-sdk/commit/1bbc47dc8540da7da1f484ff30e2e6102b4724ba) | 2457600 | 2469888 |
+
 ## 2026-12-24 — #4567 raises the Bitunix ceiling
 
 Telling a whole-position TP/SL from a sized one after a reload (TEAL-972) adds a fills read and its
