@@ -5982,3 +5982,15 @@ unchanged. CI kept no combined module, so that row has no hash.
 | polymarket | [1930888](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859563) | 1926144 | 1941504 | 10616 | `3f068abb335a4a2bcc99000784961e6824af9cf488eb3f6d19dfad289c237478` |
 | txflow | [2450103](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859536) | 2447360 | 2460672 | 10569 | `c298d32316fcb5e661051b39cac67a710f2687ec522122247c8d57489d52f831` |
 | combined | [20090273](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859116) | 20078592 | 20101120 | 10847 | n/a |
+
+## 2026-12-27 — #4683 raises the combined ceiling for `positionsStale` (TEAL-1099)
+
+Tracking when each family's positions list was asked for, and listing again after a stream gap, adds
+12137 B to the combined module: 20097763 B on
+[master](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51992333518/job/160753998848), which left
+3357 B, to the size below at `9e1a37963f`. That is 8780 B over. Rule 17 adds the 10240 B reserve and rounds
+up to a KiB. Every family fits its own cap, and those are unchanged. CI kept no combined module, so the row has no hash.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | [20109900](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51994837103/job/160762058439) | 20101120 | 20120576 | 10676 | n/a |
