@@ -949,7 +949,12 @@ export class DelegatedOutbox {
         // A closed-schema rejection is terminal, but is never a replay brand.
         row.state = 'unsupported';
         row.error = { message: data.error.message, outcome: 'unsupported' };
-      } else if (data.outcome === 'refused' || (data.outcome === 'unknown' && data.error.outcome === 'unknown')) {
+      } else if (
+        // A plain refusal is uncertainty. One that claims `notSent` in a malformed receipt, or
+        // contradicts itself with `unknown`, is no receipt at all.
+        (data.outcome === 'refused' && data.error.outcome !== 'notSent' && data.error.outcome !== 'unknown') ||
+        (data.outcome === 'unknown' && data.error.outcome === 'unknown')
+      ) {
         row.state = 'unknown';
         const causeCode = readUnknownWriteCause(data.error.causeCode);
         row.error = { message: data.error.message, outcome: 'unknown', ...(causeCode ? { causeCode } : {}) };

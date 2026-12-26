@@ -248,7 +248,7 @@ describe('action writes share the handoff evidence model', () => {
     restored.close();
   });
   // TEAL-1221: a plain `refused` proves nothing, but its reason must still reach the page.
-  it.each([undefined, 'rejected', 'unknown'])('shows why a %s refusal left an action unknown', async (outcome) => {
+  it.each([undefined, 'rejected'])('shows why a %s refusal left an action unknown', async (outcome) => {
     const f = fixture();
     const box = await DelegatedOutbox.open(f.options);
     const c = box.connect(f.connection());
@@ -273,6 +273,22 @@ describe('action writes share the handoff evidence model', () => {
     expect(restored.entries()[0]).toMatchObject({ state: 'notSent', error: { message: 'router proof' } });
     expect(f.writes).toHaveLength(1);
     restored.close();
+  });
+  it.each([
+    { message: 'x'.repeat(513), outcome: 'notSent' },
+    { message: 'unproven', outcome: 'unknown' },
+  ])('ignores a refused receipt that is malformed or contradicts itself (%#)', async (error) => {
+    const f = fixture();
+    const box = await DelegatedOutbox.open(f.options);
+    const c = box.connect(f.connection());
+    const id = await box.enqueueAction(cancel);
+    const before = box.entries()[0];
+    const refused = receipt(box, id, 'refused');
+    refused.d.error = error as typeof refused.d.error;
+    await box.receive(c, refused);
+    expect(box.entries()[0].state).toBe(before.state);
+    expect(box.entries()[0]).not.toHaveProperty('error');
+    box.close();
   });
   it.each([undefined, 'unknown'] as const)(
     'requires positive proof for a placement refusal sharing the action store (%s)',

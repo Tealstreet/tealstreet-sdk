@@ -105,8 +105,9 @@ This requires proof that the ENTIRE action was not sent. Pre-dispatch validation
 unadmitted account, unsupported capability, expired key, explicit native
 notSent and a whole-action venue rejection (engine `rejected` with no partial
 effects or non-notSent element) are examples. ACK(false) is permitted only with that proof.
-A refused outcome without `notSent` proves nothing: the SDK keeps the action unknown,
-shows its message and never resends it (TEAL-1221).
+A refused outcome with `rejected` or no error outcome proves nothing: the SDK keeps the
+action unknown, shows its message and never resends it (TEAL-1221). One paired with
+`unknown` contradicts itself and is ignored like any malformed receipt.
 
 unknown: result is null; error is {message:<bounded text>,outcome:"unknown"}.
 Any uncertain/partial action, post-dispatch interruption, malformed completion,
