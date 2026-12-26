@@ -896,6 +896,9 @@ impl<P: AccountPort + 'static> AccountPort for RejectTap<P> {
     fn next_command_id(&self) -> CommandId {
         self.port.next_command_id()
     }
+    fn manages(&self, command: &Command) {
+        self.port.manages(command)
+    }
     fn command(&self, command: Command) -> CommandFuture {
         let target = placement_target(&command);
         self.tap_rejection(target, self.port.command(command))

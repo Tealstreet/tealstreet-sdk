@@ -692,6 +692,7 @@ One dispatch runs at a time per account, in arrival order (`src/automation_lanes
 `Turn` with the work in `automation::Run`, not only with the route: the work outlives the route.
 Match repeats before checking expiry, by intent and never by `triggerId`: "expired" is proof of
 not sent to the router. No other order path may take a turn.
+Check and hand off each leg under one `User::admit`, which a drain waits for. `AutomationSent` counts a sent leg as pending until it is answered.
 The route skips the shared `/proof/*` limiter: each signed owner has its own rate there, and a refusal
 is a remembered `busy` receipt, never a 429. `Action` and its nested types are closed; write a kind
 without fields as `{}`, since serde lets a unit variant carry unknown fields.
@@ -832,7 +833,7 @@ have stopped, at most 10 s, the link signs only commands `OwnOrdersPort` marked
 Never give EXEC that port, nor widen `cancels_by_id` to an account- or symbol-wide
 cancel: both reach orders the user placed. `algo_stop.rs` reports every such order
 without an accepted cancel, also on venues that do not fence command writes, which get
-no signatures, and a placement whose answer was lost in the last 60 s. Contract: DESIGN.md.
+no signatures, and a placement whose answer was lost until the account's orders answer it: time alone never does. Contract: DESIGN.md.
 
 ## Host notifications (AGT-37)
 

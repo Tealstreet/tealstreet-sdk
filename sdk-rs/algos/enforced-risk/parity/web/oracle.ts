@@ -205,7 +205,11 @@ type Web = Record<string, (...args: never[]) => unknown>;
 const spoken = new Map<string, { key: string; params: Record<string, unknown> }>();
 const recorder = {
   t: (key: string, options: Record<string, unknown> = {}) => {
-    const { defaultValue, interpolation: _interpolation, ...params } = options;
+    const { defaultValue, interpolation: _interpolation, ...values } = options;
+    // only those the text uses: `spoken` is keyed by the text, so an unused one could be a later call's (TEAL-1074)
+    const params = Object.fromEntries(
+      Object.entries(values).filter(([name]) => String(defaultValue ?? key).includes(`{{${name}}}`)),
+    );
     const text = String(defaultValue ?? key).replace(/{{(\w+)}}/g, (_, name: string) => String(params[name]));
     spoken.set(text, { key, params });
     return text;
@@ -706,6 +710,9 @@ const SLOT_KINDS = [
   'free',
   'flat',
   'reopen',
+  'resize',
+  'reopenUnseen',
+  'reopenUnseen',
 ];
 
 /** A take profit sent from Tealstreet: the orders it found and the ids its answer named. */
@@ -818,9 +825,7 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
         return stopOrder(price, false, amount, { id: child, parentId: id, reduceOnly: false });
     }
   };
-  // a slot case reopens as it was: telling two trades apart by entry and size is TEAL-1063, whose web half is not in yet
-  const slotSize = oneSlot ? rng.int(1, 40) * lot : 0;
-  const size = () => slotSize || rng.int(1, 40) * lot;
+  const size = () => rng.int(1, 40) * lot;
   /** When the account list now shown was asked for, and the trader's order that fills BloFin's slot at the venue. */
   let ordersReadAt: number | undefined;
   let filler: Order | undefined;
@@ -1194,6 +1199,12 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
         store.orders = store.orders.filter((o) => o !== gone);
         if (gone.type === OrderType.StopLoss && rng.chance(0.4))
           store.orders = [...store.orders, { ...gone, status: OrderStatus.Canceled, lastUpdate: Date.now() }];
+        break;
+      }
+      case 'reopenUnseen': {
+        // closed and reopened between two frames, never seen flat (TEAL-1063)
+        const entryPrice = rng.chance(0.8) ? at(scene.center, rng.pick([-0.3, -0.1, 0.1, 0.3])) : scene.center;
+        store.positions = store.positions.length > 0 ? [{ ...position(size()), entryPrice } as Position] : [];
         break;
       }
       case 'relist':

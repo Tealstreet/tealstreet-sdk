@@ -887,7 +887,9 @@ impl ChaserBook {
 
     async fn command(&self, build: impl FnOnce(u32) -> Command) -> Result<String, VenueError> {
         let id = self.cx.port.next_command_id();
-        self.cx.port.command(build(id)).await
+        let command = build(id);
+        self.cx.port.manages(&command);
+        self.cx.port.command(command).await
     }
 
     /// The refusal of each cancel command that failed, with its ids. A row the store

@@ -443,7 +443,11 @@ pub struct AccountHandle {
     sockets: Arc<std::sync::Mutex<crate::SocketHealth>>,
     store_inputs: Arc<std::sync::Mutex<safe_cex_store_frames::Inputs>>,
     placements: crate::own_placements::Placements,
+    managed_orders: ManagedOrders,
 }
+
+/// Orders this account's algos watch themselves, written by the algo host before it sends.
+type ManagedOrders = Arc<std::sync::Mutex<safe_cex_engine::exchange_cancel::ManagedOrders>>;
 
 /// The first disposal request or unrequested actor termination owns this cause.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -504,6 +508,7 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
     let disposal = actor.disposal.clone();
     let store_inputs = actor.store_inputs.clone();
     let placements = actor.placements.clone();
+    let managed_orders = actor.managed_orders.clone();
     let task = tokio::task::spawn_local(async move {
         #[cfg(not(feature = "address-nonce"))]
         {
@@ -525,6 +530,7 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
         sockets,
         store_inputs,
         placements,
+        managed_orders,
     };
     Ok((handle, task))
 }
@@ -607,10 +613,25 @@ pub struct InputRefused {
     pub notice: Arc<str>,
 }
 
+/// Poison-safe: it only decides whether a notice is shown.
+fn managed(
+    orders: &ManagedOrders,
+) -> std::sync::MutexGuard<'_, safe_cex_engine::exchange_cancel::ManagedOrders> {
+    orders
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl AccountHandle {
     /// The order identities this account's own clients placed (AGT-196).
     pub fn placements(&self) -> crate::own_placements::Placements {
         self.placements.clone()
+    }
+
+    /// `command`, about to be sent as `client`, places or amends orders its algo watches itself:
+    /// the user is not told when the exchange cancels one.
+    pub fn manage_orders(&self, client: u64, command: &Command) {
+        managed(&self.managed_orders).manage(client, command);
     }
 
     /// Configure account labels for the native UI sections before clients join.
@@ -1075,6 +1096,7 @@ struct Account<V: Venue, T: Transport> {
     store_inputs: Arc<std::sync::Mutex<safe_cex_store_frames::Inputs>>,
     store_frames: safe_cex_store_frames::Emitter,
     placements: crate::own_placements::Placements,
+    managed_orders: ManagedOrders,
     /// The store's order revision `observe_legs` last looked at.
     legs_revision: Option<u64>,
 }
@@ -1103,6 +1125,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             store_inputs: Arc::default(),
             store_frames: Default::default(),
             placements: Arc::default(),
+            managed_orders: Arc::default(),
         }
     }
 
@@ -1340,6 +1363,9 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     if let Some(pending) = pending
                         && let Some(client) = pending.client
                     {
+                        managed(&self.managed_orders).settled(client, pending.original, || {
+                            crate::own_placements::result_ids(&result)
+                        });
                         let text = encode_notice(ServerNotice::Done {
                             command: pending.original,
                             result: Some(&result),
@@ -1383,6 +1409,13 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     if let Some(pending) = pending
                         && let Some(client) = pending.client
                     {
+                        managed(&self.managed_orders).settled(client, pending.original, || {
+                            error
+                                .partial
+                                .as_ref()
+                                .map(|partial| partial.order_ids.clone())
+                                .unwrap_or_default()
+                        });
                         let text = encode_notice(ServerNotice::Done {
                             command: pending.original,
                             result: None,
@@ -1413,6 +1446,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     if let Some(pending) = self.pending.get(&command)
                         && let Some(client) = pending.client
                     {
+                        managed(&self.managed_orders).progress(client, pending.original, &receipts);
                         let text = encode_notice(ServerNotice::CommandProgress {
                             command: pending.original,
                             receipts: &receipts,
@@ -1589,6 +1623,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                         }
                         None
                     };
+                    managed(&self.managed_orders).quiet(&mut event);
                     let level = event.level.as_str();
                     self.route_log(
                         owner,
@@ -3169,6 +3204,19 @@ mod tests {
                 cx.command_error(command, "placement rejected");
                 return;
             }
+            if let Some(id) = text.strip_prefix("cancelled:") {
+                cx.event(
+                    Level::Error,
+                    safe_cex_engine::log::code::ORDER_REJECTED,
+                    "cancelled",
+                    vec![
+                        ("exchangeCancel", "postOnly".into()),
+                        ("orderType", "limit".into()),
+                        ("clientOrderId", id.into()),
+                    ],
+                );
+                return;
+            }
             if let Some(command) = text.strip_prefix("placed:") {
                 let command: u32 = command.parse().expect("placed command");
                 cx.done(command, format!(r#"["venue-{command}"]"#));
@@ -3523,6 +3571,44 @@ mod tests {
         assert_eq!(done["detail"]["outcome"], "unknown");
         assert!(actor.pending.is_empty());
         assert_eq!(*sent.borrow(), [safe_cex_engine::Method::Post]);
+    }
+
+    // TEAL-1190: a chase re-prices after its own post-only bounce, so clients hear of it as
+    // info; the same cancel of an order a user placed stays an error.
+    #[test]
+    fn an_exchange_cancel_of_an_algos_order_is_info() {
+        let (mut actor, mut receivers) = event_actor(4096);
+        while receivers[0].try_recv().is_ok() {}
+        let mut place = |command, managed: bool| {
+            let placed = Command::PlaceOrders {
+                command,
+                orders: Vec::new(),
+            };
+            if managed {
+                super::managed(&actor.managed_orders).manage(1, &placed);
+            }
+            actor.command(1, placed);
+            let internal = actor.next_command;
+            let mut heard = Vec::new();
+            for text in [internal.to_string(), format!("cancelled:native-{internal}")] {
+                let now = (actor.host.clock)();
+                actor.host.engine.handle(
+                    now,
+                    Event::WsMessage {
+                        socket: SocketId(1),
+                        text: &text,
+                    },
+                );
+                actor.execute();
+            }
+            while let Ok(Outgoing::Text(text)) = receivers[0].try_recv() {
+                heard.push(serde_json::from_str::<serde_json::Value>(&text).unwrap());
+            }
+            let event = heard.iter().find(|notice| notice["type"] == "event");
+            event.expect("the event is still sent")["level"].clone()
+        };
+        assert_eq!(place(71, true), "info");
+        assert_eq!(place(72, false), "error");
     }
 
     // TEAL-872: a command taken off the account's queue after its authority ended is answered

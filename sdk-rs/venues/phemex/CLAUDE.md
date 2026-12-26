@@ -88,3 +88,6 @@ refreshes it once in case their end is never delivered. Each such order is told 
 the engine's `orders.unreadable` notice and cleared by `orders.readable` (TEAL-935; per-symbol
 coverage is TEAL-992).
 Keep the stream open while a stop replacement still needs it for the cancel.
+
+An untriggered trigger order's `leavesQtyRq` is `0`, not its size; `OrderRow::orders` ignores it
+until the order fires, so `remaining` comes from the order size.

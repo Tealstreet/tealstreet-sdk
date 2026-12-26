@@ -468,16 +468,13 @@ impl HeldSides {
             .record
             .iter()
             .map(|(side, entry)| {
-                (
-                    json!(side).to_string(),
-                {
+                (json!(side).to_string(), {
                     let mut value = json!({ "at": entry.at, "held": entry.held, "ids": entry.ids });
                     if entry.paused {
                         value["paused"] = json!(true);
                     }
                     value
-                },
-                )
+                })
             })
             .collect();
         Some(json!({ "holds": { account: sides } }))
@@ -525,17 +522,27 @@ mod tests {
         held(&mut sides, "BTCUSDT", &["7"], 2.0);
         released(&mut sides, "BTCUSDT", 3.0);
         let record = sides.record("main").unwrap();
-        assert_eq!(record["holds"]["main"]["[\"BTCUSDT\",\"sell\"]"]["paused"], true);
+        assert_eq!(
+            record["holds"]["main"]["[\"BTCUSDT\",\"sell\"]"]["paused"],
+            true
+        );
         let mut restored = restarted(&record);
         assert_eq!(restored.paused(), [("BTCUSDT".to_owned(), SELL)]);
         restored.set_paused("BTCUSDT", SELL, false, NOW);
         assert!(restored.paused().is_empty());
         let cleared = restored.record("main").unwrap();
-        assert!(cleared["holds"]["main"]["[\"BTCUSDT\",\"sell\"]"].get("paused").is_none());
+        assert!(
+            cleared["holds"]["main"]["[\"BTCUSDT\",\"sell\"]"]
+                .get("paused")
+                .is_none()
+        );
         assert!(restarted(&cleared).paused().is_empty());
         let mut stale = restarted(&cleared);
         stale.restore(&record, "main", NOW);
-        assert!(stale.paused().is_empty(), "an older copy never revives a cleared pause");
+        assert!(
+            stale.paused().is_empty(),
+            "an older copy never revives a cleared pause"
+        );
     }
 
     #[test]
