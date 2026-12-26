@@ -3589,6 +3589,8 @@ impl Venue for BybitLinear {
                 || self.variant.is_paper()
             {
                 safe_cex_engine::PositionHistory::Unsupported
+            } else if self.variant == Variant::Linear {
+                safe_cex_engine::PositionHistory::BybitLifecycles
             } else {
                 safe_cex_engine::PositionHistory::Bybit
             },

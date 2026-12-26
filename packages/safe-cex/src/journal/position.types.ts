@@ -40,12 +40,7 @@ export type PositionProvenance = 'reported' | 'derived';
  * `realized_pnl`, `total_fee` and `position_side` on one row. Both of its fills axes report
  * `realizedPnl: null` on every row, so a fills fold there refuses every interval.
  */
-export type PositionSourceAxis =
-  | 'closed-positions'
-  | 'closed-positions+orders'
-  | 'fills'
-  | 'fills+orders'
-  | 'orders';
+export type PositionSourceAxis = 'closed-positions' | 'closed-positions+orders' | 'fills' | 'fills+orders' | 'orders';
 
 export type PositionRecord = {
   /**
@@ -120,6 +115,12 @@ export type PositionRecord = {
    * Not an identity — okx reuses `posId` across separate open/close cycles.
    */
   readonly venueId?: string;
+
+  /**
+   * Every venue order that closed any of this position. A consumer uses it to replace one
+   * record of a close with a fuller one; absent where the adapter cannot name them all.
+   */
+  readonly closingOrderIds?: readonly string[];
 
   readonly avgEntryPrice: number;
   /** Size-weighted across every closing event; absent while the position is open. */

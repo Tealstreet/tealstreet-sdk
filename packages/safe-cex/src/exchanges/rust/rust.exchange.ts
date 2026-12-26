@@ -16,6 +16,7 @@ import type {
 } from '@tealstreet/safe-cex-wasm/host';
 import type { ExchangeErrorKind } from '../../commandOutcome';
 import type { JoinProofResponse } from '../../joinProof.types';
+import type { BybitEvidence } from '../../journal/bybit.evidence';
 import type { CancelTelemetry } from '../../telemetry';
 import type {
   AccountGreeks,
@@ -83,7 +84,13 @@ import { exchangeMetadata, getExchangeMetadata } from '../../exchangeMetadata';
 import { copyHistoryCompleteness, historyCompletenessOf, withHistoryCompleteness } from '../../historyCompleteness';
 import { mapBitunixPositionHistory } from '../../journal/bitunix.position-adapter';
 import { mapBlofinPositionHistory } from '../../journal/blofin.position-adapter';
-import { aggregateBybitClosedPnl } from '../../journal/bybit.position-adapter';
+import {
+  BYBIT_EVIDENCE_SPAN_MS,
+  BYBIT_HISTORY_MS,
+  BYBIT_SETTLE_MS,
+  proveBybitLifecycles,
+} from '../../journal/bybit.evidence';
+import { aggregateBybitClosedLifecycles, aggregateBybitClosedPnl } from '../../journal/bybit.position-adapter';
 import { mapOkxPositionHistory } from '../../journal/okx.position-adapter';
 import { wooOrdersToPositionRecords } from '../../journal/woo.position-adapter';
 import { SECONDARY_READ_KEYS_ENABLED } from '../../secondaryReadKeys';
@@ -463,13 +470,38 @@ type AlgoStopWithPlacements = NukeResult & { placedSymbols?: string[] };
  * ways, widening only while an order is still unjoined. 7 days is V5's widest single range.
  */
 const BYBIT_LEG_SEARCH_SPANS_MS = [60 * 60_000, 24 * 60 * 60_000, 7 * 24 * 60 * 60_000] as const;
+/** A take profit can rest for months before it closes a position; a filled order is kept two years. */
+const BYBIT_EVERY_ORDER_SPANS_MS = [...BYBIT_LEG_SEARCH_SPANS_MS, 90 * 24 * 60 * 60_000, BYBIT_HISTORY_MS] as const;
+/** Error kinds that asking again cannot change. */
+const BYBIT_PERMANENT_REFUSALS = new Set<string>(['rejected', 'invalidInput', 'unsupported']);
+/** Gaps every retry of the same range would meet again. */
+const BYBIT_PERMANENT_GAPS = new Set<string>([
+  'pageFull',
+  'pageBudget',
+  'cursorStalled',
+  'noNativeRead',
+  'retentionLimit',
+]);
+const passingGap = (rows: unknown) => {
+  const gap = historyCompletenessOf(rows);
+  return BYBIT_PERMANENT_GAPS.has(gap?.reason ?? '') ? undefined : gap;
+};
+const BYBIT_SPANS_KEPT = 32;
 /**
  * A window's search that came up empty, with every read complete, is not repeated on its
- * retries for a day: an order older than seven days never turns up. It expires because an
+ * retries for a day: nothing older is left to search. It expires because an
  * order still resting when searched is absent from history until it ends. Oldest evicted first.
  */
 const BYBIT_EMPTY_LEG_SEARCH_TTL_MS = 24 * 60 * 60_000;
 const BYBIT_EMPTY_LEG_SEARCHES_KEPT = 256;
+/**
+ * Bybit marks every order read older than a day `retentionLimit`: its unfilled orders expire.
+ * Those never opened or closed a position, and a missing filled order fails its own join.
+ */
+const filledOrderGap = (orders: HistoricalOrder[]) => {
+  const gap = historyCompletenessOf(orders);
+  return gap?.reason === 'retentionLimit' ? undefined : gap;
+};
 const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 const invalidCandleWindow = ({ from, to, limit }: OHLCVOptions, skipNonFinite: boolean): boolean => {
   if ([from, to, limit].some((value) => value !== undefined && !Number.isFinite(value))) return skipNonFinite;
@@ -1387,7 +1419,9 @@ export class RustEngineExchange extends BaseExchange {
       case 'fillsSymbol':
         return this.foldClosedPositionRecords(opts, { symbolScoped: true });
       case 'bybit':
-        return this.bybitJournal(opts);
+        return this.bybitJournal(opts, false);
+      case 'bybitLifecycles':
+        return this.bybitJournal(opts, true);
       case 'okx':
         return this.okxJournal(opts);
       case 'blofin':
@@ -4867,48 +4901,130 @@ export class RustEngineExchange extends BaseExchange {
    * Journal paths read the reported closed axis and THROW on a failed read, as TS does: an
    * under-counted history presented as complete is the failure the journal refuses.
    */
-  private bybitJournal = async (opts: { account: string; from?: number; to?: number }) => {
+  private bybitJournal = async (opts: { account: string; from?: number; to?: number }, joinedLifecycles: boolean) => {
     const to = opts.to ?? this.utcNow();
     const from = opts.from ?? to - 7 * 24 * 60 * 60 * 1000;
     if (this.isPublicDataOnly) return [];
-    const rows = await this.fetchClosedPositionRows({ from, to }, false);
-    // Closed-PnL rows carry no hedge leg; the order axis does (see bybit.exchange.ts).
-    const legs = new Map<string, PositionSide | 'both'>();
-    let orders: HistoricalOrder[];
+    const resolveSettleCurrency = (symbol: string) => this.store.marketsBySymbol[symbol]?.quote || 'USDT';
+    if (!joinedLifecycles) {
+      const rows = await this.fetchClosedPositionRows({ from, to }, false);
+      const legs = new Map<string, PositionSide | 'both'>();
+      const orders = await this.readBybitLegs({ from, to }, legs);
+      await this.searchBybitClosingOrders(rows, legs, from, to);
+      const records = aggregateBybitClosedPnl(rows, {
+        account: opts.account,
+        resolveSettleCurrency,
+        resolveLeg: (orderId: string) => legs.get(orderId),
+      });
+      return copyHistoryCompleteness(orders, copyHistoryCompleteness(rows, records));
+    }
+    const window = await this.readBybitEvidence({ from, to });
+    const retry = (gap: BybitEvidence['gap']) => (typeof gap === 'object' ? gap.retry : undefined);
+    if (retry(window.gap)) return withHistoryCompleteness([], retry(window.gap));
+    const now = this.utcNow();
+    const { evidence, reconstruction } = await proveBybitLifecycles(window, {
+      from,
+      now,
+      read: (range) => this.readBybitSpan(range, now),
+    });
+    if (retry(evidence.gap)) return withHistoryCompleteness([], retry(evidence.gap));
+    const records = aggregateBybitClosedLifecycles(evidence.rows, {
+      ...reconstruction,
+      account: opts.account,
+      from,
+      to,
+      now,
+      resolveSettleCurrency,
+      resolveLeg: (orderId: string) => evidence.legs.get(orderId),
+      unsettledLegs: evidence.unsettledLegs,
+      isInverse: (symbol: string) => this.store.marketsBySymbol[symbol]?.isInverse === true,
+    });
+    // Closes Bybit itself left out of the window's read cannot be represented.
+    return copyHistoryCompleteness(window.rows, records);
+  };
+
+  /** Closed-PnL rows carry no hedge leg; the order axis does (see bybit.exchange.ts). */
+  private readBybitLegs = async (
+    range: { symbol?: string; from: number; to: number },
+    legs: Map<string, PositionSide | 'both'>,
+  ) => {
     try {
-      orders = await this.fetchHistoricalOrders({ from, to });
+      const orders = await this.fetchHistoricalOrders(range);
       for (const order of orders) {
         if (order?.id && order.positionSide) legs.set(String(order.id), order.positionSide);
       }
+      return orders;
     } catch {
       throw new Error('bybit: could not read the order axis to resolve hedge legs');
     }
-    await this.searchBybitClosingOrders(rows, legs, from, to);
-    const records = aggregateBybitClosedPnl(rows, {
-      account: opts.account,
-      resolveSettleCurrency: (symbol: string) => this.store.marketsBySymbol[symbol]?.quote || 'USDT',
-      resolveLeg: (orderId: string) => legs.get(orderId),
-    });
-    return copyHistoryCompleteness(orders, copyHistoryCompleteness(rows, records));
+  };
+
+  /** One range of every Bybit history read a lifecycle needs. Failures a retry could fix still throw. */
+  private readBybitEvidence = async (range: { symbol?: string; from: number; to: number }): Promise<BybitEvidence> => {
+    const { symbol, from, to } = range;
+    const rows = await this.fetchClosedPositionRows(range, false);
+    const legs = new Map<string, PositionSide | 'both'>();
+    const orders = await this.readBybitLegs(range, legs);
+    let fills: Execution[] = [];
+    let income: IncomeRecord[] = [];
+    let unavailable = false;
+    try {
+      // No limit: a capped read would leave every busy account incomplete.
+      fills = await this.fetchHistoricalFills(range);
+      income = symbol
+        ? ((await this.fetchIncomeHistory({ symbol, startTime: from, endTime: to })) ?? [])
+        : await this.fetchIncomeHistoryRange(from, to);
+    } catch (error) {
+      if (!BYBIT_PERMANENT_REFUSALS.has(classifiedError(error)?.kind ?? '')) throw error;
+      unavailable = true;
+    }
+    const passing = [rows, orders, fills, income].map(passingGap).find((gap) => gap !== undefined);
+    if (passing)
+      return { rows, orders, fills, income, legs, unsettledLegs: new Set<string>(), gap: { retry: passing } };
+    if (unavailable || historyCompletenessOf(fills) || historyCompletenessOf(income)) {
+      const unsettledLegs = await this.searchBybitClosingOrders(rows, legs, from, to, true);
+      return { rows, orders, fills: [], income: [], legs, unsettledLegs, gap: 'unavailable' };
+    }
+    const unsettledLegs = await this.searchBybitClosingOrders([...rows, ...fills], legs, from, to, true);
+    return { rows, orders, fills, income, legs, unsettledLegs };
+  };
+
+  /** Whole settled lookback spans, oldest first. History that old no longer changes. */
+  private bybitSpans = new Map<string, BybitEvidence>();
+
+  private readBybitSpan = async (range: { symbol: string; from: number; to: number }, now: number) => {
+    const key = `${range.symbol}:${range.from}:${range.to}`;
+    const kept = this.bybitSpans.get(key);
+    if (kept) return kept;
+    const span = await this.readBybitEvidence(range);
+    const whole = range.to + 1 - range.from === BYBIT_EVIDENCE_SPAN_MS && range.to < now - BYBIT_SETTLE_MS;
+    if (whole && span.gap === undefined && span.unsettledLegs.size === 0) {
+      this.bybitSpans.set(key, span);
+      if (this.bybitSpans.size > BYBIT_SPANS_KEPT)
+        this.bybitSpans.delete(this.bybitSpans.keys().next().value as string);
+    }
+    return span;
   };
 
   /** `${from}:${to}:${orderId}` of each recent empty search, to its expiry (see `BYBIT_EMPTY_LEG_SEARCH_TTL_MS`). */
   private emptyBybitLegSearches = new Map<string, number>();
 
   /**
-   * Join closing orders the window's order read missed, by symbol, over widening spans
-   * before and after it. Only the window read's completeness is reported: these reads look
-   * up named orders, and one still missing leaves the fold `unresolvedHedgeLeg` as before.
+   * Join orders the window's order read missed (a close's, or any fill's on the lifecycle path),
+   * by symbol, over widening spans before and after it. Returns the symbols a failed or partial
+   * read left unsettled. `everyOrder` also looks back as far as Bybit keeps filled orders.
    */
   private searchBybitClosingOrders = async (
-    rows: Array<Record<string, unknown>>,
+    rows: ReadonlyArray<{ orderId?: unknown; symbol?: unknown }>,
     legs: Map<string, PositionSide | 'both'>,
     from: number,
     to: number,
-  ) => {
+    everyOrder = false,
+  ): Promise<ReadonlySet<string>> => {
     const searchedAt = this.utcNow();
-    const keyOf = (row: Record<string, unknown>) => `${from}:${to}:${String(row.orderId)}`;
-    const searchedEmpty = (row: Record<string, unknown>) => {
+    const oldest = searchedAt - BYBIT_HISTORY_MS;
+    const keyOf = (row: { orderId?: unknown }) => `${from}:${to}:${String(row.orderId)}`;
+    const searchedEmpty = (row: { orderId?: unknown }) => {
       const expiresAt = this.emptyBybitLegSearches.get(keyOf(row));
       if (expiresAt === undefined || expiresAt > searchedAt) return expiresAt !== undefined;
       this.emptyBybitLegSearches.delete(keyOf(row));
@@ -4921,11 +5037,11 @@ export class RustEngineExchange extends BaseExchange {
     const unsettled = new Set<string>();
     const failures: unknown[] = [];
     let inner = 0;
-    for (const outer of BYBIT_LEG_SEARCH_SPANS_MS) {
+    for (const outer of everyOrder ? BYBIT_EVERY_ORDER_SPANS_MS : BYBIT_LEG_SEARCH_SPANS_MS) {
       if (symbols.size === 0) break;
       const now = this.utcNow();
       const spans = [
-        [from - outer, from - inner],
+        [everyOrder ? Math.max(from - outer, oldest) : from - outer, from - inner],
         [to + inner, Math.min(to + outer, now)],
       ].filter(([start, end]) => start < end);
       for (const symbol of symbols) {
@@ -4933,13 +5049,13 @@ export class RustEngineExchange extends BaseExchange {
           try {
             // Unreported: a failure only leaves the window `unresolvedHedgeLeg`, which is already reported.
             const found = await this.fetchHistoricalOrders({ symbol, from: start, to: end, reportFailure: false });
-            if (historyCompletenessOf(found)) unsettled.add(symbol);
+            if (everyOrder ? passingGap(found) : filledOrderGap(found)) unsettled.add(symbol);
             for (const order of found) {
               if (order?.id && order.positionSide) legs.set(String(order.id), order.positionSide);
             }
           } catch (error) {
             // The order stays unjoined, so the window stays incomplete and is retried.
-            unsettled.add(symbol);
+            if (!everyOrder || !BYBIT_PERMANENT_REFUSALS.has(classifiedError(error)?.kind ?? '')) unsettled.add(symbol);
             failures.push(error);
           }
         }
@@ -4967,6 +5083,7 @@ export class RustEngineExchange extends BaseExchange {
         fields: { kind, failureCount: failures.length },
       });
     }
+    return unsettled;
   };
 
   private okxJournal = async (opts: { account: string; from?: number; to?: number }) => {

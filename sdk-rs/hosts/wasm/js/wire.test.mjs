@@ -1222,7 +1222,8 @@ test('capabilities decode the words engine/src/capabilities.rs pins', () => {
   const bitunix = capabilities(0, (7 << 20) | (4 << 24));
   assert.equal(bitunix.positionHistory, 'bitunix');
   assert.equal(bitunix.closedPositionFormat, 'bitunix');
-  assert.throws(() => capabilities(0, 8 << 20), /unknown capability positionHistory/);
+  assert.equal(capabilities(0, 8 << 20).positionHistory, 'bybitLifecycles');
+  assert.throws(() => capabilities(0, 9 << 20), /unknown capability positionHistory/);
   assert.throws(() => capabilities(0, 5 << 24), /unknown capability closedPositionFormat/);
   assert.throws(() => capabilities(0, 3 << 28), /unknown capability fillHistoryTime/);
   assert.throws(() => capabilities(0, 4 << 8), /unknown capability leverageQuery/);
