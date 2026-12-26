@@ -165,7 +165,8 @@ Untested on a live account.
 
 **Where a stop is moved by placing a new one (Hyperliquid, Bitrue), an accepted answer never proves the new one rests**
 (TEAL-1087): Hyperliquid answers the same for a stop that fires at once and is never listed. The old stop is cancelled only once
-the order list shows the new one, by its id, its client id, or its price and size. Not shown 10 s after the send on a current
+the order list shows the new one, by its id, its client id, or its price and size (id match and wait shared with Hyperliquid's own
+stop amend in `safe_cex_engine::stop_move`). Not shown 10 s after the send on a current
 list, the old stop stays, one warning is shown, and nothing more is sent for that price and size; a changed target may send again,
 at most `MAX_UNSEEN_REPLACEMENTS` per old stop. A late one still settles it. A new stop farther than both the old one and the auto
 price, or covering less than the smaller of the old stop and the position, never takes its place. Shown late and farther it is
