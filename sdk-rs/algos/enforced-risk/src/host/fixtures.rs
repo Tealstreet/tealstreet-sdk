@@ -286,6 +286,7 @@ pub struct World {
     /// `StoreView::orders_stale` and `account_orders_read_at`, as the venue's census sets them.
     pub orders_stale: bool,
     pub orders_read_at: Option<f64>,
+    pub count_may_be_low: bool,
     pub now: f64,
     pub sent: Vec<Action>,
     pub events: Vec<Event>,
@@ -325,6 +326,7 @@ impl World {
             settings_current: true,
             orders_stale: false,
             orders_read_at: None,
+            count_may_be_low: false,
             now: T0,
             sent: Vec::new(),
             events: Vec::new(),
@@ -375,6 +377,7 @@ impl World {
             amount_limits: self.amount_limits,
             live_book: Some(&book),
             remaining_native: &remaining_native,
+            count_may_be_low: self.count_may_be_low,
         };
         let mut ctx = PassContext {
             pricing: &self.pricing,

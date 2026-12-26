@@ -858,6 +858,7 @@ impl Replay {
                 amount_limits: self.amount_limits,
                 live_book: Some(&book),
                 remaining_native: &remaining_native,
+                count_may_be_low: false,
             },
             settings_current: true,
             now: T0 + self.now,

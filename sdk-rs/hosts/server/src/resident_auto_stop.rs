@@ -1131,6 +1131,7 @@ fn proven_flat(store: &AlgoStore, symbol: &str, side: PositionSide) -> bool {
         amount_limits: AmountLimits::default(),
         live_book: None,
         remaining_native: &remaining_native,
+        count_may_be_low: false,
     };
     side_open(&view, symbol, side) == Some(false)
 }
@@ -1424,6 +1425,7 @@ impl Resident {
                 .copied()
                 .chain(self.maintainer.next_unprotected_overdue())
                 .chain(self.closed_trades_due())
+                .chain(self.counts_due())
                 .fold(f64::INFINITY, f64::min);
             let wait = if due.is_finite() {
                 Duration::from_millis((due - now).clamp(0.0, IDLE_CHECK.as_millis() as f64) as u64)
@@ -1437,7 +1439,11 @@ impl Resident {
             // the maintainer runs as the web's does: on rows, a delivery or a due recheck
             let mut woken = tokio::select! {
                 Some((asked, read)) = self.side_reads.next(), if !self.side_reads.is_empty() => {
-                    self.note_side_answers(&asked, read.as_ref())
+                    let answered = self.note_side_answers(&asked, read.as_ref());
+                    let landed = self
+                        .landed
+                        .observe(&self.port.store(), &[], executor::now_ms());
+                    answered || landed
                 }
                 change = changes.recv() => {
                     let Some(change) = change else {
@@ -1556,8 +1562,14 @@ impl Resident {
         self.may_ask_exchange().then_some(due)
     }
 
+    /// The same for a count that may be low (TEAL-1150).
+    fn counts_due(&self) -> Option<f64> {
+        let due = self.landed.ask_due()?;
+        self.may_ask_exchange().then_some(due)
+    }
+
     /// Asks the exchange for the positions of the sides that wait for it, all in one read and beside the
-    /// rounds.
+    /// rounds. A count that may be low needs no more than the read: it lands in the store.
     fn ask_exchange(&mut self) {
         if !self.may_ask_exchange() {
             return;
@@ -1568,7 +1580,8 @@ impl Resident {
         let asks = policy
             .state
             .take_side_asks(&self.account, executor::now_ms());
-        if asks.is_empty() {
+        let counts = self.landed.take_ask(executor::now_ms());
+        if asks.is_empty() && !counts {
             return;
         }
         let answer = self.port.command(Command::Venue {
@@ -2049,6 +2062,7 @@ impl Resident {
             amount_limits: AmountLimits::default(),
             live_book: None,
             remaining_native: &remaining,
+            count_may_be_low: false,
         };
         self.maintainer
             .note_shared_stops(&self.owner, &self.account, &view, now);
@@ -2172,6 +2186,7 @@ impl Resident {
             amount_limits: snapshot.amount_limits,
             live_book: snapshot.book.as_ref(),
             remaining_native: &remaining,
+            count_may_be_low: self.landed.count_may_be_low(symbol, pass.side()),
         };
         let mut ctx = PassContext {
             pricing: &CorePricing,

@@ -54,7 +54,12 @@ whether the position holds a lot, it counts beside it: twice puts the stop too n
   entries that lose least. Two things it does not prove, so they keep counting until a read: what a row already showed
   filled when the host first saw it, and anything after a gap in the private feed. A venue `fill_event_units` does not
   list is followed by its rows alone. A move or fill still unmatched 15 s after the last change is dropped from the
-  match, never credited; a fill of an order that has left the list stops counting then, as it always did.
+  match, never credited; a fill of an order that has left the list stops counting then.
+  **While a lot stopped counting that the position has not moved by since it showed, the count may be low**
+  (`count_may_be_low`): the side's stop may move nearer, never farther, until the position moves by it, the other
+  order's fill comes, a read asked for after it lands, or the side closes. Time never ends that. The resident asks the
+  exchange itself where it has such a read; elsewhere the engine's own next dated read proves it. Not covered: an equal
+  order from elsewhere whose position update comes after our fill, which looks exactly like our own.
 - The CLI gate passes no `LandedFills`: it reads one book and keeps nothing between commands.
 
 ## Parity: the TypeScript is the oracle

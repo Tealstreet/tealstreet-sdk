@@ -9,7 +9,8 @@
 //! **Safety direction: while it is unclear, a lot counts beside the position.** Counted twice, the stop sits too
 //! near; left out, it sits past the max loss. The move proves how much landed, not which order's: orders that left
 //! are credited first, then the resting ones that lose least, so what still counts is the worst it could be.
-//! As in the reservation ledger, an order whose row and fills have not been heard can hide a like move.
+//! As in the reservation ledger, an order whose row and fills have not been heard can hide a like move: while one
+//! may, `count_may_be_low` keeps the side's stop from moving farther. Time alone never ends that.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,6 +27,9 @@ use crate::types::{Market, Order, OrderSide, PositionMode, PositionSide};
 /// A move or a fill still unmatched this long after the leg last changed is matched to nothing later. This only ever
 /// drops credit for a resting order's lots: they count until a read proves them.
 const UNMATCHED_MS: f64 = 15_000.0;
+
+/// TS: READ_BACKOFF_MS. The waits before the exchange is asked what it holds, and asked again.
+const ASK_AFTER_MS: [f64; 6] = [1_500.0, 3_000.0, 6_000.0, 15_000.0, 30_000.0, 60_000.0];
 
 /// A fill heard of an order whose row no longer shows it, not yet in the position.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,12 +84,35 @@ impl Seen {
         (self.filled() - self.matched).max(0.0)
     }
 
+    /// How much of it no longer counts beside the position: a resting row counts all but what is proven, and an
+    /// order that left counts only what still waits for a move.
+    fn settled(&self) -> f64 {
+        let past = if self.resting {
+            self.landed
+        } else {
+            self.matched
+        };
+        past + self.credit
+    }
+
     fn note(&mut self, now: f64) {
         let filled = self.filled();
         if self.since.last().is_none_or(|(size, _)| filled > *size) {
             self.since.push((filled, now));
         }
     }
+}
+
+/// One growth of an order's filled size, and where the position stood when it showed (TS: HeardFill).
+#[derive(Clone, Debug)]
+struct Lot {
+    order: String,
+    /// Which way it moves the leg.
+    sign: f64,
+    from: f64,
+    to: f64,
+    at: f64,
+    position: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -96,6 +123,12 @@ struct Leg {
     orders: BTreeMap<String, Seen>,
     /// When the position or a filled size last changed.
     changed_at: f64,
+    /// In the order they showed, while any may still tell whether the count is low.
+    lots: Vec<Lot>,
+    /// Which way the count may be low, as the position's sign.
+    low: Option<f64>,
+    /// The leg showed a position while the count was low, so a flat one is a close.
+    open: bool,
 }
 
 impl Leg {
@@ -104,8 +137,94 @@ impl Leg {
         self.start.unwrap_or(0.0).abs() + self.position.unwrap_or(0.0).abs() + waiting
     }
 
+    /// How much of a lot no longer counts beside the position.
+    fn settled_of(&self, lot: &Lot) -> f64 {
+        self.orders
+            .get(&lot.order)
+            .map_or(0.0, |seen| (seen.settled().min(lot.to) - lot.from).max(0.0))
+    }
+
+    /// How much stopped counting since any one lot showed that the position has not moved by since.
+    fn unshown(&self, sign: f64, position: f64, tolerance: f64) -> f64 {
+        let (mut settled, mut own, mut unshown) = (0.0, false, 0.0_f64);
+        for lot in self.lots.iter().rev() {
+            let size = self.settled_of(lot);
+            if size <= tolerance {
+                continue;
+            }
+            settled += size * lot.sign * sign;
+            own |= lot.sign == sign;
+            if own {
+                let moved = lot.position.map_or(0.0, |start| (position - start) * sign);
+                unshown = unshown.max(settled - moved);
+            }
+        }
+        if unshown > tolerance { unshown } else { 0.0 }
+    }
+
+    /// TS: judgeHeardTrade. Lots that stopped counting while the position did not move by them were matched to an
+    /// earlier move, which may be an order's whose own fill is still to come.
+    fn judge(&mut self) {
+        // an unread position says nothing: what was known stays
+        let Some(position) = self.position else {
+            return;
+        };
+        let tolerance = noise(self.scale() + self.lots.iter().map(|lot| lot.to).sum::<f64>());
+        let was_low = self.low.take().is_some();
+        self.open |= position != 0.0;
+        if position == 0.0 && self.open && was_low {
+            self.drop_settled(tolerance);
+        }
+        for sign in [1.0, -1.0] {
+            let unshown = self.unshown(sign, position, tolerance);
+            if unshown == 0.0 {
+                continue;
+            }
+            let last = self
+                .lots
+                .iter()
+                .rposition(|lot| lot.sign == sign && self.settled_of(lot) > tolerance)
+                .unwrap_or(0);
+            let shown_since: f64 = self.lots[last..]
+                .iter()
+                .filter(|lot| lot.sign == sign)
+                .map(|lot| lot.to - lot.from - self.settled_of(lot))
+                .sum();
+            if shown_since >= unshown - tolerance {
+                // the earlier move was that order's: its lots count in place of these
+                self.drop_settled(tolerance);
+            } else {
+                self.low = Some(sign);
+            }
+        }
+        if self.low.is_none() {
+            self.open = false;
+            if self
+                .lots
+                .iter()
+                .all(|lot| lot.to - lot.from - self.settled_of(lot) <= tolerance)
+            {
+                self.lots.clear();
+            }
+        }
+    }
+
+    fn drop_settled(&mut self, tolerance: f64) {
+        let mut lots = std::mem::take(&mut self.lots);
+        lots.retain(|lot| lot.to - lot.from - self.settled_of(lot) > tolerance);
+        self.lots = lots;
+    }
+
     /// Everything seen so far is as proven as it will get by a move: match later moves from here.
     fn restart(&mut self) {
+        self.judge();
+        if self.low.is_none() {
+            // what still counts may stop when its order leaves: only a move from here on would show it
+            self.drop_settled(noise(self.scale()));
+            for lot in &mut self.lots {
+                lot.position = self.position;
+            }
+        }
         for seen in self.orders.values_mut() {
             seen.landed += seen.credit;
             seen.credit = 0.0;
@@ -171,6 +290,7 @@ impl Leg {
             seen.landed = seen.landed.max(held);
             seen.matched = seen.matched.max(held);
         }
+        self.lots.retain(|lot| lot.at > asked);
         self.start = self.position;
     }
 }
@@ -182,6 +302,8 @@ pub struct LandedFills {
     /// The last positions seen were complete: a leg absent from them was flat.
     complete: bool,
     asked: Option<f64>,
+    /// When to ask the exchange what it holds, and how often it was asked, while a count may be low.
+    ask: Option<(f64, usize)>,
 }
 
 /// `ReservationLeg`, ordered.
@@ -273,14 +395,25 @@ impl LandedFills {
             if now - leg.changed_at > UNMATCHED_MS {
                 leg.restart();
             }
-            leg.orders
-                .retain(|_, seen| seen.waiting() > 0.0 || now - seen.named_at <= UNMATCHED_MS);
+            leg.judge();
+            let Leg { orders, lots, .. } = leg;
+            orders.retain(|id, seen| {
+                seen.waiting() > 0.0
+                    || now - seen.named_at <= UNMATCHED_MS
+                    || lots.iter().any(|lot| lot.order == *id)
+            });
+        }
+        if !self.legs.values().any(|leg| leg.low.is_some()) {
+            self.ask = None;
+        } else if self.ask.is_none() {
+            self.ask = Some((now + ASK_AFTER_MS[0], 0));
         }
         self.legs.retain(|_, leg| {
             !(complete
                 && leg.position == Some(0.0)
                 && leg.start == Some(0.0)
-                && leg.orders.is_empty())
+                && leg.orders.is_empty()
+                && leg.lots.is_empty())
         });
         if loaded.positions {
             self.complete = complete;
@@ -453,6 +586,14 @@ impl LandedFills {
         update(seen);
         if seen.filled() > filled {
             seen.note(now);
+            leg.lots.push(Lot {
+                order: id.to_owned(),
+                sign: signed_move(key.leg(), side, 1.0),
+                from: filled,
+                to: seen.filled(),
+                at: now,
+                position: leg.position,
+            });
             leg.changed_at = now;
         }
     }
@@ -480,8 +621,41 @@ impl LandedFills {
                         changed_at: old.changed_at,
                         ..Leg::default()
                     });
+                leg.lots
+                    .extend(old.lots.iter().filter(|lot| lot.order == id).cloned());
                 leg.orders.insert(id, seen);
             }
+        }
+    }
+
+    /// TS: countMayBeLow. The side's count may leave out an order the exchange holds: its stop may move nearer,
+    /// never farther.
+    pub fn count_may_be_low(&self, symbol: &str, side: PositionSide) -> bool {
+        let long = side == PositionSide::Long;
+        self.legs.iter().any(|((of, key), leg)| {
+            of == symbol
+                && match key {
+                    LegKey::Net => leg.low == Some(if long { 1.0 } else { -1.0 }),
+                    LegKey::Long => long && leg.low.is_some(),
+                    LegKey::Short => !long && leg.low.is_some(),
+                }
+        })
+    }
+
+    /// When the exchange is next to be asked what it holds; None while no count may be low.
+    pub fn ask_due(&self) -> Option<f64> {
+        self.ask.map(|(at, _)| at)
+    }
+
+    /// Whether to ask now. The answer comes back through `observe`, as the store's next dated read.
+    pub fn take_ask(&mut self, now: f64) -> bool {
+        match &mut self.ask {
+            Some((at, asked)) if now >= *at => {
+                *asked += 1;
+                *at = now + ASK_AFTER_MS[(*asked).min(ASK_AFTER_MS.len() - 1)];
+                true
+            }
+            _ => false,
         }
     }
 
@@ -516,11 +690,17 @@ impl LandedFills {
             .collect()
     }
 
-    fn proven(&self) -> Vec<(String, f64, f64)> {
+    #[allow(clippy::type_complexity)] // compared, never read
+    fn proven(&self) -> Vec<(Option<f64>, Vec<(String, f64, f64)>)> {
         self.legs
             .values()
-            .flat_map(|leg| &leg.orders)
-            .map(|(id, seen)| (id.clone(), seen.landed + seen.credit, seen.waiting()))
+            .map(|leg| {
+                let orders = leg
+                    .orders
+                    .iter()
+                    .map(|(id, seen)| (id.clone(), seen.landed + seen.credit, seen.waiting()));
+                (leg.low, orders.collect())
+            })
             .collect()
     }
 }

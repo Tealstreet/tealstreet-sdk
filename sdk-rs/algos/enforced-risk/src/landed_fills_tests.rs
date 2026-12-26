@@ -474,3 +474,126 @@ fn a_cancelled_row_that_stays_listed_counts_nothing_more() {
         assert!(host.landed.heard_lots(SYMBOL).is_empty());
     }
 }
+
+impl Host {
+    fn low(&self) -> bool {
+        let side = |long| {
+            if long {
+                PositionSide::Long
+            } else {
+                PositionSide::Short
+            }
+        };
+        assert!(
+            !self
+                .landed
+                .count_may_be_low(SYMBOL, side(!self.direction.long))
+        );
+        self.landed
+            .count_may_be_low(SYMBOL, side(self.direction.long))
+    }
+
+    /// Another device's order of the same size shows in the position, then ours is heard filling.
+    fn misread(direction: Direction) -> Host {
+        let mut host = Host::new(direction, HELD);
+        host.row("a", 59_900.0, 1.0, 0.0);
+        host.observe(&[]);
+        host.hold(HELD + 1.0);
+        host.observe(&[]);
+        assert!(!host.low());
+        host.row("a", 59_900.0, 1.0, 1.0);
+        let fill = host.fill("a", 59_900.0, 1.0);
+        assert!(host.observe(&[fill]));
+        assert!(host.low(), "{}", direction.name);
+        assert!((host.counted() - (HELD + 1.0)).abs() < 1e-9); // the exchange holds one more
+        host
+    }
+}
+
+/// An order from elsewhere shows before its own fill and ours is taken for it. No time ends that, only proof.
+#[test]
+fn a_count_that_may_be_low_stays_so_until_proof() {
+    for direction in DIRECTIONS {
+        let still_low = |host: &mut Host| {
+            for _ in 0..5 {
+                host.clock += 20_000.0;
+                host.observe(&[]);
+                assert!(host.low(), "{}", direction.name);
+            }
+        };
+        let mut own_frame = Host::misread(direction);
+        still_low(&mut own_frame);
+        own_frame.hold(HELD + 2.0);
+        assert!(own_frame.observe(&[]));
+        assert!(!own_frame.low());
+
+        let mut others_fill = Host::misread(direction);
+        still_low(&mut others_fill);
+        let fill = others_fill.fill("elsewhere", 59_900.0, 1.0);
+        assert!(others_fill.observe(&[fill]));
+        assert!(!others_fill.low());
+        others_fill.hold(HELD + 2.0);
+        others_fill.observe(&[]);
+        assert!(!others_fill.low());
+
+        let mut read = Host::misread(direction);
+        let heard = read.clock;
+        still_low(&mut read);
+        read.store.positions_requested_at = Some(heard - 1.0);
+        read.observe(&[]);
+        assert!(read.low(), "asked for before the fill");
+        read.store.positions_requested_at = Some(read.clock);
+        assert!(read.observe(&[]));
+        assert!(!read.low());
+
+        let mut closed = Host::misread(direction);
+        closed.hold(0.0);
+        assert!(closed.observe(&[]));
+        assert!(!closed.low());
+    }
+}
+
+/// A fill whose position never comes stops counting after a while: that is no proof either.
+#[test]
+fn a_fill_no_position_ever_shows_leaves_the_count_low() {
+    for direction in DIRECTIONS {
+        let mut host = Host::new(direction, HELD);
+        let fill = host.fill("market", 60_000.0, 0.4);
+        host.observe(&[fill]);
+        assert!(!host.low(), "it counts beside the position");
+        host.clock += super::UNMATCHED_MS + 1.0;
+        host.observe(&[]);
+        assert!(host.landed.heard_lots(SYMBOL).is_empty());
+        assert!(host.low(), "{}", direction.name);
+        host.hold(HELD + 0.4);
+        host.observe(&[]);
+        assert!(!host.low());
+    }
+}
+
+#[test]
+fn asks_the_exchange_only_while_the_count_may_be_low_and_less_and_less_often() {
+    let mut usual = Host::new(DIRECTIONS[0], HELD);
+    usual.row("a", 59_900.0, 1.0, 0.0);
+    usual.observe(&[]);
+    usual.row("a", 59_900.0, 1.0, 0.4);
+    let fill = usual.fill("a", 59_900.0, 0.4);
+    usual.observe(&[fill]);
+    usual.hold(HELD + 0.4);
+    usual.observe(&[]);
+    assert_eq!(usual.landed.ask_due(), None);
+
+    let mut host = Host::misread(DIRECTIONS[0]);
+    let mut at = host.clock;
+    for wait in [
+        1_500.0, 3_000.0, 6_000.0, 15_000.0, 30_000.0, 60_000.0, 60_000.0,
+    ] {
+        assert_eq!(host.landed.ask_due(), Some(at + wait));
+        assert!(!host.landed.take_ask(at + wait - 1.0));
+        at += wait;
+        assert!(host.landed.take_ask(at));
+    }
+    host.hold(HELD + 2.0);
+    host.observe(&[]);
+    assert_eq!(host.landed.ask_due(), None);
+}
