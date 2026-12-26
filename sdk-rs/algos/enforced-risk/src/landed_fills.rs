@@ -109,6 +109,8 @@ struct Lot {
     order: String,
     /// Which way it moves the leg.
     sign: f64,
+    /// It only takes from the position, so nothing it hides can leave a stop too far.
+    closes: bool,
     from: f64,
     to: f64,
     at: f64,
@@ -153,7 +155,7 @@ impl Leg {
                 continue;
             }
             settled += size * lot.sign * sign;
-            own |= lot.sign == sign;
+            own |= lot.sign == sign && !lot.closes;
             if own {
                 let moved = lot.position.map_or(0.0, |start| (position - start) * sign);
                 unshown = unshown.max(settled - moved);
@@ -183,7 +185,9 @@ impl Leg {
             let last = self
                 .lots
                 .iter()
-                .rposition(|lot| lot.sign == sign && self.settled_of(lot) > tolerance)
+                .rposition(|lot| {
+                    lot.sign == sign && !lot.closes && self.settled_of(lot) > tolerance
+                })
                 .unwrap_or(0);
             let shown_since: f64 = self.lots[last..]
                 .iter()
@@ -403,7 +407,9 @@ impl LandedFills {
                     || lots.iter().any(|lot| lot.order == *id)
             });
         }
-        if !self.legs.values().any(|leg| leg.low.is_some()) {
+        // flat, there is no stop to hold and nothing worth asking for
+        let asks = |leg: &Leg| leg.low.is_some() && leg.position.is_some_and(|at| at != 0.0);
+        if !self.legs.values().any(asks) {
             self.ask = None;
         } else if self.ask.is_none() {
             self.ask = Some((now + ASK_AFTER_MS[0], 0));
@@ -586,9 +592,16 @@ impl LandedFills {
         update(seen);
         if seen.filled() > filled {
             seen.note(now);
+            let sign = signed_move(key.leg(), side, 1.0);
+            let size = seen.filled() - filled;
+            // no row need say so: a stop's is gone once it fires
+            let closes = leg
+                .start
+                .is_some_and(|start| start * sign < 0.0 && size <= start.abs() + noise(start));
             leg.lots.push(Lot {
                 order: id.to_owned(),
-                sign: signed_move(key.leg(), side, 1.0),
+                sign,
+                closes,
                 from: filled,
                 to: seen.filled(),
                 at: now,
@@ -636,8 +649,8 @@ impl LandedFills {
             of == symbol
                 && match key {
                     LegKey::Net => leg.low == Some(if long { 1.0 } else { -1.0 }),
-                    LegKey::Long => long && leg.low.is_some(),
-                    LegKey::Short => !long && leg.low.is_some(),
+                    LegKey::Long => long && leg.low == Some(1.0),
+                    LegKey::Short => !long && leg.low == Some(1.0),
                 }
         })
     }

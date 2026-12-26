@@ -597,3 +597,37 @@ fn asks_the_exchange_only_while_the_count_may_be_low_and_less_and_less_often() {
     host.observe(&[]);
     assert_eq!(host.landed.ask_due(), None);
 }
+
+/// A take profit or a stop whose position shows before its fill hides nothing the stop must cover.
+#[test]
+fn a_close_whose_position_beats_its_fill_holds_nothing() {
+    for direction in DIRECTIONS {
+        for size in [2.0, HELD] {
+            let mut host = Host::new(direction, HELD);
+            host.hold(HELD - size);
+            host.observe(&[]);
+            let mut fill = host.fill("tp", 60_100.0, size);
+            fill.side = if direction.long {
+                engine::OrderSide::Sell
+            } else {
+                engine::OrderSide::Buy
+            };
+            host.observe(&[fill]);
+            let side = if direction.long {
+                PositionSide::Long
+            } else {
+                PositionSide::Short
+            };
+            for _ in 0..2 {
+                assert!(
+                    !host.landed.count_may_be_low(SYMBOL, side),
+                    "{}",
+                    direction.name
+                );
+                assert_eq!(host.landed.ask_due(), None, "{}", direction.name);
+                host.clock += super::UNMATCHED_MS + 1.0;
+                host.observe(&[]);
+            }
+        }
+    }
+}
