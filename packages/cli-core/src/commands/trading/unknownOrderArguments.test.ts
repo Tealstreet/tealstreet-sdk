@@ -126,6 +126,7 @@ function fixture(extraMarkets = false) {
       markets: symbols.map(market),
       tickers: symbols.map(ticker),
       positions: [position()],
+      loaded: { positions: true, positionsComplete: true },
       orders: [openOrder()],
       balance: { free: 1000, total: 1000, used: 0, upnl: 0 },
     },
@@ -254,6 +255,19 @@ describe('unknown order arguments', () => {
     },
   );
 
+  // TEAL-566's limit form: the market right after the size, as the market and best paths take it.
+  it.each([
+    ['buy $500 SOLUSDT at 75800', {}],
+    ['buy $500 SOLUSDT at 75800 po', { timeInForce: 'PostOnly' }],
+    ['buy $500 SOLUSDT at 75800 po stop 75700', { timeInForce: 'PostOnly', stopLoss: 75700 }],
+  ])('places %s on the named market', async (command, extra) => {
+    const { run, placedOrders } = fixture();
+    expect((await run(command)).success).toBe(true);
+    expect(placedOrders()).toEqual([
+      expect.objectContaining({ symbol: 'SOLUSDT', type: OrderType.Limit, price: 75800, ...extra }),
+    ]);
+  });
+
   it('explains tp= without placing an unprotected entry', async () => {
     const { run, write } = fixture();
     const result = await run('buy $500 at 75800 tp=76100');
@@ -270,7 +284,7 @@ describe('unknown order arguments', () => {
     'stop 75700 123',
     'at 75800 123',
     'best at 75800',
-    'SOLUSDT at 75800',
+    'SOLUSDT at 75800 BTCUSDT',
     'at 75800 stop 75700 stop 75600',
     'tp 76100 tp 76200',
   ])('refuses malformed or unconsumed entry arguments: %s', async (tail) => {
@@ -504,6 +518,12 @@ describe('resolved target and selector validation', () => {
     const { run, write, exchange, placedOrders } = fixture(true);
     const positions = exchange.store.positions;
     positions.push({ ...positions[0], side: PositionSide.Short });
+    write.mockImplementation(async (order) => {
+      const closed = (order as PlaceOrderOpts).side === OrderSide.Sell ? PositionSide.Long : PositionSide.Short;
+      exchange.store.positions = exchange.store.positions.filter(({ side }) => side !== closed);
+      Object.assign(exchange.store, { loaded: { positionsComplete: true } });
+      return ['close'];
+    });
     expect((await run('close all')).success).toBe(true);
     expect(placedOrders().map((order) => [order.symbol, order.side])).toEqual([
       ['BTCUSDT', 'sell'],
@@ -638,7 +658,7 @@ describe('order symbol slots beat side words', () => {
   it.each(['BUY', 'buy', 'BUYUSDT', 'buyusdt', 'SELL', 'sell', 'SELLCOIN', 'sellcoin'])(
     'stops the trailing %s market instead of the focused short',
     async (alias) => {
-      const { run, exchange, placedOrders } = fixture(true);
+      const { run, exchange, placedOrders, write } = fixture(true);
       const symbol = alias.toUpperCase().endsWith('USDT') ? alias.toUpperCase() : alias.toUpperCase() + 'USDT';
       exchange.store.positions = [position('BTCUSDT', PositionSide.Short), position(symbol)];
       const result = await run(`stop at 75700 ${alias}`);
@@ -659,7 +679,7 @@ describe('order symbol slots beat side words', () => {
   it.each(['long', 'LONG', 'short', 'SHORT'])(
     'closes the trailing %s market instead of the focused position',
     async (alias) => {
-      const { run, exchange, placedOrders } = fixture(true);
+      const { run, exchange, placedOrders, write } = fixture(true);
       const symbol = alias.toUpperCase() + 'USDT';
       exchange.store.positions = [position(), position(symbol)];
       expect((await run(`close 50% ${alias}`)).success).toBe(true);
@@ -681,9 +701,15 @@ describe('order symbol slots beat side words', () => {
     'close 50% SYMBOL',
   ])('keeps the trailing side-word alias in %s', async (template) => {
     for (const alias of ['BUY', 'buy', 'SELL', 'sell', 'SELLCOIN', 'sellcoin']) {
-      const { run, exchange, placedOrders } = fixture(true);
+      const { run, exchange, placedOrders, write } = fixture(true);
       const symbol = alias.toUpperCase() + 'USDT';
       exchange.store.positions.push(position(symbol));
+      // `be` succeeds only once the exchange lists its order.
+      const listed: Order[] = exchange.store.orders;
+      write.mockImplementation(async (order) => {
+        listed.push({ ...openOrder(), ...(order as Partial<Order>), id: 'listed' });
+        return ['listed'];
+      });
       expect((await run(template.replace('SYMBOL', template.startsWith('scale ') ? symbol : alias))).success).toBe(
         true,
       );

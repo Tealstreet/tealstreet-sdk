@@ -835,6 +835,13 @@ impl Venue for MexcFutures {
 
     type Pending = Pending;
     #[cfg(not(target_arch = "wasm32"))]
+    fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
+        match pending {
+            Pending::Trade(request) => Some(request.command),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
         match pending {
             Pending::Private { pending, .. } => self.http_budget_write_owned(pending),

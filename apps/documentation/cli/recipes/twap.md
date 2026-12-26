@@ -67,6 +67,11 @@ Management. `<id-prefix>` is any unique leading substring of the run id.
 
 ## Gotchas
 
+- **A TWAP whose slices are too small doesn't start.** Each slice must meet the
+  market's amount step, minimum amount and minimum order value (often about $5).
+  The error says how many slices your size can fund: use that many or fewer, or
+  a larger size. `reduce` is not held to the minimum order value, except on
+  Hyperliquid, which refuses any partial reduce under $10.
 - **A reduce slice larger than what's left of the position never opens the
   other side**, but the venue may refuse it outright. Bitunix rejects it as
   an insufficient amount, so that slice fails and the remainder stays open.

@@ -18,6 +18,7 @@ import { splitChain } from '../preprocess/tokenize';
 import {
   BUY_SELL_MODIFIERS,
   CLOSE_SELECTOR_WORDS,
+  buySellSymbolSlots,
   closeSelectorOf,
   isAnchorOffsetToken,
   isPriceAnchorToken,
@@ -104,6 +105,8 @@ export type OrderCommandRefusalReason =
   | 'invalidSymbol'
   | 'missingSize'
   | 'invalidSize'
+  /** A bare number such as `0.01`: sizes are `$N`, `N$`, `N%`, `N%bal` or `N%pos`. */
+  | 'plainSize'
   | 'missingPrice'
   | 'invalidPrice'
   /** A price anchor other than `$last`, `$bid`, `$ask`, `$mark` or `$index`. */
@@ -116,9 +119,8 @@ export interface OrderCommandRefusal {
   reason: OrderCommandRefusalReason;
   /** Index of the `;` segment that was refused. */
   segment: number;
-  /** The token that was refused, when one was. */
+  /** The token that was refused, when one was. Hosts word the refusal from this and the reason. */
   token?: string;
-  message: string;
 }
 
 export type OrderCommandClassification =
@@ -166,10 +168,9 @@ const SYMBOL_RE = /^[A-Za-z0-9\-_/.:]{1,40}$/;
 class Refused extends Error {
   constructor(
     readonly reason: OrderCommandRefusalReason,
-    message: string,
     readonly token?: string,
   ) {
-    super(message);
+    super(reason);
   }
 }
 
@@ -180,20 +181,16 @@ type Arg = { text: string; anchor?: { token: string; offset?: string } };
 export function classifyOrderCommand(text: string): OrderCommandClassification {
   let segment = 0;
   try {
-    if (typeof text !== 'string') throw new Refused('empty', 'A trigger needs a command.');
+    if (typeof text !== 'string') throw new Refused('empty');
     if (text.length > MAX_ORDER_COMMAND_LENGTH) {
-      throw new Refused('tooLarge', `A command may be at most ${MAX_ORDER_COMMAND_LENGTH} characters.`);
+      throw new Refused('tooLarge');
     }
     const unsupported = /[&()"'@\\]/.exec(text);
     if (unsupported) {
-      throw new Refused(
-        'notOrderCommand',
-        `"${unsupported[0]}" is not available in a trigger: only order commands joined by ";".`,
-        unsupported[0],
-      );
+      throw new Refused('notOrderCommand', unsupported[0]);
     }
     const segments = splitChain(text);
-    if (segments.length === 0) throw new Refused('empty', 'A trigger needs a command.');
+    if (segments.length === 0) throw new Refused('empty');
     const actions: ClassifiedOrderAction[] = [];
     for (; segment < segments.length; segment++) actions.push(classifySegment(segments[segment].command));
     return { ok: true, actions };
@@ -205,12 +202,11 @@ export function classifyOrderCommand(text: string): OrderCommandClassification {
           reason: error.reason,
           segment,
           ...(error.token !== undefined ? { token: error.token } : {}),
-          message: error.message,
         },
       };
     }
     // A defect here must still answer with a refusal: the DO never dispatches an unparsed command.
-    return { ok: false, refusal: { reason: 'notOrderCommand', segment, message: 'The command could not be read.' } };
+    return { ok: false, refusal: { reason: 'notOrderCommand', segment } };
   }
 }
 
@@ -218,32 +214,27 @@ function classifySegment(command: string): ClassifiedOrderAction {
   const tokens = tokenize(command);
   const placeholder = tokens.find((token) => token.includes('{{') || token.includes('}}'));
   if (placeholder !== undefined) {
-    throw new Refused('unfilledPlaceholder', `"${placeholder}" was not filled in by the sender.`, placeholder);
+    throw new Refused('unfilledPlaceholder', placeholder);
   }
   const verb = tokens[0]?.toLowerCase() ?? '';
   const canonical = Object.hasOwn(CARRIED_ORDER_COMMANDS, verb) ? CARRIED_ORDER_COMMANDS[verb] : undefined;
   if (canonical === undefined) {
-    if (verb === 'retry')
-      throw new Refused('resends', '"retry" resends an order, which a trigger never does.', tokens[0]);
+    if (verb === 'retry') throw new Refused('resends', tokens[0]);
     if (ACCOUNT_CHANGE_COMMANDS.has(verb)) {
-      throw new Refused('accountChange', `"${tokens[0]}" changes the account, which a trigger may not.`, tokens[0]);
+      throw new Refused('accountChange', tokens[0]);
     }
     if (UNCARRIED_ORDER_COMMANDS.has(verb)) {
-      throw new Refused(
-        'notCarried',
-        `"${tokens[0]}" cannot run from a trigger yet: use buy, sell or close.`,
-        tokens[0],
-      );
+      throw new Refused('notCarried', tokens[0]);
     }
-    throw new Refused('notOrderCommand', `"${tokens[0]}" is not an order command.`, tokens[0]);
+    throw new Refused('notOrderCommand', tokens[0]);
   }
   const args = foldPriceAnchors(tokens);
   for (const arg of args.slice(1)) {
     if (arg.anchor) continue;
     // Order commands refuse these before parsing (`refusedOrderToken`): parseArgs would drop them.
-    if (isDashToken(arg.text)) throw unknownArgument(arg.text, 'Flags and negative values are not supported.');
+    if (isDashToken(arg.text)) throw unknownArgument(arg.text);
     if (/^\$[A-Za-z]/.test(arg.text)) {
-      throw new Refused('notOrderCommand', `"${arg.text}" is a variable, which a trigger cannot read.`, arg.text);
+      throw new Refused('notOrderCommand', arg.text);
     }
   }
   return canonical === 'close' ? classifyClose(args) : classifyBuySell(canonical, args);
@@ -269,17 +260,13 @@ function foldPriceAnchors(tokens: string[]): Arg[] {
   return args;
 }
 
-function unknownArgument(token: string, detail = ''): Refused {
-  return new Refused(
-    'unknownArgument',
-    `Unknown argument "${token}".${detail ? ` ${detail}` : ''} Nothing was sent.`,
-    token,
-  );
+function unknownArgument(token: string): Refused {
+  return new Refused('unknownArgument', token);
 }
 
 function refuseAssignments(args: Arg[]): void {
   const assignment = args.slice(1).find((arg) => /^(sl|tp)=/i.test(arg.text));
-  if (assignment) throw unknownArgument(assignment.text, 'Use "stop PRICE" or "tp PRICE".');
+  if (assignment) throw unknownArgument(assignment.text);
 }
 
 /** A token that could name a market. Keywords, sizes, prices and anchors never do. */
@@ -293,19 +280,19 @@ function isSymbolCandidate(arg: Arg | undefined, keywords: ReadonlySet<string>):
 
 function symbolAsWritten(token: string): string {
   if (token.includes(',')) {
-    throw new Refused('symbolList', `"${token}" names several markets: a trigger action takes one.`, token);
+    throw new Refused('symbolList', token);
   }
-  if (!SYMBOL_RE.test(token)) throw new Refused('invalidSymbol', `"${token}" is not a market symbol.`, token);
+  if (!SYMBOL_RE.test(token)) throw new Refused('invalidSymbol', token);
   return token;
 }
 
 function sizeOf(token: string | undefined, defaultPercentScope: PercentScope): OrderSize {
-  if (token === undefined) throw new Refused('missingSize', 'A size is required, such as $100 or 50%.');
+  if (token === undefined) throw new Refused('missingSize');
   const parsed = parseOrderSize(token, { allowPercent: true, defaultPercentScope });
-  if (!parsed.ok) throw new Refused('invalidSize', parsed.message, token);
+  if (!parsed.ok) throw new Refused(parsed.reason === 'plainSize' ? 'plainSize' : 'invalidSize', token);
   // The CLI refuses a size that rounds to zero; a zero notional always does.
   if (parsed.size.kind === 'usd' && !(parsed.size.usd > 0)) {
-    throw new Refused('invalidSize', `Size "${token}" is zero. Nothing was sent.`, token);
+    throw new Refused('invalidSize', token);
   }
   return parsed.size;
 }
@@ -315,23 +302,19 @@ type PriceOffset = NonNullable<Extract<PriceSpec, { kind: 'relative' }>['offset'
 /** A digit run too long for a double, or a percent that leaves no price, never reaches the resident. */
 function relative(anchor: TickerAnchor, offset: PriceOffset, text: string): PriceSpec {
   const value = offset.kind === 'percent' ? offset.percent : offset.amount;
-  if (!Number.isFinite(value)) throw new Refused('invalidPrice', `Price ${text} is too large.`, text);
+  if (!Number.isFinite(value)) throw new Refused('invalidPrice', text);
   if (offset.kind === 'percent' && value <= -100) {
-    throw new Refused('invalidPrice', `Price ${text} is zero or below.`, text);
+    throw new Refused('invalidPrice', text);
   }
   return { kind: 'relative', anchor, offset };
 }
 
 function priceOf(arg: Arg | undefined, keyword: string): PriceSpec {
-  if (arg === undefined) throw new Refused('missingPrice', `"${keyword}" must be followed by a price.`, keyword);
+  if (arg === undefined) throw new Refused('missingPrice', keyword);
   if (arg.anchor) {
     const anchor = tickerAnchorOf(arg.anchor.token);
     if (anchor === undefined) {
-      throw new Refused(
-        'unsupportedPrice',
-        `"${arg.anchor.token}" is not available in a trigger: use $last, $bid, $ask, $mark or $index.`,
-        arg.anchor.token,
-      );
+      throw new Refused('unsupportedPrice', arg.anchor.token);
     }
     const offset = arg.anchor.offset;
     if (offset === undefined) return { kind: 'relative', anchor };
@@ -343,12 +326,12 @@ function priceOf(arg: Arg | undefined, keyword: string): PriceSpec {
     );
   }
   const parsed = parsePriceToken(arg.text);
-  if (!parsed) throw new Refused('invalidPrice', `Price ${arg.text} does not look like a price.`, arg.text);
+  if (!parsed) throw new Refused('invalidPrice', arg.text);
   // `processPrice`: a percent or a signed amount is relative to the market's last price.
   if (parsed.kind === 'percent') return relative('last', { kind: 'percent', percent: parsed.percent }, arg.text);
   if (parsed.kind === 'offset') return relative('last', { kind: 'amount', amount: parsed.amount }, arg.text);
   if (!Number.isFinite(parsed.price) || parsed.price <= 0) {
-    throw new Refused('invalidPrice', `Price ${arg.text} must be positive.`, arg.text);
+    throw new Refused('invalidPrice', arg.text);
   }
   return { kind: 'absolute', price: parsed.price };
 }
@@ -388,11 +371,7 @@ function classifyBuySell(side: 'buy' | 'sell', args: Arg[]): ClassifiedOrderActi
       return meaning !== undefined && group.includes(meaning);
     });
     if (found.length > 1) {
-      throw new Refused(
-        'duplicateModifier',
-        `Duplicate or conflicting modifiers: ${found.join(', ')}. Nothing was sent.`,
-        found[1],
-      );
+      throw new Refused('duplicateModifier', found[1]);
     }
   }
   // Each meaning's first position: a duplicate was refused above.
@@ -402,18 +381,10 @@ function classifyBuySell(side: 'buy' | 'sell', args: Arg[]): ClassifiedOrderActi
     if (meaning !== undefined && !modifiers.has(meaning)) modifiers.set(meaning, index);
   });
   if (modifiers.has('postOnly') && !modifiers.has('limit') && !modifiers.has('best')) {
-    throw new Refused(
-      'conflictingModifiers',
-      'po requires a limit order: use at PRICE or best. Nothing was sent.',
-      texts[modifiers.get('postOnly')!],
-    );
+    throw new Refused('conflictingModifiers', texts[modifiers.get('postOnly')!]);
   }
   if (modifiers.has('reduceOnly') && (modifiers.has('stopLoss') || modifiers.has('takeProfit'))) {
-    throw new Refused(
-      'conflictingModifiers',
-      "A stop-loss or take-profit can't be attached to a reduce-only order. Place it as its own order.",
-      texts[modifiers.get('reduceOnly')!],
-    );
+    throw new Refused('conflictingModifiers', texts[modifiers.get('reduceOnly')!]);
   }
 
   // A modifier in another case (`REDUCE`, `Po`) is never a symbol after the leading slot: the CLI
@@ -422,7 +393,7 @@ function classifyBuySell(side: 'buy' | 'sell', args: Arg[]): ClassifiedOrderActi
     (arg, index) => index >= 2 && arg.text !== arg.text.toLowerCase() && BUY_SELL_KEYWORDS.has(arg.text.toLowerCase()),
   );
   if (variant !== -1) {
-    throw unknownArgument(texts[variant], `Modifiers are lower case; use "${texts[variant].toLowerCase()}".`);
+    throw unknownArgument(texts[variant]);
   }
 
   const leading = isSymbolCandidate(args[1], BUY_SELL_KEYWORDS);
@@ -436,23 +407,17 @@ function classifyBuySell(side: 'buy' | 'sell', args: Arg[]): ClassifiedOrderActi
   }
   let symbolIndex = leading ? 1 : -1;
   if (!leading) {
-    // A size-first limit takes its symbol after the price, as the CLI does.
-    const symbolAfter = limitIndex === undefined ? 1 : limitIndex + 1;
-    for (let i = args.length - 1; i > symbolAfter; i--) {
-      if (consumed.has(i) || !isSymbolCandidate(args[i], BUY_SELL_KEYWORDS)) continue;
-      symbolIndex = i;
-      consumed.add(i);
-      break;
+    const slot = buySellSymbolSlots(texts).find((i) => isSymbolCandidate(args[i], BUY_SELL_KEYWORDS));
+    if (slot !== undefined) {
+      symbolIndex = slot;
+      consumed.add(slot);
     }
   }
   refuseAssignments(args);
   const leftover = args.findIndex((_, index) => !consumed.has(index) && index > 0);
-  if (leftover !== -1) {
-    const token = texts[leftover];
-    throw unknownArgument(token, /^\d+(?:\.\d+)?$/.test(token) ? 'Did you mean `at <price>`?' : '');
-  }
+  if (leftover !== -1) throw unknownArgument(texts[leftover]);
   if (symbolIndex === -1) {
-    throw new Refused('missingSymbol', 'Name the market, such as "buy $100 BTCUSDT": a trigger has no focused symbol.');
+    throw new Refused('missingSymbol');
   }
   const symbol = symbolAsWritten(texts[symbolIndex]);
   const sizeIndex = leading ? 2 : 1;
@@ -496,7 +461,7 @@ function classifyBuySell(side: 'buy' | 'sell', args: Arg[]): ClassifiedOrderActi
         break;
       default: {
         const unread: never = meaning;
-        throw new Refused('unknownArgument', `Modifier "${unread}" is not carried by a trigger.`);
+        throw new Refused('unknownArgument', unread);
       }
     }
   }
@@ -510,7 +475,7 @@ function classifyClose(args: Arg[]): ClassifiedOrderAction {
   const selector = closeSelectorOf(texts[1]);
   const sideFilter = selector?.kind === 'side' ? selector.side : undefined;
   if (sideFilter && texts.length === 3 && closeSelectorOf(texts[2])?.kind === 'side') {
-    throw new Refused('conflictingModifiers', 'Cannot have both long and short closing requests', texts[2]);
+    throw new Refused('conflictingModifiers', texts[2]);
   }
   const global = selector?.kind === 'global' ? selector.target : undefined;
   const sizeIndex = texts.findIndex((text, index) => index > 0 && !args[index].anchor && isSizeToken(text));
@@ -530,11 +495,11 @@ function classifyClose(args: Arg[]): ClassifiedOrderAction {
   const withSize = size ? { size } : {};
   if (global) return { kind: 'close', target: { kind: global }, ...withSize };
   if (symbolIndexes.length === 0) {
-    throw new Refused('missingSymbol', 'Name the market, such as "close BTCUSDT": a trigger has no focused symbol.');
+    throw new Refused('missingSymbol');
   }
   if (symbolIndexes.length > 1) {
     const token = texts[symbolIndexes[1]];
-    throw new Refused('symbolList', `"${token}" is a second market: a trigger action takes one.`, token);
+    throw new Refused('symbolList', token);
   }
   const symbol = symbolAsWritten(texts[symbolIndexes[0]]);
   return {

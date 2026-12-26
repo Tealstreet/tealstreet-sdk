@@ -509,11 +509,12 @@ fn encode(
             if !valid_market(order.market_index)
                 || order.index == 0
                 || order.index > MAX_ORDER_INDEX
-                || order.base_amount == 0
+                || (order.base_amount == 0 && order.trigger_price == 0)
                 || order.base_amount > MAX_ORDER_VALUE
                 || order.price == 0
             {
-                // A zero trigger is the venue's nil trigger: a plain limit edit.
+                // A zero trigger is the venue's nil trigger: a plain limit edit. A zero
+                // amount is the nil amount, valid only on a whole-position stop (TEAL-942).
                 return Err("Invalid Lighter order modification".into());
             }
             append_words(

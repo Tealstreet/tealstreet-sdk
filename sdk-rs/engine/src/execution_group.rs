@@ -23,6 +23,25 @@ pub enum Window {
     UntilTerminal,
 }
 
+/// A constituent's host send authority (TEAL-872), compared by identity.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub(crate) struct HostAuthority(pub crate::engine::CommandAuthority);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Debug for HostAuthority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HostAuthority")
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PartialEq for HostAuthority {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// A command owner as issued by the registry: exact generation and raw bound.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Member {
@@ -34,6 +53,9 @@ pub(crate) struct Member {
     /// Rows of a row-attributed planned execution's one write this member
     /// owns; `None` everywhere else.
     pub rows: Option<Range<usize>>,
+    /// The command's host send authority (TEAL-872), kept with the execution its write rides.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub authority: Option<HostAuthority>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -96,6 +118,8 @@ struct Entry {
     deadline: f64,
     key: String,
     rows: Option<Range<usize>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    authority: Option<HostAuthority>,
 }
 
 struct Group {
@@ -106,6 +130,9 @@ struct Group {
     planned: bool,
     legs: usize,
     released: bool,
+    /// Releases still standing, so withdrawing one cannot hide another.
+    #[cfg(not(target_arch = "wasm32"))]
+    releases: usize,
     terminal: bool,
     observers: Vec<Entry>,
     pending: Vec<Entry>,
@@ -117,6 +144,9 @@ struct Group {
     /// Row-attributed: the end of the last declared row range; only adopted
     /// observers with the next contiguous range may join.
     next_row: Option<usize>,
+    /// Authorities of observers that left while their writes may still ride the execution.
+    #[cfg(not(target_arch = "wasm32"))]
+    retained: Vec<HostAuthority>,
 }
 
 #[derive(Default)]
@@ -141,6 +171,8 @@ impl Entry {
             deadline: member.deadline.min(cap),
             key: member.key,
             rows: member.rows,
+            #[cfg(not(target_arch = "wasm32"))]
+            authority: member.authority,
         })
     }
 }
@@ -313,6 +345,8 @@ impl Groups {
                 planned,
                 legs: 0,
                 released: false,
+                #[cfg(not(target_arch = "wasm32"))]
+                releases: 0,
                 terminal: false,
                 observers: founder.into_iter().collect(),
                 pending: Vec::new(),
@@ -320,6 +354,8 @@ impl Groups {
                 truncated: false,
                 succeeded: false,
                 next_row,
+                #[cfg(not(target_arch = "wasm32"))]
+                retained: Vec::new(),
             },
         );
         Ok((execution, observer))
@@ -537,7 +573,20 @@ impl Groups {
             return Err(Error::State);
         }
         group.released = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            group.releases += 1;
+        }
         Ok(())
+    }
+
+    /// One released leg provably never left the host.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn leg_withdrawn(&mut self, execution: Execution) {
+        if let Some(group) = self.groups.get_mut(&execution.0) {
+            group.releases = group.releases.saturating_sub(1);
+            group.released = group.releases > 0;
+        }
     }
 
     pub(crate) fn leg_retired(&mut self, execution: Execution) -> Result<(), Error> {
@@ -587,6 +636,23 @@ impl Groups {
             |_| Vec::new(),
             |group| group.observers.iter().map(|entry| entry.command).collect(),
         )
+    }
+
+    /// The host authorities an execution's physical send needs (TEAL-872): every live observer's
+    /// and every one that left while its write may still ride it. Queued joiners are not in it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn authorities(&self, execution: Execution) -> Vec<crate::engine::CommandAuthority> {
+        self.groups
+            .get(&execution.0)
+            .map_or_else(Vec::new, |group| {
+                group
+                    .observers
+                    .iter()
+                    .filter_map(|entry| entry.authority.as_ref())
+                    .chain(&group.retained)
+                    .map(|authority| authority.0.clone())
+                    .collect()
+            })
     }
 
     pub(crate) fn planned(&self, execution: Execution) -> bool {
@@ -650,6 +716,8 @@ impl Groups {
         }
         let settled = group.terminal;
         for entry in expired {
+            #[cfg(not(target_arch = "wasm32"))]
+            group.retained.extend(entry.authority.clone());
             sealed.push(group.seal(entry, Err(timeout.clone()), settled));
         }
         for entry in expired_pending {
@@ -686,6 +754,10 @@ impl Groups {
         };
         if !queued && !group.background && group.observers.is_empty() {
             group.terminal = true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !queued {
+            group.retained.extend(entry.authority.clone());
         }
         let sealed = group.seal(entry, Err(error), !queued && group.terminal);
         self.members.remove(&observer.command);

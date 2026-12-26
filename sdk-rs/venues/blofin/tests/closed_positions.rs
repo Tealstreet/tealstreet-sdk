@@ -351,3 +351,48 @@ fn a_later_page_timeout_keeps_the_accepted_rows_with_owned_incomplete() {
     assert!(h.actions.iter().any(|a| matches!(a,
         Action::Notice(Notice::Event(event)) if event.code == safe_cex_engine::log::code::HISTORY_INCOMPLETE)));
 }
+
+/// A refused read gives BloFin's text or its code, never an empty reason (TEAL-917).
+#[test]
+fn a_refused_read_always_has_a_reason() {
+    for (status, body, expected) in [
+        (
+            200,
+            r#"{"code":"152002","msg":"","data":[]}"#,
+            "BloFin 152002: code 152002",
+        ),
+        (
+            200,
+            r#"{"code":"152002","msg":" ... ","data":[]}"#,
+            "BloFin 152002: code 152002",
+        ),
+        (
+            200,
+            r#"{"code":"152002","msg":"Parameter error.","data":[]}"#,
+            "BloFin 152002: Parameter error",
+        ),
+        (403, "", "BloFin HTTP 403: code 403"),
+        (502, "Bad Gateway", "BloFin HTTP 502: Bad Gateway"),
+        (
+            400,
+            r#"{"code":"152002","msg":""}"#,
+            "BloFin HTTP 400: code 152002",
+        ),
+        (
+            400,
+            r#"{"code":"152002","msg":"Parameter error"}"#,
+            "BloFin HTTP 400: Parameter error",
+        ),
+    ] {
+        let mut h = Harness::new();
+        h.seed();
+        fetch(&mut h, None, None, None);
+        let request = h.take("positions-history");
+        h.respond_status(request, status, body);
+        assert_eq!(
+            result(&h),
+            Some(Err(format!("BloFin closed positions: {expected}"))),
+            "{status} {body}"
+        );
+    }
+}

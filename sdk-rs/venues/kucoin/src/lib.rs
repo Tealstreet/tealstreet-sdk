@@ -1018,6 +1018,13 @@ impl Venue for Kucoin {
 
     type Pending = Pending;
     #[cfg(not(target_arch = "wasm32"))]
+    fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
+        match pending {
+            Pending::Trade(request) => Some(request.command),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     fn finish_deferred_commands(&mut self, cx: &mut Cx<'_, Pending>) {
         self.finish_metadata_refusals(cx);
     }

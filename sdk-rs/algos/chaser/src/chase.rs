@@ -157,6 +157,13 @@ struct State {
     stop_reason: String,
     current: Vec<String>,
     orders_released: bool,
+    /// The orders it let go: a hosted nuke names them, and never cancels them again.
+    #[cfg(not(target_arch = "wasm32"))]
+    released: Vec<String>,
+    /// Orders that landed once it had let go: never cancelled yet, so a nuke still may.
+    landed: Vec<String>,
+    /// A nuke or disposal is settling this chase, so a halt no longer lets its orders go.
+    taken_over: bool,
     ever: Vec<String>,
     /// Orders a store row showed filled or cancelled: a later snapshot may drop the row.
     ended: Vec<String>,
@@ -197,6 +204,9 @@ pub struct Chase {
     pub scope: Scope,
     /// The change watcher and timers, disposed first by cleanup.
     pub watch_scope: Scope,
+    /// The hosted nuke that took this chase's orders over.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) cleanup: RefCell<Option<std::rc::Rc<safe_cex_algos::cleanup::NukeCleanup>>>,
     /// Notes finished orders until the completion is out, past the supervisor's scope.
     pub end_watch: Scope,
     /// Wakes the supervisor: a change arrived or the chase stopped.
@@ -255,6 +265,8 @@ impl Chase {
             target_position_contracts,
             scope,
             watch_scope,
+            #[cfg(not(target_arch = "wasm32"))]
+            cleanup: RefCell::new(None),
             end_watch,
             wake: Notify::new(),
             dirty: Cell::new(Dirty::default()),
@@ -476,7 +488,7 @@ impl Chase {
 
     pub fn order_may_be_open(&self) -> bool {
         let state = self.state.borrow();
-        state.order_may_be_open || state.placement_unknown
+        state.order_may_be_open || state.placement_unknown || !state.landed.is_empty()
     }
 
     pub fn set_placement_unknown(&self, unknown: bool) {
@@ -501,7 +513,8 @@ impl Chase {
         (size - self.state.borrow().remaining).clamp(0.0, size)
     }
 
-    pub fn set_current(&self, ids: Vec<String>) {
+    /// False when the chase had already let its orders go: these are nobody's to cancel.
+    pub fn set_current(&self, ids: Vec<String>) -> bool {
         self.placements.set(self.placements.get() + 1);
         let mut state = self.state.borrow_mut();
         for id in &ids {
@@ -512,12 +525,56 @@ impl Chase {
         if !state.orders_released {
             state.current = ids;
         }
+        !state.orders_released
     }
 
+    /// Orders it holds now are let go; one landing later too, unless [`Self::take_over`].
     pub fn release_orders(&self) {
         let mut state = self.state.borrow_mut();
-        state.orders_released = true;
+        state.orders_released = !state.taken_over;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let released = std::mem::take(&mut state.current);
+            state.released.extend(released);
+        }
+        #[cfg(target_arch = "wasm32")]
         state.current.clear();
+    }
+
+    pub fn set_landed(&self, ids: Vec<String>) {
+        self.state.borrow_mut().landed = ids;
+    }
+
+    pub fn landed(&self) -> Vec<String> {
+        self.state.borrow().landed.clone()
+    }
+
+    /// A nuke takes back the orders that landed after the chase let go, to cancel them.
+    pub fn reclaim_landed(&self) {
+        let mut state = self.state.borrow_mut();
+        let landed = std::mem::take(&mut state.landed);
+        state.current.extend(landed);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn take_released(&self) -> Vec<String> {
+        std::mem::take(&mut self.state.borrow_mut().released)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn placement_unknown(&self) -> bool {
+        self.state.borrow().placement_unknown
+    }
+
+    /// A nuke or disposal settles this chase, an order still on its way included.
+    pub fn take_over(&self) {
+        let mut state = self.state.borrow_mut();
+        state.taken_over = true;
+        state.orders_released = false;
+    }
+
+    pub fn taken_over(&self) -> bool {
+        self.state.borrow().taken_over
     }
 
     /// True once per order, for the task that will cancel it.
@@ -540,7 +597,10 @@ impl Chase {
     /// The venue now shows this order under its own id.
     pub fn adopt_venue_id(&self, placed: &str, venue_id: &str) {
         let mut state = self.state.borrow_mut();
-        if let Some(id) = state.current.iter_mut().find(|id| *id == placed) {
+        let State {
+            current, landed, ..
+        } = &mut *state;
+        if let Some(id) = current.iter_mut().chain(landed).find(|id| *id == placed) {
             *id = venue_id.to_owned();
         }
         if !state.ever.iter().any(|id| id == venue_id) {

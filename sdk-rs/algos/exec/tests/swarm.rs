@@ -1,8 +1,11 @@
 use safe_cex_exec::{Exec, Host};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+const UNCONFIRMED: &str =
+    "We couldn’t confirm this order. Check Open Orders and Positions before trying again.";
 #[derive(Default)]
 struct Port {
+    expired: bool,
     store: Value,
     calls: Vec<(u64, String, Value)>,
     events: Vec<(String, Value)>,
@@ -11,6 +14,9 @@ struct Port {
 impl Host for Port {
     fn snapshot(&self) -> Value {
         self.store.clone()
+    }
+    fn deadline_expired(&self) -> bool {
+        self.expired
     }
     fn call(&mut self, t: u64, m: &str, a: Value) -> Result<(), Value> {
         self.calls.push((t, m.into(), a));
@@ -90,12 +96,41 @@ fn mixed_unknown_and_success_keep_only_fulfilled_native_ids_and_never_retry_fail
     e.complete(first, Ok(json!(["late"])), &mut p);
     assert_eq!(p.calls.len(), 2);
     assert_eq!(result(&p, "r")["data"]["orderIds"], json!(["real"]));
-    assert_eq!(result(&p, "r")["success"], true);
-    assert!(
-        p.events
-            .iter()
-            .any(|(_, d)| d["message"] == "Swarm partial: 1 placed, 1 failed")
+    assert_eq!(result(&p, "r")["success"], false);
+    assert!(p.events.iter().any(|(_, d)| d["message"]
+        == format!(
+            "Swarm partial: 1 placed (order IDs real), 1 BTCUSDT sell order(s) not confirmed. {UNCONFIRMED}"
+        )));
+}
+/// A macro button sends no `reqId`, so only an `error` event reaches its trader.
+#[test]
+fn a_macro_swarm_shows_an_unconfirmed_order_once() {
+    let errors = |answers: Vec<Result<Value, Value>>| {
+        let mut p = port();
+        let mut e = Exec::default();
+        let command = format!("swarm buy $1000 into {}", answers.len());
+        e.handle(&json!({"symbol":"BTCUSDT","command":command}), &mut p);
+        for (i, answer) in answers.into_iter().enumerate() {
+            e.complete(p.calls[i].0, answer, &mut p);
+        }
+        let shown = p.events.into_iter().filter(|(op, _)| op == "error");
+        shown.map(|(_, text)| text).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        errors(vec![
+            Ok(json!(["a"])),
+            failed("lost", "unknown"),
+            Ok(json!(["b"])),
+        ]),
+        [json!(format!(
+            "Swarm partial: 2 placed (order IDs a, b), 1 BTCUSDT buy order(s) not confirmed. {UNCONFIRMED}"
+        ))]
     );
+    assert_eq!(
+        errors(vec![failed("no", "notSent"), failed("lost", "unknown")]).len(),
+        1
+    );
+    assert!(errors(vec![Ok(json!(["a"])), failed("no", "rejected")]).is_empty());
 }
 #[test]
 fn all_failed_swarm_returns_failure_with_native_error_details() {
@@ -193,4 +228,142 @@ fn swarm_on_an_option_market_refuses_before_any_send_and_a_perp_still_splits() {
     e.handle(&req("swarm buy $500 into 3", "perp"), &mut p);
     assert_eq!(p.calls.len(), 3);
     assert!(p.calls.iter().all(|c| c.2[0]["symbol"] == "BTCUSDT"));
+}
+
+fn failed(message: &str, outcome: &str) -> Result<Value, Value> {
+    Err(json!({"name":"Error","message":message,"outcome":outcome}))
+}
+/// Answers a swarm's orders in turn; with `expired`, its time limit passes before the last answer.
+fn swarm_result(answers: Vec<Result<Value, Value>>, expired: bool) -> Value {
+    let mut p = port();
+    let mut e = Exec::default();
+    let count = answers.len();
+    e.handle(&req(&format!("swarm buy $1000 into {count}"), "r"), &mut p);
+    for (i, answer) in answers.into_iter().enumerate() {
+        assert!(p.events.iter().all(|(op, _)| op != "exec-result"));
+        p.expired = expired && i + 1 == count;
+        e.complete(p.calls[i].0, answer, &mut p);
+    }
+    assert_eq!(p.calls.len(), count, "nothing is sent again");
+    result(&p, "r").clone()
+}
+fn statuses(result: &Value) -> Vec<&str> {
+    let rows = result["errorDetails"]["elements"].as_array().unwrap();
+    rows.iter().map(|r| r["status"].as_str().unwrap()).collect()
+}
+/// TEAL-1082: the first error used to speak for every order.
+#[test]
+fn a_lost_order_makes_the_swarm_unknown_whichever_order_failed_first() {
+    let refused = || failed("refused", "notSent");
+    let lost = || failed("lost", "unknown");
+    for (answers, rows) in [
+        (vec![refused(), lost()], ["notSent", "unknown"]),
+        (vec![lost(), refused()], ["unknown", "notSent"]),
+        (
+            vec![refused(), Err(json!({"message":"lost"}))],
+            ["notSent", "unknown"],
+        ),
+    ] {
+        let result = swarm_result(answers, false);
+        assert_eq!(result["success"], false);
+        assert_eq!(result["errorDetails"]["outcome"], "unknown", "{result}");
+        assert_eq!(result["errorDetails"]["message"], "lost");
+        assert_eq!(statuses(&result), rows);
+        assert_eq!(
+            result["error"],
+            format!("Swarm: 1 failed, 1 BTCUSDT buy order(s) not confirmed. {UNCONFIRMED}")
+        );
+    }
+}
+#[test]
+fn a_swarm_is_not_sent_only_when_every_order_was_not_sent() {
+    let all = swarm_result(vec![failed("a", "notSent"), failed("b", "notSent")], false);
+    assert_eq!(all["error"], "Swarm: all orders failed to place");
+    assert_eq!(all["errorDetails"]["outcome"], "notSent");
+    assert_eq!(all["errorDetails"]["partialOrderCount"], 0);
+    let mixed = swarm_result(vec![failed("a", "notSent"), failed("b", "rejected")], false);
+    assert_eq!(mixed["errorDetails"]["outcome"], "rejected");
+    // A refusal that still counts or names an order proves nothing about it.
+    let mut counted = failed("part way", "notSent").unwrap_err();
+    counted["partialOrderCount"] = json!(1);
+    let counted = swarm_result(vec![failed("a", "notSent"), Err(counted)], false);
+    assert_eq!(counted["errorDetails"]["outcome"], "unknown");
+    let mut kept = failed("part way", "notSent").unwrap_err();
+    kept["partialOrderIds"] = json!(["kept"]);
+    let named = swarm_result(vec![failed("a", "notSent"), Err(kept)], false);
+    assert_eq!(named["errorDetails"]["outcome"], "unknown");
+    assert_eq!(named["errorDetails"]["partialOrderIds"], json!(["kept"]));
+    assert_eq!(
+        named["errorDetails"]["elements"][1]["error"]["partial"]["orderIds"],
+        json!(["kept"])
+    );
+    assert!(
+        named["error"]
+            .as_str()
+            .unwrap()
+            .contains("(order IDs kept)")
+    );
+}
+#[test]
+fn an_accepted_order_survives_refused_and_lost_ones() {
+    let refused = swarm_result(
+        vec![
+            failed("a", "notSent"),
+            Ok(json!(["placed"])),
+            failed("b", "notSent"),
+        ],
+        false,
+    );
+    assert_eq!(refused["success"], true);
+    assert_eq!(refused["data"]["orderIds"], json!(["placed"]));
+    assert_eq!(refused["errorDetails"]["outcome"], "rejected");
+    assert_eq!(
+        refused["errorDetails"]["partialOrderIds"],
+        json!(["placed"])
+    );
+    assert_eq!(statuses(&refused), ["notSent", "placed", "notSent"]);
+    let lost = swarm_result(
+        vec![Ok(json!(["placed"])), failed("lost", "unknown")],
+        false,
+    );
+    assert_eq!(lost["success"], false);
+    assert_eq!(lost["data"]["orderIds"], json!(["placed"]));
+    assert_eq!(lost["errorDetails"]["partialOrderIds"], json!(["placed"]));
+    assert_eq!(lost["errorDetails"]["outcome"], "unknown");
+    assert_eq!(lost["errorReported"], true, "it was already shown");
+    assert!(refused.get("errorReported").is_none());
+    // An accepted order without an ID cannot be a `placed` row, but it still counts.
+    let nameless = swarm_result(vec![Ok(json!([])), failed("a", "notSent")], false);
+    assert_eq!(nameless["errorDetails"]["outcome"], "rejected");
+    assert_eq!(nameless["errorDetails"]["partialOrderCount"], 1);
+    assert!(nameless["errorDetails"].get("elements").is_none());
+}
+#[test]
+fn a_swarm_still_in_flight_at_its_time_limit_reports_every_order() {
+    let refused = || failed("the reason", "notSent");
+    let unsent = swarm_result(vec![refused(), refused()], true);
+    assert_eq!(unsent["errorDetails"]["outcome"], "notSent");
+    assert_eq!(
+        unsent["error"],
+        "Command reached its time limit. The swarm orders were not sent. the reason"
+    );
+    for answers in [
+        vec![refused(), failed("lost", "unknown")],
+        vec![failed("lost", "unknown"), refused()],
+    ] {
+        let lost = swarm_result(answers, true);
+        assert_eq!(lost["errorDetails"]["outcome"], "unknown");
+        assert_eq!(
+            lost["error"],
+            format!(
+                "Command reached its time limit. The exchange confirmed 0 swarm order(s). 1 order(s) failed. 1 order(s) were not confirmed. {UNCONFIRMED}"
+            )
+        );
+    }
+    let placed = swarm_result(vec![refused(), Ok(json!(["placed"]))], true);
+    assert_eq!(placed["success"], false);
+    assert_eq!(placed["errorDetails"]["outcome"], "unknown");
+    assert_eq!(placed["data"]["orderIds"], json!(["placed"]));
+    let text = placed["error"].as_str().unwrap();
+    assert_eq!(text.matches("placed").count(), 1, "named once: {text}");
 }

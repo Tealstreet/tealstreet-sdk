@@ -1295,6 +1295,7 @@ fn plan_stop_amend_keeps_latest_native_source_after_ws() {
         bybit_slippage_tolerance_ticks: None,
         implied_volatility: None,
         attached_stop_scope: None,
+        replaces_order_id: None,
     };
     e.handle(
         200.0,
@@ -4598,6 +4599,7 @@ fn hosted_budget_trade_refusal_keeps_typed_rate_limit() {
         e.legacy_http_budget_class(request.id, &request.url),
         safe_cex_engine::request_budget::RequestClass::OrderWrite
     );
+    assert_eq!(e.http_write_commands(request.id), [91]);
     e.legacy_http_budget_refused(102., request.id, "Allowance reached. Try again shortly.");
     let errors = failures(&mut e);
     assert_eq!(errors.len(), 1);

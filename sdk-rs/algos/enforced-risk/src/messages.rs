@@ -81,6 +81,9 @@ pub struct RiskReasonParams {
     pub reason: Refusal,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entries: Option<Vec<UnknownBracketEntry>>,
+    /// `autoStop?: true`: present only as `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_stop: Option<crate::types::Literal<true>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -114,6 +117,9 @@ pub struct WhyParams {
 #[serde(rename_all = "camelCase")]
 pub struct AdviceParams {
     pub advice: Box<MessageInfo>,
+    /// `autoStop?: true`: present only as `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_stop: Option<crate::types::Literal<true>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -178,6 +184,9 @@ pub struct UnboundedTradeParams {
     /// `cancellable?: false`: present only as `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancellable: Option<crate::types::Literal<false>>,
+    /// `autoStop?: true`: present only as `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_stop: Option<crate::types::Literal<true>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -186,6 +195,9 @@ pub struct StopEditUnboundedParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Box<MessageInfo>>,
     pub entries: Vec<UnknownBracketEntry>,
+    /// `autoStop?: true`: present only as `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_stop: Option<crate::types::Literal<true>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

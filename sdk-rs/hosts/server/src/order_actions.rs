@@ -462,26 +462,10 @@ pub fn settle(
             }
         }
         Err(error) => {
-            // A later unsent leg cannot erase earlier native effects in a batch.
-            let partial = error["partialOrderIds"]
-                .as_array()
-                .is_some_and(|v| !v.is_empty())
-                || error["partialOrderCount"].as_u64().is_some_and(|v| v > 0)
-                || error["elements"].as_array().is_some_and(|v| !v.is_empty());
-            // The engine's `rejected` means every released leg was definitively
-            // refused (AGT-68): no-effect proof, as for placement intents. Any
-            // partial, protection change or non-notSent element keeps it unknown.
-            let rejected = error["outcome"] == "rejected"
-                && !error["partial"].is_object()
-                && !error["protection"].is_string()
-                && error["partialOrderIds"]
-                    .as_array()
-                    .is_none_or(|v| v.is_empty())
-                && error["partialOrderCount"].as_u64().is_none_or(|v| v == 0)
-                && error["elements"]
-                    .as_array()
-                    .is_none_or(|v| v.iter().all(|e| e["status"] == "notSent"));
-            let not_sent = (error["outcome"] == "notSent" && !partial) || rejected;
+            // The engine's `notSent`, or its `rejected` (every released leg definitively
+            // refused, AGT-68), proves no effect unless some leg or side effect landed.
+            let not_sent = matches!(error["outcome"].as_str(), Some("notSent" | "rejected"))
+                && !crate::session::order_frames::partial_effects(&error);
             data["outcome"] = if not_sent { "refused" } else { "unknown" }.into();
             let message: String = error["message"]
                 .as_str()
@@ -523,10 +507,18 @@ impl ActionDeadline {
         })
     }
     pub(crate) fn expired(self) -> bool {
-        std::time::Instant::now() >= self.monotonic
-            || crate::accounts::now_ms() >= self.key_expires_at_ms
+        self.expired_by(std::time::Duration::ZERO)
+    }
+    /// Both bounds passed by `extra`: an action is over once either is.
+    fn expired_by(self, extra: std::time::Duration) -> bool {
+        std::time::Instant::now() >= self.monotonic + extra
+            || crate::accounts::now_ms() >= self.key_expires_at_ms + extra.as_millis() as u64
     }
 }
+
+/// How long past its limit a nuke may still send cancels that only remove risk (TEAL-1034):
+/// long enough for a placement answering at the algos' own 16 s bound.
+pub(crate) const CLEANUP_WINDOW: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[derive(Clone)]
 pub(crate) struct ActionGuard {
@@ -548,18 +540,37 @@ impl ActionGuard {
         }
     }
     pub(crate) fn check(&self) -> Result<(), &'static str> {
-        crate::auth::Verifier::check_expiry(self.token_expires_at_ms, crate::accounts::now_ms())?;
-        if self.deadline.expired() {
-            Err(
-                "This action expired before it could finish. Check your open orders and positions before trying again.",
-            )
-        } else if !self.registration.action_active() {
-            Err(
+        self.exec_fence()
+            .map_err(safe_cex_exec::native::ActionFenceError::message)
+    }
+
+    /// The fence of a cancel that only removes risk: the same token and registration rules,
+    /// with [`CLEANUP_WINDOW`] more time. Never for a placement, amend or protective cancel.
+    pub(crate) fn check_cleanup(&self) -> Result<(), &'static str> {
+        self.fence(CLEANUP_WINDOW)
+            .map_err(safe_cex_exec::native::ActionFenceError::message)
+    }
+
+    pub(crate) fn exec_fence(&self) -> Result<(), safe_cex_exec::native::ActionFenceError> {
+        self.fence(std::time::Duration::ZERO)
+    }
+
+    fn fence(
+        &self,
+        extra: std::time::Duration,
+    ) -> Result<(), safe_cex_exec::native::ActionFenceError> {
+        use safe_cex_exec::native::ActionFenceError;
+        crate::auth::Verifier::check_expiry(self.token_expires_at_ms, crate::accounts::now_ms())
+            .map_err(ActionFenceError::Closed)?;
+        if !self.registration.action_active() {
+            return Err(ActionFenceError::Closed(
                 "The account connection changed before this action could finish. Check your open orders and positions before trying again.",
-            )
-        } else {
-            Ok(())
+            ));
         }
+        if self.deadline.expired_by(extra) {
+            return Err(ActionFenceError::Deadline);
+        }
+        Ok(())
     }
 }
 
@@ -737,6 +748,34 @@ mod tests {
             .expired()
         );
     }
+    #[test]
+    fn a_cleanup_cancel_gets_a_fixed_window_after_the_limit_and_no_more() {
+        use std::time::{Duration, Instant};
+        let (out, _receipts, _) = Out::channel(4);
+        let guard = |over_by: Duration, token| {
+            ActionGuard::new(
+                out.clone(),
+                ActionDeadline {
+                    monotonic: Instant::now() - over_by,
+                    key_expires_at_ms: crate::accounts::now_ms() - over_by.as_millis() as u64,
+                },
+                token,
+            )
+        };
+        let late = guard(Duration::from_secs(5), None);
+        assert!(late.check().is_err());
+        assert!(late.exec_fence().is_err());
+        assert!(late.check_cleanup().is_ok());
+        assert!(guard(CLEANUP_WINDOW, None).check_cleanup().is_err());
+        // The extra time never outlives the token or the registration.
+        assert!(
+            guard(Duration::from_secs(5), Some(1))
+                .check_cleanup()
+                .is_err()
+        );
+        out.retire_order_receipts();
+        assert!(late.check_cleanup().is_err());
+    }
     #[tokio::test]
     async fn typed_action_results_preserve_uncertainty_and_not_sent() {
         for (kind, answer, expected) in [
@@ -811,6 +850,25 @@ mod tests {
                 "setMarginType",
                 Err(json!({"outcome":"notSent","message":"unsupported"})),
                 "refused",
+            ),
+            // TEAL-1015: a wholly unsent batch still names its rows.
+            (
+                "cancelOrders",
+                Err(json!({"outcome":"notSent","message":"refused before send",
+                    "partial":{"orderIds":[],"total":1,"failedIndex":0},
+                    "elements":[{"index":0,"status":"notSent"}]})),
+                "refused",
+            ),
+            (
+                "place",
+                Err(json!({"outcome":"notSent","partial":{"orderIds":["native-first"]}})),
+                "unknown",
+            ),
+            (
+                "cancelOrders",
+                Err(json!({"outcome":"notSent","elements":[
+                    {"index":0,"status":"notSent"},{"index":1,"status":"unknown"}]})),
+                "unknown",
             ),
             ("algo", Ok(Value::Null), "unknown"),
         ] {

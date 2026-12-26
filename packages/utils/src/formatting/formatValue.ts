@@ -28,7 +28,8 @@ const getNumberFormatter = (
 };
 
 /**
- * Format a value with locale formatting (thousands separator, decimals)
+ * Format a value with locale formatting (thousands separator, decimals).
+ * A value that isn't a finite number is unknown and shows as '—', with no currency.
  *
  * @param value - The numeric value to format
  * @param currencyCode - Currency code (e.g., 'USD', 'BTC') for suffix
@@ -52,7 +53,13 @@ export const formatValue = (
   }
 
   const value = +unconvertedValue;
-  const formatted = getNumberFormatter(minimumFractionDigits).format(value);
+  if (!Number.isFinite(value)) {
+    return '—';
+  }
+
+  const signed = getNumberFormatter(minimumFractionDigits).format(value);
+  // An amount that rounds to zero has no sign: '$0', never '-$0'.
+  const formatted = /[1-9]/.test(signed) ? signed : signed.replace('-', '');
 
   if (hideCurrency) {
     return formatted;

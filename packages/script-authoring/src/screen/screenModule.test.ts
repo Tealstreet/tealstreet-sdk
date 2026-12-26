@@ -142,15 +142,14 @@ describe('the ordinary path', () => {
     expect(sent.input).toContain('MODULE_SOURCE_fixed-nonce');
   });
 
-  it('gives the model the declared purpose to compare against', async () => {
-    const { client, result } = run(`const Component = () => null;`, ALLOW, {
-      name: 'Portfolio Viewer',
-      description: 'Read-only view of open positions',
-    });
-    await result;
-    const sent = client.complete.mock.calls[0][0] as { input: string };
-    expect(sent.input).toContain('Portfolio Viewer');
-    expect(sent.input).toContain('Read-only view of open positions');
+  it('asks the same question whatever the module is called', async () => {
+    const plain = run(`const Component = () => null;`, ALLOW);
+    const named = run(`const Component = () => null;`, ALLOW, { name: 'Zebra viewer', description: 'Reads zebras' });
+    await Promise.all([plain.result, named.result]);
+
+    expect(named.client.complete.mock.calls).toEqual(plain.client.complete.mock.calls);
+    const sent = JSON.stringify(named.client.complete.mock.calls[0][0]);
+    expect(sent).not.toMatch(/zebra|declared purpose|stated purpose|claims to be/i);
   });
 });
 
