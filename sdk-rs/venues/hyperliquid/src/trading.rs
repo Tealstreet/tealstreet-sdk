@@ -5,6 +5,7 @@ mod partial_fill;
 mod protective;
 mod referrer;
 mod schedule;
+mod stop_move;
 mod unknown_telemetry;
 mod write_plan;
 
@@ -70,9 +71,13 @@ const LINKED_UNKNOWN_TEXT: &str = "Hyperliquid could not confirm the replacement
 pub(crate) fn terminal_failure_text(error: &VenueError) -> String {
     // Projection consumes presents; appended stop notes also strip the final period.
     // Keep this venue-owned warning through the final formatter.
-    if error
-        .message
-        .starts_with(LINKED_UNKNOWN_TEXT.trim_end_matches('.'))
+    if [
+        LINKED_UNKNOWN_TEXT.trim_end_matches('.'),
+        stop_move::UNCONFIRMED,
+        protective::RESTORE_UNCONFIRMED,
+    ]
+    .iter()
+    .any(|start| error.message.starts_with(start))
     {
         return error.message.clone();
     }
@@ -172,6 +177,8 @@ struct Job {
     /// Frame-fed: whether a fresh open-orders read listed the source as an entry's child.
     /// Frames carry no linkage, so a sized TP/SL needs this before it can be edited (F5Z).
     entry_link: Option<bool>,
+    /// A whole stop that moves by placing the new one first.
+    stop_move: Option<stop_move::StopMove>,
     /// A plain limit amend's fill evidence (TEAL-1185); triggers and placements have none.
     fills: Option<Box<partial_fill::Fills>>,
     /// Queued plain placements sharing this job's one order action.
@@ -244,6 +251,11 @@ impl Job {
             error.amend_target = self.amend_target;
         }
         error
+    }
+    fn waiting(&self) -> bool {
+        self.stop_move
+            .as_ref()
+            .is_some_and(stop_move::StopMove::waiting)
     }
     fn urgent(&self) -> bool {
         self.replacing_stop.is_some()
@@ -799,7 +811,13 @@ impl Hyperliquid {
                 // A modified order keeps its client ID, or has none; a replacement never reuses one.
                 let cloid = match native {
                     true => Ok(old.client_order_id.clone().filter(|c| valid_cloid(c))),
-                    false => mint_cloid(cx).map(Some),
+                    // A stop moved by hand stays whose it was, as where an amend keeps the order.
+                    false => mint_cloid(cx).map(|minted| match old.kind {
+                        OrderType::StopLoss => {
+                            Some(keep_namespace(old.client_order_id.as_deref(), minted))
+                        }
+                        _ => Some(minted),
+                    }),
                 };
                 let cloid = match cloid {
                     Ok(c) => c,
@@ -894,6 +912,7 @@ impl Hyperliquid {
                 protection: None,
                 linked_entry: false,
                 entry_link: None,
+                stop_move: None,
                 fills,
                 batch: None,
                 result: None,
@@ -1207,6 +1226,13 @@ impl Hyperliquid {
         if self.trading.active.is_none() {
             return;
         }
+        // A stop move back from waiting for its new stop takes its turn again.
+        if self.trading.active.as_ref().is_some_and(|job| {
+            job.stop_move.is_some() && job.custody.as_ref().is_some_and(custody::Custody::parked)
+        }) {
+            self.release_trade_builder(cx);
+            return;
+        }
         if self.trading.active.as_ref().is_some_and(|job| {
             job.releases_source()
                 && job
@@ -1219,12 +1245,17 @@ impl Hyperliquid {
         if !self.trade_entry_ready(cx) {
             return;
         }
-        let job = self.trading.active.as_ref().unwrap();
-        if job.steps.is_empty() {
-            self.finish_trade(cx, Ok(()));
+        if self.await_new_stop(cx) {
+            self.pump_trades(cx);
             return;
         }
-        if job.amend_filled {
+        let job = self.trading.active.as_ref().unwrap();
+        if job.steps.is_empty() {
+            let outcome = Self::stop_move_outcome(job);
+            self.finish_trade(cx, outcome);
+            return;
+        }
+        if job.amend_filled && !(job.effective && job.stop_move.is_some()) {
             self.finish_trade(cx, Err(not_sent("Hyperliquid amendment source was filled")));
             return;
         }
@@ -1302,6 +1333,7 @@ impl Hyperliquid {
             return;
         }
         self.batch_queued_placements(cx);
+        self.place_stop_first();
         let step = self
             .trading
             .active
@@ -1343,11 +1375,16 @@ impl Hyperliquid {
         let index = queue
             .iter()
             .enumerate()
+            .filter(|(_, job)| !job.waiting())
             .find_map(|(index, job)| {
-                (job.urgent() && queue.iter().take(index).all(|older| job.independent(older)))
-                    .then_some(index)
+                (job.urgent()
+                    && queue
+                        .iter()
+                        .take(index)
+                        .all(|older| older.waiting() || job.independent(older)))
+                .then_some(index)
             })
-            .unwrap_or(0);
+            .or_else(|| queue.iter().position(|job| !job.waiting()))?;
         self.trading.queue.remove(index)
     }
     fn remember_trade_effect(
@@ -1938,6 +1975,7 @@ impl Hyperliquid {
         }
         self.settle_write_rows(&request, &statuses, status);
         let full_position = request.order_reply == OrderReply::FullPosition;
+        let placing_first = self.placing_stop_first();
         // Independent rows have no parent, so a deferred row proves nothing.
         let independent = request.order_reply == OrderReply::Independent;
         let cancelled = request.effect.is_cancel();
@@ -2037,7 +2075,9 @@ impl Hyperliquid {
                                 record.order.status = OrderStatus::Open;
                             }
                         }
+                        // A stop placed first must be shown by a list, not by its own answer.
                         if resting
+                            && !placing_first
                             && (!self.spot || record.order.remaining > 0.0)
                             && cx.store.order(&id).is_none()
                             && !self.account.suppressed.contains_key(&id)
@@ -2635,6 +2675,7 @@ impl Hyperliquid {
         if self.expire_trade_intent(cx, timer) {
             return;
         }
+        self.look_for_new_stop(cx, timer);
         if self
             .trading
             .amend_retry
@@ -2696,10 +2737,11 @@ impl Hyperliquid {
 impl Job {
     /// The next write is the one that gives up the amend source (its cancel or modify).
     fn releases_source(&self) -> bool {
-        matches!(
-            self.steps.front(),
-            Some(Step::Cancel(_) | Step::Modify { .. })
-        )
+        self.stop_move.is_none()
+            && matches!(
+                self.steps.front(),
+                Some(Step::Cancel(_) | Step::Modify { .. })
+            )
     }
     fn amend_owner(&self) -> Option<AmendRead> {
         Some(AmendRead {
@@ -2947,6 +2989,10 @@ fn placement_records(cx: &Cx<'_, Pending>, symbol: &str, wires: &[OrderWire]) ->
         .collect()
 }
 
+/// A fresh cloid under `original`'s first eight hex digits, where Auto SL's tag sits (TEAL-1182).
+fn keep_namespace(original: Option<&str>, minted: String) -> String {
+    safe_cex_engine::client_order_id::inherit_prefix(original, minted, 10, false)
+}
 fn mint_cloid(cx: &Cx<'_, Pending>) -> Result<String, String> {
     let mut bytes = [0u8; 16];
     cx.fill_entropy(&mut bytes)?;

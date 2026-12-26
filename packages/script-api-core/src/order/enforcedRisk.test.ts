@@ -2820,7 +2820,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
       expect(held(state)).toEqual(['c1']);
       expect(state.sends[0]).toMatchObject({ price: 59_600, nativeSize: expect.closeTo(0.06, 12), amended: true });
       expect(state.sends[0]).not.toHaveProperty('pendingAmends');
-      expect(state.journals[0].fills).toEqual([{ sendId: 'c1', signedNative: 0.03, price: 59_500, heardAt: 2 }]);
+      expect(state.journals[0].fills).toEqual([{ sendId: 'c1', orderId: 'v1', signedNative: 0.03, price: 59_500, heardAt: 2 }]);
       // the send's own late ack after an amend leaves the amend held
       const late = acknowledgeSend(reserveAmend(resting('c2', 0.02), amendOf('a3', 59_600, 0.03)), 'c2', {
         readAfter: 9,
@@ -3082,6 +3082,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         absorbedNative: 0,
         filledBeforeReserved: expect.closeTo(0.02, 12),
         filledUnconfirmed: true,
+        restsUnfilled: true,
       });
       expect(state.sends[2]).toMatchObject({ side: OrderSide.Sell, leg: 'net', nativeSize: 0.02 });
       expect(state.sends[2]).not.toHaveProperty('filledUnconfirmed');
