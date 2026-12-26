@@ -110,6 +110,11 @@ pub enum Request {
         id: String,
         amend: crate::trading::AmendRead,
     },
+    /// The open orders, read because `orderStatus` did not know the amended one.
+    AmendOpen {
+        id: String,
+        amend: crate::trading::AmendRead,
+    },
     /// An amend's ended order, whose final status settles how much of it filled.
     AmendFinal {
         id: String,
@@ -150,6 +155,7 @@ impl Request {
             | Self::AmendQuote { .. }
             | Self::AmendRole { .. }
             | Self::AmendLinks { .. }
+            | Self::AmendOpen { .. }
             | Self::AmendFinal { .. }
             | Self::AmendMark { .. } => (ReadPriority::Foreground, false),
         };
@@ -171,6 +177,7 @@ impl Request {
             Self::AmendQuote { .. } => "amendQuote",
             Self::AmendRole { .. } => "amendRole",
             Self::AmendLinks { .. } => "amendLinks",
+            Self::AmendOpen { .. } => "amendOpen",
             Self::AmendFinal { .. } => "amendFinal",
             Self::AmendMark { .. } => "amendMark",
         }
@@ -179,6 +186,7 @@ impl Request {
         match self {
             Self::AmendRole { id, amend }
             | Self::AmendLinks { id, amend }
+            | Self::AmendOpen { id, amend }
             | Self::AmendFinal { id, amend }
             | Self::AmendSource { id, amend }
             | Self::AmendQuote { id, amend, .. }
@@ -508,6 +516,7 @@ impl Hyperliquid {
                 | Request::AmendQuote { .. }
                 | Request::AmendRole { .. }
                 | Request::AmendLinks { .. }
+                | Request::AmendOpen { .. }
                 | Request::AmendFinal { .. }
                 | Request::AmendMark { .. } => {}
                 _ => return,
@@ -1193,24 +1202,9 @@ impl Hyperliquid {
         };
         // The listing also says what is left of a plain limit, which its status does not.
         if self.amend_entry_link_unread(cx, id) || self.amend_fills_unread() {
-            let mut body = serde_json::json!({"type": "frontendOpenOrders", "user": user});
             let symbol = cx.store.order(id).map(|order| order.symbol.clone());
-            let dex = symbol
-                .as_deref()
-                .map_or("", |symbol| self.dex_of(cx, symbol));
-            if !dex.is_empty() {
-                body["dex"] = dex.into();
-            }
-            self.account.fence_read = true;
-            self.read_body(
-                cx,
-                body.to_string(),
-                Request::AmendLinks {
-                    id: id.to_owned(),
-                    amend,
-                },
-            );
-            self.account.fence_read = false;
+            let id = id.to_owned();
+            self.read_amend_orders(cx, symbol.as_deref(), Request::AmendLinks { id, amend });
             return;
         }
         let body = order_status_body(user, oid);
@@ -1223,6 +1217,22 @@ impl Hyperliquid {
                 amend,
             },
         );
+        self.account.fence_read = false;
+    }
+    /// The open orders on `symbol`'s dex, read for the active amend.
+    pub(crate) fn read_amend_orders(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        symbol: Option<&str>,
+        request: Request,
+    ) {
+        let mut body = serde_json::json!({"type": "frontendOpenOrders", "user": self.user()});
+        let dex = symbol.map_or("", |symbol| self.dex_of(cx, symbol));
+        if !dex.is_empty() {
+            body["dex"] = dex.into();
+        }
+        self.account.fence_read = true;
+        self.read_body(cx, body.to_string(), request);
         self.account.fence_read = false;
     }
     pub(crate) fn read_amend_final(
@@ -1862,6 +1872,20 @@ impl Hyperliquid {
                     ),
                 }
             }
+            Request::AmendOpen { id, amend } => {
+                if !self.amend_read_pending(cx, &id, amend) {
+                    return;
+                }
+                match serde_json::from_str::<Vec<OrderRow>>(raw) {
+                    Ok(rows) => self.amend_source_relisted(cx, &id, amend, &rows),
+                    Err(_) => self.amend_source_read(
+                        cx,
+                        &id,
+                        amend,
+                        Err("the open orders read was unreadable".to_owned()),
+                    ),
+                }
+            }
             Request::AmendSource { id, amend } => {
                 if !self.amend_read_pending(cx, &id, amend) {
                     return;
@@ -1876,12 +1900,7 @@ impl Hyperliquid {
                 let lookup = serde_json::from_str::<Lookup>(raw).ok();
                 // Hyperliquid's clear "no such order" answer, as `history.rs` reads it.
                 if lookup.as_ref().is_some_and(|l| l.status == "unknownOid") {
-                    self.amend_source_read(
-                        cx,
-                        &id,
-                        amend,
-                        Ok((crate::trading::UNKNOWN_OID, 0., 0.)),
-                    );
+                    self.amend_source_unknown(cx, &id, amend);
                     return;
                 }
                 let read = lookup
@@ -2366,7 +2385,8 @@ impl Hyperliquid {
             Request::Builder { .. } => self.account.builder_approved = None,
             Request::AmendSource { id, amend }
             | Request::AmendRole { id, amend }
-            | Request::AmendLinks { id, amend } => {
+            | Request::AmendLinks { id, amend }
+            | Request::AmendOpen { id, amend } => {
                 if !self.amend_read_current(&id, amend) {
                     return;
                 }
@@ -4341,6 +4361,14 @@ mod read_class_tests {
             ),
             (
                 Request::AmendLinks {
+                    id: id(),
+                    amend: AmendRead::unowned(),
+                },
+                Foreground,
+                false,
+            ),
+            (
+                Request::AmendOpen {
                     id: id(),
                     amend: AmendRead::unowned(),
                 },

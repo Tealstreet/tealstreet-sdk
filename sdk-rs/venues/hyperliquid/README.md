@@ -450,11 +450,22 @@ with the order unchanged; a 429 retries within the same bound, as the sizing rea
 A read's mark is discarded when the stream observed the mark after the read was
 queued, so a delayed snapshot never replaces a newer mark.
 
-The sizing read (`orderStatus`) separates Hyperliquid's `{"status":"unknownOid"}`,
-the venue saying it does not know the order, from a reply it cannot read, as the
-history lookup does. That answer refuses `rejected` / `notSent` with "Hyperliquid
-does not know this order (it may have filled or been cancelled)"; only a reply it
-cannot parse says "unreadable". Neither cancels anything.
+The sizing read (`orderStatus`) can answer `{"status":"unknownOid"}` for a trigger that
+`frontendOpenOrders` lists as resting (TEAL-1129). Every caller gets that answer, for
+seconds after the order was placed, so asking the same read again does not help. The amend
+then reads the open orders, under the same owner and bound, before anything is sent:
+
+- **Listed under its oid:** that row sizes and proves the amend as the status read would, and
+  is the fill evidence for a plain limit (TEAL-1185), so the list is not read twice.
+- **Listed under a new oid with its cloid** (another session's edit): that row takes its
+  place, unless it is no longer the same kind of order, a size-only edit would undo a new
+  price, or a new size was asked for and its total differs; then it refuses as changed elsewhere.
+- **Not listed:** both reads are asked once more after 300 ms, then the amend refuses
+  `rejected` / `notSent` with "the order is no longer open".
+
+A list can be stale, so on this path a cancel that finds no such order ends the amend and
+places nothing. Placing would risk a second stop. A cancel with an unknown outcome also
+places nothing, as on every amend. A reply that cannot be parsed says "unreadable".
 
 The put-back after a refused replacement never consults the mark: the position is
 unprotected until it lands, and the original trigger was already accepted. It is
