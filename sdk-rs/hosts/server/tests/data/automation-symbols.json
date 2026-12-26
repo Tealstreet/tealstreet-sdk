@@ -1,15 +1,15 @@
 {
   "_doc": [
-    "Symbols read by both sides of an automated order (TEAL-656). `market`, `exact`: the exchange server's answer (`named_market`, then an exact comparison with the allowlist).",
-    "`written`: a symbol in an alert, sent as written or refused by the router until the user maps it. On Hyperliquid only the builder DEXes in `HYPERLIQUID_BUILDERS` (`symbolMapping.ts`) are sent as written.",
+    "Symbols read by both sides of an automated order (TEAL-656, TEAL-566). `market`, `exact`: the exchange server's answer (`named_market`, then an exact comparison with the allowlist).",
+    "`written`: a symbol in an alert. The router sends it as written, or as the user's mapping; only the exchange server has the account's markets, so only it refuses one, with `reason` and the `choices` it names.",
     "`stored`: a mapping's `to` or an allowlist entry. The router has no market list, so it refuses only what can never be exact; the web form offers exact symbols only."
   ],
-  "hyperliquidBuilders": ["xyz", "flx", "vntl", "hyna", "km", "abcd", "cash", "para", "mkts", "io"],
   "markets": {
     "bybit": [
       { "id": "BTCUSDT", "symbol": "BTCUSDT", "base": "BTC", "quote": "USDT" },
       { "id": "BTCPERP", "symbol": "BTCPERP", "base": "BTC", "quote": "USDC" },
-      { "id": "SOLUSDT", "symbol": "SOLUSDT", "base": "SOL", "quote": "USDT" }
+      { "id": "SOLUSDT", "symbol": "SOLUSDT", "base": "SOL", "quote": "USDT" },
+      { "id": "1000PEPEUSDT", "symbol": "1000PEPEUSDT", "base": "1000PEPE", "quote": "USDT" }
     ],
     "hyperliquid": [
       { "id": "BTC", "symbol": "BTC-PERP", "base": "BTC", "quote": "USDC" },
@@ -20,28 +20,36 @@
     ]
   },
   "written": [
-    { "venue": "hyperliquid", "symbol": "HIP3XYZ:TSLAUSDC.P", "market": "XYZ|TSLA-PERP", "router": "asWritten" },
-    { "venue": "hyperliquid", "symbol": "xyz:TSLA", "market": "XYZ|TSLA-PERP", "router": "asWritten" },
-    { "venue": "hyperliquid", "symbol": "HIP3PARA:BTCDUSDC.P", "market": "PARA|BTCD-PERP", "router": "asWritten" },
-    { "venue": "hyperliquid", "symbol": "flx:TSLA", "market": "FLX|TSLA-PERP", "router": "asWritten" },
-    { "venue": "hyperliquid", "symbol": "FLX:TSLA-PERP", "market": "FLX|TSLA-PERP", "router": "asWritten" },
-    { "venue": "hyperliquid", "symbol": "HIP3FLX:TSLAUSDC.P", "market": "FLX|TSLA-PERP", "router": "asWritten" },
-    { "venue": "hyperliquid", "symbol": "HYPERLIQUID:BTCUSDC.P", "market": "BTC-PERP", "router": "asWritten" },
-    { "venue": "hyperliquid", "symbol": "TSLA", "market": null, "router": "asWritten" },
-    { "venue": "hyperliquid", "symbol": "hyna:TSLA", "market": null, "router": "asWritten" },
-    { "venue": "hyperliquid", "symbol": "NASDAQ:TSLA", "market": null, "router": "needsMapping" },
-    { "venue": "hyperliquid", "symbol": "nasdaq:TSLA", "market": null, "router": "needsMapping" },
-    { "venue": "hyperliquid", "symbol": "HIP3NASDAQ:TSLAUSDC.P", "market": null, "router": "needsMapping" },
-    { "venue": "hyperliquid", "symbol": "newdex:TSLA", "market": null, "router": "needsMapping" },
-    { "venue": "hyperliquid", "symbol": "BYBIT:TSLAUSDT.P", "market": null, "router": "needsMapping" },
-    { "venue": "hyperliquid", "symbol": "KRAKEN:BTCUSD.PM", "market": null, "router": "needsMapping" },
-    { "venue": "hyperliquid", "symbol": "WOONETWORK:BTCUSDT.P", "market": null, "router": "needsMapping" },
-    { "venue": "hyperliquid", "symbol": "CME_MINI:ES1", "market": null, "router": "needsMapping" },
-    { "venue": "bybit", "symbol": "BYBIT:BTCUSDT.P", "market": "BTCUSDT", "router": "asWritten" },
-    { "venue": "bybit", "symbol": "BYBIT:BTCUSDT", "market": null, "router": "asWritten" },
-    { "venue": "bybit", "symbol": "BINANCE:BTCUSDT.P", "market": null, "router": "needsMapping" },
-    { "venue": "bybit", "symbol": "flx:TSLA", "market": null, "router": "needsMapping" },
-    { "venue": "bybit", "symbol": "XYZ:BTCUSDT", "market": null, "router": "needsMapping" }
+    { "venue": "hyperliquid", "symbol": "HIP3XYZ:TSLAUSDC.P", "market": "XYZ|TSLA-PERP" },
+    { "venue": "hyperliquid", "symbol": "xyz:TSLA", "market": "XYZ|TSLA-PERP" },
+    { "venue": "hyperliquid", "symbol": "HIP3PARA:BTCDUSDC.P", "market": "PARA|BTCD-PERP" },
+    { "venue": "hyperliquid", "symbol": "flx:TSLA", "market": "FLX|TSLA-PERP" },
+    { "venue": "hyperliquid", "symbol": "FLX:TSLA-PERP", "market": "FLX|TSLA-PERP" },
+    { "venue": "hyperliquid", "symbol": "HIP3FLX:TSLAUSDC.P", "market": "FLX|TSLA-PERP" },
+    { "venue": "hyperliquid", "symbol": "HYPERLIQUID:BTCUSDC.P", "market": "BTC-PERP" },
+    { "venue": "hyperliquid", "symbol": "KRAKEN:BTCUSD.PM", "market": "BTC-PERP" },
+    { "venue": "hyperliquid", "symbol": "WOONETWORK:BTCUSDT.P", "market": "BTC-PERP" },
+    { "venue": "hyperliquid", "symbol": "BYBIT:BTCUSDT", "market": "BTC-PERP" },
+    { "venue": "hyperliquid", "symbol": "BTCD", "market": "PARA|BTCD-PERP" },
+    { "venue": "hyperliquid", "symbol": "TSLA", "market": null, "reason": "ambiguousSymbol", "choices": ["XYZ|TSLA-PERP", "FLX|TSLA-PERP"] },
+    { "venue": "hyperliquid", "symbol": "NASDAQ:TSLA", "market": null, "reason": "ambiguousSymbol", "choices": ["XYZ|TSLA-PERP", "FLX|TSLA-PERP"] },
+    { "venue": "hyperliquid", "symbol": "HIP3NASDAQ:TSLAUSDC.P", "market": null, "reason": "ambiguousSymbol", "choices": ["XYZ|TSLA-PERP", "FLX|TSLA-PERP"] },
+    { "venue": "hyperliquid", "symbol": "newdex:TSLA", "market": null, "reason": "ambiguousSymbol", "choices": ["XYZ|TSLA-PERP", "FLX|TSLA-PERP"] },
+    { "venue": "hyperliquid", "symbol": "BYBIT:TSLAUSDT.P", "market": null, "reason": "ambiguousSymbol", "choices": ["XYZ|TSLA-PERP", "FLX|TSLA-PERP"] },
+    { "venue": "hyperliquid", "symbol": "hyna:TSLA", "market": null, "reason": "noMarket" },
+    { "venue": "hyperliquid", "symbol": "CME_MINI:ES1", "market": null, "reason": "noMarket" },
+    { "venue": "bybit", "symbol": "BYBIT:BTCUSDT.P", "market": "BTCUSDT" },
+    { "venue": "bybit", "symbol": "BYBIT:BTCUSDT", "market": "BTCUSDT" },
+    { "venue": "bybit", "symbol": "BINANCE:BTCUSDT.P", "market": "BTCUSDT" },
+    { "venue": "bybit", "symbol": "BINANCE:BTCUSDT", "market": "BTCUSDT" },
+    { "venue": "bybit", "symbol": "OKX:BTCUSDC.P", "market": "BTCPERP" },
+    { "venue": "bybit", "symbol": "COINBASE:SOLUSD", "market": "SOLUSDT" },
+    { "venue": "bybit", "symbol": "XYZ:BTCUSDT", "market": "BTCUSDT" },
+    { "venue": "bybit", "symbol": "BTC/USDT:USDT", "market": "BTCUSDT" },
+    { "venue": "bybit", "symbol": "BTC", "market": null, "reason": "ambiguousSymbol", "choices": ["BTCUSDT", "BTCPERP"] },
+    { "venue": "bybit", "symbol": "BITSTAMP:BTCUSD", "market": null, "reason": "ambiguousSymbol", "choices": ["BTCUSDT", "BTCPERP"] },
+    { "venue": "bybit", "symbol": "BINANCE:PEPEUSDT", "market": null, "reason": "contractMultiplier", "choices": ["1000PEPEUSDT"] },
+    { "venue": "bybit", "symbol": "flx:TSLA", "market": null, "reason": "noMarket" }
   ],
   "stored": [
     { "venue": "hyperliquid", "symbol": "XYZ|TSLA-PERP", "exact": true, "router": "stored" },

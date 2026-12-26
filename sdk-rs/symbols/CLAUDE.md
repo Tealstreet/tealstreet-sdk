@@ -30,9 +30,12 @@ code (`M87`).
 against the TS parity copy `packages/safe-cex/src/utils/symbolResolver.ts`; change all
 three together.
 
-`named_market` (`named.rs`, TEAL-656) is the strict rule for an order nobody is watching: the one
-market the text names, or none. It never crosses quote, product or exchange and never picks among
-several. The box's automation route reads it through `named_account_market`; do not relax it to match
-`resolve_market`, which serves people who see the result.
-A written builder `PREFIX:` may name only `HYPERLIQUID_BUILDERS`, the router's list; add one there,
-in the router and in the shared `automation-symbols.json` together.
+`named_market` (`named.rs`, TEAL-656, TEAL-566) is the rule for an order nobody is watching. It is
+success first too: an `EXCHANGE:` prefix is only a hint, and another USD quote stands in where the
+written one is not listed. Unlike `resolve_market` it never picks among equals (`Ambiguous`), never
+lands an explicit `.P` on spot, and never crosses a contract multiple (`Multiplier`); both refusals name
+the markets. Until TEAL-566 it refused every other exchange's prefix and quote; do not restore that.
+The nearest reading wins, in `Reach` order. The box's automation route reads it through
+`named_account_market`. A builder `PREFIX:` on Hyperliquid names a DEX only if it is in
+`HYPERLIQUID_BUILDERS`, the one list; the cases shared with the router are the server's
+`automation-symbols.json`.

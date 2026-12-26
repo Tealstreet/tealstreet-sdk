@@ -1117,7 +1117,15 @@ pub struct TriggerActionT0 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub risk_policy_revision: Option<u64>,
+    /// With `ambiguousSymbol` or `contractMultiplier`: the account's markets the refusal names,
+    /// spelled as `market.symbol` is and at most `MAX_SYMBOL_CHOICES`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub choices: Option<Vec<String>>,
 }
+
+/// How many markets a symbol refusal names (`TriggerActionT0::choices`).
+pub const MAX_SYMBOL_CHOICES: usize = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -1734,6 +1742,13 @@ fn validate_actions(automation: &str, actions: &[TriggerActionT0]) -> Result<(),
         if let Some(market) = &action.market {
             check(valid_venue(&market.venue), Invalid::Venue)?;
             check(valid_symbol(&market.symbol), Invalid::Symbol)?;
+        }
+        if let Some(choices) = &action.choices {
+            check(choices.len() <= MAX_SYMBOL_CHOICES, Invalid::Bounds)?;
+            check(
+                choices.iter().all(|choice| valid_symbol(choice)),
+                Invalid::Symbol,
+            )?;
         }
     }
     Ok(())

@@ -45,15 +45,29 @@ pub fn resolve_account_market<'a>(
     resolve_market(input, venue, &facts, default_quote).map(|r| (&markets[r.index], r.step))
 }
 
-/// The one of the session's `markets` that `input` names, for an unattended order (TEAL-656):
-/// never another quote, product or exchange, and none when several fit (`named_market`).
+/// Why a symbol named no market, with the markets to tell the user about.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UnnamedMarket<'a> {
+    NoMarket,
+    Ambiguous(Vec<&'a Market>),
+    Multiplier(Vec<&'a Market>),
+}
+
+/// The one of the session's `markets` that `input` means, for an unattended order
+/// (`named_market`): it never picks among several that fit.
 pub fn named_account_market<'a>(
     input: &str,
     venue: &str,
     markets: &'a [Market],
-) -> Option<(&'a Market, MatchStep)> {
+) -> Result<(&'a Market, MatchStep), UnnamedMarket<'a>> {
     let facts: Vec<MarketFacts<'_>> = markets.iter().map(|m| market_facts(m, None)).collect();
-    named_market(input, venue, &facts).map(|r| (&markets[r.index], r.step))
+    let listed = |found: Vec<usize>| found.into_iter().map(|i| &markets[i]).collect();
+    match named_market(input, venue, &facts) {
+        Ok(found) => Ok((&markets[found.index], found.step)),
+        Err(NamedRefusal::NoMarket) => Err(UnnamedMarket::NoMarket),
+        Err(NamedRefusal::Ambiguous(found)) => Err(UnnamedMarket::Ambiguous(listed(found))),
+        Err(NamedRefusal::Multiplier(found)) => Err(UnnamedMarket::Multiplier(listed(found))),
+    }
 }
 
 #[cfg(test)]

@@ -327,26 +327,31 @@ fn the_routers_symbol_rows_name_the_same_markets_here() {
                 }
             })
             .collect();
-        crate::symbols::named_account_market(symbol, venue, &markets)
-            .map(|(market, _)| market.symbol.clone())
+        use crate::symbols::UnnamedMarket::*;
+        let names = |found: Vec<&Market>| -> Vec<String> {
+            found.iter().map(|market| market.symbol.clone()).collect()
+        };
+        match crate::symbols::named_account_market(symbol, venue, &markets) {
+            Ok((market, _)) => (Some(market.symbol.clone()), Value::Null, Vec::new()),
+            Err(NoMarket) => (None, "noMarket".into(), Vec::new()),
+            Err(Ambiguous(found)) => (None, "ambiguousSymbol".into(), names(found)),
+            Err(Multiplier(found)) => (None, "contractMultiplier".into(), names(found)),
+        }
     };
     let (written, stored) = (
         fixture["written"].as_array().unwrap(),
         fixture["stored"].as_array().unwrap(),
     );
     assert!(written.len() >= 22 && stored.len() >= 22);
-    let builders: Vec<&str> = fixture["hyperliquidBuilders"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|dex| dex.as_str().unwrap())
-        .collect();
-    assert_eq!(builders, crate::symbols::HYPERLIQUID_BUILDERS);
     for row in written {
-        assert_eq!(named(row).as_deref(), row["market"].as_str(), "{row}");
+        let (market, reason, choices) = named(row);
+        assert_eq!(market.as_deref(), row["market"].as_str(), "{row}");
+        assert_eq!(reason, row["reason"], "{row}");
+        let listed = row.get("choices").cloned().unwrap_or_else(|| json!([]));
+        assert_eq!(json!(choices), listed, "{row}");
     }
     for row in stored {
-        let exact = named(row).as_deref() == row["symbol"].as_str();
+        let exact = named(row).0.as_deref() == row["symbol"].as_str();
         assert_eq!(Some(exact), row["exact"].as_bool(), "{row}");
     }
 }
@@ -514,28 +519,67 @@ fn the_resident_resolves_the_symbol_and_records_input_and_market() {
 }
 
 #[test]
-fn a_symbol_opens_only_the_market_it_names() {
+fn every_action_takes_the_market_its_symbol_means_or_names_why_not() {
     let mut book = Book::new();
     book.positions = vec![position("BTCUSDT", PositionSide::Long, 0.01, 50_000.)];
-    for symbol in [
-        "BINANCE:BTCUSDT.P",
-        "FX:BTCUSDT",
-        "BTCUSDC",
-        "ETHUSD.P",
-        "BYBIT:BTCUSDT",
-        "BTC/USDT:BTC",
-        "BTCUSDT-26MAR27",
-        "BTC",
-    ] {
+    let actions = |symbol: &str| {
         let close = action(json!({"kind":"close","target":{"kind":"symbol","symbol":symbol}}));
         let chase = action(json!({"kind":"chase","side":"buy","symbol":symbol,
             "size":{"kind":"usd","usd":100},"reduceOnly":false,"maxAttempts":3}));
-        for action in [buy_usd(symbol, 100.), close, chase] {
-            let refused = plan(&action, &roomy(), &book.view("bybit")).unwrap_err();
-            assert_eq!(refused.reason, Reason::NoMarket, "{symbol}");
-            assert_eq!(refused.market, None);
+        [buy_usd(symbol, 100.), close, chase]
+    };
+    for symbol in [
+        "BINANCE:BTCUSDT.P",
+        "FX:BTCUSDT",
+        "BYBIT:BTCUSDT",
+        "BTCUSDC",
+    ] {
+        for action in actions(symbol) {
+            let planned = plan(&action, &roomy(), &book.view("bybit")).unwrap();
+            assert_eq!(planned.symbol_input.as_deref(), Some(symbol));
+            assert_eq!(planned.market.unwrap().symbol, "BTCUSDT", "{symbol}");
         }
     }
+    for (symbol, reason, choices) in [
+        ("DOGEUSDT", Reason::NoMarket, vec![]),
+        ("BTC/USDT:BTC", Reason::NoMarket, vec![]),
+        ("BTCUSDT-26MAR27", Reason::NoMarket, vec![]),
+        ("BTC", Reason::AmbiguousSymbol, vec!["BTCUSDT", "BTCUSD"]),
+        ("1000ETHUSDT", Reason::ContractMultiplier, vec!["ETHUSDT"]),
+    ] {
+        for action in actions(symbol) {
+            let refused = plan(&action, &roomy(), &book.view("bybit")).unwrap_err();
+            assert_eq!(refused.reason, reason, "{symbol}");
+            assert_eq!(refused.symbol_input.as_deref(), Some(symbol));
+            assert_eq!(refused.market, None);
+            assert_eq!(refused.choices, choices, "{symbol}");
+        }
+    }
+}
+
+/// The receipt and the audit line both name the markets a refused symbol could have meant.
+#[test]
+fn a_symbol_refusal_names_a_bounded_list_of_choices() {
+    let mut book = Book::new();
+    for dex in ["XYZ", "FLX", "VNTL", "HYNA", "KM", "CASH", "PARA"] {
+        book.markets
+            .push(market(&format!("{dex}|TSLA-PERP"), 1., false));
+    }
+    let refused = plan(&buy_usd("TSLA", 100.), &roomy(), &book.view("hyperliquid")).unwrap_err();
+    assert_eq!(refused.reason, Reason::AmbiguousSymbol);
+    assert_eq!(refused.choices.len(), CHOICES_MAX);
+    let (dispatch, _) = verify(&signed(&dispatch_json(market_buy())), &key(), NOW).unwrap();
+    let data = Receipt {
+        dispatch: &dispatch,
+        symbol_input: Some("TSLA"),
+        market: None,
+        choices: &refused.choices,
+    }
+    .refused(refused.reason);
+    assert_eq!(data["error"]["reason"], "ambiguousSymbol");
+    assert_eq!(data["error"]["outcome"], "notSent");
+    assert_eq!(data["error"]["choices"][0], "XYZ|TSLA-PERP");
+    assert_eq!(data["error"]["choices"][4], "KM|TSLA-PERP");
 }
 
 #[test]
@@ -812,6 +856,7 @@ fn receipts_carry_the_trigger_input_market_and_a_named_refusal() {
         dispatch: &dispatch,
         symbol_input: Some("BYBIT:BTCUSDT.P"),
         market: Some(&market),
+        choices: &[],
     };
     let stale = receipt.refused(Reason::RiskPolicyStale);
     assert_eq!(stale["outcome"], "refused");
@@ -826,10 +871,12 @@ fn receipts_carry_the_trigger_input_market_and_a_named_refusal() {
         dispatch: &dispatch,
         symbol_input: Some("DOGE"),
         market: None,
+        choices: &[],
     }
     .refused(Reason::NoMarket);
     assert_eq!(none["market"], Value::Null);
     assert_eq!(none["error"]["reason"], "noMarket");
+    assert_eq!(none["error"].get("choices"), None);
 
     let started = receipt.started("chase-7");
     assert_eq!(
@@ -851,6 +898,7 @@ fn several_closes_are_applied_only_when_every_one_placed() {
         dispatch: &dispatch,
         symbol_input: None,
         market: None,
+        choices: &[],
     };
     let placed = json!({"outcome":"placed","venueOrderId":"1","error":null});
     let not_sent = json!({"outcome":"refused","venueOrderId":null,
@@ -885,14 +933,6 @@ fn every_classified_teal_566_example_is_an_action_the_resident_runs() {
                 .unwrap_or_else(|e| panic!("{}: {e}", example["command"]));
             assert!(fingerprint(&intent(0), "bybit", value).is_ok());
             let planned = plan(&parsed, &roomy(), &book.view("bybit"));
-            // Another exchange's ticker needs the user's own mapping in the router first.
-            if value["symbol"]
-                .as_str()
-                .is_some_and(|symbol| symbol.starts_with("BINANCE:"))
-            {
-                assert_eq!(planned.unwrap_err().reason, Reason::NoMarket);
-                continue;
-            }
             planned.unwrap_or_else(|e| panic!("{}: {:?}", example["command"], e.reason));
         }
     }
@@ -1025,6 +1065,7 @@ async fn an_unacknowledged_fold_refuses_the_opening_not_sent() {
         dispatch: &dispatch,
         symbol_input: Some("BYBIT:BTCUSDT.P"),
         market: None,
+        choices: &[],
     }
     .refused(Reason::BracketUnacknowledged);
     assert_eq!(receipt["outcome"], "refused");
