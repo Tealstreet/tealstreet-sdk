@@ -27,8 +27,6 @@ use std::collections::{HashMap, HashSet};
 const SAFETY_RECONCILE_MS: f64 = 60_000.0;
 /// The retry of a failed order list while `loaded.orders_stale`.
 const ORDERS_RELIST_MS: f64 = 10_000.0;
-/// How long an ended order's late rows stay ignored.
-const TERMINAL_MS: f64 = 10_000.0;
 const REST_PAUSE_MS: f64 = 30_000.0;
 /// How soon `readPositions` tries again after a read the stream's guards overrode.
 const FRESH_POSITIONS_RETRY_MS: f64 = 1_000.0;
@@ -2802,7 +2800,7 @@ impl BitgetFutures {
                             OrderStatus::Closed | OrderStatus::Canceled => {
                                 self.account
                                     .terminal
-                                    .insert(order.id.clone(), cx.now + TERMINAL_MS);
+                                    .insert(order.id.clone(), cx.now + 10_000.0);
                                 self.account.opened.remove(&order.id);
                                 // A first sight of a terminal row (a post-only that crossed) still shows.
                                 if cx.store.order(&order.id).is_none()
@@ -3074,7 +3072,7 @@ impl BitgetFutures {
     pub(crate) fn forget_order(&mut self, cx: &mut Cx<'_, Pending>, id: &str) {
         self.account
             .terminal
-            .insert(id.to_owned(), cx.now + TERMINAL_MS);
+            .insert(id.to_owned(), cx.now + 10_000.0);
         self.account.opened.remove(id);
         self.account.plans.remove(id);
         self.account.trailing.remove(id);
@@ -3112,32 +3110,20 @@ impl BitgetFutures {
         cx.store.remove_orders(&stale);
     }
 
-    /// Clears what ended before a placement was sent, whose answer may reuse the strategy's ID.
-    /// False when the strategy ended after that: the placement itself is over.
-    pub(crate) fn revive_strategy_rows(&mut self, id: &str, sent: f64) -> bool {
-        let rows = [
+    pub(crate) fn revive_strategy_rows(&mut self, id: &str) {
+        for row in [
             id.to_owned(),
             format!("{id}__stop_loss"),
             format!("{id}__take_profit"),
-        ];
-        let terminal = &mut self.account.terminal;
-        if rows.iter().any(|row| {
-            terminal
-                .get(row)
-                .is_some_and(|until| *until > sent + TERMINAL_MS)
-        }) {
-            return false;
+        ] {
+            self.account.terminal.remove(&row);
         }
-        for row in &rows {
-            terminal.remove(row);
-        }
-        true
     }
 
     pub(crate) fn mark_canceled(&mut self, cx: &mut Cx<'_, Pending>, id: &str) {
         self.account
             .terminal
-            .insert(id.to_owned(), cx.now + TERMINAL_MS);
+            .insert(id.to_owned(), cx.now + 10_000.0);
         self.account.opened.remove(id);
         cx.store.update_order(id, |order| {
             if !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
@@ -3164,16 +3150,12 @@ impl BitgetFutures {
             .filter(|id| cx.store.lost_order(id).is_some_and(of_parent))
             .collect();
         for id in children {
-            self.account
-                .terminal
-                .insert(id.clone(), cx.now + TERMINAL_MS);
+            self.account.terminal.insert(id.clone(), cx.now + 10_000.0);
             self.account.opened.remove(&id);
             cx.store.set_order_status(&id, OrderStatus::Canceled);
         }
         for id in kept {
-            self.account
-                .terminal
-                .insert(id.clone(), cx.now + TERMINAL_MS);
+            self.account.terminal.insert(id.clone(), cx.now + 10_000.0);
             self.account.opened.remove(&id);
             cx.store.forget_lost_orders(&[id.as_str()]);
         }

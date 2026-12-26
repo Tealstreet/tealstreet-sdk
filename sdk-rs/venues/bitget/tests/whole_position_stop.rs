@@ -68,12 +68,24 @@ fn held(h: &Harness) -> f64 {
 }
 
 fn row(h: &mut Harness, id: &str, client: &str, qty: f64, sl: &str, tp: &str) {
+    row_at(h, id, client, qty, (sl, "mark", tp), 0);
+}
+
+/// `at` is Bitget's `updatedTime`; the trigger source is the stop loss's.
+fn row_at(
+    h: &mut Harness,
+    id: &str,
+    client: &str,
+    qty: f64,
+    (sl, trigger, tp): (&str, &str, &str),
+    at: u64,
+) {
     h.private_message(
         &json!({"arg":{"topic":"strategy-order"},"data":[{
             "category":"USDT-FUTURES","orderId":id,"clientOid":client,"symbol":"BTCUSDT",
-            "qty":qty.to_string(),"side":"sell","posSide":"long","stopLoss":sl,"slTriggerBy":"mark",
-            "slOrderType":"market","takeProfit":tp,"tpTriggerBy":"market","tpOrderType":"market",
-            "status":"pending"
+            "qty":qty.to_string(),"side":"sell","posSide":"long","stopLoss":sl,"slTriggerBy":trigger,
+            "slOrderType":"market","takeProfit":tp,"tpTriggerBy":"mark","tpOrderType":"market",
+            "status":"pending","updatedTime":at.to_string()
         }]})
         .to_string(),
     );
@@ -117,6 +129,14 @@ fn accept(h: &mut Harness, request: RequestId, id: &str) {
         request,
         200,
         &json!({"code":"00000","data":{"orderId":id}}).to_string(),
+    );
+}
+
+fn accept_at(h: &mut Harness, request: RequestId, id: &str, at: u64) {
+    h.reply(
+        request,
+        200,
+        &json!({"code":"00000","requestTime":at,"data":{"orderId":id}}).to_string(),
     );
 }
 
@@ -777,4 +797,110 @@ fn a_refused_size_puts_its_leg_back_beside_the_other_as_it_is_now() {
                 .is_some_and(|client| client.starts_with("tsfullpos") && client != MARK)
         );
     }
+}
+
+/// Bitget's clock tells a newer row from an older one, though the placement's own never streamed.
+#[test]
+fn bitget_time_orders_rows_against_the_answer() {
+    for row_first in [true, false] {
+        for (at, stop) in [(2_000, "85"), (500, "80")] {
+            let mut h = uta();
+            let size = held(&h);
+            place(&mut h, vec![order("stop_market", 80.0)]);
+            let (request, _) = sent(&mut h, "/place-strategy-order");
+            if !row_first {
+                accept_at(&mut h, request, "whole", 1_000);
+            }
+            row_at(&mut h, "whole", MARK, size, ("85", "mark", ""), at);
+            if row_first {
+                accept_at(&mut h, request, "whole", 1_000);
+            }
+            place(&mut h, vec![order("take_profit_market", 120.0)]);
+            let (_, body) = sent(&mut h, "/place-strategy-order");
+            assert_eq!(body["stopLoss"], stop, "row first: {row_first}");
+        }
+    }
+}
+
+/// A late row at the same price is still an older one when it triggers on another price.
+#[test]
+fn an_older_row_at_the_same_price_does_not_speak_for_the_placement() {
+    let mut h = uta();
+    let size = held(&h);
+    row_at(&mut h, "whole", MARK, size, ("80", "market", ""), 400);
+    place(&mut h, vec![order("stop_market", 80.0)]);
+    let (request, _) = sent(&mut h, "/place-strategy-order");
+    accept_at(&mut h, request, "whole", 1_000);
+    row_at(&mut h, "whole", MARK, size, ("80", "market", ""), 500);
+    place(&mut h, vec![order("take_profit_market", 120.0)]);
+    let (_, body) = sent(&mut h, "/place-strategy-order");
+    assert_eq!(
+        (&body["stopLoss"], &body["slTriggerBy"]),
+        (&json!("80"), &json!("mark"))
+    );
+}
+
+/// Late rows of an ended order are ignored for 10 s; the answer can take longer than that.
+#[test]
+fn a_stop_cancelled_long_before_its_answer_is_not_sent_again() {
+    let mut h = uta();
+    let size = held(&h);
+    place(&mut h, vec![order("stop_market", 80.0)]);
+    let (request, _) = sent(&mut h, "/place-strategy-order");
+    h.private_message(
+        &json!({"arg":{"topic":"strategy-order"},"data":[{
+            "category":"USDT-FUTURES","orderId":"whole","clientOid":marked(80.0),
+            "symbol":"BTCUSDT","qty":size.to_string(),"side":"sell","posSide":"long",
+            "stopLoss":"80","slTriggerBy":"mark","slOrderType":"market","status":"cancelled"
+        }]})
+        .to_string(),
+    );
+    h.now += 12_000.0;
+    let due: Vec<_> = h.timers.iter().map(|(timer, _)| *timer).collect();
+    h.timers.clear();
+    for timer in due {
+        h.event(safe_cex_engine::Event::TimerFired { timer });
+    }
+    accept(&mut h, request, "whole");
+    place(&mut h, vec![order("take_profit_market", 120.0)]);
+    let (_, body) = sent(&mut h, "/place-strategy-order");
+    assert_eq!(body["takeProfit"], "120");
+    assert!(body.get("stopLoss").is_none(), "{body}");
+}
+
+/// With two orders that may be whole-position, a put-back is sized too, and says so.
+#[test]
+fn a_put_back_that_must_be_sized_says_so() {
+    let mut h = uta();
+    let size = held(&h);
+    row_at(&mut h, "whole", MARK, size, ("80", "market", ""), 0);
+    h.command(Command::AmendOrder {
+        command: 908,
+        id: "whole".into(),
+        price: None,
+        amount: Some(size / 2.0),
+    });
+    h.respond(
+        "/cancel-strategy-order",
+        200,
+        r#"{"code":"00000","data":null}"#,
+    );
+    let (request, _) = sent(&mut h, "/place-strategy-order");
+    row(&mut h, "1520", "1520", size, "", "120");
+    row(&mut h, "1521", "1521", size, "", "130");
+    h.reply(
+        request,
+        200,
+        r#"{"code":"40762","msg":"refused","data":null}"#,
+    );
+    let (request, body) = sent(&mut h, "/place-strategy-order");
+    assert_eq!(
+        (&body["tpslMode"], &body["qty"], &body["stopLoss"]),
+        (&json!("partial"), &json!(size.to_string()), &json!("80"))
+    );
+    accept(&mut h, request, "sized");
+    let error = h.failures.last().expect("the refused size");
+    let text = error.legacy_text();
+    assert!(text.contains("no longer follows the position"), "{text}");
+    assert!(!text.contains("original protection restored"), "{text}");
 }

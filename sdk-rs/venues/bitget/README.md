@@ -262,7 +262,8 @@ its position; following a size change was not checked there. A one-way row for a
   answers success with the first one's `orderId` and `clientOid`, and removes any leg it leaves out. So
   the other leg is always sent again: one accepted in the last 10 s, or its row, read when the order is sent.
   If it changes before the request leaves, the order is refused `NotSent`.
-  The accepted one is a stand-in until its own row streams; after that, newer rows replace it.
+  The accepted one is a stand-in until its own row streams, or one whose `updatedTime` is after the
+  answer's `requestTime`; after that, newer rows replace it.
 - **A leg that may be whole-position.** A row Bitget named itself (`clientOid` equal to `orderId`) at the
   position's size could be either kind. Its price goes along; if the answer names another order, one edit
   takes the copy off again. With two or more such rows the stop is sent with the size held now, under an
@@ -271,6 +272,7 @@ its position; following a size change was not checked there. A one-way row for a
 - **Cancelling one leg** edits it to `"0"` and resends the other; an empty value is ignored.
 - **Sizing one leg** takes it off the same way and places it as a sized stop; the other stays whole. If
   Bitget refuses the size, the leg goes back as whole-position beside the other one as it is by then.
+  When two unmarked orders make that unsafe, it goes back sized and the message says so.
   Not yet run live.
 - **Without the mark it is sized.** Amount 0 with any other caller ID, or none, keeps the size held now
   (`partial`), as before. Auto SL's tag overwrites the mark, and a caller that sends no ID cannot say
