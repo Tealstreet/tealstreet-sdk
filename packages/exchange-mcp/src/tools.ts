@@ -17,6 +17,7 @@ import { CAPABILITY_METHODS } from '@tealstreet/safe-cex/src/exchanges/base';
 import { createCoreAdapter } from '@tealstreet/script-api-core/src/adapter/createCoreAdapter';
 import {
   assertCloseLikeOrderAmount,
+  assertSendableOrderSize,
   roundOrderSizeToNearest,
 } from '@tealstreet/script-api-core/src/order/orderPricing';
 
@@ -82,14 +83,16 @@ const prepareAmendAmount = (exchange: Exchange, order: Order, amount: number): n
   if (!market) throw new Error(`Market not found for ${symbol}`);
   assertCloseLikeOrderAmount(amount, order, market, exchange.name);
   const rounded = roundOrderSizeToNearest(amount, market, exchange.name);
-  if (!Number.isFinite(rounded) || rounded <= 0) {
-    throw new Error(`amount ${amount} rounds to ${rounded} for '${symbol}' — below the venue lot size`);
-  }
+  assertSendableOrderSize(amount, rounded, order);
   return rounded;
 };
 
 /** The shared order policy reads positions and orders from the store, which nothing polls here. */
-const prepare = async (exchange: Exchange, opts: PlaceOrderOpts): Promise<PlaceOrderOpts> => {
+const prepare = async (
+  exchange: Exchange,
+  opts: PlaceOrderOpts,
+  notice: (cut: string) => void,
+): Promise<PlaceOrderOpts> => {
   const [positions, orders, tickers] = await Promise.all([
     exchange.fetchPositions(),
     exchange.fetchOrders(),
@@ -97,8 +100,15 @@ const prepare = async (exchange: Exchange, opts: PlaceOrderOpts): Promise<PlaceO
   ]);
   const like: ExchangeLike = exchange;
   return prepareCliOrder(
-    { ...like, name: like.name, store: { markets: exchange.store.markets, positions, orders, tickers } },
+    {
+      ...like,
+      // Getters on the engine's exchange, which a spread leaves out.
+      name: like.name,
+      bitgetAccountMode: like.bitgetAccountMode,
+      store: { markets: exchange.store.markets, positions, orders, tickers },
+    },
     opts,
+    notice,
   );
 };
 
@@ -292,7 +302,7 @@ export const tools: Tool[] = [
   tool({
     name: 'place_order',
     description:
-      "Place an order. Returns the new order ids. Size is in the units of the market's limits.amount from get_markets: on a market with isInverse, a count of USD contracts.",
+      "Place an order. Returns the new order ids, and a notice when your resting close orders reduced its size. Size is in the units of the market's limits.amount from get_markets: on a market with isInverse, a count of USD contracts.",
     method: 'placeOrder',
     input: {
       symbol,
@@ -317,7 +327,14 @@ export const tools: Tool[] = [
         .optional()
         .describe('Option orders only: price by implied volatility as a fraction, 0.5 for 50%. price is not sent then'),
     },
-    run: async (exchange, args) => exchange.placeOrder(await prepare(exchange, args)),
+    run: async (exchange, args) => {
+      let cut: string | undefined;
+      const order = await prepare(exchange, args, (text) => {
+        cut = text;
+      });
+      const orderIds = await exchange.placeOrder(order);
+      return cut === undefined ? orderIds : { orderIds, notice: cut };
+    },
   }),
   tool({
     name: 'close_position',

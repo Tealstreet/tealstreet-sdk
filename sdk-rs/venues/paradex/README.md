@@ -35,6 +35,13 @@ IDs and reporting failed client identities at Error level. A failed native batch
 stops remaining placement dispatch and fails the command, retaining accepted IDs
 in the failure's partial outcome. Refused entries skip their attached children;
 a refused TP skips its SL, while the next independent entry can still be sent.
+
+Paradex has no bracket, parent or OCO field: attached legs are separate reduce-only
+orders, and an account with no position refuses them with
+`REDUCE_ONLY_WILL_INCREASE`. A limit that may rest (GTC, unset or post-only) with a
+stop-loss or take-profit is therefore refused whole, unsent, by the engine through
+`refusesRestingEntryLegs` (TEAL-1181). Market, IOC and FOK entries still carry legs.
+
 An Unknown placement halts all remaining writes for that action, the approved
 stop-after-UNKNOWN parity exception. Its failure includes
 "We couldn’t confirm this change. Check your open orders before trying again.", accepted IDs and uncertain placements.

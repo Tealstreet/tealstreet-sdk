@@ -1210,7 +1210,8 @@ HyroTrader validates its configured mode/network URLs before loading WASM and
 reports a missing configuration through the normal error event as
 `invalidInput/notSent`. No venue or simulator address is inferred.
 
-Rust command waits default to 120 seconds. `extra.rustCommandTimeoutMs` sets a
+Rust command waits default to 120 seconds, plus 2 seconds for each order past 32 in one
+`placeOrders` (`commandWaitMs`, TEAL-1219). `extra.rustCommandTimeoutMs` sets a
 positive integer deadline up to 2147482647 ms; long paginated queries may need
 a larger value. The Rust worker RPC allows one additional second for delivery;
 TS worker RPCs retain their five-second wait. Expiry does not cancel the venue
@@ -2454,7 +2455,14 @@ options account gets its own exchange name instead. Option markets carry
 `fetchOptionChains`, `fetchOptionChain` and `fetchAccountGreeks`; check them with
 `exchange.capabilities` (`optionChains`, `optionChain`, `accountGreeks`).
 
-**Option tickers stream only by interest; the perp ticker path is unchanged** (TEAL-429).
+**`setTickerInterest(symbols | 'all')` names the tickers a host reads** (TEAL-943; worker:
+`ui:state` with `tickerInterest`, which a page mirror emits itself). Never called, every
+ticker streams. The engine adds positions, live orders and open books; the wrapper adds
+running chasers and TWAPs. Only Bybit is narrowed (`helpers.tickerInterest`); every other
+venue keeps the set `setActiveTickerSymbols` gives it, because only Bybit reads an old price
+again before trading on it. Contract: `docs/plans/callers/ticker-interest.md`.
+
+**Option tickers stream only by interest** (TEAL-429), which `setTickerInterest` never touches.
 A chain is about 1,000 options per underlying, so an option ticker enters the store's
 ticker table only for an option the account holds or has a live order on (the engine
 adds these itself: `safe_cex_engine::option_interest`), one with an open book or candles,
