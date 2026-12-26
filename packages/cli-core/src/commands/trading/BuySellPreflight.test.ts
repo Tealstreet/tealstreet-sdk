@@ -241,7 +241,7 @@ describe.each(['buy', 'sell'])('%s fan-out preflight', (side) => {
     }, 1).catch((e: unknown) => e);
     expect(placeOrder).toHaveBeenCalledTimes(2);
     expect(error).toMatchObject({
-      message: 'Second write failed',
+      message: `Second write failed. Placed: IDs first-entry-id, first-stop-id${unknown ? '' : ', native-partial-id'}.`,
       code: failure.code,
       command: failure.command,
       clientOrderIds: failure.clientOrderIds,

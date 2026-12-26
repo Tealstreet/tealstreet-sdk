@@ -782,6 +782,9 @@ The worker router forwards it alongside the existing error string and
 `outcome: 'unknown'`; known partial venue rejections retain accepted order IDs
 without becoming unknown outcomes. Neither serialization nor timeout authorizes
 a retry or reconstructs missing native-generated IDs.
+A thrown failure that placed orders names them, and an entry left without its stop or target
+says so (`order/placementFailureText.ts`, TEAL-1173), from the legs' `role`. `errorDetails.message`
+keeps the original words.
 The outer executor always prints a thrown failure as the command's result, even
 when safe-cex already emitted it as an exchange `'error'`: that listener filters
 suppressed categories, shows auth failures once per account and dedupes repeats,
