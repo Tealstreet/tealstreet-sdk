@@ -190,6 +190,8 @@ function licences() {
     `--metafile=${METAFILE}`,
     `--base=${HERE}`,
     `--output=${path.join(OUT, 'THIRD_PARTY_LICENSES.md')}`,
+    // index.d.ts declares this class; the bundled code does not use it.
+    '--header=packages/data-structures/src/RingBuffer.ts',
   ]);
 }
 
