@@ -114,12 +114,37 @@ pub struct InitPayload {
         skip_serializing_if = "Option::is_none"
     )]
     pub okx_broker_id: Option<String>,
+    /// The browser's `options.extra`, of which only the HyroTrader demo mark is read.
+    #[serde(
+        default,
+        deserialize_with = "hyrotrader_extra",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub extra: Option<InitExtra>,
     /// Diagnostics only; excluded from the init fingerprint.
     #[serde(skip_serializing)]
     pub verbose: Option<bool>,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InitExtra {
+    pub hyrotrader_mode: HyrotraderDemo,
+}
+
+/// The one mode that changes anything: every other value is an ordinary account.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum HyrotraderDemo {
+    Demo,
+}
+
 impl InitPayload {
+    /// The shared HyroTrader demo account, which only the demo simulator knows.
+    pub(crate) fn is_hyrotrader_demo(&self) -> bool {
+        self.exchange_name == "hyrotrader" && self.extra.is_some() && self.testnet != Some(true)
+    }
+
     /// Drops the client's own choice of broker or builder, leaving the server's defaults.
     pub(crate) fn drop_client_broker(&mut self) {
         self.hyperliquid_builder = None;
@@ -164,6 +189,15 @@ fn lenient_text<'de, D: serde::Deserializer<'de>>(
         Value::String(text) => Some(text),
         _ => None,
     })
+}
+
+fn hyrotrader_extra<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<InitExtra>, D::Error> {
+    let extra = Value::deserialize(deserializer)?;
+    Ok((extra["hyrotraderMode"] == "demo").then_some(InitExtra {
+        hyrotrader_mode: HyrotraderDemo::Demo,
+    }))
 }
 
 fn key<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {

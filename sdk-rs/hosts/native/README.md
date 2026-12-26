@@ -24,7 +24,8 @@ refuse testnet rather than falling through to a production origin.
 
 Native HyroTrader routing resolves the TS production/challenge default
 `https://sim-bybit.hyro.trade`, independently of Bybit's REST hosts, and
-refuses hosted testnet with `NoBaseUrl`. The existing table keeps direct defaults,
+refuses hosted testnet with `NoBaseUrl`. The shared demo simulator is the separate
+`HYROTRADER_DEMO_BASE_URL`, which the hosted server uses only for an account marked as the demo. The existing table keeps direct defaults,
 the opt-in regional REST proxy and Singapore HOW for a saved tunnel flag; native
 socket endpoint configuration is unchanged. This origin lookup does not provision
 the HyroTrader engine's endpoint map: the server's separate unhosted refusal

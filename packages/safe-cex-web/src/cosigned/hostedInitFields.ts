@@ -40,6 +40,8 @@ export const INIT_FIELDS = [
   // The client stands its Auto SL maintainer down while the resident advertises it writes (TEAL-838), so the box
   // does not count it as a writer. Set by the controller for a DELEGATED registration; absent counts as a writer.
   'autoStopStandsDown',
+  // Only the HyroTrader demo mark; projectHostedInitField drops every other `extra` key.
+  'extra',
 ] as const satisfies ReadonlyArray<
   | keyof ExchangeOptions
   | 'publicOnly'
@@ -54,6 +56,11 @@ export const INIT_FIELDS = [
 export function projectHostedInitField(field: typeof INIT_FIELDS[number], value: unknown): unknown {
   if (field === 'scxfSectionDeltas') return Number.isInteger(value) && (value as number) >= 2 ? value : undefined;
   if (field === 'autoStopStandsDown') return value === true ? true : undefined;
+  if (field === 'extra') {
+    return typeof value === 'object' && value !== null && 'hyrotraderMode' in value && value.hyrotraderMode === 'demo'
+      ? { hyrotraderMode: 'demo' }
+      : undefined;
+  }
   if (field !== 'tuning') return value;
   if (
     typeof value !== 'object' || value === null ||

@@ -57,7 +57,7 @@ server-held credential lifecycle are outside v1.
 ## Setup
 
 HyroTrader has two hosts, fixed in
-`packages/safe-cex/src/exchanges/bybit/bybit.types.ts` with no build override, so a
+`packages/safe-cex/src/exchanges/bybit/hyrotrader-hosts.json` with no build override, so a
 key can never be sent anywhere else. Never commit credentials.
 
 - Production, for every real (challenge) account: `https://sim-bybit.hyro.trade`.
@@ -73,8 +73,10 @@ web-owned configuration.
 the production host. Neither mode falls back to the other or to a Bybit host: both hosts
 refuse an unknown key with the same answer, so a retry could not tell the two apart.
 A missing selected endpoint refuses with typed `invalidInput` / `notSent` before I/O.
-Hosted engines use the same production host (`sdk-rs/hosts/native/src/routing/resolve.rs`),
-pinned to the TypeScript constant by `routing_hyrotrader.rs`.
+Hosted engines use the same two hosts (`sdk-rs/hosts/native/src/routing/resolve.rs`),
+pinned to that file by `routing_hyrotrader.rs`. The hosted init carries
+`extra: { hyrotraderMode: 'demo' }` for a demo account only; the server picks one of its
+own two constants from that mark, never a URL from the client, and anything else is production.
 Native callers can instead supply `Options.endpoints`
 with `Variant::Hyrotrader` through the normal signing-provider setup.
 

@@ -1930,10 +1930,10 @@ pub fn engine_options(init: &InitPayload, public_only: bool) -> Value {
     if init.testnet == Some(true) {
         options.insert("testnet".into(), true.into());
     }
-    // Use the same canonical challenge origin as native routing; init JSON and
-    // browser build overrides never select the hosted endpoint map.
+    // The same compiled-in origin as native routing. The init only marks the demo
+    // account; it never supplies a URL.
     if init.exchange_name == "hyrotrader"
-        && let Ok(rest) = resolve::rest_base_url("hyrotrader", init.testnet.unwrap_or(false))
+        && let Ok(rest) = rest_base_url(init)
         && let Some(authority) = rest.strip_prefix("https://")
     {
         options.insert(
@@ -2008,6 +2008,14 @@ pub struct Prepared {
     pub remote: Option<safe_cex_remote_signer::RemoteAccount>,
 }
 
+/// The host this account's venue answers on, always one compiled into the server.
+fn rest_base_url(init: &InitPayload) -> Result<&'static str, resolve::RoutingError> {
+    if init.is_hyrotrader_demo() {
+        return Ok(resolve::HYROTRADER_DEMO_BASE_URL);
+    }
+    resolve::rest_base_url(&init.exchange_name, init.testnet.unwrap_or(false))
+}
+
 /// The account's resolved routing, as its engine thread receives it.
 pub(crate) fn routing_plan(init: &InitPayload, public_only: bool) -> Result<RoutingPlan, String> {
     let venue = &init.exchange_name;
@@ -2032,7 +2040,7 @@ pub(crate) fn routing_plan(init: &InitPayload, public_only: bool) -> Result<Rout
         inputs.public_data_only = Some(true);
         inputs.has_key = false;
     }
-    let base_url = resolve::rest_base_url(venue, init.testnet.unwrap_or(false)).map_err(|_| {
+    let base_url = rest_base_url(init).map_err(|_| {
         format!("{venue} cannot run on the Hosted server. Turn Hosted off to use this account.")
     })?;
     resolve::resolve_routing_plan(venue, &inputs, base_url, Provider::Tealstreet)
@@ -8633,6 +8641,7 @@ pub(crate) mod tests {
         assert!(!options.to_string().contains("client.invalid"));
         assert!(routing_plan(&init, false).is_ok());
         init.testnet = Some(true);
+        init.extra = hyrotrader_init(json!({"hyrotraderMode":"demo"})).extra;
         assert!(engine_options(&init, false).get("endpoints").is_none());
         assert!(routing_plan(&init, false).is_err());
         let other = InitPayload {
@@ -8640,6 +8649,59 @@ pub(crate) mod tests {
             ..Default::default()
         };
         assert!(engine_options(&other, false).get("endpoints").is_none());
+    }
+
+    fn hyrotrader_init(extra: Value) -> InitPayload {
+        serde_json::from_value(json!({
+            "exchangeName":"hyrotrader", "accountName":"fixture", "key":"synthetic-key",
+            "extra":extra
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn hosted_hyrotrader_demo_account_reaches_only_the_demo_simulator() {
+        let demo = hyrotrader_init(json!({
+            "hyrotraderMode":"demo", "endpoints":{"rest":"https://client.invalid"}
+        }));
+        assert_eq!(
+            engine_options(&demo, false)["endpoints"],
+            json!({
+                "rest":"https://sim-tealstreet.hyro.site",
+                "publicWs":"wss://sim-tealstreet.hyro.site/v5/public/linear",
+                "privateWs":"wss://sim-tealstreet.hyro.site/v5/private"
+            })
+        );
+        assert!(
+            !serde_json::to_string(&demo)
+                .unwrap()
+                .contains("client.invalid")
+        );
+        assert_eq!(rest_base_url(&demo), Ok("https://sim-tealstreet.hyro.site"));
+        assert!(routing_plan(&demo, false).is_ok());
+        // Anything but the exact mark is an ordinary account, on production.
+        for extra in [
+            json!({"hyrotraderMode":"production"}),
+            json!({"hyrotraderMode":true}),
+            json!({"hyrotraderMode":"DEMO"}),
+            json!({}),
+            json!("demo"),
+            json!(null),
+        ] {
+            let ordinary = hyrotrader_init(extra);
+            assert_eq!(rest_base_url(&ordinary), Ok("https://sim-bybit.hyro.trade"));
+            assert_ne!(build_fingerprint(&ordinary), build_fingerprint(&demo));
+            assert_ne!(
+                identity::digest("u", &ordinary).unwrap(),
+                identity::digest("u", &demo).unwrap()
+            );
+        }
+        let bybit = InitPayload {
+            exchange_name: "bybit".into(),
+            ..demo
+        };
+        assert_eq!(rest_base_url(&bybit), Ok("https://api.bybit.com"));
+        assert!(engine_options(&bybit, false).get("endpoints").is_none());
     }
 
     #[test]

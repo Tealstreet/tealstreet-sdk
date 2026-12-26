@@ -26,6 +26,13 @@ describe('buildHostedInitPayload', () => {
     ).not.toHaveProperty('passphrase');
   });
 
+  it('marks only a HyroTrader demo account, and sends nothing else from extra', () => {
+    const extra = { hyrotraderMode: 'demo', endpoints: 'https://client.invalid', token: SECRET };
+    expect(buildHostedInitPayload('Demo', 'hyrotrader', { key: 'k', extra }).extra).toEqual({ hyrotraderMode: 'demo' });
+    for (const other of [undefined, null, 'demo', {}, { hyrotraderMode: 'production' }, { okxBrokerId: 'abc123' }])
+      expect(buildHostedInitPayload('Main', 'hyrotrader', { key: 'k', extra: other })).not.toHaveProperty('extra');
+  });
+
   it('asks for diagnostics only when told to', () => {
     expect(buildHostedInitPayload('Main', 'bybit', { key: 'k' })).not.toHaveProperty('verbose');
     expect(buildHostedInitPayload('Main', 'bybit', { key: 'k' }, { verbose: true }).verbose).toBe(true);
