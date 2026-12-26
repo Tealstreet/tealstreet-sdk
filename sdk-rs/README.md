@@ -583,6 +583,16 @@ case; their command errors stay untyped. Backpack's REST error schema likewise
 has no documented dedicated code, so its new mapping uses documented stream
 expiry reasons only. No speculative code or message-substring mapping is added.
 
+## Stop sizes that round to zero (TEAL-1165)
+
+Many venues read a stop or take profit of size 0 as the whole position. The engine
+(`engine/src/order_minimum.rs`) therefore refuses a command `notSent`, before any venue
+sees it, when a stop, take profit or trailing stop has a non-zero size that rounds to 0,
+or when any row's size is negative or not finite. One such row refuses its whole batch.
+An explicit 0 still means the whole position, and `close: true` rows are exempt because
+their amount is not the size sent. Other rows below the venue minimum keep the older rule:
+a batch with any sendable row goes to the venue.
+
 ## Independent cascade cleanup (TEAL-362)
 
 After a venue proves an entry cancelled without a fill, managed cascade calls can

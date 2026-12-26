@@ -1084,7 +1084,7 @@ fn positive_dust_protection_rejects_the_whole_batch_before_writes() {
             ],
         );
         assert!(!out.iter().any(|a| matches!(a, Action::Http(_))));
-        assert!(out.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. }) if error.legacy_text().contains("too small"))));
+        assert!(out.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. }) if error.legacy_text().contains("smallest order step"))));
     }
 }
 

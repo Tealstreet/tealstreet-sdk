@@ -4466,3 +4466,52 @@ fn a_stop_changed_locally_before_the_cancel_reply_is_never_replaced() {
         Some(safe_cex_engine::Outcome::Unknown)
     );
 }
+
+/// TEAL-1165: beside a sendable order, a size that rounds to 0 became `closePosition: true`.
+#[test]
+fn a_tiny_stop_in_a_batch_is_refused_whole_and_never_covers_the_position() {
+    for (kind, name) in [
+        (OrderType::StopLoss, "stop loss"),
+        (OrderType::TakeProfit, "take profit"),
+    ] {
+        let batch = |amount| {
+            let mut h = Harness::new(None);
+            h.engine.store_mut().set_positions(vec![position()]);
+            let stop = PlaceOrderOpts {
+                kind,
+                side: OrderSide::Sell,
+                amount,
+                price: Some(90.0),
+                reduce_only: Some(true),
+                ..opts()
+            };
+            h.place(vec![stop, opts()]);
+            h
+        };
+        let h = batch(0.0001);
+        assert!(h.requests.is_empty(), "{kind:?}: {}", h.body());
+        assert_eq!(
+            h.failures[0].message,
+            format!(
+                "Order size 0.0001 BTC is below the market's smallest order step of 0.001 BTC. \
+                 That is the {} {name}, so none of the 2 orders were sent.",
+                opts().symbol
+            )
+        );
+        assert_eq!(
+            h.failures[0].outcome,
+            Some(safe_cex_engine::Outcome::NotSent)
+        );
+        assert!(
+            batch(0.0).body().contains("\"closePosition\":\"true\""),
+            "{kind:?}: an explicit 0 is still the whole position"
+        );
+        // One step, and the half step that rounds up to one, stay sized.
+        for amount in [0.001, 0.0005] {
+            let h = batch(amount);
+            let body = h.body();
+            assert!(!body.contains("closePosition\":\"true"), "{kind:?}: {body}");
+            assert!(body.contains("\"quantity\":0.001"), "{kind:?}: {body}");
+        }
+    }
+}

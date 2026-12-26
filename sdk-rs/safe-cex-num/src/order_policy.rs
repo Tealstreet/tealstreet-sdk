@@ -222,6 +222,12 @@ pub fn prepare_order<T: Borrow<PlaceOrderOpts> + BorrowMut<PlaceOrderOpts> + Clo
                 context.exchange_name.unwrap_or("this venue")
             )));
         }
+    } else if !opts.amount.is_finite() || opts.amount < 0.0 {
+        return Err(ScriptValidationError::new(format!(
+            "order size {} for '{}' is not a valid size",
+            js_number_string(opts.amount),
+            opts.symbol
+        )));
     } else if !amount.is_finite() || amount <= 0.0 {
         return Err(ScriptValidationError::new(format!(
             "order size {} rounds to {} for '{}' — below the venue lot step",

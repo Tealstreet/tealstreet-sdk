@@ -158,8 +158,11 @@ export const assertSendableOrderSize = (
   rounded: number,
   order: Pick<PlaceOrderOpts, 'symbol' | 'type'>,
 ): void => {
+  if (!Number.isFinite(requested) || requested < 0) {
+    throw new ScriptValidationError(`order size ${requested} for '${order.symbol}' is not a valid size`);
+  }
   if (requested === 0 && isStopLikeOrderType(order.type)) return;
-  if (!(requested > 0) || !Number.isFinite(rounded) || rounded <= 0) {
+  if (!Number.isFinite(rounded) || rounded <= 0) {
     throw new ScriptValidationError(
       `order size ${requested} rounds to ${rounded} for '${order.symbol}' — below the venue lot step`,
     );
