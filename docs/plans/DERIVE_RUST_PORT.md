@@ -182,7 +182,7 @@ fails construction.
   frame. An open or untriggered order row upserts; filled, cancelled, rejected and
   expired rows remove it. A trade is one fill keyed by `trade_id` (a replayed frame
   is not a second fill), with its fee and realized PnL. `label` is the client
-  order id.
+  order id, after the closing mark on a reduce-only trigger (see Trigger orders).
 
 ## Trading (PR 4)
 
@@ -201,7 +201,8 @@ Writes run one at a time through an engine serial plan, in `src/trading.rs`.
   no `time_in_force`; its `limit_price` is the ticker's `maxp` for a buy or
   `minp` for a sell, rounded inward to the tick. `reduce_only` is accepted only on
   market, IOC and FOK, as Derive requires. `clientOrderId` is the `label`
-  (1 to 64 bytes, unique among open orders). Trigger, protective, STP and
+  (1 to 64 bytes, unique among open orders; at most 59 on a reduce-only trigger,
+  whose label starts with the closing mark, see Trigger orders). Trigger, protective, STP and
   option fields are refused before sending.
 - **`max_fee`** is a cap, not the fee charged:
   `2 × max(maker, taker) × max(limit, index) + base_fee / amount`, rounded up to
@@ -247,6 +248,17 @@ Writes run one at a time through an engine serial plan, in `src/trading.rs`.
     Cancel-by-symbol also cancels each stored trigger on that symbol after
     `cancel_by_instrument`, because one left behind can still fire.
   - Derive refuses replacing a trigger (11054); amend accepts only limit orders.
+  - No Derive order row says reduce-only, under any name. A trigger sent `reduce_only` therefore
+    carries a label starting `tsro:`, followed by the caller's id if there is one; the row returns
+    it, and maps to reduce-only with the mark taken off the id. A caller id that starts with the
+    mark, or is too long to share the 64 bytes with it, is refused before sending.
+  - The mark counts only on a row with a `trigger_type`. Any other order with that prefix can open
+    a position: it reads as not reduce-only and keeps its label whole, also through a replace.
+  - Reduce-only market, IOC and FOK orders carry no mark, because they never rest. Their
+    short-lived open rows and their order history therefore read as not reduce-only.
+  - An unmarked trigger (placed on Derive's site, by another tool, or before TEAL-1145) is not
+    known to close. Its size and side against the position prove nothing: Derive leaves a
+    trigger in place when the position closes, and without `reduce_only` it then opens one.
 - **Not yet:** conditional limit orders, attached TP/SL, leverage, margin type and
   position mode. These are refused as unsupported.
 

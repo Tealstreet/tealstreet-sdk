@@ -154,11 +154,12 @@ positions = [positions[0], position('ETH-PERP', 0.25, 2900, 3000)];
 snapshot({ effectiveAt: 3400 });
 
 // A reduce-only stop is a mark trigger; its limit is the band scaled to the trigger price.
+// Its label says it only closes: no Derive order row does (TEAL-1145).
 command(3600, 'placeOrders', { orders: [{ symbol: 'ETHUSDC', type: 'stop_market', side: 'sell', amount: 0.25, triggerPrice: 2800, reduceOnly: true }] });
-const stop = { ...order('s-1', 'ETH-PERP', 'sell', 2744, 0.25, 0, 'untriggered', '', 3600), order_type: 'market', trigger_type: 'stoploss', trigger_price: '2800' };
+const stop = { ...order('s-1', 'ETH-PERP', 'sell', 2744, 0.25, 0, 'untriggered', 'tsro:', 3600), order_type: 'market', trigger_type: 'stoploss', trigger_price: '2800' };
 write(3600, 'private/order', signed(3600, {
   instrument_name: 'ETH-PERP', direction: 'sell', order_type: 'market', amount: '0.25', limit_price: '2744',
-  max_fee: '1.84', reduce_only: true, trigger_type: 'stoploss', trigger_price_type: 'mark', trigger_price: '2800',
+  max_fee: '1.84', reduce_only: true, label: 'tsro:', trigger_type: 'stoploss', trigger_price_type: 'mark', trigger_price: '2800',
 }, 60 * 86_400), { order: stop, trades: [] });
 snapshot({ effectiveAt: 3600 });
 triggers([stop], { effectiveAt: 3600 });

@@ -140,6 +140,18 @@ struct WirePosition {
     #[serde(default)]
     leverage: Option<N>,
 }
+/// Begins the label of every reduce-only trigger this SDK sends. Derive's order rows never say
+/// reduce-only but return the label, so any session can tell that stop closes (TEAL-1145).
+pub(crate) const CLOSING_MARK: &str = "tsro:";
+/// Whether the order closes, and the caller's own id in its label. Only triggers are sent marked:
+/// on any other order the prefix is someone's own id, and that order can open a position.
+pub(crate) fn read_label(label: &str, trigger: bool) -> (bool, Option<&str>) {
+    let (closes, own) = match label.strip_prefix(CLOSING_MARK).filter(|_| trigger) {
+        Some(own) => (true, own),
+        None => (false, label),
+    };
+    (closes, Some(own).filter(|own| !own.is_empty()))
+}
 #[derive(Deserialize)]
 pub(crate) struct WireOrder {
     pub(crate) order_id: String,
@@ -722,6 +734,10 @@ impl Derive {
             "fok" => Some(TimeInForce::FillOrKill),
             _ => None,
         };
+        let (closes, own_id) = read_label(
+            row.label.as_deref().unwrap_or_default(),
+            row.trigger_type.as_deref().is_some_and(|t| !t.is_empty()),
+        );
         Some(Order {
             id: row.order_id.clone(),
             parent_id: None,
@@ -733,9 +749,9 @@ impl Derive {
             amount: row.amount.0,
             filled: row.filled_amount.0,
             remaining: (row.amount.0 - row.filled_amount.0).max(0.),
-            reduce_only: false,
+            reduce_only: closes,
             close: None,
-            client_order_id: row.label.clone().filter(|label| !label.is_empty()),
+            client_order_id: own_id.map(str::to_owned),
             time_in_force,
             last_update: row.last_update_timestamp.0,
             trigger_type: None,

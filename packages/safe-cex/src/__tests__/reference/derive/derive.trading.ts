@@ -9,7 +9,7 @@ import { AbiCoder, getAddress, parseUnits, TypedDataEncoder, Wallet } from 'ethe
 import { OrderSide, OrderStatus, OrderStopTriggerType, OrderTimeInForce, OrderType } from '../../../types';
 import { adjust } from '../../../utils/safe-math';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
-import { mapDeriveOrder } from './derive.account';
+import { DERIVE_CLOSING_MARK, mapDeriveOrder } from './derive.account';
 import { deriveNumber } from './derive.public';
 
 // Matches the Rust venue's trading module. Spec: docs/plans/DERIVE_RUST_PORT.md "Trading".
@@ -19,6 +19,7 @@ const TRADE_MODULE = '0xB8D20c2B7a1Ad2EE33Bc50eF10876eD3035b5e7b';
 const RESTING_LIFETIME_SEC = 100 * 86_400;
 const IMMEDIATE_LIFETIME_SEC = 300;
 const TRIGGER_LIFETIME_SEC = 60 * 86_400;
+const MAX_LABEL_BYTES = 64;
 // Codes after which the venue may have acted: JSON-RPC internal error and the
 // order/engine confirmation timeouts, which Derive documents as accepted.
 const MAY_HAVE_ACTED = [-32603, 9000, 9001];
@@ -187,14 +188,24 @@ export class DeriveTrading {
     const amount = checked(opts.amount, market.precision.amount);
     if (amount < market.limits.amount.min || (market.limits.amount.max > 0 && amount > market.limits.amount.max))
       throw new Error("Derive order size is outside the market's limits");
-    const label = opts.clientOrderId;
-    if (label !== undefined) {
-      if (!label || new TextEncoder().encode(label).length > 64)
-        throw new Error('Derive clientOrderId must be 1 to 64 bytes');
-      if (labels.has(label) || this.cx.store.orders.some((o) => o.clientOrderId === label))
-        throw new Error(`Derive clientOrderId ${label} is already in use`);
-      labels.add(label);
+    const ownId = opts.clientOrderId;
+    const marks = trigger && reduceOnly;
+    if (ownId !== undefined) {
+      const { length: bytes } = new TextEncoder().encode(ownId);
+      if (!ownId || bytes > MAX_LABEL_BYTES) throw new Error('Derive clientOrderId must be 1 to 64 bytes');
+      if (ownId.startsWith(DERIVE_CLOSING_MARK))
+        throw new Error(
+          `Derive clientOrderId can’t start with ${DERIVE_CLOSING_MARK}: it marks a stop that only closes`,
+        );
+      if (marks && DERIVE_CLOSING_MARK.length + bytes > MAX_LABEL_BYTES)
+        throw new Error(
+          `Derive clientOrderId on a reduce-only stop or target can be at most ${MAX_LABEL_BYTES - DERIVE_CLOSING_MARK.length} bytes`,
+        );
+      if (labels.has(ownId) || this.cx.store.orders.some((o) => o.clientOrderId === ownId))
+        throw new Error(`Derive clientOrderId ${ownId} is already in use`);
+      labels.add(ownId);
     }
+    const label = marks ? `${DERIVE_CLOSING_MARK}${ownId ?? ''}` : ownId;
     const index = this.cx.store.tickers.find((t) => t.symbol === market.symbol)?.index ?? 0;
     const params: OrderParams = {
       instrument_name: market.id,
