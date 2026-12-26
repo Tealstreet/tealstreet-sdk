@@ -412,9 +412,21 @@ fn clamp(order: &mut Value, store: &Value, market: &Value, ticker: &Value) {
     } else {
         contract
     };
-    let mut reduced = (n(order, "amount") * conversion).min(n(position, "contracts"));
+    let requested = n(order, "amount") * conversion;
+    let mut reduced = requested.min(n(position, "contracts"));
+    let lot = amount_step(market);
+    // Half a step absorbs float noise between the position and its rounded native size.
+    // Venues that fill a full market close whatever rests (`fullCloseIgnoresResting`, TEAL-1174).
+    let ignores_resting = order["type"] == "market"
+        && requested > n(position, "contracts") - lot * conversion / 2.
+        && position["positionMode"] == "hedged"
+        && crate::capabilities::full_close_ignores_resting(
+            store["venue"].as_str().unwrap_or(""),
+            store["unifiedAccount"] == true,
+        );
     for o in rows(store, "orders").iter().filter(|o| {
-        o["symbol"] == order["symbol"]
+        !ignores_resting
+            && o["symbol"] == order["symbol"]
             && o["side"] == order["side"]
             && o["type"] == "limit"
             && matches!(o["status"].as_str(), Some("open" | "creating"))
@@ -428,7 +440,7 @@ fn clamp(order: &mut Value, store: &Value, market: &Value, ticker: &Value) {
         reduced -= n(o, "amount");
     }
     // Less than a step keeps the order as asked: 0 is never an order.
-    let amount = nearest(reduced / conversion, amount_step(market));
+    let amount = nearest(reduced / conversion, lot);
     if amount > 0. {
         order["amount"] = json!(amount);
     }

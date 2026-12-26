@@ -8,19 +8,19 @@
     "backpack": 2449408,
     "binance": 2767872,
     "bingx": 2635776,
-    "bitget": 3214336,
+    "bitget": 3225600,
     "bitrue": 2221056,
-    "bitunix": 2360320,
-    "blofin": 2448384,
+    "bitunix": 2372608,
+    "blofin": 2460672,
     "bybit": 3044352,
-    "coinbase": 2634752,
+    "coinbase": 2646016,
     "cryptocom": 2121728,
     "derive": 2259968,
     "grvt": 2422784,
     "hyperliquid": 2702336,
     "kraken": 2577408,
     "kucoin": 2177024,
-    "kucoinspot": 2900992,
+    "kucoinspot": 2916352,
     "lighter": 2615296,
     "mexc": 2257920,
     "okx": 2430976,
@@ -30,6 +30,6 @@
     "polymarket": 1926144,
     "txflow": 2447360,
     "weex": 2320384,
-    "woo": 3170304
+    "woo": 3185664
   }
 }

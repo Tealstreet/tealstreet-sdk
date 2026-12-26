@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import { type PlaceOrderOpts, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { fillCloses } from '../../order/fillingExchange.fixtures';
 import type { ExchangeLike } from '../../types';
 import type { Command, CommandContext } from '../Command';
 import { BuyCommand } from './BuyCommand';
@@ -43,43 +44,48 @@ const commands: Record<string, new () => Command> = {
 
 const run = async (listed: ListedMarket, text: string): Promise<number[]> => {
   const { venue, last, contractSize, step, isInverse, held, free } = listed;
-  const sent: number[] = [];
+  const placeOrders = vi.fn(async (orders: PlaceOrderOpts[]) => orders.map(() => 'id'));
   const quoteValue = isInverse ? held * contractSize : held * contractSize * last;
-  const exchange = {
-    name: venue,
-    store: {
-      loaded: { positions: true, positionsComplete: true },
-      markets: [
-        {
-          id: 'COIN',
-          symbol: 'COINUSDT',
-          base: 'COIN',
-          quote: isInverse ? 'USD' : 'USDT',
-          contractSize,
-          isInverse,
-          reduceOnlyMarket: true,
-          precision: { amount: step, price: 0.00001 },
-          limits: { amount: { min: 0, max: 1e12 }, leverage: { min: 1, max: 100 } },
-        },
-      ],
-      tickers: [{ symbol: 'COINUSDT', last, mark: last, bid: last, ask: last }],
-      orders: [],
-      positions: [
-        {
-          symbol: 'COINUSDT',
-          side: PositionSide.Long,
-          positionMode: PositionMode.OneWay,
-          contracts: isInverse ? quoteValue / last : held * contractSize,
-          notional: quoteValue,
-          leverage: 1,
-        },
-      ],
-      balance: { free, total: free, used: 0, upnl: 0 },
+  const exchange = fillCloses(
+    {
+      name: venue,
+      store: {
+        loaded: { positions: true, positionsComplete: true },
+        markets: [
+          {
+            id: 'COIN',
+            symbol: 'COINUSDT',
+            base: 'COIN',
+            quote: isInverse ? 'USD' : 'USDT',
+            contractSize,
+            isInverse,
+            reduceOnlyMarket: true,
+            precision: { amount: step, price: 0.00001 },
+            limits: { amount: { min: 0, max: 1e12 }, leverage: { min: 1, max: 100 } },
+          },
+        ],
+        tickers: [{ symbol: 'COINUSDT', last, mark: last, bid: last, ask: last }],
+        orders: [],
+        positions: [
+          {
+            symbol: 'COINUSDT',
+            side: PositionSide.Long,
+            positionMode: PositionMode.OneWay,
+            contracts: isInverse ? quoteValue / last : held * contractSize,
+            notional: quoteValue,
+            leverage: 1,
+          },
+        ],
+        balance: { free, total: free, used: 0, upnl: 0 },
+      },
+      emitter: { on: vi.fn(), off: vi.fn(), emit: vi.fn() },
+      placeOrders,
     },
-    emitter: { on: vi.fn(), off: vi.fn(), emit: vi.fn() },
-    placeOrder: vi.fn(async ({ amount }: PlaceOrderOpts) => [String(sent.push(amount))]),
-    placeOrders: vi.fn(async (orders: PlaceOrderOpts[]) => orders.map(({ amount }) => String(sent.push(amount)))),
-  } as unknown as ExchangeLike;
+    ['id'],
+  );
+  const { placeOrder } = exchange as unknown as {
+    placeOrder: ReturnType<typeof vi.fn<(order: PlaceOrderOpts) => unknown>>;
+  };
   const args = text.split(' ');
   const print = vi.fn();
   const context = {
@@ -87,12 +93,15 @@ const run = async (listed: ListedMarket, text: string): Promise<number[]> => {
     args: { _: args },
     symbol: 'COINUSDT',
     accountName: 'a',
-    exchange,
+    exchange: exchange as unknown as ExchangeLike,
     adapter: { print, printInfo: print, printError: print, printSuccess: print, printWarning: print },
   } as unknown as CommandContext;
   // A refusal is thrown or returned; either way nothing is sent.
   await new commands[args[0]]().execute(context).catch(() => undefined);
-  return sent;
+  return [
+    ...placeOrder.mock.calls.map(([order]) => order),
+    ...placeOrders.mock.calls.flatMap(([orders]) => orders),
+  ].map(({ amount }) => amount);
 };
 
 describe.each(table)('$name', (listed) => {

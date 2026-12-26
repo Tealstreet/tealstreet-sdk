@@ -90,15 +90,19 @@ export class TrailCommand extends TradingBaseCommand {
     }
 
     await exchange.placeOrder(
-      prepareCliOrder(exchange, {
-        symbol: targetSymbol,
-        side: isLong ? OrderSide.Sell : OrderSide.Buy,
-        type: OrderType.TrailingStopLoss,
-        timeInForce: OrderTimeInForce.GoodTillCancel,
-        reduceOnly: true,
-        price,
-        amount: 0,
-      }),
+      prepareCliOrder(
+        exchange,
+        {
+          symbol: targetSymbol,
+          side: isLong ? OrderSide.Sell : OrderSide.Buy,
+          type: OrderType.TrailingStopLoss,
+          timeInForce: OrderTimeInForce.GoodTillCancel,
+          reduceOnly: true,
+          price,
+          amount: 0,
+        },
+        this.cutNotice(ctx),
+      ),
     );
 
     this.printSuccess(ctx, `Trailing stop ${distanceArg} behind ${last} (currently ${price})`);
