@@ -2751,6 +2751,9 @@ impl BitgetFutures {
                             | "filled"
                             | "full_fill"
                     );
+                    // A resting entry holds margin, and Bitget's account topic is silent about it.
+                    let margin_moved = explicit_fill
+                        || self.account.uta && channel == "order" && !order.reduce_only;
                     if explicit_fill && !self.account.uta && !is_algo(order.kind) {
                         self.emit_execution(cx, &raw, order);
                     }
@@ -2822,13 +2825,11 @@ impl BitgetFutures {
                             _ => {}
                         }
                     }
-                    if explicit_fill {
-                        if self.account.balance_timer.is_none() {
-                            self.account.balance_timer = Some(cx.set_timer(300.0));
-                        }
-                        if self.account.positions_timer.is_none() {
-                            self.account.positions_timer = Some(cx.set_timer(500.0));
-                        }
+                    if margin_moved && self.account.balance_timer.is_none() {
+                        self.account.balance_timer = Some(cx.set_timer(300.0));
+                    }
+                    if explicit_fill && self.account.positions_timer.is_none() {
+                        self.account.positions_timer = Some(cx.set_timer(500.0));
                     }
                 }
                 if useful {
@@ -3956,10 +3957,14 @@ fn uta_amounts(row: &UtaBalance<'_>, coin: &str) -> Option<Amounts> {
             .0
             .or(row.usdt_equity.0)
             .or_else(|| asset.and_then(|a| a.usd_value.0.or(a.equity.0)))?,
-        free: row
+        // Cross margin in use, resting orders included, is only in `imr`; isolated margin
+        // has already left `effEquity`, and `imr` stays 0 for it.
+        free: (row
             .eff_equity
             .0
-            .or_else(|| asset.and_then(|a| a.available.0))?,
+            .or_else(|| asset.and_then(|a| a.available.0))?
+            - row.imr.0.unwrap_or(0.0))
+        .max(0.0),
         upnl: first(&[row.unrealised_pnl, row.usdt_unrealised_pnl]).unwrap_or(0.0),
     })
 }

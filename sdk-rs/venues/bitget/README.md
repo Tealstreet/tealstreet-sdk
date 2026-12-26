@@ -263,6 +263,20 @@ amend is refused `notSent` with `PROTECTIVE_AMEND_REFUSED`; it never borrows a
 live price or guesses market execution.
 See [Classic modify TPSL](https://www.bitget.com/docs/catalog/classic-contract-plan/classic-contract-plan).
 
+## Unified account free margin (TEAL-1189)
+
+Free margin is `effEquity - imr` from `/api/v3/account/assets`, floored at 0. `effEquity` alone
+(the old value) still holds cross margin in use, and so does the coin's `available`. Live
+2026-12-24, XRPUSDT at 20x with a long and a resting buy: the difference stayed within 0.1 USD of
+the `available` in Bitget's own `max-open-available` answer, in both margin modes. Orders needing
+more were refused (cross 25203, isolated 25202). Isolated margin has already left `effEquity`, with
+`imr` at 0. A row without `imr` reads as none in use. Equity (`total + upnl`), which percent risk
+limits read, does not change with margin in use.
+
+A resting entry holds margin at once, but the `account` topic sends nothing for a cross one. So
+every non-reduce-only row on the `order` topic asks for one balance read 300 ms later, shared by a
+burst.
+
 ## Planned maintenance reconnect
 
 Bitget announces deployments on a live socket with "Service upgrade in progress.

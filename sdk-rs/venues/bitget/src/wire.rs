@@ -778,6 +778,8 @@ pub struct UtaBalance<'a> {
     pub usdt_equity: Number,
     #[serde(default, rename = "effEquity")]
     pub eff_equity: Number,
+    #[serde(default, rename = "imr")]
+    pub imr: Number,
     #[serde(default, rename = "unrealisedPnl")]
     pub unrealised_pnl: Number,
     #[serde(default, rename = "usdtUnrealisedPnl")]
