@@ -2327,6 +2327,9 @@ impl BitunixFutures {
                         row_skipped(cx, Level::Warn, "Bitunix order event missing identity");
                         return;
                     }
+                    if !tpsl {
+                        self.note_exchange_cancel(cx, &o);
+                    }
                     if tpsl && o.kind.eq_ignore_ascii_case("TPSL") && o.event != "CLOSE" {
                         self.prove_sized(cx, raw);
                     }

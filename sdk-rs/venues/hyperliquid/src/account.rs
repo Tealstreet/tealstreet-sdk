@@ -3683,8 +3683,9 @@ impl Hyperliquid {
         });
     }
     fn order_event(&mut self, cx: &mut Cx<'_, Pending>, update: OrderUpdate<'_>) {
+        let id = update.order.oid.to_string();
+        self.note_exchange_cancel(cx, &update, &id);
         let row = update.order;
-        let id = row.oid.to_string();
         let Some(symbol) = self.symbol(&row.coin).map(str::to_owned) else {
             return;
         };
