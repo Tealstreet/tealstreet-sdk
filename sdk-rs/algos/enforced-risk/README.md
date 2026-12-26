@@ -40,6 +40,18 @@ regressions cover admissions and the stranding refusals that must remain.
 The maintenance pass keeps a standing stop up to 5 bps closer to the market
 than the target. Clamped targets and pre-entry tightening use tick equality.
 
+## Known gap: an order counted twice (TEAL-1150)
+
+`tests/order_counted_twice.rs` pins two over-counts, each putting the stop too near. `read_store_book` reserves
+resting rows on a new ledger every pass, so a part-filled entry's filled lots count beside the position until it is
+done. `reservations.rs` counts high where the TypeScript ledger settles, and `parity/reservationFamilies.ts` drops the
+fields it lacks (no Rust host runs these operations yet). Three things are not ported, and no parity draw reaches them:
+
+- **The late claim by order id** (`learnVenueIds`): a fill heard before the answer names its order is never matched to it.
+- **`openFillJournal`**, with the rule that an order resting unfilled leaves the early journal (`restsUnfilled`,
+  `firstFillAt`): Rust starts every journal at the first fill, so a position frame that beats the fill counts twice.
+- **`landedFills`**: a venue read while an answer is pending drops the fills that answer would have claimed.
+
 ## Parity: the TypeScript is the oracle
 
 Until the TypeScript is deleted, every output must match it exactly: floats bit
@@ -93,7 +105,8 @@ and run without `ENFORCED_RISK_NX_ROOT` they fail rather than pass. There is one
 maintainer family runs as four shards (`ENFORCED_RISK_PARITY_SHARD=k/n` in the oracle) so each stays under the
 120 s per-test cap. `web.restingEntryStop` is the same maintainer drawn around resting entries. `web.coinbase` is the maintainer on Coinbase alone, whose venue refuses half the cancels; each of its shards must still move, shrink, clear and take back a stop. `web_families_match` holds the oracle's family list to `FAMILIES` in both directions. The
 oracle's stderr and the full divergent cases go to files under `target/tmp/enforced-risk-web-parity/`, never to
-the log, because CI runs in a public mirror's job and the oracle is private NX code. The shared core resolves
+the log, because CI runs in a public mirror's job and the oracle is private NX code. The log
+lists every divergent case with where and how it first differs, never the values, so two runs can be compared. The shared core resolves
 from the checkout that holds this crate, so that checkout needs its own `yarn install` as well as the NX one:
 
 ```
@@ -153,7 +166,8 @@ Untested on a live account.
 
 **Where a stop is moved by placing a new one (Hyperliquid, Bitrue), an accepted answer never proves the new one rests**
 (TEAL-1087): Hyperliquid answers the same for a stop that fires at once and is never listed. The old stop is cancelled only once
-the order list shows the new one, by its id, its client id, or its price and size. Not shown 10 s after the send on a current
+the order list shows the new one, by its id, its client id, or its price and size (id match and wait shared with Hyperliquid's own
+stop amend in `safe_cex_engine::stop_move`). Not shown 10 s after the send on a current
 list, the old stop stays, one warning is shown, and nothing more is sent for that price and size; a changed target may send again,
 at most `MAX_UNSEEN_REPLACEMENTS` per old stop. A late one still settles it. A new stop farther than both the old one and the auto
 price, or covering less than the smaller of the old stop and the position, never takes its place. Shown late and farther it is

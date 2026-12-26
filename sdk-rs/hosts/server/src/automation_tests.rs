@@ -463,18 +463,20 @@ fn a_usd_close_on_mexc_rounds_down_to_whole_contracts() {
     book.markets[0].precision.amount = 0.01;
     book.positions = vec![position("BTCUSDT", PositionSide::Long, 1., 50_000.)];
     let close = |usd: f64| {
-        action(json!({"kind":"close","target":{"kind":"symbol","symbol":"BTCUSDT"},
-            "size":{"kind":"usd","usd":usd}}))
+        action(
+            json!({"kind":"close","target":{"kind":"symbol","symbol":"BTCUSDT"},
+            "size":{"kind":"usd","usd":usd}}),
+        )
     };
-    for action in [sell("BTCUSDT", 6_800., true), close(6_800.)] {
+    for action in [sell("BTCUSDT", 6_750., true), close(6_750.)] {
         let planned = plan(&action, &roomy(), &book.view("mexc")).unwrap();
         assert_eq!(orders(&planned)[0]["amount"], 13.);
         let refused = plan(&sell("BTCUSDT", 400., true), &roomy(), &book.view("mexc"));
         assert_eq!(refused.unwrap_err().reason, Reason::InvalidSize);
     }
     // An opening keeps its size for the venue to round, as in the CLI.
-    let opened = plan(&buy_usd("BTCUSDT", 6_800.), &roomy(), &book.view("mexc")).unwrap();
-    assert_eq!(orders(&opened)[0]["amount"], 13.6);
+    let opened = plan(&buy_usd("BTCUSDT", 6_750.), &roomy(), &book.view("mexc")).unwrap();
+    assert_eq!(orders(&opened)[0]["amount"], 13.5);
 }
 
 #[test]
