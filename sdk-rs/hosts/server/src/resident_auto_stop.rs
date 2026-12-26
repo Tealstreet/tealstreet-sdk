@@ -505,7 +505,11 @@ impl BalanceReads {
         if reads.account == BalanceRead::Unread || !by_balance {
             return reads;
         }
-        let extras = extras_of(store);
+        // read on every change while a currency is bad, so without the option symbols a venue may list
+        let extras = StoreExtras {
+            currency_balances: store.currency_balances.clone(),
+            ..StoreExtras::default()
+        };
         let held = store.positions.iter().filter(|p| p.contracts != 0.0);
         let opening = store.orders.iter().filter(|o| !o.reduce_only);
         let symbols: BTreeSet<&str> = held

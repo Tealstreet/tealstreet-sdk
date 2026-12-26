@@ -2165,6 +2165,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   NX prices those from the account's total, which is other currencies' money. A venue that lists none, and a
   dollar currency with no row, still read the total, as in NX. Only markets Auto SL manages, under a percentage
   max loss, are waited for or reported.
+  **A row of 0 is a reading,** a max loss of 0: no stop fits, and a pending side is judged past it and left to the
+  trader, as in NX. An adapter must therefore never publish 0 for a currency it has not read. Phemex does, until each
+  currency's first read, and is safe only while positions arrive with their own currency's balance (TEAL-1133).
 - **A closed trade's max loss (TEAL-1071).** The resident follows each open trade's frozen max loss from the delivery that
   brings it, then on every positions read and every change of rows, of what is loaded or of the private connection, writer
   or not, and while a write of its own is out. Only proof that the trade closed ends it, never time (`closed_trade.rs`;
