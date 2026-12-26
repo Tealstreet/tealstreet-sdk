@@ -173,13 +173,31 @@ export class DeriveAccount {
       });
       if (result.subaccount_ids.length === 0)
         throw new Error('Derive wallet has no subaccount; deposit on Derive first');
-      if (result.subaccount_ids.length > 1)
-        throw new Error('Derive wallet has several subaccounts; choose one in the account settings');
-      id = result.subaccount_ids[0];
+      const ids =
+        result.subaccount_ids.length > 1
+          ? await this.tradableSubaccounts(result.subaccount_ids)
+          : result.subaccount_ids;
+      if (ids.length > 1)
+        throw new Error(
+          `Derive wallet has several subaccounts (${ids.join(', ')}); enter one in the account's Subaccount field`,
+        );
+      id = ids[0];
     }
     this.subaccountId = id;
     void this.snapshot();
     this.schedule();
+  };
+
+  /** Without the fallback subaccount (risk universe 0) every wallet has, which cannot trade. */
+  private tradableSubaccounts = async (ids: number[]): Promise<number[]> => {
+    const rows = await deriveCall<{ subaccount_id: number; risk_universe_id: number; failed_to_fetch?: boolean }[]>(
+      this.cx.xhr,
+      'private/get_all_portfolios',
+      { wallet: this.cx.wallet },
+    ).catch(() => []);
+    return ids.filter(
+      (id) => !rows.some((row) => row.subaccount_id === id && row.risk_universe_id === 0 && !row.failed_to_fetch),
+    );
   };
 
   private schedule() {
