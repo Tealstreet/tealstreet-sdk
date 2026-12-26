@@ -57,6 +57,7 @@ impl Venue for RetirementProbe {
             entry_link: None,
             fills: None,
             batch: None,
+            result: None,
         };
         if self.0.trading.active.is_none() {
             self.0.trading.active = Some(job);
