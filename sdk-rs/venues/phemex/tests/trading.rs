@@ -1674,7 +1674,7 @@ fn live_row(id: &str) -> Value {
 }
 
 #[test]
-fn standalone_stop_loss_amend_preserves_last_price_trigger() {
+fn standalone_stop_loss_resize_preserves_last_price_trigger() {
     let mut e = engine();
     let mut o = order("old");
     o.kind = OrderType::StopLoss;
@@ -1690,7 +1690,7 @@ fn standalone_stop_loss_amend_preserves_last_price_trigger() {
             command: 1,
             id: "old".into(),
             price: Some(67900.),
-            amount: None,
+            amount: Some(0.2),
         },
     );
     let r = &writes(&a)[0];
@@ -1705,7 +1705,7 @@ fn standalone_stop_loss_amend_preserves_last_price_trigger() {
 }
 
 #[test]
-fn standalone_take_profit_amend_preserves_mark_price_trigger() {
+fn standalone_take_profit_resize_preserves_mark_price_trigger() {
     let mut e = engine();
     let mut o = order("old");
     o.kind = OrderType::TakeProfit;
@@ -1721,7 +1721,7 @@ fn standalone_take_profit_amend_preserves_mark_price_trigger() {
             command: 1,
             id: "old".into(),
             price: Some(71100.),
-            amount: None,
+            amount: Some(0.2),
         },
     );
     let r = &writes(&a)[0];
@@ -3970,14 +3970,20 @@ fn canceled_row(id: &str) -> Value {
     json!({"orderID":id,"symbol":"BTCUSDT","side":"Buy","posSide":"Merged","ordType":"Limit","ordStatus":"Canceled","orderQty":"0.1","cumQty":"0","leavesQty":"0","priceRp":"69000"})
 }
 
+/// Moves "old" by cancel and re-place: a stop's trigger alone moves in place, so its
+/// edit resizes it as well.
 fn amend_old(e: &mut Engine<PhemexPerpetuals>) -> HttpRequest {
+    let stop = matches!(
+        e.store().order("old").unwrap().kind,
+        OrderType::StopLoss | OrderType::TakeProfit
+    );
     let a = command(
         e,
         Command::AmendOrder {
             command: 1,
             id: "old".into(),
             price: Some(67900.),
-            amount: None,
+            amount: stop.then_some(0.2),
         },
     );
     writes(&a)[0].clone()
@@ -4036,7 +4042,7 @@ fn a_socket_frame_that_beats_the_ack_does_not_make_it_unknown() {
 }
 
 #[test]
-fn a_moved_partial_stop_keeps_its_quantity_after_a_deactivated_ack() {
+fn a_resized_partial_stop_keeps_its_quantity_after_a_deactivated_ack() {
     let (mut e, socket) = authenticated("OneWay");
     // A stop row: leavesQtyRq 0 with orderQtyRq 1, as the socket sends it.
     ws_orders(
@@ -4056,7 +4062,7 @@ fn a_moved_partial_stop_keeps_its_quantity_after_a_deactivated_ack() {
     let replacement = &writes(&a)[0];
     assert_eq!(
         p(replacement, "orderQtyRq"),
-        Some("0.5".into()),
+        Some("0.2".into()),
         "a partial stop must not become a full close"
     );
     assert_eq!(p(replacement, "stopPxRp"), Some("67900".into()));
@@ -4555,7 +4561,7 @@ fn a_stale_crossed_filled_or_flat_stop_at_the_final_claim_cancels_nothing() {
                 command: 1,
                 id: "old".into(),
                 price: Some(67900.),
-                amount: None,
+                amount: Some(0.2),
             }),
         );
         // Between planning and the cancel's final claim.
@@ -4995,7 +5001,7 @@ fn protective_post_cancel_cross_symbol_fill_does_not_drop_the_replacement() {
         let a = protective_exit_frame(&mut e, socket, vec![protective_canceled_stop()]);
         assert_eq!(writes(&a).len(), 1, "before_cancel={before_cancel}: {a:?}");
         assert_eq!(p(&writes(&a)[0], "stopPxRp").as_deref(), Some("67900"));
-        assert_eq!(p(&writes(&a)[0], "orderQtyRq").as_deref(), Some("0.1"));
+        assert_eq!(p(&writes(&a)[0], "orderQtyRq").as_deref(), Some("0.2"));
     }
 }
 
@@ -5051,7 +5057,7 @@ fn protective_post_cancel_frame_fed_fill_refusal_is_explicit_even_on_another_sym
                 command: 1,
                 id: "old".into(),
                 price: Some(67900.),
-                amount: None,
+                amount: Some(0.2),
             }),
         );
         let cancel = writes(&a).remove(0);
@@ -5111,7 +5117,7 @@ fn an_unreconciled_same_symbol_fill_at_final_claim_vetoes_the_cancel() {
             command: 1,
             id: "old".into(),
             price: Some(67900.),
-            amount: None,
+            amount: Some(0.2),
         }),
     );
     // Planning succeeded; the sparse execution arrives before signing releases the cancel.
@@ -5310,7 +5316,7 @@ fn fresh_local_mark_allows_a_protective_edit_despite_old_shared_source_provenanc
             command: 10,
             id: "old".into(),
             price: Some(67900.),
-            amount: None,
+            amount: Some(0.2),
         }),
     );
     let actions: Vec<_> = e.drain_actions().collect();
