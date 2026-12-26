@@ -8,7 +8,9 @@
 //! Contract: `docs/plans/callers/teal-656-automation-dispatch.md`.
 use crate::symbols::UnnamedMarket;
 use base64::Engine as _;
-use safe_cex_engine::model::{Balance, Market, Position, PositionSide, Ticker};
+use safe_cex_engine::model::{
+    Balance, InstrumentClassification, Market, Position, PositionSide, Ticker,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -42,7 +44,10 @@ pub enum Reason {
     NoSession,
     AccountNotFound,
     NotLoaded,
+    /// Nothing fits; the refusal names the closest markets, when there are any.
     NoMarket,
+    /// The symbol names a stock exchange and the account has no market marked as that stock.
+    NoStockMarket,
     /// Several of the account's markets fit equally well; the refusal names them.
     AmbiguousSymbol,
     /// The coin is listed only in another contract multiple (`PEPE` / `1000PEPE`).
@@ -76,6 +81,7 @@ impl Reason {
             Self::AccountNotFound => "accountNotFound",
             Self::NotLoaded => "notLoaded",
             Self::NoMarket => "noMarket",
+            Self::NoStockMarket => "noStockMarket",
             Self::AmbiguousSymbol => "ambiguousSymbol",
             Self::ContractMultiplier => "contractMultiplier",
             Self::SymbolNotAllowed => "symbolNotAllowed",
@@ -98,6 +104,7 @@ impl Reason {
             Self::NoSession => "This account isn't running in the cloud",
             Self::AccountNotFound => "This account isn't running in the cloud under that name",
             Self::NoMarket => "This account has no market that fits that symbol",
+            Self::NoStockMarket => "This account has no market marked as that stock",
             Self::AmbiguousSymbol => "Several markets of this account fit that symbol equally well",
             Self::ContractMultiplier => {
                 "This account lists that coin only with another contract multiplier"
@@ -536,6 +543,8 @@ pub async fn admit_governed(
 pub struct View<'a> {
     pub venue: &'a str,
     pub markets: &'a [Market],
+    /// What the venue marks its markets as, by market index (`Store::instrument_classifications`).
+    pub labels: &'a [InstrumentClassification],
     pub tickers: &'a [Ticker],
     pub positions: &'a [Position],
     pub balance: Option<&'a Balance>,
@@ -590,7 +599,7 @@ pub struct Refusal {
     pub reason: Reason,
     pub symbol_input: Option<String>,
     pub market: Option<Resolved>,
-    /// With `AmbiguousSymbol` and `ContractMultiplier`: the markets it names, capped.
+    /// With `NoMarket`, `AmbiguousSymbol` and `ContractMultiplier`: the markets it names, capped.
     pub choices: Vec<String>,
 }
 
@@ -624,10 +633,11 @@ pub fn plan(action: &Action, limits: &Limits, view: &View<'_>) -> Result<Plan, R
         Some(input) => {
             // Nobody is there to correct a guess, so several that fit are refused by name.
             let (market, step) =
-                crate::symbols::named_account_market(input, view.venue, view.markets).map_err(
-                    |unnamed| {
+                crate::symbols::named_account_market(input, view.venue, view.markets, view.labels)
+                    .map_err(|unnamed| {
                         let (reason, markets) = match unnamed {
-                            UnnamedMarket::NoMarket => (Reason::NoMarket, Vec::new()),
+                            UnnamedMarket::NoMarket(near) => (Reason::NoMarket, near),
+                            UnnamedMarket::NoStockMarket => (Reason::NoStockMarket, Vec::new()),
                             UnnamedMarket::Ambiguous(fit) => (Reason::AmbiguousSymbol, fit),
                             UnnamedMarket::Multiplier(fit) => (Reason::ContractMultiplier, fit),
                         };
@@ -636,8 +646,7 @@ pub fn plan(action: &Action, limits: &Limits, view: &View<'_>) -> Result<Plan, R
                             choices: named.map(|market| market.symbol.clone()).collect(),
                             ..refuse(reason, None)
                         }
-                    },
-                )?;
+                    })?;
             let resolved = Resolved {
                 symbol: market.symbol.clone(),
                 step,
@@ -1435,6 +1444,7 @@ async fn run_in_turn(
         let view = View {
             venue: &venue,
             markets: store.markets(),
+            labels: store.instrument_classifications().unwrap_or_default(),
             tickers: store.tickers(),
             positions: store.positions(),
             balance: loaded.balance.then(|| store.balance()),

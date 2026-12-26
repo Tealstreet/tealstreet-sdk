@@ -1117,7 +1117,7 @@ pub struct TriggerActionT0 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub risk_policy_revision: Option<u64>,
-    /// With `ambiguousSymbol` or `contractMultiplier`: the account's markets the refusal names,
+    /// With `noMarket`, `ambiguousSymbol` or `contractMultiplier`: the account's markets the refusal names,
     /// spelled as `market.symbol` is and at most `MAX_SYMBOL_CHOICES`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]

@@ -1,15 +1,18 @@
 //! The market a written symbol means on one account, for an order nobody is watching (TEAL-656,
 //! TEAL-566). Success first: another exchange's chart, quote or spelling still finds the account's
 //! market. Unlike `resolve_market` it never picks among equals, and it never crosses a contract
-//! multiplier (`PEPE` / `1000PEPE`), an expiry, or an explicit perp to spot.
+//! multiplier (`PEPE` / `1000PEPE`), an expiry, an explicit perp to spot, a stock to the coin with its
+//! ticker (`NYSE:W`), a USD chart to an inverse contract, or one builder DEX to another.
 use crate::VENUES;
 use crate::resolver::*;
 
 /// Why a written symbol placed nothing. The indices are the markets to name to the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NamedRefusal {
-    /// Nothing on the account fits.
-    NoMarket,
+    /// Nothing on the account fits. These come closest, and need their own symbol in the alert.
+    NoMarket(Vec<usize>),
+    /// The text names a stock exchange, and no market here is marked as that stock.
+    NoStockMarket,
     /// These fit equally well.
     Ambiguous(Vec<usize>),
     /// The same coin is listed only in another contract multiple, so size and price would differ.
@@ -63,6 +66,92 @@ pub const HYPERLIQUID_BUILDERS: [&str; 10] = [
     "xyz", "flx", "vntl", "hyna", "km", "abcd", "cash", "para", "mkts", "io",
 ];
 
+/// What an exchange that lists no crypto says about its tickers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Listing {
+    /// Stocks and ETFs of one country, in Bybit's region code. The same ticker abroad is usually
+    /// another company (`LSE:BA.` is not Boeing), so `""` is a country no venue here marks.
+    Stocks(&'static str),
+    /// Forex, commodities and indices.
+    Macro,
+}
+
+/// TradingView's prefixes for exchanges that list no crypto. A prefix missing here counts as unknown,
+/// and then a bare ticker is refused.
+fn listing_of(prefix: &str) -> Option<Listing> {
+    Some(match prefix {
+        "NASDAQ" | "NYSE" | "AMEX" | "ARCA" | "NYSEARCA" | "NYSEAMERICAN" | "BATS" | "CBOE"
+        | "IEX" | "OTC" | "OTCMKTS" => Listing::Stocks("US"),
+        "HKEX" => Listing::Stocks("HK"),
+        "KRX" | "KOSDAQ" => Listing::Stocks("KR"),
+        "SSE" | "SZSE" => Listing::Stocks("CN"),
+        "LSE" | "LSIN" | "XETR" | "FWB" | "SWB" | "GETTEX" | "TRADEGATE" | "EURONEXT" | "SIX"
+        | "BME" | "MIL" | "VIE" | "GPW" | "OMXSTO" | "OMXCOP" | "OMXHEX" | "OSL" | "TSX"
+        | "TSXV" | "NEO" | "CSE" | "ASX" | "NZX" | "TSE" | "TWSE" | "TPEX" | "NSE" | "BSE"
+        | "SGX" | "MYX" | "IDX" | "SET" | "HOSE" | "BMFBOVESPA" | "BMV" | "BCBA" | "JSE"
+        | "MOEX" | "BIST" | "TADAWUL" | "TASE" => Listing::Stocks(""),
+        "CME" | "CME_MINI" | "CBOT" | "CBOT_MINI" | "COMEX" | "COMEX_MINI" | "NYMEX"
+        | "NYMEX_MINI" | "CFE" | "ICEUS" | "ICEEUR" | "EUREX" | "LME" | "MCX" | "TVC" | "SP"
+        | "CBOEINDEX" | "DJ" | "DJCFD" | "FTSE" | "FX" | "FX_IDC" | "FXCM" | "OANDA"
+        | "FOREXCOM" | "SAXO" => Listing::Macro,
+        _ => return None,
+    })
+}
+
+/// Crypto exchanges TradingView charts that are no venue here. Their prefix is a hint like a venue's.
+const OTHER_CRYPTO_FEEDS: [&str; 13] = [
+    "BITSTAMP", "BITFINEX", "BITFLYER", "BITHUMB", "BITMEX", "CRYPTO", "DERIBIT", "GATE", "GATEIO",
+    "GEMINI", "HTX", "POLONIEX", "UPBIT",
+];
+
+/// Feeds whose `XXXUSD.P` is a coin-margined (inverse) perp.
+const COIN_MARGINED_FEEDS: [&str; 9] = [
+    "BINANCE", "BYBIT", "OKX", "BITGET", "MEXC", "PHEMEX", "DERIBIT", "GATE", "HTX",
+];
+
+/// Commodities and currencies builder DEXes list under what is also, or could be, a stock's ticker:
+/// `NYSE:CL` is Colgate, `XYZ|CL-PERP` crude oil. Hyperliquid marks neither.
+const BUILDER_COMMODITIES: [&str; 14] = [
+    "GOLD",
+    "SILVER",
+    "CL",
+    "OIL",
+    "USOIL",
+    "BRENTOIL",
+    "GAS",
+    "NATGAS",
+    "COPPER",
+    "PLATINUM",
+    "PALLADIUM",
+    "ALUMINIUM",
+    "EUR",
+    "JPY",
+];
+
+/// Whether the venue marks `market` as what `listing` lists. Hyperliquid marks no kind, but its
+/// builder DEXes are where it lists stocks and commodities; a coin the core also lists stays a coin.
+fn listed_as(listing: Listing, market: &MarketFacts<'_>, markets: &[MarketFacts<'_>]) -> bool {
+    match (market.kind, listing) {
+        (Some(AssetKind::Stock { region }), Listing::Stocks(country)) => {
+            region.filter(|region| !region.is_empty()).unwrap_or("US") == country
+        }
+        (Some(AssetKind::Macro), Listing::Macro) => true,
+        (Some(_), _) => false,
+        (None, listing) => {
+            dex_of(market.symbol).is_some()
+                && !markets
+                    .iter()
+                    .any(|core| dex_of(core.symbol).is_none() && eq(core.base, market.base))
+                && match listing {
+                    Listing::Stocks(country) => {
+                        country == "US" && !BUILDER_COMMODITIES.iter().any(|c| eq(c, market.base))
+                    }
+                    Listing::Macro => true,
+                }
+        }
+    }
+}
+
 /// Hyperliquid's builder DEX scope: `XYZ` in `XYZ|NFLX-PERP`.
 fn dex_of(symbol: &str) -> Option<&str> {
     symbol.split_once('|').map(|(dex, _)| dex)
@@ -112,6 +201,8 @@ fn multiple(base: &str) -> (u64, &str) {
 /// How far a reading may move from what was written.
 #[derive(Clone, Copy)]
 struct Reach {
+    /// Inverse contracts, and only those the text names; else none of them.
+    inverse: bool,
     /// Hyperliquid builder markets the text does not name with their DEX.
     builders: bool,
     /// Another spelling of the same contract multiple (`1000SHIB` / `SHIB1000`, `KPEPE`).
@@ -123,10 +214,12 @@ struct Reach {
 /// The one market `input` means on `venue`. In order: the account's own symbol or id, this venue's
 /// TradingView ticker, then another spelling of its base and quote. The nearest reading wins:
 /// the written quote before another USD one, a core market before a builder DEX's.
-/// An `EXCHANGE:` prefix is only a hint (people chart one exchange and trade another), except
-/// that a builder DEX of `HYPERLIQUID_BUILDERS` on Hyperliquid is part of the market's name.
-/// `.P`, `-PERP` or a ccxt settle coin is always a perp. A dated contract needs its own symbol or
-/// id, and a market of any other builder DEX its own symbol.
+/// A crypto exchange's prefix is only a hint (people chart one and trade another). An unknown one is
+/// too, but only with a quote (`XYZ:BTCUSDT`): a bare ticker may be a stock. An exchange that lists
+/// no crypto (`listing_of`) means only markets marked as its kind. A builder DEX (`HIP3XYZ:`, `XYZ|`,
+/// and on Hyperliquid the `HYPERLIQUID_BUILDERS` by name) is part of the market's name.
+/// `.P`, `-PERP` or a ccxt settle coin is always a perp. An inverse contract, a dated one and
+/// a market of a DEX not in `HYPERLIQUID_BUILDERS` count only where the text names them.
 pub fn named_market(
     input: &str,
     venue: &str,
@@ -134,7 +227,7 @@ pub fn named_market(
 ) -> Result<Resolution, NamedRefusal> {
     let text = trim_input(input);
     if text.is_empty() || !VENUES.contains(&venue) {
-        return Err(NamedRefusal::NoMarket);
+        return Err(NamedRefusal::NoMarket(Vec::new()));
     }
     let all = || 0..markets.len();
     let known_dex = |dex: &str| HYPERLIQUID_BUILDERS.iter().any(|known| eq(known, dex));
@@ -159,35 +252,55 @@ pub fn named_market(
         (!head.is_empty() && !tail.is_empty() && head.bytes().all(named))
             .then(|| (head.to_ascii_uppercase(), head.len() + 1))
     };
-    // On Hyperliquid a known builder DEX names the market (`flx:TSLA`, `HIP3FLX:TSLAUSDC.P`).
-    let builder = |head: &str| {
-        let dex = head.strip_prefix("HIP3").unwrap_or(head);
-        (venue == "hyperliquid" && known_dex(dex)).then(|| dex.to_owned())
+    // `HIP3FLX:TSLAUSDC.P` and `FLX|TSLA-PERP` name a builder DEX, known or not; `flx:TSLA` only a known
+    // one on Hyperliquid.
+    let builder = |head: &str, at: usize, text: &str| match head.strip_prefix("HIP3") {
+        Some(dex) if !dex.is_empty() => Some(dex.to_owned()),
+        _ => (text[..at].ends_with('|') || (venue == "hyperliquid" && known_dex(head)))
+            .then(|| head.to_owned()),
     };
-    let (mut rest, mut feeds, mut dex) = (body, None, None);
-    if let Some((head, at)) = scope(rest) {
-        dex = builder(&head);
+    let (mut rest, mut head, mut feeds, mut dex) = (body, None, Vec::new(), None);
+    if let Some((written, at)) = scope(rest) {
+        dex = builder(&written, at, rest);
         rest = &rest[at..];
         // `HYPERLIQUID:xyz:TSLA`: an exchange, then its DEX.
         if dex.is_none() {
-            let own = known_venues_for(&head).contains(&venue);
-            feeds = Some(if own {
-                vec![venue]
-            } else {
-                known_venues_for(&head)
-            });
+            feeds = known_venues_for(&written);
+            if feeds.contains(&venue) {
+                feeds = vec![venue];
+            }
             if let Some((inner, at)) = scope(rest) {
-                dex = builder(&inner);
+                dex = builder(&inner, at, rest);
                 if dex.is_some() {
                     rest = &rest[at..];
                 }
             }
+            // A delayed feed is still its exchange: `NASDAQ_DLY`, `CME_MINI_DL`.
+            let live = ["_DLY", "_DL"]
+                .iter()
+                .find_map(|delayed| written.strip_suffix(delayed));
+            head = Some(live.unwrap_or(&written).to_owned());
         }
     }
-    let feeds = feeds.unwrap_or_default();
     if rest.contains([':', '|']) {
-        return Err(NamedRefusal::NoMarket);
+        return Err(NamedRefusal::NoMarket(Vec::new()));
     }
+    let head = head.as_deref();
+    let listing = head
+        .filter(|_| feeds.is_empty() && dex.is_none())
+        .and_then(listing_of);
+    // What the text would mean without its prefix, to tell the user about.
+    let closest = || {
+        NamedRefusal::NoMarket(match named_market(rest, venue, markets) {
+            Ok(found) => vec![found.index],
+            Err(
+                NamedRefusal::NoMarket(found)
+                | NamedRefusal::Ambiguous(found)
+                | NamedRefusal::Multiplier(found),
+            ) => found,
+            Err(NamedRefusal::NoStockMarket) => Vec::new(),
+        })
+    };
     let ticker = without_tv_suffix(rest);
     let suffix = rest[ticker.len()..].to_ascii_uppercase();
     // `BYBIT:BTCPERP` is that exchange's USDC perp, though its text names no quote.
@@ -196,6 +309,14 @@ pub fn named_market(
         .map(|spelled| base_quote(ticker, spelled))
         .find(|typed| typed.quote.is_some())
         .unwrap_or_else(|| base_quote(ticker, None));
+    // A stock's ticker is never a pair: `AUSD` is not `A` in USD.
+    let typed = match listing {
+        Some(Listing::Stocks(_)) => BaseQuote {
+            base: alias_base(&strip_decorations(ticker)),
+            quote: None,
+        },
+        _ => typed,
+    };
 
     let product = if let Some(settle) = &settle {
         Some(if *settle == typed_pair_base(ticker) {
@@ -217,6 +338,14 @@ pub fn named_market(
         || markets
             .iter()
             .any(|m| eq(&format!("{}{}", m.base, m.quote), ticker));
+    let known_crypto = |head: &str| !feeds.is_empty() || OTHER_CRYPTO_FEEDS.contains(&head);
+    if dex.is_none()
+        && listing.is_none()
+        && !is_pair
+        && head.is_some_and(|head| !known_crypto(head))
+    {
+        return Err(closest());
+    }
     // TradingView marks every perp, so an exchange's plain `BYBIT:BTCUSDT` is its spot pair. An
     // account that trades only perps has just the perp to mean by it.
     let trades_spot = markets.iter().any(|m| fits(Product::Spot, venue, m));
@@ -260,7 +389,12 @@ pub fn named_market(
             && (same_quote(market, reach) || spelled_out())
     };
     // TradingView upper-cases Hyperliquid's `k` (1000), so `KPEPE` may be `1000PEPE`.
-    let thousand = |base: &str| base.strip_prefix('K').map(|coin| format!("1000{coin}"));
+    let from_hyperliquid = venue == "hyperliquid" || feeds.contains(&"hyperliquid");
+    let thousand = |base: &str| {
+        base.strip_prefix('K')
+            .filter(|_| from_hyperliquid)
+            .map(|coin| format!("1000{coin}"))
+    };
     let pair_or_base = |market: &MarketFacts<'_>, reach: Reach| {
         let bases = market_bases(market, venue);
         let has = |written: &String| {
@@ -276,20 +410,40 @@ pub fn named_market(
             || (reach.respelled && bases.contains(&joined))
     };
 
+    // The text names an inverse contract: another exchange's (`BYBIT:BTCUSD.P`, `BITMEX:XBTUSD`,
+    // `BTC-USD-SWAP`), or this account's own by its symbol or TradingView ticker.
+    let upper = ticker.to_ascii_uppercase();
+    let inverse_chart = typed.quote.as_deref() == Some("USD")
+        && (upper.ends_with("-USD-SWAP")
+            || upper.ends_with("USD_PERP")
+            || head.is_some_and(|head| match head {
+                // Its other USD contracts are quantos.
+                "BITMEX" => typed.base == "BTC",
+                _ => suffix == ".P" && COIN_MARGINED_FEEDS.contains(&head),
+            }));
+    let own_chart = head.is_none() || feeds.contains(&venue);
+    let names_inverse = |market: &MarketFacts<'_>| {
+        product == Some(Product::Inverse)
+            || inverse_chart
+            || (own_name(market) && (own_chart || is_dated_market(market)))
+            || (own_chart && !suffix.is_empty() && charted(market))
+    };
+    let in_dex = |market: &MarketFacts<'_>, builders: bool| match (&dex, dex_of(market.symbol)) {
+        (Some(dex), Some(own)) => eq(own, dex),
+        (None, own) => own.is_some() == builders && listed_dex(market),
+        (Some(_), None) => false,
+    };
+
     let listed = |reach: Reach| -> Vec<usize> {
         all()
             .filter(|&i| {
                 let market = &markets[i];
                 let quote = alias_base(market.quote);
-                listed_dex(market)
-                    && product.is_none_or(|product| fits(product, venue, market))
-                    // Another USD quote never turns a coin-margined contract into the one meant.
-                    && !(reach.usd_quotes && fits(Product::Inverse, venue, market))
-                    && match (&dex, dex_of(market.symbol)) {
-                        (Some(dex), Some(own)) => eq(own, dex),
-                        (None, own) => own.is_some() == reach.builders,
-                        (Some(_), None) => false,
-                    }
+                product.is_none_or(|product| fits(product, venue, market))
+                    && fits(Product::Inverse, venue, market) == reach.inverse
+                    && (!reach.inverse || names_inverse(market))
+                    && listing.is_none_or(|listing| listed_as(listing, market, markets))
+                    && in_dex(market, reach.builders)
                     && (product != Some(Product::Linear)
                         || settle.as_ref().is_none_or(|settle| {
                             *settle == quote || (reach.usd_quotes && usd(settle) && usd(&quote))
@@ -316,7 +470,7 @@ pub fn named_market(
             return Some(found);
         }
         // Every reading below drops an expiry.
-        if is_dated(&ticker.to_ascii_uppercase()) {
+        if is_dated(&upper) {
             return None;
         }
         // TradingView charts only some builder DEXes, which makes none of them likelier.
@@ -340,20 +494,57 @@ pub fn named_market(
             ..found
         }))
     };
-    let reaches = [false, true].into_iter().flat_map(|builders| {
+    let linear = [false, true].into_iter().flat_map(|builders| {
         [false, true].into_iter().flat_map(move |respelled| {
             [false, true].into_iter().map(move |usd_quotes| Reach {
+                inverse: false,
                 builders,
                 respelled,
                 usd_quotes,
             })
         })
     });
+    // Another USD quote never turns a coin-margined contract into the one meant.
+    let inverse = linear
+        .clone()
+        .filter(|reach| !reach.usd_quotes)
+        .map(|reach| Reach {
+            inverse: true,
+            ..reach
+        });
+    let reaches = inverse.chain(linear);
     if let Some(found) = reaches.clone().find_map(read) {
         return found;
     }
-    if is_dated(&ticker.to_ascii_uppercase()) {
-        return Err(NamedRefusal::NoMarket);
+    match listing {
+        Some(Listing::Stocks(_)) => return Err(NamedRefusal::NoStockMarket),
+        Some(Listing::Macro) => return Err(closest()),
+        None if dex.is_some() => return Err(closest()),
+        None => {}
+    }
+    if is_dated(&upper) {
+        return Err(NamedRefusal::NoMarket(Vec::new()));
+    }
+    // Only an inverse contract is left, which the text did not name.
+    if !matches!(product, Some(Product::Spot | Product::Inverse)) {
+        let any_quote = Reach {
+            inverse: true,
+            builders: false,
+            respelled: true,
+            usd_quotes: true,
+        };
+        let found: Vec<usize> = all()
+            .filter(|&i| {
+                let market = &markets[i];
+                fits(Product::Inverse, venue, market)
+                    && !is_dated_market(market)
+                    && in_dex(market, false)
+                    && (canonical(market, any_quote) || pair_or_base(market, any_quote))
+            })
+            .collect();
+        if !found.is_empty() {
+            return Err(NamedRefusal::NoMarket(tradable_first(markets, found)));
+        }
     }
     let coins: Vec<&str> = [typed.quote.as_ref().map(|_| &typed.base), whole.as_ref()]
         .into_iter()
@@ -374,9 +565,11 @@ pub fn named_market(
             found.collect::<Vec<usize>>()
         })
         .find(|found| !found.is_empty());
-    Err(other_multiple.map_or(NamedRefusal::NoMarket, |found| {
-        NamedRefusal::Multiplier(tradable_first(markets, found))
-    }))
+    Err(
+        other_multiple.map_or(NamedRefusal::NoMarket(Vec::new()), |found| {
+            NamedRefusal::Multiplier(tradable_first(markets, found))
+        }),
+    )
 }
 
 /// The base of a ccxt pair (`BTC` in `BTC/USD`), whatever its quote.

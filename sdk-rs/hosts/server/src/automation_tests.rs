@@ -81,8 +81,18 @@ fn position(symbol: &str, side: PositionSide, contracts: f64, price: f64) -> Pos
     }
 }
 
+fn label(market: u32, symbol_type: &str) -> InstrumentClassification {
+    InstrumentClassification {
+        market,
+        symbol_type: Some(symbol_type.into()),
+        market_region: None,
+        underlying_ticker: None,
+    }
+}
+
 struct Book {
     markets: Vec<Market>,
+    labels: Vec<InstrumentClassification>,
     tickers: Vec<Ticker>,
     positions: Vec<Position>,
     balance: Balance,
@@ -98,6 +108,7 @@ impl Book {
                 market("ETHUSDT", 1., false),
                 market("BTCUSD", 1., true),
             ],
+            labels: Vec::new(),
             tickers: vec![
                 ticker("BTCUSDT", 50_000.),
                 ticker("ETHUSDT", 2_500.),
@@ -116,6 +127,7 @@ impl Book {
         View {
             venue,
             markets: &self.markets,
+            labels: &self.labels,
             tickers: &self.tickers,
             positions: &self.positions,
             balance: Some(&self.balance),
@@ -313,9 +325,12 @@ fn the_routers_symbol_rows_name_the_same_markets_here() {
         envelope["venue"] = venue.into();
         envelope["fingerprint"] = fingerprint(&intent(1_000), venue, &action).unwrap().into();
         verify(&signed(&envelope), &key(), NOW).unwrap_or_else(|reason| panic!("{reason:?} {row}"));
-        let markets: Vec<Market> = fixture["markets"][venue]
-            .as_array()
-            .unwrap()
+        let listed = fixture["markets"][venue].as_array().unwrap();
+        let labels: Vec<_> = (0..)
+            .zip(listed)
+            .filter_map(|(index, listed)| Some(label(index, listed["symbolType"].as_str()?)))
+            .collect();
+        let markets: Vec<Market> = listed
             .iter()
             .map(|listed| {
                 let text = |name: &str| listed[name].as_str().unwrap().to_owned();
@@ -323,7 +338,7 @@ fn the_routers_symbol_rows_name_the_same_markets_here() {
                     id: text("id"),
                     base: text("base"),
                     quote: text("quote"),
-                    ..market(&text("symbol"), 1., false)
+                    ..market(&text("symbol"), 1., listed["inverse"] == true)
                 }
             })
             .collect();
@@ -331,9 +346,10 @@ fn the_routers_symbol_rows_name_the_same_markets_here() {
         let names = |found: Vec<&Market>| -> Vec<String> {
             found.iter().map(|market| market.symbol.clone()).collect()
         };
-        match crate::symbols::named_account_market(symbol, venue, &markets) {
+        match crate::symbols::named_account_market(symbol, venue, &markets, &labels) {
             Ok((market, _)) => (Some(market.symbol.clone()), Value::Null, Vec::new()),
-            Err(NoMarket) => (None, "noMarket".into(), Vec::new()),
+            Err(NoMarket(near)) => (None, "noMarket".into(), names(near)),
+            Err(NoStockMarket) => (None, "noStockMarket".into(), Vec::new()),
             Err(Ambiguous(found)) => (None, "ambiguousSymbol".into(), names(found)),
             Err(Multiplier(found)) => (None, "contractMultiplier".into(), names(found)),
         }
@@ -521,6 +537,12 @@ fn the_resident_resolves_the_symbol_and_records_input_and_market() {
 #[test]
 fn every_action_takes_the_market_its_symbol_means_or_names_why_not() {
     let mut book = Book::new();
+    // Bybit lists the coin W and a stock the same way; only its label tells them apart.
+    for (symbol, price) in [("WUSDT", 0.1), ("NVDAUSDT", 200.)] {
+        book.markets.push(market(symbol, 1., false));
+        book.tickers.push(ticker(symbol, price));
+    }
+    book.labels = vec![label(3, ""), label(4, "stock")];
     book.positions = vec![position("BTCUSDT", PositionSide::Long, 0.01, 50_000.)];
     let actions = |symbol: &str| {
         let close = action(json!({"kind":"close","target":{"kind":"symbol","symbol":symbol}}));
@@ -530,7 +552,9 @@ fn every_action_takes_the_market_its_symbol_means_or_names_why_not() {
     };
     for symbol in [
         "BINANCE:BTCUSDT.P",
-        "FX:BTCUSDT",
+        "SOMEFEED:BTCUSDT",
+        "BTC",
+        "COINBASE:BTCUSD",
         "BYBIT:BTCUSDT",
         "BTCUSDC",
     ] {
@@ -540,11 +564,15 @@ fn every_action_takes_the_market_its_symbol_means_or_names_why_not() {
             assert_eq!(planned.market.unwrap().symbol, "BTCUSDT", "{symbol}");
         }
     }
+    let nvda = plan(&buy_usd("NASDAQ:NVDA", 100.), &roomy(), &book.view("bybit")).unwrap();
+    assert_eq!(nvda.market.unwrap().symbol, "NVDAUSDT");
     for (symbol, reason, choices) in [
+        ("NYSE:W", Reason::NoStockMarket, vec![]),
+        ("SOMEFEED:W", Reason::NoMarket, vec!["WUSDT"]),
+        ("HIP3XYZ:NVDAUSDC.P", Reason::NoMarket, vec!["NVDAUSDT"]),
         ("DOGEUSDT", Reason::NoMarket, vec![]),
         ("BTC/USDT:BTC", Reason::NoMarket, vec![]),
         ("BTCUSDT-26MAR27", Reason::NoMarket, vec![]),
-        ("BTC", Reason::AmbiguousSymbol, vec!["BTCUSDT", "BTCUSD"]),
         ("1000ETHUSDT", Reason::ContractMultiplier, vec!["ETHUSDT"]),
     ] {
         for action in actions(symbol) {

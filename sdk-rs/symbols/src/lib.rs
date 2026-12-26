@@ -13,7 +13,7 @@ pub use converter::{
 };
 pub use named::{HYPERLIQUID_BUILDERS, NamedRefusal, named_market};
 pub use resolver::{
-    BaseQuote, MarketFacts, MatchStep, Resolution, ResolveRefusal, TradingViewUnmapped,
+    AssetKind, BaseQuote, MarketFacts, MatchStep, Resolution, ResolveRefusal, TradingViewUnmapped,
     TradingViewVenue, USD_QUOTES, base_quote, resolve_market, tradingview_symbol,
     tradingview_venue,
 };

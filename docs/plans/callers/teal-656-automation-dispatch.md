@@ -113,7 +113,8 @@ otherwise overlap a first still waiting on the exchange.
   the intent unknown, as it does every algo dispatch.
 
 Refusals carry `error.outcome: "notSent"` and a closed `error.reason`: `noSession` (no DELEGATED
-resident for the owner), `accountNotFound` (residents, none with that digest on that `venue`), `noMarket`,
+resident for the owner), `accountNotFound` (residents, none with that digest on that `venue`), `noMarket`
+(with `choices`, the closest markets, when there are any), `noStockMarket`,
 `ambiguousSymbol` and `contractMultiplier` (with `choices`, at most five of the account's markets),
 `symbolNotAllowed`, `overSizeCap`, `sizeUnavailable`, `invalidSize`, `invalidPrice`,
 `noPosition`, `ambiguousClose`, `notLoaded`, `riskPolicyStale` (with `revision`, the DO's),
@@ -169,23 +170,36 @@ orders the venue itself enforces run; a reduce-only order it does not enforce is
 ## The market a symbol means
 
 A symbol is matched whenever its meaning on this account is clear (Sam, TEAL-566). It is refused only
-when nothing fits or several markets fit equally well, because nobody is there to correct a guess: this
+when nothing fits or several markets fit equally well. Another asset with the same letters does not fit. A
+refusal names the markets the user can write instead, because nobody is there to correct a guess: this
 is where it differs from the CLI's `resolve_market`, which picks one by volume.
 
 - The account's own symbol or id always names its market, and is the only way to name a dated one.
-- An `EXCHANGE:` prefix is only a hint. People chart one exchange and trade another, so
+- A crypto exchange's prefix is only a hint. People chart one exchange and trade another, so
   `BINANCE:BTCUSDT.P` on a Bybit account is Bybit's `BTCUSDT` perp.
+- **A stock, forex, index or commodity exchange's prefix** (`safe_cex_symbols`' `listing_of`) means only
+  markets the venue marks as that kind, or a Hyperliquid builder DEX's market of something the core does not
+  list. `NYSE:W` is Wayfair, so it is `noStockMarket` where the account lists only the coin W. A stock's
+  country counts where the venue gives one. Only Bybit's labels reach the box today; on another
+  exchange a stock needs its own symbol.
+- **A prefix nobody knows** is a hint when the symbol names its quote (`XYZ:BTCUSDT`). A bare ticker behind
+  one is `noMarket`, naming the closest markets.
 - `.P`, `-PERP`, `-SWAP` and a ccxt settle coin always name a perp. An exchange's plain pair
   (`BINANCE:BTCUSDT`) is the spot pair, as on the chart, or the perp when the account trades only perps.
 - The written quote wins. Where the account does not list it, another USD quote stands in
-  (`USD_QUOTES`): `BTCUSDT` on Hyperliquid is `BTC-PERP`. It never lands on a coin-margined contract.
+  (`USD_QUOTES`): `BTCUSDT` on Hyperliquid is `BTC-PERP`.
+- **An inverse contract must be named**: by the account's own symbol, id or TradingView ticker, by `.PI`, `PI_`
+  or a coin as ccxt settle, or as another exchange's inverse perp (`BYBIT:BTCUSD.P`, `BITMEX:XBTUSD`,
+  `BTC-USD-SWAP`). Any other USD chart (`COINBASE:BTCUSD`) is the linear market, although OKX quotes its
+  inverse swaps in plain `USD`. When only an inverse one is left it is `noMarket`, naming it.
 - A Hyperliquid builder market is listed as `XYZ|TSLA-PERP`, and `action.symbol` may hold that `|`. A
   prefix that names a DEX in `safe_cex_symbols::HYPERLIQUID_BUILDERS` (`xyz:TSLA`) is part of the name,
-  so another DEX's market is not it. Without one, a builder market counts only when no core market fits.
-  Any other DEX's markets need their exact symbol, since anyone may open a DEX called `nasdaq`.
+  so another DEX's market is not it. `HIP3NEWDEX:` and `NEWDEX|` name a DEX even when that list does not have it
+  yet, on any exchange: that DEX's own market, else `noMarket`. Without one, a builder market counts only when no core market fits.
+  Any other DEX's markets need one of those forms, since anyone may open a DEX called `nasdaq`.
 - **A contract multiple is never crossed.** `PEPEUSDT` where the account lists `1000PEPEUSDT` is
   `contractMultiplier`, naming that market, because size and price would be a thousand times off. The
-  same multiple in another spelling matches (`1000SHIB` / `SHIB1000`, `KPEPE` / `1000PEPE`).
+  same multiple in another spelling matches (`1000SHIB` / `SHIB1000`, and Hyperliquid's `KPEPE` / `1000PEPE`).
 - Several that fit are `ambiguousSymbol`, naming them: `BTC` on an account with USDT and USDC perps.
 
 The user's own mapping in the router is applied before the envelope is signed, so it overrides all of

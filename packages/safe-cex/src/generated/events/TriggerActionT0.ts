@@ -12,7 +12,7 @@ symbolInput: string | null, market: MarketRef | null, outcome: ActionOutcome, si
  */
 riskPolicyRevision?: number, 
 /**
- * With `ambiguousSymbol` or `contractMultiplier`: the account's markets the refusal names,
+ * With `noMarket`, `ambiguousSymbol` or `contractMultiplier`: the account's markets the refusal names,
  * spelled as `market.symbol` is and at most `MAX_SYMBOL_CHOICES`.
  */
 choices?: Array<string>, };
