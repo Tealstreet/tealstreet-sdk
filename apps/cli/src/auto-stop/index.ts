@@ -23,7 +23,13 @@ import {
 import { loadBundledRustEngine, autoStopMaintainerClass } from '../rust-engine';
 import { getStorageEpoch, getStorageOwner, isStorageSessionCurrent, onStorageOwnerChange } from '../storage-context';
 import { wrapWasmMaintainer, type AutoStopSide } from './core';
-import { createGatewaySocket, type GatewayFrame, type GatewaySocket, type GatewayStatus, type RelaySocket } from './gateway';
+import {
+  createGatewaySocket,
+  type GatewayFrame,
+  type GatewaySocket,
+  type GatewayStatus,
+  type RelaySocket,
+} from './gateway';
 import { autoStopDeviceId, createAutoStopLeases, type AutoStopLeases } from './lease';
 import { createAutoStopDriver, type AutoStopDriver, type MaintainedAccount } from './maintainer';
 

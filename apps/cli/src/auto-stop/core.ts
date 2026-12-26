@@ -79,7 +79,12 @@ export type AutoStopAction =
 /** How a send ended; `poll` answers a `wait`. */
 export type AutoStopSendResult =
   | { readonly kind: 'done'; readonly ids: readonly string[] }
-  | { readonly kind: 'failed'; readonly message: string; readonly mayHaveTakenEffect: boolean; readonly venueCode?: string }
+  | {
+      readonly kind: 'failed';
+      readonly message: string;
+      readonly mayHaveTakenEffect: boolean;
+      readonly venueCode?: string;
+    }
   | { readonly kind: 'accountChanged' }
   | { readonly kind: 'poll' };
 

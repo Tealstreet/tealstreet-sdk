@@ -229,8 +229,8 @@ export class AutoStopMaintainer {
    * `{kind:'warn', m, message: RuntimeMessage}` (show until cleared) | `{kind:'clearWarning', m}` |
    * `{kind:'nearLiquidation', m, committedLoss, currency, message}` (an info notice) |
    * `{kind:'recheckAfter', k, delayMs}` (run the account's round `delayMs + 100` later; one timer a `k`,
-   * at the earliest asked for) | `{kind:'retryAfter', k, delayMs}` (the same on its own timer; one
-   * already set stays) | `{kind:'cancelRetry', k}` | `{kind:'checkPastLossAfter', k, delayMs}` (its own
+   * at the earliest asked for) | `{kind:'retryAfter', k, delayMs}` (the same on its own
+   * timer) | `{kind:'cancelRetry', k}` | `{kind:'checkPastLossAfter', k, delayMs}` (its own
    * timer too) | `{kind:'cancelPastLossCheck', k}` | `{kind:'passAgain', k}` (a round right after this one).
    */
   takeEvents(): string;

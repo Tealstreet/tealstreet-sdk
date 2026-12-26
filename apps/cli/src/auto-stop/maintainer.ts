@@ -1178,11 +1178,8 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
           roundAfter(event, event.delayMs + RECHECK_PAD_MS);
           break;
         case 'checkPastLossAfter':
-          roundAfter(event, event.delayMs);
-          break;
-        // one already set stays: a later refusal never puts the retry off
         case 'retryAfter':
-          if (!timers.has(timerKey(event.kind, event.k))) roundAfter(event, event.delayMs);
+          roundAfter(event, event.delayMs);
           break;
         case 'cancelRetry':
           cancelTimer(timerKey('retryAfter', event.k));
