@@ -1134,3 +1134,57 @@ fn a_tighten_amends_only_stops_still_auto_stop_losss_and_still_looser() {
         "{after}"
     );
 }
+
+/// TEAL-1150: a fill the position is not yet seen to hold may be left out of the count.
+#[test]
+fn a_stop_moves_nearer_but_never_farther_while_a_fill_is_unproven() {
+    let planned = auto_price();
+    let round = |at: f64, unproven: &[&str]| {
+        let mut scene = view("okx", vec![own_stop("o1", at, 1.0)], vec![position(1.0)]);
+        scene["unprovenFills"] = json!(unproven);
+        begin(&mut maintainer(), scene, T0)
+    };
+    let (near, far) = (planned + 200.0, planned - 200.0);
+    assert!(round(near, &["BTCUSDT"]).get("send").is_none());
+    assert_eq!(round(near, &["ETHUSDT"])["send"]["kind"], "amend");
+    assert_eq!(round(near, &[])["send"]["kind"], "amend");
+    assert_eq!(round(far, &["BTCUSDT"])["send"]["kind"], "amend");
+}
+
+/// TEAL-1150: the position's frame beat its fill, so the live book must not count the lot twice.
+#[test]
+fn a_filled_entry_the_position_holds_counts_once_in_the_live_book() {
+    let send = json!({
+        "sendId": "cli-send:1", "clientIds": [], "account": "main", "symbol": "BTCUSDT", "side": "buy",
+        "leg": "net", "price": 60_000.0, "nativeSize": 1.0, "marketFilled": true, "bracketStop": null,
+    });
+    let step = |state: Value, op: Value| {
+        ok("reservationOp", json!({ "state": state, "op": op }))["state"].clone()
+    };
+    let state = step(Value::Null, json!({ "op": "reserveSend", "send": send }));
+    let state = step(
+        state,
+        json!({ "op": "openFillJournal", "baseline": {
+            "account": "main", "symbol": "BTCUSDT", "leg": "net", "position": 0.0, "at": T0,
+        } }),
+    );
+    let state = step(
+        state,
+        json!({ "op": "acknowledgeSend", "id": "cli-send:1", "ack": { "venueOrderIds": ["v1"], "readAfter": T0 } }),
+    );
+    let ledger = step(
+        state,
+        json!({ "op": "recordFill", "positionBefore": 1.0, "event": {
+            "account": "main", "symbol": "BTCUSDT", "leg": "net", "side": "buy", "nativeSize": 1.0,
+            "price": 60_000.0, "orderId": "v1", "heardAt": T0 + 1.0,
+        } }),
+    );
+    let mut scene = view("okx", vec![], vec![position(1.0)]);
+    scene["ledger"] = ledger;
+    let first = begin(&mut maintainer(), scene, T0 + 2.0);
+    assert_eq!(
+        first["send"]["price"].as_f64(),
+        Some(auto_price()),
+        "{first}"
+    );
+}

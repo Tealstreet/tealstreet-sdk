@@ -1715,6 +1715,32 @@ fn holds_loosening_after_this_sessions_tighten() {
     assert_eq!(world.amends().len(), 1);
 }
 
+// TEAL-1150: no time ends it, only the proof; a nearer stop and a first one never wait for it.
+#[test]
+fn never_loosens_while_the_count_may_be_low() {
+    let mut world = World::new();
+    world.count_may_be_low = true;
+    world.set_orders(vec![stop("a", 59_000.0)]);
+    world.pass();
+    world.advance(600_000.0);
+    world.pass();
+    assert!(world.amends().is_empty());
+    world.count_may_be_low = false;
+    world.pass();
+    assert_eq!(world.amends(), vec![("a".into(), Some(58_000.0), None)]);
+
+    let mut nearer = World::new();
+    nearer.count_may_be_low = true;
+    nearer.set_orders(vec![stop("a", 57_000.0)]);
+    nearer.pass();
+    assert_eq!(nearer.amends(), vec![("a".into(), Some(58_000.0), None)]);
+
+    let mut bare = World::new();
+    bare.count_may_be_low = true;
+    bare.pass();
+    assert!(!bare.sent.is_empty());
+}
+
 // TS: "sees a tighten behind a nearer stop on the side, and holds loosening for it"
 #[test]
 fn sees_a_tighten_behind_a_nearer_stop() {
@@ -2073,6 +2099,7 @@ fn view_of<'a>(
         amount_limits: AmountLimits::default(),
         live_book: None,
         remaining_native,
+        count_may_be_low: false,
     }
 }
 
@@ -2177,6 +2204,7 @@ fn a_tighten_moves_only_looser_own_stops() {
         amount_limits: AmountLimits::default(),
         live_book: Some(&book),
         remaining_native: &remaining_native,
+        count_may_be_low: false,
     };
     let legs = [Leg {
         price: 60_000.0,
@@ -3134,6 +3162,7 @@ fn a_failed_pre_entry_tighten_records_the_gate_refusal_behind_it() {
             amount_limits: AmountLimits::default(),
             live_book: Some(&book),
             remaining_native: &remaining_native,
+            count_may_be_low: false,
         };
         plan_side(
             &world.pricing,

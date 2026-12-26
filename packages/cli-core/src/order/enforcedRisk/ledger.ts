@@ -37,6 +37,28 @@ const readLoops = new Map<string, { timer: ReturnType<typeof setTimeout> | undef
 /** Brackets sent with opening orders, per account and symbol: part of the side's farthest-bracket record. */
 const sentBrackets = new Map<string, SentBrackets>();
 
+/**
+ * Fills heard on a leg that the position is not yet seen to hold (TEAL-1150). The ledger can match one to an earlier
+ * move that was another order's, so the count may be low until the position moves by them, a read asked for after the
+ * last one lands, or the leg is flat. Time alone proves nothing.
+ */
+interface UnprovenFills {
+  readonly account: string;
+  readonly symbol: string;
+  readonly leg: ReservationLeg;
+  /** The position when the first was heard; null when it was not known. */
+  readonly from: number | null;
+  moved: number;
+  heardAt: number;
+}
+const unproven = new Map<string, UnprovenFills>();
+let countsProven: ((account: string) => void) | undefined;
+
+/** Called when a read proves an account's counts: the stop it held may move now, with no new row to say so. */
+export const onCliCountsProven = (listener: ((account: string) => void) | undefined): void => {
+  countsProven = listener;
+};
+
 const now = () => Date.now();
 const tradeKey = (account: string, symbol: string) => `${account}\u0000${symbol}`;
 
@@ -121,6 +143,32 @@ const provenLegs = (exchange: ExchangeLike, symbol: string, market: Market): Ret
 
 const marketOf = (exchange: ExchangeLike, symbol: string) => exchange.store?.markets?.find((m) => m.symbol === symbol);
 
+/** The account's symbols whose count may be low, judged on the positions the store shows now. */
+export const unprovenCliFills = (account: string, exchange: ExchangeLike): string[] => {
+  const symbols = new Set<string>();
+  for (const [key, held] of unproven) {
+    if (held.account !== account) continue;
+    const market = marketOf(exchange, held.symbol);
+    const position = market ? provenLegs(exchange, held.symbol, market).legs[held.leg] : null;
+    const movedBy = held.from === null || position === null ? null : position - held.from;
+    const noise = 1e-9 * (Math.abs(position ?? 0) + Math.abs(held.moved));
+    // flat proves it too, but not where the fills are still to show
+    const closed = position === 0 && held.from !== null && held.from !== 0;
+    if (closed || (movedBy !== null && Math.abs(movedBy - held.moved) <= noise)) unproven.delete(key);
+    else symbols.add(held.symbol);
+  }
+  return [...symbols];
+};
+
+const noteUnproven = (account: string, symbol: string, leg: ReservationLeg, move: number, from: number | null) => {
+  const key = `${tradeKey(account, symbol)}\u0000${leg}`;
+  const held = unproven.get(key);
+  if (held) {
+    held.moved += move;
+    held.heardAt = now();
+  } else unproven.set(key, { account, symbol, leg, from, moved: move, heardAt: now() });
+};
+
 /**
  * Every fill on a gated trade, held or not. Venues whose fill event is not verified as one execution in known
  * units record none (`fillEventUnits`).
@@ -141,6 +189,9 @@ export const noteCliFill = (account: string, exchange: ExchangeLike, fill: Order
     if (reduce === undefined) leg = fill.side === OrderSide.Buy ? 'long' : 'short';
     else leg = fill.side === OrderSide.Buy ? (reduce ? 'short' : 'long') : reduce ? 'long' : 'short';
   }
+  // a hedge short grows by sells
+  const grows = (leg === 'short') === (fill.side === OrderSide.Sell);
+  noteUnproven(account, fill.symbol, leg, grows ? nativeSize : -nativeSize, legs[leg]);
   stepCliLedger(account, {
     op: 'recordFill',
     event: {
@@ -155,6 +206,7 @@ export const noteCliFill = (account: string, exchange: ExchangeLike, fill: Order
     },
     positionBefore: legs[leg],
   });
+  scheduleCliVenueReads(account);
 };
 
 /** Rule 3: absorb fills the store position now holds. Run before every gate read. */
@@ -225,11 +277,19 @@ const runVenueRead = async (account: string, symbol: string): Promise<void> => {
       positions: legs,
     },
   });
+  let proven = false;
+  for (const [key, held] of unproven)
+    if (held.account === account && held.symbol === symbol && held.heardAt < issuedAt)
+      proven = unproven.delete(key) || proven;
+  if (proven) countsProven?.(account);
 };
+
+const hasReadWork = (account: string): boolean =>
+  cliLedgerOf(account).sends.length > 0 || [...unproven.values()].some((held) => held.account === account);
 
 /** Keep reading while a held send could be released by a read; stop once none is. Timers are unref'd. */
 export const scheduleCliVenueReads = (account: string): void => {
-  if (cliLedgerOf(account).sends.length === 0 || readLoops.has(account)) return;
+  if (!hasReadWork(account) || readLoops.has(account)) return;
   const loop: { timer: ReturnType<typeof setTimeout> | undefined; attempt: number } = { timer: undefined, attempt: 0 };
   readLoops.set(account, loop);
   const arm = (delay: number) => {
@@ -245,6 +305,8 @@ export const scheduleCliVenueReads = (account: string): void => {
         exchange && hasFreshPositionsRead(exchange)
           ? readableSymbols(account, exchange.store?.orders ?? [])
           : new Set<string>();
+      if (exchange && hasFreshPositionsRead(exchange))
+        for (const symbol of unprovenCliFills(account, exchange)) symbols.add(symbol);
       if (symbols.size === 0) {
         // nothing readable now; a later answer schedules again
         readLoops.delete(account);
@@ -257,7 +319,7 @@ export const scheduleCliVenueReads = (account: string): void => {
     if (!readLoops.has(account) || readLoops.get(account) !== loop) return;
     const delay = READ_BACKOFF_MS[Math.min(loop.attempt, READ_BACKOFF_MS.length - 1)];
     loop.attempt += 1;
-    if (cliLedgerOf(account).sends.length > 0) arm(delay);
+    if (hasReadWork(account)) arm(delay);
     else readLoops.delete(account);
   };
   arm(READ_BACKOFF_MS[0]);
@@ -271,4 +333,5 @@ export const resetCliLedgers = (): void => {
   flights.clear();
   exchanges.clear();
   sentBrackets.clear();
+  unproven.clear();
 };

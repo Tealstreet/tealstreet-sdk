@@ -8,7 +8,13 @@
 
 import { cliTradeSpec, runningCliChases, runningCliTwaps } from '@tealstreet/cli-core/src/order/enforcedRisk/book';
 import { asAutoStopSend } from '@tealstreet/cli-core/src/order/enforcedRisk/gate';
-import { cliLedgerOf, hasFreshPositionsRead, sentBracketsOf } from '@tealstreet/cli-core/src/order/enforcedRisk/ledger';
+import {
+  cliLedgerOf,
+  hasFreshPositionsRead,
+  onCliCountsProven,
+  sentBracketsOf,
+  unprovenCliFills,
+} from '@tealstreet/cli-core/src/order/enforcedRisk/ledger';
 import {
   callEnforcedRisk,
   type CliAdmitOutcome,
@@ -426,6 +432,7 @@ export const storeViewOf = (
     ...(plannedStops ? { plannedStops } : {}),
     sentBrackets,
     ledger: cliLedgerOf(account),
+    unprovenFills: unprovenCliFills(account, exchange),
     chases,
     twaps,
   };
@@ -1447,6 +1454,8 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
         noteStore(entry);
       }
       if (moved) {
+        // a move that shows our fills is told apart from a later one only as it comes
+        unprovenCliFills(account.name, account.exchange);
         entry.lastOrders = store.orders;
         entry.lastPositions = store.positions;
         scheduleRound(account.name);
@@ -1703,6 +1712,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     start: () => {
       if (running) return;
       running = true;
+      onCliCountsProven((name) => scheduleRound(name));
       sync();
       syncTimer = unref(setInterval(sync, SYNC_INTERVAL_MS));
       roundTimer = unref(
@@ -1715,6 +1725,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       if (!running) return;
       for (const name of [...tracked.keys()]) untrack(name, true);
       running = false;
+      onCliCountsProven(undefined);
       clearInterval(syncTimer);
       clearInterval(roundTimer);
       for (const key of [...timers.keys()]) cancelTimer(key);

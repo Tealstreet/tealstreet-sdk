@@ -1226,9 +1226,9 @@ were bounded by the independent venue walk before refreshing the digests.
       the hosts, but only to a journal opened with `openFillJournal`: one a host builds by hand gets no resting rule.
     - **Accepted edge, only for an order that fills at once** (same ruling). An unreserved order's frame that beats
       its own fill (against the premise below) and matches our heard fill makes the count LOW by our fill, until
-      our own frame or the other order's fill. A host must not move a resting stop farther meanwhile: web
-      loosens nothing for 15 s after each opening (`enforcedRiskFirstStop.arrivalOrders.test.ts` in
-      tealstreet-next checks it). Past that, with neither having come, the stop can move farther.
+      our own frame or the other order's fill. A host must not move a resting stop farther until the
+      position moves by our fill, the other's fill comes, the exchange's own answer asked for after the fill agrees, or
+      the side closes: web `countMayBeLow`, box resident `count_may_be_low`. Time alone is no proof.
   - Rule 4, `applyVenueRead`: an open-orders read issued no earlier than the send's
     `readAfter` (set by `acknowledgeSend` at the ack or timeout, at least one
     venue round trip later) that proves its order gone, applied once the

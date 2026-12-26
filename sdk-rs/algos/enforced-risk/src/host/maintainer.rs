@@ -119,6 +119,8 @@ pub struct StoreView<'a> {
     pub live_book: Option<&'a Book>,
     /// `order.extra?.remainingNative`, which the crate's `Order` does not carry.
     pub remaining_native: &'a dyn Fn(&Order) -> Option<f64>,
+    /// TS countMayBeLow: the live book may leave out an order the exchange holds on the side being judged.
+    pub count_may_be_low: bool,
 }
 
 impl StoreView<'_> {
@@ -2882,6 +2884,10 @@ pub struct SidePass {
 }
 
 impl SidePass {
+    pub fn side(&self) -> PositionSide {
+        self.side
+    }
+
     /// A round on `account`'s `symbol` `side`, under venue key `k` and memory key `m`.
     pub fn new(account: &str, symbol: &str, side: PositionSide, k: &str, m: &str) -> Self {
         SidePass {
@@ -4274,6 +4280,7 @@ impl SidePass {
         if !ctx
             .state
             .may_be_next_trade(&self.account, &self.symbol, self.side)
+            && !ctx.view.count_may_be_low
         {
             return planned;
         }
@@ -4376,6 +4383,11 @@ impl SidePass {
             }
             self.landed = landed;
         }
+        let at = stop_trigger_of(&stop);
+        // no recheck: what proves the count wakes the resident (TEAL-1150)
+        if ctx.view.count_may_be_low && loosens(self.side, at, price) {
+            return Ok(None);
+        }
         // one that never showed is only looked for: the stop is judged as it rests
         let unseen = ctx.maintainer.unseen_replacements.get(&pending_key);
         if ctx
@@ -4391,7 +4403,6 @@ impl SidePass {
         {
             return self.replace(ctx, stop, price, &plan, None, After::Stop(index + 1));
         }
-        let at = stop_trigger_of(&stop);
         let clamped = matches!(&plan.result, AutoStopOrRefused::Price(at)
             if at.clamped_by_liquidation || at.clamped_by_venue_band);
         if same_price(at, price, &plan.market)

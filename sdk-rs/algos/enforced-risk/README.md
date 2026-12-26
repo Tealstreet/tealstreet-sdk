@@ -42,17 +42,27 @@ regressions cover admissions and the stranding refusals that must remain.
 The maintenance pass keeps a standing stop up to 5 bps closer to the market
 than the target. Clamped targets and pre-entry tightening use tick equality.
 
-## Known gap: an order counted twice (TEAL-1150)
+## An order counts once, whatever arrives first (TEAL-1150)
 
-`tests/order_counted_twice.rs` pins two over-counts, each putting the stop too near. `read_store_book` reserves
-resting rows on a new ledger every pass, so a part-filled entry's filled lots count beside the position until it is
-done. `reservations.rs` counts high where the TypeScript ledger settles, and `parity/reservationFamilies.ts` drops the
-fields it lacks (no Rust host runs these operations yet). Three things are not ported, and no parity draw reaches them:
+A send, its answer, its fills and the position frames that hold them arrive in any order. While it is unclear
+whether the position holds a lot, it counts beside it: twice puts the stop too near, left out puts it past the max loss.
 
-- **The late claim by order id** (`learnVenueIds`): a fill heard before the answer names its order is never matched to it.
-- **`openFillJournal`**, with the rule that an order resting unfilled leaves the early journal (`restsUnfilled`,
-  `firstFillAt`): Rust starts every journal at the first fill, so a position frame that beats the fill counts twice.
-- **`landedFills`**: a venue read while an answer is pending drops the fills that answer would have claimed.
+- **`reservations.rs`** is the ledger, matched to the TypeScript case by case. Its rules are in
+  `packages/script-api-core/CLAUDE.md`, "Arrivals come in any order". `tests/order_arrivals.rs` plays every order.
+- **`landed_fills.rs`** is for a host that reads its book from the store alone, the box resident. Such a book reserves
+  the resting rows anew each pass, and used to count what a row showed filled beside the position until the order was
+  done. `LandedFills` follows rows, fills and positions and credits a lot only when the position moved by it from a
+  known start, or a complete positions read was asked for after it showed. It credits what left the list first, then the
+  entries that lose least. Two things it does not prove, so they keep counting until a read: what a row already showed
+  filled when the host first saw it, and anything after a gap in the private feed. A venue `fill_event_units` does not
+  list is followed by its rows alone. A move or fill still unmatched 15 s after the last change is dropped from the
+  match, never credited; a fill of an order that has left the list stops counting then.
+  **While a lot stopped counting that the position has not moved by since it showed, the count may be low**
+  (`count_may_be_low`): the side's stop may move nearer, never farther, until the position moves by it, the other
+  order's fill comes, a read asked for after it lands, or the side closes. Time never ends that. The resident asks the
+  exchange itself where it has such a read; elsewhere the engine's own next dated read proves it. Not covered: an equal
+  order from elsewhere whose position update comes after our fill, which looks exactly like our own.
+- The CLI gate passes no `LandedFills`: it reads one book and keeps nothing between commands.
 
 ## Parity: the TypeScript is the oracle
 

@@ -44,6 +44,8 @@ export interface AutoStopStoreView {
   readonly plannedStops?: EnforcedRiskPlannedStops;
   readonly sentBrackets?: Readonly<Record<string, { readonly long?: number; readonly short?: number }>>;
   readonly ledger?: EnforcedRiskReservations;
+  /** Symbols with fills the position is not yet seen to hold: a stop there moves nearer, never farther. */
+  readonly unprovenFills?: readonly string[];
   readonly chases?: readonly CliRunningChase[];
   readonly twaps?: readonly CliRunningTwap[];
 }

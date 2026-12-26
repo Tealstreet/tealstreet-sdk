@@ -14,7 +14,7 @@ use super::trade::trade_of;
 use super::wire::{Res, Wire, obj};
 use crate::cli_gate::{
     AutoStopHost, CliOrder, RunningChase, RunningTwap, build_cli_enforced_risk_book, leg_of,
-    messages as cli_messages, running_cli_algo_entries,
+    messages as cli_messages, proven_legs, running_cli_algo_entries,
 };
 use crate::host::closed_trade::{SideAsk, SidePosition, TradesView};
 use crate::host::maintainer::{
@@ -29,7 +29,8 @@ use crate::host::state::{AutoStopState, ExclusionMark, HostPosition, keeps_full_
 use crate::host::telemetry::{FailureFields, WindowEnd};
 use crate::port::TradeRead;
 use crate::reservations::{
-    Reservations, RestingOptions, no_reservations, reserve_resting_entries, with_reservations,
+    Reservations, RestingOptions, absorb_fills, no_reservations, reserve_resting_entries,
+    with_reservations,
 };
 use crate::settings::{AccountPolicy, PlannedStops, resolve_enforced_risk_account};
 use crate::types::{
@@ -61,6 +62,8 @@ struct ViewData {
     markets: BTreeMap<String, Market>,
     amount_limits: BTreeMap<String, AmountLimits>,
     books: BTreeMap<String, Book>,
+    /// Symbols with fills the host has not seen the position hold: their count may be low (TEAL-1150).
+    unproven_fills: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -117,7 +120,10 @@ fn live_book(
         .positions
         .iter()
         .any(|p| p.position_mode == Some(PositionMode::Hedged));
-    let ledger = extras.ledger.clone().unwrap_or_else(no_reservations);
+    let ledger = match &extras.ledger {
+        Some(ledger) => absorb_fills(ledger, account, symbol, &proven_legs(trade)),
+        None => no_reservations(),
+    };
     let ledger = reserve_resting_entries(
         &ledger,
         &base,
@@ -187,6 +193,7 @@ fn view_of(view: &Wire, state: &AutoStopState, account: &str, now: f64) -> Res<V
         markets,
         amount_limits,
         books,
+        unproven_fills: view.maybe("unprovenFills")?.unwrap_or_default(),
     })
 }
 
@@ -213,6 +220,7 @@ impl ViewData {
             market: self.markets.get(symbol),
             live_book: self.books.get(symbol),
             remaining_native: remaining,
+            count_may_be_low: self.unproven_fills.iter().any(|held| held == symbol),
         }
     }
 }

@@ -19,10 +19,12 @@ use crate::host::opening::{
 use crate::host::state::{
     AutoStopState, HostPosition, is_full_stop, keeps_full_stop_on, stop_trigger_of,
 };
+use crate::landed_fills::LandedFills;
 use crate::port::{StoreExtras, TradeRead, read_trade};
 use crate::reservations::{
-    NewReservation, ReservationLeg, ReservationLegPositions, Reservations, RestingOptions,
-    absorb_fills, no_reservations, reserve_resting_entries, reserve_send, with_reservations,
+    NewReservation, ReservationBaseline, ReservationLeg, ReservationLegPositions, Reservations,
+    RestingOptions, absorb_fills, confirm_landed, no_reservations, open_fill_journal,
+    reserve_resting_entries, reserve_send, with_reservations,
 };
 use crate::settings::{
     AccountPolicy, EnforcedPolicy, ModeSettings, PlannedStops, planned_stop_for,
@@ -592,6 +594,39 @@ pub struct LegPositions {
     pub legs: ReservationLegPositions,
 }
 
+/// TS: provenLegs. The legs the store proves: `None` before a table, and for a leg missing from a
+/// list that may be incomplete.
+pub(crate) fn proven_legs(trade: &TradeRead) -> ReservationLegPositions {
+    let legs = leg_positions(&trade.positions, &trade.market.symbol, &trade.market).legs;
+    let proven = |size: Option<f64>| {
+        size.filter(|size| trade.positions_loaded && (*size != 0.0 || trade.positions_complete))
+    };
+    ReservationLegPositions {
+        long: proven(legs.long),
+        short: proven(legs.short),
+        net: proven(legs.net),
+    }
+}
+
+/// TS: reserveCliSends. Reserves the send and starts its leg's journal from the position before it:
+/// a position frame can beat the fill event (TEAL-1150).
+fn reserve_from_proven(
+    state: &Reservations,
+    trade: &TradeRead,
+    row: &NewReservation,
+    at: f64,
+) -> Result<Reservations, String> {
+    let reserved = reserve_send(state, row).map_err(|error| messages::not_sent(&error.message))?;
+    let start = ReservationBaseline {
+        account: row.account.clone(),
+        symbol: row.symbol.clone(),
+        leg: row.leg,
+        position: proven_legs(trade).get(row.leg),
+        at,
+    };
+    Ok(open_fill_journal(&reserved, &start))
+}
+
 /// A book with this process's reservations, and the ledger reading it wrote.
 struct ReadBook {
     book: Book,
@@ -607,10 +642,7 @@ fn read_book(scene: &CliScene, governed: &Governed, ledger: &CliLedger, at: f64)
     let symbol = trade.market.symbol.as_str();
     let account = governed.account;
     let state = match ledger.state {
-        Some(state) => {
-            let legs = leg_positions(&trade.positions, symbol, &trade.market).legs;
-            absorb_fills(state, account, symbol, &legs)
-        }
+        Some(state) => absorb_fills(state, account, symbol, &proven_legs(trade)),
         None => no_reservations(),
     };
     reserved_book(
@@ -621,21 +653,34 @@ fn read_book(scene: &CliScene, governed: &Governed, ledger: &CliLedger, at: f64)
         ledger.sent_brackets,
         running_cli_algo_entries(scene.chases, scene.twaps, symbol, trade.reference_price),
         &state,
+        None,
         at,
     )
 }
 
 /// The book of a host that knows only the account's store and its running algos: the
 /// resident's Auto SL maintainer's (TEAL-835). Every resting opening order is reserved on a fresh
-/// ledger stamped `at`.
+/// ledger stamped `at`. What a row shows filled counts beside the position but for the part
+/// `landed` proves the position holds; without it all of it does (TEAL-1150).
 pub fn read_store_book(
     trade: &TradeRead,
     account: &str,
     policy: AccountPolicy,
     planned_stops: Option<&PlannedStops>,
-    extra_entries: Vec<Rc<WorkingEntry>>,
+    mut extra_entries: Vec<Rc<WorkingEntry>>,
+    landed: Option<&LandedFills>,
     at: f64,
 ) -> Book {
+    let symbol = trade.market.symbol.as_str();
+    extra_entries.extend(landed.into_iter().flat_map(|landed| {
+        landed.heard_lots(symbol).into_iter().map(|lot| {
+            Rc::new(WorkingEntry {
+                filled: true,
+                id: None,
+                ..algo_entry(lot.side, "", lot.price, lot.native_size)
+            })
+        })
+    }));
     let fresh = no_reservations();
     reserved_book(
         trade,
@@ -645,6 +690,7 @@ pub fn read_store_book(
         PerSide::default(),
         extra_entries,
         &fresh,
+        landed,
         at,
     )
     .book
@@ -660,6 +706,7 @@ fn reserved_book(
     sent_brackets: PerSide,
     extra_entries: Vec<Rc<WorkingEntry>>,
     state: &Reservations,
+    landed: Option<&LandedFills>,
     at: f64,
 ) -> ReadBook {
     let symbol = trade.market.symbol.as_str();
@@ -673,7 +720,17 @@ fn reserved_book(
     );
     let hedged = is_hedged(&base);
     let options = RestingOptions { at, hedged };
-    let state = reserve_resting_entries(state, &base, account, symbol, &options);
+    let mut state = reserve_resting_entries(state, &base, account, symbol, &options);
+    if let Some(landed) = landed {
+        for send in &mut state.sends {
+            let held: f64 = send
+                .venue_order_ids
+                .iter()
+                .map(|id| landed.landed(id))
+                .sum();
+            confirm_landed(send, held);
+        }
+    }
     ReadBook {
         book: with_reservations(&base, &state, account, symbol),
         ledger: state,
@@ -920,17 +977,12 @@ pub fn cli_algo_start(
             confirmed_bracket: None,
             close_only: false,
         };
-        match reserve_send(&ledger, &row) {
+        match reserve_from_proven(&ledger, scene.trade, &row, at) {
             Ok(next) => {
                 ledger = next;
                 reserved = true;
             }
-            Err(error) => {
-                return start(
-                    started(AlgoStart::Refused(messages::not_sent(&error.message))),
-                    ledger,
-                );
-            }
+            Err(message) => return start(started(AlgoStart::Refused(message)), ledger),
         }
     }
     start(
@@ -1340,7 +1392,16 @@ pub fn admit_cli_order(
     let outcome = match decided {
         Err(message) => Admission::Refused(message),
         Ok(decided) => {
-            match reserve_order(&state, &governed, order, &decided, read.hedged, send_id) {
+            match reserve_order(
+                scene.trade,
+                &state,
+                &governed,
+                order,
+                &decided,
+                read.hedged,
+                send_id,
+                at,
+            ) {
                 Err(message) => Admission::Refused(message),
                 Ok(next) => {
                     let reserved = next.is_some();
@@ -1610,13 +1671,16 @@ fn auto_order_decision(
 }
 
 /// The send's reservation (TS `reserveCliSends`), `None` where the core reserves nothing.
+#[allow(clippy::too_many_arguments)]
 fn reserve_order(
+    trade: &TradeRead,
     state: &Reservations,
     governed: &Governed,
     order: &CliOrder,
     decided: &OrderDecision,
     hedged: bool,
     send_id: &str,
+    at: f64,
 ) -> Result<Option<Reservations>, String> {
     let Some(reserve) = decided.part.reserve else {
         return Ok(None);
@@ -1639,9 +1703,7 @@ fn reserve_order(
         confirmed_bracket: None,
         close_only: reserve == SendReserve::Close,
     };
-    reserve_send(state, &row)
-        .map(Some)
-        .map_err(|error| messages::not_sent(&error.message))
+    reserve_from_proven(state, trade, &row, at).map(Some)
 }
 
 #[cfg(test)]

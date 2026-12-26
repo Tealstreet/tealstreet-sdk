@@ -1,0 +1,633 @@
+//! TEAL-1150 on a host that reads the store alone: rows, fills and position frames in every order. Whatever the
+//! order, the book never counts less than the venue may hold, and once all have arrived each lot counts once.
+
+use safe_cex_algos::AlgoStore;
+use safe_cex_engine::Fill;
+use safe_cex_engine::model as engine;
+
+use super::LandedFills;
+use crate::cli_gate::read_store_book;
+use crate::port::tests::{engine_market, engine_order, engine_position};
+use crate::port::{StoreExtras, read_trade};
+use crate::settings::AccountPolicy;
+use crate::types::{AutoStopOptions, AutoStopOrRefused, Book, PositionSide};
+
+const SYMBOL: &str = "BTCUSDT";
+const HELD: f64 = 5.0;
+
+#[derive(Clone, Copy)]
+struct Direction {
+    name: &'static str,
+    long: bool,
+    hedged: bool,
+}
+
+const DIRECTIONS: [Direction; 4] = [
+    Direction {
+        name: "one-way long",
+        long: true,
+        hedged: false,
+    },
+    Direction {
+        name: "one-way short",
+        long: false,
+        hedged: false,
+    },
+    Direction {
+        name: "hedge long",
+        long: true,
+        hedged: true,
+    },
+    Direction {
+        name: "hedge short",
+        long: false,
+        hedged: true,
+    },
+];
+
+/// What reaches the store: the next part of an order on its row, as a fill, or in the position.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Arrival {
+    Row(usize),
+    Fill(usize),
+    Frame(usize),
+}
+
+struct Entry {
+    id: &'static str,
+    price: f64,
+    size: f64,
+    parts: Vec<f64>,
+}
+
+struct Host {
+    direction: Direction,
+    store: AlgoStore,
+    landed: LandedFills,
+    clock: f64,
+}
+
+impl Host {
+    fn new(direction: Direction, held: f64) -> Self {
+        let mut store = AlgoStore {
+            venue: "bybit".into(),
+            ..AlgoStore::default()
+        };
+        store.markets.insert(SYMBOL.into(), engine_market(SYMBOL));
+        store.tickers.insert(
+            SYMBOL.into(),
+            engine::Ticker {
+                symbol: SYMBOL.into(),
+                last: 60_000.0,
+                ..engine::Ticker::default()
+            },
+        );
+        store.balance = Some(engine::Balance {
+            used: 0.0,
+            free: 1e9,
+            total: 1e9,
+            upnl: 0.0,
+        });
+        store.loaded = Some(engine::Loaded {
+            balance: true,
+            orders: true,
+            markets: true,
+            tickers: true,
+            positions: true,
+            positions_complete: true,
+            orders_stale: false,
+        });
+        let mut host = Host {
+            direction,
+            store,
+            landed: LandedFills::default(),
+            clock: 1_000.0,
+        };
+        host.hold(held);
+        host.observe(&[]);
+        host
+    }
+
+    fn side(&self) -> engine::OrderSide {
+        if self.direction.long {
+            engine::OrderSide::Buy
+        } else {
+            engine::OrderSide::Sell
+        }
+    }
+
+    fn position(&self) -> f64 {
+        self.store.positions.iter().map(|p| p.contracts).sum()
+    }
+
+    fn hold(&mut self, size: f64) {
+        self.store.positions.clear();
+        if size > 0.0 {
+            let mut position = engine_position(SYMBOL, 60_000.0 * size);
+            position.contracts = size;
+            if !self.direction.long {
+                position.side = engine::PositionSide::Short;
+            }
+            if self.direction.hedged {
+                position.position_mode = Some(engine::PositionMode::Hedged);
+            }
+            self.store.positions.push(position);
+        }
+    }
+
+    /// The order's row once `filled` of it shows; it leaves the list when done.
+    fn row(&mut self, id: &str, price: f64, size: f64, filled: f64) {
+        self.store.orders.retain(|row| row.id != id);
+        if size - filled > 1e-9 {
+            let mut row = engine_order(id, SYMBOL);
+            row.side = self.side();
+            row.price = price;
+            row.amount = size;
+            row.filled = filled;
+            row.remaining = size - filled;
+            self.store.orders.push(row);
+        }
+    }
+
+    fn fill(&self, id: &str, price: f64, amount: f64) -> Fill {
+        Fill {
+            id: None,
+            order_id: id.into(),
+            symbol: SYMBOL.into(),
+            side: self.side(),
+            price,
+            amount,
+        }
+    }
+
+    fn observe(&mut self, fills: &[Fill]) -> bool {
+        self.clock += 1.0;
+        self.landed.observe(&self.store, fills, self.clock)
+    }
+
+    fn book_with(&self, landed: Option<&LandedFills>) -> Book {
+        let trade = read_trade(&self.store, &StoreExtras::default(), SYMBOL).unwrap();
+        let policy: AccountPolicy = serde_json::from_value(serde_json::json!({
+            "kind": "enforced", "maxLoss": { "kind": "amount", "value": 10_000 }, "bufferBps": 0
+        }))
+        .unwrap();
+        read_store_book(&trade, "main", policy, None, Vec::new(), landed, self.clock)
+    }
+
+    /// What the book says the side may hold: the position, the resting rows and what counts beside them.
+    fn counted(&self) -> f64 {
+        let rows: f64 = self.store.orders.iter().map(|row| row.remaining).sum();
+        let beside: f64 = self
+            .book_with(Some(&self.landed))
+            .extra_entries
+            .iter()
+            .flatten()
+            .map(|entry| entry.native_size)
+            .sum();
+        self.position() + rows + beside
+    }
+
+    fn stop(&self, landed: Option<&LandedFills>) -> f64 {
+        let side = if self.direction.long {
+            PositionSide::Long
+        } else {
+            PositionSide::Short
+        };
+        match crate::auto_stop_price(&self.book_with(landed), side, &AutoStopOptions::default()) {
+            AutoStopOrRefused::Price(at) => at.price,
+            other => panic!("no auto stop price: {other:?}"),
+        }
+    }
+}
+
+fn arrival_orders(entries: &[Entry]) -> Vec<Vec<Arrival>> {
+    fn extend(
+        left: &mut Vec<(Arrival, usize)>,
+        so_far: &mut Vec<Arrival>,
+        out: &mut Vec<Vec<Arrival>>,
+    ) {
+        if left.iter().all(|(_, count)| *count == 0) {
+            out.push(so_far.clone());
+            return;
+        }
+        for i in 0..left.len() {
+            if left[i].1 == 0 {
+                continue;
+            }
+            left[i].1 -= 1;
+            so_far.push(left[i].0);
+            extend(left, so_far, out);
+            so_far.pop();
+            left[i].1 += 1;
+        }
+    }
+    let mut left: Vec<(Arrival, usize)> = entries
+        .iter()
+        .enumerate()
+        .flat_map(|(i, entry)| {
+            [Arrival::Row(i), Arrival::Fill(i), Arrival::Frame(i)]
+                .map(|kind| (kind, entry.parts.len()))
+        })
+        .collect();
+    let mut out = Vec::new();
+    extend(&mut left, &mut Vec::new(), &mut out);
+    out
+}
+
+/// Plays one arrival order; what went wrong, or `None`.
+fn play(direction: Direction, entries: &[Entry], arrivals: &[Arrival]) -> Option<String> {
+    let mut host = Host::new(direction, HELD);
+    for entry in entries {
+        host.row(entry.id, entry.price, entry.size, 0.0);
+    }
+    host.observe(&[]);
+    let whole = HELD + entries.iter().map(|entry| entry.size).sum::<f64>();
+    let mut seen: Vec<[usize; 3]> = vec![[0; 3]; entries.len()];
+    for (step, arrival) in arrivals.iter().enumerate() {
+        let (i, kind) = match *arrival {
+            Arrival::Row(i) => (i, 0),
+            Arrival::Fill(i) => (i, 1),
+            Arrival::Frame(i) => (i, 2),
+        };
+        let entry = &entries[i];
+        let part = entry.parts[seen[i][kind]];
+        seen[i][kind] += 1;
+        let mut fills = Vec::new();
+        match arrival {
+            Arrival::Row(_) => {
+                let filled = entry.parts[..seen[i][0]].iter().sum();
+                host.row(entry.id, entry.price, entry.size, filled);
+            }
+            Arrival::Fill(_) => fills.push(host.fill(entry.id, entry.price, part)),
+            Arrival::Frame(_) => host.hold(host.position() + part),
+        }
+        host.observe(&fills);
+        // a row gone before its fill and frame are heard says nothing: it may have been cancelled
+        let unheard_gone = entries.iter().zip(&seen).any(|(entry, seen)| {
+            let done = entry.size - entry.parts[..seen[0]].iter().sum::<f64>() <= 1e-9;
+            done && seen[1] < entry.parts.len() && seen[2] < entry.parts.len()
+        });
+        if !unheard_gone && host.counted() < whole - 1e-6 {
+            return Some(format!(
+                "{}: counts {} of {whole} after {:?}",
+                direction.name,
+                host.counted(),
+                &arrivals[..=step]
+            ));
+        }
+    }
+    let counted = host.counted();
+    ((counted - whole).abs() > 1e-6).then(|| {
+        format!(
+            "{}: ends at {counted} of {whole}: {arrivals:?}",
+            direction.name
+        )
+    })
+}
+
+fn entry(id: &'static str, price: f64, size: f64, parts: &[f64]) -> Entry {
+    Entry {
+        id,
+        price,
+        size,
+        parts: parts.to_vec(),
+    }
+}
+
+fn assert_counts_once(entries: &[Entry]) {
+    let orders = arrival_orders(entries);
+    let failures: Vec<String> = DIRECTIONS
+        .iter()
+        .flat_map(|direction| {
+            orders
+                .iter()
+                .filter_map(|order| play(*direction, entries, order))
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} of {}: {:#?}",
+        failures.len(),
+        orders.len() * DIRECTIONS.len(),
+        &failures[..failures.len().min(5)]
+    );
+}
+
+#[test]
+fn a_part_filled_entry_counts_once_whatever_arrives_first() {
+    assert_counts_once(&[entry("a", 59_900.0, 1.0, &[0.4])]);
+    assert_counts_once(&[entry("a", 59_900.0, 1.0, &[0.4, 0.3])]);
+}
+
+#[test]
+fn an_entry_filled_to_the_end_counts_once_whatever_arrives_first() {
+    assert_counts_once(&[entry("a", 59_900.0, 1.0, &[0.4, 0.6])]);
+    assert_counts_once(&[entry("a", 59_900.0, 1.0, &[0.2, 0.3, 0.5])]);
+}
+
+#[test]
+fn two_entries_filling_at_once_each_count_once() {
+    assert_counts_once(&[
+        entry("a", 59_900.0, 1.0, &[0.4]),
+        entry("b", 59_800.0, 2.0, &[0.7]),
+    ]);
+    // the same size, so only the amounts add up, never whose they are
+    assert_counts_once(&[
+        entry("a", 59_900.0, 1.0, &[0.4]),
+        entry("b", 59_800.0, 1.0, &[0.4]),
+    ]);
+}
+
+/// The stop itself: beside the position only what it does not hold.
+#[test]
+fn the_double_count_no_longer_pulls_the_stop_nearer() {
+    for direction in DIRECTIONS {
+        let mut host = Host::new(direction, HELD);
+        host.row("a", 60_000.0, 1.0, 0.0);
+        host.observe(&[]);
+        host.row("a", 60_000.0, 1.0, 0.4);
+        let fill = host.fill("a", 60_000.0, 0.4);
+        assert!(host.observe(&[fill]) || host.counted() > 6.0);
+        host.hold(HELD + 0.4);
+        assert!(host.observe(&[]), "what is proven changed");
+        let distance = |stop: f64| (60_000.0 - stop).abs();
+        let (once, twice) = (host.stop(Some(&host.landed)), host.stop(None));
+        assert!(
+            distance(once) > distance(twice),
+            "{}: {once} against {twice}",
+            direction.name
+        );
+        let mut fresh = Host::new(direction, HELD + 0.4);
+        fresh.row("a", 60_000.0, 0.6, 0.0);
+        fresh.observe(&[]);
+        assert_eq!(once, fresh.stop(None), "{}", direction.name);
+    }
+}
+
+/// A restarted host finds the row part filled: nothing says the position holds it until a read asked for later.
+#[test]
+fn a_row_first_seen_part_filled_counts_until_a_read_asked_for_after_it() {
+    for direction in DIRECTIONS {
+        let mut host = Host::new(direction, HELD);
+        host.landed = LandedFills::default();
+        host.row("a", 59_900.0, 1.0, 0.4);
+        host.observe(&[]);
+        assert!((host.counted() - (HELD + 1.0)).abs() < 1e-9);
+        // a read asked for before the row was seen may be older than the fill
+        host.store.positions_requested_at = Some(host.clock - 1.0);
+        host.observe(&[]);
+        assert!((host.counted() - (HELD + 1.0)).abs() < 1e-9);
+        host.store.positions_requested_at = Some(host.clock);
+        host.observe(&[]);
+        assert!(
+            (host.counted() - (HELD + 0.6)).abs() < 1e-9,
+            "{}",
+            direction.name
+        );
+    }
+}
+
+/// A read proves what showed before it was asked for, and nothing after.
+#[test]
+fn a_read_does_not_prove_a_later_fill() {
+    let mut host = Host::new(DIRECTIONS[0], HELD);
+    host.row("a", 59_900.0, 1.0, 0.4);
+    host.observe(&[]);
+    let asked = host.clock;
+    host.row("a", 59_900.0, 1.0, 0.7);
+    host.observe(&[]);
+    host.store.positions_requested_at = Some(asked);
+    host.hold(HELD + 0.4);
+    host.observe(&[]);
+    assert!(
+        (host.counted() - (HELD + 1.0)).abs() < 1e-9,
+        "{}",
+        host.counted()
+    );
+    host.hold(HELD + 0.7);
+    host.observe(&[]);
+    assert!(
+        (host.counted() - (HELD + 1.0)).abs() < 1e-9,
+        "{}",
+        host.counted()
+    );
+}
+
+/// A close and a fill that cancel out look like nothing moved: neither is taken as landed.
+#[test]
+fn a_close_beside_the_fill_never_proves_it() {
+    let mut host = Host::new(DIRECTIONS[0], HELD);
+    host.row("a", 59_900.0, 1.0, 0.0);
+    host.observe(&[]);
+    host.row("a", 59_900.0, 1.0, 0.4);
+    let mut close = host.fill("tp", 60_100.0, 0.4);
+    close.side = engine::OrderSide::Sell;
+    host.observe(&[close]);
+    assert_eq!(host.landed.landed("a"), 0.0);
+}
+
+/// Fills missed while the feed was down could explain any move, so a move proves nothing until a read.
+#[test]
+fn a_move_after_missed_fills_proves_nothing() {
+    let mut host = Host::new(DIRECTIONS[0], HELD);
+    host.row("a", 59_900.0, 1.0, 0.0);
+    host.observe(&[]);
+    host.landed.missed_fills();
+    host.row("a", 59_900.0, 1.0, 0.4);
+    host.hold(HELD + 0.4);
+    host.observe(&[]);
+    assert_eq!(host.landed.landed("a"), 0.0);
+    host.store.positions_requested_at = Some(host.clock);
+    host.observe(&[]);
+    assert!((host.landed.landed("a") - 0.4).abs() < 1e-9);
+}
+
+/// An unexplained move is not kept to explain a fill much later.
+#[test]
+fn an_old_unexplained_move_is_forgotten() {
+    let mut host = Host::new(DIRECTIONS[0], HELD);
+    host.row("a", 59_900.0, 1.0, 0.0);
+    host.observe(&[]);
+    host.hold(HELD + 0.4);
+    host.observe(&[]);
+    host.clock += super::UNMATCHED_MS + 1.0;
+    host.observe(&[]);
+    host.row("a", 59_900.0, 1.0, 0.4);
+    host.observe(&[]);
+    assert_eq!(host.landed.landed("a"), 0.0);
+    host.hold(HELD + 0.8);
+    host.observe(&[]);
+    assert!((host.landed.landed("a") - 0.4).abs() < 1e-9);
+}
+
+/// A cancelled part-filled order's row may stay listed: its lots are not heard again.
+#[test]
+fn a_cancelled_row_that_stays_listed_counts_nothing_more() {
+    let mut host = Host::new(DIRECTIONS[0], HELD);
+    host.row("a", 59_900.0, 1.0, 0.4);
+    host.hold(HELD + 0.4);
+    host.observe(&[]);
+    host.store.orders[0].status = engine::OrderStatus::Canceled;
+    for _ in 0..3 {
+        host.clock += super::UNMATCHED_MS;
+        host.observe(&[]);
+        assert!(host.landed.heard_lots(SYMBOL).is_empty());
+    }
+}
+
+impl Host {
+    fn low(&self) -> bool {
+        let side = |long| {
+            if long {
+                PositionSide::Long
+            } else {
+                PositionSide::Short
+            }
+        };
+        assert!(
+            !self
+                .landed
+                .count_may_be_low(SYMBOL, side(!self.direction.long))
+        );
+        self.landed
+            .count_may_be_low(SYMBOL, side(self.direction.long))
+    }
+
+    /// Another device's order of the same size shows in the position, then ours is heard filling.
+    fn misread(direction: Direction) -> Host {
+        let mut host = Host::new(direction, HELD);
+        host.row("a", 59_900.0, 1.0, 0.0);
+        host.observe(&[]);
+        host.hold(HELD + 1.0);
+        host.observe(&[]);
+        assert!(!host.low());
+        host.row("a", 59_900.0, 1.0, 1.0);
+        let fill = host.fill("a", 59_900.0, 1.0);
+        assert!(host.observe(&[fill]));
+        assert!(host.low(), "{}", direction.name);
+        assert!((host.counted() - (HELD + 1.0)).abs() < 1e-9); // the exchange holds one more
+        host
+    }
+}
+
+/// An order from elsewhere shows before its own fill and ours is taken for it. No time ends that, only proof.
+#[test]
+fn a_count_that_may_be_low_stays_so_until_proof() {
+    for direction in DIRECTIONS {
+        let still_low = |host: &mut Host| {
+            for _ in 0..5 {
+                host.clock += 20_000.0;
+                host.observe(&[]);
+                assert!(host.low(), "{}", direction.name);
+            }
+        };
+        let mut own_frame = Host::misread(direction);
+        still_low(&mut own_frame);
+        own_frame.hold(HELD + 2.0);
+        assert!(own_frame.observe(&[]));
+        assert!(!own_frame.low());
+
+        let mut others_fill = Host::misread(direction);
+        still_low(&mut others_fill);
+        let fill = others_fill.fill("elsewhere", 59_900.0, 1.0);
+        assert!(others_fill.observe(&[fill]));
+        assert!(!others_fill.low());
+        others_fill.hold(HELD + 2.0);
+        others_fill.observe(&[]);
+        assert!(!others_fill.low());
+
+        let mut read = Host::misread(direction);
+        let heard = read.clock;
+        still_low(&mut read);
+        read.store.positions_requested_at = Some(heard - 1.0);
+        read.observe(&[]);
+        assert!(read.low(), "asked for before the fill");
+        read.store.positions_requested_at = Some(read.clock);
+        assert!(read.observe(&[]));
+        assert!(!read.low());
+
+        let mut closed = Host::misread(direction);
+        closed.hold(0.0);
+        assert!(closed.observe(&[]));
+        assert!(!closed.low());
+    }
+}
+
+/// A fill whose position never comes stops counting after a while: that is no proof either.
+#[test]
+fn a_fill_no_position_ever_shows_leaves_the_count_low() {
+    for direction in DIRECTIONS {
+        let mut host = Host::new(direction, HELD);
+        let fill = host.fill("market", 60_000.0, 0.4);
+        host.observe(&[fill]);
+        assert!(!host.low(), "it counts beside the position");
+        host.clock += super::UNMATCHED_MS + 1.0;
+        host.observe(&[]);
+        assert!(host.landed.heard_lots(SYMBOL).is_empty());
+        assert!(host.low(), "{}", direction.name);
+        host.hold(HELD + 0.4);
+        host.observe(&[]);
+        assert!(!host.low());
+    }
+}
+
+#[test]
+fn asks_the_exchange_only_while_the_count_may_be_low_and_less_and_less_often() {
+    let mut usual = Host::new(DIRECTIONS[0], HELD);
+    usual.row("a", 59_900.0, 1.0, 0.0);
+    usual.observe(&[]);
+    usual.row("a", 59_900.0, 1.0, 0.4);
+    let fill = usual.fill("a", 59_900.0, 0.4);
+    usual.observe(&[fill]);
+    usual.hold(HELD + 0.4);
+    usual.observe(&[]);
+    assert_eq!(usual.landed.ask_due(), None);
+
+    let mut host = Host::misread(DIRECTIONS[0]);
+    let mut at = host.clock;
+    for wait in [
+        1_500.0, 3_000.0, 6_000.0, 15_000.0, 30_000.0, 60_000.0, 60_000.0,
+    ] {
+        assert_eq!(host.landed.ask_due(), Some(at + wait));
+        assert!(!host.landed.take_ask(at + wait - 1.0));
+        at += wait;
+        assert!(host.landed.take_ask(at));
+    }
+    host.hold(HELD + 2.0);
+    host.observe(&[]);
+    assert_eq!(host.landed.ask_due(), None);
+}
+
+/// A take profit or a stop whose position shows before its fill hides nothing the stop must cover.
+#[test]
+fn a_close_whose_position_beats_its_fill_holds_nothing() {
+    for direction in DIRECTIONS {
+        for size in [2.0, HELD] {
+            let mut host = Host::new(direction, HELD);
+            host.hold(HELD - size);
+            host.observe(&[]);
+            let mut fill = host.fill("tp", 60_100.0, size);
+            fill.side = if direction.long {
+                engine::OrderSide::Sell
+            } else {
+                engine::OrderSide::Buy
+            };
+            host.observe(&[fill]);
+            let side = if direction.long {
+                PositionSide::Long
+            } else {
+                PositionSide::Short
+            };
+            for _ in 0..2 {
+                assert!(
+                    !host.landed.count_may_be_low(SYMBOL, side),
+                    "{}",
+                    direction.name
+                );
+                assert_eq!(host.landed.ask_due(), None, "{}", direction.name);
+                host.clock += super::UNMATCHED_MS + 1.0;
+                host.observe(&[]);
+            }
+        }
+    }
+}

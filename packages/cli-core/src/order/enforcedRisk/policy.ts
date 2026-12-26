@@ -97,6 +97,8 @@ export interface CliTradeSpec {
   readonly adjustedBalance: number;
   readonly positions: readonly Position[];
   readonly positionsLoaded: boolean;
+  /** The list is known to hold every open position: only then is a missing one proof of none. */
+  readonly positionsComplete: boolean;
   /** The symbol's rows in store order, attached legs not folded. */
   readonly orders: readonly Order[];
   readonly nativeRemaining: Readonly<Record<string, number>>;

@@ -97,6 +97,7 @@ pub fn apply(state: &Reservations, op: &Wire) -> Res<Result<Reservations, Reserv
     };
     Ok(Ok(match op.get("op").str()? {
         "reserveSend" => return Ok(res::reserve_send(state, &op.get("send").read()?)),
+        "openFillJournal" => res::open_fill_journal(state, &op.get("baseline").read()?),
         "acknowledgeSend" => {
             res::acknowledge_send(state, op.get("id").str()?, &op.get("ack").read()?)
         }

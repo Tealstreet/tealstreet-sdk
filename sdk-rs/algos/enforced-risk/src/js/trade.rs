@@ -31,6 +31,9 @@ struct TradeSpec {
     positions: Option<Vec<Position>>,
     #[serde(default)]
     positions_loaded: bool,
+    /// `store.loaded.positionsComplete === true`.
+    #[serde(default)]
+    positions_complete: bool,
     #[serde(default)]
     orders: Option<Vec<Order>>,
     /// `order.extra?.remainingNative` by order id, where the adapter supplies it.
@@ -76,6 +79,7 @@ pub fn trade_of(spec: &Wire, rows: Option<(&[Position], &[Rc<Order>])>) -> Res<T
             .filter(|p| p.symbol == symbol)
             .collect(),
         positions_loaded: spec.positions_loaded,
+        positions_complete: spec.positions_complete,
         orders: orders.into_iter().filter(|o| o.symbol == symbol).collect(),
         native_remaining: Rc::new(move |order: &Rc<Order>| {
             native.get(&order.id).copied().unwrap_or(order.remaining)
@@ -108,6 +112,7 @@ pub fn spec_of(trade: &TradeRead) -> Wire {
         ("adjustedBalance", Wire::Num(trade.adjusted_balance)),
         ("positions", Wire::of(&trade.positions)),
         ("positionsLoaded", Wire::Bool(trade.positions_loaded)),
+        ("positionsComplete", Wire::Bool(trade.positions_complete)),
         (
             "orders",
             Wire::Arr(trade.orders.iter().map(|o| Wire::of(&**o)).collect()),

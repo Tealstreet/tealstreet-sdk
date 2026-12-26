@@ -59,7 +59,7 @@ interface StoreSpec {
   readonly positions: Position[];
   readonly orders: Order[];
   readonly balance?: Record<string, unknown>;
-  readonly loaded: { readonly positions: boolean };
+  readonly loaded: { readonly positions: boolean; readonly positionsComplete: boolean };
 }
 
 interface AlgoStartCase {
@@ -200,7 +200,7 @@ const genStore = (rng: Rng, kept: boolean) => {
     positions,
     orders,
     ...(balance ? { balance } : {}),
-    loaded: { positions: kept || !rng.chance(0.05) },
+    loaded: { positions: kept || !rng.chance(0.05), positionsComplete: rng.chance(0.8) },
   };
   return { store, market, center, lot };
 };
@@ -349,10 +349,13 @@ const genOrder = (rng: Rng, symbol: string, side: OrderSide, center: number, lot
 };
 
 /** The gate mints `cli-send:<n>` from a module counter; the case names the id instead. */
-const withSendId = (value: unknown, minted: string | undefined, sendId: string): unknown =>
-  minted === undefined
-    ? value
-    : JSON.parse(JSON.stringify(value).split(JSON.stringify(minted)).join(JSON.stringify(sendId)));
+const withSendId = (value: unknown, minted: string | undefined, sendId: string): unknown => {
+  if (value === minted && minted !== undefined) return sendId;
+  if (Array.isArray(value)) return value.map((item) => withSendId(item, minted, sendId));
+  if (typeof value !== 'object' || value === null) return value;
+  // walked, not passed through JSON, which turns a NaN price into null
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, withSendId(item, minted, sendId)]));
+};
 
 const runOrder = (c: OrderCase) => {
   const exchange = fakeExchange(c);

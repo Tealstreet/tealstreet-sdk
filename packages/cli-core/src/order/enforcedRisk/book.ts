@@ -9,6 +9,7 @@ import { getMarginCurrency } from '@tealstreet/safe-cex/src/utils/sizing';
 import { chaserOrderManagerInstance } from '@tealstreet/safe-cex/src/webworker/chaserOrder/ChaserOrderManager';
 import { twapManager } from '@tealstreet/safe-cex/src/webworker/twap/TwapManager';
 import { TwapStatus } from '@tealstreet/safe-cex/src/webworker/twap/TwapStatus';
+import { positionsComplete } from '../positionProof';
 
 /**
  * What the CLI exchange's own store shows for one trade (TEAL-751): the crate builds its book from this. Only
@@ -63,6 +64,7 @@ export const cliTradeSpec = (exchange: ExchangeLike, market: Market): CliTradeSp
     adjustedBalance: slice ? slice.total + (slice.upnl ?? 0) : NaN,
     positions: (store.positions ?? []).filter((p) => p.symbol === symbol),
     positionsLoaded: store.loaded?.positions === true,
+    positionsComplete: positionsComplete(exchange),
     orders,
     nativeRemaining: Object.fromEntries(orders.map((o) => [o.id, nativeRemainingOf(o)])),
     ...(positive(ticker?.last) ? { referencePrice: ticker.last, last: ticker.last } : {}),

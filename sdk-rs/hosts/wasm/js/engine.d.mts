@@ -124,8 +124,8 @@ export function resolveConstruction(venue: string, optionsJson: string): string;
  *   tagged id, or null where the venue's format cannot carry the tag (send none).
  *
  * `TradeSpec`: one trade as the host's store shows it: `{exchangeName, market, minimumAmount,
- * reduceOnlyMarket, balanceInQuote, adjustedBalance, positions, positionsLoaded, orders,
- * nativeRemaining: {[orderId]: number}, referencePrice?, lotStep?, bid?, ask?, btcPrice?}`, where
+ * reduceOnlyMarket, balanceInQuote, adjustedBalance, positions, positionsLoaded,
+ * positionsComplete (`=== true`), orders, nativeRemaining: {[orderId]: number}, referencePrice?, lotStep?, bid?, ask?, btcPrice?}`, where
  * `adjustedBalance` is the margin-currency slice plus its uPnL (NaN unloaded), `referencePrice` the
  * ticker's positive last, `lotStep` `cliNativeLotStep`, and `bid`/`ask` the raw ticker touch.
  * `RunningChase`: `{id, symbol, side, reduceOnly, twapId?, isStopped, remainingSize}`;
@@ -144,7 +144,9 @@ export function enforcedRiskCall(op: string, input: string): string;
  * (initialized and healthy, each `!== false`), ordersLoaded? (`!== false`), ordersRead?
  * (`=== true`), ordersStale?, accountOrdersReadAt? (`store.ordersReadCover('')`), nativeRemaining?,
  * trades: {[symbol]: TradeSpec (positions and orders may be left out: the view's are used)},
- * plannedStops?, sentBrackets?: {[symbol]: {long?, short?}}, ledger?, chases?, twaps?}`.
+ * plannedStops?, sentBrackets?: {[symbol]: {long?, short?}}, ledger?, chases?, twaps?,
+ * unprovenFills?: string[] (symbols with fills the position is not yet seen to hold: a stop there
+ * moves nearer, never farther)}`.
  *
  * A step: `{send: Action, symbol, side}` (execute it, then `resolve` with its result and the store
  * as it is then) | `{wait: ms}` (resolve `{kind:'poll'}` after `ms`) | `{finished: true}` |
