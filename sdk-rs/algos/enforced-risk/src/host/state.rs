@@ -2321,8 +2321,8 @@ impl AutoStopState {
         self.exclusion_mark(account, symbol, side) == Some(ExclusionMark::Excluded)
     }
 
-    /// TS: isAutoStopExclusionPending. Only the page judges the side; its verdict arrives in the
-    /// settings.
+    /// TS: isAutoStopExclusionPending. A page judges the side, and its verdict arrives in the settings;
+    /// so does a resident (`SidePass::judge_pending`), whose verdict stays in memory.
     pub fn is_auto_stop_exclusion_pending(
         &self,
         account: &str,
