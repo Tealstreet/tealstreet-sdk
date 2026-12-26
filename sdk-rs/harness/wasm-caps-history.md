@@ -6003,6 +6003,17 @@ unchanged. CI kept no combined module, so that row has no hash.
 | txflow | [2450103](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859536) | 2447360 | 2460672 | 10569 | `c298d32316fcb5e661051b39cac67a710f2687ec522122247c8d57489d52f831` |
 | combined | [20090273](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859116) | 20078592 | 20101120 | 10847 | n/a |
 
+## 2026-12-26 — Paradex for the cancel-during-replacement fix (#4542)
+
+At `16f3ecf7` the Paradex family measures 2660490 B, 138 B over its 2660352 B cap; `e8865887` (cancel the order
+that replaces or puts back a stop cancelled meanwhile) adds the code. Rule 17 adds the 10,240 B reserve and rounds
+up to a KiB. Combined consumers passed at the same head, so the combined cap is unchanged. The family job keeps
+no hash.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| paradex | [2660490](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52001036129/job/160781809385) | 2660352 | 2671616 | 11126 | n/a |
+
 ## 2026-12-26 — every family and the combined module for the hosted close (#4661)
 
 `close` in Rust now proves a position gone, asks for a fresh read and closes what only that read shows
@@ -6053,3 +6064,6 @@ merge measures them. The other 27 families keep the caps above.
 | --- | ---: | ---: | ---: |
 | combined | 20154436 | 20151296 | 20165632 |
 | phemex | about 2486850 | 2493440 | 2497536 |
+
+Merged later with #4542: its Paradex growth is about 3 KB, so Paradex keeps the higher 2695168 above. The combined
+module then measured 20146968 B at `c0b3b5acb5`, inside its cap. CI on that merge measures both.
