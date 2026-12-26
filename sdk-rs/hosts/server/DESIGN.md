@@ -1594,6 +1594,10 @@ Account construction, from `init`:
      share this path; the box never looks the code up itself. The code is part of the
      account fingerprint (`extra`), so a device joining with a different code needs
      apply-settings, as for `hyperliquidBuilder`.
+   - Crypto.com's `cryptocomBrokerId` follows the same rule on `cryptocom`, valid when it is
+     1-32 ASCII alphanumerics or `_` (`params.broker_id`). Both codes come from one table,
+     `BROKER_CODES` in `accounts.rs`: each venue reads only its own, so an OKX code on a
+     Crypto.com init (or the reverse) is dropped like an invalid one.
 3. Get the routing plan from m26ps4's `resolve_routing_plan`. Build `NetworkTransport::with_routing(plan, token_provider)`. `token_provider` returns the socket's current `proxyToken`; after a resume it returns the new socket's token.
 4. Register the account on an account thread, join this socket, and send a snapshot frame.
 

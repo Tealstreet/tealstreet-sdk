@@ -24,6 +24,15 @@ use safe_cex_engine::{
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 
+/// Tealstreet's Crypto.com broker code, sent as `params.broker_id` on every create.
+pub(crate) const BROKER: &str = "TEAL";
+
+/// The shape we accept for a broker code (ours is `TEAL`, a sub-broker's
+/// `TEAL_9IM7WW8Y`); anything else never reaches the venue.
+pub(crate) fn valid_broker_code(id: &str) -> bool {
+    (1..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 fn unknown_inventory_row(
     cx: &mut Cx<'_, Pending>,
     command: u32,
@@ -232,7 +241,8 @@ impl Cryptocom {
                         _ => "LIMIT",
                     },
                 )
-                .text("quantity", num::format(order.amount));
+                .text("quantity", num::format(order.amount))
+                .text("broker_id", self.broker_code());
             let receipt = order
                 .client_order_id
                 .as_ref()

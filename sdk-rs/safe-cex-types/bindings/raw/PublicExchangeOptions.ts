@@ -68,7 +68,11 @@ okxBrokerId?: string,
 /**
  * @ts-mutable
  */
-blofinBrokerId?: string, }, remoteSigner?: RemoteSigner, transport?: TransportProvider, payloadSigner?: PayloadSigner, hostedMode?: boolean, externalPublicData?: { 
+blofinBrokerId?: string, 
+/**
+ * @ts-mutable
+ */
+cryptocomBrokerId?: string, }, remoteSigner?: RemoteSigner, transport?: TransportProvider, payloadSigner?: PayloadSigner, hostedMode?: boolean, externalPublicData?: { 
 /**
  * @ts-mutable
  */

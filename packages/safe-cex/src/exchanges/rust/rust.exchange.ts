@@ -2322,6 +2322,8 @@ export class RustEngineExchange extends BaseExchange {
           okxBrokerId: options.extra?.okxBrokerId,
           // TEAL-634: the payload `brokerId` only; minted IDs keep BLOFIN_BROKER_ID.
           blofinBrokerId: options.extra?.blofinBrokerId,
+          // Crypto.com's `params.broker_id`; the engine sends TEAL without a valid one.
+          cryptocomBrokerId: options.extra?.cryptocomBrokerId,
         },
         hyrotrader: {
           mode: options.extra?.hyrotraderMode,

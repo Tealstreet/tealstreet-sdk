@@ -636,6 +636,14 @@ pub struct ExchangeOptionsExtra {
         skip_serializing_if = "Option::is_none"
     )]
     pub blofin_broker_id: Option<String>,
+    /// @ts-mutable
+    #[serde(rename = "cryptocomBrokerId")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cryptocom_broker_id: Option<String>,
 }
 
 /// @ts-union
@@ -1807,6 +1815,13 @@ mod strict_codecs {
             skip_serializing_if = "Option::is_none"
         )]
         blofin_broker_id: Option<String>,
+        #[serde(rename = "cryptocomBrokerId")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        cryptocom_broker_id: Option<String>,
     }
 
     impl<'de> serde::Deserialize<'de> for super::ExchangeOptionsExtra {

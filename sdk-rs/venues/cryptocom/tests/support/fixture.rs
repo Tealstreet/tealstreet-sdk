@@ -12,6 +12,8 @@ pub struct Options {
     pub public_data_only: bool,
     pub key: Option<String>,
     pub secret: Option<String>,
+    /// A per-account sub-broker code; the venue keeps only a valid one.
+    pub broker_id: Option<String>,
 }
 safe_cex_crypto::redacted_debug!(Options);
 impl safe_cex_crypto::secrets::EraseSecrets for Options {
@@ -48,6 +50,7 @@ pub fn setup(mut options: Options) -> (VenueOptions, Arc<LocalSigner>) {
         secondary_validation,
         testnet: options.testnet,
         public_data_only: options.public_data_only,
+        broker_id: options.broker_id.take(),
     };
     safe_cex_crypto::secrets::EraseSecrets::erase_secrets(&mut options);
     (result, Arc::new(signer))
