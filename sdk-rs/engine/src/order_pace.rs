@@ -157,6 +157,6 @@ mod tests {
         assert!(pace.take_turn(1, 0.).is_some(), "one order's further lots");
         assert!(pace.take_turn(3, 0.).is_none(), "another command");
         pace.note(4, 2, |held| held != 2);
-        assert_eq!(pace.commands, [(4, 0)]);
+        assert_eq!(pace.commands, [(1, 0), (4, 0)]);
     }
 }
