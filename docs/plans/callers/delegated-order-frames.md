@@ -145,9 +145,12 @@ native failure, including a partially accepted split or multi-leg placement, is
 `unknown` with `error.outcome: "unknown"`; such an `unknown` may carry
 `error.elements`, each leg's result (`index`, optional `clientOrderId`, `status`
 `placed`/`applied`/`notSent`/`unknown`, `orderIds` or `error.message`), bounded to
-32 legs, 256-byte IDs, 160-character reasons and 4 KiB in all (AGT-185). The box
-drops the list, never the outcome, when it would push the receipt past
-`OUTCOME_MAX`. It is display data only, never outcome evidence: the intent stays
+32 legs, 256-byte IDs and 160-character reasons (AGT-185). A long list or receipt
+keeps every leg's result and IDs and shortens the exchange's words, never our own
+sentence or its advice (TEAL-1221). The box aims at 4 KiB, which pages older than
+that change accept at most; readers accept 8 KiB, the receipt's own `OUTCOME_MAX`.
+Only a list whose results and IDs alone overflow the receipt is dropped, never the
+outcome. It is display data only, never outcome evidence: the intent stays
 unknown and is never resent, a reader drops an unreadable list, and the outbox
 keeps it only while the row is unknown. A leg may also carry an optional `role`
 (`entry`, `takeProfit`, `stopLoss` or `other`, AGT-214) where the venue split an
@@ -155,8 +158,7 @@ attached TP/SL into its own legs, only on that bracketed order's own rows; reade
 drop an unrecognised role, never the leg, and fall back to generic wording when it is
 absent. The box sends `role` (`DELEGATED_LEG_ROLES` is on, AGT-252) now that the live
 router keeps a known role and drops an unknown one (NX `65e67dc9f6`); a router older than
-that drops a whole list carrying an unknown key. The box sheds roles before it drops a
-list over 4 KiB or a receipt over `OUTCOME_MAX`. LOCAL/wasm carries roles too. Wire names: `sdk-rs/engine/tests/fixtures/leg-roles.json`. The router must record and replay
+that drops a whole list carrying an unknown key. The box shortens reasons first, then sheds roles. LOCAL/wasm carries roles too. Wire names: `sdk-rs/engine/tests/fixtures/leg-roles.json`. The router must record and replay
 `refused`/`rejected` like any other box outcome. Receipts echo the input
 `seq`. `outcomeSeq` is a positive JS-safe transport delivery counter, not part
 of a business result or its fingerprint. The box numbers its registration output;

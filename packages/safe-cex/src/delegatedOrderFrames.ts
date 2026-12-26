@@ -48,7 +48,8 @@ const LEG_ROLES: ReadonlySet<unknown> = new Set<DelegatedLegRole>(['entry', 'tak
 const LEGS_MAX = 32;
 const LEG_ID_MAX = 256;
 const LEG_REASON_MAX = 160;
-const LEGS_BYTES_MAX = 4 * 1024;
+// The whole receipt's own limit: the box keeps a long list and shortens its words (TEAL-1221).
+const LEGS_BYTES_MAX = 8 * 1024;
 
 /** The box's per-leg results, or undefined when any leg is unreadable or out of bounds. */
 export function delegatedLegResults(value: unknown): DelegatedLegResult[] | undefined {

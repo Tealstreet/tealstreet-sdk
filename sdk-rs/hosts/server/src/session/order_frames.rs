@@ -458,12 +458,8 @@ pub(crate) fn intent_receipt(
                 "refused"
             }
             .into();
-            let message: String = error["message"]
-                .as_str()
-                .unwrap_or("Order refused")
-                .chars()
-                .take(512)
-                .collect();
+            let message = error["message"].as_str().unwrap_or("Order refused");
+            let message = capped(message, MESSAGE_CHARS_MAX);
             data["error"] = json!({"message":message,"outcome":outcome});
             order_contract::copy_error_classification(&error, &mut data["error"]);
             // The receipt stays unknown; the legs' results only let the client say which landed.
@@ -480,12 +476,118 @@ pub(crate) fn intent_receipt(
 /// The engine's `write_plan::LegRole` wire names.
 const LEG_ROLES: [&str; 4] = ["entry", "takeProfit", "stopLoss", "other"];
 
-/// Each leg's result, projected to the fields the client reads, or `None` when any
-/// leg is unreadable or the list would not fit inside the receipt limit (AGT-185).
+/// The longest reason a leg carries, in characters; readers refuse a longer one.
+const REASON_CHARS_MAX: usize = 160;
+/// The longest command message a receipt carries, in characters.
+const MESSAGE_CHARS_MAX: usize = 512;
+
+/// `message` within `max` characters. Only the reason is cut, marked `…`: its code, our own
+/// sentence and what to do about it stay whole, even when they alone are over `max`.
+fn shorten(message: &str, max: usize) -> String {
+    if message.chars().count() <= max {
+        return message.to_owned();
+    }
+    let (body, action) = safe_cex_engine::error::split_action(message);
+    let action = action
+        .map(|action| format!(". {action}"))
+        .unwrap_or_default();
+    // "We couldn’t confirm this change: reason (code)", or our sentence before a note or
+    // after the reason.
+    let ours_first = |joint: &'static str| {
+        body.split_once(joint)
+            .filter(|(head, _)| head.contains("confirm this"))
+            .map(|(head, reason)| (head, joint, reason, String::new()))
+    };
+    let (head, joint, reason, tail) = if let Some(parts) = ours_first(": ") {
+        parts
+    } else if let Some((reason, ours)) = body
+        .rsplit_once(". ")
+        .filter(|(_, ours)| ours.contains("confirm this"))
+    {
+        ("", "", reason, format!(". {ours}"))
+    } else if let Some(parts) = ours_first(". ") {
+        parts
+    } else if body.contains("confirm this") {
+        return format!("{body}{action}");
+    } else {
+        ("", "", body, String::new())
+    };
+    // The closing quote and the code: `" (102067)`.
+    let code_at = reason
+        .rfind(" (")
+        .filter(|at| {
+            let code = &reason[at + 2..];
+            reason.ends_with(')') && code.len() <= 65 && !code.contains(' ')
+        })
+        .unwrap_or(reason.len());
+    let end = reason[..code_at].trim_end_matches('"').len();
+    let (reason, code) = reason.split_at(end);
+    // Room for a few words of the reason, or it goes whole.
+    const WORDS: usize = 12;
+    let fixed = [head, joint, code, &tail, &action, "…"]
+        .iter()
+        .map(|part| part.chars().count())
+        .sum::<usize>();
+    let room = max.saturating_sub(fixed);
+    if room < WORDS && !(head.is_empty() && tail.is_empty()) {
+        let ours = if head.is_empty() { &tail[2..] } else { head };
+        return format!("{ours}{action}");
+    }
+    let reason: String = reason.chars().take(room).collect();
+    format!("{head}{joint}{}…{code}{tail}{action}", reason.trim_end())
+}
+
+/// [`shorten`], and never over `max`: a longer text would lose the reader the whole list.
+fn capped(message: &str, max: usize) -> String {
+    shorten(message, max).chars().take(max).collect()
+}
+
+/// Shortens every leg's reason to at most `max` characters, as [`shorten`] does.
+fn shorten_legs(legs: &mut [Value], max: usize) {
+    for leg in legs {
+        if let Some(message) = leg["error"]["message"].as_str() {
+            let message = shorten(message, max);
+            leg["error"]["message"] = message.into();
+        }
+    }
+}
+
+/// Makes an over-long receipt's error one step smaller, or answers false when only results,
+/// IDs and our own sentences are left (TEAL-1221). Leg reasons go first, then roles, then
+/// the command's own text.
+pub(crate) fn shrink_outcome(error: &mut Value) -> bool {
+    let before = error.to_string().len();
+    for max in (0..REASON_CHARS_MAX).rev().step_by(16) {
+        if let Some(legs) = error["elements"].as_array_mut() {
+            shorten_legs(legs, max);
+        }
+        if error.to_string().len() < before {
+            return true;
+        }
+    }
+    if let Some(legs) = error["elements"].as_array_mut() {
+        strip_roles(legs);
+    }
+    if error.to_string().len() < before {
+        return true;
+    }
+    for max in (0..MESSAGE_CHARS_MAX).rev().step_by(32) {
+        if let Some(message) = error["message"].as_str() {
+            error["message"] = shorten(message, max).into();
+        }
+        if error.to_string().len() < before {
+            return true;
+        }
+    }
+    false
+}
+
+/// Each leg's result, projected to the fields the client reads, or `None` when any leg is
+/// unreadable (AGT-185). A long list shortens its reasons, then sheds its roles; it is never
+/// dropped for its size.
 fn leg_results(elements: &Value, roles: bool) -> Option<Value> {
     const LEGS_MAX: usize = 32;
     const LEGS_BYTES_MAX: usize = 4 * 1024;
-    const REASON_CHARS_MAX: usize = 160;
     let bounded_id = |id: &Value| {
         id.as_str()
             .is_some_and(|id| !id.is_empty() && id.len() <= 256)
@@ -496,23 +598,23 @@ fn leg_results(elements: &Value, roles: bool) -> Option<Value> {
     let projected = legs
         .iter()
         .map(|leg| {
-            let index = leg["index"].as_u64().filter(|index| *index <= 9_007_199_254_740_991)?;
+            let index = leg["index"]
+                .as_u64()
+                .filter(|index| *index <= 9_007_199_254_740_991)?;
             let mut out = json!({ "index": index });
             if let Some(id) = leg.get("clientOrderId") {
                 out["clientOrderId"] = Some(id).filter(|id| bounded_id(id))?.clone();
             }
             // Display-only (AGT-214): an unrecognised role is left out, never the leg.
             if roles
-                && let Some(role) = leg["role"]
-                .as_str()
-                .filter(|role| LEG_ROLES.contains(role))
+                && let Some(role) = leg["role"].as_str().filter(|role| LEG_ROLES.contains(role))
             {
                 out["role"] = role.into();
             }
             let reason = || {
                 leg["error"]["message"]
                     .as_str()
-                    .map(|reason| json!({ "message": reason.chars().take(REASON_CHARS_MAX).collect::<String>() }))
+                    .map(|reason| json!({ "message": capped(reason, REASON_CHARS_MAX) }))
             };
             match leg["status"].as_str()? {
                 "placed" => {
@@ -534,23 +636,30 @@ fn leg_results(elements: &Value, roles: bool) -> Option<Value> {
             Some(out)
         })
         .collect::<Option<Vec<_>>>()?;
-    let fits = |legs: &Vec<Value>| Value::from(legs.as_slice()).to_string().len() <= LEGS_BYTES_MAX;
-    if fits(&projected) {
-        return Some(Value::Array(projected));
+    // Within 4 KiB a page that predates the longer list still reads it.
+    let fits = |legs: &[Value]| Value::from(legs).to_string().len() <= LEGS_BYTES_MAX;
+    let mut legs = projected;
+    for roles in [true, false] {
+        if !roles {
+            strip_roles(&mut legs);
+        }
+        for max in (0..=REASON_CHARS_MAX).rev().step_by(8) {
+            shorten_legs(&mut legs, max);
+            if fits(&legs) {
+                return Some(Value::Array(legs));
+            }
+        }
     }
-    // Roles cost ~20 bytes a leg (AGT-214): shed them before the list that fit without them.
-    let roleless = strip_roles(projected);
-    fits(&roleless).then_some(Value::Array(roleless))
+    Some(Value::Array(legs))
 }
 
-/// The same legs without their display-only roles.
-pub(crate) fn strip_roles(mut legs: Vec<Value>) -> Vec<Value> {
-    for leg in &mut legs {
+/// Drops the legs' display-only roles.
+fn strip_roles(legs: &mut [Value]) {
+    for leg in legs {
         if let Some(leg) = leg.as_object_mut() {
             leg.remove("role");
         }
     }
-    legs
 }
 
 /// Native evidence that some part of the command took effect at the venue.
@@ -931,6 +1040,125 @@ mod tests {
         );
     }
 
+    const PLAIN: &str =
+        "We couldn’t confirm this change. Check your open orders before trying again.";
+
+    fn unconfirmed(cause: &str) -> String {
+        PLAIN.replacen(". ", &format!(": {cause}. "), 1)
+    }
+
+    // TEAL-1221: a 503 on a full 20-order batch leaves every leg unknown with the same long
+    // reason. The list always goes through; only the exchange's words are cut.
+    #[tokio::test]
+    async fn a_full_batch_of_unknown_legs_keeps_every_result_and_id() {
+        let cause = format!(
+            "{} (50001)",
+            "Service temporarily unavailable ".repeat(5).trim_end()
+        );
+        for count in [20_usize, 32] {
+            let id = |index: usize| format!("018bcfe5-6800-7101-8101-{index:012}");
+            let elements: Vec<Value> = (0..count)
+                .map(|index| {
+                    json!({"index":index,"clientOrderId":id(index),"role":"other","status":"unknown",
+                        "error":{"message":unconfirmed(&cause),"outcome":"unknown"}})
+                })
+                .collect();
+            let frame = settled_with_roles(
+                json!({"message":unconfirmed(&cause),"outcome":"unknown","elements":elements}),
+            )
+            .await;
+            assert_eq!(frame["error"]["message"], unconfirmed(&cause));
+            let legs = frame["error"]["elements"]
+                .as_array()
+                .expect("the list survives");
+            assert_eq!(legs.len(), count);
+            for (index, leg) in legs.iter().enumerate() {
+                assert_eq!(leg["index"], index);
+                assert_eq!(leg["clientOrderId"], id(index));
+                assert_eq!(leg["status"], "unknown");
+                let message = leg["error"]["message"].as_str().unwrap();
+                assert!(message.chars().count() <= REASON_CHARS_MAX, "{message}");
+                assert!(
+                    message.starts_with("We couldn’t confirm this change"),
+                    "{message}"
+                );
+                assert!(
+                    message.ends_with(" Check your open orders before trying again."),
+                    "{message}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_exchanges_words_are_cut() {
+        assert_eq!(shorten(PLAIN, 0), PLAIN);
+        let busy = unconfirmed("busy (50001)");
+        assert_eq!(shorten(&busy, 160), busy);
+        let long = unconfirmed(&format!(
+            "the exchange said \"{}\" (102067)",
+            "no such order ".repeat(12).trim()
+        ));
+        let cut = shorten(&long, 160);
+        assert!(
+            cut.starts_with("We couldn’t confirm this change: the exchange said \"no such order"),
+            "{cut}"
+        );
+        assert!(
+            cut.ends_with("…\" (102067). Check your open orders before trying again."),
+            "{cut}"
+        );
+        assert!(cut.chars().count() <= 160, "{cut}");
+        assert_eq!(shorten(&long, 90), PLAIN, "no room for words");
+        // Our sentence after the reason stays too, and so does one before a long note.
+        let after = format!("OKX target 2: {}. {PLAIN}", "busy ".repeat(60).trim());
+        let cut = shorten(&after, 160);
+        assert!(
+            cut.starts_with("OKX target 2: busy") && cut.ends_with(&format!("…. {PLAIN}")),
+            "{cut}"
+        );
+        assert_eq!(shorten(&after, 0), PLAIN);
+        let noted = PLAIN.replacen(". ", &format!(". {}. ", "note ".repeat(200).trim()), 1);
+        assert!(capped(&noted, 160).ends_with("Check your open orders before trying again."));
+        // A refusal has no such sentence: its end is cut, visibly, and its code stays.
+        assert_eq!(
+            shorten(&"é".repeat(200), 160),
+            format!("{}…", "é".repeat(159))
+        );
+        assert_eq!(
+            shorten("no margin at all (51008)", 20),
+            "no margin a… (51008)"
+        );
+        for max in 0..200 {
+            for text in [&long, &after, &noted, &busy] {
+                assert!(
+                    shorten(text, max).ends_with("Check your open orders before trying again.")
+                );
+            }
+        }
+    }
+
+    // Long IDs can take a list past 4 KiB with no reason left to cut; it still goes through.
+    #[tokio::test]
+    async fn a_list_whose_ids_alone_pass_4_kib_is_kept() {
+        let elements: Vec<Value> = (0..32)
+            .map(|index| {
+                json!({"index":index,"clientOrderId":"c".repeat(64),"status":"unknown",
+                "error":{"message":unconfirmed("busy (50001)")}})
+            })
+            .collect();
+        let frame =
+            settled(json!({"message":unconfirmed("busy (50001)"),"elements":elements})).await;
+        let legs = frame["error"]["elements"].as_array().unwrap();
+        assert_eq!(legs.len(), 32);
+        assert!(
+            legs.iter()
+                .all(|leg| leg["clientOrderId"] == "c".repeat(64)
+                    && leg["error"]["message"] == PLAIN)
+        );
+        assert_eq!(frame["error"]["message"], unconfirmed("busy (50001)"));
+    }
+
     // AGT-214 review: near the receipt limit the roles go before the leg list does.
     #[tokio::test]
     async fn a_receipt_near_its_limit_sheds_roles_before_the_leg_list() {
@@ -970,41 +1198,41 @@ mod tests {
             }
         };
         let states: Vec<u8> = (0..=512).map(|chars| state(&"𐐀".repeat(chars))).collect();
-        assert!(
-            states.is_sorted(),
-            "roles go first, then the list: {states:?}"
-        );
+        assert!(states.is_sorted(), "roles go, the legs stay: {states:?}");
         assert!(states.contains(&0) && states.contains(&1), "{states:?}");
+        assert!(!states.contains(&2), "no list is dropped: {states:?}");
     }
 
-    // A kept list under its own 4 KiB bound can still push maximal, escape-heavy
-    // bindings past the receipt limit; the list goes, the unknown outcome stays.
+    // Maximal, escape-heavy bindings leave less room: the command's own text is cut before
+    // any leg goes (TEAL-1221). Only results and IDs that alone overflow lose the list.
     #[tokio::test]
-    async fn a_leg_list_that_would_overflow_the_receipt_is_dropped_and_the_outcome_kept() {
+    async fn a_crowded_receipt_cuts_its_text_before_its_legs() {
         let id = Value::String("018bcfe5-6800-7101-8101-010101010101".into());
-        let elements: Vec<Value> = (0..32)
-            .map(|index| json!({"index":index,"status":"placed","orderIds":["e".repeat(75)]}))
-            .collect();
-        assert!(leg_results(&Value::Array(elements.clone()), false).is_some());
-        let receipt = |instance: &str, name: &str, message: &str| {
+        let receipt = |id_len: usize| {
+            let elements: Vec<Value> = (0..32)
+                .map(|index| json!({"index":index,"status":"placed","orderIds":["e".repeat(id_len)]}))
+                .collect();
             let (out, mut sent, _) = Out::channel(1);
-            let out = out.with_instance_id(Some(instance));
+            let out = out.with_instance_id(Some(&"\u{1}".repeat(128)));
+            let message = unconfirmed(&"𐐀".repeat(600));
             let error = json!({"message":message,"partialOrderIds":["e"],"elements":elements});
-            settle_intent(&out, name, &id, None, 1, 0, Err(error));
-            sent.try_recv().unwrap()
+            settle_intent(&out, &"\u{1}".repeat(256), &id, None, 1, 0, Err(error));
+            let text = sent.try_recv().unwrap();
+            assert!(text.len() <= order_contract::OUTCOME_MAX, "{}", text.len());
+            let frame: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(frame["d"]["outcome"], "unknown");
+            assert_eq!(frame["d"]["error"]["outcome"], "unknown");
+            let message = frame["d"]["error"]["message"].as_str().unwrap();
+            assert!(
+                message.ends_with("Check your open orders before trying again."),
+                "{message}"
+            );
+            (elements, frame["d"]["error"]["elements"].clone())
         };
-        let text = receipt(&"\u{1}".repeat(128), &"\u{1}".repeat(256), &"𐐀".repeat(600));
-        assert!(text.len() <= order_contract::OUTCOME_MAX, "{}", text.len());
-        let frame: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(frame["d"]["outcome"], "unknown");
-        assert_eq!(frame["d"]["error"]["outcome"], "unknown");
-        assert_eq!(frame["d"]["error"].get("elements"), None);
-        // Ordinary bindings keep the same list.
-        let frame: Value = serde_json::from_str(&receipt("r", "a", "m")).unwrap();
-        assert_eq!(
-            frame["d"]["error"]["elements"].as_array().unwrap().len(),
-            32
-        );
+        let (sent, kept) = receipt(75);
+        assert_eq!(kept, Value::from(sent));
+        let (_, impossible) = receipt(256);
+        assert_eq!(impossible, Value::Null);
     }
 
     #[tokio::test]

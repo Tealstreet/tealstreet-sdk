@@ -2684,6 +2684,21 @@ describe('an unknown placement’s per-leg results', () => {
     expect(delegatedLegResults(rows)).toEqual(rows);
   });
 
+  // TEAL-1221: a full batch of unknown legs passes 4 KiB on IDs and our own sentence alone.
+  it('keeps every leg of a full batch whose list passes 4 KiB', () => {
+    const message = 'We couldn’t confirm this change. Check your open orders before trying again.';
+    const rows = Array.from({ length: 32 }, (_, index) => ({
+      index,
+      clientOrderId: `018bcfe5-6800-7101-8101-${String(index).padStart(12, '0')}`,
+      status: 'unknown',
+      error: { message },
+    }));
+    expect(JSON.stringify(rows).length).toBeGreaterThan(4 * 1024);
+    expect(delegatedLegResults(rows)).toEqual(rows);
+    const over = rows.map(({ index }) => ({ index, status: 'placed', orderIds: ['x'.repeat(256)] }));
+    expect(delegatedLegResults(over)).toBeUndefined();
+  });
+
   it.each([
     ['an unknown status', [...legs, { index: 3, status: 'future' }]],
     ['a negative index', [{ ...legs[0], index: -1 }]],
@@ -2693,10 +2708,6 @@ describe('an unknown placement’s per-leg results', () => {
     ['too many legs', Array.from({ length: 33 }, (_, index) => ({ index, status: 'applied' }))],
     ['an empty list', []],
     ['an ID over 256 UTF-8 bytes', [{ index: 0, status: 'placed', orderIds: ['é'.repeat(129)] }]],
-    [
-      'a list over 4 KiB',
-      Array.from({ length: 32 }, (_, index) => ({ index, status: 'notSent', error: { message: 'x'.repeat(160) } })),
-    ],
   ])('drops a list with %s and keeps the row', async (_case, elements) => {
     const { box } = await settle({ outcome: 'unknown', error: { message: 'raw', outcome: 'unknown', elements } });
     expect(box.entries()[0]).toMatchObject({ state: 'unknown', error: { message: 'raw' } });
