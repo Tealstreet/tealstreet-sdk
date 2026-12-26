@@ -1,0 +1,234 @@
+//! Cancelling one leg of a TP/SL order removes it in place (TEAL-868). BloFin accepting the
+//! edit is not proof: the read-back must list the kept leg without the removed one, and a
+//! read that proves nothing never cancels the leg that still rests.
+#[allow(dead_code)]
+mod support;
+use safe_cex_engine::model::OrderStatus;
+use safe_cex_engine::{Action, Command, Event, Method, Notice};
+use support::*;
+
+const TP: &str = "500__take_profit";
+const SL: &str = "500__stop_loss";
+const ACCEPTED: &str =
+    r#"{"code":"0","msg":"success","data":{"tpslId":"500","code":"0","msg":null}}"#;
+
+/// The TP/SL order with these triggers; an empty one is a leg it does not have.
+fn row(tp: &str, sl: &str) -> String {
+    let price = |p: &str| {
+        if p.is_empty() {
+            "null".to_owned()
+        } else {
+            format!(r#""{p}""#)
+        }
+    };
+    format!(
+        r#"{{"instId":"BTC-USDT","tpslId":"500","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":{},"tpOrderPrice":"-1","slTriggerPrice":{},"slOrderPrice":"-1","slTriggerPriceType":"mark","state":"live"}}"#,
+        price(tp),
+        price(sl)
+    )
+}
+fn frame(h: &mut Harness, tp: &str, sl: &str) {
+    h.ws(&format!(
+        r#"{{"arg":{{"channel":"orders-algo"}},"data":[{}]}}"#,
+        row(tp, sl)
+    ));
+}
+fn listed(tp: &str, sl: &str) -> String {
+    format!(r#"{{"code":"0","data":[{}]}}"#, row(tp, sl))
+}
+/// Cancels `leg` of the order; BloFin accepts its removal and the read-back is next.
+fn removal(leg: &str) -> Harness {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    frame(&mut h, "65000", "55000");
+    h.requests.clear();
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: vec![leg.into()],
+        }),
+    );
+    h.collect();
+    h.reply("amend-tpsl", ACCEPTED);
+    h
+}
+fn status(h: &Harness, id: &str) -> Option<OrderStatus> {
+    h.e.store().order(id).map(|o| o.status)
+}
+fn open(h: &Harness, id: &str) -> bool {
+    status(h, id) == Some(OrderStatus::Open)
+}
+fn gone(h: &Harness, id: &str) -> bool {
+    matches!(status(h, id), None | Some(OrderStatus::Canceled))
+}
+fn done(h: &Harness) -> bool {
+    h.actions
+        .iter()
+        .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 7, .. })))
+}
+fn writes(h: &Harness) -> Vec<&str> {
+    h.requests
+        .iter()
+        .filter(|(method, _)| *method == Method::Post)
+        .map(|(_, url)| url.rsplit('/').next().unwrap())
+        .collect()
+}
+/// Fires the 500 ms pause before the next read.
+fn next_read(h: &mut Harness) {
+    let at = h.now + 500.0;
+    let timer = h
+        .actions
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms == at => Some(*timer),
+            _ => None,
+        })
+        .expect("the read is repeated after a pause");
+    h.handle(at, Event::TimerFired { timer });
+    h.collect();
+}
+
+#[test]
+fn a_removal_is_proven_by_a_read_without_the_leg() {
+    for (leg, kept, body) in [(TP, SL, listed("", "55000")), (SL, TP, listed("65000", ""))] {
+        let mut h = removal(leg);
+        assert!(!gone(&h, leg), "{leg}: accepted is not proven");
+        h.reply("tpslId=500", &body);
+        assert!(done(&h), "{:?}", h.failures);
+        assert!(gone(&h, leg), "{leg}");
+        assert!(open(&h, kept), "{kept}");
+        assert_eq!(writes(&h), ["amend-tpsl"]);
+    }
+}
+
+/// BloFin applies an accepted edit after its answer, so a read can still list the leg.
+#[test]
+fn a_read_still_listing_the_leg_is_read_again() {
+    let mut h = removal(TP);
+    h.reply("tpslId=500", &listed("65000", "55000"));
+    assert!(!done(&h) && h.failures.is_empty());
+    next_read(&mut h);
+    h.reply("tpslId=500", &listed("", "55000"));
+    assert!(done(&h), "{:?}", h.failures);
+    assert!(gone(&h, TP) && open(&h, SL));
+    assert_eq!(writes(&h), ["amend-tpsl"]);
+}
+
+/// A leg BloFin keeps listing was not removed: the cancel must not report success or hide it.
+#[test]
+fn a_leg_that_stays_listed_is_reported_and_stays_open() {
+    for (leg, name) in [(TP, "take profit"), (SL, "stop")] {
+        let mut h = removal(leg);
+        for read in 0..3 {
+            if read > 0 {
+                next_read(&mut h);
+            }
+            h.reply("tpslId=500", &listed("65000", "55000"));
+        }
+        assert!(!done(&h), "{leg}");
+        let error = h.failures.last().expect("the removal is unconfirmed");
+        assert!(
+            error.message.contains(name)
+                && error.message.contains("still lists it")
+                && error.message.contains("Check Open Orders"),
+            "{}",
+            error.message
+        );
+        assert!(open(&h, TP) && open(&h, SL), "both legs still rest");
+        assert_eq!(
+            writes(&h),
+            ["amend-tpsl"],
+            "nothing is re-sent or cancelled"
+        );
+        assert!(
+            h.pending.iter().any(|r| r.url.contains("orders-pending")),
+            "a census settles it"
+        );
+    }
+}
+
+/// A read that fails says nothing about the kept stop, so it is never cancelled for one.
+#[test]
+fn a_failed_read_never_cancels_the_kept_stop() {
+    for (code, body) in [
+        (503, String::new()),
+        (200, r#"{"code":"500","msg":"busy","data":null}"#.to_owned()),
+        (200, "not json".to_owned()),
+        (200, listed("65000", "55000").replace("65000", "bad")),
+        (200, listed("", "55000").replace("55000", "bad")),
+    ] {
+        // Bounded reads that never answer leave the stop resting.
+        let mut h = removal(TP);
+        for read in 0..3 {
+            if read > 0 {
+                next_read(&mut h);
+            }
+            let request = h.take("tpslId=500");
+            h.respond_status(request, code, &body);
+        }
+        let error = h.failures.last().expect("the removal is unconfirmed");
+        assert!(
+            error.message.contains("could not be read back"),
+            "{}",
+            error.message
+        );
+        assert_eq!(writes(&h), ["amend-tpsl"], "{code} {body}");
+        assert!(open(&h, SL), "{code} {body}");
+        // One that answers after a failure proves the removal.
+        let mut h = removal(TP);
+        let request = h.take("tpslId=500");
+        h.respond_status(request, code, &body);
+        next_read(&mut h);
+        h.reply("tpslId=500", &listed("", "55000"));
+        assert!(done(&h), "{:?}", h.failures);
+        assert!(gone(&h, TP) && open(&h, SL));
+    }
+}
+
+/// The next stop edit must not expect the take-profit the proof removed, whether or not a
+/// frame sent before the removal still shows it.
+#[test]
+fn a_stop_edit_after_a_removal_does_not_expect_the_removed_leg() {
+    for stale in [None, Some(true), Some(false)] {
+        let mut h = removal(TP);
+        if stale == Some(true) {
+            frame(&mut h, "65000", "55000");
+        }
+        h.reply("tpslId=500", &listed("", "55000"));
+        assert!(done(&h), "{stale:?}: {:?}", h.failures);
+        if stale == Some(false) {
+            frame(&mut h, "65000", "55000");
+        }
+        assert!(gone(&h, TP), "{stale:?}: the removed leg stays removed");
+        h.actions.clear();
+        h.handle(
+            h.now + 1.0,
+            Event::Command(Command::AmendOrder {
+                command: 7,
+                id: SL.into(),
+                price: Some(56000.0),
+                amount: None,
+            }),
+        );
+        h.collect();
+        h.reply("amend-tpsl", ACCEPTED);
+        h.reply("tpslId=500", &listed("", "56000"));
+        assert!(done(&h), "{stale:?}: {:?}", h.failures);
+        assert_eq!(h.e.store().order(SL).unwrap().price, 56000.0);
+    }
+}
+
+/// A frame moving the leg after the removal was planned is a newer edit than the proof.
+#[test]
+fn a_leg_moved_since_the_removal_is_left_open() {
+    let mut h = removal(TP);
+    let read = h.take("tpslId=500");
+    frame(&mut h, "66000", "55000");
+    h.respond(read, &listed("", "55000"));
+    assert!(done(&h), "{:?}", h.failures);
+    assert!(open(&h, TP) && open(&h, SL));
+    assert_eq!(h.e.store().order(TP).unwrap().price, 66000.0);
+}
