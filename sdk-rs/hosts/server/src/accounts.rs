@@ -5882,7 +5882,7 @@ pub mod testing {
     }
 
     /// Whether the account returned to `out`'s browser signer.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "delegated-order-frames"))]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn return_to_browser(account: &Account, out: Outbox) -> bool {
         account.signing.return_to_browser(9, out).is_ok()

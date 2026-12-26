@@ -394,7 +394,7 @@ impl Running {
         self.orders_sent.load(Ordering::Acquire) > 0
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "delegated-order-frames"))]
     pub(crate) fn hold_jobs_for_test(
         &self,
     ) -> std::sync::MutexGuard<'_, (Vec<crate::user_drain::Job>, usize)> {
