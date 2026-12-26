@@ -5767,7 +5767,10 @@ fn a_position_list_that_fails_after_a_reopen_is_asked_for_again() {
         h.respond("/v5/position/list", 500, "{}");
     }
     assert!(h.engine.store().loaded().positions_stale, "listed nothing");
-    h.advance(6_000.);
-    answer(&mut h);
+    // Reads that landed before the gap can cost one more list.
+    for _ in 0..2 {
+        h.advance(6_000.);
+        answer(&mut h);
+    }
     assert!(!h.engine.store().loaded().positions_stale);
 }

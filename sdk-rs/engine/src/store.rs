@@ -60,6 +60,10 @@ struct PositionsAsked {
     /// The request whose response is being handled. A proof outside one, from a stream, has no date.
     landing: Option<f64>,
     oldest: f64,
+    /// The oldest since each part of the account was last listed; gaps in the stream do not reset it.
+    parts: Vec<(Box<str>, f64)>,
+    /// The same for a part never listed.
+    first: f64,
     #[cfg(not(target_arch = "wasm32"))]
     proven: Option<f64>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -71,6 +75,8 @@ impl Default for PositionsAsked {
         Self {
             landing: None,
             oldest: f64::INFINITY,
+            parts: Vec::new(),
+            first: f64::INFINITY,
             #[cfg(not(target_arch = "wasm32"))]
             proven: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -83,6 +89,28 @@ impl PositionsAsked {
     /// When the list landing now was asked for, or earlier; None for a stream's.
     fn asked(&self) -> Option<f64> {
         self.landing.map(|sent| self.oldest.min(sent))
+    }
+
+    fn landed(&mut self, sent: Option<f64>) {
+        self.landing = sent;
+        let sent = sent.unwrap_or(f64::INFINITY);
+        self.oldest = self.oldest.min(sent);
+        self.first = self.first.min(sent);
+        for (_, oldest) in &mut self.parts {
+            *oldest = oldest.min(sent);
+        }
+    }
+
+    /// `part` is listed now: whether every read behind it was asked for at or after `at`, or it was streamed.
+    fn listed_since(&mut self, part: &str, at: f64) -> bool {
+        let oldest = match self.parts.iter_mut().find(|(known, _)| **known == *part) {
+            Some((_, oldest)) => std::mem::replace(oldest, f64::INFINITY),
+            None => {
+                self.parts.push((part.into(), f64::INFINITY));
+                self.first
+            }
+        };
+        self.landing.is_none() || oldest >= at
     }
 
     fn proved(&mut self) {
@@ -102,8 +130,6 @@ impl PositionsAsked {
 struct PositionsGap {
     /// When the stream closed or reopened.
     at: f64,
-    /// The oldest request that landed since, or since the last list: a list may be built from several.
-    oldest: f64,
     /// The parts of the account whose last list was asked for after the gap, or streamed.
     listed: Vec<Box<str>>,
 }
@@ -1496,14 +1522,7 @@ impl Store {
 
     /// The response being handled answers a request sent at `sent`; None once it is handled.
     pub(crate) fn note_read_landing(&mut self, sent: Option<f64>) {
-        self.positions_asked.landing = sent;
-        self.positions_asked.oldest = self
-            .positions_asked
-            .oldest
-            .min(sent.unwrap_or(f64::INFINITY));
-        if let (Some(gap), Some(sent)) = (&mut self.positions_gap, sent) {
-            gap.oldest = gap.oldest.min(sent);
-        }
+        self.positions_asked.landed(sent);
     }
 
     /// Absence is meaningful only after a clean account-wide reconciliation.
@@ -1527,7 +1546,6 @@ impl Store {
         }
         self.positions_gap = Some(PositionsGap {
             at: now,
-            oldest: f64::INFINITY,
             listed: Vec::new(),
         });
         self.set_loaded(|loaded| loaded.positions_stale = loaded.positions);
@@ -1563,12 +1581,16 @@ impl Store {
             self.loaded.positions_complete = complete;
             self.changes.status = true;
         }
+        let gap_at = self
+            .positions_gap
+            .as_ref()
+            .map_or(f64::INFINITY, |gap| gap.at);
+        let since = self.positions_asked.listed_since(part, gap_at);
         if let Some(gap) = &mut self.positions_gap {
             gap.listed.retain(|known| **known != *part);
-            if self.positions_asked.landing.is_none() || gap.oldest >= gap.at {
+            if since {
                 gap.listed.push(part.into());
             }
-            gap.oldest = f64::INFINITY;
             let stale = account
                 .iter()
                 .any(|part| !gap.listed.iter().any(|known| **known == **part));
@@ -4766,14 +4788,15 @@ mod tests {
         assert!(store.loaded().positions_stale && !store.loaded().orders_stale);
         assert!(!list_positions(&mut store, None, true), "from the stream");
 
-        // one built from several reads is as old as the first of them
-        store.note_read_landing(Some(5.));
-        store.mark_positions_stale(30.);
-        assert!(!list_positions(&mut store, Some(31.), true));
-        store.mark_positions_stale(30.);
+        // one built from several reads is as old as the first of them, landed before the gap or since
         store.note_read_landing(Some(29.));
+        store.mark_positions_stale(30.);
         assert!(list_positions(&mut store, Some(31.), true));
         assert!(!list_positions(&mut store, Some(32.), true));
+        store.mark_positions_stale(35.);
+        store.note_read_landing(Some(34.));
+        assert!(list_positions(&mut store, Some(36.), true));
+        assert!(!list_positions(&mut store, Some(37.), true));
 
         store.mark_positions_stale(40.);
         store.reset_account();
@@ -4798,6 +4821,28 @@ mod tests {
         assert!(land(9., "dex"), "sent before the gap");
         assert!(!land(13., "dex"));
         assert!(land(9., "core"), "sent before the gap");
+    }
+
+    /// Another part's list says nothing of this one's first page, which landed before the gap.
+    #[test]
+    fn a_part_listed_across_the_gap_stays_stale_whatever_part_lands_between() {
+        const ACCOUNT: &[&str] = &["linear", "inverse"];
+        let mut store = Store::default();
+        store.set_positions(Vec::new());
+        let list = |store: &mut Store, sent: f64, part: &str| {
+            store.note_read_landing(Some(sent));
+            store.reconcile_positions_part(true, part, ACCOUNT);
+            store.note_read_landing(None);
+            store.loaded().positions_stale
+        };
+        list(&mut store, 1., "linear");
+        list(&mut store, 1., "inverse");
+        store.note_read_landing(Some(8.));
+        store.mark_positions_stale(10.);
+        assert!(list(&mut store, 11., "inverse"));
+        assert!(list(&mut store, 12., "inverse"));
+        assert!(list(&mut store, 13., "linear"), "its first page is older");
+        assert!(!list(&mut store, 14., "linear"));
     }
 
     #[test]

@@ -75,10 +75,11 @@ neither flag stands in for the other. An older source never sends the bit.
   could not map. `set_positions` and row updates never do. A venue that commits a whole
   list must call it, or the flag stays set.
 - Only a list asked for at or after the gap counts, or one a stream sent. A list built from
-  several reads is as old as the oldest that landed since the last list, so any older read
-  landing late can keep the flag for one more list.
+  several reads is as old as the oldest that landed since that part's last list, before the
+  gap or after it, so any older read can keep the flag for one more list.
 - A venue that lists the account in parts calls `reconcile_positions_part`; every part must
-  be listed since the gap (Hyperliquid dexes, Phemex currencies, Bybit categories).
+  be listed since the gap (Hyperliquid dexes, Phemex currencies, Bybit categories). A part
+  whose read keeps failing keeps the whole list marked out of date, on purpose.
 - A venue must list positions again while the flag is set. OKX and GRVT ask 5 s later,
   Binance through its 10 s repair throttle, and Bybit and Bitget on their account poll.
 - A private spot account holds no positions: `set_no_positions` keeps the flag off.
