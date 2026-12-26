@@ -69,6 +69,26 @@ node --import tsx npm/test-consumer.mts [--chrome <path>]     # installs it outs
   a real browser: neither the type check nor the build notices a stub that is called.
 - `check-pack.mjs` refuses unexpected files, source maps, credentials, private hosts and any
   dependency.
-- **`"private": true` stays in `npm/package.json`,** and the pack check requires it. Publishing, the
-  name and the licence are Sam's call; the release step is in `README.md`, and there is no publish job.
-  When it is approved, follow the tag release in `packages/exchange-mcp/CLAUDE.md`.
+- **`"private": true` stays in `npm/package.json`,** and the pack check requires it. Only
+  `build.mjs --release <x.y.z>` drops it, in the built manifest.
+
+### Releasing to npm
+
+**Publishing is a public act that can't be undone: npm never lets a version be reused. It needs
+an explicit yes from the owner each time.** `cosigned-client-release.yml` runs when a
+`cosigned-client-vX.Y.Z` tag is pushed. It builds that version, tests the tarball outside the repo,
+then publishes that same file with provenance through npm trusted publishing. There is no npm token.
+
+1. Pick a commit on `master` that has a `rust-beta-wasm-*` release for its engine sources. This
+   prints the release, or fails: `GH_TOKEN=$(gh auth token) node npm/build.mjs --release X.Y.Z`.
+   Delete `npm/dist` afterwards: that tarball is publishable.
+2. `git tag cosigned-client-vX.Y.Z <commit> && git push origin cosigned-client-vX.Y.Z`
+
+A run that failed before publishing can be re-run. If its commit was wrong, use the next version.
+
+**First release only:** npm accepts a trusted publisher only for a package that already exists. A
+maintainer of the `@tealstreet` scope reserves the name with `npm stage publish` (npm shows a public
+`0.0.0-stage` placeholder), then adds the publisher on the package's Settings page: this repo,
+`cosigned-client-release.yml`, with **Allow npm publish** checked. npm drops a new publisher that has
+not published within 2 days, so push the tag soon after. `exchange-mcp`'s publisher covers only
+that package.
