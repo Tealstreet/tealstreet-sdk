@@ -17,7 +17,7 @@ against 22704818 B before them), which the reserve holds.
 
 | module | PR B | cap before | cap after |
 | --- | ---: | ---: | ---: |
-| combined | [22704289](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52018098629/job/160836509438) | 20114432 | 22715392 |
+| combined | [22704289](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52018098681/job/160836509438) | 20114432 | 22715392 |
 
 ## 2026-12-26 — #4682 raises the combined ceiling
 
