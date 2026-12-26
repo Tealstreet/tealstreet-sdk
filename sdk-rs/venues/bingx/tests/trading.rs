@@ -31,6 +31,7 @@ pub enum Pending {
     Trade(trading::Request),
     ProtectiveReference(Box<trading::ReferenceRead>),
     PriceBand(Box<trading::BandRead>),
+    PositionMode(Box<trading::ModeRead>),
 }
 impl Pending {
     fn into_trade(self) -> Option<trading::Request> {
@@ -82,6 +83,7 @@ impl Venue for TestVenue {
         }
     }
     fn start(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.trading.set_mode_known(true);
         self.trading.set_min_order_value("BTC-USDT", 2.0);
         cx.store.set_markets(vec![market()]);
         cx.store.set_tickers(vec![Ticker {
@@ -162,6 +164,11 @@ impl Venue for TestVenue {
                     .band_response(cx, Some(&self.credentials), *read, response);
                 return;
             }
+            Pending::PositionMode(read) => {
+                self.trading
+                    .mode_response(cx, Some(&self.credentials), *read, response);
+                return;
+            }
         };
         let _ = (request.places_order(), request.changes_settings());
         self.acknowledgements.push((
@@ -233,6 +240,7 @@ impl Venue for TestVenue {
             }
             Pending::ProtectiveReference(read) => read.reject(cx, &error.message),
             Pending::PriceBand(read) => read.reject(cx, &error.message),
+            Pending::PositionMode(read) => read.reject(cx, &error.message),
         }
     }
     fn on_request_failed(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: &str) {
@@ -243,6 +251,7 @@ impl Venue for TestVenue {
             }
             Pending::ProtectiveReference(read) => read.reject(cx, error),
             Pending::PriceBand(read) => read.reject(cx, error),
+            Pending::PositionMode(read) => read.reject(cx, error),
         }
     }
     fn on_sign_error(
@@ -258,6 +267,7 @@ impl Venue for TestVenue {
             }
             Pending::ProtectiveReference(read) => read.reject(cx, &error.message),
             Pending::PriceBand(read) => read.reject(cx, &error.message),
+            Pending::PositionMode(read) => read.reject(cx, &error.message),
         }
     }
     fn on_timer(&mut self, _: &mut Cx<'_, Pending>, _: TimerId) {}
@@ -278,6 +288,10 @@ impl Venue for TestVenue {
                 .unwrap();
             }
             return;
+        }
+        // As `Bingx`: the account keeps what a command proved about the mode.
+        if let Some(known) = self.trading.take_mode_change() {
+            self.trading.set_mode_known(known);
         }
         let entries = &mut self.admitted_entries;
         self.trading

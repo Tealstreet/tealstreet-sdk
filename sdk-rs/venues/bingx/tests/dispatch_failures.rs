@@ -45,10 +45,12 @@ impl Harness {
         }
         .build();
         let mut engine = safe_cex_engine::test_support::seeded_engine(venue);
+        engine.set_signer(Some(local.clone())).unwrap();
+        engine.store_mut().set_markets(vec![market()]);
+        support::read_one_way(&mut engine, 1_000.);
         engine
             .set_signer(Some(std::sync::Arc::new(Parked(local.clone()))))
             .unwrap();
-        engine.store_mut().set_markets(vec![market()]);
         engine.store_mut().set_tickers(vec![Ticker {
             id: "BTC-USDT".into(),
             symbol: "BTCUSDT".into(),

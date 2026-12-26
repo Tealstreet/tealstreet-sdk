@@ -30,7 +30,8 @@ use safe_cex_engine::{
 use std::collections::{HashMap, HashSet, VecDeque};
 
 const LISTEN_KEY: &str = "/openApi/user/auth/userDataStream";
-const POSITION_MODE: &str = "/openApi/swap/v1/positionSide/dual";
+use crate::paths::POSITION_MODE;
+use crate::wire::ModeEnvelope;
 const POSITIONS: &str = "/openApi/swap/v2/user/positions";
 const BALANCE: &str = "/openApi/swap/v3/user/balance";
 const OPEN_ORDERS: &str = "/openApi/swap/v2/trade/openOrders";
@@ -123,6 +124,8 @@ pub struct Account {
     pub(crate) slots: Slots<Identity>,
     started: bool,
     mode_known: bool,
+    /// The last answer was blank: enough to load positions, never to choose a write's side.
+    mode_blank: bool,
     mode_in_flight: bool,
     epoch: u64,
     key_in_flight: bool,
@@ -924,8 +927,26 @@ impl Account {
         }
     }
 
+    /// Whether a write may trust the stored mode.
     pub(crate) fn mode_known(&self) -> bool {
-        self.mode_known
+        self.mode_known && !self.mode_blank
+    }
+
+    /// A command read or set the mode, or BingX refused the stored one, which the
+    /// next poll or command re-reads.
+    pub(crate) fn mode_changed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        credentials: &Credentials,
+        known: bool,
+    ) {
+        let trusted = self.mode_known();
+        self.mode_known = known;
+        self.mode_blank = false;
+        if known && !trusted {
+            self.bump_positions();
+            self.fetch_positions(cx, credentials);
+        }
     }
 
     pub fn reconcile(&mut self, cx: &mut Cx<'_, Pending>, credentials: &Credentials) {
@@ -1402,11 +1423,15 @@ impl Account {
                 }
                 match serde_json::from_str::<ModeEnvelope>(response.body) {
                     Ok(row) => {
-                        if !self.mode_known || cx.store.hedged() != row.data.dual {
+                        // Blank reads as one-way at startup, and later changes no stored mode.
+                        let stored = self.mode_known && cx.store.hedged();
+                        let hedged = row.data.dual.unwrap_or(stored);
+                        if !self.mode_known || cx.store.hedged() != hedged {
                             self.bump_positions();
                         }
                         self.mode_known = true;
-                        cx.store.set_hedged(row.data.dual);
+                        self.mode_blank = row.data.dual.is_none();
+                        cx.store.set_hedged(hedged);
                         self.fetch_positions(cx, credentials);
                     }
                     Err(_) => cx.notice(
