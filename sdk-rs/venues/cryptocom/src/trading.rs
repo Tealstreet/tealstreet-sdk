@@ -46,6 +46,16 @@ fn unknown_inventory_row(
     );
 }
 
+/// The engine's own sentence already says this and ends with the action, so it stays as is.
+fn unconfirmed_text(message: &str) -> String {
+    if safe_cex_engine::error::split_action(message).1.is_some() {
+        return message.to_owned();
+    }
+    format!(
+        "{message}. We couldn’t confirm this change. Check your open orders before trying again."
+    )
+}
+
 fn local_mutation_policy() -> Policy {
     Policy {
         operation: Operation::Mutation,
@@ -735,10 +745,7 @@ impl Cryptocom {
             return;
         };
         let mut error = error;
-        error.message = format!(
-            "{}. We couldn’t confirm this change. Check your open orders before trying again.",
-            error.message
-        );
+        error.message = unconfirmed_text(&error.message);
         error.presents = true;
         let _ = cx.fail_plan(plan, error);
     }
@@ -1056,9 +1063,8 @@ impl Cryptocom {
                 ))
             });
             self.report_unknown(cx, &request);
-            let mut error = VenueError::new(format!(
-                "{}. We couldn’t confirm this change. Check your open orders before trying again.",
-                diagnostic.as_deref().unwrap_or("Write was not confirmed")
+            let mut error = VenueError::new(unconfirmed_text(
+                diagnostic.as_deref().unwrap_or("Write was not confirmed"),
             ))
             .outcome(Outcome::Unknown);
             error.presents = true;

@@ -555,3 +555,32 @@ fn trade_dispatch_has_no_panic_arm() {
             .contains("unreachable!(\"a trade request retains its pending value\")")
     );
 }
+
+#[test]
+fn an_unproven_reply_reads_as_one_sentence_with_one_action() {
+    for (body, message) in [
+        (
+            ACCEPTED,
+            "The exchange reply didn’t confirm this change. Check your open orders before trying again.",
+        ),
+        (
+            UNKNOWN,
+            "The exchange reply didn’t confirm this change: venue unavailable (50001). Check your open orders before trying again.",
+        ),
+    ] {
+        let mut h = loaded();
+        let request = place(&mut h, 1);
+        h.event(Event::HttpResponse {
+            request: request.id,
+            response: Response {
+                status: 503,
+                headers: "",
+                body,
+            },
+        });
+        advance(&mut h);
+        assert_eq!(h.failures.len(), 1);
+        assert_eq!(h.failures[0].outcome, Some(Outcome::Unknown));
+        assert_eq!(h.failures[0].message, message);
+    }
+}

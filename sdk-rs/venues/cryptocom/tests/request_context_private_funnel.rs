@@ -1448,8 +1448,7 @@ fn fail_released_write(h: &mut Harness, request: &HttpRequest, timeout: bool) {
     }
 }
 
-const ENGINE_UNKNOWN_TEXT: &str =
-    "We couldn’t confirm this change. Check your open orders before trying again.";
+const UNCONFIRMED: &str = "confirm this change. Check your open orders before trying again.";
 fn assert_unknown_batch_stop(h: &mut Harness, placed: &[&str]) {
     let terminal = terminals(&h.actions);
     assert_eq!(
@@ -1462,7 +1461,7 @@ fn assert_unknown_batch_stop(h: &mut Harness, placed: &[&str]) {
         .expect_err("uncertainty cannot complete successfully");
     assert_eq!(error.outcome, Some(Outcome::Unknown));
     assert!(
-        error.message.contains(ENGINE_UNKNOWN_TEXT),
+        safe_cex_engine::error::carries_guidance(&error.message, UNCONFIRMED),
         "{}",
         error.message
     );
