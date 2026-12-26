@@ -107,6 +107,8 @@ pub struct Trading {
     /// O1 interim: a managed account delivery cannot complete a legacy trading
     /// command, so its reconcile runs from this zero-delay timer (O2 deletes it).
     deferred: Option<safe_cex_engine::TimerId>,
+    /// The next order of a long placement waits for its turn (`order_limit`).
+    turn: Option<safe_cex_engine::TimerId>,
 }
 fn mode(m: MarginType) -> &'static str {
     if m == MarginType::Isolated {
@@ -1135,6 +1137,15 @@ impl Orderly {
         let Some(job) = self.trading.active.as_mut() else {
             return;
         };
+        if self.trading.turn.is_some() {
+            return;
+        }
+        if !job.steps.is_empty()
+            && let Some(wait) = cx.order_turn(job.command)
+        {
+            self.trading.turn = Some(cx.set_timer(wait));
+            return;
+        }
         let Some(mut step) = job.steps.pop_front() else {
             let job = self.trading.active.take().unwrap();
             if let Some(mut error) = job.error {
@@ -1772,6 +1783,11 @@ impl Orderly {
         cx: &mut Cx<'_, Pending>,
         timer: safe_cex_engine::TimerId,
     ) -> bool {
+        if self.trading.turn == Some(timer) {
+            self.trading.turn = None;
+            self.trade_next(cx);
+            return true;
+        }
         if self.trading.deferred == Some(timer) {
             self.trading.deferred = None;
             self.trade_reconcile(cx);

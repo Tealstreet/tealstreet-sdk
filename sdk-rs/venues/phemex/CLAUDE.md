@@ -54,13 +54,14 @@ place call, so each leg is one `/g-orders/create`. Creates, cancels, `activeList
 `accountPositions` share one budget of 500 requests a minute per user. Live (2026-12-26) it is a
 fixed window that refills whole at the minute, not a rolling one, and a create past it answers HTTP
 429 / `39995`. The browser proxy does not expose the `x-ratelimit-*` headers, so pace without them:
-61 legs go at once, later ones 200 ms apart across all ladders (`legs_paced_to`), at most 361 a minute
+61 legs go at once, later ones 200 ms apart across all ladders (`order_limit`, `sdk-rs/README.md`
+"Order spacing"), at most 361 a minute
 beside the 2 s account poll. Where the header is readable and shows 100 or fewer left, legs go 3 s
 apart until it refills. Do not read the account after each leg: two reads a leg is what spent the
 budget (341 legs: 313 creates and 388 reads, then a 429 at 76 s). It is read after the last leg.
 A leg due during a 429 pause waits for it. No leg starts that could not be answered 5 s before the
 caller's deadline; the command then ends with every leg's own result, the rest never sent.
-The TS reference paces the same way (`waitForLegTurn`).
+The TS reference paces the same way (`LadderPace`).
 
 A 429 on a leg stays Unknown and is never resent, but it is an answer: its symbol is read back when
 the pause ends. An unanswered leg waits for its signed expiry plus 5 s, unless its clOrdID is already

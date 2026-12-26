@@ -570,6 +570,11 @@ impl Derive {
     }
 }
 impl Venue for Derive {
+    /// 5 matching requests in each 5 s per wallet, cancels included:
+    /// https://docs.derive.xyz/rate-limits
+    fn order_limit(&self) -> Option<safe_cex_engine::OrderLimit> {
+        Some(safe_cex_engine::OrderLimit::per(5, 5_000))
+    }
     /// Every command write is a managed request its command owns (TEAL-872).
     fn fences_command_writes() -> bool {
         true

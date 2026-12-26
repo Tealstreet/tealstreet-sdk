@@ -1925,3 +1925,27 @@ fn the_minimum_order_value_reaches_the_order_minimum() {
         .order_minimum(market, safe_cex_engine::model::OrderType::Market);
     assert_eq!(minimum.value, 5.0);
 }
+
+/// TEAL-1219: a long scaled order goes out one order at a time, inside the documented limit.
+#[test]
+fn a_long_scaled_order_stays_inside_the_order_limit() {
+    for legs in [100, 340] {
+        let mut h = Harness::new();
+        let orders = (0..legs)
+            .map(|_| serde_json::from_value(limit()).unwrap())
+            .collect();
+        let ladder =
+            safe_cex_engine::test_support::ladder(&mut h.engine, 1_000., orders, |r, n| {
+                r.url
+                    .contains("/fapi/v1/order?")
+                    .then(|| format!(r#"{{"orderId":{}}}"#, n + 1))
+            });
+        assert_eq!(ladder.placed(), legs);
+        assert_eq!(ladder.sent.len(), legs);
+        assert!(
+            ladder.most_in(10_000.) <= 300,
+            "{}",
+            ladder.most_in(10_000.)
+        );
+    }
+}

@@ -31,6 +31,7 @@ struct Run {
 /// already used in the first one; `headers` is whether the host can read what is left.
 fn run(legs: usize, latency: f64, spent: usize, headers: bool) -> Run {
     let mut e = rejection_engine(vec![]);
+    e.spaced = Some(Default::default());
     let mut out = Run::default();
     let mut minutes = BTreeMap::from([(0_u64, spent)]);
     let mut timers: Vec<(TimerId, f64)> = Vec::new();

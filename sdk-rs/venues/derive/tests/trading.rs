@@ -12,9 +12,12 @@ const ASSET: &str = "0xAf65752C4643E25C02F693f9D4FE19cF23a095E3";
 const MARKET: &str = r#"{"instrument_type":"perp","instrument_name":"ETH-PERP","is_active":true,"tick_size":"0.01","minimum_amount":"0.01","maximum_amount":"10000","amount_step":"0.001","maker_fee_rate":"0.0001","taker_fee_rate":"0.0003","base_fee":"0.01","base_currency":"ETH","quote_currency":"USDC","perp_details":{"srm_perp_margin_requirements":{"im_perp_req":"0.066","max_leverage":"15.15"}},"base_asset_address":"0xAf65752C4643E25C02F693f9D4FE19cF23a095E3","base_asset_sub_id":"0"}"#;
 
 fn signer() -> (Provider, Identities) {
+    signer_from("ab")
+}
+fn signer_from(byte: &str) -> (Provider, Identities) {
     let policy = serde_json::from_str(r#"{"primary":{"source":"scalarOnly","signingAlgorithm":"secp256k1Digest","secretEncoding":"hex","trimSigning":false}}"#).unwrap();
     let (provider, identities, _) = safe_cex_crypto::signer::LocalSigner::from_json_with_facts(
-        serde_json::json!({"primary":{"secret":format!("0x{}", "ab".repeat(32))}}).to_string(),
+        serde_json::json!({"primary":{"secret":format!("0x{}", byte.repeat(32))}}).to_string(),
         policy,
         false,
     )
@@ -30,7 +33,9 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
-        let mut h = Self::booted(WALLET);
+        Self::seeded(Self::booted(WALLET))
+    }
+    fn seeded(mut h: Self) -> Self {
         h.reply(
             "/public/get_tickers",
             r#"{"result":{"tickers":{"ETH-PERP":{"t":1796221963877,"b":"2999","a":"3001","M":"3000","I":"3000","f":"0.0000125","minp":"2940.004","maxp":"3059.996","stats":{"p":"0.01"}}}}}"#,
@@ -50,7 +55,9 @@ impl Harness {
     }
     /// Markets loaded, the startup ticker read still in flight.
     fn booted(wallet: &str) -> Self {
-        let (provider, identities) = signer();
+        Self::booted_as(wallet, signer())
+    }
+    fn booted_as(wallet: &str, (provider, identities): (Provider, Identities)) -> Self {
         let mut e = safe_cex_engine::test_support::seeded_engine(Derive::new(Options {
             wallet: Some(wallet.into()),
             credentials: identities.primary.clone(),
@@ -851,4 +858,28 @@ fn a_replace_reply_is_read_by_its_new_order_id() {
     );
     assert_eq!(h.done(62), Some(r#"["o-9"]"#));
     assert!(h.e.store().order("o-7").is_none());
+}
+
+/// TEAL-1219: a long scaled order goes out one order at a time, inside the documented limit.
+#[test]
+fn a_long_scaled_order_stays_inside_the_order_limit() {
+    for legs in [100, 340] {
+        // Nonces are shared by key across this process, and this test runs minutes ahead.
+        let mut h = Harness::seeded(Harness::booted_as(WALLET, signer_from("cd")));
+        let orders = (0..legs)
+            .map(|_| {
+                opts(serde_json::json!({
+                    "symbol":"ETHUSDC","type":"limit","side":"buy","amount":0.5,"price":2900.5,
+                }))
+            })
+            .collect();
+        let ladder = safe_cex_engine::test_support::ladder(&mut h.e, NOW, orders, |r, n| {
+            r.url
+                .ends_with("/private/order")
+                .then(|| PLACED.replace("o-7", &format!("o-{n}")))
+        });
+        assert_eq!(ladder.placed(), legs);
+        assert_eq!(ladder.sent.len(), legs);
+        assert!(ladder.most_in(5_000.) <= 5, "{}", ladder.most_in(5_000.));
+    }
 }

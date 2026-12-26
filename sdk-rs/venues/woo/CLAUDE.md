@@ -118,3 +118,8 @@ must keep both the scope and the stored trigger type.
 Cancelling an unfilled single-lot WOO bracket entry also cancels its linked positional
 TP/SL (TEAL-182), unless a position on that side is open; a partly filled entry keeps it.
 Link and failure rules: `sdk-rs/venues/woo/README.md` "Entry-cancel TP/SL cascade".
+
+# Account reads during a scaled order
+
+The account is read once, after a job's last write or when a later one ends it (`Job::unread`), never
+after each leg: three reads a leg spent WOO's request limit mid-ladder (TEAL-1219).

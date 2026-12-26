@@ -8,8 +8,8 @@ use safe_cex_crypto::signer::{
 use safe_cex_engine::model::PlaceOrderOpts;
 use safe_cex_engine::signing::{
     Algorithm, Capability, CredentialSetupPolicy, ExtraFieldPolicy, ExtraKey, ExtraKeyPolicy,
-    Identities, IdentitySetupPolicy, KeyEncoding, KeyRef, SignError, SignFuture, SignRequest,
-    SignResult, Signer,
+    Identities, IdentitySetupPolicy, KeyEncoding, KeyRef, Operation, SignError, SignFuture,
+    SignRequest, SignResult, Signer,
 };
 use safe_cex_engine::{
     Action, Command, Event, HttpRequest, Notice, Response, SocketChannel, SocketId,
@@ -3295,4 +3295,63 @@ fn a_placement_acked_while_an_orders_read_is_out_leaves_that_read_without_a_cove
     );
     response(&mut e, &read, NOW + 30.0, EMPTY);
     assert!(!covered(&mut e));
+}
+
+/// Reuses the first order signature: 340 real ones take minutes, and no test reads them.
+struct FirstSignature(Arc<dyn Signer>, std::sync::Mutex<Option<Vec<Vec<u8>>>>);
+impl Signer for FirstSignature {
+    fn sign(&self, work: SignRequest) -> SignFuture {
+        self.0.sign(work)
+    }
+    fn immediate(&self) -> bool {
+        self.0.immediate()
+    }
+    fn sign_ready(&self, work: &SignRequest) -> Option<Result<SignResult, SignError>> {
+        if !(work.operations.iter())
+            .any(|o| matches!(o, Operation::Sign { algorithm, .. } if *algorithm != Algorithm::HmacSha256)) {
+            return self.0.sign_ready(work);
+        }
+        let mut first = self.1.lock().unwrap();
+        if let Some(values) = first.clone() {
+            return Some(Ok(SignResult::new(values, work.receipt)));
+        }
+        let signed = self.0.sign_ready(work)?;
+        *first = signed.as_ref().ok().map(|signed| signed.values.clone());
+        Some(signed)
+    }
+    fn can_sign(&self, key: &KeyRef, algorithm: Algorithm) -> Capability {
+        self.0.can_sign(key, algorithm)
+    }
+}
+/// TEAL-1219: what one command holds stays inside 300 orders a minute without spacing them.
+#[test]
+fn a_long_scaled_order_is_placed_whole_or_refused_with_the_reason() {
+    for legs in [100, 127, 340] {
+        let (mut e, _) =
+            ready_with_signer(false, |s| Arc::new(FirstSignature(s, Default::default())));
+        let orders = (0..legs).map(|_| order(serde_json::json!({}))).collect();
+        let ladder = safe_cex_engine::test_support::ladder(&mut e.inner, NOW, orders, |r, n| {
+            r.url
+                .contains("/order")
+                .then(|| REAL_PLACE.replace("904952998325649712", &format!("90495299832564{n:04}")))
+        });
+
+        if legs > 127 {
+            let refused = ladder.result.unwrap_err();
+            assert_eq!(refused.outcome, Some(safe_cex_engine::Outcome::NotSent));
+            assert_eq!(
+                refused.message,
+                "Up to 127 ApeX orders can go at once and this needs 340. Use fewer orders."
+            );
+            assert!(ladder.sent.is_empty());
+            continue;
+        }
+        assert_eq!(ladder.placed(), legs);
+        assert_eq!(ladder.sent.len(), legs);
+        assert!(
+            ladder.most_in(60_000.) <= 300,
+            "{}",
+            ladder.most_in(60_000.)
+        );
+    }
 }

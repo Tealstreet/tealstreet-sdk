@@ -334,6 +334,21 @@ order components; unknown paths use the 20 s read default and non-GET requests
 conservatively use the short write default. Explicit transport deadlines win.
 No server, retry, outcome-unknown or socket-silence policy changes are needed.
 
+## Order spacing
+
+An exchange with no batch call takes a scaled order one request per leg. `Venue::order_limit` states
+its documented limit as one number and `engine/src/order_pace.rs` does the rest for every placement of
+two or more orders (TEAL-1219): `OrderLimit::per(orders, window_ms)` sends 12% at once and the rest at
+60% of the rate, `OrderLimit::counter(limit, per_second)` fits an exchange that counts orders up and
+drains the count. Single orders, amends, cancels and reads never wait. The wait comes before signing,
+so a held order is not signed early. A venue that sends through `Cx::request` asks `Cx::order_turn`
+itself (Orderly, Kraken Spot). Do not add a second pace inside a venue, and do not read the account
+after each leg: read once, after the last. `test_support::ladder` drives a long placement in tests;
+`prepared_actions` does not space orders. The TS reference's copy is `reference/ladderPace.ts`.
+
+A command whose plan is reserved whole (Backpack, Binance, ApeX with room for one resend each) holds
+at most `MAX_PLANNED_ORDERS`; past it `too_many_orders` refuses the whole command `NotSent`.
+
 ## Host entropy
 
 Core construction is explicit: `Engine::new(venue, Some(entropy))` returns a

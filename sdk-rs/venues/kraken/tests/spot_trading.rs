@@ -2113,3 +2113,23 @@ fn a_write_refused_before_the_host_sends_it_names_its_command_and_reports_not_se
         Action::Notice(Notice::CommandFailed { command: 61, error })
             if error.outcome == Some(safe_cex_engine::Outcome::NotSent))));
 }
+
+/// TEAL-1219: Kraken counts each order on a pair (1) and drains the count by 1/s; 60 blocks.
+#[test]
+fn a_long_scaled_order_stays_inside_the_order_counter() {
+    for legs in [100, 340] {
+        let (mut e, _, _) = ready(false);
+        let orders = (0..legs).map(|_| opts("limit", 99.)).collect();
+        let ladder = safe_cex_engine::test_support::ladder(&mut e, NOW, orders, |r, n| {
+            (r.url.ends_with("AddOrder"))
+                .then(|| format!(r#"{{"error":[],"result":{{"txid":["O-{n}"]}}}}"#))
+        });
+        assert_eq!(ladder.placed(), legs);
+        let (mut counter, mut last) = (0_f64, NOW);
+        for at in ladder.sent {
+            counter = (counter - (at - last) / 1_000.).max(0.) + 1.;
+            last = at;
+            assert!(counter <= 60., "{counter}");
+        }
+    }
+}

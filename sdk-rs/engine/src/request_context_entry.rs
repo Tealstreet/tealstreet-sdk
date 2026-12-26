@@ -246,6 +246,15 @@ impl<P> Io<P> {
         }
         self.core.command_waits.receive(command, deadline);
     }
+    /// Orders of one placement are spaced together while its wait is live.
+    pub(super) fn note_placement(&mut self, id: CommandId, command: &Command) {
+        if let Command::PlaceOrders { orders, .. } = command {
+            let core = &mut self.core;
+            let waits = &core.command_waits;
+            core.order_pace
+                .note(id, orders.len(), |held| waits.stamp(held).is_some());
+        }
+    }
     pub(super) fn end_command_entry(&mut self) {
         self.core.command_entry = None;
     }

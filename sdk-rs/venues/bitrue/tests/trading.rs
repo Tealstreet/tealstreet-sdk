@@ -1551,3 +1551,27 @@ fn caller_namespace_survives_attached_children_and_protective_placement() {
     assert_eq!(row["conditionOrder"], true);
     assert_eq!(row["open"], "CLOSE");
 }
+
+/// TEAL-1219: a long scaled order goes out one order at a time, inside the documented limit.
+#[test]
+fn a_long_scaled_order_stays_inside_the_order_limit() {
+    for legs in [100, 340] {
+        let mut h = Harness::new();
+        let orders = (0..legs).map(|_| serde_json::from_str(
+                r#"{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000}"#,
+            )
+            .unwrap()).collect();
+        let now = h.now;
+        let ladder = safe_cex_engine::test_support::ladder(&mut h.e, now, orders, |r, n| {
+            (r.method == Method::Post && r.url.contains("/fapi/v2/order"))
+                .then(|| format!(r#"{{"code":"0","data":{{"orderId":{}}}}}"#, n + 1))
+        });
+        assert_eq!(ladder.placed(), legs);
+        assert_eq!(ladder.sent.len(), legs);
+        assert!(
+            ladder.most_in(10_000.) <= 200,
+            "{}",
+            ladder.most_in(10_000.)
+        );
+    }
+}

@@ -5,7 +5,7 @@ use super::{
 use safe_cex_engine::history::{Completion, HistoryRows};
 use safe_cex_engine::request_context::Operation;
 use safe_cex_engine::{
-    Command, CommandId, Cx, ErrorKind, Outcome, Query, VenueError, model::*, num,
+    Command, CommandId, Cx, ErrorKind, Outcome, Query, TimerId, VenueError, model::*, num,
 };
 use serde::Deserialize;
 use std::collections::VecDeque;
@@ -35,6 +35,8 @@ pub struct Trading {
     queue: VecDeque<Job>,
     active: Option<Job>,
     waiting: bool,
+    /// The next order of a long placement waits for its turn (`order_limit`).
+    turn: Option<TimerId>,
 }
 impl Trading {
     #[cfg(not(target_arch = "wasm32"))]
@@ -279,7 +281,7 @@ impl KrakenSpot {
         self.trade_next(cx)
     }
     fn trade_next(&mut self, cx: &mut Cx<'_, Pending>) {
-        if self.trading.waiting {
+        if self.trading.waiting || self.trading.turn.is_some() {
             return;
         }
         if self.trading.active.is_none() {
@@ -288,6 +290,12 @@ impl KrakenSpot {
         let Some(job) = self.trading.active.as_mut() else {
             return;
         };
+        if !job.steps.is_empty()
+            && let Some(wait) = cx.order_turn(job.command)
+        {
+            self.trading.turn = Some(cx.set_timer(wait));
+            return;
+        }
         let Some(mut step) = job.steps.pop_front() else {
             let job = self.trading.active.take().unwrap();
             cx.done(
@@ -333,6 +341,14 @@ impl KrakenSpot {
             cx.command_progress(job.command, vec![receipt.clone()]);
         }
         self.request_private(cx, path, params, Kind::Trade(step));
+    }
+    pub(super) fn trade_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
+        let due = self.trading.turn == Some(timer);
+        if due {
+            self.trading.turn = None;
+            self.trade_next(cx);
+        }
+        due
     }
     pub(super) fn trade_response(&mut self, cx: &mut Cx<'_, Pending>, step: Step, text: &str) {
         self.trading.waiting = false;

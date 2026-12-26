@@ -98,6 +98,8 @@ struct Job {
     errors: Vec<VenueError>,
     /// A write took effect, so a later failure cannot mean nothing happened.
     effective: bool,
+    /// A write took effect and the account read it owes waits for the last one.
+    unread: bool,
     split_report: Option<crate::split_report::SplitReport>,
     telemetry_write: Option<(safe_cex_engine::RequestId, Option<u16>)>,
     telemetry_unknown: Option<(safe_cex_engine::RequestId, Option<u16>)>,
@@ -1287,6 +1289,7 @@ impl Woo {
                     touches: HashMap::new(),
                     errors: Vec::new(),
                     effective: false,
+                    unread: false,
                     split_report: None,
                     telemetry_write: None,
                     telemetry_unknown: None,
@@ -1375,6 +1378,9 @@ impl Woo {
             }
             let Some(step) = job.steps.pop_front() else {
                 let mut job = self.trading.active.take().unwrap();
+                if job.unread {
+                    self.account_refresh(cx);
+                }
                 if !job.notes.is_empty() {
                     // Whatever the cascade left open rides the command's failure; the
                     // cancel itself took effect, so alone it carries no refusal.
@@ -1650,6 +1656,9 @@ impl Woo {
     }
     fn trade_abort(&mut self, cx: &mut Cx<'_, Pending>, mut error: VenueError) {
         if let Some(mut job) = self.trading.active.take() {
+            if job.unread {
+                self.account_refresh(cx);
+            }
             // Earlier cascade findings, and every linked entry whose cascade never ran.
             job.notes
                 .extend(job.steps.iter().filter_map(|step| match step {
@@ -2039,7 +2048,13 @@ impl Woo {
                     }
                     if !matches!(accepted, Accepted::Leverage { .. } | Accepted::Mode { .. }) {
                         cx.store.invalidate_order_snapshots();
-                        self.account_refresh(cx);
+                        // Reading after every leg spent WOO's request limit mid-ladder
+                        // (TEAL-1219): the private stream carries the account until the last.
+                        let job = self.trading.active.as_mut().unwrap();
+                        job.unread = (job.steps.iter()).any(|s| matches!(s, Step::Write { .. }));
+                        if !job.unread {
+                            self.account_refresh(cx);
+                        }
                     }
                 }
                 Step::Leverage {

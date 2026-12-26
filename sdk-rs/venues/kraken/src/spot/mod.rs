@@ -468,6 +468,11 @@ impl KrakenSpot {
     }
 }
 impl Venue for KrakenSpot {
+    /// The lowest tier's counter, as the tier is not readable here: 60 orders, less one a second.
+    /// https://docs.kraken.com/exchange/guides/general/ratelimits
+    fn order_limit(&self) -> Option<safe_cex_engine::OrderLimit> {
+        Some(safe_cex_engine::OrderLimit::counter(60, 1.))
+    }
     fn display_name(&self) -> Option<&str> {
         Some("Kraken")
     }
@@ -971,7 +976,7 @@ impl Venue for KrakenSpot {
             }
             return;
         }
-        if self.private_timer(cx, timer) {
+        if self.private_timer(cx, timer) || self.trade_timer(cx, timer) {
             return;
         }
         if self.poll == Some(timer) {

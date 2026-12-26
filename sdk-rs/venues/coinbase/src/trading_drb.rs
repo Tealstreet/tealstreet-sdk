@@ -501,7 +501,10 @@ impl Coinbase {
         let mut collect = false;
         match command {
             Command::PlaceOrders { orders, .. } => {
-                if orders.is_empty() || orders.len() > 100 { return Err(invalid("drb placement batch requires 1..100 orders")); }
+                if orders.is_empty() { return Err(invalid("There are no orders to place")); }
+                if let Some(reason) = safe_cex_engine::too_many_orders("Coinbase", 100, orders.len()) {
+                    return Err(invalid(reason));
+                }
                 let mut labels = HashSet::new();
                 for o in orders {
                     let call = self.drb_place(cx, &o)?;

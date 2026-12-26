@@ -1118,3 +1118,38 @@ fn an_own_named_cancel_skips_the_placement_ack_hold() {
         }
     }
 }
+
+/// TEAL-1219: a long scaled order goes out one order at a time, inside the documented limit.
+#[test]
+fn a_long_spot_scaled_order_stays_inside_the_order_limit() {
+    for legs in [100, 255, 340] {
+        let mut h = ready(Variant::Spot);
+        let orders = (0..legs)
+            .map(|_| order(Variant::Spot, r#""postOnly":false"#))
+            .collect();
+        let now = h.now;
+        let ladder = safe_cex_engine::test_support::ladder(&mut h.engine, now, orders, |r, n| {
+            r.url
+                .contains("/api/v3/order")
+                .then(|| format!(r#"{{"orderId":{}}}"#, n + 1))
+        });
+
+        if legs > safe_cex_engine::MAX_PLANNED_ORDERS {
+            let refused = ladder.result.unwrap_err();
+            assert_eq!(refused.outcome, Some(safe_cex_engine::Outcome::NotSent));
+            assert_eq!(
+                refused.message,
+                "Up to 255 Binance orders can go at once and this needs 340. Use fewer orders."
+            );
+            assert!(ladder.sent.is_empty());
+            continue;
+        }
+        assert_eq!(ladder.placed(), legs);
+        assert_eq!(ladder.sent.len(), legs);
+        assert!(
+            ladder.most_in(10_000.) <= 100,
+            "{}",
+            ladder.most_in(10_000.)
+        );
+    }
+}

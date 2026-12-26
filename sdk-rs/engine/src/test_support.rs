@@ -1,6 +1,6 @@
 //! Test-only helpers shared by venue crates (`features = ["test-support"]`).
 use crate::book::Book;
-use crate::{Action, Command, Cx, Engine, HttpRequest, Response, SocketId, TimerId, Venue};
+use crate::{Action, Command, Cx, Engine, Event, HttpRequest, Response, SocketId, TimerId, Venue};
 
 /// Wraps a venue so a test can drive one of its private request helpers from
 /// `start` and observe the emitted requests; every event handler is inert.
@@ -70,14 +70,48 @@ pub fn dispatch_now<V: Venue>(engine: &Engine<V>) -> f64 {
 
 /// Immediate fake routes for native venue fixtures. Physical HTTP is returned
 /// only after prepare, bind and the engine's final synchronous release claim.
-/// Delayed pacing/routes and delegated signing deliberately remain unsupported.
+/// Delayed pacing/routes and delegated signing deliberately remain unsupported, so a placement
+/// is not spaced here; `ladder` drives that.
 pub fn prepared_actions<V: Venue>(engine: &mut Engine<V>, now: f64) -> Vec<Action> {
+    let mut resources = Routes::new();
+    engine.space_orders(false);
+    let actions = routed_actions(engine, now, &mut resources);
+    // A Session-parked call keeps its prepared route until the venue's announce
+    // re-prepares it, which a later call drives as a fresh preparation.
+    #[cfg(feature = "session-bearer")]
+    resources.retain(|request, _| !engine.http_bearer_parked(*request));
+    assert!(
+        resources.is_empty(),
+        "parked external signing is unsupported by the immediate fixture"
+    );
+    actions
+}
+
+/// The routes prepared but not yet released, for `spaced_actions`.
+pub type Routes =
+    std::collections::HashMap<crate::RequestId, (crate::request_context::Preparation, u64)>;
+
+/// `prepared_actions` with a placement's orders spaced as in production: one whose turn is later
+/// stays in `routes` until the caller fires its timer.
+pub fn spaced_actions<V: Venue>(
+    engine: &mut Engine<V>,
+    now: f64,
+    routes: &mut Routes,
+) -> Vec<Action> {
+    engine.space_orders(true);
+    routed_actions(engine, now, routes)
+}
+
+fn routed_actions<V: Venue>(
+    engine: &mut Engine<V>,
+    now: f64,
+    resources: &mut Routes,
+) -> Vec<Action> {
     use crate::request_context::{Claim, GroupClaim, GroupPacket, HttpAction, Prepared};
     use std::collections::{HashMap, VecDeque};
 
     engine.prepare_dispatch(now);
     let mut queue = VecDeque::from(engine.drain_actions().collect::<Vec<_>>());
-    let mut resources = HashMap::new();
     let mut groups: HashMap<crate::RequestId, GroupPacket> = HashMap::new();
     let mut actions = Vec::new();
     let mut count = 0;
@@ -232,14 +266,6 @@ pub fn prepared_actions<V: Venue>(engine: &mut Engine<V>, now: f64) -> Vec<Actio
             queue.push_front(action);
         }
     }
-    // A Session-parked call keeps its prepared route until the venue's announce
-    // re-prepares it, which a later call drives as a fresh preparation.
-    #[cfg(feature = "session-bearer")]
-    resources.retain(|request, _| !engine.http_bearer_parked(*request));
-    assert!(
-        resources.is_empty(),
-        "parked external signing is unsupported by the immediate fixture"
-    );
     actions
 }
 
@@ -973,5 +999,101 @@ impl Revocable {
     /// Guards the engine holds now.
     pub fn held(&self) -> usize {
         self.0.lock().unwrap().1
+    }
+}
+
+/// What `ladder` saw of one placement.
+pub struct Ladder {
+    /// When each order request left.
+    pub sent: Vec<f64>,
+    /// The orders reported placed, or the command's failure.
+    pub result: Result<usize, crate::VenueError>,
+}
+impl Ladder {
+    /// The orders reported placed; a failed placement panics with its reason.
+    pub fn placed(&self) -> usize {
+        match &self.result {
+            Ok(placed) => *placed,
+            Err(error) => panic!("after {} sent: {}", self.sent.len(), error.message),
+        }
+    }
+    /// The most orders sent in any `window_ms`.
+    pub fn most_in(&self, window_ms: f64) -> usize {
+        (self.sent.iter().enumerate())
+            .map(|(first, start)| {
+                (self.sent[first..].iter())
+                    .take_while(|at| **at < start + window_ms)
+                    .count()
+            })
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// Places `orders` at `now` against an exchange that answers each one 1 ms later with what
+/// `answer` gives for it; a request it gives nothing for is no order and stays unanswered.
+pub fn ladder<V: Venue>(
+    engine: &mut Engine<V>,
+    mut now: f64,
+    orders: Vec<crate::model::PlaceOrderOpts>,
+    mut answer: impl FnMut(&HttpRequest, usize) -> Option<String>,
+) -> Ladder {
+    const COMMAND: crate::CommandId = 9_001;
+    let mut sent = Vec::new();
+    let mut timers: Vec<(crate::TimerId, f64)> = Vec::new();
+    let mut routes = Routes::new();
+    let place = crate::Command::PlaceOrders {
+        command: COMMAND,
+        orders,
+    };
+    engine.handle(now, Event::Command(place));
+    loop {
+        let (mut reply, mut ended) = (None, None);
+        for action in spaced_actions(engine, now, &mut routes) {
+            match action {
+                Action::SetTimer { timer, at_ms } => timers.push((timer, at_ms)),
+                Action::ClearTimer { timer } => timers.retain(|(held, _)| *held != timer),
+                Action::Http(request) | Action::BoundedHttp { request, .. } => {
+                    if let Some(body) = answer(&request, sent.len()) {
+                        sent.push(now);
+                        assert!(reply.replace((request.id, body)).is_none(), "one at a time");
+                    }
+                }
+                Action::Notice(crate::Notice::CommandDone {
+                    command: COMMAND,
+                    result,
+                }) => {
+                    let ids: Vec<serde_json::Value> = serde_json::from_str(&result).unwrap();
+                    ended = Some(Ok(ids.len()));
+                }
+                Action::Notice(crate::Notice::CommandFailed {
+                    command: COMMAND,
+                    error,
+                }) => {
+                    ended = Some(Err(error));
+                }
+                _ => {}
+            }
+        }
+        if let Some(result) = ended {
+            return Ladder { sent, result };
+        }
+        if let Some((request, body)) = reply {
+            now += 1.;
+            let response = crate::Response {
+                status: 200,
+                headers: "",
+                body: &body,
+            };
+            engine.handle(now, Event::HttpResponse { request, response });
+        } else {
+            let next = (timers.iter().enumerate())
+                .min_by(|a, b| a.1.1.total_cmp(&b.1.1))
+                .map(|(index, _)| index)
+                .expect("the placement stalled");
+            let (timer, at) = timers.swap_remove(next);
+            now = now.max(at);
+            engine.handle(now, Event::TimerFired { timer });
+        }
     }
 }

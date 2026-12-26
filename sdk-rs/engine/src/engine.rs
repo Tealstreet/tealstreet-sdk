@@ -2336,6 +2336,7 @@ struct IoCore {
     #[cfg(feature = "session-bearer")]
     bearer_woken: Vec<u64>,
     http_pacing: crate::request_context::SendPacing,
+    pub(crate) order_pace: crate::order_pace::OrderPace,
     http_responses: crate::request_context::ReconciliationResponses,
     http_write_revision: u64,
     entropy: Option<crate::entropy::Entropy>,
@@ -2661,6 +2662,7 @@ impl Default for IoCore {
             #[cfg(feature = "session-bearer")]
             bearer_woken: Vec::new(),
             http_pacing: Default::default(),
+            order_pace: Default::default(),
             entropy: None,
             #[cfg(feature = "order-locks")]
             order_locks: crate::order_locks::OrderLocks::default(),
@@ -3260,6 +3262,13 @@ impl<P> Cx<'_, P> {
     /// close can then enter retirement without recursively invoking itself.
     fn close_socket_transport(&mut self, socket: SocketId) {
         self.core().close_socket_transport(socket)
+    }
+
+    /// For a venue that sends `command`'s orders through `request`, which the engine cannot
+    /// hold: how long the next one waits, asked again then, or `None` once it may go.
+    pub fn order_turn(&mut self, command: CommandId) -> Option<f64> {
+        let at = self.io.core.order_pace.take_turn(command, self.now)?;
+        Some(at - self.now)
     }
 
     /// Issue a request; `pending` comes back with its response.
@@ -5123,6 +5132,11 @@ pub trait Venue {
     fn http_pacing(&self) -> &[crate::request_context::Pacing] {
         &[]
     }
+    /// The exchange's documented order limit, when one order goes per request. The engine
+    /// spaces every placement of several orders inside it (`order_pace`).
+    fn order_limit(&self) -> Option<crate::OrderLimit> {
+        None
+    }
     /// Flat immutable sets share the registered primitive clocks.
     fn http_pacing_sets(&self) -> &[crate::request_context::PacingSet] {
         &[]
@@ -6000,6 +6014,7 @@ impl<V: Venue> Engine<V> {
             },
         )?;
         core.sockets.business_orders = V::business_carries_orders();
+        core.order_pace.limit = venue.order_limit();
         core.independent_write_plans = V::independent_write_plans();
         core.native_independent_write_plans = V::native_independent_write_plans();
         core.fences_command_writes = V::fences_command_writes();
@@ -6767,6 +6782,7 @@ impl<V: Venue> Engine<V> {
         {
             let deadline = command_entry::wait_deadline(now, command_entry::default_wait(command));
             self.io.receive_command_wait(id, deadline, now);
+            self.io.note_placement(id, command);
         }
         match &event {
             Event::WsOpened { socket } => self.io.core.public_feed_watch.opened(*socket),
@@ -6823,6 +6839,7 @@ impl<V: Venue> Engine<V> {
         self.expire_read_roots(now);
         if let Some(id) = command.completion_id() {
             self.io.receive_command_wait(id, Some(deadline), now);
+            self.io.note_placement(id, &command);
         }
         self.handle_received(now, Event::Command(command));
         self.settle_store();
@@ -8924,6 +8941,12 @@ impl<V: Venue> Engine<V> {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn dispatch_now(&self) -> f64 {
         self.io.core.dispatch_now
+    }
+
+    /// Whether placements wait inside the venue's `order_limit`; an immediate fixture cannot.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn space_orders(&mut self, spaced: bool) {
+        self.io.core.order_pace.limit = self.venue.order_limit().filter(|_| spaced);
     }
 
     pub fn prepare_dispatch(&mut self, now: f64) {

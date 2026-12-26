@@ -62,6 +62,9 @@ impl Venue for TestVenue {
     fn restore_restart_state(&mut self, _store: &safe_cex_engine::Store, state: &[u8]) -> bool {
         self.trading.restore_restart_links(state)
     }
+    fn order_limit(&self) -> Option<safe_cex_engine::OrderLimit> {
+        safe_cex_venue_bingx::Bingx::new(Default::default()).order_limit()
+    }
     // As `Bingx`: its native trigger kind decides and it checks the trigger itself.
     fn judges_protective_amend(
         &self,
@@ -4465,4 +4468,22 @@ fn a_stop_changed_locally_before_the_cancel_reply_is_never_replaced() {
         h.failures[0].outcome,
         Some(safe_cex_engine::Outcome::Unknown)
     );
+}
+
+/// TEAL-1219: a long scaled order goes out one order at a time, inside the documented limit.
+#[test]
+fn a_long_scaled_order_stays_inside_the_order_limit() {
+    for legs in [100, 340] {
+        let mut h = Harness::new(None);
+        let orders = (0..legs).map(|_| opts()).collect();
+        let ladder =
+            safe_cex_engine::test_support::ladder(&mut h.engine, 1_000., orders, |r, n| {
+                r.url
+                    .contains("/trade/order")
+                    .then(|| format!(r#"{{"code":0,"data":{{"orderId":{}}}}}"#, n + 1))
+            });
+        assert_eq!(ladder.placed(), legs);
+        assert_eq!(ladder.sent.len(), legs);
+        assert!(ladder.most_in(1_000.) <= 10, "{}", ladder.most_in(1_000.));
+    }
 }

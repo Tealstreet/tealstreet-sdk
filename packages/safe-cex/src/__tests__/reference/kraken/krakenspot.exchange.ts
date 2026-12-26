@@ -31,6 +31,7 @@ import {
 import { loop } from '../../../utils/loop';
 import { adjust } from '../../../utils/safe-math';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { LadderPace } from '../ladderPace';
 import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs } from '../stopEntryLegs';
 import { createAPI } from './krakenspot.api';
 import {
@@ -313,10 +314,16 @@ export class KrakenSpotExchange extends BaseExchange {
   };
 
   // AGT-120: the inherited batch places one by one, so refuse a reduce-only order with legs first.
+  /** The lowest tier's order counter, as the Rust venue's `order_limit`. */
+  private ladderPace = LadderPace.counter(60, 1);
+
   placeOrders = async (orders: PlaceOrderOpts[]) => {
     if (orders.some((order) => refusesReduceOnlyLegs(this, order))) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     this.assertCallerClientOrderIds(orders);
-    const orderIds = await mapSeries(orders, (order) => this.placeOrder(order));
+    const orderIds = await mapSeries(orders, async (order) => {
+      await this.ladderPace.turn(orders.length);
+      return await this.placeOrder(order);
+    });
     return orderIds.flat();
   };
 

@@ -9,6 +9,7 @@ import { AbiCoder, getAddress, parseUnits, TypedDataEncoder, Wallet } from 'ethe
 import { OrderSide, OrderStatus, OrderStopTriggerType, OrderTimeInForce, OrderType } from '../../../types';
 import { adjust } from '../../../utils/safe-math';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { LadderPace } from '../ladderPace';
 import { mapDeriveOrder } from './derive.account';
 import { deriveNumber } from './derive.public';
 
@@ -310,6 +311,9 @@ export class DeriveTrading {
     }
   }
 
+  /** 5 orders in any 5 s, as the Rust venue's `order_limit`. */
+  private ladderPace = LadderPace.per(5, 5_000);
+
   placeOrders = (orders: PlaceOrderOpts[]) =>
     this.serial(async () => {
       const labels = new Set<string>();
@@ -321,6 +325,7 @@ export class DeriveTrading {
       if (!built.length) throw new Error('Derive order batch is empty');
       const ids: string[] = [];
       for (const { params, instrument, lifetime } of built) {
+        await this.ladderPace.turn(built.length);
         const body = await this.sign(params, instrument, lifetime);
         const placed = await this.write(() => this.call<{ order: DeriveWireOrder }>('private/order', body));
         if (!placed?.order?.order_id) throw new Error('Derive order reply has no order id');

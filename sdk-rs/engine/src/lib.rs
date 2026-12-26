@@ -46,6 +46,7 @@ pub mod option_listing;
 mod order_locks;
 pub mod order_minimum;
 mod order_output;
+mod order_pace;
 pub mod order_read_cover;
 pub mod paging;
 mod placement_acks;
@@ -122,6 +123,7 @@ pub use error::{
 };
 pub use log::{Health, Level, LogEvent, Redacted, Value};
 pub use model::{OrderIdentityKind, OrderIdentityReceipt};
+pub use order_pace::{MAX_PLANNED_ORDERS, OrderLimit, too_many_orders};
 pub use store::{OrderSnapshotToken, Store};
 
 pub use public_feed::{PublicFeedPolicy, PublicFeedUpdate};

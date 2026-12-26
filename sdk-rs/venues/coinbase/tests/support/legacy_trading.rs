@@ -3440,3 +3440,21 @@ fn a_name_that_is_not_a_resting_stop_of_that_side_gets_the_normal_refusal() {
     });
     assert!(s.done(1127).unwrap_err().contains("exceed"));
 }
+
+/// TEAL-1219: the user reads why, and nothing has been sent.
+#[test]
+fn more_orders_than_coinbase_takes_are_refused_with_the_reason_before_any_request() {
+    let mut s = Session::new("DEFAULT", true).ready();
+    s.collect();
+    s.command(Command::PlaceOrders {
+        command: 77,
+        orders: vec![opts("BTC-USD", OrderType::Limit, OrderSide::Buy, 1.); 101],
+    });
+    assert!(s.collect().is_empty());
+    let failure = &s.failures[&77];
+    assert_eq!(failure.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert_eq!(
+        failure.message,
+        "Up to 100 Coinbase orders can go at once and this needs 101. Use fewer orders."
+    );
+}

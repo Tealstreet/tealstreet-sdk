@@ -2217,3 +2217,27 @@ fn a_write_refused_before_the_host_sends_it_names_its_command_and_reports_not_se
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
     assert_eq!(e.store().orders().len(), resting, "no placeholder row");
 }
+
+/// TEAL-1219: a long scaled order goes out one order at a time, inside the documented limit.
+#[test]
+fn a_long_scaled_order_stays_inside_the_order_limit() {
+    for legs in [100, 340] {
+        let (mut e, _) = ready();
+        let orders = (0..legs)
+            .map(|_| {
+                serde_json::from_str(
+                r#"{"symbol":"BTCUSDC","type":"limit","side":"buy","amount":0.01,"price":50000}"#,
+            )
+            .unwrap()
+            })
+            .collect();
+        let ladder = safe_cex_engine::test_support::ladder(&mut e, 2_000., orders, |r, n| {
+            r.url
+                .ends_with("/v1/order")
+                .then(|| format!(r#"{{"success":true,"data":{{"order_id":{}}}}}"#, n + 1))
+        });
+        assert_eq!(ladder.placed(), legs);
+        assert_eq!(ladder.sent.len(), legs);
+        assert!(ladder.most_in(1_000.) <= 10, "{}", ladder.most_in(1_000.));
+    }
+}

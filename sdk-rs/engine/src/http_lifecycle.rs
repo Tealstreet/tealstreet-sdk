@@ -3602,10 +3602,15 @@ impl crate::engine::IoCore {
         if prepared.expires_at.is_some_and(|at| now >= at) {
             return Ok(SigningReadiness::Reprepare);
         }
-        match self
-            .http_pacing
-            .check(managed.lifecycle.context().pacing(), now)
-        {
+        let context = managed.lifecycle.context();
+        let wait = match self.http_pacing.check(context.pacing(), now) {
+            Ok(None) if context.operation() == Operation::Mutation => match context.owner() {
+                Owner::Command { id, .. } => Ok(self.order_pace.take_turn(id, now)),
+                _ => Ok(None),
+            },
+            wait => wait,
+        };
+        match wait {
             Err(error) => {
                 return Err(Box::new((
                     error,

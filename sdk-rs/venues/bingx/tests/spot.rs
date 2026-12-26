@@ -919,3 +919,69 @@ fn review_b_spot_order_above_min_notional_is_not_refused_by_the_price_derived_mi
     let b: Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
     assert_eq!(b["quantity"], 0.00015);
 }
+
+/// TEAL-1219: a long scaled order goes out one order at a time, inside the documented limit.
+#[test]
+fn a_long_scaled_order_stays_inside_the_order_limit() {
+    for legs in [100, 340] {
+        let (mut e, _) = seed(true);
+        let orders = (0..legs)
+            .map(|_| {
+                serde_json::from_value(json!({
+                    "symbol":"BTCUSDT","type":"limit","side":"sell","amount":0.002,"price":41000,
+                }))
+                .unwrap()
+            })
+            .collect();
+        let ladder = safe_cex_engine::test_support::ladder(&mut e, NOW, orders, |r, n| {
+            r.url.contains("/spot/v1/trade/order").then(|| format!(
+                r#"{{"code":0,"data":{{"orderId":{},"symbol":"BTC-USDT","side":"SELL","type":"LIMIT","status":"PENDING"}}}}"#,
+                n + 1
+            ))
+        });
+        assert_eq!(ladder.placed(), legs);
+        assert_eq!(ladder.sent.len(), legs);
+        assert!(ladder.most_in(1_000.) <= 10, "{}", ladder.most_in(1_000.));
+    }
+}
+
+/// TEAL-1219: a read of the balance and open orders after every leg passed BingX's read limit.
+#[test]
+fn a_scaled_order_reads_the_account_once_after_its_last_leg() {
+    for (legs, refused) in [(1, None), (5, None), (5, Some(3)), (5, Some(5))] {
+        let (mut e, _) = seed(true);
+        let orders = (0..legs)
+            .map(|_| {
+                serde_json::from_value(json!({
+                    "symbol":"BTCUSDT","type":"limit","side":"sell","amount":0.002,"price":41000,
+                }))
+                .unwrap()
+            })
+            .collect();
+        let (mut sent, mut read_after) = (0, vec![]);
+        let ladder = safe_cex_engine::test_support::ladder(&mut e, NOW, orders, |r, n| {
+            if r.url.contains("/spot/v1/trade/order") {
+                sent = n + 1;
+                return Some(if refused == Some(sent) {
+                    r#"{"code":100490,"msg":"spot symbol is offline","data":{}}"#.into()
+                } else {
+                    format!(
+                        r#"{{"code":0,"data":{{"orderId":{sent},"symbol":"BTC-USDT","side":"SELL","type":"LIMIT","status":"PENDING"}}}}"#
+                    )
+                });
+            }
+            if r.url.contains("/trade/openOrders") {
+                read_after.push(sent);
+            }
+            None
+        });
+        assert_eq!(ladder.result.is_err(), refused.is_some());
+        // The command can end before its read goes out.
+        for action in collect(&mut e) {
+            if matches!(&action, Action::Http(r) if r.url.contains("/trade/openOrders")) {
+                read_after.push(sent);
+            }
+        }
+        assert_eq!(read_after, [legs], "{legs} {refused:?}");
+    }
+}

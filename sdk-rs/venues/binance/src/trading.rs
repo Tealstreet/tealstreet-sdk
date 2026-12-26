@@ -25,8 +25,8 @@ use safe_cex_engine::setting_holds::SettingKey;
 use safe_cex_engine::text::JoinWith;
 use safe_cex_engine::write_plan::{AppliedEffect, Element, ElementResult, LegRole, WritePlan};
 use safe_cex_engine::{
-    Command, CommandId, Cx, ErrorKind, Method, Outcome, RequestId, Response, Store, TimerId,
-    VenueError, num,
+    Command, CommandId, Cx, ErrorKind, MAX_PLANNED_ORDERS, Method, Outcome, RequestId, Response,
+    Store, TimerId, VenueError, num, too_many_orders,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -1613,10 +1613,10 @@ impl BinanceFutures {
             // Reserve no partial prefix for a predictably oversized plan. The
             // root also occupies one of the engine's bounded context slots.
             let count: usize = job.steps.iter().map(Vec::len).sum();
-            if count >= 256 {
-                return Err("Binance command exceeds the HTTP lifecycle capacity".into());
+            match too_many_orders("Binance", MAX_PLANNED_ORDERS, count) {
+                Some(reason) => Err(reason),
+                None => Ok(job),
             }
-            Ok(job)
         });
         match plan {
             Ok(mut job) => {

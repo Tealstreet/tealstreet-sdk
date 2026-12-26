@@ -26,3 +26,6 @@ already decides another kind (401, 403, 408, 429) keeps it and the generic wordi
 A write refused for cancel-only mode (native `cancelOnly` error, or a `marketIsCancelOnly`
 send/edit status) is a definite `Rejected` refusal reading "Kraken is in cancel-only mode;
 new orders are paused", never Unknown. Only these two documented refusals are mapped.
+
+Kraken Spot counts orders per pair and drains the count: 60 at 1/s (Starter), 125 at 2.34/s, 180 at
+3.75/s. The API does not say which tier an account has, so `order_limit` uses the lowest (TEAL-1219).

@@ -60,6 +60,7 @@ import { uuid } from '../../../utils/uuid';
 import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { LadderPace } from '../ladderPace';
 import {
   REDUCE_ONLY_LEGS_REFUSAL,
   refusesReduceOnlyLegs,
@@ -1317,21 +1318,14 @@ export class PhemexExchange extends BaseExchange {
     if (orders.some(phemexDropsStopEntryLegs)) this.rejectPreflight(stopEntryLegsRefusal('Phemex'));
     this.assertCallerClientOrderIds(orders);
     const orderIds = await mapSeries(orders, async (order) => {
-      if (orders.length > 1) await this.waitForLegTurn();
+      await this.ladderPace.turn(orders.length);
       return await this.placeOrder(order);
     });
     return orderIds.flat();
   };
 
-  // TEAL-1219: as the Rust engine, 60 legs go at once and later ones 200 ms apart, so a long
-  // ladder stays inside Phemex's 500 contract requests a minute.
-  private legsPacedTo = 0;
-  private waitForLegTurn = async () => {
-    const now = Date.now();
-    this.legsPacedTo = Math.max(now, this.legsPacedTo) + 200;
-    const wait = this.legsPacedTo - 61 * 200 - now;
-    if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-  };
+  /** 500 contract requests a minute, as the Rust venue's `order_limit`. */
+  private ladderPace = LadderPace.per(500, 60_000);
 
   placeOrder = async (opts: PlaceOrderOpts) => {
     // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
