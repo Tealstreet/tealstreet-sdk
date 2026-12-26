@@ -818,6 +818,7 @@ impl WeexFutures {
         let mut normal = Vec::new();
         let mut algo_orders = Vec::new();
         let mut seen = HashSet::new();
+        let named: HashSet<String> = ids.iter().cloned().collect();
         for id in ids {
             if !seen.insert(id.clone()) {
                 continue;
@@ -826,6 +827,13 @@ impl WeexFutures {
             let base = id.split("__").next().unwrap_or("");
             native_id(base)?;
             let base = base.to_owned();
+            // TEAL-1128: the leg has no id of its own and no request removes it alone, so
+            // cancelling it would end its entry and the other leg too.
+            if id != base && !named.contains(&base) {
+                return Err(format!(
+                    "Order {id} is attached to order {base}, so it wasn’t cancelled: WEEX would cancel the whole order with it. To remove it, cancel order {base} and place it again."
+                ));
+            }
             if order.as_ref().is_some_and(algo) || id.contains("__") {
                 algo_orders.push((id, base.clone(), order));
             } else {
@@ -850,7 +858,7 @@ impl WeexFutures {
                 },
             });
         }
-        // Synthetic TP/SL siblings share a native selector: cancel it once.
+        // An entry named with its TP/SL rows shares one native selector: cancel it once.
         let mut native_seen = HashSet::new();
         for (_, base, _) in &algo_orders {
             if !native_seen.insert(base.clone()) {

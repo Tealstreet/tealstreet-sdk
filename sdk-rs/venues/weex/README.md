@@ -38,6 +38,22 @@ base class's whole-batch maximum-size preflight (`base.ts:1211-1223`).
 attached legs. `plan_orders` now refuses the whole command before any write with the engine's shared `stop_entry_legs_refusal` copy. A
 `conditional` entry still carries them as `presetStopLossPrice`/`presetTakeProfitPrice`.
 
+## Cancelling one attached leg (TEAL-1128)
+
+A pending conditional entry carries its take profit and stop loss under its own `algoId`; the engine
+lists them as `<entry>__tp` and `<entry>__sl`. [`DELETE /capi/v3/algoOrder`](https://www.weex.com/api-doc/catalog/core-trading-futures/api/rest-api/transaction-api)
+takes only that id, so cancelling one leg used to cancel the entry and the other leg and report
+success. `/capi/v3/modifyTpSlOrder` requires a trigger price above zero and cannot clear a leg, and
+`/capi/v3/placeTpSlOrder` acts on a position, which a pending entry does not have yet. Placing a
+second entry first could fill both.
+
+A cancel naming a leg without its entry is therefore refused `NotSent`, the whole command with it.
+Naming the entry, with or without its legs, still cancels it once. Position TP/SL are placed one leg
+per order, each with its own id, so cancelling one leaves the other resting.
+
+PARITY-EXCEPTION: legacy TS cancels the entry. No WEEX key was available, so this follows WEEX's
+documented requests and rows, not a live check.
+
 ## Limit amends (TEAL-244)
 
 The private [Order Channel](https://www.weex.com/api-doc/catalog/core-trading-futures/api/ws-streams/private)

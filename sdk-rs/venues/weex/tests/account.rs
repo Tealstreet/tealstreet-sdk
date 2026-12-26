@@ -1302,6 +1302,29 @@ fn algo_row_with_only_plan_type_is_imported() {
     assert_eq!(order.kind, OrderType::StopLoss);
     assert_eq!(order.price, 68000.0);
 }
+/// A row names itself a position TP/SL by plan, category or flag. Without the closing mark a
+/// long's own stop would count as a short entry (TEAL-1145).
+#[test]
+fn a_position_stop_without_a_reduce_only_mark_is_listed_as_closing() {
+    let row = |named: &str| {
+        format!(
+            r#"[{{"algoId":812345678901234501,"symbol":"BTCUSDT","side":"SELL","positionSide":"LONG","orderType":"STOP_MARKET",{named}"algoStatus":"UNTRIGGERED","quantity":"0.01","triggerPrice":"68000","updateTime":1773295700000}}]"#
+        )
+    };
+    for (named, closes) in [
+        (r#""planType":"STOP_LOSS","#, true),
+        (r#""algoType":"TPSL","#, true),
+        (r#""positionTpsl":true,"#, true),
+        (r#""algoType":"CONDITIONAL","reduceOnly":true,"#, true),
+        // An opening stop stays an entry.
+        (r#""algoType":"CONDITIONAL","reduceOnly":false,"#, false),
+    ] {
+        let (mut e, actions) = started(false);
+        complete(&mut e, &actions, "[]", &row(named));
+        let order = e.store().order("812345678901234501").unwrap();
+        assert_eq!(order.reduce_only, closes, "{named}");
+    }
+}
 #[test]
 fn malformed_position_row_keeps_the_known_position() {
     let (mut e, actions) = started(false);
