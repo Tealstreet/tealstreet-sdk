@@ -413,7 +413,7 @@ async fn a_chase_starts_only_while_its_account_and_owner_are_unchanged() {
                 delegated_account_with_algos(&registry, "A", "bybit", Tape::default(), true);
             let (_session, _sent) = joined(registry.clone(), "A", account.clone()).await;
             let stopped =
-                handed_over(&registry, &account, |run| run.may_start = Arc::new(|| false)).await;
+                handed_over(&registry, &account, |run| run.may_start = Arc::new(|| None)).await;
             assert!(matches!(stopped, RunResult::Refused(Reason::NoSession)));
             let owner = handed_over(&registry, &account, |run| run.owner.generation += 1).await;
             assert!(matches!(owner, RunResult::Refused(Reason::NoSession)));
@@ -462,20 +462,6 @@ fn closes(count: usize) -> crate::automation::Work {
     ])
 }
 
-/// Stops the account as a server shutdown does, once its algo host has begun to end.
-#[cfg(feature = "delegated-order-frames")]
-async fn shut_down(registry: &Arc<Registry>, account: &Arc<Account>) {
-    registry.user_drains.box_draining(true);
-    let (begun, stopping) = tokio::sync::oneshot::channel();
-    let dispose = crate::algos::AlgoInput::Dispose {
-        reason: "the server is restarting".into(),
-        stopped: None,
-        server_stopped: Some(begun),
-    };
-    assert!(account.algos.as_ref().unwrap().send(dispose).is_ok());
-    stopping.await.unwrap();
-}
-
 /// `may_start` is the hook here: it starts the drain while the order is being handed off.
 #[cfg(feature = "delegated-order-frames")]
 #[tokio::test]
@@ -513,7 +499,7 @@ async fn a_server_drain_waits_for_an_order_being_handed_off() {
                             .unwrap()
                             .recv_timeout(Duration::from_millis(200));
                         waited.store(early.is_err(), std::sync::atomic::Ordering::SeqCst);
-                        true
+                        Some(Box::new(()))
                     });
                 })
                 .await;
@@ -571,7 +557,7 @@ async fn an_order_checks_its_account_again_after_waiting_for_the_drain_lock() {
                 run.may_start = Arc::new(move || {
                     let signing = signing.load(Ordering::SeqCst);
                     let _ = checked.lock().unwrap().send(());
-                    signing
+                    signing.then(|| Box::new(()) as Box<dyn std::any::Any>)
                 });
             })
             .await;
@@ -633,6 +619,165 @@ async fn a_shutdown_between_two_closes_keeps_the_first_result_and_never_sends_th
             assert_eq!(legs[0]["outcome"], "placed");
             assert_eq!(legs[1]["outcome"], "refused");
             assert_eq!(legs[1]["error"]["outcome"], "notSent");
+            assert_eq!(tape.writes.lock().unwrap().len(), 1);
+        })
+        .await;
+}
+
+/// The return to the browser is asked for right after the hand-off, before the engine signs.
+#[cfg(feature = "delegated-order-frames")]
+#[tokio::test]
+async fn an_order_handed_off_by_the_server_is_never_signed_by_the_browser() {
+    use crate::automation::RunResult;
+    use futures_util::FutureExt;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let tape = Tape::default();
+            let browser = Arc::new(Mutex::new(Vec::new()));
+            let account =
+                upgraded_account_with_algos(&registry, "A", tape.clone(), browser.clone());
+            let (_session, _sent) = joined(registry.clone(), "A", account.clone()).await;
+            browser.lock().unwrap().clear();
+            let returned = Arc::new(Mutex::new(None));
+            let (asking, answered, asked) = (account.clone(), returned.clone(), browser.clone());
+            let answer = hand_over(&registry, &account, |run| {
+                run.work = closes(1);
+                // A venue that does not fence its writes gives its commands no send authority.
+                run.authority = None;
+                let take = run.may_start.clone();
+                run.may_start = Arc::new(move || {
+                    let key = take();
+                    let (account, answered) = (asking.clone(), answered.clone());
+                    let browser = asked.clone();
+                    let queued = asking.handle.read(move |_| {
+                        let out: safe_cex_remote_signer::Outbox = Arc::new(move |frame| {
+                            browser.lock().unwrap().push(frame);
+                            true
+                        });
+                        let returned = testing::return_to_browser(&account, out);
+                        *answered.lock().unwrap() = Some(returned);
+                    });
+                    assert!(queued.now_or_never().is_none(), "queued before the order");
+                    key
+                });
+            })
+            .await;
+            let result = tokio::time::timeout(Duration::from_secs(5), answer).await;
+            assert_eq!(*browser.lock().unwrap(), Vec::<String>::new());
+            assert_eq!(*returned.lock().unwrap(), Some(false), "refused while busy");
+            let Ok(Ok(RunResult::Orders(legs))) = result else {
+                panic!("the server's own key signs it");
+            };
+            assert_eq!(legs[0]["outcome"], "placed", "{}", legs[0]);
+            assert!(
+                testing::return_to_browser(&account, Arc::new(|_| true)),
+                "the key is let go once the order is answered"
+            );
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[cfg(feature = "delegated-order-frames")]
+#[tokio::test]
+async fn a_started_chase_is_listed_before_a_drain_may_look() {
+    use crate::automation::RunResult;
+    use std::sync::mpsc::channel;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let account =
+                delegated_account_with_algos(&registry, "A", "bybit", Tape::default(), true);
+            let user = registry.user_drains.get("A");
+            account.running.attach(user.clone());
+            let (_session, _sent) = joined(registry.clone(), "A", account.clone()).await;
+            let (early, looked) = channel();
+            let early = Mutex::new(early);
+            let running = account.running.clone();
+            let started = handed_over(&registry, &account, |run| {
+                run.may_start = Arc::new(move || {
+                    let (locked, holding) = channel();
+                    let (admitted, drain) = channel();
+                    let (running, user) = (running.clone(), user.clone());
+                    let early = early.lock().unwrap().clone();
+                    // Keeps the job list from being written, so the chase cannot be listed yet.
+                    std::thread::spawn(move || {
+                        let jobs = running.hold_jobs_for_test();
+                        locked.send(()).unwrap();
+                        let looked = drain.recv_timeout(Duration::from_millis(200)).is_ok();
+                        drop(jobs);
+                        early.send(looked).unwrap();
+                    });
+                    holding.recv().unwrap();
+                    std::thread::spawn(move || {
+                        drop(user.admit());
+                        let _ = admitted.send(());
+                    });
+                    Some(Box::new(()))
+                });
+            })
+            .await;
+            assert!(matches!(started, RunResult::Started(_)));
+            assert!(!looked.recv().unwrap(), "a drain saw no running chase");
+            assert_eq!(account.running.jobs().0.len(), 1);
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[cfg(feature = "delegated-order-frames")]
+#[tokio::test]
+async fn a_users_drain_waits_for_an_order_already_sent() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let tape = Tape {
+                hold: true,
+                ..Tape::default()
+            };
+            let account = delegated_account_with_algos(&registry, "A", "bybit", tape.clone(), true);
+            let weak = Arc::downgrade(&account);
+            registry
+                .user_drains
+                .track("A", "synthetic-main", &account.running, weak);
+            let (_session, _sent) = joined(registry.clone(), "A", account.clone()).await;
+            let call = sent(&registry, &close_btc("A", &account));
+            until_writes(&tape, 1).await;
+            let drain = registry.start_user_drain("A", crate::user_drain::DEFAULT_CAP_MS);
+            assert_eq!(drain["state"], "waiting", "{drain}");
+            assert_eq!(drain["pendingStarts"], 1);
+            tape.finish_placed();
+            assert_eq!(call.await.unwrap().1["outcome"], "applied");
+            assert_eq!(registry.user_drains.status("A")["algosDone"], true);
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[cfg(feature = "delegated-order-frames")]
+#[tokio::test]
+async fn a_shutdown_that_times_out_reports_the_order_unknown_and_never_sends_it_again() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let tape = Tape {
+                hold: true,
+                ..Tape::default()
+            };
+            let account = delegated_account_with_algos(&registry, "A", "bybit", tape.clone(), true);
+            account.running.attach(registry.user_drains.get("A"));
+            let (_session, _sent) = joined(registry.clone(), "A", account.clone()).await;
+            let call = sent(&registry, &close_btc("A", &account));
+            until_writes(&tape, 1).await;
+            // The clock moves by itself from here, so the shutdown's limit passes at once.
+            tokio::time::pause();
+            let begun = tokio::time::Instant::now();
+            shut_down(&registry, &account).await;
+            let (_, receipt) = call.await.unwrap();
+            assert_eq!(receipt["outcome"], "unknown", "{receipt}");
+            let waited = begun.elapsed().as_secs();
+            assert!((10..12).contains(&waited), "waited {waited} s");
             assert_eq!(tape.writes.lock().unwrap().len(), 1);
         })
         .await;

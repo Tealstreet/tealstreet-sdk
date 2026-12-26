@@ -671,7 +671,9 @@ One dispatch runs at a time per account, in arrival order (`src/automation_lanes
 `Turn` with the work in `automation::Run`, not only with the route: the work outlives the route.
 Match repeats before checking expiry, by intent and never by `triggerId`: "expired" is proof of
 not sent to the router. No other order path may take a turn.
-Check and hand off each leg under one `User::admit`, which a drain waits for. `AutomationSent` counts a sent leg as pending until it is answered.
+Check and hand off each leg under one `User::admit`, which a drain waits for. `OrderSent` counts a sent leg, and every hand-placed
+write on a server-run account, as pending until it is answered. A leg holds the resident key
+(`AccountSigner::hold_resident`) from its hand-off until its answer.
 The route skips the shared `/proof/*` limiter: each signed owner has its own rate there, and a refusal
 is a remembered `busy` receipt, never a 429. `Action` and its nested types are closed; write a kind
 without fields as `{}`, since serde lets a unit variant carry unknown fields.

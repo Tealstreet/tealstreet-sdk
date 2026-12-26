@@ -220,7 +220,8 @@ chase or TWAP is cut short. `scripts/roll.sh` runs the whole roll on the box.
 - **The moved close:** `4100` with reason `draining: reconnect`. It means this box is going away and the page should reconnect.
   - A join/re-snapshot racing an account deliberately stopped for an active drain may send the original `op:error` frame with optional `data[1].reason: "moving"`. This marker requires the native account handle's first disposal cause plus an active drain for its user or this box. Native disposal/termination and host cleanup share a one-time cause record; a later holder release cannot relabel an earlier stop or crash. Old clients still receive the same first error argument.
   - Break-glass disposal never marks a planned move; its `forceToast` algo notices are unchanged and still flush before 4100.
-- **While waiting:** a socket whose accounts run no chase or TWAP gets the moved close when the drain starts, and again as each algo ends. A socket with a running algo stays until those algos end. The drain never stops an algo.
+- **While waiting:** a socket whose accounts run no chase or TWAP gets the moved close when the drain starts, and again as each algo ends. A socket with a running algo stays until those algos end, and one whose account has a server-run order, edit or cancel out stays until it is answered. The drain never stops an algo.
+  - A shutdown waits for those answers too, within the algo host's 10 s limit; one still unanswered is reported unknown and never sent again.
   - An `init` from a user with no account on this box gets the moved close. A user already here (a second tab, a resume) is still accepted.
   - A moved socket releases its accounts instead of parking them: its page is reconnecting elsewhere.
 - **Unheard algo outcomes:** chase/TWAP ends and algo notices a device missed are replayed only from this box's memory (30 min, `hosts/server/CLAUDE.md` "Algo outcome notices"). A restart, drain or router-lease move to another box loses them; a device away then reads its chase as lost.
@@ -288,6 +289,7 @@ pendingStarts,runningJobs,liveSockets,released,closeCode:4100}`. `drainId` and
 `closing`, `drained`. Each running job is `{accountName,kind:'chase'|'twap',id}`;
 stopped chases still cleaning up and paused TWAPs count. `pendingStarts` also
 conservatively counts outstanding EXEC continuations that may hand off an algo and TWAP slice placements whose row has already stopped.
+It also counts server-run orders, edits and cancels sent and not yet answered.
 `hasRunningAlgo` includes that pending work, even before it has a book row.
 
 Starting the latch stops `chaser:start`, `twap:start`, `twap:resume`, `twap:state`
