@@ -411,11 +411,11 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
 
 fn placement_amount(input: &Wire) -> Wire {
     let row = input.get("order");
-    let order: Order = row.read();
+    let order: Order = row.read().unwrap();
     let native = row
         .get("extra")
         .opt("remainingNative")
-        .and_then(Wire::maybe_number);
+        .and_then(|remaining| remaining.maybe_number().unwrap());
     let remaining_native = |_: &Order| native;
     let view = StoreView {
         exchange_name: "kraken",
@@ -434,8 +434,10 @@ fn placement_amount(input: &Wire) -> Wire {
         amount_limits: AmountLimits::default(),
         live_book: None,
         remaining_native: &remaining_native,
+        count_may_be_low: false,
     };
-    placement_amount_of(&view, &order, input.get("size").num()).map_or(Wire::Null, Wire::Num)
+    placement_amount_of(&view, &order, input.get("size").num().unwrap())
+        .map_or(Wire::Null, Wire::Num)
 }
 
 /// Which of a pass's entry points a replay step calls.
