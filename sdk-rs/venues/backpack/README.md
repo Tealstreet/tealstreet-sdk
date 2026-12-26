@@ -84,6 +84,25 @@ after this check, so a later ambiguous replacement reply remains Unknown and is
 never retried. This is a deliberate parity exception: legacy TS cancels without
 checking the published limit band.
 
+## Amend size (TEAL-1160)
+
+Backpack has no order modify, so an amend cancels and places again. The amended size is
+the order's new total, so the replacement is that total less every fill. Fills come from
+the cancel reply's `executedQuantity` (documented as required, with `id` and `status`) or
+the order stream, whichever is higher, so one that lands during the cancel counts.
+
+- Nothing left: nothing is placed, and the error says the order had already filled.
+- Below the market minimum: refused before the cancel when the known fills show it,
+  otherwise the error says the rest was not placed.
+- A reply without this order's ID, a terminal status and its fills: nothing is placed and
+  the outcome is Unknown. A stop or take profit is still replaced for its planned size,
+  because it is reduce-only and withholding it would leave the position unprotected.
+
+A trigger-limit order stays one: the edited price moves its trigger, and its own limit
+price and trigger source are kept. Both rules are deliberate parity exceptions: legacy TS
+places the whole total again, and a trigger-limit as a plain limit at the trigger price.
+Neither has been run live.
+
 ## Entry-cancel TP/SL cascade (TEAL-180)
 
 A limit entry's SL and TP are standalone reduce-only trigger orders, so cancelling
