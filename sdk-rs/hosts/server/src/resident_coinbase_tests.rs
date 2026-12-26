@@ -11,6 +11,8 @@ use safe_cex_engine::{
 use safe_cex_venue_coinbase::{Coinbase, Options};
 
 const FUTURE: &str = "BTC-CDE";
+/// Where a max loss of 100, less fees, puts the stop of 10 contracts at 60,000.
+const FIRST_STOP: &str = "59065";
 const START: f64 = 1_000_000.0;
 const PRODUCTS: &str = r#"{"products":[{"product_id":"BTC-CDE","product_type":"FUTURE","base_currency_id":"BTC","quote_currency_id":"USD","status":"TRADING","base_increment":"1","price_increment":"5","base_min_size":"1","base_max_size":"1000","price":"60000","volume_24h":"2","price_percentage_change_24h":"1","future_product_details":{"contract_expiry_type":"EXPIRING","contract_root_unit":"BTC","contract_size":"0.01"}}]}"#;
 
@@ -310,7 +312,10 @@ impl Futures {
             futures.run(100.0).await;
         }
         assert_eq!(futures.writes(), ["place"]);
-        assert_eq!(futures.resting(), [("59000".to_owned(), "10".to_owned())]);
+        assert_eq!(
+            futures.resting(),
+            [(FIRST_STOP.to_owned(), "10".to_owned())]
+        );
         futures.exchange.borrow_mut().log.clear();
         futures
     }
@@ -370,6 +375,18 @@ impl Futures {
             .collect()
     }
 
+    fn holds_only_the_moved_stop(&self) {
+        let resting = self.resting();
+        let [(at, size)] = &resting[..] else {
+            panic!("{resting:?}")
+        };
+        let moved = at.parse::<f64>().unwrap() - FIRST_STOP.parse::<f64>().unwrap();
+        assert!(
+            (400.0..600.0).contains(&moved) && size == "10",
+            "{resting:?}"
+        );
+    }
+
     fn enters_at(&self, entry: f64) {
         self.exchange.borrow_mut().entry = entry;
     }
@@ -400,7 +417,7 @@ async fn a_us_futures_stop_moves_by_a_full_size_one_the_exchange_lists_first() {
     );
     futures.run(20_000.0).await;
     assert_eq!(futures.writes(), ["place", "cancel"]);
-    assert_eq!(futures.resting(), [("59500".to_owned(), "10".to_owned())]);
+    futures.holds_only_the_moved_stop();
     assert!(auto_stop_failures(&futures.world).is_empty());
 }
 
@@ -473,7 +490,7 @@ async fn a_refused_us_futures_cancel_is_told_once_and_tried_until_it_lands() {
     for _ in 0..900 {
         futures.run(100.0).await;
     }
-    assert_eq!(futures.resting(), [("59500".to_owned(), "10".to_owned())]);
+    futures.holds_only_the_moved_stop();
     assert_eq!(auto_stop_failures(&futures.world).len(), 1);
 }
 

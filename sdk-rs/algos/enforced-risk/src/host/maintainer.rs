@@ -1842,6 +1842,13 @@ impl MaintainerState {
             let first = (MOVE_RETRY_MS / 2.0, 0.0);
             self.outlived.entry(key.clone()).or_insert(first);
         }
+        // it will not be listed, so what the side holds now does not wait for it to be
+        if let Some(awaiting) = self.awaiting_frame.get_mut(k)
+            && awaiting.remove(id)
+            && awaiting.is_empty()
+        {
+            self.whole_pending_until.remove(k);
+        }
         !outlived.is_empty()
     }
 

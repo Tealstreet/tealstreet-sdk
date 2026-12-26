@@ -4078,7 +4078,7 @@ fn a_filled_coinbase_replacement_takes_the_old_stop_at_once() {
     for held in [0.0, 0.3, 1.0] {
         let mut world = coinbase(resident(), 1.0, &[("old", 1.0, 57_000.0)]);
         world.pass();
-        // its row was seen and gone again before the fill was heard
+        // its row never showed before the fill was heard
         world.advance(100.0);
         world.pass();
         assert!(!world.maintainer.note_replacement_filled(K, "other"));

@@ -4083,7 +4083,7 @@ impl CoinbaseWorld {
             }
             _ => panic!("Coinbase refuses every stop amend"),
         });
-        let mut world = world_on("coinbase", answer);
+        let world = world_on("coinbase", answer);
         CoinbaseWorld {
             world,
             clock,

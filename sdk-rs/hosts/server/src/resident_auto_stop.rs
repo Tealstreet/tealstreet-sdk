@@ -2281,7 +2281,7 @@ impl Resident {
                     "{}: resident auto stop: {}",
                     self.account, message.key
                 ));
-                if TOLD_WARNINGS.contains(&message.key.as_ref()) {
+                if TOLD_WARNINGS.contains(&message.key) {
                     self.note_warned(&m, true);
                 }
             }
