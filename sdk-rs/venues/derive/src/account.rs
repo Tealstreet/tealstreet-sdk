@@ -256,8 +256,8 @@ pub(crate) fn rpc_error(error: &RpcError, what: &str) -> VenueError {
     let kind = match error.code {
         // Authentication and session-key scope refusals.
         14_000..15_000 => ErrorKind::AuthInvalid,
-        // A restricted region, or a disabled or blocked account.
-        16_000..17_000 => ErrorKind::AuthPermission,
+        // A restricted region, or a disabled or blocked account: nothing about the key is wrong.
+        16_000..17_000 => ErrorKind::Rejected,
         _ => ErrorKind::VenueUnavailable,
     };
     VenueError::new(format!("Derive {what} refused: {}", error.message))
@@ -270,7 +270,7 @@ pub(crate) fn rpc_error(error: &RpcError, what: &str) -> VenueError {
 fn refuses_account(error: &VenueError) -> bool {
     matches!(
         error.kind,
-        Some(ErrorKind::AuthInvalid | ErrorKind::AuthPermission)
+        Some(ErrorKind::AuthInvalid | ErrorKind::Rejected)
     )
 }
 

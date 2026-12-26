@@ -333,7 +333,7 @@ fn a_refused_account_read_says_why() {
     // A blocked account ends startup; anything else is reported and read again.
     for (code, message, ends) in [
         (14026, "Session key not found", true),
-        (16001, "Account is disabled", true),
+        (16000, "You are in a restricted region", true),
         (-32602, "Invalid params", false),
     ] {
         let mut h = Harness::new(None);
