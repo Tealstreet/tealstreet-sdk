@@ -86,9 +86,18 @@ then publishes that same file with provenance through npm trusted publishing. Th
 
 A run that failed before publishing can be re-run. If its commit was wrong, use the next version.
 
-**First release only:** npm accepts a trusted publisher only for a package that already exists. A
-maintainer of the `@tealstreet` scope reserves the name with `npm stage publish` (npm shows a public
-`0.0.0-stage` placeholder), then adds the publisher on the package's Settings page: this repo,
-`cosigned-client-release.yml`, with **Allow npm publish** checked. npm drops a new publisher that has
-not published within 2 days, so push the tag soon after. `exchange-mcp`'s publisher covers only
-that package.
+**First release only:** npm accepts a trusted publisher only for a package that already exists, and
+`exchange-mcp`'s publisher covers only that package. A maintainer of the `@tealstreet` scope, with
+2FA:
+
+1. Reserves the name by staging an empty package, never a real version, because a staged version
+   blocks the tag from publishing it. In an empty directory whose `package.json` is
+   `{ "name": "@tealstreet/cosigned-client", "version": "0.0.1", "license": "MIT" }`, run
+   `npm stage publish --access public`. npm then shows a public `0.0.0-stage` placeholder.
+2. Adds the publisher on the package's npm **Settings** page: this repo,
+   `cosigned-client-release.yml`, no environment, with **Allow npm publish** checked. npm drops a new
+   publisher that has not published within 2 days, so push the tag soon after.
+3. Rejects the staged `0.0.1` once the release is out: `npm stage list`, then `npm stage reject <id>`.
+
+npm's docs don't say whether the placeholder is enough for step 2. If Settings is not offered, do as
+`exchange-mcp` did: stage the release tarball itself, approve it, and use tags from the next version.
