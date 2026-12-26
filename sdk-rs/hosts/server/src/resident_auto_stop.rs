@@ -254,7 +254,7 @@ struct WholeOrdersInFlight {
     /// Those a take profit will have placed again.
     paired: Vec<Rc<Order>>,
     /// Those a trader's stop took the slot from, handed back if it is refused.
-    taken: Vec<(String, String, PositionSide)>,
+    taken: Vec<(String, String, PositionSide, f64)>,
 }
 
 /// What the account lends its maintainer.
@@ -1754,7 +1754,7 @@ impl Resident {
                         }
                         found
                             .taken
-                            .extend(taken.into_iter().map(|id| (id, symbol.clone(), side)));
+                            .extend(taken.into_iter().map(|id| (id, symbol.clone(), side, at)));
                     }
                     self.whole_orders.insert(key, found);
                 }
@@ -1769,8 +1769,9 @@ impl Resident {
                             }
                         }
                         WholeOrdersAnswer::NoEffect => {
-                            for (id, symbol, side) in &found.taken {
-                                state.remember_own_auto_stop_on(id, account, symbol, *side, at);
+                            for (id, symbol, side, taken_at) in &found.taken {
+                                let scope = (symbol.as_str(), *side);
+                                state.reown_after_refused_take(id, account, scope, *taken_at, at);
                             }
                         }
                         WholeOrdersAnswer::Unknown => {}

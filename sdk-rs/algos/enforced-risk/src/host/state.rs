@@ -926,6 +926,30 @@ impl AutoStopState {
         self.record_ids(OwnedMap::Disowned, account, &names, now);
     }
 
+    /// Rust only (TEAL-931): a trader's whole stop that took `id`'s slot at `taken_at` proved to have
+    /// done nothing, so the resident's own stop still rests there. This box's note of the taking goes,
+    /// or it would veto the stop for good; a claim the trader's client recorded stays.
+    pub fn reown_after_refused_take(
+        &mut self,
+        id: &str,
+        account: &str,
+        (symbol, side): (&str, PositionSide),
+        taken_at: f64,
+        now: f64,
+    ) {
+        for record in [&mut self.stored, &mut self.page, &mut self.owned] {
+            let disowned = record.disowned.as_mut();
+            if let Some(times) = disowned.and_then(|accounts| accounts.get_mut(account)) {
+                for name in recorded_ids_of(id) {
+                    if times.get(&name) == Some(&taken_at) {
+                        times.remove(&name);
+                    }
+                }
+            }
+        }
+        self.remember_own_auto_stop_on(id, account, symbol, side, now);
+    }
+
     /// TS: rememberOwnAutoStopEntries.
     pub fn remember_own_auto_stop_entries(&mut self, ids: &[String], account: &str, now: f64) {
         self.record_ids(OwnedMap::Entries, account, ids, now);

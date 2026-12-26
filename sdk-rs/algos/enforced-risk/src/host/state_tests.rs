@@ -1135,6 +1135,28 @@ fn a_restored_hold_never_retakes_a_bitunix_stop_the_trader_took() {
     assert!(state.owns_auto_stop(&paired, std::slice::from_ref(&paired), ACCOUNT, T0 + 20.0));
 }
 
+/// TEAL-931: a trader's whole stop that was refused gives the slot back, a confirmed hold's too, but
+/// never a stop the trader's own client claimed.
+#[test]
+fn a_refused_take_gives_the_stop_back_unless_the_trader_claimed_it() {
+    for claimed in [false, true] {
+        let mut state = state();
+        let scope = (SYMBOL, PositionSide::Long);
+        state.reconcile_held_auto_stop("77__9__sl", ACCOUNT, scope, T0);
+        state.disown_auto_stops(&["77__9__sl".into()], ACCOUNT, T0 + 10.0);
+        if claimed {
+            let claim = json!({ "disowned": { ACCOUNT: { "77": T0 + 15.0 } } });
+            state.merge_stored_owned(&claim, ACCOUNT);
+        }
+        state.reown_after_refused_take("77__9__sl", ACCOUNT, scope, T0 + 10.0, T0 + 20.0);
+        let paired = Rc::new(bitunix_slot("77__9__sl", 58_000.0));
+        assert_eq!(
+            state.owns_auto_stop(&paired, std::slice::from_ref(&paired), ACCOUNT, T0 + 20.0),
+            !claimed
+        );
+    }
+}
+
 fn legs_of(state: &AutoStopState) -> BTreeMap<String, f64> {
     state
         .owned()

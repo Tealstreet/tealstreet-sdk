@@ -3641,7 +3641,7 @@ async fn a_slow_browser_claim_survives_settlement_and_out_of_order_ownership() {
 }
 
 #[tokio::test]
-async fn settling_a_claimed_stop_during_write_preflight_discards_the_amend() {
+async fn a_claimed_stop_shown_before_the_order_list_loads_is_never_moved() {
     let mut world = world();
     {
         let mut store = world.venue.store.borrow_mut();
@@ -3669,21 +3669,19 @@ async fn settling_a_claimed_stop_during_write_preflight_discards_the_amend() {
         store.orders = vec![stop];
         store.loaded.as_mut().unwrap().orders = false;
     }
-    let venue = Rc::downgrade(&world.venue);
-    *world.venue.after_send.borrow_mut() = Some(Box::new(move || {
-        venue
-            .upgrade()
-            .unwrap()
-            .store
-            .borrow_mut()
-            .loaded
-            .as_mut()
-            .unwrap()
-            .orders = true;
-    }));
     let mut record = held_and_disowned(&world, 1_000.0, 500.0);
     record["ids"] = json!({ world.resident.account.as_str(): { "slot-1": 1_001.0 } });
     world.resident.deliver(&delivery_with(&record));
+    world.resident.round(true).await;
+    assert!(world.writes().is_empty(), "the order list is not read yet");
+    world
+        .venue
+        .store
+        .borrow_mut()
+        .loaded
+        .as_mut()
+        .unwrap()
+        .orders = true;
     world.resident.round(true).await;
     assert_eq!(world.placed()[0].symbol, "ETHUSDT");
     assert!(
