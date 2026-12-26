@@ -2224,9 +2224,6 @@ async fn ensure_referrer(port: Rc<Port>) {
 const REFERRER_GAVE_UP: &str =
     "Hyperliquid referral code not set: the account was never quiet long enough to send it";
 
-/// Engine cache reads (Bybit's last wallet poll, Lighter's last limits read): no
-/// venue request, so no egress weight. Still skipped while no live socket holds
-/// the account, since nobody would receive the result.
 /// §10.4: one account-wide fills read for the window, through the same typed
 /// read as `fetchHistoricalFills` and under the account's venue budget.
 async fn replay_fills(port: Rc<Port>, tap: Rc<crate::algo_notify::Tap>, from_ms: u64, to_ms: u64) {
@@ -2253,6 +2250,9 @@ async fn replay_fills(port: Rc<Port>, tap: Rc<crate::algo_notify::Tap>, from_ms:
     }
 }
 
+/// Engine cache reads (Bybit's last wallet poll, Lighter's last limits read): no
+/// venue request, so no egress weight. Still skipped while no live socket holds
+/// the account, since nobody would receive the result.
 async fn sync_balance_info(
     port: Rc<Port>,
     _name: String,
