@@ -755,8 +755,6 @@ pub(crate) struct Resident {
     waiting_for_orders: Option<OrderWait>,
     /// When a wait was last logged (epoch ms).
     order_wait_logged_at: f64,
-    /// Sides told `risk.autoStop.paused` during the current wait: (symbol, long).
-    paused: BTreeSet<(String, bool)>,
     /// Held sides already warned about, so a planner retrying one each round warns once.
     warned: BTreeSet<String>,
     /// The confirmed stops on this box already taken on (`take_on_confirmed`).
@@ -1389,7 +1387,6 @@ impl Resident {
             check_order_view,
             waiting_for_orders: None,
             order_wait_logged_at: f64::NEG_INFINITY,
-            paused: BTreeSet::new(),
             warned: BTreeSet::new(),
             taken_on: BTreeSet::new(),
             published: None,
@@ -1457,6 +1454,13 @@ impl Resident {
         if let Some(policy) = &self.policy {
             self.maintainer
                 .follow_move_retry_settings(&policy.state, &self.account);
+        }
+        if self
+            .policy
+            .as_ref()
+            .is_some_and(|policy| !policy.state.auto_stop_setting_on(&self.account))
+        {
+            self.end_pauses_silently("Auto SL is off");
         }
         self.drain_events(executor::now_ms());
     }
@@ -1910,6 +1914,7 @@ impl Resident {
         self.warned.retain(|key| held.contains(key));
         self.rearm_flat_sides();
         self.tell_order_pause();
+        self.tell_resumed();
         self.publish_holds();
         if woken {
             self.note_shared_stops();
@@ -2451,8 +2456,7 @@ impl Resident {
         self.waiting_for_orders = Some(OrderWait { since, logged: due });
     }
 
-    /// Ends a wait for a current order list; a logged wait logs how long it lasted, and each side
-    /// told the pause is told the all-clear (`risk.autoStop.resumed`).
+    /// Ends a wait for a current order list; a logged wait logs how long it lasted.
     fn orders_current(&mut self) {
         if let Some(wait) = self.waiting_for_orders.take().filter(|wait| wait.logged) {
             crate::state::Log::info(&format!(
@@ -2461,14 +2465,63 @@ impl Resident {
                 (executor::now_ms() - wait.since).max(0.0).round()
             ));
         }
-        for (symbol, long) in std::mem::take(&mut self.paused) {
+    }
+
+    /// Tells the all-clear (`risk.autoStop.resumed`) once for each side the held record marks
+    /// paused, as soon as this resident writes on a current list: a successor's too, whose
+    /// predecessor told the pause (TEAL-935 review B). A side Auto SL no longer maintains (excluded
+    /// since) ends its pause with no notice, since its stop is not being updated.
+    fn tell_resumed(&mut self) {
+        if self.waiting_for_orders.is_some()
+            || self.writer_now() != Writer::Resident
+            || !self.coverage.covers(&self.port.store())
+        {
+            return;
+        }
+        let paused = self.held().paused();
+        let now = executor::now_ms();
+        for (symbol, stop) in paused {
+            self.held().set_paused(&symbol, stop, false, now);
+            let excluded = self.policy.as_ref().is_none_or(|policy| {
+                policy
+                    .state
+                    .is_auto_stop_excluded(&self.account, &symbol, guarded(stop))
+            });
+            if excluded {
+                self.log_pause_ended(&symbol, stop, "its side is excluded from Auto SL");
+                continue;
+            }
+            crate::state::Log::info(&format!(
+                "{}: resident auto stop resumed on {symbol} {}",
+                self.account,
+                side_name(guarded(stop))
+            ));
             (self.risk)(AccountBody::RiskAutoStopResumed {
                 t0: RiskAutoStopResumedT0 {
                     symbol,
-                    side: event_side(long),
+                    side: position_side(stop),
                 },
             });
         }
+    }
+
+    /// Ends every told pause with no notice: Auto SL is off, so no stop is being updated and the
+    /// all-clear would be untrue (TEAL-935 review B). The client turned it off itself.
+    fn end_pauses_silently(&mut self, why: &str) {
+        let paused = self.held().paused();
+        let now = executor::now_ms();
+        for (symbol, stop) in paused {
+            self.held().set_paused(&symbol, stop, false, now);
+            self.log_pause_ended(&symbol, stop, why);
+        }
+    }
+
+    fn log_pause_ended(&self, symbol: &str, stop: engine::OrderSide, why: &str) {
+        crate::state::Log::info(&format!(
+            "{}: resident auto stop pause on {symbol} {} ended without a notice: {why}",
+            self.account,
+            side_name(guarded(stop))
+        ));
     }
 
     /// A wait for a current order list past `ORDER_WAIT_NOTICE_MS` tells the trader, once per
@@ -2500,10 +2553,18 @@ impl Resident {
             })
             .map(|position| (position.symbol, position.side == PositionSide::Long))
             .collect();
+        let told = self.held().paused();
+        let now = executor::now_ms();
         for (symbol, long) in sides {
-            if !self.paused.insert((symbol.clone(), long)) {
+            let stop = if long {
+                engine::OrderSide::Sell
+            } else {
+                engine::OrderSide::Buy
+            };
+            if told.contains(&(symbol.clone(), stop)) {
                 continue;
             }
+            self.held().set_paused(&symbol, stop, true, now);
             crate::state::Log::warn(&format!(
                 "{}: resident auto stop paused on {symbol} {}: order list not current",
                 self.account,

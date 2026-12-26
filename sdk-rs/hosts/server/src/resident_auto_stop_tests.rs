@@ -7188,5 +7188,118 @@ async fn a_minute_long_order_list_wait_tells_the_pause_and_its_end() {
         *world.risk.borrow() == [paused, resumed],
         "the all-clear follows"
     );
-    assert!(world.resident.paused.is_empty());
+    assert!(world.resident.held().paused().is_empty());
+}
+
+/// The `risk.autoStop.paused` and `risk.autoStop.resumed` events sent, as ("paused" | "resumed",
+/// symbol).
+fn pause_events(world: &World) -> Vec<(&'static str, String)> {
+    world
+        .risk
+        .borrow()
+        .iter()
+        .filter_map(|body| match body {
+            AccountBody::RiskAutoStopPaused { t0 } => Some(("paused", t0.symbol.clone())),
+            AccountBody::RiskAutoStopResumed { t0 } => Some(("resumed", t0.symbol.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A resident told its position's pause: a minute on a stale list from `start`.
+async fn paused_world(holds: Holds, clock: &ClockGuard, start: f64) -> World {
+    let mut world = world_holding(holds);
+    world.resident.deliver(&delivery(1, true));
+    set_loaded(&world, |loaded| loaded.orders_stale = true);
+    clock.set(start);
+    world.resident.round(true).await;
+    clock.set(start + 61_000.0);
+    world.resident.round(false).await;
+    assert_eq!(pause_events(&world).len(), 1, "told the pause");
+    world
+}
+
+fn current(world: &World) {
+    set_loaded(world, |loaded| loaded.orders_stale = false);
+}
+
+/// TEAL-935 review B: the told pause rides the held record, so a resident rebuilt on this box sends
+/// the all-clear once its own list is current, although its predecessor never did.
+#[tokio::test]
+async fn a_rebuilt_resident_tells_the_all_clear_its_predecessor_owed() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let first = paused_world(Holds::default(), &clock, 1_000_000.0).await;
+    let holds = first.resident.unresolved.clone();
+    let told = pause_events(&first);
+    drop(first);
+    assert_eq!(told[0].0, "paused", "the abort claims nothing");
+    assert_eq!(told.len(), 1);
+
+    let mut rebuilt = world_holding(holds);
+    rebuilt.resident.deliver(&delivery(1, true));
+    clock.set(1_070_000.0);
+    rebuilt.resident.round(true).await;
+    assert_eq!(pause_events(&rebuilt), [("resumed", told[0].1.clone())]);
+    rebuilt.resident.round(true).await;
+    assert_eq!(pause_events(&rebuilt).len(), 1, "once");
+}
+
+/// A resident on another box restores the pause from the client's saved record: still stale, it
+/// tells no second pause; current, it sends exactly one all-clear.
+#[tokio::test]
+async fn a_handed_over_pause_ends_with_exactly_one_all_clear() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut first = paused_world(Holds::default(), &clock, 1_000_000.0).await;
+    let record = first.joined_record().await;
+    drop(first);
+
+    let mut next = world();
+    next.resident.deliver(&delivery_with(&record));
+    set_loaded(&next, |loaded| loaded.orders_stale = true);
+    for at in [1_070_000.0, 1_140_000.0, 1_200_000.0] {
+        clock.set(at);
+        next.resident.round(true).await;
+    }
+    assert!(pause_events(&next).is_empty(), "the pause was told already: {record}");
+    current(&next);
+    clock.set(1_205_000.0);
+    next.resident.round(true).await;
+    next.resident.round(false).await;
+    let events = pause_events(&next);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].0, "resumed");
+}
+
+/// Auto SL turned off ends the pause with no all-clear: no stop is being updated.
+#[tokio::test]
+async fn auto_sl_turned_off_ends_a_pause_without_an_all_clear() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = paused_world(Holds::default(), &clock, 1_000_000.0).await;
+    world.resident.deliver(&delivery(2, false));
+    current(&world);
+    clock.set(1_070_000.0);
+    world.resident.round(true).await;
+    assert_eq!(pause_events(&world).len(), 1, "only the pause");
+    assert!(world.resident.held().paused().is_empty());
+    world.resident.deliver(&delivery(3, true));
+    world.resident.round(true).await;
+    assert_eq!(pause_events(&world).len(), 1, "turning it on again owes nothing");
+}
+
+/// An all-clear already sent is not sent again by a rebuilt resident.
+#[tokio::test]
+async fn a_rebuilt_resident_sends_no_second_all_clear() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut first = paused_world(Holds::default(), &clock, 1_000_000.0).await;
+    current(&first);
+    clock.set(1_070_000.0);
+    first.resident.round(true).await;
+    assert_eq!(pause_events(&first).len(), 2, "paused, then resumed");
+    let holds = first.resident.unresolved.clone();
+    drop(first);
+
+    let mut rebuilt = world_holding(holds);
+    rebuilt.resident.deliver(&delivery(1, true));
+    rebuilt.resident.round(true).await;
+    assert!(pause_events(&rebuilt).is_empty());
 }

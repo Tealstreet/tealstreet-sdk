@@ -1758,8 +1758,22 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   (at most one a minute, or once that minute ends) and its end with the duration are journal lines.
   A wait that lasts `ORDER_WAIT_NOTICE_MS` (a minute) while the resident is the writer sends
   `risk.autoStop.paused` (`ordersUnconfirmed`) once for each open side it maintains (excluded sides
-  are not), through `AlgoNotify::push_risk` like `risk.autoStop.failed`; when the list is
-  current again each of those sides gets `risk.autoStop.resumed`. A shorter wait sends nothing.
+  are not), through `AlgoNotify::push_risk` like `risk.autoStop.failed`. A shorter wait sends
+  nothing. A told side is marked `paused: true` on its entry in the holds record (`HeldSides`), so
+  the mark crosses a same-box rebuild in memory and a move with the client's saved copy, and no
+  second pause is told for it. `risk.autoStop.resumed` goes once per marked side, and clears the
+  mark, from whichever resident first writes on a current list: the one that told the pause or any
+  successor (rebuild, reconnect, handover, a router fence's new owner). An abort or crash with no
+  successor sends nothing; the next owner clears the mark if the record survived. An exit that
+  stops the server updating the stop never sends `resumed`, which would be untrue; it ends the
+  pause without a notice, and the client learns of it otherwise:
+  - Auto SL turned off (a delivered policy with it off, or the side excluded): the client's own
+    setting; the resident clears the mark without a notice.
+  - Account no longer server-run: `account-signing-mode` (`actualMode: cosigned`) to the joiner,
+    `mode_released` to other DELEGATED devices.
+  - Account removed: the client's own dispose.
+  - Key gone: `delegated.shutdown` at the retention deadline, `account.keyRefused` when the venue
+    refuses it.
   Both kinds rank with `risk.autoStop.failed` in the event link's outbox. Copy keys:
   `trade.enforced-risk-auto-stop-paused-ordersUnconfirmed` and `trade.enforced-risk-auto-stop-resumed`.
 - **Writer.** It sends only while all hold: `TEALSTREET_RESIDENT_AUTO_STOP` on (the default; read

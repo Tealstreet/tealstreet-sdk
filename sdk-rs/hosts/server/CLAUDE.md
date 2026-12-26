@@ -7,8 +7,9 @@ there. Elsewhere the resident keeps its pre-TEAL-935 gate (a loaded list), since
 could hold it silently, until per-symbol coverage (TEAL-992). A wait's start and end (with
 its duration) are journal lines, at most one start a minute; a wait begun within that minute is
 logged once it is over. A wait lasting a minute while the resident writes sends `risk.autoStop.paused`
-(`ordersUnconfirmed`) once per maintained side, and the list current again sends each of them
-`risk.autoStop.resumed`. Contract: `DESIGN.md` "Resident Auto SL". A frame that restores order
+(`ordersUnconfirmed`) once per maintained side, marked on that side's held-record entry, and the
+first resident (it or a successor) writing on a current list sends each marked side
+`risk.autoStop.resumed`; Auto SL off or another final exit ends the pause without one. Contract: `DESIGN.md` "Resident Auto SL". A frame that restores order
 freshness wakes a waiting resident even when the orders table has identical rows (TEAL-935).
 Native admission checks the resident's projected order view (`OrderView`: order revision plus
 the store's freshness generation, which every gap advances) and live freshness in the same actor
