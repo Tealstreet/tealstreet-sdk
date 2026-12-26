@@ -1398,3 +1398,32 @@ fn a_resident_drops_a_mark_seen_flat_from_later_settings() {
     state.set_auto_stop_excluded(&excluded);
     assert_eq!(mark(&state), Some(ExclusionMark::Excluded));
 }
+
+// TEAL-1043: a verdict stands until the settings say something newer
+#[test]
+fn a_residents_verdict_on_a_pending_side_outlives_redeliveries() {
+    let long = PositionSide::Long;
+    let marked = |mark: Value| json!({ACCOUNT: {SYMBOL: {"long": mark}}});
+    let (pending, excluded) = (marked(json!("pending")), marked(json!(true)));
+    let mark = |state: &AutoStopState| state.exclusion_mark(ACCOUNT, SYMBOL, long);
+    for (past, held) in [(true, Some(ExclusionMark::Excluded)), (false, None)] {
+        let mut state = state().resident();
+        assert!(state.judges_pending());
+        state.set_auto_stop_excluded(&pending);
+        state.settle_pending_exclusion(ACCOUNT, SYMBOL, long, past);
+        for _ in 0..2 {
+            assert_eq!(mark(&state), held);
+            state.set_auto_stop_excluded(&pending);
+        }
+        // the side closes: the settings' mark stays settled, whichever the verdict was
+        state.forget_auto_stop_exclusion(ACCOUNT, SYMBOL, long);
+        state.set_auto_stop_excluded(&pending);
+        assert_eq!(mark(&state), None, "past {past}");
+
+        // a page's word wins either way
+        state.set_auto_stop_excluded(&excluded);
+        assert_eq!(mark(&state), Some(ExclusionMark::Excluded));
+        state.set_auto_stop_excluded(&json!({}));
+        assert_eq!(mark(&state), None);
+    }
+}

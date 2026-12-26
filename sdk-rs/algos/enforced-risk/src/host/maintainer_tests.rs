@@ -3778,6 +3778,85 @@ fn a_balance_that_is_no_finite_number_waits_as_an_unread_one() {
     assert!(!fixed.sent.is_empty(), "a fixed amount needs no balance");
 }
 
+fn none_for(reason: AutoStopNoneReason) -> AutoStopOrRefused {
+    AutoStopOrRefused::None(crate::types::AutoStopNone {
+        reason,
+        blocked_by: None,
+        min_stop_distance_percent: None,
+    })
+}
+
+/// A resident's world: the long was open at turn-on with its balance unread, which has loaded since.
+fn resident_with_pending() -> World {
+    let mut world = World::new();
+    world.state = world.state.resident();
+    world.set_orders(Vec::new());
+    world
+        .state
+        .set_auto_stop_excluded(&json!({ACCOUNT: {SYMBOL: {"long": "pending"}}}));
+    world
+}
+
+// TEAL-1043: a resident judges a pending side as the turn-on would, once it knows enough to
+#[test]
+fn a_resident_judges_a_pending_side_only_on_what_it_knows() {
+    use AutoStopNoneReason as Reason;
+    let pending = |world: &World| {
+        world
+            .state
+            .is_auto_stop_exclusion_pending(ACCOUNT, SYMBOL, PositionSide::Long)
+    };
+    // unknown is no verdict
+    type Unknown = fn(&mut World);
+    let unknowns: [(&str, Unknown); 4] = [
+        ("price, costs or positions", |world| {
+            *world.pricing.answer.borrow_mut() = Some(Box::new(|_| none_for(Reason::Unknown)));
+        }),
+        ("balance not loaded", |world| {
+            world.state.mode.max_loss = MaxLoss::PercentOfAdjustedBalance { value: 1.0 };
+            world.balance_loaded = false;
+        }),
+        ("balance not finite", |world| {
+            world.state.mode.max_loss = MaxLoss::PercentOfAdjustedBalance { value: 1.0 };
+            world.adjusted_balance = f64::NAN;
+        }),
+        ("position not read", |world| {
+            world.positions = vec![long(f64::NAN)];
+        }),
+    ];
+    for (case, unknown) in unknowns {
+        let mut world = resident_with_pending();
+        unknown(&mut world);
+        look(&mut world);
+        assert!(pending(&world), "{case}");
+        assert!(world.sent.is_empty(), "{case}: {:?}", world.sent);
+    }
+    // past: excluded, and never taken over once the price recovers
+    for reason in [Reason::PastMaxLoss, Reason::NoFit] {
+        let mut world = resident_with_pending();
+        *world.pricing.answer.borrow_mut() = Some(Box::new(move |_| none_for(reason)));
+        world.pass();
+        *world.pricing.answer.borrow_mut() = None;
+        look(&mut world);
+        assert!(world.sent.is_empty(), "{:?}", world.sent);
+        assert!(
+            world
+                .state
+                .is_auto_stop_excluded(ACCOUNT, SYMBOL, PositionSide::Long)
+        );
+    }
+    // within: taken over in the same pass, and said once
+    let mut world = resident_with_pending();
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+    look(&mut world);
+    let judged = world
+        .events
+        .iter()
+        .filter(|event| matches!(event, Event::JudgedPending { past: false, .. }));
+    assert_eq!(judged.count(), 1);
+}
+
 const CLOID: &str = "0x74736173000000000000000000000001";
 
 /// An own resting entry of `status` and its stop, as `exchange`'s engine lists them (TEAL-1076).

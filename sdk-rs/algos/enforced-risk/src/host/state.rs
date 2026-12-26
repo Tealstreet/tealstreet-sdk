@@ -124,6 +124,14 @@ pub enum ExclusionMark {
     Pending,
 }
 
+/// A mark the settings carry, and what the resident holds the side as instead: free of it (seen
+/// flat, or judged within its max loss), or excluded (judged past it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SettledMark {
+    stored: ExclusionMark,
+    held: Option<ExclusionMark>,
+}
+
 /// One symbol's marked sides.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExcludedSides {
@@ -200,9 +208,9 @@ pub struct AutoStopState {
     pub(super) delivered_frozen: Value,
     pub(super) ended_trades: BTreeSet<WatchKey>,
     excluded: AutoStopExcluded,
-    /// Rust only (TEAL-1039): the marks a resident forgot at flat, which the settings still carry
-    /// until a page saves them. Memory only.
-    seen_flat: AutoStopExcluded,
+    /// Rust only (TEAL-1039, TEAL-1043): the marks a resident settled itself, which the settings
+    /// still carry until a page saves its own word. Memory only.
+    settled: BTreeMap<(String, String, &'static str), SettledMark>,
     own_leg_triggers: BTreeMap<String, OwnLeg>,
     /// TS: besideOwnSince. When a whole stop not known as ours was first seen on WOO beside a
     /// working one of ours.
@@ -620,7 +628,7 @@ impl AutoStopState {
             last_watch: 0,
             ended_trades: BTreeSet::new(),
             excluded: read_auto_stop_excluded(excluded),
-            seen_flat: AutoStopExcluded::new(),
+            settled: BTreeMap::new(),
             own_leg_triggers: BTreeMap::new(),
             beside_own_since: BTreeMap::new(),
             placed_again: BTreeMap::new(),
@@ -671,23 +679,23 @@ impl AutoStopState {
     }
 
     /// The stored exclusions changed (`trade.enforcedRiskAutoStopExcluded`, TEAL-600): replaced whole,
-    /// but for a resident's marks seen flat since, which these settings only still carry (TEAL-1039).
+    /// but for the marks a resident settled since, which these settings only still carry.
     /// Set `mode` first: off ends every mark, so one that follows is a new turn-on's.
     pub fn set_auto_stop_excluded(&mut self, excluded: &Value) {
         self.excluded = read_auto_stop_excluded(excluded);
-        let seen_flat = std::mem::take(&mut self.seen_flat);
+        let settled = std::mem::take(&mut self.settled);
         if !self.mode.enabled || !self.mode.auto_stop_loss {
             return;
         }
-        for (account, symbols) in seen_flat {
-            for (symbol, sides) in symbols {
-                for side in [PositionSide::Long, PositionSide::Short] {
-                    let seen = sides.get(side);
-                    // another mark there, or none, is the settings' newer word
-                    if seen.is_some() && self.exclusion_mark(&account, &symbol, side) == seen {
-                        self.forget_auto_stop_exclusion(&account, &symbol, side);
-                    }
-                }
+        for ((account, symbol, side), mark) in settled {
+            let guarded = match side {
+                "long" => PositionSide::Long,
+                _ => PositionSide::Short,
+            };
+            // another mark there, or none, is the settings' newer word
+            if self.exclusion_mark(&account, &symbol, guarded) == Some(mark.stored) {
+                self.put_exclusion_mark(&account, &symbol, guarded, mark.held);
+                self.settled.insert((account, symbol, side), mark);
             }
         }
     }
@@ -2365,23 +2373,65 @@ impl AutoStopState {
 
     /// TS: forgetAutoStopExclusion, for either mark.
     pub fn forget_auto_stop_exclusion(&mut self, account: &str, symbol: &str, side: PositionSide) {
-        let mark = self.exclusion_mark(account, symbol, side);
-        if mark.is_none() {
+        self.settle_exclusion(account, symbol, side, None);
+    }
+
+    /// The verdict of [`Self::judges_pending`] on a pending side: past its max loss it is excluded,
+    /// within it auto stop loss's.
+    pub fn settle_pending_exclusion(
+        &mut self,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+        past: bool,
+    ) {
+        self.settle_exclusion(
+            account,
+            symbol,
+            side,
+            past.then_some(ExclusionMark::Excluded),
+        );
+    }
+
+    /// Whether this state judges a pending side itself (TEAL-1043): a resident's does, as no page may
+    /// be open to. A page judges and saves its own.
+    pub fn judges_pending(&self) -> bool {
+        self.resident
+    }
+
+    fn settle_exclusion(
+        &mut self,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+        held: Option<ExclusionMark>,
+    ) {
+        let Some(mark) = self.exclusion_mark(account, symbol, side) else {
             return;
-        }
+        };
         if self.resident {
-            self.seen_flat
-                .entry(account.to_owned())
-                .or_default()
-                .entry(symbol.to_owned())
-                .or_default()
-                .set(side, mark);
+            let key = (account.to_owned(), symbol.to_owned(), side_name(side));
+            // the settings' own mark stays the one compared against, however often it is settled
+            self.settled
+                .entry(key)
+                .or_insert(SettledMark { stored: mark, held })
+                .held = held;
         }
+        self.put_exclusion_mark(account, symbol, side, held);
+    }
+
+    fn put_exclusion_mark(
+        &mut self,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+        mark: Option<ExclusionMark>,
+    ) {
         let Some(row) = self.excluded.get_mut(account) else {
             return;
         };
         if let Some(sides) = row.get_mut(symbol) {
-            sides.set(side, None);
+            sides.set(side, mark);
             if *sides == ExcludedSides::default() {
                 row.remove(symbol);
             }
