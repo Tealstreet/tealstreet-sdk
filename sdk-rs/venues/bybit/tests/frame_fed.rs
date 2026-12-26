@@ -880,6 +880,53 @@ fn an_already_set_margin_mode_outlasts_an_older_source_frame() {
     );
 }
 
+/// A frame-fed engine opens no feed, but its source streams only the named tickers: an order
+/// on any other symbol reads the price first instead of trusting an old frame.
+#[test]
+fn a_named_ticker_interest_makes_a_frame_fed_engine_read_an_old_price() {
+    use safe_cex_engine::ticker_interest::TickerInterest;
+    let snapshot = source().engine.snapshot_frame(1_000.0).to_vec();
+    for named in [true, false] {
+        let mut h = frame_fed();
+        if named {
+            h.command(Command::SetTickerInterest {
+                interest: TickerInterest::Symbols(Vec::new()),
+            });
+        }
+        load(&mut h);
+        h.engine.apply_frame(h.now, &snapshot, true).unwrap();
+        h.collect();
+        h.advance(10_000.0);
+        let stored = h.engine.store().ticker("BTCUSDT").unwrap().last;
+        let mut order = support::order();
+        order.kind = safe_cex_engine::model::OrderType::Conditional;
+        order.price = None;
+        order.trigger_price = Some(stored + 50.0);
+        h.command(Command::PlaceOrders {
+            command: 7,
+            orders: vec![order],
+        });
+        h.respond(
+            "/v5/position/list",
+            200,
+            r#"{"retCode":0,"result":{"list":[{"symbol":"BTCUSDT","positionIdx":0}]}}"#,
+        );
+        let price_read = "/v5/market/tickers?category=linear&symbol=BTCUSDT";
+        assert_eq!(h.has_request(price_read), named);
+        if named {
+            let price = stored + 100.0;
+            h.respond(price_read, 200, &format!(
+                r#"{{"retCode":0,"result":{{"category":"linear","list":[{{"symbol":"BTCUSDT","lastPrice":"{price}","indexPrice":"{price}","markPrice":"{price}"}}]}}}}"#
+            ));
+        }
+        let body = h.take("/v5/order/create").body.unwrap();
+        let direction = if named { 2 } else { 1 };
+        let sent = format!("\"triggerDirection\":\"{direction}\"");
+        assert!(body.contains(&sent), "{body}");
+        assert!(h.sockets.is_empty(), "{:?}", h.sockets);
+    }
+}
+
 /// The web TWAP preflight asks the page engine, not the worker: its own catalogue read
 /// carries `minNotionalValue`, and the source's frames carry the price (TEAL-121).
 #[test]

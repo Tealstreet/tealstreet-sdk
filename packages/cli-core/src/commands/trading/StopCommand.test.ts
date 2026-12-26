@@ -573,3 +573,41 @@ describe('StopCommand — suffix-USD size regression', () => {
     expect(order.amount).toBeCloseTo(0.02);
   });
 });
+
+describe('StopCommand — says what it placed (TEAL-1175)', () => {
+  it.each([
+    [['stop', '49000'], PositionSide.Long, 'Placing a stop order'],
+    [['stop', '1%'], PositionSide.Long, 'Placing a take profit order, not a stop: 50500 is above the market'],
+    [['stop', '49000'], PositionSide.Short, 'Placing a take profit order, not a stop: 49000 is at or below the market'],
+    [['stop', '48900', 'trigger', '49000'], PositionSide.Long, 'Placing a limit stop order'],
+    [
+      ['stop', '51000', 'trigger', '50900'],
+      PositionSide.Long,
+      'Placing a limit take profit order, not a stop: 50900 is above the market',
+    ],
+  ])('%j on a %s', async (args, side, message) => {
+    const c = ctx(args, makeExchange([pos({ side })]));
+    expect((await new StopCommand().execute(c)).success).toBe(true);
+    expect(vi.mocked(c.adapter.printSuccess).mock.calls).toEqual([[message]]);
+  });
+
+  // The exchange gets 50000, which is the mark: a stop on a long, a take profit on a short.
+  it.each([
+    [PositionSide.Long, OrderType.StopLoss, 'Placing a stop order'],
+    [
+      PositionSide.Short,
+      OrderType.TakeProfit,
+      'Placing a take profit order, not a stop: 50000 is at or below the market',
+    ],
+  ])('compares the rounded price with the mark on a %s', async (side, type, message) => {
+    const exchange = makeExchange([pos({ side })]);
+    const c = ctx(['stop', '50000.004'], exchange);
+    expect((await new StopCommand().execute(c)).success).toBe(true);
+    expect(vi.mocked(exchange.placeOrder!).mock.calls[0][0]).toMatchObject({
+      type,
+      price: 50_000,
+      triggerPrice: 50_000,
+    });
+    expect(vi.mocked(c.adapter.printSuccess).mock.calls).toEqual([[message]]);
+  });
+});

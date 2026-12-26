@@ -143,9 +143,9 @@ describe('BuyCommand', () => {
           side: OrderSide.Buy,
           type: OrderType.Market,
           reduceOnly: false,
-          timeInForce: OrderTimeInForce.GoodTillCancel,
         }),
       );
+      expect((exchange.placeOrder as ReturnType<typeof vi.fn>).mock.calls[0][0]).not.toHaveProperty('timeInForce');
       expect(ctx.adapter.printSuccess).toHaveBeenCalledWith('Order placed');
     });
 

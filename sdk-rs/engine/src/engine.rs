@@ -20,6 +20,7 @@ use crate::model::{
 };
 use crate::public_feed::{PublicFeedPolicy, PublicFeedUpdate};
 use crate::store::Store;
+use crate::ticker_interest::TickerInterest;
 use crate::wire::{FrameWriter, section};
 use std::collections::HashMap;
 
@@ -79,7 +80,19 @@ pub type AuthorityGuard = Box<dyn std::any::Any + Send>;
 /// (`Engine::take_signing_authority`): held until the work itself ends.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
-pub struct SigningLease(#[allow(dead_code)] Vec<AuthorityGuard>);
+pub struct SigningLease(Vec<AuthorityGuard>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SigningLease {
+    pub fn new(guards: Vec<AuthorityGuard>) -> Self {
+        Self(guards)
+    }
+
+    /// Whether one of the signing command's authorities issued a `T` guard.
+    pub fn holds<T: std::any::Any>(&self) -> bool {
+        self.0.iter().any(|guard| (**guard).is::<T>())
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 impl std::fmt::Debug for SigningLease {
@@ -703,6 +716,10 @@ pub enum VenueAction {
     RegisterCancelChecks {
         orders: Vec<crate::model::CancelOrderRef>,
     },
+    /// Reads one ticker into the store unless its price is already current
+    /// (`Venue::stale_tickers`). Fails when the price could not be read.
+    #[cfg(feature = "command-ticker-interest")]
+    ReadTicker { symbol: String },
     /// Succeeds only once a positions read issued after this command has
     /// committed to the store; `Capabilities::fresh_positions` advertises it.
     ReadPositions,
@@ -730,6 +747,10 @@ pub enum VenueAction {
     /// The venue's raw account balance payload as JSON, or `null` before one
     /// is read, for hosts that expose it as `balance.info`.
     FetchBalanceInfo,
+    /// Hyperliquid: set Tealstreet's referral code on an account that has none.
+    /// Hosts repeat it while it answers `"pending"`, where `Capabilities::referrer` says so.
+    #[cfg(feature = "command-referrer")]
+    EnsureReferrer,
 }
 
 /// The shared rejection for a venue action the venue does not implement.
@@ -848,6 +869,10 @@ pub enum Command {
     },
     SetTickerSymbols {
         symbols: Vec<String>,
+    },
+    /// Which non-option tickers stream (TEAL-943); reaches `Venue::on_ticker_interest`.
+    SetTickerInterest {
+        interest: TickerInterest,
     },
     SubscribeOrderBook {
         symbol: String,
@@ -988,11 +1013,17 @@ impl Command {
             | Self::SetMarginType { .. }
             | Self::SetPositionMode { .. }
             | Self::SetStpMode { .. } => Intent::Setting,
+            #[cfg(feature = "command-referrer")]
+            Self::Venue {
+                action: VenueAction::EnsureReferrer,
+                ..
+            } => Intent::Setting,
             Self::Venue { .. } => Intent::Place,
             Self::FetchOptionChain { .. }
             | Self::FetchOptionChains { .. }
             | Self::FetchAccountGreeks { .. }
             | Self::SetTickerSymbols { .. }
+            | Self::SetTickerInterest { .. }
             | Self::SubscribeOrderBook { .. }
             | Self::UnsubscribeOrderBook { .. }
             | Self::SubscribeCandles { .. }
@@ -2313,6 +2344,9 @@ struct IoCore {
     /// Setting commands in flight: a venue may issue its request after the dispatch window,
     /// so the request registry alone cannot say a command was a setting.
     setting_commands: std::collections::HashSet<CommandId>,
+    /// Writes no user asked for (Hyperliquid's setReferrer): their terminal is silent.
+    #[cfg(feature = "command-referrer")]
+    background_writes: std::collections::HashSet<CommandId>,
     #[cfg(feature = "order-locks")]
     active_commands: std::collections::HashSet<CommandId>,
     #[cfg(feature = "order-locks")]
@@ -2413,6 +2447,7 @@ struct IoCore {
     delivered_slot: Option<CredentialSlot>,
     /// Each retried read's latest Error time and digit-normalised text, by call site.
     retried_failures: HashMap<&'static str, (f64, String)>,
+    exchange_cancels: crate::exchange_cancel::Reported,
     #[cfg(feature = "managed-sockets")]
     socket_driver: crate::socket_driver::Driver,
     #[cfg(feature = "managed-sockets")]
@@ -2630,6 +2665,8 @@ impl Default for IoCore {
             #[cfg(feature = "order-locks")]
             order_locks: crate::order_locks::OrderLocks::default(),
             setting_commands: Default::default(),
+            #[cfg(feature = "command-referrer")]
+            background_writes: Default::default(),
             #[cfg(feature = "order-locks")]
             active_commands: Default::default(),
             #[cfg(feature = "order-locks")]
@@ -2699,6 +2736,7 @@ impl Default for IoCore {
             socket_backoffs: Vec::new(),
             delivered_slot: None,
             retried_failures: HashMap::new(),
+            exchange_cancels: Default::default(),
             #[cfg(feature = "managed-sockets")]
             socket_driver: Default::default(),
             #[cfg(feature = "managed-sockets")]
@@ -3026,6 +3064,17 @@ impl<P> Cx<'_, P> {
             }
         }
         Ok(())
+    }
+
+    /// The installed provider holds its key in this process and signs inline (a
+    /// local or resident key). False for a host- or device-fulfilled signer, whose
+    /// signature a person's device would be asked for.
+    pub fn signs_locally(&self) -> bool {
+        self.io
+            .core
+            .signer
+            .as_ref()
+            .is_some_and(|signer| signer.immediate())
     }
 
     /// Calibrated venue UTC for outbound timestamps, absolute expiry and
@@ -3699,6 +3748,13 @@ impl<P> Cx<'_, P> {
         self.core().command_error(command, message)
     }
 
+    /// A write no user asked for (Hyperliquid's setReferrer): its terminal emits no
+    /// Unknown-outcome event, queues no order reconcile and is no credential evidence.
+    #[cfg(feature = "command-referrer")]
+    pub fn background_write(&mut self, command: CommandId) {
+        self.io.core.background_writes.insert(command);
+    }
+
     /// A native startup failure with explicit section membership; no error text is retained.
     pub fn startup_read_failure(&mut self, sections: crate::startup::Sections, error: &VenueError) {
         if self.io.core.startup_delivery.sections == sections {
@@ -4237,6 +4293,22 @@ impl crate::engine::CoreCx<'_> {
     // Shared across venue pending types; no diagnostic work needs typed custody.
     #[inline(never)]
     fn notice_error(&mut self, level: Level, code: &'static str, error: &VenueError) {
+        self.notice_error_with(level, code, error, Vec::new())
+    }
+
+    pub(crate) fn exchange_cancels(&mut self) -> &mut crate::exchange_cancel::Reported {
+        &mut self.io.core.exchange_cancels
+    }
+
+    /// [`Self::notice_error`] whose event also carries `fields`, first.
+    #[inline(never)]
+    pub(crate) fn notice_error_with(
+        &mut self,
+        level: Level,
+        code: &'static str,
+        error: &VenueError,
+        mut fields: Vec<(&'static str, Value)>,
+    ) {
         let protective_refusal = error.cause_code
             == Some(crate::ErrorCause::ProtectiveAmendRefused)
             && error.unsent_without_effects();
@@ -4245,7 +4317,6 @@ impl crate::engine::CoreCx<'_> {
         } else {
             level
         };
-        let mut fields = Vec::new();
         let cause = match error.cause_code {
             Some(crate::ErrorCause::UnsupportedVenueRoute) => Some("UNSUPPORTED_VENUE_ROUTE"),
             Some(crate::ErrorCause::ProtectiveAmendRefused) if protective_refusal => {
@@ -4507,9 +4578,14 @@ impl crate::engine::CoreCx<'_> {
         for message in reports {
             self.command_error(command, message);
         }
+        #[cfg(feature = "command-referrer")]
+        let background = self.io.core.background_writes.remove(&command);
+        #[cfg(not(feature = "command-referrer"))]
+        let background = false;
         // A credential-free route's auth-kind refusal is no credential evidence.
         let engine_unknown = self.io.core.request_contexts.engine_unknown(command);
-        let credential_evidence = self.io.core.request_contexts.owner_credentialed(command);
+        let credential_evidence =
+            !background && self.io.core.request_contexts.owner_credentialed(command);
         #[cfg(feature = "order-locks")]
         let cancel = self.io.core.request_contexts.owner_intent(command)
             == Some(crate::classify::Intent::Cancel);
@@ -4552,7 +4628,7 @@ impl crate::engine::CoreCx<'_> {
             // A managed write the lock never held still reconciles: a full read.
             let scope = scope
                 .or(unscoped)
-                .or_else(|| (write_sealed && unknown).then_some(None));
+                .or_else(|| (write_sealed && unknown && !background).then_some(None));
             if let Some(scope) = scope.filter(|_| unknown || absent || !marked.is_empty()) {
                 // A rate limit or credential refusal must not fan out reads now.
                 let delay = match result.as_ref().err().and_then(|error| error.kind) {
@@ -4618,7 +4694,8 @@ impl crate::engine::CoreCx<'_> {
             self.io.core.unknown_outcome_telemetry,
         ) {
             (Notice::CommandFailed { error, .. }, Some(source), telemetry)
-                if error.outcome == Some(crate::Outcome::Unknown)
+                if !background
+                    && error.outcome == Some(crate::Outcome::Unknown)
                     && (telemetry.is_some() || source.journal && !source.projected) =>
             {
                 let facts = crate::EngineUnknownOutcome {
@@ -5372,6 +5449,12 @@ pub trait Venue {
         None
     }
 
+    /// Tickers whose stored price may be old because nothing streams them
+    /// (`ticker_interest`). An algo reads one again before it prices an order from it.
+    fn stale_tickers(&self, _store: &Store, _now: f64) -> Vec<String> {
+        Vec::new()
+    }
+
     /// The smallest order on `market`, in this venue's order-amount units. The
     /// engine refuses a placement or amend whose rounded size is below it.
     fn order_minimum(
@@ -5661,6 +5744,9 @@ pub trait Venue {
         false
     }
     fn on_poll_scale(&mut self, _cx: &mut Cx<'_, Self::Pending>, _scale: f64) {}
+    /// The host named the tickers it reads. A venue that streams by interest must add
+    /// every symbol the account holds, works or has a feed open on; others ignore it.
+    fn on_ticker_interest(&mut self, _cx: &mut Cx<'_, Self::Pending>, _interest: TickerInterest) {}
     /// Revalue account-derived state after host-owned public prices change.
     fn on_public_feed(&mut self, _cx: &mut Cx<'_, Self::Pending>) {}
     fn on_timer(&mut self, cx: &mut Cx<'_, Self::Pending>, timer: TimerId);
@@ -6612,6 +6698,11 @@ impl<V: Venue> Engine<V> {
         self.venue.capabilities()
     }
 
+    /// The venue's [`Venue::stale_tickers`], for hosts whose algos price orders.
+    pub fn stale_tickers(&self, now: f64) -> Vec<String> {
+        self.venue.stale_tickers(&self.store, now)
+    }
+
     /// The venue's [`Venue::order_minimum`], for hosts whose algos size orders
     /// before the engine sees them. It can read venue state (Binance's LOT_SIZE).
     pub fn order_minimum(
@@ -6674,8 +6765,7 @@ impl<V: Venue> Engine<V> {
         if let Event::Command(command) = &event
             && let Some(id) = command.completion_id()
         {
-            let deadline =
-                command_entry::wait_deadline(now, command_entry::DEFAULT_COMMAND_WAIT_MS);
+            let deadline = command_entry::wait_deadline(now, command_entry::default_wait(command));
             self.io.receive_command_wait(id, deadline, now);
         }
         match &event {
@@ -6711,7 +6801,7 @@ impl<V: Venue> Engine<V> {
         command: Command,
         wait_ms: Option<u32>,
     ) -> Result<(), crate::request_context::Error> {
-        let wait_ms = wait_ms.unwrap_or(command_entry::DEFAULT_COMMAND_WAIT_MS);
+        let wait_ms = wait_ms.unwrap_or_else(|| command_entry::default_wait(&command));
         if !(1..=command_entry::MAX_COMMAND_WAIT_MS).contains(&wait_ms) {
             return Err(crate::request_context::Error::Invalid);
         }
@@ -7221,12 +7311,15 @@ impl<V: Venue> Engine<V> {
         }
         if self.public_feed_policy() != PublicFeedPolicy::Direct {
             match &event {
+                // It opens no feed there: it says which prices its source streams.
+                Event::Command(Command::SetTickerInterest { .. }) if self.io.core.frame_fed => {}
                 Event::Command(Command::UnsubscribeOrderBook { symbol }) => {
                     self.shared_books.remove(symbol);
                     return;
                 }
                 Event::Command(
                     Command::SetTickerSymbols { .. }
+                    | Command::SetTickerInterest { .. }
                     | Command::SubscribeOrderBook { .. }
                     | Command::SubscribeCandles { .. }
                     | Command::UnsubscribeCandles { .. },
@@ -7268,6 +7361,9 @@ impl<V: Venue> Engine<V> {
                 .on_background_read_admission(&mut cx, token, expires_at),
             Event::Command(Command::RepairSubscription(topic)) => {
                 self.repair_subscription(now, &topic);
+            }
+            Event::Command(Command::SetTickerInterest { interest }) => {
+                self.venue.on_ticker_interest(&mut cx, interest)
             }
             // Before the frame-fed refusal: an unimplemented read is Unsupported there too.
             Event::Command(Command::Venue {
@@ -7536,6 +7632,8 @@ impl<V: Venue> Engine<V> {
                 cx.io.begin_command_entry(Some(command));
                 // A venue action is never a setting; a reused id drops an earlier label.
                 cx.io.core.setting_commands.remove(&command);
+                #[cfg(feature = "command-referrer")]
+                cx.io.core.background_writes.remove(&command);
                 let intent = Command::Venue {
                     command,
                     action: action.clone(),
@@ -7552,6 +7650,10 @@ impl<V: Venue> Engine<V> {
                             | VenueAction::CancelAccountOrders
                             | VenueAction::SetAccountTier { .. }
                     );
+                    #[cfg(feature = "command-referrer")]
+                    if action == VenueAction::EnsureReferrer {
+                        cx.io.core.request_contexts.budget_read_only_dispatch = false;
+                    }
                 }
                 self.venue.on_venue_action(&mut cx, command, action);
                 #[cfg(not(target_arch = "wasm32"))]
@@ -7655,6 +7757,22 @@ impl<V: Venue> Engine<V> {
                         *command,
                         VenueError::new(crate::model::REDUCE_ONLY_LEGS_REFUSAL)
                             .outcome(crate::Outcome::NotSent),
+                    );
+                    return;
+                }
+                // TEAL-1181: the entry would fill later with no stop, so nothing is sent.
+                if let Command::PlaceOrders { command, orders } = &command
+                    && self.venue.capabilities().refuses_resting_entry_legs
+                    && orders
+                        .iter()
+                        .any(crate::model::PlaceOrderOpts::resting_entry_with_attached_legs)
+                {
+                    cx.refuse_before_entry(
+                        *command,
+                        VenueError::new(crate::model::resting_entry_legs_refusal(
+                            self.venue.display_name(),
+                        ))
+                        .outcome(crate::Outcome::NotSent),
                     );
                     return;
                 }
@@ -13565,7 +13683,7 @@ mod placement_ack_tests {
         fn start(&mut self, _cx: &mut Cx<'_, ()>) {}
         fn on_open(&mut self, _cx: &mut Cx<'_, ()>, _socket: SocketId) {}
         /// The private stream reports the order named by the message, a group
-        /// child (`child@group`), or a fill of an unstored order (`fill:id`).
+        /// child (`child@group`), a row with its client id (`id#client`), or a fill of an unstored order (`fill:id`).
         fn on_message(&mut self, cx: &mut Cx<'_, ()>, _socket: SocketId, text: &str) {
             if let Some(id) = text.strip_prefix("remove:") {
                 cx.store.remove_orders(&[id]);
@@ -13578,6 +13696,10 @@ mod placement_ack_tests {
                     price: 1.,
                     amount: 1.,
                 });
+            } else if let Some((id, client)) = text.split_once('#') {
+                let mut row = order(id);
+                row.client_order_id = Some(client.into());
+                cx.store.upsert_order(row);
             } else if let Some((child, group)) = text.split_once('@') {
                 let mut row = order(child);
                 row.parent_id = Some(group.into());
@@ -13789,6 +13911,28 @@ mod placement_ack_tests {
             },
         );
         assert_eq!(engine.venue.sent, ["amend 7"]);
+    }
+
+    /// TEAL-1121: a placement answered with its client id is stored under the venue's.
+    #[test]
+    fn a_cancel_by_client_id_is_released_when_its_row_is_stored() {
+        let mut engine = engine(true);
+        place(&mut engine, 0.);
+        engine.drain_actions().for_each(drop);
+        cancel(&mut engine, 1., 2, "7");
+        assert!(results(&mut engine).is_empty(), "held");
+        engine.handle(
+            2.,
+            Event::WsMessage {
+                socket: SocketId(1),
+                text: "900#7",
+            },
+        );
+        // Dispatched to the venue, which resolves client ids itself.
+        assert_eq!(
+            results(&mut engine),
+            [(2, Err("Order 7 not found".to_owned()))]
+        );
     }
 
     #[test]
