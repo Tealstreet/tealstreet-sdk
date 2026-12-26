@@ -1181,6 +1181,8 @@ test('capabilities decode the words engine/src/capabilities.rs pins', () => {
     orderReadCovers: false,
     enforcesReduceOnly: false,
     reduceOnlyMarket: false,
+    refusesRestingEntryLegs: false,
+    referrer: false,
     account: 'afterLoad',
     cancelAll: 'eachPlacedSymbol',
     leverageQuery: 'onMetadata',
@@ -1668,19 +1670,46 @@ test('position greeks read trailing rho and convention, and an older section rea
   assert.equal(older.units(0), 'units');
 });
 
-test('reduce-only MARKET capability uses the fourth word and defaults false on older frames', () => {
+test('the fourth-word capabilities default false on older frames', () => {
   for (const length of [8, 12, 16]) {
-    for (const enabled of [false, true]) {
+    for (const extra of [0, 1, 2, 3]) {
       const frame = numericFrame([
         {
           kind: SECTION.CAPABILITIES,
           length,
           write: (view, at) => {
-            if (length >= 16) view.setUint32(at + 12, enabled ? 1 : 0, true);
+            if (length >= 16) view.setUint32(at + 12, extra, true);
           },
         },
       ]);
-      assert.equal(frame.capabilities().reduceOnlyMarket, length >= 16 && enabled);
+      assert.equal(frame.capabilities().reduceOnlyMarket, length >= 16 && (extra & 1) !== 0);
+      assert.equal(frame.capabilities().refusesRestingEntryLegs, length >= 16 && (extra & 2) !== 0);
     }
   }
+});
+
+// VENUE_STATE (22): a u32 length, then the venue's own bytes. Read leniently, so no venue's state can refuse a frame.
+const venueStateFrame = (state, { revision = 0, length = state.length } = {}) => {
+  const buffer = new ArrayBuffer(24 + 4 + state.length);
+  const view = new DataView(buffer);
+  view.setUint32(0, 0x46584353, true);
+  view.setUint16(4, 1, true);
+  view.setUint16(6, 1, true);
+  view.setUint16(16, SECTION.VENUE_STATE, true);
+  view.setUint16(18, revision, true);
+  view.setUint32(20, 4 + state.length, true);
+  view.setUint32(24, length, true);
+  new Uint8Array(buffer, 28).set(state);
+  return new Frame(buffer);
+};
+
+test('VENUE_STATE reads as a copy of its bytes, and as absent when malformed or another revision', () => {
+  const frame = venueStateFrame([2, 3, 9]);
+  const state = frame.venueState();
+  assert.deepEqual([...state], [2, 3, 9]);
+  new Uint8Array(frame.buffer).fill(0, 28);
+  assert.deepEqual([...state], [2, 3, 9]);
+  assert.equal(venueStateFrame([2, 3], { length: 3 }).venueState(), undefined);
+  assert.equal(venueStateFrame([2, 3], { revision: 1 }).venueState(), undefined);
+  assert.equal(stringFrame(['x']).venueState(), undefined);
 });

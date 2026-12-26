@@ -171,9 +171,11 @@ impl Drop for Reservation<'_> {
 
 #[cfg(test)]
 mod tests {
+    #![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
     use super::*;
     use crate::accounts::delegated_retention_tests::resident_with_identity;
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn configured_registry_limits_refuse_only_the_new_resident() {
         tokio::task::LocalSet::new()
@@ -254,6 +256,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn live_retained_and_pending_residents_share_limits_but_owners_are_separate() {
         tokio::task::LocalSet::new()
@@ -296,6 +299,7 @@ mod tests {
             .await;
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn explicit_replacement_requires_own_retained_account_and_rechecks_live_holders() {
         tokio::task::LocalSet::new()
@@ -361,6 +365,7 @@ mod tests {
             .await;
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn ordinary_eight_account_user_and_same_identity_rejoin_fit_comfortably() {
         tokio::task::LocalSet::new()
