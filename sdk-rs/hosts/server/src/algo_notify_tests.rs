@@ -510,6 +510,8 @@ fn twap_ends_are_seen_when_they_leave_the_state_map() {
 struct Venue {
     store: RefCell<AlgoStore>,
     outcome: Cell<Option<Outcome>>,
+    /// Commands that arrived carrying a host authority.
+    authorized: Cell<usize>,
 }
 
 impl AccountPort for Venue {
@@ -529,6 +531,14 @@ impl AccountPort for Venue {
             error.outcome = outcome;
             Err(error)
         })
+    }
+    fn command_with_authority(
+        &self,
+        command: Command,
+        _: safe_cex_engine::CommandAuthority,
+    ) -> CommandFuture {
+        self.authorized.set(self.authorized.get() + 1);
+        self.command(command)
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities::BASE
@@ -556,6 +566,7 @@ async fn algo_child_rejections_notify_once_per_window_and_other_failures_never()
     let venue = Rc::new(Venue {
         store: RefCell::new(store(Vec::new())),
         outcome: Cell::new(Some(Outcome::Rejected)),
+        authorized: Cell::new(0),
     });
     let port = RejectTap {
         port: venue.clone(),
@@ -619,6 +630,31 @@ async fn algo_child_rejections_notify_once_per_window_and_other_failures_never()
     }
 }
 
+/// TEAL-872 (Claude r1 1): a placement sent under a host authority (the DELEGATED resident's)
+/// reaches the venue with it and still reports its rejection, as one sent without does.
+#[tokio::test(start_paused = true)]
+async fn a_placement_under_an_authority_still_reports_its_rejection() {
+    let (tap, notifier) = tap(true, false);
+    let venue = Rc::new(Venue {
+        store: RefCell::new(store(Vec::new())),
+        outcome: Cell::new(Some(Outcome::Rejected)),
+        authorized: Cell::new(0),
+    });
+    let port = RejectTap {
+        port: venue.clone(),
+        tap: tap.clone(),
+        algo: AlgoType::Chase,
+    };
+    let authority: safe_cex_engine::CommandAuthority =
+        std::sync::Arc::new(|| Some(Box::new(()) as safe_cex_engine::AuthorityGuard));
+    let result = port.command_with_authority(place(), authority).await;
+    assert_eq!(result.unwrap_err().outcome, Some(Outcome::Rejected));
+    assert_eq!(venue.authorized.get(), 1, "forwarded with its authority");
+    let queued = sent(&notifier);
+    assert_eq!(queued.len(), 1, "its rejection is reported");
+    assert_eq!(queued[0]["kind"], "order.rejected");
+}
+
 #[test]
 fn retried_cancel_suffixes_keep_client_stops_silent() {
     let (tap, notifier) = tap(true, false);
@@ -675,6 +711,7 @@ async fn twap_slice_chase_rejections_report_the_twap() {
     let venue = Rc::new(Venue {
         store: RefCell::new(store(Vec::new())),
         outcome: Cell::new(Some(Outcome::Rejected)),
+        authorized: Cell::new(0),
     });
     let port = RejectTap {
         port: venue,
@@ -1343,4 +1380,101 @@ fn a_non_delegated_account_replays_nothing() {
     let (tap, outbox) = tap(false, false);
     tap.replay_fills(vec![replayed("order-2", "e1", 1_700_000_000_000)]);
     assert!(outbox.queued().is_empty());
+}
+
+fn auto_stop_failed() -> AccountBody {
+    use tealstreet_events::v1::{PositionSide, RiskAutoStopFailedT0, RiskAutoStopFailedT1};
+    AccountBody::RiskAutoStopFailed {
+        t0: RiskAutoStopFailedT0 {
+            symbol: "BTCUSDT".into(),
+            side: PositionSide::Long,
+            reason: "venueRejected".into(),
+        },
+        t1: T1::Present(RiskAutoStopFailedT1 {
+            stop_price: Some(59_000.0),
+        }),
+    }
+}
+
+// TEAL-984: a risk event goes once over the event link, as a v1 envelope named by the account's
+// digest and venue, with no `clientPresent` (§10.2), its own id, and no collapse key, so one side's
+// failure never replaces another's. It waits in the outbox until the hub acks it.
+#[tokio::test]
+async fn a_risk_event_goes_once_over_the_event_link_and_waits_for_its_ack() {
+    let (tap, outbox) = tap(true, true);
+    tap.notify.push_risk(Source::AutoStop, auto_stop_failed());
+    tap.notify.push_risk(Source::AutoStop, auto_stop_failed());
+    let frames = outbox.unsent();
+    let [tealstreet_events::v1::BoxFrame::Events { events }] = frames.as_slice() else {
+        panic!("one events frame");
+    };
+    assert_eq!(events.len(), 2);
+    assert_ne!(events[0].meta.id, events[1].meta.id);
+    assert_eq!(events[0].validate(), Ok(()));
+    let wire = serde_json::to_value(&events[0]).unwrap();
+    assert_eq!(wire["kind"], "risk.autoStop.failed");
+    assert_eq!(wire["class"], "transition");
+    assert_eq!(wire["source"], "autoStop");
+    assert_eq!(wire["owner"], "auth0|u1");
+    assert_eq!(
+        wire["account"]["digest"],
+        json!(tap.notify.scope.account_digest)
+    );
+    assert_eq!(wire["account"]["venue"], "bybit");
+    assert_eq!(
+        wire["t0"],
+        json!({"symbol": "BTCUSDT", "side": "long", "reason": "venueRejected"})
+    );
+    assert!(wire.get("clientPresent").is_none());
+    assert!(wire.get("collapseKey").is_none());
+    assert!(outbox.unsent().is_empty(), "sent once per link");
+    assert!(
+        !outbox.flush(Duration::from_millis(1)).await,
+        "still owed until acked"
+    );
+    let ids: Vec<String> = events.iter().map(|event| event.meta.id.clone()).collect();
+    outbox.ack(&ids, &[]);
+    assert!(outbox.flush(Duration::from_millis(1)).await);
+}
+
+#[test]
+fn a_risk_event_of_an_account_no_longer_delegated_is_not_queued() {
+    let (tap, outbox) = tap(false, false);
+    tap.notify.push_risk(Source::AutoStop, auto_stop_failed());
+    assert!(outbox.queued().is_empty());
+}
+
+// §7 outbox: `risk.autoStop.failed` ranks with the priority kinds when the user's queue is full.
+#[test]
+fn a_risk_event_outlives_a_full_queue_of_fills() {
+    /// `event_link::outbox::MAX_USER_OUTBOX`.
+    const MAX_USER_OUTBOX: usize = 200;
+    let (tap, outbox) = tap(true, false);
+    tap.notify.push_risk(Source::AutoStop, auto_stop_failed());
+    let fill = |key: usize| {
+        Draft::new(
+            AccountBody::Fill {
+                t0: FillT0 {
+                    symbol: "BTCUSDT".into(),
+                    side: Side::Buy,
+                    verb: FillVerb::Filled,
+                    algo: None,
+                    fill_key: "f".repeat(64),
+                    placed_here: true,
+                },
+                t1: T1::Absent,
+            },
+            key.to_string(),
+            Source::Venue,
+        )
+    };
+    for key in 0..=MAX_USER_OUTBOX {
+        tap.notify.emit(fill(key));
+    }
+    let queued = outbox.queued();
+    assert_eq!(queued.len(), MAX_USER_OUTBOX);
+    assert!(matches!(
+        queued[0].body,
+        AccountBody::RiskAutoStopFailed { .. }
+    ));
 }

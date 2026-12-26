@@ -120,6 +120,11 @@ outside the caps, at most a start, the newest list and an end per epoch.
 Nothing is persisted; a restart loses the queue, and the hub reads the old
 boot's open epochs as ended at the next `hello`.
 
+**Risk events (TEAL-984).** The resident Auto SL's `risk.autoStop.failed`
+(`host_notify::risk_event`) goes through the same outbox and goes last at a full cap
+too. Its id's natural key is the box's boot id and a per-boot counter. It carries no
+`clientPresent` and no collapse key, so one side's failure never replaces another's.
+
 `id` is `sha256(user \0 accountDigest \0 kind \0 naturalKey)`. `accountDigest`
 is a domain-separated hash of the owner, venue and registry name (the identity
 digest or the label), so a label never leaves the box. Every field is typed or

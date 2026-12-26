@@ -3250,3 +3250,49 @@ fn trade_dispatch_has_no_panic_arm() {
     // venues/apexomni/tests
     assert!(!include_str!("../src/trading.rs").contains("Err(_) => unreachable!(),"));
 }
+
+/// The accepted order reaches the stream later than its ack, so a list read out meanwhile
+/// may lack it: that read covers nothing, and the next one does.
+#[test]
+fn a_placement_acked_while_an_orders_read_is_out_leaves_that_read_without_a_cover() {
+    fn ask(e: &mut TestEngine, serial: u8) -> HttpRequest {
+        e.handle(
+            NOW + 5.0,
+            Event::Command(Command::Venue {
+                command: 900 + u32::from(serial),
+                action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+                    symbols: Some(vec!["BTCUSDT".into()]),
+                    token: format!("01234567-89ab-4def-8123-456789abcdef-00000000000{serial}"),
+                },
+            }),
+        );
+        requests(e)
+            .into_iter()
+            .find(|r| r.url.ends_with("/v3/open-orders"))
+            .expect("an open-orders read")
+    }
+    fn covered(e: &mut TestEngine) -> bool {
+        use safe_cex_engine::wire::{section, sections};
+        sections(e.snapshot_frame(NOW + 40.0)).any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+    }
+    const EMPTY: &str = r#"{"code":0,"data":[]}"#;
+    let mut control = ready();
+    let read = ask(&mut control, 1);
+    response(&mut control, &read, NOW + 30.0, EMPTY);
+    assert!(covered(&mut control));
+
+    let mut e = ready();
+    let read = ask(&mut e, 1);
+    let write = http(place(&mut e, vec![order(serde_json::json!({}))]))
+        .into_iter()
+        .find(|r| r.url.ends_with("/v3/order"))
+        .expect("the placement write");
+    response(
+        &mut e,
+        &write,
+        NOW + 20.0,
+        r#"{"code":0,"data":{"id":"accepted"}}"#,
+    );
+    response(&mut e, &read, NOW + 30.0, EMPTY);
+    assert!(!covered(&mut e));
+}

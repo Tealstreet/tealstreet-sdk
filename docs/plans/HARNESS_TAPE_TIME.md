@@ -443,6 +443,8 @@ exactly, including all 53/62 records. Regression tests exercise actual Tape
 reads before/after every ACK and before issuing the next command, with elapsed
 time beyond future snapshots, across core/HIP-3 and the embedded Spot lifecycle.
 The original generator fails both causal regressions; wire-identity checks pass.
+TEAL-1057 rebound both stripped-tape SHAs in `hyperliquid-clock.test.mjs`: the one
+market order in the tape is now `Ioc`, and nothing else in it moved.
 
 ## Orderly broker family phase
 

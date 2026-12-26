@@ -385,6 +385,12 @@ describe('DELEGATED versioned actions', () => {
     for (const attachedStopScope of ['Position', 'full', '', 1, null])
       expect(isDelegatedAction({ kind: 'place', orders: [{ ...entry, attachedStopScope }] })).toBe(false);
   });
+  it('takes the order a new stop replaces as a bounded id', () => {
+    const stop = { symbol: 'BTC-CDE', type: 'stop_market', side: 'buy', amount: 2, triggerPrice: 105 };
+    expect(isDelegatedAction({ kind: 'place', orders: [{ ...stop, replacesOrderId: 'old-stop' }] })).toBe(true);
+    for (const replacesOrderId of ['', 1, null, 'x'.repeat(257)])
+      expect(isDelegatedAction({ kind: 'place', orders: [{ ...stop, replacesOrderId }] })).toBe(false);
+  });
   it('does not accept a placement receipt, wrong version or another action result', async () => {
     const f = setup();
     const box = await DelegatedOutbox.open(f.options);

@@ -10,7 +10,9 @@ use std::ops::Deref;
 
 use serde_json::{Value, json};
 
-use super::{Unresolved, engine, side_key};
+use safe_cex_enforced_risk::host::closed_trade::TradeMemory;
+
+use super::{PositionSide, ScopedStop, Unresolved, engine, side_key};
 
 /// Sides kept per account. Only released ones are ever dropped to keep to it.
 const MAX_SIDES: usize = 200;
@@ -44,7 +46,21 @@ pub struct HeldSides {
     record: BTreeMap<Side, Entry>,
     /// Bumped on every change of `record`, so the resident republishes.
     changes: u64,
+    /// The resident's confirmed stops by id, symbol and side, for a rebuilt account's resident on this box
+    /// (TEAL-871). Memory only: unlike the holds they are not recorded.
+    confirmed: BTreeMap<(String, String, &'static str), ScopedStop>,
+    /// What a resident knows of the account's open trades, for a rebuilt account's too (TEAL-1071). Memory only.
+    trades: TradeMemory,
+    /// When a resident last kept `confirmed` or `trades` (epoch ms): the entry outlives its accounts until
+    /// `DELEGATED_RETENTION` past it.
+    kept_at: f64,
+    /// How many placements of a side in a row were taken and never listed, by `side_key`.
+    unlisted: BTreeMap<String, usize>,
 }
+
+/// How long an entry with confirmed stops or open trades and nothing held is kept with no account using it: a
+/// retained DELEGATED account lasts as long (`accounts::retention::DELEGATED_RETENTION`).
+const CONFIRMED_FOR_MS: f64 = 48.0 * 60.0 * 60.0 * 1000.0;
 
 impl Deref for HeldSides {
     type Target = BTreeMap<String, Unresolved>;
@@ -113,7 +129,9 @@ fn parse_entry(value: &Value, now: f64) -> Option<Entry> {
 fn join(own: &mut Unresolved, entry: &mut Entry, held_at: f64) -> bool {
     if entry.held && entry.ids == own.ids {
         if own.ids.is_empty() {
-            // nothing tells the two apart, so it waits from the later
+            // nothing tells the two apart, so it waits from the later: nor its tag, since the
+            // other may be another placement and a row of this one alone does not free the side
+            own.tag = None;
             own.restored = Some(entry.at);
         } else {
             // the same placement: the first time it was held bounds what its ids may claim
@@ -122,10 +140,12 @@ fn join(own: &mut Unresolved, entry: &mut Entry, held_at: f64) -> bool {
         return false;
     }
     if entry.held {
-        // two placements may rest: no id of either proves the side free, so it waits for a side
-        // with no live stop at all. Nor does a fill of the old one.
+        // two placements may rest: no id or tag of either proves the side free, so it waits for a
+        // side with no live stop at all. Nor does a fill of the old one, nor a cancel or amend of
+        // it: one that lost its targets would read as settled while the stop is still live
         own.ids.clear();
-        own.filled = false;
+        own.tag = None;
+        own.write = super::Pending::Place { filled: false };
         own.restored = Some(entry.at);
     } else {
         own.restored.get_or_insert(held_at);
@@ -180,6 +200,21 @@ impl HeldSides {
         self.sides.insert(side, placement);
     }
 
+    /// Settles the write that took `side`'s hold under `token` into `placement`: kept as it is when
+    /// another write holds the side now (#4464 review J1).
+    pub(super) fn hold_for(&mut self, side: String, token: u64, placement: Unresolved, now: f64) {
+        if self.sides.get(&side).is_none_or(|held| held.token == token) {
+            self.hold(side, placement, now);
+        }
+    }
+
+    /// Ends `side`'s hold if the write that took it under `token` still holds it.
+    pub(super) fn release_for(&mut self, side: &str, token: u64, now: f64) {
+        if self.sides.get(side).is_some_and(|held| held.token == token) {
+            self.release(side, now);
+        }
+    }
+
     /// Ends `side`'s hold.
     pub(super) fn release(&mut self, side: &str, now: f64) -> Option<Unresolved> {
         let placement = self.sides.remove(side)?;
@@ -197,6 +232,47 @@ impl HeldSides {
             .collect();
         for side in ended {
             self.release(&side, now);
+        }
+    }
+
+    /// Ends each hold whose stop a later read proves absent, so its side may be tried again. The last of
+    /// `MAX_UNSEEN_REPLACEMENTS` in a row stays held until the side is flat, and so does the first
+    /// where a second stop could open a position. Returns the holds it ended.
+    pub(super) fn end_unlisted(&mut self, now: f64, store: &super::AlgoStore) -> Vec<Unresolved> {
+        let absent: Vec<(String, bool, bool)> = self
+            .sides
+            .iter()
+            .filter(|(_, held)| held.did_not_land(store))
+            .map(|(side, held)| {
+                let flat = held.guards_nothing(store, super::guarded(held.side));
+                let harmless = super::enforces_reduce_only(&store.venue, &held.symbol);
+                (side.clone(), flat, harmless)
+            })
+            .collect();
+        let mut ended = Vec::new();
+        for (side, flat, harmless) in absent {
+            let before = self.unlisted.get(&side).copied().unwrap_or(0);
+            if flat {
+                self.unlisted.remove(&side);
+            } else if harmless && before + 1 < super::MAX_UNSEEN_REPLACEMENTS {
+                self.unlisted.insert(side.clone(), before + 1);
+            } else {
+                continue;
+            }
+            ended.extend(self.release(&side, now));
+        }
+        ended
+    }
+
+    /// Whether the last placement on `side` was taken and never listed.
+    pub(super) fn was_unlisted(&self, side: &str) -> bool {
+        self.unlisted.contains_key(side)
+    }
+
+    /// These sides show a placed stop: the next unlisted one there is the first again.
+    pub(super) fn forget_unlisted(&mut self, sides: &[String]) {
+        for side in sides {
+            self.unlisted.remove(side);
         }
     }
 
@@ -249,6 +325,73 @@ impl HeldSides {
         }
         self.prune();
         idless
+    }
+
+    /// The resident's confirmed stops (`Resident::keep_confirmed`).
+    pub(super) fn confirmed(&self) -> Vec<ScopedStop> {
+        self.confirmed.values().cloned().collect()
+    }
+
+    /// Merges a resident's confirmed stops into the entry's: another resident sharing it (a
+    /// predecessor not yet disposed) keeps its own. With `listed`, an authoritative orders read,
+    /// only stops it still lists are kept. At most `MAX_SIDES` stops, the latest confirmed.
+    pub(crate) fn keep_confirmed(
+        &mut self,
+        confirmed: impl IntoIterator<Item = ScopedStop>,
+        listed: Option<&BTreeSet<&str>>,
+        now: f64,
+    ) {
+        for stop in confirmed {
+            let key = stop.key();
+            let later = self
+                .confirmed
+                .get(&key)
+                .is_none_or(|known| known.at <= stop.at);
+            if later {
+                self.confirmed.insert(key, stop);
+            }
+        }
+        if let Some(listed) = listed {
+            self.confirmed
+                .retain(|(id, ..), _| listed.contains(id.as_str()));
+        }
+        while self.confirmed.len() > MAX_SIDES {
+            let oldest = self
+                .confirmed
+                .values()
+                .min_by(|a, b| a.at.total_cmp(&b.at))
+                .map(ScopedStop::key);
+            oldest.map(|key| self.confirmed.remove(&key));
+        }
+        if !self.confirmed.is_empty() {
+            self.kept_at = now;
+        }
+    }
+
+    pub(super) fn trades(&self) -> &TradeMemory {
+        &self.trades
+    }
+
+    pub(super) fn keep_trades(&mut self, trades: TradeMemory, now: f64) {
+        if !trades.is_empty() {
+            self.kept_at = now;
+        }
+        self.trades = trades;
+    }
+
+    /// Drops a confirmed stop the trader's own replaced: a venue may list theirs under its id.
+    pub(crate) fn forget_confirmed(&mut self, id: &str, symbol: &str, side: PositionSide) {
+        self.confirmed.retain(|_, stop| {
+            (stop.id.as_str(), stop.symbol.as_str(), stop.side) != (id, symbol, side)
+        });
+    }
+
+    /// Whether the entry carries nothing a later account needs: no hold, and no confirmed stop
+    /// or open trade kept within `CONFIRMED_FOR_MS`.
+    pub(crate) fn idle(&self, now: f64) -> bool {
+        self.sides.is_empty()
+            && (self.confirmed.is_empty() && self.trades.is_empty()
+                || now - self.kept_at > CONFIRMED_FOR_MS)
     }
 
     /// The record's change count, read to republish on a change.
@@ -480,13 +623,18 @@ mod tests {
         for own in [&["old"][..], &[]] {
             let mut sides = HeldSides::default();
             held(&mut sides, "BTCUSDT", own, 1_000.0);
-            sides.values_mut().for_each(|hold| hold.filled = true);
+            sides
+                .values_mut()
+                .for_each(|hold| hold.write = super::super::Pending::Place { filled: true });
             let changes = sides.changes();
             let idless = sides.restore(&other_box(3_000.0, true, &["new"]), "main", NOW);
             assert_eq!(idless, !own.is_empty(), "reported once it loses its ids");
             assert!(sides[&key].ids.is_empty(), "{own:?}");
             assert!(
-                !sides[&key].filled,
+                matches!(
+                    sides[&key].write,
+                    super::super::Pending::Place { filled: false }
+                ),
                 "the old placement's fill proves nothing now"
             );
             assert_eq!(sides[&key].restored, Some(3_000.0));
@@ -520,6 +668,118 @@ mod tests {
         sides.restore(&other_box(4_000.0, true, &["1"]), "main", NOW);
         let hold = &sides[&side_key("BTCUSDT", SELL)];
         assert_eq!(hold.restored, Some(1_000.0), "however often it comes back");
+    }
+
+    // #4464 CodeRabbit: a pending cancel or amend that meets another box's later placement keeps
+    // the side held while the cancelled stop is still live, rather than settling with no targets,
+    // and a tag of the old placement no longer settles the side. The control is the same hold with
+    // no conflicting placement, whose cancel settles once its stop is gone.
+    #[test]
+    fn a_conflicting_placement_turns_a_pending_change_into_an_uncorrelated_hold() {
+        let key = side_key("BTCUSDT", SELL);
+        let mut store = super::super::tests::long_store();
+        store.orders.push(super::super::tests::resting_stop("old"));
+        let writes = [
+            super::super::Pending::Cancel,
+            super::super::Pending::Amend {
+                price: Some(58_000.0),
+                amount: None,
+            },
+        ];
+        for write in writes {
+            let mut sides = HeldSides::default();
+            let mut hold = Unresolved::of("BTCUSDT", SELL, ids(&["old"]), write);
+            hold.tag = Some("tsasltagged".into());
+            sides.hold(key.clone(), hold, 1_000.0);
+            assert!(
+                sides[&key].reconciled(&store).is_none(),
+                "control: its stop is still live"
+            );
+            sides.restore(&other_box(3_000.0, true, &["new"]), "main", NOW);
+            let merged = &sides[&key];
+            assert!(merged.ids.is_empty() && merged.tag.is_none());
+            assert!(matches!(
+                merged.write,
+                super::super::Pending::Place { filled: false }
+            ));
+            assert!(
+                merged.reconciled(&store).is_none(),
+                "the cancelled stop is still live: the side stays held"
+            );
+        }
+        let mut control = HeldSides::default();
+        control.hold(
+            key.clone(),
+            Unresolved::of(
+                "BTCUSDT",
+                SELL,
+                ids(&["old"]),
+                super::super::Pending::Cancel,
+            ),
+            1_000.0,
+        );
+        let mut gone = super::super::tests::long_store();
+        gone.orders.clear();
+        assert!(matches!(
+            control[&key].reconciled(&gone),
+            Some(super::super::Reconciled::Ended)
+        ));
+    }
+
+    // #4464 CodeRabbit: two id-less holds of one side may be different placements, so a tagged
+    // local placement's row alone no longer settles the side once another box's later id-less
+    // hold meets it
+    #[test]
+    fn a_later_idless_hold_drops_a_local_placements_tag() {
+        let key = side_key("BTCUSDT", SELL);
+        let mut sides = HeldSides::default();
+        sides.hold(
+            key.clone(),
+            Unresolved::placed(
+                "BTCUSDT",
+                SELL,
+                BTreeSet::new(),
+                Some("tsasltagged".into()),
+                1.0,
+            ),
+            1_000.0,
+        );
+        sides.restore(&other_box(3_000.0, true, &[]), "main", NOW);
+        let merged = &sides[&key];
+        assert!(merged.tag.is_none());
+        assert_eq!(merged.restored, Some(3_000.0));
+    }
+
+    // TEAL-1087: a second stop may open a position on Coinbase US futures, so there a read that does not
+    // show the first never frees the side; only the side being flat does
+    #[test]
+    fn an_unlisted_stop_frees_its_side_only_where_reduce_only_is_enforced() {
+        for (venue, symbol, frees) in [
+            ("hyperliquid", "BTC", true),
+            ("bitrue", "BTCUSDT", true),
+            ("coinbase", "BTC-PERP-INTX", true),
+            ("coinbase", "BIT-26DEC26-CDE", false),
+        ] {
+            let mut store = super::super::tests::long_store();
+            store.venue = venue.into();
+            store.orders.clear();
+            store.positions[0].symbol = symbol.into();
+            let key = side_key(symbol, SELL);
+            let mut sides = HeldSides::default();
+            let mut placed = Unresolved::placed(symbol, SELL, ids(&["new"]), None, 1.0);
+            placed.since = 1_000.0;
+            sides.hold(key.clone(), placed, 1_000.0);
+            store.account_orders_read_at = Some(10_999.0);
+            sides.end_unlisted(11_000.0, &store);
+            assert!(sides.contains_key(&key), "{venue} {symbol}: asked too soon");
+            store.account_orders_read_at = Some(11_000.0);
+            sides.end_unlisted(11_000.0, &store);
+            assert_eq!(sides.contains_key(&key), !frees, "{venue} {symbol}");
+            store.positions[0].contracts = 0.0;
+            store.positions[0].notional = 0.0;
+            sides.end_unlisted(12_000.0, &store);
+            assert!(!sides.contains_key(&key), "{venue} {symbol}: flat");
+        }
     }
 
     // re-dated past the release, ids could claim a stop the trader took before it
@@ -575,5 +835,82 @@ mod tests {
             !sides.restore(&with(json!([])), "main", NOW),
             "once: the side is already held"
         );
+    }
+
+    // TEAL-1071: what is known of the open trades is wanted as long.
+    #[test]
+    fn open_trades_outlive_their_accounts_for_a_retention_period() {
+        let mut state = safe_cex_enforced_risk::host::state::AutoStopState::new(
+            safe_cex_enforced_risk::settings::with_enforced_risk_defaults(&json!({})),
+            &json!(null),
+            &json!({ "main": { "BTCUSDT": { "long": {
+                "value": 25.0, "from": { "kind": "amount", "value": 100 },
+            } } } }),
+            &json!({}),
+        );
+        let view = safe_cex_enforced_risk::host::closed_trade::TradesView {
+            positions: &[],
+            positions_loaded: true,
+            positions_complete: false,
+            balance_loaded: true,
+            live: true,
+            positions_requested_at: None,
+            positions_undated: 0,
+            has_market: &|_| true,
+        };
+        state.follow_closed_trades("main", None, &view, NOW);
+        let mut sides = HeldSides::default();
+        sides.keep_trades(state.trade_memory(), NOW);
+        assert!(!sides.idle(NOW + CONFIRMED_FOR_MS));
+        assert!(sides.idle(NOW + CONFIRMED_FOR_MS + 1.0));
+        sides.keep_trades(TradeMemory::default(), NOW);
+        assert!(sides.idle(NOW), "none is left");
+    }
+
+    fn scoped(id: &str, at: f64) -> ScopedStop {
+        ScopedStop {
+            id: id.into(),
+            symbol: "BTCUSDT".into(),
+            side: super::super::PositionSide::Long,
+            at,
+        }
+    }
+
+    // #4464 review A3/A5: two residents sharing an entry merge their confirmed stops (neither
+    // drops the other's), an authoritative read keeps only the stops it lists, and the entry
+    // stays wanted for a retention period after its last confirmation.
+    #[test]
+    fn confirmed_stops_merge_and_outlive_their_accounts_for_a_retention_period() {
+        let mut sides = HeldSides::default();
+        assert!(sides.idle(NOW), "control: nothing held or confirmed");
+        sides.keep_confirmed([scoped("a", 1.0)], None, NOW);
+        sides.keep_confirmed([scoped("b", 2.0)], None, NOW);
+        let ids = |sides: &HeldSides| -> Vec<String> {
+            sides.confirmed().into_iter().map(|stop| stop.id).collect()
+        };
+        assert_eq!(ids(&sides), ["a", "b"]);
+        sides.keep_confirmed([], Some(&BTreeSet::from(["b"])), NOW);
+        assert_eq!(ids(&sides), ["b"], "a is no longer listed");
+        assert!(!sides.idle(NOW + CONFIRMED_FOR_MS));
+        assert!(sides.idle(NOW + CONFIRMED_FOR_MS + 1.0));
+    }
+
+    // #4464 CodeRabbit: one id confirmed on two symbols is two stops, so a rebuilt account's
+    // resident takes on both; the same stop confirmed again is still one
+    #[test]
+    fn confirmed_stops_sharing_an_id_on_two_symbols_are_both_kept() {
+        let mut sides = HeldSides::default();
+        let elsewhere = ScopedStop {
+            symbol: "ETHUSDT".into(),
+            ..scoped("77", 2.0)
+        };
+        sides.keep_confirmed([scoped("77", 1.0), elsewhere], None, NOW);
+        sides.keep_confirmed([scoped("77", 3.0)], None, NOW);
+        let kept: Vec<(String, f64)> = sides
+            .confirmed()
+            .into_iter()
+            .map(|stop| (stop.symbol, stop.at))
+            .collect();
+        assert_eq!(kept, [("BTCUSDT".into(), 3.0), ("ETHUSDT".into(), 2.0)]);
     }
 }

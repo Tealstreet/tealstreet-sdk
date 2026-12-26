@@ -39,6 +39,7 @@ impl<T> LabelState<T> {
 
     /// Whether another holder has the lock now (a test of what runs under it).
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) fn is_locked(&self) -> bool {
         matches!(
             self.value.try_lock(),

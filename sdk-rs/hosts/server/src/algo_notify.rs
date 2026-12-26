@@ -145,6 +145,16 @@ impl AlgoNotify {
             self.now_ms(),
         )
     }
+
+    /// A resident's `risk.*` event (TEAL-984), in the same outbox and under the same
+    /// DELEGATED check as its other transitions.
+    pub fn push_risk(&self, source: Source, body: AccountBody) {
+        if (self.delegated)() {
+            self.emit(crate::host_notify::risk_event(source, body));
+        } else {
+            crate::state::Log::warn("risk event not sent: the account is no longer DELEGATED");
+        }
+    }
 }
 
 struct PendingFill {
@@ -867,28 +877,30 @@ pub(crate) struct RejectTap<P> {
     pub algo: AlgoType,
 }
 
-impl<P: AccountPort + 'static> AccountPort for RejectTap<P> {
-    fn store(&self) -> Ref<'_, AlgoStore> {
-        self.port.store()
+/// A placement's first leg (symbol, side, amount and price), which a venue
+/// rejection is reported against.
+type PlacementTarget = (String, OrderSide, (f64, Option<f64>));
+
+fn placement_target(command: &Command) -> Option<PlacementTarget> {
+    match command {
+        Command::PlaceOrders { orders, .. } => orders.first().map(|order| {
+            (
+                order.symbol.clone(),
+                order.side,
+                (order.amount, order.price),
+            )
+        }),
+        _ => None,
     }
-    fn subscribe(&self) -> tokio::sync::mpsc::UnboundedReceiver<Change> {
-        self.port.subscribe()
-    }
-    fn next_command_id(&self) -> CommandId {
-        self.port.next_command_id()
-    }
-    fn command(&self, command: Command) -> CommandFuture {
-        let target = match &command {
-            Command::PlaceOrders { orders, .. } => orders.first().map(|order| {
-                (
-                    order.symbol.clone(),
-                    order.side,
-                    (order.amount, order.price),
-                )
-            }),
-            _ => None,
-        };
-        let result = self.port.command(command);
+}
+
+impl<P: AccountPort + 'static> RejectTap<P> {
+    /// `result`, reporting a venue rejection of the placement it answers.
+    fn tap_rejection(
+        &self,
+        target: Option<PlacementTarget>,
+        result: CommandFuture,
+    ) -> CommandFuture {
         let Some((symbol, order_side, amounts)) = target else {
             return result;
         };
@@ -902,6 +914,33 @@ impl<P: AccountPort + 'static> AccountPort for RejectTap<P> {
             }
             result
         })
+    }
+}
+
+impl<P: AccountPort + 'static> AccountPort for RejectTap<P> {
+    fn store(&self) -> Ref<'_, AlgoStore> {
+        self.port.store()
+    }
+    fn subscribe(&self) -> tokio::sync::mpsc::UnboundedReceiver<Change> {
+        self.port.subscribe()
+    }
+    fn next_command_id(&self) -> CommandId {
+        self.port.next_command_id()
+    }
+    fn manages(&self, command: &Command) {
+        self.port.manages(command)
+    }
+    fn command(&self, command: Command) -> CommandFuture {
+        let target = placement_target(&command);
+        self.tap_rejection(target, self.port.command(command))
+    }
+    fn command_with_authority(
+        &self,
+        command: Command,
+        authority: safe_cex_engine::CommandAuthority,
+    ) -> CommandFuture {
+        let target = placement_target(&command);
+        self.tap_rejection(target, self.port.command_with_authority(command, authority))
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         self.port.capabilities()

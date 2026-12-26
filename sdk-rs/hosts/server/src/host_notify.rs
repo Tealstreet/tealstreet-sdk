@@ -149,7 +149,7 @@ pub struct Draft {
     pub body: AccountBody,
     /// Unique per event and stable across retries; hashed, never sent.
     pub natural_key: String,
-    /// Opaque collapse suffix; `None` collapses per account.
+    /// Opaque collapse suffix; `None` collapses per account, or not at all for `risk.*`.
     pub collapse: Option<String>,
     pub source: Source,
     /// The venue's time for it, when the venue reported one.
@@ -177,9 +177,11 @@ impl Draft {
     /// The v1 transition; the outbox adds its stream and decides its T1.
     pub fn build(self, scope: &Scope, client_present: bool, observed_at: u64) -> AccountEventV1 {
         let kind = self.body.kind().expect("drafts name a catalog kind");
+        // `risk.*` collapses only if its draft says so: one side's failure must not
+        // replace another's on the phone.
         let suffix = self
             .collapse
-            .unwrap_or_else(|| scope.account_digest[..16].to_owned());
+            .or_else(|| (!kind.is_risk()).then(|| scope.account_digest[..16].to_owned()));
         AccountEventV1 {
             owner: scope.user.clone(),
             meta: EventMeta {
@@ -205,7 +207,8 @@ impl Draft {
                 replayed: false,
                 client_present: (!kind.is_risk()).then_some(client_present),
                 // `valid_id` has no `.`: `delegated.shutdown` collapses as `delegated-shutdown`.
-                collapse_key: Some(format!("{}:{suffix}", kind.id_spelling().replace('.', "-"))),
+                collapse_key: suffix
+                    .map(|suffix| format!("{}:{suffix}", kind.id_spelling().replace('.', "-"))),
             },
             body: self.body,
             push: self.push,
@@ -278,6 +281,13 @@ pub fn restart_shutdown() -> Draft {
         format!("serverRestart:{}", crate::state::boot_id()),
         Source::System,
     )
+}
+
+/// A `risk.*` event (TEAL-984), keyed by this process incarnation and a counter: each is its own.
+pub fn risk_event(source: Source, body: AccountBody) -> Draft {
+    static EVENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let event = EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Draft::new(body, format!("{}:{event}", crate::state::boot_id()), source)
 }
 
 /// `sha256(user \0 accountDigest \0 kind \0 naturalKey)` as 64 lowercase hex digits.
