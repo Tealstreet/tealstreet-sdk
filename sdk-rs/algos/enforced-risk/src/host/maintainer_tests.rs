@@ -3082,6 +3082,7 @@ fn orderly_slot_stop(id: &str, group: &str, price: f64) -> Order {
         extra: Some(OrderExtra {
             stop_scope: Some(crate::types::OrderStopScope::Standalone),
             conditional_order_price: None,
+            filled_in_placement_units: None,
         }),
         ..untagged(stop(id, price))
     }
