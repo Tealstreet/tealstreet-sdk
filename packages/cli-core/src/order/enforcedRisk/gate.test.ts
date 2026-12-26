@@ -187,6 +187,39 @@ describe('a pushed settings revision no read has caught up with (review of #4355
   });
 });
 
+describe('Auto SL waits for the settings itself (review of #4355)', () => {
+  const updating = (cause?: string): CliEnforcedRiskSettingsRead => ({
+    status: 'updating',
+    settings: { enabled: true },
+    plannedStops: {},
+    ...(cause ? { cause } : {}),
+  });
+
+  it('defers an opening whose settings are updating to the Auto SL host, and refuses its algo at start', async () => {
+    settings = updating();
+    const tightenThenAdmit = vi.fn(async ({ inputOf, apply }) => {
+      // the read landed while the host waited
+      settings = { status: 'known', settings: { enabled: true }, plannedStops: {} };
+      return apply(admitting(1)(inputOf()));
+    });
+    host = { ...host, autoStop: { active: () => true, tightenThenAdmit } as never };
+    setCliEnforcedRiskHost(host);
+    const exchange = exchangeWith();
+    const placeOrder = vi.mocked(exchange.placeOrder!);
+    expect(() => gateCliAlgoStart(exchange, algo())).toThrow('settings are updating');
+    const prepared = prepareCliOrder(exchange, marketBuy(1));
+    expect(tightenThenAdmit).not.toHaveBeenCalled();
+    await exchange.placeOrder!(prepared);
+    expect(tightenThenAdmit).toHaveBeenCalledTimes(1);
+    expect(placeOrder).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives the cause the host knows', () => {
+    settings = updating('your enforced risk settings have not been read yet (the server answered 503)');
+    expect(() => prepareCliOrder(exchangeWith(), marketBuy(1))).toThrow('the server answered 503');
+  });
+});
+
 describe('the wire', () => {
   it('carries non-finite numbers as $f both ways, as the parity oracle does', () => {
     const text = encodeWire({ a: NaN, b: Infinity, c: -Infinity, d: 1, e: undefined });

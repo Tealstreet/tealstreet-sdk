@@ -194,7 +194,8 @@ export interface AutoStopCore {
       },
   ): AutoStopStep;
   /** `cliAdmitOrder` under this process's Auto SL state. */
-  admitOrder(input: CliGateBase & { readonly order: CliGateOrder }): CliAdmitOutcome;
+  /** `stopsStay`: no tighten ran and nothing here moves the side's stops, so the order must fit with them as is. */
+  admitOrder(input: CliGateBase & { readonly order: CliGateOrder; readonly stopsStay?: true }): CliAdmitOutcome;
   /** `cliAlgoStart` under this process's Auto SL state: a side it runs is priced at its frozen max loss. */
   algoStart?(input: CliGateBase & { readonly input: CliAlgoStartInput; readonly sendId: string }): CliAlgoStartOutcome;
   /** An opening admitted with `autoStopLeg` was answered: its entries and leg are Auto SL's (`takeOwnedRecord`). */
@@ -259,6 +260,16 @@ export interface WasmAutoStopMaintainer {
 }
 
 export type WasmAutoStopMaintainerClass = new (json: string) => WasmAutoStopMaintainer;
+
+let maintainerClass: WasmAutoStopMaintainerClass | undefined;
+
+/** `rust-engine.ts` registers the class once the engine has loaded, so nothing here imports the engine. */
+export const setAutoStopMaintainerClass = (next: WasmAutoStopMaintainerClass | undefined): void => {
+  maintainerClass = next;
+};
+
+/** The crate's maintainer class; undefined until the engine is loaded, or in an engine built without it. */
+export const autoStopMaintainerClass = (): WasmAutoStopMaintainerClass | undefined => maintainerClass;
 
 export const wrapWasmMaintainer = (
   Class: WasmAutoStopMaintainerClass,

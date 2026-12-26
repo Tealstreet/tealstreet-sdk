@@ -80,6 +80,8 @@ let required: { revision: number; afterSeq: number } | null = null;
 /** A `settings.resync` (a revision may have been missed): the last request sent before it, which cannot answer it.
  * Independent of `required`: a push arriving while a resync's read is out must still be caught up with. */
 let resyncAfterSeq: number | null = null;
+/** Why the last read failed; null once one lands. */
+let lastFailure: string | null = null;
 const changeListeners = new Set<() => void>();
 
 onStorageOwnerChange(() => {
@@ -89,6 +91,7 @@ onStorageOwnerChange(() => {
   installedSeq = 0;
   required = null;
   resyncAfterSeq = null;
+  lastFailure = null;
   // the previous user's read is discarded when it lands; the next command must start its own
   inFlight = null;
 });
@@ -177,9 +180,9 @@ const settingsOf = (stored: Stored): EnforcedRiskModeSettings => {
 };
 
 /**
- * What cli-core's gate reads. Never signed in, or never read for this user: off, unless a pushed revision (or a
- * resync) is waiting for its read: that revision may have turned the mode on, so openings wait for it as they would
- * on a stored read. Closes go on under the crate's defaults.
+ * What cli-core's gate reads. Behind a pushed revision or a resync, a stored read with the mode on is `updating`:
+ * openings wait. One with the mode off stays `known`, so an outage never holds up a user who has it off. Never read:
+ * off, or `updating` while behind (the setting may be on; closes go on under the crate's defaults).
  */
 export const readEnforcedRiskSettings = (): CliEnforcedRiskSettingsRead => {
   if (getAuthState().state === 'not_logged_in') return { status: 'off' };
@@ -187,9 +190,35 @@ export const readEnforcedRiskSettings = (): CliEnforcedRiskSettingsRead => {
   const behind = required !== null || resyncAfterSeq !== null;
   if (!stored)
     return behind
-      ? { status: 'updating', settings: withEnforcedRiskDefaults(null), plannedStops: {} }
+      ? {
+          status: 'updating',
+          settings: withEnforcedRiskDefaults(null),
+          plannedStops: {},
+          cause: `your enforced risk settings have not been read yet${lastFailure ? ` (${lastFailure})` : ''}; try again in a moment`,
+        }
       : { status: 'off' };
-  return { status: behind ? 'updating' : 'known', settings: settingsOf(stored), plannedStops: stored.plannedStops };
+  const settings = settingsOf(stored);
+  if (!behind || !settings.enabled) return { status: 'known', settings, plannedStops: stored.plannedStops };
+  return {
+    status: 'updating',
+    settings,
+    plannedStops: stored.plannedStops,
+    ...(lastFailure
+      ? {
+          cause: `your enforced risk settings changed and could not be read again (${lastFailure}); try again in a moment`,
+        }
+      : {}),
+  };
+};
+
+/** Why `enforcedRiskSettingsCurrent` is false, as a clause: what Auto SL's refusals say. */
+export const enforcedRiskSettingsProblem = (): string => {
+  const stored = load();
+  if (lastFailure) return lastFailure;
+  if (!stored) return 'your enforced risk settings have not been read yet';
+  if (stored.owned === undefined || stored.frozen === undefined || !isRecord(stored.excluded))
+    return "the server did not send Auto SL's records";
+  return 'your enforced risk settings are still being read';
 };
 
 /** What the Auto SL maintainer and `risk status` read: the raw stored records beside the crate's settings. */
@@ -265,17 +294,23 @@ export const __resetEnforcedRiskSettingsForTest = (): void => {
   warnedEpoch = null;
   required = null;
   resyncAfterSeq = null;
+  lastFailure = null;
 };
 
 /**
- * A failed read keeps the last good one. With none to keep, the mode is not enforced, which the trader is told once
- * per login rather than only in `cli.log`.
+ * A failed read keeps the last good one. With none to keep, the trader is told once per login what that means for
+ * their openings, rather than only in `cli.log`.
  */
 const readFailed = (reason: string, epoch: number): void => {
   logger.warn(`enforced risk: ${reason}; keeping the last read setting`);
-  if (!isStorageSessionCurrent(epoch) || load() || warnedEpoch === epoch) return;
+  if (!isStorageSessionCurrent(epoch)) return;
+  lastFailure = reason;
+  if (load() || warnedEpoch === epoch) return;
   warnedEpoch = epoch;
-  console.warn(`Enforced risk mode setting could not be read (${reason}); it is not enforced until a read succeeds.`);
+  const meanwhile = enforcedRiskSettingsBehindPush()
+    ? 'new positions are not opened until a read succeeds'
+    : 'it is not enforced until a read succeeds';
+  console.warn(`Enforced risk mode setting could not be read (${reason}); ${meanwhile}.`);
 };
 
 /**
@@ -284,6 +319,7 @@ const readFailed = (reason: string, epoch: number): void => {
  * move the revision, so a delayed older answer would otherwise undo a newer record under the same revision.
  */
 const landed = (payload: EnforcedRiskPayload, seq: number): void => {
+  lastFailure = null;
   const currentRevision = load()?.revision;
   if (currentRevision !== undefined && payload.revision !== undefined && payload.revision < currentRevision) return;
   const newerRevision =

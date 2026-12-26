@@ -181,7 +181,7 @@ src/
 ├── commands/cross-trade.ts  # `tealstreet cross-trade list|add|enable|disable|remove|run` Commander surface
 ├── audit-log.ts             # ~/.tealstreet/audit.log append-only write-op trail (TSBUG-107; off by default, `audit` cmd)
 ├── enforced-risk-settings.ts # synced enforced-risk settings read/PATCH (TEAL-471, TEAL-751)
-├── auto-stop/               # REPL Auto SL host: news-gateway socket, maintainer lease, crate-driven driver, `autosl`/`risk`
+├── auto-stop/               # Auto SL host: news-gateway socket, maintainer lease, crate-driven driver (REPL), `one-shot.ts`, `autosl`/`risk`
 ├── scripts-store.ts         # ~/.tealstreet/scripts/*.ts file-based loader (SPEC §5.1) + initial-load promise for the dispatcher race-fix
 ├── script-dispatcher.ts     # parseScriptInvocation — pure helper for runStep's `script:<name>` arm (SPEC §6.1)
 ├── bun-transpile.ts         # Bun.Transpiler primitive for `runScriptFromHost` (fn-ref skips it; here for forward-compat)
@@ -299,7 +299,7 @@ All relative to the active user directory under `~/.tealstreet/profiles/<profile
   (`src/enforced-risk-settings.ts`, TEAL-471), from `GET /api/cli/enforced-risk` with the proxy token. A failed
   read or an expired login keeps it, so an outage never switches an enabled mode off; signed out, nothing is
   enforced. With no stored read, any failure (an expired login, or the 404 of a server without the route) warns
-  once per login that the mode is not enforced. Read at REPL start, every 20 s, and before any command whose last read is older than 30 s.
+  once per login that the mode is not enforced, or, behind a push or resync, that openings are refused. Read at REPL start, every 20 s, and before any command whose last read is older than 30 s.
   cli-core's `prepareCliOrder` gates with it (see `packages/cli-core/CLAUDE.md`). The stored values stay raw so the
   crate applies defaults, exclusions and ownership evidence from one snapshot. A read without the ownership field
   cannot authorize a maintainer write. Enable Auto SL in web/mobile, whose owner-bound flow prepares exclusions and
@@ -353,7 +353,7 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
 - **The pre-entry tighten runs on the device that sends the order, whatever its standing** (as web, TEAL-648):
   `tightenThenAdmitAutoStop` (exported from `auto-stop/index.ts` for the gate) runs the crate's tighten to its end,
   then returns `admitOrder` under this process's Auto SL state; `autoStopActive` says when the gate takes that
-  path (false outside the REPL). **The admission is read after the tighten and applied in the same synchronous
+  path. **The admission is read after the tighten and applied in the same synchronous
   step, inside the driver's queue** (`inputOf`, `apply`): two openings never admit against one budget, and a fill
   or a lower limit that landed during the tighten is read. A confirmed Auto SL off retires the maintainer at once
   (`active` reads the settings, not the 5 s sync), and an opening queued under it is refused, never admitted
@@ -403,9 +403,11 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
 - **The settings link is web's** (`criticalSettingsLink.ts`): `settings.subscribed`, `settings.resync` and
   `settings.unavailable` each require a fresh read, and while the gateway's link is down a read is current for 15 s
   (`ENFORCED_RISK_LINK_DOWN_CURRENT_MS`), not 60, with reads every 10 s. A pushed revision or resync no read has caught
-  up with makes `readEnforcedRiskSettings` answer `updating`: the gate refuses an opening (or algo start) NotSent
-  until the read lands; closes and fills still use the stored read. With no stored read it answers `updating` too
-  (closes under the crate's defaults), never `off`: a pushed revision may have turned the mode on.
+  up with makes `readEnforcedRiskSettings` answer `updating` where the stored read has the mode on: the gate refuses an
+  opening (or algo start) NotSent, naming the failed read's `cause`, until the read lands; closes and fills still use
+  the stored read. **A stored read with the mode off is always `known`**: a user who has it off is never held up, even
+  while the settings service is down (the price is that a push turning it on counts only once it is read). With no
+  stored read it answers `updating` too (closes under the crate's defaults), never `off`: the setting may be on.
 - **The lease renews only while this process can maintain**: a frame notes the lease only when the settings read is
   current, so with reads failing or the stream down it lapses after its frame window and a device that can maintain
   takes over.
@@ -413,7 +415,7 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
   Auto SL entry and the stop it carried are recorded as Auto SL's (`noteOwnEntry`), a trader's size-less stop takes the
   side's Full slot before it is sent and hands it back on a definitive refusal (`takeFullSlot` / `restoreFullSlot`),
   and an opening algo on an Auto SL side is priced at the side's frozen max loss (`algoStart`), refused while settings
-  are behind or a takeover read is out. Outside the REPL there is no driver: algos on such a side are refused.
+  are behind or a takeover read is out.
 - **Which stops are Auto SL's is sent to the server** (`writeAutoStopOwned`, the crate's `takeOwnedRecord`): a stop
   the venue cannot tag (Bybit's Full slot) is Auto SL's only by that record, merged as a set. Only what changed since
   the last call travels, and each change is sent once, in turn; a failed one stays at the head for the next run.
@@ -437,9 +439,20 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
   close a script sends first is the one the CLI gate then admits the opening against.
 - **Renews only on private-stream frames** (`privateStreamLive`); 10 s without one releases once and stops
   claiming until frames resume.
-- **REPL only.** `startAutoStop` is called from `startRepl` alone and `stopAutoStop` on both exits (it releases
-  every lease first); a login change rebuilds it. One-shot commands never open the socket and have no maintainer,
-  so `autoStopActive` is false there and the gate takes its plain path. `session.test.ts` pins the wiring.
+- **An opening waits for a maintainer still starting** (`awaitReady`, up to 5 s: the engine loading, a settings read,
+  a takeover's read). `active` is true from the moment Auto SL is on, so an early opening is never priced on the path
+  without it; one that cannot be served in time is refused with the real cause. An algo start is synchronous, so it
+  is refused with that cause at once. The driver's loops are self-rescheduling timeouts (`every`), never intervals.
+- **The maintainer is REPL only.** `startAutoStop` is called from `startRepl` alone, before the prompt, and
+  `stopAutoStop` on both exits (it releases every lease first); a login change rebuilds it.
+- **One-shot commands use `one-shot.ts`**: no socket, no lease, and no write to an existing stop. An opening is
+  admitted by the same crate class on the STORED frozen max loss (re-read when not current; refused, saying so, when it
+  cannot be read) with `stopsStay`: the crate also checks it against the stops where they are and refuses what only a
+  moved stop would fit. A side with no frozen record (a new position) uses the setting. The stop it carries is recorded
+  as Auto SL's, and `saveOneShotAutoStop` awaits that write before the process exits. An opening chase or TWAP is
+  refused. Known gap: a one-shot `stop` or `breakeven` does not take Auto SL's Full slot over.
+- **Nothing under `auto-stop/` imports `rust-engine` statically** (it reads the wasm asset at import): the engine
+  registers the maintainer class in `core.ts` when it loads. `terminal-gone.test.ts` runs without a wasm build in CI.
 - `autosl off` is refused from a webhook body or web-tab `cmd:exec` locally in `repl.ts`; cli-core's
   `webhookRefusal` list should carry `autosl` too.
 

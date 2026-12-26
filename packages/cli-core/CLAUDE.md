@@ -323,7 +323,9 @@ wasm package from cli-core source (the web worker shares it): the standalone CLI
   as the synchronous path does. A refusal or failure is NotSent. A script's `beforeSend` admits each opening LEG the
   adapter hands it (its close already sent, so `opening: true`, priced with no closing credit) and answers the terms
   admitted, which the adapter sends: a size cut, and the bracket the crate attaches, never refuse for differing from
-  the unsplit order. Without `autoStop` (one-shot commands) every opening is admitted synchronously.
+  the unsplit order. The CLI's one-shot commands have a host too, which admits without a tighten; without `autoStop` every opening is
+  admitted synchronously. `updating` settings refuse an opening (`refuseUpdating`) except one deferred to that host,
+  which waits for the read itself.
 - Auto SL ownership (TEAL-645, as web's settle): an admission whose order carries Auto SL's own stop returns
   `autoStopLeg`; its answer (ids, a journal's placed entry legs, or none; a batch's only where it answered exactly
   one id per order, in order; a failed batch's only by the entry element carrying the order's own client id, since a

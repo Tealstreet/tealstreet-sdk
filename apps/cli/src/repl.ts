@@ -134,7 +134,7 @@ import {
   startEnforcedRiskRefresh,
   stopEnforcedRiskRefresh,
 } from './enforced-risk-settings';
-import { cliAutoStopHost, startAutoStop, stopAutoStop } from './auto-stop';
+import { cliAutoStopHost, flushOneShotAutoStop, startAutoStop, stopAutoStop } from './auto-stop';
 import { runAutoStopCommand, runRiskCommand } from './auto-stop/commands';
 import { cmdClientsList, cmdClientsRevoke } from './listener/clients';
 import { cmdHookList, cmdHookCreate, cmdHookRevoke, cmdHookRotate, cmdHookShow } from './listener/hook-repl';
@@ -205,7 +205,7 @@ setCliEnforcedRiskHost({
     exchangeManager.getAll().find((entry) => entry.exchange === exchange)?.accountName ??
     (session.currentExchange === exchange ? session.currentAccountName || undefined : undefined),
   report: (message) => adapter.printWarning(message),
-  // Auto SL (TEAL-751): where the REPL's maintainer governs a side, its openings are tightened, then admitted
+  // Auto SL (TEAL-751): the REPL tightens, then admits; a one-shot command admits against the stops as they are
   autoStop: cliAutoStopHost,
 });
 
@@ -2553,11 +2553,7 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
   });
   networkMonitor.start(5000); // Check every 5 seconds
 
-  rl.prompt();
-
-  await startListener({ adapter, processCommand });
-
-  startAliasSync(preprocessStore, (message) => adapter.printWarning(message));
+  // before the first command can run, so none takes the one-shot path
   startEnforcedRiskRefresh();
   // Auto SL maintainer (TEAL-751): REPL only, and it writes only while this CLI holds the account's lease
   startAutoStop({
@@ -2571,6 +2567,12 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
     // simulation covers every write: Auto SL places, moves and cancels nothing while it is on
     simulating: () => preprocessStore.getSimulation(),
   });
+
+  rl.prompt();
+
+  await startListener({ adapter, processCommand });
+
+  startAliasSync(preprocessStore, (message) => adapter.printWarning(message));
 
   // What the session stops when it ends, also when its terminal goes away under it (TEALSTREET-CLI-A/B).
   // A hung-up pty ends readline and the terminal together: both callers await this one run.
@@ -2788,6 +2790,7 @@ export async function runSingleCommand(
   await waitForTwapsStartedByCommand(twapsBeforeCommand);
   const chaseProblem = await settleChases();
   if (chaseProblem) adapter.printError(chaseProblem.error);
+  await saveOneShotAutoStop();
   await teardownOneShot(session.currentExchange, chaseProblem || !chainSucceeded ? 1 : 0);
 }
 
@@ -2873,6 +2876,7 @@ async function runSingleCommandJson(commandString: string, accountName?: string,
         } catch (error) {
           threw = error;
         }
+        await saveOneShotAutoStop();
         const exchangeDuring = exchangeLines.slice(exchangeStart);
         const lateRejection = needsKey ? findKeyRejection(exchangeDuring.map((line) => line.text)) : undefined;
         const summary = chaseProblem
@@ -2888,6 +2892,12 @@ async function runSingleCommandJson(commandString: string, accountName?: string,
   } catch (error) {
     await emitJsonAndExit(result(false, 'INTERNAL_ERROR', error instanceof Error ? error.message : String(error)), 1);
   }
+}
+
+/** An order's Auto SL stop is recorded as Auto SL's before the process exits; a failed save is printed. */
+async function saveOneShotAutoStop(): Promise<void> {
+  const problem = await flushOneShotAutoStop();
+  if (problem) adapter.printWarning(problem);
 }
 
 /**

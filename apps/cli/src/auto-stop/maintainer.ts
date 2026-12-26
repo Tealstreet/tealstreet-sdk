@@ -32,7 +32,13 @@ import type {
   CliAutoStopEntryAnswer,
   CliTraderFullStopHandoff,
 } from '@tealstreet/cli-core/src/order/enforcedRisk/host';
-import { OrderTimeInForce, OrderType, type Order, type PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
+import {
+  OrderSide,
+  OrderTimeInForce,
+  OrderType,
+  type Order,
+  type PlaceOrderOpts,
+} from '@tealstreet/safe-cex/src/types';
 import type {
   AutoStopAction,
   AutoStopCore,
@@ -62,6 +68,9 @@ const ORDERS_REASK_MS = 1_000;
 const ORDERS_READ_POLL_MS = 50;
 /** A pre-entry tighten waits this long for a running pass before it refuses the opening. */
 const TIGHTEN_WAIT_MS = 5_000;
+/** An opening waits this long for a maintainer that is still starting, a settings read or a takeover's read. */
+const START_WAIT_MS = 5_000;
+const START_POLL_MS = 50;
 /** A run the crate keeps going after it was told to stop is abandoned after this many answers. */
 const MAX_ABORT_ANSWERS = 8;
 /** No run takes more steps than this; past it the host stops answering and says so. */
@@ -221,6 +230,8 @@ export interface AutoStopDriverEnv {
   readonly settingsCurrent: () => boolean;
   /** A pushed revision is newer than the read (the crate words a refused tighten by it). */
   readonly settingsBehindPush?: () => boolean;
+  /** Why the settings are not current, as a clause. */
+  readonly settingsProblem?: () => string;
   /** The signed-in user and the login's lifetime: the crate builds its side keys from them. */
   readonly owner: () => string;
   readonly lifetime: () => number;
@@ -304,7 +315,10 @@ export interface AutoStopDriver {
   /** Re-read accounts and settings now. */
   sync(): void;
   status(): { readonly available: boolean; readonly accounts: readonly AutoStopAccountStatus[] };
-  /** The crate's `active` for the order's side: Auto SL governs it here. False while no maintainer runs. */
+  /**
+   * The crate's `active` for the order's side: Auto SL governs it here. True too while Auto SL is on and its
+   * maintainer has not started: the send waits for it, and refuses with the cause if it does not start.
+   */
   active(exchange: ExchangeLike, account: string, symbol: string, side: AutoStopSide): boolean;
   /**
    * The pre-entry tighten for an opening, then the crate's admission under this process's Auto SL state. It runs on
@@ -333,6 +347,28 @@ export interface AutoStopDriver {
 const unref = <T>(timer: T): T => {
   (timer as { unref?: () => void }).unref?.();
   return timer;
+};
+
+/** Runs `work` every `ms`, each run arming the next; returns the stop. */
+const every = (ms: number, work: () => void): (() => void) => {
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const arm = (): void => {
+    timer = unref(
+      setTimeout(() => {
+        try {
+          work();
+        } finally {
+          if (!stopped) arm();
+        }
+      }, ms),
+    );
+  };
+  arm();
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
+  };
 };
 
 const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -475,11 +511,13 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
   /** Bumped whenever the core is retired: work queued under an older one must not admit. */
   let generation = 0;
   let unavailableWarned = false;
+  /** Why the last attempt to start a core failed; undefined while its engine loads and once one runs. */
+  let startProblem: string | undefined;
   let chain: Promise<void> = Promise.resolve();
   /** Rounds and tightens in progress: their freezes are not captured yet, so no read may reset the core's record. */
   let runningWork = 0;
-  let syncTimer: ReturnType<typeof setInterval> | undefined;
-  let roundTimer: ReturnType<typeof setInterval> | undefined;
+  let stopSync: (() => void) | undefined;
+  let stopSafetyRounds: (() => void) | undefined;
   let running = false;
   let plannedStops: EnforcedRiskPlannedStops | undefined;
   /** Every grant and loss takes the next number, across instances: a replaced account never reuses an old grant's. */
@@ -966,12 +1004,14 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     try {
       created = env.createCore(settings);
     } catch (error) {
-      if (!unavailableWarned) env.warn(`Auto stop loss could not start in this CLI: ${errorMessage(error)}`);
+      startProblem = errorMessage(error);
+      if (!unavailableWarned) env.warn(`Auto stop loss could not start in this CLI: ${startProblem}`);
       unavailableWarned = true;
       return undefined;
     }
     if (created === 'loading') return undefined;
     core = created;
+    startProblem = core ? undefined : 'this CLI version has no Auto SL engine';
     if (core) coreSettingsKey = key;
     else if (!unavailableWarned) {
       unavailableWarned = true;
@@ -1533,16 +1573,20 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
   };
 
   const active: AutoStopDriver['active'] = (exchange, account, symbol, side) => {
-    if (!running || !core || !env.sessionCurrent()) return false;
+    if (!running || !env.sessionCurrent()) return false;
     // a confirmed off is read here, not left to the next sync
-    if (!autoStopOn()) {
-      retireCore();
+    const read = autoStopOn();
+    if (!read) {
+      if (core) retireCore();
       return false;
     }
     const market = exchange.store?.markets?.find((m) => m.symbol === symbol);
     if (!market) return false;
+    // simulation starts no core and sends nothing; otherwise the send waits for one still starting
+    const held = core ?? (simulating() ? undefined : ensureCore(read));
+    if (!held) return !simulating();
     try {
-      return core.active({ account, market, exchangeName: exchange.name, side });
+      return held.active({ account, market, exchangeName: exchange.name, side });
     } catch {
       return false;
     }
@@ -1589,6 +1633,12 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
   // an opening algo is priced as a direct order: the side's frozen max loss, never mid-takeover or on stale settings
   const algoStart: AutoStopDriver['algoStart'] = (_exchange, account, input) => {
     const refused = (message: string): CliAlgoStartOutcome => ({ kind: 'refused', message });
+    if (running && !core && env.sessionCurrent() && autoStopOn())
+      return refused(
+        startProblem
+          ? `Not started. Auto stop loss could not start in this CLI: ${startProblem}.`
+          : 'Not started. Auto stop loss is still starting. Try again in a moment.',
+      );
     if (!running || !core?.algoStart || !env.sessionCurrent())
       return refused('Not started. Auto stop loss is not running in this CLI session.');
     if (!env.settingsCurrent())
@@ -1606,10 +1656,48 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     return core.algoStart({ ...input, at: now() });
   };
 
+  /**
+   * The REPL's first seconds, a reconnect or a takeover: wait for the maintainer to be able to tighten. Returns early
+   * once waiting cannot help; what is still missing is refused by its own cause.
+   */
+  const awaitReady = async (account: string, ungoverned: () => boolean): Promise<void> => {
+    const until = performance.now() + START_WAIT_MS;
+    while (running && env.sessionCurrent() && !simulating()) {
+      const read = autoStopOn();
+      if (!read) return;
+      if (!core) ensureCore(read);
+      if (startProblem) return;
+      if (ungoverned() && env.settingsBehindPush?.() !== true) return;
+      if (core && env.settingsCurrent() && tracked.get(account)?.grantReadSeq === undefined) return;
+      if (performance.now() >= until) return;
+      await sleep(START_POLL_MS);
+    }
+  };
+
   async function tightenThenAdmit<R>({ exchange, account, inputOf, apply }: CliAutoStopAdmitRequest<R>): Promise<R> {
+    const { order } = inputOf();
+    const symbol = order.symbol;
+    const market = exchange.store?.markets?.find((m) => m.symbol === symbol);
+    const side = order.side === OrderSide.Buy ? 'long' : 'short';
+    /** Deferred while no core could say so, the side turns out not to be Auto SL's (exempt, excluded). */
+    const ungoverned = () =>
+      core !== undefined &&
+      market !== undefined &&
+      !core.active({ account, market, exchangeName: exchange.name, side });
+    await awaitReady(account, ungoverned);
+    if (running && !core && env.sessionCurrent() && !simulating() && autoStopOn())
+      return apply({
+        kind: 'refused',
+        message: `Not sent. Auto stop loss could not start in this CLI: ${startProblem ?? 'its engine is still loading'}. Try again in a moment.`,
+      });
     if (!running || !core) throw new Error('auto stop loss is not running in this CLI session');
-    const first = inputOf();
-    const symbol = first.order.symbol;
+    const plain = autoStopOn() !== null && ungoverned();
+    if ((plain ? env.settingsBehindPush?.() === true : !env.settingsCurrent()) && autoStopOn())
+      return apply({
+        kind: 'refused',
+        message: `Not sent. Auto stop loss could not read your current settings: ${env.settingsProblem?.() ?? 'they are updating'}. Try again in a moment.`,
+      });
+    if (plain) return apply(core.admitOrder({ ...inputOf(), at: now() }));
     const enabledAt = generation;
     // a tighten that waited out a running round never starts later: its opening was already refused
     let state: 'waiting' | 'started' | 'gaveUp' = 'waiting';
@@ -1721,20 +1809,18 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       running = true;
       onCliCountsProven((name) => scheduleRound(name));
       sync();
-      syncTimer = unref(setInterval(sync, SYNC_INTERVAL_MS));
-      roundTimer = unref(
-        setInterval(() => {
-          for (const name of tracked.keys()) scheduleRound(name, 0);
-        }, SAFETY_ROUND_MS),
-      );
+      stopSync = every(SYNC_INTERVAL_MS, sync);
+      stopSafetyRounds = every(SAFETY_ROUND_MS, () => {
+        for (const name of tracked.keys()) scheduleRound(name, 0);
+      });
     },
     stop: () => {
       if (!running) return;
       for (const name of [...tracked.keys()]) untrack(name, true);
       running = false;
       onCliCountsProven(undefined);
-      clearInterval(syncTimer);
-      clearInterval(roundTimer);
+      stopSync?.();
+      stopSafetyRounds?.();
       for (const key of [...timers.keys()]) cancelTimer(key);
       warned.clear();
       retireCore();

@@ -10,7 +10,6 @@ import {
   disableAutoStopLoss,
   type EnforcedRiskSnapshot,
 } from '../enforced-risk-settings';
-import { loadBundledRustEngine } from '../rust-engine';
 import { autoStopSessionStatus, syncAutoStop } from './index';
 import type { LeaseStanding } from './lease';
 
@@ -50,7 +49,7 @@ const snapshot = async (): Promise<EnforcedRiskSnapshot | null> => {
   try {
     return readEnforcedRiskSnapshot();
   } catch {
-    await loadBundledRustEngine();
+    await (await import('../rust-engine')).loadBundledRustEngine();
     return readEnforcedRiskSnapshot();
   }
 };

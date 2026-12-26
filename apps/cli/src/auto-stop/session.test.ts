@@ -3,10 +3,12 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('../rust-engine', () => ({
-  loadBundledRustEngine: vi.fn(async () => undefined),
-  autoStopMaintainerClass: vi.fn(() => undefined),
-}));
+// what the CI job without a wasm build sees: loading Auto SL must not load the engine (`terminal-gone.test.ts`)
+const engineLoaded = vi.hoisted(() => vi.fn());
+vi.mock('../rust-engine', () => {
+  engineLoaded();
+  return { loadBundledRustEngine: vi.fn(async () => undefined) };
+});
 vi.mock('../auth', () => ({
   getAuthState: vi.fn(() => ({ state: 'signed_in', userId: 'user-1' })),
   getProxyTokenFromConfig: vi.fn(() => 'proxy-token'),
@@ -58,7 +60,9 @@ describe('one-shot commands never open the Auto SL socket', () => {
       /const stopSession = stopOnce\(async \(\) => \{[^]*?stopAutoStop\(\);[^]*?\}\);\n  onTerminalGone\(stopSession\);\n  setReplSessionStop\(stopSession\);/,
     );
     expect(repl.match(/stopAutoStop\(\)/g)).toHaveLength(1);
-    expect(section('export async function runSingleCommand')).not.toMatch(/AutoStop\(/);
+    expect(section('export async function runSingleCommand')).not.toMatch(/(start|stop)AutoStop\(/);
+    // both one-shot paths save which stop is Auto SL's before they exit
+    expect(repl.match(/await saveOneShotAutoStop\(\);/g)).toHaveLength(2);
     expect(repl.slice(repl.indexOf('async function runSingleCommandJson'))).not.toMatch(/startAutoStop/);
   });
 
@@ -80,16 +84,13 @@ describe('one-shot commands never open the Auto SL socket', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     await cmdAutoStopStatus(out);
     expect(printed.join('\n')).toMatch(/maintained only while the interactive CLI is open/);
-    // the gate takes its plain path outside the REPL: Auto SL governs nothing there
+    // never read: nothing to govern by. The one-shot rules themselves are `one-shot.test.ts`'s
     expect(session.autoStopActive({} as never, 'main', 'BTCUSDT', 'long')).toBe(false);
-    await expect(
-      session.tightenThenAdmitAutoStop({
-        exchange: {} as never,
-        account: 'main',
-        inputOf: () => ({}) as never,
-        apply: (outcome) => outcome,
-      }),
-    ).rejects.toThrow(/only in the interactive CLI/);
+    expect(session.cliAutoStopHost.algoStart?.({} as never, 'main', { input: { kind: 'chase' } } as never)).toEqual({
+      kind: 'refused',
+      message: expect.stringMatching(/as this chase fills, and only the interactive CLI does that/),
+    });
+    expect(engineLoaded).not.toHaveBeenCalled();
     expect(createSocket).not.toHaveBeenCalled();
     expect(session.autoStopSessionStatus().running).toBe(false);
     // the REPL's start is what opens it

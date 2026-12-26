@@ -401,6 +401,7 @@ beforeEach(() => {
     persistExcludedForget: (sides, base) => persistExcludedForget(sides, base),
     simulating: () => simulating,
     settingsCurrent: () => settingsCurrent,
+    settingsProblem: () => 'the server answered 503',
     owner: () => 'user-1',
     lifetime: () => 1,
     sessionCurrent: () => true,
@@ -624,44 +625,37 @@ describe('Auto SL in the CLI (TEAL-751 lease handover)', () => {
     expect(venue.exchange.placeOrder).not.toHaveBeenCalled();
   });
 
-  it('a pre-entry tighten sends nothing on out-of-date settings, and returns the crate refusal', async () => {
+  it('a pre-entry tighten waits for current settings, then refuses with why they are not', async () => {
     venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
     driver.start();
     await run(3_500);
     await driver.idle();
     venue.exchange.updateOrder.mockClear();
     settingsCurrent = false;
-    vi.mocked(crate.core.beginTighten).mockReturnValueOnce({
-      finished: true,
-      refused: { key: 'k', text: 'Auto stop loss settings are syncing.' },
-    });
     const input = { order: { symbol: 'BTCUSDT', side: OrderSide.Buy }, trade: {} } as unknown as CliAdmitInput;
-    await expect(
+    const open = () =>
       driver.tightenThenAdmit({
         exchange: venue.exchange,
         account: 'main',
         inputOf: () => input as never,
         apply: (outcome) => outcome,
-      }),
-    ).resolves.toEqual({
+      });
+    const refused = open();
+    await vi.advanceTimersByTimeAsync(5_100);
+    await expect(refused).resolves.toEqual({
       kind: 'refused',
-      message: 'Auto stop loss settings are syncing.',
+      message:
+        'Not sent. Auto stop loss could not read your current settings: the server answered 503. Try again in a moment.',
     });
-    expect(crate.core.beginTighten).toHaveBeenCalledWith(expect.objectContaining({ settingsCurrent: false }));
+    expect(crate.core.beginTighten).not.toHaveBeenCalled();
     expect(crate.core.admitOrder).not.toHaveBeenCalled();
-    // a crate that still asked for a send would get `accountChanged`, never a venue write
-    vi.mocked(crate.core.beginTighten).mockReturnValueOnce({
-      send: { kind: 'amend', order: stopOrder, price: 1 },
-      symbol: 'BTCUSDT',
-      side: 'long',
-    });
-    await driver.tightenThenAdmit({
-      exchange: venue.exchange,
-      account: 'main',
-      inputOf: () => input as never,
-      apply: (outcome) => outcome,
-    });
     expect(venue.exchange.updateOrder).not.toHaveBeenCalled();
+    // a read that lands meanwhile lets it go
+    const waiting = open();
+    await vi.advanceTimersByTimeAsync(1_000);
+    settingsCurrent = true;
+    await vi.advanceTimersByTimeAsync(100);
+    await expect(waiting).resolves.toEqual(admitted);
   });
 
   it('a pre-entry tighten waits for a running round, serialized with it', async () => {
@@ -1106,13 +1100,14 @@ describe('Auto SL frozen max loss across devices (TEAL-726, review of #4355)', (
     driver.start();
     await run(3_000);
     expect(leases.standing('main')).toBe('holder');
-    const refused = await driver.tightenThenAdmit({
+    const refused = driver.tightenThenAdmit({
       exchange: venue.exchange,
       account: 'main',
       inputOf: () => ({ order: { symbol: 'BTCUSDT', side: OrderSide.Buy }, trade: {}, held: 0 }) as never,
       apply: (outcome) => outcome,
     });
-    expect(refused).toEqual({ kind: 'refused', message: expect.stringMatching(/taking over/) });
+    await run(5_500);
+    await expect(refused).resolves.toEqual({ kind: 'refused', message: expect.stringMatching(/taking over/) });
     expect(crate.core.beginTighten).not.toHaveBeenCalled();
     expect(crate.core.admitOrder).not.toHaveBeenCalled();
   });
@@ -1407,6 +1402,107 @@ describe('Auto SL gate hooks (reviews of #4355 at c107c54, S7/A2, S8/A3, A9)', (
     await driver.idle();
     expect(driver.algoStart(venue.exchange, 'main', input)).toEqual({ kind: 'admit' });
     expect(algoStart).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('an opening in the first seconds of the REPL (review of #4355)', () => {
+  const market = { symbol: 'BTCUSDT' };
+  const open = () =>
+    driver.tightenThenAdmit({
+      exchange: venue.exchange,
+      account: 'main',
+      inputOf: () => ({ order: { symbol: 'BTCUSDT', side: OrderSide.Buy }, trade: {} }) as never,
+      apply: (outcome) => outcome,
+    });
+  const active = () => driver.active(venue.exchange, 'main', 'BTCUSDT', 'long');
+
+  beforeEach(() => {
+    (venue.exchange.store as { markets: unknown[] }).markets = [market];
+    venue.exchange.placeOrder.mockImplementation(async () => ['stop-1']);
+  });
+  afterEach(() => {
+    createCore.mockImplementation((settings: { excluded: unknown }) => {
+      excludedHeld = structuredClone(settings.excluded);
+      return crate.core;
+    });
+  });
+
+  it('waits for the engine, then tightens and admits as usual', async () => {
+    createCore.mockImplementation(() => 'loading' as never);
+    driver.start();
+    // Auto SL's from the first moment: never priced on the path without it
+    expect(active()).toBe(true);
+    const opening = open();
+    await run(500);
+    expect(crate.core.admitOrder).not.toHaveBeenCalled();
+    createCore.mockImplementation(() => crate.core);
+    await run(500);
+    await expect(opening).resolves.toEqual(admitted);
+    expect(crate.core.beginTighten).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses with the real cause when the engine does not start in time, or cannot', async () => {
+    createCore.mockImplementation(() => 'loading' as never);
+    driver.start();
+    const late = open();
+    expect(driver.algoStart(venue.exchange, 'main', { input: {}, sendId: 's' } as never)).toEqual({
+      kind: 'refused',
+      message: expect.stringMatching(/still starting/),
+    });
+    await run(5_500);
+    await expect(late).resolves.toEqual({
+      kind: 'refused',
+      message: expect.stringMatching(/^Not sent\. .*its engine is still loading/),
+    });
+    createCore.mockImplementation(() => {
+      throw new Error('the asset is missing');
+    });
+    await expect(open()).resolves.toEqual({
+      kind: 'refused',
+      message: expect.stringMatching(/^Not sent\. .*the asset is missing/),
+    });
+    expect(crate.core.admitOrder).not.toHaveBeenCalled();
+  });
+
+  it('admits a side Auto SL turns out not to govern without a tighten', async () => {
+    createCore.mockImplementation(() => 'loading' as never);
+    driver.start();
+    const opening = open();
+    await run(500);
+    vi.mocked(crate.core.active).mockReturnValue(false);
+    createCore.mockImplementation(() => crate.core);
+    settingsCurrent = false;
+    await run(500);
+    await expect(opening).resolves.toEqual(admitted);
+    expect(crate.core.beginTighten).not.toHaveBeenCalled();
+  });
+
+  it('is not claimed for Auto SL while simulating, or once the driver stopped', () => {
+    simulating = true;
+    driver.start();
+    expect(active()).toBe(false);
+    simulating = false;
+    expect(active()).toBe(true);
+    driver.stop();
+    expect(active()).toBe(false);
+  });
+});
+
+describe('the driver loops (review of #4355)', () => {
+  it('re-arm after each run and leave no timer once stopped', async () => {
+    let reads = 0;
+    accounts = () => {
+      reads++;
+      return [];
+    };
+    driver.start();
+    await vi.advanceTimersByTimeAsync(15_100);
+    // at start, then every 5 s
+    expect(reads).toBe(4);
+    driver.stop();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(reads).toBe(4);
   });
 });
 

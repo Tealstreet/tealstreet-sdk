@@ -24,13 +24,15 @@ export type CliEnforcedRiskSettingsRead =
     }
   | { readonly status: 'off' }
   /**
-   * A newer revision was pushed (or a resync) and no read has caught up: the stored read may be out of date. Openings
-   * wait for the read; closes and fills still use the stored one.
+   * A newer revision was pushed (or a resync) and no read has caught up with a stored read that has the mode on, or
+   * with none at all. Openings wait for the read; closes and fills still use the stored one. A stored read with the
+   * mode off is `known`: it is never held up. `cause`: why no read has landed, when the host knows.
    */
   | {
       readonly status: 'updating';
       readonly settings: EnforcedRiskModeSettings;
       readonly plannedStops: EnforcedRiskPlannedStops;
+      readonly cause?: string;
     };
 
 /** An opening on an Auto SL account, admitted at send time: the exact `cliAdmitOrder` input. */
@@ -59,13 +61,20 @@ export interface CliAutoStopEntryAnswer {
 export type CliTraderFullStopHandoff = { readonly refused: string } | { readonly taken: readonly string[] };
 
 /**
- * The REPL's Auto SL maintainer (TEAL-751). Where it is active for an opening's side, the opening is decided as web
- * decides it: tighten the side's stop first, then admit (`AutoStopMaintainer.admitOrder`), both at send time.
+ * Auto SL in this process (TEAL-751). Where it is active for an opening's side, the opening is decided at send time by
+ * `AutoStopMaintainer.admitOrder`: in the REPL after the side's stop was tightened, as web does; in a one-shot
+ * command, which moves no stop, only where the order also fits with the stops as they are (`stopsStay`).
  */
 export interface CliAutoStopHost {
-  /** Auto SL is active for `side` (the position side the opening grows) on this trade. */
+  /**
+   * Auto SL is active for `side` (the position side the opening grows) on this trade. Also true while it is on but
+   * still starting: the send then waits for it.
+   */
   active(exchange: ExchangeLike, account: string, symbol: string, side: 'long' | 'short'): boolean;
-  /** Tighten, then admit. Rejecting withholds the opening NotSent. */
+  /**
+   * Tighten (where this process maintains), then admit. It waits for settings still being read, so the gate sends it
+   * openings whose settings are `updating`. Rejecting withholds the opening NotSent.
+   */
   tightenThenAdmit<R>(request: CliAutoStopAdmitRequest<R>): Promise<R>;
   /** Record an answered opening's entries and stop leg as Auto SL's, and send that record to the server. */
   noteOwnEntry?(exchange: ExchangeLike, account: string, answer: CliAutoStopEntryAnswer): void;
@@ -86,8 +95,8 @@ export interface CliAutoStopHost {
   restoreFullSlot?(exchange: ExchangeLike, account: string, ids: readonly string[]): void;
   /**
    * An opening chase or TWAP on a side Auto SL runs (`AutoStopMaintainer.algoStart`): priced at the side's frozen max
-   * loss, refused while the account is being taken over or the settings are not current. Without it such a start
-   * refuses.
+   * loss, refused while the account is being taken over or the settings are not current, and in a one-shot command,
+   * where nothing moves the stop as it fills. Without it such a start refuses.
    */
   algoStart?(
     exchange: ExchangeLike,
@@ -107,7 +116,7 @@ export interface CliEnforcedRiskHost {
   accountOf(exchange: ExchangeLike): string | undefined;
   /** A sized-down order is never silent: the host prints this before the send. */
   report(message: string): void;
-  /** Only the REPL has one; without it every opening is admitted synchronously by `cliAdmitOrder`. */
+  /** The standalone CLI's, REPL and one-shot alike; without it every opening is admitted by `cliAdmitOrder`. */
   readonly autoStop?: CliAutoStopHost;
 }
 

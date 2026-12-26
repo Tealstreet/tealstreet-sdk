@@ -54,8 +54,8 @@ export type { CliAlgoStartInput } from './policy';
  * Enforced risk mode in the standalone CLI (TEAL-471, TEAL-751). The trader's synced `trade.enforcedRiskMode`
  * setting governs CLI openings exactly as it governs the web app's, and the crate decides every one
  * (`cliAdmitOrder`, `cliAlgoStart`): this file only reads the store into data, keeps the per-account ledgers,
- * and applies the answer (the sent order, its reservation, the line to print). Where the REPL's Auto SL is active
- * for an opening's side, the opening is admitted at send time after the maintainer's tighten, as on web. Inert
+ * and applies the answer (the sent order, its reservation, the line to print). Where Auto SL is active for an
+ * opening's side, the opening is admitted at send time (`CliAutoStopHost`). Inert
  * unless the CLI registered a host (`setCliEnforcedRiskHost`); with a host but no policy, a governed opening refuses.
  */
 
@@ -101,11 +101,22 @@ const decide = <T>(run: () => T, opening: boolean, algo?: 'chase' | 'TWAP'): T |
 interface Gate {
   readonly host: CliEnforcedRiskHost;
   readonly account: string | undefined;
+  readonly read: Exclude<CliEnforcedRiskSettingsRead, { readonly status: 'off' }>;
 }
+
+/**
+ * A pushed revision may have moved the max loss, or an unread setting may be on: an opening waits for the read that
+ * catches up rather than being decided by the one it supersedes. A close never waits (R3).
+ */
+const refuseUpdating = ({ read }: Gate, algo?: 'chase' | 'TWAP'): void => {
+  if (read.status !== 'updating') return;
+  refuse(unavailable(read.cause ?? 'your enforced risk settings are updating; try again in a moment', algo));
+};
 
 /**
  * The host and account an order is read for, or undefined when nothing could govern it: no host, the mode never
  * read or off. With the mode on and no policy registered, an opening refuses (fail closed); closes pass (R3).
+ * An opening must still pass `refuseUpdating`, unless Auto SL's host waits for the read itself.
  */
 const gateFor = (exchange: ExchangeLike, opening: boolean, algo?: 'chase' | 'TWAP'): Gate | undefined => {
   const host = cliEnforcedRiskHost();
@@ -113,15 +124,11 @@ const gateFor = (exchange: ExchangeLike, opening: boolean, algo?: 'chase' | 'TWA
   // parsing the stored settings is the crate's: a close never waits on it (R3), an opening refuses NotSent
   const read = decide(() => host.readSettings(), opening, algo);
   if (!read || read.status === 'off') return undefined;
-  // a pushed revision may have turned the mode on, or this account from exempt to governed: an opening waits for the
-  // read that catches up rather than being decided by the one it supersedes; a close never waits (R3)
-  if (read.status === 'updating' && opening)
-    return refuse(unavailable('your enforced risk settings are updating; try again in a moment', algo));
   if (!enforcedRiskPolicyRegistered()) {
     if (!read.settings.enabled || !opening) return undefined;
     return refuse(unavailable('the enforced risk engine is not loaded', algo));
   }
-  return { host, account: host.accountOf(exchange) || undefined };
+  return { host, account: host.accountOf(exchange) || undefined, read };
 };
 
 let sendSeq = 0;
@@ -362,12 +369,13 @@ const admitGated = (exchange: ExchangeLike, market: Market, order: PlaceOrderOpt
   const gate = gateFor(exchange, opening);
   if (!gate) return undefined;
   if (opening && autoStopActive(gate, exchange, order.symbol, order.side)) return { deferred: true, market, order };
+  if (opening) refuseUpdating(gate);
   const sendId = `cli-send:${++sendSeq}`;
   const outcome = decide(() => cliAdmitOrder(admitInputOf(exchange, market, gate, order, sendId)), opening);
   return outcome && applyAdmission(gate, exchange, order, sendId, outcome);
 };
 
-/** An Auto SL opening at its send: the maintainer tightens, then admits; the answer applies as a synchronous one. */
+/** An Auto SL opening at its send: its host waits, tightens and admits; the answer applies as a synchronous one. */
 const admitAtSend = async (
   exchange: ExchangeLike,
   { market, order, opening }: Deferred,
@@ -387,6 +395,7 @@ const admitAtSend = async (
       return refuse(autoStopFailed(messageOf(error)));
     }
   }
+  refuseUpdating(gate);
   return apply(decide(() => cliAdmitOrder(inputOf()), true)!);
 };
 
@@ -920,6 +929,7 @@ export const gateCliAlgoStart = (exchange: ExchangeLike, input: CliAlgoStartInpu
   if (!market) return input.nativeSize;
   const gate = gateFor(exchange, !input.reduceOnly, input.kind);
   if (!gate) return input.nativeSize;
+  if (!input.reduceOnly) refuseUpdating(gate, input.kind);
   const sendId = `cli-algo:${++sendSeq}`;
   // a side Auto SL runs is priced as a direct order is: at its frozen max loss, never mid-takeover (the maintainer's)
   const { autoStop } = gate.host;

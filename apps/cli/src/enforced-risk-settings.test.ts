@@ -242,7 +242,12 @@ describe('enforced risk setting', () => {
     fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => (answer = resolve)));
     noteEnforcedRiskRevisionPushed(4);
     // the crate's defaults stand in for closes, which never wait
-    expect(readEnforcedRiskSettings()).toEqual({ status: 'updating', settings: { enabled: false }, plannedStops: {} });
+    expect(readEnforcedRiskSettings()).toEqual({
+      status: 'updating',
+      settings: { enabled: false },
+      plannedStops: {},
+      cause: expect.stringMatching(/have not been read yet \(the server answered 503\)/),
+    });
     answer(Response.json({ ...enabledBody, revision: 4 }));
     await vi.waitFor(() => expect(readEnforcedRiskSettings().status).toBe('known'));
     __resetEnforcedRiskSettingsForTest();
@@ -250,6 +255,41 @@ describe('enforced risk setting', () => {
     fetchMock.mockImplementationOnce(() => new Promise<Response>(() => {}));
     noteEnforcedRiskSettingsResync();
     expect(readEnforcedRiskSettings().status).toBe('updating');
+  });
+
+  describe.each([
+    ['on', { ...enabledBody, revision: 3 }, 'updating'],
+    ['off', { ...enabledBody, enforcedRiskMode: { enabled: false }, revision: 3 }, 'known'],
+    ['saved as null, so off', { ...enabledBody, enforcedRiskMode: null, revision: 3 }, 'known'],
+    ['never read', undefined, 'updating'],
+  ])('behind the settings link with the mode %s', (_name, body, status) => {
+    const readBefore = async () => {
+      if (!body) return;
+      fetchMock.mockResolvedValueOnce(Response.json(body));
+      await refreshEnforcedRiskSettings();
+    };
+
+    it('on a first connect and a reconnect, while the read is out', async () => {
+      await readBefore();
+      fetchMock.mockImplementation(() => new Promise<Response>(() => {}));
+      noteEnforcedRiskSettingsResync();
+      expect(readEnforcedRiskSettings().status).toBe(status);
+      noteEnforcedRiskSettingsResync();
+      expect(readEnforcedRiskSettings().status).toBe(status);
+    });
+
+    it('while the settings API is down, naming why where openings wait', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      await readBefore();
+      fetchMock.mockImplementation(async () => new Response('down', { status: 503 }));
+      noteEnforcedRiskRevisionPushed(9);
+      await refreshEnforcedRiskSettings();
+      const read = readEnforcedRiskSettings();
+      expect(read.status).toBe(status);
+      if (read.status === 'updating') expect(read.cause).toMatch(/the server answered 503/);
+      if (!body) expect(warn).toHaveBeenCalledWith(expect.stringMatching(/not opened until a read succeeds/));
+      warn.mockRestore();
+    });
   });
 
   it('PATCHes the exclusions seen flat against the critical base, and reads a moved revision', async () => {

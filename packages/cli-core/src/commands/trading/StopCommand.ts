@@ -200,7 +200,6 @@ export class StopCommand extends TradingBaseCommand {
           amount,
         };
         // read `placeOrder` after preparing: a size-less stop installs the wrapper that hands Auto SL's Full slot over
-        // read `placeOrder` after preparing: a size-less stop installs the wrapper that hands Auto SL's Full slot over
         const prepared = prepareCliOrder(exchange, stopOrder, this.cutNotice(ctx));
         await exchange.placeOrder(prepared);
         const kind = triggerIdx !== -1 ? 'limit ' : '';

@@ -5,7 +5,6 @@ const disableAutoStopLoss = vi.hoisted(() => vi.fn());
 vi.mock('../auth', () => ({}));
 vi.mock('../config', () => ({}));
 vi.mock('../enforced-risk-settings', () => ({ disableAutoStopLoss }));
-vi.mock('../rust-engine', () => ({}));
 vi.mock('./index', () => ({}));
 
 import { runAutoStopCommand } from './commands';
