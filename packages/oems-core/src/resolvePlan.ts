@@ -106,11 +106,11 @@ const DEFAULT_MAX_CONTEXT_AGE_MS = 30_000;
  *
  * The deeper problem is that every check that makes a size safe lives in this
  * module: `minAmount` / `maxAmount`, the `Math.min(…, full)` clamp that stops
- * a close exceeding its position, and `fatFingerNotional`. Fat-finger in
- * particular is enforced NOWHERE else on this path — `prepareOrder` excludes
+ * a close exceeding its position, and `fatFingerNotional`. For a placement
+ * fat-finger is enforced NOWHERE else on this path — `prepareOrder` excludes
  * it by design, and the Agent never calls the web `createLimitOrder` that has
  * it. A patched-afterwards amount would reach a venue with the user's own
- * limit unchecked.
+ * limit unchecked. (An amend the web host checks again as it sends it.)
  *
  * So an override replaces the number BEFORE resolution continues, and every
  * check re-runs against it exactly as it would against a derived one. The
@@ -872,10 +872,48 @@ const resolveStop = (
   return out;
 };
 
+/** What earlier steps of the same plan leave an order at: a size and a price change are two steps. */
+interface PlannedOrder {
+  readonly total: number;
+  readonly price: number;
+}
+type PlannedOrders = Map<OemsOrderRef, PlannedOrder>;
+
+/**
+ * The host's `assertAmendWithinFatFinger`, made before the card is shown: at the send alone, the steps before a
+ * refused amend have already gone (TEAL-1167). Same rule and exemptions; keep the two in step.
+ */
+const amendFatFingerProblem = (
+  context: OemsContext,
+  market: OemsMarketRef,
+  order: OemsOrderRef,
+  current: PlannedOrder,
+  next: PlannedOrder,
+): string | undefined => {
+  if (!(context.fatFingerNotional > 0)) return undefined;
+  if (order.reduceOnly || order.closesPosition === true || order.type === 'take_profit_market') return undefined;
+  const isStop = order.type === 'stop_market' || order.type === 'trailing_stop_market';
+  // Moving a stop's trigger is never refused, only raising its size.
+  const raisesSize = next.total > current.total;
+  const raisesPrice = next.price > current.price && !isStop;
+  if (!raisesSize && !raisesPrice) return undefined;
+  const notional = quoteNotional(next.total, next.price, market);
+  if (!Number.isFinite(notional) || (!market.isInverse && !(next.price > 0))) {
+    return `the size or price of the ${order.symbol} order is unknown, so your fat-finger limit cannot be checked`;
+  }
+  if (notional <= context.fatFingerNotional) return undefined;
+  if (notional <= quoteNotional(current.total, current.price, market)) return undefined;
+  return (
+    `that would make the ${order.symbol} order about ${trim(notional)} notional, ` +
+    `over your ${trim(context.fatFingerNotional)} fat-finger limit`
+  );
+};
+
 const resolveAmend = (
   context: OemsContext,
   lookups: Lookups,
   step: Extract<OemsIntent, { kind: 'amend_order' }>,
+  planned: PlannedOrders,
 ): StepOutput => {
   const out = empty();
   const problem = lookups.accountProblem(step.account);
@@ -922,6 +960,15 @@ const resolveAmend = (
   }
 
   let update: { price: number } | { amount: number };
+  const nativeRemaining = order.nativeRemaining ?? Number.NaN;
+  const nativeFilled = order.remaining > 0 ? (order.filled * nativeRemaining) / order.remaining : 0;
+  const current = planned.get(order) ?? {
+    // `roundToStep` answers 0 for an unknown size, which would read as an empty order.
+    total: Number.isFinite(nativeRemaining + nativeFilled)
+      ? roundToStep(nativeRemaining + nativeFilled, market.amountStep)
+      : Number.NaN,
+    price: order.price,
+  };
   if (hasPrice) {
     update = { price: value };
   } else {
@@ -930,7 +977,6 @@ const resolveAmend = (
       return out;
     }
     // The plan's amount is what should rest (nativeRemaining's unit); the engine's is the total.
-    const nativeFilled = order.remaining > 0 ? (order.filled * order.nativeRemaining) / order.remaining : 0;
     const totalProblem = nativeAmountProblem(context, market, value + nativeFilled, order);
     if (totalProblem) {
       out.reasons.push(totalProblem);
@@ -938,6 +984,13 @@ const resolveAmend = (
     }
     update = { amount: roundToStep(value + nativeFilled, market.amountStep) };
   }
+  const next = 'price' in update ? { ...current, price: update.price } : { ...current, total: update.amount };
+  const fatFingerProblem = amendFatFingerProblem(context, market, order, current, next);
+  if (fatFingerProblem) {
+    out.reasons.push(fatFingerProblem);
+    return out;
+  }
+  planned.set(order, next);
 
   out.commands.push({
     method: 'updateOrder',
@@ -1019,6 +1072,7 @@ const resolveStep = (
   lookups: Lookups,
   step: OemsIntent,
   index: number,
+  planned: PlannedOrders,
   overrides?: readonly OemsOverride[],
 ): StepOutput => {
   switch (step.kind) {
@@ -1033,7 +1087,7 @@ const resolveStep = (
     case 'place_stop_loss':
       return resolveStop(context, lookups, step, index, overrides);
     case 'amend_order':
-      return resolveAmend(context, lookups, step);
+      return resolveAmend(context, lookups, step, planned);
     case 'set_leverage':
       return resolveLeverage(context, lookups, step);
   }
@@ -1053,9 +1107,10 @@ export const resolveOemsPlan = (plan: OemsPlan, context: OemsContext, options: R
   const lookups = buildLookups(context);
   const commands: OemsCommand[] = [];
   const rejections: OemsRejection[] = [];
+  const planned: PlannedOrders = new Map();
 
   plan.steps.forEach((step, index) => {
-    const { commands: produced, reasons } = resolveStep(context, lookups, step, index, options.overrides);
+    const { commands: produced, reasons } = resolveStep(context, lookups, step, index, planned, options.overrides);
     // Stamped centrally so no individual command builder has to know its own
     // index — they are written per intent kind and several are shared.
     for (const command of produced) commands.push({ ...command, step: index });
