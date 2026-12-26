@@ -4252,9 +4252,11 @@ export class RustEngineExchange extends BaseExchange {
   getHealth = (): EngineHealth | undefined => (this.host && !this.isDisposed ? this.host.health() : undefined);
 
   // Without an engine (a main-thread mirror) the open-order lookup still answers, non-definitively.
+  // Unreported: it settles a send whose answer was lost, so its caller owns that unknown outcome
+  // and a raw read failure beside it read as the order failing (TEAL-797).
   findOrderByClientOrderId = async (symbol: string, clientOrderId: string): Promise<ClientOrderLookup> =>
     this.capabilityRecord?.clientOrderLookup
-      ? this.command<ClientOrderLookup>({ op: 'findOrderByClientOrderId', symbol, clientOrderId })
+      ? this.command<ClientOrderLookup>({ op: 'findOrderByClientOrderId', symbol, clientOrderId }, { report: false })
       : this.findOrderFromOpenOrders(symbol, clientOrderId);
 
   /**

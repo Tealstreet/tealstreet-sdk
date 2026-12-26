@@ -2109,6 +2109,10 @@ rejection are unchanged, and an Unknown outcome never carries it.
 carries `cause_code: STALE_NONCE`** (Lighter `21104`, TEALSTREET-NEXT-FC5). It was not
 accepted and its text asks the user to try again; the same Rejected-only rule applies.
 
+**A failed `findOrderByClientOrderId` is not reported** (TEAL-797): the lookup settles a send
+whose answer was lost, and its caller (NX's lost-send resolver, a TWAP restore) owns that
+unknown outcome. A raw "HTTP admission deadline expired" toast beside it read as the order failing.
+
 **A rate-limited candle read is not reported at all** (TEALSTREET-NEXT-ECD): a `fetchCandles`
 failure classified `rateLimited` rejects to its caller, is marked reported and leaves one
 `candle read rate limited` warning breadcrumb. The caller owns the pacing (the venue's local
