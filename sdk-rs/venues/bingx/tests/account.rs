@@ -4621,16 +4621,26 @@ fn native_stop_snapshot_supplies_exact_replacement_parameters_and_frame_provenan
     assert_eq!(body["positionId"].as_u64(), Some(8389765519993909001));
     assert_eq!(body["reduceOnly"], true);
     assert_eq!(body["priceProtect"], true);
-    assert_eq!(body["stopGuaranteed"], false);
+    // A disabled guarantee is BingX's default and placement never sends it; its replay
+    // drew 109400 after the cancel landed (TEALSTREET-NEXT-EK1), so it is left out.
+    assert!(body.get("stopGuaranteed").is_none(), "{body}");
     assert_eq!(body["workingType"], "CONTRACT_PRICE");
     h.reply(
         edit.id,
         200,
         r#"{"code":110411,"msg":"would immediately trigger"}"#,
     );
-    assert!(
-        h.requests.iter().all(|r| r.method == Method::Get),
-        "no put-back"
+    // EK1: this pinned "no put-back" after #3828. A DEFINITE refusal now puts the
+    // original back once at its old trigger; an unclear one still puts nothing back.
+    let restore = h.take("/trade/order");
+    assert_eq!(restore.method, Method::Post);
+    let body: serde_json::Value = serde_json::from_str(restore.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["stopPrice"].as_f64(), Some(59000.));
+    assert_eq!(body["positionId"].as_u64(), Some(8389765519993909001));
+    h.reply(
+        restore.id,
+        200,
+        r#"{"code":0,"data":{"order":{"orderId":"8389765519993909002","symbol":"BTC-USDT","side":"SELL","type":"STOP_MARKET","status":"NEW"}}}"#,
     );
     let error = &h
         .failures
@@ -4638,7 +4648,11 @@ fn native_stop_snapshot_supplies_exact_replacement_parameters_and_frame_provenan
         .find(|(command, _)| *command == 301)
         .unwrap()
         .1;
-    assert_eq!(error.protection, Some(Protection::Unprotected), "{error:?}");
+    assert_eq!(error.protection, Some(Protection::Restored), "{error:?}");
+    assert!(
+        error.message.contains("was put back as a new order"),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -4672,14 +4686,21 @@ fn trigger_market_keeps_native_guarantee_flags_on_its_replacement() {
         200,
         r#"{"code":110411,"msg":"would trigger"}"#,
     );
+    // EK1: a definite refusal puts the original back once (was: none, #3828). When
+    // that is refused too the position is unprotected and nothing more is sent.
+    let restore = h.take("/trade/order");
+    let body: serde_json::Value = serde_json::from_str(restore.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["stopPrice"].as_f64(), Some(59000.));
+    assert_eq!(body["stopGuaranteed"], true);
+    h.reply(restore.id, 200, r#"{"code":110411,"msg":"would trigger"}"#);
+    let error = &h.failures.iter().find(|(c, _)| *c == 303).unwrap().1;
     assert_eq!(
-        h.failures
-            .iter()
-            .find(|(c, _)| *c == 303)
-            .unwrap()
-            .1
-            .protection,
+        error.protection,
         Some(safe_cex_engine::error::Protection::Unprotected)
+    );
+    assert!(
+        error.message.contains("putting it back failed too"),
+        "{error:?}"
     );
     assert!(
         !h.requests

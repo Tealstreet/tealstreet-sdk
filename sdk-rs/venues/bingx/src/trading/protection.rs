@@ -50,6 +50,13 @@ pub enum NativeScalar {
     Number(serde_json::Number),
 }
 impl NativeScalar {
+    fn disabled(&self) -> bool {
+        match self {
+            Self::Boolean(b) => !b,
+            Self::Text(s) => s.is_empty() || s.eq_ignore_ascii_case("false"),
+            Self::Number(_) => false,
+        }
+    }
     fn add(&self, params: Params, key: &str) -> Option<Params> {
         Some(match self {
             Self::Text(s) => params.str(key, s),
@@ -138,13 +145,19 @@ impl Original {
         self.native_flags(p)
     }
     /// The native flags a replacement must keep; `None` when one cannot be carried.
+    /// A disabled guarantee or price protection is BingX's default and is left out, as
+    /// placement does: a replayed `false` or `""` drew 109400 after the cancel had
+    /// landed, leaving the position without its take profit (TEALSTREET-NEXT-EK1).
     pub(super) fn native_flags(&self, mut p: Params) -> Option<Params> {
         for (key, value) in [
             ("stopGuaranteed", &self.stop_guaranteed),
             ("priceProtect", &self.price_protect),
             ("positionId", &self.position_id),
         ] {
-            if let Some(value) = value {
+            if let Some(value) = value
+                .as_ref()
+                .filter(|v| key == "positionId" || !v.disabled())
+            {
                 p = value.add(p, key)?;
             }
         }
@@ -376,7 +389,8 @@ impl Job {
             )
         })
     }
-    /// After a confirmed cancel nothing is put back automatically: the user re-places.
+    /// After a confirmed cancel a refused replacement is put back once (EK1); a refused
+    /// put-back, or none, leaves the user to re-place.
     /// Only a definite refusal is Unprotected; a lost or unclear placement may be resting.
     pub(super) fn protection_error(&self, mut error: VenueError) -> VenueError {
         let Some(guard) = &self.guard else {
