@@ -133,6 +133,7 @@ export class BreakevenCommand extends TradingBaseCommand {
         triggerPrice: price,
         amount: wholeStopAmount(exchange, position),
       },
+      this.cutNotice(ctx),
       existingStops,
     );
     const size = nativeCloseSize(exchange, position);

@@ -266,7 +266,10 @@ fn cancel_ack_preserves_newer_filled_virtual_tpsl_legs() {
         1.0,
         Event::Command(Command::CancelOrders {
             command: 6,
-            ids: vec!["protect__position-1__tp".into()],
+            ids: vec![
+                "protect__position-1__tp".into(),
+                "protect__position-1__sl".into(),
+            ],
         }),
     );
     let write = requests(&mut e).remove(0);
@@ -294,13 +297,24 @@ fn queued_cancel_does_not_mark_an_already_filled_order_canceling() {
         }),
     );
     let first = requests(&mut e).remove(0);
-    assert!(first.url.ends_with("/tpsl/cancel_order"));
+    assert!(first.url.ends_with("/tpsl/modify_order"));
     event(
         &mut e,
         socket,
         r#"{"ch":"order","data":{"event":"CLOSE","symbol":"BTCUSDT","orderId":"one","orderStatus":"FILLED","dealAmount":"3","averagePrice":"100"}}"#,
     );
-    reply(&mut e, first.id, r#"{"code":0,"data":{}}"#);
+    reply(
+        &mut e,
+        first.id,
+        r#"{"code":0,"data":{"orderId":"protect","clientId":null}}"#,
+    );
+    let read = requests(&mut e).remove(0);
+    assert!(read.url.contains("/tpsl/get_pending_orders?"));
+    reply(
+        &mut e,
+        read.id,
+        r#"{"code":0,"data":[{"symbol":"BTCUSDT","id":"protect","positionId":"position-1","tpPrice":null,"slPrice":"100000"}]}"#,
+    );
     let second = requests(&mut e).remove(0);
     assert!(second.url.ends_with("/trade/cancel_orders"));
     assert_eq!(e.store().order("one").unwrap().status, OrderStatus::Closed);
@@ -310,9 +324,8 @@ fn queued_cancel_does_not_mark_an_already_filled_order_canceling() {
         r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[]}}"#,
     );
     assert_eq!(e.store().order("one").unwrap().status, OrderStatus::Closed);
-    // Only the TP leg was asked for: the shared order's SL goes back on its own.
-    let kept = requests(&mut e).remove(0);
-    assert!(kept.url.ends_with("/tpsl/place_order"), "{}", kept.url);
-    reply(&mut e, kept.id, r#"{"code":0,"data":{"orderId":"kept"}}"#);
-    assert_eq!(done(&mut e, 7).unwrap(), r#"["kept"]"#);
+    // Only the TP leg was asked for: the shared order's SL never left the venue.
+    let sl = e.store().order("protect__position-1__sl").unwrap();
+    assert_eq!(sl.status, OrderStatus::Open);
+    assert_eq!(done(&mut e, 7).unwrap(), "[]");
 }
