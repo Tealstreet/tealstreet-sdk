@@ -3515,7 +3515,7 @@ fn an_older_list_read_gives_way_to_a_hosts_ask_once() {
         });
     };
     let first_page =
-        |r: &HttpRequest| r.url.contains("order_status=OPEN") && r.url.contains("=FUTURE");
+        |r: &HttpRequest| r.url.contains("order_status=PENDING") && r.url.contains("=FUTURE");
     let begun = |s: &mut Session| loop {
         let mut reads = s.collect();
         if let Some(at) = reads.iter().position(first_page) {
@@ -3561,7 +3561,7 @@ fn an_older_list_read_gives_way_to_a_hosts_ask_once() {
     };
     assert_eq!(
         lists_until(&mut s, listed),
-        1,
-        "only its own spot page is left to begin"
+        2,
+        "its own futures and spot pages, and no list after it"
     );
 }

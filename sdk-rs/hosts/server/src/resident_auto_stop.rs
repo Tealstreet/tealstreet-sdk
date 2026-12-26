@@ -2821,7 +2821,8 @@ impl Resident {
                 ..
             }
         ) && authority().is_none();
-        let ask = uncertain || (placement.is_some() && matches!(result, SendResult::Done { .. }));
+        // a cancel too: the engine shows the stop as cancelling until a list leaves it out
+        let ask = uncertain || matches!(result, SendResult::Done { .. });
         // a placement that is or may be resting holds its side until the store shows it
         if let Some((key, symbol, side, tag)) = placement {
             if let Some(old) = old.filter(|_| {

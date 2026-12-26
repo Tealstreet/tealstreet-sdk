@@ -473,9 +473,7 @@ async fn a_new_us_futures_stop_that_fills_first_takes_the_old_one_with_it() {
             let mut exchange = futures.exchange.borrow_mut();
             let new = exchange.rows.last().unwrap().id.clone();
             exchange.log.clear();
-            if !next_trade {
-                exchange.contracts = 0;
-            }
+            exchange.contracts = 0;
             exchange.fill(&new);
         }
         let took = futures.until(5_000.0, cancelled).await;
@@ -484,11 +482,17 @@ async fn a_new_us_futures_stop_that_fills_first_takes_the_old_one_with_it() {
             !futures.writes().contains(&"place"),
             "{next_trade}: the cancel goes first"
         );
+        futures.run(6_000.0).await;
+        if next_trade {
+            futures.exchange.borrow_mut().contracts = 10;
+        }
         for _ in 0..300 {
             futures.run(100.0).await;
         }
         let resting = futures.resting();
         assert_eq!(resting.len(), usize::from(next_trade), "{resting:?}");
+        let told = auto_stop_failures(&futures.world);
+        assert!(told.is_empty(), "{next_trade}: {told:?}");
     }
 }
 
