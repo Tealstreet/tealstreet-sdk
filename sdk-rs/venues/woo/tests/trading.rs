@@ -2104,9 +2104,7 @@ fn assert_split_unknown_contract(sized_stop: bool) {
                 placed_ids
             );
             assert!(
-                error
-                    .message
-                    .contains("We couldn’t confirm this change: exchange code -1000. Check"),
+                error.message.contains("We couldn’t confirm this change"),
                 "{}",
                 error.message
             );

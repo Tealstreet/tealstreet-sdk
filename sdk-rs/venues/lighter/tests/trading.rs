@@ -1261,8 +1261,8 @@ fn released_http_throttles_are_unknown_and_never_replay() {
         if status == 429 {
             assert_eq!(error.kind, Some(ErrorKind::RateLimited));
             assert_eq!(error.outcome, Some(Outcome::Unknown));
-            assert!(error.message.contains("The exchange reply didn’t confirm this change. Check your open orders before trying again."));
-            assert_eq!(error.venue_code, None);
+            assert!(error.message.contains("The exchange reply didn’t confirm this change: native throttle (23000). Check your open orders before trying again."));
+            assert_eq!(error.venue_code.as_deref(), Some("23000"));
         } else {
             assert_eq!(error.kind, Some(ErrorKind::Internal));
             assert_eq!(error.outcome, Some(Outcome::Unknown));

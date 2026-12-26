@@ -652,9 +652,13 @@ fn dispatched_ambiguous_writes_are_unknown_without_resend_or_replacement() {
                         .contains("check open orders"),
                 "{text}"
             );
+            // The exchange's quoted reason may say "refused"; our own words may not.
+            let ours = text
+                .replace("invalid signature: refused", "")
+                .replace("invalid order: refused", "");
             assert!(
-                !text.contains("refused")
-                    && !text.contains("order was cancelled and its replacement was declined"),
+                !ours.contains("refused")
+                    && !ours.contains("order was cancelled and its replacement was declined"),
                 "{text}"
             );
             assert!(
