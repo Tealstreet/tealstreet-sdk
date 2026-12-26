@@ -59,6 +59,7 @@ fn parsed(h: &mut Harness, path: &str) -> (safe_cex_engine::RequestId, Value) {
         serde_json::from_str(r.body.as_deref().unwrap()).unwrap(),
     )
 }
+/// A whole-position stop. Its move alone edits in place; giving it a size cancels first.
 fn full_stop(h: &mut Harness) {
     h.private_message(r#"{"arg":{"topic":"strategy-order"},"data":[{"category":"USDT-FUTURES","orderId":"full","symbol":"BTCUSDT","tpslMode":"full","qty":"0","side":"sell","posSide":"long","stopLoss":"80","slTriggerBy":"market","slOrderType":"market","status":"pending"}]}"#);
 }
@@ -516,7 +517,7 @@ fn final_cancel_veto_checks_source_freshness_and_new_trigger_at_the_claim() {
         let mut h = uta();
         full_stop(&mut h);
         h.engine
-            .handle(h.now, Event::Command(edit("full", Some(85.0), None)));
+            .handle(h.now, Event::Command(edit("full", Some(85.0), Some(0.5))));
         h.now += if case == "stale" { 5001.0 } else { 5000.0 };
         let permit = held(&mut h);
         let now = h.now;
@@ -554,7 +555,7 @@ fn final_cancel_veto_checks_source_freshness_and_new_trigger_at_the_claim() {
 fn signature_resend_cannot_bypass_the_final_cancel_veto() {
     let mut h = uta();
     full_stop(&mut h);
-    h.command(edit("full", Some(85.0), None));
+    h.command(edit("full", Some(85.0), Some(0.5)));
     let cancel = h.take("/cancel-strategy-order");
     h.engine.handle(
         h.now,
@@ -813,7 +814,7 @@ fn frame_fed_cancel_needs_a_genuine_symbol_quote_not_a_cached_frame_stamp() {
         h.now += 60_000.0;
         h.engine.apply_frame(h.now, &frame, true).unwrap();
         h.collect();
-        h.command(edit("full", Some(85.0), None));
+        h.command(edit("full", Some(85.0), Some(0.5)));
         assert!(!h.requests.iter().any(|r| r.method == Method::Post));
         let body = match case {
             "wrong-symbol" => TICKERS.replace("BTCUSDT", "ETHUSDT"),
@@ -859,7 +860,7 @@ fn a_store_only_refresh_cannot_lend_its_clock_to_an_old_price() {
     let mut h = uta();
     full_stop(&mut h);
     h.engine
-        .handle(h.now, Event::Command(edit("full", Some(85.0), None)));
+        .handle(h.now, Event::Command(edit("full", Some(85.0), Some(0.5))));
     h.now += 6000.0;
     h.engine.handle(
         h.now,
@@ -904,7 +905,7 @@ fn a_last_or_bid_receipt_cannot_refresh_a_mark_referenced_cancel() {
         h.private_message(r#"{"arg":{"topic":"strategy-order"},"data":[{"category":"USDT-FUTURES","orderId":"full","symbol":"BTCUSDT","tpslMode":"full","qty":"0","side":"sell","posSide":"long","stopLoss":"80","slTriggerBy":"mark","slOrderType":"market","status":"pending"}]}"#);
         h.message(r#"{"arg":{"channel":"ticker","instId":"BTCUSDT"},"data":[{"instId":"BTCUSDT","markPrice":"100"}]}"#);
         h.engine
-            .handle(h.now, Event::Command(edit("full", Some(85.0), None)));
+            .handle(h.now, Event::Command(edit("full", Some(85.0), Some(0.5))));
         h.now += 6000.0;
         h.engine.handle(h.now, Event::WsMessage {socket:h.sockets[0].0, text:&format!(r#"{{"arg":{{"channel":"ticker","instId":"BTCUSDT"}},"data":[{{"instId":"BTCUSDT","{field}":"100"}}]}}"#)});
         let permit = held(&mut h);
@@ -984,7 +985,7 @@ fn an_unknown_guarded_cancel_never_sends_a_replacement_or_claims_lost_protection
     for (status, code) in [(429, 429), (200, 429), (200, 25000), (200, 25001)] {
         let mut h = uta();
         full_stop(&mut h);
-        h.command(edit("full", Some(85.0), None));
+        h.command(edit("full", Some(85.0), Some(0.5)));
         h.respond(
             "/cancel-strategy-order",
             status,
@@ -1019,7 +1020,7 @@ fn a_client_only_or_conflicting_put_back_ack_cannot_claim_protection_restored() 
         h.command(edit(
             if full { "full" } else { "trail" },
             Some(if full { 85.0 } else { 96.0 }),
-            None,
+            full.then_some(0.5),
         ));
         h.respond(
             "/cancel-strategy-order",
@@ -1067,7 +1068,7 @@ fn ambiguous_replies_never_retry_any_protective_edit_leg_or_claim_protection() {
             h.command(edit(
                 if native { "partial" } else { "full" },
                 Some(85.0),
-                None,
+                (!native).then_some(0.5),
             ));
             if matches!(
                 leg,
@@ -1129,7 +1130,7 @@ fn protective_quote_age_stays_monotonic_across_protocol_utc_jumps() {
             full_stop(&mut h);
             assert!(h.engine.sync_host_time(h.now, UTC));
             h.engine
-                .handle(h.now, Event::Command(edit("full", Some(85.0), None)));
+                .handle(h.now, Event::Command(edit("full", Some(85.0), Some(0.5))));
             h.now += elapsed;
             assert!(h.engine.sync_host_time(h.now, UTC + elapsed + correction));
             let permit = held(&mut h);
@@ -1146,4 +1147,70 @@ fn protective_quote_age_stays_monotonic_across_protocol_utc_jumps() {
             }
         }
     }
+}
+
+/// Cancelling a whole-position stop to move it left the position bare (TEAL-1158).
+#[test]
+fn a_whole_position_stop_moves_in_place_without_a_size() {
+    for amount in [None, Some(0.0)] {
+        let mut h = uta();
+        full_stop(&mut h);
+        h.command(edit("full", Some(85.0), amount));
+        assert!(!h.requests.iter().any(|r| r.url.contains("cancel")));
+        let (id, p) = parsed(&mut h, "/modify-strategy-order");
+        assert_eq!(p["orderId"], "full");
+        assert_eq!(p["stopLoss"], "85");
+        assert_eq!(p["slTriggerBy"], "market");
+        assert_eq!(p["slOrderType"], "market");
+        assert!(p.get("qty").is_none(), "a whole-position stop has no size");
+        h.reply(
+            id,
+            200,
+            r#"{"code":"00000","msg":"success","data":{"orderId":"full"}}"#,
+        );
+        assert!(h.failures.is_empty(), "{:?}", h.failures);
+        let row = h.engine.store().order("full").unwrap();
+        assert_eq!(
+            (row.price, row.amount, row.status),
+            (85.0, 0.0, OrderStatus::Open)
+        );
+        assert!(!h.requests.iter().any(|r| r.method == Method::Post));
+    }
+}
+
+/// Live 2026-12-24: a trigger past the market answers HTTP 400 and moves nothing.
+#[test]
+fn a_refused_whole_position_move_leaves_the_stop_resting() {
+    let mut h = uta();
+    full_stop(&mut h);
+    h.command(edit("full", Some(85.0), None));
+    h.respond(
+        "/modify-strategy-order",
+        400,
+        r#"{"code":"25590","msg":"For long position TP/SL (close long), the stop-loss trigger price must be less than the mark price","data":null}"#,
+    );
+    let error = h.failures.last().unwrap();
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(error.protection, None);
+    assert!(
+        error.message.contains("your stop is unchanged"),
+        "{error:?}"
+    );
+    let row = h.engine.store().order("full").unwrap();
+    assert_eq!((row.price, row.status), (80.0, OrderStatus::Open));
+    assert!(!h.requests.iter().any(|r| r.method == Method::Post));
+}
+
+/// One whole-position order can hold both legs; moving one resends the other as it was.
+#[test]
+fn moving_one_leg_of_a_whole_position_pair_keeps_the_other() {
+    let mut h = uta();
+    h.private_message(r#"{"arg":{"topic":"strategy-order"},"data":[{"category":"USDT-FUTURES","orderId":"pair","symbol":"BTCUSDT","tpslMode":"full","qty":"0","side":"sell","posSide":"long","stopLoss":"80","slTriggerBy":"mark","slOrderType":"market","takeProfit":"120","tpTriggerBy":"market","tpOrderType":"market","status":"pending"}]}"#);
+    h.command(edit("pair__stop_loss", Some(85.0), None));
+    let (_, p) = parsed(&mut h, "/modify-strategy-order");
+    assert_eq!(p["stopLoss"], "85");
+    assert_eq!(p["slTriggerBy"], "mark");
+    assert_eq!(p["takeProfit"], "120");
+    assert_eq!(p["tpTriggerBy"], "market");
+    assert!(p.get("qty").is_none());
 }
