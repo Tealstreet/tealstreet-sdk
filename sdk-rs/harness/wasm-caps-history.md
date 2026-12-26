@@ -7,6 +7,16 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — Phemex and the combined module for the named unknown-outcome reason (#4687)
+
+CI measured `49b26b092e`, the branch merged with master's #4682, over both caps. Rule 17 adds the 10,240 B
+reserve and rounds up to a KiB. The other 27 families passed there and keep their caps.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | [20121649](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52009800700/job/160809929589) | 20114432 | 20132864 | 11215 | `e612575b1cb4d40e502c1cc0c4dba99b4b7a38f19621726201f99ec4181aae92` |
+| phemex | [2473191](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52009800700/job/160809930546) | 2469888 | 2484224 | 11033 | `321c86c66c9034a909cd8e2debc190500e1e1ff57f9a3eafc47f60f34a5dc2a7` |
+
 ## 2026-12-26 — 27 families for the named unknown-outcome reason (#4687)
 
 An unconfirmed write now names the exchange's own code and text (TEAL-1221). The engine reads the common error
