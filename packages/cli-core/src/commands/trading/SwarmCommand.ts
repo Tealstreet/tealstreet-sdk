@@ -109,7 +109,7 @@ export class SwarmCommand extends TradingBaseCommand {
         symbol = trailing[0];
         continue;
       }
-      return this.error(this.unknownOrderArgument(a));
+      return this.error(this.unknownOrderArgument(ctx, a));
     }
 
     if (isOptionMarket(exchange.store?.markets?.find((market) => market.symbol === symbol))) {

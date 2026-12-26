@@ -55,9 +55,9 @@ function makeExchange(opts: {
   orders?: Array<{ symbol: string; status: string }>;
 } = {}): ExchangeLike {
   return {
-    name: 'test',
+    name: 'binance',
     store: {
-      markets: [{ symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } }],
+      markets: [{ id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } }],
       tickers: opts.tickers ?? [],
       orders: opts.orders ?? [],
       positions: opts.positions ?? [],
@@ -225,6 +225,67 @@ describe('WaitCommand — position / long / short', () => {
     // Focused on BTCUSDT, but `wait position ETHUSDT` checks ETH.
     const r = await cmd.execute(ctx(['wait', 'position', 'ETHUSDT'], ex));
     expect(r.success).toBe(true);
+  });
+
+  it('reads a bare base as orders do, never as a held market on another quote (TEAL-582)', async () => {
+    // `buy eth; wait long eth` must watch the market the buy traded, not a held ETHPERP.
+    const ex = makeExchange({ positions: [pos({ symbol: 'BTCPERP', contracts: 1 })] });
+    ex.name = 'bybit';
+    ex.store!.markets = [
+      { id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', active: true },
+      { id: 'BTCPERP', symbol: 'BTCPERP', base: 'BTC', quote: 'USDC', active: true },
+    ] as never;
+    const promise = cmd.execute(ctx(['wait', 'long', 'btc', 'timeout=300ms'], ex, undefined, 'ETHUSDT'));
+    await vi.advanceTimersByTimeAsync(400);
+    expect((await promise).success).toBe(false);
+    positionStore(ex).positions = [pos({ symbol: 'BTCUSDT', contracts: 1 })];
+    const held = await cmd.execute(ctx(['wait', 'long', 'btc'], ex, undefined, 'ETHUSDT'));
+    expect(held.success).toBe(true);
+  });
+
+  it('a written quote never takes a held market on another quote (TEAL-582)', async () => {
+    const ex = makeExchange({ positions: [pos({ symbol: 'BTCPERP', contracts: 1 })] });
+    ex.name = 'bybit';
+    ex.store!.markets = [
+      { id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', active: true },
+      { id: 'BTCPERP', symbol: 'BTCPERP', base: 'BTC', quote: 'USDC', active: true },
+    ] as never;
+    const promise = cmd.execute(ctx(['wait', 'position', 'BTCUSDT', 'timeout=300ms'], ex));
+    await vi.advanceTimersByTimeAsync(400);
+    expect((await promise).success).toBe(false);
+  });
+
+  it('resolves again when the market list changes', async () => {
+    const ex = makeExchange({ positions: [pos({ symbol: 'ETHUSDT', contracts: 1 })] });
+    const promise = cmd.execute(ctx(['wait', 'position', 'eth'], ex));
+    await vi.advanceTimersByTimeAsync(300);
+    let done = false;
+    promise.then(() => {
+      done = true;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(done).toBe(false);
+    ex.store!.markets = [...ex.store!.markets!, { id: 'ETHUSDT', symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT' }] as never;
+    await vi.advanceTimersByTimeAsync(200);
+    expect((await promise).success).toBe(true);
+  });
+
+  it('refuses a name that fits several markets instead of watching the busiest', async () => {
+    const ex = makeExchange({ positions: [pos({ symbol: 'XYZ|BTC-PERP', contracts: 1 })] });
+    ex.name = 'hyperliquid';
+    positionStore(ex).markets = [
+      { id: 'abc:BTC', symbol: 'ABC|BTC-PERP', base: 'BTC', quote: 'USDC', active: true },
+      { id: 'xyz:BTC', symbol: 'XYZ|BTC-PERP', base: 'BTC', quote: 'USDC', active: true },
+    ] as never;
+    await expect(cmd.execute(ctx(['wait', 'position', 'btc'], ex))).rejects.toThrow(
+      'btc on hyperliquid could be ABC|BTC-PERP, XYZ|BTC-PERP: type one of these.',
+    );
+  });
+
+  it('refuses another venue or quote rather than treating it as flat or filled', async () => {
+    for (const args of [['position', 'BYBIT:BTCUSDT.P'], ['long', 'BTCUSDC'], ['fill', 'BTCUSDC']]) {
+      await expect(cmd.execute(ctx(['wait', ...args], makeExchange())), args.join(' ')).rejects.toThrow('BTCUSDT');
+    }
   });
 
   it('zero-contract positions don\'t satisfy', async () => {

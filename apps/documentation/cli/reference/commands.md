@@ -16,6 +16,46 @@ loops, and conditionals, see [Workflow](./workflow.md).
 
 ---
 
+## Symbols {#symbols}
+
+Wherever a command takes a symbol, write it the way you think of it. The CLI
+reads it with the same symbol resolver as the web app and picks that market on
+the account you are trading, in the account's own spelling:
+
+| You type                    | On Bybit (USDT and USDC perps) | On Hyperliquid | On Kraken Futures |
+| --------------------------- | ------------------------------ | -------------- | ----------------- |
+| `btc`                       | `BTCUSDT`                      | `BTC-PERP`     | `PF_XBTUSD`       |
+| `BTCUSDT`, `BTC/USDT:USDT`  | `BTCUSDT`                      | refused        | refused           |
+| `BTCUSDC`                   | `BTCPERP`                      | `BTC-PERP`     | refused           |
+| `XBTUSD`, `BTC/USD`         | refused                        | refused        | `PF_XBTUSD`       |
+| `BYBIT:BTCUSDT.P`           | `BTCUSDT`                      | refused        | refused           |
+
+- **An order never goes to a market you did not type.** A quote, venue or
+  product you write must be one the account lists. Otherwise nothing is sent,
+  and the error names the markets you can type instead:
+  `BTCUSDT` on Hyperliquid is refused and offers `BTC-PERP`.
+- **An `EXCHANGE:` prefix names a venue.** `BINANCE:BTCUSDT.P` is refused on a
+  Bybit account; TradingView's ticker without the prefix (`BTCUSDT.P`) works
+  wherever that pair is listed. On Hyperliquid a prefix may also name a builder
+  DEX (`xyz:nvda`).
+- **`.P`, `PERP` and `SWAP` name a perp**, and TradingView's `BYBIT:BTCUSDT`,
+  with no `.P`, names the spot pair.
+- **A bare base takes its USDT market**, or the account's only quote where it
+  lists no USDT one (Hyperliquid, Kraken Futures). A name that fits several
+  markets equally is refused with the choices.
+- **`XBT` is BTC**, and Hyperliquid's `k` prefix is 1000: `1000pepe` and
+  `kpepe` both select `1000PEPEUSDT` on Bybit and `KPEPE-PERP` on Hyperliquid.
+- **A multiplier is its own instrument.** `pepe` never selects `1000PEPEUSDT`,
+  whose price is 1000× PEPE's; type `1000pepe`.
+- **A venue's own market id works too**: on Lighter `symbol 69` focuses `VVV`.
+  Order commands never read a bare number as a symbol; it is a size.
+- **No prefixes, no guesses.** `eth` never selects `ETHFIUSDT`, and a typo such
+  as `BTCUSDX` is refused rather than routed to a nearby market.
+- **`whitelist` and `fatfinger` read more strictly**, because every account
+  shares their lists: see [Fatfinger](./safety.md#fatfinger).
+
+---
+
 ## Trading
 
 ### `buy` / `sell` &nbsp; _(aliases `b`, `s`)_ {#buy-sell}
@@ -41,8 +81,8 @@ optional reduce-only / post-only / bracket stop-loss and take-profit.
 | `sell $100 at 50000 stop 50500 tp 49000` | Short entry with both brackets |
 
 **Unknown order arguments refuse the entire command before any order is sent.**
-Symbol overrides must be complete market names, base symbols, or supported
-base+quote aliases; an arbitrary prefix never selects a market. Every member
+Symbol overrides are read as described in [Symbols](#symbols); a token that
+names no market is refused, and a prefix never selects one. Every member
 of a buy/sell/chase symbol list must resolve. TWAP and swarm accept one symbol
 per command. Repeated targets are refused after resolving aliases, including
 `BTC,BTCUSDT` when both select the same market. A loaded alias such as `NEXT`
@@ -273,8 +313,8 @@ Use the filter forms below, optionally followed by one market name
 combinations, leftover arguments, and incomplete market names return an error
 without cancelling orders; `cancel BTCUSDT buys` is refused.
 
-An unfiltered market token must be its full symbol, a supported bare base, or a
-complete base+quote alias (`cancel BTCUSDC` selects `BTC-PERP` on Hyperliquid).
+An unfiltered market token must name a market as described in
+[Symbols](#symbols) (`cancel BTCUSDC` selects `BTC-PERP` on Hyperliquid).
 Filter keywords and arbitrary market prefixes never select cancel-all.
 
 ID suffixes and comma-separated IDs honor an explicit market:
@@ -544,7 +584,10 @@ Source: `PositionsCommand.ts`.
 ### `position` &nbsp; _(aliases `p`, `pos`)_
 
 Card-style display for a single position (size, entry → mark, uPnL, liq,
-leverage). `pos btc` accepts fuzzy symbol match. `show` modifier is a no-op.
+leverage). `pos btc` reads the symbol as described in [Symbols](#symbols); a
+bare base prefers a market you hold a position on. A written quote
+means that market, held or not, and is refused where the account does not list it.
+`show` modifier is a no-op.
 Source: `PositionCommand.ts`.
 
 ---
@@ -607,13 +650,16 @@ Source: `ChartCommand.ts`.
 
 ### `symbol` &nbsp; _(aliases `sym`, `switch`)_
 
-Change the focused symbol: `switch BTCUSDT`. Bare instrument typed at the
-prompt (`BTCUSDT<enter>`) is shorthand for this.
+Change the focused symbol: `switch BTCUSDT`. A symbol typed alone at the
+prompt (`btc<enter>`, `BTCUSDT.P<enter>`) is shorthand for this; a bare
+number never is.
 
-A bare ticker is resolved for you — `sym btc` focuses `BTCUSDT`. The suffix
-picks the settlement currency, so `sym btcusd` focuses the inverse contract
-and `sym btcusdc` the USDC one. A symbol the exchange doesn't list is
-rejected here rather than accepted and failing on your next order.
+A bare ticker is resolved for you — `sym btc` focuses `BTCUSDT`; see
+[Symbols](#symbols) for every form it reads. A written quote picks that
+market when the account lists it, so `sym btcusdc` focuses the USDC one. A
+symbol that names no market is rejected here rather than accepted and failing
+on your next order. Until the account's markets have loaded there is nothing to
+check against, so the text is focused as typed, in capitals.
 
 Source: `SymbolCommand.ts`.
 

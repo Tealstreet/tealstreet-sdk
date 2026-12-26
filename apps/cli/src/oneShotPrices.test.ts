@@ -7,8 +7,9 @@ import { MemoryPreprocessStore, type ExchangeLike } from '@tealstreet/cli-core';
 import { createPriceWait } from './oneShotPrices';
 import { findKeyRejection, stripAnsi, summarizeOneShot } from './oneShotResult';
 
-const market = (base: string) => ({ symbol: `${base}USDT`, base, quote: 'USDT' });
+const market = (base: string) => ({ id: `${base}USDT`, symbol: `${base}USDT`, base, quote: 'USDT' });
 const fakeExchange = () => ({
+  name: 'bybit',
   store: {
     loaded: { tickers: false },
     markets: [market('BTC'), market('ETH')],

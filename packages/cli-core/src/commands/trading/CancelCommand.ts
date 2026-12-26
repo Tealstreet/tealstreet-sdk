@@ -2,6 +2,7 @@ import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { OrderSide, OrderStatus, OrderType, type Order } from '@tealstreet/safe-cex/src/types';
 import { ID_SUFFIX_RE } from '../../preprocess/parserUtils';
+import { marketRefusal } from '../../utils/resolveMarketSymbol';
 import type { ExchangeLike } from '../../types';
 
 const FILTER_KEYWORDS = [
@@ -73,6 +74,11 @@ export class CancelCommand extends TradingBaseCommand {
     const head = (args[1] ?? '').toLowerCase();
     const sub = (args[2] ?? '').toLowerCase();
     const namedMarket = this.resolveCancelMarket(exchange, args[1] ?? '');
+    // Read as an order id instead, `cancel BTCUSDC` would report no match without saying why.
+    const unread = [args[1], args.length > 2 ? args[args.length - 1] : undefined].find(
+      (token) => token && !FILTER_KEYWORDS.includes(token.toLowerCase()) && !this.tokenLooksLikeNonSymbol(token) && marketRefusal(exchange, token),
+    );
+    if (unread) return this.error(`${marketRefusal(exchange, unread)} Nothing was cancelled.`);
     if (namedMarket && args.length > 2) {
       return this.error('Invalid cancel arguments: put filters before the market, e.g. cancel buys BTCUSDT');
     }
@@ -301,7 +307,7 @@ export class CancelCommand extends TradingBaseCommand {
   }
 
   private resolveCancelMarket(exchange: ExchangeLike, input: string): string | undefined {
-    const token = input.trim().toUpperCase();
+    const token = input.trim();
     if (!token || FILTER_KEYWORDS.includes(token.toLowerCase())) return undefined;
     return this.validateSymbols(exchange, [token])[0];
   }

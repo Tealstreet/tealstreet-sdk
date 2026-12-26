@@ -116,19 +116,17 @@ export class ScaleCommand extends TradingBaseCommand {
     let targetSymbol = ctx.symbol;
     if (parsedCommand.symbol) {
       const [resolvedSymbol] = this.validateSymbols(exchange, [parsedCommand.symbol]);
-      // An explicit scope must be a canonical market symbol. validateSymbols
-      // also supports fuzzy base-token resolution, which must not turn a typo
-      // such as BTCUSDX into BTCUSDT.
-      if (!resolvedSymbol || resolvedSymbol.toUpperCase() !== parsedCommand.symbol.toUpperCase()) {
+      // safe-cex resolution never takes a prefix, so a typo such as BTCUSDX is refused here.
+      if (!resolvedSymbol) {
         return this.error(
-          `${this.unknownOrderArgument(parsedCommand.symbol)} Unknown symbol "${parsedCommand.symbol}". Use a valid market symbol, or omit it to trade the focused symbol (${ctx.symbol}).`,
+          `${this.unknownOrderArgument(ctx, parsedCommand.symbol)} Unknown symbol "${parsedCommand.symbol}". Use a valid market symbol, or omit it to trade the focused symbol (${ctx.symbol}).`,
         );
       }
       targetSymbol = resolvedSymbol;
     }
 
     if (parsedCommand.unexpectedArgument) {
-      return this.error(this.unknownOrderArgument(parsedCommand.unexpectedArgument));
+      return this.error(this.unknownOrderArgument(ctx, parsedCommand.unexpectedArgument));
     }
 
     if (isOptionMarket(exchange.store?.markets?.find((market) => market.symbol === targetSymbol))) {

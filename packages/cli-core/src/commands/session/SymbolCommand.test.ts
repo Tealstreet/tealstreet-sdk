@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { CommandContext } from '../Command';
 import { SymbolCommand } from './SymbolCommand';
 
-const market = (symbol: string, base: string, quote: string) => ({ symbol, base, quote });
+const market = (symbol: string, base: string, quote: string) => ({ id: symbol, symbol, base, quote });
 
 const MARKETS = [market('BTCUSDT', 'BTC', 'USDT'), market('BTCUSD', 'BTC', 'USD'), market('ETHUSDT', 'ETH', 'USDT')];
 

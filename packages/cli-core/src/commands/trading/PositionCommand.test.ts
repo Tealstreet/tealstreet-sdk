@@ -5,7 +5,7 @@ import type { CLIPlatformAdapter, ExchangeLike } from '../../types';
 import { PositionCommand } from './PositionCommand';
 
 it('p shows an OKX DOGE position in base units', async () => {
-  const market = { symbol: 'DOGEUSDT', base: 'DOGE', precision: { amount: 0.01, price: 0.00001 }, contractSize: 1000 };
+  const market = { id: 'DOGEUSDT', symbol: 'DOGEUSDT', base: 'DOGE', precision: { amount: 0.01, price: 0.00001 }, contractSize: 1000 };
   const position = {
     symbol: 'DOGEUSDT',
     side: PositionSide.Long,
@@ -21,4 +21,20 @@ it('p shows an OKX DOGE position in base units', async () => {
   await new PositionCommand().execute({ raw: 'p', args: { _: ['p'] }, symbol: 'DOGEUSDT', exchange, adapter });
 
   expect(print.mock.calls.flat(2).join('\n')).toContain('Size:   240 (');
+});
+
+it('a bare base prefers the held market, a written quote never takes another quote (TEAL-582)', async () => {
+  const listed = (symbol: string, quote: string) => ({ id: symbol, symbol, base: 'BTC', quote, active: true, precision: { amount: 0.001, price: 0.1 } });
+  const position = { symbol: 'BTCPERP', side: PositionSide.Long, contracts: 1, entryPrice: 60_000, notional: 60_000, unrealizedPnl: 0 };
+  const store = { markets: [listed('BTCUSDT', 'USDT'), listed('BTCPERP', 'USDC')] as Market[], positions: [position as Position], orders: [] };
+  const exchange = { name: 'bybit', store } as ExchangeLike;
+  const shown = async (typed: string) => {
+    const print = vi.fn();
+    const printInfo = vi.fn();
+    const adapter = { print, printInfo } as unknown as CLIPlatformAdapter;
+    await new PositionCommand().execute({ raw: `p ${typed}`, args: { _: ['p', typed] }, symbol: 'ETHUSDT', exchange, adapter });
+    return [...print.mock.calls, ...printInfo.mock.calls].flat(2).join('\n');
+  };
+  expect(await shown('btc')).toContain('BTCPERP  LONG');
+  expect(await shown('BTCUSDT')).toContain('No open position for BTCUSDT');
 });
