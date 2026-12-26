@@ -303,8 +303,16 @@ impl Users {
         self.entries.lock().unwrap().get(user).cloned()
     }
 
+    /// Returns once every start admitted before the drain has been handed off: `admit` reads the
+    /// flag under its user's lock and holds that lock through the hand-off.
     pub fn box_draining(&self, value: bool) {
         self.box_draining.store(value, Ordering::Release);
+        if value {
+            let entries: Vec<_> = self.entries.lock().unwrap().values().cloned().collect();
+            for entry in entries {
+                drop(entry.state.lock());
+            }
+        }
     }
 
     pub fn track(&self, user: &str, name: &str, running: &Arc<Running>, account: Weak<Account>) {

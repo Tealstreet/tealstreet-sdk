@@ -297,7 +297,17 @@ fn retained_tpsl_family_keeps_native_cancel_and_amend_execution_metadata() {
                 assert!(bytes.contains(field), "{bytes} missing{field}");
             }
         } else {
-            assert!(r.url.ends_with("/tpsl/cancel_order"));
+            // The LIMIT stop stays, restated with its own limit price.
+            assert!(r.url.ends_with("/tpsl/modify_order"));
+            for field in [
+                r#""slPrice":"110""#,
+                r#""slOrderType":"LIMIT""#,
+                r#""slOrderPrice":"123""#,
+                r#""slQty":"0.01""#,
+            ] {
+                assert!(bytes.contains(field), "{bytes} missing{field}");
+            }
+            assert!(!bytes.contains("tpPrice"), "{bytes}");
         }
     }
 }

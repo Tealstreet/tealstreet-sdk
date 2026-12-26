@@ -14,6 +14,8 @@ safe-cex-algo-twap = { path = "../twap" }
 serde_json.workspace = true
 
 [dev-dependencies]
+# pins `is_leg_of` to the Auto SL rule; not a dependency, since it links ICU
+safe-cex-enforced-risk = { path = "../enforced-risk" }
 # Native tests run on the tokio executor.
 safe-cex-algos = { path = "../runtime" }
 tokio = { version = "1.53.3", features = ["rt", "macros", "sync", "time", "test-util"] }

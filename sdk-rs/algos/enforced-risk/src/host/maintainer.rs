@@ -98,7 +98,7 @@ pub struct StoreView<'a> {
     pub positions: &'a [HostPosition],
     /// `store.loaded?.positions === true`.
     pub positions_loaded: bool,
-    /// `store.loaded?.balance !== false`: false while `live_book`'s adjusted balance is no balance.
+    /// `store.loaded?.balance !== false`; one that is no finite number waits by `live_book`.
     pub balance_loaded: bool,
     /// `store.loaded?.positionsComplete === true`.
     pub positions_complete: bool,
@@ -737,8 +737,9 @@ pub fn side_open(view: &StoreView<'_>, symbol: &str, side: PositionSide) -> Opti
         .then_some(false)
 }
 
-/// TS: waitsForBalance (TEAL-1035). The side's max loss is a share of a balance not read yet, which
-/// prices as 0. Only the open trade's own frozen max loss needs none; a flat side has nothing to price.
+/// TS: waitsForBalance (TEAL-1035). The side's max loss is a share of a balance not read yet
+/// (or read as no finite number), which prices as 0. Only the open trade's own frozen max loss needs
+/// none; a flat side has nothing to price.
 pub fn waits_for_balance(
     state: &AutoStopState,
     account: &str,
@@ -746,7 +747,9 @@ pub fn waits_for_balance(
     symbol: &str,
     side: PositionSide,
 ) -> bool {
-    if view.balance_loaded {
+    // TEAL-1058: NaN or infinity is no reading, unlike a balance of 0 or below
+    let finite = |book: &Book| book.adjusted_balance.is_finite();
+    if view.balance_loaded && view.live_book.is_none_or(finite) {
         return false;
     }
     let AccountPolicy::Enforced(policy) = resolve_enforced_risk_account(&state.mode, account)
@@ -1576,12 +1579,12 @@ impl MaintainerState {
         self.blofin_stop_slot_retries.remove(m);
     }
 
-    /// TEAL-1063: a trade closed and reopened between two views is never seen flat, and must not wait out the last
-    /// one's refusal. An entry that moved on a position that did not grow is a new trade. One that grew may be an
-    /// add, so it only stops waiting 10 s after the refusal: fills cannot make it send faster than that.
+    /// TS: noteSlotPosition. A trade closed and reopened between two views is never seen flat, and must not wait out
+    /// the last one's refusal (TEAL-1063). An entry that moved on a position that did not grow is a new trade, and
+    /// forgets the slot 10 s after the refusal. One that grew may be an add, so its backoff only ends then. Never
+    /// sooner: entries can move without end.
     fn note_blofin_position(
         &mut self,
-        k: &str,
         m: &str,
         view: StoreView<'_>,
         symbol: &str,
@@ -1594,24 +1597,31 @@ impl MaintainerState {
         let Some(seen) = seen_position(view, symbol, side) else {
             return;
         };
-        let Some(last) = retry.position.replace(seen) else {
-            return;
-        };
-        if seen.contracts > last.contracts * (1.0 + 1e-9) {
-            let retry_at = retry.refused_at + WHOLE_PENDING_MS;
-            if retry.retry_at <= retry_at {
-                return;
-            }
-            retry.retry_at = retry_at;
-            if let Some(refusal) = self.first_stop_refusals.get_mut(m) {
-                refusal.retry_at = math_min(refusal.retry_at, retry_at);
-            }
-            if retry_at > now {
-                self.recheck_after(k, retry_at - now);
-            }
-        } else if (seen.entry_price - last.entry_price).abs() > 1e-9 * last.entry_price.abs() {
+        let last = retry.position.unwrap_or(seen);
+        let grew = seen.contracts > last.contracts * (1.0 + 1e-9);
+        let reopened =
+            !grew && (seen.entry_price - last.entry_price).abs() > 1e-9 * last.entry_price.abs();
+        let release_at = retry.refused_at + WHOLE_PENDING_MS;
+        // a later refusal for another reason keeps its own backoff
+        let of_slot = self
+            .first_stop_refusals
+            .get(m)
+            .is_some_and(|refusal| refusal.retry_at == retry.retry_at);
+        if reopened && release_at <= now {
             self.forget_blofin_stop_slot(m);
-            self.first_stop_refusals.remove(m);
+            if of_slot {
+                self.first_stop_refusals.remove(m);
+            }
+            return;
+        }
+        // the old position is kept until then, so that the pass at `release_at` still sees the reopened one
+        retry.position = Some(if reopened { last } else { seen });
+        if !(grew || reopened) || retry.retry_at <= release_at {
+            return;
+        }
+        retry.retry_at = release_at;
+        if of_slot && let Some(refusal) = self.first_stop_refusals.get_mut(m) {
+            refusal.retry_at = release_at;
         }
     }
 
@@ -1625,7 +1635,6 @@ impl MaintainerState {
 
     fn wait_for_blofin_stop_slot(
         &mut self,
-        k: &str,
         m: &str,
         view: StoreView<'_>,
         symbol: &str,
@@ -1664,7 +1673,6 @@ impl MaintainerState {
             0.0
         };
         if !canceled && refuted_left > 0.0 {
-            self.recheck_after(k, refuted_left);
             return true;
         }
         // the slot was seen taken then free, or its stop cancelled: retry at once. The refusal stays until a stop
@@ -1672,7 +1680,7 @@ impl MaintainerState {
         if hold.seen_occupied || canceled {
             self.blofin_stop_slot_holds.remove(m);
             if let Some(refusal) = self.first_stop_refusals.get_mut(m) {
-                refusal.retry_at = now;
+                refusal.retry_at = 0.0;
             }
             return false;
         }
@@ -2882,7 +2890,7 @@ impl SidePass {
             hold.seen_occupied |= has_whole_position_tpsl(view, &symbol, side);
         }
         ctx.maintainer
-            .note_blofin_position(&k, &m, view, &symbol, side, now);
+            .note_blofin_position(&m, view, &symbol, side, now);
         // TEAL-1039: a side not judged yet is left alone until it is, or is seen flat
         if side_open(&view, &symbol, side) == Some(false) {
             ctx.state
@@ -3083,8 +3091,7 @@ impl SidePass {
         }
         if may_open && !maintainer.seen_open.contains(&k) {
             if !is_coinbase_drb_perp(view.exchange_name, &plan.market.symbol) {
-                let message =
-                    messages::auto_leftover_stop_manual(&self.symbol, self.side, first.price);
+                let message = self.leftover_manual_message(first, left.len());
                 maintainer.warn_once(&m, message, now);
             }
             return Some(PassStep::Finished);
@@ -3140,12 +3147,11 @@ impl SidePass {
             )
         {
             let reason = Param::reason(Param::Text(message));
-            let said = if cannot_amend_stops(ctx.view.exchange_name) {
-                messages::auto_leftover_stop
+            let message = if cannot_amend_stops(ctx.view.exchange_name) {
+                self.leftover_message(&left[0], left.len(), reason)
             } else {
-                messages::auto_unneeded_stop
+                messages::auto_unneeded_stop(&self.symbol, self.side, left[0].price, reason)
             };
-            let message = said(&self.symbol, self.side, left[0].price, reason);
             maintainer.warn_once(&m, message, now);
         }
         if unread {
@@ -3212,6 +3218,26 @@ impl SidePass {
         maintainer.record_retry(&k, WriteAction::Cancel, delay, now);
         maintainer.recheck_after(&k, delay);
         unread
+    }
+
+    /// Several are counted, not named: the trader told of one could miss the rest (TEAL-1074).
+    fn leftover_message(&self, first: &Order, stops: usize, reason: Param) -> RuntimeMessage {
+        let (symbol, side) = (self.symbol.as_str(), self.side);
+        if stops > 1 {
+            messages::auto_leftover_stops(symbol, side, stops, reason)
+        } else {
+            messages::auto_leftover_stop(symbol, side, first.price, reason)
+        }
+    }
+
+    /// The same for the trader to cancel.
+    fn leftover_manual_message(&self, first: &Order, stops: usize) -> RuntimeMessage {
+        let (symbol, side) = (self.symbol.as_str(), self.side);
+        if stops > 1 {
+            messages::auto_leftover_stops_manual(symbol, side, stops)
+        } else {
+            messages::auto_leftover_stop_manual(symbol, side, first.price)
+        }
     }
 
     /// TS: the `none` arm of runPasses: say why no stop is kept, naming an own stop-limit.
@@ -5702,9 +5728,17 @@ impl SidePass {
         ctx.maintainer.part_refusals.remove(&m);
         if ctx
             .maintainer
-            .wait_for_blofin_stop_slot(&k, &m, view, &symbol, side, now)
-            || ctx.maintainer.whole_pending(&k, now)
+            .wait_for_blofin_stop_slot(&m, view, &symbol, side, now)
         {
+            // no view may come to wake it
+            let refusal = ctx.maintainer.first_stop_refusals.get(&m);
+            let left = refusal.map_or(0.0, |refusal| refusal.retry_at - now);
+            if left > 0.0 {
+                ctx.maintainer.recheck_after(&k, left);
+            }
+            return self.done(ctx);
+        }
+        if ctx.maintainer.whole_pending(&k, now) {
             return self.done(ctx);
         }
         ctx.maintainer.unseen_stops.remove(&k); // TS: stopMayStillShow

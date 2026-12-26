@@ -86,6 +86,9 @@ pub struct Capabilities {
     /// the entry and refuses it while flat. The engine refuses such an order whole, unsent
     /// (TEAL-1181); market, IOC and FOK entries still carry legs. Unknown venues read `false`.
     pub refuses_resting_entry_legs: bool,
+    /// The `EnsureReferrer` venue action (Hyperliquid). Not in frames: only the
+    /// engine that reads and signs for the account sends it, never a mirror.
+    pub referrer: bool,
 }
 
 /// What a venue accepts on an option market. The engine refuses any other shape
@@ -345,6 +348,7 @@ impl Capabilities {
         enforces_reduce_only: false,
         reduce_only_market: false,
         refuses_resting_entry_legs: false,
+        referrer: false,
     };
 
     /// No history axis: fills, orders and income are all unavailable.

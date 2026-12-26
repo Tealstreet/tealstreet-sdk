@@ -1,4 +1,5 @@
 use super::*;
+use crate::host_notify::Scope;
 use safe_cex_engine::error::VenueError;
 use safe_cex_engine::model::{Order, OrderStatus, OrderType};
 use serde_json::json;
@@ -15,7 +16,7 @@ const PLACED_HERE: [&str; 8] = [
     "vanished",
 ];
 
-fn tap(delegated: bool, held: bool) -> (Rc<Tap>, HostNotifier) {
+fn tap(delegated: bool, held: bool) -> (Rc<Tap>, Arc<Outbox>) {
     let placements = Placements::default();
     for id in PLACED_HERE {
         placements.lock().unwrap().record("BTCUSDT", id);
@@ -28,8 +29,8 @@ fn tap_for(
     delegated: bool,
     held: bool,
     placements: Placements,
-) -> (Rc<Tap>, HostNotifier) {
-    let notifier = HostNotifier::unstarted();
+) -> (Rc<Tap>, Arc<Outbox>) {
+    let notifier = Outbox::new("exchange-01");
     let notify = AlgoNotify::new(
         notifier.clone(),
         Scope::new(user, "bybit", "synthetic-main", "venue-account")
@@ -40,7 +41,7 @@ fn tap_for(
     (Rc::new(Tap::new(notify, placements)), notifier)
 }
 
-fn sent(notifier: &HostNotifier) -> Vec<Value> {
+fn sent(notifier: &Outbox) -> Vec<Value> {
     notifier
         .queued()
         .iter()
@@ -135,20 +136,20 @@ async fn fills_aggregate_per_order_after_a_quiet_window_and_report_final_state()
     tap.flush_fills(&store(vec![order("order-2", 1.0, 0.1)]), false);
     let queued = sent(&notifier);
     assert_eq!(queued.len(), 2);
-    let filled = queued
-        .iter()
-        .find(|n| n["fields"]["verb"] == "filled")
-        .unwrap();
+    let filled = queued.iter().find(|n| n["t0"]["verb"] == "filled").unwrap();
     assert_eq!(
-        filled["fields"],
-        json!({"symbol": "BTCUSDT", "side": "buy", "verb": "filled"})
+        (
+            &filled["t0"]["symbol"],
+            &filled["t0"]["side"],
+            &filled["t0"]["verb"]
+        ),
+        (&json!("BTCUSDT"), &json!("buy"), &json!("filled"))
     );
     assert_eq!(filled["kind"], "fill");
-    assert_eq!(filled["severity"], "info");
     assert!(filled["collapseKey"].as_str().unwrap().starts_with("fill:"));
     let partial = queued
         .iter()
-        .find(|n| n["fields"]["verb"] == "partiallyFilled")
+        .find(|n| n["t0"]["verb"] == "partiallyFilled")
         .unwrap();
     assert_ne!(
         partial["collapseKey"], filled["collapseKey"],
@@ -175,7 +176,7 @@ async fn a_cancelled_partial_order_is_partially_filled_and_ids_are_stable_per_st
     // The order left the store unfilled (cancelled) before the window closed.
     tap.flush_fills(&store(Vec::new()), true);
     let queued = sent(&notifier);
-    assert_eq!(queued[0]["fields"]["verb"], "partiallyFilled");
+    assert_eq!(queued[0]["t0"]["verb"], "partiallyFilled");
     assert_eq!(queued[0]["clientPresent"], true);
     let (again, again_notifier) = self::tap(true, true);
     again.record_fills(&[fill("o", 0.3)], &store(vec![order("o", 1.0, 0.3)]));
@@ -192,7 +193,12 @@ async fn non_delegated_accounts_emit_nothing() {
         "chaser:complete",
         &json!({"id":"c","symbol":"BTCUSDT","side":"buy","stopReason":"Failed to place orders after 3 tries"}).to_string(),
     );
-    tap.rejected(Algo::Chase, "BTCUSDT", OrderSide::Buy);
+    tap.rejected(
+        AlgoType::Chase,
+        "BTCUSDT",
+        OrderSide::Buy,
+        (0.5, Some(70_000.0)),
+    );
     assert!(sent(&notifier).is_empty());
 }
 
@@ -243,16 +249,14 @@ fn chase_ends_classify_client_stops_finishes_and_errors() {
     );
     let queued = sent(&notifier);
     assert_eq!(queued.len(), 2, "a TWAP slice reports through its TWAP");
-    assert_eq!(queued[0]["kind"], "algoStopped");
-    assert_eq!(queued[0]["severity"], "info");
+    assert_eq!(queued[0]["kind"], "algo.stopped");
     assert_eq!(
-        queued[0]["fields"],
-        json!({"symbol":"ETHUSDT","side":"sell","verb":"finished","algo":"chase","cause":"algoFinished"})
+        queued[0]["t0"],
+        json!({"algo":"chase","cause":"finished","symbol":"ETHUSDT","side":"sell"})
     );
-    assert_eq!(queued[1]["severity"], "warning");
     assert_eq!(
-        queued[1]["fields"],
-        json!({"symbol":"ETHUSDT","side":"sell","verb":"stopped","algo":"chase","cause":"algoError"})
+        queued[1]["t0"],
+        json!({"algo":"chase","cause":"error","symbol":"ETHUSDT","side":"sell"})
     );
     let text = serde_json::to_string(&queued).unwrap();
     assert!(!text.contains("client-secret") && !text.contains("2.5") && !text.contains("Failed"));
@@ -305,16 +309,15 @@ fn a_box_stop_reports_each_running_chase_and_twap_as_a_server_restart() {
         "stopping chases, slices, paused TWAPs and client stops are not reported: {queued:?}"
     );
     for notification in &queued {
-        assert_eq!(notification["kind"], "algoStopped");
-        assert_eq!(notification["severity"], "warning");
+        assert_eq!(notification["kind"], "algo.stopped");
     }
     assert_eq!(
-        queued[0]["fields"],
-        json!({"symbol":"ETHUSDT","side":"sell","verb":"stopped","algo":"chase","cause":"serverRestart"})
+        queued[0]["t0"],
+        json!({"algo":"chase","cause":"serverRestart","symbol":"ETHUSDT","side":"sell"})
     );
     assert_eq!(
-        queued[1]["fields"],
-        json!({"symbol":"BTCUSDT","side":"buy","verb":"stopped","algo":"twap","cause":"serverRestart"})
+        queued[1]["t0"],
+        json!({"algo":"twap","cause":"serverRestart","symbol":"BTCUSDT","side":"buy"})
     );
 
     // A chase is never restored, so its box stop and ordinary end share one id and
@@ -338,6 +341,112 @@ fn a_box_stop_reports_each_running_chase_and_twap_as_a_server_restart() {
     let (cosigned, cosigned_notifier) = self::tap(false, false);
     cosigned.server_stopped(&chases, &twaps);
     assert!(sent(&cosigned_notifier).is_empty());
+}
+
+/// A tap whose account names its resident's epochs in `outbox`.
+fn tap_with_epochs(delegated: bool) -> (Rc<Tap>, Arc<Outbox>) {
+    let (tap, outbox) = tap(delegated, false);
+    let who: Arc<dyn std::any::Any + Send + Sync> = Arc::new(());
+    let scope = Scope::new("auth0|u1", "bybit", "synthetic-main", "venue-account");
+    let account = tealstreet_events::v1::AccountRef {
+        digest: scope.account_digest.clone(),
+        venue: scope.venue.clone(),
+    };
+    let epochs: Epochs = {
+        let outbox = outbox.clone();
+        Arc::new(move |start: Option<Vec<EpochJob>>| match start {
+            Some(jobs) => outbox.resident("auth0|u1", account.clone(), &who, 2, Some(4), || jobs),
+            None => outbox.lookup("auth0|u1", &account.digest, &who, 2),
+        })
+    };
+    let mut tap = Rc::try_unwrap(tap).ok().unwrap();
+    tap.notify = tap.notify.clone().with_epochs(epochs);
+    (Rc::new(tap), outbox)
+}
+
+#[test]
+fn a_resident_lists_its_running_jobs_once_per_change_and_never_after_its_end() {
+    let (tap, outbox) = tap_with_epochs(true);
+    let chases = [
+        chase("c1", false),
+        slice("slice", "BTCUSDT", OrderSide::Buy),
+    ];
+    let twaps = [
+        twap_row("t1", "BTCUSDT", "running"),
+        twap_row("t2", "SOLUSDT", "paused"),
+    ];
+    let jobs = epoch_jobs(&chases, &twaps);
+    assert_eq!(
+        jobs.iter()
+            .map(|job| job.job_id.as_str())
+            .collect::<Vec<_>>(),
+        ["c1", "t1"],
+        "a TWAP once, never its slices; a paused TWAP is not running"
+    );
+    tap.list(jobs.clone());
+    tap.list(jobs.clone());
+    tap.list(Vec::new());
+    tap.end();
+    tap.list(jobs.clone());
+    tap.epoch_end(EpochEnd::Fence, jobs);
+    let frames = outbox.pending_epochs();
+    let shape: Vec<_> = frames
+        .iter()
+        .map(|frame| (frame.revision, frame.job_count, frame.end))
+        .collect();
+    assert_eq!(
+        shape,
+        [(1, 2, None), (2, 0, None), (3, 2, Some(EpochEnd::Fence))],
+        "the start lists its jobs; a slice or a repeat is no change; nothing lists after the Tap ends"
+    );
+    assert_eq!(frames[2].clean, Some(false), "a fence that found jobs");
+    assert_eq!(frames[0].owner_epoch, Some(4));
+
+    let (cosigned, cosigned_outbox) = tap_with_epochs(false);
+    cosigned.list(Vec::new());
+    assert!(
+        cosigned_outbox.pending_epochs().is_empty(),
+        "§22: no COSIGNED epochs"
+    );
+}
+
+/// §7: a failed algo feed ends the algos and leaves the account running: one
+/// `algo.stopped {error}` per listed job, a TWAP's under an id minted for this
+/// stop, then the emptied list, all after the Tap ended.
+#[test]
+fn a_failed_feed_stops_each_listed_job_then_empties_the_list() {
+    let (tap, outbox) = tap_with_epochs(true);
+    let chases = [chase("c1", false), chase("c-stopping", true)];
+    let twaps = [twap_row("t1", "BTCUSDT", "running")];
+    tap.list(epoch_jobs(&chases, &twaps));
+    tap.end();
+    tap.feed_failed(&chases, &twaps);
+    let queued = sent(&outbox);
+    assert_eq!(queued.len(), 2, "{queued:?}");
+    assert!(
+        queued
+            .iter()
+            .all(|n| n["kind"] == "algo.stopped" && n["t0"]["cause"] == "error")
+    );
+    assert_eq!(queued[0]["correlation"], json!({"jobId": "c1"}));
+    assert_eq!(
+        queued
+            .iter()
+            .map(|n| n["stream"]["seq"].clone())
+            .collect::<Vec<_>>(),
+        [json!(1), json!(2)]
+    );
+    let (ordinary, ordinary_outbox) = self::tap(true, false);
+    ordinary.observe("twap:stateUpdate", &twap_state(&[("t1", "BTCUSDT")]));
+    ordinary.observe("twap:stateUpdate", &twap_state(&[]));
+    assert_ne!(
+        sent(&ordinary_outbox)[0]["id"],
+        queued[1]["id"],
+        "the TWAP's later real end never collides with this stop"
+    );
+    let frames = outbox.pending_epochs();
+    assert_eq!(frames.last().unwrap().job_count, 0, "then the emptied list");
+    assert_eq!(frames.last().unwrap().end, None, "the account runs on");
 }
 
 fn twap_state(rows: &[(&str, &str)]) -> String {
@@ -370,15 +479,15 @@ fn twap_ends_are_seen_when_they_leave_the_state_map() {
     let by_symbol = |symbol: &str| {
         queued
             .iter()
-            .find(|n| n["fields"]["symbol"] == symbol)
+            .find(|n| n["t0"]["symbol"] == symbol)
             .unwrap()
             .clone()
     };
     assert_eq!(
-        by_symbol("BTCUSDT")["fields"],
-        json!({"symbol":"BTCUSDT","side":"buy","verb":"finished","algo":"twap","cause":"algoFinished"})
+        by_symbol("BTCUSDT")["t0"],
+        json!({"algo":"twap","cause":"finished","symbol":"BTCUSDT","side":"buy"})
     );
-    assert_eq!(by_symbol("SOLUSDT")["fields"]["cause"], "algoError");
+    assert_eq!(by_symbol("SOLUSDT")["t0"]["cause"], "error");
     assert!(
         !serde_json::to_string(&queued)
             .unwrap()
@@ -393,7 +502,7 @@ fn twap_ends_are_seen_when_they_leave_the_state_map() {
     let rebind = sent(&notifier);
     assert_eq!(rebind.len(), 3);
     assert_eq!(
-        rebind[2]["fields"]["cause"], "algoError",
+        rebind[2]["t0"]["cause"], "error",
         "an owner rebind is not a finish"
     );
 }
@@ -462,7 +571,7 @@ async fn algo_child_rejections_notify_once_per_window_and_other_failures_never()
     let port = RejectTap {
         port: venue.clone(),
         tap: tap.clone(),
-        algo: Algo::Chase,
+        algo: AlgoType::Chase,
     };
     let _ = port.command(place()).await;
     let _ = port.command(place()).await;
@@ -496,21 +605,24 @@ async fn algo_child_rejections_notify_once_per_window_and_other_failures_never()
         assert_eq!(
             notification,
             &json!({
+                "owner": "auth0|u1",
+                "v": 1,
                 "id": expected_ids[index],
-                "user": "auth0|u1",
-                "accountDigest": "09c821ff6d2bb2f5089165c10c7a2587c96e362da3100ba10e2283a73516ceac",
-                "venue": "bybit",
-                "kind": "orderRejected",
-                "severity": "warning",
-                "occurredAt": EPOCH_MS + index as u64 * REJECT_REPEAT.as_millis() as u64,
+                "class": "transition",
+                "account": {
+                    "digest": "09c821ff6d2bb2f5089165c10c7a2587c96e362da3100ba10e2283a73516ceac",
+                    "venue": "bybit"
+                },
+                "observedAt": EPOCH_MS + index as u64 * REJECT_REPEAT.as_millis() as u64,
+                "source": "algo",
                 "clientPresent": false,
                 "collapseKey": "orderRejected:09c821ff6d2bb2f5",
-                "fields": {
+                "kind": "order.rejected",
+                "t0": {
                     "symbol": "BTCUSDT",
                     "side": "sell",
-                    "verb": "rejected",
-                    "algo": "chase",
-                    "cause": "venueRejected"
+                    "reason": "venueRejected",
+                    "algo": "chase"
                 }
             }),
             "rejection notification must contain only the public contract"
@@ -531,7 +643,7 @@ async fn a_placement_under_an_authority_still_reports_its_rejection() {
     let port = RejectTap {
         port: venue.clone(),
         tap: tap.clone(),
-        algo: Algo::Chase,
+        algo: AlgoType::Chase,
     };
     let authority: safe_cex_engine::CommandAuthority =
         std::sync::Arc::new(|| Some(Box::new(()) as safe_cex_engine::AuthorityGuard));
@@ -540,7 +652,7 @@ async fn a_placement_under_an_authority_still_reports_its_rejection() {
     assert_eq!(venue.authorized.get(), 1, "forwarded with its authority");
     let queued = sent(&notifier);
     assert_eq!(queued.len(), 1, "its rejection is reported");
-    assert_eq!(queued[0]["kind"], "orderRejected");
+    assert_eq!(queued[0]["kind"], "order.rejected");
 }
 
 #[test]
@@ -569,8 +681,8 @@ fn retried_cancel_suffixes_keep_client_stops_silent() {
     );
     let queued = sent(&notifier);
     assert_eq!(queued.len(), 2);
-    assert_eq!(queued[0]["fields"]["cause"], "algoFinished");
-    assert_eq!(queued[1]["fields"]["cause"], "algoError");
+    assert_eq!(queued[0]["t0"]["cause"], "finished");
+    assert_eq!(queued[1]["t0"]["cause"], "error");
 }
 
 #[test]
@@ -604,12 +716,12 @@ async fn twap_slice_chase_rejections_report_the_twap() {
     let port = RejectTap {
         port: venue,
         tap: tap.clone(),
-        algo: Algo::Chase,
+        algo: AlgoType::Chase,
     };
     let _ = port.command(place()).await;
     let queued = sent(&notifier);
     assert_eq!(queued.len(), 1);
-    assert_eq!(queued[0]["fields"]["algo"], "twap");
+    assert_eq!(queued[0]["t0"]["algo"], "twap");
 }
 
 #[tokio::test(start_paused = true)]
@@ -625,9 +737,7 @@ async fn an_ioc_partial_cancelled_in_the_fill_batch_is_never_reported_filled() {
     let queued = sent(&notifier);
     assert_eq!(queued.len(), 2);
     assert!(
-        queued
-            .iter()
-            .all(|n| n["fields"]["verb"] == "partiallyFilled"),
+        queued.iter().all(|n| n["t0"]["verb"] == "partiallyFilled"),
         "{queued:?}"
     );
 }
@@ -652,7 +762,7 @@ async fn filled_needs_the_order_record_to_show_its_size_met() {
         .map(|n| {
             (
                 n["id"].as_str().unwrap().to_owned(),
-                n["fields"]["verb"].as_str().unwrap().to_owned(),
+                n["t0"]["verb"].as_str().unwrap().to_owned(),
             )
         })
         .collect();
@@ -660,7 +770,7 @@ async fn filled_needs_the_order_record_to_show_its_size_met() {
         crate::host_notify::notification_id(
             "auth0|u1",
             &Scope::new("auth0|u1", "bybit", "synthetic-main", "venue-account").account_digest,
-            Kind::Fill,
+            tealstreet_events::v1::AccountKind::Fill,
             &format!("BTCUSDT\0{order}\0{key}"),
         )
     };
@@ -698,12 +808,12 @@ async fn a_shared_venue_accounts_fill_carries_one_key_and_only_the_placer_claims
         (1, 1),
         "neither is withheld here"
     );
-    assert_eq!(placer_sent[0]["placedHere"], true);
-    assert_eq!(other_sent[0]["placedHere"], false);
-    let key = placer_sent[0]["fillKey"].as_str().unwrap();
+    assert_eq!(placer_sent[0]["t0"]["placedHere"], true);
+    assert_eq!(other_sent[0]["t0"]["placedHere"], false);
+    let key = placer_sent[0]["t0"]["fillKey"].as_str().unwrap();
     assert_eq!(key.len(), 64);
     assert_eq!(
-        other_sent[0]["fillKey"], key,
+        other_sent[0]["t0"]["fillKey"], key,
         "one key per venue order, whoever saw it"
     );
     assert!(!key.contains("shared-order"));
@@ -722,7 +832,7 @@ async fn an_unplaced_fill_such_as_a_liquidation_is_still_reported_unclaimed() {
     tap.flush_fills(&store(Vec::new()), true);
     let queued = sent(&notifier);
     assert_eq!(queued.len(), 1);
-    assert_eq!(queued[0]["placedHere"], false);
+    assert_eq!(queued[0]["t0"]["placedHere"], false);
     assert_eq!(queued[0]["kind"], "fill");
 }
 
@@ -764,8 +874,8 @@ async fn placed_here_covers_client_ids_parents_and_linked_triggered_children() {
             );
             queued
                 .iter()
-                .find(|n| n["fillKey"] == key.as_str())
-                .unwrap()["placedHere"]
+                .find(|n| n["t0"]["fillKey"] == key.as_str())
+                .unwrap()["t0"]["placedHere"]
                 .as_bool()
                 .unwrap()
         })
@@ -808,8 +918,8 @@ async fn a_claim_never_crosses_symbols() {
             let key = crate::host_notify::fill_key(&scope, &fill.symbol, &fill.order_id);
             queued
                 .iter()
-                .find(|n| n["fillKey"] == key.as_str())
-                .unwrap()["placedHere"]
+                .find(|n| n["t0"]["fillKey"] == key.as_str())
+                .unwrap()["t0"]["placedHere"]
                 .as_bool()
                 .unwrap()
         })
@@ -835,7 +945,10 @@ async fn orders_reusing_one_client_id_get_different_fill_keys() {
         tap.record_fills(&[fill("desk", 1.0)], &store(Vec::new()));
         tap.flush_fills(&store(Vec::new()), true);
         let sent = sent(&notifier);
-        let key = sent.last().unwrap()["fillKey"].as_str().unwrap().to_owned();
+        let key = sent.last().unwrap()["t0"]["fillKey"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         assert_eq!(key, crate::host_notify::fill_key(&scope, "BTCUSDT", native));
         keys.push(key);
     }
@@ -863,7 +976,7 @@ async fn a_client_keyed_fill_claims_by_its_native_id() {
         tap.record_fills(&[fill("desk", 1.0)], &store(Vec::new()));
         tap.flush_fills(&store(Vec::new()), true);
         claimed.push(
-            sent(&notifier).last().unwrap()["placedHere"]
+            sent(&notifier).last().unwrap()["t0"]["placedHere"]
                 .as_bool()
                 .unwrap(),
         );
@@ -908,9 +1021,12 @@ async fn two_orders_sharing_a_client_id_in_one_debounce_keep_their_own_keys_and_
                 let key = crate::host_notify::fill_key(&scope, "BTCUSDT", native);
                 let n = sent
                     .iter()
-                    .find(|n| n["fillKey"] == key.as_str())
+                    .find(|n| n["t0"]["fillKey"] == key.as_str())
                     .unwrap_or_else(|| panic!("{user}: {native}'s own key"));
-                ((*native).to_owned(), n["placedHere"].as_bool().unwrap())
+                (
+                    (*native).to_owned(),
+                    n["t0"]["placedHere"].as_bool().unwrap(),
+                )
             })
             .collect();
         claims.push(by_native);
@@ -953,7 +1069,7 @@ async fn a_client_keyed_fill_without_a_trade_id_is_claimed_if_any_order_could_be
     };
     tap.record_fills(&[anonymous], &store(Vec::new()));
     tap.flush_fills(&store(Vec::new()), true);
-    assert_eq!(sent(&notifier)[0]["placedHere"], true);
+    assert_eq!(sent(&notifier)[0]["t0"]["placedHere"], true);
 }
 
 /// CodeRabbit (0562b1e5b2): Binance USDⓈ-M order ids repeat across symbols.
@@ -977,7 +1093,7 @@ async fn equal_order_ids_on_two_symbols_are_two_notifications() {
 
 /// One fill's key on a tap for `user` connected to `venue_account`.
 async fn fill_key_on(user: &str, venue_account: &str, fill: Fill) -> Value {
-    let notifier = HostNotifier::unstarted();
+    let notifier = Outbox::new("exchange-01");
     let notify = AlgoNotify::new(
         notifier.clone(),
         Scope::new(user, "bybit", "synthetic-main", venue_account),
@@ -987,7 +1103,7 @@ async fn fill_key_on(user: &str, venue_account: &str, fill: Fill) -> Value {
     let tap = Tap::new(notify, Placements::default());
     tap.record_fills(std::slice::from_ref(&fill), &store(Vec::new()));
     tap.flush_fills(&store(Vec::new()), true);
-    sent(&notifier)[0]["fillKey"].clone()
+    sent(&notifier)[0]["t0"]["fillKey"].clone()
 }
 
 /// AGT-196 review: the key names the VENUE account, so every Tealstreet user
@@ -1019,7 +1135,7 @@ async fn a_fill_key_is_shared_on_one_venue_account_and_distinct_across_accounts(
 }
 
 fn tokens_of(notification: &Value) -> Vec<String> {
-    notification["fillTokens"]
+    notification["push"]["fillTokens"]
         .as_array()
         .expect("fillTokens")
         .iter()
@@ -1086,7 +1202,7 @@ fn identical_fills_on_two_accounts_or_venues_are_two_tokens() {
 /// A scope that never learned the init's account names sends no tokens, so its pushes show.
 #[tokio::test(start_paused = true)]
 async fn a_scope_without_the_init_account_sends_no_tokens() {
-    let notifier = HostNotifier::unstarted();
+    let notifier = Outbox::new("exchange-01");
     let notify = AlgoNotify::new(
         notifier.clone(),
         Scope::new("auth0|u1", "bybit", "synthetic-main", "venue-account"),
@@ -1185,16 +1301,109 @@ async fn a_burst_past_the_token_cap_carries_none() {
 #[test]
 fn other_kinds_carry_no_push_tokens() {
     let scope = Scope::new("auth0|u1", "bybit", "synthetic-main", "venue-account");
-    let notification = HostNotification::build(
-        &scope,
-        crate::host_notify::shutdown_warning(false, 1_795_103_600_000),
-        false,
-        1,
-    );
+    let notification =
+        crate::host_notify::shutdown_warning(false, 1_795_103_600_000).build(&scope, false, 1);
     assert!(
         serde_json::to_value(&notification)
             .unwrap()
-            .get("fillTokens")
+            .get("push")
             .is_none()
     );
+}
+
+fn auto_stop_failed() -> AccountBody {
+    use tealstreet_events::v1::{PositionSide, RiskAutoStopFailedT0, RiskAutoStopFailedT1};
+    AccountBody::RiskAutoStopFailed {
+        t0: RiskAutoStopFailedT0 {
+            symbol: "BTCUSDT".into(),
+            side: PositionSide::Long,
+            reason: "venueRejected".into(),
+        },
+        t1: T1::Present(RiskAutoStopFailedT1 {
+            stop_price: Some(59_000.0),
+        }),
+    }
+}
+
+// TEAL-984: a risk event goes once over the event link, as a v1 envelope named by the account's
+// digest and venue, with no `clientPresent` (§10.2), its own id, and no collapse key, so one side's
+// failure never replaces another's. It waits in the outbox until the hub acks it.
+#[tokio::test]
+async fn a_risk_event_goes_once_over_the_event_link_and_waits_for_its_ack() {
+    let (tap, outbox) = tap(true, true);
+    tap.notify.push_risk(Source::AutoStop, auto_stop_failed());
+    tap.notify.push_risk(Source::AutoStop, auto_stop_failed());
+    let frames = outbox.unsent();
+    let [tealstreet_events::v1::BoxFrame::Events { events }] = frames.as_slice() else {
+        panic!("one events frame");
+    };
+    assert_eq!(events.len(), 2);
+    assert_ne!(events[0].meta.id, events[1].meta.id);
+    assert_eq!(events[0].validate(), Ok(()));
+    let wire = serde_json::to_value(&events[0]).unwrap();
+    assert_eq!(wire["kind"], "risk.autoStop.failed");
+    assert_eq!(wire["class"], "transition");
+    assert_eq!(wire["source"], "autoStop");
+    assert_eq!(wire["owner"], "auth0|u1");
+    assert_eq!(
+        wire["account"]["digest"],
+        json!(tap.notify.scope.account_digest)
+    );
+    assert_eq!(wire["account"]["venue"], "bybit");
+    assert_eq!(
+        wire["t0"],
+        json!({"symbol": "BTCUSDT", "side": "long", "reason": "venueRejected"})
+    );
+    assert!(wire.get("clientPresent").is_none());
+    assert!(wire.get("collapseKey").is_none());
+    assert!(outbox.unsent().is_empty(), "sent once per link");
+    assert!(
+        !outbox.flush(Duration::from_millis(1)).await,
+        "still owed until acked"
+    );
+    let ids: Vec<String> = events.iter().map(|event| event.meta.id.clone()).collect();
+    outbox.ack(&ids, &[]);
+    assert!(outbox.flush(Duration::from_millis(1)).await);
+}
+
+#[test]
+fn a_risk_event_of_an_account_no_longer_delegated_is_not_queued() {
+    let (tap, outbox) = tap(false, false);
+    tap.notify.push_risk(Source::AutoStop, auto_stop_failed());
+    assert!(outbox.queued().is_empty());
+}
+
+// §7 outbox: `risk.autoStop.failed` ranks with the priority kinds when the user's queue is full.
+#[test]
+fn a_risk_event_outlives_a_full_queue_of_fills() {
+    /// `event_link::outbox::MAX_USER_OUTBOX`.
+    const MAX_USER_OUTBOX: usize = 200;
+    let (tap, outbox) = tap(true, false);
+    tap.notify.push_risk(Source::AutoStop, auto_stop_failed());
+    let fill = |key: usize| {
+        Draft::new(
+            AccountBody::Fill {
+                t0: FillT0 {
+                    symbol: "BTCUSDT".into(),
+                    side: Side::Buy,
+                    verb: FillVerb::Filled,
+                    algo: None,
+                    fill_key: "f".repeat(64),
+                    placed_here: true,
+                },
+                t1: T1::Absent,
+            },
+            key.to_string(),
+            Source::Venue,
+        )
+    };
+    for key in 0..=MAX_USER_OUTBOX {
+        tap.notify.emit(fill(key));
+    }
+    let queued = outbox.queued();
+    assert_eq!(queued.len(), MAX_USER_OUTBOX);
+    assert!(matches!(
+        queued[0].body,
+        AccountBody::RiskAutoStopFailed { .. }
+    ));
 }

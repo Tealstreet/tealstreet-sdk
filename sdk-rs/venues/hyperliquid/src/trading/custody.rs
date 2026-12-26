@@ -21,6 +21,17 @@ pub(crate) const PACING: safe_cex_engine::request_context::Pacing =
         group: 1,
         minimum_gap_ms: 334.0,
     };
+/// A referral write gets its own short bound (`referrer::TIMEOUT_MS`), so a user write
+/// that arrives while it is out waits one short round trip at most.
+fn call_for(effect: &Effect) -> SerialCall {
+    match effect {
+        Effect::SetReferrer => SerialCall {
+            timeout_ms: super::referrer::TIMEOUT_MS,
+            ..call()
+        },
+        _ => call(),
+    }
+}
 fn call() -> SerialCall {
     SerialCall {
         auth: CallAuth::Preflight,
@@ -72,6 +83,7 @@ impl Hyperliquid {
         Some(format!("0x{}", safe_cex_crypto::hex(&address)))
     }
     pub(super) fn enqueue_trade(&mut self, cx: &mut Cx<'_, Pending>, mut job: Job) {
+        self.trading.last_write = cx.now;
         if self.trading.queue.len() >= 256 {
             cx.refuse_command(
                 Operation::Mutation,
@@ -487,7 +499,7 @@ impl Hyperliquid {
                 let (plan, slot) = cx
                     .admit_serial_plan(
                         &custody.preflight,
-                        call(),
+                        call_for(&effect),
                         SerialPolicy {
                             credential: Some(authority),
                             pacing: None,
@@ -517,7 +529,7 @@ impl Hyperliquid {
                             plan,
                             custody.slot.as_ref().unwrap(),
                             &context,
-                            call(),
+                            call_for(&effect),
                         )
                         .map_err(|e| e.venue_error())?,
                     );
@@ -536,7 +548,7 @@ impl Hyperliquid {
                     Effect::Place(_) if order_reply == OrderReply::FullPosition => {
                         safe_cex_engine::classify::Intent::Setting
                     }
-                    Effect::ScheduleCancel | Effect::Leverage { .. } => {
+                    Effect::ScheduleCancel | Effect::SetReferrer | Effect::Leverage { .. } => {
                         safe_cex_engine::classify::Intent::Setting
                     }
                     Effect::Cancel(_) if job.amend_source.is_none() => {
@@ -633,7 +645,8 @@ impl Hyperliquid {
     ) {
         let result = result.map_err(|error| {
             let error = job.journal.failure(job.amend_error(error));
-            if matches!(reporter, UnknownReporter::Venue) {
+            // The background referral write (`result`) reports no Unknown outcome.
+            if matches!(reporter, UnknownReporter::Venue) && job.result.is_none() {
                 match &job.batch {
                     Some(batch) => {
                         for (member, rows) in &batch.members {
@@ -773,7 +786,18 @@ impl Hyperliquid {
             {
                 self.trading.retired_intent_timers.push(timer);
             }
+            // A 5xx or 429 the engine sealed itself: the venue never saw the answer.
+            if self
+                .trading
+                .active
+                .as_ref()
+                .is_some_and(|job| job.result.is_some())
+                && !self.account.referrer_logged
+            {
+                self.account.referrer_sealed = true;
+            }
             self.trading.active = None;
+            self.trading.retired_unstamped = true;
             self.trading.inflight = false;
             self.trading.builder_wait = None;
             self.trading.amend_wait = None;
@@ -809,11 +833,14 @@ const NATIVE_ERROR: safe_cex_engine::classify::CodeTable = safe_cex_engine::clas
     unlisted: safe_cex_engine::classify::Verdict::Unknown(None),
     status: &[],
 };
-const WALLET_MISSING: &str = "User or API Wallet does not exist.";
+pub(super) const WALLET_MISSING: &str = "User or API Wallet does not exist.";
 const SCHEDULE_VOLUME: &str = "Cannot set scheduled cancel time until enough volume traded";
 pub(super) const POST_ONLY: &str = "Post only order would have immediately matched";
 const REDUCE_ONLY: &str = "Reduce only order would increase position.";
-const fn refusal(message: &'static str, kind: ErrorKind) -> safe_cex_engine::classify::Row {
+pub(super) const fn refusal(
+    message: &'static str,
+    kind: ErrorKind,
+) -> safe_cex_engine::classify::Row {
     safe_cex_engine::classify::Row {
         key: safe_cex_engine::classify::Key::Message(message),
         verdict: safe_cex_engine::classify::Verdict::Refused(kind),
@@ -940,7 +967,7 @@ impl Request {
                 (source.symbol.clone(), record.order.client_order_id.clone()),
             ],
             Effect::Leverage { symbol, .. } => vec![(symbol.clone(), None)],
-            Effect::ScheduleCancel => vec![],
+            Effect::ScheduleCancel | Effect::SetReferrer => vec![],
         };
         safe_cex_engine::request_context::ReconciliationData::new(
             serde_json::to_string(&entries)
@@ -974,7 +1001,10 @@ impl Hyperliquid {
         if matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected)) {
             self.release_client_ids(&request.effect, |_| true);
         }
-        if error.outcome == Some(Outcome::Unknown) {
+        if request.effect.is_referral() {
+            // An account control with no order rows: nothing to reconcile.
+            self.referrer_answered(cx, &Err(error.clone()));
+        } else if error.outcome == Some(Outcome::Unknown) {
             self.mark_settings_uncertain(cx, &request.effect);
             self.schedule_orders(cx);
         } else if let Effect::Leverage { symbol, .. } = &request.effect {
@@ -1018,6 +1048,8 @@ impl Hyperliquid {
             && (self.protective_replacement_active() && known_protective_refusal(&error.message))
         {
             &PROTECTIVE_REFUSAL
+        } else if request.effect.is_referral() {
+            &super::referrer::REFUSALS
         } else {
             &NATIVE_ERROR
         };
@@ -1037,13 +1069,18 @@ impl Hyperliquid {
             let told = super::modify::unchanged(&source.symbol, &error.message);
             fact = cx.classify_write(&request.context, table, Some(&native), told)?;
         }
+        // A refused referral code is no failure the user caused or can act on.
+        let reports = request
+            .effect
+            .is_referral()
+            .then(safe_cex_engine::request_context::RejectionReports::default);
         cx.http_write_fact(
             &request.context,
             safe_cex_engine::classify::WriteFact::Failed {
                 fact: fact.clone(),
                 known_effects: false,
             },
-            None,
+            reports,
         )?;
         if let Some(job) = self.trading.active.as_mut() {
             job.journal.record_failure(fact.error().clone());
@@ -1070,12 +1107,17 @@ impl Hyperliquid {
             Effect::Place(_) => Intent::Place,
             Effect::Cancel(_) if idempotent_cancel || job.protection.is_some() => Intent::Cancel,
             Effect::Cancel(_) | Effect::Modify { .. } => Intent::Amend,
-            Effect::ScheduleCancel | Effect::Leverage { .. } => Intent::Setting,
+            Effect::ScheduleCancel | Effect::SetReferrer | Effect::Leverage { .. } => {
+                Intent::Setting
+            }
         };
         let count = match &request.effect {
             Effect::Place(records) => records.len(),
             Effect::Cancel(orders) => orders.len(),
-            Effect::ScheduleCancel | Effect::Leverage { .. } | Effect::Modify { .. } => 1,
+            Effect::ScheduleCancel
+            | Effect::SetReferrer
+            | Effect::Leverage { .. }
+            | Effect::Modify { .. } => 1,
         };
         let Some(status) = status else {
             if let Some(job) = self.trading.active.as_mut() {
@@ -1108,7 +1150,9 @@ impl Hyperliquid {
                 statuses.get(row)
             };
             let result = match (&request.effect, status) {
-                (Effect::ScheduleCancel, _) => applied(AppliedEffect::Settings, None, None),
+                (Effect::ScheduleCancel | Effect::SetReferrer, _) => {
+                    applied(AppliedEffect::Settings, None, None)
+                }
                 (Effect::Leverage { symbol, .. }, _) => {
                     applied(AppliedEffect::Settings, None, Some(symbol.clone()))
                 }
@@ -1214,7 +1258,9 @@ impl Hyperliquid {
         idempotent_cancel: bool,
     ) -> Result<(), safe_cex_engine::request_context::Error> {
         use safe_cex_engine::classify::{BatchItem, Native, NativeCode, WriteFact};
-        if let Effect::Leverage { .. } | Effect::ScheduleCancel = &request.effect {
+        if let Effect::Leverage { .. } | Effect::ScheduleCancel | Effect::SetReferrer =
+            &request.effect
+        {
             return cx
                 .http_write_fact(
                     &request.context,

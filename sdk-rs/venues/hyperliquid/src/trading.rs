@@ -3,6 +3,7 @@ mod custody;
 mod modify;
 mod partial_fill;
 mod protective;
+mod referrer;
 mod schedule;
 mod stop_move;
 mod unknown_telemetry;
@@ -44,6 +45,7 @@ pub(crate) fn engine_unknown_telemetry(
 }
 
 pub(crate) use custody::PACING;
+pub(crate) use referrer::Referral;
 use safe_cex_engine::setting_holds::SettingKey;
 use safe_cex_engine::text::JoinWith;
 
@@ -113,6 +115,10 @@ pub struct Trading {
     /// The caller's time in force for orders a modify moved: HL rests them as ALO,
     /// which must not make a later amend through the mid post-only.
     intended_tif: std::collections::HashMap<String, Option<TimeInForce>>,
+    /// When a trade job last entered or left the queue: the referral write waits for quiet.
+    last_write: f64,
+    /// The engine retired the active job (no Cx there): `last_write` is stamped next turn.
+    retired_unstamped: bool,
 }
 /// A read continuation is bound to one genuine preflight and its original bound.
 #[derive(Clone, Copy, PartialEq)]
@@ -177,6 +183,9 @@ struct Job {
     fills: Option<Box<partial_fill::Fills>>,
     /// Queued plain placements sharing this job's one order action.
     batch: Option<custody::Batch>,
+    /// The command's success answer when it is not the placed order IDs. Only the
+    /// background referral write sets it, and its failure reports no Unknown outcome.
+    result: Option<&'static str>,
 }
 #[derive(Clone, Copy, Default, PartialEq)]
 enum ApprovalRead {
@@ -191,6 +200,7 @@ enum Step {
     ScheduleCancel {
         time_ms: Option<u64>,
     },
+    SetReferrer,
     Place(PlaceOrderOpts),
     /// Plain orders sharing one `na` order action; each keeps its own status row.
     Places(Vec<PlaceOrderOpts>),
@@ -273,6 +283,7 @@ impl Job {
     fn touches(&self, symbol: &str) -> bool {
         self.steps.iter().any(|step| match step {
             Step::ScheduleCancel { .. } | Step::Restore => true,
+            Step::SetReferrer => false,
             Step::Place(order) => order.symbol == symbol,
             Step::Places(orders) => orders.iter().any(|order| order.symbol == symbol),
             Step::Cancel(orders) => orders.iter().any(|order| order.symbol == symbol),
@@ -316,7 +327,10 @@ impl Job {
                     .is_none_or(|id| !older.references(id))
         };
         self.steps.iter().all(|step| match step {
-            Step::ScheduleCancel { .. } | Step::Restore | Step::Modify { .. } => false,
+            Step::ScheduleCancel { .. }
+            | Step::SetReferrer
+            | Step::Restore
+            | Step::Modify { .. } => false,
             Step::Place(order) => place(order),
             Step::Places(orders) => orders.iter().all(place),
             Step::Cancel(orders) => orders.iter().all(|order| {
@@ -400,6 +414,7 @@ impl OrderReply {
 #[derive(Clone)]
 enum Effect {
     ScheduleCancel,
+    SetReferrer,
     Place(Vec<Placement>),
     Cancel(Vec<Order>),
     /// `record` is the order the modify asks for, under the client ID it carries.
@@ -416,11 +431,22 @@ enum Effect {
     },
 }
 impl Effect {
+    fn control_name(&self) -> &'static str {
+        match self {
+            Self::SetReferrer => "setReferrer",
+            _ => "scheduleCancel",
+        }
+    }
     fn is_cancel(&self) -> bool {
         matches!(self, Self::Cancel(_))
     }
-    fn is_schedule_control(&self) -> bool {
-        matches!(self, Self::ScheduleCancel)
+    /// The background referral write: silent, and nothing to reconcile.
+    fn is_referral(&self) -> bool {
+        matches!(self, Self::SetReferrer)
+    }
+    /// An account control with an empty `default` reply and no order rows.
+    fn is_account_control(&self) -> bool {
+        matches!(self, Self::ScheduleCancel | Self::SetReferrer)
     }
 }
 #[derive(Clone, Serialize)]
@@ -482,6 +508,8 @@ enum Action {
     /// refuses an action hashed with `a: false`.
     #[serde(rename = "batchModify")]
     BatchModify { modifies: Vec<ModifyWire> },
+    #[serde(rename = "setReferrer")]
+    SetReferrer { code: &'static str },
     #[serde(rename = "updateLeverage")]
     Leverage {
         asset: u32,
@@ -887,6 +915,7 @@ impl Hyperliquid {
                 stop_move: None,
                 fills,
                 batch: None,
+                result: None,
             },
         );
     }
@@ -1486,6 +1515,12 @@ impl Hyperliquid {
                 let time = schedule::deadline(time_ms.map(|time| time as f64), cx.protocol_now())?;
                 Ok((Action::ScheduleCancel { time }, Effect::ScheduleCancel))
             }
+            Step::SetReferrer => Ok((
+                Action::SetReferrer {
+                    code: referrer::CODE,
+                },
+                Effect::SetReferrer,
+            )),
 
             Step::Place(opts) => {
                 // An order sent or seen while this one waited may hold its cloid by now.
@@ -1759,9 +1794,12 @@ impl Hyperliquid {
             return;
         }
         self.trading.inflight = false;
-        if request.effect.is_schedule_control() {
+        if request.effect.is_account_control() {
             let status = result.as_ref().ok().map(|response| response.status);
-            let outcome = schedule::reply(result);
+            let outcome = schedule::reply(result, request.effect.control_name());
+            if request.effect.is_referral() {
+                self.referrer_answered(cx, &outcome);
+            }
             let reported = match &outcome {
                 Ok(()) => self.report_trade_batch(cx, &request, &[], "", false),
                 Err(error) => self.report_trade_failure(
@@ -1848,7 +1886,7 @@ impl Hyperliquid {
             }
         };
         let valid_shape = match &request.effect {
-            Effect::ScheduleCancel => unreachable!(),
+            Effect::ScheduleCancel | Effect::SetReferrer => unreachable!(),
             Effect::Cancel(orders) => {
                 kind == "cancel"
                     && statuses.len() == orders.len()
@@ -1942,7 +1980,7 @@ impl Hyperliquid {
         let independent = request.order_reply == OrderReply::Independent;
         let cancelled = request.effect.is_cancel();
         match request.effect {
-            Effect::ScheduleCancel | Effect::Modify { .. } => unreachable!(),
+            Effect::ScheduleCancel | Effect::SetReferrer | Effect::Modify { .. } => unreachable!(),
             Effect::Place(records) => {
                 if statuses.is_empty() {
                     self.schedule_orders(cx);
@@ -2260,6 +2298,7 @@ impl Hyperliquid {
             cx.clear_timer(timer);
         }
         self.trading.inflight = false;
+        self.trading.last_write = cx.now;
         if let Err(error) = &result
             && let Some(job) = self.trading.active.as_mut()
         {
@@ -2382,7 +2421,9 @@ impl Hyperliquid {
                 self.pump_trades(cx);
                 return;
             }
-            let data = if let Some(client_order_id) = job.replacement.as_ref() {
+            let data = if let Some(result) = job.result {
+                serde_json::to_string(result).unwrap()
+            } else if let Some(client_order_id) = job.replacement.as_ref() {
                 #[derive(Serialize)]
                 #[serde(rename_all = "camelCase")]
                 struct Replacement {
@@ -3223,7 +3264,40 @@ mod signing_tests {
                 time: Some(1_700_000_000_000),
             },
             Action::ScheduleCancel { time: None },
+            Action::SetReferrer {
+                code: referrer::CODE,
+            },
         ]
+    }
+
+    /// A referrer is set once and never changes: a device signs only Tealstreet's own
+    /// code, for the account itself, whatever a compromised server asks.
+    #[test]
+    fn a_device_signs_only_the_tealstreet_referral_code_for_its_own_account() {
+        let vault = "0x1719884eb866cb12b2287399b15f7db5e7d775ea";
+        let derive = |action: &str, vault: Option<&str>| {
+            let json = serde_json::value::RawValue::from_string(action.into()).unwrap();
+            let statement = sign::statement::encode(&json, 7, vault, true).unwrap();
+            sign::statement::derive(
+                &statement,
+                &sign::statement::Account {
+                    mainnet: true,
+                    vault,
+                },
+            )
+        };
+        assert!(derive(r#"{"type":"setReferrer","code":"TEALSTREET"}"#, None).is_ok());
+        for action in [
+            r#"{"type":"setReferrer","code":"MMCSI"}"#,
+            r#"{"type":"setReferrer","code":"tealstreet"}"#,
+            r#"{"type":"setReferrer"}"#,
+            r#"{"type":"setReferrer","code":7}"#,
+            r#"{"type":"setReferrer","code":"TEALSTREET","extra":1}"#,
+            r#"{"type":"setReferrer","code":"TEALSTREET","code":"MMCSI"}"#,
+        ] {
+            assert!(derive(action, None).is_err(), "{action}");
+        }
+        assert!(derive(r#"{"type":"setReferrer","code":"TEALSTREET"}"#, Some(vault)).is_err());
     }
 
     /// A remote device re-derives exactly the digest local signing signs, so a
@@ -3239,6 +3313,10 @@ mod signing_tests {
                 (Some(vault), true),
                 (Some(vault), false),
             ] {
+                // The engine never sets a vault's referrer, and a device refuses one.
+                if vault.is_some() && matches!(action, Action::SetReferrer { .. }) {
+                    continue;
+                }
                 for nonce in [0, 1_700_000_000_123, u64::MAX] {
                     let statement = sign::statement::encode(&json, nonce, vault, mainnet).unwrap();
                     let local = sign::agent_digest(

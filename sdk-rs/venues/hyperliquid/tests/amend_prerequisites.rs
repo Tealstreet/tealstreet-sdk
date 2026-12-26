@@ -45,6 +45,7 @@ fn boot(approved: bool) -> (Engine<Hyperliquid>, SocketId, Vec<HttpRequest>) {
                         "frontendOpenOrders" => "[]",
                         "userFees" => r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#,
                         "maxBuilderFee" => "30",
+                        "referral" => r#"{"referredBy":null}"#,
                         other => panic!("unexpected startup read {other}"),
                     };
                     reply(&mut e, &r, 200, response);

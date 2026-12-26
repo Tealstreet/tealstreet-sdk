@@ -1,6 +1,6 @@
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
-import { prepareCliOrder } from '../../order/prepareCliOrder';
+import { prepareCliAmendPrice, prepareCliOrder } from '../../order/prepareCliOrder';
 import { hasOnlySizedMarketStops, sizedStopNote, wholeStopAmount } from '../../order/wholeStop';
 import { OrderSide, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 
@@ -134,6 +134,8 @@ export class StopCommand extends TradingBaseCommand {
           );
         }
       }
+      // The price the exchange gets decides between a stop and a take profit, not the typed one.
+      triggerPrice = prepareCliAmendPrice(exchange, targetSymbol, triggerPrice);
 
       // Use mark price if available, otherwise use last price
       const mark = ticker?.mark ?? currentPrice;
@@ -175,7 +177,7 @@ export class StopCommand extends TradingBaseCommand {
         );
       }
 
-      let note = '';
+      const placed: string[] = [];
       for (const { side, contracts = 0 } of positionSides) {
         const isLong = side === PositionSide.Long;
         const amount = hasExplicitSize ? explicitAmount : wholeStopAmount(exchange, { contracts });
@@ -197,15 +199,18 @@ export class StopCommand extends TradingBaseCommand {
           triggerPrice,
           amount,
         };
-        const prepared = prepareCliOrder(exchange, stopOrder);
+        const prepared = prepareCliOrder(exchange, stopOrder, this.cutNotice(ctx));
         await exchange.placeOrder(prepared);
-        if (!hasExplicitSize) note = sizedStopNote(prepared.amount);
+        const kind = triggerIdx !== -1 ? 'limit ' : '';
+        const note = hasExplicitSize ? '' : sizedStopNote(prepared.amount);
+        const message =
+          stopOrder.type === OrderType.TakeProfit
+            ? `Placing a ${kind}take profit order, not a stop: ${triggerPrice} is ${isLong ? 'above' : 'at or below'} the market`
+            : `Placing a ${kind}stop order`;
+        placed.push(`${message}${note && `.${note}`}`);
       }
 
-      this.printSuccess(
-        ctx,
-        `${triggerIdx !== -1 ? 'Placing a limit stop order' : 'Placing a stop order'}${note && `.${note}`}`,
-      );
+      for (const message of placed) this.printSuccess(ctx, message);
       return this.success();
     }
 

@@ -281,6 +281,7 @@ pub struct World {
     pub positions: Vec<HostPosition>,
     pub positions_complete: bool,
     pub balance_loaded: bool,
+    pub adjusted_balance: f64,
     pub market: Market,
     pub amount_limits: AmountLimits,
     pub pricing: FixedPrice,
@@ -316,6 +317,7 @@ impl World {
             positions: vec![long(1.0)],
             positions_complete: true,
             balance_loaded: true,
+            adjusted_balance: 10_000.0,
             market: market(),
             amount_limits: AmountLimits::default(),
             pricing: FixedPrice {
@@ -361,6 +363,7 @@ impl World {
     ) -> PassStep {
         let mut book = book(&self.orders, MaxLoss::Amount { value: 100.0 });
         book.extra_entries = (!self.sending.is_empty()).then(|| self.sending.clone());
+        book.adjusted_balance = self.adjusted_balance;
         let remaining_native = |_: &Order| None;
         let view = StoreView {
             exchange_name: &self.exchange,

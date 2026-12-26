@@ -1,6 +1,8 @@
 //! TEAL-919: Bitunix answers a TP/SL cancel with a typed receipt that only acknowledges the
-//! request. The cancel is Applied only when TP/SL history shows that exact order CANCELED;
-//! anything else stays Unknown, as #11959's positive-only rule requires.
+//! request. The cancel is Applied only when TP/SL history shows that exact order CANCELED, or,
+//! for a command that places nothing afterwards, SYSTEM_CANCELED or a clean `20007` answer.
+//! Anything else stays Unknown, as #11959's positive-only rule requires. History can list the
+//! cancelled order late (live, TEAL-1104), so an unproven answer is read again, a few times.
 mod support;
 use safe_cex_engine::model::*;
 use safe_cex_engine::test_support::prepared_now;
@@ -57,6 +59,37 @@ fn history_read(e: &mut TestEngine) -> Option<HttpRequest> {
     requests(e)
         .into_iter()
         .find(|r| r.method == Method::Get && r.url.contains("/tpsl/get_history_orders?"))
+}
+
+/// Fires the wait before the next history read, and returns that read.
+fn read_again(e: &mut TestEngine, now: &mut f64) -> Option<HttpRequest> {
+    let actions = prepared_now(e);
+    let timer = actions.iter().find_map(|a| match a {
+        Action::SetTimer { timer, at_ms } if *at_ms == *now + 500.0 => Some(*timer),
+        _ => None,
+    })?;
+    *now += 500.0;
+    e.handle(*now, Event::TimerFired { timer });
+    safe_cex_engine::test_support::prepared_actions(e, *now)
+        .into_iter()
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.contains("/tpsl/get_history_orders?") => Some(r),
+            _ => None,
+        })
+}
+
+fn reply_at(e: &mut TestEngine, now: f64, id: safe_cex_engine::RequestId, body: &str) {
+    e.handle(
+        now,
+        Event::HttpResponse {
+            request: id,
+            response: safe_cex_engine::Response {
+                status: 200,
+                headers: "",
+                body,
+            },
+        },
+    );
 }
 
 fn outcome(e: &mut TestEngine, command: u32) -> (Result<String, VenueError>, Vec<Action>) {
@@ -140,9 +173,31 @@ fn history_without_a_canceled_exact_row_stays_unknown() {
     ] {
         let (mut e, ids, cancel) = cancel_stop(2);
         reply(&mut e, cancel.id, RAW_RECEIPT);
-        let read = history_read(&mut e).expect("one TP/SL history read");
-        reply(&mut e, read.id, &body);
+        let mut now = 100.0;
+        let mut read = history_read(&mut e).expect("a TP/SL history read");
+        for _ in 0..3 {
+            reply_at(&mut e, now, read.id, &body);
+            read = read_again(&mut e, &mut now).expect("another history read");
+        }
+        reply_at(&mut e, now, read.id, &body);
         assert_unknown(&mut e, 2, &ids);
+    }
+}
+
+/// Live 2026-12-23: the first history read after a cancel did not list the order yet.
+#[test]
+fn a_late_history_row_still_proves_the_cancel() {
+    let (mut e, ids, cancel) = cancel_stop(5);
+    reply(&mut e, cancel.id, RAW_RECEIPT);
+    let mut now = 100.0;
+    let read = history_read(&mut e).expect("a TP/SL history read");
+    let older = history("4810970689340136299", "BTCUSDT", "CANCELED");
+    reply_at(&mut e, now, read.id, &older);
+    let read = read_again(&mut e, &mut now).expect("another history read");
+    reply_at(&mut e, now, read.id, &history(STOP, "BTCUSDT", "CANCELED"));
+    assert!(outcome(&mut e, 5).0.is_ok());
+    for id in &ids {
+        assert_eq!(e.store().order(id).unwrap().status, OrderStatus::Canceled);
     }
 }
 
@@ -195,4 +250,104 @@ fn a_lost_history_read_stays_unknown() {
         },
     );
     assert_unknown(&mut e, 4, &ids);
+}
+
+/// Live: closing a position ends its TP/SL itself, so cancelling one right after answers `20007`.
+#[test]
+fn a_stop_already_gone_at_bitunix_counts_as_cancelled() {
+    for body in [
+        r#"{"code":20007,"msg":"Order not found. It may have been filled or canceled"}"#.to_owned(),
+        format!(
+            r#"{{"code":0,"data":{{"successList":[],"failureList":[{{"orderId":"{STOP}","errorCode":20007,"errorMsg":"Order not found"}}]}}}}"#
+        ),
+    ] {
+        let (mut e, ids, cancel) = cancel_stop(5);
+        reply(&mut e, cancel.id, &body);
+        let (result, actions) = outcome(&mut e, 5);
+        assert!(result.is_ok(), "{body}: {result:?}");
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(r) if r.method != Method::Get)),
+            "nothing is sent again"
+        );
+        // 20007 does not say how the order ended, so an order read settles the rows.
+        for id in &ids {
+            assert_ne!(e.store().order(id).unwrap().status, OrderStatus::Canceled);
+        }
+        let timers: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+                _ => None,
+            })
+            .collect();
+        for (timer, at_ms) in timers {
+            e.handle(at_ms, Event::TimerFired { timer });
+        }
+        assert!(
+            requests(&mut e)
+                .iter()
+                .any(|r| r.url.contains("get_pending_orders")),
+            "an order read is queued"
+        );
+    }
+}
+
+/// A receipt whose stop then ended with its position.
+#[test]
+fn a_stop_its_position_close_ended_proves_the_cancel() {
+    let (mut e, ids, cancel) = cancel_stop(6);
+    reply(&mut e, cancel.id, RAW_RECEIPT);
+    let read = history_read(&mut e).expect("one TP/SL history read");
+    reply(
+        &mut e,
+        read.id,
+        &history(STOP, "BTCUSDT", "SYSTEM_CANCELED"),
+    );
+    let (result, _) = outcome(&mut e, 6);
+    assert!(result.is_ok(), "{result:?}");
+    for id in &ids {
+        assert_eq!(e.store().order(id).unwrap().status, OrderStatus::Canceled);
+    }
+}
+
+/// Any other refusal, and the same code under a failed HTTP status, still fails.
+#[test]
+fn only_a_clean_not_found_counts_as_cancelled() {
+    for (status, body, expected) in [
+        (200, r#"{"code":20003,"msg":"refused"}"#, Outcome::Rejected),
+        (
+            503,
+            r#"{"code":20007,"msg":"Order not found"}"#,
+            Outcome::Unknown,
+        ),
+        (
+            429,
+            r#"{"code":20007,"msg":"Order not found"}"#,
+            Outcome::Unknown,
+        ),
+    ] {
+        let (mut e, ids, cancel) = cancel_stop(7);
+        e.handle(
+            5.0,
+            Event::HttpResponse {
+                request: cancel.id,
+                response: safe_cex_engine::Response {
+                    status,
+                    headers: "",
+                    body,
+                },
+            },
+        );
+        let (result, _) = outcome(&mut e, 7);
+        assert_eq!(
+            result.unwrap_err().outcome,
+            Some(expected),
+            "{status} {body}"
+        );
+        for id in &ids {
+            assert_ne!(e.store().order(id).unwrap().status, OrderStatus::Canceled);
+        }
+    }
 }

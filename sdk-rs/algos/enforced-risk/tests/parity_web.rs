@@ -66,7 +66,6 @@ const FAMILIES: [&str; 19] = [
     "web.gatheredStops",
     "web.repeatedAdds",
 ];
-const MAX_REPORTED_PER_FAMILY: usize = 5;
 
 fn side_of(wire: &Wire) -> PositionSide {
     wire.read()
@@ -1233,7 +1232,55 @@ fn report_path(label: &str, kind: &str) -> PathBuf {
     dir.join(format!("{label}.{kind}.txt"))
 }
 
-/// Fails on any divergence. The full cases go to a report file; the panic names only ids and the first diff.
+/// Where a case first differs and how, without the values: CI's log is public, and a value can be an order's
+/// size or an error the private web modules threw.
+fn first_difference(found: &str) -> String {
+    let (place, detail) = found.split_once(": ").unwrap_or((found, ""));
+    if place == "the web oracle threw" || place == "panicked" {
+        let side = if place == "panicked" { "Rust" } else { "web" };
+        return format!("{side} threw");
+    }
+    let kind = if let Some(lengths) = detail.strip_prefix("length ") {
+        let longer = lengths
+            .split_once(" != ")
+            .and_then(|(web, rust)| Some(rust.parse::<usize>().ok()? > web.parse::<usize>().ok()?));
+        match longer {
+            Some(true) => "Rust has more",
+            Some(false) => "Rust has fewer",
+            None => "different length",
+        }
+    } else if detail.starts_with("unexpected in Rust") {
+        "only in Rust"
+    } else if detail.ends_with(", missing in Rust") {
+        "missing in Rust"
+    } else {
+        "different value"
+    };
+    format!("{place}: {kind}")
+}
+
+/// One count line per family, then one line per divergent case.
+fn summary_of(checked: &Checked) -> String {
+    let mut lines = Vec::new();
+    for (family, list) in &checked.failures {
+        lines.push(format!(
+            "{family}: {} of {} cases differ",
+            list.len(),
+            checked.cases[family]
+        ));
+        for (id, detail) in list {
+            let first = detail.lines().next().unwrap_or_default();
+            let found = first
+                .strip_prefix(&format!("{family}#{id}: "))
+                .unwrap_or(first);
+            lines.push(format!("  {family}#{id} {}", first_difference(found)));
+        }
+    }
+    lines.join("\n")
+}
+
+/// Fails on any divergence. The full cases go to a report file; the panic lists each
+/// one's first difference, never its values.
 fn assert_agrees(label: &str, checked: &Checked) {
     assert!(
         checked.unknown.is_empty(),
@@ -1252,28 +1299,9 @@ fn assert_agrees(label: &str, checked: &Checked) {
         .map(|(_, detail)| detail.as_str())
         .collect();
     std::fs::write(&path, report.join("\n")).expect("divergence report");
-    let summary: Vec<String> = checked
-        .failures
-        .iter()
-        .map(|(family, list)| {
-            let ids: Vec<String> = list
-                .iter()
-                .take(MAX_REPORTED_PER_FAMILY)
-                .map(|(id, _)| format!("#{id}"))
-                .collect();
-            let first = list[0].1.lines().next().unwrap_or_default();
-            let first: String = first.chars().take(300).collect();
-            format!(
-                "{family}: {} of {} divergent ({}); first: {first}",
-                list.len(),
-                checked.cases[family],
-                ids.join(" ")
-            )
-        })
-        .collect();
     panic!(
         "{}\nevery divergent case is in {}",
-        summary.join("\n"),
+        summary_of(checked),
         path.display()
     );
 }
@@ -1351,7 +1379,7 @@ fn check_family(family: &str, shard: Option<(usize, usize)>) {
             "auto-part-uncovered",
             "auto-stop-too-large",
             "auto-leftover-stop",
-            "auto-leftover-stop-manual",
+            "auto-leftover-stops",
             "auto-cancel-failed",
         ] {
             assert!(
@@ -1360,6 +1388,13 @@ fn check_family(family: &str, shard: Option<(usize, usize)>) {
                 checked.reached
             );
         }
+        // one stop or several: a shard may draw only one of the two
+        assert!(
+            checked.reached.contains("auto-leftover-stop-manual")
+                || checked.reached.contains("auto-leftover-stops-manual"),
+            "the draws no longer reach a leftover stop the trader must cancel: {:?}",
+            checked.reached
+        );
         assert!(!checked.reached.contains("amend"), "Coinbase takes none");
     }
     assert_agrees(&label, &checked);
@@ -1438,6 +1473,47 @@ fn web_families_match() {
         "the oracle's families differ from FAMILIES (and the web_family! tests)"
     );
     assert_agrees("families", &checked);
+}
+
+/// The public log lists every divergent case and never a value: no size, no price, no error text.
+#[test]
+fn the_summary_lists_every_case_without_its_values() {
+    let found = [
+        "output.sends[2].at: expected Num(10600.0), Rust Num(10950.0)",
+        "output.sends: length 13 != 8",
+        "output.warnings: length 3 != 4",
+        "output.held[5].currency: expected Str(\"SECRETUSD\"), missing in Rust",
+        "output.extra: unexpected in Rust: Num(0.777)",
+        "the web oracle threw: \"Error: at /private/web.ts: 0.777\"",
+        "panicked: price 0.777: SECRETUSD",
+    ];
+    let list = found
+        .iter()
+        .enumerate()
+        .map(|(id, found)| {
+            let detail = format!("web.maintainer#{id}: {found}\n  rust: 0.777\n  input: 0.777");
+            (id as f64, detail)
+        })
+        .collect();
+    let checked = Checked {
+        cases: BTreeMap::from([("web.maintainer".to_string(), 150)]),
+        failures: BTreeMap::from([("web.maintainer".to_string(), list)]),
+        unknown: Vec::new(),
+        reached: BTreeSet::new(),
+    };
+    assert_eq!(
+        summary_of(&checked).lines().collect::<Vec<_>>(),
+        [
+            "web.maintainer: 7 of 150 cases differ",
+            "  web.maintainer#0 output.sends[2].at: different value",
+            "  web.maintainer#1 output.sends: Rust has fewer",
+            "  web.maintainer#2 output.warnings: Rust has more",
+            "  web.maintainer#3 output.held[5].currency: missing in Rust",
+            "  web.maintainer#4 output.extra: only in Rust",
+            "  web.maintainer#5 web threw",
+            "  web.maintainer#6 Rust threw",
+        ]
+    );
 }
 
 fn panic_text(panic: &Box<dyn std::any::Any + Send>) -> String {

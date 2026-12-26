@@ -79,6 +79,8 @@ struct Port {
     capabilities: safe_cex_engine::Capabilities,
     store_inputs: Rc<RefCell<safe_cex_store_frames::Inputs>>,
     placed: RefCell<BTreeSet<String>>,
+    /// Orders the algos watch themselves; their exchange cancels are logged, never shown.
+    managed: RefCell<safe_cex_engine::exchange_cancel::ManagedOrders>,
 }
 
 impl AccountPort for Port {
@@ -99,6 +101,9 @@ impl AccountPort for Port {
             .max(FIRST_COMMAND_ID);
         self.next.set(id);
         id
+    }
+    fn manages(&self, command: &Command) {
+        self.managed.borrow_mut().manage(0, command);
     }
     fn command(&self, command: Command) -> CommandFuture {
         let id = command.completion_id();
@@ -191,7 +196,8 @@ impl Port {
 /// What the server's settle rebuilds from a done notice: the message (or the
 /// partial-batch JSON) and the outcome.
 /// The kind travels too: the chaser retries a cancel only on a transport kind. So do
-/// the per-element results, from which a TWAP names only the slices left uncancelled.
+/// the per-element results, from which a TWAP names only the slices left uncancelled,
+/// and whether a refused stop edit put the old stop back, which `be` tells.
 fn completion_error(error: &VenueError) -> VenueError {
     let mut settled = VenueError::new(error.legacy_text());
     settled.kind = error.kind;
@@ -199,6 +205,7 @@ fn completion_error(error: &VenueError) -> VenueError {
     settled.cause_code = error.cause_code;
     settled.partial = error.partial.clone();
     settled.elements = error.elements.clone();
+    settled.protection = error.protection;
     settled
 }
 
@@ -269,6 +276,7 @@ impl Algos {
             capabilities: engine.capabilities(),
             store_inputs,
             placed: RefCell::default(),
+            managed: RefCell::default(),
         });
         port.refresh(engine, now_ms, Vec::new());
         let scope = Scope::new();
@@ -407,6 +415,9 @@ impl Algos {
                     if is_algo_command(command) =>
                 {
                     if let Some(algos) = algos {
+                        algos.port.managed.borrow_mut().settled(0, command, || {
+                            safe_cex_engine::exchange_cancel::result_ids(&result)
+                        });
                         algos.port.settle(command, Ok(result));
                     }
                     None
@@ -415,13 +426,39 @@ impl Algos {
                     if is_algo_command(command) =>
                 {
                     if let Some(algos) = algos {
+                        algos.port.managed.borrow_mut().settled(0, command, || {
+                            let partial = error.partial.as_ref();
+                            partial
+                                .map(|partial| partial.order_ids.clone())
+                                .unwrap_or_default()
+                        });
                         algos.port.settle(command, Err(completion_error(&error)));
                     }
                     None
                 }
-                Action::Notice(
-                    Notice::CommandError { command, .. } | Notice::CommandProgress { command, .. },
-                ) if is_algo_command(command) => None,
+                Action::Notice(Notice::CommandProgress { command, receipts })
+                    if is_algo_command(command) =>
+                {
+                    if let Some(algos) = algos {
+                        algos
+                            .port
+                            .managed
+                            .borrow_mut()
+                            .progress(0, command, &receipts);
+                    }
+                    None
+                }
+                Action::Notice(Notice::CommandError { command, .. })
+                    if is_algo_command(command) =>
+                {
+                    None
+                }
+                Action::Notice(Notice::Event(mut event)) => {
+                    if let Some(algos) = algos {
+                        algos.port.managed.borrow().quiet(&mut event);
+                    }
+                    Some(Action::Notice(Notice::Event(event)))
+                }
                 other => Some(other),
             })
             .collect()
