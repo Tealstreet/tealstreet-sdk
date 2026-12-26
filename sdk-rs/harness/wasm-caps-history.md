@@ -5982,3 +5982,43 @@ unchanged. CI kept no combined module, so that row has no hash.
 | polymarket | [1930888](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859563) | 1926144 | 1941504 | 10616 | `3f068abb335a4a2bcc99000784961e6824af9cf488eb3f6d19dfad289c237478` |
 | txflow | [2450103](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859536) | 2447360 | 2460672 | 10569 | `c298d32316fcb5e661051b39cac67a710f2687ec522122247c8d57489d52f831` |
 | combined | [20090273](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859116) | 20078592 | 20101120 | 10847 | n/a |
+
+## 2026-12-26 — every family and the combined module for the hosted close (#4661)
+
+`close` in Rust now proves a position gone, asks for a fresh read and closes what only that read shows
+(TEAL-1180). Every family links it, so all 28 and the combined module are over their caps: about 27 KB more on the
+families last measured on 2026-12-24 above, less than 1.5%. Measured by CI at `83e19b609a` merged with master
+`ebec329525`, in the jobs linked below. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. CI kept no
+combined module, so that row has no hash.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| apexomni | [2452517](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730643) | 2436096 | 2463744 | 11227 | `10e790da3a752e2b43f9b14d5ad63e628bafcdb388ca4cd5186131cbfcbe8f57` |
+| asterdex | [2657657](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730640) | 2634752 | 2668544 | 10887 | `50e296c07fe970b4ea20d36e3928e6a41627fd7c78b163f86e06f509ea94010a` |
+| backpack | [2482282](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730621) | 2459648 | 2493440 | 11158 | `16a1aaaed3d072cfa42e350d31eed7447a0dba4137f1860f974004016203bc86` |
+| binance | [2800674](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730625) | 2778112 | 2811904 | 11230 | `f57cdacc5163df55088b55dfe2faa59d6895300843afed7f8922748fd4c36583` |
+| bingx | [2669173](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730771) | 2646016 | 2679808 | 10635 | `4503a7d722d0a848c38aeda0f10015fc6165f362a6848dfc6f3fbe8ae55a470a` |
+| bitget | [3249070](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730696) | 3225600 | 3259392 | 10322 | `7a15492c9faaa44dc64057af147b75aa064b4361b725bc1c86459ec9acbd281d` |
+| bitrue | [2253459](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730786) | 2237440 | 2264064 | 10605 | `3cd3bed92840093c6f29f1b41b2b2646c8108391bf2985ed488860a971669190` |
+| bitunix | [2396308](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730689) | 2372608 | 2407424 | 11116 | `f7ebbb580d88f600d9cf8cdbb3fe0f41e6bf8dff4babd5fc237cba41bd72ef9d` |
+| blofin | [2484740](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730773) | 2461696 | 2495488 | 10748 | `19182a3729931a2492aefc6aebb5c64fbc0c72f32ea26bd733006f5c36ef5ff9` |
+| bybit | [3075619](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730922) | 3059712 | 3086336 | 10717 | `f83c826c8a280ae1f3cc0061cfe8356e7103375faf939ff832b72c72f005dc33` |
+| coinbase | [2668821](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730877) | 2646016 | 2679808 | 10987 | `126c4a79b09db31f2cf7cb9885b9279237b5e22658bb0bf3b903559d149c5d0d` |
+| cryptocom | [2153914](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730820) | 2138112 | 2164736 | 10822 | `bb7b20cf5ec4ada5f6350c90fa7ff5c63af530cab8844a84220a8f2442966712` |
+| derive | [2292567](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730700) | 2276352 | 2302976 | 10409 | `5ce02bf0503fcc625715d0522967e6fd1588828c9e085fe4307edb0c20c1a3f9` |
+| grvt | [2455095](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730863) | 2433024 | 2465792 | 10697 | `4efe6a4f91a14805bf66722da4d76554b1e1e67864bfe50813a0e2df1f4860be` |
+| hyperliquid | [2742283](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730811) | 2718720 | 2753536 | 11253 | `301c253ffefe8c69fd5471d8d58a852550fb1064956c11b95caaf78d3fafb52a` |
+| kraken | [2610307](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730730) | 2587648 | 2621440 | 11133 | `ca922d82fbe691d77a352e657c2c8204afcf58f168335acd2e3bc5d13a888b5a` |
+| kucoin | [2210665](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730727) | 2188288 | 2221056 | 10391 | `715cdab862e7b6266ebd737cb828bad63a797af5a7da56ca1ed2b0d5266c0b65` |
+| kucoinspot | [2955971](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730851) | 2916352 | 2966528 | 10557 | `8a62569705b5ee456fe9864d9c95eb810c0ebae6e08af281d1688d61ff03c416` |
+| lighter | [2648431](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730821) | 2625536 | 2659328 | 10897 | `7be6c9c7d92948a0c7b8b79f13f87771d139471ec48e3bd2521fdfe7d511cf32` |
+| mexc | [2290722](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730865) | 2274304 | 2301952 | 11230 | `6503272480f7f8e5398386a48db2e7f7564627df3928b16e9d4fac79faa0402f` |
+| okx | [2464021](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730883) | 2441216 | 2475008 | 10987 | `a6038e13b0442477bc5e73a19b4f13d39b81823cb8fee0a9cbc480518b70f882` |
+| orderly | [2088100](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759731182) | 2071552 | 2099200 | 11100 | `77e6f692fede5caaf4e9fc8bf2122f20e782fc57ce2fee9c396279f0ffe279a9` |
+| paradex | [2684598](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759731004) | 2660352 | 2695168 | 10570 | `4cbcf962309c14cb7f0705b9df0153ae0bf32957926858e3a835ad647cd129f6` |
+| phemex | [2482401](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730907) | 2457600 | 2493440 | 11039 | `f201b859eb8124fdfa86eab22300e8c26fec281f5d3eb0e40bc4fe1dc05d3166` |
+| polymarket | [1957989](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730914) | 1941504 | 1969152 | 11163 | `f570835dc0187522374ff2f159abe1e1f3847079951a974f6fab6a364afffdaf` |
+| txflow | [2477317](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730888) | 2460672 | 2488320 | 11003 | `31d99def5afcb61d5c3a494b3d1bb46f073ac2045de029ca65bf188db963a793` |
+| weex | [2352901](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730948) | 2331648 | 2363392 | 10491 | `79906294449f95e19790f2c96b4556fb97be9cc561833a1785231f0962301c35` |
+| woo | [3225361](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730950) | 3185664 | 3235840 | 10479 | `379be967888badf79f9dcca25dbf116c7534ab2dfabdb51a8eac2df0cb033f01` |
+| combined | [20140547](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759729958) | 20101120 | 20151296 | 10749 | n/a |
