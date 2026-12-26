@@ -364,9 +364,12 @@ impl LandedFills {
         let before = self.proven();
         let loaded = store.loaded.unwrap_or_default();
         let complete = loaded.positions && loaded.positions_complete;
-        let asked = store
-            .positions_requested_at
-            .filter(|at| self.asked != Some(*at));
+        #[cfg(not(target_arch = "wasm32"))]
+        let requested_at = store.positions_requested_at;
+        // the wasm hosts' store carries no read time: a leg is proven there by its position alone
+        #[cfg(target_arch = "wasm32")]
+        let requested_at: Option<f64> = None;
+        let asked = requested_at.filter(|at| self.asked != Some(*at));
         let mut symbols: BTreeSet<&str> = store.positions.iter().map(|p| &*p.symbol).collect();
         symbols.extend(
             store
