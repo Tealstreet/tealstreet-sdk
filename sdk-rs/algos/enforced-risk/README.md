@@ -321,7 +321,8 @@ another balance. The rule is the web's (`host/closed_trade.rs`, NX `autoStopClos
 - The exchange answers that the side is flat (`take_side_asks`, `note_side_answer`). It counts for the record it was
   asked about, though a row shows by the time it arrives. `Open`, `Unlisted` and a failed read keep the record; the
   host asks again after 15 s, doubling to 5 min.
-- A complete list without the side, on a live connection. A record held before this engine read its first list ends with
+- A complete list without the side, on a live connection: the private one is up and neither `ordersStale` nor
+  `positionsStale` is set, since a list read across a gap can miss a trade (TEAL-1099). A record held before this engine read its first list ends with
   the first one asked for since, as after a restart. One that came later needs a list that lands 2 s or more after the
   side was first seen empty, since an exchange can lag a trade that just opened, and that was asked for after the record
   came or the row was last seen (`positions_requested_at`). A stream's list has no such date (`positions_undated`).

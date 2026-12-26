@@ -425,6 +425,7 @@ mod tests {
                 positions: true,
                 positions_complete: true,
                 orders_stale: false,
+                positions_stale: false,
             },
             coins: None,
             account_orders_read_at: None,

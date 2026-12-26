@@ -187,6 +187,7 @@ pub(crate) fn long_store() -> AlgoStore {
         positions: true,
         positions_complete: true,
         orders_stale: false,
+        positions_stale: false,
     });
     store
 }

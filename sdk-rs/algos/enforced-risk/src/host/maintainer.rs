@@ -109,6 +109,8 @@ pub struct StoreView<'a> {
     pub orders_loaded: bool,
     /// A retained order view cannot prove that a venue's stop slot cleared.
     pub orders_stale: bool,
+    /// The positions list may miss what the private connection hid while it was down.
+    pub positions_stale: bool,
     /// Earliest send in the current complete account order read, in wall-clock milliseconds.
     pub account_orders_read_at: Option<f64>,
     /// `store.marketsBySymbol[symbol]`.

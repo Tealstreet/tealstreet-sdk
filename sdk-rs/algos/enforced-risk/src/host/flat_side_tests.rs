@@ -37,6 +37,7 @@ pub(super) struct Scene {
     pub(super) private_live: bool,
     pub(super) orders_loaded: bool,
     pub(super) orders_stale: bool,
+    pub(super) positions_stale: bool,
     pub(super) balance: f64,
     /// The market's price.
     pub(super) last: f64,
@@ -72,6 +73,7 @@ impl Scene {
             private_live: true,
             orders_loaded: true,
             orders_stale: false,
+            positions_stale: false,
             balance: 10_000.0,
             last: 60_000.0,
             max_loss: percent(1.0),
@@ -147,6 +149,7 @@ impl Scene {
             private_live: self.private_live,
             orders_loaded: self.orders_loaded,
             orders_stale: self.orders_stale,
+            positions_stale: self.positions_stale,
             account_orders_read_at: None,
             market: Some(&market),
             amount_limits: AmountLimits::default(),
