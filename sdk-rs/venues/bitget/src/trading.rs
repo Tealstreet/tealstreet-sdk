@@ -3124,12 +3124,9 @@ impl BitgetFutures {
             }
         }
         // Sizing one leg of a whole-position pair takes it off by an edit, not a cancel.
-        if !matches!(
-            request.call.effect,
-            Effect::Cancel { .. } | Effect::ProtectiveAmend { .. }
-        ) {
+        let (Effect::Cancel { .. } | Effect::ProtectiveAmend { .. }) = &request.call.effect else {
             return Ok(());
-        }
+        };
         let Some(job) = self.trading.active.as_ref() else {
             return Ok(());
         };
