@@ -520,6 +520,150 @@ fn a_leg_whose_entry_carries_last_keeps_masters_mark_veto() {
     refused_against(&h, "mark price");
 }
 
+/// Edits `leg` of the partly filled entry and returns the replacement's one order.
+fn edited_leg(h: &mut Harness, leg: &str) -> serde_json::Value {
+    h.requests.clear();
+    let stop = leg == "12__stop_loss";
+    h.handle(
+        1.0,
+        Event::Command(Command::AmendOrder {
+            command: 7,
+            id: leg.into(),
+            price: Some(if stop { 56000.0 } else { 66000.0 }),
+            amount: None,
+        }),
+    );
+    let sent = body(&to_replacement(h));
+    assert_eq!(sent.as_array().map(Vec::len), Some(1), "{sent}");
+    let p = sent[0].clone();
+    assert_eq!(
+        p["attachAlgoOrders"][0]["slTriggerPriceType"], p["slTriggerPriceType"],
+        "{p}"
+    );
+    assert_eq!(
+        p["tpTriggerPrice"],
+        if stop { "65000" } else { "66000" },
+        "{p}"
+    );
+    p
+}
+
+/// TEAL-868: the snapshot's untyped legs keep their own copy, but the entry's stream then
+/// reported the sibling's source and carried it over a row that omitted it.
+#[test]
+fn a_sibling_goes_back_on_the_source_its_entry_reported() {
+    for (field, sibling, edited) in [
+        (
+            "slTriggerPriceType",
+            "slTriggerPriceType",
+            "12__take_profit",
+        ),
+        ("tpTriggerPriceType", "tpTriggerPriceType", "12__stop_loss"),
+    ] {
+        let mut h = Harness::new();
+        partly_filled_with(&mut h, LEGS);
+        h.open_private();
+        h.ws(&entry_frame(&format!(r#"{LEGS},"{field}":"mark""#)));
+        h.ws(&entry_frame(LEGS));
+        let sent = edited_leg(&mut h, edited);
+        assert_eq!(sent[sibling], "mark", "{sent}");
+        assert_eq!(sent["slOrderPrice"], "-1", "{sent}");
+        assert_eq!(sent["tpOrderPrice"], "-1", "{sent}");
+    }
+}
+
+/// The TEAL-868 table: a sibling the entry's latest row omits keeps its own copy of every
+/// field, as on master (the regressions of f23dd99).
+#[test]
+fn a_sibling_its_entry_omits_keeps_its_own_copy() {
+    const TP: &str = r#""tpTriggerPrice":"65000","tpOrderPrice":"-1""#;
+    const SL: &str = r#""slTriggerPrice":"55000","slOrderPrice":"-1""#;
+    // Mark SL, the next frame omits SL, edit TP.
+    let mut h = Harness::new();
+    partly_filled_with(&mut h, &format!(r#"{LEGS},"slTriggerPriceType":"mark""#));
+    h.open_private();
+    h.ws(&entry_frame(TP));
+    let sent = edited_leg(&mut h, "12__take_profit");
+    assert_eq!(sent["slTriggerPriceType"], "mark", "{sent}");
+    assert_eq!(sent["slTriggerPrice"], "55000", "{sent}");
+    // Mark TP, the next frame omits TP, edit SL.
+    let mut h = Harness::new();
+    partly_filled_with(&mut h, &format!(r#"{LEGS},"tpTriggerPriceType":"mark""#));
+    h.open_private();
+    h.ws(&entry_frame(SL));
+    let sent = edited_leg(&mut h, "12__stop_loss");
+    assert_eq!(sent["tpTriggerPriceType"], "mark", "{sent}");
+    // SL execution price 54900, the next frame omits SL, edit TP.
+    let mut h = Harness::new();
+    partly_filled_with(
+        &mut h,
+        r#""tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"54900""#,
+    );
+    h.open_private();
+    h.ws(&entry_frame(TP));
+    let sent = edited_leg(&mut h, "12__take_profit");
+    assert_eq!(sent["slOrderPrice"], "54900", "{sent}");
+    assert_eq!(sent["slTriggerPriceType"], "last", "{sent}");
+}
+
+/// Only the trigger source comes from the entry, and only one its latest row knows: the
+/// sibling's price and execution price stay master's, and an unknown source stays its own.
+#[test]
+fn a_sibling_takes_only_a_known_source_from_its_entry() {
+    for (frame, source) in [
+        // The entry's latest report wins over an older copy.
+        (
+            r#""slTriggerPrice":"55000","slTriggerPriceType":"last""#,
+            "last",
+        ),
+        (
+            r#""slTriggerPrice":"55000","slTriggerPriceType":"index""#,
+            "index",
+        ),
+        // The stop moved elsewhere: a reported source is known, an omitted one is not.
+        (
+            r#""slTriggerPrice":"54000","slTriggerPriceType":"last""#,
+            "last",
+        ),
+        (r#""slTriggerPrice":"54000""#, "mark"),
+        // A source BloFin does not document, or one without its leg, says nothing.
+        (
+            r#""slTriggerPrice":"55000","slTriggerPriceType":"other""#,
+            "mark",
+        ),
+        (r#""slTriggerPriceType":"last""#, "mark"),
+    ] {
+        let mut h = Harness::new();
+        partly_filled_with(
+            &mut h,
+            r#""tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"54900","slTriggerPriceType":"mark""#,
+        );
+        h.open_private();
+        h.ws(&entry_frame(&format!(
+            r#""tpTriggerPrice":"65000","tpOrderPrice":"-1",{frame}"#
+        )));
+        let sent = edited_leg(&mut h, "12__take_profit");
+        assert_eq!(sent["slTriggerPriceType"], source, "{frame}: {sent}");
+        assert_eq!(sent["slTriggerPrice"], "55000", "{frame}: {sent}");
+        assert_eq!(sent["slOrderPrice"], "54900", "{frame}: {sent}");
+    }
+}
+
+/// An entry row naming another caller says nothing about the leg the snapshot listed.
+#[test]
+fn a_sibling_takes_no_source_from_another_callers_entry() {
+    for (caller, source) in [("mine", "mark"), ("other", "last")] {
+        let mut h = Harness::new();
+        partly_filled_with(&mut h, &format!(r#"{LEGS},"clientOrderId":"mine""#));
+        h.open_private();
+        h.ws(&entry_frame(&format!(
+            r#"{LEGS},"slTriggerPriceType":"mark","clientOrderId":"{caller}""#
+        )));
+        let sent = edited_leg(&mut h, "12__take_profit");
+        assert_eq!(sent["slTriggerPriceType"], source, "{caller}: {sent}");
+    }
+}
+
 /// A leg whose own copy was carried reads as master's last, not as the carried mark: once
 /// its entry reports last, a crossed mark does not refuse a move last clears.
 #[test]

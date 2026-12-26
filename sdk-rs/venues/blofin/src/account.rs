@@ -85,8 +85,9 @@ pub struct Source {
     pub sl_type: String,
     pub tp_order_price: f64,
     pub sl_order_price: f64,
-    /// Whether the TP and SL types were carried over a row that omitted them: a carried type
-    /// is never read-back proof, as master stored none there (TEAL-755).
+    /// Whether the TP and SL types were carried over a row that omitted them, or filled from
+    /// an edit's read-back: a carried type is never read-back proof, as master stored none
+    /// there (TEAL-755).
     pub carried: [bool; 2],
 }
 // BloFin reports cumulative quantities/value, not individual execution IDs.
@@ -141,6 +142,27 @@ impl Account {
             }
         }
         fence.after = after;
+    }
+}
+/// Publishes a leg's trigger reference (the stop's when `sl`) on a row that carries that leg
+/// and reports none of its own.
+pub(crate) fn publish_reference(order: &mut Order, sl: bool, kind: &str) {
+    let other = if sl {
+        OrderType::TakeProfit
+    } else {
+        OrderType::StopLoss
+    };
+    if order.kind == other {
+        return;
+    }
+    let extra = order.extra.get_or_insert_with(OrderExtra::default);
+    let slot = if sl {
+        &mut extra.sl_trigger_type
+    } else {
+        &mut extra.tp_trigger_type
+    };
+    if slot.is_none() {
+        *slot = Blofin::reported_trigger(kind, None);
     }
 }
 pub(crate) fn near(got: f64, want: f64) -> bool {
@@ -1200,15 +1222,9 @@ impl Blofin {
                 }
             }
         }
-        let kept = |kind: &str| Self::reported_trigger(kind, None);
         for order in orders {
-            let extra = order.extra.get_or_insert_with(OrderExtra::default);
-            if order.kind != OrderType::StopLoss && extra.tp_trigger_type.is_none() {
-                extra.tp_trigger_type = kept(&source.tp_type);
-            }
-            if order.kind != OrderType::TakeProfit && extra.sl_trigger_type.is_none() {
-                extra.sl_trigger_type = kept(&source.sl_type);
-            }
+            publish_reference(order, false, &source.tp_type);
+            publish_reference(order, true, &source.sl_type);
         }
     }
     fn source(o: &OrderRow<'_>) -> Source {
