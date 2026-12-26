@@ -47,6 +47,8 @@ pub enum SendRefusal {
     Expired,
     /// The tunnel had no open socket to hand the request to.
     Tunnel,
+    /// Tealstreet's edge refused our proxy login, which it checks before forwarding.
+    ProxyAuthorization,
 }
 impl SendRefusal {
     pub fn message(&self) -> &'static str {
@@ -55,6 +57,7 @@ impl SendRefusal {
             Self::AccountAuthority => "account IO authority expired",
             Self::Expired => "transport request timed out",
             Self::Tunnel => "HTTP tunnel handoff failed",
+            Self::ProxyAuthorization => "Tealstreet proxy refused our proxy authorization",
         }
     }
     pub(crate) fn into_parts(
@@ -70,6 +73,10 @@ impl SendRefusal {
             Self::Authority(_) | Self::AccountAuthority => (Error::Revoked, error),
             Self::Expired => (Error::TimedOut, error.kind(ErrorKind::Timeout)),
             Self::Tunnel => (Error::State, error.kind(ErrorKind::Network)),
+            Self::ProxyAuthorization => (
+                Error::State,
+                safe_cex_engine::VenueError::proxy_authorization(),
+            ),
         }
     }
 }
@@ -604,15 +611,16 @@ impl BoundHttp for Bound {
                 return Err(SendFailure::NotSent(SendRefusal::Expired));
             }
             match packet {
-                Packet::Direct(http, packet) => direct_response(
-                    http.execute(*packet),
-                    request,
-                    response_events,
-                    proxied,
-                    egress.filter(|_| arms).map(|egress| (egress, bans)),
-                )
-                .await
-                .map_err(SendFailure::Unconfirmed),
+                Packet::Direct(http, packet) => {
+                    direct_response(
+                        http.execute(*packet),
+                        request,
+                        response_events,
+                        proxied,
+                        egress.filter(|_| arms).map(|egress| (egress, bans)),
+                    )
+                    .await
+                }
                 Packet::How(tunnel, packet) => {
                     let deadline_guard: super::IoGuard = std::sync::Arc::new(move || {
                         Instant::now() < deadline
@@ -717,16 +725,25 @@ fn is_proxy_auth_refusal(body: &str) -> bool {
     message == "Authorization header is missing" || message == "Invalid JWT"
 }
 
+/// The edge's exact answers, given before it forwards anything. They stand in for its
+/// `x-ts-edge-refusal` mark: TEAL-1120, remove once every proxy sends the header.
+fn edge_refused(status: u16, body: &str) -> bool {
+    matches!(
+        (status, body),
+        (401, "Authorization header is missing") | (403, "Invalid JWT")
+    )
+}
+
 async fn direct_response(
     response: impl Future<Output = Result<reqwest::Response, reqwest::Error>>,
     request: RequestId,
     events: Events,
     proxied: bool,
     egress: Option<(Egress, &'static Table)>,
-) -> Result<(), String> {
-    let response = response
-        .await
-        .map_err(|error| error.without_url().to_string())?;
+) -> Result<(), SendFailure> {
+    let unconfirmed =
+        |error: reqwest::Error| SendFailure::Unconfirmed(error.without_url().to_string());
+    let response = response.await.map_err(unconfirmed)?;
     let status = response.status().as_u16();
     if let Some((egress, bans)) = egress.filter(|_| matches!(status, 418 | 429)) {
         let headers = header_lines(&response);
@@ -735,10 +752,7 @@ async fn direct_response(
             .get("retry-after")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let body = response
-            .bytes()
-            .await
-            .map_err(|error| error.without_url().to_string())?;
+        let body = response.bytes().await.map_err(unconfirmed)?;
         let text = String::from_utf8_lossy(&body);
         let now = egress_bans::now_ms();
         if let Some((ip, until_ms)) = egress_bans::parse(status, &text, retry_after.as_deref(), now)
@@ -759,20 +773,26 @@ async fn direct_response(
         emit_buffered(&events, request, status, headers, &body);
         return Ok(());
     }
-    // The edge's 401 fails as a transport error (retried by the venue's read
-    // policy), never as a 401 the venue would classify as a refused key.
-    if proxied && status == 401 {
+    // The edge's 401 or 403 fails as a transport error (retried by the venue's read
+    // policy), never as one the venue would classify as a refused key.
+    if proxied && matches!(status, 401 | 403) {
         let headers = header_lines(&response);
-        let body = response
-            .bytes()
-            .await
-            .map_err(|error| error.without_url().to_string())?;
+        let marked = response
+            .headers()
+            .get("x-ts-edge-refusal")
+            .is_some_and(|value| value == "1");
+        if marked {
+            return Err(SendFailure::NotSent(SendRefusal::ProxyAuthorization));
+        }
+        let body = response.bytes().await.map_err(unconfirmed)?;
         let text = String::from_utf8_lossy(&body);
+        if edge_refused(status, &text) {
+            return Err(SendFailure::NotSent(SendRefusal::ProxyAuthorization));
+        }
         if is_proxy_auth_refusal(&text) {
-            return Err(format!(
-                "Tealstreet proxy refused our proxy authorization (HTTP 401: {})",
-                text.trim()
-            ));
+            return Err(SendFailure::Unconfirmed(format!(
+                "Tealstreet proxy refused our proxy authorization (HTTP {status})"
+            )));
         }
         emit_buffered(&events, request, status, headers, &body);
         return Ok(());
@@ -785,7 +805,7 @@ async fn direct_response(
     });
     let mut body = response.bytes_stream();
     while let Some(chunk) = body.next().await {
-        let chunk = chunk.map_err(|error| error.without_url().to_string())?;
+        let chunk = chunk.map_err(unconfirmed)?;
         for piece in chunk.chunks(16 * 1024) {
             let _ = events.send(HostEvent::HttpChunk(request, piece.to_vec()));
         }
@@ -1339,12 +1359,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_edges_own_401_fails_as_transport_not_as_a_venue_401() {
-        for body in [
-            "Authorization header is missing",
-            r#"{"message":"Invalid JWT"}"#,
+    async fn the_edges_own_refusal_never_reads_as_a_venue_refusal() {
+        for (status, body, unforwarded) in [
+            ("401 Unauthorized", "Authorization header is missing", true),
+            ("403 Forbidden", "Invalid JWT", true),
+            (
+                "403 Forbidden\r\nX-Ts-Edge-Refusal: 1",
+                "login refused",
+                true,
+            ),
+            ("401 Unauthorized", r#"{"message":"Invalid JWT"}"#, false),
+            ("403 Forbidden", "Invalid JWT\n", false),
         ] {
-            let (url, server) = answer_once("401 Unauthorized", body).await;
+            let (url, server) = answer_once(status, body).await;
             let transport = proxied(Arc::new(|| Box::pin(async { Ok("edge-token".to_owned()) })));
             let packet = request(&url);
             let prepared = transport
@@ -1354,12 +1381,18 @@ mod tests {
             let (events, mut inbox) = mpsc::unbounded_channel();
             let _task = prepared.bind(packet).unwrap().dispatch(events);
             match inbox.recv().await.unwrap() {
+                HostEvent::HttpNotSent(request, SendRefusal::ProxyAuthorization) => {
+                    assert_eq!(request, RequestId(17));
+                    assert!(unforwarded, "{status} {body:?}");
+                }
                 HostEvent::HttpFailed(request, error) => {
                     assert_eq!(request, RequestId(17));
+                    assert!(!unforwarded, "{status} {body:?}");
+                    let code = &status[..3];
                     assert!(
-                        error.starts_with(
-                            "Tealstreet proxy refused our proxy authorization (HTTP 401"
-                        ),
+                        error.starts_with(&format!(
+                            "Tealstreet proxy refused our proxy authorization (HTTP {code}"
+                        )),
                         "{error}"
                     );
                 }
@@ -1416,9 +1449,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_venues_own_401_through_the_proxy_reaches_the_engine_unchanged() {
+    async fn a_venues_own_401_or_403_through_the_proxy_reaches_the_engine_unchanged() {
+        for status in ["401 Unauthorized", "403 Forbidden"] {
+            venue_refusal_passes_through(status).await;
+        }
+    }
+
+    /// Only an authorized route's 401 or 403 can be a refusal of our login.
+    #[tokio::test]
+    async fn an_answer_that_cannot_refuse_our_login_reaches_the_engine_unchanged() {
+        for (authorize, status, body) in [
+            (false, "401 Unauthorized", "Authorization header is missing"),
+            (false, "403 Forbidden", "Invalid JWT"),
+            (
+                false,
+                "403 Forbidden\r\nX-Ts-Edge-Refusal: 1",
+                "Invalid JWT",
+            ),
+            (true, "200 OK\r\nX-Ts-Edge-Refusal: 1", "{}"),
+            (true, "403 Forbidden\r\nX-Ts-Edge-Refusal: 0", "{}"),
+        ] {
+            let (url, _server) = answer_once(status, body).await;
+            let transport = NetworkTransport::with_routing(
+                RoutingPlan {
+                    http: HttpRoute {
+                        authorize,
+                        ..HttpRoute::default()
+                    },
+                    ..RoutingPlan::default()
+                },
+                Arc::new(|| Box::pin(async { Ok("edge-token".to_owned()) })),
+            );
+            let packet = request(&url);
+            let prepared = transport
+                .prepare_http(packet.clone(), RoutingIntent::Primary)
+                .await
+                .unwrap();
+            let (events, mut inbox) = mpsc::unbounded_channel();
+            let _task = prepared.bind(packet).unwrap().dispatch(events);
+            let mut answer = Vec::new();
+            loop {
+                match inbox.recv().await.unwrap() {
+                    HostEvent::HttpStart { status: seen, .. } => {
+                        assert_eq!(seen.to_string(), status[..3])
+                    }
+                    HostEvent::HttpChunk(_, chunk) => answer.extend(chunk),
+                    HostEvent::HttpEnd(_) => break,
+                    other => panic!("{authorize} {status}: {other:?}"),
+                }
+            }
+            assert_eq!(answer, body.as_bytes(), "{authorize} {status}");
+        }
+    }
+
+    async fn venue_refusal_passes_through(refusal: &'static str) {
         let venue = r#"{"retCode":10003,"retMsg":"API key is invalid."}"#;
-        let (url, _server) = answer_once("401 Unauthorized", venue).await;
+        let (url, _server) = answer_once(refusal, venue).await;
         let transport = proxied(Arc::new(|| Box::pin(async { Ok("edge-token".to_owned()) })));
         let packet = request(&url);
         let prepared = transport
@@ -1430,7 +1516,9 @@ mod tests {
         let mut body = Vec::new();
         loop {
             match inbox.recv().await.unwrap() {
-                HostEvent::HttpStart { status, .. } => assert_eq!(status, 401),
+                HostEvent::HttpStart { status, .. } => {
+                    assert_eq!(status.to_string(), refusal[..3])
+                }
                 HostEvent::HttpChunk(_, chunk) => body.extend(chunk),
                 HostEvent::HttpEnd(_) => break,
                 other => panic!("unexpected request event: {other:?}"),

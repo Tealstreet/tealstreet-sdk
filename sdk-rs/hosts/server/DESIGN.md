@@ -2347,7 +2347,9 @@ adds an unmanaged write must name its owner there. A managed write refused after
 the engine's release claim, at the handoff or by the transport's own recheck, is
 also `notSent` with its reason (`HostEvent::HttpNotSent`): the engine withdraws
 the release and settles it like a refusal before the claim, and a venue that
-recorded the release undoes that in `Venue::on_release_withdrawn`. Everything
+recorded the release undoes that in `Venue::on_release_withdrawn`. The proxy
+edge's exact refusal of our own login settles the same way (cause
+`PROXY_AUTHORIZATION`), because the edge checks it before forwarding. Everything
 else stays unconfirmed and is never resent: a connection failure, a send that
 began, a timeout while a request waits in the tunnel's queue, a panic, and a
 member of a claimed mutation group, whose siblings may have been sent.

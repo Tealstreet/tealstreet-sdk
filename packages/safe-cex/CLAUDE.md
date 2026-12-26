@@ -2562,12 +2562,18 @@ Is requiresCors true?
   provider's `authorize` polls for up to `PROXY_TOKEN_WAIT_MS` (15 s), then
   throws `ProxyTokenUnavailableError` ("Tealstreet proxy authorization
   missing"), naming the last `/api/proxykey` failure when there is one
-  (`lastProxyKeyFailure`: HTTP status, timeout, network error or no token). The edge's plain-text 401 (`Authorization header is missing` /
-  `Invalid JWT`) reaches a Rust engine as a transport failure, after a token
-  refresh, never as a 401: venues classify a 401 as a refused key
-  (`auth.rejected`). The engine transport reports either failure once per
+  (`lastProxyKeyFailure`: HTTP status, timeout, network error or no token). The edge's plain-text refusal on a proxied
+  route (401 `Authorization header is missing`, 403 `Invalid JWT` for a rejected
+  token, TEALSTREET-NEXT-FB9) reaches a Rust engine as a transport failure, after a
+  token refresh, never as a 401/403: venues classify those as a refused key
+  (`auth.rejected`). The edge checks the login before it forwards, so its own refusal
+  means nothing was sent: its `x-ts-edge-refusal: 1` header, or its exact status and body pair
+  (`EDGE_REFUSALS`, native `edge_refused`; TEAL-1120, remove once every proxy sends the header). A write settles
+  `notSent` with cause `PROXY_AUTHORIZATION` through `httpProxyRefused`, is never resent, and
+  stops a chaser. An unmarked mismatched pair, an engine without that export, or a grouped write stays
+  `unknown`. Any other 401/403 body, and every direct route, stays the venue's. The engine transport reports either failure once per
   outage through `createEngineTransport`'s `onProxyAuthorizationFailure`, which
-  `RustEngineExchange` sends to `emitAndLogError`. A venue's own 401 passes through.
+  `RustEngineExchange` sends to `emitAndLogError`. A venue's own 401/403 passes through.
 - **Proxy-token freshness**: browser/worker caches and custom refresh caches
   renew within 60 seconds of expiry, using the same margin as scheduled refresh.
   Every lookup rechecks wall time after suspension; a near-expiry token cannot

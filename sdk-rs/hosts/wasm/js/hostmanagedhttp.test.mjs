@@ -356,6 +356,24 @@ test('throwing post-handoff diagnostics cannot strand a rejected response or bec
   r.host.dispose();
 });
 
+test('only the marked proxy refusal settles as unsent, once; anything else stays unconfirmed', async () => {
+  const refusal = (code) => Object.assign(new Error('Tealstreet proxy refused our proxy authorization'), code && { code });
+  const getter = Object.defineProperty(refusal(), 'code', { get() { throw new Error('hostile'); } });
+  for (const [error, exported, settled] of [
+    [refusal('PROXY_AUTHORIZATION_REFUSED'), true, 'httpProxyRefused'],
+    [refusal('PROXY_AUTHORIZATION_REFUSED'), false, 'httpFailed'],
+    [refusal(), true, 'httpFailed'],
+    [getter, true, 'httpFailed'],
+  ]) {
+    const r = rig(() => ({ bind: () => ({ ready: () => true, dispatch() { r.events.push(['send']); return Promise.reject(error); } }) }));
+    if (exported) r.host.engine.httpProxyRefused = () => { r.events.push(['httpProxyRefused']); return JSON.stringify([cancel]); };
+    r.host.execute(prepare); await tick();
+    assert.deepEqual(r.events.map(([kind]) => kind), ['prepared', 'claim', 'send', 'drain', settled]);
+    assert.equal(r.host.managedHttp.resources.size, 0);
+    r.host.dispose();
+  }
+});
+
 test('managed retirement aborts the exact primitive provider and ignores its late result', async () => {
   let finish, signal;
   const events = [], timers = new Map();

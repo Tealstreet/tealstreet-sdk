@@ -1,4 +1,4 @@
-import { failureErrorName, preparationDetail, requestFailureFields, transportFailureMessage } from './request-failure.mjs';
+import { failureErrorName, preparationDetail, proxyRefusedBeforeForwarding, requestFailureFields, transportFailureMessage } from './request-failure.mjs';
 import { bindGroup, observeResponse } from './managed-http-group.mjs';
 
 /** Closed transport preparation errors; provider text crosses only as `preparationDetail`'s redacted form. */
@@ -367,7 +367,10 @@ export class ManagedHttp {
         resource.errorName = failureErrorName(error);
         if (!this.live(token, resource)) return;
         this.failure(resource, message === 'HTTP transport request failed (cause: unsupported-venue-route)' ? 'unsupported' : 'network');
-        this.post(() => host.run(host.invoke(host.engine.httpFailed, request, message, host.transport.now())));
+        // An engine without the export keeps the refusal unconfirmed.
+        const settle = proxyRefusedBeforeForwarding(error) && host.engine.httpProxyRefused || host.engine.httpFailed;
+        if (!this.live(token, resource)) return;
+        this.post(() => host.run(host.invoke(settle, request, message, host.transport.now())));
       }
     } finally {
       if (this.live(token, resource)) this.cancel(token);

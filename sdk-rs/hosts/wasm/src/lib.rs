@@ -145,6 +145,15 @@ trait AnyEngine {
         _: safe_cex_engine::VenueError,
     ) {
     }
+    fn released_write_not_sent(
+        &mut self,
+        _: f64,
+        _: RequestId,
+        _: safe_cex_engine::request_context::Error,
+        _: safe_cex_engine::VenueError,
+    ) -> bool {
+        false
+    }
     #[cfg(feature = "http-mutation-barriers")]
     fn http_group_pending(&self, _: &safe_cex_engine::request_context::GroupPermit) -> bool {
         false
@@ -335,6 +344,15 @@ impl<V: Venue> AnyEngine for Engine<V> {
         error: safe_cex_engine::VenueError,
     ) {
         Engine::http_preparation_failed(self, now, token, reason, error);
+    }
+    fn released_write_not_sent(
+        &mut self,
+        now: f64,
+        request: RequestId,
+        reason: safe_cex_engine::request_context::Error,
+        error: safe_cex_engine::VenueError,
+    ) -> bool {
+        Engine::released_write_not_sent(self, now, request, reason, error)
     }
     #[cfg(feature = "http-mutation-barriers")]
     fn http_group_pending(&self, permit: &safe_cex_engine::request_context::GroupPermit) -> bool {
@@ -1755,6 +1773,27 @@ impl WasmEngine {
         let request = host_resource_id(request)?;
         let request = RequestId(request);
         self.inner.handle(now, Event::HttpFailed { request, error });
+        Ok(self.flush())
+    }
+
+    /// Tealstreet's proxy refused our login before forwarding: a write is `notSent`, and
+    /// anything else fails with `error` as `httpFailed` would.
+    #[wasm_bindgen(js_name = httpProxyRefused)]
+    pub fn http_proxy_refused(
+        &mut self,
+        request: f64,
+        error: &str,
+        now: f64,
+    ) -> Result<String, js_sys::Error> {
+        let request = RequestId(host_resource_id(request)?);
+        if !self.inner.released_write_not_sent(
+            now,
+            request,
+            safe_cex_engine::request_context::Error::State,
+            safe_cex_engine::VenueError::proxy_authorization(),
+        ) {
+            self.inner.handle(now, Event::HttpFailed { request, error });
+        }
         Ok(self.flush())
     }
 

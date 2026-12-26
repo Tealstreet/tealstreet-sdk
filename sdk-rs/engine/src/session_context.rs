@@ -124,7 +124,6 @@ impl Sessions {
     }
 
     /// The released write provably never left the host: it is registered again, not unknown.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn withdraw_release(
         &mut self,
         context: &Context,
