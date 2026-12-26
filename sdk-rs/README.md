@@ -66,6 +66,25 @@ not at all after a failed read. An older source never sends the bit.
 - A list read while the socket is still down clears the flag until the socket
   reopens.
 
+`loaded.positionsStale` (STATUS loaded bit 7, TEAL-1099) says the same of positions: the
+Private socket closed or reopened, and the account's positions have not been listed since.
+The last rows stay visible, and `positionsComplete` keeps what the last list proved, so
+neither flag stands in for the other. An older source never sends the bit.
+
+- `reconcile_positions` ends the gap, true or false: the list was read, whatever rows it
+  could not map. `set_positions` and row updates never do. A venue that commits a whole
+  list must call it, or the flag stays set.
+- Only a list asked for at or after the gap counts, or one a stream sent. A list built from
+  several reads is as old as the oldest that landed since the last list, so any older read
+  landing late can keep the flag for one more list.
+- A venue that lists the account in parts calls `reconcile_positions_part`; every part must
+  be listed since the gap (Hyperliquid dexes, Phemex currencies, Bybit categories).
+- A venue must list positions again while the flag is set. OKX and GRVT ask 5 s later,
+  Binance through its 10 s repair throttle, and Bybit and Bitget on their account poll.
+- A private spot account holds no positions: `set_no_positions` keeps the flag off.
+- A read sent after the socket opens but before its position topic is confirmed clears the
+  flag early. The first private open after a start counts as a reopen.
+
 ## Crates
 
 ### Hosted account stop diagnostics

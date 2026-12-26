@@ -55,38 +55,57 @@ impl PositionNativeExtras {
 
 /// When the reads behind the positions list were asked for. A venue may build one list from several reads and commit
 /// it as another lands, so a proof is as old as the oldest request that landed since the last one.
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 struct PositionsAsked {
     /// The request whose response is being handled. A proof outside one, from a stream, has no date.
     landing: Option<f64>,
     oldest: f64,
+    #[cfg(not(target_arch = "wasm32"))]
     proven: Option<f64>,
+    #[cfg(not(target_arch = "wasm32"))]
     undated: u64,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Default for PositionsAsked {
     fn default() -> Self {
         Self {
             landing: None,
             oldest: f64::INFINITY,
+            #[cfg(not(target_arch = "wasm32"))]
             proven: None,
+            #[cfg(not(target_arch = "wasm32"))]
             undated: 0,
         }
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl PositionsAsked {
-    fn proved(&mut self) {
-        let Some(sent) = self.landing else {
-            self.undated += 1;
-            return;
-        };
-        self.proven = Some(self.oldest.min(sent));
-        self.oldest = f64::INFINITY;
+    /// When the list landing now was asked for, or earlier; None for a stream's.
+    fn asked(&self) -> Option<f64> {
+        self.landing.map(|sent| self.oldest.min(sent))
     }
+
+    fn proved(&mut self) {
+        let asked = self.asked();
+        #[cfg(not(target_arch = "wasm32"))]
+        match asked {
+            Some(_) => self.proven = asked,
+            None => self.undated += 1,
+        }
+        if asked.is_some() {
+            self.oldest = f64::INFINITY;
+        }
+    }
+}
+
+/// The last gap in the private stream, as the positions list knows it.
+struct PositionsGap {
+    /// When the stream closed or reopened.
+    at: f64,
+    /// The oldest request that landed since, or since the last list: a list may be built from several.
+    oldest: f64,
+    /// The parts of the account whose last list was asked for after the gap, or streamed.
+    listed: Vec<Box<str>>,
 }
 
 #[derive(Default)]
@@ -145,8 +164,10 @@ pub struct Store {
     /// absent values; venue-owned rows compute their metadata at output time.
     position_native_extras: Vec<PositionNativeExtras>,
     position_ids: bool,
-    #[cfg(not(target_arch = "wasm32"))]
     positions_asked: PositionsAsked,
+    positions_gap: Option<PositionsGap>,
+    /// `set_no_positions`: a gap hides nothing.
+    no_positions: bool,
     balance: Balance,
     request_stats: [u32; 5],
     public_message_stats: Option<PublicMessageStats>,
@@ -1320,6 +1341,8 @@ impl Store {
         self.loaded.orders_stale = false;
         self.loaded.positions = false;
         self.loaded.positions_complete = false;
+        self.loaded.positions_stale = false;
+        self.positions_gap = None;
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.positions_asked.proven = None;
@@ -1472,13 +1495,15 @@ impl Store {
     }
 
     /// The response being handled answers a request sent at `sent`; None once it is handled.
-    #[cfg(all(not(target_arch = "wasm32"), feature = "order-locks"))]
     pub(crate) fn note_read_landing(&mut self, sent: Option<f64>) {
         self.positions_asked.landing = sent;
         self.positions_asked.oldest = self
             .positions_asked
             .oldest
             .min(sent.unwrap_or(f64::INFINITY));
+        if let (Some(gap), Some(sent)) = (&mut self.positions_gap, sent) {
+            gap.oldest = gap.oldest.min(sent);
+        }
     }
 
     /// Absence is meaningful only after a clean account-wide reconciliation.
@@ -1494,9 +1519,39 @@ impl Store {
         }
     }
 
+    /// The private stream has a gap: the position list may miss changes until the whole account
+    /// has been listed again.
+    pub(crate) fn mark_positions_stale(&mut self, now: f64) {
+        if self.no_positions {
+            return;
+        }
+        self.positions_gap = Some(PositionsGap {
+            at: now,
+            oldest: f64::INFINITY,
+            listed: Vec::new(),
+        });
+        self.set_loaded(|loaded| loaded.positions_stale = loaded.positions);
+    }
+
+    /// A private spot account holds no positions: its empty table is complete, and no gap makes it
+    /// stale.
+    pub fn set_no_positions(&mut self) {
+        self.no_positions = true;
+        self.positions_gap = None;
+        self.set_positions(Vec::new());
+        self.reconcile_positions(true);
+        self.set_loaded(|loaded| loaded.positions_stale = false);
+    }
+
     /// Call only after reconciling every account scope without rejected rows.
     /// Incremental updates and retained/recovery tables cannot establish this.
     pub fn reconcile_positions(&mut self, complete: bool) {
+        self.reconcile_positions_part(complete, "", &[""]);
+    }
+
+    /// `reconcile_positions` for a list read in parts: the whole of `part` landed now, `account`
+    /// names every part, and `complete` is true while each one's last list was clean, however old.
+    pub fn reconcile_positions_part(&mut self, complete: bool, part: &str, account: &[&str]) {
         let complete = complete
             && self.loaded.positions
             && self.positions.iter().all(|p| {
@@ -1508,7 +1563,17 @@ impl Store {
             self.loaded.positions_complete = complete;
             self.changes.status = true;
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(gap) = &mut self.positions_gap {
+            gap.listed.retain(|known| **known != *part);
+            if self.positions_asked.landing.is_none() || gap.oldest >= gap.at {
+                gap.listed.push(part.into());
+            }
+            gap.oldest = f64::INFINITY;
+            let stale = account
+                .iter()
+                .any(|part| !gap.listed.iter().any(|known| **known == **part));
+            self.set_loaded(|loaded| loaded.positions_stale = loaded.positions && stale);
+        }
         if complete {
             self.positions_asked.proved();
         }
@@ -1523,7 +1588,11 @@ impl Store {
         #[cfg(feature = "prediction")]
         self.prune_prediction_holdings();
         self.changes.positions = true;
-        self.set_loaded(|loaded| loaded.positions = true);
+        let gap = self.positions_gap.is_some();
+        self.set_loaded(|loaded| {
+            loaded.positions_stale |= gap && !loaded.positions;
+            loaded.positions = true;
+        });
     }
 
     /// Keep the producer's native values and presence bits instead of deriving
@@ -2213,6 +2282,10 @@ impl Store {
                 (l.positions, loaded_flag::POSITIONS),
                 (self.positions_complete(), loaded_flag::POSITIONS_COMPLETE),
                 (l.orders && l.orders_stale, loaded_flag::ORDERS_STALE),
+                (
+                    l.positions && l.positions_stale,
+                    loaded_flag::POSITIONS_STALE,
+                ),
             ]
             .iter()
             .filter(|(set, _)| *set)
@@ -4658,6 +4731,83 @@ mod tests {
         let sent = store.order_read_sequence();
         assert_eq!(read(&mut store, sent).as_deref(), Some(&[][..]));
         assert!(store.order("stop").is_some() && !store.loaded().orders_stale);
+    }
+
+    /// Lands a positions list asked for at `sent`, or a stream's.
+    fn list_positions(store: &mut Store, sent: Option<f64>, complete: bool) -> bool {
+        store.note_read_landing(sent);
+        store.set_positions(Vec::new());
+        store.reconcile_positions(complete);
+        store.note_read_landing(None);
+        store.loaded().positions_stale
+    }
+
+    /// TEAL-1099: only a list asked for after the gap, or streamed since, ends it.
+    #[test]
+    fn stale_positions_clear_only_on_a_list_asked_for_after_the_gap() {
+        let mut store = Store::default();
+        store.mark_positions_stale(10.);
+        assert!(!store.loaded().positions_stale, "nothing to be stale");
+        assert!(list_positions(&mut store, Some(9.), true), "asked before");
+        assert!(store.loaded().positions && store.positions_complete());
+        store.set_positions(Vec::new());
+        assert!(store.loaded().positions_stale, "rows alone prove nothing");
+        assert!(!list_positions(&mut store, Some(11.), false));
+        assert!(
+            !store.positions_complete(),
+            "a row it could not read is `positions_complete`'s to tell"
+        );
+        assert!(
+            list_positions(&mut store, Some(9.), true),
+            "an older one that lands later replaces it"
+        );
+
+        store.mark_positions_stale(20.);
+        assert!(store.loaded().positions_stale && !store.loaded().orders_stale);
+        assert!(!list_positions(&mut store, None, true), "from the stream");
+
+        // one built from several reads is as old as the first of them
+        store.note_read_landing(Some(5.));
+        store.mark_positions_stale(30.);
+        assert!(!list_positions(&mut store, Some(31.), true));
+        store.mark_positions_stale(30.);
+        store.note_read_landing(Some(29.));
+        assert!(list_positions(&mut store, Some(31.), true));
+        assert!(!list_positions(&mut store, Some(32.), true));
+
+        store.mark_positions_stale(40.);
+        store.reset_account();
+        assert!(!store.loaded().positions_stale);
+    }
+
+    /// A part's clean read from before the gap still counts as complete, never as listed since.
+    #[test]
+    fn stale_positions_clear_only_once_every_part_is_listed_after_the_gap() {
+        const ACCOUNT: &[&str] = &["core", "dex"];
+        let mut store = Store::default();
+        store.set_positions(Vec::new());
+        store.mark_positions_stale(10.);
+        let mut land = |sent: f64, part: &str| {
+            store.note_read_landing(Some(sent));
+            store.reconcile_positions_part(true, part, ACCOUNT);
+            store.note_read_landing(None);
+            store.loaded().positions_stale
+        };
+        assert!(land(11., "core"));
+        assert!(land(12., "core"));
+        assert!(land(9., "dex"), "sent before the gap");
+        assert!(!land(13., "dex"));
+        assert!(land(9., "core"), "sent before the gap");
+    }
+
+    #[test]
+    fn a_spot_account_holds_no_positions_for_a_gap_to_hide() {
+        let mut store = Store::default();
+        store.mark_positions_stale(5.);
+        store.set_no_positions();
+        assert!(store.positions_complete() && !store.loaded().positions_stale);
+        store.mark_positions_stale(10.);
+        assert!(!store.loaded().positions_stale);
     }
 
     #[test]
