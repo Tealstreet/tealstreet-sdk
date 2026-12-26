@@ -153,6 +153,7 @@ describe('Bybit position pagination', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'BTCUSDT',
             symbol: 'BTCUSDT',
             base: 'BTC',

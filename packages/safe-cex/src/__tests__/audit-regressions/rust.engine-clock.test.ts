@@ -334,6 +334,25 @@ it('restores the synchronized production clock after an explicit host override',
   expect(f.seen).toContainEqual(['start', EPOCH]);
 });
 
+it('logs a refused host clock sync instead of throwing out of the shared clock listeners', async () => {
+  // TEALSTREET-NEXT-DYX: a throw here skipped every later account's listener and
+  // surfaced as an unhandled rejection.
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(EPOCH);
+  setRustEngineTransport();
+  const f = fixture('binance', () => EPOCH);
+  await f.exchange.start();
+  f.engine.syncHostTime = () => false;
+  const later = vi.fn();
+  const stop = virtualClock.subscribeToTimeSync(later);
+  const logs: string[] = [];
+  f.exchange.emitter.on('log', (message: string) => logs.push(message));
+  expect(() => virtualClock.syncFromServerTime(EPOCH + 5_000)).not.toThrow();
+  stop();
+  expect(later).toHaveBeenCalledOnce();
+  expect(logs).toContainEqual(expect.stringContaining('Host clock sync was not applied: Engine refused host protocol time'));
+});
+
 it.each([
   { jump: 600_000, worker: false },
   { jump: -600_000, worker: false },

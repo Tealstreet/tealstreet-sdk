@@ -47,6 +47,7 @@
     "OrderRejectReason",
     "OrderSide",
     "OrderStatus",
+    "OrderStopScope",
     "OrderStopTriggerType",
     "OrderTimeInForce",
     "OrderType",

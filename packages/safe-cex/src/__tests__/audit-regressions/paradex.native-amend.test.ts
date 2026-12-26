@@ -10,6 +10,7 @@ import { ParadexRequestSigner } from '../reference/paradex/paradex.sdk';
 import { ENDPOINTS } from '../reference/paradex/paradex.types';
 
 const MARKET: Market = {
+  reduceOnlyMarket: true,
   id: 'BTC-USD-PERP',
   symbol: 'BTC-USD-PERP',
   base: 'BTC',

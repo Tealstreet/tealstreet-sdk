@@ -18,6 +18,7 @@ import { setTwapLockManager } from './twap/twapLock';
 // Selecting a symbol: the page's `callMethod updateSymbolMetadata`, through the
 // worker's handler and throttler, to the engine read and the frame back to main.
 const market = (symbol: string): Market => ({
+  reduceOnlyMarket: false,
   id: symbol,
   symbol,
   base: symbol.replace('USDT', ''),

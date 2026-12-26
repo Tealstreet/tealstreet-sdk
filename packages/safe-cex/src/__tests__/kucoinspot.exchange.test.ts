@@ -24,6 +24,7 @@ const options: ExchangeOptions = {
 };
 
 const btcMarket: Market = {
+  reduceOnlyMarket: false,
   id: 'BTC-USDT',
   symbol: 'BTC-USDT',
   prettySymbol: 'BTCUSDT',
@@ -107,6 +108,7 @@ describe('KucoinSpotExchange', () => {
     expect(exchange.xhr.get).toHaveBeenCalledWith('/api/v2/symbols');
     expect(markets).toHaveLength(1);
     expect(markets[0]).toMatchObject({
+      reduceOnlyMarket: false,
       id: 'BTC-USDT',
       symbol: 'BTC-USDT',
       prettySymbol: 'BTCUSDT',

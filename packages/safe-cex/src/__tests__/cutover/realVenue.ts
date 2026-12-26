@@ -72,7 +72,9 @@ export const realVenue = (name: ExchangeName) => {
           ? 'binance'
           : name === 'coinbasespot'
             ? 'coinbase'
-            : name;
+            : name === 'paper'
+              ? 'bybit'
+              : name;
   let records: RecordRow[];
   let source: string;
   if (name === 'bitgetinverse' || name === 'bitgetusdc') {
@@ -109,7 +111,8 @@ export const realVenue = (name: ExchangeName) => {
         : record.type === 'ws' && record.url!.endsWith('/ws/public'),
     );
 
-  const venue = venueOf(name === 'binancepm' ? 'binance' : name);
+  // Aliases share their family's harness entry: paper's public tape is Bybit's (see `fixture` above).
+  const venue = venueOf(name === 'binancepm' ? 'binance' : name === 'paper' ? 'bybit' : name);
   if (name === 'kraken' || name === 'krakenspot') venue.initializeReplay('rust');
   const options: ExchangeOptions = {
     key: '',
@@ -157,6 +160,14 @@ export const realVenue = (name: ExchangeName) => {
             : name === 'okxdemo'
               ? 'openapi.okx.com'
               : 'www.okx.com';
+      return { ...record, url: url.toString() };
+    });
+  // The paper service proxies Bybit's public REST at its own host; public streams stay on Bybit.
+  if (name === 'paper')
+    records = records.map((record) => {
+      if (record.type !== 'http' || !record.url) return record;
+      const url = new URL(record.url);
+      url.hostname = 'paper-tyo.tealstreet.io';
       return { ...record, url: url.toString() };
     });
   const tape = new Tape(records, venue, false, 2000, 'rust', [], options);

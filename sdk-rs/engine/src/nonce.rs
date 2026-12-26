@@ -107,6 +107,18 @@ pub const ASTERDEX_V3: NonceDomain = NonceDomain {
     window: 0,
 };
 
+/// Derive order actions: whole host milliseconds scaled by 10^6, the documented
+/// `ms * 1e6 + suffix` shape, unique per session-key address.
+#[cfg(feature = "address-nonce")]
+pub const DERIVE: NonceDomain = NonceDomain {
+    subject: NonceSubjectStrategy::Address,
+    name: "derive",
+    clock: NonceClock::RawMs,
+    scale: 1_000_000,
+    limit: u64::MAX,
+    window: 0,
+};
+
 /// Kraken Spot and Futures share a counter for the same trusted stable subject.
 pub const KRAKEN: NonceDomain = NonceDomain {
     subject: NonceSubjectStrategy::StableId,
@@ -296,6 +308,8 @@ mod tests {
         assert_eq!(HYPERLIQUID_AGENT.subject, NonceSubjectStrategy::Address);
         #[cfg(feature = "address-nonce")]
         assert_eq!(ASTERDEX_V3.subject, NonceSubjectStrategy::Address);
+        #[cfg(feature = "address-nonce")]
+        assert_eq!(DERIVE.subject, NonceSubjectStrategy::Address);
     }
     use super::*;
 

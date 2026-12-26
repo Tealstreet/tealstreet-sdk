@@ -22,6 +22,7 @@ import { INTERVAL, ENDPOINTS as SPOT_ENDPOINTS } from '../reference/kraken/krake
 import { KrakenSpotPrivateWebsocket } from '../reference/kraken/krakenspot.ws-private';
 
 const FUTURES_MARKET = {
+  reduceOnlyMarket: true,
   id: 'BTC/USD:USD',
   symbol: 'PF_XBTUSD',
   prettySymbol: 'XBTUSD',
@@ -35,6 +36,7 @@ const FUTURES_MARKET = {
 };
 
 const SPOT_MARKET = {
+  reduceOnlyMarket: false,
   id: 'BTC/USD',
   symbol: 'XBT/USD',
   prettySymbol: 'BTCUSD',

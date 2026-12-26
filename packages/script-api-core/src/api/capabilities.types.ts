@@ -19,6 +19,7 @@ export type WriteMethodName =
   | 'cancelOrder'
   | 'cancelOrders'
   | 'updateOrder'
+  | 'amendEntryStop'
   | 'closePosition'
   | 'setLeverage'
   | 'setPositionMode'

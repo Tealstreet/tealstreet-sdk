@@ -52,6 +52,9 @@ export interface DeriveSlimTicker {
   I?: DeriveDecimal;
   f?: DeriveDecimal;
   stats?: { c?: DeriveDecimal; v?: DeriveDecimal; oi?: DeriveDecimal; p?: DeriveDecimal } | null;
+  /** The lowest and highest price an order may carry now; a market order's limit. */
+  minp?: DeriveDecimal;
+  maxp?: DeriveDecimal;
 }
 
 export interface DeriveCandle {

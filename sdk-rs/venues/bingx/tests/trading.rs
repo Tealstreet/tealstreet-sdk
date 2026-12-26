@@ -55,6 +55,13 @@ impl Venue for TestVenue {
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(trading::engine_unknown_telemetry)
     }
+    // As `Bingx`: the bracket links outlive an engine restart (TEAL-501).
+    fn export_restart_state(&mut self, store: &safe_cex_engine::Store) -> Option<Vec<u8>> {
+        Some(self.trading.export_restart_links(store))
+    }
+    fn restore_restart_state(&mut self, _store: &safe_cex_engine::Store, state: &[u8]) -> bool {
+        self.trading.restore_restart_links(state)
+    }
     // As `Bingx`: its native trigger kind decides and it checks the trigger itself.
     fn judges_protective_amend(
         &self,
@@ -161,8 +168,15 @@ impl Venue for TestVenue {
             request.accepts_placement(response),
             request.reconciles_orders(),
         ));
-        self.trading
-            .on_response(cx, Some(&self.credentials), request, response, |_, _| {});
+        self.trading.on_response(
+            cx,
+            Some(&self.credentials),
+            request,
+            response,
+            // This harness has no REST row decoder; tests/account.rs proves rows.
+            |_, _, _| false,
+            |_, _| {},
+        );
     }
     fn unproven_http_evidence(
         &self,
@@ -504,6 +518,8 @@ fn market() -> Market {
         is_spot: None,
         is_perpetual: Some(true),
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
         taker_fee: None,
         maker_fee: None,
     }
@@ -4070,6 +4086,29 @@ fn cancel_replies_with_foreign_symbols_or_ids_are_unknown_and_place_nothing() {
         );
         assert!(h.failures[0].protection.is_none());
     }
+}
+
+#[test]
+fn stop_price_edit_without_a_position_on_its_closing_side_is_a_typed_refusal() {
+    let mut h = guarded_stop(true);
+    let mut short = position();
+    short.side = PositionSide::Short;
+    h.engine.store_mut().set_positions(vec![short]);
+
+    edit_stop(&mut h);
+
+    assert!(h.requests.is_empty());
+    let error = &h.failures[0];
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::InvalidInput));
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert_eq!(
+        error.cause_code,
+        Some(safe_cex_engine::ErrorCause::ProtectiveAmendRefused)
+    );
+    assert_eq!(
+        h.engine.store().order(&order().id).unwrap().status,
+        OrderStatus::Open
+    );
 }
 
 #[test]

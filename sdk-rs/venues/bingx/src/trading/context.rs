@@ -184,15 +184,22 @@ pub(super) const DUPLICATE_TABLE: CodeTable = CodeTable {
     status: &[],
 };
 
-/// 109400 naming the timestamp: the request aged out of BingX's window before
-/// any processing, so its one engine-granted resend, freshly stamped, cannot
-/// double-place.
+/// 109400 or 100421 naming the timestamp: the request aged out of BingX's window
+/// before any processing, so its one engine-granted resend, freshly stamped,
+/// cannot double-place.
 pub(super) const TIMESTAMP_TABLE: CodeTable = CodeTable {
-    rows: &[Row {
-        key: Key::Int(109400),
-        verdict: Verdict::RefusedResend(ErrorKind::InvalidInput),
-        only: None,
-    }],
+    rows: &[
+        Row {
+            key: Key::Int(109400),
+            verdict: Verdict::RefusedResend(ErrorKind::InvalidInput),
+            only: None,
+        },
+        Row {
+            key: Key::Int(100421),
+            verdict: Verdict::RefusedResend(ErrorKind::InvalidInput),
+            only: None,
+        },
+    ],
     success: &[Key::Int(0)],
     unlisted: Verdict::Unknown(None),
     status: &[],

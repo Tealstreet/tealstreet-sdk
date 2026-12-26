@@ -14,7 +14,7 @@ const job = name => {
 const suites = ['binance', 'binancespot', 'binanceinverse', 'binancepm', 'binanceoptions'];
 
 test('full harness preflights serialize files without dropping cases or widening child timeouts', () => {
-  const fullSuite = 'corepack yarn -s node --test --test-concurrency=1 sdk-rs/harness/*.test.mjs';
+  const fullSuite = 'corepack yarn -s node scripts/node-test.mjs --test-concurrency=1 sdk-rs/harness/*.test.mjs';
   for (const name of ['harness', 'gate']) assert(job(name).includes(fullSuite), name);
   const gateTests = readFileSync(new URL('./gate.test.mjs', import.meta.url), 'utf8');
   assert.match(gateTests, /const GATE_CHILD_TIMEOUT_MS = 10000;/);
@@ -59,7 +59,7 @@ test('combined consumer assertions run separately from serial, sealed measuremen
     'rust:test-frame-wire',
     'cargo build --locked -p safe-cex-native --example session-adapter-fixture',
     'rust:test-server-adapter', 'rust:build-wasm',
-    'node --test sdk-rs/harness/capabilities-combined.integration.mjs',
+    'node scripts/node-test.mjs sdk-rs/harness/capabilities-combined.integration.mjs',
     'rust:wasm-budget --combined', 'rust:measure-browser --archive combined',
     'workspace @tealstreet/safe-cex test-wasm',
     'workspace @tealstreet/safe-cex-server test-wasm',

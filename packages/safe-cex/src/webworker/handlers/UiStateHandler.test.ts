@@ -108,6 +108,21 @@ describe('UiStateHandler', () => {
         expect(mockSetActiveTickerSymbols).toHaveBeenCalledWith(['BTCUSDT', 'ETHUSDT']);
       });
 
+      it("forwards one chain view's option rows, and closes it with an empty list", () => {
+        const setOptionInterest = vi.fn();
+        (mockExchange as { setOptionInterest?: unknown }).setOptionInterest = setOptionInterest;
+        const rows = ['BTC-25DEC26-100000-C-USDT', 7, 'BTC-25DEC26-90000-P-USDT'];
+        handler.handle({ op: 'ui:state', data: { optionInterest: { viewId: 'chain-1', symbols: rows } } });
+        handler.handle({ op: 'ui:state', data: { optionInterest: { viewId: 'chain-1', symbols: [] } } });
+        handler.handle({ op: 'ui:state', data: { optionInterest: { symbols: rows } } });
+
+        expect(setOptionInterest.mock.calls).toEqual([
+          ['chain-1', ['BTC-25DEC26-100000-C-USDT', 'BTC-25DEC26-90000-P-USDT']],
+          ['chain-1', []],
+        ]);
+        expect(mockSetActiveTickerSymbols, 'option rows never enter the UI ticker set').not.toHaveBeenCalled();
+      });
+
       it('should merge activeSymbols with existing tracked symbols', () => {
         mockGetActiveTickerSymbols.mockReturnValue(['BTCUSDT', 'SOLUSDT']);
         const payload: StoreWorkerPayload = {
@@ -118,6 +133,14 @@ describe('UiStateHandler', () => {
         handler.handle(payload);
 
         expect(mockSetActiveTickerSymbols).toHaveBeenCalledWith(['BTCUSDT', 'SOLUSDT', 'ETHUSDT']);
+      });
+
+      it('forwards the ticker interest: a list, an empty list or all, and nothing else', () => {
+        const setTickerInterest = vi.fn();
+        (mockExchange as { setTickerInterest?: unknown }).setTickerInterest = setTickerInterest;
+        for (const tickerInterest of [['BTCUSDT', 7], [], 'all', 'every', undefined])
+          handler.handle({ op: 'ui:state', data: { tickerInterest } });
+        expect(setTickerInterest.mock.calls).toEqual([[['BTCUSDT']], [[]], ['all']]);
       });
 
       it('should not fetch if fetchLeverageOnMarginSymbolChange is false', () => {

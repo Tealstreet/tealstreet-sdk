@@ -234,6 +234,8 @@ fn a_rejected_key_on_an_order_is_a_rejected_auth_failure() {
             implied_volatility: None,
             close: None,
             stp_mode: None,
+            attached_stop_scope: None,
+            replaces_order_id: None,
         }],
     }));
     reply(&mut h, "/fapi/v1/order", fixture);

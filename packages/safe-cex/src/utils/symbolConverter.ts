@@ -4,8 +4,11 @@ import type { ExchangeName } from '../types';
 // parseBinanceSymbol — the only parser needed
 // ---------------------------------------------------------------------------
 
-/** Known quote currencies, ordered longest-first for greedy matching */
-const KNOWN_QUOTES = ['USDT', 'USDC', 'USDG', 'BUSD', 'FDUSD', 'USDY', 'USDD', 'USDP', 'USD', 'EUR'];
+/**
+ * Known quote currencies, matched in order. BUSD is left out: it is delisted everywhere, and as a
+ * suffix it split BNBUSD into BN/BUSD.
+ */
+export const KNOWN_QUOTES = ['USDT', 'USDC', 'USDG', 'USD1', 'FDUSD', 'USDY', 'USDD', 'USDP', 'USD', 'EUR'];
 
 /**
  * Extract base/quote from a Binance-format symbol (concatenated, e.g., BTCUSDT).
@@ -25,6 +28,12 @@ export function parseBinanceSymbol(symbol: string): { base: string; quote: strin
 // toBinance — convert any exchange symbol to Binance canonical format
 // ---------------------------------------------------------------------------
 
+/** Kraken spot's wsname keeps two legacy base codes. */
+const KRAKEN_SPOT_BASES = new Map([
+  ['XBT', 'BTC'],
+  ['XDG', 'DOGE'],
+]);
+
 /**
  * Convert a symbol from any exchange to Binance canonical format (e.g., BTCUSDT).
  * Explicit case per exchange — TypeScript errors if a new exchange is added without a case.
@@ -33,23 +42,32 @@ export function toBinance(symbol: string, from: ExchangeName): string {
   switch (from) {
     // -- Passthrough: already Binance format --------------------------------
     case 'binance':
-    case 'binanceinverse':
     case 'binancepm':
     case 'binancespot':
     case 'bitget':
     case 'bitunix':
     case 'asterdex':
     case 'apexomni':
-    case 'woo':
     case 'blofin':
     case 'bitgetinverse':
     case 'bybitspot':
+    case 'weex':
+      return symbol;
+
+    // -- WOO X: its wire symbol PERP_BTC_USDT / SPOT_BTC_USDT → BTCUSDT; app symbols pass through
+    case 'woo':
+      return symbol.replace(/^(?:PERP|SPOT)_(.+)_([A-Z0-9]+)$/, '$1$2');
+
+    // -- Orderly family: AAOIUSDC_mythos (a builder-scoped listing) → AAOIUSDC
     case 'woofi':
     case 'kodiakfi':
     case 'mode':
     case 'what':
-    case 'weex':
-      return symbol;
+      return symbol.replace(/(?<=.)_[a-z0-9]+$/, '');
+
+    // -- Binance COIN-M: BTCUSD_PERP / BTCUSD_260626 → BTCUSD ----------------
+    case 'binanceinverse':
+      return symbol.replace(/_(?:PERP|\d{6})$/, '');
 
     // -- BingX: symbol is concat (BTCUSDT) ----------------------------------
     case 'bingx':
@@ -83,7 +101,8 @@ export function toBinance(symbol: string, from: ExchangeName): string {
     // -- Bybit/BybitDemo/HyroTrader: BTCUSDT passthrough, BCHPERP → BCHUSDC -
     case 'bybit':
     case 'bybitdemo':
-    case 'hyrotrader': {
+    case 'hyrotrader':
+    case 'paper': {
       // Strip expiry date: MNTUSDT-03APR26 → MNTUSDT
       const dashIdx = symbol.indexOf('-');
       const clean = dashIdx > 0 ? symbol.slice(0, dashIdx) : symbol;
@@ -108,8 +127,11 @@ export function toBinance(symbol: string, from: ExchangeName): string {
       return stripped.replace(/-/g, '');
     }
 
-    // -- Coinbase perp: ETH-PERP-INTX → ETHUSDC -----------------------------
+    // -- Coinbase perp: ETH_USDC-PERPETUAL (or the older ETH-PERP-INTX) → ETHUSDC
     case 'coinbase': {
+      if (symbol.endsWith('_USDC-PERPETUAL') && symbol.length > 15) {
+        return symbol.slice(0, -15) + 'USDC';
+      }
       const perpIdx = symbol.indexOf('-PERP-INTX');
       if (perpIdx > 0) {
         return symbol.slice(0, perpIdx) + 'USDC';
@@ -141,9 +163,9 @@ export function toBinance(symbol: string, from: ExchangeName): string {
     case 'hyperliquidspot':
       return symbol.replace('/', '');
 
-    // -- Derive: ETH-PERP → ETHUSDC (USDC-settled perps) --------------------
+    // -- Derive: markets are ETHUSDC (id ETH-PERP); the id form maps to the same pair
     case 'derive':
-      return (symbol.endsWith('-PERP') ? symbol.slice(0, -5) : symbol) + 'USDC';
+      return symbol.endsWith('-PERP') ? symbol.slice(0, -5) + 'USDC' : symbol;
 
     // -- TxFlow: BTC-USDC / BTC-USDT → BTCUSDC / BTCUSDT -------------------
     case 'txflow':
@@ -159,9 +181,18 @@ export function toBinance(symbol: string, from: ExchangeName): string {
       return clean;
     }
 
-    // -- Kraken Spot: BTC/USD → BTCUSD --------------------------------------
-    case 'krakenspot':
-      return symbol.replace('/', '');
+    // -- Kraken Spot: XBT/USD → BTCUSD, XDG/USD → DOGEUSD, AAVE/XBT → AAVEBTC (both sides fold)
+    case 'krakenspot': {
+      const slash = symbol.indexOf('/');
+      if (slash >= 0) {
+        const asset = (code: string) => KRAKEN_SPOT_BASES.get(code) ?? code;
+        return asset(symbol.slice(0, slash)) + asset(symbol.slice(slash + 1));
+      }
+      for (const [code, asset] of KRAKEN_SPOT_BASES) {
+        if (symbol.startsWith(code)) return asset + symbol.slice(code.length);
+      }
+      return symbol;
+    }
 
     // -- KuCoin Spot: BTC-USDT → BTCUSDT -----------------------------------
     case 'kucoinspot':
@@ -219,7 +250,9 @@ export function toBinance(symbol: string, from: ExchangeName): string {
   // Exhaustive check: if a new ExchangeName is added, this line errors:
   // "Type 'newexchange' is not assignable to type 'never'"
   const _exhaustive: never = from;
-  return _exhaustive;
+  // An untyped runtime name reads generically, as Rust `to_binance` does; returning
+  // `_exhaustive` handed back the venue name as the symbol (TEAL-676).
+  return symbol;
 }
 
 // ---------------------------------------------------------------------------
@@ -234,7 +267,6 @@ export function fromBinance(symbol: string, to: ExchangeName): string {
   switch (to) {
     // -- Passthrough: Binance format is the native format -------------------
     case 'binance':
-    case 'binanceinverse':
     case 'binancepm':
     case 'binancespot':
     case 'bitget':
@@ -259,6 +291,10 @@ export function fromBinance(symbol: string, to: ExchangeName): string {
     case 'weex':
       return symbol;
 
+    // -- Binance COIN-M: BTCUSD → BTCUSD_PERP ------------------------------
+    case 'binanceinverse':
+      return `${symbol}_PERP`;
+
     // -- Phemex: passthrough (U prefix only exists on API side, not in our format)
     case 'phemex':
       return symbol;
@@ -266,7 +302,8 @@ export function fromBinance(symbol: string, to: ExchangeName): string {
     // -- Bybit/BybitDemo/HyroTrader: BCHUSDC → BCHPERP, BTCUSDT stays -------
     case 'bybit':
     case 'bybitdemo':
-    case 'hyrotrader': {
+    case 'hyrotrader':
+    case 'paper': {
       if (symbol.endsWith('USDC')) {
         return symbol.slice(0, -4) + 'PERP';
       }
@@ -285,10 +322,10 @@ export function fromBinance(symbol: string, to: ExchangeName): string {
       return `E-${base}-${quote}`;
     }
 
-    // -- Coinbase perp: ETHUSDC → ETH-PERP-INTX ----------------------------
+    // -- Coinbase perp: ETHUSDC → ETH_USDC-PERPETUAL (every perp is USDC-margined)
     case 'coinbase': {
       const { base } = parseBinanceSymbol(symbol);
-      return `${base}-PERP-INTX`;
+      return `${base}_USDC-PERPETUAL`;
     }
 
     // -- Coinbase spot: BTCUSD → BTC-USD ------------------------------------
@@ -309,10 +346,10 @@ export function fromBinance(symbol: string, to: ExchangeName): string {
       return `${base}-PERP`;
     }
 
-    // -- Derive: ETHUSDC → ETH-PERP ----------------------------------------
+    // -- Derive: ETHUSDC → ETHUSDC (every perp is USDC-settled) -------------
     case 'derive': {
       const { base } = parseBinanceSymbol(symbol);
-      return `${base}-PERP`;
+      return `${base}USDC`;
     }
 
     // -- Hyperliquid spot: PURRUSDC → PURR/USDC ----------------------------
@@ -334,10 +371,11 @@ export function fromBinance(symbol: string, to: ExchangeName): string {
       return `PF_${krakenBase}${quote}`;
     }
 
-    // -- Kraken Spot: BTCUSD → BTC/USD -------------------------------------
+    // -- Kraken Spot: BTCUSD → XBT/USD, DOGEUSD → XDG/USD -------------------
     case 'krakenspot': {
       const { base, quote } = parseBinanceSymbol(symbol);
-      return `${base}/${quote}`;
+      const krakenBase = [...KRAKEN_SPOT_BASES].find(([, asset]) => asset === base)?.[0];
+      return `${krakenBase ?? base}/${quote}`;
     }
 
     // -- KuCoin Spot: BTCUSDT → BTC-USDT -----------------------------------
@@ -346,12 +384,9 @@ export function fromBinance(symbol: string, to: ExchangeName): string {
       return `${base}-${quote}`;
     }
 
-    // -- KuCoin: BTCUSDT → XBTUSDTM ----------------------------------------
-    case 'kucoin': {
-      const { base, quote } = parseBinanceSymbol(symbol);
-      const kucoinBase = base === 'BTC' ? 'XBT' : base;
-      return `${kucoinBase}${quote}M`;
-    }
+    // -- KuCoin futures: the store keys markets by BTCUSDT; XBTUSDTM is only the venue id
+    case 'kucoin':
+      return symbol;
 
     // -- GRVT/Backpack: BTCUSDT → BTC_USDT_PERP ----------------------------
     case 'grvt':
@@ -384,7 +419,8 @@ export function fromBinance(symbol: string, to: ExchangeName): string {
   }
 
   const _exhaustive: never = to;
-  return _exhaustive;
+  // As in `toBinance`: an untyped runtime name reads generically, never as the venue name.
+  return symbol;
 }
 
 // ---------------------------------------------------------------------------

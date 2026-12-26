@@ -57,8 +57,9 @@ struct BridgeRule {
     api_key_index_required: bool,
     isolated_book_subscriptions: bool,
     dispatch_signing: bool,
+    public_key: bool,
     read_credentials: ReadCredentialsPolicy,
-    #[cfg(any(feature = "phemex", feature = "okx"))]
+    #[cfg(any(feature = "phemex", feature = "okx", feature = "bybit"))]
     helpers: Option<HelperCapabilities>,
 }
 
@@ -92,10 +93,14 @@ pub struct BridgeConstruction {
     pub api_key_index_required: bool,
     pub isolated_book_subscriptions: bool,
     pub dispatch_signing: bool,
+    /// `key` is a public address the engine reads, so the bridge keeps it under dispatch
+    /// signing. Omitted when false, so undeclared families keep their exact record.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub public_key: bool,
     /// Omitted when `Install`, so undeclared families keep their exact record.
     #[serde(skip_serializing_if = "ReadCredentialsPolicy::is_install")]
     pub read_credentials: ReadCredentialsPolicy,
-    #[cfg(any(feature = "phemex", feature = "okx"))]
+    #[cfg(any(feature = "phemex", feature = "okx", feature = "bybit"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub helpers: Option<HelperCapabilities>,
 }
@@ -128,8 +133,9 @@ pub fn bridge(venue: &str, options: &EngineOptions) -> BridgeConstruction {
         api_key_index_required: rule.api_key_index_required,
         isolated_book_subscriptions: rule.isolated_book_subscriptions,
         dispatch_signing: rule.dispatch_signing,
+        public_key: rule.public_key,
         read_credentials: rule.read_credentials,
-        #[cfg(any(feature = "phemex", feature = "okx"))]
+        #[cfg(any(feature = "phemex", feature = "okx", feature = "bybit"))]
         helpers: rule.helpers,
     }
 }
@@ -323,7 +329,7 @@ fn resolve_with_pending_setup(
 
 // Keep helper definitions after existing functions so unrelated families retain
 // their panic locations as well as their layout and certified compiled bytes.
-#[cfg(any(feature = "phemex", feature = "okx"))]
+#[cfg(any(feature = "phemex", feature = "okx", feature = "bybit"))]
 /// Optional SDK helpers available from the shared declaration before startup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -332,6 +338,8 @@ pub struct HelperCapabilities {
     pub resolve_leverage_context: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fetch_algo_orders: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ticker_interest: Option<bool>,
 }
 
 impl ReadCredentialsPolicy {

@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { BaseExchange } from '../../exchanges/base';
 import { RustEngineExchange as OrderlyExchange, RustEngineExchange } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
-import { OrderSide, OrderStatus, OrderType } from '../../types';
+import { OrderSide, OrderStatus, OrderTimeInForce, OrderType } from '../../types';
 import { nativeFixture } from '../cutover/nativeFixture';
 import { adoptEngineCapabilities } from '../fixtures/engineCapabilities';
 import { ApexOmniExchange } from '../reference/apexomni/apexomni.exchange';
@@ -52,6 +52,7 @@ vi.mock('../../exchanges/rust/betaVenues', async (importOriginal) => {
 // call rejects — emitting first — before ANY transport is touched.
 
 const MARKET: Market = {
+  reduceOnlyMarket: false,
   id: 'BTCUSDT',
   symbol: 'BTCUSDT',
   base: 'BTC',
@@ -96,6 +97,14 @@ const HONORING: Array<[string, ExchangeCtor]> = [
   ['weex', RustEngineExchange],
   ['woo', WOOXExchange],
 ];
+
+// TEAL-547: Bitrue protective and bracket shapes are covered by positive native/TS payload tests now.
+const REGULAR_ONLY = HONORING.filter(([name]) => name !== 'bitrue');
+// TEAL-550: these Rust adapters honor one standalone stop (rust.client-order-id-rules.test.ts).
+const STANDALONE_STOP_HONORING = new Set(['bitget', 'bitgetusdc']);
+const NO_STANDALONE_STOP = REGULAR_ONLY.filter(
+  ([name, Ctor]) => !(Ctor === RustEngineExchange && STANDALONE_STOP_HONORING.has(name)),
+);
 
 // Honor a caller ID on EVERY shape, not only plain Limit/Market: a stop is one
 // native order, and on a bracket the ID goes on the entry while each TP/SL leg
@@ -220,25 +229,40 @@ describe('clientOrderId fails closed before any write', () => {
     vi.spyOn(HyrotraderExchange.prototype, 'getBybitRestBaseUrl').mockReturnValue('https://simulator.test');
   });
 
-  it.each(HONORING)('%s rejects a caller ID on a TP/SL bracket shape before any transport', async (name, Ctor) => {
+  it.each(REGULAR_ONLY)('%s rejects a caller ID on a TP/SL bracket shape before any transport', async (name, Ctor) => {
     const { exchange, transportCalls, emitted } = setup(name, Ctor);
 
-    await expect(exchange.placeOrder(order({ clientOrderId: '12345', stopLoss: 49_000 }))).rejects.toThrow(
+    // Paradex takes a bracket only on an entry that cannot rest (TEAL-1181); a resting one is the next case
+    const timeInForce = name === 'paradex' ? OrderTimeInForce.ImmediateOrCancel : undefined;
+    await expect(exchange.placeOrder(order({ clientOrderId: '12345', stopLoss: 49_000, timeInForce }))).rejects.toThrow(
       /clientOrderId cannot be honored for this order shape/,
     );
     expect(emitted).toEqual([expect.stringMatching(/clientOrderId cannot be honored/)]);
     expect(transportCalls).not.toHaveBeenCalled();
   });
 
-  it.each(HONORING)('%s rejects a caller ID on a standalone stop before any transport', async (name, Ctor) => {
-    const { exchange, transportCalls, emitted } = setup(name, Ctor);
+  it('paradex refuses a resting bracket with a caller ID for its stop, before any transport', async () => {
+    const { exchange, transportCalls, emitted } = setup('paradex', ParadexExchange);
 
-    await expect(
-      exchange.placeOrder(order({ type: OrderType.StopLoss, side: OrderSide.Sell, clientOrderId: '12345' })),
-    ).rejects.toThrow(/clientOrderId cannot be honored/);
-    expect(emitted).toHaveLength(1);
+    await expect(exchange.placeOrder(order({ clientOrderId: '12345', stopLoss: 49_000 }))).rejects.toThrow(
+      /can't attach a stop-loss or take-profit to a limit order that may rest/,
+    );
+    expect(emitted).toEqual([expect.stringMatching(/limit order that may rest/)]);
     expect(transportCalls).not.toHaveBeenCalled();
   });
+
+  it.each(NO_STANDALONE_STOP)(
+    '%s rejects a caller ID on a standalone stop before any transport',
+    async (name, Ctor) => {
+      const { exchange, transportCalls, emitted } = setup(name, Ctor);
+
+      await expect(
+        exchange.placeOrder(order({ type: OrderType.StopLoss, side: OrderSide.Sell, clientOrderId: '12345' })),
+      ).rejects.toThrow(/clientOrderId cannot be honored/);
+      expect(emitted).toHaveLength(1);
+      expect(transportCalls).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(HONORING)('%s rejects a caller ID that breaks the venue charset before any transport', async (name, Ctor) => {
     const { exchange, transportCalls, emitted } = setup(name, Ctor);
@@ -266,7 +290,7 @@ describe('clientOrderId fails closed before any write', () => {
       exchange.placeOrders([
         order(),
         order({ clientOrderId: '12345' }),
-        order({ type: OrderType.TakeProfit, side: OrderSide.Sell, clientOrderId: '67890' }),
+        order({ type: OrderType.TrailingStopLoss, side: OrderSide.Sell, clientOrderId: '67890' }),
       ]),
     ).rejects.toThrow(/clientOrderId cannot be honored/);
     expect(transportCalls).not.toHaveBeenCalled();
@@ -444,13 +468,32 @@ describe('mintClientOrderId', () => {
     );
   });
 
+  // TEAL-634: a per-account BloFin BrokerID changes only the payload `brokerId`. Own-order
+  // recognition and Auto SL ownership tags read this prefix, so it stays the default.
+  it.each([undefined, 'SyntheticAffil02', 'bad-broker'])(
+    'blofin keeps the default broker prefix with a per-account BrokerID of %j',
+    (blofinBrokerId) => {
+      const store = new FrameStore();
+      store.apply(
+        nativeFixture(
+          { markets: [MARKET] },
+          store.markets.map((row) => row.symbol),
+        ),
+      );
+      const options = { key: 'key', secret: 'secret', passphrase: 'passphrase' };
+      const exchange = new RustEngineExchange('blofin', { ...options, extra: { blofinBrokerId } }, store);
+      adoptEngineCapabilities(exchange);
+      expect(exchange.mintClientOrderId(order())).toMatch(/^b3cdedc0a20880ba/);
+    },
+  );
+
   it.each(NOT_HONORING)('%s mints nothing', (name, Ctor) => {
     const { exchange, emitted } = setup(name, Ctor);
     expect(exchange.mintClientOrderId(order())).toBeUndefined();
     expect(emitted).toEqual([]);
   });
 
-  it.each(HONORING)('%s mints nothing for a shape or size it would refuse', (name, Ctor) => {
+  it.each(REGULAR_ONLY)('%s mints nothing for a shape or size it would refuse', (name, Ctor) => {
     const { exchange, emitted } = setup(name, Ctor);
     expect(exchange.mintClientOrderId(order({ stopLoss: 49_000 }))).toBeUndefined();
     expect(exchange.mintClientOrderId(order({ type: OrderType.StopLoss, triggerPrice: 49_000 }))).toBeUndefined();

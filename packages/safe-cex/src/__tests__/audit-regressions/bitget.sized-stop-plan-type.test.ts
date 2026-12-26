@@ -7,6 +7,7 @@ import { applyReferenceFixture } from '../cutover/referenceFixture';
 import { BitgetExchange } from '../reference/bitget/bitget.exchange';
 
 const market = {
+  reduceOnlyMarket: true,
   id: 'TRXUSDT',
   symbol: 'TRXUSDT',
   base: 'TRX',

@@ -82,7 +82,7 @@ jobs:
           node-version: '22'
 
       - name: Verify account isolation
-        run: node --test apps/web/cypress/scripts/account-isolation.test.js
+        run: node scripts/node-test.mjs apps/web/cypress/scripts/account-isolation.test.js
 
       - name: Resolve target URL
         id: url

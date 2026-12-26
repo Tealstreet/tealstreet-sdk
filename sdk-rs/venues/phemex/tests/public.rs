@@ -128,6 +128,26 @@ fn real_value_products_and_packed_ticker() {
 }
 
 #[test]
+fn an_unchanged_packed_ticker_keeps_its_references_fresh() {
+    // TEALSTREET-NEXT-F6S: a live but flat mark read stale and refused a protective edit.
+    use safe_cex_engine::model::StopTriggerType::{IndexPrice, LastPrice, MarkPrice};
+    let (mut e, socket) = started();
+    let pack = r#"{"method":"perp_market24h_pack_p.update","data":[["BTCUSDT","20000",0,0,"21000","12",0,"300","20999","21001","0.0002",0]]}"#;
+    e.handle(1_000., Event::WsMessage { socket, text: pack });
+    e.handle(7_000., Event::WsMessage { socket, text: pack });
+    for reference in [LastPrice, MarkPrice, IndexPrice] {
+        assert_eq!(
+            e.store().reference_seen_at("BTCUSDT", reference),
+            Some(7_000.)
+        );
+    }
+    assert!(
+        safe_cex_engine::protective_amend::fresh_reference(e.store(), "BTCUSDT", MarkPrice, 7_500.)
+            .is_some()
+    );
+}
+
+#[test]
 fn candle_limit_selects_a_bounded_recent_window_even_with_an_old_from() {
     let now = 1_700_000_000_000.;
     let week_ago = now - 7. * 24. * 60. * 60. * 1000.;

@@ -3,7 +3,9 @@
 Protective-amend guards that end before a mutation carry the closed cause
 `PROTECTIVE_AMEND_REFUSED` with `notSent`. This includes a changed original,
 missing protected side, crossed trigger or stale reference (TEALSTREET-NEXT-EQT,
-EQQ, EYP, EZN). The cause survives worker command classification and diagnostic
+EQQ, EYP, EZN), an OKX stop that changed while its native parameters were read
+(FAH), a Bybit Partial stop no longer open when its edit is planned (FAV), and
+Hyperliquid's refusal of linked TP/SL edits it cannot carry (DZG). The cause survives worker command classification and diagnostic
 tags; a typed `order.rejected` notice is a warning. Command completion and journal
 projection drop it for any other outcome, protection loss/restoration, partial
 counts/IDs or any element that was not `notSent`, so those failures keep their existing severity.
@@ -42,6 +44,27 @@ hedged side's leverage and the selected margin-mode boundary.
 Position population proof and the venue rejection audit are documented in
 [`POSITION_COMPLETENESS.md`](POSITION_COMPLETENESS.md). Consumers must require
 `loaded.positionsComplete` before interpreting an empty table as flat.
+
+`loaded.ordersStale` (STATUS loaded bit 6) means a socket that carries account
+orders closed or reopened, and the account has not been listed whole since.
+`loaded.orders` stays true and the last rows stay visible, so reads and cancels
+keep working. A writer that acts on a missing order, as automatic stop loss does,
+must wait for it to clear, with a limit: some venues list orders again slowly, or
+not at all after a failed read. An older source never sends the bit.
+
+- `set_orders` and `commit_orders_snapshot` end a gap, so call them only with the
+  whole account's orders. For one part, or rows kept after a failed or discarded
+  read, use `set_orders_part` / `commit_orders_snapshot_part`.
+- `commit_orders_read` ends a gap once every key of its account scope was read by
+  requests sent after it, with no market refused and no row unreadable.
+  `set_orders_loaded` never does.
+- A Business socket counts only where `Venue::business_carries_orders` says so
+  (OKX stop orders).
+- On venues without `commit_orders_read`, a list asked for before the reopen and
+  answered after it still ends the gap. So does a list with an unreadable row, on
+  most of them: a clear flag does not prove that an order nobody could read is absent.
+- A list read while the socket is still down clears the flag until the socket
+  reopens.
 
 ## Crates
 
@@ -106,6 +129,47 @@ EIP-712 venues encode their fixed domain and message words locally. Shared crypt
 combines their hashes with the EIP-191 `0x1901` prefix and signs the digest; the
 dynamic ABI parser is used only by independent tests.
 
+## Position unrealized PnL (TEAL-146)
+
+Public `Position.unrealizedPnl` is USD-valued on inverse markets. The engine's
+output boundary converts settle-coin PnL at a finite positive ticker mark and
+preserves the coin amount in `extra.unrealizedPnlNative`. Before that mark is
+available it retains the snapshot's `abs(notional) / abs(contracts)` valuation;
+if neither valuation is usable, the existing numeric display default is zero.
+Zero native PnL needs no price. A last trade or entry price never overrides a
+valid mark. Changes to that market's mark republish position output even if
+the private position row has not changed.
+
+| SDK product                                                                                           | Venue PnL field and unit                                  | Conversion owner                                                                                  |
+| ----------------------------------------------------------------------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Bybit inverse perpetuals and dated futures (`bybitinverse`, plus `bybit` with `enableInverseMarkets`) | `unrealisedPnl`, settle coin                              | Engine output; internal positions and balance calculations retain native inputs                   |
+| Binance COIN-M perpetuals and delivery futures (`binanceinverse`, `Variant::CoinM`)                   | REST `unRealizedProfit`, private stream `up`, margin coin | Engine output                                                                                     |
+| Bitget Classic COIN-FUTURES (`bitgetinverse`)                                                         | `unrealizedPL`, margin coin                               | Engine output; inverse UTA remains unsupported                                                    |
+| OKX inverse swaps and supported EEA X-Perps (`okx`, `okxdemo`, `okxeu`, `okxeudemo`)                            | `upl`, settlement currency                                | OKX's mapper already converts base-coin `upl` at mark; engine output passes its USD value through |
+
+The other current discovery paths do not expose inverse positions: Kraken lists
+only `PF_` products (excluding `PI_`/`FI_` inverse contracts); KuCoin selects
+USDT-settled, non-expiring futures; Phemex selects USDT/USDC `PerpetualV2`.
+Binance PM uses the USD-M catalogue. Other venue mappers do not set inverse
+market metadata. These exclusions do not claim those exchanges lack inverse
+products.
+
+`Store::public_positions`, binary position frames, host display projections and
+algo snapshots share this output policy. Frame-fed consumers already receive
+USD PnL and republish it unchanged, even with a local catalogue and a different
+mark. Do not multiply the public field by a price again. OKX's converted PnL
+must not be labeled as a native coin amount.
+
+NX's `UnrealizedPnlColumn` already reads the public USD field directly and uses
+the native extra only for its coin tooltip. No NX consumer conversion is needed.
+The mobile inverse-placeholder removal remains a consumer follow-up after its
+SDK/host version includes this contract.
+
+The historical `parity/MANIFEST-SPEC.md` was removed with the old JS-emulating
+port in `e3c58fb1eb`. Its representation and deliberate-divergence decisions
+do not require a second currency field here: AGT-391 already established this
+USD/native pair. The retained TS references mirror the mark-first policy.
+
 ## Commands
 
 From `sdk-rs/`, with the toolchain pinned by `rust-toolchain.toml`:
@@ -166,6 +230,19 @@ untyped ticker frames, and explicitly unknown references retire that proof.
 REST seeds and other symbols' traffic cannot supply it. The protective-amend
 freshness limit remains five seconds without confirmation; unknown prices stay
 unknown. Spot, options and Hyro retain their existing snapshot/observation rules.
+
+## Algo store reads
+
+Algos read their own copy of an account's store. After each batch of frames the host reads
+only what changed since that copy's last read (`AlgoStore::engine_read`): the ticker rows
+that moved, and the markets with their order minimums only when the catalogue changed. A
+replaced ticker table is read whole. Every Store change to a ticker or market must
+therefore advance its revision, and `Venue::order_minimum` may read venue state only if
+that state changes together with `set_markets`, or the venue calls
+`Store::order_minimums_changed` (Bybit's refresh, which skips unchanged rows). Orders,
+positions and balances are still read whole. So is the list of symbols whose price may be
+old (`Venue::stale_tickers`, TEAL-943): a price grows old without a write, so an unchanged
+row is never proof of a fresh one. `cargo run --release -p safe-cex-algos --example projection_profile` times it.
 
 ## Ticker reference seen-times across table replacement
 
@@ -285,6 +362,20 @@ stream and full raw-ID comparisons are retained. Production crypto globals are
 never patched, and signing stays cryptographic unless a test explicitly supplies
 its separate source. Test fixtures deliberately inject both sources through the
 `test-support` feature; production constructors have no implicit seeded mode.
+
+## Builder-fee exemption (TEAL-571)
+
+The registry resolves `EngineOptions::builder_fee_exempt` (`builderFeeExempt`, default false)
+with the venue and effective account mode using the `builderFee` table in
+`construction-rules.json`. Web approval callers use the same table. LOCAL, COSIGNED and
+DELEGATED engines share the trading policy. Public-only engines have no builder fees.
+
+The decision covers Hyperliquid (including spot), Lighter (including Robinhood),
+AsterDEX V3 and GRVT. Venue adapters consume it before assembling orders or requesting
+approval. Orderly broker identity, Paradex partner data and Derive referral attribution
+are separate venue fields. Hosted servers take the exemption from the verified proxy
+token (`hosts/server/DESIGN.md`, Authentication). `registry/tests/builder_fee_policy.rs`
+covers the decision matrix.
 
 ## Account transport routing
 
@@ -441,6 +532,29 @@ serialization, and the public error-event classification. Background
 exports `OrderRefusalCause`; TS command classification accepts only those two
 values. Unknown codes remain untyped, even if their messages contain those words.
 The UI chooses warning colour; SDK error levels and write authority stay unchanged.
+
+### An order the exchange ended by itself (TEAL-1190)
+
+`Cx::exchange_cancelled` (`engine/src/exchange_cancel.rs`) is the one way a venue reports it, once
+per order. The event stays `order.rejected` at `error` with its usual message, and adds
+`fields.exchangeCancel` (a `CancelReason` word), `orderId`, `clientOrderId`, `symbol`, `side`,
+`orderType`, `price`, `amount`, `filled` and `remaining`; `amount`, `filled` and `remaining` share
+one unit, and a market order has no `price`. Apps build their own text from the fields and show the venue's (`venueCode`,
+`venueMessage`) when the word is `other` or unknown to them.
+
+- The venue crate decides what counts, in its own `exchange_cancel.rs` where it has one: never a
+  cancel somebody asked for, an IOC or FOK ending as its terms say, or a stop, target or reduce-only
+  order that ended with its position or partner. A row that disappears without a terminal status
+  (reconnect, fresh list) proves nothing and raises nothing.
+- A feed can replay an old terminal row. A venue that feeds `observe_protocol_time` drops it with
+  `Cx::is_fresh`, which reads the calibrated clock; never compare venue time with `cx.now`, which
+  is wrong on a computer with a wrong clock. A venue that does not calibrate asks its own store
+  instead: tell only an order still open there.
+- An order a chase or TWAP placed is lowered to `info` by both hosts (`ManagedOrders`): the algo
+  tells the port through `AccountPort::manages` before it sends. A stop is never lowered.
+- The hosted server still sends the message as an `error` op for apps that predate the fields, with
+  `{ "exchangeCancel": true }` beside it, so an app that reads the event drops the repeat. Neither
+  side has to ship first.
 
 No-position command mappings cover OKX 51169, Bitget Classic 22002/31008 and UTA
 25227/25601, BingX 101205, Bitunix 30004/30018, GRVT's captured 2400,

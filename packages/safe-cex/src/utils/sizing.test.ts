@@ -17,6 +17,7 @@ import { Market } from '../types';
 
 // Helper to create mock markets
 const createLinearMarket = (overrides?: Partial<Market>): Market => ({
+  reduceOnlyMarket: false,
   id: 'BTCUSDT',
   symbol: 'BTCUSDT',
   base: 'BTC',
@@ -32,6 +33,7 @@ const createLinearMarket = (overrides?: Partial<Market>): Market => ({
 });
 
 const createInverseMarket = (overrides?: Partial<Market>): Market => ({
+  reduceOnlyMarket: false,
   id: 'XBTUSD',
   symbol: 'XBTUSD',
   base: 'BTC',
@@ -47,6 +49,7 @@ const createInverseMarket = (overrides?: Partial<Market>): Market => ({
 });
 
 const createQuantoMarket = (overrides?: Partial<Market>): Market => ({
+  reduceOnlyMarket: false,
   id: 'ETHUSD',
   symbol: 'ETHUSD',
   base: 'ETH',

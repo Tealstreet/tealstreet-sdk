@@ -170,6 +170,12 @@ describe('math expressions in preprocessSegment', () => {
     expect(preprocessSegment('buy 1 at $entry +1%', ctx)).toBe('buy 1 at 50500');
   });
 
+  it('adds an anchor amount offset decimal-safely, as `at +0.005` does', () => {
+    // Float addition gives 0.034999999999999996, which rounds a whole tick lower.
+    const ctx = makeCtx([pos({ entryPrice: 0.03 })]);
+    expect(preprocessSegment('buy 1 at $entry +0.005', ctx)).toBe('buy 1 at 0.035');
+  });
+
   it('does not interfere with size tokens like `100$` / `5%`', () => {
     const ctx = makeCtx();
     // `100$` is not math — it's a size suffix. MATH_TOKEN_RE doesn't

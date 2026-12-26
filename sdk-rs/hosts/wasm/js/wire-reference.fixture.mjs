@@ -82,6 +82,7 @@ const CAPABILITY_FLAGS = [
   'finiteHistoryBounds', 'rejectOrderHistoryFilters', 'publicCatalogueValidation',
   'isolatedBookSubscriptions', 'inverseClosedPositions', 'scheduleCancel', 'orderHistoryNeedsSymbol',
   'freshPositions', 'nukeAccountCancel', 'symbolCancelMissesUnseen', 'orderReadCovers',
+  'enforcesReduceOnly',
 ];
 const CAPABILITY_ENUMS = [
   ['account', ['unsupported', 'query', 'afterLoad']],
@@ -93,7 +94,7 @@ const CAPABILITY_ENUMS = [
   ['closedPositionFormat', ['unsupported', 'bybit', 'okx', 'blofin', 'bitunix']],
   ['fillHistoryTime', ['asProvided', 'secondsOrMilliseconds', 'nonnegativeSecondsOrMilliseconds']],
 ];
-export const LOADED_FLAG = { BALANCE: 1, ORDERS: 2, MARKETS: 4, TICKERS: 8, POSITIONS: 16, POSITIONS_COMPLETE: 32 };
+export const LOADED_FLAG = { BALANCE: 1, ORDERS: 2, MARKETS: 4, TICKERS: 8, POSITIONS: 16, POSITIONS_COMPLETE: 32, ORDERS_STALE: 64 };
 export const STATUS_FLAG = { HEDGED: 1, LATENCY_MEASURED: 2 };
 
 export const ORDER_COLUMNS = ['price', 'amount', 'filled', 'remaining', 'lastUpdate', 'takeProfit', 'stopLoss'];

@@ -62,6 +62,7 @@ const createBracketExchange = () => {
     {
       markets: [
         {
+          reduceOnlyMarket: true,
           id: 'BTC-USDT',
           symbol: 'BTC-USDT',
           base: 'BTC',

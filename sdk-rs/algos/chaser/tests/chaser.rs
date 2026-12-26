@@ -10,7 +10,7 @@ use safe_cex_chaser::{
     ChaserFactory, MAX_CHASES_PER_ACCOUNT, Progress, UNCONFIRMED_ORDER_STOP_REASON,
 };
 use safe_cex_engine::engine::{Command, CommandId, Fill};
-use safe_cex_engine::error::{ErrorKind, Outcome, VenueError};
+use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome, VenueError};
 use safe_cex_engine::model::{
     Limits, Market, MinMax, Order, OrderSide, OrderStatus, OrderType, Position, PositionSide,
     Precision, Ticker,
@@ -317,6 +317,8 @@ fn market() -> Market {
         is_spot: None,
         is_perpetual: None,
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
         taker_fee: None,
         maker_fee: None,
     }
@@ -976,6 +978,56 @@ async fn a_binance_post_only_cross_retries_to_its_bound() {
         assert_eq!(tries.get(), 19);
         assert_eq!(port.errors().len(), 1, "{:?}", port.errors());
         assert!(port.errors()[0].contains("after 20 tries"), "{:?}", port.errors());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_phemex_trading_table_stops_placement_without_retry() {
+    local(async {
+        let port = FakePort::new("phemex");
+        let message = "Too many requests are in progress for Phemex trading. Your request was not sent. Try again shortly.";
+        let tries = refuse_placements(
+            &port,
+            VenueError::new(message)
+                .kind(ErrorKind::RateLimited)
+                .outcome(Outcome::NotSent)
+                .cause_code(ErrorCause::PhemexTradingCapacity),
+        );
+        let _chase = start(&port, BUY_ONE);
+        settle(30_000).await;
+        assert_eq!(tries.get(), 1);
+        assert_eq!(port.completes().len(), 1);
+        assert!(port.errors().is_empty());
+        assert_eq!(
+            warnings(&port),
+            [format!(r#""Chaser for BTCUSDT stopped: {message}""#)]
+        );
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delayed_capacity_refusal_preserves_the_users_stop() {
+    local(async {
+        let port = FakePort::new("phemex");
+        port.place_answer_ms.set(2_000);
+        let tries = refuse_placements(
+            &port,
+            VenueError::new("Phemex trading is busy")
+                .kind(ErrorKind::RateLimited)
+                .outcome(Outcome::NotSent)
+                .cause_code(ErrorCause::PhemexTradingCapacity),
+        );
+        let (factory, cx) = start(&port, BUY_ONE);
+        settle(500).await;
+        let id = stop(&factory, &cx);
+        settle(2_000).await;
+        assert_eq!(tries.get(), 1);
+        assert!(warnings(&port).is_empty());
+        assert_eq!(port.completes()[0]["stopReason"], "User cancelled");
+        let progress = factory.book().progress(&id).unwrap();
+        assert!(progress.ended);
     })
     .await;
 }
@@ -1682,6 +1734,234 @@ async fn nuke_and_dispose_wait_for_a_placement_on_the_wire_and_cancel_it() {
     .await;
 }
 
+/// A TWAP whose own outcome is unknown halts its chases without a write (#3355), but a nuke
+/// or disposal must still settle an order one of them has on its way (TEAL-1066).
+#[tokio::test(start_paused = true)]
+async fn a_halted_chases_order_on_its_way_is_cancelled_by_a_nuke_or_disposal() {
+    local(async {
+        for (halt_first, nuke) in [(true, true), (true, false), (false, true), (false, false)] {
+            let port = FakePort::new("bybit");
+            port.accept_placements();
+            port.place_answer_ms.set(2_000);
+            let (factory, _cx) = start(&port, BUY_ONE);
+            settle(500).await;
+            let book = factory.book();
+            let id = book.active_chasers()[0].id.clone();
+            let settling = async {
+                if nuke {
+                    book.stop_for_nuke("nuked").await;
+                } else {
+                    book.shutdown("disposed").await;
+                }
+            };
+            if halt_first {
+                book.halt_keep_order(&id);
+                settle(500).await;
+                settling.await;
+            } else {
+                tokio::join!(settling, async {
+                    settle(500).await;
+                    book.halt_keep_order(&id);
+                });
+            }
+            assert_eq!(port.placements().len(), 1);
+            assert_eq!(port.cancels(), ["o1"], "halt first: {halt_first}");
+            assert_eq!(completions(&port), 1);
+            assert!(book.active_chasers().is_empty());
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_nuke_names_an_order_whose_cancel_was_already_unknown_and_never_resends_it() {
+    local(async {
+        let port = FakePort::new("bybit");
+        port.accept_placements();
+        let cx = AlgoCx::new(port.clone(), Scope::new());
+        let factory = ChaserFactory::new(cx.clone());
+        let book = factory.book();
+        let options = serde_json::json!({"symbol":"BTCUSDT","size":1,"side":"buy",
+            "maxAttempts":10,"twapId":"t1"});
+        let mut options: safe_cex_chaser::ChaserOptions = serde_json::from_value(options).unwrap();
+        options.twap_id = Some("t1".into());
+        book.start_with_id("slice".into(), options).unwrap();
+        settle(1100).await;
+        cancels_fail_until(&port, VenueError::new("lost").outcome(Outcome::Unknown));
+        // The stopped slice is still reading its final fills when the nuke arrives.
+        port.query_answer_ms.set(3_000);
+        book.remove("slice");
+        settle(100).await;
+        assert_eq!(port.cancels(), ["o1"]);
+        let cleanup = Rc::new(safe_cex_algos::cleanup::NukeCleanup::new(port.clone()));
+        book.stop_for_hosted_nuke("nuked", &cleanup).await;
+        assert_eq!(port.cancels(), ["o1"], "an unknown cancel is never resent");
+        let left = cleanup.left_open();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0].id.as_deref(), Some("o1"));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_halted_chase_names_the_order_that_lands_afterwards_and_leaves_it() {
+    local(async {
+        let port = FakePort::new("bybit");
+        port.accept_placements();
+        port.place_answer_ms.set(2_000);
+        let (factory, _cx) = start(&port, BUY_ONE);
+        settle(500).await;
+        let id = factory.book().active_chasers()[0].id.clone();
+        factory.book().halt_keep_order(&id);
+        settle(5_000).await;
+        assert!(port.cancels().is_empty());
+        let named: Vec<_> = port
+            .emitted
+            .borrow()
+            .iter()
+            .filter(|(op, text)| op == "error" && text.contains("o1"))
+            .map(|(_, text)| text.clone())
+            .collect();
+        assert_eq!(named.len(), 1, "{named:?}");
+        assert!(named[0].contains("may still be open"), "{named:?}");
+        assert_eq!(completions(&port), 1);
+        assert!(factory.book().active_chasers().is_empty());
+    })
+    .await;
+}
+
+/// A chase halted while its order was on its way, that order having since landed. With
+/// `finished` the chase has left the book too; otherwise it still reads its final fills.
+async fn halted_then_landed(
+    port: &Rc<FakePort>,
+    finished: bool,
+) -> Rc<safe_cex_chaser::ChaserBook> {
+    port.accept_placements();
+    port.place_answer_ms.set(2_000);
+    let (factory, _cx) = start(port, BUY_ONE);
+    settle(500).await;
+    let book = factory.book();
+    if !finished {
+        port.query_answer_ms.set(60_000);
+    }
+    book.halt_keep_order(&book.active_chasers()[0].id);
+    settle(5_000).await;
+    assert!(port.cancels().is_empty());
+    assert_eq!(book.active_chasers().is_empty(), finished);
+    book
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_that_landed_after_its_chase_was_halted_is_cancelled_by_a_later_nuke() {
+    local(async {
+        for (finished, hosted) in [(true, true), (true, false), (false, true), (false, false)] {
+            let port = FakePort::new("bybit");
+            let book = halted_then_landed(&port, finished).await;
+            port.query_answer_ms.set(0);
+            let cleanup = Rc::new(safe_cex_algos::cleanup::NukeCleanup::new(port.clone()));
+            for _ in 0..2 {
+                if hosted {
+                    book.stop_for_hosted_nuke("nuked", &cleanup).await;
+                } else {
+                    book.stop_for_nuke("nuked").await;
+                }
+            }
+            assert_eq!(
+                port.cancels(),
+                ["o1"],
+                "finished {finished}, hosted {hosted}"
+            );
+            assert!(cleanup.left_open().is_empty(), "{:?}", cleanup.left_open());
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landed_order_whose_nuke_cancel_is_unknown_is_named_and_not_resent() {
+    local(async {
+        let port = FakePort::new("bybit");
+        let book = halted_then_landed(&port, true).await;
+        cancels_fail_until(&port, VenueError::new("lost").outcome(Outcome::Unknown));
+        let cleanup = Rc::new(safe_cex_algos::cleanup::NukeCleanup::new(port.clone()));
+        for _ in 0..2 {
+            book.stop_for_hosted_nuke("nuked", &cleanup).await;
+        }
+        assert_eq!(port.cancels(), ["o1"]);
+        let left = cleanup.left_open();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0].id.as_deref(), Some("o1"));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landed_order_seen_ending_is_left_alone_by_a_nuke_and_an_open_one_by_disposal() {
+    local(async {
+        let port = FakePort::new("bybit");
+        let book = halted_then_landed(&port, true).await;
+        port.update_order("o1", |row| row.status = OrderStatus::Canceled);
+        settle(10).await;
+        port.store.borrow_mut().orders.clear();
+        let cleanup = Rc::new(safe_cex_algos::cleanup::NukeCleanup::new(port.clone()));
+        book.stop_for_hosted_nuke("nuked", &cleanup).await;
+        assert!(port.cancels().is_empty());
+        assert!(cleanup.left_open().is_empty(), "{:?}", cleanup.left_open());
+
+        let port = FakePort::new("bybit");
+        let book = halted_then_landed(&port, true).await;
+        book.shutdown("disposed").await;
+        assert!(port.cancels().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_nuke_settles_the_replacement_of_a_chase_halted_while_placing_it() {
+    local(async {
+        // The replacement lands, or its placement never gets a confirmed answer.
+        for lands in [true, false] {
+            let port = FakePort::new("bybit");
+            port.accept_placements();
+            let (factory, _cx) = start(&port, BUY_ONE);
+            settle(1100).await;
+            port.place_answer_ms.set(2_000);
+            if !lands {
+                let mut inner = port.responder.replace(Box::new(|_| Ok("[]".into())));
+                *port.responder.borrow_mut() = Box::new(move |command| match command {
+                    Command::PlaceOrders { .. } => {
+                        Err(VenueError::new("lost").outcome(Outcome::Unknown))
+                    }
+                    other => inner(other),
+                });
+            }
+            port.set_ticker(101.0, 101.5);
+            settle(1_000).await;
+            assert_eq!(port.placements().len(), 2);
+            assert_eq!(port.cancels(), ["o1"]);
+            port.update_order("o1", |row| row.status = OrderStatus::Canceled);
+            let book = factory.book();
+            book.halt_keep_order(&book.active_chasers()[0].id);
+            // Still reading its final fills when the nuke arrives.
+            port.query_answer_ms.set(10_000);
+            settle(3_000).await;
+            assert_eq!(book.active_chasers().len(), 1);
+            let cleanup = Rc::new(safe_cex_algos::cleanup::NukeCleanup::new(port.clone()));
+            book.stop_for_hosted_nuke("nuked", &cleanup).await;
+            let left = cleanup.left_open();
+            if lands {
+                assert_eq!(port.cancels(), ["o1", "o2"]);
+                assert!(left.is_empty(), "{left:?}");
+            } else {
+                assert_eq!(port.cancels(), ["o1"]);
+                assert_eq!(left.len(), 1, "{left:?}");
+                assert_eq!(left[0].id, None);
+            }
+        }
+    })
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_slow_replacement_row_does_not_read_as_the_order_leaving_the_book() {
     local(async {
@@ -2091,6 +2371,41 @@ async fn a_stop_with_no_store_row_cancels_by_symbol_on_a_by_id_venue() {
     .await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_phemex_capacity_refused_requote_cancel_is_not_retried_by_cleanup() {
+    local(async {
+        let port = FakePort::new("phemex");
+        port.accept_placements();
+        let (factory, _cx) = start(&port, BUY_ONE);
+        let id = factory.book().active_chasers()[0].id.clone();
+        settle(1100).await;
+        let can_cancel = cancels_fail_until(
+            &port,
+            VenueError::new("Phemex trading is busy")
+                .kind(ErrorKind::RateLimited)
+                .outcome(Outcome::NotSent)
+                .cause_code(ErrorCause::PhemexTradingCapacity),
+        );
+        port.set_ticker(101.0, 101.5);
+        settle(2000).await;
+        can_cancel.set(true);
+        settle(30_000).await;
+
+        assert_eq!(port.cancels(), ["o1"]);
+        assert_eq!(port.placements().len(), 1);
+        assert_eq!(completions(&port), 1);
+        let progress = factory.book().progress(&id).unwrap();
+        assert!(progress.ended && progress.order_may_be_open);
+        assert!(
+            warnings(&port)
+                .iter()
+                .any(|warning| warning.contains("Cancel it from your open orders"))
+        );
+        assert!(port.errors().is_empty());
+    })
+    .await;
+}
+
 /// The stop reason stays true when a later attempt's cancel goes through.
 #[tokio::test(start_paused = true)]
 async fn a_requote_cancel_that_later_succeeds_says_an_attempt_failed() {
@@ -2321,6 +2636,65 @@ async fn a_stop_whose_cancel_the_venue_refused_because_it_filled_says_filled() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn phemex_stop_waits_for_shutdown_cancel_before_reporting_completion() {
+    local(async {
+        let port = FakePort::new("phemex");
+        port.accept_placements();
+        let (factory, _cx) = start(&port, BUY_ONE);
+        let id = factory.book().active_chasers()[0].id.clone();
+        settle(1100).await;
+        let _ = cancels_fail_until(
+            &port,
+            VenueError::new("Phemex trading is busy")
+                .kind(ErrorKind::RateLimited)
+                .outcome(Outcome::NotSent)
+                .cause_code(ErrorCause::PhemexTradingCapacity),
+        );
+        port.cancel_answer_ms.set(5_000);
+        let book = factory.book();
+        let shutdown = tokio::task::spawn_local(async move {
+            book.shutdown("Account stopped").await;
+        });
+        settle(100).await;
+        assert_eq!(port.cancels(), ["o1"]);
+        factory.book().remove(&id);
+        settle(100).await;
+        assert_eq!(completions(&port), 0);
+        settle(6_000).await;
+        shutdown.await.unwrap();
+        assert_eq!(port.cancels(), ["o1"]);
+        assert_eq!(completions(&port), 1);
+        let progress = factory.book().progress(&id).unwrap();
+        assert!(progress.ended && progress.order_may_be_open);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn phemex_shutdown_waits_for_stop_completion() {
+    local(async {
+        let port = FakePort::new("phemex");
+        port.accept_placements();
+        let (factory, cx) = start(&port, BUY_ONE);
+        settle(1100).await;
+        port.query_answer_ms.set(5_000);
+        stop(&factory, &cx);
+        settle(100).await;
+        assert_eq!(port.cancels(), ["o1"]);
+        assert!(port.completes().is_empty());
+        let book = factory.book();
+        let shutdown =
+            tokio::task::spawn_local(async move { book.shutdown("Account stopped").await });
+        settle(100).await;
+        assert!(!shutdown.is_finished());
+        settle(6_000).await;
+        shutdown.await.unwrap();
+        assert_eq!(completions(&port), 1);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_order_still_open_when_its_cancel_is_refused_is_reported() {
     local(async {
         let port = FakePort::new("bybit");
@@ -2482,6 +2856,28 @@ async fn keep_order_retains_legacy_cancellation_of_late_placement() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn phemex_shutdown_joins_keep_with_a_late_placement() {
+    local(async {
+        let port = FakePort::new("phemex");
+        port.accept_placements();
+        port.place_answer_ms.set(2_000);
+        let (factory, cx) = start(&port, BUY_ONE);
+        settle(10).await;
+        let book = factory.book();
+        let id = book.active_chasers()[0].id.clone();
+        book.remove_keep_order(&id);
+        settle(100).await;
+        assert!(port.completes().is_empty());
+        book.shutdown("Account stopped").await;
+        cx.scope.dispose();
+        assert_eq!(port.placements().len(), 1);
+        assert_eq!(port.cancels(), ["o1"]);
+        assert_eq!(port.completes().len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_vanished_order_needs_two_order_frames_to_stop_the_chase() {
     local(async {
         let port = FakePort::new("bybit");
@@ -2564,6 +2960,133 @@ async fn a_chase_follows_its_order_to_the_venue_id_a_snapshot_shows() {
         factory.book().remove(&id);
         settle(100).await;
         assert_eq!(port.cancels(), vec!["n1".to_string()]);
+    })
+    .await;
+}
+
+/// Lighter: a landed order's row, under the venue's own id.
+fn show_venue_row(port: &Rc<FakePort>, status: Option<OrderStatus>) {
+    {
+        let mut store = port.store.borrow_mut();
+        store.orders = Vec::from_iter(status.map(|status| {
+            let mut row = order("n1", 100.0, 1.0, 0.0, status);
+            row.client_order_id = Some("o1".into());
+            row
+        }));
+        store.update_ids.orders += 1;
+    }
+    port.publish(Change {
+        orders: true,
+        ..Change::default()
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landed_order_that_ends_under_its_venue_id_is_forgotten() {
+    local(async {
+        for finished in [true, false] {
+            let port = FakePort::new("lighter");
+            port.rows_lag.set(true);
+            let book = halted_then_landed(&port, finished).await;
+            show_venue_row(&port, Some(OrderStatus::Open));
+            settle(10).await;
+            show_venue_row(&port, Some(OrderStatus::Closed));
+            settle(10).await;
+            port.query_answer_ms.set(0);
+            let watchers = port.subscribers.borrow().len();
+            show_venue_row(&port, None);
+            settle(10).await;
+            if finished {
+                let left = port.subscribers.borrow().len();
+                assert!(left < watchers, "its order watch ends with the order");
+            }
+            cancels_fail_until(&port, VenueError::new("lost").outcome(Outcome::Unknown));
+            let cleanup = Rc::new(safe_cex_algos::cleanup::NukeCleanup::new(port.clone()));
+            book.stop_for_hosted_nuke("nuked", &cleanup).await;
+            assert!(port.cancels().is_empty(), "finished {finished}");
+            assert!(cleanup.left_open().is_empty(), "{:?}", cleanup.left_open());
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landed_order_is_cancelled_once_under_its_venue_id() {
+    local(async {
+        for finished in [true, false] {
+            let port = FakePort::new("lighter");
+            port.rows_lag.set(true);
+            let book = halted_then_landed(&port, finished).await;
+            show_venue_row(&port, Some(OrderStatus::Open));
+            settle(10).await;
+            port.query_answer_ms.set(0);
+            let cleanup = Rc::new(safe_cex_algos::cleanup::NukeCleanup::new(port.clone()));
+            for _ in 0..2 {
+                book.stop_for_hosted_nuke("nuked", &cleanup).await;
+            }
+            assert_eq!(port.cancels(), ["n1"], "finished {finished}");
+            assert!(cleanup.left_open().is_empty(), "{:?}", cleanup.left_open());
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_that_ended_before_its_placement_answered_is_not_called_open() {
+    local(async {
+        let port = FakePort::new("lighter");
+        port.accept_placements();
+        port.rows_lag.set(true);
+        port.place_answer_ms.set(2_000);
+        let (factory, _cx) = start(&port, BUY_ONE);
+        settle(500).await;
+        let book = factory.book();
+        book.halt_keep_order(&book.active_chasers()[0].id);
+        show_venue_row(&port, Some(OrderStatus::Closed));
+        settle(5_000).await;
+        assert!(port.errors().is_empty(), "{:?}", port.errors());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_nuke_names_no_replaced_order_once_its_halted_chase_has_finished() {
+    local(async {
+        let port = FakePort::new("bybit");
+        port.accept_placements();
+        let (factory, _cx) = start(&port, BUY_ONE);
+        settle(1100).await;
+        port.place_answer_ms.set(2_000);
+        port.set_ticker(101.0, 101.5);
+        settle(1_000).await;
+        // The replaced order's cancel was accepted, and its row left without showing an end.
+        port.store.borrow_mut().orders.retain(|row| row.id != "o1");
+        let book = factory.book();
+        book.halt_keep_order(&book.active_chasers()[0].id);
+        settle(5_000).await;
+        assert!(book.active_chasers().is_empty());
+        let cleanup = Rc::new(safe_cex_algos::cleanup::NukeCleanup::new(port.clone()));
+        book.stop_for_hosted_nuke("nuked", &cleanup).await;
+        assert_eq!(port.cancels(), ["o1", "o2"]);
+        assert!(cleanup.left_open().is_empty(), "{:?}", cleanup.left_open());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_kept_by_the_user_is_never_cancelled_by_a_later_nuke() {
+    local(async {
+        let port = FakePort::new("bybit");
+        port.accept_placements();
+        let (factory, _cx) = start(&port, BUY_ONE);
+        settle(1100).await;
+        let book = factory.book();
+        book.remove_keep_order(&book.active_chasers()[0].id);
+        settle(1_000).await;
+        let cleanup = Rc::new(safe_cex_algos::cleanup::NukeCleanup::new(port.clone()));
+        book.stop_for_hosted_nuke("nuked", &cleanup).await;
+        assert!(port.cancels().is_empty());
+        assert!(cleanup.left_open().is_empty(), "{:?}", cleanup.left_open());
     })
     .await;
 }
@@ -3785,6 +4308,40 @@ async fn review_a_an_okx_fill_of_its_lot_rounded_size_refused_at_once_says_settl
             warnings(&port),
             port.errors()
         );
+    })
+    .await;
+}
+
+#[cfg(feature = "options")]
+#[tokio::test(start_paused = true)]
+async fn an_option_symbol_is_refused_at_start_and_a_perp_still_chases() {
+    local(async {
+        let port = FakePort::new("bybit");
+        port.accept_placements();
+        port.store
+            .borrow_mut()
+            .option_symbols
+            .insert("BTCUSDT".into());
+        let cx = AlgoCx::new(port.clone(), Scope::new());
+        let factory = ChaserFactory::new(cx.clone());
+        let refused = factory.handle("chaser:start", BUY_ONE, &cx).unwrap_err();
+        assert_eq!(
+            refused,
+            "Chase isn’t available for options: BTCUSDT is an option market. Place a limit order instead."
+        );
+        assert_eq!(refused, safe_cex_algos::option_refusal("Chase", "BTCUSDT"));
+        // TWAP slices start through start_with_id: refused the same way.
+        let options = serde_json::from_str(BUY_ONE).unwrap();
+        let slice = factory.book().start_with_id("twap-1".into(), options);
+        assert_eq!(slice.unwrap_err(), refused);
+        settle(100).await;
+        assert!(port.placements().is_empty());
+        assert!(factory.book().active_chasers().is_empty());
+
+        port.store.borrow_mut().option_symbols.clear();
+        factory.handle("chaser:start", BUY_ONE, &cx).unwrap();
+        settle(100).await;
+        assert_eq!(port.placements().len(), 1, "a perp chase is unchanged");
     })
     .await;
 }

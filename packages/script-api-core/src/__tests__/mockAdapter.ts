@@ -119,6 +119,7 @@ export type MockWriteCall =
       patch: UpdateOrderPatch;
       account: string;
     }
+  | { kind: 'amendEntryStop'; entryOrderId: string; stopPrice: number; account: string }
   | {
       kind: 'closePosition';
       opts: Omit<ClosePositionOpts, 'account'>;
@@ -234,6 +235,9 @@ export const createMockAdapter = (seed: MockSeed): MockAdapter => {
     },
     updateOrder: (orderId, patch, account) => {
       logs.writes.push({ kind: 'updateOrder', orderId, patch, account });
+    },
+    amendEntryStop: (entryOrderId, stopPrice, account) => {
+      logs.writes.push({ kind: 'amendEntryStop', entryOrderId, stopPrice, account });
     },
     closePosition: (opts, account) => {
       logs.writes.push({ kind: 'closePosition', opts, account });

@@ -498,6 +498,32 @@ fn delisted_and_unquoted_core_perps_complete_discovery_without_retry() {
 }
 
 #[test]
+fn isolated_only_meta_is_published_on_the_market() {
+    let universe = r#"{"universe":[{"name":"BTC","szDecimals":5,"maxLeverage":40},{"name":"ETH","szDecimals":4,"maxLeverage":25,"onlyIsolated":true},{"name":"SOL","szDecimals":2,"maxLeverage":20,"marginMode":"strictIsolated"},{"name":"DOGE","szDecimals":0,"maxLeverage":10,"marginMode":"noCross"},{"name":"AVAX","szDecimals":2,"maxLeverage":10,"marginMode":"normal"}]}"#;
+    let ctx = r#"{"funding":"0.0","openInterest":"1","prevDayPx":"1","dayNtlVlm":"0","premium":null,"oraclePx":"1","markPx":"1","midPx":"1","impactPxs":null,"dayBaseVlm":"0"}"#;
+    let contexts = format!("[{ctx},{ctx},{ctx},{ctx},{ctx}]");
+    let mut e = connect(false, false);
+    let req = http(
+        &prepared_now(&mut e).into_iter().collect::<Vec<_>>(),
+        "metaAndAssetCtxs",
+    );
+    reply(&mut e, &req, 1000.0, &tuple(universe, &contexts));
+    let flag = |symbol: &str| e.store().market(symbol).unwrap().isolated_only;
+    assert_eq!(flag("BTC-PERP"), None);
+    assert_eq!(flag("ETH-PERP"), Some(true));
+    assert_eq!(flag("SOL-PERP"), Some(true));
+    assert_eq!(flag("DOGE-PERP"), Some(true));
+    assert_eq!(flag("AVAX-PERP"), None);
+    // The published field and the venue's own cross refusal read the same meta.
+    for symbol in ["BTC-PERP", "ETH-PERP", "SOL-PERP", "DOGE-PERP", "AVAX-PERP"] {
+        assert_eq!(
+            flag(symbol) == Some(true),
+            e.venue().isolated_only.contains(symbol)
+        );
+    }
+}
+
+#[test]
 fn unquoted_spot_contexts_complete_discovery_and_publish_owned_native_balance() {
     let meta = r#"{"tokens":[{"name":"USDC","index":0,"szDecimals":8},{"name":"BTC","index":1,"szDecimals":5},{"name":"JEFF","index":2,"szDecimals":0}],"universe":[{"name":"@4","tokens":[1,0],"index":4},{"name":"@9","tokens":[2,0],"index":9}]}"#;
     let contexts = r#"[{"prevDayPx":"100","dayNtlVlm":"10","markPx":"100","midPx":"100","circulatingSupply":"21000000","coin":"@4","totalSupply":"21000000","dayBaseVlm":"0.1"},{"prevDayPx":"0.0009","dayNtlVlm":"0.0","markPx":"0.0009","midPx":null,"circulatingSupply":"1000000000","coin":"@9","totalSupply":"1000000000","dayBaseVlm":"0.0"}]"#;

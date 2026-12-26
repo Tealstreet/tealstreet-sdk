@@ -804,6 +804,37 @@ test('the Rust-only native_algo bit in the ORDERS trigger word leaves both trigg
   assert.deepEqual(before[0], ['mark_price', 'index_price']);
 });
 
+test('stop scope is additive and unknown encodings stay unknown', () => {
+  const frame = withStrings(numericFrame([revisedTable(SECTION.ORDERS)]));
+  const count = 2;
+  const data = Math.ceil((frame.first(SECTION.ORDERS).offset + 4 + count * 20) / 8) * 8;
+  const words = data + count * ORDER_COLUMNS.length * 8 + count * 32;
+  const view = new DataView(frame.buffer);
+  const original = view.getUint32(words, true);
+  for (const [bits, scope] of [[0, undefined], [1, 'position'], [2, 'standalone'], [3, undefined]]) {
+    view.setUint32(words, original | (bits << ORDER_TRIGGER_WORD.STOP_SCOPE_SHIFT), true);
+    assert.equal(frame.orders().stopScope(0), scope);
+    assert.equal(frame.orders().tpTriggerType(0), 'mark_price');
+    assert.equal(frame.orders().slTriggerType(0), 'index_price');
+  }
+});
+
+test("the venue's no-stop-loss bit (TEAL-963) is additive to triggers and scope", () => {
+  const frame = withStrings(numericFrame([revisedTable(SECTION.ORDERS)]));
+  const count = 2;
+  const data = Math.ceil((frame.first(SECTION.ORDERS).offset + 4 + count * 20) / 8) * 8;
+  const words = data + count * ORDER_COLUMNS.length * 8 + count * 32;
+  const view = new DataView(frame.buffer);
+  const original = view.getUint32(words, true);
+  assert.equal(frame.orders().stopLossAbsent(0), false);
+  view.setUint32(words, original | ORDER_TRIGGER_WORD.STOP_LOSS_ABSENT | (1 << ORDER_TRIGGER_WORD.STOP_SCOPE_SHIFT), true);
+  assert.equal(frame.orders().stopLossAbsent(0), true);
+  assert.equal(frame.orders().stopLossAbsent(1), false);
+  assert.equal(frame.orders().stopScope(0), 'position');
+  assert.equal(frame.orders().tpTriggerType(0), 'mark_price');
+  assert.equal(frame.orders().slTriggerType(0), 'index_price');
+});
+
 test('revised table extensions cannot borrow bytes from a later section', () => {
   const readers = new Map([[SECTION.MARKETS, 'markets'], [SECTION.TICKERS, 'tickers'], [SECTION.ORDERS, 'orders'], [SECTION.POSITIONS, 'positions'], [SECTION.SETTINGS, 'settings'], [SECTION.FILLS, 'fills']]);
   for (const [kind, reader] of readers) {
@@ -1148,6 +1179,10 @@ test('capabilities decode the words engine/src/capabilities.rs pins', () => {
     nukeAccountCancel: false,
     symbolCancelMissesUnseen: false,
     orderReadCovers: false,
+    enforcesReduceOnly: false,
+    reduceOnlyMarket: false,
+    refusesRestingEntryLegs: false,
+    referrer: false,
     account: 'afterLoad',
     cancelAll: 'eachPlacedSymbol',
     leverageQuery: 'onMetadata',
@@ -1167,6 +1202,10 @@ test('capabilities decode the words engine/src/capabilities.rs pins', () => {
   // only Rust ingest acts on it.
   assert.equal(capabilities(1 << 30, 0).orderReadCovers, true);
   assert.equal(capabilities(0, 0).orderReadCovers, false);
+  // Bit 31, the flag word's last: unknown or unverified venues read false.
+  assert.equal(capabilities(2 ** 31, 0).enforcesReduceOnly, true);
+  assert.equal(capabilities(0, 0).enforcesReduceOnly, false);
+  assert.equal(capabilities(2 ** 31, 0).orderReadCovers, false);
   assert.equal(capabilities(1 << 27, 0).freshPositions, true);
   assert.equal(capabilities(0, 0).freshPositions, false);
   assert.equal(capabilities(1 << 28, 0).nukeAccountCancel, true);
@@ -1629,4 +1668,48 @@ test('position greeks read trailing rho and convention, and an older section rea
   assert.ok(Number.isNaN(older.rho[0]));
   assert.equal(older.convention(0), 'unmeasured');
   assert.equal(older.units(0), 'units');
+});
+
+test('the fourth-word capabilities default false on older frames', () => {
+  for (const length of [8, 12, 16]) {
+    for (const extra of [0, 1, 2, 3]) {
+      const frame = numericFrame([
+        {
+          kind: SECTION.CAPABILITIES,
+          length,
+          write: (view, at) => {
+            if (length >= 16) view.setUint32(at + 12, extra, true);
+          },
+        },
+      ]);
+      assert.equal(frame.capabilities().reduceOnlyMarket, length >= 16 && (extra & 1) !== 0);
+      assert.equal(frame.capabilities().refusesRestingEntryLegs, length >= 16 && (extra & 2) !== 0);
+    }
+  }
+});
+
+// VENUE_STATE (22): a u32 length, then the venue's own bytes. Read leniently, so no venue's state can refuse a frame.
+const venueStateFrame = (state, { revision = 0, length = state.length } = {}) => {
+  const buffer = new ArrayBuffer(24 + 4 + state.length);
+  const view = new DataView(buffer);
+  view.setUint32(0, 0x46584353, true);
+  view.setUint16(4, 1, true);
+  view.setUint16(6, 1, true);
+  view.setUint16(16, SECTION.VENUE_STATE, true);
+  view.setUint16(18, revision, true);
+  view.setUint32(20, 4 + state.length, true);
+  view.setUint32(24, length, true);
+  new Uint8Array(buffer, 28).set(state);
+  return new Frame(buffer);
+};
+
+test('VENUE_STATE reads as a copy of its bytes, and as absent when malformed or another revision', () => {
+  const frame = venueStateFrame([2, 3, 9]);
+  const state = frame.venueState();
+  assert.deepEqual([...state], [2, 3, 9]);
+  new Uint8Array(frame.buffer).fill(0, 28);
+  assert.deepEqual([...state], [2, 3, 9]);
+  assert.equal(venueStateFrame([2, 3], { length: 3 }).venueState(), undefined);
+  assert.equal(venueStateFrame([2, 3], { revision: 1 }).venueState(), undefined);
+  assert.equal(stringFrame(['x']).venueState(), undefined);
 });

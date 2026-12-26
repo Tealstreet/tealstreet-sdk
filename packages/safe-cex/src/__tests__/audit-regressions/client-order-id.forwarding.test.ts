@@ -36,6 +36,7 @@ vi.mock('../../exchanges/rust/betaVenues', async (importOriginal) => {
 });
 
 const MARKET: Market = {
+  reduceOnlyMarket: false,
   id: 'BTCUSDT',
   symbol: 'BTCUSDT',
   base: 'BTC',

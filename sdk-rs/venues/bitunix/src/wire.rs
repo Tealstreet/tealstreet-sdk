@@ -435,14 +435,17 @@ pub struct OrderRow<'a> {
     pub average_price: Num,
     #[serde(borrow, default, deserialize_with = "text")]
     pub mtime: Str<'a>,
+    #[serde(borrow, default, deserialize_with = "text")]
+    pub ctime: Str<'a>,
     #[serde(default)]
     pub tp_price: Option<Num>,
     #[serde(default)]
     pub sl_price: Option<Num>,
+    // Null and absent read as None: only a position TP/SL sizes a leg it does not hold.
     #[serde(default)]
-    pub tp_qty: Num,
+    pub tp_qty: Option<Num>,
     #[serde(default)]
-    pub sl_qty: Num,
+    pub sl_qty: Option<Num>,
     #[serde(default)]
     pub tp_order_price: Num,
     #[serde(default)]

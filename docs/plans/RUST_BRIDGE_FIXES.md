@@ -451,7 +451,19 @@ partial-success errors visible without string matching or a permanent ledger.
   diagnostics remain logs and do not create duplicate command toasts.
 - Consumer callback failures must not replace known command outcomes or make a
   dispatched write look safely rejected. Preserve native partial-result fields,
-  identity receipts and existing worker/CLI errorReported propagation.
+  identity receipts and existing worker/CLI errorReported propagation. Host-wide
+  observers (event, log including socket-failure logs, deactivate, startup) are
+  contained the same way: a
+  throwing one never drops the batch's later completions, which on a host-owned
+  entry (engine timer, response delivery) stranded a settled write until its
+  caller deadline (TEALSTREET-NEXT-F87). Its first failure per host is a closed
+  `host.observer_failed` record (handler, engine event code, error class, first
+  stack frame; never the error's message or a payload) sent to
+  `onHostDiagnostic`, which is kept apart from the observers that may be broken;
+  only if that is absent or throws does it fall back to an `onLog` warning. It is
+  never an error, so it never toasts the trader. Repeats reach only the console.
+  safe-cex emits it as its own `host-diagnostic` exchange event, which a worker
+  bridges as the op of that name, never through `error`.
 - Cover same-frame and deferred native log+done, pure validation rejection,
   partial success, identical independent failures, background errors, timeout
   followed by late error, and throwing diagnostic listeners. Update native and

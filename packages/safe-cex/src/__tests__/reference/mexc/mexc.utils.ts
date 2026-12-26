@@ -87,6 +87,7 @@ export const normalizeMarket = (raw: Record<string, any>): Market => {
   const priceStep = toNumber(raw.priceUnit, stepFromScale(raw.priceScale, 0.00000001));
 
   return {
+    reduceOnlyMarket: true,
     id,
     symbol: fromMexcSymbol(id),
     prettySymbol: id,

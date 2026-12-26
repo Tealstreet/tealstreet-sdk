@@ -22,6 +22,7 @@ const balance: Balance = { used: 10, free: 90, total: 100, upnl: 5 };
 
 const createMarket = (overrides?: Partial<Market>): Market =>
   ({
+    reduceOnlyMarket: false,
     id: 'BTCUSDT',
     symbol: 'BTCUSDT',
     base: 'BTC',

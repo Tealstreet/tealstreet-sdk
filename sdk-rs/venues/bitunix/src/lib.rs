@@ -71,6 +71,10 @@ pub enum Pending {
         serial: u64,
         custody: Option<account::ReadCustody>,
     },
+    PositionFills {
+        position_id: String,
+        custody: Option<account::ReadCustody>,
+    },
 }
 impl Pending {
     pub(crate) fn with_custody(self, custody: account::ReadCustody) -> Self {
@@ -90,13 +94,19 @@ impl Pending {
                 serial,
                 custody: Some(custody),
             },
+            Self::PositionFills { position_id, .. } => Self::PositionFills {
+                position_id,
+                custody: Some(custody),
+            },
             other => other,
         }
     }
     fn custody(&self) -> Option<&account::ReadCustody> {
         match self {
             Self::Private(read) => read.custody.as_ref(),
-            Self::SymbolSettings { custody, .. } => custody.as_ref(),
+            Self::SymbolSettings { custody, .. } | Self::PositionFills { custody, .. } => {
+                custody.as_ref()
+            }
             _ => None,
         }
     }
@@ -105,7 +115,7 @@ impl Pending {
     pub(crate) fn release(&mut self, cx: &mut Cx<'_, Pending>) {
         let custody = match self {
             Self::Private(read) => &mut read.custody,
-            Self::SymbolSettings { custody, .. } => custody,
+            Self::SymbolSettings { custody, .. } | Self::PositionFills { custody, .. } => custody,
             _ => return,
         };
         if matches!(custody, Some(account::ReadCustody::Background(_)))
@@ -486,6 +496,11 @@ fn candle(k: &Kline, rest: bool) -> Candle {
     }
 }
 impl Venue for BitunixFutures {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some("Bitunix")
     }
@@ -504,9 +519,6 @@ impl Venue for BitunixFutures {
     }
     // reconcile_uncertain starts the regular and tpsl census reads at once.
     fn fence_uncertain_placements(&self) -> bool {
-        true
-    }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
         true
     }
     /// One mutation per order for its whole job, continuations included.
@@ -615,6 +627,7 @@ impl Venue for BitunixFutures {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             closed_positions: true,
             position_history: safe_cex_engine::PositionHistory::Bitunix,
             closed_position_format: safe_cex_engine::ClosedPositionFormat::Bitunix,
@@ -738,6 +751,8 @@ impl Venue for BitunixFutures {
                             is_spot: None,
                             is_perpetual: None,
                             is_read_only: None,
+                            isolated_only: None,
+                            reduce_only_market: true,
                             taker_fee: None,
                             maker_fee: None,
                         });
@@ -832,6 +847,10 @@ impl Venue for BitunixFutures {
                 ..
             } => {
                 self.symbol_settings_response(cx, &symbol, write_revision, serial, response);
+                return;
+            }
+            Pending::PositionFills { position_id, .. } => {
+                self.position_fills_answer(cx, &position_id, Some(&response));
                 return;
             }
             other => other,
@@ -957,6 +976,10 @@ impl Venue for BitunixFutures {
                 self.settings_failed(cx, &symbol, write_revision, serial, Some(&response));
                 return;
             }
+            Pending::PositionFills { position_id, .. } => {
+                self.position_fills_answer(cx, &position_id, Some(&response));
+                return;
+            }
             pending => pending,
         };
         if matches!(pending, Pending::Markets { .. } | Pending::Tickers { .. }) {
@@ -1005,6 +1028,10 @@ impl Venue for BitunixFutures {
                 self.settings_failed(cx, &symbol, write_revision, serial, Some(&response));
                 return;
             }
+            Pending::PositionFills { position_id, .. } => {
+                self.position_fills_answer(cx, &position_id, Some(&response));
+                return;
+            }
             pending => pending,
         };
         if matches!(pending, Pending::Markets { .. } | Pending::Tickers { .. }) {
@@ -1038,8 +1065,9 @@ impl Venue for BitunixFutures {
         response: Response<'_>,
         evidence: &mut safe_cex_engine::request_context::UnprovenEvidence,
     ) {
-        if matches!(pending, Pending::Trade(_)) {
+        if let Pending::Trade(request) = pending {
             error::unproven_evidence(response, evidence);
+            self.capture_cancel_prefix(request, evidence);
         }
     }
     /// A provider refusal never released the request: a write is NotSent,
@@ -1069,6 +1097,9 @@ impl Venue for BitunixFutures {
                 serial,
                 ..
             } => self.settings_failed(cx, &symbol, write_revision, serial, None),
+            Pending::PositionFills { position_id, .. } => {
+                self.position_fills_answer(cx, &position_id, None)
+            }
             pending @ (Pending::Markets { .. } | Pending::Tickers { .. }) => {
                 let failure = classify::read(&codes::BITUNIX, Released::Transport, None, error);
                 self.public_read_failed(cx, pending, failure, 0.0);

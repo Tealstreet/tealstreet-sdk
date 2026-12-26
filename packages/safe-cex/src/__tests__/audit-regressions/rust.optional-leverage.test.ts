@@ -34,6 +34,7 @@ function receiver(result: FetchedLeverage | null = null) {
     nativeFixture({
       markets: [
         {
+          reduceOnlyMarket: false,
           id: 'BTCUSDT',
           symbol: 'BTCUSDT',
           base: 'BTC',

@@ -7,4 +7,5 @@ export type StoreDataLoaded = {
     readonly tickers: boolean;
     readonly positions: boolean;
     readonly positionsComplete?: boolean;
+    readonly ordersStale?: boolean;
 };

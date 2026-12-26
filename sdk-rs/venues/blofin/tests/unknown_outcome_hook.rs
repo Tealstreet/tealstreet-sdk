@@ -264,7 +264,7 @@ fn definite_refusal_emits_no_unknown_event() {
     for frame_fed in [false, true] {
         let mut h = ready(frame_fed);
         let request = place(&mut h);
-        h.respond(
+        h.respond_batch(
             request,
             r#"{"code":"0","data":[{"orderId":"0","code":"102014","msg":"fixture"}]}"#,
         );
@@ -404,7 +404,7 @@ fn an_accepted_id_over_the_engine_field_budget_emits_one_scrubbed_event() {
         let request = place(&mut h);
         let request_id = request.id;
         let id = "1".repeat(len);
-        h.respond(
+        h.respond_batch(
             request,
             &format!(r#"{{"code":"0","data":[{{"orderId":"{id}","code":"0","msg":"success"}}]}}"#),
         );

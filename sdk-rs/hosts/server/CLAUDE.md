@@ -5,6 +5,18 @@ changing server behavior. Validate scoped Rust changes with
 `cargo test -p safe-cex-exchange-server` and
 `cargo clippy -p safe-cex-exchange-server --all-targets` from `sdk-rs/`.
 
+## Token issuers
+
+The key that verified a token decides its user's namespace (`fs:` for Flowstack), never
+a claim, and `auth::is_flowstack_user` is the only test for it. Contract: `DESIGN.md`
+Authentication.
+
+## Builder-fee exemption
+
+`builderFeeExempt` comes only from the verified proxy-token claim, per building session,
+never from init fields or the fingerprint. Contract and shared-account semantics:
+`DESIGN.md` Authentication.
+
 ## Diagnostic formatting
 
 Native journal text, order-audit error text, hosted notices and Sentry use the
@@ -267,6 +279,10 @@ An actualMode `delegated` confirmation also carries boolean `returnsInPlace`
 (`Account.link.is_some()`): true means a Cosigned choice returns the account in place
 with its algos running (AGT-383); false means it is released and rebuilt. Cosigned
 confirmations omit it; clients treat absence (older boxes) as false.
+Every confirmation carries `accountDigest`, `notify_scope().account_digest`: the
+id realtime events and host notifications name the account by (the REALTIME_EVENTS_v1
+Phase 0 account join). Its field is the events crate's `AccountJoinV1`, serialized
+into the data, so clients read it through that generated type and `isAccountDigest`. Clients keep it with their account; absence means an older box.
 A `releaseInPlaceOnly` init (the page promised the algos keep running) refuses a
 resident with no link with transient `mode_transition_changed` and changes nothing.
 Socket handover and possession verification precede any transition. A verified
@@ -373,11 +389,23 @@ read in both modes. DELEGATED also matches the actual provider before publicatio
 rotation refuses without constructing an actor or changing a resident.
 Exact Backpack selects this strategy using its captured canonical base64
 Ed25519 API public key and authenticated owner; malformed keys refuse before
-signing, without falling back to private-startup reads. Other public-key venues
-remain unavailable unless a synthetic fixture supplies a binding. Their device
-integration and authoritative per-family facts must precede activation.
-Matching COSIGNED repeats require the same socket-admitted
-mode and identity/settings; refused proofs never change that mode. Resumed COSIGNED
+signing, without falling back to private-startup reads.
+COSIGNED Paradex selects this strategy using the captured account address and
+subkey public key, authenticated owner and network. `init.key` must be the account
+address. Missing or invalid fields refuse as `signing-mode` and a mismatched `key`
+as `unverified`, never `proof-unavailable` and never through private startup.
+Hex spellings of one account share an identity and a fingerprint, so another
+spelling attaches or resumes the same resident; attachment refuses a resident of
+another account. DELEGATED Paradex joins are unchanged.
+The prepared Paradex family links the device recipe; its real-WASM Session
+controls use SAFE_CEX_PARADEX_JOIN_WASM and explicit --ignored selection, and CI
+runs `harness/paradex-join-proof.integration.mjs` on the combined engine. This
+WASM change does not remove either separate live Hosted test gate.
+Other public-key venues remain unavailable unless a synthetic fixture supplies
+a binding; their device integration and authoritative per-family facts must
+precede activation. Matching COSIGNED repeats
+require the same socket-admitted mode and identity/settings; refused proofs never
+change that mode. Resumed COSIGNED
 accounts retain that admission provenance. The exact wire names and
 rollout boundary are in `docs/plans/callers/cosigned-join-proof.md`.
 
@@ -443,9 +471,11 @@ namespaces are scoped to exact venue families, not prefixes. HyroTrader's
 ambiguous 10003, and any uncoded Hyro `authInvalid` (its private-auth denial has
 no code), stay `unknown`: a disabled challenge can reject an unchanged
 valid key, as its Bybit CLAUDE contract documents. This is coarse
-recovery guidance, never proof of a specific IP or permission defect. Raw venue
-text never enters this frame; typed JS-safe venue codes may accompany the class. The fixed message, transient flag, registration
-binding and existing eight-field private diagnostic remain unchanged.
+recovery guidance alongside the fine-grained `error_kind`. Auth refusals may carry
+a bounded, scrubbed `venue_message` from the private probe. The original error text
+and registration binding remain compatible with older clients. After attach,
+both modes use the native `auth.rejected` engine event with its kind, venue code
+and scrubbed message. The private diagnostic excludes the venue message.
 
 
 ## TWAP restore binding
@@ -585,6 +615,10 @@ returns unknown with an expired message, without inventing a notSent proof.
 Retirement fences new legs and drops stale outcomes; already handed-off work
 remains uncertain. An aborted/abandoned nuke settles unknown on
 its captured output, never another owner's registration.
+One exception to that limit (TEAL-1034): cancels of the stopped algos' own orders that only
+remove risk get 15 more seconds and at most three tries. Every new send in a nuke must use
+`AccountPort::command`; never route one through `cancel_own_orders`. Contract: `DESIGN.md`
+"Cleanup after a nuke's limit".
 
 Pre-dispatch order refusals emit journal-only INFO `order.pre_dispatch_refused`.
 Its closed reason class, catalog-validated venue (or null) and closed operation
@@ -623,6 +657,32 @@ Rejecting that frame uses the ordinary error envelope: it supplies no proof
 about an earlier action and cannot fabricate an action refusal or negative ACK.
 See `docs/plans/callers/delegated-action-frames.md` and the shared synthetic
 `tests/data/delegated-actions-v1.json` contract.
+
+## Automation dispatch (TEAL-656)
+
+`/proof/automation/dispatch` (`src/automation.rs`) runs a router-signed trigger action on an
+existing DELEGATED resident, found by owner and account digest; it never builds or revives one.
+Access is not enough: verify the Ed25519 envelope first. The envelope and the action fingerprint
+carry `venue`; an account on another exchange is `accountNotFound` before anything runs. Markets
+come from `named_account_market`, never the closest-match `resolve_account_market`. Market,
+allowlist, size, cap, then the enforced-risk interim, in that order; placements use the socket's translator and its receipt
+builder (`intent_receipt`). Contract: `docs/plans/callers/teal-656-automation-dispatch.md`.
+One dispatch runs at a time per account, in arrival order (`src/automation_lanes.rs`). Keep the
+`Turn` with the work in `automation::Run`, not only with the route: the work outlives the route.
+Match repeats before checking expiry, by intent and never by `triggerId`: "expired" is proof of
+not sent to the router. No other order path may take a turn.
+Check and hand off each leg under one `User::admit`, which a drain waits for. `AutomationSent` counts a sent leg as pending until it is answered.
+The route skips the shared `/proof/*` limiter: each signed owner has its own rate there, and a refusal
+is a remembered `busy` receipt, never a 429. `Action` and its nested types are closed; write a kind
+without fields as `{}`, since serde lets a unit variant carry unknown fields.
+A governed order opening reads the farthest-bracket record, folding in the farthest stop it carries,
+under every label the box knows for the account (`Account::known_labels`) through the web app's
+box route, forwarding the router's envelope unchanged. It is refused `bracketUnacknowledged`
+unless every label answered (both sides), or `expired` when the envelope or intent is already dead;
+a governed chase start is refused; expiry, intent age, drain, mode and fence are checked again after the round trip
+(`src/farthest_brackets.rs`, TEAL-837). The interim refuses governed openings first, so this runs
+once TEAL-835 sizes them instead. Contract:
+`docs/plans/callers/teal-837-farthest-bracket-fold.md`.
 
 ## Algo outcome notices
 
@@ -744,28 +804,120 @@ action guard check instead of the socket-wide `holds`.
 Hard stops (`Registry::dispose`, signer failure, fence, expiry, drain, settings
 rebuild) are unchanged, and COSIGNED disposal was already holder-counted.
 
+**A COSIGNED page that removes an account can sign the stop's cancels (TEAL-1102).**
+`dispose` with `signStop` hands `release_page` a `LeavingPage`; only the last holder's
+release stops the algos, and it answers once with `account:stopped`. Until the algos
+have stopped, at most 10 s, the link signs only commands `OwnOrdersPort` marked
+`StopCancel`: cancels by id from a chase or TWAP, which cancel only orders they placed.
+Never give EXEC that port, nor widen `cancels_by_id` to an account- or symbol-wide
+cancel: both reach orders the user placed. `algo_stop.rs` reports every such order
+without an accepted cancel, also on venues that do not fence command writes, which get
+no signatures, and a placement whose answer was lost until the account's orders answer it: time alone never does. Contract: DESIGN.md.
+
 ## Host notifications (AGT-37)
 
-`src/host_notify.rs` queues DELEGATED notifications for the gateway when
-`TEALSTREET_HOST_NOTIFY_URL` is set; unset means off, including the warning
-timer. Retention arms `delegated.shutdownWarning` in its own task and emits
+DELEGATED notifications are REALTIME_EVENTS_v1 transitions on the event link
+only (TEAL-655); the v0 HTTP lane is unused. `src/host_notify.rs` builds them
+(`Draft` holds a typed v1 body) and `event_link::Outbox` queues them while the
+link is on (`TEALSTREET_HOST_NOTIFY_URL` set, link not `off`); otherwise off,
+including the warning timer. Retention arms `delegated.shutdownWarning` in its own task and emits
 `delegated.shutdown` on expiry and drain. The algo host's `algo_notify::Tap`
 emits `fill` (every fill, with a venue-account-scoped, user-independent `fillKey` and `placedHere`
 from the native host's `own_placements` ledger, so the gateway can withhold a
 fill another user's resident placed on a shared venue account; the box never
 withholds, AGT-196, and `fillTokens`, hashes of the user, the init's exchange and account names and each framed fill the
-push covers, so the phone can pair it with its own fill toast, TEAL-160), `orderRejected` (chase/TWAP placements only, through
-`RejectTap`) and `algoStopped`; it holds the signer weakly, so it never extends
+push covers, so the phone can pair it with its own fill toast, TEAL-160), `order.rejected` (chase/TWAP placements only, through
+`RejectTap`) and `algo.stopped`; it holds the signer weakly, so it never extends
 the key owner's life. The gateway only logs the drain's `serverRestart`
 shutdown, so a box stop (drain, SIGTERM, forced user drain) marks its
 `AlgoInput::Dispose` with `server_stopped`, and the host sends one
-`algoStopped`/`serverRestart` per chase and TWAP it cuts short (AGT-119); the
+`algo.stopped`/`serverRestart` per chase and TWAP it cuts short (AGT-119); the
 drain waits for those before its bounded flush. Never re-promote the
-resident-level shutdown to cover them. Build notifications only through
-`HostNotification::build` and the typed `Fields` setters: never add a free-text
+resident-level shutdown to cover them. Build transitions only through
+`host_notify::Draft` and the events crate's typed sections: never add a free-text
 field, and never log the token. Contract, env vars and delivery semantics:
 `DELEGATED_RETENTION.md` "Host notification lane".
 
+
+## Reconnect resume needs the in-band proof
+
+TEAL-376: the resume id is not a secret, so `resume=<id>` alone never resumes
+or takes over a session, COSIGNED included. A socket that presents it
+sends `resume {resumeProof}` as its first frame; `open()` registers the socket's
+own proof and defers the session frame until then, and `finish_resume` checks
+`Registry::resume_proven` (the open session's proof while it is still open,
+else the parked entry's bound proof), the router fence and a user drain before
+`resume` or `take_over`, and again after a takeover's wait; `take_over` also
+checks the proof itself. A `dispose` for what that session still holds
+(`release_unresumed_label`) needs the same proof. Any other first frame gets
+`session {resumed:false}` and is then handled normally. `Parked::expires_at`
+makes the 60-second grace a deadline at every claim, independent of its timer.
+
+## Realtime events link (TEAL-653)
+
+`src/event_link.rs` is the box's end of REALTIME_EVENTS_v1 §7/§8: one WebSocket to
+the hub at the host-notify host's `/internal/events`, with the host-notify bearer and
+`X-Tealstreet-Box`. `TEALSTREET_EVENT_LINK_URL` may override the path or scheme but
+must name the host-notify host, since the bearer belongs to it; `off` turns the link
+off, and no host notify means no link.
+
+- The session task alone owns the socket and reads and writes it from one poll loop
+  (`Session::wait`): a hub frame is applied as soon as it is read (at most
+  `MAX_READS_PER_POLL` per poll, so pings and writes are never starved), and a frame
+  is decided synchronously right before `start_send`, after the socket has flushed
+  and is ready. Never split the socket or queue hub frames: that reopens the window
+  in which a frame is decided under terms a later withdrawal, T1 downgrade or `slow`
+  changed.
+- Interest leases (§8) outlive a reconnect and lapse 2 minutes after their last
+  renewal; renewing a lapsed key is a new watch. Send history is kept per account's
+  watch (`Leases::watch`) and keeps pacing while that watch only shrinks (`paces`), at
+  record and at every due check; a new lease generation (an added key, or one renewed
+  after it lapsed) gets its first frame at once. A new
+  watch reads stores at once; it and a changed `slow` re-arm the idle wake; a renewal
+  does neither, so continuous renewals never hold back pings or polls.
+- It publishes only DELEGATED residents still running (§22) whose own router grant is
+  the owner's current one, enforced or shadowed (`Running::lease_current`,
+  `Permit::current`); frames carry that grant's `ownerEpoch`, and custody, signing
+  generation and epoch are checked again at the write; the last check runs under the
+  resident's router-grant lock in the same step as `start_send`
+  (`Observation::commit`, `Permit::while_current`). A frame is prepared, then
+  rechecked (leases, silence, deadline; a state frame with no known lease coverage is
+  refused at the hand-over), then committed. The socket is never polled at or past
+  silence or a write's deadline. A frame is decided only once all
+  readable hub input is applied (up to `CATCH_UP_LIMIT`, then that frame is skipped;
+  pings, gaps and store polls never wait for input). A store read answered past
+  `READ_TIMEOUT` is dropped. Once input is busy, the rest of that poll's state frames
+  are skipped without waiting again. Accepted limitation (lead, 2026-12-18): a signer
+  return, native disposal or registry release/removal/replacement racing the
+  hand-over can let one more read-only frame out under the ending epoch; the hub's
+  custody admission and Phase 3 epoch frames are authoritative. Rationale at `observe`'s `commit` in `event_link.rs`.
+- `positions` goes at the lease's cadence (never under `slow`) and at once on a change
+  of side, size or `loaded`, a new epoch or T1 turning on; T1 only under a lease with
+  `t1`. `observedAt` is stamped in the engine turn that reads the rows. `loaded` is
+  `positions_complete()`, false while any leg's size is unreadable (such a leg is a row
+  with an unknown size). Epochs are `box:boot:n`, `n` raised per account object and
+  signing generation (`resident_epoch`, kept by the outbox).
+- Silence is inclusive at 45 s after the last hub frame was read; pings go every 15 s,
+  also during store reads and between writes; every write has `SEND_TIMEOUT`.
+- Gaps are validated before the ledger keeps them, kept one per epoch with ledger-wide
+  revisions, and resent each link until acked. Frames are only the events crate's types.
+- **Transitions and epochs (TEAL-655, §7).** `event_link::Outbox` is the one queue:
+  transitions take their epoch's `ownerEpoch` and gapless `seq` when queued, T1 only
+  under a live `kinds` lease asking for that kind (else absent; asked for but not
+  captured reads null), and go at once (the outbox wakes the link) in queue order,
+  resent each link until the hub acks or refuses the id. It keeps the old caps (1000,
+  200 per user) with live-only kinds evicted first; each loss is named in a `gap`.
+  `epoch` frames sit outside the caps: the start (minted by `resident_epoch` from the
+  account object and signing generation, so an upgrade or re-claim starts a new one
+  listing the jobs it adopts), the newest running list (the algo host's recount, on
+  change only, TWAPs once and never their slices), and one end. Only the algo host
+  sends a list, and none once its Tap ended. Ends: the algo host after its final flush
+  (`Fence` from the `RouterFence` handler with the list read before it pauses
+  anything; `SignerFailure` from a `Dispose` marked `signer_failed`, listing what was
+  running where the host took the stop; `ServerStop`/`Stop` otherwise); a stop site
+  whose algo host is gone sends an empty end itself; `return_delegated` sends its own
+  `Returned`, empty. A failed algo feed sends `algo.stopped {error}` per listed job
+  (`Tap::feed_failed`) and then the emptied list; the epoch runs on.
 
 ## DELEGATED reconnect resume
 
@@ -823,6 +975,13 @@ interrupted receipt); accepted edits keep the existing unknown algo receipt and
 reconcile through account events/state. Exact units/limits and mobile event
 names live in docs/plans/callers/delegated-action-frames.md.
 
+A `chaser:start` or `twap:start` refused for its option symbol (TEAL-426) also
+settles notSent: nothing started. `is_option_start_refusal` requires the error
+to equal `safe_cex_algos::option_refusal` for that op's requested symbol, so a
+substring echoed through a symbol or venue message cannot settle a receipt.
+Every other op and start refusal keeps the existing unknown receipt. The
+server enables the algo crates' `options` feature.
+
 ## Hosted private identity
 
 Private hosted registry keys use the verified user and canonical public credential
@@ -857,3 +1016,38 @@ probes force startup, and write-owned read prerequisites use the write reserve.
 Preserve typed rateLimited/notSent refusals before handoff and existing partial
 outcome rules. Fill eviction and retry trimming stay within their owner;
 lifecycle notices retain priority over fills at total capacity within the user cap.
+
+## Resident movement guards (TEAL-659 prerequisite)
+
+`purpose:"return-home"` idle-release requests and `protectResidents:true`
+operator-drain starts refuse `delegated-resident` while an unexpired retained
+DELEGATED provider exists. The retained-account check runs under `User::state`,
+then `accounts` and holders, before installing or converting a latch. Refusal
+leaves the signer, jobs and existing latch intact. Missing purpose, explicit
+`recovery` and unprotected operator starts retain their existing behavior.
+These guards do not export or migrate keys and do not advertise
+`residentTransferV1`; the planned-roll transfer protocol is still pending.
+
+Rebalance starts carrying `rebalanceAttempt` are create-only (TEAL-818): the
+inventory's `rebalanceStartToken` is consumed under the same lock, every other
+latch creation clears it, and replays must match boot, attempt, cap and mode.
+Contract: `DESIGN.md` "Create-only rebalance starts".
+
+## Resident Auto SL (TEAL-835)
+
+`src/resident_auto_stop.rs` runs the enforced-risk crate's Auto SL maintainer natively for a
+DELEGATED account, behind `TEALSTREET_RESIDENT_AUTO_STOP` (on by default since Sam's 2026-12-18
+ship decision; `0` off), a delivered policy and no live holder. Contract and what is still missing:
+`DESIGN.md` "Resident Auto SL". Held placements outlive a box restart or move only through the
+ownership record's `holds` map, which clients are to save from `auto-stop-owned` (TEAL-875; TEAL-918).
+A failed stop placement sends `risk.autoStop.failed` once per side through the event link's
+outbox (TEAL-984; DESIGN "Resident Auto SL" -> Risk events); build risk events only
+through `host_notify::risk_event`, never a second envelope.
+Its decisions are the crate's; change policy in the crate (TS
+parity), never here. It is inert until TEAL-656 delivers a risk policy. **Do not ship TEAL-656**
+before the auto stop caller-id tag on every venue (it is sent only where the adapter keeps it on
+a stop; TEAL-871 stays open for the rest), TEAL-648 recording of resident stops and clients saving
+`auto-stop-owned` (TEAL-918) land; the box's fences for TEAL-872..875 and TEAL-898 and the TEAL-838
+stand-down are in place. #4425, which delivers it, is
+gated on them. Until then the resident and a page can both act on one side (DESIGN lists what
+each fences).

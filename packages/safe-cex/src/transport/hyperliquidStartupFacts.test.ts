@@ -61,3 +61,9 @@ it('closes cancelled waits and reports only closed route names and bounded count
     Object.entries(facts.tags()).every(([key, value]) => key === 'startup_info_route' || /^\d+$/.test(value)),
   ).toBe(true);
 });
+
+it('closes unchecked owner input before retaining startup facts', () => {
+  const facts = new HyperliquidStartupFacts('private-owner' as never);
+  expect(facts.budgetOwner).toBe('public-only');
+  expect(JSON.stringify(facts)).not.toContain('private-owner');
+});

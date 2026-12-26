@@ -56,6 +56,8 @@ export function consumerFrame(
             (m.isPerpetual ? 8 : 0) |
             (m.isExpiring ? 16 : 0) |
             (m.isReadOnly ? 32 : 0) |
+            (m.isolatedOnly ? 64 : 0) |
+            (m.reduceOnlyMarket ? 128 : 0) |
             (quantityUnits << 8),
         ),
       ],
@@ -209,7 +211,13 @@ export function consumerFrame(
           rows.map((row) => row.extra?.conditionalOrderPrice ?? NaN),
         ]),
       [
-        ...rows.map((row) => trigger.indexOf(row.tpTriggerType) | (trigger.indexOf(row.slTriggerType) << 8)),
+        ...rows.map(
+          (row) =>
+            trigger.indexOf(row.tpTriggerType) |
+            (trigger.indexOf(row.slTriggerType) << 8) |
+            ((row.extra?.stopScope === 'position' ? 1 : row.extra?.stopScope === 'standalone' ? 2 : 0) << 17) |
+            (Object.hasOwn(row, 'stopLoss') && row.stopLoss === undefined ? 1 << 19 : 0),
+        ),
         ...rows.map((row) => ref(row.symbol)),
       ],
       1,
@@ -294,7 +302,8 @@ export function consumerFrame(
           (Number(data.loaded?.markets ?? false) << 2) |
           (Number(data.loaded?.tickers ?? false) << 3) |
           (Number(data.loaded?.positions ?? false) << 4) |
-          (Number(data.loaded?.positionsComplete ?? false) << 5),
+          (Number(data.loaded?.positionsComplete ?? false) << 5) |
+          (Number(data.loaded?.ordersStale ?? false) << 6),
         Number(data.options?.isHedged) | (data.latency != null ? 2 : 0),
       ],
       [[data.latency ?? 0]],

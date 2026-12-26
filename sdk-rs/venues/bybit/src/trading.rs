@@ -14,8 +14,8 @@ use crate::sign::Body;
 use crate::wire::*;
 use crate::{BybitLinear, Category, Pending};
 use safe_cex_engine::model::{
-    Order, OrderIdentityKind, OrderIdentityReceipt, OrderSide, OrderStatus, OrderType,
-    PlaceOrderOpts, PositionSide, StopTriggerType, TimeInForce,
+    AttachedStopScope, Order, OrderIdentityKind, OrderIdentityReceipt, OrderSide, OrderStatus,
+    OrderType, PlaceOrderOpts, PositionSide, StopTriggerType, TimeInForce,
 };
 use safe_cex_engine::text::JoinWith;
 use safe_cex_engine::{Command, CommandId, Cx, Outcome, SocketId, VenueError, num};
@@ -76,7 +76,11 @@ enum Call {
         guard: Box<PartialStopGuard>,
     },
     /// Clears an attached TP/SL, a field of its parent, by amending the field to 0.
-    ClearAttachedLeg,
+    ClearAttachedLeg {
+        symbol: String,
+        parent: String,
+        stop_loss: bool,
+    },
     Cancel {
         ids: Vec<String>,
     },
@@ -207,7 +211,8 @@ impl PartialStopGuard {
 
     /// Once the old stop's cancel has landed, a reference gone stale during the proof must
     /// not leave the position with no stop (TEALSTREET-NEXT-EGG). Bybit judges the trigger
-    /// itself, so only the last known price, when it would fire this stop at once, refuses.
+    /// itself, so only the last streamed price, when it would fire this stop at once, refuses.
+    /// The caller asks only while the price streams: one read over REST never vetoes.
     fn validate_after_cancel(&self, store: &safe_cex_engine::Store) -> Result<(), VenueError> {
         let label = match self.reference {
             StopTriggerType::MarkPrice => "mark",
@@ -302,6 +307,8 @@ pub struct TradingState {
     /// Settles cancel-alls whose order read has landed.
     unlisted_timer: Option<safe_cex_engine::TimerId>,
     pub(crate) hyro: crate::hyro::State,
+    /// Prices read for an order whose ticker was not live (`ordinary/price.rs`).
+    price_reads: Vec<ordinary::price::PriceRead>,
     gone_before_cancel: std::collections::HashSet<String>,
 }
 
@@ -683,7 +690,7 @@ impl BybitLinear {
         self.position_idx(cx, symbol, side, true)
     }
 
-    fn full_position_opposite(
+    pub(crate) fn full_position_opposite(
         &self,
         cx: &Cx<'_, Pending>,
         opts: &PlaceOrderOpts,
@@ -919,7 +926,8 @@ impl BybitLinear {
 
     /// Split entries with each product's legacy allocation and protection rules.
     /// Derivatives validate the complete lot plan before dispatch; Spot preserves
-    /// its venue-first validation and protects the first main lot and remainder.
+    /// its venue-first validation. Bybit derivatives protect every lot (Partial legs);
+    /// Spot and HyroTrader protect the first main lot and remainder.
     pub(crate) fn format_lots(
         &self,
         cx: &Cx<'_, Pending>,
@@ -996,15 +1004,11 @@ impl BybitLinear {
         .flatten();
         let direction = match trigger_price.filter(|_| !self.variant.is_spot()) {
             Some(trigger) => {
-                let ticker = cx
-                    .store
-                    .ticker(&opts.symbol)
+                let reference =
+                    ordinary::price::reference(opts).unwrap_or(StopTriggerType::LastPrice);
+                let compare = self
+                    .current_price(cx, &opts.symbol, reference)
                     .ok_or_else(|| format!("Ticker {} not found", opts.symbol))?;
-                let compare = match trigger_by(opts) {
-                    Some("MarkPrice") => ticker.mark,
-                    Some("IndexPrice") => ticker.index,
-                    _ => ticker.last,
-                };
                 Some(if trigger > compare { "1" } else { "2" })
             }
             None => None,
@@ -1082,8 +1086,15 @@ impl BybitLinear {
                 );
             }
         }
+        // TEAL-478: without tpslMode Bybit applies an attached stop Full, to the whole position,
+        // replacing the stop an earlier entry set. Partial scopes it to this lot's own qty, so
+        // every lot carries its own legs. Hyro ignores tpslMode (live 2026-12-09) and keeps Full.
+        // TEAL-644: a caller asking for a position-scoped stop gets that Full replacement.
+        let partial_legs = !self.variant.is_spot()
+            && !self.variant.is_hyro()
+            && opts.attached_stop_scope != Some(AttachedStopScope::Position);
         let lot = |qty: f64, first: bool, category: bool| {
-            let brackets = first;
+            let brackets = first || partial_legs;
             let mut body = Body::new();
             if category {
                 body = body.str("category", self.category_for(&opts.symbol).as_str());
@@ -1143,6 +1154,13 @@ impl BybitLinear {
             } else {
                 body.bool("closeOnTrigger", stop)
                     .int("positionIdx", position_idx)
+            };
+            let body = if partial_legs && (sl.is_some() || tp.is_some()) {
+                body.str("tpslMode", "Partial")
+                    .opt_str("slOrderType", sl.map(|_| "Market"))
+                    .opt_str("tpOrderType", tp.map(|_| "Market"))
+            } else {
+                body
             };
             body.opt_str("orderLinkId", opts.client_order_id.as_deref())
         };
@@ -1314,18 +1332,16 @@ impl BybitLinear {
 
     /// Trailing stops trail the whole position by the distance from last price.
     fn trailing_stop(&self, cx: &Cx<'_, Pending>, opts: &PlaceOrderOpts) -> Result<String, String> {
-        let (Some(ticker), Some(market)) =
-            (cx.store.ticker(&opts.symbol), cx.store.market(&opts.symbol))
-        else {
+        let (Some(last), Some(market)) = (
+            self.current_price(cx, &opts.symbol, StopTriggerType::LastPrice),
+            cx.store.market(&opts.symbol),
+        ) else {
             return Err(format!("Ticker {} not found", opts.symbol));
         };
         let target = opts
             .price
             .ok_or_else(|| format!("A trailing stop needs a price ({})", opts.symbol))?;
-        let distance = num::adjust(
-            ticker.last.max(target) - ticker.last.min(target),
-            market.precision.price,
-        );
+        let distance = num::adjust(last.max(target) - last.min(target), market.precision.price);
         Ok(Body::new()
             .str("category", self.category_for(&opts.symbol).as_str())
             .str("symbol", &opts.symbol)
@@ -1416,7 +1432,9 @@ impl BybitLinear {
         amount: Option<f64>,
     ) -> Result<Job, VenueError> {
         if order.status != OrderStatus::Open {
-            return Err("Only an open Partial position stop can be amended".into());
+            return Err(safe_cex_engine::protective_amend::refused(Some(
+                "Only an open Partial position stop can be amended".into(),
+            )));
         }
         let native_price_only = price.is_some() && amount.is_none();
         if price.is_some_and(|value| !value.is_finite() || value <= 0.0)
@@ -1689,6 +1707,8 @@ impl BybitLinear {
                 max_slippage_pct: None,
                 bybit_bbo: None,
                 bybit_slippage_tolerance_ticks: None,
+                attached_stop_scope: None,
+                replaces_order_id: None,
             };
             return Ok(trading_stop_job(self.trailing_stop(cx, &opts)?));
         }
@@ -1777,11 +1797,8 @@ impl BybitLinear {
             if real.iter().any(|order| order.id == parent) {
                 continue;
             }
-            let field = if leg.id.ends_with(STOP_LOSS_SUFFIX) {
-                "stopLoss"
-            } else {
-                "takeProfit"
-            };
+            let stop_loss = leg.id.ends_with(STOP_LOSS_SUFFIX);
+            let field = if stop_loss { "stopLoss" } else { "takeProfit" };
             job.steps.push_back(Step {
                 delay_ms: 0.0,
                 requests: vec![Planned {
@@ -1793,7 +1810,11 @@ impl BybitLinear {
                         .str("orderId", parent)
                         .str(field, "0")
                         .finish(),
-                    call: Call::ClearAttachedLeg,
+                    call: Call::ClearAttachedLeg {
+                        symbol: leg.symbol.clone(),
+                        parent: parent.to_owned(),
+                        stop_loss,
+                    },
                 }],
             });
         }

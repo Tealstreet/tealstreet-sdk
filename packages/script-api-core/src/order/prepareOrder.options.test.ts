@@ -6,12 +6,14 @@ import { OrderSide, OrderType } from '@tealstreet/safe-cex/src/types';
 import { prepareOrder } from './prepareOrder';
 
 const perp: Market = {
+  reduceOnlyMarket: false,
   symbol: 'BTCUSDT', id: 'BTCUSDT', base: 'BTC', quote: 'USDT', active: true,
   precision: { price: 0.1, amount: 0.001 },
   limits: { amount: { min: 0.001, max: 100 }, leverage: { min: 1, max: 100 } },
 };
 
 const option: Market = {
+  reduceOnlyMarket: false,
   symbol: 'BTC-25DEC26-150000-C-USDT', id: 'BTC-25DEC26-150000-C-USDT', base: 'BTC', quote: 'USDT', active: true,
   precision: { price: 5, amount: 0.01 },
   limits: { amount: { min: 0.01, max: 1000 }, leverage: { min: 1, max: 1 }, price: { min: 10 } },

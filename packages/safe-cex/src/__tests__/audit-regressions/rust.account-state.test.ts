@@ -1,4 +1,5 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
+import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
 import type { WasmEngineLike } from '@tealstreet/safe-cex-wasm/host';
 import type { WasmEngineModule } from '../../exchanges/rust/rust.exchange';
 import type { ExchangeName, Market, Order, PlaceOrderOpts, Position, StoreData } from '../../types';
@@ -28,6 +29,7 @@ const accounts: BaseExchange[] = [];
 // The mocked engine publishes a whole account: its positions table proves absence.
 const loaded = { markets: true, tickers: true, orders: true, positions: true, balance: true, positionsComplete: true };
 const markets: Market[] = ['BTCUSDT', 'ETHUSDT'].map((symbol) => ({
+  reduceOnlyMarket: false,
   id: symbol,
   symbol,
   base: symbol.slice(0, 3),
@@ -845,6 +847,38 @@ describe('Rust native current-account reads', () => {
       r.exchange.placeOrders([{ symbol: 'BTCUSDT', side: OrderSide.Buy, type: OrderType.Market, amount: 1 }]),
     ).rejects.toThrow('Insufficient margin');
     expect(error).toHaveBeenCalledTimes(reports);
+  });
+
+  it('leaves a placement blocked until orders are re-read to its caller', async () => {
+    const r = fixture();
+    await r.start();
+    const message = 'An earlier order hasn’t been confirmed.';
+    const blocked = new ExchangeError(message, { message, outcome: 'notSent', causeCode: 'ORDER_FENCED' });
+    (r.exchange as any).host.command = vi.fn().mockRejectedValue(blocked);
+    const error = vi.fn();
+    r.exchange.on('error', error);
+    const opts = { symbol: 'BTCUSDT', side: OrderSide.Buy, type: OrderType.Market, amount: 1 };
+    await expect(r.exchange.placeOrders([opts])).rejects.toBe(blocked);
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it('warns once and rejects a placement refused by the Phemex trading cap', async () => {
+    const r = fixture('phemex', loaded, false);
+    await r.start();
+    const message = 'Too many requests are in progress for Phemex trading. Your request was not sent. Try again shortly.';
+    const detail = { message, kind: 'rateLimited', outcome: 'notSent', causeCode: 'PHEMEX_TRADING_CAPACITY' };
+    const command = vi.spyOn(r.native, 'command').mockImplementation((json) =>
+      JSON.stringify([{ op: 'done', command: JSON.parse(json).command, error: message, detail }]),
+    );
+    const error = vi.fn();
+    const warning = vi.fn();
+    r.exchange.on('error', error);
+    r.exchange.on('warning', warning);
+    const opts = { symbol: 'BTCUSDT', side: OrderSide.Buy, type: OrderType.Market, amount: 1 };
+    await expect(r.exchange.placeOrders([opts])).rejects.toMatchObject(detail);
+    expect(command).toHaveBeenCalledTimes(1);
+    expect(error).not.toHaveBeenCalled();
+    expect(warning).toHaveBeenCalledExactlyOnceWith(message);
   });
 
   it('forces an algo error past the gates that drop errors on a down stream', async () => {

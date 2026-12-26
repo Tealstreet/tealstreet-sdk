@@ -132,3 +132,17 @@ fn positions_completeness_is_optional_but_cannot_be_null_or_invented() {
     value["positionsComplete"] = Value::Null;
     assert!(serde_json::from_value::<StoreDataLoaded>(value).is_err());
 }
+
+#[test]
+fn stale_orders_are_optional_and_absent_from_an_older_source() {
+    let old = json!({"balance":true,"orders":true,"markets":true,"tickers":true,"positions":true});
+    let loaded: StoreDataLoaded = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(loaded.orders_stale, None);
+    assert_eq!(serde_json::to_value(&loaded).unwrap(), old);
+    let mut value = old;
+    value["ordersStale"] = json!(true);
+    let loaded: StoreDataLoaded = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(loaded.orders_stale, Some(true));
+    value["ordersStale"] = Value::Null;
+    assert!(serde_json::from_value::<StoreDataLoaded>(value).is_err());
+}

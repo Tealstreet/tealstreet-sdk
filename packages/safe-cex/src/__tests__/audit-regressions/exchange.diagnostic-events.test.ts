@@ -24,6 +24,7 @@ const diagnosticEvents = [
   'grafana-http-request',
   'grafana-http-response',
   'ws-diagnostic',
+  'host-diagnostic',
 ];
 const liveEvents = ['exec-result', 'chaser:complete', 'chaser:amended'];
 const material = 'synthetic-exec-diagnostic-material';

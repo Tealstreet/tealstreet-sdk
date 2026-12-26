@@ -136,6 +136,10 @@ impl ContextRegistry {
             deadline: root.deadline(),
             key: key.to_owned(),
             rows: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            authority: self
+                .command_authority(id)
+                .map(crate::execution_group::HostAuthority),
         })
     }
 
@@ -373,6 +377,13 @@ impl ContextRegistry {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::engine) fn execution_leg_withdrawn(&mut self, context: &Context) {
+        if let Some(execution) = self.execution_of(context) {
+            self.executions.groups.leg_withdrawn(execution);
+        }
+    }
+
     pub(in crate::engine) fn execution_leg_retired(&mut self, context: &Context) {
         if let Some(execution) = self.execution_of(context) {
             let _ = self.executions.groups.leg_retired(execution);
@@ -555,6 +566,10 @@ impl ContextRegistry {
             deadline: founder.deadline(),
             key: key.to_owned(),
             rows,
+            #[cfg(not(target_arch = "wasm32"))]
+            authority: self
+                .command_authority(id)
+                .map(crate::execution_group::HostAuthority),
         };
         let (execution, observer) = self.executions.groups.begin(
             Root::Planned {
@@ -597,6 +612,26 @@ impl ContextRegistry {
                     self.executions.groups.planned(*execution)
                         && self.executions.groups.member(id) == Some((*execution, generation))
                 })
+    }
+
+    /// The host authorities a physical owner's send needs (`Groups::authorities`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::engine) fn execution_authorities(
+        &self,
+        owner: Owner,
+    ) -> Vec<crate::engine::CommandAuthority> {
+        let Owner::Execution {
+            generation: identity,
+        } = owner
+        else {
+            return Vec::new();
+        };
+        self.executions
+            .roots
+            .get(&identity)
+            .map_or_else(Vec::new, |execution| {
+                self.executions.groups.authorities(*execution)
+            })
     }
 
     /// The commands observing a physical Plan owner's execution.
@@ -754,6 +789,10 @@ impl ContextRegistry {
             deadline: plan.deadline(),
             key: key.to_owned(),
             rows: Some(rows),
+            #[cfg(not(target_arch = "wasm32"))]
+            authority: self
+                .command_authority(id)
+                .map(crate::execution_group::HostAuthority),
         };
         self.executions.groups.adoptable(execution, &member, now)?;
         Ok((execution, member, policy))
@@ -896,6 +935,8 @@ mod tests {
             deadline,
             key: String::new(),
             rows: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            authority: None,
         }
     }
 

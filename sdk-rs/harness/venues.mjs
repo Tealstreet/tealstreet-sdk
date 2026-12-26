@@ -885,6 +885,12 @@ export const VENUES = {
     recordPublicCorsDirect: true,
     tsBooksSubscribed: (exchange, count) => exchange.publicWebsocket.bookListeners.size >= count,
     virtualPrivateClock: true,
+    // Every Derive call is a JSON-RPC POST; only order methods change state.
+    isWrite: (method, url) => method === 'POST' && /\/v3\/private\/(order|replace|cancel)/.test(new URL(url).pathname),
+    // The login frame carries a timestamped signature; the private tape's subaccount accepts it.
+    socketMessage: (message) => (message?.method === 'public/login' ? undefined : message),
+    socketReplies: (_url, message) =>
+      message?.method === 'public/login' ? [JSON.stringify({ id: 'login', result: [9] })] : [],
   },
   txflow: {
     rust: 'txflow',
@@ -1759,6 +1765,19 @@ export const VENUES = {
     isWrite: (method) => method !== 'GET',
     defaultBodyValues: { tpTriggerPriceType: 'last', slTriggerPriceType: 'last', triggerPriceType: 'last' },
     generatedId: (key, value) => key === 'clientOrderId' && value.startsWith('b3cdedc0a20880ba'),
+    // BloFin echoes each placement's clientOrderId; a taped `<sent>` takes the one this replay minted.
+    echoRequest(text, body) {
+      if (!text.includes('"<sent>"')) return text;
+      const sent = parseRequestJson(ArrayBuffer.isView(body) ? new TextDecoder().decode(body) : body);
+      const reply = JSON.parse(text);
+      const rows = Array.isArray(reply.data) ? reply.data : [reply.data];
+      const requests = Array.isArray(sent) ? sent : [sent];
+      if (rows.length !== requests.length) throw new Error('BloFin echo rows must pair with request rows');
+      rows.forEach((row, i) => {
+        if (row?.clientOrderId === '<sent>') row.clientOrderId = requests[i].clientOrderId;
+      });
+      return JSON.stringify(reply);
+    },
   },
   mexc: {
     rust: 'mexc',

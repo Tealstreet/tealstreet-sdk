@@ -1,3 +1,5 @@
+// The protected signer store is Linux-only, so the joins that build a resident are Linux-only too.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 use axum::{
     body::Bytes,
     extract::WebSocketUpgrade,
@@ -251,6 +253,8 @@ impl Client {
                 token: Some(("synthetic-negative-join-token".into(), now_ms() + 120_000)),
                 resume_from: None,
                 resumable: false,
+                builder_fee_exempt: false,
+                blofin_broker_id: None,
             },
             out,
         );

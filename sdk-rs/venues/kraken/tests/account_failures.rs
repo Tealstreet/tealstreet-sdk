@@ -57,6 +57,10 @@ fn reconciliation_refusals_keep_http_status_and_native_code_on_direct_and_stream
                     "request.failed",
                 ),
                 (200, "invalidArgument", "rejected", "request.failed"),
+                // TEALSTREET-NEXT-F9W: Kraken's cancel-only mode is the venue pausing new orders.
+                (409, "cancelOnly", "venueUnavailable", "request.failed"),
+                // Kraken documents it as an HTTP 200 error reply too.
+                (200, "cancelOnly", "venueUnavailable", "request.failed"),
             ] {
                 let (mut e, socket) = ready();
                 let request = read(&mut e, socket, path);
@@ -115,6 +119,53 @@ fn reconciliation_refusals_keep_http_status_and_native_code_on_direct_and_stream
                 assert!(actions.iter().any(|a| matches!(a, Action::SetTimer { at_ms, .. } if *at_ms >= NOW + 2501.0 && *at_ms <= NOW + 3001.0)), "heal remains jittered");
             }
         }
+    }
+}
+
+/// TEALSTREET-NEXT-F9W: the reconciliation read Kraken refuses in cancel-only mode
+/// tells the user why, and the next poll recovers once Kraken leaves it.
+#[test]
+fn a_cancel_only_refusal_says_new_orders_are_paused() {
+    let (mut e, socket) = ready();
+    let request = read(&mut e, socket, "openorders");
+    reply_at(
+        &mut e,
+        NOW + 1001.0,
+        &request,
+        409,
+        r#"{"result":"error","error":"cancelOnly"}"#,
+    );
+    let actions: Vec<_> = e.drain_actions().collect();
+    let events = notices(&actions);
+    let event = events
+        .iter()
+        .find(|event| event.code == "request.failed")
+        .expect("a read failure");
+    assert_eq!(
+        event.message,
+        "Kraken is in cancel-only mode; new orders are paused (HTTP 409, Kraken code cancelOnly)"
+    ); // A status that decides another kind keeps the generic wording; a 5xx is the venue unavailable either way.
+    for (status, wording) in [
+        (429, "Kraken account reconciliation failed"),
+        (401, "Kraken account reconciliation failed"),
+        (503, "Kraken is in cancel-only mode; new orders are paused"),
+    ] {
+        let (mut e, socket) = ready();
+        let request = read(&mut e, socket, "openorders");
+        reply_at(
+            &mut e,
+            NOW + 1001.0,
+            &request,
+            status,
+            r#"{"result":"error","error":"cancelOnly"}"#,
+        );
+        let actions: Vec<_> = e.drain_actions().collect();
+        let events = notices(&actions);
+        assert!(
+            events.iter().any(|event| event.message
+                == format!("{wording} (HTTP {status}, Kraken code cancelOnly)")),
+            "{status}: {events:?}"
+        );
     }
 }
 

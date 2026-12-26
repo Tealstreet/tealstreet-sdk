@@ -114,6 +114,21 @@ fn ticker_contract_volume_is_base_units() {
     );
 }
 #[test]
+fn an_unchanged_ticker_close_keeps_the_last_and_mark_references_fresh() {
+    use safe_cex_engine::model::StopTriggerType::{LastPrice, MarkPrice};
+    let (mut e, socket) = boot();
+    let tick = r#"{"channel":"market_e_btcusdt_ticker","tick":{"close":"60000","rose":"0.02","vol":"1000","amount":"60000000"}}"#;
+    e.handle(1_000.0, Event::WsMessage { socket, text: tick });
+    // The same close six seconds later changes no value, yet Bitrue did report it.
+    e.handle(7_000.0, Event::WsMessage { socket, text: tick });
+    for reference in [LastPrice, MarkPrice] {
+        assert_eq!(
+            e.store().reference_seen_at("E-BTC-USDT", reference),
+            Some(7_000.0)
+        );
+    }
+}
+#[test]
 fn snapshots_replace_and_clear_old_levels_without_truncation() {
     let (mut e, socket) = boot();
     e.handle(

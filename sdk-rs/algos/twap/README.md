@@ -66,8 +66,8 @@ the workspace dependencies with Yarn.
 
 # Shared TWAP outcomes and legacy parity
 
-TWAP releases one scheduled child at a time. Price and notional rules remain
-delegated to native writes. A definite refusal leaves later distinct children
+TWAP releases one scheduled child at a time. Price rules, and notional rules once
+a plan runs, remain delegated to native writes. A definite refusal leaves later distinct children
 scheduled, as in legacy TS, until `REFUSALS_BEFORE_PAUSE` (five) definite
 refusals in a row pause the TWAP with a `Log` naming the last reason
 (`TWAP <symbol> paused after 5 refused slices: <reason>`, AGT-286); a
@@ -81,7 +81,14 @@ One whole-plan admission gate exists (AGT-286, Sam): a new start whose smallest
 slice (the worst draw randomness allows, floored to the step as `whole_steps` sends
 it, as the web preflight checks) is below the
 larger of the amount step and the venue's minimum is refused with `TWAP <symbol>
-rejected: a slice is below the market minimum; use fewer slices or a larger size`.
+rejected: ` and, on a native host, the web preflight's sentence with its numbers
+(`src/refusal.rs`): mobile and other DELEGATED clients see only this text (TEAL-121).
+In wasm it stays `a slice is below the market minimum; use fewer slices or a larger size`.
+`packages/safe-cex/src/__tests__/fixtures/twap-slice-refusals.json` runs through both
+sentence builders, so change them together.
+Amounts are scaled by `contract_size` only where `OrderMinimum::contracts` says slices
+count contracts (`sliceMinimum` returns the same flag): Bitrue, WEEX and Coinbase's INTX
+and DRB perps publish a multiplier although their amounts are already in coin.
 The step and minimum are the venue's own for the slice kind
 (`AlgoStore::order_minimums`), in order units. OKX and BloFin keep
 `limits.amount.min` as `minSz * ctVal` in base, and MEXC scales its step to base,
@@ -96,11 +103,19 @@ A limit plan can still send a market order (no ticker, or a timeout/fail
 MARKET_LOT_SIZE is refused by the engine and recorded as a definite refusal.
 PARITY-EXCEPTION: legacy TS `TwapInstance` has no start gate, and a caller
 preflight that compares slices with raw `limits.amount.min` disagrees on these markets.
-The text is static and the step and minimum share one `amount_rules` market read
+The wasm text is static and the step and minimum share one `amount_rules` market read
 because every venue's wasm carries this code; the web preflight names the numbers.
 A 1000-slice plan of sub-step slices used to start and refuse, and toast, every
-slice. The market metadata carries no minimum notional, so notional is still left
-to the venue. Restores and amendments are not gated; their sub-step slices take
+slice. The minimum also covers the venue's minimum order value (TEAL-121):
+`OrderMinimum::required` turns `OrderMinimum::value` into order units at the last
+price when the plan starts, because Bybit refuses a $4 slice that clears its 0.001
+BTC amount minimum. Reduce-only plans are exempt unless the venue states
+`value_binds_reduces`: Hyperliquid refused each $8 slice of a reduce-only plan but closed a
+whole $8 position (live, 2026-12-22), so only its single-slice reduces are exempt. With no
+price nothing is refused on value. Binance (Spot too), Bybit, Bitget
+(except coin-margined), BingX futures, GRVT, AsterDEX, Hyperliquid and Lighter's resting
+orders state a value; on other venues it is still left to the venue and to the pause
+above. The browser and CLI read the same number through the wasm `sliceMinimum`. Restores and amendments are not gated; their sub-step slices take
 the run-time path below.
 
 A slice is floored to the market's amount step, and the fraction it loses rides
@@ -221,6 +236,11 @@ shutdown deadline, so an unanswered cancel names its slices before the scope is
 disposed, provided its slice's placement answered inside that deadline; a later
 answer finds the scope gone. A TWAP started afterwards, by any path, is in no window.
 
+A hosted nuke (`stop_for_hosted_nuke`, TEAL-1034) differs: its cancels go through
+`NukeCleanup`, each try bounded by `CANCEL_BOUND_MS` on its own, with at most three tries and
+another only when the last provably did nothing. A slice landing late therefore still gets
+its cancel and answer. A later disposal closes that window with its own.
+
 No refusal proves an order gone. A venue's own not-found or already-filled answer
 makes its cancel succeed: Bybit 110001/170213 and OKX 51400 are `Satisfied(Cancel)`
 in their code tables, Hyperliquid treats "never placed, already canceled, or
@@ -229,7 +249,10 @@ order a failed cancel left uncancelled and not seen ending is toasted, naming it
 per element: refused, or with the standard check-your-orders wording when
 unconfirmed. A lost row's refusal is always unconfirmed. Never resent.
 
-An Unknown halt still issues no write (#3355 above). Instead it names each
+An Unknown halt still issues no write (#3355 above). A chase slice it halts with an order on
+its way stays in the chaser book until that placement answers, and the order is then named; a
+nuke or disposal settling that chase cancels it instead, disposal only until its deadline (TEAL-1066).
+A nuke that comes after the order landed cancels it too, even once the chase has finished; disposal then leaves it. For direct slices, the halt names each
 resting slice by side, size, price and order id, as do a refused restore and an
 owner change, which may not write for another owner.
 A limit slice whose placement answers after an owner change is named the same
@@ -241,3 +264,15 @@ is placing one, so the algos cancel them. That stop intent is persisted on the r
 (`stopped`, never sent to the algos), so a reload before the lock is taken keeps
 it. An order found during an owner change is named, not adopted. `inFlight` carries
 the slice's price, because some venues report a found order without one.
+
+**Options are refused (TEAL-426, Sam 2026-12-09).** A TWAP on a symbol the view
+calls an option (`TwapMarketView::is_option`, `AlgoStore::is_option`) is refused
+at `twap:start`, at the typed exec start and when a saved TWAP is restored, with
+`safe_cex_algos::option_refusal`. The factory returns the `twap:start` refusal
+as the op's error rather than a logged effect, so the server finishes a
+DELEGATED receipt `notSent` when the error is exactly that refusal for the
+requested symbol. Every market or limit slice and remainder is checked again in
+`place_command`, so an option list that loads after a start or restore still
+refuses the slice `notSent`. Chase slices refuse the same way in
+`ChaserBook::start_with_id`, which every chase, direct or TWAP, enters. All of
+it is behind the `options` feature (see the exec README).

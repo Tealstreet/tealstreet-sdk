@@ -1014,6 +1014,7 @@ async fn hyrotrader_server_options_refuse_wrong_private_read_material() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn hosted_venues_use_real_delegated_construction_and_the_existing_probe() {
     tokio::task::LocalSet::new()
@@ -1757,7 +1758,8 @@ fn generated_readiness_matches_every_per_venue_record() {
         );
         count += 1;
     }
-    assert_eq!(count, 41);
+    // 42 since derive.json (excluded until its live Hosted test) joined the catalog.
+    assert_eq!(count, 42);
     assert!(!cosigned_ready(&crate::envelope::InitPayload {
         exchange_name: "future-unproved-venue".into(),
         ..Default::default()

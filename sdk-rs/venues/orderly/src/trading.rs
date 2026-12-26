@@ -1306,6 +1306,9 @@ impl Orderly {
                         self.account
                             .created_pairs
                             .insert(parent.clone(), (symbol.clone(), *side, *mode));
+                        #[cfg(not(target_arch = "wasm32"))]
+                        self.bind_stop_fills(cx, &parent, symbol, *side);
+                        let mut own_legs = vec![];
                         for order in cx.store.orders().iter().filter(|o| {
                             o.parent_id.as_ref() == Some(&parent)
                                 && o.symbol == *symbol
@@ -1320,6 +1323,16 @@ impl Orderly {
                                 proof.mode_known = true;
                                 proof.positional_repair = true;
                             }
+                            if order.reduce_only {
+                                own_legs.push(order.id.clone());
+                            }
+                        }
+                        // A leg streamed before this answer could not know its root was no entry.
+                        for id in own_legs {
+                            cx.store.update_order(&id, |order| {
+                                order.extra.get_or_insert_default().stop_scope =
+                                    Some(StopScope::Standalone);
+                            });
                         }
                     }
                     self.trading

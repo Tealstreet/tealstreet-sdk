@@ -1,3 +1,5 @@
+// The protected signer store is Linux-only, so tests that need it are Linux-only too.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 use super::*;
 use crate::accounts::testing;
 use crate::delegated::{DelegatedPair, prepare_delegated};
@@ -12,6 +14,9 @@ use tokio::sync::mpsc;
 
 #[path = "session_delegated_activation_tests.rs"]
 mod activation;
+
+#[path = "automation_dispatch_tests.rs"]
+mod automation_dispatch;
 
 #[cfg(feature = "delegated-order-frames")]
 #[path = "session_order_frames_tests.rs"]
@@ -29,9 +34,13 @@ struct Tape {
     reduce_only: Arc<Mutex<Vec<bool>>>,
     hold: bool,
     two_orders: bool,
+    paced_cancel_orders: usize,
     closing_limit: bool,
     close_unknown: bool,
     full_stop: bool,
+    /// A stop on half the position, which `be` must replace rather than edit.
+    half_stop: bool,
+    private_socket: Arc<Mutex<Option<(SocketId, Events)>>>,
     closed_positions: Arc<std::sync::atomic::AtomicBool>,
     defer_positions: Arc<std::sync::atomic::AtomicBool>,
     held_positions: Arc<Mutex<Vec<(RequestId, Events)>>>,
@@ -58,13 +67,32 @@ impl Tape {
             answer(&events, id, synthetic_positions().to_string());
         }
     }
+    /// An order update on the account's private stream.
+    #[cfg(feature = "delegated-order-frames")]
+    fn push_order(&self, mut row: Value) {
+        row["category"] = "linear".into();
+        row["updatedTime"] = "2000".into();
+        let (socket, events) = self.private_socket.lock().unwrap().clone().unwrap();
+        let frame = json!({"topic":"order","creationTime":2000,"data":[row]});
+        events
+            .send(HostEvent::WsMessage(socket, frame.to_string()))
+            .unwrap();
+    }
     fn finish_unknown(&self) {
+        self.finish(json!({}));
+    }
+    #[cfg(feature = "delegated-order-frames")]
+    fn finish_placed(&self) {
+        let link = self.client_order_ids.lock().unwrap().last().cloned();
+        self.finish(json!({"list":[
+            {"orderId":"native-one","orderLinkId":link,"symbol":"BTCUSDT"}
+        ]}));
+    }
+    fn finish(&self, result: Value) {
         for (id, events) in self.waiting.lock().unwrap().drain(..) {
-            answer(
-                &events,
-                id,
-                json!({"retCode":0,"retMsg":"OK","result":{}}).to_string(),
-            );
+            let reply = json!({"retCode":0,"retMsg":"OK","result":result,
+                "retExtInfo":{"list":[{"code":0,"msg":"OK"}]}});
+            answer(&events, id, reply.to_string());
         }
     }
 }
@@ -82,11 +110,14 @@ impl Transport for Tape {
     fn connect(
         &self,
         socket: SocketId,
-        _: String,
+        url: String,
         events: Events,
     ) -> mpsc::UnboundedSender<String> {
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let _ = events.send(HostEvent::WsOpened(socket));
+        if url.contains("/private") {
+            *self.private_socket.lock().unwrap() = Some((socket, events.clone()));
+        }
         tokio::task::spawn_local(async move {
             while let Some(text) = rx.recv().await {
                 let value: Value = serde_json::from_str(&text).unwrap();
@@ -226,19 +257,28 @@ impl Transport for Tape {
                 result["result"]["list"][0]["side"] = "Sell".into();
                 result["result"]["list"][0]["reduceOnly"] = true.into();
             }
-            if self.full_stop {
-                // Bybit's Full position stop: a position setting with no own order quantity.
-                result["result"]["list"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!({
-                    "orderId":"full-stop","orderLinkId":"","symbol":"BTCUSDT",
-                    "orderType":"Market","stopOrderType":"StopLoss","tpslMode":"Full",
-                    "createType":"CreateByStopLoss","side":"Sell","orderStatus":"Untriggered",
-                    "price":"0","qty":"0","cumExecQty":"0","leavesQty":"0",
-                    "triggerPrice":"49000","triggerBy":"MarkPrice","reduceOnly":true,
-                    "closeOnTrigger":true,"timeInForce":"IOC","positionIdx":0,
-                    "createdTime":"1000","updatedTime":"1000"}));
+            if self.full_stop && request.url.contains("settleCoin=USDT") {
+                let list = result["result"]["list"].as_array_mut().unwrap();
+                list.push(full_stop_row("full-stop", "49000"));
+            }
+            if self.half_stop && request.url.contains("settleCoin=USDT") {
+                let mut row = full_stop_row("half-stop", "49000");
+                row["createType"] = "CreateByPartialStopLoss".into();
+                row["tpslMode"] = "Partial".into();
+                row["qty"] = "0.0005".into();
+                row["leavesQty"] = "0.0005".into();
+                let list = result["result"]["list"].as_array_mut().unwrap();
+                list.push(row);
+            }
+            if self.paced_cancel_orders != 0 && request.url.contains("settleCoin=USDT") {
+                let list = result["result"]["list"].as_array_mut().unwrap();
+                let resting = list[0].clone();
+                for index in 0..self.paced_cancel_orders {
+                    let mut order = resting.clone();
+                    order["orderId"] = format!("paced-order-{index}").into();
+                    order["orderLinkId"] = "".into();
+                    list.push(order);
+                }
             }
             if self.two_orders {
                 let mut second = result["result"]["list"][0].clone();
@@ -274,6 +314,17 @@ impl Transport for Tape {
         };
         answer(&events, request.id, result.to_string());
     }
+}
+
+/// Bybit's Full position stop: a position setting with no own order quantity.
+fn full_stop_row(id: &str, trigger: &str) -> Value {
+    json!({"orderId":id,"orderLinkId":"","symbol":"BTCUSDT",
+        "orderType":"Market","stopOrderType":"StopLoss","tpslMode":"Full",
+        "createType":"CreateByStopLoss","side":"Sell","orderStatus":"Untriggered",
+        "price":"0","qty":"0","cumExecQty":"0","leavesQty":"0",
+        "triggerPrice":trigger,"triggerBy":"MarkPrice","reduceOnly":true,
+        "closeOnTrigger":true,"timeInForce":"IOC","positionIdx":0,
+        "createdTime":"1000","updatedTime":"1000"})
 }
 
 fn synthetic_positions() -> Value {
@@ -394,6 +445,7 @@ fn delegated_account_with_algo_inbox(
     (account, inbox)
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_fixture_keeps_identity_when_native_algos_are_enabled_or_disabled() {
     tokio::task::LocalSet::new()
@@ -469,6 +521,8 @@ async fn joined_without_runtime_opt_in(
             token: None,
             resume_from: None,
             resumable: false,
+            builder_fee_exempt: false,
+            blofin_broker_id: None,
         },
         out.clone(),
     );
@@ -538,6 +592,7 @@ async fn reply(sent: &mut crate::out::Receiver, request: &str) -> Value {
     .unwrap_or_else(|_| panic!("bounded call reply for {request}"))
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_manual_writes_require_hosted_venue_support() {
     tokio::task::LocalSet::new()
@@ -557,6 +612,7 @@ async fn delegated_manual_writes_require_hosted_venue_support() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_calls_use_the_resident_provider_and_existing_order_audit() {
     tokio::task::LocalSet::new()
@@ -618,6 +674,7 @@ async fn delegated_calls_use_the_resident_provider_and_existing_order_audit() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn delegated_unknown_is_terminal_without_automatic_resend() {
     tokio::task::LocalSet::new()
@@ -670,6 +727,7 @@ async fn delegated_unknown_is_terminal_without_automatic_resend() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_write_completion_keeps_its_user_during_a_login_switch() {
     tokio::task::LocalSet::new()
@@ -745,6 +803,7 @@ async fn cosigned_call_method_reply_keeps_its_existing_bytes() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[cfg(not(feature = "delegated-order-frames"))]
 #[tokio::test]
 async fn disabled_order_frames_refuse_even_an_existing_delegated_resident() {
@@ -782,6 +841,7 @@ async fn disabled_order_frames_refuse_even_an_existing_delegated_resident() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn venue_declaration_controls_existing_order_admission() {
     tokio::task::LocalSet::new()
@@ -810,4 +870,156 @@ async fn venue_declaration_controls_existing_order_admission() {
             }
         })
         .await;
+}
+
+/// Claude r2 N17: the resident Auto SL task lives in the algo host's scope, so a write the venue
+/// never answers lets go of the resident key when the host ends, not `WRITE_ANSWER` later: a
+/// return to COSIGNED is never held busy past the account's algo host.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_unanswered_resident_write_lets_go_of_the_key_when_its_host_ends() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let tape = Tape {
+                hold: true,
+                ..Tape::default()
+            };
+            let writes = tape.writes.clone();
+            let (account, inbox) = delegated_account_with_algo_inbox(&registry, "A", "bybit", tape);
+            let gate = testing::resident_auto_stop_gate_on(&registry, &account);
+            let account = testing::run_algos_with(
+                account,
+                SignerLink::new(0, Arc::new(|_| false)),
+                inbox,
+                None,
+                gate,
+            );
+            let busy = testing::signer_busy;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(
+                account.deliver_risk_policy(crate::resident_auto_stop::Delivery {
+                    revision: 1,
+                    mode: json!({
+                        "enabled": true,
+                        "maxLoss": {"kind": "amount", "value": 1},
+                        "bufferBps": 5,
+                        "accountOverrides": {},
+                        "autoStopLoss": true,
+                    }),
+                    ..Default::default()
+                })
+            );
+            let written = tokio::time::timeout(Duration::from_secs(10), async {
+                while writes.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert!(written.is_ok(), "the resident places its stop");
+            assert!(
+                busy(&account),
+                "control: the unanswered write holds the key"
+            );
+
+            let algos = account.algos.clone().unwrap();
+            assert!(
+                algos
+                    .send(crate::algos::AlgoInput::Dispose {
+                        reason: "test".into(),
+                        stopped: None,
+                        server_stopped: None,
+                        signer_failed: false,
+                    })
+                    .is_ok()
+            );
+            let released = tokio::time::timeout(Duration::from_secs(5), async {
+                while busy(&account) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert!(released.is_ok(), "the write's hold outlived its host");
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+/// TEAL-835: the resident Auto SL task lives in the algo host's scope and ends with it, on a
+/// dispose and on a router fence (which returns before the dispose path).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_resident_auto_stop_ends_with_its_algo_host() {
+    for fence in [false, true] {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let (account, inbox) =
+                    delegated_account_with_algo_inbox(&registry, "A", "bybit", Tape::default());
+                let alive = Arc::new(());
+                let watch = Arc::downgrade(&alive);
+                let gate = crate::resident_auto_stop::Gate {
+                    may_write: Arc::new(move || {
+                        let _resident = &alive;
+                        false
+                    }),
+                    admit: Arc::new(|_, _, _| None),
+                    delivered: Arc::new(|| 0),
+                    authority: crate::resident_auto_stop::authorizing(),
+                    holds: Default::default(),
+                };
+                let host = tokio::task::spawn_local(crate::algos::run_with_identity(
+                    account.handle.clone(),
+                    1_000_000,
+                    crate::audit::Who {
+                        user: account.user.clone(),
+                        account: account.name.clone(),
+                        venue: account.venue.clone(),
+                    },
+                    Box::new(|_| {}),
+                    Box::new(|_| crate::algos::Holding::default()),
+                    None,
+                    account.placed.clone(),
+                    account.held.clone(),
+                    account.running.clone(),
+                    account.twap_owner.clone(),
+                    None,
+                    None,
+                    Some(gate),
+                    inbox,
+                ));
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert!(watch.upgrade().is_some(), "the resident runs with its host");
+                let algos = account.algos.clone().unwrap();
+                let input = if fence {
+                    crate::algos::AlgoInput::RouterFence {
+                        stopped: Box::new(|_| {}),
+                    }
+                } else {
+                    crate::algos::AlgoInput::Dispose {
+                        reason: "test".into(),
+                        stopped: None,
+                        server_stopped: None,
+                        signer_failed: false,
+                    }
+                };
+                assert!(algos.send(input).is_ok());
+                let ended = tokio::time::timeout(Duration::from_secs(5), async {
+                    while watch.upgrade().is_some() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await;
+                assert!(
+                    ended.is_ok(),
+                    "fence={fence}: the resident outlived its host"
+                );
+                tokio::time::timeout(Duration::from_secs(15), host)
+                    .await
+                    .expect("the host ends")
+                    .expect("the host did not panic");
+                registry.dispose(&account, Disposal::PageDisposed);
+            })
+            .await;
+    }
 }

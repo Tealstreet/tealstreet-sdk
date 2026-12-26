@@ -22,6 +22,7 @@ export const mapDeriveMarket = (row: DeriveInstrument): Market | undefined => {
   const initial = deriveNumber(margin?.im_perp_req);
   const leverage = deriveNumber(margin?.max_leverage) ?? (initial && initial > 0 ? 1 / initial : 1);
   return {
+    reduceOnlyMarket: true,
     id: row.instrument_name,
     symbol: `${row.base_currency}${row.quote_currency}`,
     base: row.base_currency,

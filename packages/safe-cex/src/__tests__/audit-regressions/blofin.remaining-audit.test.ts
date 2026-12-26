@@ -11,6 +11,7 @@ import { BlofinExchange } from '../reference/blofin/blofin.exchange';
 import { BLOFIN_MAX_SUBSCRIBE_FRAME_BYTES, buildBlofinSubscribeFrames } from '../reference/blofin/blofin.ws-public';
 
 const MARKET: Market = {
+  reduceOnlyMarket: true,
   id: 'BTC-USDT',
   symbol: 'BTCUSDT',
   base: 'BTC',

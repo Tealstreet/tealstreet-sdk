@@ -180,6 +180,7 @@ describe('OKX primary account lookup', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: false,
             id: 'BTC-USDT-SWAP',
             symbol: 'BTCUSDT',
             base: 'BTC',
@@ -236,6 +237,7 @@ describe('primary lookup with a colliding secondary-account cache', () => {
         orders: [cached],
         markets: [
           {
+            reduceOnlyMarket: false,
             id: name === 'okx' ? 'BTC-USDT-SWAP' : 'BTC/USDT:USDT',
             symbol: 'BTCUSDT',
             base: 'BTC',
@@ -359,6 +361,7 @@ it('keeps a live untraded OKX X-Perp ticker finite without dropping its market',
     {
       markets: [
         {
+          reduceOnlyMarket: false,
           id: 'TEST002-USD_UM_XPERP-310822',
           symbol: 'TEST002USD_UM_XPERP310822',
           base: 'TEST002',

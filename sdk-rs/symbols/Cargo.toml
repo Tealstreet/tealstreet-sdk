@@ -1,0 +1,16 @@
+[package]
+name = "safe-cex-symbols"
+# Spelled out rather than inherited: tealstreet-next's llt workspace path-depends
+# on this crate and its images copy only this directory, without sdk-rs/Cargo.toml.
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+serde_json = "1.0.152"
+
+# No `warnings = "deny"`: llt builds this path dependency on latest stable, where
+# lints are not capped, so a new rustc warning would break its images. SDK CI
+# still denies warnings through RUSTFLAGS and clippy `-D warnings`.
+[lints.clippy]
+all = { level = "deny", priority = -1 }

@@ -38,19 +38,19 @@ export function bindGroup(manager, action, reason) {
       if (resource.bound?.admitDispatch) { failGroup(manager, members, 'unsupported'); return; }
       if (!resource.bound || typeof resource.bound.ready !== 'function' || typeof resource.bound.dispatch !== 'function') throw new Error('Invalid bound HTTP group resource');
     }
-  } catch (error) { const code = reason(error, 'invalid'); failGroup(manager, members, code === 'stale' ? 'invalid' : code); return; }
+  } catch (error) { const code = reason(error, 'invalid'); failGroup(manager, members, code === 'stale' ? 'invalid' : code, error); return; }
   const group = { permit: action.permit, entries, bounds: new Float64Array(entries.length),
     notifications: Array.from({ length: 256 }, () => ({ callback: undefined, value: undefined })),
     notificationCount: 0, notificationFatal: false, notificationError: new Error('HTTP group transport notification cannot be retained') };
   claimGroup(manager, group);
 }
 
-function failGroup(manager, members, code) {
+function failGroup(manager, members, code, error) {
   const { host } = manager;
   const member = members.find((member) => typeof member.preparation === 'string');
   if (!member) throw new Error('Invalid HTTP group failure token');
   const resource = manager.resources.get(member.preparation);
-  if (resource) manager.fail(member.preparation, resource, code);
+  if (resource) manager.fail(member.preparation, resource, code, error);
   else host.run(host.invoke(host.engine.httpPreparationFailed, member.preparation, code, host.transport.now()));
 }
 

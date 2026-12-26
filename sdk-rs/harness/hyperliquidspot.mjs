@@ -6,6 +6,7 @@ export const HYPERLIQUID_SPOT_REPLAY = {
   secret: '0x0123456789012345678901234567890123456789012345678901234567890123',
   applicationId: '0x14791697260e4c9a71f18484c9f997b308e59325',
 };
+export const HYPERLIQUID_SPOT_BUILDER = { b: '0xea629e1e8534b82f704a818643f2daf38cb7fd4d', f: 10 };
 let ethers, encode;
 export function initializeHyperliquidSpot() {
   if (ethers) return;
@@ -35,8 +36,12 @@ export function validateHyperliquidSpotRequest({ method, url, body, now = Date.n
     { source: u.hostname.includes('testnet') ? 'b' : 'a', connectionId }, frame.signature,
   );
   if (signer.toLowerCase() !== HYPERLIQUID_SPOT_REPLAY.key) throw Error('Hyperliquid Spot invalid action signature');
-  if (frame.action.orders?.some((order) => order.a < 10000 || order.r !== false) || frame.action.builder)
-    throw Error('Hyperliquid Spot action must use spot indices, no reduce-only or builder');
+  if (frame.action.orders?.some((order) => order.a < 10000 || order.r !== false))
+    throw Error('Hyperliquid Spot action must use spot indices and no reduce-only');
+  // A spot order carries a builder only on a confirmed approval (TEAL-950), and only the default one.
+  const { builder } = frame.action;
+  if (builder && (builder.b !== HYPERLIQUID_SPOT_BUILDER.b || builder.f !== HYPERLIQUID_SPOT_BUILDER.f))
+    throw Error('Hyperliquid Spot builder must be the default one');
 }
 export const hyperliquidspot = {
   rust: 'hyperliquidspot',

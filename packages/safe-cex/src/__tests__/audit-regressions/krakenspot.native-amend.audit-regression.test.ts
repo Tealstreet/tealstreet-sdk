@@ -9,6 +9,7 @@ import { KrakenSpotExchange } from '../reference/kraken/krakenspot.exchange';
 import { ENDPOINTS } from '../reference/kraken/krakenspot.types';
 
 const MARKET: Market = {
+  reduceOnlyMarket: false,
   id: 'BTC/USD',
   symbol: 'BTC/USD',
   base: 'BTC',

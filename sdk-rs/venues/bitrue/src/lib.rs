@@ -875,6 +875,11 @@ impl Bitrue {
     }
 }
 impl Venue for Bitrue {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some("Bitrue")
     }
@@ -933,6 +938,14 @@ impl Venue for Bitrue {
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, symbols: Option<&[String]>) {
         self.reconcile_trading(cx, symbols);
     }
+    // Each market's `openOrders` read commits that market's cover.
+    fn refreshes_orders(&self) -> bool {
+        true
+    }
+    // `contractName` is required: a whole-account answer would be one read per market.
+    fn refreshes_account_orders(&self) -> bool {
+        false
+    }
 
     type Pending = Pending;
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {
@@ -949,6 +962,7 @@ impl Venue for Bitrue {
             fill_history_time: safe_cex_engine::FillHistoryTime::SecondsOrMilliseconds,
             cancel_all: safe_cex_engine::CancelAll::EachPlacedSymbol,
             client_order_lookup: true,
+            order_read_covers: true,
             order_history: false,
             income_history: false,
             leverage_query: safe_cex_engine::LeverageQuery::OnRead,
@@ -1052,7 +1066,14 @@ impl Venue for Bitrue {
                     .get(*index as usize)
                     .and_then(|t| cx.store.market(&t.symbol))
                     .map_or(1.0, |m| m.precision.amount);
-                cx.store.update_ticker_at(*index, |t| {
+                // `close` is both last and mark: when the frame carries it, an unchanged value
+                // was still observed, so a quiet mark stays fresh for protective edits.
+                let observed = if data.close.is_some() {
+                    (1 << 2) | (1 << 3)
+                } else {
+                    0
+                };
+                cx.store.update_ticker_at_observed(*index, observed, |t| {
                     t.last = data.close.unwrap_or_default().0;
                     t.mark = data.close.unwrap_or_default().0;
                     t.percentage = data.rose.0 * 100.0;
@@ -1189,6 +1210,8 @@ impl Venue for Bitrue {
                         is_spot: None,
                         is_perpetual: None,
                         is_read_only: None,
+                        isolated_only: None,
+                        reduce_only_market: false,
                         taker_fee: Some(0.001),
                         maker_fee: Some(0.001),
                     });

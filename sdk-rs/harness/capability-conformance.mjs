@@ -20,7 +20,8 @@ const policies = new Set([
   'bybitExecutionControls', 'rejectClientSlippage', 'finiteCommandNumbers',
   'finiteHistoryBounds', 'rejectOrderHistoryFilters', 'publicCatalogueValidation',
   'isolatedBookSubscriptions', 'inverseClosedPositions', 'orderHistoryNeedsSymbol',
-  'symbolCancelMissesUnseen', 'orderReadCovers',
+  'symbolCancelMissesUnseen', 'orderReadCovers', 'enforcesReduceOnly', 'reduceOnlyMarket',
+  'refusesRestingEntryLegs',
 ]);
 const conditional = {
   account: (v) => v !== 'unsupported' ? [{ op: 'fetchAccount' }] : [],
@@ -50,6 +51,7 @@ const conditional = {
   scheduleCancel: () => [{ op: 'scheduleCancel', time: 5000 }, { op: 'scheduleCancel', time: null }],
   freshPositions: () => [{ op: 'readPositions' }],
   nukeAccountCancel: () => [{ op: 'cancelAccountOrders' }],
+  referrer: () => [{ op: 'ensureReferrer' }],
 };
 // Option order detail: an object exactly when `options` is true, null otherwise; adds no op.
 const records = new Set(['optionCapabilities']);
@@ -230,11 +232,18 @@ export function checkAdvertisedCommands(create, label) {
 // Construction data only; this does not say which capabilities any venue has.
 export function constructionProfiles(venue) {
   const base = { publicDataOnly: true, testnet: true };
-  // TxFlow classifies public-only trading as Unsupported. Reach private
+  // TxFlow and Derive classify public-only trading as Unsupported. Reach private
   // command ingress with a valid testnet setup, never a refusal exemption.
   // A 0x01-prefixed scalar is nonzero and below the secp256k1 order. This key
   // exists only in this short-lived test process; it is never stored or logged.
   if (venue === 'txflow') Object.assign(base, {
+    publicDataOnly: false,
+    secret: `0x01${randomBytes(31).toString('hex')}`,
+    applicationId: `0x${randomBytes(20).toString('hex')}`,
+  });
+  // Derive's owner wallet is the Application ID and the secret its session key; `key`, the
+  // session key's address, is optional and left out so startup derives it from the secret.
+  if (venue === 'derive') Object.assign(base, {
     publicDataOnly: false,
     secret: `0x01${randomBytes(31).toString('hex')}`,
     applicationId: `0x${randomBytes(20).toString('hex')}`,

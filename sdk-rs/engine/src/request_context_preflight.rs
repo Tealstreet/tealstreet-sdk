@@ -97,6 +97,8 @@ impl ContextRegistry {
                 inherited_uncertain: false,
             },
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        self.bind_authority(command, generation);
         let handle = Preflight::new(&self.issuer, command, generation);
         self.preflight_initial.push(handle.clone());
         handle
@@ -212,8 +214,13 @@ impl ContextRegistry {
         self.preflight_ready.retain(|held| held.owner() != owner);
         self.preflight_initial.retain(|held| held.owner() != owner);
         match owner {
-            Owner::Command { id, .. } => {
+            Owner::Command { id, generation } => {
                 self.commands.remove(&id);
+                #[cfg(not(target_arch = "wasm32"))]
+                self.retire_authority(id, generation);
+                // wasm32 hosts give no authority to retire
+                #[cfg(target_arch = "wasm32")]
+                let _ = generation;
             }
             Owner::Execution { generation } => {
                 self.physical.remove(&generation);

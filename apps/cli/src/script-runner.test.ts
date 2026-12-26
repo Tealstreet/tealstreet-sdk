@@ -58,6 +58,7 @@ const buildStubAdapter = (): CoreAdapter => {
     cancelOrder: async () => {},
     cancelOrders: async () => ({ canceled: 0 }),
     updateOrder: async () => {},
+    amendEntryStop: async () => {},
     closePosition: async () => ({ orderIds: [] }),
     setLeverage: async () => {},
     setPositionMode: async () => {},

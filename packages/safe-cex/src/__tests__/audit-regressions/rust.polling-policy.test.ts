@@ -37,6 +37,7 @@ afterEach(() => {
 });
 
 const market: Market = {
+  reduceOnlyMarket: false,
   id: 'BTCUSDT',
   symbol: 'BTCUSDT',
   base: 'BTC',

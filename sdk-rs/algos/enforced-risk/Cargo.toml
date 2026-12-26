@@ -1,0 +1,22 @@
+[package]
+name = "safe-cex-enforced-risk"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "safe_cex_enforced_risk"
+
+[dependencies]
+# the account-port interface (`AlgoStore`) and the engine model it holds, as chaser reaches them
+safe-cex-algos = { path = "../runtime", default-features = false }
+safe-cex-engine.workspace = true
+# default features would unify serde_json arbitrary_precision into the venue wasm
+safe-cex-num = { workspace = true, default-features = false }
+serde.workspace = true
+# exchange metadata: which trigger sources a venue offers (TEAL-755)
+safe-cex-types = { workspace = true, default-features = false }
+serde_json.workspace = true
+
+[lints]
+workspace = true

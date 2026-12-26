@@ -655,6 +655,8 @@ mod tests {
             is_spot: Some(false),
             is_perpetual: Some(true),
             is_read_only: None,
+            isolated_only: None,
+            reduce_only_market: false,
             taker_fee: Some(0.001),
             maker_fee: Some(0.0002),
         }]);
@@ -1185,8 +1187,8 @@ assert.equal(store.ordersReadCover(''), 1_003_000);
         input.calculate_upnl_from_last = false;
         let frame = Emitter::default().frame(empty(1000.0), &store, &input, true);
         let row = &payload(&frame, Section::DisplayedPositions)[0];
-        // 0.5 BTC valued at the row's sizing price, 220 USD / 2 BTC.
-        assert_eq!(row["unrealizedPnl"], 55.0);
+        // 0.5 BTC at mark 111, rather than sizing price 110 or last 110.
+        assert_eq!(row["unrealizedPnl"], 55.5);
         assert_eq!(row["extra"]["unrealizedPnlNative"], 0.5);
         assert_eq!(store.positions()[0].unrealized_pnl, 0.5);
     }

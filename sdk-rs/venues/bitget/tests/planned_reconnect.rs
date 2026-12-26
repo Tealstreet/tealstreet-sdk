@@ -158,3 +158,46 @@ fn private_upgrade_notice_before_login_is_not_a_login_rejection() {
     );
     assert!(h.closed.contains(&old));
 }
+
+/// TEAL-933: after a reconnect the stop orders are read too, and a failed list is asked for again
+/// in about ten seconds, not at the next 60 s safety read.
+fn relists_after(status: u16, wait: f64) {
+    let mut h = Harness::classic();
+    let stale = |h: &Harness| h.engine.store().loaded().orders_stale;
+    let old = private_socket(&h);
+    let before = h.timers.clone();
+    h.event(Event::WsClosed {
+        socket: old,
+        code: 1006,
+    });
+    let until = h.now + retry_delay(&h, &before);
+    advance(&mut h, until);
+    let socket = private_socket(&h);
+    assert_ne!(socket, old);
+    h.event(Event::WsOpened { socket });
+    h.private_message(r#"{"event":"login","code":0,"msg":"","connId":"extra-field"}"#);
+    assert!(stale(&h));
+    let until = h.now + 2_000.;
+    advance(&mut h, until);
+    h.respond("/orders-pending", status, "unavailable");
+    assert!(stale(&h));
+    let until = h.now + wait;
+    while h.now < until {
+        let next = until.min(h.now + 5_000.);
+        advance(&mut h, next);
+        h.private_message("pong");
+    }
+    h.orders(support::OPEN_ORDER);
+    assert!(!stale(&h));
+}
+
+#[test]
+fn orders_are_listed_whole_after_a_reconnect_and_a_failed_list_is_retried() {
+    relists_after(503, 12_000.);
+}
+
+/// The retry waits out the 30 s rate-limit pause instead of losing its turn to it.
+#[test]
+fn a_rate_limited_order_list_after_a_reconnect_is_retried_after_the_pause() {
+    relists_after(429, 34_000.);
+}

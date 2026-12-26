@@ -8,6 +8,8 @@ use safe_cex_crypto::admission::identity::Projection;
 mod lighter;
 mod local_proof;
 
+const RESIDENT_ACCOUNT_DIFFERS: &str = "Existing account differs; account not attached";
+
 enum ProofStrategy {
     PrivateStartup,
     Local(Arc<Projection>),
@@ -26,6 +28,10 @@ pub(super) struct PublicJoinProof {
 mod deadline_tests;
 
 #[cfg(test)]
+#[path = "paradex_admission_tests.rs"]
+mod paradex_admission_tests;
+
+#[cfg(test)]
 #[path = "public_join_proof_tests.rs"]
 mod public_join_proof_tests;
 
@@ -39,6 +45,7 @@ pub(crate) struct ProbePermit {
     registry_name: String,
     reservation: Option<proof_queue::Reservation>,
     fairness: Option<crate::admission_fairness::Permit>,
+    _flowstack_slot: Option<flowstack_cap::Reservation>,
     strategy: ProofStrategy,
     instance_id: Option<String>,
     replace_retained_account: Option<String>,
@@ -93,6 +100,10 @@ impl ProbePermit {
         let ProofStrategy::Local(projection) = &self.strategy else {
             return Ok(());
         };
+        // Both digests cover the canonical `key_id`, never the raw spelling.
+        if account.identity.as_deref() != Some(self.registry_name.as_str()) {
+            return Err(RESIDENT_ACCOUNT_DIFFERS.into());
+        }
         if account.delegated().is_none() {
             return Ok(());
         }
@@ -182,6 +193,15 @@ impl Registry {
                 identity::backpack_projection(user, init).map_err(|_| ProbeRefusal::INVALID)?;
             return Ok(ProofStrategy::Local(Arc::new(projection)));
         }
+        // COSIGNED only: DELEGATED Paradex keeps its private-startup join.
+        if init.exchange_name == "paradex"
+            && init.signing_mode.as_deref() != Some("delegated")
+            && crate::delegated::probe::cosigned_ready(init)
+        {
+            let projection =
+                identity::paradex_projection(user, init).map_err(|_| ProbeRefusal::INVALID)?;
+            return Ok(ProofStrategy::Local(Arc::new(projection)));
+        }
         if matches!(init.exchange_name.as_str(), "lighter" | "lighter-robinhood")
             && crate::delegated::probe::cosigned_ready(init)
         {
@@ -194,7 +214,8 @@ impl Registry {
         match self.proof_strategy(user, init) {
             Ok(ProofStrategy::Local(_) | ProofStrategy::RegisteredSchnorr) => true,
             Ok(ProofStrategy::PrivateStartup) => crate::delegated::probe::cosigned_ready(init),
-            Err(_) => false,
+            // Paradex's bad account facts get their own typed refusal at admission.
+            Err(_) => init.exchange_name == "paradex",
         }
     }
 
@@ -218,11 +239,17 @@ impl Registry {
         }
         let registry_name =
             identity::registry_name(user, init).map_err(|_| ProbeRefusal::INVALID)?;
+        // Held through the proof, so Flowstack's proofs are capped with its accounts.
+        let key = (user.to_owned(), registry_name.clone());
+        let flowstack_slot = self
+            .flowstack_cap
+            .reserve(&self.accounts, &key)
+            .map_err(ProbeRefusal::resident)?;
         let strategy = self.proof_strategy(user, init)?;
         let fairness = self
             .fairness
             .reserve(user)
-            .map_err(|_| ProbeRefusal::TRANSIENT.at(RefusalStage::Capacity))?;
+            .map_err(|_| ProbeRefusal::CAPACITY)?;
         let (reservation, local_deadline) = match &strategy {
             ProofStrategy::PrivateStartup => (self.proof_queues.reserve(user, init)?, None),
             ProofStrategy::RegisteredSchnorr => (
@@ -268,6 +295,7 @@ impl Registry {
             registry_name,
             reservation: Some(reservation),
             fairness: Some(fairness),
+            _flowstack_slot: flowstack_slot,
             strategy,
             instance_id: init.instance_id.clone(),
             replace_retained_account: init.replace_retained_account.clone(),
@@ -669,6 +697,9 @@ impl Registry {
                     }
                     InitError::Message(message) => message,
                 };
+                if error == crate::admission_fairness::BUSY {
+                    return ProbeRefusal::CAPACITY;
+                }
                 if error == settings::VERIFIED_SETTINGS_DIFFER {
                     let conflict = self
                         .accounts
@@ -684,12 +715,11 @@ impl Registry {
                         .unwrap_or_default();
                     return ProbeRefusal::settings(conflict);
                 }
+                if error == RESIDENT_ACCOUNT_DIFFERS {
+                    return ProbeRefusal::INVALID;
+                }
                 if let Some(reason) = crate::envelope::ResidentRefusal::from_message(&error) {
-                    return ProbeRefusal {
-                        resident_limit: Some(reason),
-                        transient: reason == crate::envelope::ResidentRefusal::Box,
-                        ..ProbeRefusal::INVALID
-                    };
+                    return ProbeRefusal::resident(reason);
                 }
                 // A bar met after the proof is the same answer as one met on arrival.
                 if error == crate::accounts::DELEGATED_RELEASED {

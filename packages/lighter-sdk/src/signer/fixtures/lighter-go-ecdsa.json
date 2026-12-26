@@ -1,0 +1,241 @@
+{
+  "accountIndex": 718895,
+  "address": "93ee05dc27f2117111a2e4ef72676aa90b33ab14",
+  "apiKeyIndex": 3,
+  "authToken": {
+    "deadline": 1765400060,
+    "token": "1765400060:718895:3:a4ee6afd9b63a1b96f3dea329fa1beb17bfa1088961fd03ce21ad902e357af4c693755a01d7eef40aef2c7af7d89b4da19e71fe31c93899cd0f1c00f22f8649d"
+  },
+  "chainId": 304,
+  "expiredAt": 1765400000000,
+  "privateKey": "4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318",
+  "publicKey": "024e3b81af9c2234cad09d679ce6035ed1392347ce64ce405f5dcd36228a25de6e",
+  "source": "elliottech/lighter-go b1223ce (ECDSAKeyManager, crypto.Sign RFC6979 low-s, r||s)",
+  "transactions": [
+    {
+      "name": "create_order",
+      "txType": 14,
+      "txHash": "ce165d10d050fffb11c93736d14ad4049c324570baea48389ff28835c0a1170b5f08fc2627a8fe2a",
+      "signature": "74593af3a06af58847a1b5f0ee2fddd5f956922bb012bfb9f4176b14a1f0378c55d0651570b2dd8e5ff95b71ba32142ee7393570a68a6781d33cf5bcc5bd6873",
+      "txInfo": {
+        "AccountIndex": 718895,
+        "ApiKeyIndex": 3,
+        "MarketIndex": 1,
+        "ClientOrderIndex": 1234567,
+        "BaseAmount": 1000,
+        "Price": 350000,
+        "IsAsk": 0,
+        "Type": 0,
+        "TimeInForce": 1,
+        "ReduceOnly": 0,
+        "TriggerPrice": 0,
+        "OrderExpiry": 1767800000000,
+        "ExpiredAt": 1765400000000,
+        "Nonce": 11,
+        "Sig": "dFk686Bq9YhHobXw7i/d1flWkiuwEr+59BdrFKHwN4xV0GUVcLLdjl/5W3G6MhQu5zk1cKaKZ4HTPPW8xb1ocw==",
+        "L2TxAttributes": null
+      }
+    },
+    {
+      "name": "create_order_builder",
+      "txType": 14,
+      "txHash": "a3ec021d299977e593fb576b061204d8f81cb4839eed68f4e30cdafb88600ba2398843a3fd0b7c2c",
+      "signature": "3e456effb775e70c96499554298ac4d6ba1903b4c1ac11fa8b534bd3c5d12c9703ed13cf9f4645e8b5b1c1c480a4400637791bb4d110736e2b108973fbcfa0d2",
+      "txInfo": {
+        "AccountIndex": 718895,
+        "ApiKeyIndex": 3,
+        "MarketIndex": 1,
+        "ClientOrderIndex": 1234567,
+        "BaseAmount": 1000,
+        "Price": 350000,
+        "IsAsk": 0,
+        "Type": 0,
+        "TimeInForce": 1,
+        "ReduceOnly": 0,
+        "TriggerPrice": 0,
+        "OrderExpiry": 1767800000000,
+        "ExpiredAt": 1765400000000,
+        "Nonce": 12,
+        "Sig": "PkVu/7d15wyWSZVUKYrE1roZA7TBrBH6i1NL08XRLJcD7RPPn0ZF6LWxwcSApEAGN3kbtNEQc24rEIlz+8+g0g==",
+        "L2TxAttributes": {
+          "1": 281474976710654,
+          "2": 50,
+          "3": 20
+        }
+      }
+    },
+    {
+      "name": "modify_order",
+      "txType": 17,
+      "txHash": "8f0ecf9e4c4b30808a5cbc1e7605b6b5ae3e78eec1cde82e3d15271b930273369a226037b7eebe0a",
+      "signature": "23adddbabf069c5e1e25229247dc88e8600eda570ab6afabdd641500c96ddbfa21cf5930c5f00c2f839d14ed11f9ab13bc1175422f39585248cf0919e46b5608",
+      "txInfo": {
+        "AccountIndex": 718895,
+        "ApiKeyIndex": 3,
+        "MarketIndex": 1,
+        "Index": 1234567,
+        "BaseAmount": 1200,
+        "Price": 351000,
+        "TriggerPrice": 0,
+        "ExpiredAt": 1765400000000,
+        "Nonce": 13,
+        "Sig": "I63dur8GnF4eJSKSR9yI6GAO2lcKtq+r3WQVAMlt2/ohz1kwxfAML4OdFO0R+asTvBF1Qi85WFJIzwkZ5GtWCA==",
+        "L2TxAttributes": null
+      }
+    },
+    {
+      "name": "cancel_order",
+      "txType": 15,
+      "txHash": "8c35fb051805a7dc77a9b2c179133cc35c0fa298c8e38b6dbc2e0730d66e6d328464de6555619d24",
+      "signature": "f37082df51db372e946871437b782f7c0fcbd5fa2cb80efdd14fe198af6f56612b53e8b6c072510584a22b0a1d7de0b68a038086f7177798c226a9a7cb50a5b8",
+      "txInfo": {
+        "AccountIndex": 718895,
+        "ApiKeyIndex": 3,
+        "MarketIndex": 1,
+        "Index": 1234567,
+        "ExpiredAt": 1765400000000,
+        "Nonce": 14,
+        "Sig": "83CC31HbNy6UaHFDe3gvfA/L1fosuA790U/hmK9vVmErU+i2wHJRBYSiKwodfeC2igOAhvcXd5jCJqmny1CluA==",
+        "L2TxAttributes": null
+      }
+    },
+    {
+      "name": "update_leverage",
+      "txType": 20,
+      "txHash": "23553e922c572072e9a5debd8d8b4a1c0e375f9c6082f087ef8ed0746fbef1c49ef67deab9a5a3c1",
+      "signature": "1e8ad26464f034af57254f92c12c41137aac09552fbb2c27a3dcad11e47fd3af500e1852c5aca5e0ac0e44c301c6b2402cf41fa1d96cebe872fd2fa6b8d8974a",
+      "txInfo": {
+        "AccountIndex": 718895,
+        "ApiKeyIndex": 3,
+        "MarketIndex": 1,
+        "InitialMarginFraction": 500,
+        "MarginMode": 0,
+        "ExpiredAt": 1765400000000,
+        "Nonce": 15,
+        "Sig": "HorSZGTwNK9XJU+SwSxBE3qsCVUvuywno9ytEeR/069QDhhSxayl4KwORMMBxrJALPQfodls6+hy/S+muNiXSg==",
+        "L2TxAttributes": null
+      }
+    },
+    {
+      "name": "transfer",
+      "txType": 12,
+      "txHash": "cbc36b1584d43147b09a2e199658092802510e54a1e6c657943057c9302322751150ee8c5de3e646",
+      "signature": "1e046cf71c3c548308a43512df405ff31bb875a778fa92e2ac56d7a2883f11671aa78ddeb6c261e4daaac3af7a7b797f24136375444aea84c29f9784f9ddbccb",
+      "txInfo": {
+        "FromAccountIndex": 718895,
+        "ApiKeyIndex": 3,
+        "ToAccountIndex": 718896,
+        "AssetIndex": 3,
+        "FromRouteType": 0,
+        "ToRouteType": 0,
+        "Amount": 1000000,
+        "USDCFee": 0,
+        "Memo": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "ExpiredAt": 1765400000000,
+        "Nonce": 16,
+        "Sig": "HgRs9xw8VIMIpDUS30Bf8xu4dad4+pLirFbXoog/EWcap43etsJh5Nqqw696e3l/JBNjdURK6oTCn5eE+d28yw==",
+        "L1Sig": "",
+        "L2TxAttributes": null
+      }
+    },
+    {
+      "name": "approve_integrator",
+      "txType": 45,
+      "txHash": "95a7db36e9d177faadee8643a304399134b8efc6122d7d57a17a44583ae518f810f9c5a19c50c6be",
+      "signature": "725364fae73de2dc782b62c67b196946439f82c93259ea743b14d84c68ba2d7f7390917d6b0d4d6ed4c64fcc0ef9303f8b3a0f92f83c9b19605f176ee5d6e73b",
+      "txInfo": {
+        "AccountIndex": 718895,
+        "ApiKeyIndex": 3,
+        "IntegratorAccountIndex": 281474976710654,
+        "MaxPerpsTakerFee": 500,
+        "MaxPerpsMakerFee": 500,
+        "MaxSpotTakerFee": 0,
+        "MaxSpotMakerFee": 0,
+        "ApprovalExpiry": 1797000000000,
+        "ExpiredAt": 1765400000000,
+        "Nonce": 17,
+        "Sig": "clNk+uc94tx4K2LGexlpRkOfgskyWep0OxTYTGi6LX9zkJF9aw1NbtTGT8wO+TA/izoPkvg8mxlgXxdu5dbnOw==",
+        "L1Sig": "",
+        "L2TxAttributes": null
+      }
+    },
+    {
+      "name": "create_grouped_orders_oco_builder",
+      "txType": 28,
+      "txHash": "dc47f76116cafdee3bd0488d320dc0f19150cf2f25ca9832bbb1188bbc593ab2c2848d37f8c06ce4",
+      "signature": "8e18e2a4b23b2d8d864edca0f22399c0f3ff0bb6e21dcb5c7881204e594720a023c0aac63c0400a2334435d9b575cc8a3a63ca7aaf3aabb3c103ac51dfcc549c",
+      "txInfo": {
+        "AccountIndex": 718895,
+        "ApiKeyIndex": 3,
+        "GroupingType": 2,
+        "Orders": [
+          {
+            "MarketIndex": 1,
+            "ClientOrderIndex": 0,
+            "BaseAmount": 1000,
+            "Price": 300000,
+            "IsAsk": 1,
+            "Type": 2,
+            "TimeInForce": 0,
+            "ReduceOnly": 1,
+            "TriggerPrice": 310000,
+            "OrderExpiry": 1767800000000
+          },
+          {
+            "MarketIndex": 1,
+            "ClientOrderIndex": 0,
+            "BaseAmount": 1000,
+            "Price": 400000,
+            "IsAsk": 1,
+            "Type": 4,
+            "TimeInForce": 0,
+            "ReduceOnly": 1,
+            "TriggerPrice": 390000,
+            "OrderExpiry": 1767800000000
+          }
+        ],
+        "ExpiredAt": 1765400000000,
+        "Nonce": 18,
+        "Sig": "jhjipLI7LY2GTtyg8iOZwPP/C7biHctceIEgTllHIKAjwKrGPAQAojNENdm1dcyKOmPKeq86q7PBA6xR38xUnA==",
+        "L2TxAttributes": {
+          "1": 281474976710654,
+          "2": 50,
+          "3": 20
+        }
+      }
+    }
+  ]
+}

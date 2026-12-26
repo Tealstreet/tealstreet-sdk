@@ -1997,7 +1997,10 @@ fn read_error(response: Response<'_>) -> VenueError {
         (_, "authenticationError" | "unauthorized" | "nonceBelowThreshold" | "nonceDuplicate") => {
             ErrorKind::AuthInvalid
         }
-        (_, "marketUnavailable" | "Server Error" | "Unavailable") => ErrorKind::VenueUnavailable,
+        // Cancel-only mode pauses new orders venue-wide; the next poll recovers (TEALSTREET-NEXT-F9W).
+        (_, "marketUnavailable" | "Server Error" | "Unavailable" | "cancelOnly") => {
+            ErrorKind::VenueUnavailable
+        }
         (400..=499, _) => ErrorKind::Rejected,
         (_, "") => ErrorKind::Internal,
         _ => ErrorKind::Rejected,
@@ -2008,11 +2011,12 @@ fn read_error(response: Response<'_>) -> VenueError {
     } else {
         format!(", Kraken code {native}")
     };
-    let error = VenueError::new(format!(
-        "Kraken account reconciliation failed (HTTP {}{detail})",
-        response.status
-    ))
-    .kind(kind);
+    let summary = if native == "cancelOnly" && kind == ErrorKind::VenueUnavailable {
+        "Kraken is in cancel-only mode; new orders are paused"
+    } else {
+        "Kraken account reconciliation failed"
+    };
+    let error = VenueError::new(format!("{summary} (HTTP {}{detail})", response.status)).kind(kind);
     if native.is_empty() {
         error
     } else {

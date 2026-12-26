@@ -1232,6 +1232,7 @@ export class ApexOmniExchange extends BaseExchange {
       .filter((market: Record<string, any>) => market.enableTrade)
       .map((market: any) => {
         return {
+          reduceOnlyMarket: true,
           // old id isn't unique with expiring usdc futs
           // id: `${market.baseCoin}/${market.quoteCoin}:${market.settleCoin}`,
           id: market.symbol,

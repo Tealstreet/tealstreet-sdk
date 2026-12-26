@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
 import { LOADED_FLAG } from '@tealstreet/safe-cex-wasm/wire';
 import { CandleCache } from '../../candleCache/CandleCache';
+import { enforcesReduceOnly, refusesRestingEntryLegs } from '../../exchanges/base';
 import { RustEngineExchange } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
 import { OrderSide, OrderType } from '../../types';
@@ -182,6 +183,8 @@ it.each([true, false])('preserves the complete authoritative capability record w
     nukeAccountCancel: enabled,
     symbolCancelMissesUnseen: enabled,
     orderReadCovers: enabled,
+    enforcesReduceOnly: enabled,
+    refusesRestingEntryLegs: enabled,
     finiteHistoryBounds: enabled,
   });
   for (const [key, value] of Object.entries(exchange.engineCapabilities!)) {
@@ -196,4 +199,26 @@ it('keeps native policy unknown before a record arrives and retains the base met
   expect(exchange.capabilities).not.toHaveProperty('orderHistoryNeedsSymbol');
   expect(exchange.capabilities).toHaveProperty('startup', true);
   expect(exchange.capabilities).toMatchObject({ optionChain: false, optionChains: false, accountGreeks: false });
+});
+
+it('reads venue reduce-only enforcement as false until a record says otherwise (TEAL-486)', () => {
+  const unloaded = new RustEngineExchange('bybit', { key: 'fixture', secret: 'fixture' }, new FrameStore());
+  running.push(unloaded);
+  expect(enforcesReduceOnly(unloaded.capabilities)).toBe(false);
+  expect(enforcesReduceOnly(undefined)).toBe(false);
+  expect(unloaded.capabilities.reduceOnlyMarket).toBeUndefined();
+  expect(make('bybit', { reduceOnlyMarket: true }).exchange.capabilities.reduceOnlyMarket).toBe(true);
+  // An older engine's record has no such flag.
+  expect(enforcesReduceOnly({ orderReadCovers: true })).toBe(false);
+  expect(enforcesReduceOnly(make('bybit', { enforcesReduceOnly: false }).exchange.capabilities)).toBe(false);
+  expect(enforcesReduceOnly(make('bybit', { enforcesReduceOnly: true }).exchange.capabilities)).toBe(true);
+});
+
+it('reads a refusal of legs on a resting entry as false until a record says otherwise (TEAL-1181)', () => {
+  expect(refusesRestingEntryLegs(undefined)).toBe(false);
+  expect(refusesRestingEntryLegs({ orderReadCovers: true })).toBe(false);
+  for (const refuses of [false, true])
+    expect(refusesRestingEntryLegs(make('paradex', { refusesRestingEntryLegs: refuses }).exchange.capabilities)).toBe(
+      refuses,
+    );
 });

@@ -1,7 +1,9 @@
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
+import { releaseUnsentCliOrders } from '../../order/enforcedRisk/gate';
 import { prepareCliOrders } from '../../order/prepareCliOrder';
-import { OrderSide, OrderTimeInForce, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { isOptionMarket, optionRefusal } from '../../order/optionMarket';
+import { OrderSide, OrderTimeInForce, OrderType } from '@tealstreet/safe-cex/src/types';
 import { subtract } from '@tealstreet/safe-cex/src/utils/safe-math';
 
 /**
@@ -129,6 +131,10 @@ export class ScaleCommand extends TradingBaseCommand {
       return this.error(this.unknownOrderArgument(parsedCommand.unexpectedArgument));
     }
 
+    if (isOptionMarket(exchange.store?.markets?.find((market) => market.symbol === targetSymbol))) {
+      return this.error(optionRefusal('Scale', targetSymbol));
+    }
+
     const { allowTaker, reduceOnly } = parsedCommand;
 
     // Health gate — block opening exposure when the private stream is
@@ -166,7 +172,7 @@ export class ScaleCommand extends TradingBaseCommand {
           targetSymbol,
           args[2],
           true,
-          reduceOnly ? (orderSide === OrderSide.Buy ? PositionSide.Short : PositionSide.Long) : undefined,
+          this.sizingSide(exchange, targetSymbol, orderSide, Boolean(reduceOnly)),
           reduceOnly ? 'position' : 'balance',
           price,
           1 / ordersCount,
@@ -194,6 +200,7 @@ export class ScaleCommand extends TradingBaseCommand {
         ...(!allowTaker ? { timeInForce: OrderTimeInForce.PostOnly } : {}),
         reduceOnly: order.reduceOnly,
       })),
+      this.cutNotice(ctx),
     );
 
     // Check each prepared rung at its own rounded price before the batch write.
@@ -206,6 +213,7 @@ export class ScaleCommand extends TradingBaseCommand {
           budgetNotional += this.checkBudget(ctx, exchange, order.symbol, order.amount, order.price, budgetNotional);
         }
       } catch (e) {
+        releaseUnsentCliOrders(preparedOrders);
         return this.error((e as Error).message);
       }
     }

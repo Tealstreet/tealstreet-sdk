@@ -1,12 +1,22 @@
 import { StoreWorkerPayload } from '../StoreWorkerPayload';
 import { BaseHandler } from './BaseHandler';
 
+/** The ticker interest a `ui:state` payload carries, if any. */
+export function tickerInterestOf(data: { tickerInterest?: unknown } | undefined): string[] | 'all' | undefined {
+  const interest = data?.tickerInterest;
+  if (interest === 'all') return interest;
+  if (!Array.isArray(interest)) return undefined;
+  return interest.filter((symbol): symbol is string => typeof symbol === 'string');
+}
+
 export class UiStateHandler extends BaseHandler {
   handle(payload: StoreWorkerPayload): void {
     switch (payload.op) {
       case 'ui:state':
         this.handleActiveSymbolsChange(payload.data);
         this.handleActiveMarginSymbolChange(payload.data);
+        this.handleOptionInterest(payload.data);
+        this.handleTickerInterest(payload.data);
         break;
     }
   }
@@ -20,6 +30,20 @@ export class UiStateHandler extends BaseHandler {
     const existingSymbols = this._exchange.getActiveTickerSymbols?.() || [];
     const mergedSymbols = [...new Set([...existingSymbols, ...activeSymbols])];
     this._exchange.setActiveTickerSymbols(mergedSymbols);
+  }
+
+  /** `{ tickerInterest }`: every symbol the page reads, or 'all' while it lists all markets. */
+  private handleTickerInterest(data: { tickerInterest?: unknown }) {
+    const interest = tickerInterestOf(data);
+    if (interest) this._exchange.setTickerInterest?.(interest);
+  }
+
+  /** `{ optionInterest: { viewId, symbols } }`: one chain view's rows; `symbols: []` closes it. */
+  private handleOptionInterest(data: { optionInterest?: { viewId?: unknown; symbols?: unknown } }) {
+    const interest = data?.optionInterest;
+    if (typeof interest?.viewId !== 'string' || !Array.isArray(interest.symbols)) return;
+    const symbols = interest.symbols.filter((symbol): symbol is string => typeof symbol === 'string');
+    this._exchange.setOptionInterest?.(interest.viewId, symbols);
   }
 
   private readonly fetchingLeverage = new Set<string>();

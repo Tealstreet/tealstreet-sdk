@@ -19,6 +19,7 @@ describe('Backpack execution history audit regression', () => {
         {
           markets: [
             {
+              reduceOnlyMarket: true,
               id: symbol,
               symbol,
               base: 'BTC',

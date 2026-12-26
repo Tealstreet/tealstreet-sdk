@@ -26,11 +26,19 @@ import {
 } from './config';
 import { interceptConsole, logger, printOutput } from './logger';
 import { formatAccountKeyLine } from './account-key-display';
+import { openDemoAccount } from './demo-account';
 
 import { cleanupStaleUpdate } from './windows-update';
 import { fireCheckin } from './checkin';
 import { getAuthState, login, logout, showAuthStatus } from './auth';
-import { emitJsonAndExit, enterJsonMode, isJsonMode } from './jsonMode';
+import { emitJsonAndExit, enterJsonMode, isJsonMode, jsonExitCode, jsonTerminalGoneExitCode } from './jsonMode';
+import {
+  endOnDeadTerminal,
+  endQuietlyOnClosedOutput,
+  isDeadTerminalError,
+  onTerminalGone,
+  stopOnce,
+} from './broken-pipe';
 import { initCliSentry, captureCliError, flushCliSentry } from './sentry';
 
 // Start console interception early to catch all logs
@@ -85,6 +93,8 @@ const reportJsonCrash = (reason: unknown) => {
 };
 
 process.on('uncaughtException', (error: Error) => {
+  // The terminal going away under the run (TEALSTREET-CLI-A/B) is not a crash: stop quietly.
+  if (isDeadTerminalError(error)) return endOnDeadTerminal();
   if (reportJsonCrash(error)) return;
   logger.error(`Uncaught exception: ${error.message}`, error.stack);
   console.error(error.message);
@@ -94,7 +104,12 @@ process.on('uncaughtException', (error: Error) => {
   void flushCliSentry().finally(() => process.exit(1));
 });
 
+endQuietlyOnClosedOutput((terminalGone) =>
+  JSON_MODE ? (terminalGone ? jsonTerminalGoneExitCode() : jsonExitCode()) : 0,
+);
+
 process.on('unhandledRejection', (reason: unknown) => {
+  if (isDeadTerminalError(reason)) return endOnDeadTerminal();
   const message = reason instanceof Error ? reason.message : String(reason);
   const stack = reason instanceof Error ? reason.stack : undefined;
   logger.error(`Unhandled rejection: ${message}`, stack);
@@ -291,6 +306,33 @@ accountCmd
       setDefaultAccount(options.name);
       printOutput(chalk.gray(`Set as default account`));
     }
+  });
+
+// Open the built-in demo account
+accountCmd
+  .command('demo')
+  .description(`Add the ${BRAND.displayName} demo account (demo money; requires login)`)
+  .option('--default', 'Set as default account')
+  .action(async (options) => {
+    const opened = await openDemoAccount({ setDefault: Boolean(options.default) });
+    if (!opened.ok) {
+      printOutput(chalk.red(opened.error));
+      process.exit(1);
+    }
+    printOutput(
+      chalk.green(
+        opened.created
+          ? `Account "${opened.name}" added. Trades on it use demo money.`
+          : `Account "${opened.name}" is already set up; its key was refreshed.`,
+      ),
+    );
+    printOutput(
+      chalk.gray(
+        opened.isDefault
+          ? 'It is the default account'
+          : `Use it with: ${BRAND.binName} interactive -a "${opened.name}"`,
+      ),
+    );
   });
 
 // Remove account
@@ -569,15 +611,17 @@ recordCmd
 
       // Keep running until interrupted
       await new Promise<void>((resolve) => {
-        const shutdown = async () => {
+        // One stop for Ctrl+C, SIGTERM and a terminal that went away.
+        const shutdown = stopOnce(async () => {
           printOutput(chalk.yellow('\nStopping recorder...'));
           await recorder.stop();
           printOutput(chalk.green(`${G.ok} Recorder stopped`));
           resolve();
-        };
+        });
 
         process.on('SIGINT', shutdown);
         process.on('SIGTERM', shutdown);
+        onTerminalGone(shutdown);
       });
     } catch (error) {
       console.error(
@@ -764,15 +808,17 @@ recordCmd
       printOutput(chalk.gray('  Press Ctrl+C to stop recording\n'));
 
       await new Promise<void>((resolve) => {
-        const shutdown = async () => {
+        // One stop for Ctrl+C, SIGTERM and a terminal that went away.
+        const shutdown = stopOnce(async () => {
           printOutput(chalk.yellow('\nStopping recorder...'));
           await recorder.stop();
           printOutput(chalk.green(`${G.ok} Recorder stopped`));
           resolve();
-        };
+        });
 
         process.on('SIGINT', shutdown);
         process.on('SIGTERM', shutdown);
+        onTerminalGone(shutdown);
       });
     } catch (error) {
       console.error(

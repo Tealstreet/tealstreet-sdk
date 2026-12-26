@@ -1,4 +1,5 @@
 //! Account snapshots fence newer writes; position WS IDs do not replace REST financial state.
+use crate::history::TRADES;
 use crate::sign::{self, Params};
 use crate::wire::*;
 use crate::{BitunixFutures, Feed, Pending, REST};
@@ -53,6 +54,54 @@ pub struct PositionAdmission {
     symbol: String,
     route: String,
     mode: PositionMode,
+}
+/// Every size the position has had, from flat on; empty when the list is not all its fills.
+/// `None` when it cannot be read.
+fn position_sizes(body: &str) -> Option<Vec<f64>> {
+    let (total, mut fills) = crate::trading::history_rows(body)?;
+    if total != fills.len() as f64 {
+        return Some(vec![]);
+    }
+    let mut sizes = vec![0.0];
+    let (mut held, mut opening) = (0.0, None);
+    // Newest first, unless the times say otherwise.
+    if let [first, .., last] = fills.as_slice()
+        && time_ms(&first.ctime) >= time_ms(&last.ctime)
+    {
+        fills.reverse();
+    }
+    for fill in &fills {
+        let side = order_side(&fill.side);
+        held += if side == *opening.get_or_insert(side) {
+            fill.qty.0
+        } else {
+            -fill.qty.0
+        };
+        sizes.push(held.abs());
+    }
+    Some(sizes)
+}
+/// A position holds only one position TP/SL. Of several unproven orders on one position,
+/// list the largest whole and the rest at their size, all still unproven. The list is newest
+/// first and IDs carry no time, so of equal sizes the last listed, the older, is the whole one.
+fn list_one_whole(native: &mut [(String, NativeOrder)], orders: &mut [Order]) {
+    for index in 0..native.len() {
+        let (id, n) = &native[index];
+        let rivalled = native.iter().enumerate().any(|(at, (_, other))| {
+            n.shares_position(other)
+                && (other.untyped_size > n.untyped_size
+                    || other.untyped_size == n.untyped_size && at > index)
+        });
+        if rivalled {
+            for row in orders.iter_mut().filter(|row| row.id == *id) {
+                n.list_sized(row);
+            }
+            native[index].1.full_position = false;
+        }
+    }
+}
+fn same_size(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9 * a.abs().max(b.abs())
 }
 /// The engine authority a released account read answers under.
 pub enum ReadCustody {
@@ -184,6 +233,9 @@ pub struct NativeOrder {
     pub raw_id: String,
     pub position_id: String,
     pub full_position: bool,
+    /// Both legs listed at this one size and no type: a position TP/SL, or a sized one an edit
+    /// gave a second leg. Listed whole until something proves it sized (TEAL-972).
+    pub untyped_size: Option<f64>,
     pub attached: bool,
     pub tp: Option<f64>,
     pub sl: Option<f64>,
@@ -195,6 +247,23 @@ pub struct NativeOrder {
     pub sl_limit: f64,
     /// Reduce-only came from the venue's row or this session's own placement, not a default.
     pub reduce_reconciled: bool,
+}
+impl NativeOrder {
+    /// Whether `other` is another order, unproven like this one, on the same position.
+    fn shares_position(&self, other: &Self) -> bool {
+        self.untyped_size.is_some()
+            && other.untyped_size.is_some()
+            && !self.position_id.is_empty()
+            && other.position_id == self.position_id
+            && other.raw_id != self.raw_id
+    }
+    /// The list's own size, as any sized TP/SL row carries it.
+    fn list_sized(&self, row: &mut Order) {
+        if let Some(size) = self.untyped_size {
+            row.amount = size;
+            row.remaining = size;
+        }
+    }
 }
 pub struct OrderReadProgress {
     serial: u64,
@@ -251,8 +320,18 @@ pub struct AccountState {
     pub position_ids: HashMap<String, String>,
     pub ws_position_ids: HashMap<String, String>,
     pub native: HashMap<String, NativeOrder>,
+    lost_protection_ids: HashMap<String, String>,
     /// Raw ids known to be a position TP/SL: the REST pending list carries no `type` (AGT-71).
     pub full_position_ids: HashSet<String>,
+    /// Raw ids known to be a sized TP/SL, by a typed push or by the position's fills (TEAL-972).
+    pub sized_ids: HashSet<String>,
+    /// When the fills last lacked an untyped order's size, by raw id. They may have been behind the
+    /// list then, so only a read after a newer list proves it sized. `INFINITY`: they had it.
+    sizes_checked: HashMap<String, f64>,
+    /// When the last complete TP/SL list was applied.
+    tpsl_listed: f64,
+    /// When the fills read still out was sent; one lost without an answer stops counting.
+    fills_read: Option<f64>,
     pub tifs: HashMap<String, TimeInForce>,
     pub reduces: HashMap<String, bool>,
     pub filled: HashMap<String, (f64, f64)>,
@@ -262,6 +341,21 @@ pub struct AccountState {
     pub private_live: bool,
     /// A private event moved margin: the next tick reads balance even when slowed.
     pub balance_due: bool,
+}
+impl AccountState {
+    pub(crate) fn native_order_id<'a>(&'a self, id: &'a str, tpsl: bool) -> &'a str {
+        self.native
+            .get(id)
+            .map(|meta| meta.raw_id.as_str())
+            .or_else(|| {
+                if tpsl {
+                    self.lost_protection_ids.get(id).map(String::as_str)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(id)
+    }
 }
 /// The TS Bitunix tick (exchange metadata): balance every tick, the full
 /// account every 32 ticks.
@@ -318,6 +412,14 @@ pub fn known_tif(s: &str) -> Option<TimeInForce> {
         _ => None,
     }
 }
+pub(crate) fn terminal_tpsl_close(row: &OrderRow<'_>) -> bool {
+    row.event == "CLOSE"
+        && matches!(
+            row.order_status.as_ref(),
+            "CANCELED" | "SYSTEM_CANCELED" | "FILLED" | "FAILED"
+        )
+}
+
 pub fn trigger(s: &str) -> StopTriggerType {
     if s.to_ascii_uppercase().starts_with("LAST") {
         StopTriggerType::LastPrice
@@ -832,6 +934,9 @@ impl BitunixFutures {
                 serial,
                 ..
             } => self.settings_failed(cx, &symbol, write_revision, serial, None),
+            Pending::PositionFills { position_id, .. } => {
+                self.position_fills_answer(cx, &position_id, None)
+            }
             _ => cx.retried_failure("bitunix.account:2", error),
         }
     }
@@ -957,6 +1062,7 @@ impl BitunixFutures {
                     crate::recovery::Key::Settings(symbol) => {
                         self.read_symbol_settings(cx, &symbol)
                     }
+                    crate::recovery::Key::Fills => self.read_untyped_fills(cx),
                 }
             }
             return true;
@@ -1344,6 +1450,9 @@ impl BitunixFutures {
                     self.apply_orders_snapshot(&regular_rows, tpsl)
                 }) {
                     self.debounce(cx, Axis::Orders);
+                } else {
+                    self.prune_lost_protection_ids(cx.store);
+                    self.read_untyped_fills(cx);
                 }
             }
             return;
@@ -1487,13 +1596,24 @@ impl BitunixFutures {
             read.serial,
             read.epoch,
         );
-        if !cx
-            .store
-            .commit_orders_snapshot([token], |current| self.apply_orders_snapshot(current, read))
-        {
+        let part = match read.axis {
+            _ if read.partial_orders() => "",
+            Axis::Tpsl => "tpsl",
+            _ => "regular",
+        };
+        if !cx.store.commit_orders_snapshot_part(
+            [token],
+            Some((part, &["regular", "tpsl"])),
+            |current| self.apply_orders_snapshot(current, read),
+        ) {
             self.debounce(cx, Axis::Orders);
             return;
         }
+        self.prune_lost_protection_ids(cx.store);
+        if slot == 1 {
+            self.account.tpsl_listed = cx.now;
+        }
+        self.read_untyped_fills(cx);
         // A slot counts only when its own clean snapshot pays the debt. The
         // release reports from the earlier slot's dispatch epoch, so a mark
         // made after either census began survives it.
@@ -1508,6 +1628,12 @@ impl BitunixFutures {
             }
         }
     }
+    fn prune_lost_protection_ids(&mut self, store: &safe_cex_engine::Store) {
+        self.account
+            .lost_protection_ids
+            .retain(|id, _| store.lost_order(id).is_some());
+    }
+
     fn apply_orders_snapshot(&mut self, current: &[Order], mut read: Read) -> Vec<Order> {
         let tpsl = read.axis == Axis::Tpsl;
         read.order_accepted
@@ -1558,6 +1684,18 @@ impl BitunixFutures {
             .cloned()
             .collect();
         let retained: std::collections::HashSet<_> = orders.iter().map(|o| o.id.clone()).collect();
+        if tpsl {
+            for row in current.iter().filter(|row| {
+                !retained.contains(&row.id)
+                    && matches!(row.kind, OrderType::TakeProfit | OrderType::StopLoss)
+            }) {
+                if let Some(native) = self.account.native.get(&row.id) {
+                    self.account
+                        .lost_protection_ids
+                        .insert(row.id.clone(), native.raw_id.clone());
+                }
+            }
+        }
         self.account.native.retain(|id, _| retained.contains(id));
         for (id, baseline) in read.baselines {
             // A snapshot must not consume an observed execution awaiting price or side.
@@ -1569,10 +1707,61 @@ impl BitunixFutures {
                 *previous = baseline;
             }
         }
+        if tpsl {
+            // A live update may have named a whole-position order after this read was mapped (TEAL-939).
+            let proven = &self.account.full_position_ids;
+            let whole: Vec<_> = read
+                .native
+                .iter()
+                .filter(|(_, n)| {
+                    proven.contains(&n.raw_id) || (n.full_position && n.untyped_size.is_none())
+                })
+                .map(|(_, n)| (n.raw_id.clone(), n.position_id.clone()))
+                .collect();
+            for (id, native) in &mut read.native {
+                if native.untyped_size.is_some() {
+                    if proven.contains(&native.raw_id) {
+                        native.untyped_size = None;
+                    } else if self.account.sized_ids.contains(&native.raw_id)
+                        // "Each position can only have one Position TP/SL Order".
+                        || (!native.position_id.is_empty()
+                            && whole.iter().any(|(_, position)| *position == native.position_id))
+                    {
+                        for row in read.orders.iter_mut().filter(|row| row.id == *id) {
+                            native.list_sized(row);
+                        }
+                        native.untyped_size = None;
+                        native.full_position = false;
+                    }
+                } else if !native.full_position && proven.contains(&native.raw_id) {
+                    native.full_position = true;
+                    for row in read.orders.iter_mut().filter(|row| row.id == *id) {
+                        row.amount = 0.0;
+                        row.remaining = 0.0;
+                    }
+                }
+            }
+        }
+        if tpsl {
+            list_one_whole(&mut read.native, &mut read.orders);
+        }
         orders.extend(read.orders);
         self.remember_full_positions(&read.native);
         self.account.native.extend(read.native);
+        if tpsl {
+            let native = &self.account.native;
+            let listed = |raw: &String| native.values().any(|n| n.raw_id == *raw);
+            self.account.sized_ids.retain(|raw| listed(raw));
+            self.account.sizes_checked.retain(|raw, _| listed(raw));
+        }
         orders
+    }
+    /// Whether another order could just as well be the position's own TP/SL as this unproven one.
+    pub(crate) fn rivals_unproven(&self, n: &NativeOrder) -> bool {
+        self.account
+            .native
+            .values()
+            .any(|other| n.shares_position(other))
     }
     /// A TP/SL order gained a leg (a position TP/SL holds both under one id): list both legs
     /// under their derived ids instead of updating the single leg already listed (AGT-71).
@@ -1584,12 +1773,12 @@ impl BitunixFutures {
             .iter()
             .filter(|r| {
                 r.status == OrderStatus::Open
-                    && (r.id == raw
-                        || self
-                            .account
-                            .native
-                            .get(&r.id)
-                            .is_some_and(|n| !n.attached && n.raw_id == raw))
+                    && self.account.native_order_id(&r.id, true) == raw
+                    && self
+                        .account
+                        .native
+                        .get(&r.id)
+                        .is_none_or(|native| !native.attached)
             })
             .map(|r| (r.id.clone(), r.kind))
             .collect();
@@ -1601,8 +1790,16 @@ impl BitunixFutures {
             return;
         };
         let has = |kind| listed.iter().any(|(_, k)| *k == kind);
-        let tp = o.tp_price.map(|n| n.0).or(known.tp);
-        let sl = o.sl_price.map(|n| n.0).or(known.sl);
+        // Only a listed leg is carried over: one being cancelled is absent on purpose (TEAL-1104).
+        let kept = |kind, price: Option<f64>| price.filter(|_| has(kind));
+        let tp = o
+            .tp_price
+            .map(|n| n.0)
+            .or(kept(OrderType::TakeProfit, known.tp));
+        let sl = o
+            .sl_price
+            .map(|n| n.0)
+            .or(kept(OrderType::StopLoss, known.sl));
         if (tp.is_none() || has(OrderType::TakeProfit))
             && (sl.is_none() || has(OrderType::StopLoss))
         {
@@ -1646,7 +1843,12 @@ impl BitunixFutures {
             sl_order_price: o.sl_order_price,
             ..OrderRow::default()
         };
-        let (rows, native) = self.map_orders(cx, &merged, true, true);
+        let (rows, mut native) = self.map_orders(cx, &merged, true, true);
+        if o.kind.is_empty() {
+            for (_, n) in &mut native {
+                n.untyped_size = known.untyped_size;
+            }
+        }
         let stale: Vec<&str> = listed
             .iter()
             .map(|(id, _)| id.as_str())
@@ -1666,9 +1868,131 @@ impl BitunixFutures {
         self.account.full_position_ids.extend(
             native
                 .iter()
-                .filter(|(_, n)| n.full_position)
+                .filter(|(_, n)| n.full_position && n.untyped_size.is_none())
                 .map(|(_, n)| n.raw_id.clone()),
         );
+    }
+    /// A typed push or the position's fills prove an untyped TP/SL sized: list it so.
+    fn prove_sized(&mut self, cx: &mut Cx<'_, Pending>, raw: &str) {
+        if self.account.full_position_ids.contains(raw) {
+            return;
+        }
+        self.account.sized_ids.insert(raw.to_owned());
+        for (id, native) in &mut self.account.native {
+            if native.raw_id == raw && native.untyped_size.is_some() {
+                cx.store.update_order(id, |row| native.list_sized(row));
+                native.untyped_size = None;
+                native.full_position = false;
+            }
+        }
+    }
+    /// The list gives a position TP/SL the size its position had when it was placed, and no
+    /// later add, close or edit changes that (live 2026-12-23). So an untyped order whose size
+    /// the position never had is a sized one. Reads one position's fills at a time (TEAL-972).
+    pub(crate) fn read_untyped_fills(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self
+            .account
+            .fills_read
+            .is_some_and(|sent| cx.now < sent + ORDER_STALL_MS)
+        {
+            return;
+        }
+        let Some((position_id, symbol)) = self.account.native.iter().find_map(|(id, n)| {
+            let size = n.untyped_size?;
+            let row = cx.store.order(id)?;
+            let held = self.position_size(cx.store, &n.position_id)?;
+            (self
+                .account
+                .sizes_checked
+                .get(&n.raw_id)
+                .is_none_or(|at| *at < self.account.tpsl_listed)
+                && !self.account.full_position_ids.contains(&n.raw_id)
+                && !self.account.terminal.contains_key(&n.raw_id)
+                && !same_size(held, size))
+            .then(|| (n.position_id.clone(), row.symbol.clone()))
+        }) else {
+            return;
+        };
+        if self
+            .account
+            .recovery
+            .blocked(cx, &crate::recovery::Key::Fills)
+        {
+            return;
+        }
+        self.account.fills_read = Some(cx.now);
+        let params = Params::default()
+            .str("limit", "100")
+            .str("positionId", &position_id)
+            .str("symbol", &symbol);
+        let pending = Pending::PositionFills {
+            position_id,
+            custody: None,
+        };
+        self.signed_request(cx, TRADES, params, pending);
+    }
+    fn position_size(&self, store: &safe_cex_engine::Store, position_id: &str) -> Option<f64> {
+        store
+            .positions()
+            .iter()
+            .find(|p| {
+                self.account
+                    .position_ids
+                    .get(&position_key(&p.symbol, p.side))
+                    .is_some_and(|id| id == position_id)
+            })
+            .map(|p| p.contracts)
+    }
+    pub(crate) fn position_fills_answer(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        position_id: &str,
+        response: Option<&Response<'_>>,
+    ) {
+        self.account.fills_read = None;
+        let key = crate::recovery::Key::Fills;
+        let Some(sizes) = response
+            .filter(|response| crate::recovery::success(response))
+            .and_then(|response| data(response.body).ok())
+            .and_then(position_sizes)
+        else {
+            self.account
+                .recovery
+                .failed(cx, key, response.map_or(0.0, crate::recovery::pause));
+            return crate::recovery::notice(cx, response);
+        };
+        // Fills that do not add up to the position now are behind it: ask again, backing off.
+        if let Some(last) = sizes.last()
+            && !self
+                .position_size(cx.store, position_id)
+                .is_some_and(|held| same_size(held, *last))
+        {
+            return self.account.recovery.failed(cx, key, 0.0);
+        }
+        self.account.recovery.succeeded(cx, &key);
+        let untyped: Vec<_> = self
+            .account
+            .native
+            .values()
+            .filter(|n| n.position_id == position_id)
+            .filter_map(|n| Some((n.raw_id.clone(), n.untyped_size?)))
+            .collect();
+        for (raw, size) in untyped {
+            if sizes.is_empty() || sizes.iter().any(|held| same_size(*held, size)) {
+                self.account.sizes_checked.insert(raw, f64::INFINITY);
+                continue;
+            }
+            match self.account.sizes_checked.get(&raw) {
+                Some(at) if *at < self.account.tpsl_listed => self.prove_sized(cx, &raw),
+                Some(_) => {}
+                None => {
+                    self.account.sizes_checked.insert(raw, cx.now);
+                }
+            }
+            // The next list lets a second read prove it, or lists what is left whole.
+            self.debounce(cx, Axis::Orders);
+        }
+        self.read_untyped_fills(cx);
     }
     pub(crate) fn map_orders(
         &self,
@@ -1727,11 +2051,40 @@ impl BitunixFutures {
         } else {
             o.trade_qty.0
         };
+        let untyped_size = o
+            .tp_qty
+            .zip(o.sl_qty)
+            .map(|(tp, sl)| (tp.0, sl.0))
+            .filter(|(tp, sl)| {
+                tpsl && !ws
+                    && o.kind.is_empty()
+                    && *tp > 0.0
+                    && tp == sl
+                    && o.tp_price.is_some()
+                    && o.sl_price.is_some()
+                    // A position TP/SL always executes at market.
+                    && ![&o.tp_order_type, &o.sl_order_type]
+                        .iter()
+                        .any(|kind| kind.eq_ignore_ascii_case("LIMIT"))
+                    && !self.account.full_position_ids.contains(&raw)
+                    && !self.account.sized_ids.contains(&raw)
+            })
+            .map(|(size, _)| size);
         let native = NativeOrder {
             raw_id: raw.clone(),
             position_id: o.position_id.to_string(),
+            // The pending list has no type, but only a position TP/SL lists a size for a leg it
+            // does not hold; a sized TP/SL leaves that size null (live 2026-12-21, TEAL-960).
             full_position: o.kind.eq_ignore_ascii_case("POSITION_TPSL")
-                || (tpsl && o.kind.is_empty() && self.account.full_position_ids.contains(&raw)),
+                || (tpsl
+                    && o.kind.is_empty()
+                    && (untyped_size.is_some()
+                        || self.account.full_position_ids.contains(&raw)
+                        || (!ws
+                            && ((o.tp_qty.is_some_and(|q| q.0 > 0.0) && o.tp_price.is_none())
+                                || (o.sl_qty.is_some_and(|q| q.0 > 0.0)
+                                    && o.sl_price.is_none()))))),
+            untyped_size,
             attached: false,
             tp: o.tp_price.map(|n| n.0),
             sl: o.sl_price.map(|n| n.0),
@@ -1788,14 +2141,14 @@ impl BitunixFutures {
         for (price, qty, kind, leg, stop) in [
             (
                 native.tp,
-                o.tp_qty.0,
+                o.tp_qty.unwrap_or_default().0,
                 OrderType::TakeProfit,
                 "tp",
                 native.tp_stop,
             ),
             (
                 native.sl,
-                o.sl_qty.0,
+                o.sl_qty.unwrap_or_default().0,
                 OrderType::StopLoss,
                 "sl",
                 native.sl_stop,
@@ -1823,11 +2176,19 @@ impl BitunixFutures {
             row.id = id.clone();
             row.kind = kind;
             row.price = price;
-            row.amount = if tpsl { qty } else { amount };
+            // A position TP/SL closes whatever the position holds, so any size the list
+            // gives is dropped: 0 is how the stream lists it (TEAL-939).
+            let full = tpsl && native.full_position;
+            row.amount = match (full, tpsl) {
+                (true, _) => 0.0,
+                (_, true) => qty,
+                _ => amount,
+            };
             row.filled = 0.0;
             row.remaining = row.amount;
             row.side = if tpsl { side } else { side.opposite() };
-            row.reduce_only = if tpsl { !ws && reduce || ws } else { true };
+            // Every TP/SL closes: unmarked, a long's stop reads as a short entry (TEAL-1145).
+            row.reduce_only = true;
             row.trigger_type = stop;
             // A caller ID names exactly one order: the parent, not its virtual legs.
             if !tpsl {
@@ -1902,26 +2263,13 @@ impl BitunixFutures {
                 let tpsl = m.ch == "tpsl";
                 if let Ok(o) = serde_json::from_str::<OrderRow<'_>>(text) {
                     let raw = o.order_id.as_ref();
-                    if raw.is_empty() || o.symbol.is_empty() {
-                        self.observe_order(cx, tpsl, order_identity(text), false);
-                        self.account.generations[2] += 1;
-                        self.debounce(cx, Axis::Orders);
-                        row_skipped(cx, Level::Warn, "Bitunix order event missing identity");
-                        return;
-                    }
                     let emitted = self.account.filled.get(raw).map_or(0.0, |v| v.0);
                     let (filled, updated, closed) = cx
                         .store
                         .orders()
                         .iter()
-                        .filter(|row| {
-                            row.id == raw
-                                || self
-                                    .account
-                                    .native
-                                    .get(&row.id)
-                                    .is_some_and(|meta| meta.raw_id == raw)
-                        })
+                        .chain(cx.store.lost_orders().filter(|_| tpsl))
+                        .filter(|row| self.account.native_order_id(&row.id, tpsl) == raw)
                         .fold(
                             (emitted, 0.0_f64, false),
                             |(filled, updated, closed), row| {
@@ -1960,6 +2308,27 @@ impl BitunixFutures {
                     {
                         self.debounce(cx, Axis::Orders);
                         return;
+                    }
+                    if tpsl && o.event == "CLOSE" && !terminal_tpsl_close(&o) {
+                        self.debounce(cx, Axis::Orders);
+                        return;
+                    }
+                    if tpsl && !raw.is_empty() && !stale_timestamp {
+                        self.observe_position_protection(cx, &o);
+                    }
+                    if raw.is_empty() || o.symbol.is_empty() {
+                        if tpsl && !raw.is_empty() && terminal_tpsl_close(&o) {
+                            self.account.terminal.insert(raw.to_owned(), cx.now);
+                            self.account.full_position_ids.remove(raw);
+                        }
+                        self.observe_order(cx, tpsl, order_identity(text), false);
+                        self.account.generations[2] += 1;
+                        self.debounce(cx, Axis::Orders);
+                        row_skipped(cx, Level::Warn, "Bitunix order event missing identity");
+                        return;
+                    }
+                    if tpsl && o.kind.eq_ignore_ascii_case("TPSL") && o.event != "CLOSE" {
+                        self.prove_sized(cx, raw);
                     }
                     // Capture the reconciled parent before CREATE can synthesize defaults.
                     let execution_parent = cx
@@ -2016,9 +2385,25 @@ impl BitunixFutures {
                     } else if o.event != "CREATE"
                         || (!tpsl && execution_parent.is_some() && o.side.is_empty())
                     {
+                        // Only the type says an order covers the whole position, and an
+                        // UPDATE may be the first message to carry it (TEAL-939).
+                        if tpsl && o.kind.eq_ignore_ascii_case("POSITION_TPSL") {
+                            self.account.full_position_ids.insert(raw.to_owned());
+                            for n in self.account.native.values_mut().filter(|n| n.raw_id == raw) {
+                                n.full_position = true;
+                                n.untyped_size = None;
+                            }
+                        }
+                        let full = tpsl
+                            && (self.account.full_position_ids.contains(raw)
+                                || self.account.native.values().any(|n| {
+                                    n.raw_id == raw && n.full_position && n.untyped_size.is_some()
+                                }));
                         if o.event == "CLOSE" {
                             self.account.terminal.insert(raw.to_owned(), cx.now);
                             self.account.full_position_ids.remove(raw);
+                            self.account.sized_ids.remove(raw);
+                            self.account.sizes_checked.remove(raw);
                         }
                         if tpsl && o.event == "UPDATE" && !stale_timestamp {
                             self.list_added_tpsl_leg(cx, &o, raw);
@@ -2027,14 +2412,12 @@ impl BitunixFutures {
                             .store
                             .orders()
                             .iter()
-                            .filter(|r| {
-                                r.id == raw
-                                    || tpsl
-                                        && self
-                                            .account
-                                            .native
-                                            .get(&r.id)
-                                            .is_some_and(|n| n.raw_id == raw)
+                            .filter(|row| {
+                                if tpsl {
+                                    self.account.native_order_id(&row.id, true) == raw
+                                } else {
+                                    row.id == raw
+                                }
                             })
                             .map(|r| r.id.clone())
                             .collect();
@@ -2056,11 +2439,15 @@ impl BitunixFutures {
                                 }
                                 if tpsl {
                                     let qty = if r.kind == OrderType::TakeProfit {
-                                        o.tp_qty.0
+                                        o.tp_qty.unwrap_or_default().0
                                     } else {
-                                        o.sl_qty.0
+                                        o.sl_qty.unwrap_or_default().0
                                     };
-                                    if qty > 0.0 {
+                                    if full {
+                                        r.amount = 0.0;
+                                        r.remaining = 0.0;
+                                        r.reduce_only = true;
+                                    } else if qty > 0.0 {
                                         r.amount = qty;
                                         r.remaining = qty;
                                     }
@@ -2179,7 +2566,11 @@ impl BitunixFutures {
                     let observed = o.event == "CREATE"
                         || timestamp > 0.0
                         || (!tpsl && (o.price.0 != 0.0 || o.qty.0 != 0.0 || cumulative.is_some()))
-                        || (tpsl && (o.tp_qty.0 > 0.0 || o.sl_qty.0 > 0.0))
+                        || (tpsl
+                            && [o.tp_qty, o.sl_qty]
+                                .into_iter()
+                                .flatten()
+                                .any(|q| q.0 > 0.0))
                         || o.tp_price.is_some()
                         || o.sl_price.is_some()
                         || !o.tp_stop_type.is_empty()

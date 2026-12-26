@@ -33,6 +33,7 @@ const REST_BASE_URLS: Record<ExchangeName, string> = {
   bybit: 'https://api.bybit.com',
   bybitdemo: 'https://api-demo.bybit.com',
   hyrotrader: 'https://hyrotrader-simulator',
+  paper: 'https://paper-tyo.tealstreet.io',
   bybitinverse: 'https://api.bybit.com',
   bybitspot: 'https://api.bybit.com',
   coinbase: 'https://api.coinbase.com',

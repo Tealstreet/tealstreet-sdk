@@ -5,6 +5,7 @@
  */
 
 import type { PoseidonCrypto } from '@tealstreet/poseidon-crypto';
+import { ecdsaSignLighterMessage, ecdsaSignLighterTxHash, lighterApiKeyType } from '../signer/ecdsa';
 import type { LighterApiClient } from './api-client';
 import type {
   L2ApproveIntegratorTxInfo,
@@ -172,6 +173,8 @@ export class TransactionClient {
   private readonly crypto: PoseidonCrypto;
   private readonly chainId: number;
   private readonly privateKey: string;
+  /** A 64-hex key is ECDSA; anything else keeps the standard Schnorr path unchanged. */
+  private readonly ecdsa: boolean;
   private readonly accountIndex: bigint;
   private readonly apiKeyIndex: number;
   private cachedNonce?: bigint;
@@ -194,6 +197,7 @@ export class TransactionClient {
     this.crypto = config.crypto;
     this.chainId = config.chainId;
     this.privateKey = config.privateKey;
+    this.ecdsa = lighterApiKeyType(config.privateKey) === 'ecdsa';
     this.accountIndex = config.accountIndex;
     this.apiKeyIndex = config.apiKeyIndex;
   }
@@ -853,7 +857,7 @@ export class TransactionClient {
   }
 
   /**
-   * Sign transaction data using Schnorr signature
+   * Sign transaction data with the API key: Schnorr, or ECDSA for a 64-hex key
    *
    * @param data - Transaction data (hex string)
    * @returns Signature (hex string)
@@ -861,6 +865,12 @@ export class TransactionClient {
   private signTransaction(data: string): { signature: string; txHash: string } {
     if (!this.crypto.isReady()) {
       throw new Error('Crypto module not ready. Please wait for initialization.');
+    }
+
+    if (this.ecdsa) {
+      // The Schnorr path signs HashToQuinticExtension(data) inside schnorrSign; ECDSA signs that same hash.
+      const txHash = this.hashFp5(data, 'transaction');
+      return { signature: ecdsaSignLighterTxHash(txHash, this.privateKey), txHash };
     }
 
     const txHashResult = this.crypto.poseidon2Hash(data);
@@ -880,6 +890,21 @@ export class TransactionClient {
     return { signature: result as string, txHash: txHashResult };
   }
 
+  /** HashToQuinticExtension of word-aligned hex data: the 40-byte hash every Lighter tx signs. */
+  private hashFp5(data: string, label: string): string {
+    const hashFp5 = (
+      this.crypto as PoseidonCrypto & { poseidon2HashFp5?: (input: string) => string | { error: string } }
+    ).poseidon2HashFp5;
+    if (!hashFp5) {
+      throw new Error('Crypto module does not support poseidon2HashFp5');
+    }
+    const hash = hashFp5(data);
+    if (typeof hash === 'object' && 'error' in hash) {
+      throw new Error(`Failed to fp5-hash ${label}: ${hash.error}`);
+    }
+    return hash;
+  }
+
   /**
    * Sign create-order data with optional L2 tx-attributes hash aggregation.
    */
@@ -892,29 +917,16 @@ export class TransactionClient {
       throw new Error('Crypto module not ready. Please wait for initialization.');
     }
 
-    const hashFp5 = (
-      this.crypto as PoseidonCrypto & { poseidon2HashFp5?: (input: string) => string | { error: string } }
-    ).poseidon2HashFp5;
-    if (!hashFp5) {
-      throw new Error('Crypto module does not support poseidon2HashFp5');
-    }
-
-    const baseTxHash = hashFp5(data);
-    if (typeof baseTxHash === 'object' && 'error' in baseTxHash) {
-      throw new Error(`Failed to fp5-hash create order transaction: ${baseTxHash.error}`);
-    }
-
-    const attributesHash = hashFp5(l2AttributesData);
-    if (typeof attributesHash === 'object' && 'error' in attributesHash) {
-      throw new Error(`Failed to fp5-hash create order attributes: ${attributesHash.error}`);
-    }
+    const baseTxHash = this.hashFp5(data, 'create order transaction');
+    const attributesHash = this.hashFp5(l2AttributesData, 'create order attributes');
 
     // Match lighter-go attribute aggregation:
     // aggregatedHash = HashToQuinticExtension(baseFp5Hash || attributesFp5Hash)
     const aggregatedPreimage = `${this.toHexNoPrefix(baseTxHash)}${this.toHexNoPrefix(attributesHash)}`;
-    const aggregatedTxHash = hashFp5(aggregatedPreimage);
-    if (typeof aggregatedTxHash === 'object' && 'error' in aggregatedTxHash) {
-      throw new Error(`Failed to fp5-hash aggregated create order payload: ${aggregatedTxHash.error}`);
+    const aggregatedTxHash = this.hashFp5(aggregatedPreimage, 'aggregated create order payload');
+
+    if (this.ecdsa) {
+      return { signature: ecdsaSignLighterTxHash(aggregatedTxHash, this.privateKey), txHash: aggregatedTxHash };
     }
 
     const signature = this.crypto.schnorrSign(aggregatedPreimage, this.privateKey);
@@ -1155,6 +1167,10 @@ export class TransactionClient {
     }
 
     const message = `${deadline.toString()}:${this.accountIndex.toString()}:${this.apiKeyIndex.toString()}`;
+    if (this.ecdsa) {
+      // lighter-go ConstructAuthToken: ECDSA signs the raw message, not its Poseidon hash.
+      return `${message}:${ecdsaSignLighterMessage(message, this.privateKey)}`;
+    }
     const asciiHex = this.utf8ToHex(message);
     const paddedHex = asciiHex.padEnd(Math.ceil(asciiHex.length / 16) * 16, '0');
     const signed = this.signTransaction(paddedHex);

@@ -287,6 +287,7 @@ export class CryptocomExchange extends BaseExchange {
           const qtyTick = parseFloat(m.qty_tick_size);
           const priceTick = parseFloat(m.price_tick_size);
           return {
+            reduceOnlyMarket: true,
             id: m.symbol,
             symbol: m.symbol,
             base: m.base_ccy,

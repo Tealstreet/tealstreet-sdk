@@ -102,6 +102,8 @@ mod serial_plans {
     #[derive(Default)]
     struct Serial {
         reconcile_times: Vec<f64>,
+        narrowed_identity: bool,
+        pending_identity: Option<crate::request_context::PendingPlacement>,
         // Terms.
         total: usize,
         first: Option<SerialCall>,
@@ -272,7 +274,12 @@ mod serial_plans {
         fn issue(&mut self, cx: &mut Cx<'_, Context>, call: SerialCall) {
             let plan = self.plan.clone().unwrap();
             let slot = self.slot.clone().unwrap();
-            let context = cx.plan_leg_context(&plan, &slot).unwrap();
+            let context = if self.narrowed_identity && call.operation == Operation::Mutation {
+                cx.plan_leg_context_with_intent(&plan, &slot, crate::classify::Intent::Place)
+            } else {
+                cx.plan_leg_context(&plan, &slot)
+            }
+            .unwrap();
             self.context = Some(context.clone());
             self.leg_pacings.push(context.pacing());
             self.current = Some(call);
@@ -414,12 +421,22 @@ mod serial_plans {
             {
                 self.session_retired = Some(cx.retire_session(&session).unwrap().len());
             }
+            if response.body == "pending-identity" {
+                self.pending_identity = Some(cx.http_pending_placement(&context).unwrap());
+                self.advance(cx, &context);
+                return;
+            }
             let stop = match parse(response.body) {
                 Reply::Read => {
                     assert_eq!(self.current.unwrap().operation, Operation::Read);
                     self.read_failures = 0;
                     let request = cx.io.core.http_delivery.as_ref().unwrap().attempt.request;
                     self.read_requests.push(request);
+                    if let Some(receipt) = self.pending_identity.take() {
+                        let id = format!("native-{}", self.data);
+                        cx.resolve_placement_identity(receipt, vec![id.clone()]).unwrap();
+                        self.job_ids.push(id);
+                    }
                     false
                 }
                 Reply::Accepted(ids) => {
@@ -648,6 +665,13 @@ mod serial_plans {
                 command: 7,
                 action: VenueAction::FetchBalanceInfo,
             }
+        } else if engine.venue.narrowed_identity {
+            Command::AmendOrder {
+                command: 7,
+                id: "existing".into(),
+                price: Some(2.),
+                amount: None,
+            }
         } else {
             Command::PlaceOrders {
                 command: 7,
@@ -752,6 +776,23 @@ mod serial_plans {
         }
         (actions, now)
     }
+    #[test]
+    fn narrowed_serial_identity_reads_release_intent_capacity() {
+        // Cross the 256-entry intent capacity while keeping only one mutation live.
+        let mut e = engine(Serial {
+            narrowed_identity: true,
+            total: 515,
+            first: Some(mutation()),
+            next: [read(), mutation()].into_iter().cycle().take(514).collect(),
+            ..Serial::default()
+        });
+        command(&mut e, 0., None);
+        admitted(&e);
+        let bodies = ["pending-identity", "read"].into_iter().cycle().take(514);
+        let (actions, _) = drive(&mut e, 0., bodies.chain(["ok:last"]));
+        assert!(done(&actions).is_some(), "{actions:?}");
+    }
+
     fn admitted(e: &Engine<Serial>) {
         assert_eq!(e.venue.admitted, Some(Ok(())), "serial admission");
     }

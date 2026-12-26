@@ -23,6 +23,7 @@ const setup = (publicDataOnly = false) => {
       {
         markets: [
           {
+            reduceOnlyMarket: false,
             id: 'E-BTC-USDT',
             symbol: 'E-BTC-USDT',
             base: 'BTC',

@@ -108,6 +108,7 @@ pub(crate) const CODES: CodeTable = CodeTable {
         refused(40011, ErrorKind::AuthInvalid),
         refused(40012, ErrorKind::AuthInvalid),
         refused(40037, ErrorKind::AuthInvalid),
+        refused(40099, ErrorKind::AuthInvalid),
         refused(40014, ErrorKind::AuthPermission),
         refused(40018, ErrorKind::AuthPermission),
         // Balance and margin refusals (cross-checked against ccxt's Bitget map).
@@ -257,6 +258,8 @@ struct Job {
     metadata: VecDeque<String>,
     waiting_positions: bool,
     positions_checked: bool,
+    /// A Classic TP/SL amend already read its plan row for the execution price.
+    execution_checked: bool,
     planned: bool,
     calls: VecDeque<Planned>,
     fallback: Option<VecDeque<Planned>>,
@@ -275,6 +278,10 @@ struct Job {
     /// Native ids this job already proved cancelled, or a symbol cancel's unnamed kept
     /// copies: a later per-order "does not exist" for one says it is done (TEAL-292).
     settled_if_absent: HashSet<String>,
+    /// Why each named order a cancel left in place stayed, for the command's result.
+    stayed: Vec<String>,
+    /// Bitget refused one of them: the rest are still tried, then the command fails.
+    cancel_refused: bool,
 }
 
 pub struct Request {
@@ -313,6 +320,13 @@ enum At<'a> {
     Ready(Slot),
 }
 
+/// The legs a cancel names without their entry: the calls removing them, and why others stay.
+struct PresetClears<'a> {
+    calls: Vec<Planned>,
+    legs: HashSet<&'a str>,
+    stayed: Vec<String>,
+}
+
 /// What a write's native answer proves, for its journal fact.
 enum Answer {
     Accepted(Vec<String>),
@@ -349,6 +363,12 @@ enum Effect {
         client: String,
         presets: Vec<Order>,
     },
+    /// After a UTA stop edit that changed price and size together: Bitget accepts it
+    /// on a whole-position stop but keeps that stop's own size.
+    ConfirmStopSize {
+        id: String,
+        updated: Vec<Order>,
+    },
     Place {
         expected: usize,
     },
@@ -356,6 +376,8 @@ enum Effect {
         orders: Vec<Order>,
         idempotent_missing: bool,
     },
+    /// Before a Classic TP/SL amend with no recorded execution price: its plan row.
+    ExecutionRead(Box<Order>),
     /// After an empty cancel-plan acknowledgement: does Bitget still list the plan?
     ConfirmPlanGone {
         order: Box<Order>,
@@ -776,6 +798,9 @@ impl BitgetFutures {
                         return Err("invalid Bitget bracket price".into());
                     }
                 }
+                // TEAL-550: a standalone SL/TP is one plan or strategy order carrying `clientOid`;
+                // a zero amount is its whole-position form, never a split.
+                let standalone_stop = matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit);
                 if let Some(id) = &o.client_order_id
                     && (id.is_empty()
                         || id.len() > 32
@@ -783,17 +808,18 @@ impl BitgetFutures {
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b".:/_-".contains(&b))
                         || !ids.insert(id)
-                        || is_algo(o.kind)
-                        || num::adjust(o.amount, market.precision.amount) <= 0.0
+                        || o.kind == OrderType::TrailingStopLoss
                         || o.take_profit.is_some()
                         || o.stop_loss.is_some()
-                        || (market.limits.amount.max > 0.0
-                            && (o.amount > market.limits.amount.max
-                                || num::adjust(o.amount, market.precision.amount)
-                                    > floor_lot(
-                                        market.limits.amount.max,
-                                        market.precision.amount,
-                                    ))))
+                        || (!standalone_stop
+                            && (num::adjust(o.amount, market.precision.amount) <= 0.0
+                                || (market.limits.amount.max > 0.0
+                                    && (o.amount > market.limits.amount.max
+                                        || num::adjust(o.amount, market.precision.amount)
+                                            > floor_lot(
+                                                market.limits.amount.max,
+                                                market.precision.amount,
+                                            ))))))
                 {
                     return Err(
                         "Bitget clientOrderId cannot be honored verbatim on one native order"
@@ -845,6 +871,7 @@ impl BitgetFutures {
             metadata,
             waiting_positions: false,
             positions_checked: false,
+            execution_checked: false,
             planned: false,
             calls: VecDeque::new(),
             fallback: None,
@@ -857,6 +884,8 @@ impl BitgetFutures {
             replaces_order: None,
             guard: None,
             settled_if_absent: HashSet::new(),
+            stayed: Vec::new(),
+            cancel_refused: false,
         };
         self.drive(cx, job, At::Entry);
     }
@@ -897,8 +926,21 @@ impl BitgetFutures {
                 }
                 job.positions_checked = true;
             }
+            if !job.execution_checked
+                && let Some(order) = self.execution_unproven(cx, &job.intent)
+            {
+                job.execution_checked = true;
+                return self.call_step(
+                    cx,
+                    Planned {
+                        path: paths::PLANS,
+                        payload: Payload::default(),
+                        effect: Effect::ExecutionRead(Box::new(order)),
+                    },
+                );
+            }
             if let Err(error) = self.plan_job(cx, job) {
-                return Step::Fail(not_sent(error));
+                return Step::Fail(error.outcome(Outcome::NotSent));
             }
             self.warn_stop_downgrade(cx, job);
             job.planned = true;
@@ -946,6 +988,13 @@ impl BitgetFutures {
                     )
                 }
             }
+            Effect::ExecutionRead(order) => format!(
+                "{}?symbol={}&productType={}&planType=profit_loss&orderId={}",
+                paths::PLANS,
+                sign::encode(&order.symbol),
+                self.product(),
+                sign::encode(&native_id(order))
+            ),
             Effect::ConfirmPlanGone {
                 order, plan_type, ..
             } => format!(
@@ -965,6 +1014,11 @@ impl BitgetFutures {
             Effect::ProtectiveQuote(_) => {
                 format!("{}?productType={}", paths::TICKERS, self.product())
             }
+            Effect::ConfirmStopSize { .. } => format!(
+                "{}?category={}&type=tpsl",
+                paths::UTA_STRATEGIES,
+                self.product().to_uppercase()
+            ),
             _ => call.path.to_owned(),
         };
         let body = (!read).then(|| serde_json::to_string(&call.payload).expect("Bitget payload"));
@@ -1139,6 +1193,17 @@ impl BitgetFutures {
             let _ = cx.present_plan_failure(&plan,
                 "The Bitget replacement stop was declined, and restoring the original wasn’t confirmed. Check your open orders before adding another stop.");
         }
+        // An unclear answer the engine seals itself must still name what stayed.
+        if let Some(job) = self.trading.active.as_ref()
+            && !job.stayed.is_empty()
+        {
+            let words = format!(
+                "{} {}",
+                job.stayed.join_with(" "),
+                safe_cex_engine::UNKNOWN_HTTP_OUTCOME_TEXT
+            );
+            let _ = cx.present_plan_failure(&plan, words);
+        }
         match cx.request_signed_managed(
             context,
             None,
@@ -1183,15 +1248,19 @@ impl BitgetFutures {
         if error.outcome == Some(Outcome::Unknown)
             && job.live.as_ref().is_some_and(|call| !call.read())
         {
-            let request = job.live.as_ref().map_or_else(String::new, |call| {
-                serde_json::to_string(&call.payload).expect("native order payload")
-            });
             // A prior refusal may supply the journal's projected message.
             // Keep the uncertainty visible even when that refusal wins selection.
-            let unknown = format!("{UNKNOWN_TEXT}; unconfirmed request {request}");
+            // The request itself is in the Requests Log, never the user's text.
             job.note = Some(match job.note.take() {
-                Some(note) => format!("{note}; {unknown}"),
-                None => unknown,
+                Some(note) => format!("{note}; {UNKNOWN_TEXT}"),
+                None => UNKNOWN_TEXT.to_owned(),
+            });
+        }
+        if !job.stayed.is_empty() {
+            let stayed = std::mem::take(&mut job.stayed).join_with(" ");
+            job.note = Some(match job.note.take() {
+                Some(note) => format!("{note}; {stayed}"),
+                None => stayed,
             });
         }
         // A refused call seal is the engine's identity budget: it seals Unknown.
@@ -1279,6 +1348,21 @@ impl BitgetFutures {
     ) {
         if let Some(error) = job.error.take().or_else(|| job.batch_error.take()) {
             return self.end(cx, job, current, error);
+        }
+        if !job.stayed.is_empty() {
+            let refused = job.cancel_refused;
+            let mut words = std::mem::take(&mut job.stayed).join_with(" ");
+            if !refused {
+                words.push_str(" Your other orders were cancelled.");
+            }
+            if let Some(plan) = &job.plan {
+                let _ = cx.override_plan_failure_message(plan, &words);
+            }
+            self.end(cx, job, current, VenueError::new(words));
+            if refused {
+                self.refresh_orders(cx, false);
+            }
+            return;
         }
         let ids = serde_json::to_string(&job.ids).expect("order ids");
         match &job.plan {
@@ -1575,12 +1659,12 @@ impl BitgetFutures {
 
     /// A preset TP/SL lives on its entry and shares the entry's native id, which a
     /// cancel would end. Named without its entry, a leg is removed alone by Classic
-    /// `modify-order` with that preset at "0"; every case it cannot prove refuses unsent.
+    /// `modify-order` with that preset at "0"; every case it cannot prove stays, with why.
     fn preset_leg_clears<'a>(
         &self,
         cx: &Cx<'_, Pending>,
         ids: &[&'a str],
-    ) -> Result<(Vec<Planned>, HashSet<&'a str>), String> {
+    ) -> Result<PresetClears<'a>, String> {
         let mut by_parent: Vec<(&str, Vec<&Order>)> = Vec::new();
         let mut legs = HashSet::new();
         for &id in ids {
@@ -1604,6 +1688,7 @@ impl BitgetFutures {
             }
         }
         let mut calls = Vec::new();
+        let mut stayed = Vec::new();
         for (parent_id, rows) in by_parent {
             let clear_sl = rows.iter().any(|r| r.kind == OrderType::StopLoss);
             let clear_tp = rows.iter().any(|r| r.kind == OrderType::TakeProfit);
@@ -1617,15 +1702,17 @@ impl BitgetFutures {
                 .order(parent_id)
                 .filter(|_| rows.iter().all(|r| cx.store.order(&r.id).is_some()))
             else {
-                return Err(format!(
+                stayed.push(format!(
                     "The {named} on order {parent_id} wasn’t cancelled: that entry isn’t listed. Refresh Open Orders and try again."
                 ));
+                continue;
             };
             // UTA modify-order needs a qty or price beside the preset: not a preset-only edit.
             if self.account.uta {
-                return Err(format!(
+                stayed.push(format!(
                     "The {named} on order {parent_id} wasn’t cancelled: Bitget can’t remove it from a unified-account entry on its own. Edit it, or cancel the entry with it."
                 ));
+                continue;
             }
             if parent.kind != OrderType::Limit
                 || parent.status != OrderStatus::Open
@@ -1634,9 +1721,10 @@ impl BitgetFutures {
                     .iter()
                     .any(|r| r.status != OrderStatus::Open || self.order_terminal(&r.id))
             {
-                return Err(format!(
+                stayed.push(format!(
                     "The {named} on order {parent_id} wasn’t cancelled: Bitget removes it on its own only while that entry is an open, unfilled limit order."
                 ));
+                continue;
             }
             let linked: Vec<_> = cx
                 .store
@@ -1645,29 +1733,27 @@ impl BitgetFutures {
                 .filter(|o| native_id(o) == parent.id)
                 .cloned()
                 .collect();
-            let unproven = || {
-                format!(
-                    "The {named} on order {parent_id} wasn’t cancelled: its other TP/SL isn’t confirmed. Refresh Open Orders and try again."
-                )
-            };
             let mut payload = self.classic(cx, &parent.symbol)?;
             payload.order_id = Some(parent.id.clone());
             payload.new_client_oid = Some(mint(cx)?);
             // Classic drops a preset the request omits, so a live sibling is restated.
-            payload.new_preset_stop_loss_price = if clear_sl {
-                Some("0".into())
-            } else {
-                self.live_preset(parent, &linked, OrderType::StopLoss)
-                    .ok_or_else(unproven)?
-                    .map(num::format)
+            let mut unproven = false;
+            let mut restated = |cleared: bool, kind: OrderType| {
+                if cleared {
+                    return Some("0".into());
+                }
+                let preset = self.live_preset(parent, &linked, kind);
+                unproven |= preset.is_none();
+                preset.flatten().map(num::format)
             };
-            payload.new_preset_stop_surplus_price = if clear_tp {
-                Some("0".into())
-            } else {
-                self.live_preset(parent, &linked, OrderType::TakeProfit)
-                    .ok_or_else(unproven)?
-                    .map(num::format)
-            };
+            payload.new_preset_stop_loss_price = restated(clear_sl, OrderType::StopLoss);
+            payload.new_preset_stop_surplus_price = restated(clear_tp, OrderType::TakeProfit);
+            if unproven {
+                stayed.push(format!(
+                    "The {named} on order {parent_id} wasn’t cancelled: its other TP/SL isn’t confirmed. Refresh Open Orders and try again."
+                ));
+                continue;
+            }
             let cleared: Vec<_> = rows.iter().map(|r| r.id.clone()).collect();
             let updated = linked
                 .iter()
@@ -1693,7 +1779,11 @@ impl BitgetFutures {
                 },
             });
         }
-        Ok((calls, legs))
+        Ok(PresetClears {
+            calls,
+            legs,
+            stayed,
+        })
     }
 
     /// A preset leg is present only while the entry's latest state carries it and a live
@@ -1723,7 +1813,26 @@ impl BitgetFutures {
             .map(|_| Some(preset))
     }
 
-    fn plan_job(&self, cx: &Cx<'_, Pending>, job: &mut Job) -> Result<(), String> {
+    /// A Classic TP/SL whose amend would need an execution price nothing has recorded.
+    fn execution_unproven(&self, cx: &Cx<'_, Pending>, intent: &Command) -> Option<Order> {
+        let Command::AmendOrder { id, .. } = intent else {
+            return None;
+        };
+        let order = cx.store.order(id)?;
+        (!self.account.uta
+            && matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
+            && order.parent_id.is_none()
+            && order.status == OrderStatus::Open
+            && self
+                .account
+                .plans
+                .get(id)
+                .is_none_or(|plan| plan != "moving_plan")
+            && !self.account.execution_prices.contains_key(id))
+        .then(|| order.clone())
+    }
+
+    fn plan_job(&self, cx: &Cx<'_, Pending>, job: &mut Job) -> Result<(), VenueError> {
         match &job.intent {
             Command::PlaceOrders { orders, .. } => {
                 if self.trading.acknowledged.len() >= 4096 {
@@ -1738,7 +1847,11 @@ impl BitgetFutures {
             }
             Command::CancelOrders { ids, .. } => {
                 let named: Vec<_> = ids.iter().map(String::as_str).collect();
-                let (clears, legs) = self.preset_leg_clears(cx, &named)?;
+                let PresetClears {
+                    calls: clears,
+                    legs,
+                    stayed,
+                } = self.preset_leg_clears(cx, &named)?;
                 // A row a snapshot dropped may still rest: its kept copy names its
                 // symbol and plan type (AGT-394, TEALSTREET-NEXT-DZG).
                 let mut lost = Vec::new();
@@ -1780,6 +1893,7 @@ impl BitgetFutures {
                     job.calls.push_back(call.clone());
                 }
                 job.calls.extend(clears);
+                job.keep_legs(stayed)?;
             }
             // An algo's own lost order is still cancelled by its id and symbol. Any other
             // caller's rowless id needs its row: 24056 on the wrong symbol would read as
@@ -1788,7 +1902,11 @@ impl BitgetFutures {
                 orders, own_orders, ..
             } => {
                 let ids: Vec<_> = orders.iter().map(|named| named.id.as_str()).collect();
-                let (clears, legs) = self.preset_leg_clears(cx, &ids)?;
+                let PresetClears {
+                    calls: clears,
+                    legs,
+                    stayed,
+                } = self.preset_leg_clears(cx, &ids)?;
                 let orders = orders
                     .iter()
                     .filter(|named| !legs.contains(named.id.as_str()))
@@ -1809,6 +1927,7 @@ impl BitgetFutures {
                     .collect::<Result<Vec<_>, String>>()?;
                 job.calls = self.cancel_calls(cx, &orders, true)?.into();
                 job.calls.extend(clears);
+                job.keep_legs(stayed)?;
             }
             Command::CancelSymbolOrders { symbol, .. } => {
                 let mut orders: Vec<_> = cx
@@ -2470,7 +2589,7 @@ impl BitgetFutures {
     fn algo_payload(&self, cx: &Cx<'_, Pending>, o: &PlaceOrderOpts) -> Result<Payload, String> {
         let m = cx.store.market(&o.symbol).ok_or("unknown market")?;
         let mut p = self.classic(cx, &o.symbol)?;
-        p.client_oid = Some(mint(cx)?);
+        p.client_oid = Some(o.client_order_id.clone().map_or_else(|| mint(cx), Ok)?);
         p.reduce_only = (!cx.store.hedged()).then_some("YES");
         p.trigger_price = o.price.map(|v| number(v, m.precision.price));
         p.trigger_type = Some(trigger(if o.kind == OrderType::TakeProfit {
@@ -2637,7 +2756,7 @@ impl BitgetFutures {
             tpsl_mode: Some(if size > 0.0 { "partial" } else { "full" }),
             qty: (size > 0.0).then(|| num::format(size)),
             reduce_only: Some("yes"),
-            client_oid: Some(mint(cx)?),
+            client_oid: Some(o.client_order_id.clone().map_or_else(|| mint(cx), Ok)?),
             // Without it an isolated position is not found: 31008.
             margin_mode: (cx.store.setting(&o.symbol).and_then(|s| s.margin_type)
                 == Some(MarginType::Isolated))
@@ -2865,7 +2984,7 @@ impl BitgetFutures {
         id: &str,
         price: Option<f64>,
         amount: Option<f64>,
-    ) -> Result<(), String> {
+    ) -> Result<(), VenueError> {
         let order = cx
             .store
             .order(id)
@@ -2954,13 +3073,14 @@ impl BitgetFutures {
                 debug_assert_eq!(kind, "ratio");
                 p.range_rate = Some(num::format(*rate));
             } else {
-                p.execute_price = Some(num::format(
-                    self.account
-                        .execution_prices
-                        .get(&order.id)
-                        .copied()
-                        .ok_or("Bitget execution price is unavailable; stop not changed; check Open Orders and re-place it")?,
-                ));
+                // Even its own plan row did not say: a guess could turn a limit stop into market.
+                let execution = self
+                    .account
+                    .execution_prices
+                    .get(&order.id)
+                    .copied()
+                    .ok_or_else(execution_unavailable)?;
+                p.execute_price = Some(num::format(execution));
             }
             p.size = Some(if amount.is_some_and(|a| a > 0.0) {
                 num::format(next_amount)
@@ -3049,7 +3169,7 @@ impl BitgetFutures {
                 strategy_leg(&mut payload, row)?;
             }
             job.calls.push_back(Planned {
-                path: "/api/v3/trade/modify-strategy-order",
+                path: paths::UTA_MODIFY_STRATEGY,
                 payload,
                 effect: Effect::ProtectiveAmend {
                     sources: linked,
@@ -3101,13 +3221,14 @@ impl BitgetFutures {
         if !standalone && replacement_value > 0.0 && replacement_value < min_value {
             return Err(format!(
                 "Bitget amendment would leave {replacement_value} USDT, below the {min_value} USDT minimum; the order is unchanged"
-            ));
+            )
+            .into());
         }
         if !standalone
             && opts.kind == OrderType::Limit
             && let Some(refusal) = self.price_limit_refusal(cx, &opts)
         {
-            return Err(refusal);
+            return Err(refusal.into());
         }
         if !self.account.uta
             && order.kind == OrderType::Limit
@@ -3149,7 +3270,7 @@ impl BitgetFutures {
             vec![]
         } else {
             match self.place_calls(cx, &[opts.clone()])? {
-                (_, Some(below_lot)) => return Err(below_lot.message),
+                (_, Some(below_lot)) => return Err(below_lot.message.into()),
                 (calls, None) => calls,
             }
         };
@@ -3402,6 +3523,7 @@ impl BitgetFutures {
                 job.calls.clear();
                 job.planned = false;
                 job.positions_checked = false;
+                job.execution_checked = false;
                 job.waiting_positions = false;
                 job.metadata = symbols(cx, &job.intent).into();
                 job.fallback = None;
@@ -3455,6 +3577,40 @@ impl BitgetFutures {
                 return self.drive(cx, job, At::Data(&request.slot, &request.context));
             }
             return self.end(cx, job, current, crate::protective::refusal());
+        }
+        if let Effect::ConfirmStopSize { id, updated } = &request.call.effect {
+            // Only a row already at its new price speaks for the edit; Bitget's
+            // acceptance says nothing about the size.
+            let listed = (response.status == 200)
+                .then(|| listed_stop_size(response.body, id, updated))
+                .flatten();
+            let Some(size) = listed else {
+                return self.stop_size_unconfirmed(cx, job, current, &updated[0].symbol);
+            };
+            for row in updated {
+                if self.order_revision(&row.id) <= request.stream_revision {
+                    cx.store.update_order(&row.id, |order| order.amount = size);
+                }
+            }
+            if updated.iter().all(|row| row.amount == size) {
+                return self.drive(cx, job, At::Data(&request.slot, &request.context));
+            }
+            let error = stop_size_kept(&updated[0].symbol, Some(size));
+            self.end(cx, job, current, error);
+            self.refresh_orders(cx, false);
+            return;
+        }
+        if let Effect::ExecutionRead(order) = &request.call.effect {
+            if response.status == 200
+                && let Some(price) = listed_execution_price(response.body, &native_id(order))
+                && cx.store.order(&order.id).is_some()
+                && self.order_revision(&order.id) <= request.stream_revision
+            {
+                self.account
+                    .execution_prices
+                    .insert(order.id.clone(), price);
+            }
+            return self.drive(cx, job, At::Data(&request.slot, &request.context));
         }
         if let Effect::Metadata(symbol) = &request.call.effect {
             let resolved = if self.account.uta {
@@ -4052,6 +4208,17 @@ impl BitgetFutures {
                     Effect::Amend { .. } => {
                         format!("Your {symbol} order was not changed: {message}")
                     }
+                    // Live: a whole-position stop answers a new size with "no changes made".
+                    Effect::ProtectiveAmend {
+                        sources, updated, ..
+                    } if request.call.path == paths::UTA_MODIFY_STRATEGY
+                        && parsed
+                            .as_ref()
+                            .is_ok_and(|reply| reply.code.0 == Some(25600.0))
+                        && resized(sources, updated) =>
+                    {
+                        stop_size_kept(&sources[0].symbol, None).message
+                    }
                     _ => format!("{message}; your stop is unchanged"),
                 };
             }
@@ -4183,23 +4350,35 @@ impl BitgetFutures {
                     ],
                 );
             }
+            if !native_unknown && job.keep_refused(&request.call, &error) {
+                return self.drive(cx, job, At::Data(&request.slot, &request.context));
+            }
             self.end(cx, job, current, error);
             self.refresh_orders(cx, false);
             return;
         }
         match &request.call.effect {
             Effect::ProtectiveAmend {
-                updated, cleared, ..
+                sources,
+                updated,
+                cleared,
             } => {
                 for id in cleared {
                     self.mark_canceled(cx, id);
                 }
-                for row in updated {
+                let confirm_size = request.call.path == paths::UTA_MODIFY_STRATEGY
+                    && resized(sources, updated)
+                    && !same_prices(sources, updated);
+                for (source, row) in sources.iter().zip(updated) {
                     if self.order_revision(&row.id) <= request.stream_revision
                         && !self.order_terminal(&row.id)
                     {
                         let mut row = row.clone();
                         row.last_update = cx.now;
+                        // The new size is stored only once Bitget lists it.
+                        if confirm_size {
+                            row.amount = source.amount;
+                        }
                         if let Some(client) = &request.call.payload.new_client_oid {
                             row.client_order_id = Some(client.clone());
                         }
@@ -4212,6 +4391,16 @@ impl BitgetFutures {
                     .order_id
                     .clone()
                     .expect("amend order id");
+                if confirm_size {
+                    job.calls.push_front(Planned {
+                        path: paths::UTA_STRATEGIES,
+                        payload: Payload::default(),
+                        effect: Effect::ConfirmStopSize {
+                            id: native_id.clone(),
+                            updated: updated.clone(),
+                        },
+                    });
+                }
                 let ids = vec![native_id];
                 answer = Answer::Accepted(ids.clone());
                 job.ids.extend(ids);
@@ -4722,6 +4911,13 @@ impl BitgetFutures {
                 let (order, unproven) = (order.clone(), unproven.clone());
                 return self.plan_cancel_unproven(cx, job, None, &order, unproven);
             }
+            // Bitget accepted the edit, but a Plan whose last call failed cannot succeed.
+            if let Effect::ConfirmStopSize { updated, .. } = &request.call.effect {
+                return self.stop_size_unconfirmed(cx, job, None, &updated[0].symbol);
+            }
+            if matches!(request.call.effect, Effect::ExecutionRead(_)) {
+                return self.end(cx, job, None, execution_unavailable());
+            }
             let resolve = request.call.is_resolve();
             let error = if resolve {
                 error.outcome(Outcome::Unknown)
@@ -4823,6 +5019,28 @@ impl BitgetFutures {
             debug_assert!(inherited.is_ok(), "{inherited:?}");
         }
         let error = VenueError::new(unproven_cancel_text(unproven)).outcome(Outcome::Unknown);
+        self.end(cx, job, current, error);
+        self.refresh_orders(cx, false);
+    }
+
+    /// Bitget accepted an edit of price and size, and nothing proves which size it kept.
+    fn stop_size_unconfirmed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        job: Job,
+        current: Option<(&Slot, &Context)>,
+        symbol: &str,
+    ) {
+        // The edit's fact is Accepted, which alone would project a failure as known.
+        if let Some(plan) = &job.plan {
+            let inherited = cx.inherit_plan_uncertainty(plan);
+            debug_assert!(inherited.is_ok(), "{inherited:?}");
+        }
+        let mut error = VenueError::new(format!(
+            "Bitget accepted your {symbol} stop or take profit change, but its size couldn’t be confirmed. Check your open orders before trying again."
+        ))
+        .outcome(Outcome::Unknown);
+        error.presents = true;
         self.end(cx, job, current, error);
         self.refresh_orders(cx, false);
     }
@@ -5142,6 +5360,18 @@ fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {
         )
     }
 }
+impl BitgetFutures {
+    /// A Classic edit in progress here: Bitget ends the old order and opens a new id, and the old
+    /// one's row can arrive before the reply that names the new one.
+    pub(crate) fn replaced_by_edit(&self, id: &str) -> bool {
+        !self.account.uta
+            && self.trading.active.as_ref().is_some_and(|job| {
+                job.planned
+                    && matches!(job.intent, Command::AmendOrder { .. })
+                    && job.original.as_ref().is_some_and(|o| native_id(o) == id)
+            })
+    }
+}
 fn native_id(order: &Order) -> String {
     order.parent_id.clone().unwrap_or_else(|| order.id.clone())
 }
@@ -5194,6 +5424,8 @@ fn place_opts(order: &Order) -> PlaceOrderOpts {
         bybit_bbo: None,
         bybit_slippage_tolerance_ticks: None,
         implied_volatility: None,
+        attached_stop_scope: None,
+        replaces_order_id: None,
     }
 }
 
@@ -5296,6 +5528,85 @@ fn native_code<'a>(reply: Option<&'a Reply<'a>>, status: u16) -> Option<Native<'
         code: NativeCode::Int(code as i64),
         message: &reply.msg,
     })
+}
+
+fn resized(sources: &[Order], updated: &[Order]) -> bool {
+    sources
+        .iter()
+        .zip(updated)
+        .any(|(before, after)| before.amount != after.amount)
+}
+fn same_prices(sources: &[Order], updated: &[Order]) -> bool {
+    sources
+        .iter()
+        .zip(updated)
+        .all(|(before, after)| before.price == after.price)
+}
+
+/// The size Bitget lists for the stop `id` once its row has every edited price;
+/// `None` when the reply proves nothing about the edit.
+fn listed_stop_size(body: &str, id: &str, updated: &[Order]) -> Option<f64> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Row<'a> {
+        #[serde(default, borrow)]
+        order_id: Identifier<'a>,
+        #[serde(default)]
+        qty: Number,
+        #[serde(default)]
+        stop_loss: Number,
+        #[serde(default)]
+        take_profit: Number,
+    }
+    /// The census reads these shapes for this endpoint too.
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Wrapped<'a> {
+        #[serde(borrow)]
+        entrusted_list: Option<Vec<Row<'a>>>,
+        #[serde(borrow)]
+        list: Option<Vec<Row<'a>>>,
+    }
+    let rows = match serde_json::from_str::<Envelope<Vec<Row<'_>>>>(body) {
+        Ok(reply) => reply.checked().ok()?,
+        Err(_) => {
+            let reply = serde_json::from_str::<Envelope<Wrapped<'_>>>(body).ok()?;
+            let data = reply.checked().ok()?;
+            data.entrusted_list.or(data.list)?
+        }
+    };
+    let mut matching = rows.iter().filter(|row| row.order_id.text() == id);
+    let row = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    let moved = updated.iter().all(|order| {
+        let listed = if order.kind == OrderType::TakeProfit {
+            row.take_profit.0
+        } else {
+            row.stop_loss.0
+        };
+        listed == Some(order.price)
+    });
+    row.qty.0.filter(|qty| moved && *qty > 0.0)
+}
+
+/// `kept`: the size still on the stop when its price did move.
+fn stop_size_kept(symbol: &str, kept: Option<f64>) -> VenueError {
+    let what = match kept {
+        Some(size) => format!(
+            "Bitget moved your {symbol} stop or take profit but kept its size at {}",
+            num::format(size)
+        ),
+        None => format!("Bitget left your {symbol} stop or take profit unchanged"),
+    };
+    let mut error = VenueError::new(format!(
+        "{what}. One that covers the whole position can’t be given a size. Cancel it and place a new one with the size you want"
+    ))
+    .kind(ErrorKind::Rejected)
+    .outcome(Outcome::Rejected);
+    error.presents = true;
+    error
 }
 
 fn strategy_leg(payload: &mut Payload, order: &Order) -> Result<(), String> {
@@ -5424,6 +5735,31 @@ fn empty_plan_ack(body: &str) -> bool {
     proof::<Lists>(body).is_some_and(|l| l.success_list.is_empty() && l.failure_list.is_empty())
 }
 
+fn execution_unavailable() -> VenueError {
+    safe_cex_engine::protective_amend::refused(Some(
+        "Bitget execution price is unavailable; stop not changed; check Open Orders and re-place it"
+            .into(),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExecutionPlanPage<'a> {
+    #[serde(default, borrow)]
+    entrusted_list: Option<Vec<crate::wire::OrderRow<'a>>>,
+}
+
+/// The execution price of the one listed Classic plan row with this native id.
+fn listed_execution_price(body: &str, id: &str) -> Option<f64> {
+    let rows = proof::<ExecutionPlanPage>(body)?.entrusted_list?;
+    let mut matching = rows.iter().filter(|row| row.order_id.text() == id);
+    let row = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    crate::account::execution_price(row, true)
+}
+
 /// Whether a pending-plan page lists `id`: `None` unless the page is a clean,
 /// complete answer (code "00000", an entrustedList of objects, every row
 /// identified, under the limit).
@@ -5501,6 +5837,51 @@ pub(crate) fn trade_reconciliation(
 }
 
 impl Job {
+    /// Legs that cannot go alone hold back nothing else; with nothing else, it refuses.
+    fn keep_legs(&mut self, stayed: Vec<String>) -> Result<(), String> {
+        if self.calls.is_empty() && !stayed.is_empty() {
+            return Err(stayed.join_with(" "));
+        }
+        self.stayed = stayed;
+        Ok(())
+    }
+
+    /// Keeps a definite refusal of one of a named cancel's calls, naming what stayed.
+    fn keep_refused(&mut self, call: &Planned, error: &VenueError) -> bool {
+        if error.outcome == Some(Outcome::Unknown)
+            || !matches!(
+                self.intent,
+                Command::CancelOrders { .. } | Command::CancelOrdersWithSymbols { .. }
+            )
+        {
+            return false;
+        }
+        let mut ids: Vec<String> = Vec::new();
+        match &call.effect {
+            Effect::Cancel { orders, .. } => {
+                for id in orders.iter().map(native_id) {
+                    if !self.settled_if_absent.contains(&id) && !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+            Effect::ProtectiveAmend { cleared, .. } => ids.clone_from(cleared),
+            _ => return false,
+        }
+        let (order, was) = if ids.len() == 1 {
+            ("Order", "wasn’t")
+        } else {
+            ("Orders", "weren’t")
+        };
+        self.stayed.push(format!(
+            "{order} {} {was} cancelled: {}.",
+            ids.join_with(", "),
+            error.message.trim_end_matches('.')
+        ));
+        self.cancel_refused = true;
+        true
+    }
+
     fn is_plain_cancel(&self) -> bool {
         self.replaces_stop.is_none()
             && self.replaces_order.is_none()
@@ -5547,6 +5928,8 @@ impl Planned {
             self.effect,
             Effect::Metadata(_)
                 | Effect::ProtectiveQuote(_)
+                | Effect::ExecutionRead(_)
+                | Effect::ConfirmStopSize { .. }
                 | Effect::ResolveAmend { .. }
                 | Effect::ConfirmPlanGone { .. }
         )
@@ -5564,6 +5947,8 @@ impl Planned {
         match self.effect {
             Effect::Metadata(_)
             | Effect::ProtectiveQuote(_)
+            | Effect::ExecutionRead(_)
+            | Effect::ConfirmStopSize { .. }
             | Effect::ResolveAmend { .. }
             | Effect::ConfirmPlanGone { .. } => Intent::Read,
             Effect::Place { .. } => Intent::Place,
@@ -5631,6 +6016,19 @@ mod code_tests {
                 "{code}"
             );
         }
+    }
+
+    /// A demo-trading key used on live refuses every write before it reaches the book.
+    #[test]
+    fn a_wrong_environment_key_refuses_the_write() {
+        let answer = Native {
+            code: NativeCode::Int(40099),
+            message: "exchange environment is incorrect",
+        };
+        assert_eq!(
+            CODES.verdict(&answer, Intent::Place),
+            Verdict::Refused(ErrorKind::AuthInvalid)
+        );
     }
 }
 

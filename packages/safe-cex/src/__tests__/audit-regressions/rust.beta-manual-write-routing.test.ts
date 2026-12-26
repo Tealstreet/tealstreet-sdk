@@ -85,13 +85,15 @@ const mirror = (venue: ExchangeName, options: Pick<ExchangeOptions, 'signingMode
     betaVenueFamily(name);
     return module;
   });
-  // Synthetic credentials include KuCoin's required constructor passphrase.
+  // Synthetic credentials include KuCoin's required constructor passphrase, and
+  // Derive's owner wallet, which is its Application ID (TEAL-229).
   const exchange = new RustEngineExchange(
     venue,
     {
       key: 'fixture-routing-key',
       secret: '11'.repeat(32),
       passphrase: 'fixture-passphrase',
+      ...(venue === 'derive' ? { applicationId: `0x${'22'.repeat(20)}` } : {}),
       workerMirror: true,
       publicDataOnly: false,
       ...options,

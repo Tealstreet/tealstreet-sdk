@@ -306,6 +306,12 @@ pub struct OrderUpdate<'a> {
     pub status_timestamp: f64,
 }
 #[derive(Deserialize)]
+pub struct OpenOrdersEnvelope<'a> {
+    pub dex: &'a str,
+    pub user: &'a str,
+    pub orders: &'a serde_json::value::RawValue,
+}
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FillRow<'a> {
     #[serde(borrow)]

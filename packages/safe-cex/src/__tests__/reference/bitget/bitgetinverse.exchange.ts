@@ -101,6 +101,7 @@ export class BitgetInverseExchange extends BitgetExchange {
         const pricePrecision = priceDecimals * parseFloat(m.priceEndStep);
 
         return {
+          reduceOnlyMarket: true,
           id: m.symbol,
           symbol: m.symbol,
           base: m.baseCoin,

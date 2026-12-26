@@ -191,6 +191,7 @@ describe('Rust leverage command side boundary', () => {
   it.each(independentVenues)('keeps confirmed %s leg settings when leverage is read', async (name) => {
     const store = new FrameStore();
     const market: Market = {
+      reduceOnlyMarket: false,
       id: 'BTCUSDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
@@ -273,6 +274,7 @@ describe('Rust leverage command side boundary', () => {
   it.each([false, true])('checks market membership after native readiness (market remains=%s)', async (remains) => {
     const store = new FrameStore();
     const market = {
+      reduceOnlyMarket: false,
       id: 'BTCUSDT',
       symbol: 'BTCUSDT',
       base: 'BTC',

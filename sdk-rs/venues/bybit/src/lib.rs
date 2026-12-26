@@ -8,12 +8,14 @@ pub mod hosted_signing;
 mod hyro;
 mod identity;
 mod leverage;
+mod option_stream;
 mod options;
 mod pacing;
 mod paths;
 mod policy;
 mod refresh;
 mod sign;
+mod ticker_interest;
 mod trading;
 mod venue_state;
 
@@ -39,7 +41,7 @@ use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
     Candle, DerivativeProduct, InstrumentClassification, Interval, Limits, Market, MinMax,
-    Precision, ProductKind, Ticker,
+    OrderStatus, Precision, ProductKind, Ticker,
 };
 use safe_cex_engine::setting_holds::SettingKey;
 use safe_cex_engine::socket::{Config, Timeout};
@@ -171,6 +173,10 @@ pub enum Then {
     /// Bybit's public clock, read once after a private auth refusal.
     AuthClock,
     Tickers(Vec<Ticker>),
+    /// Tickers that do not stream, read again (`ticker_interest.rs`).
+    TickerRefresh(Vec<Ticker>),
+    /// One price an algo is about to trade on (`ticker_interest.rs`).
+    TickerRead(ticker_interest::Read),
     OptionSeed {
         base_coin: String,
         tickers: Vec<Ticker>,
@@ -187,6 +193,18 @@ pub enum Then {
 }
 
 impl Then {
+    /// Public list reads: they share the discovery rate-limit pause, and a retired one
+    /// still fails through so its in-flight flag clears.
+    fn is_discovery(&self) -> bool {
+        matches!(
+            self,
+            Self::Markets { .. }
+                | Self::Tickers(_)
+                | Self::TickerRefresh(_)
+                | Self::OptionSeed { .. }
+        )
+    }
+
     fn reads_account_snapshot(&self) -> bool {
         matches!(self, Self::Account(request) if request.is_snapshot_read())
     }
@@ -235,6 +253,13 @@ struct Connection {
     tickers_capped: bool,
     /// Reference values established by this socket's ticker snapshot lineage.
     ticker_references: HashMap<String, [Option<f64>; 3]>,
+    /// Subscribed tickers whose snapshot this socket has delivered.
+    heard_tickers: HashSet<String>,
+    /// This feed's busiest market. It streams beside any other, because a feed that
+    /// hears nothing for a minute is redialled, and one quiet market alone would be.
+    ticker_anchor: Option<String>,
+    /// When the `Then::TickerRefresh` read still in flight was sent.
+    refreshing_tickers: Option<f64>,
     /// Topics Bybit refused as unknown ("handler not found", e.g. an expired
     /// dated contract): not replayed on this feed's reconnects while the
     /// catalogue keeps their market.
@@ -249,6 +274,9 @@ impl Connection {
             feed: None,
             tickers_capped: false,
             ticker_references: HashMap::new(),
+            heard_tickers: HashSet::new(),
+            ticker_anchor: None,
+            refreshing_tickers: None,
             refused_topics: HashSet::new(),
         }
     }
@@ -361,6 +389,8 @@ pub struct BybitLinear {
     classification: HashMap<String, InstrumentClassification>,
     derivatives: HashMap<String, DerivativeProduct>,
     order_caps: HashMap<String, OrderCaps>,
+    /// `minNotionalValue`/`minOrderAmt` by symbol. Market limits carry no value minimum.
+    min_order_value: HashMap<String, f64>,
     wallet: Option<account::Wallet>,
     /// Each position's mark and engine time when its unrealized PnL was read
     /// (`account::open_upnl`).
@@ -401,6 +431,12 @@ pub struct BybitLinear {
     /// Live bar per subscription, extended by trades between native klines.
     live_candles: HashMap<(String, Interval), Candle>,
     trade_subscribers: HashMap<String, u32>,
+    /// The symbols the host last named with `SetTickerSymbols`; only their options stream.
+    option_requests: Vec<String>,
+    /// The option ticker topics the option feed was last synced with (`sync_public_interests`).
+    option_streams: Vec<String>,
+    /// Which linear, inverse and spot tickers stream (`ticker_interest.rs`).
+    ticker_interest: ticker_interest::State,
     /// Opening order of public books and klines, so a feed capped at Hyro's
     /// per-connection limit keeps the newest rather than HashMap order.
     public_opened: u64,
@@ -640,6 +676,7 @@ impl BybitLinear {
             classification: HashMap::new(),
             derivatives: HashMap::new(),
             order_caps: HashMap::new(),
+            min_order_value: HashMap::new(),
             wallet: None,
             valued_at: HashMap::new(),
             wallet_marks: HashMap::new(),
@@ -672,6 +709,9 @@ impl BybitLinear {
             candles: HashMap::new(),
             live_candles: HashMap::new(),
             trade_subscribers: HashMap::new(),
+            option_requests: Vec::new(),
+            option_streams: Vec::new(),
+            ticker_interest: Default::default(),
             public_opened: 0,
             startup: Startup {
                 prelaunch: options.variant.is_spot().then(Vec::new),
@@ -776,16 +816,51 @@ impl BybitLinear {
         self.category_for(symbol) == self.category
     }
 
+    fn spot_orders_symbol(&self, symbol: &str) -> bool {
+        self.catalogs
+            .get(&Category::Spot)
+            .is_some_and(|markets| markets.iter().any(|market| market.symbol == symbol))
+    }
+
+    fn owns_orders_symbol(&self, symbol: &str) -> bool {
+        if self.variant.is_spot() {
+            self.spot_orders_symbol(symbol)
+        } else {
+            self.owns_symbol(symbol)
+        }
+    }
+
     fn any_hedged(&self) -> bool {
         self.account.has_hedged() || self.products.iter().any(|state| state.account.has_hedged())
     }
 
-    /// Frame-fed: a confirmed switch sets every symbol it covers, since no
+    /// Frame-fed: a confirmed switch sets every symbol it moved, since no
     /// positions read follows to re-learn them, and holds that over the source.
-    pub(crate) fn hold_position_mode(&mut self, cx: &mut Cx<'_, Pending>, hedged: bool) {
+    /// `kept` stayed on its old mode: the source keeps speaking for it.
+    pub(crate) fn hold_position_mode(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        hedged: bool,
+        kept: &[String],
+    ) {
+        let symbols: HashSet<String> = self
+            .mode_switch_symbols(cx)
+            .into_iter()
+            .filter(|symbol| !kept.contains(symbol))
+            .collect();
+        for symbol in &symbols {
+            self.account.position_modes.insert(symbol.clone(), hedged);
+        }
         let category = self.category;
-        let symbols: Vec<String> = cx
-            .store
+        self.account.held_mode = Some(account::HeldMode { hedged, symbols });
+        cx.hold_setting(SettingKey::Hedged);
+        cx.hold_setting(mode_hold(venue_state::category_code(category)));
+    }
+
+    /// The symbols a switch of the selected category covers.
+    fn mode_switch_symbols(&self, cx: &Cx<'_, Pending>) -> Vec<String> {
+        let category = self.category;
+        cx.store
             .markets()
             .iter()
             .filter(|market| {
@@ -793,13 +868,33 @@ impl BybitLinear {
                     && switched_with_mode(venue_state::category_code(category), &market.quote)
             })
             .map(|market| market.symbol.clone())
+            .collect()
+    }
+
+    /// What a switch may have left on its old mode: Bybit skips a linear USDT
+    /// symbol (the only ones the request names) with open orders or a position.
+    pub(crate) fn mode_switch_kept(&self, cx: &Cx<'_, Pending>) -> Vec<String> {
+        let mut kept: Vec<String> = cx
+            .store
+            .markets()
+            .iter()
+            .filter(|market| {
+                self.category_for(&market.symbol) == Category::Linear && market.quote == "USDT"
+            })
+            .map(|market| market.symbol.clone())
+            .filter(|symbol| {
+                cx.store.orders().iter().any(|order| {
+                    order.symbol == *symbol
+                        && !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
+                }) || cx
+                    .store
+                    .positions()
+                    .iter()
+                    .any(|position| position.symbol == *symbol && position.contracts != 0.0)
+            })
             .collect();
-        for symbol in symbols {
-            self.account.position_modes.insert(symbol, hedged);
-        }
-        self.account.held_mode = Some(hedged);
-        cx.hold_setting(SettingKey::Hedged);
-        cx.hold_setting(mode_hold(venue_state::category_code(category)));
+        kept.sort();
+        kept
     }
 
     fn symbol_mode(&self, symbol: &str) -> Option<bool> {
@@ -893,7 +988,7 @@ impl BybitLinear {
         };
         let issue = if matches!(
             &then,
-            Then::Tickers(_) | Then::OptionSeed { .. } | Then::Candles(_)
+            Then::Tickers(_) | Then::TickerRefresh(_) | Then::OptionSeed { .. } | Then::Candles(_)
         ) {
             Cx::http_live_context
         } else {
@@ -986,9 +1081,9 @@ impl BybitLinear {
 
     /// Bybit's broker attribution header for unsigned reads. Hyro is not Bybit:
     /// its CORS allowlist omits `X-Referer`, so a browser refuses any Hyro
-    /// request that carries it (TEAL-22).
+    /// request that carries it (TEAL-22). The paper venue carries no broker id.
     pub(crate) fn public_headers(&self) -> &'static [(&'static str, &'static str)] {
-        if self.variant.is_hyro() {
+        if self.variant.is_hyro() || self.variant.is_paper() {
             &[]
         } else {
             &[("X-Referer", sign::BROKER_ID)]
@@ -999,7 +1094,7 @@ impl BybitLinear {
     pub(crate) fn http_signer(&self, credentials: Credentials, payload: String) -> sign::Http {
         let signer = sign::Http::new(credentials, payload, self.recv_window)
             .with_header_policy(self.signing_policy.header_policy());
-        if self.variant.is_hyro() {
+        if self.variant.is_hyro() || self.variant.is_paper() {
             signer.without_broker_referer()
         } else {
             signer
@@ -1102,6 +1197,7 @@ impl BybitLinear {
                         .outcome(safe_cex_engine::Outcome::NotSent);
                     self.leverage_response(cx, read, Err(error));
                 }
+                Then::TickerRead(read) => self.on_ticker_read(cx, read, None),
                 // A page refused before any send keeps the engine's typed error.
                 Then::History(request) => {
                     let error = error
@@ -1343,6 +1439,7 @@ impl BybitLinear {
         let connection = self.connection(channel);
         connection.socket = None;
         connection.open = false;
+        connection.heard_tickers.clear();
         if channel == Channel::Private {
             let category = self.category;
             for other in self.categories() {
@@ -1397,11 +1494,12 @@ impl BybitLinear {
     /// connection cap, symbols the account is using come first: order sizing
     /// reads their ticker.
     fn ticker_topics(&self, cx: &Cx<'_, Pending>) -> Vec<String> {
-        let markets = cx
-            .store
-            .markets()
-            .iter()
-            .filter(|m| self.owns_symbol(&m.symbol));
+        // An expired option keeps its row for the positions on it, but no stream.
+        let markets = cx.store.markets().iter().filter(|m| {
+            self.owns_symbol(&m.symbol)
+                && (m.active || !self.is_option(&m.symbol))
+                && self.ticker_streams(&m.symbol)
+        });
         if !self.variant.is_hyro() {
             return markets.map(|m| format!("tickers.{}", m.symbol)).collect();
         }
@@ -1429,7 +1527,12 @@ impl BybitLinear {
         }
         let mut topics: Vec<String> = Vec::new();
         let spot = self.variant.is_spot();
-        let listed = |symbol: &str| cx.store.market(symbol).is_some();
+        // Retained expired options resolve holdings, but cannot restore public streams.
+        let listed = |symbol: &str| {
+            cx.store
+                .market(symbol)
+                .is_some_and(|market| market.active || !self.is_option(symbol))
+        };
         for (symbol, state) in &self.books {
             if (!spot && Category::for_symbol(symbol) != self.category)
                 || matches!(state.sync, Sync::Resubscribing(_))
@@ -1451,7 +1554,11 @@ impl BybitLinear {
                 .filter(|symbol| self.owns_symbol(symbol) && listed(symbol))
                 .map(|symbol| format!("publicTrade.{symbol}")),
         );
-        let mut tickers = self.ticker_topics(cx);
+        let mut tickers = if self.category == Category::Option {
+            self.option_ticker_topics(cx)
+        } else {
+            self.ticker_topics(cx)
+        };
         topics.retain(|topic| !self.public.refused_topics.contains(topic));
         tickers.retain(|topic| !self.public.refused_topics.contains(topic));
         let room = MAX_INTERESTS.saturating_sub(topics.len());
@@ -1536,10 +1643,14 @@ impl BybitLinear {
 
     fn drop_delivered_markets(&mut self, cx: &mut Cx<'_, Pending>) {
         let now = cx.protocol_now();
+        self.expire_options(cx, now);
         let expired: HashSet<_> = self
             .derivatives
             .iter()
-            .filter(|(_, product)| product.expiry.is_some_and(|expiry| expiry <= now))
+            .filter(|(_, product)| {
+                product.kind == ProductKind::Future
+                    && product.expiry.is_some_and(|expiry| expiry <= now)
+            })
             .map(|(symbol, _)| symbol.as_str())
             .collect();
         if !cx
@@ -1577,8 +1688,50 @@ impl BybitLinear {
         publish_product_metadata(cx.store, &self.classification, &self.derivatives);
     }
 
+    /// An option past its expiry goes inactive in place and leaves the listed
+    /// catalogue, so it streams no more; positions and orders keep resolving it.
+    fn expire_options(&mut self, cx: &mut Cx<'_, Pending>, now: f64) {
+        let expired = |symbol: &str| {
+            self.derivatives.get(symbol).is_some_and(|product| {
+                product.kind != ProductKind::Future
+                    && product.expiry.is_some_and(|expiry| expiry <= now)
+            })
+        };
+        if let Some(listed) = self.catalogs.get_mut(&Category::Option) {
+            listed.retain(|market| !expired(&market.symbol));
+        }
+        if !cx
+            .store
+            .markets()
+            .iter()
+            .any(|market| market.active && expired(&market.symbol))
+        {
+            return;
+        }
+        let markets = cx
+            .store
+            .markets()
+            .iter()
+            .map(|market| Market {
+                active: market.active && !expired(&market.symbol),
+                ..market.clone()
+            })
+            .collect();
+        cx.store.set_markets(markets);
+        publish_product_metadata(cx.store, &self.classification, &self.derivatives);
+    }
+
     fn sync_public_interests(&mut self, cx: &mut Cx<'_, Pending>) {
         self.drop_delivered_markets(cx);
+        self.publish_public_interests(cx);
+    }
+
+    fn publish_public_interests(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.category == Category::Option {
+            // Every option-feed sync records its tickers, so a book or candle change
+            // cannot leave `sync_option_streams` comparing against a stale set.
+            self.option_streams = self.option_ticker_topics(cx);
+        }
         let Some(feed) = self.public.feed.filter(|_| self.public.open) else {
             return;
         };
@@ -1609,6 +1762,7 @@ impl BybitLinear {
     /// Topic changes reach the venue as one desired set; the engine encodes
     /// and paces the subscribe/unsubscribe deltas.
     fn subscribe(&mut self, cx: &mut Cx<'_, Pending>, _op: &str, _topics: &[String]) {
+        self.sync_ticker_streams(cx);
         self.sync_public_interests(cx);
     }
 
@@ -2012,6 +2166,9 @@ impl BybitLinear {
             publish_product_metadata(cx.store, &self.classification, &self.derivatives);
             self.drop_delivered_markets(cx);
             self.catalog_ready = true;
+            if self.catalogs.contains_key(&Category::Option) {
+                self.options_listed(cx);
+            }
             if cx.frame_fed() {
                 return;
             }
@@ -2072,22 +2229,21 @@ impl BybitLinear {
         self.startup.backoff.succeeded(cx, &());
         let tickers: Vec<Ticker> = rows
             .into_iter()
-            .filter_map(|mut ticker| {
-                let market = cx.store.market(&ticker.symbol)?;
-                if market.is_expiring == Some(true) {
-                    ticker.funding_rate = 0.0;
-                    ticker.funding_time = 0.0;
-                }
-                if self.variant.is_spot() {
-                    ticker.funding_rate = 0.0;
-                    ticker.funding_time = 0.0;
-                }
-                ticker.id = market.id.clone();
-                Some(ticker)
-            })
+            .filter_map(|ticker| self.listed_ticker(cx.store, ticker))
             .collect();
         self.ticker_seeds.insert(self.category, tickers);
         self.try_publish_tickers(cx);
+    }
+
+    /// A REST ticker row as its catalogue market publishes it; `None` when unlisted.
+    fn listed_ticker(&self, store: &safe_cex_engine::Store, mut ticker: Ticker) -> Option<Ticker> {
+        let market = store.market(&ticker.symbol)?;
+        if market.is_expiring == Some(true) || self.variant.is_spot() {
+            ticker.funding_rate = 0.0;
+            ticker.funding_time = 0.0;
+        }
+        ticker.id = market.id.clone();
+        Some(ticker)
     }
 
     fn try_publish_tickers(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -2133,7 +2289,7 @@ impl BybitLinear {
         }
         cx.store.set_tickers(tickers);
         self.tickers_ready = true;
-        self.reclassify_unpriced_tpsl(cx);
+        self.reclassify_unpriced_tpsl(cx, None);
         let category = self.category;
         for other in self.categories() {
             // A category without seeded data waits; a connected one is already live.
@@ -2241,6 +2397,9 @@ impl BybitLinear {
                 on_ticker(cx, &event.data, self.variant);
                 cx.store
                     .observe_ticker_fields(&event.data.symbol, inherited);
+                if event.kind.as_deref() == Some("snapshot") {
+                    self.note_ticker_heard(cx, symbol);
+                }
                 if event.data.mark_price.value.is_some() {
                     self.on_mark(cx, symbol);
                 }
@@ -2587,6 +2746,7 @@ fn on_item_public(
     category: Category,
 ) {
     {
+        let refresh = matches!(then, Then::TickerRefresh(_));
         match then {
             Then::Markets {
                 markets, rejected, ..
@@ -2596,9 +2756,7 @@ fn on_item_public(
                     safe_cex_engine::startup::skipped_row(cx);
                     return;
                 };
-                if (!variant.is_hyro()
-                    || (m.quote_coin == "USDT"
-                        && (m.contract_type.is_empty() || m.contract_type == "LinearPerpetual")))
+                if variant.keeps_linear_row(&m.quote_coin, &m.contract_type, &m.status)
                     && (category != Category::Option
                         || (m.status == "Trading" && derivative_from_wire(&m, category).is_some()))
                 {
@@ -2619,17 +2777,22 @@ fn on_item_public(
                     );
                 }
             }
-            Then::Tickers(tickers) | Then::OptionSeed { tickers, .. } => {
+            Then::Tickers(tickers)
+            | Then::TickerRefresh(tickers)
+            | Then::OptionSeed { tickers, .. } => {
                 let Ok(t) = serde_json::from_str::<TickerRow>(item) else {
-                    safe_cex_engine::startup::skipped_row(cx);
+                    // A malformed row keeps its last price until the next refresh.
+                    if !refresh {
+                        safe_cex_engine::startup::skipped_row(cx);
+                    }
                     return;
                 };
-                {
-                    tickers.push(ticker_from_rest(
-                        &t,
-                        variant == Variant::Linear && category == Category::Inverse,
-                    ));
-                }
+                let inverse = variant == Variant::Linear && category == Category::Inverse;
+                tickers.push(if refresh {
+                    ticker_as_streamed(&t, inverse)
+                } else {
+                    ticker_from_rest(&t, inverse)
+                });
             }
             _ => {}
         }
@@ -2654,10 +2817,7 @@ impl BybitLinear {
             Err(error) => Some((*error).to_owned()),
         };
         if let Ok(response) = &response
-            && matches!(
-                then,
-                Then::Markets { .. } | Then::Tickers(_) | Then::OptionSeed { .. }
-            )
+            && then.is_discovery()
         {
             let pause = venue_rate_limit_pause_ms(response, cx.protocol_now());
             // One window per streak: a repeat refusal while it runs does not extend it.
@@ -2732,6 +2892,8 @@ impl BybitLinear {
                     }
                 }
             }
+            Then::TickerRefresh(tickers) => self.on_ticker_refresh(cx, tickers, failure),
+            Then::TickerRead(read) => self.on_ticker_read(cx, read, response.as_ref().ok()),
             Then::OptionSeed { base_coin, tickers } => {
                 self.startup.option_tickers_pending.remove(&base_coin);
                 if let Some(error) = failure {
@@ -2863,6 +3025,15 @@ fn ticker_from_rest(t: &TickerRow<'_>, inverse: bool) -> Ticker {
     }
 }
 
+/// A row read after startup, with the quote volume the stream reports.
+fn ticker_as_streamed(t: &TickerRow<'_>, inverse: bool) -> Ticker {
+    let mut ticker = ticker_from_rest(t, inverse);
+    if !inverse {
+        ticker.quote_volume = float_of(&t.turnover24h);
+    }
+    ticker
+}
+
 // Startup and explicit refresh use one decoder without sharing their admission policy.
 #[inline(never)]
 fn decode_instrument(item: &str) -> serde_json::Result<Instrument<'_>> {
@@ -2870,6 +3041,13 @@ fn decode_instrument(item: &str) -> serde_json::Result<Instrument<'_>> {
 }
 
 #[inline(never)]
+fn min_order_value(row: &Instrument<'_>) -> f64 {
+    row.lot_size_filter
+        .as_ref()
+        .and_then(|lot| present(&lot.min_notional_value))
+        .map_or(0.0, float)
+}
+
 fn classification_from_wire(row: &Instrument<'_>) -> InstrumentClassification {
     InstrumentClassification {
         market: 0,
@@ -2993,6 +3171,8 @@ fn market_from_wire(m: &Instrument<'_>, variant: Variant, category: Category) ->
         is_spot: variant.is_spot().then_some(true),
         is_perpetual: Some(!variant.is_spot() && category != Category::Option && !expiring),
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: !variant.is_spot() && !variant.is_hyro(),
         taker_fee: None,
         maker_fee: None,
     }
@@ -3083,15 +3263,129 @@ impl BybitLinear {
         }
         self.on_account_timer(cx, timer);
     }
+
+    fn respond(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, response: Response<'_>) {
+        // Every answer, the auth clock read's included, calibrates here.
+        let answered = Self::observe_answer_time(cx, response.body);
+        if let Then::AuthClock = pending.then {
+            return self.settle_auth_clock(cx, answered);
+        }
+        if matches!(&pending.then, Then::RefreshMarkets(_)) {
+            self.select_category(pending.category);
+            let Then::RefreshMarkets(page) = pending.then else {
+                unreachable!()
+            };
+            self.refresh_response(cx, page, response);
+            return;
+        }
+        if matches!(&pending.then, Then::EnvironmentProbe) {
+            // Only the live probe's own delivery may attribute the key; any
+            // other answer leaves it unconfirmed, never hanging startup.
+            if self
+                .environment_probe
+                .as_ref()
+                .is_none_or(|probe| cx.validate_http_context(&probe.context).is_err())
+            {
+                self.finish_environment_probe(cx, false);
+                return;
+            }
+            let confirmed = (200..300).contains(&response.status)
+                && serde_json::from_str::<EnvironmentProbeStatus>(response.body)
+                    .is_ok_and(|status| status.ret_code == 0);
+            self.finish_environment_probe(cx, confirmed);
+            return;
+        }
+        self.select_category(pending.category);
+        // Ordinary writes resend only on a classified grant, never on text.
+        if let Then::Ordinary(request) = pending.then {
+            self.on_ordinary_response(cx, request, response);
+            return;
+        }
+        if let Then::Candles(read) = pending.then {
+            self.candles_response(cx, read, &response);
+            return;
+        }
+        if let Then::Options(request) = pending.then {
+            self.on_options_response(cx, request, Ok(response));
+            return;
+        }
+        if matches!(pending.then, Then::History(_) | Then::Closed(_)) {
+            // A page answers on its own leg; the owner validates that delivery.
+            let Some(read) = pending.read.clone() else {
+                return;
+            };
+            let mut pending = Some(pending);
+            // A native re-read continues on this leg's retry attempt.
+            if self.reread(cx, &mut pending, &response) {
+                return;
+            }
+            match pending.map(|pending| pending.then) {
+                Some(Then::History(request)) => {
+                    self.on_history_response(cx, request, &read, response);
+                }
+                Some(Then::Closed(request)) => {
+                    self.on_closed_response(cx, *request, &read, response);
+                }
+                _ => {}
+            }
+            // The page is handled; its leg retires so a long walk never fills capacity.
+            let _ = cx.finish_http_context(&read);
+            return;
+        }
+        if let Some(read) = pending.read.clone() {
+            // Only a live Background read may publish; the engine never
+            // delivers an answer for a retired attempt. A discovery read still
+            // fails through, so its in-flight flag clears and it is retried.
+            if cx.validate_http_context(&read).is_err() {
+                if pending.then.is_discovery() {
+                    self.on_public_response(cx, pending.then, Err("discovery read retired"));
+                }
+                return;
+            }
+            let mut pending = Some(pending);
+            if self.reread(cx, &mut pending, &response) {
+                return;
+            }
+            let Some(pending) = pending else {
+                return;
+            };
+            self.on_public_response(cx, pending.then, Ok(response));
+            let _ = cx.finish_http_context(&read);
+            return;
+        }
+        self.on_public_response(cx, pending.then, Ok(response));
+    }
 }
 
 impl Venue for BybitLinear {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some(if self.variant.is_hyro() {
             "HyroTrader"
+        } else if self.variant.is_paper() {
+            "Tealstreet Demo"
         } else {
             "Bybit"
         })
+    }
+    /// Market limits as they are, plus the published minimum order value.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum {
+            value: self
+                .min_order_value
+                .get(&market.symbol)
+                .copied()
+                .unwrap_or(0.0),
+            ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        }
     }
     /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
     fn answers_cancel_with_symbols(&self) -> bool {
@@ -3194,6 +3488,7 @@ impl Venue for BybitLinear {
             Then::Candles(read) => Self::candles_failed(cx, read, error),
             Then::Identity(context) => self.identity_response(cx, context, Err(error)),
             Then::Leverage(read) => self.leverage_response(cx, read, Err(error)),
+            Then::TickerRead(read) => self.on_ticker_read(cx, read, None),
             Then::Options(request) => self.on_options_response(cx, request, Err(error)),
             Then::History(request) => self.on_history_failed(cx, request, error),
             Then::Closed(request) => self.on_closed_failed(cx, *request, error),
@@ -3224,14 +3519,25 @@ impl Venue for BybitLinear {
         !self.variant.is_hyro()
     }
 
+    fn refresh_uncovered_orders(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.variant.is_hyro() {
+            self.refresh_hyro_snapshot(cx);
+        }
+    }
+
+    fn refreshes_orders_symbol(&self, symbol: &str) -> bool {
+        if self.variant.is_spot() {
+            self.spot_orders_symbol(symbol)
+        } else {
+            self.category_enabled(Category::for_symbol(symbol))
+        }
+    }
+
     // reconcile_uncertain reads every product's orders at once; the engine
     // re-asks until a clean fresh read clears the fence. HyroTrader keeps its
     // own same-intent retry, which recovers identity through link reads.
     fn fence_uncertain_placements(&self) -> bool {
         !self.variant.is_hyro()
-    }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
-        !self.variant.is_spot()
     }
 
     fn judges_protective_amend(
@@ -3277,7 +3583,11 @@ impl Venue for BybitLinear {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
-            position_history: if self.variant.is_spot() || self.variant == Variant::Inverse {
+            // The paper service keeps no closed-PnL ledger.
+            position_history: if self.variant.is_spot()
+                || self.variant == Variant::Inverse
+                || self.variant.is_paper()
+            {
                 safe_cex_engine::PositionHistory::Unsupported
             } else {
                 safe_cex_engine::PositionHistory::Bybit
@@ -3293,14 +3603,16 @@ impl Venue for BybitLinear {
             options: self
                 .category_enabled(Category::Option)
                 .then_some(options::OPTION_CAPABILITIES),
-            // HyroTrader exposes no identity endpoint; `fetch_identity` refuses it.
-            account: if self.variant.is_hyro() {
+            // HyroTrader and the paper venue expose no identity endpoint; `fetch_identity` refuses them.
+            account: if self.variant.is_hyro() || self.variant.is_paper() {
                 safe_cex_engine::AccountLookup::Unsupported
             } else {
                 safe_cex_engine::AccountLookup::Query
             },
-            income_history: !self.variant.is_spot() && !self.variant.is_hyro(),
-            closed_positions: !self.variant.is_spot(),
+            income_history: !self.variant.is_spot()
+                && !self.variant.is_hyro()
+                && !self.variant.is_paper(),
+            closed_positions: !self.variant.is_spot() && !self.variant.is_paper(),
             balance_info: true,
             market_refresh: true,
             fresh_positions: !self.variant.is_spot(),
@@ -3309,6 +3621,11 @@ impl Venue for BybitLinear {
             // Every orders read commits its covers and answers a refresh ask;
             // HyroTrader's own snapshot path does neither yet.
             order_read_covers: !self.variant.is_hyro(),
+            // `format_lots` sends reduceOnly on every derivative order, and position TP/SL are
+            // cancelled with the position (help-center Reduce-Only-Order; docs/v5/position/trading-stop).
+            // Spot has no positions; HyroTrader's own simulator documents nothing (TEAL-486).
+            enforces_reduce_only: !self.variant.is_spot() && !self.variant.is_hyro(),
+            reduce_only_market: !self.variant.is_spot() && !self.variant.is_hyro(),
             // Hyro's snapshot replaces every setting, so a flat read would not last.
             leverage_query: if self.variant.is_spot() || self.variant.is_hyro() {
                 safe_cex_engine::LeverageQuery::Settings
@@ -3382,21 +3699,19 @@ impl Venue for BybitLinear {
         for (category, account) in accounts {
             let category = venue_state::category_code(category);
             let key = mode_hold(category);
-            let held = account.held_mode.filter(|_| cx.setting_held(&key));
-            account.held_mode = held;
+            let held = account.held_mode.take().filter(|_| cx.setting_held(&key));
             let (mut seen, mut agrees) = (false, true);
-            // The source's modes win, except over a switch this engine holds;
-            // a mode only this engine knows stays.
+            // The source's modes win, except over a symbol this engine's switch
+            // holds; a mode only this engine knows stays.
             for ((code, symbol), hedged) in &state.modes {
                 if *code != category {
                     continue;
                 }
-                let quote = cx.store.market(symbol).map(|market| market.quote.as_str());
-                if let Some(mine) = held
-                    && quote.is_some_and(|quote| switched_with_mode(category, quote))
+                if let Some(mine) = &held
+                    && mine.symbols.contains(symbol)
                 {
                     seen = true;
-                    if *hedged != mine {
+                    if *hedged != mine.hedged {
                         agrees = false;
                         continue;
                     }
@@ -3404,8 +3719,9 @@ impl Venue for BybitLinear {
                 account.position_modes.insert(symbol.clone(), *hedged);
             }
             if held.is_some() && seen && agrees {
-                account.held_mode = None;
                 released.push(key);
+            } else {
+                account.held_mode = held;
             }
             account.position_bound = state.bound.iter().cloned().collect();
             account.trailing_profit = state.trailing_profit.iter().cloned().collect();
@@ -3453,6 +3769,8 @@ impl Venue for BybitLinear {
                         self.on_private_frame(cx, text);
                     }
                 }
+                self.sync_option_streams(cx);
+                self.sync_ticker_streams(cx);
             }
         }
     }
@@ -3490,6 +3808,7 @@ impl Venue for BybitLinear {
             }
             LifecycleEvent::Ready { .. } if channel == Channel::Public => {
                 self.public.ticker_references.clear();
+                self.public.heard_tickers.clear();
                 let category = self.category;
                 let spot = self.variant.is_spot();
                 for (symbol, state) in &mut self.books {
@@ -3568,98 +3887,10 @@ impl Venue for BybitLinear {
     }
 
     fn on_response(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, response: Response<'_>) {
-        // Every answer, the auth clock read's included, calibrates here.
-        let answered = Self::observe_answer_time(cx, response.body);
-        if let Then::AuthClock = pending.then {
-            return self.settle_auth_clock(cx, answered);
-        }
-        if matches!(&pending.then, Then::RefreshMarkets(_)) {
-            self.select_category(pending.category);
-            let Then::RefreshMarkets(page) = pending.then else {
-                unreachable!()
-            };
-            self.refresh_response(cx, page, response);
-            return;
-        }
-        if matches!(&pending.then, Then::EnvironmentProbe) {
-            // Only the live probe's own delivery may attribute the key; any
-            // other answer leaves it unconfirmed, never hanging startup.
-            if self
-                .environment_probe
-                .as_ref()
-                .is_none_or(|probe| cx.validate_http_context(&probe.context).is_err())
-            {
-                self.finish_environment_probe(cx, false);
-                return;
-            }
-            let confirmed = (200..300).contains(&response.status)
-                && serde_json::from_str::<EnvironmentProbeStatus>(response.body)
-                    .is_ok_and(|status| status.ret_code == 0);
-            self.finish_environment_probe(cx, confirmed);
-            return;
-        }
-        self.select_category(pending.category);
-        // Ordinary writes resend only on a classified grant, never on text.
-        if let Then::Ordinary(request) = pending.then {
-            self.on_ordinary_response(cx, request, response);
-            return;
-        }
-        if let Then::Candles(read) = pending.then {
-            self.candles_response(cx, read, &response);
-            return;
-        }
-        if let Then::Options(request) = pending.then {
-            self.on_options_response(cx, request, Ok(response));
-            return;
-        }
-        if matches!(pending.then, Then::History(_) | Then::Closed(_)) {
-            // A page answers on its own leg; the owner validates that delivery.
-            let Some(read) = pending.read.clone() else {
-                return;
-            };
-            let mut pending = Some(pending);
-            // A native re-read continues on this leg's retry attempt.
-            if self.reread(cx, &mut pending, &response) {
-                return;
-            }
-            match pending.map(|pending| pending.then) {
-                Some(Then::History(request)) => {
-                    self.on_history_response(cx, request, &read, response);
-                }
-                Some(Then::Closed(request)) => {
-                    self.on_closed_response(cx, *request, &read, response);
-                }
-                _ => {}
-            }
-            // The page is handled; its leg retires so a long walk never fills capacity.
-            let _ = cx.finish_http_context(&read);
-            return;
-        }
-        if let Some(read) = pending.read.clone() {
-            // Only a live Background read may publish; the engine never
-            // delivers an answer for a retired attempt. A discovery read still
-            // fails through, so its in-flight flag clears and it is retried.
-            if cx.validate_http_context(&read).is_err() {
-                if matches!(
-                    pending.then,
-                    Then::Markets { .. } | Then::Tickers(_) | Then::OptionSeed { .. }
-                ) {
-                    self.on_public_response(cx, pending.then, Err("discovery read retired"));
-                }
-                return;
-            }
-            let mut pending = Some(pending);
-            if self.reread(cx, &mut pending, &response) {
-                return;
-            }
-            let Some(pending) = pending else {
-                return;
-            };
-            self.on_public_response(cx, pending.then, Ok(response));
-            let _ = cx.finish_http_context(&read);
-            return;
-        }
-        self.on_public_response(cx, pending.then, Ok(response));
+        self.respond(cx, pending, response);
+        // A read or write answer can open or close a position or order.
+        self.sync_option_streams(cx);
+        self.sync_ticker_streams(cx);
     }
 
     fn on_stream_error(
@@ -3723,10 +3954,7 @@ impl Venue for BybitLinear {
         // Preserve typed limit evidence and headers; successful discovery still
         // requires its streamed list.
         if matches!(pending.then, Then::Fees(_) | Then::RefreshMarkets(_))
-            || (matches!(
-                pending.then,
-                Then::Markets { .. } | Then::Tickers(_) | Then::OptionSeed { .. }
-            ) && matches!(venue_error(&response), Some((10006, _))))
+            || (pending.then.is_discovery() && matches!(venue_error(&response), Some((10006, _))))
         {
             return self.on_response(cx, pending, response);
         }
@@ -3752,7 +3980,7 @@ impl Venue for BybitLinear {
         }
         match &mut pending.then {
             Then::Candles(read) => Self::candles_item(cx, read, item),
-            Then::RefreshMarkets(page) => self.refresh_item(page, item),
+            Then::RefreshMarkets(page) => self.refresh_item(cx.store, page, item),
             Then::Account(request) => self.on_account_item(cx, request, item),
             Then::Options(request) => {
                 let context = request.context().clone();
@@ -3766,6 +3994,8 @@ impl Venue for BybitLinear {
                 {
                     self.classification
                         .insert(row.symbol.to_string(), classification_from_wire(&row));
+                    self.min_order_value
+                        .insert(row.symbol.to_string(), min_order_value(&row));
                     if !self.variant.is_spot()
                         && let Some(caps) = OrderCaps::from_wire(&row)
                     {
@@ -3802,6 +4032,10 @@ impl Venue for BybitLinear {
             }
             if let Then::Leverage(read) = pending.then {
                 self.leverage_response(cx, read, Err(error));
+                return;
+            }
+            if let Then::TickerRead(read) = pending.then {
+                self.on_ticker_read(cx, read, None);
                 return;
             }
             // A page or its re-read keeps the signer's typed error.
@@ -3871,7 +4105,10 @@ impl Venue for BybitLinear {
     }
 
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
-        if self.on_unlisted_timer(cx, timer) {
+        if self.on_unlisted_timer(cx, timer)
+            || self.on_option_timer(cx, timer)
+            || self.on_ticker_interest_timer(cx, timer)
+        {
             return;
         }
         if self.fresh_positions_timer == Some(timer) {
@@ -3906,6 +4143,7 @@ impl Venue for BybitLinear {
                 to_ms,
             } => self.start_closed_positions(cx, command, symbol, from_ms, to_ms),
             safe_cex_engine::VenueAction::ReadPositions => self.read_positions(cx),
+            safe_cex_engine::VenueAction::ReadTicker { symbol } => self.read_ticker(cx, symbol),
             safe_cex_engine::VenueAction::FetchBalanceInfo => {
                 // A cached answer still needs this command's own authority.
                 let Ok(context) = cx.admit_http_command(policy::read_policy()) else {
@@ -3918,10 +4156,26 @@ impl Venue for BybitLinear {
         }
     }
 
+    fn stale_tickers(&self, store: &safe_cex_engine::Store, now: f64) -> Vec<String> {
+        self.stale_tickers(store, now)
+    }
+
+    fn on_ticker_interest(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        interest: safe_cex_engine::ticker_interest::TickerInterest,
+    ) {
+        self.set_ticker_interest(cx, interest);
+    }
+
     fn on_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
         // The engine binds the command when the read is admitted.
         if let Command::FetchAccount { command: _ } = command {
             self.fetch_identity(cx);
+            return;
+        }
+        if let Command::SetTickerSymbols { symbols } = command {
+            self.set_option_requests(cx, symbols);
             return;
         }
         let symbol = match &command {

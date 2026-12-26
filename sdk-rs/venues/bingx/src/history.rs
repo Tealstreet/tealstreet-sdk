@@ -626,8 +626,8 @@ impl History {
                 read.from = read.to.map(|to| to - WEEK);
             }
         }
-        // Store the same floored bounds `Params::time` encodes, so paging and the
-        // returned-window check judge the window BingX actually served.
+        // Store the same floored bounds `Params::time` encodes, so paging walks
+        // the window BingX actually served.
         read.from = read.from.map(safe_cex_engine::time::wire_stamp_ms);
         read.to = read.to.map(safe_cex_engine::time::wire_stamp_ms);
         if let (Some(from), Some(to)) = (read.from, read.to) {
@@ -990,6 +990,16 @@ impl History {
             let _ = cx.finish_http_context(request.leg.context());
             return;
         }
+        // The list splitter finds no array in `"data": null`, BingX's empty income window.
+        if self
+            .reads
+            .get(&request.page.command)
+            .is_some_and(|read| matches!(read.native.kind, Kind::Income))
+            && crate::success(response).is_ok()
+            && null_data(response.body)
+        {
+            return self.on_response(cx, request, response);
+        }
         if let Ok(request) = self.resign(cx, request, response) {
             let error = response_failure(
                 &response,
@@ -1117,15 +1127,19 @@ impl History {
                 request.error = Some(error);
             }
         } else {
+            let income = matches!(read.native.kind, Kind::Income);
             let result = serde_json::from_str::<Envelope<de::IgnoredAny>>(response.body)
                 .map_err(|e| e.to_string())
-                .and_then(|response| {
-                    if response.code != 0 {
-                        return Err(format!("{}: {}", response.code, response.msg));
+                .and_then(|envelope| {
+                    if envelope.code != 0 {
+                        return Err(format!("{}: {}", envelope.code, envelope.msg));
                     }
-                    response
-                        .data
-                        .ok_or_else(|| "missing history data".to_owned())
+                    match envelope.data {
+                        Some(_) => Ok(()),
+                        // An income window with no rows reads `"data": null` (TEALSTREET-NEXT-F5N).
+                        None if income && null_data(response.body) => Ok(()),
+                        None => Err("missing history data".to_owned()),
+                    }
                 });
             if let Err(error) = result {
                 request.error = Some(error);
@@ -1159,17 +1173,8 @@ impl History {
             .map_err(Error::read_venue_error)?;
         let result = if let Some(fills) = &mut read.native.fills {
             let full = request.rows.len() >= read.native.limit as usize;
-            if request
-                .rows
-                .iter()
-                .any(|row| row.timestamp() < fills.from || row.timestamp() > fills.to)
-            {
-                return Err(VenueError::new(
-                    "fill history returned executions outside its requested window",
-                )
-                .kind(ErrorKind::Internal)
-                .cause_code(ErrorCause::HistoryWindowMismatch));
-            }
+            // A fill reported outside the window is still this account's: BingX picked
+            // it by its own execution time, and no other window returns it (F71).
             let before = fills.seen.len();
             for row in request.rows.drain(..) {
                 if fills.seen.insert(row.identity()) {
@@ -1349,6 +1354,19 @@ impl History {
             self.reject(cx, request.page.command, error);
         }
     }
+}
+
+/// Whether the envelope carries `data` explicitly as `null`, not omitted.
+fn null_data(body: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Null {
+        #[serde(default, deserialize_with = "null")]
+        data: bool,
+    }
+    fn null<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+        Option::<de::IgnoredAny>::deserialize(d).map(|value| value.is_none())
+    }
+    serde_json::from_str::<Null>(body).is_ok_and(|envelope| envelope.data)
 }
 
 fn encode_rows(rows: &[Row]) -> Result<String, VenueError> {

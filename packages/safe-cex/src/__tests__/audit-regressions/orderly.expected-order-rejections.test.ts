@@ -8,6 +8,7 @@ import { nativeFixture } from '../cutover/nativeFixture';
 import { OrderlyExchange } from '../reference/orderly/orderly.exchange';
 
 const MARKET: Market = {
+  reduceOnlyMarket: true,
   id: 'BTC/USDC:USDC',
   symbol: 'BTCUSDC',
   base: 'BTC',
