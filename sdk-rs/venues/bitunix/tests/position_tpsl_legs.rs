@@ -700,27 +700,74 @@ fn of_two_unproven_tpsls_at_one_size_the_older_is_listed_whole() {
     }
 }
 
-/// A whole placement or a put-back would copy or resize a leg of an order that may not be the
-/// position's own, so neither is sent while two could be.
+/// Cancelling one leg names its order too, so the other order keeps both its legs.
 #[test]
-fn two_unproven_tpsls_take_no_whole_placement_or_put_back() {
-    let sent = |command: Command| {
+fn one_leg_of_two_unproven_tpsls_is_removed_by_its_orders_id() {
+    for (id, size, stop) in [("edited", "0.4", "0.5733"), ("whole", "0.5", "0.6264")] {
         let ((mut e, _), _) = reloaded_with(&two_unproven(), LIVE_POSITION, XRP_PAIRS, LIVE_FILLS);
         prepared_now(&mut e);
-        e.handle(200.0, Event::Command(command));
-        let actions = prepared_now(&mut e);
-        drive(&mut e, actions, &two_unproven())
+        e.handle(
+            200.0,
+            Event::Command(Command::CancelOrders {
+                command: 9,
+                ids: vec![format!("{id}__position-1__tp")],
+            }),
+        );
+        let write = requests(&mut e)
             .into_iter()
-            .map(|r| r.url)
-            .collect::<Vec<_>>()
-    };
-    for id in ["edited", "whole"] {
-        let urls = sent(Command::CancelOrders {
-            command: 9,
-            ids: vec![format!("{id}__position-1__tp")],
-        });
-        assert!(urls.is_empty(), "{urls:?}");
+            .find(|r| r.method == Method::Post)
+            .unwrap();
+        assert!(write.url.ends_with("/futures/tpsl/modify_order"));
+        let p: serde_json::Value = serde_json::from_str(write.body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            (&p["orderId"], &p["slPrice"], &p["slQty"]),
+            (&id.into(), &stop.into(), &size.into())
+        );
+        assert!(p.get("tpPrice").is_none() && p.get("positionId").is_none());
     }
+}
+
+/// A new whole stop would copy the take profit of an order that may not be the position's own.
+#[test]
+fn a_whole_stop_is_refused_while_two_tpsls_could_be_the_positions() {
+    let two = two_unproven();
+    let ((mut e, _), _) = reloaded_with(&two, LIVE_POSITION, XRP_PAIRS, LIVE_FILLS);
+    prepared_now(&mut e);
+    let mut stop = protection(OrderType::StopLoss, 0.6);
+    (stop.symbol, stop.side) = ("XRPUSDT".into(), OrderSide::Sell);
+    e.handle(
+        200.0,
+        Event::Command(Command::PlaceOrders {
+            command: 9,
+            orders: vec![stop],
+        }),
+    );
+    for _ in 0..10 {
+        for action in prepared_now(&mut e) {
+            match action {
+                Action::Http(r) => {
+                    assert_eq!(r.method, Method::Get, "{}", r.url);
+                    let body = if r.url.contains("get_pending_positions") {
+                        LIVE_POSITION
+                    } else if r.url.contains("/tpsl/") {
+                        &two
+                    } else if r.url.contains("get_pending_orders") {
+                        r#"{"code":0,"data":{"orderList":[]}}"#
+                    } else {
+                        ACCOUNT
+                    };
+                    reply(&mut e, r.id, body);
+                }
+                Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 9, error }) => {
+                    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+                    assert!(error.message.contains("covers the whole position"));
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+    panic!("no answer");
 }
 
 /// Once one of them is proven, the other is the only one that can be whole.
@@ -1100,7 +1147,7 @@ fn pending_sibling_cancel_blocks_other_full_position_attribution() {
             assert!(
                 cancels
                     .iter()
-                    .any(|request| request.url.contains("/tpsl/cancel_order")),
+                    .any(|request| request.url.contains("/tpsl/position/modify_order")),
                 "{:?}",
                 cancels
                     .iter()
@@ -1648,7 +1695,7 @@ fn retired_private_socket_cannot_prove_typeless_readback() {
 }
 
 #[test]
-fn unconfirmed_cancel_does_not_replace_the_kept_sibling() {
+fn an_unconfirmed_two_leg_cancel_leaves_both_legs_listed() {
     // A matching receipt reads TP/SL history first (protection_cancel_confirmation.rs).
     for (status, body) in [
         (
@@ -1693,7 +1740,6 @@ fn unconfirmed_cancel_does_not_replace_the_kept_sibling() {
             r#"{"code":0,"data":{"failureList":[{"orderId":"pos-tpsl","errorCode":20003}]}}"#,
         ),
         (200, r#"{"code":20003,"msg":"business refusal"}"#),
-        (200, r#"{"code":20007,"msg":"Order not found"}"#),
         (503, r#"{"code":20007,"msg":"Order not found"}"#),
     ] {
         let (mut e, socket) = startup();
@@ -1704,7 +1750,10 @@ fn unconfirmed_cancel_does_not_replace_the_kept_sibling() {
             101.0,
             Event::Command(Command::CancelOrders {
                 command: 120,
-                ids: vec!["pos-tpsl__position-1__tp".into()],
+                ids: vec![
+                    "pos-tpsl__position-1__tp".into(),
+                    "pos-tpsl__position-1__sl".into(),
+                ],
             }),
         );
         let actions = prepared_now(&mut e);
@@ -1747,7 +1796,6 @@ fn unconfirmed_cancel_does_not_replace_the_kept_sibling() {
             })
             .unwrap();
         let rejected = body.contains(r#""code":20003"#)
-            || (status == 200 && body.contains(r#""code":20007"#))
             || body
                 == r#"{"code":0,"data":{"failureList":[{"orderId":"pos-tpsl","errorCode":20003}]}}"#;
         assert_eq!(
@@ -1953,73 +2001,5 @@ fn null_id_readback_is_one_bounded_read_and_its_failure_stays_unknown() {
                 if r.method == Method::Post || r.url.contains("/tpsl/get_pending_orders?"))),
             "{failure}: {actions:?}"
         );
-    }
-}
-
-#[test]
-fn kept_sibling_is_replaced_only_after_history_proves_the_cancel() {
-    for (history_status, proven) in [("CANCELED", true), ("NEW", false)] {
-        let (mut e, socket) = startup();
-        event(&mut e, socket, &WS_BOTH.replace("UPDATE", "CREATE"));
-        let actions = prepared_now(&mut e);
-        drive(&mut e, actions, BOTH);
-        e.handle(
-            101.0,
-            Event::Command(Command::CancelOrders {
-                command: 121,
-                ids: vec!["pos-tpsl__position-1__tp".into()],
-            }),
-        );
-        let actions = prepared_now(&mut e);
-        let cancel = drive(&mut e, actions, BOTH)
-            .into_iter()
-            .find(|r| r.url.ends_with("/tpsl/cancel_order"))
-            .unwrap();
-        reply(
-            &mut e,
-            cancel.id,
-            r#"{"code":0,"data":{"orderId":"pos-tpsl","clientId":null},"msg":"Success"}"#,
-        );
-        let read = requests(&mut e)
-            .into_iter()
-            .find(|r| r.url.contains("/tpsl/get_history_orders?"))
-            .expect("TP/SL history read");
-        reply(
-            &mut e,
-            read.id,
-            &format!(
-                r#"{{"code":0,"data":{{"total":"1","orderList":[{{"id":"pos-tpsl","positionId":"position-1","symbol":"BTCUSDT","status":"{history_status}"}}]}},"msg":"Success"}}"#
-            ),
-        );
-        let actions = prepared_now(&mut e);
-        let replaced = actions.iter().any(|a| {
-            matches!(a, Action::Http(r) if r.method == Method::Post && r.url.ends_with("place_order"))
-        });
-        assert_eq!(replaced, proven, "{history_status}: {actions:?}");
-        if proven {
-            let kept = actions
-                .iter()
-                .find_map(|a| match a {
-                    Action::Http(r) if r.method == Method::Post => Some(r),
-                    _ => None,
-                })
-                .unwrap();
-            // Back for the whole position, not at the size REST listed.
-            assert!(kept.url.ends_with("/tpsl/position/place_order"), "{kept:?}");
-            let body: serde_json::Value =
-                serde_json::from_str(kept.body.as_deref().unwrap()).unwrap();
-            assert_eq!(body["slPrice"], "100000", "{body}");
-            assert!(body.get("slQty").is_none(), "{body}");
-        } else {
-            assert!(actions.iter().any(|a| matches!(
-                a,
-                Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 121, error })
-                    if error.outcome == Some(safe_cex_engine::Outcome::Unknown)
-            )));
-            assert_eq!(
-                e.store().order("pos-tpsl__position-1__sl").unwrap().status,
-                OrderStatus::Open
-            );
-        }
     }
 }

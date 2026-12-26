@@ -158,6 +158,7 @@ pub struct Store {
     #[cfg(feature = "metadata-freshness")]
     metadata: Option<Box<crate::metadata::State>>,
     hedged: bool,
+    unified_account: bool,
     loaded: Loaded,
     latency: Option<f64>,
     changes: Changes,
@@ -869,6 +870,16 @@ impl Store {
 
     pub fn order(&self, id: &str) -> Option<&Order> {
         self.orders.iter().find(|order| order.id == id)
+    }
+
+    /// The one open row carrying this client ID. A venue need not keep client IDs
+    /// unique, so two rows sharing it name neither.
+    pub fn order_by_client_id(&self, client_id: &str) -> Option<&Order> {
+        let mut rows = self
+            .orders
+            .iter()
+            .filter(|order| order.client_order_id.as_deref() == Some(client_id));
+        rows.next().filter(|_| rows.next().is_none())
     }
 
     /// Last open row: the latest 64 confirmed losses or pending reset candidates for at
@@ -1903,6 +1914,15 @@ impl Store {
             self.hedged = hedged;
             self.changes.status = true;
         }
+    }
+
+    /// The venue knows this is a unified account (Bitget UTA); false while unknown.
+    pub fn unified_account(&self) -> bool {
+        self.unified_account
+    }
+
+    pub fn set_unified_account(&mut self, unified: bool) {
+        self.unified_account = unified;
     }
 
     /// Change market rows in place (indexes and symbols must not change).
