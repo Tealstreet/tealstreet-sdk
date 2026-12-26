@@ -60,7 +60,9 @@ beside the 2 s account poll. Where the header is readable and shows 100 or fewer
 apart until it refills. Do not read the account after each leg: two reads a leg is what spent the
 budget (341 legs: 313 creates and 388 reads, then a 429 at 76 s). It is read after the last leg.
 A leg due during a 429 pause waits for it. No leg starts that could not be answered 5 s before the
-caller's deadline; the command then ends with every leg's own result, the rest never sent.
+caller's deadline, counting any wait for its turn; the command then ends with every leg's own result,
+the rest never sent. One order split into many lots is paced the same way but keeps the flat 120 s wait,
+so about 536 lots fit; past that it ends "Placed N of M orders" (TEAL-1227).
 The TS reference paces the same way (`LadderPace`).
 
 A 429 on a leg stays Unknown and is never resent, but it is an answer: its symbol is read back when

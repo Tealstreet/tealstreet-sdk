@@ -30,6 +30,10 @@ struct Run {
 /// Phemex, `latency` ms away, counting every contract request in its minute. `spent` were
 /// already used in the first one; `headers` is whether the host can read what is left.
 fn run(legs: usize, latency: f64, spent: usize, headers: bool) -> Run {
+    run_orders(ladder(legs), latency, spent, headers)
+}
+
+fn run_orders(orders: Vec<PlaceOrderOpts>, latency: f64, spent: usize, headers: bool) -> Run {
     let mut e = rejection_engine(vec![]);
     e.spaced = Some(Default::default());
     let mut out = Run::default();
@@ -40,10 +44,7 @@ fn run(legs: usize, latency: f64, spent: usize, headers: bool) -> Run {
     let mut actions = at(
         &mut e,
         now,
-        Event::Command(Command::PlaceOrders {
-            command: 9,
-            orders: ladder(legs),
-        }),
+        Event::Command(Command::PlaceOrders { command: 9, orders }),
     );
     loop {
         for action in &actions {
@@ -182,6 +183,81 @@ fn a_ladder_too_slow_for_its_deadline_reports_every_leg_before_it() {
     assert_eq!(error.outcome, None, "some legs are live: {error:?}");
     let words = format!("Placed {placed} of 341 orders. {unsent} weren’t sent");
     assert!(error.message.starts_with(&words), "{}", error.message);
+}
+
+#[test]
+fn a_leg_whose_turn_is_past_the_deadline_is_not_sent() {
+    let mut e = rejection_engine(vec![]);
+    let mut a = at(
+        &mut e,
+        1000.,
+        Event::Command(Command::PlaceOrders {
+            command: 9,
+            orders: ladder(8),
+        }),
+    );
+    // Five legs take until 91 s; the last start that still fits the 121 s deadline is 96 s.
+    for (leg, now) in [19_000., 37_000., 55_000., 73_000., 91_000.]
+        .into_iter()
+        .enumerate()
+    {
+        let request = writes(&a).remove(0);
+        let body = ack(&request, &format!("id-{leg}")).to_string();
+        a = reply(&mut e, now, &request, 200, &body);
+    }
+    let request = writes(&a).remove(0);
+    let body = ack(&request, "id-5").to_string();
+    // Phemex has 50 requests left, so the next leg's turn is 3 s on, at 97 s.
+    let a = at(
+        &mut e,
+        94_000.,
+        Event::HttpResponse {
+            request: request.id,
+            response: Response {
+                status: 200,
+                headers: "x-ratelimit-remaining-contract: 50\r\n",
+                body: &body,
+            },
+        },
+    );
+    assert!(writes(&a).is_empty(), "sent past its deadline");
+    let error = failure(&a);
+    assert_eq!(tally(error), (6, 0, 2));
+    assert_eq!(error.outcome, None);
+    let words = "Placed 6 of 8 orders. 2 weren’t sent because time ran out.";
+    assert_eq!(error.message, words);
+}
+
+/// One order Phemex takes only in `lots` parts.
+fn split(lots: usize) -> Vec<PlaceOrderOpts> {
+    vec![PlaceOrderOpts {
+        amount: lots as f64,
+        ..opts("")
+    }]
+}
+
+#[test]
+fn one_order_in_many_lots_stays_inside_the_minute_limit() {
+    let out = run_orders(split(520), 5., 0, false);
+    assert_eq!(out.ended.unwrap().1.expect("placed"), 520);
+    assert_eq!((out.creates.len(), out.refused), (520, 0));
+}
+
+#[test]
+fn one_order_in_more_lots_than_its_wait_fits_says_how_many_were_sent() {
+    let out = run_orders(split(700), 5., 0, false);
+    let (ended, result) = out.ended.unwrap();
+    let error = result.expect_err("cannot fit");
+    assert!(ended < 121_000., "{ended}");
+    assert_eq!(out.refused, 0);
+    let (placed, unknown, unsent) = tally(&error);
+    assert_eq!((placed, unknown), (out.creates.len(), 0));
+    assert_eq!(placed + unsent, 700);
+    assert!(placed > 500, "{placed}");
+    assert_eq!(error.outcome, None, "some lots are live: {error:?}");
+    let words =
+        format!("Placed {placed} of 700 orders. {unsent} weren’t sent because time ran out.");
+    assert_eq!(error.message, words);
 }
 
 /// Places `legs` until `answered` are acknowledged; returns the next leg's request.

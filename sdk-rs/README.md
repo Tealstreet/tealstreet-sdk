@@ -340,7 +340,8 @@ An exchange with no batch call takes a scaled order one request per leg. `Venue:
 its documented limit as one number and `engine/src/order_pace.rs` does the rest for every placement of
 two or more orders (TEAL-1219): `OrderLimit::per(orders, window_ms)` sends 12% at once and the rest at
 60% of the rate, `OrderLimit::counter(limit, per_second)` fits an exchange that counts orders up and
-drains the count. Single orders, amends, cancels and reads never wait. The wait comes before signing,
+drains the count. Single orders, amends, cancels and reads never wait, but one order split into more
+than three requests does from the fourth on (TEAL-1227). The wait comes before signing,
 so a held order is not signed early. A venue that sends through `Cx::request` asks `Cx::order_turn`
 itself (Orderly, Kraken Spot). Do not add a second pace inside a venue, and do not read the account
 after each leg: read once, after the last. `test_support::ladder` drives a long placement in tests;

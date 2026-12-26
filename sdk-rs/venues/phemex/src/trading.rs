@@ -82,6 +82,8 @@ struct Job {
     deadline: Option<f64>,
     /// The next leg is admitted and waits for its turn (`trading_plan_ready`).
     pacing: bool,
+    /// The next leg's turn is past the last start its deadline allows.
+    late: bool,
     /// Phemex answered the live write 429, so it cannot still land.
     answered: bool,
 }
@@ -2195,6 +2197,7 @@ impl PhemexPerpetuals {
                         restoring: false,
                         deadline,
                         pacing: false,
+                        late: false,
                         answered: false,
                     },
                 );
@@ -2269,12 +2272,13 @@ impl PhemexPerpetuals {
             return;
         };
         let started = job.placement_report.is_some() && job.signed_until.is_some();
-        if started && job.out_of_time(cx.now) {
-            let error = job.stopped_early("the exchange was answering too slowly");
+        let paused = cx.now < self.paused_until;
+        if started && (job.out_of_time(cx.now) || job.late && !paused) {
+            let error = job.stopped_early("time ran out");
             self.fail_unissued_trade(cx, id, error);
             return;
         }
-        if cx.now < self.paused_until {
+        if paused {
             if started {
                 let error = job
                     .stopped_early("Phemex’s request limit was reached")
@@ -3180,8 +3184,9 @@ impl PhemexPerpetuals {
                 .is_some_and(|left| left <= LOW_BUDGET);
             let gap = if low { LOW_BUDGET_LEG_GAP_MS } else { 0. };
             let turn = (cx.now + gap).max(self.paused_until);
-            // A turn past the deadline is not worth waiting for: stop now and say so.
-            if !job.out_of_time(turn) {
+            // A turn past the deadline is not waited for: `trade_next` stops there and says so.
+            job.late = job.out_of_time(turn);
+            if !job.late {
                 at = turn;
             }
         }
@@ -3657,6 +3662,7 @@ mod tests {
                     restoring: false,
                     deadline: None,
                     pacing: false,
+                    late: false,
                     answered: false,
                 },
             );

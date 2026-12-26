@@ -1,6 +1,7 @@
 //! Spaces a many-order placement inside its exchange's documented order limit (TEAL-1219).
 //! A venue with no batch call sends each order on its own, and past the limit the rest are
-//! refused or left unconfirmed. Single orders, cancels and reads never wait here.
+//! refused or left unconfirmed. Single orders, cancels and reads never wait here, but a single
+//! order the venue has to split into many lots does.
 
 use crate::CommandId;
 
@@ -30,6 +31,9 @@ impl OrderLimit {
     }
 }
 
+/// What one order may send at once: its entry, stop-loss and take-profit. More are its lots.
+const ONE_ORDER_REQUESTS: u32 = 3;
+
 /// The most requests one planned command holds, its own context aside.
 pub const MAX_PLANNED_ORDERS: usize = 255;
 
@@ -46,8 +50,8 @@ pub fn too_many_orders(venue: &str, most: usize, orders: usize) -> Option<String
 #[derive(Default)]
 pub(crate) struct OrderPace {
     pub(crate) limit: Option<OrderLimit>,
-    /// Commands placing more than one order.
-    commands: Vec<CommandId>,
+    /// Live placements, each with how many more requests it may send without a turn.
+    commands: Vec<(CommandId, u32)>,
     /// When every order sent so far, `gap_ms` apart, would have gone out.
     paced_to: f64,
 }
@@ -59,15 +63,20 @@ impl OrderPace {
         orders: usize,
         live: impl Fn(CommandId) -> bool,
     ) {
-        if orders > 1 {
-            self.commands.retain(|held| live(*held));
-            self.commands.push(command);
-        }
+        self.commands
+            .retain(|(held, _)| *held != command && live(*held));
+        let at_once = if orders > 1 { 0 } else { ONE_ORDER_REQUESTS };
+        self.commands.push((command, at_once));
     }
 
     /// Takes `command`'s next turn, or says when to ask again.
     pub(crate) fn take_turn(&mut self, command: CommandId, now: f64) -> Option<f64> {
-        let limit = self.limit.filter(|_| self.commands.contains(&command))?;
+        let limit = self.limit?;
+        let (_, at_once) = (self.commands.iter_mut()).find(|(held, _)| *held == command)?;
+        if *at_once > 0 {
+            *at_once -= 1;
+            return None;
+        }
         let paced_to = self.paced_to.max(now) + limit.gap_ms;
         let turn = paced_to - (f64::from(limit.free) + 1.) * limit.gap_ms;
         if turn >= now + 1. {
@@ -132,21 +141,22 @@ mod tests {
     }
 
     #[test]
-    fn only_a_command_placing_several_orders_waits() {
+    fn only_several_orders_or_one_in_many_lots_wait() {
         let mut pace = OrderPace {
             limit: Some(OrderLimit::per(5, 5_000)),
             ..OrderPace::default()
         };
         pace.note(1, 1, |_| true);
-        assert!(
-            (0..9).all(|_| pace.take_turn(1, 0.).is_none()),
-            "a single order"
-        );
         pace.note(2, 3, |_| true);
         assert!(pace.take_turn(2, 0.).is_none());
         assert!(pace.take_turn(2, 0.).is_some());
+        assert!(
+            (0..3).all(|_| pace.take_turn(1, 0.).is_none()),
+            "one order, its stop-loss and its take-profit"
+        );
+        assert!(pace.take_turn(1, 0.).is_some(), "one order's further lots");
         assert!(pace.take_turn(3, 0.).is_none(), "another command");
         pace.note(4, 2, |held| held != 2);
-        assert_eq!(pace.commands, [4]);
+        assert_eq!(pace.commands, [(4, 0)]);
     }
 }
