@@ -358,7 +358,9 @@ it('returns partial batch identity through the actual Wasm host SDK Error after 
   );
   expect(failure).toBeInstanceOf(Error);
   expect(failure).toMatchObject({
-    message: 'We couldn’t confirm this change. Check your open orders before trying again.',
+    message: expect.stringMatching(
+      /^We couldn’t confirm this change(: .+)?\. Check your open orders before trying again\.$/,
+    ),
     partialOrderIds: ['first-accepted'],
     partialOrderCount: 1,
     totalOrderCount: 2,

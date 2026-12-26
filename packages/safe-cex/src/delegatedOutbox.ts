@@ -851,9 +851,13 @@ export class DelegatedOutbox {
         delete row.retentionExpired;
         if (record(data.error) && typeof data.error.message === 'string') {
           row.error = { message: data.error.message };
-          const elements = data.outcome === 'unknown' ? delegatedLegResults(data.error.elements) : undefined;
+          // A plain refusal can be a partly placed bracket, so it says as much as an unknown one.
+          const uncertain =
+            data.outcome === 'unknown' ||
+            (data.outcome === 'refused' && data.error.outcome !== 'notSent' && data.error.outcome !== 'rejected');
+          const elements = uncertain ? delegatedLegResults(data.error.elements) : undefined;
           if (elements) row.error.elements = elements;
-          const causeCode = data.outcome === 'unknown' ? readUnknownWriteCause(data.error.causeCode) : undefined;
+          const causeCode = uncertain ? readUnknownWriteCause(data.error.causeCode) : undefined;
           if (causeCode) row.error.causeCode = causeCode;
           if (data.error.outcome === 'notSent') {
             const proven = markDelegatedNotSent(row, {
@@ -911,7 +915,11 @@ export class DelegatedOutbox {
     // attach its authoritative refusal message.
     if (row.state === 'applied' && data.outcome !== 'applied') return false;
     if (row.state === 'unsupported' && data.outcome !== 'unsupported') return false;
-    if (row.state === 'notSent' && storedNotSentEvidence(row) && data.outcome === 'unknown') return false;
+    // A refusal without notSent evidence is uncertainty too, never a terminal result.
+    const uncertain =
+      data.outcome === 'unknown' ||
+      (data.outcome === 'refused' && !(record(data.error) && data.error.outcome === 'notSent'));
+    if (row.state === 'notSent' && storedNotSentEvidence(row) && uncertain) return false;
     if (data.outcome === 'applied') {
       if (data.error !== null || !isDelegatedActionResult(data.result, row.action.kind, row.action)) return false;
       row.result = clone(data.result);
@@ -941,7 +949,7 @@ export class DelegatedOutbox {
         // A closed-schema rejection is terminal, but is never a replay brand.
         row.state = 'unsupported';
         row.error = { message: data.error.message, outcome: 'unsupported' };
-      } else if (data.outcome === 'unknown' && data.error.outcome === 'unknown') {
+      } else if (data.outcome === 'refused' || (data.outcome === 'unknown' && data.error.outcome === 'unknown')) {
         row.state = 'unknown';
         const causeCode = readUnknownWriteCause(data.error.causeCode);
         row.error = { message: data.error.message, outcome: 'unknown', ...(causeCode ? { causeCode } : {}) };

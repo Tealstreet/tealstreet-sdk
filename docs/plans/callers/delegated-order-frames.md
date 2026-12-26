@@ -138,7 +138,9 @@ Outcome ID and error fields are always present and nullable. Error objects use
 `refused` only with `notSent`, or with `rejected` when the engine classified the
 whole order as definitively refused by the venue (no accepted leg, element or
 protective side effect); `message` is then the venue's reason. `rejected` is not
-not-sent proof: the SDK keeps the intent unknown and never resends it. Any other
+not-sent proof: the SDK keeps the intent unknown and never resends it. A plain
+`refused`, without either, can be a partly placed bracket: the SDK keeps it unknown
+too, with its message, cause and `elements` (TEAL-1221). Any other
 native failure, including a partially accepted split or multi-leg placement, is
 `unknown` with `error.outcome: "unknown"`; such an `unknown` may carry
 `error.elements`, each leg's result (`index`, optional `clientOrderId`, `status`

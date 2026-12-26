@@ -247,6 +247,33 @@ describe('action writes share the handoff evidence model', () => {
     expect(f.writes).toHaveLength(1);
     restored.close();
   });
+  // TEAL-1221: a plain `refused` proves nothing, but its reason must still reach the page.
+  it.each([undefined, 'rejected', 'unknown'])('shows why a %s refusal left an action unknown', async (outcome) => {
+    const f = fixture();
+    const box = await DelegatedOutbox.open(f.options);
+    const c = box.connect(f.connection());
+    const id = await box.enqueueAction(cancel);
+    const refused = receipt(box, id, 'refused');
+    const reason = 'OKX 51000: Parameter error';
+    refused.d.error = { message: reason, ...(outcome ? { outcome } : {}) } as typeof refused.d.error;
+    await box.receive(c, refused);
+    const unknown = { state: 'unknown', error: { message: reason, outcome: 'unknown' } };
+    expect(box.entries()[0]).toMatchObject(unknown);
+    expect(box.entries()[0]).not.toHaveProperty('notSentEvidence');
+    box.close();
+    const restored = await DelegatedOutbox.open(f.options);
+    const next = restored.connect(f.connection());
+    await restored.flush(next);
+    expect(restored.entries()[0]).toMatchObject(unknown);
+    expect(f.writes).toHaveLength(1);
+    // The router's later proof still settles it, and a plain refusal cannot undo that proof.
+    await restored.receive(next, receipt(restored, id, 'refused', 2));
+    refused.d.outcomeSeq = 3;
+    await restored.receive(next, refused);
+    expect(restored.entries()[0]).toMatchObject({ state: 'notSent', error: { message: 'router proof' } });
+    expect(f.writes).toHaveLength(1);
+    restored.close();
+  });
   it.each([undefined, 'unknown'] as const)(
     'requires positive proof for a placement refusal sharing the action store (%s)',
     async (errorOutcome) => {

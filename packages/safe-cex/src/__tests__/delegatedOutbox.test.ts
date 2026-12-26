@@ -2715,6 +2715,17 @@ describe('an unknown placement’s per-leg results', () => {
     }
   });
 
+  // TEAL-1221: a plain `refused` may be a partly placed bracket, so it stays unknown with what it says.
+  it.each([undefined, 'unknown'])('keeps a plain refusal’s reason, cause and legs (%s)', async (outcome) => {
+    const error = { message: 'OKX 51279: refused', causeCode: 'WRITE_HTTP_5XX', elements: legs };
+    const { f, box } = await settle({ outcome: 'refused', error: { ...error, ...(outcome ? { outcome } : {}) } });
+    expect(box.entries()[0]).toMatchObject({ state: 'unknown' });
+    expect(box.entries()[0].error).toEqual(error);
+    await box.flush(box.connect(f.connection()));
+    expect(f.writes).toHaveLength(1);
+    box.close();
+  });
+
   it('clears the prior Unknown error after a replay proves placement without resending', async () => {
     const unknownError = { message: 'raw', outcome: 'unknown', elements: legs, causeCode: 'WRITE_TIMEOUT' };
     const { f, box, id } = await settle({ outcome: 'unknown', error: unknownError });
