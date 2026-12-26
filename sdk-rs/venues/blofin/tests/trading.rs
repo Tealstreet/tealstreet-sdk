@@ -857,7 +857,9 @@ fn caller_id_is_verbatim_and_brackets_stay_on_normal_batch() {
     assert_eq!(p[0]["clientOrderId"], "Bare123");
     assert_eq!(p[0]["size"], "1.2");
     assert_eq!(p[0]["price"], "60000");
-    assert_eq!(p[1]["attachAlgoOrders"][0]["slTriggerPrice"], "55000");
+    assert_eq!(p[1]["slTriggerPrice"], "55000");
+    assert_eq!(p[1]["tpTriggerPrice"], "65000");
+    assert!(p[1].get("attachAlgoOrders").is_none(), "{p}");
     h.respond_batch(r, r#"{"code":"0","data":[{"orderId":"1","code":"0","msg":"Order placed"},{"orderId":"2","code":"0","msg":"success"}]}"#);
     assert!(!done(&h));
     assert!(h.e.store().orders().is_empty());
@@ -1968,7 +1970,8 @@ fn editing_inline_virtual_protection_preserves_parent_remainder() {
     assert_eq!(p[0]["orderType"], "limit");
     assert_eq!(p[0]["price"], "60000");
     assert_eq!(p[0]["tpTriggerPrice"], "66000");
-    assert_eq!(p[0]["attachAlgoOrders"][0]["slTriggerPrice"], "55000");
+    assert_eq!(p[0]["slTriggerPrice"], "55000");
+    assert!(p[0].get("attachAlgoOrders").is_none(), "{p}");
 }
 
 #[test]
@@ -2928,9 +2931,8 @@ fn attached_take_profit_and_stop_loss_are_rounded_to_the_price_tick() {
     );
     let r = h.take("batch-orders");
     let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
-    let attached = &p[0]["attachAlgoOrders"][0];
-    assert_eq!(attached["tpTriggerPrice"], "65000");
-    assert_eq!(attached["slTriggerPrice"], "55000.1");
+    assert_eq!(p[0]["tpTriggerPrice"], "65000");
+    assert_eq!(p[0]["slTriggerPrice"], "55000.1");
 }
 
 #[test]
@@ -6223,7 +6225,7 @@ fn a_veto_of_the_first_chunk_names_every_order() {
 }
 
 /// Cancel chunks go in master's order: a chunk no placement waits on never overtakes an
-/// earlier one, so a refused first chunk leaves the later target in place (TEAL-868).
+/// earlier one (TEAL-868); a refused first chunk does not stop the later one (TEAL-1169).
 #[test]
 fn a_later_cancel_chunk_never_overtakes_an_earlier_one() {
     let mut h = alt_markets(1);
@@ -6249,23 +6251,39 @@ fn a_later_cancel_chunk_never_overtakes_an_earlier_one() {
         first,
         r#"{"code":"102015","msg":"cancel refused","data":null}"#,
     );
-    // Nothing was cancelled, and the put-backs not sent are still named.
+    // Refused for good, so the later chunk follows it, and no put-back duplicates a stop.
+    let (at, timer) = h
+        .actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            safe_cex_engine::Action::SetTimer { timer, at_ms } if *at_ms == h.now + 1000.0 => {
+                Some((*at_ms, *timer))
+            }
+            _ => None,
+        })
+        .expect("the later chunk is scheduled");
+    h.handle(at, Event::TimerFired { timer });
+    h.collect();
+    h.reply(
+        "cancel-tpsl",
+        r#"{"code":"0","data":[{"tpslId":"120","code":"0","msg":"success"}]}"#,
+    );
+    assert!(h.pending.is_empty(), "no put-back is sent");
     let message = &h.failures.last().unwrap().message;
-    assert!(
-        message.ends_with("; The other TP/SL orders for BTCUSDT were not placed again"),
-        "{message}"
+    assert_eq!(h.failures.last().unwrap().outcome, None, "{message}");
+    for id in 100..110 {
+        assert!(message.contains(&format!("order {id} ")), "{message}");
+    }
+    assert!(!message.contains("120"), "{message}");
+    let status = |id: &str| h.e.store().order(id).unwrap().status;
+    assert_eq!(
+        status("120__take_profit"),
+        safe_cex_engine::model::OrderStatus::Canceled
     );
     assert_eq!(
-        h.requests
-            .iter()
-            .filter(|(_, path)| path.contains("cancel-tpsl"))
-            .count(),
-        1
-    );
-    assert!(
-        h.e.store()
-            .order("120__take_profit")
-            .is_some_and(|o| o.status == safe_cex_engine::model::OrderStatus::Open)
+        status("100__take_profit"),
+        safe_cex_engine::model::OrderStatus::Open
     );
 }
 

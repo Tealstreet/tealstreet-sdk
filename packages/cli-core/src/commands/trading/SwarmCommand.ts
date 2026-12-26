@@ -1,7 +1,7 @@
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { prepareCliOrder } from '../../order/prepareCliOrder';
-import { OrderSide, OrderType, OrderTimeInForce, type PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderType, type PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 import { adjust } from '@tealstreet/safe-cex/src/utils/safe-math';
 import { nativeAmountRules } from '@tealstreet/script-api-core/src/order/nativeAmountRules';
 import { assertCloseLikeOrderAmount } from '@tealstreet/script-api-core/src/order/orderPricing';
@@ -134,7 +134,7 @@ export class SwarmCommand extends TradingBaseCommand {
         symbol,
         sizeArg,
         true,
-        undefined,
+        this.sizingSide(exchange, symbol, side, reduceOnly),
         reduceOnly ? 'position' : 'balance',
       );
     } catch (e) {
@@ -166,7 +166,6 @@ export class SwarmCommand extends TradingBaseCommand {
         type: OrderType.Market,
         amount,
         reduceOnly,
-        timeInForce: OrderTimeInForce.GoodTillCancel,
       });
     }
 
@@ -197,7 +196,7 @@ export class SwarmCommand extends TradingBaseCommand {
         let sending = false;
         try {
           // prepare before reading `placeOrder`: enforced risk mode wraps it on its first reservation
-          const prepared = prepareCliOrder(exchange, o);
+          const prepared = prepareCliOrder(exchange, o, this.cutNotice(ctx));
           sending = true;
           return await exchange.placeOrder!(prepared);
         } catch (error) {

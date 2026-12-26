@@ -60,6 +60,7 @@ async function run(line: string) {
       writes.push([name, ...input]);
       return ['id'];
     };
+  const orders: object[] = [order('order-1001', 1_900_000), order('order-1002', 1)];
   const exchange = {
     name: 'binance',
     store: {
@@ -88,10 +89,15 @@ async function run(line: string) {
           liquidationPrice: 0,
         },
       ],
-      orders: [order('order-1001', 1_900_000), order('order-1002', 1)],
+      loaded: { positions: true, positionsComplete: true },
+      orders,
       balance: { free: 1e9, used: 0, total: 1e9, upnl: 0 },
     },
-    placeOrder: record('place'),
+    placeOrder: async (placed: object) => {
+      // `be` succeeds only once the exchange lists its order.
+      orders.push({ ...order('id', 0), ...placed });
+      return record('place')(placed);
+    },
     placeOrders: record('placeAll'),
     updateOrder: record('update'),
     cancelOrders: record('cancel'),

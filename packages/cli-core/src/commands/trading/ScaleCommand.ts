@@ -4,7 +4,7 @@ import { releaseUnsentCliOrders } from '../../order/enforcedRisk/gate';
 import { prepareCliOrders } from '../../order/prepareCliOrder';
 import { isOptionMarket, optionRefusal } from '../../order/optionMarket';
 import { ORDER_NUMBER } from '../../order/orderNumber';
-import { OrderSide, OrderTimeInForce, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderTimeInForce, OrderType } from '@tealstreet/safe-cex/src/types';
 import { subtract } from '@tealstreet/safe-cex/src/utils/safe-math';
 
 /**
@@ -173,7 +173,7 @@ export class ScaleCommand extends TradingBaseCommand {
           targetSymbol,
           args[2],
           true,
-          reduceOnly ? (orderSide === OrderSide.Buy ? PositionSide.Short : PositionSide.Long) : undefined,
+          this.sizingSide(exchange, targetSymbol, orderSide, Boolean(reduceOnly)),
           reduceOnly ? 'position' : 'balance',
           price,
           1 / ordersCount,
@@ -201,6 +201,7 @@ export class ScaleCommand extends TradingBaseCommand {
         ...(!allowTaker ? { timeInForce: OrderTimeInForce.PostOnly } : {}),
         reduceOnly: order.reduceOnly,
       })),
+      this.cutNotice(ctx),
     );
 
     // Check each prepared rung at its own rounded price before the batch write.
