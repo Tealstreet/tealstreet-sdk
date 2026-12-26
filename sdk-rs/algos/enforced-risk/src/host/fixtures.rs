@@ -194,7 +194,7 @@ pub fn book(orders: &[Rc<Order>], max_loss: MaxLoss) -> Book {
 
 /// TS's mocked core: `{ kind: 'price', price: autoPrice }`, and no budget.
 pub struct FixedPrice {
-    pub price: Cell<f64>,
+    pub price: Rc<Cell<f64>>,
     pub clamped: Cell<bool>,
     /// Prices answered before falling back to `price` (TS `mockReturnValueOnce`).
     pub once: RefCell<Vec<f64>>,
@@ -279,6 +279,7 @@ pub struct World {
     pub positions: Vec<HostPosition>,
     pub positions_complete: bool,
     pub balance_loaded: bool,
+    pub adjusted_balance: f64,
     pub market: Market,
     pub amount_limits: AmountLimits,
     pub pricing: FixedPrice,
@@ -313,10 +314,11 @@ impl World {
             positions: vec![long(1.0)],
             positions_complete: true,
             balance_loaded: true,
+            adjusted_balance: 10_000.0,
             market: market(),
             amount_limits: AmountLimits::default(),
             pricing: FixedPrice {
-                price: Cell::new(58_000.0),
+                price: Rc::new(Cell::new(58_000.0)),
                 clamped: Cell::new(false),
                 once: RefCell::new(Vec::new()),
                 committed_loss: Cell::new(None),
@@ -356,7 +358,8 @@ impl World {
         run: impl FnOnce(&mut SidePass, &mut PassContext<'_, '_>) -> PassStep,
         pass: &mut SidePass,
     ) -> PassStep {
-        let book = book(&self.orders, MaxLoss::Amount { value: 100.0 });
+        let mut book = book(&self.orders, MaxLoss::Amount { value: 100.0 });
+        book.adjusted_balance = self.adjusted_balance;
         let remaining_native = |_: &Order| None;
         let view = StoreView {
             exchange_name: &self.exchange,
@@ -365,6 +368,9 @@ impl World {
             positions_loaded: true,
             balance_loaded: self.balance_loaded,
             positions_complete: self.positions_complete,
+            positions_requested_at: None,
+            positions_undated: 0,
+            private_live: true,
             orders_loaded: true,
             orders_stale: self.orders_stale,
             account_orders_read_at: self.orders_read_at,
