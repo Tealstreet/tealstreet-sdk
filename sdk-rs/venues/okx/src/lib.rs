@@ -946,10 +946,10 @@ impl Venue for Okx {
         true
     }
 
-    // OKX documents `reduceOnly` for stop, trailing and chase algos only, not `trigger` ones.
+    // Hedge mode holds a reduce-only trigger; `order_payload` refuses it in one-way mode (TEAL-1232).
     fn trigger_entries(&self) -> safe_cex_engine::model::TriggerEntries {
         safe_cex_engine::model::TriggerEntries::Conditional {
-            reduce_only: false,
+            reduce_only: true,
             time_in_force: false,
         }
     }

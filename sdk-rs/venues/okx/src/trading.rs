@@ -1602,8 +1602,13 @@ impl Okx {
             o.kind,
             OrderType::StopLoss | OrderType::TakeProfit | OrderType::TrailingStopLoss
         );
+        let conditional = o.kind == OrderType::Conditional;
         let closing =
-            protective || (o.kind != OrderType::Conditional && o.reduce_only.unwrap_or(false));
+            protective || o.reduce_only == Some(true) || (conditional && o.close == Some(true));
+        // One-way mode refuses the flag on a trigger order (51205); hedge mode takes it (TEAL-1232).
+        if conditional && closing && !cx.store.hedged() {
+            return Err(reduce_only_trigger_refusal("OKX"));
+        }
         let pos_side = if cx.store.hedged() {
             Some(if (o.side == OrderSide::Buy) != closing {
                 "long"
@@ -1656,6 +1661,7 @@ impl Okx {
         }
         match o.kind {
             OrderType::Conditional => {
+                p.reduce_only = closing.then_some(true);
                 p.sz = Some(num::format(size));
                 p.trigger_px = Some(num::format(adjusted(
                     o.trigger_price.unwrap_or(0.0),
@@ -1699,6 +1705,7 @@ impl Okx {
                 }
             }
             OrderType::TrailingStopLoss => {
+                p.reduce_only = Some(true);
                 p.active_px = Some("");
                 p.callback_ratio = Some("");
                 let last = fresh_last(cx, &o.symbol).ok_or(
@@ -2126,6 +2133,9 @@ impl Okx {
                     "OKX trailing stop not active yet; re-place it to change its distance".into(),
                 );
             }
+            // A trailing stop placed before TEAL-1232 rests without the flag its row claims.
+            let mut native = native.clone();
+            native.reduce_only = true;
             let mut replacement = native.clone();
             if let Some(amount) = amount {
                 let size = adjusted(amount, m.precision.amount, false)?;
@@ -2155,7 +2165,7 @@ impl Okx {
                 }
             }
             replacement.algo_cl_ord_id = generated_order_id(cx, self.broker_tag())?;
-            let mut restored = native.clone();
+            let mut restored = native;
             restored.algo_cl_ord_id = generated_order_id(cx, self.broker_tag())?;
             let restore = trailing_step(&o.symbol, &restored)?;
             let mut result = self.plan_cancel(cx, vec![id.into()])?;

@@ -160,6 +160,22 @@ the TS reference does. Any algo entry (`conditional`, `stop_market`,
 be placed without it; the whole command now refuses before any write with the
 engine's shared `stop_entry_legs_refusal` copy. A zero leg still means "none".
 
+## Reduce-only trigger and trailing orders (TEAL-1232)
+
+Every closing algo carries `reduceOnly: true`; without it, one that outlives its position opens a
+new one. Read live on 2026-12-26 (XRP-USDT-SWAP):
+
+| Native type | One-way (net) mode | Hedge (long/short) mode |
+| --- | --- | --- |
+| `trigger` | OKX refuses the flag, `51205` "Reduce Only is not available", so `order_payload` refuses the order before sending | sent with the `posSide` it closes; OKX stores `reduceOnly: true` with or without the flag |
+| `move_order_stop` | stored only when sent; unsent reads back `false` and the stop outlives the position | OKX stores `true` by itself |
+| `conditional`, `oco` | always sent | always sent |
+
+A hedge `trigger` fired after its position closed ended `order_failed` with `51169` and opened
+nothing. `amend-algos` has no `reduceOnly` field and keeps the stored one. A trailing edit cancels
+and re-places, so both the replacement and the put-back set it, even when the held stop lacks it.
+OKX's docs list `reduceOnly` for TP/SL, chase and trailing algos and not for `trigger`.
+
 ## Entire-position TP/SL (AGT-68, AGT-98)
 
 OKX keeps one entire-position (`closeFraction=1`) TP/SL algo per position and

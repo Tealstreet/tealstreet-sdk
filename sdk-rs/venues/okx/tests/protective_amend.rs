@@ -877,6 +877,36 @@ fn frame_fed_writer_reads_native_trailing_parameters_before_cancel_and_can_resto
     assert_ne!(restore["algoClOrdId"], body(&replace)["algoClOrdId"]);
 }
 
+/// TEAL-1232: a trailing stop placed before the flag was sent gains it on an edit and a put-back.
+#[test]
+fn a_trailing_edit_and_its_put_back_are_reduce_only() {
+    let mut row = stored("91_tsl", OrderType::TrailingStopLoss);
+    row.amount = 0.;
+    row.remaining = 0.;
+    let mut e = frame_writer(row);
+    amend(&mut e, "91_tsl", Some(39940.), Some(5.));
+    let read = source_read(&mut e);
+    let unflagged = TRAILING.replace(r#""reduceOnly":"true""#, r#""reduceOnly":"false""#);
+    reply(&mut e, &read, &envelope(&unflagged), 6.);
+    let cancel = post(&prepared(&mut e, 6.), "/cancel-algos");
+    reply(
+        &mut e,
+        &cancel,
+        &envelope(r#"{"algoId":"91","sCode":"0"}"#),
+        7.,
+    );
+    let replace = post(&prepared(&mut e, 7.), "/order-algo");
+    assert_eq!(body(&replace)["reduceOnly"], true);
+    reply(
+        &mut e,
+        &replace,
+        r#"{"code":"1","data":[{"sCode":"51280","sMsg":"replacement refused"}]}"#,
+        8.,
+    );
+    let restore = body(&post(&prepared(&mut e, 8.), "/order-algo"));
+    assert_eq!(restore["reduceOnly"], true);
+}
+
 #[test]
 fn frame_fed_writer_uses_the_authoritative_native_trigger_kind() {
     let mut o = stored("91_sl", OrderType::StopLoss);
