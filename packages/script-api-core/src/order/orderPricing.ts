@@ -1,13 +1,14 @@
-import type { ExchangeName, Market, OrderType, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
+import type { ExchangeName, Market, OrderType, PlaceOrderOpts, Position } from '@tealstreet/safe-cex/src/types';
 import type { NativeAmountMarket } from './nativeAmountRules';
 
 import { roundToNearestMultiple, roundToNearestMultipleDown } from '@tealstreet/math/src/roundToNearestMultiple';
 import { roundCloseSize, roundMarketOrderSize as roundMarketOrderSizeToStep } from './rounding';
 import { exchangeMetadata, getExchangeMetadata } from '@tealstreet/safe-cex/src/exchangeMetadata';
-import { OrderType as OrderTypes } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderType as OrderTypes, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { venueUsesBaseAmountRails } from '@tealstreet/safe-cex/src/utils/nativeAmountRules';
 import { DEFAULT_PRICE_PRECISION } from '@tealstreet/utils/src/currency/currencyUtils';
 import { assertNativeReduceAmount, nativeAmountRules } from './nativeAmountRules';
+import { nativePositionSize } from './positionSizing';
 import { ScriptValidationError } from './ScriptValidationError';
 import { shouldRoundSizeDown } from './shouldRoundSizeDown';
 
@@ -119,6 +120,34 @@ export const roundMarketOrderSize = (
     reduceOnly: opts.reduceOnly,
   });
 };
+
+/** Whether a reduce-only amount covers all of a position `side` closes. An unknown position size proves nothing. */
+export const coversWholePosition = (
+  amount: number,
+  { symbol, side }: Pick<PlaceOrderOpts, 'symbol' | 'side'>,
+  market: Market,
+  positions: readonly Position[],
+): boolean =>
+  positions.some((position) => {
+    if (position.symbol !== symbol) return false;
+    if (position.side !== (side === OrderSide.Sell ? PositionSide.Long : PositionSide.Short)) return false;
+    const full = nativePositionSize(position, market);
+    return full !== null && full > 0 && amount >= full * (1 - 1e-9);
+  });
+
+/**
+ * A reduce-only amount that rounds to no lots and would leave part of the position open. The raw-size fallback of
+ * the two close rules above exists only to close a leftover under one lot, so every caller refuses this one.
+ */
+export const isPartialSubLotClose = (
+  amount: number,
+  order: Pick<PlaceOrderOpts, 'symbol' | 'side'>,
+  market: Market,
+  positions: readonly Position[],
+  exchangeName?: string,
+): boolean =>
+  roundToNearestMultiple(amount, nativeAmountRules(market, exchangeName).step) <= 0 &&
+  !coversWholePosition(amount, order, market, positions);
 
 const STOP_LIKE_ORDER_TYPES: ReadonlySet<OrderType> = new Set([
   OrderTypes.StopLoss,

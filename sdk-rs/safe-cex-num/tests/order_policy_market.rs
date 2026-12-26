@@ -84,6 +84,20 @@ fn optional(actual: Option<f64>, expected: Option<&Value>, name: &str) {
         assert!(actual.is_none(), "ORDER market native {name} omission");
     }
 }
+fn same_refusal(error: &ScriptValidationError, row: &Value) {
+    let source = row.get("error").expect("ORDER unexpected native refusal");
+    assert_eq!(
+        error.name,
+        source["name"].as_str().expect("source error name"),
+        "ORDER native refusal name"
+    );
+    assert_eq!(
+        error.message,
+        source["message"].as_str().expect("source error message"),
+        "ORDER native refusal message"
+    );
+}
+
 fn order_fields(actual: &PlaceOrderOpts, expected: &Value) {
     native(actual.amount, &expected["amount"], "amount");
     optional(actual.price, expected.get("price"), "price");
@@ -164,7 +178,7 @@ fn market_order_policy_matches_native_source_values() {
     // 50 current venue records plus 14 prototype/unknown witnesses, for two predicates.
     // Retired venues are excluded; every remaining source row is compared.
     // 12*8*2*2*5*2 + (50+14)*2 + 6 + 6*7*7*2+24 + 6*2*2*2*11*5 + 8 + 3.
-    assert_eq!(rows.len(), 7237, "ORDER market source cardinality");
+    assert_eq!(rows.len(), 7877, "ORDER market source cardinality");
     let mut compared = [0; 12];
     for row in &rows {
         let input = &row["input"];
@@ -266,24 +280,7 @@ fn market_order_policy_matches_native_source_values() {
                             "ORDER native extension preserved"
                         );
                     }
-                    Err(error) => {
-                        assert!(
-                            row.get("error").is_some(),
-                            "ORDER prepare unexpected refusal"
-                        );
-                        assert_eq!(
-                            error.name,
-                            row["error"]["name"].as_str().expect("source error name"),
-                            "ORDER prepare native error name"
-                        );
-                        assert_eq!(
-                            error.message,
-                            row["error"]["message"]
-                                .as_str()
-                                .expect("source error message"),
-                            "ORDER prepare native error message"
-                        );
-                    }
+                    Err(error) => same_refusal(&error, row),
                 }
                 compared[8] += 1;
             }
@@ -302,16 +299,16 @@ fn market_order_policy_matches_native_source_values() {
                     &context["restingOrders"]
                 });
                 let mut log = |message: &str| logs.push(message.to_owned());
-                let (out, index) = if op == "downSizeReduceOrder" {
+                let (result, index) = if op == "downSizeReduceOrder" {
                     (
-                        down_size_reduce_order(
+                        Ok(down_size_reduce_order(
                             &m,
                             o,
                             &positions,
                             &orders,
                             number(&input["price"]),
                             &mut log,
-                        ),
+                        )),
                         9,
                     )
                 } else {
@@ -334,7 +331,13 @@ fn market_order_policy_matches_native_source_values() {
                         10,
                     )
                 };
-                order_fields(&out, expected);
+                match result {
+                    Ok(out) => {
+                        assert!(row.get("error").is_none(), "ORDER clamp expected refusal");
+                        order_fields(&out, expected);
+                    }
+                    Err(error) => same_refusal(&error, row),
+                }
                 compared[index] += 1;
             }
             "ScriptValidationError" => {
@@ -366,7 +369,7 @@ fn market_order_policy_matches_native_source_values() {
     }
     assert_eq!(
         compared,
-        [768, 768, 768, 768, 768, 64, 64, 6, 612, 528, 2120, 3],
+        [768, 768, 768, 768, 768, 64, 64, 6, 612, 528, 2760, 3],
         "ORDER market compared cardinality"
     );
 }

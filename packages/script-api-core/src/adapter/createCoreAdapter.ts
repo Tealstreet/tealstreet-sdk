@@ -39,7 +39,7 @@ import type {
 import { dispatchAcknowledgedOrders } from './dispatchAcknowledgedOrders';
 import { ownerChangedBeforeSend, ScriptOwnerChangedError } from './ScriptOwnerChangedError';
 
-import { OrderStatus } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 
 import { cutText, type ReduceOrderLock } from '../order/downSizeReduceOrder';
 import { clampReduceOnlyOrder, prepareOrder } from '../order/prepareOrder';
@@ -47,6 +47,7 @@ import {
   assertCloseLikeOrderAmount,
   assertMinimumPrice,
   assertSendableOrderSize,
+  isPartialSubLotClose,
   roundMarketCloseSize,
   roundPercentageCloseSize,
   roundOrderPrice,
@@ -751,15 +752,18 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
           if (!Number.isFinite(closeAmount) || closeAmount <= 0) {
             throw new ScriptValidationError(`closePosition: non-positive size for '${opts.symbol}'`);
           }
+          const side = position.side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy;
+          const close = { symbol: opts.symbol, side, type: OrderType.Market };
+          if (isPartialSubLotClose(closeAmount, close, market, [position], exchange.name)) {
+            assertSendableOrderSize(closeAmount, 0, close);
+          }
           const placeOrder = requireMethod(exchange, 'placeOrder', account);
           const child = intent
             ? placementLegIntent(intent, JSON.stringify([position.symbol, position.side, position.id]))
             : undefined;
           const ids = await runWithPlacementIntent(child?.id, () =>
             placeOrder({
-              symbol: opts.symbol,
-              side: position.side === 'long' ? 'sell' : 'buy',
-              type: 'market',
+              ...close,
               amount: closeAmount,
               reduceOnly: true,
             } as PlaceOrderOpts),
