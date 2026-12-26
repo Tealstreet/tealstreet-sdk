@@ -69,12 +69,16 @@ export interface CliAutoStopHost {
   tightenThenAdmit<R>(request: CliAutoStopAdmitRequest<R>): Promise<R>;
   /** Record an answered opening's entries and stop leg as Auto SL's, and send that record to the server. */
   noteOwnEntry?(exchange: ExchangeLike, account: string, answer: CliAutoStopEntryAnswer): void;
-  /** Before the trader's size-less stop goes out: the side's Full slot is theirs from now on (persisted). */
+  /**
+   * Before the trader's size-less stop goes out: the side's Full slot is theirs from now on (persisted). So are the
+   * stops `edited` names, on every venue.
+   */
   takeFullSlot?(
     exchange: ExchangeLike,
     account: string,
     symbol: string,
     side: 'long' | 'short',
+    edited?: readonly string[],
   ): CliTraderFullStopHandoff;
   /** `takeFullSlot`'s refusal, asked without taking the slot: before the stop it replaces is cancelled. */
   fullSlotRefusal?(exchange: ExchangeLike, account: string, symbol: string, side: 'long' | 'short'): string | undefined;

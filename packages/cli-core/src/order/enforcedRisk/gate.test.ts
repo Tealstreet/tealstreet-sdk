@@ -1,5 +1,5 @@
 import type { ExchangeLike } from '../../types';
-import type { Market, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
+import type { Market, Order, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 import type { CliEnforcedRiskHost, CliEnforcedRiskSettingsRead } from './host';
 import type { CliAdmitInput } from './host';
 import type { CliAdmitOutcome, CliAlgoStartOutcome, EnforcedRiskReservation, EnforcedRiskReservations } from './policy';
@@ -11,6 +11,7 @@ import { prepareCliOrder } from '../prepareCliOrder';
 import {
   admitCliOpeningOrders,
   asAutoStopSend,
+  editTraderStop,
   EnforcedRiskRefusalError,
   gateCliAlgoStart,
   installCliEnforcedRiskSettlement,
@@ -1008,6 +1009,53 @@ describe('review of #4355: Auto SL ownership, the trader Full stop and algo star
       await expect(exchange.placeOrder!({ ...fullStop })).rejects.toThrow('rejected');
       expect(takeFullSlot).toHaveBeenCalledTimes(1);
       expect(restoreFullSlot).toHaveBeenCalledWith(exchange, ACCOUNT, ['auto-1']);
+    });
+
+    // TEAL-1171: breakeven edits the stop that covers the position, which may be Auto SL's own
+    describe('an edit of the stop Auto SL may own', () => {
+      const own = { ...fullStop, id: 'auto-1' } as unknown as Order;
+
+      it('takes that stop first, and the id a replacing edit answers', async () => {
+        const steps: string[] = [];
+        const takeFullSlot = vi.fn((...args: unknown[]) => {
+          steps.push(`take ${args[4]}`);
+          return { taken: ['auto-1'] };
+        });
+        const restoreFullSlot = vi.fn();
+        autoStopWith({ takeFullSlot, restoreFullSlot });
+        const exchange = bybit(vi.fn());
+        const edit = vi.fn(async () => {
+          steps.push('edit');
+          return ['stop-2'];
+        });
+        await expect(editTraderStop(exchange, own, edit)).resolves.toEqual(['stop-2']);
+        expect(steps).toEqual(['take auto-1', 'edit', 'take stop-2']);
+        expect(takeFullSlot).toHaveBeenCalledWith(exchange, ACCOUNT, MARKET.symbol, 'long', ['auto-1']);
+        expect(restoreFullSlot).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        ['rejected', 1],
+        ['notSent', 1],
+        ['unknown', 0],
+      ])('a %s edit hands it back %i times', async (outcome, times) => {
+        const restoreFullSlot = vi.fn();
+        autoStopWith({ takeFullSlot: vi.fn(() => ({ taken: ['auto-1'] })), restoreFullSlot });
+        const edit = async () => {
+          throw Object.assign(new Error('no'), { outcome });
+        };
+        await expect(editTraderStop(bybit(vi.fn()), own, edit)).rejects.toThrow('no');
+        expect(restoreFullSlot).toHaveBeenCalledTimes(times);
+      });
+
+      it('is not sent when the slot may not be taken, and simply goes without Auto SL', async () => {
+        const edit = vi.fn(async () => ['auto-1']);
+        autoStopWith({ takeFullSlot: vi.fn(() => ({ refused: 'Not sent. Busy.' })) } as never);
+        await expect(editTraderStop(bybit(vi.fn()), own, edit)).rejects.toThrow(EnforcedRiskRefusalError);
+        expect(edit).not.toHaveBeenCalled();
+        setCliEnforcedRiskHost(undefined);
+        await expect(editTraderStop(bybit(vi.fn()), own, edit)).resolves.toEqual(['auto-1']);
+      });
     });
 
     it('hands the slot back once every overlapping stop on the side was refused, with every id they took', async () => {

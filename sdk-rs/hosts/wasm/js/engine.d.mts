@@ -180,8 +180,8 @@ export class AutoStopMaintainer {
    */
   noteOwnEntry(inputJson: string): void;
   /**
-   * `{account, exchangeName, symbol, side: 'long' | 'short', orders, now}`: the trader sets the
-   * side's Full stop. `{refused: RuntimeMessage}` (send nothing) | `{taken: string[]}`: the slot is
+   * `{account, exchangeName, symbol, side: 'long' | 'short', orders, edited?, now}`: the trader sets
+   * the side's Full stop, or edits the stops `edited` names (theirs then on every venue). `{refused: RuntimeMessage}` (send nothing) | `{taken: string[]}`: the slot is
    * the trader's from now on; hand `taken` to `restoreOwnAutoStops` if the send is definitively
    * refused.
    */

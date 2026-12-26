@@ -195,8 +195,8 @@ export const cliAutoStopHost: CliAutoStopHost = {
   active: autoStopActive,
   tightenThenAdmit: tightenThenAdmitAutoStop,
   noteOwnEntry: (exchange, account, answer) => session?.driver.noteOwnEntry(exchange, account, answer),
-  takeFullSlot: (exchange, account, symbol, side) =>
-    session?.driver.takeFullSlot(exchange, account, symbol, side) ?? { taken: [] },
+  takeFullSlot: (exchange, account, symbol, side, edited) =>
+    session?.driver.takeFullSlot(exchange, account, symbol, side, edited) ?? { taken: [] },
   fullSlotRefusal: (exchange, account, symbol, side) =>
     session?.driver.fullSlotRefusal(exchange, account, symbol, side),
   restoreFullSlot: (exchange, account, ids) => session?.driver.restoreFullSlot(exchange, account, ids),

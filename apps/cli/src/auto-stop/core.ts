@@ -205,6 +205,8 @@ export interface AutoStopCore {
       readonly symbol: string;
       readonly side: AutoStopSide;
       readonly orders: readonly Order[];
+      /** Stops the trader edits themselves: theirs from now on, on every venue. */
+      readonly edited?: readonly string[];
     },
   ): { readonly refused: AutoStopMessage } | { readonly taken: readonly string[] };
   /** `noteTraderFullStop`'s refusal, asked without taking the slot (before the replaced stop is cancelled). */

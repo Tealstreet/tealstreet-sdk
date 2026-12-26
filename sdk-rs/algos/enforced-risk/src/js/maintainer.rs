@@ -696,17 +696,27 @@ impl Maintainer {
         if let Some(refused) = self.trader_full_stop_refused(&stop) {
             return Ok(refused);
         }
-        if !keeps_full_stop_on(&stop.exchange) {
-            return Ok(obj([("taken", Wire::Arr(Vec::new()))]).to_text());
+        let (account, orders, now) = (&stop.account, &stop.orders, stop.now);
+        let mut taken: Vec<String> = orders
+            .iter()
+            .filter(|o| stop.edited.contains(&o.id))
+            .filter(|o| self.state.owns_auto_stop(o, orders, account, now))
+            .map(|o| o.id.clone())
+            .collect();
+        if keeps_full_stop_on(&stop.exchange) {
+            let slot = self.state.note_trader_full_stop(
+                account,
+                orders,
+                &stop.symbol,
+                stop.side,
+                &stop.exchange,
+                now,
+            );
+            taken.extend(slot.into_iter().filter(|id| !stop.edited.contains(id)));
         }
-        let taken = self.state.note_trader_full_stop(
-            &stop.account,
-            &stop.orders,
-            &stop.symbol,
-            stop.side,
-            &stop.exchange,
-            stop.now,
-        );
+        if !stop.edited.is_empty() {
+            self.state.disown_auto_stops(&stop.edited, account, now);
+        }
         Ok(obj([("taken", Wire::of(&taken))]).to_text())
     }
 
@@ -1645,6 +1655,8 @@ struct TraderFullStop {
     symbol: String,
     side: PositionSide,
     orders: Vec<Rc<Order>>,
+    /// The stops the trader edits themselves: theirs on every venue, whatever slot they sit in.
+    edited: Vec<String>,
     now: f64,
 }
 
@@ -1662,6 +1674,7 @@ impl TraderFullStop {
                 .into_iter()
                 .map(Rc::new)
                 .collect(),
+            edited: input.maybe("edited")?.unwrap_or_default(),
             now: input.get("now").num()?,
         })
     }

@@ -1,5 +1,5 @@
 import type { ExchangeLike } from '../../types';
-import type { ExchangeName, Market, OrderFillEvent, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
+import type { ExchangeName, Market, Order, OrderFillEvent, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 import type { OpeningOrderSizing } from '@tealstreet/script-api-core/src/api/CoreApi.types';
 import type {
   HostAdmittedOpening,
@@ -764,8 +764,12 @@ interface TakenSlot {
 }
 
 /** The slot is the trader's from now on. Throws the refusal when it may not be. */
-const takeFullSlot = (exchange: ExchangeLike, stop: TraderFullStop): TakenSlot => {
-  const handoff = cliEnforcedRiskHost()?.autoStop?.takeFullSlot?.(exchange, stop.account, stop.symbol, stop.side);
+const takeFullSlot = (exchange: ExchangeLike, stop: TraderFullStop, edited?: readonly string[]): TakenSlot => {
+  const autoStop = cliEnforcedRiskHost()?.autoStop;
+  const { account, symbol, side } = stop;
+  const handoff = edited
+    ? autoStop?.takeFullSlot?.(exchange, account, symbol, side, edited)
+    : autoStop?.takeFullSlot?.(exchange, account, symbol, side);
   if (handoff && 'refused' in handoff) return refuse(handoff.refused);
   const key = JSON.stringify([stop.account, stop.symbol, stop.side]);
   const state = slotHandoffs.get(key) ?? { ids: new Set<string>(), open: 0, kept: false };
@@ -773,6 +777,37 @@ const takeFullSlot = (exchange: ExchangeLike, stop: TraderFullStop): TakenSlot =
   state.open++;
   slotHandoffs.set(key, state);
   return { stop, key };
+};
+
+/**
+ * The trader moves a stop that may be Auto SL's own (`breakeven` edits the one covering the position): it is theirs from
+ * the edit on, or Auto SL would move it back. Handed back only if the edit was refused for sure.
+ */
+export const editTraderStop = async (
+  exchange: ExchangeLike,
+  stop: Order,
+  edit: () => Promise<string[]>,
+): Promise<string[]> => {
+  const host = cliEnforcedRiskHost();
+  const account = host?.autoStop?.takeFullSlot ? host.accountOf(exchange) : undefined;
+  if (!account) return edit();
+  const trader: TraderFullStop = {
+    account,
+    symbol: stop.symbol,
+    side: stop.side === OrderSide.Sell ? 'long' : 'short',
+  };
+  const taken = takeFullSlot(exchange, trader, [stop.id]);
+  try {
+    const ids = await edit();
+    // an edit that cancels and places again answers a new id, which may still carry Auto SL's tag
+    const renamed = ids.filter((id) => id !== stop.id);
+    if (renamed.length > 0) host?.autoStop?.takeFullSlot?.(exchange, account, trader.symbol, trader.side, renamed);
+    settleFullSlot(exchange, taken, true);
+    return ids;
+  } catch (error) {
+    settleFullSlot(exchange, taken, mayHaveTakenEffect(error));
+    throw error;
+  }
 };
 
 /** One hand-off settled: `placed` unless its send was refused for sure. */

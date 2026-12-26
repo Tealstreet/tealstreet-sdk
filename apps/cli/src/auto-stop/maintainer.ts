@@ -312,7 +312,13 @@ export interface AutoStopDriver {
    */
   tightenThenAdmit<R>(request: CliAutoStopAdmitRequest<R>): Promise<R>;
   noteOwnEntry(exchange: ExchangeLike, account: string, answer: CliAutoStopEntryAnswer): void;
-  takeFullSlot(exchange: ExchangeLike, account: string, symbol: string, side: AutoStopSide): CliTraderFullStopHandoff;
+  takeFullSlot(
+    exchange: ExchangeLike,
+    account: string,
+    symbol: string,
+    side: AutoStopSide,
+    edited?: readonly string[],
+  ): CliTraderFullStopHandoff;
   fullSlotRefusal(exchange: ExchangeLike, account: string, symbol: string, side: AutoStopSide): string | undefined;
   restoreFullSlot(exchange: ExchangeLike, account: string, ids: readonly string[]): void;
   algoStart(
@@ -1548,7 +1554,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     core.noteOwnEntry({ account, exchangeName: exchange.name, ...answer, now: now() });
     captureOwned();
   };
-  const takeFullSlot: AutoStopDriver['takeFullSlot'] = (exchange, account, symbol, side) => {
+  const takeFullSlot: AutoStopDriver['takeFullSlot'] = (exchange, account, symbol, side, edited) => {
     if (!running || !core?.noteTraderFullStop || !env.sessionCurrent()) return { taken: [] };
     const answer = core.noteTraderFullStop({
       account,
@@ -1556,6 +1562,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       symbol,
       side,
       orders: exchange.store?.orders ?? [],
+      ...(edited ? { edited } : {}),
       now: now(),
     });
     if ('refused' in answer) return { refused: answer.refused.text };

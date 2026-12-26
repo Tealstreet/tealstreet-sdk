@@ -1034,6 +1034,32 @@ fn a_traders_full_stop_takes_the_slot_and_a_refusal_hands_it_back() {
     );
 }
 
+/// `breakeven` edits the stop that covers the position: on a venue with no Full slot too, it is the trader's then.
+#[test]
+fn a_stop_the_trader_edits_is_theirs_on_every_venue() {
+    for venue in ["okx", "binance", "bybit"] {
+        let mut m = maintainer();
+        let mut moved = own_stop("s1", 60_000.0, 0.0);
+        moved["close"] = json!(true);
+        let input = json!({
+            "account": "main", "exchangeName": venue, "symbol": "BTCUSDT", "side": "long",
+            "orders": [moved.clone()], "edited": ["s1"], "now": T0,
+        });
+        let taken = step(m.note_trader_full_stop(&input.to_string()).unwrap());
+        assert_eq!(taken, json!({ "taken": ["s1"] }), "{venue}");
+        // the tag no longer makes it Auto SL's: no round moves it back
+        let round = begin(
+            &mut m,
+            view(venue, vec![moved], vec![position(1.0)]),
+            T0 + 10.0,
+        );
+        assert!(
+            round.get("send").is_none_or(|send| send["kind"] != "amend"),
+            "{venue} {round}"
+        );
+    }
+}
+
 /// An opening algo on a side Auto SL runs is priced at the side's frozen max loss, as a direct order is.
 #[test]
 fn an_algo_start_under_auto_stop_loss_uses_the_sides_frozen_max_loss() {
