@@ -7,6 +7,33 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — #4573 raises eighteen family ceilings
+
+Commands that send several requests now report all of them (TEAL-1108). Sizes are from
+[the PR's run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51992896528) at `596e0735a5`; master's are from
+[its own run](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51992333518) at `ebec329525`. Each cap is rule 17 on the PR's size: plus the 10240 B reserve, rounded up to a KiB. The other caps are unchanged.
+
+| module | master B | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| asterdex | 2630573 | [2635812](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51992896528/job/160755727280) | 2634752 | 2647040 |
+| backpack | 2455282 | [2460515](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51992896528/job/160755727207) | 2459648 | 2470912 |
+| binance | 2774021 | [2779253](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51992896528/job/160755727249) | 2778112 | 2790400 |
+| bingx | 2641988 | [2647217](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51992896528/job/160755727430) | 2646016 | 2658304 |
+| bitget | 3221736 | [3226726](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51992896528/job/160755727584) | 3225600 | 3237888 |
+| bitunix | 2369318 | [2374548](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51992896528/job/160755727288) | 2372608 | 2384896 |
+| blofin | 2457665 | [2462898](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51992896528/job/160755727346) | 2461696 | 2473984 |
+| coinbase | 2641723 | [2646976](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51992896528/job/160755727337) | 2646016 | 2657280 |
+| grvt | 2428071 | [2433234](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51992896528/job/160755727426) | 2433024 | 2444288 |
+| hyperliquid | 2715170 | [2720347](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51992896528/job/160755727400) | 2718720 | 2731008 |
+| kraken | 2583204 | [2588524](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51992896528/job/160755727382) | 2587648 | 2598912 |
+| kucoin | 2183560 | [2188743](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51992896528/job/160755727377) | 2188288 | 2199552 |
+| kucoinspot | 2913231 | [2920367](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51992896528/job/160755727517) | 2916352 | 2930688 |
+| lighter | 2621328 | [2626448](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51992896528/job/160755727365) | 2625536 | 2636800 |
+| okx | 2436981 | [2442212](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51992896528/job/160755727272) | 2441216 | 2452480 |
+| paradex | 2657488 | [2662652](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51992896528/job/160755727450) | 2660352 | 2673664 |
+| phemex | 2455360 | [2460444](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51992896528/job/160755727460) | 2457600 | 2470912 |
+| woo | 3182566 | [3189685](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51992896528/job/160755727639) | 3185664 | 3200000 |
+
 ## 2026-12-24 — #4567 raises the Bitunix ceiling
 
 Telling a whole-position TP/SL from a sized one after a reload (TEAL-972) adds a fills read and its
