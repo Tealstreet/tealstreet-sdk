@@ -6024,3 +6024,14 @@ unchanged. CI kept no combined module, so that row has no hash.
 | polymarket | [1930888](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859563) | 1926144 | 1941504 | 10616 | `3f068abb335a4a2bcc99000784961e6824af9cf488eb3f6d19dfad289c237478` |
 | txflow | [2450103](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859536) | 2447360 | 2460672 | 10569 | `c298d32316fcb5e661051b39cac67a710f2687ec522122247c8d57489d52f831` |
 | combined | [20090273](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859116) | 20078592 | 20101120 | 10847 | n/a |
+
+## 2026-12-26 — Combined cap for whole-position stops on current master (#4652)
+
+With #4651 and the other commits master gained since the last measurement, the combined build is 3,509 B over the cap
+this PR set. Measured by CI at `3fe2416b87`: Rust SDK run 51993041195, job 160756348942 (`Rust / replay combined
+consumers`); the web and node outputs are identical. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Every
+family is under its cap. #4620 is not included.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | 20112821 | 20109312 | 20123648 | 10827 | `dacf94e6d5544acfa7b44ab3d35083d7e00cc904c134d135cf42d5e6c7e48dd1` |
