@@ -104,8 +104,8 @@ fails the command, and its error names what was accepted, refused and unconfirme
 A command left `unknown` is also an `error` event, as for swarm below.
 `buy`/`sell` stop at the first failure and return accepted IDs in `data.orderIds`.
 A command refused before any request carries `errorDetails.outcome: "notSent"`.
-Break-even whose old stop was cancelled, and a `;` chain with an earlier step that
-went out, never read `notSent`; an `@` step makes the chain's failure `unknown`. Counts and price amounts are strict whole tokens, unlike TS parseInt /
+A `;` chain with an earlier step that went out never reads `notSent`; an `@` step
+makes the chain's failure `unknown`. Counts and price amounts are strict whole tokens, unlike TS parseInt /
 parseFloat prefixes. Scale prepares every rung before one batch release,
 preserves structured partial IDs/count/index, and never resends a failed batch
 or tail. Native bound: 2–128 scale rungs (8x approved); 0/1/noninteger/oversized
