@@ -134,7 +134,7 @@ export class SwarmCommand extends TradingBaseCommand {
         symbol,
         sizeArg,
         true,
-        undefined,
+        this.sizingSide(exchange, symbol, side, reduceOnly),
         reduceOnly ? 'position' : 'balance',
       );
     } catch (e) {
@@ -196,7 +196,7 @@ export class SwarmCommand extends TradingBaseCommand {
         let sending = false;
         try {
           // prepare before reading `placeOrder`: enforced risk mode wraps it on its first reservation
-          const prepared = prepareCliOrder(exchange, o);
+          const prepared = prepareCliOrder(exchange, o, this.cutNotice(ctx));
           sending = true;
           return await exchange.placeOrder!(prepared);
         } catch (error) {

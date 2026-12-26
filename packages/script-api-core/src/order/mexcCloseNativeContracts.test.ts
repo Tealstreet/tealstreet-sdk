@@ -52,6 +52,7 @@ const preparedClose = (native: number, selected = market, held: readonly Order[]
     exchangeName: 'mexc',
     positions: [position(native)],
     restingOrders: held,
+    onCut: vi.fn(),
   });
   return { priced, result };
 };
@@ -150,6 +151,7 @@ describe('MEXC native close quantities through real pricing and downsizing', () 
         exchangeName: 'mexc',
         positions: [position(130)],
         restingOrders: [],
+        onCut: vi.fn(),
       });
     expect(clamp(50).amount).toBe(50);
     expect(() => clamp(150)).toThrow(/150.*130/);
@@ -173,6 +175,7 @@ describe('MEXC native close quantities through real pricing and downsizing', () 
         exchangeName: 'mexc',
         positions: [btcPosition],
         restingOrders: [],
+        onCut: vi.fn(),
       }).amount,
     ).toBe(130);
     expect(roundMarketCloseSize(130, { ...market, precision: { amount: 1, price: 0.00001 } }, 'okx')).toBe(130);

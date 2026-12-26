@@ -17,6 +17,9 @@ pub(crate) const STALE_MARK: &str =
 /// the latest possible cancel release) is re-read before the cancel is released.
 const MARK_HEADROOM_MS: f64 = 1_000.0;
 
+/// Starts the warning of a put-back with no known outcome (`terminal_failure_text` keeps it).
+pub(super) const RESTORE_UNCONFIRMED: &str = "Restoring your";
+
 pub(super) struct Amend {
     before: Order,
     original: OrderWire,
@@ -394,8 +397,15 @@ impl Hyperliquid {
         let Some(protected) = job.protection.as_ref() else {
             return Ok(());
         };
+        let placing = job
+            .stop_move
+            .as_ref()
+            .is_some_and(|moving| moving.placing());
+        if let (Some(moving), Effect::Cancel(_)) = (&job.stop_move, &trade.effect) {
+            return moving.cancel_veto(store);
+        }
         let restoring = protected.restoring && matches!(trade.effect, Effect::Place(_));
-        if !restoring && !matches!(trade.effect, Effect::Cancel(_)) {
+        if !restoring && !placing && !matches!(trade.effect, Effect::Cancel(_)) {
             return Ok(());
         }
         if restoring {
@@ -470,16 +480,14 @@ impl Hyperliquid {
             .as_ref()
             .and_then(|j| j.protection.as_ref())
             .ok_or("Original protection is unavailable")?;
-        let grouping = p
-            .grouping
-            .ok_or("Original placement semantics are unavailable")?;
+        // A sized original goes back standalone, the way its replacement was sent.
+        let grouping = p.grouping.unwrap_or("na");
         // HL documents cloid format, without guaranteeing reuse after cancellation.
         // Put-back preserves economic parameters but is a new order/identity. It keeps the
         // original's namespace: Auto SL knows its own stop by that tag alone (TEAL-1182).
         let mut wire = p.original.clone();
         let original = Some(wire.c.as_str()).filter(|cloid| !cloid.is_empty());
-        wire.c =
-            safe_cex_engine::client_order_id::inherit_prefix(original, mint_cloid(cx)?, 10, false);
+        wire.c = keep_namespace(original, mint_cloid(cx)?);
         let mut order = p.before.clone();
         order.id.clear();
         order.status = OrderStatus::Creating;
@@ -498,6 +506,22 @@ impl Hyperliquid {
 }
 
 impl Amend {
+    /// A proven whole stop that stays a stop. Take profits were not proven to rest side by side.
+    pub(super) fn moves_whole_stop(&self) -> bool {
+        self.grouping.is_some()
+            && self.before.kind == OrderType::StopLoss
+            && self.target_kind == OrderType::StopLoss
+    }
+    fn restore_unconfirmed(&self) -> String {
+        let noun = match self.before.kind {
+            OrderType::TakeProfit => "take profit",
+            _ => "stop",
+        };
+        format!(
+            "{RESTORE_UNCONFIRMED} {} {noun} wasn’t confirmed, so your position may have no {noun}. Check your open orders before adding protection.",
+            self.before.symbol
+        )
+    }
     pub(super) fn restored_error(&self) -> Option<VenueError> {
         if !self.restoring {
             return None;
@@ -516,10 +540,20 @@ impl Amend {
 }
 impl Hyperliquid {
     pub(super) fn protective_replacement_active(&self) -> bool {
+        self.trading.active.as_ref().is_some_and(|j| {
+            j.protection.is_some()
+                && match &j.stop_move {
+                    Some(moving) => moving.placing(),
+                    None => j.effective,
+                }
+        })
+    }
+    pub(super) fn placing_stop_first(&self) -> bool {
         self.trading
             .active
             .as_ref()
-            .is_some_and(|j| j.effective && j.protection.is_some())
+            .and_then(|job| job.stop_move.as_ref())
+            .is_some_and(|moving| moving.placing())
     }
     pub(super) fn protective_trade_failure(
         &mut self,
@@ -529,6 +563,10 @@ impl Hyperliquid {
         let Some(job) = self.trading.active.as_mut() else {
             return Some(error);
         };
+        if let Some(moving) = &job.stop_move {
+            job.stop_note = moving.explain(cx.store, &mut error);
+            return Some(error);
+        }
         let Some(p) = job.protection.as_mut() else {
             return Some(error);
         };
@@ -536,14 +574,11 @@ impl Hyperliquid {
             if !matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent))
                 || error.kind == Some(ErrorKind::RateLimited)
             {
-                error.message = format!(
-                    "Restoring your Hyperliquid {} wasn’t confirmed: {}. Check your open orders before adding protection.",
-                    p.before.symbol, error.message
-                );
+                error.message = p.restore_unconfirmed();
                 error.outcome = Some(Outcome::Unknown);
                 error.protection = None;
+                error.presents = true;
                 job.replacing_stop = None;
-                job.stop_note = Some(error.message.clone());
                 return Some(error);
             }
             if error.outcome == Some(Outcome::NotSent) && restore_obsolete(cx.store, p) {
@@ -579,7 +614,8 @@ impl Hyperliquid {
             job.replacing_stop = None;
             return Some(error);
         }
-        if p.grouping.is_none() {
+        // An original already closed by the venue, or with no provable size, is not put back.
+        if p.grouping.is_none() && (job.cancel_missed || p.before.remaining <= 0.) {
             // A terminal-miss cancel cannot say whether the stop triggered (TEAL-58).
             error.message = if job.cancel_missed {
                 format!(
@@ -597,6 +633,10 @@ impl Hyperliquid {
         }
         p.refusal = Some(error);
         p.restoring = true;
+        // The engine settles a 429 or a retired owner itself: those need these words staged.
+        if let Some(plan) = job.custody.as_ref().and_then(|c| c.plan.as_ref()) {
+            let _ = cx.present_plan_failure(plan, p.restore_unconfirmed());
+        }
         job.steps.clear();
         job.steps.push_back(Step::Restore);
         self.pump_trades(cx);
@@ -624,7 +664,7 @@ fn has_position(store: &Store, order: &Order) -> bool {
     !order.reduce_only || closes_position(store, order)
 }
 
-fn closes_position(store: &Store, order: &Order) -> bool {
+pub(super) fn closes_position(store: &Store, order: &Order) -> bool {
     store.positions().iter().any(|p| {
         p.symbol == order.symbol
             && p.contracts > 0.
@@ -636,7 +676,8 @@ fn closes_position(store: &Store, order: &Order) -> bool {
 fn restore_obsolete(store: &Store, p: &Amend) -> bool {
     !store.loaded().positions
         || !has_position(store, &p.before)
-        || store.orders().iter().any(|o| {
+        // Sized and whole stops rest side by side, so nothing newer supersedes a sized one.
+        || p.grouping.is_some() && store.orders().iter().any(|o| {
             o.symbol == p.before.symbol
                 && o.side == p.before.side
                 && o.kind == p.before.kind

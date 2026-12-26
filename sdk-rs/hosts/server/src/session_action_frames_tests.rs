@@ -1812,42 +1812,66 @@ async fn exec_review_result(sent: &mut crate::out::Receiver, id: &str) -> Value 
     .expect("bounded EXEC factory seed result")
 }
 
+/// The old stop is cancelled only after the new one is listed (TEAL-1179), so whatever ends
+/// the cancel, the position keeps a stop.
 #[tokio::test]
-async fn typed_exec_break_even_expiry_during_cancel_reports_missing_stop() {
-    break_even_expiry(false, WriteEnd::Confirmed).await;
-    break_even_expiry(false, WriteEnd::Lost).await;
+async fn typed_exec_break_even_expiry_during_cancel_reports_the_new_stop() {
+    break_even_expiry(BreakEvenStep::Cancel, WriteEnd::Confirmed).await;
+    break_even_expiry(BreakEvenStep::Cancel, WriteEnd::Lost).await;
 }
 
 #[tokio::test]
 async fn typed_exec_break_even_expiry_after_placement_reports_venue_outcome() {
-    break_even_expiry(true, WriteEnd::Confirmed).await;
-    break_even_expiry(true, WriteEnd::Lost).await;
+    for step in [BreakEvenStep::Edit, BreakEvenStep::Place] {
+        break_even_expiry(step, WriteEnd::Confirmed).await;
+        break_even_expiry(step, WriteEnd::Unlisted).await;
+        break_even_expiry(step, WriteEnd::Lost).await;
+        break_even_expiry(step, WriteEnd::LostAndOldStopGone).await;
+    }
 }
 
 /// TEAL-1015: a step refused after its release claim never left the server, so an unsent
-/// cancel keeps the old stops, and only a replacement refused after it can lose them.
+/// edit or placement keeps the old stop, and an unsent cancel leaves both.
 #[tokio::test]
 async fn typed_exec_break_even_step_refused_after_its_claim_is_reported_not_sent() {
-    break_even_expiry(false, WriteEnd::Refused).await;
-    break_even_expiry(true, WriteEnd::Refused).await;
+    break_even_expiry(BreakEvenStep::Edit, WriteEnd::Refused).await;
+    break_even_expiry(BreakEvenStep::Place, WriteEnd::Refused).await;
+    break_even_expiry(BreakEvenStep::Cancel, WriteEnd::Refused).await;
 }
 
-#[derive(Clone, Copy, PartialEq)]
+/// The write in flight when the command reaches its time limit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BreakEvenStep {
+    /// The old stop covers the position, so it is moved in place.
+    Edit,
+    /// The old stop covers half the position, so the new one goes first.
+    Place,
+    /// The new stop is listed and the half stop is being cancelled.
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum WriteEnd {
     Confirmed,
+    /// Accepted, but the account's orders don't show it.
+    Unlisted,
     /// The connection failed after the handoff.
     Lost,
+    /// As `Lost`, and the exchange no longer lists the old stop.
+    LostAndOldStopGone,
     /// The transport refused the claimed write before its send.
     Refused,
 }
 
-async fn break_even_expiry(during_placement: bool, end: WriteEnd) {
+async fn break_even_expiry(step: BreakEvenStep, end: WriteEnd) {
     tokio::task::LocalSet::new()
         .run_until(async {
             let registry = crate::accounts::tests::registry();
+            let edits = step == BreakEvenStep::Edit;
             let tape = Tape {
                 hold: true,
-                full_stop: true,
+                full_stop: edits,
+                half_stop: !edits,
                 ..Default::default()
             };
             let account = delegated_account_with_algos(&registry, "A", "bybit", tape.clone(), true);
@@ -1877,40 +1901,60 @@ async fn break_even_expiry(during_placement: bool, end: WriteEnd) {
                 .await
                 .expect("break-even must send its venue request")
             };
-            let cancel = || {
-                json!({"retCode":0,"result":{"orderId":"full-stop","list":[
-            {"orderId":"full-stop","symbol":"BTCUSDT"}
-        ]},"retExtInfo":{"list":[{"code":0,"msg":"OK"}]}})
-                .to_string()
-            };
+            let old_stop = if edits { "full-stop" } else { "half-stop" };
+            let new_stop = if edits { "full-stop" } else { "new-stop" };
+            let list_new_stop = || tape.push_order(full_stop_row(new_stop, "50000"));
+            let accepted = || json!({"retCode":0,"result":{}}).to_string();
+            // The algo host's copy of the orders follows the engine's; a reply can overtake it.
+            let algo_host_reads_orders = || tokio::time::sleep(Duration::from_millis(100));
             let (mut id, mut events) = wait_for_write().await;
-            assert_eq!(
-                native_request_rows(&tape, "cancel")
-                    .first()
-                    .and_then(|row| row["orderId"].as_str()),
-                Some("full-stop"),
-                "{:?}",
-                tape.writes.lock().unwrap()
-            );
-            if during_placement {
-                answer(&events, id, cancel());
+            let rows = native_request_rows(&tape, "trading-stop");
+            assert_eq!(rows.len(), 1, "{:?}", tape.writes.lock().unwrap());
+            assert_eq!(rows[0]["tpslMode"], "Full", "{rows:?}");
+            assert_eq!(rows[0]["stopLoss"], "50000", "{rows:?}");
+            if step == BreakEvenStep::Cancel {
+                answer(&events, id, accepted());
+                // Accepted is not enough: the old stop stays until the new one is listed.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert_eq!(tape.writes.lock().unwrap().as_slice(), ["trading"]);
+                list_new_stop();
                 (id, events) = wait_for_write().await;
-                assert_eq!(native_request_rows(&tape, "trading-stop").len(), 1);
+                let cancels = native_request_rows(&tape, "cancel");
+                assert_eq!(cancels.len(), 1, "{cancels:?}");
+                assert_eq!(cancels[0]["orderId"], old_stop, "{cancels:?}");
             }
             assert!(start.elapsed() < Duration::from_secs(2));
             tokio::time::sleep(Duration::from_secs(2)).await;
-            match (during_placement, end) {
-                (false, WriteEnd::Confirmed) => answer(&events, id, cancel()),
-                (true, WriteEnd::Confirmed) => {
-                    answer(&events, id, json!({"retCode":0,"result":{}}).to_string())
+            match end {
+                WriteEnd::Confirmed if step == BreakEvenStep::Cancel => answer(
+                    &events,
+                    id,
+                    json!({"retCode":0,"result":{"orderId":old_stop,"list":[
+                        {"orderId":old_stop,"symbol":"BTCUSDT"}
+                    ]},"retExtInfo":{"list":[{"code":0,"msg":"OK"}]}})
+                    .to_string(),
+                ),
+                WriteEnd::Confirmed => {
+                    list_new_stop();
+                    algo_host_reads_orders().await;
+                    answer(&events, id, accepted());
                 }
-                (_, WriteEnd::Lost) => events
-                    .send(HostEvent::HttpFailed(
-                        id,
-                        "synthetic disconnected after handoff".into(),
-                    ))
-                    .unwrap(),
-                (_, WriteEnd::Refused) => events
+                WriteEnd::Unlisted => answer(&events, id, accepted()),
+                WriteEnd::Lost | WriteEnd::LostAndOldStopGone => {
+                    if end == WriteEnd::LostAndOldStopGone {
+                        let mut gone = full_stop_row(old_stop, "49000");
+                        gone["orderStatus"] = "Deactivated".into();
+                        tape.push_order(gone);
+                        algo_host_reads_orders().await;
+                    }
+                    events
+                        .send(HostEvent::HttpFailed(
+                            id,
+                            "synthetic disconnected after handoff".into(),
+                        ))
+                        .unwrap();
+                }
+                WriteEnd::Refused => events
                     .send(HostEvent::HttpNotSent(
                         id,
                         safe_cex_native::SendRefusal::Authority("synthetic refusal"),
@@ -1919,77 +1963,65 @@ async fn break_even_expiry(during_placement: bool, end: WriteEnd) {
             }
             let notice = msg_error_frame(&mut sent).await;
             let result = exec_review_result(&mut sent, intent).await;
+            let case = format!("{step:?} {end:?}: {result}");
             let message = result["error"].as_str().unwrap();
             assert_eq!(notice["d"]["data"][0], message);
-            assert_eq!(result["success"], false, "{result}");
-            if end != WriteEnd::Confirmed {
-                // A confirmed cancel means the command had an effect, whatever ended it.
-                let expected = if end == WriteEnd::Refused && !during_placement {
-                    "notSent"
-                } else {
-                    "unknown"
-                };
-                assert_eq!(result["errorDetails"]["outcome"], expected, "{result}");
+            assert_eq!(result["success"], false, "{case}");
+            assert!(
+                message.starts_with("Command reached its time limit."),
+                "{case}"
+            );
+            assert!(
+                message.ends_with("Remaining command steps were not run."),
+                "{case}"
+            );
+            assert!(!message.contains('{'), "a reason, not JSON: {case}");
+            if end != WriteEnd::Confirmed || step == BreakEvenStep::Place {
+                assert_eq!(result["errorDetails"]["outcome"], "unknown", "{case}");
             }
-            match (during_placement, end) {
-                (false, WriteEnd::Refused) => {
-                    assert!(
-                        message.contains(
-                            "The old-stop cancellation and replacement stop were not sent."
-                        ),
-                        "{result}"
-                    );
-                    assert!(message.contains("synthetic refusal"), "{result}");
-                    assert!(!message.contains('{'), "a reason, not JSON: {result}");
-                    assert!(!message.contains("unprotected"), "{result}");
-                    assert_eq!(
-                        result["errorDetails"]["elements"][0]["status"], "notSent",
-                        "{result}"
-                    );
-                    assert_eq!(tape.writes.lock().unwrap().as_slice(), ["cancel"]);
+            let old = format!("49000 ({old_stop})");
+            let expected = match (step, end) {
+                (BreakEvenStep::Edit | BreakEvenStep::Cancel, WriteEnd::Confirmed) => {
+                    vec!["Stop moved to 50000".to_owned()]
                 }
-                (true, WriteEnd::Refused) => {
-                    assert!(
-                        message.contains("The replacement stop was not sent."),
-                        "{result}"
-                    );
-                    assert!(message.contains("position may be unprotected"), "{result}");
-                    assert_eq!(
-                        tape.writes.lock().unwrap().as_slice(),
-                        ["cancel", "trading"]
-                    );
-                }
-                (false, end) => {
-                    let cancel_status = if end == WriteEnd::Confirmed {
-                        "acknowledged cancelling the old stops"
-                    } else {
-                        "Cancelling the old stops was not confirmed"
-                    };
-                    assert!(message.contains(cancel_status), "{result}");
-                    assert!(
-                        message.contains("replacement stop was not sent"),
-                        "{result}"
-                    );
-                    assert!(message.contains("position may be unprotected"), "{result}");
-                    assert_eq!(tape.writes.lock().unwrap().as_slice(), ["cancel"]);
-                }
-                (true, WriteEnd::Confirmed) => {
-                    assert!(message.contains("Stop moved to"), "{result}");
-                    assert!(!message.contains("unprotected"), "{result}");
-                    assert_eq!(
-                        tape.writes.lock().unwrap().as_slice(),
-                        ["cancel", "trading"]
-                    );
-                }
-                (true, WriteEnd::Lost) => {
-                    assert!(message.contains("replacement not confirmed"), "{result}");
-                    assert!(message.contains("position may be unprotected"), "{result}");
-                    assert_eq!(
-                        tape.writes.lock().unwrap().as_slice(),
-                        ["cancel", "trading"]
-                    );
-                }
+                // Past the time limit nothing more is sent, so the old stop is not cancelled.
+                (BreakEvenStep::Cancel, _) | (_, WriteEnd::Confirmed) => vec![
+                    "the new stop at 50000 is in place, but old stops may still be open".into(),
+                    "50000 (new-stop)".into(),
+                    old,
+                ],
+                (_, WriteEnd::Unlisted) => vec![
+                    "the exchange took the order at 50000 but doesn't list it yet".into(),
+                    format!("Stops listed now: {old}"),
+                ],
+                (_, WriteEnd::Lost) => vec![
+                    "moving the stop to 50000 was not confirmed".into(),
+                    format!("Stops listed now: {old}"),
+                ],
+                (_, WriteEnd::LostAndOldStopGone) => vec![
+                    "moving the stop to 50000 was not confirmed".into(),
+                    "No stop is listed, so the position may be unprotected".into(),
+                ],
+                (_, WriteEnd::Refused) => vec![
+                    "The last request was not sent.".into(),
+                    format!("the stop was not moved to 50000. Your stop is unchanged: {old}"),
+                    "synthetic refusal".into(),
+                ],
+            };
+            for part in expected {
+                assert!(message.contains(&part), "missing {part:?} in {case}");
             }
+            assert_eq!(
+                message.contains("unprotected"),
+                end == WriteEnd::LostAndOldStopGone,
+                "{case}"
+            );
+            let writes = if step == BreakEvenStep::Cancel {
+                vec!["trading", "cancel"]
+            } else {
+                vec!["trading"]
+            };
+            assert_eq!(*tape.writes.lock().unwrap(), writes, "{case}");
             session.close();
             registry.dispose(&account, Disposal::PageDisposed);
         })

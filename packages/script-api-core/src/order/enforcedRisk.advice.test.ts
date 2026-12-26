@@ -541,8 +541,9 @@ describe('actionable risk advice', () => {
       kind: 'refuse',
       reason: 'stopNotFound',
     });
-    expect(decideStopEdit(book, side, edit, 'snap')).toMatchObject({ kind: 'refuse', maxLossPrice: null });
+    // below 80 the stop-limit never fills; at 94.5 it does, and the trade's worst stays the 116 it already was
     const controls = [
+      { book, expected: 94.5 },
       { book: { ...book, orders: book.orders.filter((order) => order.id !== 'entry') }, expected: 94.5 },
       {
         book: {

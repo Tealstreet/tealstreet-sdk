@@ -408,8 +408,15 @@ impl BitgetFutures {
         self.account_request(cx, paths::SETTINGS.to_owned(), None, Request::Probe);
     }
 
+    /// Follows every change of the detected mode: exec sizes a full close by it.
+    pub(crate) fn publish_account_mode(&self, cx: &mut Cx<'_, Pending>) {
+        cx.store
+            .set_unified_account(self.account.detected && self.account.uta);
+    }
+
     fn private_detected(&mut self, cx: &mut Cx<'_, Pending>) {
         self.account.detected = true;
+        self.publish_account_mode(cx);
         self.account.signature_rejections = 0;
         self.account.probe.succeeded(cx, &());
         self.connect(cx, 3);
@@ -1733,6 +1740,7 @@ impl BitgetFutures {
         }
         self.account.probe.succeeded(cx, &());
         self.account.detected = false;
+        self.publish_account_mode(cx);
         self.account.generation += 1;
         self.account.fresh_positions.failed(cx, 0, u32::MAX, &error);
         for timer in [
@@ -1915,6 +1923,7 @@ impl BitgetFutures {
         self.account.uta = true;
         self.account.generation += 1;
         self.account.detected = false;
+        self.publish_account_mode(cx);
         self.account.positions_in_flight = false;
         self.account.balance_in_flight = false;
         self.account.orders_in_flight = false;

@@ -15,6 +15,7 @@ import {
   acknowledgeSend,
   applyVenueRead,
   NO_RESERVATIONS,
+  openFillJournal,
   recordFill,
   releaseNotSent,
   reserveSend,
@@ -28,7 +29,7 @@ import {
  */
 
 /** The fresh reads the release loop needs; the Rust engine exchange implements both. */
-type ReadableExchange = ExchangeLike & {
+export type ReadableExchange = ExchangeLike & {
   refreshAccountOrders?: (symbols?: string[]) => Promise<void>;
 };
 
@@ -80,7 +81,14 @@ export const trackCliExchange = (account: string, exchange: ExchangeLike): void 
 /** Admission: reserve every row in the same synchronous step as the decision. */
 export const reserveCliSends = (account: string, exchange: ExchangeLike, rows: readonly NewReservation[]): void => {
   let next = cliLedgerOf(account);
-  for (const row of rows) next = reserveSend(next, row);
+  const at = now();
+  for (const row of rows) {
+    next = reserveSend(next, row);
+    // a position frame can beat the fill event: the journal starts from the position before the send (TEAL-1150)
+    const market = marketOf(exchange, row.symbol);
+    const position = market ? provenLegs(exchange, row.symbol, market).legs[row.leg] : null;
+    next = openFillJournal(next, { account, symbol: row.symbol, leg: row.leg, position, at });
+  }
   writeCliLedger(account, next);
   exchanges.set(account, exchange as ReadableExchange);
   for (const row of rows) flights.set(row.sendId, { account, symbol: row.symbol, answered: false });
@@ -138,6 +146,15 @@ export const legPositions = (positions: readonly Position[], symbol: string, mar
   };
 };
 
+/** `legPositions` of the store, null where it proves nothing: not loaded, or a leg missing from an incomplete list. */
+const provenLegs = (exchange: ExchangeLike, symbol: string, market: Market): ReturnType<typeof legPositions> => {
+  const { hedged, legs } = legPositions(exchange.store?.positions ?? [], symbol, market);
+  const { positions, positionsComplete } = exchange.store?.loaded ?? {};
+  const proven = (size: number | null) =>
+    positions !== true || (size === 0 && positionsComplete !== true) ? null : size;
+  return { hedged, legs: { long: proven(legs.long), short: proven(legs.short), net: proven(legs.net) } };
+};
+
 const marketOf = (exchange: ExchangeLike, symbol: string) => exchange.store?.markets?.find((m) => m.symbol === symbol);
 
 /**
@@ -152,7 +169,7 @@ export const noteCliFill = (account: string, exchange: ExchangeLike, fill: Order
   const nativeSize =
     units === 'native' ? fill.amount : (market.isInverse ? fill.amount * fill.price : fill.amount) / contractSize;
   if (!Number.isFinite(nativeSize) || nativeSize <= 0) return;
-  const { hedged, legs } = legPositions(exchange.store?.positions ?? [], fill.symbol, market);
+  const { hedged, legs } = provenLegs(exchange, fill.symbol, market);
   let leg: ReservationLeg = 'net';
   if (hedged) {
     // a hedge fill moves the leg its order targets: an opening buy the long, a closing buy the short
@@ -185,7 +202,7 @@ export const noteCliPositions = (account: string, exchange: ExchangeLike, symbol
   if (!ledger) return;
   const market = marketOf(exchange, symbol);
   if (!market) return;
-  const { legs } = legPositions(exchange.store?.positions ?? [], symbol, market);
+  const { legs } = provenLegs(exchange, symbol, market);
   writeCliLedger(account, absorbFills(ledger, account, symbol, legs));
 };
 
