@@ -1,8 +1,11 @@
 # CLAUDE.md — safe-cex/src/webworker/postProcessors
 
 Pipeline of post-processors that runs on every throttled store
-update (4 Hz default). Each one mutates the snapshot before
-`postMessage` ships it to the main thread.
+update (4 Hz default). Each one sets fields on the snapshot before
+`postMessage` ships it to the main thread. **Never write into an order
+row:** FrameStore keeps unchanged rows across frames (TEAL-388), so a row
+written in place keeps the change in later snapshots. Replace the row and
+the `orders` array instead, as the chaser and TWAP enrichment do.
 
 **Hosts add their own independent post-processors** through
 `registerIndependentPostprocessor` (`registry.ts`); they are appended, so the

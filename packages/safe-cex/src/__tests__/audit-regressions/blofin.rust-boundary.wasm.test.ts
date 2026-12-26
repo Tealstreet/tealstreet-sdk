@@ -78,7 +78,10 @@ it.each([false, true])(
               feeCurrency: 'USDT',
             },
           ]);
-        if (path.endsWith('/batch-orders')) return ok([{ orderId: '300', code: '0' }]);
+        if (path.endsWith('/batch-orders')) {
+          const [{ clientOrderId }] = JSON.parse(request.body!);
+          return ok([{ orderId: '300', clientOrderId, code: '0' }]);
+        }
         if (path.endsWith('/set-margin-mode')) return ok({ code: '0' });
         if (path.endsWith('/orders-pending'))
           return ok(

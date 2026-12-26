@@ -55,6 +55,7 @@ mod store_frames;
 use managed_http::{HttpPacket, HttpPhaseOut};
 
 trait AnyEngine {
+    fn background_read_admission(&mut self, _now: f64, _token: u32, _expires_at: f64) {}
     #[cfg(feature = "address-nonce")]
     fn has_started(&self) -> bool {
         false
@@ -166,6 +167,11 @@ trait AnyEngine {
         Err(safe_cex_engine::request_context::Error::Revoked)
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities;
+    /// `Engine::stale_tickers`, read by the algo store projection.
+    #[cfg(all(feature = "algos", feature = "ticker-interest"))]
+    fn stale_tickers(&self, _now: f64) -> Vec<String> {
+        Vec::new()
+    }
     /// The venue's `order_minimum` (`Engine::order_minimum`), read by the algo store projection.
     #[cfg(feature = "algos")]
     fn order_minimum(
@@ -354,6 +360,10 @@ impl<V: Venue> AnyEngine for Engine<V> {
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         Engine::capabilities(self)
     }
+    #[cfg(all(feature = "algos", feature = "ticker-interest"))]
+    fn stale_tickers(&self, now: f64) -> Vec<String> {
+        Engine::stale_tickers(self, now)
+    }
     #[cfg(feature = "algos")]
     fn order_minimum(
         &self,
@@ -368,6 +378,13 @@ impl<V: Venue> AnyEngine for Engine<V> {
         update: safe_cex_engine::PublicFeedUpdate,
     ) -> Result<(), &'static str> {
         Engine::apply_public_feed(self, now, update)
+    }
+    fn background_read_admission(&mut self, now: f64, token: u32, expires_at: f64) {
+        Engine::handle(
+            self,
+            now,
+            Event::BackgroundReadAdmission { token, expires_at },
+        );
     }
     fn start(&mut self, now: f64) {
         Engine::start(self, now);
@@ -456,6 +473,12 @@ impl safe_cex_venues::Visit for Boxed {
 #[derive(Serialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 enum ActionOut<'a> {
+    BackgroundRead {
+        token: u32,
+        weight: u32,
+        url: &'a Option<String>,
+        core: bool,
+    },
     #[cfg(feature = "address-nonce")]
     RetireAddressSetup {
         task: u64,
@@ -662,6 +685,17 @@ fn encode(actions: &[Action]) -> String {
                 credential: *credential,
                 scope: *scope,
                 outcome: *outcome,
+            },
+            Action::Notice(Notice::BackgroundRead {
+                token,
+                weight,
+                url,
+                core,
+            }) => ActionOut::BackgroundRead {
+                token: *token,
+                weight: *weight,
+                url,
+                core: *core,
             },
             Action::Notice(Notice::Deactivate) => ActionOut::Deactivate,
             Action::Notice(Notice::CommandError { command, message }) => ActionOut::CommandError {
@@ -1549,6 +1583,13 @@ impl WasmEngine {
         self.inner.sync_host_time(now, utc)
     }
 
+    /// Issuance scheduling grants no network or mutation authority.
+    #[wasm_bindgen(js_name = backgroundReadAdmission)]
+    pub fn background_read_admission(&mut self, token: u32, expires_at: f64, now: f64) -> String {
+        self.inner.background_read_admission(now, token, expires_at);
+        self.flush()
+    }
+
     pub fn start(&mut self, now: f64) -> String {
         #[cfg(feature = "address-nonce")]
         if !self.inner.has_started()
@@ -1865,7 +1906,7 @@ impl WasmEngine {
             .frame(now, market_only)
             .unwrap_or_else(|| safe_cex_store_frames::empty(now));
         let fills = safe_cex_engine::wire::fills(&frame).unwrap_or_default();
-        self.algos.frame(&*self.inner, fills);
+        self.algos.frame(&*self.inner, now, fills);
         let frame = if market_only {
             frame
         } else {
@@ -2868,20 +2909,27 @@ mod tests {
                 ) || any(&OKX, venue),
                 order_read_covers: any(
                     &[
+                        "apexomni",
+                        "asterdex",
+                        "backpack",
                         "binance",
                         "binancepm",
                         "binanceinverse",
                         "binancespot",
+                        "binanceoptions",
                         "bingx",
                         "bitget",
                         "bitgetinverse",
                         "bitgetusdc",
+                        "bitrue",
                         "blofin",
                         "bybit",
                         "bybitdemo",
                         "paper",
                         "bybitinverse",
                         "bybitspot",
+                        "cryptocom",
+                        "derive",
                         "hyperliquid",
                         "hyperliquidspot",
                         "lighter",
@@ -2891,6 +2939,7 @@ mod tests {
                     ],
                     venue,
                 ) || any(&OKX, venue),
+                refuses_resting_entry_legs: venue == "paradex",
                 reduce_only_market: any(
                     &[
                         "bingx",
@@ -2948,6 +2997,7 @@ mod tests {
                     ],
                     venue,
                 ),
+                referrer: any(&["hyperliquid"], venue),
             };
             let Ok(engine) = super::WasmEngine::new(venue, &engine_options(venue, ""), None) else {
                 panic!("{venue} engine constructs");
@@ -3328,6 +3378,8 @@ mod tests {
             r#"{"op":"subscribeCandles","symbol":"BTCUSDT","interval":"1m"}"#,
             r#"{"op":"unsubscribeCandles","symbol":"BTCUSDT","interval":"1m"}"#,
             r#"{"op":"setTickerSymbols","symbols":["BTCUSDT"]}"#,
+            r#"{"op":"setTickerInterest","symbols":["BTCUSDT"]}"#,
+            r#"{"op":"setTickerInterest","symbols":null}"#,
             r#"{"op":"setPollScale","scale":4}"#,
             r#"{"op":"setPollScale","scale":null}"#,
             r#"{"op":"publicFeedUpdate","tickers":[]}"#,

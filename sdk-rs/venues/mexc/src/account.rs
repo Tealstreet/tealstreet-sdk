@@ -516,7 +516,8 @@ impl MexcFutures {
                     .is_none_or(|&updated| updated <= revision)
         });
     }
-    fn commit_order_snapshot(cx: &mut Cx<'_, Pending>, rows: Vec<Order>) {
+    /// `whole` once every kind of order of every market was read.
+    fn commit_order_snapshot(cx: &mut Cx<'_, Pending>, rows: Vec<Order>, whole: bool) {
         let rows = rows
             .into_iter()
             .map(|o| {
@@ -527,7 +528,8 @@ impl MexcFutures {
                 }
             })
             .collect();
-        cx.store.set_orders(rows);
+        cx.store
+            .set_orders_part(rows, whole.then_some(("account", &["account"])));
     }
     pub fn apply_order(
         &mut self,
@@ -1409,7 +1411,7 @@ impl MexcFutures {
                                     rows.push(o.clone());
                                 }
                             }
-                            Self::commit_order_snapshot(cx, rows);
+                            Self::commit_order_snapshot(cx, rows, s.symbol.is_none());
                         } else {
                             let mut rows = orders;
                             for o in cx.store.orders() {
@@ -1428,7 +1430,7 @@ impl MexcFutures {
                                     rows.push(o.clone());
                                 }
                             }
-                            Self::commit_order_snapshot(cx, rows);
+                            Self::commit_order_snapshot(cx, rows, false);
                         }
                     }
                 }

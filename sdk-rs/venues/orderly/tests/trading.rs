@@ -25,6 +25,13 @@ fn done(out: Vec<Action>, id: u32) -> Result<String, String> {
         .expect("command completion")
 }
 
+/// TEAL-936: what tells a position's own stop from an entry's, since both name a parent.
+const STANDALONE: Option<safe_cex_engine::model::StopScope> =
+    Some(safe_cex_engine::model::StopScope::Standalone);
+fn stop_scope(e: &Driver, id: &str) -> Option<safe_cex_engine::model::StopScope> {
+    let order = e.store().order(id).unwrap();
+    order.extra.as_ref().and_then(|extra| extra.stop_scope)
+}
 fn body(r: &safe_cex_engine::HttpRequest) -> serde_json::Value {
     serde_json::from_str(r.body.as_deref().unwrap()).unwrap()
 }
@@ -510,6 +517,7 @@ fn queued_second_stop_waits_for_first_pair_then_cancels_it_before_replacement() 
         s,
         r#"{"topic":"algoexecutionreportv2","ts":3000,"data":{"algoOrderId":101,"rootAlgoOrderId":100,"symbol":"PERP_BTC_USDC","algoType":"STOP_LOSS","algoStatus":"NEW","side":"SELL","triggerPrice":49000,"quantity":0,"seq":1}}"#,
     );
+    assert_eq!(stop_scope(&e, "101"), STANDALONE);
     let out = actions(&mut e);
     assert!(out.iter().any(|a| matches!(
         a,
@@ -1097,6 +1105,7 @@ fn child_before_pair_ack_gets_typed_creation_provenance_without_trusting_contrad
         );
         let out = actions(&mut e);
         assert!(done(out.clone(), 1).is_ok());
+        assert_eq!(stop_scope(&e, "101"), STANDALONE);
         if wire_type.is_empty() {
             assert!(out.iter().any(|a| matches!(a, Action::Http(r) if r.method == safe_cex_engine::Method::Delete && r.url.contains("order_id=100"))));
         } else {
@@ -2175,4 +2184,36 @@ fn lost_and_server_failed_writes_are_unknown_but_rejections_are_not() {
         out.iter()
             .any(|a| matches!(a, Action::Http(r) if r.method == safe_cex_engine::Method::Get))
     );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_write_refused_before_the_host_sends_it_names_its_command_and_reports_not_sent() {
+    let (mut e, _) = ready();
+    requests(&mut e);
+    let resting = e.store().orders().len();
+    place(
+        &mut e,
+        41,
+        r#"[{"symbol":"BTCUSDC","type":"limit","side":"buy","amount":1,"price":50000}]"#,
+    );
+    let write = requests(&mut e).pop().unwrap();
+    assert_eq!(e.http_write_commands(write.id), [41]);
+    e.legacy_http_not_sent(
+        2001.,
+        write.id,
+        safe_cex_engine::request_context::Error::Revoked,
+        safe_cex_engine::VenueError::new("The command ran out of time."),
+    );
+    let out = actions(&mut e);
+    assert!(!out.iter().any(|a| matches!(a, Action::Http(_))), "{out:?}");
+    let error = out
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 41, error }) => Some(error),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert_eq!(e.store().orders().len(), resting, "no placeholder row");
 }

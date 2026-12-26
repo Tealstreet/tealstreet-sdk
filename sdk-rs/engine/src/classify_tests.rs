@@ -1535,6 +1535,18 @@ fn order_gone_marks_only_a_proven_refusal() {
     assert!(matches!(uncertain.verdict(), Verdict::Unknown(_)));
     assert_eq!(uncertain.order_gone().error().cause_code, None);
 }
+/// TEALSTREET-NEXT-FC5: a refused nonce is an expected refusal under the same rule.
+#[test]
+fn stale_nonce_is_an_expected_refusal_with_a_closed_wire_name() {
+    let cause = crate::error::ErrorCause::StaleNonce;
+    assert!(cause.expected_refusal());
+    assert_eq!(
+        cause.order_refusal_str(),
+        None,
+        "not an order.rejected reason"
+    );
+    assert_eq!(serde_json::to_value(cause).unwrap(), "STALE_NONCE");
+}
 #[test]
 fn post_only_refusal_has_a_typed_cause_without_changing_legacy_text() {
     let error = crate::VenueError::post_only_refused("native refusal", "native refusal");

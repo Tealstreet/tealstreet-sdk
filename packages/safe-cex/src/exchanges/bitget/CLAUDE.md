@@ -993,8 +993,8 @@ the TS fallback to Classic (a later 40085 promotes). Every other failure (429/41
 transport failures once UTA is confirmed) retries through `startup::Backoff`
 (1 s doubling to 30 s, forever), so polling never stalls undetected. Before the
 account loads, only documented key refusals end startup with one
-`StartupFailed`: 40001/40006/40011/40012/40037 or an "environment is incorrect"
-message (`AuthInvalid`), 40014/40018 (`AuthPermission`), and 40009 after one
+`StartupFailed`: 40001/40006/40011/40012/40037/40099 (40099: a demo-trading key
+on live) or an "environment is incorrect" message (`AuthInvalid`), 40014/40018 (`AuthPermission`), and 40009 after one
 re-signed resend; timestamp codes stay transient. A UTA account on inverse or
 testnet fails startup as `Unsupported`, a missing passphrase or invalid
 read-only credentials as `InvalidInput`. Before the account loads, a socket login

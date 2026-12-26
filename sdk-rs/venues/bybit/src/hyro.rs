@@ -217,17 +217,17 @@ pub(crate) enum Found {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Page<'a> {
-    ret_code: Option<i64>,
+pub(crate) struct Page<'a> {
+    pub(crate) ret_code: Option<i64>,
     #[serde(borrow)]
-    result: PageResult<'a>,
+    pub(crate) result: PageResult<'a>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PageResult<'a> {
+pub(crate) struct PageResult<'a> {
     #[serde(borrow)]
-    list: Vec<OrderRow<'a>>,
+    pub(crate) list: Vec<OrderRow<'a>>,
     #[serde(default)]
     next_page_cursor: Option<String>,
 }

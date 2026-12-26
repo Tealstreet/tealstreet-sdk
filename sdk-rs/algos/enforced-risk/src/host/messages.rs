@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use safe_cex_num::js_number_string;
+use safe_cex_num::{js_number_string, js_to_precision, number_from_string};
 use serde::Serialize;
 
 use crate::types::PositionSide;
@@ -108,6 +108,19 @@ fn runtime<const N: usize>(
     }
 }
 
+pub fn auto_stop_distance_cap(percent: f64) -> RuntimeMessage {
+    runtime(
+        AUTO_STOP_DISTANCE_CAP.0,
+        AUTO_STOP_DISTANCE_CAP.1,
+        [("percent", Param::Number(percent))],
+    )
+}
+
+const AUTO_STOP_DISTANCE_CAP: (&str, &str) = (
+    "trade.enforced-risk-auto-stop-distance-cap",
+    "Size capped: the stop would be closer than {{percent}}% from price.",
+);
+
 fn text(value: &str) -> Param {
     Param::Text(value.to_owned())
 }
@@ -116,8 +129,10 @@ pub const AUTO_STOP_LIMIT_CANCEL_KEY: &str = "trade.enforced-risk-auto-stop-limi
 pub const AUTO_STOP_LIMIT_CANCEL_DEFAULT: &str = "Cancel your stop-limit on {{symbol}} {{side}}; auto stop loss then places a market stop at your max loss.";
 
 /// Every message the crate can emit, as `(key, English default)`. The English is the web's
-/// `riskText` default (no `en/trade.json` entry exists); other locales translate these keys.
-pub const RUNTIME_MESSAGES: [(&str, &str); 32] = [
+/// `riskText` default; `en/trade.json` holds it only for keys the SDK wrote (the Auto SL distance
+/// copy, TEAL-737 and TEAL-844, and the TEAL-736 bounds). Other locales translate these keys.
+pub const RUNTIME_MESSAGES: [(&str, &str); 47] = [
+    AUTO_STOP_DISTANCE_CAP,
     (NOT_SENT.0, NOT_SENT.1),
     (AUTO_MARKET.0, AUTO_MARKET.1),
     (AUTO_FLAT.0, AUTO_FLAT.1),
@@ -128,6 +143,13 @@ pub const RUNTIME_MESSAGES: [(&str, &str); 32] = [
     (AUTO_DATA.0, AUTO_DATA.1),
     (AUTO_PAST_MAX_LOSS.0, AUTO_PAST_MAX_LOSS.1),
     (AUTO_NO_FIT.0, AUTO_NO_FIT.1),
+    (
+        AUTO_PAST_MAX_LOSS_PAST_ENTRY.0,
+        AUTO_PAST_MAX_LOSS_PAST_ENTRY.1,
+    ),
+    (AUTO_NO_FIT_AT_MARKET.0, AUTO_NO_FIT_AT_MARKET.1),
+    (AUTO_NO_FIT_PAST_ENTRY.0, AUTO_NO_FIT_PAST_ENTRY.1),
+    (AUTO_NO_FIT_DISTANCE.0, AUTO_NO_FIT_DISTANCE.1),
     (AUTO_LIQUIDATION.0, AUTO_LIQUIDATION.1),
     (AUTO_STOP_LIMIT_CANCEL_KEY, AUTO_STOP_LIMIT_CANCEL_DEFAULT),
     (AUTO_NO_STOP.0, AUTO_NO_STOP.1),
@@ -146,10 +168,20 @@ pub const RUNTIME_MESSAGES: [(&str, &str); 32] = [
     (AUTO_NEAR_LIQUIDATION.0, AUTO_NEAR_LIQUIDATION.1),
     (AUTO_CANCEL_FAILED.0, AUTO_CANCEL_FAILED.1),
     (AUTO_MOVE_FAILED.0, AUTO_MOVE_FAILED.1),
+    (AUTO_MOVE_UNANSWERED.0, AUTO_MOVE_UNANSWERED.1),
+    (AUTO_PART_UNCOVERED.0, AUTO_PART_UNCOVERED.1),
+    (AUTO_STOP_TOO_LARGE.0, AUTO_STOP_TOO_LARGE.1),
+    (AUTO_LEFTOVER_STOP.0, AUTO_LEFTOVER_STOP.1),
+    (AUTO_LEFTOVER_STOP_MANUAL.0, AUTO_LEFTOVER_STOP_MANUAL.1),
+    (AUTO_LEFTOVER_STOPS.0, AUTO_LEFTOVER_STOPS.1),
+    (AUTO_LEFTOVER_STOPS_MANUAL.0, AUTO_LEFTOVER_STOPS_MANUAL.1),
+    (AUTO_UNNEEDED_STOP.0, AUTO_UNNEEDED_STOP.1),
+    (AUTO_STOP_PAST.0, AUTO_STOP_PAST.1),
     (AUTO_TRADER_FULL_STOP_PAST.0, AUTO_TRADER_FULL_STOP_PAST.1),
     (AUTO_TIGHTEN_KEPT.0, AUTO_TIGHTEN_KEPT.1),
     (AUTO_MOVING.0, AUTO_MOVING.1),
     (AUTO_TIGHTEN_FAILED.0, AUTO_TIGHTEN_FAILED.1),
+    (AUTO_MOVE_STUCK.0, AUTO_MOVE_STUCK.1),
     (AUTO_AWAITING_CONFIRMATION.0, AUTO_AWAITING_CONFIRMATION.1),
     (SIDE_LONG.0, SIDE_LONG.1),
     (SIDE_SHORT.0, SIDE_SHORT.1),
@@ -171,11 +203,11 @@ const AUTO_FLAT: Entry = (
 );
 const AUTO_NO_STOP_YET: Entry = (
     "trade.enforced-risk-runtime-auto-no-stop-yet",
-    "Not sent. Auto stop loss hasn’t placed this trade’s stop yet. Try again in a moment.",
+    "Not sent. Auto stop loss hasn’t placed this trade’s stop yet. Try again once it’s placed.",
 );
 const AUTO_COVERING_REST: Entry = (
     "trade.enforced-risk-runtime-auto-covering-rest",
-    "Not sent. Auto stop loss is still covering the rest of the position. Try again in a moment.",
+    "Not sent. Auto stop loss is still covering the rest of the position. Try again once it’s covered.",
 );
 const AUTO_RESTING_UNSUPPORTED: Entry = (
     "trade.enforced-risk-runtime-auto-resting-unsupported",
@@ -196,6 +228,22 @@ const AUTO_PAST_MAX_LOSS: Entry = (
 const AUTO_NO_FIT: Entry = (
     "trade.enforced-risk-runtime-auto-no-fit",
     "Not sent. No stop loss keeps this trade within its max loss with even the smallest size of this order.",
+);
+const AUTO_PAST_MAX_LOSS_PAST_ENTRY: Entry = (
+    "trade.enforced-risk-runtime-auto-past-max-loss-entry",
+    "Not sent. This trade already uses all of its max loss: the stop can’t sit nearer than the resting entry at {{price}}. Cancelling or reducing that entry makes room, and reducing or closing still works.",
+);
+const AUTO_NO_FIT_AT_MARKET: Entry = (
+    "trade.enforced-risk-runtime-auto-no-fit-market",
+    "Not sent. To keep this trade within its max loss with even the smallest size of this order, the stop would have to cross the market at {{price}}.",
+);
+const AUTO_NO_FIT_PAST_ENTRY: Entry = (
+    "trade.enforced-risk-runtime-auto-no-fit-entry",
+    "Not sent. The stop can’t sit nearer than the entry at {{price}}, and even there the smallest size of this order takes this trade past its max loss. Cancelling that entry or moving it nearer the market makes room.",
+);
+const AUTO_NO_FIT_DISTANCE: Entry = (
+    "trade.enforced-risk-runtime-auto-no-fit-distance",
+    "Not sent. Even the smallest size of this order would put the stop closer than {{percent}}% from price.",
 );
 const AUTO_LIQUIDATION: Entry = (
     "trade.enforced-risk-runtime-auto-liquidation",
@@ -253,9 +301,45 @@ const AUTO_MOVE_FAILED: Entry = (
     "trade.enforced-risk-runtime-auto-move-failed",
     "{{symbol}} {{side}}: auto stop loss could not move the stop to {{price}}{{reason}}. The current stop is kept; it retries on the next update.",
 );
+const AUTO_PART_UNCOVERED: Entry = (
+    "trade.enforced-risk-runtime-auto-part-uncovered",
+    "{{symbol}} {{side}}: {{uncovered}} of {{size}} has no stop loss{{reason}}. Auto stop loss keeps trying.",
+);
+const AUTO_STOP_TOO_LARGE: Entry = (
+    "trade.enforced-risk-runtime-auto-stop-too-large",
+    "{{symbol}} {{side}}: stop orders cover more than the position{{reason}} and could open an opposite position. Auto stop loss keeps trying to reduce them.",
+);
+const AUTO_LEFTOVER_STOP: Entry = (
+    "trade.enforced-risk-runtime-auto-leftover-stop",
+    "{{symbol}} {{side}}: the position is closed, but its stop at {{price}} is still open{{reason}} and could open a new position. Auto stop loss keeps trying to cancel it.",
+);
+const AUTO_UNNEEDED_STOP: Entry = (
+    "trade.enforced-risk-runtime-auto-unneeded-stop",
+    "{{symbol}} {{side}}: the auto stop loss order at {{price}} is no longer needed but is still open{{reason}}. Auto stop loss keeps trying to cancel it.",
+);
+const AUTO_LEFTOVER_STOP_MANUAL: Entry = (
+    "trade.enforced-risk-runtime-auto-leftover-stop-manual",
+    "{{symbol}} {{side}}: there is no open position, but an auto stop loss order at {{price}} is still open and could open a new position. Cancel that order yourself.",
+);
+const AUTO_LEFTOVER_STOPS: Entry = (
+    "trade.enforced-risk-runtime-auto-leftover-stops",
+    "{{symbol}} {{side}}: the position is closed, but {{stops}} of its stops are still open{{reason}} and could open a new position. Auto stop loss keeps trying to cancel them.",
+);
+const AUTO_LEFTOVER_STOPS_MANUAL: Entry = (
+    "trade.enforced-risk-runtime-auto-leftover-stops-manual",
+    "{{symbol}} {{side}}: there is no open position, but {{stops}} auto stop loss orders are still open and could open a new position. Cancel them yourself.",
+);
+const AUTO_MOVE_UNANSWERED: Entry = (
+    "trade.enforced-risk-runtime-auto-move-unanswered",
+    "the exchange did not answer in time",
+);
+const AUTO_STOP_PAST: Entry = (
+    "trade.enforced-risk-runtime-auto-stop-past",
+    "{{symbol}} {{side}}: the stop is past your max loss and has not moved to {{price}}.",
+);
 const AUTO_TRADER_FULL_STOP_PAST: Entry = (
     "trade.enforced-risk-runtime-auto-trader-full-stop-past",
-    "your own Full stop sits past your max loss. This venue keeps one Full stop per position, so auto stop loss cannot add its own beside it. Move your stop to {{price}} or nearer, or cancel it.",
+    "your own Full stop sits past your max loss. This venue keeps one Full stop per position, so auto stop loss cannot add its own beside it. Move your stop to {{price}} or nearer.",
 );
 const AUTO_TIGHTEN_KEPT: Entry = (
     "trade.enforced-risk-runtime-auto-tighten-kept",
@@ -268,6 +352,10 @@ const AUTO_MOVING: Entry = (
 const AUTO_TIGHTEN_FAILED: Entry = (
     "trade.enforced-risk-runtime-auto-tighten-failed",
     "Not sent. Auto stop loss could not tighten the stop for this order first{{reason}}. The stop is unchanged.",
+);
+const AUTO_MOVE_STUCK: Entry = (
+    "trade.enforced-risk-runtime-auto-move-stuck",
+    "Not sent. Your stop couldn’t be moved, so this add would risk more than your max loss.",
 );
 const AUTO_AWAITING_CONFIRMATION: Entry = (
     "trade.enforced-risk-runtime-auto-awaiting-confirmation",
@@ -332,6 +420,42 @@ pub fn auto_past_max_loss() -> RuntimeMessage {
 /// TS: riskMessages.autoNoFit.
 pub fn auto_no_fit() -> RuntimeMessage {
     entry(AUTO_NO_FIT)
+}
+
+/// TS: riskMessages.autoPastMaxLossPastEntry.
+pub fn auto_past_max_loss_past_entry(price: f64) -> RuntimeMessage {
+    runtime(
+        AUTO_PAST_MAX_LOSS_PAST_ENTRY.0,
+        AUTO_PAST_MAX_LOSS_PAST_ENTRY.1,
+        [("price", Param::Number(price))],
+    )
+}
+
+/// TS: riskMessages.autoNoFitAtMarket.
+pub fn auto_no_fit_at_market(price: f64) -> RuntimeMessage {
+    runtime(
+        AUTO_NO_FIT_AT_MARKET.0,
+        AUTO_NO_FIT_AT_MARKET.1,
+        [("price", Param::Number(price))],
+    )
+}
+
+/// TS: riskMessages.autoNoFitPastEntry.
+pub fn auto_no_fit_past_entry(price: f64) -> RuntimeMessage {
+    runtime(
+        AUTO_NO_FIT_PAST_ENTRY.0,
+        AUTO_NO_FIT_PAST_ENTRY.1,
+        [("price", Param::Number(price))],
+    )
+}
+
+/// A `noFit` the minimum stop distance alone caused (TEAL-844), worded as `auto_stop_distance_cap`.
+pub fn auto_no_fit_distance(percent: f64) -> RuntimeMessage {
+    runtime(
+        AUTO_NO_FIT_DISTANCE.0,
+        AUTO_NO_FIT_DISTANCE.1,
+        [("percent", Param::Number(percent))],
+    )
 }
 
 /// TS: riskMessages.autoLiquidation.
@@ -457,6 +581,151 @@ pub fn auto_move_failed(
     )
 }
 
+/// TS sizeText. A native size as text, without binary float noise.
+fn size_text(size: f64) -> Param {
+    let digits = js_to_precision(size, 12.0).expect("precision is in 1..=100");
+    Param::Text(js_number_string(number_from_string(&digits)))
+}
+
+/// TS: riskMessages.autoPartUncovered.
+pub fn auto_part_uncovered(
+    symbol: &str,
+    side: PositionSide,
+    uncovered: f64,
+    size: f64,
+    reason: Param,
+) -> RuntimeMessage {
+    runtime(
+        AUTO_PART_UNCOVERED.0,
+        AUTO_PART_UNCOVERED.1,
+        [
+            ("symbol", text(symbol)),
+            ("side", risk_side(side).into()),
+            ("uncovered", size_text(uncovered)),
+            ("size", size_text(size)),
+            ("reason", reason),
+        ],
+    )
+}
+
+/// TS: riskMessages.autoStopTooLarge.
+pub fn auto_stop_too_large(symbol: &str, side: PositionSide, reason: Param) -> RuntimeMessage {
+    runtime(
+        AUTO_STOP_TOO_LARGE.0,
+        AUTO_STOP_TOO_LARGE.1,
+        [
+            ("symbol", text(symbol)),
+            ("side", risk_side(side).into()),
+            ("reason", reason),
+        ],
+    )
+}
+
+/// TS: riskMessages.autoLeftoverStop.
+pub fn auto_leftover_stop(
+    symbol: &str,
+    side: PositionSide,
+    price: f64,
+    reason: Param,
+) -> RuntimeMessage {
+    runtime(
+        AUTO_LEFTOVER_STOP.0,
+        AUTO_LEFTOVER_STOP.1,
+        [
+            ("symbol", text(symbol)),
+            ("side", risk_side(side).into()),
+            ("price", Param::Number(price)),
+            ("reason", reason),
+        ],
+    )
+}
+
+/// TS: riskMessages.autoUnneededStop.
+pub fn auto_unneeded_stop(
+    symbol: &str,
+    side: PositionSide,
+    price: f64,
+    reason: Param,
+) -> RuntimeMessage {
+    runtime(
+        AUTO_UNNEEDED_STOP.0,
+        AUTO_UNNEEDED_STOP.1,
+        [
+            ("symbol", text(symbol)),
+            ("side", risk_side(side).into()),
+            ("price", Param::Number(price)),
+            ("reason", reason),
+        ],
+    )
+}
+
+/// TS: riskMessages.autoLeftoverStopManual.
+pub fn auto_leftover_stop_manual(symbol: &str, side: PositionSide, price: f64) -> RuntimeMessage {
+    runtime(
+        AUTO_LEFTOVER_STOP_MANUAL.0,
+        AUTO_LEFTOVER_STOP_MANUAL.1,
+        [
+            ("symbol", text(symbol)),
+            ("side", risk_side(side).into()),
+            ("price", Param::Number(price)),
+        ],
+    )
+}
+
+/// TS: riskMessages.autoLeftoverStops.
+pub fn auto_leftover_stops(
+    symbol: &str,
+    side: PositionSide,
+    stops: usize,
+    reason: Param,
+) -> RuntimeMessage {
+    runtime(
+        AUTO_LEFTOVER_STOPS.0,
+        AUTO_LEFTOVER_STOPS.1,
+        [
+            ("symbol", text(symbol)),
+            ("side", risk_side(side).into()),
+            ("stops", Param::Number(stops as f64)),
+            ("reason", reason),
+        ],
+    )
+}
+
+/// TS: riskMessages.autoLeftoverStopsManual.
+pub fn auto_leftover_stops_manual(
+    symbol: &str,
+    side: PositionSide,
+    stops: usize,
+) -> RuntimeMessage {
+    runtime(
+        AUTO_LEFTOVER_STOPS_MANUAL.0,
+        AUTO_LEFTOVER_STOPS_MANUAL.1,
+        [
+            ("symbol", text(symbol)),
+            ("side", risk_side(side).into()),
+            ("stops", Param::Number(stops as f64)),
+        ],
+    )
+}
+
+/// TS: riskMessages.autoMoveUnanswered. The reason [`auto_move_failed`] gives.
+pub fn auto_move_unanswered() -> RuntimeMessage {
+    entry(AUTO_MOVE_UNANSWERED)
+}
+
+/// TS: riskMessages.autoStopPast.
+pub fn auto_stop_past(symbol: &str, side: PositionSide, price: f64) -> RuntimeMessage {
+    runtime(
+        AUTO_STOP_PAST.0,
+        AUTO_STOP_PAST.1,
+        [
+            ("symbol", text(symbol)),
+            ("side", risk_side(side).into()),
+            ("price", Param::Number(price)),
+        ],
+    )
+}
+
 /// TS: riskMessages.autoTraderFullStopPast.
 pub fn auto_trader_full_stop_past(price: f64) -> RuntimeMessage {
     runtime(
@@ -491,6 +760,11 @@ pub fn auto_tighten_failed(reason: Param) -> RuntimeMessage {
         AUTO_TIGHTEN_FAILED.1,
         [("reason", reason)],
     )
+}
+
+/// TS: riskMessages.autoMoveStuck.
+pub fn auto_move_stuck() -> RuntimeMessage {
+    entry(AUTO_MOVE_STUCK)
 }
 
 /// TS: riskMessages.autoAwaitingConfirmation.
@@ -559,6 +833,7 @@ mod tests {
         let side = PositionSide::Long;
         let reason = || Param::reason(text("x"));
         let emitted = [
+            auto_stop_distance_cap(0.5),
             not_sent(auto_market()),
             auto_flat(),
             auto_no_stop_yet(),
@@ -568,6 +843,10 @@ mod tests {
             auto_data(),
             auto_past_max_loss(),
             auto_no_fit(),
+            auto_past_max_loss_past_entry(1.0),
+            auto_no_fit_at_market(1.0),
+            auto_no_fit_past_entry(1.0),
+            auto_no_fit_distance(0.5),
             auto_liquidation(),
             auto_stop_limit_cancel("S", side),
             auto_no_stop(),
@@ -583,10 +862,20 @@ mod tests {
             auto_near_liquidation("S", side, "1 USDT"),
             auto_cancel_failed("S", side, 1.0, reason()),
             auto_move_failed("S", side, 1.0, reason()),
+            auto_move_unanswered(),
+            auto_part_uncovered("S", side, 0.1, 0.3, reason()),
+            auto_stop_too_large("S", side, reason()),
+            auto_leftover_stop("S", side, 1.0, reason()),
+            auto_unneeded_stop("S", side, 1.0, reason()),
+            auto_leftover_stop_manual("S", side, 1.0),
+            auto_leftover_stops("S", side, 2, reason()),
+            auto_leftover_stops_manual("S", side, 2),
+            auto_stop_past("S", side, 1.0),
             auto_trader_full_stop_past(1.0),
             auto_tighten_kept("S", side, 1.0),
             auto_moving(),
             auto_tighten_failed(reason()),
+            auto_move_stuck(),
             auto_awaiting_confirmation(),
             risk_side(PositionSide::Long),
             risk_side(PositionSide::Short),

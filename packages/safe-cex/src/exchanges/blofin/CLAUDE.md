@@ -362,7 +362,7 @@ Controlled by `USE_NON_BATCH_ENDPOINT_FOR_REDUCE_ONLY` flag (currently `false`, 
 - Calculates number of lots needed: `Math.ceil(amount / maxSize)`
 - Distributes evenly with remainder as a final partial lot
 - Each split gets its own `clientOrderId`
-- When TP/SL is requested, payload includes both legacy top-level trigger fields (`slTriggerPrice` / `tpTriggerPrice`) and an `attachAlgoOrders` compatibility object so BloFin schema variants keep attached protection.
+- A normal order's TP/SL goes in the plain fields only (`slTriggerPrice` / `tpTriggerPrice` and their `*OrderPrice`). Since 2026-12-23 `attachAlgoOrders` on `/trade/order` and `/trade/batch-orders` means split levels, each a stop or a take profit with its own `size`. BloFin refuses an order carrying both forms (`152612`), which stopped every bracket entry until TEAL-1216. Only a trigger order (`order-algo`) still carries both legs in one `attachAlgoOrders` entry. BloFin's docs say the plain fields on `/trade/order` "will be deprecated soon".
 
 ### Combined TP/SL for Position Orders
 
@@ -609,6 +609,13 @@ an auth failure — they are real rejections but not credential problems.
   native callers set `Options.broker_attribution` for the same policy. It applies
   to normal, trigger and protective placements, including replacements.
 - Format: `clientOrderId = "${BROKER_ID}${uuid}".slice(0, 32)`
+- **Per-account BrokerID (TEAL-634):** `extra.blofinBrokerId` replaces the default in
+  the payload `brokerId` only, when it is 1-32 ASCII alphanumerics (else the default
+  is sent). The client-order-ID prefix stays `BROKER_ID` for every account, because
+  own-order recognition and ownership tags read it. The page passes it in the engine
+  JSON's `extra`; a hosted server takes it only from the verified proxy token's
+  `blofinBrokerId` claim, never from init fields (`sdk-rs/hosts/server/DESIGN.md`
+  Authentication). Never commit a real BrokerID besides the default.
 
 ## Tealstreet Proxy
 

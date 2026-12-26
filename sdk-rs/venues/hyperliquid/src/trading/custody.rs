@@ -21,6 +21,17 @@ pub(crate) const PACING: safe_cex_engine::request_context::Pacing =
         group: 1,
         minimum_gap_ms: 334.0,
     };
+/// A referral write gets its own short bound (`referrer::TIMEOUT_MS`), so a user write
+/// that arrives while it is out waits one short round trip at most.
+fn call_for(effect: &Effect) -> SerialCall {
+    match effect {
+        Effect::SetReferrer => SerialCall {
+            timeout_ms: super::referrer::TIMEOUT_MS,
+            ..call()
+        },
+        _ => call(),
+    }
+}
 fn call() -> SerialCall {
     SerialCall {
         auth: CallAuth::Preflight,
@@ -36,15 +47,23 @@ pub(super) struct Custody {
     intent_deadline: f64,
     intent_timer: Option<TimerId>,
     intent_expired: bool,
-    plan: Option<Plan>,
+    pub(super) plan: Option<Plan>,
     slot: Option<Slot>,
     context: Option<Context>,
     ready: bool,
     wait: Option<ConditionWait>,
+    /// The last write is settled with nothing after it yet: the plan may end or continue.
+    settled: bool,
 }
 impl Custody {
+    pub(super) fn settled(&self) -> bool {
+        self.settled
+    }
     pub(super) fn owner(&self) -> safe_cex_engine::request_context::Owner {
         self.preflight.owner()
+    }
+    pub(super) fn parked(&self) -> bool {
+        self.wait.is_some()
     }
     pub(super) fn amend_deadline(&self, now: f64) -> f64 {
         (now + AMEND_READ_MS).min(self.intent_deadline)
@@ -64,6 +83,7 @@ impl Hyperliquid {
         Some(format!("0x{}", safe_cex_crypto::hex(&address)))
     }
     pub(super) fn enqueue_trade(&mut self, cx: &mut Cx<'_, Pending>, mut job: Job) {
+        self.trading.last_write = cx.now;
         if self.trading.queue.len() >= 256 {
             cx.refuse_command(
                 Operation::Mutation,
@@ -138,6 +158,7 @@ impl Hyperliquid {
             context: None,
             ready,
             wait: None,
+            settled: false,
         });
         self.trading.queue.push_back(job);
         self.pump_trades(cx);
@@ -176,6 +197,13 @@ impl Hyperliquid {
         {
             return;
         }
+        if custody.settled {
+            match self.trading.active.as_mut().and_then(Job::take_unplaced) {
+                Some(error) => self.finish_trade(cx, Err(error)),
+                None => self.pump_trades(cx),
+            }
+            return;
+        }
         match cx.plan_slots(owner).and_then(|slots| {
             slots
                 .into_iter()
@@ -208,7 +236,9 @@ impl Hyperliquid {
             .custody
             .as_ref()
             .unwrap();
-        if custody.wait.is_some() {
+        // A released plan has no entry until its ready callback; a settled one never does.
+        let unready = custody.plan.is_some() && custody.slot.is_none() && !custody.settled;
+        if custody.wait.is_some() || unready {
             return false;
         }
         if custody.plan.is_none() && !custody.ready {
@@ -253,6 +283,31 @@ impl Hyperliquid {
             custody.context = None;
             custody.slot = None;
         }
+        Ok(())
+    }
+    /// Settle the accepted write and park, before knowing whether another one follows.
+    pub(super) fn settle_trade_write(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        context: &Context,
+    ) -> Result<(), VenueError> {
+        let custody = self
+            .trading
+            .active
+            .as_mut()
+            .and_then(|job| job.custody.as_mut())
+            .ok_or_else(|| safe_cex_engine::request_context::Error::State.venue_error())?;
+        let (Some(plan), Some(slot)) = (&custody.plan, &custody.slot) else {
+            return Err(safe_cex_engine::request_context::Error::State.venue_error());
+        };
+        // The amend's own bound ends first; the engine's only backs it up.
+        let bound = AMEND_READ_MS as u32 + 1_000;
+        let wait = cx
+            .serial_plan_settle_wait(plan, slot, context, bound)
+            .map_err(|e| e.venue_error())?;
+        custody.wait = Some(wait);
+        custody.slot = None;
+        custody.settled = true;
         Ok(())
     }
     pub(super) fn release_trade_builder(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -444,7 +499,7 @@ impl Hyperliquid {
                 let (plan, slot) = cx
                     .admit_serial_plan(
                         &custody.preflight,
-                        call(),
+                        call_for(&effect),
                         SerialPolicy {
                             credential: Some(authority),
                             pacing: None,
@@ -455,6 +510,18 @@ impl Hyperliquid {
                 custody.plan = Some(plan);
                 custody.slot = Some(slot);
             }
+            Some(plan) if custody.settled => {
+                let context = custody
+                    .context
+                    .as_ref()
+                    .ok_or_else(|| safe_cex_engine::request_context::Error::State.venue_error())?;
+                custody.slot = Some(
+                    cx.continue_settled_serial_plan(plan, context, call())
+                        .map_err(|e| e.venue_error())?,
+                );
+                custody.context = None;
+                custody.settled = false;
+            }
             Some(plan) => {
                 if let Some(context) = custody.context.take() {
                     custody.slot = Some(
@@ -462,7 +529,7 @@ impl Hyperliquid {
                             plan,
                             custody.slot.as_ref().unwrap(),
                             &context,
-                            call(),
+                            call_for(&effect),
                         )
                         .map_err(|e| e.venue_error())?,
                     );
@@ -481,7 +548,7 @@ impl Hyperliquid {
                     Effect::Place(_) if order_reply == OrderReply::FullPosition => {
                         safe_cex_engine::classify::Intent::Setting
                     }
-                    Effect::ScheduleCancel | Effect::Leverage { .. } => {
+                    Effect::ScheduleCancel | Effect::SetReferrer | Effect::Leverage { .. } => {
                         safe_cex_engine::classify::Intent::Setting
                     }
                     Effect::Cancel(_) if job.amend_source.is_none() => {
@@ -578,7 +645,8 @@ impl Hyperliquid {
     ) {
         let result = result.map_err(|error| {
             let error = job.journal.failure(job.amend_error(error));
-            if matches!(reporter, UnknownReporter::Venue) {
+            // The background referral write (`result`) reports no Unknown outcome.
+            if matches!(reporter, UnknownReporter::Venue) && job.result.is_none() {
                 match &job.batch {
                     Some(batch) => {
                         for (member, rows) in &batch.members {
@@ -646,6 +714,16 @@ impl Hyperliquid {
                 .as_ref()
                 .is_some_and(|custody| custody.intent_timer == Some(timer))
         }) {
+            // A stop move waiting for its new stop has already sent one: only its own wait ends it.
+            if let Some(job) = self
+                .trading
+                .queue
+                .get_mut(index)
+                .filter(|job| job.effective)
+            {
+                job.custody.as_mut().unwrap().intent_timer = None;
+                return true;
+            }
             let mut job = self.trading.queue.remove(index).unwrap();
             job.custody.as_mut().unwrap().intent_timer = None;
             self.finish_trade_owner(cx, &job, Err(intent_expired()), UnknownReporter::Venue);
@@ -671,10 +749,17 @@ impl Hyperliquid {
         retired: &HttpOwnerRetirement,
     ) -> Option<Preflight> {
         self.trading.queue.retain_mut(|job| {
-            let retired = job
-                .custody
-                .as_ref()
-                .is_some_and(|c| retired.matches_preflight(&c.preflight));
+            let retired = job.custody.as_ref().is_some_and(|c| {
+                retired.matches_preflight(&c.preflight)
+                    || c.plan
+                        .as_ref()
+                        .is_some_and(|plan| retired.matches_plan(plan))
+            });
+            if retired
+                && let Some(timer) = job.stop_move.as_mut().and_then(|moving| moving.end_wait())
+            {
+                self.trading.retired_intent_timers.push(timer);
+            }
             if retired && let Some(timer) = job.custody.as_mut().and_then(|c| c.intent_timer.take())
             {
                 self.trading.retired_intent_timers.push(timer);
@@ -701,7 +786,18 @@ impl Hyperliquid {
             {
                 self.trading.retired_intent_timers.push(timer);
             }
+            // A 5xx or 429 the engine sealed itself: the venue never saw the answer.
+            if self
+                .trading
+                .active
+                .as_ref()
+                .is_some_and(|job| job.result.is_some())
+                && !self.account.referrer_logged
+            {
+                self.account.referrer_sealed = true;
+            }
             self.trading.active = None;
+            self.trading.retired_unstamped = true;
             self.trading.inflight = false;
             self.trading.builder_wait = None;
             self.trading.amend_wait = None;
@@ -737,11 +833,14 @@ const NATIVE_ERROR: safe_cex_engine::classify::CodeTable = safe_cex_engine::clas
     unlisted: safe_cex_engine::classify::Verdict::Unknown(None),
     status: &[],
 };
-const WALLET_MISSING: &str = "User or API Wallet does not exist.";
+pub(super) const WALLET_MISSING: &str = "User or API Wallet does not exist.";
 const SCHEDULE_VOLUME: &str = "Cannot set scheduled cancel time until enough volume traded";
 pub(super) const POST_ONLY: &str = "Post only order would have immediately matched";
 const REDUCE_ONLY: &str = "Reduce only order would increase position.";
-const fn refusal(message: &'static str, kind: ErrorKind) -> safe_cex_engine::classify::Row {
+pub(super) const fn refusal(
+    message: &'static str,
+    kind: ErrorKind,
+) -> safe_cex_engine::classify::Row {
     safe_cex_engine::classify::Row {
         key: safe_cex_engine::classify::Key::Message(message),
         verdict: safe_cex_engine::classify::Verdict::Refused(kind),
@@ -762,9 +861,13 @@ pub(super) fn refusal_text(error: &str) -> Cow<'_, str> {
     match table_message(error) {
         REDUCE_ONLY => Cow::Borrowed(safe_cex_engine::error::REDUCE_ONLY_REFUSED),
         POST_ONLY => Cow::Owned(safe_cex_engine::error::post_only_refused_text(error)),
+        // Only a market order is sent IOC, at 5% from the current price (`wires`).
+        NO_MATCH => Cow::Borrowed(MARKET_UNFILLED),
         _ => Cow::Borrowed(error),
     }
 }
+pub(super) const NO_MATCH: &str = "Order could not immediately match against any resting orders.";
+pub(super) const MARKET_UNFILLED: &str = "Your market order was not filled because there were no orders to match within 5% of the current price. It was cancelled. Try a limit order.";
 /// The fixed text of a venue message: it appends " asset=N" and embeds live values.
 pub(super) fn table_message(message: &str) -> &str {
     let message = message
@@ -809,11 +912,11 @@ const PLACE_REFUSALS: [safe_cex_engine::classify::Row; 11] = [
     },
     place_refusal(REDUCE_ONLY),
     place_refusal("Order must have minimum value of $10."),
-    place_refusal("Order could not immediately match against any resting orders."),
+    place_refusal(NO_MATCH),
     place_refusal("Order has invalid price."),
     place_refusal("Order has invalid size."),
     place_refusal("Order has zero size."),
-    place_refusal("Builder fee has not been approved."),
+    place_refusal(super::BUILDER_UNAPPROVED),
     place_refusal("Reduce-only is invalid for spot trading."),
     // AGT-117: a spot bracket (limit or marketable entry) answers this as one row for the
     // whole group, with nothing filled or resting (live 2026-11-21, HYPE/USDC).
@@ -864,7 +967,7 @@ impl Request {
                 (source.symbol.clone(), record.order.client_order_id.clone()),
             ],
             Effect::Leverage { symbol, .. } => vec![(symbol.clone(), None)],
-            Effect::ScheduleCancel => vec![],
+            Effect::ScheduleCancel | Effect::SetReferrer => vec![],
         };
         safe_cex_engine::request_context::ReconciliationData::new(
             serde_json::to_string(&entries)
@@ -898,7 +1001,10 @@ impl Hyperliquid {
         if matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected)) {
             self.release_client_ids(&request.effect, |_| true);
         }
-        if error.outcome == Some(Outcome::Unknown) {
+        if request.effect.is_referral() {
+            // An account control with no order rows: nothing to reconcile.
+            self.referrer_answered(cx, &Err(error.clone()));
+        } else if error.outcome == Some(Outcome::Unknown) {
             self.mark_settings_uncertain(cx, &request.effect);
             self.schedule_orders(cx);
         } else if let Effect::Leverage { symbol, .. } = &request.effect {
@@ -942,6 +1048,8 @@ impl Hyperliquid {
             && (self.protective_replacement_active() && known_protective_refusal(&error.message))
         {
             &PROTECTIVE_REFUSAL
+        } else if request.effect.is_referral() {
+            &super::referrer::REFUSALS
         } else {
             &NATIVE_ERROR
         };
@@ -961,13 +1069,18 @@ impl Hyperliquid {
             let told = super::modify::unchanged(&source.symbol, &error.message);
             fact = cx.classify_write(&request.context, table, Some(&native), told)?;
         }
+        // A refused referral code is no failure the user caused or can act on.
+        let reports = request
+            .effect
+            .is_referral()
+            .then(safe_cex_engine::request_context::RejectionReports::default);
         cx.http_write_fact(
             &request.context,
             safe_cex_engine::classify::WriteFact::Failed {
                 fact: fact.clone(),
                 known_effects: false,
             },
-            None,
+            reports,
         )?;
         if let Some(job) = self.trading.active.as_mut() {
             job.journal.record_failure(fact.error().clone());
@@ -994,12 +1107,17 @@ impl Hyperliquid {
             Effect::Place(_) => Intent::Place,
             Effect::Cancel(_) if idempotent_cancel || job.protection.is_some() => Intent::Cancel,
             Effect::Cancel(_) | Effect::Modify { .. } => Intent::Amend,
-            Effect::ScheduleCancel | Effect::Leverage { .. } => Intent::Setting,
+            Effect::ScheduleCancel | Effect::SetReferrer | Effect::Leverage { .. } => {
+                Intent::Setting
+            }
         };
         let count = match &request.effect {
             Effect::Place(records) => records.len(),
             Effect::Cancel(orders) => orders.len(),
-            Effect::ScheduleCancel | Effect::Leverage { .. } | Effect::Modify { .. } => 1,
+            Effect::ScheduleCancel
+            | Effect::SetReferrer
+            | Effect::Leverage { .. }
+            | Effect::Modify { .. } => 1,
         };
         let Some(status) = status else {
             if let Some(job) = self.trading.active.as_mut() {
@@ -1032,7 +1150,9 @@ impl Hyperliquid {
                 statuses.get(row)
             };
             let result = match (&request.effect, status) {
-                (Effect::ScheduleCancel, _) => applied(AppliedEffect::Settings, None, None),
+                (Effect::ScheduleCancel | Effect::SetReferrer, _) => {
+                    applied(AppliedEffect::Settings, None, None)
+                }
                 (Effect::Leverage { symbol, .. }, _) => {
                     applied(AppliedEffect::Settings, None, Some(symbol.clone()))
                 }
@@ -1138,7 +1258,9 @@ impl Hyperliquid {
         idempotent_cancel: bool,
     ) -> Result<(), safe_cex_engine::request_context::Error> {
         use safe_cex_engine::classify::{BatchItem, Native, NativeCode, WriteFact};
-        if let Effect::Leverage { .. } | Effect::ScheduleCancel = &request.effect {
+        if let Effect::Leverage { .. } | Effect::ScheduleCancel | Effect::SetReferrer =
+            &request.effect
+        {
             return cx
                 .http_write_fact(
                     &request.context,

@@ -15,6 +15,8 @@ struct Pending(Context);
 #[derive(Default)]
 struct Probe {
     signed: bool,
+    /// Issues no reads at start; a `FetchLeverage` for "signed" issues one signed request it owns.
+    command_signed: bool,
     responses: usize,
     failures: usize,
     releases: Vec<HttpRelease>,
@@ -22,6 +24,9 @@ struct Probe {
 }
 impl Venue for Probe {
     type Pending = Pending;
+    fn fences_command_writes() -> bool {
+        true
+    }
     fn http_pacing(&self) -> &[Pacing] {
         &[Pacing {
             group: 1,
@@ -29,6 +34,9 @@ impl Venue for Probe {
         }]
     }
     fn start(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.command_signed {
+            return;
+        }
         for _ in 0..2 {
             let context = cx
                 .http_context(
@@ -103,6 +111,36 @@ impl Venue for Probe {
         panic!("engine-owned timer leaked");
     }
     fn on_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
+        if let Command::FetchLeverage { command, symbol } = &command
+            && symbol == "signed"
+        {
+            let context = cx
+                .http_context(
+                    Scope::Command(*command),
+                    Policy {
+                        operation: Operation::Read,
+                        credential: Some(safe_cex_engine::request_context::Credential {
+                            slot: safe_cex_engine::CredentialSlot::Primary,
+                            reference: safe_cex_engine::signing::KeyRef("fixture".into()),
+                        }),
+                        timeout_ms: 5_000,
+                        pacing: None,
+                        retry: RetryPolicy::Never,
+                    },
+                )
+                .unwrap();
+            cx.request_signed_managed(
+                context.clone(),
+                None,
+                Method::Post,
+                "https://venue.test/read".into(),
+                Some("{}".into()),
+                Box::new(Recipe),
+                Pending(context),
+            )
+            .unwrap();
+            return;
+        }
         if matches!(command, Command::FetchLeverage { symbol, .. } if symbol == "fatal-resource") {
             cx.send(
                 SocketId(safe_cex_engine::resource_ids::MAX_RESOURCE_ID + 1),
@@ -561,6 +599,66 @@ async fn parked_resources_stop_control(fatal: bool) {
     assert!(sent.lock().unwrap().is_empty());
 }
 
+/// TEAL-872 (Codex r4 1, #4426): the spawned signing task holds its command's authority guard until
+/// its own future drops. Aborting it (a discard, a stop) leaves a poll already running to finish,
+/// so the guard goes only once the task is gone, never while the provider may still sign.
+#[tokio::test(start_paused = true)]
+async fn a_signing_task_holds_its_commands_authority_until_it_is_gone() {
+    let (route, route_rx) = oneshot::channel();
+    let (_provider, provider_rx) = oneshot::channel();
+    let signer = Arc::new(ParkedSigner {
+        gates: Mutex::new(vec![provider_rx]),
+        started: AtomicUsize::new(0),
+        dropped: Arc::default(),
+    });
+    let mut host = Host::new(
+        safe_cex_engine::test_support::seeded_engine(Probe {
+            command_signed: true,
+            ..Probe::default()
+        }),
+        ControlledTransport {
+            gates: Mutex::new(vec![route_rx]),
+            sent: Handoffs::default(),
+            discarded: Arc::default(),
+            clock: || 0,
+        },
+    )
+    .with_signer(signer.clone())
+    .unwrap();
+    host.clock = || 0.;
+    host.engine.start(0.);
+    host.execute(&mut |_| {});
+    let authority = safe_cex_engine::test_support::Revocable::default();
+    assert!(
+        host.engine
+            .set_command_authority(0., 7, authority.authority())
+    );
+    host.engine.handle(
+        0.,
+        Event::Command(Command::FetchLeverage {
+            command: 7,
+            symbol: "signed".into(),
+        }),
+    );
+    host.execute(&mut |_| {});
+    route.send(()).unwrap();
+    ready(&mut host).await;
+    tokio::task::yield_now().await;
+    assert_eq!(signer.started.load(Ordering::SeqCst), 1);
+    assert_eq!(authority.held(), 1, "the provider signs under the guard");
+    host.stop();
+    assert_eq!(
+        authority.held(),
+        1,
+        "aborted, its future has not dropped yet"
+    );
+    assert!(!authority.revoke());
+    tokio::task::yield_now().await;
+    assert_eq!(signer.dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(authority.held(), 0, "gone with the task");
+    assert!(authority.revoke());
+}
+
 #[path = "managed_http_nonce_tests.rs"]
 #[cfg(feature = "dispatch-nonce")]
 mod nonce_tests;
@@ -588,6 +686,7 @@ async fn request_budget_legacy_refusal_retains_a_typed_host_event() {
         None,
         safe_cex_engine::request_budget::RequestClass::History,
         false,
+        None,
         events,
     );
     assert!(matches!(
@@ -633,4 +732,175 @@ async fn request_budget_refusal_is_typed_not_sent_before_signing_or_release() {
     assert!(host.engine.venue().releases.is_empty());
     assert!(host.managed_http.resources.is_empty());
     host.stop();
+}
+
+enum LegacyStep {
+    Session(safe_cex_engine::CommandId),
+    Write(safe_cex_engine::CommandId),
+    Readback,
+}
+/// Queues each write behind a session refresh, as Paradex does for its JWT.
+#[derive(Default)]
+struct LegacyQueue {
+    refused: Vec<(Error, VenueError)>,
+    answered: usize,
+}
+impl LegacyQueue {
+    fn post(cx: &mut Cx<'_, LegacyStep>, path: &str, step: LegacyStep) {
+        cx.request(
+            Method::Post,
+            format!("https://venue.test/{path}"),
+            vec![],
+            None,
+            step,
+        );
+    }
+}
+impl Venue for LegacyQueue {
+    type Pending = LegacyStep;
+    fn http_write_command(&self, pending: &LegacyStep) -> Option<safe_cex_engine::CommandId> {
+        match pending {
+            LegacyStep::Write(command) => Some(*command),
+            _ => None,
+        }
+    }
+    fn start(&mut self, _: &mut Cx<'_, LegacyStep>) {}
+    fn on_command(&mut self, cx: &mut Cx<'_, LegacyStep>, command: Command) {
+        if let Command::CancelOrders { command, .. } = command {
+            Self::post(cx, "session", LegacyStep::Session(command));
+        }
+    }
+    fn on_response(&mut self, cx: &mut Cx<'_, LegacyStep>, step: LegacyStep, _: Response<'_>) {
+        match step {
+            LegacyStep::Session(command) => Self::post(cx, "cancel", LegacyStep::Write(command)),
+            LegacyStep::Write(_) => {
+                self.answered += 1;
+                Self::post(cx, "readback", LegacyStep::Readback);
+            }
+            LegacyStep::Readback => (),
+        }
+    }
+    fn on_http_preparation_failed(
+        &mut self,
+        _: &mut Cx<'_, LegacyStep>,
+        _: LegacyStep,
+        reason: Error,
+        error: VenueError,
+    ) {
+        self.refused.push((reason, error));
+    }
+    fn on_request_failed(&mut self, _: &mut Cx<'_, LegacyStep>, _: LegacyStep, error: &str) {
+        panic!("a refused write is not a transport failure: {error}");
+    }
+    fn on_open(&mut self, _: &mut Cx<'_, LegacyStep>, _: SocketId) {}
+    fn on_message(&mut self, _: &mut Cx<'_, LegacyStep>, _: SocketId, _: &str) {}
+    fn on_close(&mut self, _: &mut Cx<'_, LegacyStep>, _: SocketId, _: u16) {}
+    fn on_timer(&mut self, _: &mut Cx<'_, LegacyStep>, _: TimerId) {}
+    fn book(&self, _: &str) -> Option<&Book> {
+        None
+    }
+    fn books(&self) -> Box<dyn Iterator<Item = (&str, &Book)> + '_> {
+        Box::new(std::iter::empty())
+    }
+}
+
+#[derive(Clone, Default)]
+struct LegacySends(Arc<Mutex<Vec<(RequestId, String)>>>);
+impl LegacySends {
+    fn paths(&self) -> Vec<String> {
+        let sent = self.0.lock().unwrap();
+        sent.iter()
+            .map(|(_, url)| url.rsplit('/').next().unwrap().to_owned())
+            .collect()
+    }
+}
+impl Transport for LegacySends {
+    fn connect(&self, _: SocketId, _: String, _: Events) -> mpsc::UnboundedSender<String> {
+        panic!("no socket");
+    }
+    fn request(&self, request: HttpRequest, _: Events) {
+        self.0.lock().unwrap().push((request.id, request.url));
+    }
+}
+
+#[tokio::test]
+async fn an_unmanaged_write_queued_behind_a_session_refresh_is_never_sent_after_expiry() {
+    use std::sync::atomic::AtomicBool;
+    for expires in [false, true] {
+        let sent = LegacySends::default();
+        let mut host = Host::new(
+            safe_cex_engine::test_support::seeded_engine(LegacyQueue::default()),
+            sent.clone(),
+        );
+        host.engine.start(0.);
+        let expired = Arc::new(AtomicBool::new(false));
+        let gate = expired.clone();
+        host.command_fences.insert(
+            7,
+            Arc::new(move || {
+                if gate.load(Ordering::Acquire) {
+                    Err("The command ran out of time.")
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+        let turn = |host: &mut Host<LegacyQueue, LegacySends>| {
+            host.execute(&mut |_| {});
+            while let Ok(event) = host.inbox.try_recv() {
+                host.dispatch(event);
+                host.execute(&mut |_| {});
+            }
+        };
+        let answer = |host: &mut Host<LegacyQueue, LegacySends>| {
+            let request = sent.0.lock().unwrap().last().unwrap().0;
+            host.engine.handle(
+                now_ms(),
+                Event::HttpResponse {
+                    request,
+                    response: Response {
+                        status: 200,
+                        headers: "",
+                        body: "{}",
+                    },
+                },
+            );
+        };
+        host.engine.handle(
+            now_ms(),
+            Event::Command(Command::CancelOrders {
+                command: 7,
+                ids: vec!["order".into()],
+            }),
+        );
+        turn(&mut host);
+        assert_eq!(sent.paths(), ["session"]);
+        expired.store(expires, Ordering::Release);
+        answer(&mut host);
+        turn(&mut host);
+        if expires {
+            assert_eq!(
+                sent.paths(),
+                ["session"],
+                "the queued write must not go out"
+            );
+            let refused = &host.engine.venue().refused;
+            assert_eq!(refused.len(), 1);
+            assert_eq!(refused[0].0, Error::Revoked);
+            assert_eq!(refused[0].1.message, "The command ran out of time.");
+            assert_eq!(
+                refused[0].1.outcome,
+                Some(safe_cex_engine::error::Outcome::NotSent)
+            );
+        } else {
+            assert_eq!(sent.paths(), ["session", "cancel"]);
+            // Expiry stops new writes, never the read that settles one already sent.
+            expired.store(true, Ordering::Release);
+            answer(&mut host);
+            turn(&mut host);
+            assert_eq!(sent.paths(), ["session", "cancel", "readback"]);
+            assert_eq!(host.engine.venue().answered, 1);
+            assert!(host.engine.venue().refused.is_empty());
+        }
+    }
 }

@@ -32,9 +32,27 @@ applied cancel; a plain cancel's row stays `applied`, which TWAP and the chaser 
 as gone. A failed replacement says the original "was already closed (filled or
 cancelled)", not "was cancelled" (or, for a sized stop, "was removed").
 
+**A whole-position stop moves by placing the new one first** (`trading/stop_move.rs`, TEAL-1158).
+Whole stops rest side by side on HL (live, TEAL-1182), so the old one is cancelled only
+once an order list shows the new one; `waitingForTrigger`, or an `oid` in the answer, proves nothing
+(TEAL-1087). While it waits (up to `stop_move::SHOWN_WAIT_MS`, 10 s, shared with Auto SL) the job sits
+in the queue and other trades go out. A refused new stop leaves the old one untouched. One never
+listed, or an unknown answer, keeps the old one and says both may still be open; so does a cancel
+that fails, naming both prices. If the position looks closed meanwhile, a position read issued after
+that decides: flat cancels both stops, still open cancels only the old one. Sized stops, a whole stop
+given a size and every take profit still cancel first; the put-back below serves all three.
+A moved stop keeps the first eight hex digits of its cloid on both paths, so Auto SL's stays Auto
+SL's, as on venues whose amend keeps the order.
+HL accepts a whole stop already past the mark and fires it at once (live 2026-12-24), so the engine's own
+crossed-trigger check is what refuses that move; HL itself refuses an off-tick price.
+
 Protective put-back kept per Sam's decision, SPLIT_PLAN_INVARIANT.md exception 2
-(doc #3355). After a definite full-position replacement refusal, master's existing
-policy attempts the captured original protection once with a fresh identity.
+(doc #3355). After a definite replacement refusal the captured original goes back once with a
+fresh identity: same size, trigger, kind and limit price. HL's modify cannot spare a sized stop this:
+it rejects triggers without `always_place`, and it cancels before it places. A sized original goes back
+under `na`, and no other stop supersedes it: sized and whole stops rest side by side (seen live with
+an Auto SL stop appearing mid-move, 2026-12-24). One the cancel found already
+closed may have fired, so it is not put back. An unconfirmed put-back says the position may have no stop.
 Source, fill, position, newer-protection and fresh-mark checks remain unchanged.
 The journal records this recovery without controlling dispatch.
 
@@ -195,8 +213,37 @@ cancel-then-replace; this is a deliberate departure. The action never carries
 `always_place`. The row keeps the order's client ID when it has one. An order
 without one (placed elsewhere) is modified without one, never given an invented
 client ID; HL echoes the cloid on `frontendOpenOrders` and `orderUpdates` rows of
-every order placed with one. The fresh `orderStatus` sizing read still runs first,
-so a partly filled order modifies only what is left.
+every order placed with one. The fresh reads below size it first, so a partly filled
+order modifies only what is left.
+
+**What is left of a partly filled limit (TEAL-1185).** An amend's `amount` is the new
+total, filled part included; HL's modify and the replacement of a cancel-then-replace
+take what should rest. So both send that total (or the old one, for a price-only edit)
+minus the filled part, rounded down to the lot. Measured live on mainnet, 2026-12-24:
+
+- `orderStatus` keeps an **open** order's placement-time `sz`, however much has filled
+  since. It never sizes an amend. It once answered `unknownOid` for a listed order.
+- `userFills` can lag a fill that the open-orders listing already shows.
+- `frontendOpenOrders.sz` is right while the order is open, so it is the source of the
+  filled part (the stored row counts too when it has seen more). An order the listing
+  misses has its status and listing read again twice, then the amend is refused `notSent`: fills unknown.
+- Once the order has **ended** (`filled`, `canceled`), its `orderStatus.sz` is exact.
+
+A total at or below the filled part, or nothing left, is refused with nothing sent.
+A fill can still land between the listing and the write, so after HL accepts the
+modify or cancel the engine reads the old order's `orderStatus` until it is terminal,
+within five seconds, before the command finishes:
+
+- After a cancel, the replacement is sized from those final fills. If nothing is left,
+  or the fills stay unknown, nothing is placed and the error says so.
+- After a modify, any fill beyond the listing's is cut from the new order with one more
+  `batchModify` (or a cancel, when what would remain is below HL's minimum), and that
+  order is checked the same way, at most three times. A linked entry is never cancelled
+  for this, because that would drop its TP/SL.
+- A final read or a cut that fails is shown: "… may still be open for more than you
+  asked. Check your open orders." Nothing is resent.
+
+Triggers, sized or whole-position, are not part of this and keep their status sizing.
 
 Live mainnet captures (TEAL-29, `tests/fixtures/hyperliquid-batch-modify.json`)
 show that HL cancels the original first, then places the new order:
@@ -336,6 +383,14 @@ they do not arm local position-refresh timers or account reads.
 
 ## Cancellation reporting
 
+**Cancel by client ID (TEAL-1121).** HL accepts a full-position stop or take profit as
+`waitingForTrigger`, with no oid, so its placement returns the cloid. A cancel may name
+that cloid (or the cloid of any open order): it is matched to the row carrying it and
+sent by that row's oid. A cancel sent before the row is listed is held by the engine
+(`placement_acks`, at most ten seconds) and goes out when the row arrives. If it never
+does, the refusal says HL hasn't listed the order yet, not that it isn't open. Two open
+rows sharing a cloid cancel neither. An amend still needs the oid.
+
 Decoded failed cancellation batches retain an indexed logical journal beside
 the engine's native classification and partial metadata. Confirmed rows report
 `applied` with effect `cancel` and their existing target IDs. Unproven rows
@@ -402,6 +457,8 @@ unprotected until it lands, and the original trigger was already accepted. It is
 re-placed as-is even when the mark has already crossed its trigger, and the venue
 fires it; it is never converted to a market close (AGT-47, Sam 2026-11-20). Only a
 closed position, newer protection or a fill since the cancel stops it.
+Its client ID is fresh but keeps the original's first eight hex digits, so an Auto SL
+stop goes back with its tag and a trader's own stop goes back without one (TEAL-1182).
 
 Rediscovering the market list (a HIP-3 catalogue retry) carries existing ticker
 rows without re-dating their marks (AGT-55), so it neither passes a stale mark nor
@@ -441,13 +498,46 @@ documented charge. The cap is 6,000 rows (120): a full 1m reply was seen at 5,18
 A flat 104 queued chart-sized reads ~15 s each (AGT-113); the shared host budget
 derives the same weight from the request body.
 
+## Shared background issuance
+
+The browser host stages ordinary account reads before the venue creates their
+HTTP Context (TEAL-798). Separate account workers share twelve issuance slots
+per resolved `/info` admission key. The coordinator reads that key's debt and
+updates a separate anonymous lease row in one IndexedDB transaction. It issues
+work only when debt plus outstanding reserved work leaves two seconds below
+the existing 48-second normal/bulk ceiling. This staging neither charges nor
+replaces physical admission; its classes, 429 floor and budgets remain unchanged.
+
+Core account reads retain precedence over other queued account work. A read
+waiting for issuance holds back only other staged reads; the same engine's
+candle, history and exempt reads still dispatch into the reserved headroom. Critical,
+fence and live builder-approval reads bypass this staging, and every DEX still participates in the
+reconciliation cover. Once issued, each background read keeps its existing
+20-second deadline. Slots release on completion or host retirement, with bounded
+leases recovering abandoned workers. When the staging row cannot be written, each
+realm issues through its own memory pool with the same twelve slots and headroom,
+bounded by the last shared clock it saw; fallback admission already costs double.
+While an intent waits, `startup.incomplete` carries `backgroundIssuanceWaiting`,
+its weight and the staged reads queued behind it. `Request::class` names every
+account read's priority and whether it is staged, with no wildcard default.
+Lease lifetimes use absolute performance time across realms, so wall-clock jumps
+cannot prematurely release a live slot. A staging-row failure does not switch
+otherwise healthy physical admission to fallback storage.
+The SDK has no active-account signal. Active-account-first scheduling would need
+a caller-supplied hint; no such hint is introduced here.
+
+The cold-start WASM fixture covers four, eight and twelve account engines sharing
+one egress, including a public candle read with a two-second deadline during
+bootstrap and a concurrent critical amend read. A critical read can still consume
+the reserved headroom; staging grants no candle priority over reconciliation.
+
 ## Stop-entry brackets (AGT-115)
 
 `wires` groups legs (`normalTpsl`) only with a limit or market entry. A stop or take-profit
 entry with a non-zero attached leg used to be placed without it; `preflight` now refuses the
 whole batch before any write with the engine's shared `stop_entry_legs_refusal` copy.
 
-A market entry dropped its legs too until AGT-117. It is a marketable Gtc limit at the
+A market entry dropped its legs too until AGT-117. It is a marketable Ioc limit at the
 slippage-capped price, so its legs now group with it exactly as a limit entry's do: market
 triggers at the entry's size (reduce-only on perps), each with the entry's `p` (the venue
 applies its own 10% slippage when a trigger fires). Verified live 2026-11-21 on a perp: a 220

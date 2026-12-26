@@ -394,3 +394,19 @@ fn no_options_is_a_successful_empty_listing() {
     assert_eq!(result(&h, 20), serde_json::json!([]));
     assert!(h.requests.is_empty());
 }
+
+#[test]
+fn a_failed_option_catalogue_still_publishes_the_public_account_state() {
+    let mut h = Harness::with_options(true);
+    h.seed();
+    assert!(!h.e.store().loaded().balance);
+    h.now += 251.;
+    h.collect();
+    h.reply(
+        "get_all_instruments",
+        r#"{"error":{"code":-32603,"message":"Internal error"}}"#,
+    );
+    let loaded = h.e.store().loaded();
+    assert!(loaded.balance && loaded.orders && loaded.positions);
+    assert_eq!(h.e.store().markets().len(), 1);
+}

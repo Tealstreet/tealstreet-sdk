@@ -214,6 +214,8 @@ pub(crate) struct OptionMarkets {
 
 pub struct CatalogueRead {
     context: Context,
+    /// Fixed for every page: a later account snapshot must not mix universes.
+    universe: Option<u32>,
     page: u32,
     markets: Vec<Market>,
     products: HashMap<String, DerivativeProduct>,
@@ -264,7 +266,8 @@ impl Derive {
             return;
         }
         state.loading = true;
-        self.option_catalogue_page(cx, 1, Vec::new(), HashMap::new());
+        let universe = state.universe;
+        self.option_catalogue_page(cx, universe, 1, Vec::new(), HashMap::new());
     }
 
     pub(crate) fn option_timer(
@@ -282,6 +285,7 @@ impl Derive {
     fn option_catalogue_page(
         &mut self,
         cx: &mut Cx<'_, Pending>,
+        universe: Option<u32>,
         page: u32,
         markets: Vec<Market>,
         products: HashMap<String, DerivativeProduct>,
@@ -293,7 +297,7 @@ impl Derive {
         let mut body = serde_json::json!({
             "instrument_type": "option", "expired": false, "page": page, "page_size": PAGE_SIZE,
         });
-        if let Some(universe) = self.option_markets.universe {
+        if let Some(universe) = universe {
             body["risk_universe_id"] = universe.into();
         }
         self.enqueue_read(
@@ -303,6 +307,7 @@ impl Derive {
             body.to_string(),
             Pending::OptionCatalogue(Box::new(CatalogueRead {
                 context,
+                universe,
                 page,
                 markets,
                 products,
@@ -339,8 +344,7 @@ impl Derive {
                         safe_cex_engine::startup::skipped_row(cx);
                         continue;
                     };
-                    if self
-                        .option_markets
+                    if read
                         .universe
                         .is_some_and(|id| row.risk_universe_id != Some(id))
                     {
@@ -370,7 +374,13 @@ impl Derive {
             }
         };
         if read.page < pages {
-            self.option_catalogue_page(cx, read.page + 1, read.markets, read.products);
+            self.option_catalogue_page(
+                cx,
+                read.universe,
+                read.page + 1,
+                read.markets,
+                read.products,
+            );
             return;
         }
         self.option_markets.loading = false;
@@ -411,6 +421,10 @@ impl Derive {
         self.option_markets.loading = false;
         cx.notice(Level::Warn, code::REQUEST_FAILED, error);
         self.option_markets.retry.failed(cx, ());
+        // Options are optional: a public session still gets its empty account state.
+        if self.options.public_data_only {
+            self.finish_public_startup(cx);
+        }
     }
 
     pub(crate) fn fetch_option_chains(&self, cx: &mut Cx<'_, Pending>) {

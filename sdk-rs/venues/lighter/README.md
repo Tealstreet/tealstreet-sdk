@@ -18,7 +18,11 @@ order indexes from that journal; engine-owned HTTP failures emit through the
 engine hook. This is the approved
 stop-after-UNKNOWN parity exception; uncertain placements are never replayed.
 Acknowledged group legs remain uncertain until individually observed, including
-when a later write fails.
+when a later write fails: that failure is Unknown and lists the unproven legs as
+unknown, while a definitively refused later order is listed as neither (TEAL-913).
+A submission made while legs are unproven stages the same words, so an
+engine-sealed 5xx or timeout lists them too; the Unknown telemetry hook drops
+those staged unknown indexes from its placed ids.
 
 Protective edits use a genuine MARK receipt no older than five seconds. Missing
 or stale proof triggers one unsigned target-market orderBookDetails read under
@@ -57,6 +61,15 @@ stop remains visible; refresh open orders before editing again. Sparse native
 rows revoke prior edit provenance rather than borrowing missing fields, and v1
 frames cannot grant it. A complete accepted native row can grant it again.
 The shared engine reports this refusal as a warning only with no write effects.
+
+A position-tied stop (native amount 0: a filled bracket's legs, or a position TP/SL
+from Lighter's own site) closes the whole position and is a valid original (TEAL-942).
+It moves only by native ModifyOrder with amount 0 while it waits on MARK, price only:
+a size change, or any edit that would need a cancel and replacement, refuses `NotSent`.
+
+An edit by the ID a placement returned (its client index) targets the native row once the
+stream has named it. Our optimistic copy under that index stays listed until the next
+census but holds no original, so editing it always refused (TEAL-942).
 
 ## Builder-fee exemptions
 
@@ -169,6 +182,19 @@ take its nonce, so continuing the local sequence made the next write fail
 that expires invalidate the counter, so the next write reads `nextNonce` first.
 An order-status refusal (`canceled-margin-not-allowed`) executed its transaction
 and keeps the sequence.
+
+**Each transaction gets its own nonce resync** (TEALSTREET-NEXT-FC5). The counter is
+per engine, so another tab, device or app signing with the same API key can leave it
+stale. A single, ungrouped place, cancel or setting (never a modify) answered `21104` is
+re-signed once with a fresh `nextNonce`, once per transaction rather than once per command.
+It is never retried when rate-limited (405/429), on 5xx, or for a protective edit answered
+408, and a protective put-back never retries.
+
+Only a definitive lone `21104` refusal, with nothing earlier in the command acknowledged,
+ends `Rejected` with cause `STALE_NONCE` and asks the user to try again. Every other
+`21104` (grouped or batched, rate-limited, unproven, or after an earlier
+acknowledged write) keeps the existing outcome and wording rules: see `Request::Submit` in
+`src/trading.rs` and its tests.
 
 ## Cancel ids (TEAL-303)
 

@@ -21,6 +21,13 @@ same-frame observations fill those unpublished copies in place: Hermes (mobile)
 pays per allocation, and per-field spreads made ticker ingest twice as slow
 (AGT-91). Reentrant notifications are delivered in order.
 A failing listener does not prevent peers from running or trigger recovery.
+ORDERS rows survive across frames (TEAL-388): an account re-sends its whole table on
+any order change, so `OrderFrameReader` (wire `OrderRows`) keeps a row whose bytes and
+text match the last table's, and reuses the text of a row whose numbers alone changed.
+An unchanged table keeps its array. Equality is exact bytes, so rows, errors, proofs and
+receipts are what a fresh read gives. **Order rows are shared across frames: replace them,
+never write into them.** A caller that reorders the returned array gets a fresh copy on
+the next read. `yarn bench:orders` measures it (`NODE_OPTIONS=--jitless` for Hermes).
 
 Sparse `OPTION_TICKERS` rows carry `Ticker.option` on the ticker baseline.
 A greeks-only update changes just the indexed row. A replacement ticker table
@@ -66,6 +73,12 @@ snapshot. A cancel then sends for the
 engine to answer; an amend, which those rows would size, is refused `PAGE_ORDERS_LOADING`; symbol cancels (a nuke sends one per symbol) never wait. Public-only
 mirrors accept source frames without constructing a page engine.
 
+`bitgetAccountMode` reads the flags of the last VENUE_STATE section (TEAL-1090).
+A delta carries that section only when it changed; a snapshot without it, or an
+undetected flag, makes the mode unknown again. It is not `StoreData` and notifies
+nobody: read it when sizing. Only ask it on a Bitget stream, since each venue
+encodes its own bytes.
+
 Derived sections replace socketHealth, activeChasers, activeTWAPs, ordersRisk,
 displayedPositions, displayedMargin and balance.info. Absence preserves state;
 explicit empty values clear it. A connection that sent `scxfSectionDeltas: 2`
@@ -78,17 +91,31 @@ Native subscription diagnostics retain their existing table protocol. Section 33
 
 ## Orders read covers
 
-`ordersReadCover(symbol)` answers "has an orders read sent after time T landed?" (AGT-426).
+`ordersReadCover(symbol)` estimates when a source orders read was sent (AGT-426).
 It reads SCXF `ORDERS_READ` (section 23, docs/plans/RUST_FRAME_FED_READ_COVER.md §4.2):
 the send time of the source's last orders read that spoke for `symbol` (the newer of its
 own and the account's; `''` is the account alone), on this realm's `Date.now()`. Covers
 commit only with the ORDERS rows beside them; ORDERS or a snapshot without the section, or
 `reset()`, clears them, so undefined means "unproven", never "no orders". Section 23 is read
 leniently: a malformed or unknown revision withholds covers and never fails the frame.
-The source clock offset is the largest recent `frame.time - Date.now()`, so a cover can be
-late by the fastest recent frame's transit; callers keep a margin (NX asks ≥ 3 s after the
-uncertain write). To judge absence after an ask at T: wait until the cover is ≥ T, then read
-`orders` in the same tick; on timeout say nothing. Covers prove absence, streams only presence.
+The source clock offset is the largest recent `frame.time - Date.now()`. A read sent at
+2,999 ms with 100 ms transit can project to 3,099 ms and appear to follow an ask at 3,000 ms.
+
+For causal absence checks, call `exchange.requestOrdersRead([symbol])` after the ask and
+keep its returned token. Check after the frame ingestion call returns; synchronous
+store listeners run before causal proof becomes visible. Wait for `store.hasOrdersReadCover(symbol, token)` and inspect
+`store.orders` in the same tick. Use an empty string to check account-wide coverage.
+On a transport sequence gap or baseline loss, call `store.invalidateOrdersReadProof()`
+before dropping frames. A fresh snapshot re-establishes eligibility. A throwing observer
+leaves proof intact when the frame commits. Missing coverage means the result is unknown.
+Phemex accepts symbol-scoped token requests and rejects account-wide token requests.
+Both worker and hosted sources receive
+the token through `refreshAccountOrders` and echo it beside committed ORDERS in SCXF
+section 36. A frame can carry several section 36 covers. `Frame.ordersReadTokens()`
+returns them newest first and `Frame.ordersReadToken()` returns the first.
+A token covers only the requested scope, even when an account census supplies the
+evidence. The source retains recent tokens independently across page namespaces and refuses
+new tokens when its retention limit is reached.
 
 ## Baselines and recovery
 

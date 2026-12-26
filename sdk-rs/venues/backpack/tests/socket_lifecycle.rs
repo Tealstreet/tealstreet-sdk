@@ -401,17 +401,44 @@ fn latency(h: &Harness) -> f64 {
     f64::from_le_bytes(status[8..16].try_into().unwrap())
 }
 
+/// `frame` without the ORDERS_STALE bit of its STATUS.
+fn but_stale_orders(mut frame: Vec<u8>) -> Vec<u8> {
+    use safe_cex_engine::wire::{loaded_flag, section, sections};
+    let at = sections(&frame)
+        .find(|(section, _)| *section == section::STATUS)
+        .map(|(_, status)| status.as_ptr() as usize - frame.as_ptr() as usize)
+        .unwrap();
+    let loaded = u32::from_le_bytes(frame[at..at + 4].try_into().unwrap());
+    frame[at..at + 4].copy_from_slice(&(loaded & !loaded_flag::ORDERS_STALE).to_le_bytes());
+    frame
+}
+
 fn full_denied_ingress(h: &mut Harness, socket: SocketId, now: f64, text: &str) {
     let before = store_frame(h);
+    let was_stale = h.engine.store().loaded().orders_stale;
     let timers: Vec<_> = h.timers.iter().map(|(id, _)| *id).collect();
     let reads: Vec<_> = h.http.iter().map(|r| r.id).collect();
     h.engine.handle(now, Event::WsMessage { socket, text });
     h.engine.prepare_dispatch(now);
     let actions: Vec<_> = h.engine.drain_actions().collect();
+    // Denied ingress may retire its socket, and losing the private one marks loaded orders stale
+    // (TEAL-933, #4447). Nothing else of the Store may move.
     assert_eq!(
-        store_frame(h),
-        before,
+        but_stale_orders(store_frame(h)),
+        but_stale_orders(before),
         "complete public/private Store unchanged"
+    );
+    let loaded = h.engine.store().loaded();
+    let lost_private = h
+        .connects
+        .iter()
+        .any(|(channel, id)| *channel == SocketChannel::Private && *id == socket)
+        && actions
+            .iter()
+            .any(|action| matches!(action, Action::WsClose { .. }));
+    assert_eq!(
+        loaded.orders_stale,
+        was_stale || lost_private && loaded.orders
     );
     for action in actions {
         match action {
@@ -1438,4 +1465,37 @@ fn native_frame_preflight_allows_exact_limit_and_refuses_one_extra_byte_as_capac
         h.message(public, TICKER);
         assert_eq!(h.engine.store().ticker(SYMBOL).unwrap().last, 105.);
     }
+}
+
+/// TEAL-933: its order list covers the whole account, so it ends a stream gap.
+#[test]
+fn the_order_list_after_a_private_reconnect_clears_the_stale_mark() {
+    let mut h = Harness::new(PublicFeedPolicy::Direct);
+    let old = h.open(SocketChannel::Private);
+    h.http.clear();
+    h.event(Event::WsClosed {
+        socket: old,
+        code: 1006,
+    });
+    assert!(h.engine.store().loaded().orders_stale);
+    h.advance(h.now + 2000.);
+    let new = h.socket(SocketChannel::Private);
+    assert_ne!(old, new);
+    h.http.clear();
+    h.open(SocketChannel::Private);
+    let list = h
+        .http
+        .iter()
+        .find(|request| request.url.ends_with("/orders"))
+        .expect("orders are listed at the reopen")
+        .id;
+    h.event(Event::HttpResponse {
+        request: list,
+        response: Response {
+            status: 200,
+            headers: "",
+            body: "[]",
+        },
+    });
+    assert!(!h.engine.store().loaded().orders_stale);
 }

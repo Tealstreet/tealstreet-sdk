@@ -122,4 +122,4 @@ workspace = true
 
 [[test]]
 name = "hosted_join_proof"
-required-features = ["hosted-join-proof", "backpack", "hyperliquid", "paradex", "lighter"]
+required-features = ["hosted-join-proof", "backpack", "hyperliquid", "paradex", "lighter", "grvt"]

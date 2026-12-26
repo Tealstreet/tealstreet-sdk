@@ -20,7 +20,13 @@ import { getStoragePath } from './storage-context';
 /** TEAL-471: the CLI reads the synced setting through its own login, and an outage never switches it off. */
 
 const enabledBody = {
-  enforcedRiskMode: { enabled: true, maxLoss: { kind: 'amount', value: 50 }, bufferBps: 5, accountOverrides: {} },
+  enforcedRiskMode: {
+    enabled: true,
+    maxLoss: { kind: 'amount', value: 50 },
+    bufferBps: 5,
+    minStopDistancePct: 1.25,
+    accountOverrides: {},
+  },
   enforcedRiskPlannedStops: { main: { BTCUSDT: { long: 59_000 } } },
 };
 
@@ -56,6 +62,7 @@ describe('enforced risk setting', () => {
     expect(read.status).toBe('known');
     if (read.status !== 'known') return;
     expect(read.settings.enabled).toBe(true);
+    expect(read.settings.minStopDistancePct).toBe(1.25);
     expect(read.settings.maxLoss).toEqual({ kind: 'amount', value: 50 });
     expect(read.plannedStops).toEqual(enabledBody.enforcedRiskPlannedStops);
   });

@@ -271,13 +271,28 @@ fn position_contract_cases() -> Vec<serde_json::Value> {
         instrument.is_inverse = Some(inverse);
         store.set_quantity_units(units);
         store.set_markets(vec![instrument]);
+        store.set_tickers(vec![Ticker {
+            id: "native-A".into(),
+            symbol: "A".into(),
+            mark: 4_000.,
+            last: 9_000.,
+            ..Ticker::default()
+        }]);
         let mut row = position("A");
         row.contracts = 0.3;
         store.set_positions(vec![row]);
         let pending = store.take_pending();
         let mut writer = FrameWriter::new(Vec::new(), 0.0);
         store.write(&pending, &mut writer);
-        cases.push(serde_json::json!({"frame": hex(&writer.finish()), "expectedNative": expected}));
+        let expected_pnl = if matches!(
+            units,
+            QuantityUnits::InverseNative | QuantityUnits::InverseContractSized
+        ) {
+            40_000.
+        } else {
+            10.
+        };
+        cases.push(serde_json::json!({"frame": hex(&writer.finish()), "expectedNative": expected, "expectedPnl": expected_pnl}));
     }
     let mut store = Store::default();
     let mut instrument = market("A", None);

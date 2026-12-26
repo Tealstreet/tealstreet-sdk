@@ -2652,3 +2652,43 @@ fn a_pending_leg_survives_a_restart_and_is_named() {
     assert!(h.requests.is_empty(), "{:?}", h.requests);
     assert!(failure(&h).contains("may still be open"), "{}", failure(&h));
 }
+
+/// TEALSTREET-NEXT-F5X recurrence (2026-12-16): a ladder placed by a build before
+/// restart links existed has no record anywhere, so a fresh engine knows the entry's
+/// link from its client ID but none of its legs' order IDs. Twenty open conditional
+/// orders on the symbol are named as candidates (twelve, then a count); none is read
+/// by a guessed ID or cancelled, and the entry's own confirmed cancel is kept.
+#[test]
+fn a_bracket_with_no_restart_record_names_its_candidates_and_cancels_none() {
+    let mut h = restarted(STEM);
+    cancel_restarted_entry(&mut h, STEM);
+    assert_open_orders_read(&h);
+    let rows: Vec<String> = (0..20)
+        .map(|n| open_row(2130063519084920833 + n, "TRIGGER_MARKET", "SELL"))
+        .collect();
+    h.reply(&open_orders(&rows));
+    assert!(h.requests.is_empty(), "{:?}", h.requests);
+    assert!(
+        h.sent.iter().all(
+            |(method, url, _)| *method != safe_cex_engine::Method::Delete
+                || url.contains(&format!("orderId={ENTRY}"))
+        ),
+        "only the entry itself is cancelled: {:?}",
+        h.sent
+    );
+    let warning = failure(&h);
+    assert!(
+        warning.contains(&format!("Entry {ENTRY} was cancelled")),
+        "{warning}"
+    );
+    assert!(warning.contains("may still be open"), "{warning}");
+    assert!(
+        warning.contains("their order IDs aren’t known here"),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("2130063519084920833 (TRIGGER_MARKET SELL)")
+            && warning.contains("and 8 more"),
+        "{warning}"
+    );
+}

@@ -451,3 +451,30 @@ fn protective_guard_cause_survives_only_a_wholly_unsent_projection() {
         assert_eq!(error.cause_code, None);
     }
 }
+
+#[cfg(feature = "serial-plans")]
+#[test]
+fn repeated_serial_identity_reads_compact_each_resolved_write() {
+    let mut writes = CommandWrites::new(2).unwrap().streamed_with(false);
+    for id in 1..=3 {
+        released(&mut writes, id);
+        let request = RequestId(id);
+        writes.pending_placement(request).unwrap();
+        assert!(writes.can_read_pending_identity(id));
+        assert!(writes.validate_serial_continuation(Some(id)).is_err());
+        assert!(!writes.can_reread_pending_identity());
+        writes.retain_serial_identity_for_read(id);
+        // A read that proved nothing may be read again; nothing may be written.
+        assert!(writes.can_reread_pending_identity());
+        assert!(writes.validate_serial_continuation(None).is_err());
+        writes
+            .resolve_placement(request, vec![format!("native-{id}")])
+            .unwrap();
+        assert!(writes.attempts.is_empty());
+        assert!(!writes.can_reread_pending_identity());
+    }
+    assert_eq!(
+        writes.streamed().unwrap().ids,
+        ["native-1", "native-2", "native-3"]
+    );
+}

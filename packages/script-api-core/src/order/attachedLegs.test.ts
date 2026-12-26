@@ -2,8 +2,8 @@ import type { Order } from '@tealstreet/safe-cex/src/types';
 
 import { describe, expect, it } from 'vitest';
 
-import { OrderSide, OrderStatus, OrderType } from '@tealstreet/safe-cex/src/types';
-import { attachedLegEntry, attachedStopLegOf } from './attachedLegs';
+import { OrderSide, OrderStatus, OrderStopScope, OrderType } from '@tealstreet/safe-cex/src/types';
+import { attachedLegEntry, attachedStopLegOf, isAttachedOrder } from './attachedLegs';
 
 const order = (overrides: Partial<Order>): Order =>
   ({
@@ -50,4 +50,12 @@ describe.each([
     expect(attachedLegEntry({ ...leg, parentId: leg.id }, [entry, leg])).toBeUndefined();
     expect(attachedStopLegOf(entry, [entry, { ...leg, side }])).toBeUndefined();
   });
+});
+
+it('reads a stop its venue marks as standalone as not attached, though a group is its parent (TEAL-936)', () => {
+  const stop = order({ id: 'leg', type: OrderType.StopLoss, side: OrderSide.Sell });
+  expect(isAttachedOrder(stop)).toBe(false);
+  expect(isAttachedOrder({ ...stop, parentId: 'group' })).toBe(true);
+  expect(isAttachedOrder({ ...stop, parentId: 'group', extra: { stopScope: OrderStopScope.Position } })).toBe(true);
+  expect(isAttachedOrder({ ...stop, parentId: 'group', extra: { stopScope: OrderStopScope.Standalone } })).toBe(false);
 });

@@ -32,6 +32,9 @@ function preparationReason(error, fallback) {
 
 // Closed /info admission state a host attaches to its refusal; anything else is dropped.
 const admissionCounts = Object.freeze(['info_weight', 'info_queue_depth', 'info_queue_ahead', 'info_debt_ms', 'info_pause_ms']);
+const spendCounts = ['window_ms'];
+for (let i = 1; i <= 3; i++) for (const suffix of ['count', 'weight', 'ms', 'engines']) spendCounts.push(`${i}_${suffix}`);
+const spendOwners = new Set(['page-candle-source', 'page-frame-fed-writer', 'account-worker', 'public-only']);
 const admissionLabels = Object.freeze({
   info_read_class: new Set(['normal', 'critical', 'bulk', 'reconciliation']),
   info_admission_stage: new Set(['prepare', 'dispatch']),
@@ -53,6 +56,20 @@ function admissionFields(error) {
       const value = Object.getOwnPropertyDescriptor(facts, name)?.value;
       if (allowed.has(value)) fields[name] = value;
     }
+    for (const suffix of spendCounts) {
+      const name = `info_spend_${suffix}`;
+      const value = Object.getOwnPropertyDescriptor(facts, name)?.value;
+      if (Number.isFinite(value)) fields[name] = duration(value);
+    }
+    for (let i = 1; i <= 3; i++) {
+      for (const [suffix, allowed] of [['owner', spendOwners], ['class', admissionLabels.info_read_class]]) {
+        const name = `info_spend_${i}_${suffix}`;
+        const value = Object.getOwnPropertyDescriptor(facts, name)?.value;
+        if (allowed.has(value)) fields[name] = value;
+      }
+    }
+    const truncated = Object.getOwnPropertyDescriptor(facts, 'info_spend_truncated')?.value;
+    if (typeof truncated === 'boolean') fields.info_spend_truncated = truncated;
     const changed = Object.getOwnPropertyDescriptor(facts, 'info_generation_changed')?.value;
     if (typeof changed === 'boolean') fields.info_generation_changed = changed;
   } catch { return {}; }
@@ -384,6 +401,10 @@ export function prepareFetch(request, fetcher = globalThis.fetch) {
           sent = true;
           // Start fetch before constructing the response continuation.
           const response = fetcher(url.href, init);
+          try {
+            const observation = packet.onHttpHandoff?.();
+            if (observation !== undefined) void Promise.resolve(observation).catch(() => undefined);
+          } catch { /* Diagnostics cannot affect fetch. */ }
           return Promise.resolve(response).then((value) => {
             const lines = [];
             value.headers.forEach((v, name) => lines.push(`${name}: ${v}`));

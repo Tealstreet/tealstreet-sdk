@@ -687,6 +687,9 @@ pub fn translate(
                     .collect::<Result<Vec<_>, _>>()?;
                 out.insert("symbols".into(), symbols.into());
             }
+            if let Some(token) = args.get(2).filter(|token| !token.is_null()) {
+                out.insert("readToken".into(), text(token, "readToken")?.into());
+            }
             one(command("refreshOrders", out, true))
         }
         // As `RustEngineExchange.updateSymbolMetadata`: the venue's rails or maximum
@@ -1546,6 +1549,13 @@ mod tests {
             .unwrap(),
             vec![Plan::Reply(Value::Null)]
         );
+    }
+
+    #[test]
+    fn web_refresh_account_orders_forwards_the_page_read_token() {
+        let token = "01234567-89ab-4def-8123-456789abcdef-000000000002";
+        let (wire, _) = web("refreshAccountOrders", json!([null, null, token]), &caps());
+        assert_eq!(wire["readToken"], token);
     }
 
     // A frame-fed page engine holding uncertain writes (`orders.held`): the source

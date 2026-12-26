@@ -1619,3 +1619,115 @@ fn a_refused_key_ends_the_start_with_the_reason() {
         Action::Notice(safe_cex_engine::Notice::StartupFailed { .. })
     )));
 }
+
+/// TEAL-933: a whole pass reads one market at a time, so the held ones are listed first.
+#[test]
+fn a_reopened_stream_lists_orders_of_held_markets_first() {
+    let other = MARKET.replace("E-BTC-USDT", "E-AAA-USDT");
+    let both = format!(
+        "{},{}",
+        other.trim_end_matches(']'),
+        MARKET.trim_start_matches('[')
+    );
+    let mut h = Harness::with_market(&both);
+    h.reply("/account", POSITION);
+    assert_eq!(h.e.store().positions().len(), 1);
+    let first = h.take("/openOrders");
+    assert!(first.url.contains("AAA"), "catalogue order: {}", first.url);
+    h.respond(first, r#"{"code":"0","data":[]}"#);
+    h.fire_at(h.now + 200.0);
+    h.reply("/openOrders", ORDER);
+    assert!(h.e.store().loaded().orders);
+
+    h.e.handle(h.now, Event::WsOpened { socket: h.private });
+    h.collect();
+    let first = h.take("/openOrders");
+    assert!(first.url.contains("BTC"), "{}", first.url);
+}
+
+const CONDITIONAL: &str = r#"{"code":"0","data":[{"orderId":"stop","clientOrderId":"stop-client","type":"MARKET","conditionOrder":true,"triggerType":1,"triggerPrice":90,"side":"SELL","status":"NEW","action":"CLOSE","price":0,"origQty":100,"executedQty":0}]}"#;
+const NONE: &str = r#"{"code":"0","data":[]}"#;
+
+fn covered(h: &mut Harness) -> bool {
+    sections(h.e.snapshot_frame(h.now)).any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+}
+/// A loaded account with a causal ask out for its market.
+fn asked() -> Harness {
+    let mut h = Harness::new();
+    h.reply("/account", EMPTY);
+    h.reply("/openOrders", NONE);
+    assert!(!covered(&mut h));
+    h.ask();
+    h
+}
+impl Harness {
+    fn ask(&mut self) {
+        self.e.handle(
+            self.now,
+            Event::Command(safe_cex_engine::Command::Venue {
+                command: 900,
+                action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+                    symbols: Some(vec!["E-BTC-USDT".into()]),
+                    token: "01234567-89ab-4def-8123-456789abcdef-000000000001".into(),
+                },
+            }),
+        );
+        self.collect();
+    }
+}
+#[test]
+fn a_markets_open_orders_with_its_conditionals_answer_a_causal_ask() {
+    let mut h = asked();
+    assert!(!covered(&mut h));
+    h.reply("/openOrders", CONDITIONAL);
+    assert_eq!(h.e.store().order("stop").unwrap().kind, OrderType::StopLoss);
+    assert!(covered(&mut h));
+}
+#[test]
+fn a_failed_or_partly_unreadable_order_read_never_covers() {
+    let bad = CONDITIONAL.replace(r#""origQty":100"#, r#""origQty":{}"#);
+    for body in [r#"{"code":"-1","msg":"unavailable"}"#, "{}", bad.as_str()] {
+        let mut h = asked();
+        h.reply("/openOrders", body);
+        assert!(!covered(&mut h), "{body}");
+    }
+}
+/// The list is behind what the stream already said, so its absences prove nothing either.
+#[test]
+fn a_list_behind_the_stream_never_covers() {
+    let partly = ORDER
+        .replace(r#""status":"NEW""#, r#""status":"PART_FILLED""#)
+        .replace(r#""executedQty":0"#, r#""executedQty":40"#);
+    // The stream counts contracts, ten of the list's units each.
+    for (filled, status, current) in [(10, "FILLED", NONE), (4, "PART_FILLED", partly.as_str())] {
+        for (body, covers) in [(ORDER, false), (current, true)] {
+            let mut h = Harness::new();
+            h.reply("/account", EMPTY);
+            h.reply("/openOrders", ORDER);
+            h.order(filled, status, "LIMIT", 100);
+            // The fill's own read, so the next one belongs to the ask.
+            h.reply("/openOrders", current);
+            h.ask();
+            h.reply("/openOrders", body);
+            assert_eq!(covered(&mut h), covers, "{status} {body}");
+            let live = h.e.store().orders().iter();
+            let live: Vec<f64> = live
+                .filter(|o| o.status == OrderStatus::Open)
+                .map(|o| o.filled)
+                .collect();
+            let known: &[f64] = if filled == 10 { &[] } else { &[40.0] };
+            assert_eq!(live, known, "{status} {body}");
+        }
+    }
+}
+#[test]
+fn an_order_placed_after_the_read_went_out_is_covered_only_by_the_next_read() {
+    let mut h = asked();
+    h.order(0, "NEW", "LIMIT", 100);
+    h.reply("/openOrders", NONE);
+    assert!(!covered(&mut h));
+    assert_eq!(h.e.store().orders().len(), 1);
+    h.fire_at(h.now + 500.0);
+    h.reply("/openOrders", ORDER);
+    assert!(covered(&mut h));
+}

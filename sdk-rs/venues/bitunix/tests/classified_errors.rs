@@ -415,38 +415,58 @@ fn mixed_cancel_unknown_first_preserves_caller_index_and_journal_order() {
 
 #[test]
 fn partial_cancel_is_effective_before_its_rejection_is_reported() {
-    let (mut e, _) = startup();
-    e.handle(
-        1.0,
-        Event::Command(Command::CancelOrders {
-            command: 1006,
-            ids: vec!["one".into(), "protect__position-1__tp".into()],
-        }),
-    );
-    let first = requests(&mut e).remove(0);
-    reply(
-        &mut e,
-        first.id,
-        r#"{"code":0,"data":{"successList":[{"orderId":"protect"}],"failureList":[]}}"#,
-    );
-    let second = requests(&mut e).remove(0);
-    reply(
-        &mut e,
-        second.id,
-        r#"{"code":20003,"msg":"Insufficient balance"}"#,
-    );
-    let kept = requests(&mut e)
-        .into_iter()
-        .find(|request| request.method == safe_cex_engine::Method::Post)
-        .expect("later kept-leg write follows resolved native refusal");
-    reply(&mut e, kept.id, r#"{"code":0,"data":{"orderId":"kept"}}"#);
-    let error = classified_failure(&mut e, 1006);
-    assert_eq!(error.outcome, None);
-    assert_eq!(error.message, "Insufficient balance");
-    assert_eq!(
-        e.store().order("protect__position-1__tp").unwrap().status,
-        OrderStatus::Canceled
-    );
+    for ordinary in ["one", "one__tp"] {
+        let (mut e, socket) = startup();
+        event(&mut e, socket, TPSL_SIZED);
+        e.handle(
+            1.0,
+            Event::Command(Command::CancelOrders {
+                command: 1006,
+                ids: vec![ordinary.into(), "protect__position-1__tp".into()],
+            }),
+        );
+        let first = requests(&mut e).remove(0);
+        reply(
+            &mut e,
+            first.id,
+            r#"{"code":0,"data":{"orderId":null,"clientId":null}}"#,
+        );
+        let read = requests(&mut e).remove(0);
+        reply(
+            &mut e,
+            read.id,
+            r#"{"code":0,"data":[{"symbol":"BTCUSDT","id":"protect","positionId":"position-1","tpPrice":null,"slPrice":"100000"}]}"#,
+        );
+        let second = requests(&mut e).remove(0);
+        reply(
+            &mut e,
+            second.id,
+            r#"{"code":20003,"msg":"Insufficient balance"}"#,
+        );
+        let actions = safe_cex_engine::test_support::prepared_now(&mut e);
+        assert!(actions.iter().all(|action| !matches!(action, Action::Http(request)
+            if request.url.ends_with("get_order_detail") || request.method == safe_cex_engine::Method::Post)));
+        let error = actions
+            .iter()
+            .find_map(|action| match action {
+                Action::Notice(Notice::CommandFailed {
+                    command: 1006,
+                    error,
+                }) => Some(error),
+                _ => None,
+            })
+            .expect("original ordinary cancel refusal");
+        assert_eq!(error.outcome, None);
+        assert_eq!(error.message, "Insufficient balance");
+        assert_eq!(
+            e.store().order("protect__position-1__tp").unwrap().status,
+            OrderStatus::Canceled
+        );
+        assert_eq!(
+            e.store().order("protect__position-1__sl").unwrap().status,
+            OrderStatus::Open
+        );
+    }
 }
 
 #[test]
@@ -508,6 +528,12 @@ fn after_failure_fallback_replacement_loss_is_an_unknown_write() {
         &mut e,
         cancel.id,
         r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[]}}"#,
+    );
+    let read = requests(&mut e).remove(0);
+    reply(
+        &mut e,
+        read.id,
+        r#"{"code":0,"data":{"symbol":"BTCUSDT","orderId":"one","qty":"3","tradeQty":"1","status":"CANCELED"}}"#,
     );
     let replacement = requests(&mut e).remove(0);
     assert_eq!(replacement.method, safe_cex_engine::Method::Post);

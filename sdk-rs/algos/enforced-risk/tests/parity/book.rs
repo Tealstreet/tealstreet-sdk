@@ -24,6 +24,18 @@ fn table<T: serde::de::DeserializeOwned>(hooks: &Wire, key: &str) -> Option<Tabl
     })
 }
 
+/// Compare to the legacy TS pricing with a positive distance that rounds away
+/// at the reference price. Rust's default and configured floor have their own controls.
+pub fn build_for_legacy_auto_stop(spec: &Wire) -> Book {
+    let mut book = build(spec);
+    if let AccountPolicy::Enforced(policy) = &mut book.policy {
+        policy.min_stop_distance_percent = Some(LEGACY_STOP_DISTANCE_PERCENT);
+    }
+    book
+}
+
+pub const LEGACY_STOP_DISTANCE_PERCENT: f64 = f64::MIN_POSITIVE;
+
 pub fn build(spec: &Wire) -> Book {
     let hooks = spec.get("hooks");
     let native: BTreeMap<String, f64> = hooks.get("nativeRemaining").read();
@@ -130,6 +142,7 @@ pub fn build(spec: &Wire) -> Book {
         reservation_of,
         frozen_max_loss: spec.maybe::<PerSide>("frozenMaxLoss"),
         auto_stop_max_adverse_move_bps: spec.maybe::<PerSide>("autoStopMaxAdverseMoveBps"),
+        auto_stop_loss: spec.get("autoStopLoss").is_true(),
     }
 }
 
@@ -262,6 +275,10 @@ pub fn out(book: &Book) -> Wire {
     put(
         "autoStopMaxAdverseMoveBps",
         book.auto_stop_max_adverse_move_bps.as_ref().map(Wire::of),
+    );
+    put(
+        "autoStopLoss",
+        book.auto_stop_loss.then_some(Wire::Bool(true)),
     );
     data.insert("hooks".to_string(), Wire::Obj(hooks));
     Wire::Obj(data)

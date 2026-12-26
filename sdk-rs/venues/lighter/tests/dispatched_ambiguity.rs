@@ -120,6 +120,9 @@ fn probe(status: u16, code: u64, unknown: bool) {
             Some(Outcome::Rejected)
         };
         assert_eq!(error.outcome, expected, "{case}/{status}/{code}: {error:?}");
+        if status == 200 && matches!(code, 23000 | 23100) {
+            assert_eq!(error.cause_code, None, "{case}/{status}/{code}");
+        }
         if unknown {
             let message = error.message.to_ascii_lowercase();
             // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).

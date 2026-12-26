@@ -44,18 +44,26 @@ export const restartStateScope = (venue: string, key: unknown, testnet = false):
   return `${venue}:${bytesToHex(sha256(utf8ToBytes(`tealstreet restart state\0${venue}\0${environment}\0${key.trim()}`)))}`;
 };
 
+/**
+ * What a new engine got from this tab (TEALSTREET-NEXT-F5X): `restored` a record, `none`
+ * stored (brackets placed in another tab, device or a build before TEAL-501 have none),
+ * a record it `refused` (dropped), or `unavailable` storage.
+ */
+export type RestartRestore = 'restored' | 'none' | 'refused' | 'unavailable';
+
 /** Give a new engine what this tab's earlier engine for the same account kept.
  * A record the engine refuses (another account, unreadable, older format) is dropped. */
-export const restoreRestartState = (host: RestartStateHost, scope: string): boolean => {
+export const restoreRestartState = (host: RestartStateHost, scope: string): RestartRestore => {
   const store = storage();
+  if (!store) return 'unavailable';
   const key = STORAGE_PREFIX + scope;
   let stored: string | null | undefined;
   try {
-    stored = store?.getItem(key);
+    stored = store.getItem(key);
   } catch {
-    return false;
+    return 'unavailable';
   }
-  if (!stored) return false;
+  if (!stored) return 'none';
   let restored = false;
   try {
     restored = host.restoreRestartState(scope, fromBase64(stored));
@@ -64,12 +72,12 @@ export const restoreRestartState = (host: RestartStateHost, scope: string): bool
   }
   if (!restored) {
     try {
-      store?.removeItem(key);
+      store.removeItem(key);
     } catch {
       /* Storage refused; the engine already applied nothing. */
     }
   }
-  return restored;
+  return restored ? 'restored' : 'refused';
 };
 
 /** Keep the engine's current restart state; returns the stored text, so an

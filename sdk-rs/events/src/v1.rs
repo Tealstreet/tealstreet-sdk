@@ -11,8 +11,9 @@
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-/// The router's owner cap; the full tenant-prefixed subject, never stripped (§3 rule 7).
-pub const MAX_OWNER_BYTES: usize = 512;
+/// The router's owner cap, in UTF-16 code units as its custody validator counts
+/// them; the full tenant-prefixed subject, never stripped (§3 rule 7).
+pub const MAX_OWNER_UTF16_UNITS: usize = 512;
 /// A transition batch on the link (§7).
 pub const MAX_EVENTS_PER_FRAME: usize = 50;
 /// The jobs an `algos` account entry shows, in TEAL-340's order (§6.3).
@@ -991,8 +992,23 @@ pub struct AlgoStoppedT1 {
 pub struct RiskAutoStopFailedT0 {
     pub symbol: String,
     pub side: PositionSide,
+    /// Closed (`AUTO_STOP_FAILED_REASONS`, `validate` refuses any other): `notSent`, `venueRejected`
+    /// or `unconfirmed`.
     pub reason: ReasonCode,
 }
+
+/// `risk.autoStop.failed`: the engine proved the stop was never sent.
+pub const AUTO_STOP_NOT_SENT: &str = "notSent";
+/// `risk.autoStop.failed`: the venue refused the stop and kept no order.
+pub const AUTO_STOP_VENUE_REJECTED: &str = "venueRejected";
+/// `risk.autoStop.failed`: no answer, an unreadable one, or one that may have rested.
+pub const AUTO_STOP_UNCONFIRMED: &str = "unconfirmed";
+/// The closed set of `risk.autoStop.failed` reasons (TEAL-984); consumers' copy keys on these.
+pub const AUTO_STOP_FAILED_REASONS: [&str; 3] = [
+    AUTO_STOP_NOT_SENT,
+    AUTO_STOP_VENUE_REJECTED,
+    AUTO_STOP_UNCONFIRMED,
+];
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -1058,6 +1074,10 @@ pub struct ShutdownT0 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub cause: Option<ShutdownCause>,
+    /// `delegated.shutdownWarning` only: when retention will stop the resident (ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub deadline: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1116,6 +1136,10 @@ pub struct TriggerRefusedT0 {
     /// `tooLarge`, or the first refused action's reason (§6.3).
     pub reason: ReasonCode,
     pub actions: Vec<TriggerActionT0>,
+    /// How many refusals for this reason the event stands for; absent means 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub count: Option<u32>,
 }
 
 /// A market price is not T1: the fired price and the user's own threshold are T0 (§6.5).
@@ -1453,7 +1477,9 @@ pub fn valid_venue(venue: &str) -> bool {
 }
 
 pub fn valid_owner(owner: &str) -> bool {
-    !owner.is_empty() && owner.len() <= MAX_OWNER_BYTES && !owner.chars().any(char::is_control)
+    !owner.is_empty()
+        && owner.encode_utf16().count() <= MAX_OWNER_UTF16_UNITS
+        && !owner.chars().any(char::is_control)
 }
 
 /// A camelCase code (`noClient48h`): at most three digits and a letter outside
@@ -1479,6 +1505,39 @@ fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_:".contains(&b))
+}
+
+/// An epoch id (§6.4): `box:boot:counter`, exactly three parts: the box label
+/// (`valid_box`), its boot id (`valid_boot`) and a counter from 1.
+pub fn valid_epoch(epoch: &str) -> bool {
+    let mut parts = epoch.split(':');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(box_id), Some(boot), Some(counter), None) => {
+            valid_box(box_id)
+                && valid_boot(boot)
+                && !counter.is_empty()
+                && counter.len() <= 20
+                && counter.bytes().all(|b| b.is_ascii_digit())
+                && !counter.starts_with('0')
+        }
+        _ => false,
+    }
+}
+
+/// A box label, as `X-Tealstreet-Box` carries it.
+pub fn valid_box(box_id: &str) -> bool {
+    (1..=64).contains(&box_id.len())
+        && box_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// A process boot id (the box's is a UUID).
+pub fn valid_boot(boot: &str) -> bool {
+    (1..=40).contains(&boot.len())
+        && boot
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
 }
 
 fn check(ok: bool, why: Invalid) -> Result<(), Invalid> {
@@ -1513,7 +1572,12 @@ impl EventMeta {
         }
         if let Some(stream) = &self.stream {
             check(
-                stream.epoch.as_deref().is_none_or(valid_id),
+                // Any producer's id, as before the link; the link holds box-made
+                // frames to the structured form (`BoxFrame::validate`).
+                stream
+                    .epoch
+                    .as_deref()
+                    .is_none_or(|epoch| valid_id(epoch) || valid_epoch(epoch)),
                 Invalid::Stream,
             )?;
             let transition = self.class == EventClass::Transition;
@@ -1616,7 +1680,10 @@ impl AccountBody {
             Self::AlgoStopped { t0, .. } => t0.symbol.as_deref().map_or(Ok(()), symbol),
             Self::RiskAutoStopFailed { t0, .. } => {
                 symbol(&t0.symbol)?;
-                reason(&t0.reason)
+                check(
+                    AUTO_STOP_FAILED_REASONS.contains(&t0.reason.as_str()),
+                    Invalid::Reason,
+                )
             }
             Self::RiskGateRefused { t0, .. } => reason(&t0.reason),
             Self::AccountKeyRefused { t0 } => check(
@@ -1628,6 +1695,7 @@ impl AccountBody {
             Self::TriggerExecuted { t0 } => validate_actions(&t0.automation_id, &t0.actions),
             Self::TriggerRefused { t0 } => {
                 reason(&t0.reason)?;
+                check(t0.count != Some(0), Invalid::Bounds)?;
                 validate_actions(&t0.automation_id, &t0.actions)
             }
             Self::AlertFired { t0 } => {
@@ -1717,6 +1785,587 @@ pub fn sum_upnl<'a>(rows: impl IntoIterator<Item = (Option<f64>, Option<&'a str>
     }
 }
 
+// ---------------------------------------------------------------------------
+// Account plane: the event link (§7) and interest (§8). Box and hub only; no
+// device ever sees these frames, so they have no TypeScript.
+// ---------------------------------------------------------------------------
+
+/// The link's protocol, sent in `hello`.
+pub const LINK_PROTOCOL: u8 = 1;
+/// The hub's link endpoint, on the host the box already posts to.
+pub const LINK_PATH: &str = "/internal/events";
+/// Both ends ping this often, and close a link silent for `LINK_SILENT_MS`.
+pub const LINK_PING_MS: u64 = 15_000;
+pub const LINK_SILENT_MS: u64 = 45_000;
+/// An interest lease lasts at most this long unless renewed (every 60 s).
+pub const MAX_INTEREST_LEASE_MS: u64 = 120_000;
+/// The fastest and slowest cadence a state stream may be asked for.
+pub const MIN_STATE_CADENCE_MS: u64 = 1_000;
+pub const MAX_STATE_CADENCE_MS: u64 = 3_600_000;
+/// Ids one `ack` may name.
+pub const MAX_ACK_IDS: usize = 512;
+
+/// Box to hub (§7's table). A frame type this build does not know fails to
+/// parse and is dropped by the hub.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum BoxFrame {
+    /// A new link. The hub marks this box's unended epochs ended and re-sends
+    /// all interest.
+    Hello {
+        #[serde(rename = "box")]
+        box_id: String,
+        /// `state::boot_id`, one per process.
+        boot: String,
+        protocol: u8,
+    },
+    /// Transitions, in order per account (Phase 3).
+    Events { events: Vec<AccountEventV1> },
+    /// One state frame, sent at cadence while interest is live; never acked.
+    State { envelope: Box<AccountEventV1> },
+    /// Transitions the outbox evicted, named rather than silently lost.
+    Gap(LinkGap),
+    /// A resident's start, a change of its running jobs, or its end (§7).
+    Epoch(LinkEpoch),
+}
+
+/// Jobs one `epoch` frame lists; `jobCount` stays the true count.
+pub const MAX_EPOCH_JOBS: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EpochStatus {
+    Running,
+    Ended,
+}
+
+/// How a resident ended (§7's table): `stop` and `serverStop` are clean ends
+/// from the algo host or a stop site, `fence` and `signerFailure` list the jobs
+/// they found before acting, `returned` is an AGT-383 in-place return whose jobs
+/// run on under COSIGNED.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EpochEnd {
+    Stop,
+    ServerStop,
+    Fence,
+    SignerFailure,
+    Returned,
+}
+
+/// One running job an `epoch` frame lists: each TWAP once, and each chase that
+/// is not a TWAP's slice. `symbol` and `side` are absent when the box cannot
+/// read them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpochJob {
+    pub job_id: String,
+    pub venue: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<OrderSide>,
+    #[serde(rename = "type")]
+    pub algo: AlgoType,
+}
+
+/// `epoch {id, owner, account, epoch, ownerEpoch, revision, started, status,
+/// endedAt, end, clean, jobs, jobCount}` (§7). `id` hashes owner, account,
+/// epoch and the per-epoch `revision`, which every frame of the epoch raises;
+/// `ack` names it. `endedAt`, `end` and `clean` are present exactly when ended.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkEpoch {
+    pub id: String,
+    pub owner: String,
+    pub account: AccountRef,
+    pub epoch: String,
+    pub owner_epoch: Option<u64>,
+    pub revision: u64,
+    /// When the resident started, on the box's clock (ms).
+    pub started: u64,
+    pub status: EpochStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<EpochEnd>,
+    /// False only when the end's `jobs` names a running job (§7's table).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean: Option<bool>,
+    pub jobs: Vec<EpochJob>,
+    pub job_count: u32,
+}
+
+impl LinkEpoch {
+    /// `sha256(owner \0 digest \0 "epoch" \0 epoch \0 revision)`.
+    pub fn frame_id(owner: &str, digest: &str, epoch: &str, revision: u64) -> String {
+        use sha2::Digest;
+        let key = format!("epoch\0{epoch}\0{revision}");
+        let input = [owner, digest, key.as_str()].join("\0");
+        sha2::Sha256::digest(input.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    /// A running list, capped at `MAX_EPOCH_JOBS` with the true count kept.
+    pub fn running(
+        owner: &str,
+        account: AccountRef,
+        epoch: &str,
+        owner_epoch: Option<u64>,
+        revision: u64,
+        started: u64,
+        mut jobs: Vec<EpochJob>,
+    ) -> Self {
+        let job_count = u32::try_from(jobs.len()).unwrap_or(u32::MAX);
+        jobs.truncate(MAX_EPOCH_JOBS);
+        Self {
+            id: Self::frame_id(owner, &account.digest, epoch, revision),
+            owner: owner.to_owned(),
+            account,
+            epoch: epoch.to_owned(),
+            owner_epoch,
+            revision,
+            started,
+            status: EpochStatus::Running,
+            ended_at: None,
+            end: None,
+            clean: None,
+            jobs,
+            job_count,
+        }
+    }
+
+    /// This epoch's end at `revision`, listing `jobs` (read before the stop
+    /// acted, for a fence or a signer failure).
+    pub fn ended(self, revision: u64, ended_at: u64, end: EpochEnd, jobs: Vec<EpochJob>) -> Self {
+        let mut frame = Self::running(
+            &self.owner,
+            self.account,
+            &self.epoch,
+            self.owner_epoch,
+            revision,
+            self.started,
+            jobs,
+        );
+        frame.status = EpochStatus::Ended;
+        frame.ended_at = Some(ended_at);
+        frame.end = Some(end);
+        // §7's table: only an end that found running jobs before it acted is unclean.
+        frame.clean = Some(
+            !(matches!(end, EpochEnd::Fence | EpochEnd::SignerFailure) && frame.job_count > 0),
+        );
+        frame
+    }
+}
+
+/// `gap {id, owner, account, epoch, fromSeq, toSeq, reason}` (§7, §10.3): a span
+/// of `seq` an epoch lost. One per epoch, from the lowest to the highest
+/// evicted, widened in place and resent until acked; each widening is a new `id`.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkGap {
+    pub id: String,
+    pub owner: String,
+    pub account: AccountRef,
+    pub epoch: String,
+    pub from_seq: u64,
+    pub to_seq: u64,
+    pub reason: ReasonCode,
+}
+
+impl LinkGap {
+    /// `id` hashes owner, account, epoch, `fromSeq` and the revision (§7).
+    pub fn new(
+        owner: &str,
+        account: AccountRef,
+        epoch: &str,
+        from_seq: u64,
+        to_seq: u64,
+        reason: &str,
+        revision: u64,
+    ) -> Self {
+        use sha2::Digest;
+        let key = format!("gap\0{epoch}\0{from_seq}\0{revision}");
+        let input = [owner, account.digest.as_str(), key.as_str()].join("\0");
+        Self {
+            id: sha2::Sha256::digest(input.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            owner: owner.to_owned(),
+            account,
+            epoch: epoch.to_owned(),
+            from_seq,
+            to_seq,
+            reason: reason.to_owned(),
+        }
+    }
+}
+
+/// Hub to box (§7's table). `Unknown` is any frame type this build does not
+/// know (`replay`, §10.4, until Phase 3), which the box ignores.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum HubFrame {
+    /// Sent after admission and the durable step, or a dedupe hit: the box
+    /// retires every id named.
+    Ack {
+        ids: Vec<String>,
+        #[serde(default)]
+        refused: Vec<LinkRefusal>,
+    },
+    Interest(Interest),
+    /// Backpressure: send no state stream faster than this. 0 lifts it.
+    Slow {
+        #[serde(rename = "stateFloorMs")]
+        state_floor_ms: u64,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkRefusal {
+    pub id: String,
+    pub reason: ReasonCode,
+}
+
+/// `interest {owner, account or *, stream or kinds, cadenceMs, t1, leaseMs}`
+/// (§7, §8). It replaces the box's lease for the same owner, account and
+/// target; a lease of 0 withdraws it. Leases last at most 2 minutes and the hub
+/// renews them every 60 s (§8).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "InterestWire", into = "InterestWire")]
+pub struct Interest {
+    pub owner: String,
+    /// An account digest, or `None` (`*` on the wire) for every account.
+    pub account: Option<String>,
+    /// `stream` (one state kind) or `kinds` (transitions, Phase 3).
+    pub target: InterestTarget,
+    pub cadence_ms: u64,
+    /// Send the amounts (§6.5). Without it the box sends none.
+    pub t1: bool,
+    pub lease_ms: u64,
+}
+
+/// What an interest asks for: exactly one of `stream` or `kinds` on the wire.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum InterestTarget {
+    /// A state kind: `positions`, `account` or `algos` (§8).
+    Stream(AccountKind),
+    /// Transition kinds whose T1 the hub wants (§6.5, Phase 3).
+    Kinds(Vec<AccountKind>),
+}
+
+/// `Interest` as JSON: both selectors optional here, so naming both or
+/// neither is refused at parse rather than one silently winning.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InterestWire {
+    owner: String,
+    #[serde(with = "any_account")]
+    account: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    stream: Option<AccountKind>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    kinds: Option<Vec<AccountKind>>,
+    cadence_ms: u64,
+    t1: bool,
+    lease_ms: u64,
+}
+
+/// A selector key may be absent, never null: null does not parse.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+impl TryFrom<InterestWire> for Interest {
+    type Error = &'static str;
+    fn try_from(wire: InterestWire) -> Result<Self, Self::Error> {
+        let target = match (wire.stream, wire.kinds) {
+            (Some(stream), None) => InterestTarget::Stream(stream),
+            (None, Some(kinds)) => InterestTarget::Kinds(kinds),
+            (Some(_), Some(_)) => return Err("interest names both stream and kinds"),
+            (None, None) => return Err("interest names neither stream nor kinds"),
+        };
+        Ok(Self {
+            owner: wire.owner,
+            account: wire.account,
+            target,
+            cadence_ms: wire.cadence_ms,
+            t1: wire.t1,
+            lease_ms: wire.lease_ms,
+        })
+    }
+}
+
+impl From<Interest> for InterestWire {
+    fn from(interest: Interest) -> Self {
+        let (stream, kinds) = match interest.target {
+            InterestTarget::Stream(stream) => (Some(stream), None),
+            InterestTarget::Kinds(kinds) => (None, Some(kinds)),
+        };
+        Self {
+            owner: interest.owner,
+            account: interest.account,
+            stream,
+            kinds,
+            cadence_ms: interest.cadence_ms,
+            t1: interest.t1,
+            lease_ms: interest.lease_ms,
+        }
+    }
+}
+
+mod any_account {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(account: &Option<String>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(account.as_deref().unwrap_or("*"))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+        let account = String::deserialize(d)?;
+        Ok((account != "*").then_some(account))
+    }
+}
+
+impl std::fmt::Debug for BoxFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Hello {
+                box_id,
+                boot,
+                protocol,
+            } => f
+                .debug_struct("Hello")
+                .field("box", box_id)
+                .field("boot", boot)
+                .field("protocol", protocol)
+                .finish(),
+            Self::Events { events } => f
+                .debug_struct("Events")
+                .field("count", &events.len())
+                .finish(),
+            Self::State { envelope } => {
+                f.debug_struct("State").field("envelope", envelope).finish()
+            }
+            Self::Gap(gap) => f.debug_tuple("Gap").field(gap).finish(),
+            Self::Epoch(epoch) => f.debug_tuple("Epoch").field(epoch).finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for LinkGap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkGap")
+            .field("id", &self.id)
+            .field("from_seq", &self.from_seq)
+            .field("to_seq", &self.to_seq)
+            .field("reason", &self.reason)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for LinkEpoch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkEpoch")
+            .field("id", &self.id)
+            .field("epoch", &self.epoch)
+            .field("revision", &self.revision)
+            .field("status", &self.status)
+            .field("end", &self.end)
+            .field("job_count", &self.job_count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for HubFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ack { ids, refused } => f
+                .debug_struct("Ack")
+                .field("ids", &ids.len())
+                .field("refused", &refused.len())
+                .finish(),
+            Self::Interest(interest) => f.debug_tuple("Interest").field(interest).finish(),
+            Self::Slow { state_floor_ms } => f
+                .debug_struct("Slow")
+                .field("state_floor_ms", state_floor_ms)
+                .finish(),
+            Self::Unknown => f.write_str("Unknown"),
+        }
+    }
+}
+
+impl std::fmt::Debug for Interest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Interest")
+            .field("all_accounts", &self.account.is_none())
+            .field("target", &self.target)
+            .field("cadence_ms", &self.cadence_ms)
+            .field("t1", &self.t1)
+            .field("lease_ms", &self.lease_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BoxFrame {
+    /// The box runs it before sending, the hub at ingest.
+    pub fn validate(&self) -> Result<(), Invalid> {
+        match self {
+            Self::Hello {
+                box_id,
+                boot,
+                protocol,
+            } => {
+                check(valid_box(box_id) && valid_boot(boot), Invalid::Id)?;
+                check(*protocol == LINK_PROTOCOL, Invalid::Bounds)
+            }
+            Self::Events { events } => {
+                check(
+                    (1..=MAX_EVENTS_PER_FRAME).contains(&events.len()),
+                    Invalid::Bounds,
+                )?;
+                // A kind this build does not know is skipped, never a reason to
+                // refuse its siblings (§6.6); the ingester ignores it.
+                for event in events.iter().filter(|e| e.body.kind().is_some()) {
+                    check(event.meta.class == EventClass::Transition, Invalid::Class)?;
+                    event.validate()?;
+                    check(
+                        event
+                            .meta
+                            .stream
+                            .as_ref()
+                            .and_then(|stream| stream.epoch.as_deref())
+                            .is_none_or(valid_epoch),
+                        Invalid::Stream,
+                    )?;
+                }
+                Ok(())
+            }
+            Self::State { envelope } => {
+                check(envelope.meta.class == EventClass::State, Invalid::Class)?;
+                envelope.validate()?;
+                let stream = envelope.meta.stream.as_ref().ok_or(Invalid::Stream)?;
+                // A per-account stream is leased: it names its epoch and the lease's
+                // `ownerEpoch`, missing or null refused. An owner-level frame names no
+                // epoch and its `ownerEpoch` may be null (§6.4).
+                check(
+                    envelope.meta.account.is_none()
+                        || stream.epoch.as_deref().is_some_and(valid_epoch)
+                            && stream.owner_epoch.is_some(),
+                    Invalid::Stream,
+                )
+            }
+            Self::Gap(gap) => {
+                check(hex(&gap.id, 64), Invalid::Id)?;
+                check(valid_owner(&gap.owner), Invalid::Owner)?;
+                check(valid_digest(&gap.account.digest), Invalid::Account)?;
+                check(valid_venue(&gap.account.venue), Invalid::Venue)?;
+                check(
+                    valid_epoch(&gap.epoch) && 1 <= gap.from_seq && gap.from_seq <= gap.to_seq,
+                    Invalid::Stream,
+                )?;
+                check(valid_reason(&gap.reason), Invalid::Reason)
+            }
+            Self::Epoch(epoch) => {
+                check(hex(&epoch.id, 64), Invalid::Id)?;
+                check(valid_owner(&epoch.owner), Invalid::Owner)?;
+                check(valid_digest(&epoch.account.digest), Invalid::Account)?;
+                check(valid_venue(&epoch.account.venue), Invalid::Venue)?;
+                let ended = epoch.status == EpochStatus::Ended;
+                check(
+                    valid_epoch(&epoch.epoch)
+                        && epoch.revision >= 1
+                        && [
+                            epoch.ended_at.is_some(),
+                            epoch.end.is_some(),
+                            epoch.clean.is_some(),
+                        ]
+                        .iter()
+                        .all(|present| *present == ended),
+                    Invalid::Stream,
+                )?;
+                check(
+                    epoch.jobs.len() <= MAX_EPOCH_JOBS
+                        && epoch.jobs.len() as u64 <= u64::from(epoch.job_count),
+                    Invalid::Bounds,
+                )?;
+                for job in &epoch.jobs {
+                    check(valid_id(&job.job_id), Invalid::Id)?;
+                    check(valid_venue(&job.venue), Invalid::Venue)?;
+                    check(
+                        job.symbol.as_deref().is_none_or(valid_symbol),
+                        Invalid::Symbol,
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl HubFrame {
+    /// The hub runs it before sending, the box on receipt.
+    pub fn validate(&self) -> Result<(), Invalid> {
+        match self {
+            Self::Ack { ids, refused } => {
+                check(ids.len() + refused.len() <= MAX_ACK_IDS, Invalid::Bounds)?;
+                check(
+                    ids.iter()
+                        .chain(refused.iter().map(|r| &r.id))
+                        .all(|id| hex(id, 64)),
+                    Invalid::Id,
+                )?;
+                check(
+                    refused.iter().all(|r| valid_reason(&r.reason)),
+                    Invalid::Reason,
+                )
+            }
+            Self::Interest(interest) => {
+                check(valid_owner(&interest.owner), Invalid::Owner)?;
+                check(
+                    interest.account.as_deref().is_none_or(valid_digest),
+                    Invalid::Account,
+                )?;
+                check(
+                    match &interest.target {
+                        InterestTarget::Stream(kind) => kind.class() == EventClass::State,
+                        InterestTarget::Kinds(kinds) => {
+                            !kinds.is_empty()
+                                && kinds.len() <= AccountKind::ALL.len()
+                                && kinds.iter().all(|k| k.class() == EventClass::Transition)
+                        }
+                    },
+                    Invalid::Class,
+                )?;
+                check(
+                    (MIN_STATE_CADENCE_MS..=MAX_STATE_CADENCE_MS).contains(&interest.cadence_ms)
+                        && interest.lease_ms <= MAX_INTEREST_LEASE_MS,
+                    Invalid::Bounds,
+                )
+            }
+            Self::Slow { state_floor_ms } => {
+                check(*state_floor_ms <= MAX_STATE_CADENCE_MS, Invalid::Bounds)
+            }
+            Self::Unknown => Ok(()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1765,6 +2414,34 @@ mod tests {
             },
             push: None,
         }
+    }
+
+    #[test]
+    fn a_refusal_without_a_count_reads_and_writes_as_before() {
+        let refused = |t0: Value| {
+            let mut event = serde_json::to_value(fill()).unwrap();
+            event["kind"] = json!("trigger.refused");
+            event["t0"] = t0;
+            event.as_object_mut().unwrap().remove("t1");
+            serde_json::from_value::<AccountEventV1>(event)
+        };
+        let old = json!({"automationId": "hook", "reason": "paused", "actions": []});
+        let event = refused(old.clone()).unwrap();
+        event.body.validate().unwrap();
+        assert_eq!(serde_json::to_value(&event).unwrap()["t0"], old);
+
+        let mut counted = old;
+        counted["count"] = json!(12);
+        let event = refused(counted.clone()).unwrap();
+        event.body.validate().unwrap();
+        let stored = serde_json::to_value(event.stored().unwrap()).unwrap();
+        assert_eq!(stored["t0"], counted);
+
+        counted["count"] = json!(0);
+        assert_eq!(
+            refused(counted).unwrap().body.validate(),
+            Err(Invalid::Bounds)
+        );
     }
 
     fn positions(t1: T1<PositionsT1>) -> AccountEventV1 {
@@ -1867,17 +2544,22 @@ mod tests {
     }
 
     #[test]
-    fn validate_admits_the_routers_512_byte_owner_and_no_more() {
+    fn validate_admits_the_routers_512_unit_owner_and_no_more() {
         let mut event = fill();
-        event.owner = format!("disrupt:{}", "x".repeat(MAX_OWNER_BYTES - 8));
+        event.owner = format!("disrupt:{}", "x".repeat(MAX_OWNER_UTF16_UNITS - 8));
         event.validate().unwrap();
         event.owner.push('x');
         assert_eq!(event.validate(), Err(Invalid::Owner));
-        event.owner = "é".repeat(MAX_OWNER_BYTES / 2 + 1);
+        // The router counts UTF-16 units, as JavaScript's `length` does.
+        event.owner = "é".repeat(MAX_OWNER_UTF16_UNITS);
+        event.validate().unwrap();
+        event.owner = "😀".repeat(MAX_OWNER_UTF16_UNITS / 2);
+        event.validate().unwrap();
+        event.owner.push('é');
         assert_eq!(
             event.validate(),
             Err(Invalid::Owner),
-            "the cap counts bytes"
+            "a surrogate pair is two units"
         );
     }
 
@@ -2022,6 +2704,7 @@ mod tests {
         let restart = AccountBody::Shutdown {
             t0: ShutdownT0 {
                 cause: Some(ShutdownCause::ServerRestart),
+                deadline: None,
             },
         };
         assert!(!restart.is_stored(), "serverRestart stays a diagnostic");
@@ -2159,6 +2842,31 @@ mod tests {
             "",
         ] {
             assert!(!valid_reason(id), "{id}");
+        }
+    }
+
+    // TEAL-984: `risk.autoStop.failed` reasons are closed, so consumers' copy can key on them.
+    #[test]
+    fn an_auto_stop_failure_carries_only_a_closed_reason() {
+        let with = |reason: &str| {
+            let mut event = fill();
+            event.meta.client_present = None;
+            event.body = AccountBody::RiskAutoStopFailed {
+                t0: RiskAutoStopFailedT0 {
+                    symbol: "BTCUSDT".into(),
+                    side: PositionSide::Long,
+                    reason: reason.into(),
+                },
+                t1: T1::Absent,
+            };
+            event.validate()
+        };
+        for reason in AUTO_STOP_FAILED_REASONS {
+            assert_eq!(with(reason), Ok(()), "{reason}");
+        }
+        for reason in ["venueRefused", "noClient48h"] {
+            assert!(valid_reason(reason));
+            assert_eq!(with(reason), Err(Invalid::Reason), "{reason}");
         }
     }
 

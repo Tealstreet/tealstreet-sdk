@@ -93,6 +93,28 @@ fn documented_public_payloads_and_ping() {
             .any(|a| matches!(a, Action::WsSend { text, .. } if text.contains("PONG")))
     );
 }
+/// WEEX sizes orders in coin; `contractVal` is only the lot (TEAL-1113). Published as the
+/// contract size it made a dollar-sized BTC order 10,000 times too large.
+#[test]
+fn contract_val_is_not_the_size_of_one_order_unit() {
+    let mut e = engine();
+    e.start(0.0);
+    let id = request(e.prepared_actions(0.0).collect(), "exchangeInfo");
+    let catalogue = [("BTC", 0.0001), ("ETH", 0.001), ("DOGE", 100.0)]
+        .map(|(base, lot)| {
+            format!(
+                r#"{{"symbol":"{base}USDT","baseAsset":"{base}","quoteAsset":"USDT","marginAsset":"USDT","pricePrecision":1,"quantityPrecision":4,"contractVal":{lot},"minOrderSize":{lot},"maxOrderSize":1000000}}"#
+            )
+        })
+        .join(",");
+    response_at(&mut e, id, 0.0, &format!(r#"{{"symbols":[{catalogue}]}}"#));
+    for (symbol, lot) in [("BTCUSDT", 0.0001), ("ETHUSDT", 0.001), ("DOGEUSDT", 100.0)] {
+        let market = e.store().market(symbol).unwrap();
+        assert_eq!(market.contract_size, Some(1.0), "{symbol}");
+        assert_eq!(market.precision.amount, lot);
+        assert_eq!(market.limits.amount.min, lot);
+    }
+}
 #[test]
 fn depth_ignores_old_frames_and_heals_gaps_with_buffered_diffs() {
     let (mut e, socket) = started();

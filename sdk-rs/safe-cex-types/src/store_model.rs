@@ -191,6 +191,12 @@ pub struct StoreDataLoaded {
         skip_serializing_if = "Option::is_none"
     )]
     pub positions_complete: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub orders_stale: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
@@ -419,6 +425,7 @@ pub fn initial_store_data() -> StoreData {
             tickers: false,
             positions: false,
             positions_complete: None,
+            orders_stale: None,
         },
         options: StoreOptions { is_hedged: false },
         update_ids: StoreUpdateIds {
@@ -486,6 +493,12 @@ mod strict_codecs {
             skip_serializing_if = "Option::is_none"
         )]
         positions_complete: Option<bool>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        orders_stale: Option<bool>,
     }
 
     impl<'de> serde::Deserialize<'de> for super::StoreDataLoaded {

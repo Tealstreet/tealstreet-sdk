@@ -80,6 +80,29 @@ pub(super) fn backpack_projection(
         .map_err(|_| invalid())
 }
 
+/// Freeze a COSIGNED init's account address and subkey public key; a proof reply
+/// cannot replace either. Its `key` is the account address.
+pub(super) fn paradex_projection(
+    user: &str,
+    init: &InitPayload,
+) -> Result<safe_cex_crypto::admission::identity::Projection, String> {
+    let account = stark_address(init.paradex_address.as_deref())?;
+    let public = stark_public(init.subkey_address.as_deref())?;
+    if init.exchange_name != "paradex"
+        || init.signing_mode.as_deref() == Some("delegated")
+        || stark_address(Some(&init.key))? != account
+    {
+        return Err(INVALID.into());
+    }
+    let facts = serde_json::json!({
+        "venue": "paradex",
+        "network": if init.testnet == Some(true) { "testnet" } else { "mainnet" },
+        "credential": { "kind": "stark", "account": account, "publicKey": public }
+    });
+    safe_cex_crypto::admission::identity::Projection::from_json(user, &facts.to_string())
+        .map_err(|_| INVALID.into())
+}
+
 /// Lighter keeps its label identity: its registered-key admission owns that read.
 pub(crate) fn enabled(init: &InitPayload) -> bool {
     crate::delegated::enabled(&init.exchange_name)

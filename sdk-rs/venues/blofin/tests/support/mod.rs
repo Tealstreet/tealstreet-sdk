@@ -2,6 +2,35 @@ use safe_cex_engine::{Action, Engine, Event, HttpRequest, Response, SocketId, Ti
 use safe_cex_venue_blofin::{Blofin, Options};
 pub const INSTRUMENT: &str = r#"{"code":"0","data":[{"instId":"BTC-USDT","instType":"SWAP","contractType":"linear","baseCurrency":"BTC","quoteCurrency":"USDT","state":"live","contractValue":"0.001","minSize":"0.1","lotSize":"0.1","tickSize":"0.1","maxLimitSize":"1000","maxMarketSize":"500","maxLeverage":"150"}]}"#;
 pub const POSITION: &str = r#"{"instId":"BTC-USDT","instType":"SWAP","positionId":"395624","positionSide":"net","marginMode":"cross","positions":"4","averagePrice":"59965.8","markPrice":"60000","maintenanceMargin":"0.72","unrealizedPnl":"0.5","leverage":"20","liquidationPrice":"26914.9"}"#;
+#[allow(dead_code)]
+pub fn tpsl_placement_ack(request: &HttpRequest, id: impl ToString) -> String {
+    assert!(request.url.ends_with("/order-tpsl"));
+    let payload: serde_json::Value =
+        serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    let client_order_id = payload["clientOrderId"].as_str().unwrap();
+    assert!(!client_order_id.is_empty());
+    serde_json::json!({
+        "code": "0",
+        "data": {"tpslId": id.to_string(), "clientOrderId": client_order_id, "code": "0"}
+    })
+    .to_string()
+}
+
+#[allow(dead_code)]
+pub fn batch_placement_ack(request: &HttpRequest, reply: &str) -> String {
+    assert!(request.url.ends_with("/batch-orders"));
+    let sent: Vec<serde_json::Value> =
+        serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    let mut reply: serde_json::Value = serde_json::from_str(reply).unwrap();
+    let rows = reply["data"].as_array_mut().unwrap();
+    assert_eq!(rows.len(), sent.len());
+    for (row, order) in rows.iter_mut().zip(sent) {
+        assert!(row.get("clientOrderId").is_none());
+        row["clientOrderId"] = order["clientOrderId"].clone();
+    }
+    reply.to_string()
+}
+
 pub struct Harness {
     pub e: Engine<Blofin>,
     pub pending: Vec<HttpRequest>,
@@ -29,6 +58,20 @@ impl Harness {
     pub fn with_broker_attribution(broker_attribution: bool) -> Self {
         Self::with_instruments_and_broker_at(INSTRUMENT, broker_attribution, 0.0)
     }
+    /// With the account's own BrokerID (TEAL-634).
+    #[allow(dead_code)]
+    pub fn with_broker_id(broker_attribution: bool, broker_id: &str) -> Self {
+        Self::setup(
+            INSTRUMENT,
+            broker_attribution,
+            0.0,
+            None,
+            false,
+            |_| {},
+            false,
+            Some(broker_id.into()),
+        )
+    }
     #[allow(dead_code)]
     pub fn with_instruments(instruments: &str) -> Self {
         Self::with_instruments_and_broker_at(instruments, false, 0.0)
@@ -43,6 +86,14 @@ impl Harness {
     #[allow(dead_code)]
     pub fn with_signing_entropy(fill: safe_cex_engine::entropy::Fill) -> Self {
         Self::with_entropy(INSTRUMENT, false, 0.0, Some(fill))
+    }
+    /// `with_instruments` whose signatures draw from `fill`.
+    #[allow(dead_code)]
+    pub fn with_instruments_and_signing_entropy(
+        instruments: &str,
+        fill: safe_cex_engine::entropy::Fill,
+    ) -> Self {
+        Self::with_entropy(instruments, false, 0.0, Some(fill))
     }
     /// Trusted setup with the venue's refs adjusted, e.g. a missing passphrase ref.
     #[allow(dead_code)]
@@ -66,7 +117,7 @@ impl Harness {
     /// request, the public instrument read.
     #[allow(dead_code)]
     pub fn frame_fed() -> Self {
-        Self::setup(INSTRUMENT, false, 0.0, None, false, |_| {}, true)
+        Self::setup(INSTRUMENT, false, 0.0, None, false, |_| {}, true, None)
     }
     fn build(
         instruments: &str,
@@ -84,6 +135,7 @@ impl Harness {
             secondary,
             adjust,
             false,
+            None,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -95,6 +147,7 @@ impl Harness {
         secondary: bool,
         adjust: impl FnOnce(&mut safe_cex_engine::signing::Identities),
         frame_fed: bool,
+        broker_id: Option<String>,
     ) -> Self {
         // Trusted setup registers the same opaque refs the venue holds.
         let setup = if secondary {
@@ -107,6 +160,7 @@ impl Harness {
         adjust(&mut identities);
         let mut e = safe_cex_engine::test_support::seeded_engine(Blofin::new(Options {
             broker_attribution,
+            broker_id,
             identities: identities.clone(),
             ..Options::default()
         }));
@@ -248,9 +302,24 @@ impl Harness {
         let r = self.take(path);
         self.respond(r, body);
     }
+    #[allow(dead_code)]
+    pub fn reply_batch(&mut self, body: &str) {
+        let request = self.take("batch-orders");
+        self.respond_batch(request, body);
+    }
+    #[allow(dead_code)]
+    pub fn respond_batch(&mut self, request: HttpRequest, body: &str) {
+        let reply = batch_placement_ack(&request, body);
+        self.respond(request, &reply);
+    }
     pub fn respond(&mut self, r: HttpRequest, body: &str) {
         let now = self.now.max(self.start);
         self.respond_at(r, body, now);
+    }
+    #[allow(dead_code)]
+    pub fn accept_tpsl(&mut self, request: HttpRequest, id: impl ToString) {
+        let ack = tpsl_placement_ack(&request, id);
+        self.respond(request, &ack);
     }
     pub fn respond_at(&mut self, r: HttpRequest, body: &str, now: f64) {
         self.respond_status_at(r, 200, body, now);

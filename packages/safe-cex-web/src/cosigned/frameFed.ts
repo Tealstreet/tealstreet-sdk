@@ -1,0 +1,18 @@
+import type { Exchange } from '@tealstreet/safe-cex/src/exchanges/base';
+
+/** Whether an engine that takes its account state as frames has started its own signer and writer. */
+export const frameFedReady = async (exchange: Exchange): Promise<boolean> => {
+  try {
+    return 'frameFedReady' in exchange && (await exchange.frameFedReady) === true;
+  } catch {
+    return false;
+  }
+};
+
+export const isFrameFed = (exchange: Exchange): boolean => 'isFrameFed' in exchange && exchange.isFrameFed === true;
+
+export const ingestSourceFrame = (exchange: Exchange, buffer: ArrayBuffer, snapshot: boolean): boolean => {
+  if (!isFrameFed(exchange) || !('ingestSourceFrame' in exchange) || typeof exchange.ingestSourceFrame !== 'function')
+    return false;
+  return exchange.ingestSourceFrame(buffer, snapshot) !== false;
+};

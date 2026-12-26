@@ -304,6 +304,16 @@ export const EXCHANGE_SPECIFIC_PATTERNS: Record<string, ErrorPattern[]> = {
       patterns: BYBIT_TRADING_AGREEMENT_PATTERNS,
     },
   ],
+  kucoin: [
+    {
+      // sdk-rs kucoin `account_market_close_ended`: a reduce-only close cancelled unfilled (TEAL-1092).
+      category: 'order_warning',
+      severity: 'warning',
+      patterns: [
+        /KuCoin cancelled your \S+ reduce-only market (?:buy|sell) without filling it, so it did not close anything/,
+      ],
+    },
+  ],
   binance: [
     {
       category: 'auth_invalid',

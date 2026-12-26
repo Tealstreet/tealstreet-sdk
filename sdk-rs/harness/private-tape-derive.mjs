@@ -108,7 +108,7 @@ ws(2000, 1, `${SUBACCOUNT}.orders`, [cancelled]);
 
 // Trading. Signed bodies are exact: the nonce is floor(ms) x 10^6 and the expiry is
 // the dispatch second plus the order's lifetime; the signature is compared out.
-const REFERRAL = '0x79a52a6658c23cF7e7Fe4fE43Ff91c5195Eb86Ca';
+const REFERRAL = 'tealstreet';
 let commands = 0;
 const command = (t, op, args) => { records.push({ type: 'command', t, op, ...args }); commands += 1; };
 const write = (t, method, body, result) => records.push({

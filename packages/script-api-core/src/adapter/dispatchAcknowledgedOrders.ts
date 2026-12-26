@@ -25,7 +25,8 @@ interface DispatchInputs {
   readonly policy: HostOpeningOrderPolicy;
   readonly market: (symbol: string) => Market;
   readonly positions: (symbol: string) => readonly Position[];
-  readonly prepare: (order: PlaceOrderOpts) => PlaceOrderOpts;
+  /** `index` is the place in `orders` of the order this one comes from. */
+  readonly prepare: (order: PlaceOrderOpts, index: number) => PlaceOrderOpts;
   readonly dispatch: (order: PlaceOrderOpts) => Promise<readonly string[]>;
   readonly assertCurrent: () => void;
   readonly batchAdmission?: HostOpeningAdmission;
@@ -167,7 +168,7 @@ export const dispatchAcknowledgedOrders = async ({
       order: source,
     };
     try {
-      const order = prepare(source);
+      const order = prepare(source, index);
       const closeOnly = isClosing(order);
       const key = JSON.stringify([order.symbol, order.side]);
       const exposure = closeOnly
@@ -202,7 +203,7 @@ export const dispatchAcknowledgedOrders = async ({
             clientOrderId: _id,
             ...rest
           } = order;
-          closing = prepare({ ...rest, amount: exposure.reducingSize, reduceOnly: true });
+          closing = prepare({ ...rest, amount: exposure.reducingSize, reduceOnly: true }, index);
         }
         closingCredit.set(key, (closingCredit.get(key) ?? 0) + (closing.amount || Infinity));
         pending.push(send({ index, kind: 'closing', order: closing }));
@@ -252,7 +253,7 @@ export const dispatchAcknowledgedOrders = async ({
           ) {
             throw notSent('Opening admission changed the order identity or increased its size');
           }
-          const order = prepare(admission.order);
+          const order = prepare(admission.order, part.index);
           if (order.amount > part.order.amount) throw notSent('Opening admission increased the order size');
           if (
             ['amount', 'price', 'triggerPrice', 'stopLoss', 'takeProfit'].some(

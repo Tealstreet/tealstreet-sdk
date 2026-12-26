@@ -87,7 +87,7 @@ type MissingField = Must<Equal<ExchangeOptions, Omit<ExchangeOptions, 'workerMir
 type AccountEqual = Must<Equal<OldAccount, ExchangeAccount>>;
 type ConfigEqual = Must<Equal<OldConfig, ExchangeAccountConfig>>;
 // \`extra\` keys added after the handwritten type was deleted.
-type PostCutoverExtra = 'okxBrokerId';
+type PostCutoverExtra = 'okxBrokerId' | 'blofinBrokerId';
 type HistoricalExtra<T extends { extra?: unknown }> = {
   [K in keyof T]: K extends 'extra'
     ? { [E in keyof NonNullable<T['extra']> as E extends PostCutoverExtra ? never : E]: NonNullable<T['extra']>[E] } | undefined
@@ -96,6 +96,7 @@ type HistoricalExtra<T extends { extra?: unknown }> = {
 type HistoricalOptions = Must<Equal<LegacyExchangeOptions, HistoricalExtra<Omit<ExchangeOptions, 'coinbaseJwtAlgorithm' | 'signingMode' | 'builderFeeExempt'>>>>;
 type BuilderFeeExemptOptions = Must<Equal<ExchangeOptions['builderFeeExempt'], boolean | undefined>>;
 type PostCutoverExtraIsNew = Must<Equal<NonNullable<ExchangeOptions['extra']>['okxBrokerId'], string | undefined>>;
+type PostCutoverBlofinExtraIsNew = Must<Equal<NonNullable<ExchangeOptions['extra']>['blofinBrokerId'], string | undefined>>;
 type HistoricalAccount = Must<Equal<LegacyExchangeAccount, ExchangeAccount>>;
 type HistoricalConfig = Must<Equal<LegacyExchangeAccountConfig, Omit<ExchangeAccountConfig, 'coinbaseJwtAlgorithm' | 'signingMode'>>>;
 type SigningModeOptions = Must<Equal<ExchangeOptions['signingMode'], 'local' | 'cosigned' | 'delegated' | undefined>>;
