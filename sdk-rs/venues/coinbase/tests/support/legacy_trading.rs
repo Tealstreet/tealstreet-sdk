@@ -3503,3 +3503,65 @@ fn a_host_learns_when_the_list_that_shows_its_new_stop_was_asked_for() {
     });
     assert!(s.e.store().order("old-stop").is_none());
 }
+
+// TEAL-1122: a whole list is ten reads or more, so one begun before a stop was accepted is not waited for
+#[test]
+fn an_older_list_read_gives_way_to_a_hosts_ask_once() {
+    let mut s = with_resting_auto_stop();
+    let refresh = |s: &mut Session, command| {
+        s.command(Command::Venue {
+            command,
+            action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+        });
+    };
+    let first_page =
+        |r: &HttpRequest| r.url.contains("order_status=OPEN") && r.url.contains("=FUTURE");
+    let begun = |s: &mut Session| loop {
+        let mut reads = s.collect();
+        if let Some(at) = reads.iter().position(first_page) {
+            let page = reads.remove(at);
+            for r in reads {
+                s.answer(r);
+            }
+            return page;
+        }
+        if reads.is_empty() {
+            s.fire();
+        }
+        for r in reads {
+            s.answer(r);
+        }
+    };
+    let older = begun(&mut s);
+    s.now += 10.0;
+    let asked = s.now;
+    refresh(&mut s, 1140);
+    s.answer(older);
+    // the next page asked for is the first of a new list, and a second ask waits for that one
+    let mut next = Vec::new();
+    while next.is_empty() {
+        for r in s.collect() {
+            if r.url.contains("/orders/historical/batch") {
+                next.push(r);
+            } else {
+                s.answer(r);
+            }
+        }
+        if next.is_empty() {
+            s.fire();
+        }
+    }
+    assert!(first_page(&next[0]), "{}", next[0].url);
+    refresh(&mut s, 1141);
+    s.answer(next.remove(0));
+    let listed = |s: &Session| {
+        s.e.store()
+            .account_orders_listed_at()
+            .is_some_and(|at| at >= asked)
+    };
+    assert_eq!(
+        lists_until(&mut s, listed),
+        1,
+        "only its own spot page is left to begin"
+    );
+}

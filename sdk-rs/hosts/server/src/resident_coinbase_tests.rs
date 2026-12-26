@@ -160,14 +160,40 @@ impl Exchange {
                 EngineAction::ClearTimer { timer } => self.timers.retain(|(_, t)| *t != timer),
                 EngineAction::WsConnect { socket, url, .. } if url.contains("ws-user") => {
                     self.socket = Some(socket);
+                    self.sequence = 0;
                     self.engine
                         .handle(self.now, EngineEvent::WsOpened { socket });
-                    self.user("snapshot", "[]");
+                    let resting = json!(self.rows.iter().map(Self::streamed).collect::<Vec<_>>());
+                    self.user("snapshot", &resting.to_string());
                 }
                 _ => {}
             }
         }
         asked
+    }
+
+    /// A resting stop as the user stream lists it.
+    fn streamed(row: &Row) -> Value {
+        let stop = &row.config["stop_limit_stop_limit_gtc"];
+        json!({ "order_id": row.id, "client_order_id": row.client, "product_id": FUTURE,
+            "status": "OPEN", "order_side": "SELL", "order_type": "Stop Limit",
+            "cumulative_quantity": "0", "leaves_quantity": stop["base_size"], "avg_price": "0",
+            "limit_price": stop["limit_price"], "stop_price": stop["stop_price"] })
+    }
+
+    /// The stream says it is alive, without which the engine opens another.
+    fn heartbeat(&mut self) {
+        let Some(socket) = self.socket else { return };
+        let text = format!(
+            r#"{{"channel":"heartbeats","sequence_num":{},"events":[]}}"#,
+            self.sequence
+        );
+        self.sequence += 1;
+        let beat = EngineEvent::WsMessage {
+            socket,
+            text: &text,
+        };
+        self.engine.handle(self.now, beat);
     }
 
     fn user(&mut self, kind: &str, orders: &str) {
@@ -286,9 +312,9 @@ impl Futures {
                 ..AlgoStore::default()
             };
         }
-        let through: Rc<dyn Fn(&Command) -> Result<String, VenueError>> = {
+        let through = {
             let (exchange, venue) = (exchange.clone(), Rc::downgrade(&world.venue));
-            Rc::new(move |command| {
+            Rc::new(move |command: &Command| {
                 let mut exchange = exchange.borrow_mut();
                 let id = command.completion_id().expect("a command with an answer");
                 let answer = exchange.command(id, command.clone());
@@ -328,6 +354,7 @@ impl Futures {
             while exchange.step(until) {}
             exchange.now = exchange.now.max(until);
             exchange.clock.0.set(exchange.now);
+            exchange.heartbeat();
             exchange.project(&mut self.world.venue.store.borrow_mut());
             (
                 std::mem::take(&mut exchange.fills),

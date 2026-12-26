@@ -64,6 +64,8 @@ pub struct Orders {
     revision: u64,
     /// When its first page was asked for; None for the stream's own snapshot.
     asked_at: Option<f64>,
+    /// It took the place of an older read a host could not wait for, so it is read to its end.
+    in_place: bool,
     kind: ProductKind,
     status: usize,
     page: usize,
@@ -130,7 +132,7 @@ pub(crate) struct Account {
     startup_failures: u8,
     inflight: [bool; 4],
     last_orders: f64,
-    /// A list asked for while another was being read: read again once that one ends.
+    /// A list asked for while another was being read, which gives way at its next page.
     orders_wanted: bool,
     backoff_until: f64,
     revision: u64,
@@ -1161,7 +1163,7 @@ impl Coinbase {
             }
         }
         if orders {
-            self.orders_read(cx, kind);
+            self.orders_read(cx, kind, false);
         }
     }
     /// A host asks for the list as it is now, as after a stop was accepted. One a second at most:
@@ -1176,10 +1178,10 @@ impl Coinbase {
         if self.account.inflight[3] {
             self.account.orders_wanted = true;
         } else if cx.now - self.account.last_orders >= 1_000.0 {
-            self.orders_read(cx, kind);
+            self.orders_read(cx, kind, false);
         }
     }
-    fn orders_read(&mut self, cx: &mut Cx<'_, Pending>, kind: ProductKind) {
+    fn orders_read(&mut self, cx: &mut Cx<'_, Pending>, kind: ProductKind, in_place: bool) {
         if !self.account.inflight[3] {
             self.account.inflight[3] = true;
             self.account.orders_wanted = false;
@@ -1195,6 +1197,7 @@ impl Coinbase {
                     invalid: false,
                     revision: self.account.revision,
                     asked_at: Some(cx.now),
+                    in_place,
                     kind,
                     status: 0,
                     page: 1,
@@ -2003,7 +2006,14 @@ impl Coinbase {
                     if !meta.orders.is_empty() {
                         return Err("Coinbase unstreamed orders".into());
                     }
-                    if page.has_next {
+                    // whole, this older list would take seconds and still prove nothing to the host that asks
+                    if self.account.orders_wanted
+                        && !s.in_place
+                        && let Some(kind) = self.account.kind
+                    {
+                        self.account.inflight[3] = false;
+                        self.orders_read(cx, kind, true);
+                    } else if page.has_next {
                         if s.page >= 50
                             || page.cursor.is_empty()
                             || !s.cursors.insert(page.cursor.to_string())
@@ -2032,7 +2042,7 @@ impl Coinbase {
                         if std::mem::take(&mut self.account.orders_wanted)
                             && let Some(kind) = self.account.kind
                         {
-                            self.orders_read(cx, kind);
+                            self.orders_read(cx, kind, false);
                         }
                     }
                 }
@@ -2419,6 +2429,7 @@ impl Coinbase {
                 invalid: false,
                 revision,
                 asked_at: None,
+                in_place: false,
                 kind: self.account.kind.unwrap_or(ProductKind::Spot),
                 status: 0,
                 page: 1,
