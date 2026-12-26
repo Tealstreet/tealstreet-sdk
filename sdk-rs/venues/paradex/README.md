@@ -26,6 +26,9 @@ requests reject. Failed or ambiguous writes are never automatically replayed.
 HTTP 429, 408, and 5xx after dispatch explicitly report an unknown outcome and
 ask the caller to Check Open Orders. Native refusal text on these responses is
 diagnostic evidence only and cannot authorize a protective put-back.
+A stop cancelled while the order replacing it, or putting it back, is still
+unanswered is followed: that order is cancelled as soon as its id is known, and
+the amend fails saying so (TEAL-866).
 Transport loss and unusable write acknowledgements carry the same warning before
 aggregation, while preserving the original diagnostic separately.
 Joined failures retain the first uncertain leg's structured diagnostics and

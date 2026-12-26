@@ -2105,8 +2105,13 @@ fn every_sized_venue_resizes_by_native_total() {
                 // Bitrue places a new stop of the wanted size instead, so its fills do not count
                 (world.placed(), vec![(58_000.0, 20.0)])
             } else {
-                let amends = world.amends().into_iter();
-                let totals = amends.map(|(_, _, amount)| (58_000.0, amount.unwrap_or(f64::NAN)));
+                let amends = world.amends();
+                let resized = amends
+                    .iter()
+                    .all(|(id, price, _)| id == "s" && price.is_none());
+                assert!(resized, "{venue}: {amends:?}");
+                let totals = amends.into_iter();
+                let totals = totals.map(|(_, _, amount)| (58_000.0, amount.unwrap_or(f64::NAN)));
                 (totals.collect(), vec![(58_000.0, 20.0 + filled)])
             };
             if got != want {

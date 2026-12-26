@@ -1410,6 +1410,116 @@ fn a_cancel_during_the_replacement_is_never_undone_by_a_put_back() {
     );
 }
 
+/// Cancels the amended stop, by id or with its whole market, while the order replacing
+/// it (`put_back`: the old one placed again) is sent and unanswered, then answers both.
+fn cancelled_in_flight(put_back: bool, by_id: bool, answer: (u16, &str)) -> Harness {
+    let mut h = with_stop_left("1.5");
+    amend_stop(&mut h, 13);
+    let cancel = take_method(&mut h, Method::Delete, "/orders/123");
+    h.respond(cancel, 204, "");
+    let row = canceled_stop_row().replace(r#""remaining_size":"2""#, r#""remaining_size":"1.5""#);
+    confirm_cancel_row(&mut h, &row);
+    // the venue's own row says so too, so nothing but the edit still names the market
+    let socket = h
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            safe_cex_engine::Action::WsConnect {
+                socket,
+                channel: Some(safe_cex_engine::SocketChannel::Private),
+                ..
+            } => Some(*socket),
+            _ => None,
+        })
+        .unwrap();
+    let update = format!(
+        r#"{{"jsonrpc":"2.0","method":"subscription","params":{{"channel":"orders.ALL","data":{row}}}}}"#
+    );
+    h.e.handle(
+        h.now,
+        Event::WsMessage {
+            socket,
+            text: &update,
+        },
+    );
+    h.collect();
+    let mut sent = h.take("/orders");
+    if put_back {
+        h.respond(sent, 400, r#"{"error":"VALIDATION","message":"refused"}"#);
+        sent = h.take("/orders");
+    }
+    h.command(if by_id {
+        Command::CancelOrders {
+            command: 14,
+            ids: vec!["123".into()],
+        }
+    } else {
+        Command::CancelSymbolOrders {
+            command: 14,
+            symbol: "BTC-USD-PERP".into(),
+        }
+    });
+    while let Some(index) = h.pending.iter().position(|r| r.method == Method::Delete) {
+        let user = h.pending.remove(index);
+        h.respond(user, 204, "");
+    }
+    assert!(h.result(14).is_ok());
+    let payload: Payload = serde_json::from_str(sent.body.as_deref().unwrap()).unwrap();
+    let body = serde_json::json!({"id":"124","client_id":payload.client_id}).to_string();
+    h.respond(sent, 201, &body);
+    let follow = take_method(&mut h, Method::Delete, "/orders/124");
+    h.respond(follow, answer.0, answer.1);
+    assert_eq!(order_posts(&h), 0);
+    assert!(!h.pending.iter().any(|r| r.method == Method::Delete));
+    h
+}
+
+// the cancel was answered as done, so the order placed meanwhile must not stay open (TEAL-866)
+#[test]
+fn a_cancel_during_an_unanswered_put_back_or_replacement_follows_the_new_order() {
+    for put_back in [true, false] {
+        for by_id in [true, false] {
+            let h = cancelled_in_flight(put_back, by_id, (204, ""));
+            let error = h.result(13).unwrap_err();
+            assert!(
+                error.contains("stop was cancelled while it was being changed"),
+                "{put_back} {by_id}: {error}"
+            );
+            assert!(
+                !error.contains("put back") && !error.contains("124"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_followed_cancel_that_fails_says_the_new_stop_may_still_be_open() {
+    for put_back in [true, false] {
+        for answer in [(503, ""), (400, r#"{"error":"VALIDATION","message":"no"}"#)] {
+            let h = cancelled_in_flight(put_back, true, answer);
+            let error = h.result(13).unwrap_err();
+            assert!(error.contains("may still be open"), "{error}");
+            assert!(!error.contains("is unchanged"), "{error}");
+        }
+    }
+}
+
+// 0.5 of 2 filled, then more during the cancel: the size left is no longer proven
+#[test]
+fn a_part_filled_stop_that_fills_again_during_its_cancel_places_nothing() {
+    let mut h = with_stop_left("1.5");
+    amend_stop(&mut h, 13);
+    let cancel = take_method(&mut h, Method::Delete, "/orders/123");
+    h.respond(cancel, 204, "");
+    let row = canceled_stop_row().replace(r#""remaining_size":"2""#, r#""remaining_size":"1""#);
+    confirm_cancel_row(&mut h, &row);
+    expire_cancel_proof(&mut h);
+    assert_eq!(order_posts(&h), 0);
+    let error = h.result(13).unwrap_err();
+    assert!(error.contains("Check your open orders"), "{error}");
+}
+
 #[test]
 fn a_second_amend_of_the_replaced_stop_is_refused() {
     let mut h = with_untriggered_stop();
