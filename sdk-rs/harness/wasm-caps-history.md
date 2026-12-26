@@ -7,6 +7,26 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-26 — #4682 raises the combined ceiling
+
+The long scaled order fix (TEAL-1219) on a master already 10847 B under the combined cap. CI measured
+`89b9a83c80` at the size below. The cap is rule 17 on that: plus the 10240 B reserve, rounded up to a
+KiB. No family cap changes.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [20104162](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52001943180/job/160784652355) | 20101120 | 20114432 |
+
+## 2026-12-26 — #4682 raises the Phemex ceiling
+
+Long scaled orders finishing inside the minute limit (TEAL-1219) add the leg spacing, the two honest
+early stops and the single read after the last leg. CI measured `1bbc47dc85` at the size below. The cap
+is rule 17 on that: plus the 10240 B reserve, rounded up to a KiB. The combined cap is unchanged.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| phemex | [2459495](https://github.com/Tealstreet/tealstreet-sdk/commit/1bbc47dc8540da7da1f484ff30e2e6102b4724ba) | 2457600 | 2469888 |
+
 ## 2026-12-24 — #4567 raises the Bitunix ceiling
 
 Telling a whole-position TP/SL from a sized one after a reload (TEAL-972) adds a fills read and its
@@ -6022,3 +6042,14 @@ combined module, so that row has no hash.
 | weex | [2352901](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730948) | 2331648 | 2363392 | 10491 | `79906294449f95e19790f2c96b4556fb97be9cc561833a1785231f0962301c35` |
 | woo | [3225361](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759730950) | 3185664 | 3235840 | 10479 | `379be967888badf79f9dcca25dbf116c7534ab2dfabdb51a8eac2df0cb033f01` |
 | combined | [20140547](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51993149933/job/160759729958) | 20101120 | 20151296 | 10749 | n/a |
+
+## 2026-12-26 — #4661 merged with #4682
+
+#4682 raised the combined cap by 13889 B of growth and Phemex by about 4.4 KB, on a master without the hosted close.
+Both changes ship in the same modules, so their caps are rule 17 on the sum, set ahead of measurement; CI on this
+merge measures them. The other 27 families keep the caps above.
+
+| module | expected B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 20154436 | 20151296 | 20165632 |
+| phemex | about 2486850 | 2493440 | 2497536 |
