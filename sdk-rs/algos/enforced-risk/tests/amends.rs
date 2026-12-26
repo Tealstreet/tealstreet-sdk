@@ -147,7 +147,7 @@ fn property_book(
         farthest_brackets:if long { PerSide { long: Some(record), short: None } } else { PerSide { long: None, short: Some(at(record)) } },
         reduce_only_market:true,attached_stop_on_resting:false,entry_stop_replacement_of:None,
         bracket_stop_of:Some(Rc::new(move |row: &Rc<Order>| if row.id == stopless { Some(None) } else { None })),
-        known_stops_of:None,bracket_unread_of:None,leg_of:None,worst_fill_of:None,extra_entries:None,reservation_of:None,frozen_max_loss:None,auto_stop_max_adverse_move_bps:None,
+        known_stops_of:None,bracket_unread_of:None,leg_of:None,worst_fill_of:None,extra_entries:None,reservation_of:None,frozen_max_loss:None,auto_stop_max_adverse_move_bps:None,auto_stop_loss:false,
     }
 }
 
