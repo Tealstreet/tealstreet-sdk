@@ -52,6 +52,7 @@ async function started(
   vi.spyOn(console, 'warn').mockImplementation(() => {});
   const tickerSymbols: string[][] = [];
   const interests: Array<string[] | { all: string[] }> = [];
+  const commands: Array<{ op: string; symbol?: string }> = [];
   const idle = () => '[]';
   const native: WasmEngineLike = {
     capabilities: () => engineCapabilities(venue),
@@ -67,6 +68,7 @@ async function started(
     wsMessage: idle,
     command(json) {
       const command = JSON.parse(json);
+      commands.push(command);
       if (command.op === 'setTickerSymbols') tickerSymbols.push(command.symbols);
       if (command.op === 'setTickerInterest') interests.push(command.all ? { all: command.symbols } : command.symbols);
       return command.command === undefined
@@ -113,7 +115,7 @@ async function started(
     await vi.advanceTimersByTimeAsync(0);
     return interests.splice(0);
   };
-  return { exchange, store, tickerSymbols, sent, named };
+  return { exchange, store, native, commands, tickerSymbols, sent, named };
 }
 
 describe('setOptionInterest', () => {
@@ -255,12 +257,57 @@ describe('setTickerInterest', () => {
     mirror.setTickerInterest([ETH, BTC]);
     mirror.setTickerInterest('all');
     mirror.setTickerInterest('all', [ETH]);
+    mirror.dispose();
+    const page = expect.any(String);
     expect(uiState.mock.calls.map(([data]) => data)).toEqual([
-      { tickerInterest: [BTC, ETH] },
-      { tickerInterest: [BTC, ETH] },
-      { tickerInterest: 'all' },
-      { tickerInterest: 'all', visibleTickers: [ETH] },
+      { page, tickerInterest: [BTC, ETH] },
+      { page, tickerInterest: [BTC, ETH] },
+      { page, tickerInterest: 'all' },
+      { page, tickerInterest: 'all', visibleTickers: [ETH] },
+      { page, tickerInterest: null },
     ]);
+    expect(new Set(uiState.mock.calls.map(([data]) => data.page)).size).toBe(1);
+  });
+
+  it('reads a price nothing streams before returning it, and never returns an old one', async () => {
+    const { exchange, store, native, commands } = await started();
+    const row = { symbol: BTC, last: 100 };
+    store.tickersBySymbol[BTC] = row as never;
+    const stale = vi.fn(() => true);
+    Object.assign(native, { tickerStale: stale });
+    expect(exchange.isTickerStale(BTC), 'every ticker streams').toBe(false);
+    expect(await exchange.fetchTicker(BTC)).toBe(row);
+    expect(commands.filter(({ op }) => op === 'readTicker')).toEqual([]);
+
+    exchange.setTickerInterest([]);
+    expect(exchange.isTickerStale(BTC)).toBe(true);
+    expect(await exchange.fetchTicker(BTC)).toBe(row);
+    expect(commands.filter(({ op }) => op === 'readTicker')).toMatchObject([{ symbol: BTC }]);
+
+    vi.spyOn(native, 'command').mockImplementation((json) =>
+      JSON.stringify([{ op: 'done', command: JSON.parse(json).command, error: 'no price' }]),
+    );
+    await expect(exchange.fetchTicker(BTC)).rejects.toThrow('no price');
+    stale.mockReturnValue(false);
+    expect(await exchange.fetchTicker(BTC), 'live').toBe(row);
+    await expect(exchange.fetchTicker(ETH)).rejects.toThrow('no ETHUSDT price');
+  });
+
+  it("asks the worker for a price when the page has no engine to say it is live", async () => {
+    const mirror = new RustEngineExchange(
+      'bybit',
+      { key: '', secret: '', publicDataOnly: true, workerMirror: true, tuning: { consoleLogging: false } } as never,
+      new FrameStore(),
+    );
+    accounts.push(mirror);
+    const asked = vi.fn();
+    mirror.on('callMethod', ({ requestId, method, args }: { requestId: string; method: string; args: unknown[] }) => {
+      asked(method, args);
+      mirror.emitter.emit('callMethod:done', { requestId, success: true, result: { symbol: ETH, last: 5 } });
+    });
+    mirror.setTickerInterest([BTC]);
+    expect(await mirror.fetchTicker(ETH)).toEqual({ symbol: ETH, last: 5 });
+    expect(asked.mock.calls).toEqual([['fetchTicker', [ETH]]]);
   });
 });
 

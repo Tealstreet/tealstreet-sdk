@@ -717,7 +717,7 @@ pub enum VenueAction {
         orders: Vec<crate::model::CancelOrderRef>,
     },
     /// Reads one ticker into the store unless its price is already current
-    /// (`Venue::stale_tickers`). Fails when the price could not be read.
+    /// (`Venue::ticker_stale`). Fails when the price could not be read.
     #[cfg(feature = "command-ticker-interest")]
     ReadTicker { symbol: String },
     /// Succeeds only once a positions read issued after this command has
@@ -5449,10 +5449,10 @@ pub trait Venue {
         None
     }
 
-    /// Tickers whose stored price may be old because nothing streams them
-    /// (`ticker_interest`). An algo reads one again before it prices an order from it.
-    fn stale_tickers(&self, _store: &Store, _now: f64) -> Vec<String> {
-        Vec::new()
+    /// The stored price may be old because nothing streams this ticker
+    /// (`ticker_interest`). It is read again before an order is priced from it.
+    fn ticker_stale(&self, _store: &Store, _symbol: &str, _now: f64) -> bool {
+        false
     }
 
     /// The smallest order on `market`, in this venue's order-amount units. The
@@ -6698,9 +6698,17 @@ impl<V: Venue> Engine<V> {
         self.venue.capabilities()
     }
 
-    /// The venue's [`Venue::stale_tickers`], for hosts whose algos price orders.
+    /// [`Venue::ticker_stale`], for a host about to price an order.
+    pub fn ticker_stale(&self, symbol: &str, now: f64) -> bool {
+        self.venue.ticker_stale(&self.store, symbol, now)
+    }
+
+    /// Every [`Venue::ticker_stale`] row, for hosts whose algos price orders.
     pub fn stale_tickers(&self, now: f64) -> Vec<String> {
-        self.venue.stale_tickers(&self.store, now)
+        let rows = self.store.tickers().iter().map(|ticker| &ticker.symbol);
+        rows.filter(|symbol| self.ticker_stale(symbol, now))
+            .cloned()
+            .collect()
     }
 
     /// The venue's [`Venue::order_minimum`], for hosts whose algos size orders

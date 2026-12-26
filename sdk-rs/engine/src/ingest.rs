@@ -575,6 +575,10 @@ fn tickers(
     }
     state.source_tickers = rows.iter().map(|row| row.symbol.clone()).collect();
     store.set_tickers(rows);
+    #[cfg(feature = "command-ticker-interest")]
+    for row in 0..count {
+        store.date_source_ticker(row);
+    }
     Ok(())
 }
 
@@ -617,6 +621,8 @@ fn ticker_deltas(
                 }
             }
         });
+        #[cfg(feature = "command-ticker-interest")]
+        store.date_source_ticker(row);
     }
     Ok(())
 }

@@ -29,7 +29,7 @@ import { DevHandler } from './handlers/DevHandler';
 import { OHLCVSubscriptionsHandler } from './handlers/OHLCVSubscriptionsHandler';
 import { OrderBookSubscriptionsHandler } from './handlers/OrderBookSubscriptionsHandler';
 import { TwapHandler } from './handlers/TwapHandler';
-import { tickerInterestOf, UiStateHandler } from './handlers/UiStateHandler';
+import { PageTickerInterest, UiStateHandler } from './handlers/UiStateHandler';
 import { UpdatePositionsHandler } from './handlers/UpdatePositionsHandler';
 import { captureTwapOwner } from './twap/TwapOwner';
 
@@ -154,7 +154,7 @@ export class ExchangeWorker {
    * construction and once recovery ends.
    */
   private readonly _optionInterest = new Map<string, string[]>();
-  private _tickerInterest?: ReturnType<typeof tickerInterestOf>;
+  private readonly _tickerInterest = new PageTickerInterest();
   private _latestUiState: StoreWorkerPayload | null = null;
 
   private readonly _handlerClasses = [
@@ -613,7 +613,7 @@ export class ExchangeWorker {
     this._publicDemand.clear();
     this._latestUiState = null;
     this._optionInterest.clear();
-    this._tickerInterest = undefined;
+    this._tickerInterest.clear();
     this._deferInterruptedRequests({
       message: 'The account closed before these actions were confirmed. Check your open orders before trying again.',
       name: 'EngineDisposedError',
@@ -657,9 +657,11 @@ export class ExchangeWorker {
     }
     const isDemand = this._recordPublicDemand(payload);
     const isUiState = payload.op === 'ui:state';
+    let namedTickers = false;
     if (isUiState) {
       this._latestUiState = { ...payload, data: { ...payload.data } };
-      this._recordInterest(payload.data);
+      this._recordOptionInterest(payload.data);
+      namedTickers = this._tickerInterest.record(payload.data);
     }
     if (this._recovering || (this._exchange instanceof RustEngineExchange && this._exchange.isEngineDead)) {
       // Subscription state is safe to retain; trading/query requests are never replayed.
@@ -709,6 +711,7 @@ export class ExchangeWorker {
         for (let i = 0; i < this._handlers.length; i++) {
           this._handlers[i].handle(payload);
         }
+        if (namedTickers) this._applyTickerInterest();
         if (this._routeHeld && payload.op === 'callMethod' && payload.data?.method === 'reconnect') {
           void this._resumeHeldRoute();
         }
@@ -939,7 +942,7 @@ export class ExchangeWorker {
     }, 500);
   }
 
-  /** The page's ticker interest, and its chain views exactly as the map has them: closed ones close. */
+  /** Every page's ticker interest, and the chain views exactly as the map has them: closed ones close. */
   private _replayInterest() {
     const exchange = this._exchange;
     // Both are instance fields, so an engine faked from the prototype alone lacks them.
@@ -947,15 +950,15 @@ export class ExchangeWorker {
     for (const [viewId] of exchange.getOptionInterest())
       if (!this._optionInterest.has(viewId)) exchange.setOptionInterest(viewId, []);
     for (const [viewId, symbols] of this._optionInterest) exchange.setOptionInterest(viewId, symbols);
-    if (this._tickerInterest) exchange.setTickerInterest(...this._tickerInterest);
+    this._applyTickerInterest();
   }
 
-  private _recordInterest(
-    data:
-      | { optionInterest?: { viewId?: unknown; symbols?: unknown }; tickerInterest?: unknown; visibleTickers?: unknown }
-      | undefined,
-  ) {
-    this._tickerInterest = tickerInterestOf(data) ?? this._tickerInterest;
+  private _applyTickerInterest() {
+    const interest = this._tickerInterest.union();
+    if (interest) this._exchange?.setTickerInterest?.(...interest);
+  }
+
+  private _recordOptionInterest(data: { optionInterest?: { viewId?: unknown; symbols?: unknown } } | undefined) {
     const interest = data?.optionInterest;
     if (typeof interest?.viewId !== 'string' || !Array.isArray(interest.symbols)) return;
     const symbols = interest.symbols.filter((symbol): symbol is string => typeof symbol === 'string');

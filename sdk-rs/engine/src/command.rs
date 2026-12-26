@@ -163,6 +163,11 @@ enum CommandIn {
     ReadPositions {
         command: u32,
     },
+    #[cfg(feature = "command-ticker-interest")]
+    ReadTicker {
+        command: u32,
+        symbol: String,
+    },
     CancelAccountOrders {
         command: u32,
     },
@@ -282,6 +287,8 @@ enum Op {
     #[cfg(feature = "command-bitget")]
     RegisterCancelChecks,
     ReadPositions,
+    #[cfg(feature = "command-ticker-interest")]
+    ReadTicker,
     CancelAccountOrders,
     FetchClosedPositions,
     FetchClosedPnl,
@@ -565,6 +572,14 @@ struct RegisterCancelChecksIn {
 #[serde(expecting = "struct variant CommandIn::ReadPositions with 1 element")]
 struct ReadPositionsIn {
     command: u32,
+}
+
+#[cfg(feature = "command-ticker-interest")]
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::ReadTicker with 2 elements")]
+struct ReadTickerIn {
+    command: u32,
+    symbol: String,
 }
 
 #[derive(Deserialize)]
@@ -924,6 +939,11 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
             let ReadPositionsIn { command } = payload(json)?;
             CommandIn::ReadPositions { command }
         }
+        #[cfg(feature = "command-ticker-interest")]
+        Op::ReadTicker => {
+            let ReadTickerIn { command, symbol } = payload(json)?;
+            CommandIn::ReadTicker { command, symbol }
+        }
         Op::CancelAccountOrders => {
             let CancelAccountOrdersIn { command } = payload(json)?;
             CommandIn::CancelAccountOrders { command }
@@ -1220,6 +1240,11 @@ impl From<CommandIn> for Command {
             CommandIn::ReadPositions { command } => Self::Venue {
                 command,
                 action: crate::VenueAction::ReadPositions,
+            },
+            #[cfg(feature = "command-ticker-interest")]
+            CommandIn::ReadTicker { command, symbol } => Self::Venue {
+                command,
+                action: crate::VenueAction::ReadTicker { symbol },
             },
             CommandIn::CancelAccountOrders { command } => Self::Venue {
                 command,

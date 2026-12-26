@@ -81,8 +81,8 @@ impl Venue for TestVenue {
     fn on_request_failed(&mut self, _: &mut Cx<'_, ()>, _: (), _: &str) {}
     fn on_timer(&mut self, _: &mut Cx<'_, ()>, _: TimerId) {}
     #[cfg(feature = "ticker-interest")]
-    fn stale_tickers(&self, _: &safe_cex_engine::Store, now: f64) -> Vec<String> {
-        ticker_reads::stale(now)
+    fn ticker_stale(&self, _: &safe_cex_engine::Store, symbol: &str, now: f64) -> bool {
+        ticker_reads::stale(now).iter().any(|stale| stale == symbol)
     }
     #[cfg(feature = "ticker-interest")]
     fn on_venue_action(

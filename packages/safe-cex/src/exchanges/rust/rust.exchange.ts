@@ -45,6 +45,7 @@ import type {
   Position,
   PositionMode,
   PublicTrade,
+  Ticker,
   RemoteSignerRequest,
   RemoteSignerResponse,
   UpdateOrderOpts,
@@ -1486,7 +1487,11 @@ export class RustEngineExchange extends BaseExchange {
     const shown = interest === 'all' ? clean(visible) : [];
     // Sent every time: a worker that attached since the last call has not heard it.
     if (this.isWorkerMirror)
-      this.emitter.emit('ui:state', { tickerInterest: next, ...(shown.length && { visibleTickers: shown }) });
+      this.emitter.emit('ui:state', {
+        page: this.pageId,
+        tickerInterest: next,
+        ...(shown.length && { visibleTickers: shown }),
+      });
     const previous = this.declaredTickers;
     const same = previous === next || (Array.isArray(previous) && next !== 'all' && sameSymbols(previous, next));
     if (same && sameSymbols(this.visibleTickers, shown)) return followed;
@@ -1500,6 +1505,35 @@ export class RustEngineExchange extends BaseExchange {
 
   /** What `setTickerInterest` last named; undefined while every ticker streams by default. */
   getTickerInterest = (): readonly string[] | 'all' | undefined => this.declaredTickers;
+
+  /** Names this mirror to a worker that serves several pages, which streams what any of them reads. */
+  private readonly pageId = uuid();
+
+  /**
+   * Whether `symbol`'s stored price may be old because its engine does not stream it: read it with
+   * `fetchTicker` before sizing or pricing an order from it. Always false where every ticker streams.
+   */
+  isTickerStale = (symbol: string): boolean => {
+    if (this.declaredTickers === undefined || this.helperCapabilities.tickerInterest !== true) return false;
+    // Without a page engine only the worker can tell; it answers at once for a live price.
+    if (this.routesToWorker && !this.frameFed) return true;
+    return this.host?.tickerStale(symbol) ?? true;
+  };
+
+  /**
+   * `symbol`'s current price: the stored row while its engine streams it, else one read from the
+   * venue. Rejects when the price could not be read, so an old one is never returned as current.
+   */
+  fetchTicker = async (symbol: string): Promise<Ticker> => {
+    if (this.isTickerStale(symbol)) {
+      if (this.routesToWorker) return (await this.callWorker('fetchTicker', symbol)) as Ticker;
+      await this.command({ op: 'readTicker', symbol }, { report: false });
+      this.host?.flush();
+    }
+    const ticker = this.store.tickersBySymbol[symbol];
+    if (!ticker) throw new Error(`There is no ${symbol} price on this account yet. Try again in a moment.`);
+    return ticker;
+  };
 
   private sendTickerInterest() {
     if (this.declaredTickers === undefined || this.helperCapabilities.tickerInterest !== true) return;
@@ -5196,6 +5230,8 @@ export class RustEngineExchange extends BaseExchange {
   };
 
   dispose() {
+    if (this.isWorkerMirror && this.declaredTickers !== undefined && !this.isDisposed)
+      this.emitter.emit('ui:state', { page: this.pageId, tickerInterest: null });
     this.stopTimeSync?.();
     this.stopTimeSync = undefined;
     clearTimeout(this.sourceOrdersTimer);

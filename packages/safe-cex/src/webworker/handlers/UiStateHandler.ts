@@ -1,12 +1,41 @@
 import { StoreWorkerPayload } from '../StoreWorkerPayload';
 import { BaseHandler } from './BaseHandler';
 
-type TickerInterestState = { tickerInterest?: unknown; visibleTickers?: unknown };
+type TickerInterestState = { page?: unknown; tickerInterest?: unknown; visibleTickers?: unknown };
+type TickerInterestArgs = [interest: string[] | 'all', visible?: string[]];
+
+/**
+ * What each page on this worker reads, from `ui:state` `{ page, tickerInterest, visibleTickers }`: one
+ * page's list never drops another's. A page that closes sends `tickerInterest: null`.
+ */
+export class PageTickerInterest {
+  private readonly pages = new Map<unknown, TickerInterestArgs>();
+
+  /** True when the payload named or released an interest. */
+  record(data: TickerInterestState | undefined): boolean {
+    if (data?.tickerInterest === null) return this.pages.delete(data.page);
+    const interest = tickerInterestOf(data);
+    if (interest) this.pages.set(data?.page, interest);
+    return interest !== undefined;
+  }
+
+  clear() {
+    this.pages.clear();
+  }
+
+  /** The arguments of `setTickerInterest` for every page together; undefined while none named one. */
+  union(): TickerInterestArgs | undefined {
+    const pages = [...this.pages.values()];
+    if (pages.length < 2) return pages[0];
+    const symbols = [
+      ...new Set(pages.flatMap(([interest, visible = []]) => (interest === 'all' ? visible : interest))),
+    ];
+    return pages.some(([interest]) => interest === 'all') ? ['all', symbols] : [symbols];
+  }
+}
 
 /** The arguments of `setTickerInterest` a `ui:state` payload carries, if any. */
-export function tickerInterestOf(
-  data: TickerInterestState | undefined,
-): [interest: string[] | 'all', visible?: string[]] | undefined {
+function tickerInterestOf(data: TickerInterestState | undefined): TickerInterestArgs | undefined {
   const interest = data?.tickerInterest;
   const symbols = (list: unknown[]) => list.filter((symbol): symbol is string => typeof symbol === 'string');
   if (Array.isArray(interest)) return [symbols(interest)];
@@ -21,7 +50,6 @@ export class UiStateHandler extends BaseHandler {
         this.handleActiveSymbolsChange(payload.data);
         this.handleActiveMarginSymbolChange(payload.data);
         this.handleOptionInterest(payload.data);
-        this.handleTickerInterest(payload.data);
         break;
     }
   }
@@ -35,15 +63,6 @@ export class UiStateHandler extends BaseHandler {
     const existingSymbols = this._exchange.getActiveTickerSymbols?.() || [];
     const mergedSymbols = [...new Set([...existingSymbols, ...activeSymbols])];
     this._exchange.setActiveTickerSymbols(mergedSymbols);
-  }
-
-  /**
-   * `{ tickerInterest, visibleTickers }`: every symbol the page reads, or 'all' while it lists all
-   * markets, with the ones that need a live price meanwhile.
-   */
-  private handleTickerInterest(data: TickerInterestState) {
-    const interest = tickerInterestOf(data);
-    if (interest) this._exchange.setTickerInterest?.(...interest);
   }
 
   /** `{ optionInterest: { viewId, symbols } }`: one chain view's rows; `symbols: []` closes it. */

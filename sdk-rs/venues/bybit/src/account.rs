@@ -2949,7 +2949,7 @@ impl BybitLinear {
     ) {
         let status = row.order_status.as_ref();
         note_unknown_order_trigger(cx, row);
-        self.note_unpriced_tpsl(&mapped);
+        self.note_unpriced_tpsl(cx.store, &mapped);
         if self.stale_terminal_snapshot(&mapped) {
             return;
         }
@@ -3012,13 +3012,15 @@ impl BybitLinear {
         }
     }
 
-    fn note_unpriced_tpsl(&mut self, mapped: &Mapped) {
+    fn note_unpriced_tpsl(&mut self, store: &Store, mapped: &Mapped) {
         // The spot TP/SL itself is the parent row; legs carry their own kind.
         let Some(order) = mapped.orders.first() else {
             return;
         };
         // An unstreamed ticker's price is up to a refresh old: retype on its first tick.
-        if mapped.unpriced_tpsl || (mapped.price_typed && self.ticker_unstreamed(&order.symbol)) {
+        if mapped.unpriced_tpsl
+            || (mapped.price_typed && self.ticker_unstreamed(store, &order.symbol))
+        {
             self.account.unpriced_tpsl.insert(order.id.clone());
         } else {
             self.account.unpriced_tpsl.remove(&order.id);
@@ -3448,7 +3450,7 @@ impl BybitLinear {
                     }
                 } else if let Some(mapped) = mapped {
                     note_unknown_order_trigger(cx, &row);
-                    self.note_unpriced_tpsl(&mapped);
+                    self.note_unpriced_tpsl(cx.store, &mapped);
                     rows.push(mapped);
                 }
             }
@@ -3953,11 +3955,11 @@ impl BybitLinear {
                 continue;
             }
             // Rows parsed before a seed or tick that has since landed are relabelled here.
-            if mapped.unpriced_tpsl || (mapped.price_typed && self.tickers_narrowed()) {
+            if mapped.unpriced_tpsl || (mapped.price_typed && self.tickers_narrowed(cx.store)) {
                 let kind = priced_tpsl_kind(&mapped.orders[0], cx.store);
                 let order = &mut mapped.orders[0];
                 order.kind = kind.unwrap_or(order.kind);
-                if kind.is_some() && !self.ticker_unstreamed(&order.symbol) {
+                if kind.is_some() && !self.ticker_unstreamed(cx.store, &order.symbol) {
                     priced.push((order.id.clone(), order.symbol.clone()));
                 } else {
                     // Queued here, for its first tick: another read may have cleared it.

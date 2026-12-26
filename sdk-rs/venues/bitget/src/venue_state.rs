@@ -1,8 +1,9 @@
 //! VENUE_STATE v2: the write-path facts a frame-fed Bitget engine needs and the
 //! store does not hold. `[2, flags]`, then plan types, trailing and execution
 //! states by order id, sorted so equal state always encodes to equal bytes.
+//! Once a host narrowed the tickers, the streamed symbols follow.
 //! Flags: bit 0 the account type is detected, bit 1 it is UTA.
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 const VERSION: u8 = 2;
 const DETECTED: u8 = 1;
@@ -14,6 +15,7 @@ pub(crate) struct VenueState {
     pub plans: HashMap<String, String>,
     pub trailing: HashMap<String, (String, f64)>,
     pub execution_prices: HashMap<String, f64>,
+    pub streams: Option<BTreeSet<String>>,
 }
 
 pub(crate) fn encode(
@@ -50,6 +52,14 @@ pub(crate) fn encode(
     out
 }
 
+/// Appended to `encode`'s bytes.
+pub(crate) fn encode_streams(out: &mut Vec<u8>, streams: &BTreeSet<&str>) {
+    out.extend_from_slice(&(streams.len() as u32).to_le_bytes());
+    for symbol in streams {
+        text(out, symbol);
+    }
+}
+
 /// `None` for another version or malformed bytes: the engine keeps its state.
 pub(crate) fn decode(bytes: &[u8]) -> Option<VenueState> {
     let mut reader = Reader(bytes);
@@ -83,12 +93,20 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<VenueState> {
         }
         execution_prices.insert(id, price);
     }
+    let mut streams = None;
+    if !reader.0.is_empty() {
+        let named = streams.insert(BTreeSet::new());
+        for _ in 0..reader.count()? {
+            named.insert(reader.text()?);
+        }
+    }
     reader.0.is_empty().then_some(VenueState {
         detected: flags & DETECTED != 0,
         uta: flags & UTA != 0,
         plans,
         trailing,
         execution_prices,
+        streams,
     })
 }
 
@@ -146,6 +164,14 @@ mod tests {
         assert_eq!(state.plans, plans);
         assert_eq!(state.trailing, trailing);
         assert_eq!(state.execution_prices, execution_prices);
+        assert_eq!(state.streams, None);
+        for streams in [BTreeSet::new(), BTreeSet::from(["BTCUSDT", "ETHUSDT"])] {
+            let mut narrowed = bytes.clone();
+            encode_streams(&mut narrowed, &streams);
+            let read = decode(&narrowed).unwrap().streams.unwrap();
+            assert!(read.iter().map(String::as_str).eq(streams));
+            assert!(decode(&narrowed[..narrowed.len() - 1]).is_none());
+        }
     }
 
     #[test]

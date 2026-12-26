@@ -54,9 +54,16 @@ anything read them. `setTickerInterest` lets a host say what it reads.
   already met by something else reads no price. A read does not break a `for=` hold; a
   condition seen false meanwhile does. A TWAP slice stays scheduled during its read,
   so a pause, stop or restore treats it as unsent; after a resume it is priced again.
-  One exception: a page engine fed by a worker counts the rows of a worker refresh, or of the
-  full table sent after a frame gap, as just seen. For 5 s a conditional order there can use
-  a row the worker itself had not heard lately.
+- **A page engine agrees with its worker on what is live.** The worker's frames name the symbols it
+  streams. On the page a streamed row is live however quiet its market is, and every other row
+  is old from the moment it arrives, so an order placed there reads the price again first.
+- **Before a host sizes or prices anything itself, it asks.** `isTickerStale(symbol)` says whether
+  the stored price may be old, and `await fetchTicker(symbol)` returns a current one: the stored row
+  while it streams, else one read from the venue, which works when Bitget's hourly allowance is
+  spent. It rejects when the price could not be read, so show that and do not fall back to the row.
+  Both answer from the store where every ticker streams, so no venue check is needed.
+- **One worker can serve several pages.** Each page's list is kept apart and the worker streams what
+  any of them reads. Disposing a page's exchange releases its list.
 - **Options** are not named here. They stream for `setActiveTickerSymbols` and
   `setOptionInterest`, as before (`option-tickers.md`).
 - **Hosts that name nothing keep every ticker.** The CLI, exchange-mcp and the hosted server

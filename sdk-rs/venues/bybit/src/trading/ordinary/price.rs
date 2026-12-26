@@ -85,7 +85,7 @@ impl BybitLinear {
 
     /// The first symbol whose needed price is neither live nor just read.
     fn unpriced_symbol(&self, cx: &Cx<'_, Pending>, entry: &Ordinary) -> Option<String> {
-        if !self.tickers_narrowed() || self.variant.is_spot() {
+        if !self.tickers_narrowed(cx.store) || self.variant.is_spot() {
             return None;
         }
         self.references(cx, &entry.command)
