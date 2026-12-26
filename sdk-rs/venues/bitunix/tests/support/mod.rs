@@ -79,6 +79,8 @@ pub const ACCOUNT: &str = r#"{"code":0,"data":[{"marginCoin":"BTC","available":"
 pub const POSITIONS: &str = r#"{"code":0,"data":{"positionList":[{"symbol":"BTCUSDT","positionId":"position-1","qty":"0.01","maxQty":"0.015","side":"SELL","avgOpenPrice":"95000","entryPrice":"94000","entryValue":"950","leverage":20,"marginMode":"ISOLATION","positionMode":"HEDGE","unrealizedPNL":"10","realizedPNL":"-3.5","fee":"2","funding":"-1.5","liqPrice":"110000"}]}}"#;
 pub const ORDERS: &str = r#"{"code":0,"data":{"orderList":[{"symbol":"BTCUSDT","orderId":"one","side":"SELL","orderType":"LIMIT","qty":"3","tradeQty":"1","price":"100","clientId":"web","effect":"GTC","reduceOnly":false,"tpPrice":"80","slPrice":"110"}]}}"#;
 pub const TPSL: &str = r#"{"code":0,"data":[{"symbol":"BTCUSDT","id":"protect","positionId":"position-1","tpPrice":"90000","slPrice":"100000","tpQty":"0.01","slQty":"0.01","tpStopType":"LAST_PRICE","slStopType":"MARK_PRICE","tpOrderType":null,"slOrderType":"MARKET","tpOrderPrice":null,"slOrderPrice":null}]}"#;
+/// Bitunix names `TPSL`'s order a sized TP/SL; its list alone cannot (TEAL-972).
+pub const TPSL_SIZED: &str = r#"{"ch":"tpsl","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"protect","positionId":"position-1","side":"BUY","status":"NEW","type":"TPSL","tpQty":"0.01","slQty":"0.01","tpPrice":"90000","slPrice":"100000","tpStopType":"LAST_PRICE","slStopType":"MARK_PRICE"}}"#;
 pub fn reply(e: &mut TestEngine, id: safe_cex_engine::RequestId, body: &str) {
     e.handle(
         0.0,

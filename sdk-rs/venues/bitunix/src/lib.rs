@@ -72,6 +72,10 @@ pub enum Pending {
         serial: u64,
         custody: Option<account::ReadCustody>,
     },
+    PositionFills {
+        position_id: String,
+        custody: Option<account::ReadCustody>,
+    },
 }
 impl Pending {
     pub(crate) fn with_custody(self, custody: account::ReadCustody) -> Self {
@@ -91,13 +95,19 @@ impl Pending {
                 serial,
                 custody: Some(custody),
             },
+            Self::PositionFills { position_id, .. } => Self::PositionFills {
+                position_id,
+                custody: Some(custody),
+            },
             other => other,
         }
     }
     fn custody(&self) -> Option<&account::ReadCustody> {
         match self {
             Self::Private(read) => read.custody.as_ref(),
-            Self::SymbolSettings { custody, .. } => custody.as_ref(),
+            Self::SymbolSettings { custody, .. } | Self::PositionFills { custody, .. } => {
+                custody.as_ref()
+            }
             _ => None,
         }
     }
@@ -106,7 +116,7 @@ impl Pending {
     pub(crate) fn release(&mut self, cx: &mut Cx<'_, Pending>) {
         let custody = match self {
             Self::Private(read) => &mut read.custody,
-            Self::SymbolSettings { custody, .. } => custody,
+            Self::SymbolSettings { custody, .. } | Self::PositionFills { custody, .. } => custody,
             _ => return,
         };
         if matches!(custody, Some(account::ReadCustody::Background(_)))
@@ -848,6 +858,10 @@ impl Venue for BitunixFutures {
                 self.symbol_settings_response(cx, &symbol, write_revision, serial, response);
                 return;
             }
+            Pending::PositionFills { position_id, .. } => {
+                self.position_fills_answer(cx, &position_id, Some(&response));
+                return;
+            }
             other => other,
         };
         match &pending {
@@ -973,6 +987,10 @@ impl Venue for BitunixFutures {
                 self.settings_failed(cx, &symbol, write_revision, serial, Some(&response));
                 return;
             }
+            Pending::PositionFills { position_id, .. } => {
+                self.position_fills_answer(cx, &position_id, Some(&response));
+                return;
+            }
             pending => pending,
         };
         if matches!(pending, Pending::Markets { .. } | Pending::Tickers { .. }) {
@@ -1019,6 +1037,10 @@ impl Venue for BitunixFutures {
                 ..
             } => {
                 self.settings_failed(cx, &symbol, write_revision, serial, Some(&response));
+                return;
+            }
+            Pending::PositionFills { position_id, .. } => {
+                self.position_fills_answer(cx, &position_id, Some(&response));
                 return;
             }
             pending => pending,
@@ -1086,6 +1108,9 @@ impl Venue for BitunixFutures {
                 serial,
                 ..
             } => self.settings_failed(cx, &symbol, write_revision, serial, None),
+            Pending::PositionFills { position_id, .. } => {
+                self.position_fills_answer(cx, &position_id, None)
+            }
             pending @ (Pending::Markets { .. } | Pending::Tickers { .. }) => {
                 let failure = classify::read(&codes::BITUNIX, Released::Transport, None, error);
                 self.public_read_failed(cx, pending, failure, 0.0);

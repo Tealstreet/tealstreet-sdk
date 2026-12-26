@@ -330,9 +330,8 @@ nuke                       # all three continue even if one fails
 
 ```text
 set ro
-close                       # reduce-only is implicit now
 cancel
-buy $100                    # still gets reduce injected
+buy $100                    # reduce is injected: buys back part of a short, never opens a long
 ```
 
 ```text
@@ -380,7 +379,7 @@ loop longs: chase sell 50% reduce
 set ec; cancel; close; nuke
 
 # chain reduce-only
-set ro; close; cancel; buy $100
+set ro; cancel; buy $100
 
 # mid-chain post-only toggle
 set po; buy $100 at 50000; sell $100 at 50100; unset po; buy $50 best

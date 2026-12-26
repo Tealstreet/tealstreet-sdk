@@ -526,11 +526,18 @@ fn adopts_the_older_builds_whole_stop_within_the_window() {
     assert!(!state.owns_auto_stop(&second[0], &second, "late", T0));
 }
 
-// TS: NO_LEGACY_ADOPTION_VENUES — a whole stop there is the trader's (TEAL-939)
+// TS: NO_LEGACY_ADOPTION_VENUES — a whole stop there is the trader's (TEAL-939, TEAL-1150)
 #[test]
 fn adopts_no_whole_stop_where_it_could_be_the_traders() {
     for venue in [
-        "woofi", "kodiakfi", "mode", "what", "woo", "blofin", "bitunix",
+        "woofi",
+        "kodiakfi",
+        "mode",
+        "what",
+        "woo",
+        "blofin",
+        "bitunix",
+        "hyperliquid",
     ] {
         let mut state = state();
         let orders = rcs(vec![untagged(stop("traders", 57_000.0))]);

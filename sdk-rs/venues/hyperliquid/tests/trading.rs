@@ -919,6 +919,7 @@ fn missing_installed_signer_refuses_cancel_without_changing_order_status() {
                 "frontendOpenOrders" => {
                     r#"[{"coin":"BTC","oid":9,"side":"B","limitPx":"90","origSz":"1","sz":"1","orderType":"Limit","tif":"Gtc"}]"#
                 }
+                "referral" => r#"{"referredBy":null}"#,
                 other => panic!("unexpected read {other}"),
             };
             reply(&mut e, &request, 200, fixture);
@@ -1379,8 +1380,19 @@ fn terminal_cancel_miss_allows_amend_and_regular_cancel_as_ts() {
     }
 }
 
+fn find_final(e: &mut Engine<Hyperliquid>) -> safe_cex_engine::HttpRequest {
+    prepared_now(e)
+        .into_iter()
+        .find_map(|a| match a {
+            Action::Http(r) if kind(&r) == "orderStatus" => Some(r),
+            _ => None,
+        })
+        .expect("the ended order's final status is read")
+}
+
 #[test]
 fn filled_source_aborts_inflight_amend_but_own_cancel_frame_allows_replacement() {
+    support::answer_final_by_hand();
     for terminal in ["filled", "canceled"] {
         let (mut e, socket) = ready("disabled");
         open_order(&mut e, socket, 1900.0);
@@ -1408,6 +1420,9 @@ fn filled_source_aborts_inflight_amend_but_own_cancel_frame_allows_replacement()
             2002.0,
             r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#,
         );
+        let read = find_final(&mut e);
+        let open = if terminal == "filled" { 0. } else { 1. };
+        support::answer_final(&mut e, &read, terminal, 1., open);
         let actions = fire_timers(&mut e);
         if terminal == "filled" {
             assert!(
@@ -1417,7 +1432,7 @@ fn filled_source_aborts_inflight_amend_but_own_cancel_frame_allows_replacement()
             );
             assert!(actions.iter().any(|a| matches!(a,
                 Action::Notice(Notice::CommandFailed { command: 1, error })
-                if error.legacy_text().contains("source was filled"))));
+                if error.legacy_text().contains("had already filled before it could be changed"))));
         } else {
             let replacement = action_write(&actions);
             assert_eq!(body(replacement)["action"]["orders"][0]["p"], "105");
