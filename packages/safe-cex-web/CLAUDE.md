@@ -87,17 +87,19 @@ then publishes that same file with provenance through npm trusted publishing. Th
 A run that failed before publishing can be re-run. If its commit was wrong, use the next version.
 
 **First release only:** npm accepts a trusted publisher only for a package that already exists, and
-`exchange-mcp`'s publisher covers only that package. A maintainer of the `@tealstreet` scope, with
-2FA:
+`exchange-mcp`'s publisher covers only that package. So publish an empty `0.0.1` to reserve the name,
+then add the publisher. Do it once `cosigned-client-release.yml` is on `master`: npm drops a new
+publisher that has not published within 2 days. It needs npm 11.15 or later, which the dry run checks
+first, and an account with 2FA that may publish in the `@tealstreet` scope:
 
-1. Reserves the name by staging an empty package, never a real version, because a staged version
-   blocks the tag from publishing it. In an empty directory whose `package.json` is
-   `{ "name": "@tealstreet/cosigned-client", "version": "0.0.1", "license": "MIT" }`, run
-   `npm stage publish --access public`. npm then shows a public `0.0.0-stage` placeholder.
-2. Adds the publisher on the package's npm **Settings** page: this repo,
-   `cosigned-client-release.yml`, no environment, with **Allow npm publish** checked. npm drops a new
-   publisher that has not published within 2 days, so push the tag soon after.
-3. Rejects the staged `0.0.1` once the release is out: `npm stage list`, then `npm stage reject <id>`.
+```bash
+cd "$(mktemp -d)" && export NPM_CONFIG_USERCONFIG="$PWD/npmrc"
+trust() { npm trust github @tealstreet/cosigned-client --repo Tealstreet/tealstreet-sdk --file cosigned-client-release.yml --allow-publish --yes "$@"; }
+echo '{"name":"@tealstreet/cosigned-client","version":"0.0.1","description":"Reserves the name. Use 0.1.0 or later.","repository":{"type":"git","url":"git+https://github.com/Tealstreet/tealstreet-sdk.git"},"license":"MIT"}' > package.json
+trust --dry-run && npm login && npm publish --access public && trust && npm logout
+```
 
-npm's docs don't say whether the placeholder is enough for step 2. If Settings is not offered, do as
-`exchange-mcp` did: stage the release tarball itself, approve it, and use tags from the next version.
+npm prints one link to sign in, then one to approve the publish. On the second, tick the box that
+skips 2FA for 5 minutes, or `npm trust` prints a third. An agent can run this in a terminal (npm
+only waits for a link inside a TTY) and pass the links on. The sign-in stays in the temporary
+directory. `latest` moves to the first real version when that is published.
