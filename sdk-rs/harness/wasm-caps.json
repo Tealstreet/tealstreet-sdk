@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "reserveBytes": 10240,
-  "combined": 20101120,
+  "combined": 20136960,
   "families": {
     "apexomni": 2436096,
     "asterdex": 2634752,
@@ -20,16 +20,16 @@
     "hyperliquid": 2718720,
     "kraken": 2587648,
     "kucoin": 2188288,
-    "kucoinspot": 2916352,
+    "kucoinspot": 2927616,
     "lighter": 2625536,
     "mexc": 2274304,
-    "okx": 2441216,
+    "okx": 2465792,
     "orderly": 2071552,
-    "paradex": 2660352,
-    "phemex": 2463744,
+    "paradex": 2671616,
+    "phemex": 2481152,
     "polymarket": 1941504,
     "txflow": 2460672,
     "weex": 2331648,
-    "woo": 3185664
+    "woo": 3197952
   }
 }

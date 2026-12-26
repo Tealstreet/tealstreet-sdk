@@ -6043,3 +6043,20 @@ unchanged. CI kept no combined module, so that row has no hash.
 | polymarket | [1930888](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859563) | 1926144 | 1941504 | 10616 | `3f068abb335a4a2bcc99000784961e6824af9cf488eb3f6d19dfad289c237478` |
 | txflow | [2450103](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859536) | 2447360 | 2460672 | 10569 | `c298d32316fcb5e661051b39cac67a710f2687ec522122247c8d57489d52f831` |
 | combined | [20090273](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859116) | 20078592 | 20101120 | 10847 | n/a |
+
+## 2026-12-26 — five families and the combined module after #4482's master merge
+
+Merged with master `ebec329525` (#4482 head `c8f9808275`), five families and the combined module are over
+their caps. Measured by CI at merge ref `c3a60a6ce0` in run 51996558738, in the jobs linked below; web and
+Node modules are byte-identical for each family. The later merge of master `10cb16068c` and #4482's
+server-only commits change no wasm input. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. The
+other families fit and are unchanged. CI kept no combined module, so that row has no hash.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| okx | [2454578](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51996558738/job/160767276405) | 2441216 | 2465792 | 11214 | `e17b8f0735038e39175150814a86e2e5c13652530aa34d04141aca765e2bb3ff` |
+| phemex | [2470400](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51996558738/job/160767276221) | 2463744 | 2481152 | 10752 | `bd536c7b00be77532fa8849efe293c2db80c4aea71891d68a1609a93339cdc13` |
+| kucoinspot | [2917319](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51996558738/job/160767276461) | 2916352 | 2927616 | 10297 | `fd09118cc2b32ec68587b174dc44ac4a7b5e511a97ce473ea13447fa3355d6d1` |
+| paradex | [2660631](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51996558738/job/160767276350) | 2660352 | 2671616 | 10985 | `ec991d2c1d276ad9f2d2e11f7f10822fb266a9e4af092cfb4f4991fcd67278a5` |
+| woo | [3186693](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51996558738/job/160767276359) | 3185664 | 3197952 | 11259 | `fa8bf1c8cb342c1f29350a970f15702737caf568c1bfafefd81c4c3b8f2406cf` |
+| combined | [20126391](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51996558738/job/160767275519) | 20101120 | 20136960 | 10569 | n/a |
