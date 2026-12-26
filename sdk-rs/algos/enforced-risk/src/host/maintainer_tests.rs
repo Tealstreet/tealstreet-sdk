@@ -769,6 +769,40 @@ fn keeps_a_whole_stop_that_does_not_read_as_full() {
     assert!(world.placed().is_empty());
 }
 
+// TEAL-1175: Phemex lists a whole stop with size 0, and an untriggered sized stop with its full size
+#[test]
+fn phemex_keeps_its_one_whole_stop() {
+    let mut world = World::new();
+    world.exchange = "phemex".into();
+    world.set_orders(vec![stop("whole", 58_000.0)]);
+    for size in [1.0, 2.0, 0.5] {
+        world.positions = vec![long(size)];
+        world.pass();
+        world.advance(11_000.0);
+    }
+    assert!(world.sent.is_empty(), "{:?}", world.sent);
+
+    world.pricing.price.set(58_500.0);
+    world.pass();
+    assert_eq!(world.amends(), vec![("whole".into(), Some(58_500.0), None)]);
+    assert_eq!(world.sent.len(), 1);
+}
+
+#[test]
+fn phemex_leaves_the_traders_sized_stop_beside_its_whole_one() {
+    let mut world = World::new();
+    world.exchange = "phemex".into();
+    world.set_orders(vec![
+        stop("whole", 58_000.0),
+        untagged(sized("trader", 1.0, 57_000.0)),
+    ]);
+    for _ in 0..3 {
+        world.pass();
+        world.advance(11_000.0);
+    }
+    assert!(world.sent.is_empty(), "{:?}", world.sent);
+}
+
 // TS: "grows the one stop to the position first, and cancels the fill stops once a frame shows it covering"
 #[test]
 fn sized_venue_grows_the_one_stop_then_cancels_fill_stops() {
@@ -1382,7 +1416,7 @@ fn blofin_refuted_world() -> World {
 }
 
 // TEAL-1063: closed and reopened between two views, so never seen flat. Its entry moved and it did not grow, which no
-// add or partial close does: the new trade does not wait out the old one's refusal.
+// add or partial close does: the new trade waits 10 s from the old one's refusal, not its backoff. No relist is needed.
 #[test]
 fn blofin_a_reopened_position_does_not_wait_out_the_last_trades_refusal() {
     for contracts in [0.002, 0.001] {
@@ -1392,12 +1426,56 @@ fn blofin_a_reopened_position_does_not_wait_out_the_last_trades_refusal() {
         reopened.position.entry_price = 59_900.0;
         world.positions = vec![reopened];
         world.pass();
+        assert_eq!(world.placed().len(), sent, "{contracts}: not at once");
+        let wait = world.recheck().expect("a recheck is asked for");
+        assert!(wait <= WHOLE_PENDING_MS, "{wait}");
+        world.advance(wait - 1.0);
+        world.pass();
+        assert_eq!(world.placed().len(), sent, "{contracts}: not before");
+        world.advance(1.0);
+        world.events.clear();
+        world.pass();
         assert_eq!(world.placed().len(), sent + 1, "{contracts}");
         assert_eq!(
             world.recheck(),
             Some(WHOLE_PENDING_MS),
             "and a refusal of its own starts at 10 s"
         );
+    }
+}
+
+// An add with a partial close, an entry REST and the WebSocket round differently, and a row with no average price:
+// each moves the entry at the same size, again and again.
+#[test]
+fn blofin_an_entry_that_keeps_moving_never_sends_sooner_than_ten_seconds_after_a_refusal() {
+    let entries: [fn(i32) -> f64; 3] = [
+        |update| 60_000.0 - f64::from(update),
+        |update| if update % 2 == 0 { 60_000.0 } else { 60_000.01 },
+        |update| if update % 2 == 0 { 60_000.0 } else { 0.0 },
+    ];
+    for (case, entry_at) in entries.into_iter().enumerate() {
+        let mut world = blofin_refuted_world();
+        let refused_at = world.now - 4_000.0;
+        let mut sent_at = vec![refused_at];
+        for update in 1..=60 {
+            let mut moved = long(0.002);
+            moved.position.entry_price = entry_at(update);
+            world.positions = vec![moved];
+            world.orders_read_at = Some(world.now);
+            let before = world.placed().len();
+            world.pass();
+            if world.placed().len() > before {
+                sent_at.push(world.now);
+            }
+            world.advance(1_000.0);
+        }
+        assert!(
+            sent_at
+                .windows(2)
+                .all(|sent| sent[1] - sent[0] >= WHOLE_PENDING_MS),
+            "{case}: {sent_at:?}"
+        );
+        assert!(sent_at.len() >= 4, "{case}: {sent_at:?}");
     }
 }
 
@@ -1436,8 +1514,56 @@ fn blofin_a_partial_close_keeps_the_backoff() {
     let mut world = blofin_refuted_world();
     let sent = world.placed().len();
     world.positions = vec![long(0.001)];
-    world.pass();
+    for _ in 0..20 {
+        world.orders_read_at = Some(world.now);
+        world.pass();
+        world.advance(1_000.0);
+    }
     assert_eq!(world.placed().len(), sent);
+}
+
+// TEAL-1063: a position that grew may still be the trade BloFin refused, so only a relist frees its slot.
+#[test]
+fn blofin_a_position_that_grew_still_waits_for_a_relist() {
+    let mut world = blofin_refuted_world();
+    let sent = world.placed().len();
+    let mut grown = long(0.004);
+    grown.position.entry_price = 59_900.0;
+    world.positions = vec![grown];
+    for _ in 0..20 {
+        world.pass();
+        world.advance(1_000.0);
+    }
+    assert_eq!(world.placed().len(), sent);
+    world.orders_read_at = Some(world.now);
+    world.pass();
+    assert_eq!(world.placed().len(), sent + 1);
+}
+
+// TEAL-1063: only the slot's own refusal is cut short: one for another reason since keeps its backoff.
+#[test]
+fn blofin_a_moved_entry_keeps_the_backoff_of_another_refusal() {
+    let mut world = blofin_refuted_world();
+    let sent = world.placed().len();
+    world.venue = Box::new(|_, _| SendResult::Failed {
+        message: "Insufficient margin.".into(),
+        may_have_taken_effect: false,
+        fields: FailureFields::default(),
+    });
+    for _ in 0..90 {
+        world.orders_read_at = Some(world.now);
+        world.pass();
+        world.advance(1_000.0);
+    }
+    assert_eq!(world.placed().len(), sent + 1, "refused for margin once");
+    let mut moved = long(0.002);
+    moved.position.entry_price = 59_900.0;
+    world.positions = vec![moved];
+    for _ in 0..12 {
+        world.pass();
+        world.advance(1_000.0);
+    }
+    assert_eq!(world.placed().len(), sent + 1);
 }
 
 // TEAL-995: the slot's backoff wakes the side by itself, held or with a sized stop kept: no frame need come.
@@ -3762,6 +3888,40 @@ fn one_whole_stop_venues_wait_for_the_balance_and_the_judgement() {
     }
 }
 
+// TEAL-1058: NaN or infinity is no reading, so it waits as an unread balance does; 0 or less is one
+#[test]
+fn a_balance_that_is_no_finite_number_waits_as_an_unread_one() {
+    for orders in [Vec::new(), vec![stop("a", 57_000.0)]] {
+        for balance in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut world = unread_balance();
+            world.balance_loaded = true;
+            world.adjusted_balance = balance;
+            world.set_orders(orders.clone());
+            world.pricing.committed_loss.set(Some(0.0));
+            let frozen = world.state.frozen().clone();
+            look(&mut world);
+            assert!(world.sent.is_empty(), "{balance}: {:?}", world.sent);
+            assert_eq!(world.state.frozen(), &frozen, "{balance}");
+            world.adjusted_balance = 10_000.0;
+            world.pass();
+            assert_eq!(world.sent.len(), 1, "{balance}: {:?}", world.sent);
+        }
+        for balance in [0.0, -50.0] {
+            let mut world = unread_balance();
+            world.balance_loaded = true;
+            world.adjusted_balance = balance;
+            world.set_orders(orders.clone());
+            world.pass();
+            assert_eq!(world.sent.len(), 1, "{balance} is a reading");
+        }
+    }
+    let mut fixed = unread_balance();
+    fixed.state.mode.max_loss = MaxLoss::Amount { value: 100.0 };
+    fixed.adjusted_balance = f64::NAN;
+    fixed.pass();
+    assert!(!fixed.sent.is_empty(), "a fixed amount needs no balance");
+}
+
 const CLOID: &str = "0x74736173000000000000000000000001";
 
 /// An own resting entry of `status` and its stop, as `exchange`'s engine lists them (TEAL-1076).
@@ -4204,4 +4364,61 @@ fn a_closed_coinbase_side_loses_its_own_stops_and_keeps_a_resting_entrys() {
     // a perp's reduce-only is enforced, so a stop left there opens nothing
     let perp = closed(false, "BTC_USDC-PERPETUAL");
     assert!(perp.sent.is_empty() && perp.warnings().is_empty());
+}
+
+// TEAL-1074: a trader told of one stop could miss the rest
+#[test]
+fn several_leftover_coinbase_stops_are_counted_and_the_last_is_named() {
+    let closed = |seen_open: bool, symbol: &str| {
+        let own = [("a", 1.0, 58_000.0), ("b", 2.0, 58_000.0)];
+        let mut world = coinbase(resident(), 3.0, &own);
+        world.market.symbol = symbol.into();
+        world.venue = Box::new(|_, _| fail("cancel refused"));
+        if seen_open {
+            world.pass();
+        }
+        world.positions = Vec::new();
+        for _ in 0..6 {
+            world.pass();
+            world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
+        }
+        world
+    };
+    let said = |world: &World| -> Vec<(String, String)> {
+        let key = |key: &str| key.replace("trade.enforced-risk-runtime-auto-leftover-", "");
+        let warnings = world.warnings();
+        let said = warnings.iter().map(|w| (key(w.key), w.text.clone()));
+        said.collect()
+    };
+    for (seen_open, key, text) in [
+        (
+            true,
+            "stops",
+            "but 2 of its stops are still open (cancel refused) and could",
+        ),
+        (
+            false,
+            "stops-manual",
+            "but 2 auto stop loss orders are still open and could",
+        ),
+    ] {
+        let mut world = closed(seen_open, SYMBOL);
+        let counted = said(&world);
+        assert_eq!(counted.len(), 1, "said once, not on every retry");
+        assert_eq!(counted[0].0, key);
+        assert!(counted[0].1.contains(text), "{}", counted[0].1);
+        assert_eq!(world.cancelled().len() > 2, seen_open);
+
+        world.set_orders(vec![sized("b", 2.0, 58_000.0)]);
+        for _ in 0..12 {
+            world.pass();
+            world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
+        }
+        let named = said(&world);
+        assert_eq!(named.len(), 2);
+        assert_eq!(named[1].0, key.replace("stops", "stop"));
+        assert!(named[1].1.contains("at 58000"), "{}", named[1].1);
+    }
+    let perp = closed(true, "BTC_USDC-PERPETUAL");
+    assert!(perp.cancelled().len() > 2 && perp.warnings().is_empty());
 }

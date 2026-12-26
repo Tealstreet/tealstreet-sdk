@@ -42,7 +42,9 @@ fn clients(step: &Step) -> Vec<Row> {
             .map(|order| plain(&order.client_order_id))
             .collect(),
         Step::Modify { opts, .. } => vec![plain(&opts.client_order_id)],
-        Step::ScheduleCancel { .. } | Step::Leverage { .. } | Step::Restore => vec![(None, None)],
+        Step::ScheduleCancel { .. } | Step::SetReferrer | Step::Leverage { .. } | Step::Restore => {
+            vec![(None, None)]
+        }
     }
 }
 
@@ -96,7 +98,7 @@ impl Journal {
                 .collect(),
             Effect::Cancel(orders) => orders.iter().map(|o| o.client_order_id.clone()).collect(),
             Effect::Modify { record, .. } => vec![record.order.client_order_id.clone()],
-            Effect::ScheduleCancel | Effect::Leverage { .. } => vec![None],
+            Effect::ScheduleCancel | Effect::SetReferrer | Effect::Leverage { .. } => vec![None],
         };
         // The prepared rows keep the roles planned from the step, row for row.
         let roles: Vec<_> = self.writes[index]

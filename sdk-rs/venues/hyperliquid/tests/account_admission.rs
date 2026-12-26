@@ -22,11 +22,16 @@ impl Admission {
         Self::with_dex(false)
     }
     fn with_dex(hip: bool) -> Self {
-        let mut engine = safe_cex_engine::test_support::seeded_engine(Hyperliquid::new(Options {
-            key: Some(ACCOUNT.into()),
-            application_id: Some(ACCOUNT.into()),
-            ..Options::default()
-        }));
+        // A local signer, as a trading account has: only it reads the referral record.
+        let mut engine = support::private_engine(
+            Options {
+                key: Some(ACCOUNT.into()),
+                application_id: Some(ACCOUNT.into()),
+                ..Options::default()
+            },
+            SCALAR.into(),
+            false,
+        );
         engine.start(1000.0);
         let mut h = Self {
             engine,
@@ -131,6 +136,9 @@ impl Admission {
     }
 }
 
+const SCALAR: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
+const UNREFERRED: &str = r#"{"referredBy":null}"#;
+
 #[test]
 fn background_reads_are_bounded_and_core_bootstrap_is_the_first_batch() {
     let mut h = Admission::start();
@@ -151,6 +159,10 @@ fn background_reads_are_bounded_and_core_bootstrap_is_the_first_batch() {
         r#"{"userCrossRate":"0.0002","userAddRate":"0.00005"}"#,
     );
     h.reply(&builder, "30");
+    // The referral read follows the fee read, so two ancillary reads at most.
+    let referral = h.take("referral");
+    assert!(h.requests.is_empty());
+    h.reply(&referral, UNREFERRED);
     h.pump();
     assert!(h.requests.is_empty());
 }
@@ -183,6 +195,8 @@ fn failure_releases_one_slot_and_a_late_answer_cannot_release_its_successor() {
         &fees,
         r#"{"userCrossRate":"0.0002","userAddRate":"0.00005"}"#,
     );
+    let referral = h.take("referral");
+    h.reply(&referral, UNREFERRED);
     h.pump();
     assert!(h.requests.is_empty());
 }
@@ -302,6 +316,7 @@ fn financial_scopes_keep_the_reserve_but_ancillary_reads_are_normal() {
                     "userAbstraction" => r#""disabled""#,
                     "userFees" => r#"{"userCrossRate":"0.0002","userAddRate":"0.00005"}"#,
                     "maxBuilderFee" => "30",
+                    "referral" => UNREFERRED,
                     _ => panic!("unexpected {kind}"),
                 },
             );

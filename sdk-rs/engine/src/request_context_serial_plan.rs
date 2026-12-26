@@ -564,7 +564,10 @@ impl crate::engine::CoreCx<'_> {
             {
                 // Retain the original write fact for the read's identity proof.
                 reconciliation = leg.take();
-            } else {
+            } else if next.operation != Operation::Read
+                || leg.is_some()
+                || !writes.can_reread_pending_identity()
+            {
                 writes.validate_serial_continuation(leg)?;
             }
         }

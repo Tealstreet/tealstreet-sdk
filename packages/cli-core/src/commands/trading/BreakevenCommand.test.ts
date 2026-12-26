@@ -588,7 +588,7 @@ describe('BreakevenCommand', () => {
           ex.readPositions = vi.fn(async () => {
             if (read === 'fails') throw new Error('offline');
             if (read === 'open') ex.store!.positions = held;
-            return { skipped: read === 'skipped' ? ['BTCUSDT'] : [] };
+            return { skipped: read === 'skipped' ? ['BTCUSDT'] : [], open: [] };
           });
         }
         const { value, error, success } = await run(ex);
@@ -598,10 +598,14 @@ describe('BreakevenCommand', () => {
       },
     );
 
-    it('keeps the old stops, unconfirmed, when the row drops out of an incomplete list', async () => {
+    it.each([
+      ['was never complete', false],
+      ['was complete until the send', true],
+    ])('keeps the old stops, unconfirmed, when the row drops out of a list that %s', async (_name, before) => {
       const ex = makeExchange([pos()], [sized({ id: 'a' })]);
-      ex.store!.loaded = { positions: true, positionsComplete: false } as never;
+      ex.store!.loaded = { positions: true, positionsComplete: before } as never;
       vi.mocked(ex.placeOrder!).mockImplementation(async () => {
+        ex.store!.loaded = { positions: true, positionsComplete: false } as never;
         ex.store!.positions = [];
         return ['new'];
       });
