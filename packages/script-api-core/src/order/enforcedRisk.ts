@@ -4012,10 +4012,10 @@ const searchAutoStop = (
   }
   const decisions = new Map<number, EnforcedRiskDecision>();
   const unknownAt = new Set<number>();
-  const fitsWith = (price: number, owners: Pick<EnforcedRiskAutoStopOptions, 'ownsStop' | 'ownsEntryBracket'>) => {
+  const fitsWith = (price: number, owners: EnforcedRiskAutoStopOptions) => {
     if (candidate) {
       const { decision } = decideWithBracketOnly(
-        autoStopBook(book, side, price, owners.ownsEntryBracket),
+        autoStopBook(book, side, price, owners),
         { ...candidate, attachedStop: price },
         'cap',
         true,
@@ -4068,7 +4068,7 @@ const searchAutoStop = (
         : {}),
     };
     const { decision } = decideWithBracketOnly(
-      autoStopBookWith(diagnostic, side, price, undefined, true),
+      autoStopBookWith(diagnostic, side, price, {}, true),
       { ...candidate, attachedStop: price },
       'cap',
       true,
@@ -4344,24 +4344,42 @@ const hooksByRow = (book: EnforcedRiskBook, original: (order: Order) => Order) =
   };
 };
 
+/**
+ * The stops the host's tighten moves (TEAL-693): its whole stop, and every other one `ownsStop` accepts unless it is
+ * the attached stop of an entry, working or reserved, that keeps its own bracket (`ownsEntryBracket`). The trader's
+ * are never moved, so they are priced where they rest.
+ */
+const autoStopMoves = (book: EnforcedRiskBook, options: EnforcedRiskAutoStopOptions) => (order: Order) => {
+  const { stopOrderId, ownsStop, ownsEntryBracket } = options;
+  if (order.id === stopOrderId) return true;
+  if (ownsStop && !ownsStop(order)) return false;
+  if (!ownsEntryBracket || order.parentId === undefined || order.parentId === order.id) return true;
+  // an entry and its reserved layers share its id: one refused keeps the bracket
+  return [...book.orders, ...(book.extraEntries ?? [])].every(
+    (entry) => entry.id !== order.parentId || ownsEntryBracket(entry),
+  );
+};
+
 const autoStopTightened = (
   book: EnforcedRiskBook,
   side: PositionSide,
   price: number,
-  ownsEntryBracket?: EnforcedRiskAutoStopOptions['ownsEntryBracket'],
+  options: EnforcedRiskAutoStopOptions,
   /** Every working entry's bracket looser than `price`, or unshown, is moved, movable or not: the blame check's world. */
   everyEntry = false,
 ): EnforcedRiskBook => {
   const isLong = side === PositionSide.Long;
   const looser = (order: Order) => !validPrice(order.price) || (isLong ? order.price < price : order.price > price);
   const entrySide = entrySideOf(side);
+  const { ownsEntryBracket } = options;
+  const moves = autoStopMoves(book, options);
   // each moved row answers the book's hooks as the row it replaced, its moved bracket aside
   const originals = new Map<Order, Order>();
   const movedEntries = new Set<Order>();
   const original = (order: Order) => originals.get(order) ?? order;
   const orders = book.orders.map((order) => {
     if (order.symbol !== book.ctx.market.symbol) return order;
-    if (guardsSide(order, side) && looser(order)) {
+    if (guardsSide(order, side) && looser(order) && moves(order)) {
       const moved = { ...order, price };
       originals.set(moved, order);
       return moved;
@@ -4401,8 +4419,9 @@ export const AUTO_STOP_REMAINDER_ORDER_ID = 'enforced-risk-auto-stop-remainder';
 
 /**
  * The book an opening is priced on (TEAL-621): the book as the send gate reads it once the host's tighten has landed.
- * Every working loss stop on the side looser than `price` (an entry's attached child included) sits at `price`, at its
- * own size; a tighter one stays where it is. An open side its standalone stops only partly cover, with no whole stop,
+ * Every working loss stop on the side looser than `price` that the host moves (`autoStopMoves`: all of them, an entry's
+ * attached child included, without `ownsStop`/`ownsEntryBracket`) sits at `price`, at its own size; a tighter one, and
+ * the trader's own, stay where they are (TEAL-693). An open side its standalone stops only partly cover, with no whole stop,
  * gets a position stop at `price` for the rest when every one is a sized position stop: the host stops that part before
  * the send (its gap stop), and without it every add there would be refused as not fully stopped (re-review of #11614). `enforceOpeningRisk` on
  * it, with the legs `autoStopOpening` returned and `price` as their `attachedStop`, sends them unchanged. A host's
@@ -4412,17 +4431,17 @@ export const autoStopBook = (
   book: EnforcedRiskBook,
   side: PositionSide,
   price: number,
-  ownsEntryBracket?: EnforcedRiskAutoStopOptions['ownsEntryBracket'],
-): EnforcedRiskBook => autoStopBookWith(book, side, price, ownsEntryBracket, false);
+  options: EnforcedRiskAutoStopOptions = {},
+): EnforcedRiskBook => autoStopBookWith(book, side, price, options, false);
 
 const autoStopBookWith = (
   book: EnforcedRiskBook,
   side: PositionSide,
   price: number,
-  ownsEntryBracket: EnforcedRiskAutoStopOptions['ownsEntryBracket'],
+  options: EnforcedRiskAutoStopOptions,
   everyEntry: boolean,
 ): EnforcedRiskBook => {
-  const tightened = autoStopTightened(book, side, price, ownsEntryBracket, everyEntry);
+  const tightened = autoStopTightened(book, side, price, options, everyEntry);
   const position = sidePosition(book, side);
   if (!position || !(position.nativeSize > 0)) return tightened;
   const standalone = tightened.orders.filter(

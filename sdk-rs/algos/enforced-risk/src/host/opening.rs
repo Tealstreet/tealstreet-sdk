@@ -317,7 +317,7 @@ pub fn tightened_book(
     price: f64,
     now: f64,
 ) -> Book {
-    let mut tightened = auto_stop_book(book, side, price, None);
+    let mut tightened = auto_stop_book(book, side, price, &AutoStopOptions::default());
     let entry_side = entry_side_of(side);
     let owns_entry_bracket = owns_entry_bracket_of(state, book, account, side, now);
     let owns = |order: &Rc<Order>| {

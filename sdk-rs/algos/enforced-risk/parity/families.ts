@@ -522,30 +522,40 @@ export const CORE_FAMILIES: Record<string, Family> = {
   autoStopBook: {
     cases: 800,
     input: (rng) => {
-      const book = withHostTerms(rng, genBook(rng));
+      const drawn = withHostTerms(rng, genBook(rng));
       const side = sideOf(rng);
-      const scene = sceneOf(book);
+      const scene = sceneOf(drawn);
       const sign = side === PositionSide.Long ? -1 : 1;
+      // the attached stop of an entry only its reservation shows (TEAL-693)
+      const reserved = drawn.extraEntries?.find((e) => e.id !== undefined && e.side === entrySideOf(side));
+      const leg = reserved && {
+        ...stopOrder(side, Math.max(scene.tick, reserved.price * (1 + sign * 0.1)), reserved.nativeSize, {
+          id: `${reserved.id}__stop_loss`,
+          parentId: reserved.id,
+          reduceOnly: false,
+        }),
+        symbol: drawn.ctx.market.symbol,
+      };
+      const book: BookSpec = leg
+        ? {
+            ...drawn,
+            orders: [...drawn.orders, leg],
+            hooks: {
+              ...drawn.hooks,
+              nativeRemaining: { ...drawn.hooks.nativeRemaining, [leg.id]: leg.remaining },
+            },
+          }
+        : drawn;
       return {
         book,
         side,
         price: Math.round((scene.center * (1 + (sign * rng.range(0.2, 8)) / 100)) / scene.tick) * scene.tick,
-        ...(rng.chance(0.45) ? { ownership: ownershipOf(rng, book) } : {}),
+        options: autoStopOptions(rng, book, side),
       };
     },
-    run: ({
-      book,
-      side,
-      price,
-      ownership,
-    }: {
-      book: BookSpec;
-      side: PositionSide;
-      price: number;
-      ownership?: Ownership;
-    }) => {
+    run: ({ book, side, price, options }: { book: BookSpec; side: PositionSide; price: number; options: never }) => {
       const built = buildBook(book);
-      return bookOut(autoStopBook(built, side, price, owned(built, { ownership })?.ownsEntryBracket));
+      return bookOut(autoStopBook(built, side, price, owned(built, options)));
     },
   },
   autoStopOpening: {

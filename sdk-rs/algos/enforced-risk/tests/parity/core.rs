@@ -170,12 +170,14 @@ pub fn run(family: &str, input: &Wire) -> Option<Wire> {
         "autoStopBook" => {
             let side: PositionSide = input.get("side").read();
             let built = book::build(input.get("book"));
-            let (_, owns_entry_bracket) = ownership(&built, input);
+            let mut options: AutoStopOptions = input.get("options").read();
+            (options.owns_stop, options.owns_entry_bracket) =
+                ownership(&built, input.get("options"));
             book::out(&er::auto_stop_book(
                 &built,
                 side,
                 input.get("price").num(),
-                owns_entry_bracket.as_ref(),
+                &options,
             ))
         }
         "autoStopOpening" => {

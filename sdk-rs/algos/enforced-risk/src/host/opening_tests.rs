@@ -554,7 +554,12 @@ fn a_tightened_book_puts_the_traders_stops_back() {
         vec![ours, theirs],
     );
     let price = 59_000.0;
-    let core = auto_stop_book(&book, PositionSide::Long, price, None);
+    let core = auto_stop_book(
+        &book,
+        PositionSide::Long,
+        price,
+        &AutoStopOptions::default(),
+    );
     let tightened = tightened_book(&state, &book, ACCOUNT, PositionSide::Long, price, T0);
     // the core moves both looser stops; only its own keeps the move
     assert!(
@@ -582,7 +587,12 @@ fn the_tighten_moves_an_own_entry_bracket_and_keeps_the_traders() {
         vec![entry],
     );
     let price = 59_000.0;
-    let core = auto_stop_book(&book, PositionSide::Long, price, None);
+    let core = auto_stop_book(
+        &book,
+        PositionSide::Long,
+        price,
+        &AutoStopOptions::default(),
+    );
     assert_eq!(core.orders[0].stop_loss, Some(price));
     let bracket = core
         .bracket_stop_of
@@ -590,7 +600,15 @@ fn the_tighten_moves_an_own_entry_bracket_and_keeps_the_traders() {
         .expect("a moved entry answers its bracket");
     assert_eq!(bracket(&core.orders[0]), Some(Some(price)));
     let kept: OwnsEntryBracket = crate::types::HostFn(Rc::new(|_: BracketEntry<'_>| false));
-    let unowned = auto_stop_book(&book, PositionSide::Long, price, Some(&kept));
+    let unowned = auto_stop_book(
+        &book,
+        PositionSide::Long,
+        price,
+        &AutoStopOptions {
+            owns_entry_bracket: Some(kept),
+            ..AutoStopOptions::default()
+        },
+    );
     assert!(Rc::ptr_eq(&unowned.orders[0], &book.orders[0]));
     // the entry carries a stop no rule names, so it is the trader's bracketed row
     let tightened = tightened_book(&state, &book, ACCOUNT, PositionSide::Long, price, T0);
@@ -666,7 +684,12 @@ fn a_child_stop_row_does_not_make_its_entrys_bracket_movable() {
             PositionSide::Long,
             row
         ));
-        let moved = auto_stop_book(&book, PositionSide::Long, 59_000.0, None);
+        let moved = auto_stop_book(
+            &book,
+            PositionSide::Long,
+            59_000.0,
+            &AutoStopOptions::default(),
+        );
         assert!(Rc::ptr_eq(&moved.orders[0], row));
     }
     let shown = core_book(
@@ -679,7 +702,12 @@ fn a_child_stop_row_does_not_make_its_entrys_bracket_movable() {
             child,
         ],
     );
-    let moved = auto_stop_book(&shown, PositionSide::Long, 59_000.0, None);
+    let moved = auto_stop_book(
+        &shown,
+        PositionSide::Long,
+        59_000.0,
+        &AutoStopOptions::default(),
+    );
     assert_eq!(moved.orders[0].stop_loss, Some(59_000.0));
     assert_eq!(moved.orders[1].price, 59_000.0);
 }
