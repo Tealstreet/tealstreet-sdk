@@ -332,8 +332,10 @@ account can hold both legs of a symbol, and without a side the first one listed 
 
 Position percentages for close-like commands use shared `roundPercentageCloseSize`:
 under 100% floors to the native step and refuses a zero result with size/step;
-100% preserves the full native size. Explicit notional/native amounts keep their
-separate preserve-or-refuse policy. CLI's existing over-100% close cap remains.
+100% preserves the full native size. A dollar size on a closing order (`reduce`, `close`,
+`stop`) floors to whole contracts on MEXC too, and is refused at 0 (TEAL-1207); a native
+amount handed to shared order preparation is still kept exactly or refused. CLI's
+existing over-100% close cap remains.
 Both single-position and global closes validate the requested native amount
 before capping it at the position size, so the cap cannot hide an invalid step.
 
