@@ -769,6 +769,40 @@ fn keeps_a_whole_stop_that_does_not_read_as_full() {
     assert!(world.placed().is_empty());
 }
 
+// TEAL-1175: Phemex lists a whole stop with size 0, and an untriggered sized stop with its full size
+#[test]
+fn phemex_keeps_its_one_whole_stop() {
+    let mut world = World::new();
+    world.exchange = "phemex".into();
+    world.set_orders(vec![stop("whole", 58_000.0)]);
+    for size in [1.0, 2.0, 0.5] {
+        world.positions = vec![long(size)];
+        world.pass();
+        world.advance(11_000.0);
+    }
+    assert!(world.sent.is_empty(), "{:?}", world.sent);
+
+    world.pricing.price.set(58_500.0);
+    world.pass();
+    assert_eq!(world.amends(), vec![("whole".into(), Some(58_500.0), None)]);
+    assert_eq!(world.sent.len(), 1);
+}
+
+#[test]
+fn phemex_leaves_the_traders_sized_stop_beside_its_whole_one() {
+    let mut world = World::new();
+    world.exchange = "phemex".into();
+    world.set_orders(vec![
+        stop("whole", 58_000.0),
+        untagged(sized("trader", 1.0, 57_000.0)),
+    ]);
+    for _ in 0..3 {
+        world.pass();
+        world.advance(11_000.0);
+    }
+    assert!(world.sent.is_empty(), "{:?}", world.sent);
+}
+
 // TS: "grows the one stop to the position first, and cancels the fill stops once a frame shows it covering"
 #[test]
 fn sized_venue_grows_the_one_stop_then_cancels_fill_stops() {
@@ -912,6 +946,7 @@ fn bitrue_keeps_an_attached_stop() {
 #[test]
 fn bitrue_says_both_stops_rest_then_retries_only_the_cancel() {
     let mut world = bitrue();
+    world.positions = vec![long(1.0)];
     let failed = std::rc::Rc::new(std::cell::Cell::new(false));
     let once = failed.clone();
     let mut listing = listing_venue();
@@ -928,6 +963,7 @@ fn bitrue_says_both_stops_rest_then_retries_only_the_cancel() {
     );
     assert!(!world.warnings()[0].text.contains("current stop is kept"));
     world.set_orders(vec![sized("a", 1.0, 57_000.0), sized("new", 1.0, 58_000.0)]);
+    world.advance(MOVE_RETRY_MS);
     world.pass();
     assert_eq!(world.placed().len(), 1);
     assert_eq!(world.cancelled(), vec!["a".to_owned(), "a".to_owned()]);
@@ -963,10 +999,12 @@ fn backs_off_first_stop_refusals_capped_at_three_minutes() {
         10_000.0, 20_000.0, 40_000.0, 80_000.0, 160_000.0, 180_000.0, 180_000.0,
     ] {
         let count = world.placed().len();
+        assert_eq!(world.recheck(), Some(delay));
         world.now = attempt + delay - 1.0;
         world.pass();
         assert_eq!(world.placed().len(), count);
-        assert_eq!(world.recheck(), Some(delay));
+        // the pass that waits asks for the look its wait ends with (TEAL-1086)
+        assert_eq!(world.recheck(), Some(1.0));
         world.now = attempt + delay;
         world.pass();
         assert_eq!(world.placed().len(), count + 1);
@@ -1378,7 +1416,7 @@ fn blofin_refuted_world() -> World {
 }
 
 // TEAL-1063: closed and reopened between two views, so never seen flat. Its entry moved and it did not grow, which no
-// add or partial close does: the new trade does not wait out the old one's refusal.
+// add or partial close does: the new trade waits 10 s from the old one's refusal, not its backoff. No relist is needed.
 #[test]
 fn blofin_a_reopened_position_does_not_wait_out_the_last_trades_refusal() {
     for contracts in [0.002, 0.001] {
@@ -1388,12 +1426,56 @@ fn blofin_a_reopened_position_does_not_wait_out_the_last_trades_refusal() {
         reopened.position.entry_price = 59_900.0;
         world.positions = vec![reopened];
         world.pass();
+        assert_eq!(world.placed().len(), sent, "{contracts}: not at once");
+        let wait = world.recheck().expect("a recheck is asked for");
+        assert!(wait <= WHOLE_PENDING_MS, "{wait}");
+        world.advance(wait - 1.0);
+        world.pass();
+        assert_eq!(world.placed().len(), sent, "{contracts}: not before");
+        world.advance(1.0);
+        world.events.clear();
+        world.pass();
         assert_eq!(world.placed().len(), sent + 1, "{contracts}");
         assert_eq!(
             world.recheck(),
             Some(WHOLE_PENDING_MS),
             "and a refusal of its own starts at 10 s"
         );
+    }
+}
+
+// An add with a partial close, an entry REST and the WebSocket round differently, and a row with no average price:
+// each moves the entry at the same size, again and again.
+#[test]
+fn blofin_an_entry_that_keeps_moving_never_sends_sooner_than_ten_seconds_after_a_refusal() {
+    let entries: [fn(i32) -> f64; 3] = [
+        |update| 60_000.0 - f64::from(update),
+        |update| if update % 2 == 0 { 60_000.0 } else { 60_000.01 },
+        |update| if update % 2 == 0 { 60_000.0 } else { 0.0 },
+    ];
+    for (case, entry_at) in entries.into_iter().enumerate() {
+        let mut world = blofin_refuted_world();
+        let refused_at = world.now - 4_000.0;
+        let mut sent_at = vec![refused_at];
+        for update in 1..=60 {
+            let mut moved = long(0.002);
+            moved.position.entry_price = entry_at(update);
+            world.positions = vec![moved];
+            world.orders_read_at = Some(world.now);
+            let before = world.placed().len();
+            world.pass();
+            if world.placed().len() > before {
+                sent_at.push(world.now);
+            }
+            world.advance(1_000.0);
+        }
+        assert!(
+            sent_at
+                .windows(2)
+                .all(|sent| sent[1] - sent[0] >= WHOLE_PENDING_MS),
+            "{case}: {sent_at:?}"
+        );
+        assert!(sent_at.len() >= 4, "{case}: {sent_at:?}");
     }
 }
 
@@ -1432,8 +1514,56 @@ fn blofin_a_partial_close_keeps_the_backoff() {
     let mut world = blofin_refuted_world();
     let sent = world.placed().len();
     world.positions = vec![long(0.001)];
-    world.pass();
+    for _ in 0..20 {
+        world.orders_read_at = Some(world.now);
+        world.pass();
+        world.advance(1_000.0);
+    }
     assert_eq!(world.placed().len(), sent);
+}
+
+// TEAL-1063: a position that grew may still be the trade BloFin refused, so only a relist frees its slot.
+#[test]
+fn blofin_a_position_that_grew_still_waits_for_a_relist() {
+    let mut world = blofin_refuted_world();
+    let sent = world.placed().len();
+    let mut grown = long(0.004);
+    grown.position.entry_price = 59_900.0;
+    world.positions = vec![grown];
+    for _ in 0..20 {
+        world.pass();
+        world.advance(1_000.0);
+    }
+    assert_eq!(world.placed().len(), sent);
+    world.orders_read_at = Some(world.now);
+    world.pass();
+    assert_eq!(world.placed().len(), sent + 1);
+}
+
+// TEAL-1063: only the slot's own refusal is cut short: one for another reason since keeps its backoff.
+#[test]
+fn blofin_a_moved_entry_keeps_the_backoff_of_another_refusal() {
+    let mut world = blofin_refuted_world();
+    let sent = world.placed().len();
+    world.venue = Box::new(|_, _| SendResult::Failed {
+        message: "Insufficient margin.".into(),
+        may_have_taken_effect: false,
+        fields: FailureFields::default(),
+    });
+    for _ in 0..90 {
+        world.orders_read_at = Some(world.now);
+        world.pass();
+        world.advance(1_000.0);
+    }
+    assert_eq!(world.placed().len(), sent + 1, "refused for margin once");
+    let mut moved = long(0.002);
+    moved.position.entry_price = 59_900.0;
+    world.positions = vec![moved];
+    for _ in 0..12 {
+        world.pass();
+        world.advance(1_000.0);
+    }
+    assert_eq!(world.placed().len(), sent + 1);
 }
 
 // TEAL-995: the slot's backoff wakes the side by itself, held or with a sized stop kept: no frame need come.
@@ -2318,6 +2448,383 @@ fn a_farther_or_smaller_replacement_never_takes_the_old_stops_place() {
     ]);
     world.pass();
     assert!(world.cancelled().is_empty());
+}
+
+fn cleared(world: &World) -> bool {
+    let clears = |event: &Event| matches!(event, Event::ClearWarning { .. });
+    world.events.iter().any(clears)
+}
+
+/// `old` at 57,000 beside its replacement `stop`, which showed late at 56,000, with the auto price back at `old`.
+fn late_beside_old(exchange: &str, world: &mut World) {
+    world.pricing.price.set(56_000.0);
+    world.pass();
+    world.advance(WHOLE_PENDING_MS + 100.0);
+    world.pass();
+    world.pricing.price.set(57_000.0);
+    world.clear();
+    world.set_orders(vec![
+        on(exchange, "old", 57_000.0),
+        on(exchange, "stop", 56_000.0),
+    ]);
+}
+
+fn unneeded(price: f64) -> RuntimeMessage {
+    let reason = Param::reason(Param::Text("cancel refused".into()));
+    messages::auto_unneeded_stop(SYMBOL, PositionSide::Long, price, reason)
+}
+
+// it goes, never moved, on a current list and only while another covers the side
+#[test]
+fn a_late_farther_replacement_is_cancelled_on_a_current_list_only() {
+    for (exchange, resident, mut world) in replacing_worlds() {
+        late_beside_old(exchange, &mut world);
+        world.orders_stale = true;
+        for _ in 0..5 {
+            world.pass();
+            world.advance(WHOLE_PENDING_MS + 100.0);
+        }
+        assert!(world.sent.is_empty(), "{exchange} {resident}");
+        world.orders_stale = false;
+        world.pass();
+        world.pass();
+        assert_eq!(world.cancelled(), ["stop"], "{exchange} {resident}");
+        assert!(world.placed().is_empty(), "{exchange} {resident}");
+    }
+}
+
+#[test]
+fn a_late_replacement_stays_and_moves_once_the_old_stop_is_gone() {
+    for (exchange, resident, mut world) in replacing_worlds() {
+        late_beside_old(exchange, &mut world);
+        world.venue = Box::new(|action, orders| match action {
+            Action::Cancel { .. } => fail("cancel refused"),
+            other => ok_venue(other, orders),
+        });
+        world.pass();
+        assert_eq!(world.cancelled(), ["stop"], "{exchange} {resident}");
+        world.clear();
+        world.set_orders(vec![on(exchange, "stop", 56_000.0)]);
+        world.advance(WHOLE_PENDING_MS + 100.0);
+        world.pass();
+        world.pass();
+        assert!(world.cancelled().is_empty(), "{exchange} {resident}");
+        assert_eq!(world.placed().len(), 1, "{exchange} {resident}");
+        assert_eq!(world.placed()[0].0, 57_000.0);
+    }
+}
+
+#[test]
+fn a_refused_cancel_of_a_late_replacement_backs_off_and_says_what_rests() {
+    for (exchange, resident, mut world) in replacing_worlds() {
+        late_beside_old(exchange, &mut world);
+        world.venue = Box::new(|_, _| fail("cancel refused"));
+        let mut sent_at = Vec::new();
+        for _ in 0..190 {
+            let before = world.sent.len();
+            world.pass();
+            if world.sent.len() > before {
+                sent_at.push(world.now);
+            }
+            world.advance(1_000.0);
+        }
+        let gaps: Vec<f64> = sent_at.windows(2).map(|at| at[1] - at[0]).collect();
+        let doubling = [2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0].map(|s| s * 1_000.0);
+        assert_eq!(gaps, doubling, "{exchange} {resident}");
+        assert_eq!(world.warnings(), [unneeded(56_000.0)]);
+        world.clear();
+        world.set_orders(vec![on(exchange, "old", 57_000.0)]);
+        world.pass();
+        assert!(cleared(&world), "{exchange} {resident}");
+    }
+}
+
+/// Every replacement rests, and every cancel fails with `failure`.
+fn uncancellable(world: &mut World, failure: fn() -> SendResult) {
+    let mut listing = listing_venue();
+    world.venue = Box::new(move |action, orders| match action {
+        Action::Cancel { .. } => failure(),
+        Action::ReadOrders { .. } => fail("no read"),
+        other => listing(other, orders),
+    });
+}
+
+fn unanswered() -> SendResult {
+    SendResult::Failed {
+        message: "timed out".into(),
+        may_have_taken_effect: true,
+        fields: Default::default(),
+    }
+}
+
+// TS: "is asked again after 2 s, doubling to a minute …" and "… at once when the position or its stops change"
+#[test]
+fn a_refused_cancel_of_the_old_stop_backs_off_and_ends_its_wait_on_a_change() {
+    for (exchange, resident, mut world) in replacing_worlds() {
+        uncancellable(&mut world, || fail("cancel refused"));
+        let mut sent_at = Vec::new();
+        for _ in 0..190 {
+            let before = world.cancelled().len();
+            world.pass();
+            if world.cancelled().len() > before {
+                sent_at.push(world.now);
+            }
+            world.advance(1_000.0);
+        }
+        let gaps: Vec<f64> = sent_at.windows(2).map(|at| at[1] - at[0]).collect();
+        let doubling = [2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0].map(|s| s * 1_000.0);
+        assert_eq!(gaps, doubling, "{exchange} {resident}");
+        assert_eq!(world.placed().len(), 1, "{exchange} {resident}");
+        assert_eq!(world.warnings().len(), 1, "{exchange} {resident}");
+        assert!(world.warnings()[0].text.contains("Both stops rest"));
+        world.clear();
+        world.positions = vec![long(0.5)];
+        world.pass();
+        let again = world.cancelled().iter().filter(|id| *id == "old").count();
+        assert_eq!(again, 1, "{exchange} {resident}");
+    }
+}
+
+// the target can move while the cancel is out: the notice names where the new stop was placed
+#[test]
+fn the_notice_of_a_refused_cancel_names_the_price_the_new_stop_was_placed_at() {
+    for (exchange, resident, mut world) in replacing_worlds() {
+        let (mut listing, target) = (listing_venue(), Rc::clone(&world.pricing.price));
+        world.venue = Box::new(move |action, orders| match action {
+            Action::Cancel { .. } => {
+                target.set(55_000.0);
+                fail("cancel refused")
+            }
+            other => listing(other, orders),
+        });
+        world.pass();
+        let said = &world.warnings()[0];
+        assert_eq!(
+            said.params["price"],
+            Param::Number(58_000.0),
+            "{exchange} {resident}"
+        );
+    }
+}
+
+// TS: "is sent no second cancel … before a list asked for later shows it", open and flat
+#[test]
+fn a_cancel_that_may_have_landed_waits_for_a_later_order_list() {
+    for failure in [unanswered, || {
+        fail("Order was never placed, already canceled, or filled.")
+    }] {
+        for closed in [false, true] {
+            for (exchange, resident, mut world) in replacing_worlds() {
+                let case = format!("{exchange} {resident} {closed}");
+                uncancellable(&mut world, failure);
+                world.pass();
+                let sent_at = world.now;
+                world.orders_read_at = Some(sent_at);
+                if closed {
+                    world.positions.clear();
+                    world.set_orders(vec![on(exchange, "old", 57_000.0)]);
+                }
+                settle_for(&mut world, 40);
+                assert_eq!(world.cancelled(), ["old"], "{case}");
+                let refused = matches!(failure(), SendResult::Failed { may_have_taken_effect, .. } if may_have_taken_effect);
+                assert_eq!(world.warnings().is_empty(), !refused, "{case}");
+                world.orders_read_at = Some(world.now);
+                world.advance(MOVE_RETRY_MAX_MS);
+                world.pass();
+                world.pass();
+                assert_eq!(world.cancelled(), ["old", "old"], "{case}");
+            }
+        }
+    }
+}
+
+// the new stop fired and closed the trade: only the old one's cancel goes again, once the side has looked flat a while
+#[test]
+fn a_closed_trades_replaced_stop_is_cancelled_with_the_leftovers_guards() {
+    for (exchange, resident, mut world) in replacing_worlds() {
+        let mut listing = listing_venue();
+        world.venue = Box::new(move |action, orders| match action {
+            Action::Cancel { .. } => fail("cancel refused"),
+            other => listing(other, orders),
+        });
+        world.pass();
+        assert_eq!(writes(&world), ["place", "cancel"], "{exchange} {resident}");
+        world.clear();
+        world.positions.clear();
+        world.set_orders(vec![on(exchange, "old", 57_000.0)]);
+        world.orders_stale = true;
+        world.pass();
+        world.advance(CONSOLIDATE_SETTLE_MS + 1.0);
+        world.pass();
+        assert!(world.sent.is_empty(), "an out-of-date list");
+        world.orders_stale = false;
+        world.pass();
+        assert!(world.sent.is_empty(), "not flat for long enough");
+        world.advance(CONSOLIDATE_SETTLE_MS + 1.0);
+        world.pass();
+        assert_eq!(writes(&world), ["cancel"], "{exchange} {resident}");
+        assert_eq!(world.cancelled(), ["old"]);
+        assert_eq!(world.warnings(), [unneeded(57_000.0)]);
+        // an incomplete list proves nothing
+        world.clear();
+        world.positions_complete = false;
+        world.advance(WHOLE_PENDING_MS);
+        world.pass();
+        assert!(world.sent.is_empty(), "{exchange} {resident}");
+    }
+}
+
+/// Bitrue with a max lot of 5, whose engine lists `10` as two rows of 5, untagged, answering their ids or none.
+fn split_world(maintainer: MaintainerState, stops: &[(&str, f64, f64)], held: f64) -> World {
+    let mut world = replacing("bitrue", maintainer);
+    world.amount_limits = AmountLimits {
+        min: 0.001,
+        max: 5.0,
+    };
+    world.positions = vec![long(held)];
+    world.set_orders(
+        stops
+            .iter()
+            .map(|(id, size, at)| sized(id, *size, *at))
+            .collect(),
+    );
+    world
+}
+
+fn splitting_venue(named: bool) -> VenueAnswer {
+    let mut sent = 0;
+    Box::new(move |action, orders| match action {
+        Action::PlaceStop { price, amount, .. } => {
+            sent += 1;
+            assert!(sent < 40, "it sends without end");
+            let lots = (amount / 5.0).ceil() as usize;
+            let ids: Vec<String> = (0..lots).map(|part| format!("p{sent}-{part}")).collect();
+            for id in &ids {
+                let row = sized(id, amount / lots as f64, *price);
+                orders.push(Rc::new(untagged(row)));
+            }
+            SendResult::Done {
+                ids: if named { ids } else { Vec::new() },
+            }
+        }
+        Action::Cancel { orders: gone } => {
+            orders.retain(|o| !gone.iter().any(|gone| gone.id == o.id));
+            ok_venue(action, orders)
+        }
+        _ => ok_venue(action, orders),
+    })
+}
+
+fn settle_for(world: &mut World, passes: usize) {
+    for _ in 0..passes {
+        world.pass();
+        world.advance(3_100.0);
+    }
+}
+
+// one row of a split stop is not the replacement: judged alone, the next pass placed a second full set
+#[test]
+fn every_part_of_a_split_replacement_counts_as_it() {
+    for (resident, named) in [(false, true), (false, false), (true, true)] {
+        let maintainer = if resident {
+            self::resident()
+        } else {
+            MaintainerState::default()
+        };
+        let mut world = split_world(maintainer, &[("old", 10.0, 57_000.0)], 10.0);
+        world.venue = splitting_venue(named);
+        settle_for(&mut world, 20);
+        assert_eq!(world.placed(), [(58_000.0, 10.0)], "{resident} {named}");
+        assert_eq!(world.cancelled(), ["old"], "{resident} {named}");
+        let rests: Vec<f64> = world.orders.iter().map(|o| o.remaining).collect();
+        assert_eq!(rests, [5.0, 5.0]);
+        assert!(world.warnings().is_empty());
+    }
+}
+
+// a replacement that rests too small would again: the old stop stays, whichever way it was moving
+#[test]
+fn a_replacement_that_rests_too_small_is_not_sent_again() {
+    for target in [58_000.0, 56_000.0] {
+        for resident in [false, true] {
+            let maintainer = if resident {
+                self::resident()
+            } else {
+                MaintainerState::default()
+            };
+            let mut world = split_world(maintainer, &[("old", 4.0, 57_000.0)], 4.0);
+            world.pricing.price.set(target);
+            world.venue = Box::new(|action, orders| match action {
+                Action::PlaceStop { price, .. } => {
+                    assert!(orders.len() < 40, "it sends without end");
+                    let id = format!("small-{}", orders.len());
+                    orders.push(Rc::new(sized(&id, 3.0, *price)));
+                    SendResult::Done { ids: vec![id] }
+                }
+                Action::Cancel { orders: gone } => {
+                    orders.retain(|o| !gone.iter().any(|gone| gone.id == o.id));
+                    ok_venue(action, orders)
+                }
+                _ => ok_venue(action, orders),
+            });
+            settle_for(&mut world, 60);
+            assert_eq!(world.placed().len(), 1, "{target} {resident}");
+            assert!(!world.cancelled().contains(&"old".to_owned()));
+            assert_eq!(world.warnings().len(), 1, "{target} {resident}");
+        }
+    }
+}
+
+// another part covers its own size, not this one's: `a` went with half the side left uncovered
+#[test]
+fn a_part_never_stands_in_for_another() {
+    for resident in [false, true] {
+        let maintainer = if resident {
+            self::resident()
+        } else {
+            MaintainerState::default()
+        };
+        let stops = [("a", 5.0, 57_000.0), ("b", 5.0, 57_000.0)];
+        let mut world = split_world(maintainer, &stops, 10.0);
+        let mut listing = splitting_venue(true);
+        world.venue = Box::new(move |action, orders| match action {
+            Action::Cancel { .. } => fail("cancel refused"),
+            other => listing(other, orders),
+        });
+        world.pass();
+        assert!(world.cancelled().contains(&"a".to_owned()), "{resident}");
+        world.clear();
+        world.set_orders(vec![sized("a", 5.0, 57_000.0), sized("b", 5.0, 57_000.0)]);
+        world.venue = Box::new(ok_venue);
+        world.advance(WHOLE_PENDING_MS + 100.0);
+        settle_for(&mut world, 6);
+        assert!(world.cancelled().is_empty(), "{resident}");
+    }
+}
+
+// the refused cancel of a stop the side does not need holds up no sizing
+#[test]
+fn the_stop_grows_while_a_late_replacement_will_not_go() {
+    for resident in [false, true] {
+        let maintainer = if resident {
+            self::resident()
+        } else {
+            MaintainerState::default()
+        };
+        let mut world = replacing("bitrue", maintainer);
+        late_beside_old("bitrue", &mut world);
+        world.venue = Box::new(|action, _| match action {
+            Action::Cancel { .. } => fail("cancel refused"),
+            _ => SendResult::Done {
+                ids: vec!["grown".into()],
+            },
+        });
+        world.pass();
+        assert_eq!(writes(&world), ["cancel"], "{resident}");
+        world.positions = vec![long(3.0)];
+        world.pass();
+        assert_eq!(world.placed(), [(57_000.0, 3.0)], "{resident}");
+    }
 }
 
 // a trader's own stop at the sent price is never taken for the resident's
@@ -3329,6 +3836,40 @@ fn one_whole_stop_venues_wait_for_the_balance_and_the_judgement() {
     }
 }
 
+// TEAL-1058: NaN or infinity is no reading, so it waits as an unread balance does; 0 or less is one
+#[test]
+fn a_balance_that_is_no_finite_number_waits_as_an_unread_one() {
+    for orders in [Vec::new(), vec![stop("a", 57_000.0)]] {
+        for balance in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut world = unread_balance();
+            world.balance_loaded = true;
+            world.adjusted_balance = balance;
+            world.set_orders(orders.clone());
+            world.pricing.committed_loss.set(Some(0.0));
+            let frozen = world.state.frozen().clone();
+            look(&mut world);
+            assert!(world.sent.is_empty(), "{balance}: {:?}", world.sent);
+            assert_eq!(world.state.frozen(), &frozen, "{balance}");
+            world.adjusted_balance = 10_000.0;
+            world.pass();
+            assert_eq!(world.sent.len(), 1, "{balance}: {:?}", world.sent);
+        }
+        for balance in [0.0, -50.0] {
+            let mut world = unread_balance();
+            world.balance_loaded = true;
+            world.adjusted_balance = balance;
+            world.set_orders(orders.clone());
+            world.pass();
+            assert_eq!(world.sent.len(), 1, "{balance} is a reading");
+        }
+    }
+    let mut fixed = unread_balance();
+    fixed.state.mode.max_loss = MaxLoss::Amount { value: 100.0 };
+    fixed.adjusted_balance = f64::NAN;
+    fixed.pass();
+    assert!(!fixed.sent.is_empty(), "a fixed amount needs no balance");
+}
+
 const CLOID: &str = "0x74736173000000000000000000000001";
 
 /// An own resting entry of `status` and its stop, as `exchange`'s engine lists them (TEAL-1076).
@@ -3468,6 +4009,119 @@ fn a_refused_entry_stop_move_waits_for_the_sides_own_stop() {
         assert!(world.warnings()[0].text.contains("entry stop refused"));
         assert_eq!(retries(&mut world), vec![2_000.0]);
     }
+}
+
+const PART_FILLED: &str =
+    "you cannot modify TakeProfitX and StopLossX as this order in PartiallyFilled status";
+
+/// A Bybit long whose resting entry is part-filled: the venue refuses the entry's stop with `refusal`.
+fn part_filled_entry(refusal: impl Fn() -> SendResult + 'static) -> World {
+    let mut world = World::new();
+    world.venue = Box::new(move |action, orders| match action {
+        Action::Amend { order, .. } if order.id == "e1__stop_loss" => refusal(),
+        other => ok_venue(other, orders),
+    });
+    let [entry, leg] = entry_with_stop("bybit", OrderStatus::Open, 57_000.0);
+    let entry = Order {
+        filled: 0.01,
+        ..entry
+    };
+    world.set_orders(vec![entry, leg, stop("own", 57_000.0)]);
+    world
+}
+
+fn moves_of(world: &World, id: &str) -> usize {
+    world.amends().iter().filter(|(of, ..)| of == id).count()
+}
+
+// TS: "Bybit's part-filled entry refuses its stop's move (TEAL-1086)"
+#[test]
+fn a_part_filled_entrys_stop_is_sent_again_only_once_the_entry_changes() {
+    let mut world = part_filled_entry(|| fail(PART_FILLED));
+    for _ in 0..3 {
+        world.pass();
+        world.advance(2_000.0);
+    }
+    assert_eq!(moves_of(&world, "e1__stop_loss"), 1);
+    // the side's own stop is still moved, its retry still runs and the refusal stays said
+    assert_eq!(moves_of(&world, "own"), 3);
+    assert!(
+        world
+            .warnings()
+            .iter()
+            .all(|w| w.text.contains(PART_FILLED))
+    );
+    assert_eq!(retries(&mut world).len(), 3);
+    let changes: [fn(&mut Order); 2] = [
+        |entry| entry.filled = 0.03,
+        |entry| entry.status = OrderStatus::Canceling,
+    ];
+    for (changed, change) in changes.into_iter().enumerate() {
+        change(Rc::make_mut(&mut world.orders[0]));
+        let before = moves_of(&world, "e1__stop_loss");
+        world.pass();
+        world.pass();
+        assert_eq!(
+            moves_of(&world, "e1__stop_loss") - before,
+            1,
+            "change {changed}"
+        );
+    }
+}
+
+// TS: "keeps retrying a refusal that can clear by itself"; an unknown answer proves no refusal either
+#[test]
+fn another_refusal_of_an_entrys_stop_is_sent_again() {
+    let unknown = || SendResult::Failed {
+        message: PART_FILLED.into(),
+        may_have_taken_effect: true,
+        fields: FailureFields::default(),
+    };
+    let limited = || fail("Too many visits. Exceeded the API Rate Limit.");
+    for mut world in [part_filled_entry(limited), part_filled_entry(unknown)] {
+        world.pass();
+        world.pass();
+        assert_eq!(moves_of(&world, "e1__stop_loss"), 2);
+    }
+}
+
+#[test]
+fn knows_the_part_filled_refusal_however_it_is_spaced() {
+    for said in [
+        PART_FILLED,
+        "order is Partially Filled",
+        "PARTIALLY  FILLED",
+    ] {
+        assert!(says_part_filled(said), "{said}");
+    }
+    for said in ["partially closed, then filled", "filled", ""] {
+        assert!(!says_part_filled(said), "{said}");
+    }
+}
+
+// TS: "sends a lost replacement again, with no frame, when another wait $hold". The side has one recheck, so the
+// pass a nearer wait ends must ask again for the 10 s wait it returns on.
+#[test]
+fn a_pass_asks_again_for_every_wait_it_returns_on() {
+    let mut world = World::new();
+    world.exchange = "hyperliquid".into();
+    world.set_orders(vec![sized("a", 1.0, 57_000.0)]);
+    world.venue = Box::new(|_, _| SendResult::Failed {
+        message: "timed out".into(),
+        may_have_taken_effect: true,
+        fields: FailureFields::default(),
+    });
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+    world.clear();
+    world.advance(4_000.0);
+    world.pass();
+    assert!(world.sent.is_empty());
+    let asked = world.events.iter().filter_map(|event| match event {
+        Event::RecheckAfter { delay_ms, .. } => Some(*delay_ms),
+        _ => None,
+    });
+    assert_eq!(asked.fold(f64::INFINITY, f64::min), 6_000.0);
 }
 
 // the side's own failure is the one said; an account that changed says nothing
@@ -3658,4 +4312,61 @@ fn a_closed_coinbase_side_loses_its_own_stops_and_keeps_a_resting_entrys() {
     // a perp's reduce-only is enforced, so a stop left there opens nothing
     let perp = closed(false, "BTC_USDC-PERPETUAL");
     assert!(perp.sent.is_empty() && perp.warnings().is_empty());
+}
+
+// TEAL-1074: a trader told of one stop could miss the rest
+#[test]
+fn several_leftover_coinbase_stops_are_counted_and_the_last_is_named() {
+    let closed = |seen_open: bool, symbol: &str| {
+        let own = [("a", 1.0, 58_000.0), ("b", 2.0, 58_000.0)];
+        let mut world = coinbase(resident(), 3.0, &own);
+        world.market.symbol = symbol.into();
+        world.venue = Box::new(|_, _| fail("cancel refused"));
+        if seen_open {
+            world.pass();
+        }
+        world.positions = Vec::new();
+        for _ in 0..6 {
+            world.pass();
+            world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
+        }
+        world
+    };
+    let said = |world: &World| -> Vec<(String, String)> {
+        let key = |key: &str| key.replace("trade.enforced-risk-runtime-auto-leftover-", "");
+        let warnings = world.warnings();
+        let said = warnings.iter().map(|w| (key(w.key), w.text.clone()));
+        said.collect()
+    };
+    for (seen_open, key, text) in [
+        (
+            true,
+            "stops",
+            "but 2 of its stops are still open (cancel refused) and could",
+        ),
+        (
+            false,
+            "stops-manual",
+            "but 2 auto stop loss orders are still open and could",
+        ),
+    ] {
+        let mut world = closed(seen_open, SYMBOL);
+        let counted = said(&world);
+        assert_eq!(counted.len(), 1, "said once, not on every retry");
+        assert_eq!(counted[0].0, key);
+        assert!(counted[0].1.contains(text), "{}", counted[0].1);
+        assert_eq!(world.cancelled().len() > 2, seen_open);
+
+        world.set_orders(vec![sized("b", 2.0, 58_000.0)]);
+        for _ in 0..12 {
+            world.pass();
+            world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
+        }
+        let named = said(&world);
+        assert_eq!(named.len(), 2);
+        assert_eq!(named[1].0, key.replace("stops", "stop"));
+        assert!(named[1].1.contains("at 58000"), "{}", named[1].1);
+    }
+    let perp = closed(true, "BTC_USDC-PERPETUAL");
+    assert!(perp.cancelled().len() > 2 && perp.warnings().is_empty());
 }

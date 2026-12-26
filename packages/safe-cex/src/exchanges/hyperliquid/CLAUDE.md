@@ -81,19 +81,24 @@ own-symbol mark observed within five seconds, unchanged fills/identity, and a
 loaded live closing-side position. A veto preserves the original. The old
 pre-cancel deadline never abandons replacement after a cancel already left.
 
+A whole-position stop is the exception: its new stop goes first and the old one is
+cancelled only once an order list shows it (TEAL-1158, `sdk-rs/venues/hyperliquid/README.md`).
+The put-back below then serves sized stops, take profits and a whole stop given a size.
+
 A documented definitive replacement refusal permits one original-parameter
-restore only for a proven full-position `isPositionTpsl` source. An unknown
-replacement never restores or resends. Partial and attached edits remain available
-with the same final veto. When their original grouping is unproven, definitive
-replacement refusal reports typed `Protection::Unprotected` and “stop removed,
-please re-place”, with no invented restore. Exact recovery rechecks position,
+restore, whole or sized (a sized one goes back under `na`). An unknown
+replacement never restores or resends. A sized original its cancel found already
+closed may have fired: it is not put back, and the failure reports typed
+`Protection::Unprotected`. Exact recovery rechecks position,
 newer protection, late fills and the original fresh trigger at its final claim.
 Its terminal carries `Protection::Restored` after an accepted put-back, or
 `Protection::Unprotected` only after a definitive put-back refusal. Unknown or
-rate-limited put-back carries no protection claim and says its outcome is unknown,
-with a request to check Open Orders. Replacement 429 uses the same uncertain
+rate-limited put-back carries no protection claim and says the position may have no
+stop, with a request to check Open Orders. Replacement 429 uses the same uncertain
 wording and never restores/resends. The serial root refusal remains intact.
-Put-back preserves economic parameters but mints a fresh cloid: HL documents its
+Put-back preserves economic parameters but mints a fresh cloid under the original's
+eight-digit prefix, so an Auto SL stop keeps its tag and a trader's own never gains it
+(TEAL-1182). The rest is fresh and never equals the cancelled cloid: HL documents its
 format, not reuse after cancellation. Obsolete recovery is refused visibly.
 Replacement preserves native execution type/price and the fresh remaining size. Complete native stream fields take precedence over stale cached
 placement fields. ACKs reconcile accepted parameters into an existing row while
