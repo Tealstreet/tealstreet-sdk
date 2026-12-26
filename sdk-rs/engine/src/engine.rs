@@ -6775,17 +6775,16 @@ impl<V: Venue> Engine<V> {
         match &event {
             Event::WsOpened { socket } => {
                 if self.io.core.public_feed_watch.opened(*socket) {
-                    push_event(
-                        &mut self.io.core.actions,
-                        &mut self.io.core.health,
-                        self.io.core.min_level,
-                        LogEvent {
+                    // Pushed like the notice it ends, so no log level can hide one of the pair.
+                    self.io
+                        .core
+                        .actions
+                        .push(Action::Notice(Notice::Event(LogEvent {
                             level: Level::Info,
                             code: log_code::PUBLIC_FEED_RECOVERED,
                             message: PUBLIC_FEED_RECOVERED_TEXT.to_owned(),
                             fields: Vec::new(),
-                        },
-                    );
+                        })));
                 }
             }
             Event::WsClosed { socket, .. } | Event::WsRouteExhausted { socket } => {

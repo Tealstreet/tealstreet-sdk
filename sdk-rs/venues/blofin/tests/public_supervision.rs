@@ -1,5 +1,5 @@
 use safe_cex_engine::{
-    Action, Command, Engine, Event, Notice, PublicFeedPolicy, RequestId, Response, SocketId,
+    Action, Command, Engine, Event, Level, Notice, PublicFeedPolicy, RequestId, Response, SocketId,
     TimerId,
 };
 use safe_cex_venue_blofin::{Blofin, Options};
@@ -349,6 +349,21 @@ fn a_long_outage_is_noticed_once_keeps_retrying_and_reports_its_recovery_once() 
         text: TICKER,
     });
     assert_eq!(h.engine.store().tickers()[0].last, 101.0);
+    h.event(Event::WsOpened { socket });
+    let codes: Vec<_> = h.feed_notices.iter().map(|(_, code)| *code).collect();
+    assert_eq!(codes, ["ws.public_unavailable", "ws.public_recovered"]);
+}
+
+/// A host that hides Info logs still needs the event that takes the warning down.
+#[test]
+fn a_warn_log_level_still_delivers_both_the_outage_notice_and_its_recovery() {
+    let mut h = Harness::new();
+    h.engine.set_log_level(Level::Warn);
+    h.advance(h.now + 30_000.0);
+    while h.closed.contains(&h.socket()) {
+        h.advance(h.now + 1_000.0);
+    }
+    let socket = h.socket();
     h.event(Event::WsOpened { socket });
     let codes: Vec<_> = h.feed_notices.iter().map(|(_, code)| *code).collect();
     assert_eq!(codes, ["ws.public_unavailable", "ws.public_recovered"]);
