@@ -27,8 +27,27 @@ const WAIT_STAMPS: usize = 4096;
 
 /// The SDK's documented default caller wait, used when the host sends none.
 pub const DEFAULT_COMMAND_WAIT_MS: u32 = 120_000;
+/// How many orders `DEFAULT_COMMAND_WAIT_MS` covers, and what each further one adds: a venue
+/// with no batch call sends them one at a time. `commandWaitMs` in the WASM host is the
+/// same rule for its own timer; `hostcommandtimeout.test.mjs` pins the two.
+pub const COMMAND_WAIT_ORDERS: u32 = 32;
+pub const COMMAND_WAIT_PER_ORDER_MS: u32 = 2_000;
 /// The host's own bound on a caller wait.
 pub const MAX_COMMAND_WAIT_MS: u32 = 2_147_483_647;
+
+/// The default caller wait for `command`, by how many orders it places.
+pub(super) fn default_wait(command: &Command) -> u32 {
+    let orders = match command {
+        Command::PlaceOrders { orders, .. } => u32::try_from(orders.len()).unwrap_or(u32::MAX),
+        _ => 0,
+    };
+    orders
+        .saturating_sub(COMMAND_WAIT_ORDERS)
+        .saturating_mul(COMMAND_WAIT_PER_ORDER_MS)
+        .saturating_add(DEFAULT_COMMAND_WAIT_MS)
+        .min(MAX_COMMAND_WAIT_MS)
+}
+
 /// Absolute caller deadlines by command, each tied to the receipt that set it.
 /// A held or deferred command's stamp leaves only with its own terminal, so it
 /// still reads `Expired`. Past capacity, expired stamps nothing carries are

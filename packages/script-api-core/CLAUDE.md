@@ -51,6 +51,18 @@ fills only the free part. The mode comes from the VENUE_STATE frame section
 (`FrameStore.bitgetAccountMode`), never the once-only `bitget.account.mode` event.
 A whole-position TP/SL reaches here with amount 0 (the Bitget venue maps it so)
 and holds nothing; keep `unfilled(o) > 0` in the holding filter (AGT-70).
+**A full market close is not cut where the venue was measured to fill it whole**
+(`fullCloseIgnoresResting`, TEAL-1174): a hedged position on a unified Bitget account
+or on Bitunix closes entirely beside a sized stop and a reduce-only limit, and the
+venue then cancels those orders itself. One-way mode and Bitget Classic are unmeasured
+and keep the cut. The Rust twin, `full_close_ignores_resting` in
+`sdk-rs/algos/exec/src/capabilities.rs`, serves the web terminal's wasm (typed commands, hotkey
+commands, nuke) as well as the hosted server, and reads the mode from `Store::unified_account`,
+which the Bitget venue sets whenever its detected mode changes (unknown reads false).
+**In TypeScript no cut is silent**: `onLocked` fires for held size and for orders ahead
+alike, `cutText` words it, and `placeOrder`/`placeOrders` results carry it as `cut`/`cuts`.
+The Rust `clamp` (`sdk-rs/algos/exec/src/placement.rs`) still cuts without saying so, and
+its `close` still reports success on acceptance (TEAL-1180).
 
 **Enforced risk mode's policy is here** (TEAL-452,
 `docs/plans/ENFORCED_RISK_MODE_v1.md` in tealstreet-next):
@@ -1185,9 +1197,31 @@ were bounded by the independent venue walk before refreshing the digests.
     position (round 12, review A, CodeRabbit), so while one is held any move
     its way may be that close's alone: nothing that could explain it is
     absorbed until rule 1, 4 or 5 releases the close, and a release or Clear
-    of it blinds a leg that cannot resync. More than 14 unabsorbed fills on a
-    leg absorb nothing until a venue read. Hosts call it on every frame while
+    of it blinds a leg that cannot resync. Past 14 unabsorbed fills on
+    a leg subsets are not enumerated: a fill is absorbed only where every fill its way explains
+    the move and all the others with every unheard fill fall short of it. Hosts call it on every frame while
     the trade holds a send or a journal.
+  - **Arrivals come in any order (TEAL-1150).** A fill keeps its venue `orderId`. Heard before the
+    answer names its order, it counts beside the send, and `acknowledgeSend` (or `reserveAmend`, from the
+    row's id) claims it once that exact id is bound, on the same leg and side; never by size, price or
+    time. A venue read keeps such fills as `landedFills` while an answer is pending. Hosts call
+    `openFillJournal` beside each `reserveSend`, with the store position then (null while positions are not
+    loaded, and for a leg that reads zero on an incomplete list: a missing row is not flat), so a frame that
+    beats the fill is not taken for the position before it, and call `absorbFills` after every fill and answer
+    too, since no later frame need come. Unproven, both count, bar the accepted edge below: that puts a stop too
+    near, where the opposite would put it past the max loss. `enforcedRiskReservations.test.ts` plays every
+    arrival order.
+    - **An order that rests leaves the early journal** (lead ruling, 2026-12-24). Once its answer, a timeout or a
+      row comes and none of its fills was heard, a send that can rest (anything but a market order with no
+      trigger) is `restsUnfilled` and judged from its first fill: a frame that beats that fill counts twice until
+      a read. An early journal every send left on the leg rests in is dropped; beside an add still in flight it
+      stays for the add, and the resting send keeps its own start (`firstFillAt`). The ledger applies this, not
+      the hosts, but only to a journal opened with `openFillJournal`: one a host builds by hand gets no resting rule.
+    - **Accepted edge, only for an order that fills at once** (same ruling). An unreserved order's frame that beats
+      its own fill (against the premise below) and matches our heard fill makes the count LOW by our fill, until
+      our own frame or the other order's fill. A host must not move a resting stop farther meanwhile: web
+      loosens nothing for 15 s after each opening (`enforcedRiskFirstStop.arrivalOrders.test.ts` in
+      tealstreet-next checks it). Past that, with neither having come, the stop can move farther.
   - Rule 4, `applyVenueRead`: an open-orders read issued no earlier than the send's
     `readAfter` (set by `acknowledgeSend` at the ack or timeout, at least one
     venue round trip later) that proves its order gone, applied once the
