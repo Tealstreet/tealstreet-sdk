@@ -968,7 +968,9 @@ impl BitgetFutures {
                 // The leg sent along is read now: it may have changed since this was planned.
                 if let Some(whole) = call.payload.whole.take() {
                     match self.whole_payload(cx, &whole) {
-                        Ok(payload) => {
+                        Ok(mut payload) => {
+                            // A put-back keeps its own leg exactly as it rested.
+                            payload.copy_leg(&call.payload, whole.kind);
                             call.payload = Payload {
                                 whole: Some(whole),
                                 ..payload
@@ -3130,7 +3132,9 @@ impl BitgetFutures {
         let Some(job) = self.trading.active.as_ref() else {
             return Ok(());
         };
-        if job.id == request.command
+        // Taking a copied leg off a put-back edits nothing the guard watches.
+        if !request.call.trims_copied_leg()
+            && job.id == request.command
             && job
                 .plan
                 .as_ref()
@@ -3522,6 +3526,12 @@ impl BitgetFutures {
                         continue;
                     }
                     strategy_leg(&mut next, &changed)?;
+                }
+                if order.amount == 0.0 {
+                    original.whole = Some(Box::new(PlaceOrderOpts {
+                        client_order_id: original.client_oid.clone(),
+                        ..place_opts(&order)
+                    }));
                 }
             }
             replacement = vec![Planned {

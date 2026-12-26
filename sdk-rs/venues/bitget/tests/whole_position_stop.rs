@@ -712,3 +712,69 @@ fn cancelling_both_full_legs_cancels_the_order() {
             .any(|r| r.method == safe_cex_engine::Method::Post)
     );
 }
+
+/// The leg that stayed can change while the other one is being sized. A put-back keeps that change.
+#[test]
+fn a_refused_size_puts_its_leg_back_beside_the_other_as_it_is_now() {
+    for (sl, tp, target, field, other) in [
+        ("80", "130", "whole__stop_loss", "stopLoss", "takeProfit"),
+        ("80", "", "whole__stop_loss", "stopLoss", "takeProfit"),
+        ("85", "120", "whole__take_profit", "takeProfit", "stopLoss"),
+    ] {
+        let mut h = uta();
+        let size = held(&h);
+        let row = |sl: &str, tp: &str, status: &str| {
+            json!({"arg":{"topic":"strategy-order"},"data":[{
+                "category":"USDT-FUTURES","orderId":"whole","clientOid":MARK,"symbol":"BTCUSDT",
+                "qty":size.to_string(),"side":"sell","posSide":"long","stopLoss":sl,
+                "slTriggerBy":"market","slOrderType":"market","takeProfit":tp,
+                "tpTriggerBy":"market","tpOrderType":"market","status":status
+            }]})
+            .to_string()
+        };
+        h.private_message(&row("80", "120", "pending"));
+        h.command(Command::AmendOrder {
+            command: 907,
+            id: target.into(),
+            price: None,
+            amount: Some(size / 2.0),
+        });
+        let (request, _) = sent(&mut h, "/modify-strategy-order");
+        accept(&mut h, request, "whole");
+        let (request, _) = sent(&mut h, "/place-strategy-order");
+        h.now += 50.0;
+        let (kept_sl, kept_tp) = if field == "stopLoss" {
+            ("", tp)
+        } else {
+            (sl, "")
+        };
+        if tp.is_empty() {
+            h.private_message(&row("", "120", "cancelled"));
+        } else {
+            h.private_message(&row(kept_sl, kept_tp, "pending"));
+        }
+        h.reply(
+            request,
+            200,
+            r#"{"code":"40762","msg":"refused","data":null}"#,
+        );
+        let (_, body) = sent(&mut h, "/place-strategy-order");
+        assert_eq!(body["tpslMode"], "full");
+        assert_eq!(
+            body[field],
+            if field == "stopLoss" { "80" } else { "120" },
+            "{body}"
+        );
+        let now = if field == "stopLoss" {
+            kept_tp
+        } else {
+            kept_sl
+        };
+        assert_eq!(body.get(other).and_then(Value::as_str).unwrap_or(""), now);
+        assert!(
+            body["clientOid"]
+                .as_str()
+                .is_some_and(|client| client.starts_with("tsfullpos") && client != MARK)
+        );
+    }
+}

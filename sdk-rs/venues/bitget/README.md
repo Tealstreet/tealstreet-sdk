@@ -270,7 +270,8 @@ its position; following a size change was not checked there. A one-way row for a
   before the row does, a whole-position leg is missed and Bitget drops it.
 - **Cancelling one leg** edits it to `"0"` and resends the other; an empty value is ignored.
 - **Sizing one leg** takes it off the same way and places it as a sized stop; the other stays whole. If
-  Bitget refuses the size, both legs go back as whole-position. Not yet run live.
+  Bitget refuses the size, the leg goes back as whole-position beside the other one as it is by then.
+  Not yet run live.
 - **Without the mark it is sized.** Amount 0 with any other caller ID, or none, keeps the size held now
   (`partial`), as before. Auto SL's tag overwrites the mark, and a caller that sends no ID cannot say
   whose stop it is, so neither ever shares the slot. An edit to amount 0 is sized too.

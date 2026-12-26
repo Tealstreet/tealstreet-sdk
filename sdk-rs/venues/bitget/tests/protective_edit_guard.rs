@@ -1268,3 +1268,62 @@ fn a_full_leg_placement_rechecks_the_other_leg_at_final_claim() {
         }
     }
 }
+
+#[test]
+fn a_put_back_rechecks_the_leg_that_stayed_at_final_claim() {
+    let row = r#"{"arg":{"topic":"strategy-order"},"data":[{"category":"USDT-FUTURES","orderId":"whole","clientOid":"tsfullpos608e4c9d6e5b47dda2c3e5a","symbol":"BTCUSDT","qty":"0.5","side":"sell","posSide":"long","stopLoss":"80","slTriggerBy":"market","slOrderType":"market","takeProfit":"120","tpTriggerBy":"market","tpOrderType":"market","status":"pending"}]}"#;
+    let kept = row.replace("\"stopLoss\":\"80\"", "\"stopLoss\":\"\"");
+    let moved = kept.replace("\"120\"", "\"130\"");
+    for (update, sent) in [(&kept, true), (&moved, false)] {
+        let mut h = uta();
+        h.private_message(row);
+        h.command(edit("whole__stop_loss", Some(85.0), Some(0.5)));
+        h.respond(
+            "/modify-strategy-order",
+            200,
+            r#"{"code":"00000","data":{"orderId":"whole"}}"#,
+        );
+        let sized = h.take("/place-strategy-order").id;
+        h.engine.handle(
+            h.now,
+            Event::HttpResponse {
+                request: sized,
+                response: safe_cex_engine::Response {
+                    status: 200,
+                    headers: "",
+                    body: r#"{"code":"40762","msg":"refused","data":null}"#,
+                },
+            },
+        );
+        let (permit, request) = held_call(&mut h, "/place-strategy-order");
+        let payload: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            (&payload["stopLoss"], &payload["takeProfit"]),
+            (&"80".into(), &"120".into())
+        );
+        let socket = h
+            .sockets
+            .iter()
+            .find(|(_, url)| url.ends_with("/private"))
+            .unwrap()
+            .0;
+        h.engine.handle(
+            h.now,
+            Event::WsMessage {
+                socket,
+                text: update,
+            },
+        );
+        let claim = h.engine.claim_http(h.now, permit);
+        assert_eq!(matches!(claim, Ok(Claim::Released(_))), sent, "{claim:?}");
+        if !sent {
+            h.collect();
+            let error = h.failures.last().expect("the put-back is refused");
+            assert_eq!(
+                error.protection,
+                Some(safe_cex_engine::error::Protection::Unprotected)
+            );
+            assert!(!h.requests.iter().any(|r| r.method == Method::Post));
+        }
+    }
+}
