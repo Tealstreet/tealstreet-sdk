@@ -5,7 +5,7 @@ import type {
   EnforcedRiskWorkingEntry,
 } from '../../../../packages/script-api-core/src/order/enforcedRisk';
 
-import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderStatus, OrderStopScope, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import {
   autoStopAddFloor,
   autoStopBook,
@@ -15,6 +15,7 @@ import {
   classifyExposure,
   decideEnforcedRisk,
   decideEntryStopAmend,
+  decideStopEdit,
   enforceOpeningRisk,
   isWorkingOpeningOrder,
   maxLossStopPrice,
@@ -25,6 +26,7 @@ import {
 import {
   enforcedRiskBook,
   limitEntry,
+  LINEAR_BTCUSDT,
   openPosition,
   stopOrder,
 } from '../../../../packages/script-api-core/src/order/enforcedRisk.fixtures';
@@ -694,6 +696,18 @@ export const CORE_FAMILIES: Record<string, Family> = {
     run: ({ before, after, side, edit }: { before: BookSpec; after: BookSpec; side: PositionSide; edit: never }) =>
       decideEntryStopAmend(buildBook(before), buildBook(after), side, edit),
   },
+  partialBesideFull: {
+    cases: 800,
+    input: (rng) => partialBesideFullInput(rng),
+    run: ({ book, side, candidate, edit }: { book: BookSpec; side: PositionSide; candidate: never; edit: never }) => {
+      const built = buildBook(book);
+      return {
+        opening: enforceOpeningRisk(built, candidate, 'cap'),
+        budget: readEnforcedRiskBudget(built, side),
+        edit: decideStopEdit(built, side, edit, 'refuse'),
+      };
+    },
+  },
   unknownBracketMessage: {
     cases: 200,
     input: (rng) => ({ entries: entriesOf(rng) }),
@@ -704,6 +718,61 @@ export const CORE_FAMILIES: Record<string, Family> = {
     input: (rng) => ({ entries: entriesOf(rng) }),
     run: ({ entries }: { entries: never }) => beyondUnknownMessage(entries),
   },
+};
+
+/**
+ * Bybit's books where a Partial bracket may work beside a later Full one (TEAL-559), which `genBook` does not reach: one
+ * whole stop, up to two sized ones, and resting entries that mostly carry their own attached stop.
+ */
+const partialBesideFullInput = (rng: Rng) => {
+  const side = sideOf(rng);
+  const at = (price: number) => (side === PositionSide.Long ? price : 200 - price);
+  const market = { ...LINEAR_BTCUSDT, takerFee: rng.pick([0, 0.0005]), precision: { amount: 0.5, price: 0.01 } };
+  const position = { extra: { stopScope: OrderStopScope.Position } };
+  const full = rng.int(80, 94);
+  const entries = Array.from({ length: rng.int(1, 3) }, (_, i) => {
+    const price = rng.int(84, 99);
+    const stop = rng.chance(0.85) ? { stopLoss: at(rng.int(72, price - 1) + 0.25) } : {};
+    return limitEntry(side, at(price), rng.int(1, 2), { id: `entry${i}`, ...stop });
+  });
+  const orders = [
+    stopOrder(side, at(full), 0, { id: 'full', ...position }),
+    ...Array.from({ length: rng.pick([0, 0, 1, 2]) }, (_, i) =>
+      stopOrder(side, at(rng.int(80, 96) + 0.5), rng.int(1, 3), {
+        id: `sized${i}`,
+        ...(rng.chance(0.5) ? position : {}),
+      }),
+    ),
+    ...entries,
+  ];
+  const { nativeRemaining: remaining, ...data } = enforcedRiskBook({
+    market,
+    bufferBps: rng.pick([0, 5]),
+    referencePrice: 100,
+    maxLoss: { kind: 'amount', value: rng.int(20, 160) },
+    positions: rng.chance(0.8) ? [openPosition(side, rng.int(1, 2), 100, market)] : [],
+    orders,
+    farthestBrackets: side === PositionSide.Long ? { long: at(72) } : { short: at(72) },
+  });
+  const book: BookSpec = {
+    ...data,
+    hooks: {
+      nativeRemaining: Object.fromEntries(orders.map((order) => [order.id, remaining(order)])),
+      bracketStopOf: Object.fromEntries(
+        entries.filter((entry) => entry.stopLoss === undefined).map((entry) => [entry.id, null]),
+      ),
+    },
+  };
+  return {
+    book,
+    side,
+    candidate: {
+      side: entrySideOf(side),
+      legs: [{ price: 100, nativeSize: rng.int(1, 4), marketFilled: true }],
+      attachedStop: at(rng.int(80, 98)),
+    },
+    edit: { orderId: 'full', fromPrice: at(full), toPrice: at(rng.int(76, 97)), reduceOnly: true },
+  };
 };
 
 const entriesOf = (rng: Rng) =>

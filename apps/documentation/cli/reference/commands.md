@@ -85,6 +85,8 @@ Source: `packages/cli-core/src/commands/trading/BuyCommand.ts`, `SellCommand.ts`
 ### `stop`
 
 Reduce-only stop loss or take-profit. Decided by trigger price vs mark.
+A trigger on the profit side of the market is a take profit, not a stop, and the
+command says so: on a long, `stop 1%` prints `Placing a take profit order, not a stop`.
 
 `at` is optional — `stop 18500` and `stop at 18500` do the same thing.
 
@@ -235,6 +237,29 @@ Source: `TrailCommand.ts`.
 | `close all` / `allpos`     | Every open position                  |
 | `close 50%` / `close $100` | Partial close of focused             |
 | `close longs 50%`          | Partial close of every long globally |
+
+In the CLI on your own computer, a full close (`close 100%` included) reports
+success only once the exchange shows the position is gone. If part of it is still
+open, or that isn't confirmed yet, the command fails and says so. When your
+resting close orders reduce the size of a close, the command prints the reduced
+size.
+
+**When nothing is open, `close` says so and exits 0**: "No open position on X", or
+"No open positions" for the global variants. With several symbols, it closes the ones
+that are open and names the rest.
+
+**If a position might be missing from the list, `close` checks before it calls anything
+closed.** That is when the one you name isn't listed, when only one side is listed in hedge
+mode, and always for the global variants. It closes what is listed first (a partial close checks
+first), asks the exchange again where it can, and closes what that shows too. If the list
+can't be confirmed, `close` says a position may still be open and exits 1, even when it closed
+others. On Derive the list never counts as complete, so every full close there, and any close with
+nothing listed, ends this way.
+
+Plain `close` closes both legs in hedge mode.
+
+In the web terminal, `close` reports success when the exchange accepts the order.
+Check your positions to see that it filled.
 
 Global variants (`longs`, `shorts`, `all`, `allpos`) honor the
 [whitelist](./safety.md#whitelist). Source: `CloseCommand.ts`.
@@ -794,13 +819,6 @@ used by web. Exchange-specific fields include `--passphrase`,
 `--grvt-signer-address`, `--grvt-trading-account-id`, `--vault`,
 `--tealstreet-tunnel`, and `--tealstreet-ws-route`.
 
-`tealstreet account demo` adds Tealstreet's built-in demo account, which trades
-demo money at live Bybit prices. It needs `tealstreet login` first and no
-exchange key. The account gets the same name as in the web app, with a number
-added if another of your accounts already uses it. Each login has one demo account, so running it again only refreshes the
-saved key. `--default` also makes it the default account. Orders, `close`,
-`chase` and the rest work on it as on any other account.
-
 `tealstreet account list` shows the first and last four characters of each
 API key. Paradex and Polymarket store a private key there, so for them it shows
 the account's public address when it has one, and `******` otherwise — never
@@ -998,7 +1016,7 @@ REPL. With a subcommand, it runs one-shot.
 | `exec <command…>`                                                                     | —                     | One-shot. `-a <account>`, `-s <symbol>` for context scoping                          |
 | `buy` / `sell` / `close` / `cancel` / `scale` / `chase` / `nuke` / `balance` / `stop` | —                     | Shorthand wrappers around `exec <verb> …`. All accept `-a` / `-s`                    |
 | `login` / `logout` / `auth`                                                           | `whoami` (for `auth`) | Sign in through the browser, sign out, show who is signed in                         |
-| `account` (group)                                                                     | `accounts`            | `list` / `add` / `demo` / `remove` / `default` / `symbol` / `exchanges` / `import` / `export` |
+| `account` (group)                                                                     | `accounts`            | `list` / `add` / `remove` / `default` / `symbol` / `exchanges` / `import` / `export` |
 | `cross-trade` (group)                                                                 | `crosstrade`          | Manage and run the cross-trade engine (configs at `~/.tealstreet/cross-trade.json`)  |
 | `tasks list` / `tasks clear`                                                          | —                     | Persisted tasks from `~/.tealstreet/tasks.json` _(see warning below)_                |
 | `record` (group)                                                                      | —                     | `start` / `stop` / `list` / `stats`                                                  |
