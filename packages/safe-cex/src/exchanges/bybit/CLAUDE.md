@@ -1142,7 +1142,8 @@ instead of pretending its exchange name is `bybitdemo`:
 
 - Real (challenge) accounts use `https://sim-bybit.hyro.trade`; the shared demo simulator
   `https://sim-tealstreet.hyro.site` is only for accounts marked `hyrotraderDemo`. Both are
-  constants in `bybit.types.ts` with no env override, so a key cannot go to another host.
+  fixed in `hyrotrader-hosts.json` (plain JSON, so the replay harness and the native host tests
+  read the same file) with no env override, so a key cannot go to another host.
   Do not use `bybitdemo` for Hyro keys; it talks to Bybit's demo host, not Hyro.
 - Metadata enables HyroTrader everywhere (`enabled: true`); no feature flag gates it. Browsers
   connect directly, without a Tealstreet relay.
@@ -1151,7 +1152,8 @@ instead of pretending its exchange name is `bybitdemo`:
   `options.extra.hyrotraderMode: 'demo'`, sets `isDemo = true`, and uses the
   demo host with the bundled shared API key/secret. Every other account is
   `hyrotraderMode: 'production'`, never falls back to the demo host, and must never
-  read the demo API key/secret as a credential fallback.
+  read the demo API key/secret as a credential fallback. Hosted inits carry only that demo mark
+  (`projectHostedInitField`), and the server chooses the host.
 - Both hosts answer REST preflights for Tealstreet origins and accept their WebSocket
   Origin (public checks, 2026-12-27), so browsers connect directly.
 - Public market data should use Hyro's own public REST/WS endpoints directly as

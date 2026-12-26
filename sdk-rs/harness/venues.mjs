@@ -1,5 +1,6 @@
 // How the harness drives each venue: the TS exchange class it replays
 // against, and the name the Rust engine is built with.
+import { readFileSync } from 'node:fs';
 import { createHash, createHmac, createPrivateKey, createPublicKey, verify } from 'node:crypto';
 import {
   COINBASE_REPLAY,
@@ -2139,14 +2140,10 @@ export const axiosClients = (exchange) =>
   ]))].filter((value) => value?.defaults && value?.interceptors);
 
 /** Native Hyro callers supply endpoints; the harness records from the same production host as TS. */
-export const configuredOptions = async (name) => {
+export const configuredOptions = (name) => {
   if (name !== 'hyrotrader') return { ...venueOf(name).options };
-  const { HYROTRADER_PROD_URL, HYROTRADER_PROD_WS_URL } = await import('../../packages/safe-cex/src/exchanges/bybit/bybit.types.ts');
-  return {
-    endpoints: {
-      rest: HYROTRADER_PROD_URL.livenet,
-      publicWs: HYROTRADER_PROD_WS_URL.public.linear.livenet,
-      privateWs: HYROTRADER_PROD_WS_URL.private.livenet,
-    },
-  };
+  const hosts = new URL('../../packages/safe-cex/src/exchanges/bybit/hyrotrader-hosts.json', import.meta.url);
+  const rest = JSON.parse(readFileSync(hosts, 'utf8')).production;
+  const ws = rest.replace('https:', 'wss:');
+  return { endpoints: { rest, publicWs: `${ws}/v5/public/linear`, privateWs: `${ws}/v5/private` } };
 };

@@ -8,6 +8,8 @@ import {
   Timeframe,
 } from '../../types';
 
+import hyrotraderHosts from './hyrotrader-hosts.json';
+
 export const RECV_WINDOW = 20_000;
 export const BROKER_ID = 'Tealstreet';
 
@@ -49,9 +51,9 @@ export const DEMO_WS_URL = {
  * HyroTrader's only two hosts. Fixed in code, with no build override, so an account
  * key can never be sent anywhere else. Real (challenge) accounts use production.
  */
-export const HYROTRADER_PROD_REST_ORIGIN = 'https://sim-bybit.hyro.trade';
+export const HYROTRADER_PROD_REST_ORIGIN = hyrotraderHosts.production;
 /** The shared demo simulator: only for accounts marked `hyrotraderDemo`; it does not know challenge keys. */
-export const HYROTRADER_SIMULATOR_REST_ORIGIN = 'https://sim-tealstreet.hyro.site';
+export const HYROTRADER_SIMULATOR_REST_ORIGIN = hyrotraderHosts.demo;
 
 // HyroTrader has no testnet; both network names resolve to the same host.
 const bothNetworks = (url: string) => ({ livenet: url, testnet: url });

@@ -48,8 +48,9 @@ const records = (values.tape.endsWith('.gz') ? gunzipSync(tapeBytes) : tapeBytes
     return record;
   });
 const replayOptions = records.find((r) => r.type === 'config')?.options ?? {};
-if (values.venue === 'hyrotrader' && replayOptions.endpoints) {
+if (values.impl === 'ts' && values.venue === 'hyrotrader' && replayOptions.endpoints) {
   // The TS reference reads the fixed production map; point it at the tape's synthetic host.
+  // The Rust engine takes the tape's endpoints itself, and its plain node cannot load this module.
   const { HYROTRADER_PROD_URL, HYROTRADER_PROD_WS_URL } = await import('../../packages/safe-cex/src/exchanges/bybit/bybit.types.ts');
   const { rest, publicWs, privateWs } = replayOptions.endpoints;
   Object.assign(HYROTRADER_PROD_URL, { livenet: rest, testnet: rest });

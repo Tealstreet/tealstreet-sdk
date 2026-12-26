@@ -1,8 +1,8 @@
 //! HyroTrader's dedicated challenge origin and existing egress, without network IO.
 use safe_cex_native::HttpRouteMode;
 use safe_cex_native::resolve::{
-    AccountTransport, Provider, RoutingError, RoutingInputs, account_transport,
-    resolve_routing_plan, rest_base_url, route_bases,
+    AccountTransport, HYROTRADER_DEMO_BASE_URL, Provider, RoutingError, RoutingInputs,
+    account_transport, resolve_routing_plan, rest_base_url, route_bases,
 };
 
 fn origin() -> &'static str {
@@ -21,14 +21,13 @@ fn assert_native_sockets(plan: &safe_cex_native::RoutingPlan) {
 
 #[test]
 fn hyrotrader_origin_matches_the_ts_challenge_default_without_bybit_fallback() {
-    let source = include_str!("../../../../packages/safe-cex/src/exchanges/bybit/bybit.types.ts");
-    let expected = source
-        .split("export const HYROTRADER_PROD_REST_ORIGIN = '")
-        .nth(1)
-        .unwrap()
-        .split('\'')
-        .next()
-        .unwrap();
+    let hosts: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../packages/safe-cex/src/exchanges/bybit/hyrotrader-hosts.json"
+    ))
+    .unwrap();
+    let expected = hosts["production"].as_str().unwrap();
+    assert_eq!(HYROTRADER_DEMO_BASE_URL, hosts["demo"].as_str().unwrap());
+    assert_ne!(origin(), HYROTRADER_DEMO_BASE_URL);
     assert_eq!(origin(), expected);
     assert_ne!(origin(), rest_base_url("bybit", false).unwrap());
     for path in ["/v5/account/wallet-balance", "/v5/order/realtime"] {
