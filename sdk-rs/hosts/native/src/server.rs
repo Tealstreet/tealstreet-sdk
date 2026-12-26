@@ -24,6 +24,12 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 /// How often one notice code of one account reaches stderr while clients are attached.
 const MIRROR_EVERY: Duration = Duration::from_secs(60);
 const START_FAILED_CODE: &str = "hosted.start_failed";
+/// Address setup requests one timed-out device gets before the account starts.
+const ADDRESS_SETUP_RETRIES: u8 = 1;
+#[cfg(feature = "address-nonce")]
+const SIGNER_ADDRESS_UNCONFIRMED: &str = "signer.address_unconfirmed";
+#[cfg(feature = "address-nonce")]
+const UNCONFIRMED_SIGNER_MESSAGE: &str = "Couldn't confirm this account's signer with your device, so the server can't sign for it. Reconnect the account to try again.";
 
 /// Notices the journal gets at any level, unthrottled: each subscription repair's outcome,
 /// and the per-account subscription counts a box sums against a venue's per-IP cap.
@@ -1114,13 +1120,17 @@ impl<V: Venue, T: Transport> Account<V, T> {
         // start once it has, or the engine seals an unbound identity for good. The
         // loop keeps running meanwhile, holding commands until then.
         let mut unstarted = true;
+        let mut setup_retries = ADDRESS_SETUP_RETRIES;
         let mut held_commands = Vec::new();
         self.execute();
         let mut flush = tokio::time::interval(self.config.flush_every);
         flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             // Polled on every wake, the flush tick at the least.
-            if unstarted && self.host.address_setup_settled() {
+            if unstarted
+                && self.host.address_setup_settled()
+                && !self.retry_setup(&mut setup_retries)
+            {
                 unstarted = false;
                 self.host.turn(|host| host.engine.start((host.clock)()));
                 for (client, command, authority, fence) in held_commands.drain(..) {
@@ -1198,6 +1208,65 @@ impl<V: Venue, T: Transport> Account<V, T> {
             peer.cancel.send_replace(true);
         }
         self.host.stop();
+    }
+
+    /// Before start: asks once more for an address the device did not answer in
+    /// time, true while that request runs; a final refusal is told to every client.
+    fn retry_setup(&mut self, retries: &mut u8) -> bool {
+        #[cfg(feature = "address-nonce")]
+        if let Some(error) = self.host.address_setup_refusal() {
+            if error == safe_cex_engine::signing::SignError::TimedOut && *retries > 0 {
+                *retries -= 1;
+                self.host.turn(|host| {
+                    if let Err(error) = host.engine.reinitialize_address_nonce((host.clock)()) {
+                        host.terminal = Some(error);
+                    }
+                });
+                self.execute();
+                return self.host.terminal.is_none();
+            }
+            self.report_unconfirmed_signer(error);
+        }
+        let _ = retries;
+        false
+    }
+
+    /// A signer that never confirmed its address cannot sign anything this account
+    /// sends, so its clients hear it once, at start (TEAL-965).
+    #[cfg(feature = "address-nonce")]
+    fn report_unconfirmed_signer(&mut self, error: safe_cex_engine::signing::SignError) {
+        use safe_cex_engine::signing::SignError;
+        if !matches!(
+            error,
+            SignError::TimedOut
+                | SignError::Unavailable
+                | SignError::Refused
+                | SignError::InvalidResult
+        ) {
+            return;
+        }
+        let cause = match error {
+            SignError::TimedOut => "timedOut",
+            SignError::Unavailable => "unavailable",
+            SignError::Refused => "refused",
+            _ => "invalidResult",
+        };
+        let fields = [("cause", Value::StaticStr(cause))];
+        self.route_log(
+            None,
+            "error",
+            true,
+            |message| {
+                encode_notice(ServerNotice::Event {
+                    level: "error",
+                    code: SIGNER_ADDRESS_UNCONFIRMED,
+                    message,
+                    fields: NoticeFields(&fields),
+                })
+            },
+            UNCONFIRMED_SIGNER_MESSAGE,
+            Some(SIGNER_ADDRESS_UNCONFIRMED),
+        );
     }
 
     fn join(

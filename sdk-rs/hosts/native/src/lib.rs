@@ -270,6 +270,11 @@ impl<V: Venue, T: Transport> Host<V, T> {
         self.engine.poll_address_setup((self.clock)(), cx);
         self.engine.address_nonce_setup_ready()
     }
+    /// The settled address setup's refusal, if any.
+    #[cfg(feature = "address-nonce")]
+    pub(crate) fn address_setup_refusal(&self) -> Option<safe_cex_engine::signing::SignError> {
+        self.engine.address_setup_refusal()
+    }
     /// Whether any address setup has settled; true at once with none to do.
     pub(crate) fn address_setup_settled(&mut self) -> bool {
         #[cfg(feature = "address-nonce")]
