@@ -12,12 +12,12 @@ use serde::{Deserialize, Serialize};
 use crate::attached_legs::fold_attached_legs;
 use crate::core::decide::enforce_opening_risk;
 use crate::currency::{RiskCurrencyContext, risk_currency_of};
-use crate::port::{StoreExtras, TradeRead, read_trade};
+use crate::port::{StoreExtras, TradeRead, lacks_margin_row, read_trade};
 use crate::reservations::{
     RestingOptions, no_reservations, reserve_resting_entries, with_reservations,
 };
 use crate::settings::{
-    AccountPolicy, EnforcedPolicy, ModeSettings, PlannedStops, planned_stop_for,
+    AccountPolicy, EnforcedPolicy, MaxLoss, ModeSettings, PlannedStops, planned_stop_for,
     resolve_enforced_risk_account,
 };
 use crate::types::{
@@ -220,6 +220,10 @@ pub mod messages {
 
     pub fn not_sent(message: &str) -> String {
         format!("Not sent. {message}")
+    }
+
+    pub fn account_not_loaded() -> String {
+        "Not sent. The account’s data is not loaded yet.".into()
     }
 
     pub fn account_unknown() -> String {
@@ -593,6 +597,17 @@ fn assert_above_minimum(
     Ok(())
 }
 
+/// TS: waitsForBalance. Whether an outcome rests on a balance still to be read: under a percentage
+/// max loss, everything but an order that only closes.
+fn waits_for_balance(book: &Book, policy: &EnforcedPolicy, outcome: &Outcome) -> bool {
+    matches!(policy.max_loss, MaxLoss::PercentOfAdjustedBalance { .. })
+        && !book.adjusted_balance.is_finite()
+        && match outcome {
+            Outcome::NotSent(_) => true,
+            Outcome::Sent(sent) => sent.capped || sent.sends.iter().any(|part| !part.reduce_only),
+        }
+}
+
 /// TS: gateCliAlgoStart. An opening chase or TWAP never blocks for being an algo: the WHOLE algo is
 /// gated at start as one opening at its assumed fill, capped to fit, and refused only where an
 /// ordinary order would be. No stop can ride an algo's children, so a planned stop does not count.
@@ -619,9 +634,12 @@ fn admit_algo_start(
     if input.reduce_only {
         return Ok(unchanged);
     }
-    let Some(trade) = read_trade(exchange.store, exchange.extras, &input.symbol) else {
+    let Some(mut trade) = read_trade(exchange.store, exchange.extras, &input.symbol) else {
         return Ok(unchanged);
     };
+    if lacks_margin_row(exchange.extras, &trade.market) {
+        trade.adjusted_balance = f64::NAN; // no reading, so an opening waits
+    }
     let Some(governed) = governed_policy(exchange, host, &trade, Some(input.kind))? else {
         return Ok(unchanged);
     };
@@ -679,7 +697,11 @@ fn admit_algo_start(
         }
     };
     let mut decision_book = algo_book.clone();
-    let mut outcome = match enforce_opening_risk(&decision_book, &candidate, GateMode::Cap) {
+    let first = enforce_opening_risk(&decision_book, &candidate, GateMode::Cap);
+    if waits_for_balance(&book, &governed.policy, &first) {
+        return Err(messages::account_not_loaded());
+    }
+    let mut outcome = match first {
         Outcome::Sent(sent) => sent,
         Outcome::NotSent(refused) => return Err(refuse_algo(&refused)),
     };

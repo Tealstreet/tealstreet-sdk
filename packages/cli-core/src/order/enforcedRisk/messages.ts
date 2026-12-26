@@ -23,6 +23,7 @@ export const cliRiskMessages = {
   stopSlot: () =>
     'Not sent. Enforced risk mode sends this order with the stop loss it was checked against, and the order carries a different one. Remove the order’s own stop loss, or set the planned stop to it.',
   notSent: (message: string) => `Not sent. ${message}`,
+  accountNotLoaded: () => 'Not sent. The account’s data is not loaded yet.',
   accountUnknown: () => 'Not sent. Enforced risk mode cannot tell which saved account this order is for.',
   cannotConfirmFills: (venue: string, algo?: 'chase' | 'TWAP') =>
     algo
