@@ -77,6 +77,9 @@ const TPSL_PLACEMENT_CODES: CodeTable = CodeTable {
         refused(Key::Range(152001, 152015), ErrorKind::InvalidInput),
         refused(Key::Int(152420), ErrorKind::InvalidInput),
         refused(Key::Int(152423), ErrorKind::InvalidInput),
+        // Attached TP/SL shape. 152611 and 152612 seen live, nothing placed (TEAL-1216).
+        refused(Key::Range(152601, 152602), ErrorKind::InvalidInput),
+        refused(Key::Range(152611, 152614), ErrorKind::InvalidInput),
         // Order, price and size rules.
         refused(Key::Int(542), ErrorKind::Rejected),
         refused(Key::Int(102014), ErrorKind::Rejected),
@@ -85,6 +88,8 @@ const TPSL_PLACEMENT_CODES: CodeTable = CodeTable {
         refused(Key::Range(102037, 102055), ErrorKind::Rejected),
         refused(Key::Int(102064), ErrorKind::Rejected),
         refused(Key::Int(102065), ErrorKind::Rejected),
+        // Undocumented: the position limit at this leverage, order ID 0 (live, TEAL-1216).
+        refused(Key::Int(102087), ErrorKind::Rejected),
         refused(Key::Int(102089), ErrorKind::Rejected),
         refused(Key::Int(102167), ErrorKind::Rejected),
         // Native: Multi-Position mode refuses the whole placement.
@@ -582,8 +587,10 @@ struct Placement {
     trigger_price_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     order_price: Option<String>,
+    /// A limit or market order's own legs, or a standalone TP/SL.
     #[serde(flatten)]
     protection: Protection,
+    /// A trigger order's legs only: BloFin refuses an order carrying both forms (TEAL-1216).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     attach_algo_orders: Vec<Protection>,
 }
@@ -1685,7 +1692,7 @@ impl Blofin {
             } else {
                 protection.clone()
             },
-            attach_algo_orders: if !protective && (tp.is_some() || sl.is_some()) {
+            attach_algo_orders: if conditional && (tp.is_some() || sl.is_some()) {
                 vec![protection]
             } else {
                 vec![]
@@ -1739,9 +1746,6 @@ impl Blofin {
                 {
                     payload.protection.sl_trigger_price_type = Some(kind);
                 }
-            }
-            if !conditional && !protective && (!payload.attach_algo_orders.is_empty()) {
-                payload.attach_algo_orders = vec![payload.protection.clone()];
             }
             if conditional {
                 if !matches!(
@@ -2972,7 +2976,6 @@ impl Blofin {
                         .tp_order_price
                         .get_or_insert_with(|| "-1".into());
                 }
-                p.attach_algo_orders = vec![p.protection.clone()];
             }
             return Ok(rows);
         }
@@ -3417,9 +3420,6 @@ impl Blofin {
                                 };
                                 protection
                                     .merge_leg(sibling, self.account.sources.get(&sibling.id));
-                                if *family == 0 {
-                                    p.attach_algo_orders = vec![p.protection.clone()];
-                                }
                             } else if sibling.kind != order.kind {
                                 p.protection
                                     .merge_leg(sibling, self.account.sources.get(&sibling.id));
@@ -5619,6 +5619,23 @@ mod tests {
             verdict("103013", Intent::Cancel),
             Verdict::Unknown(Some(ErrorKind::Internal))
         );
+    }
+
+    /// TEAL-1216: both came back live with nothing placed, and read as unconfirmed orders.
+    #[test]
+    fn attached_leg_and_position_limit_codes_refuse_a_placement() {
+        for code in [
+            "102087", "152601", "152602", "152611", "152612", "152613", "152614",
+        ] {
+            assert!(verdict(code, Intent::Place).is_refusal(), "{code}");
+        }
+        for code in ["152600", "152603", "152610", "152615"] {
+            assert_eq!(
+                verdict(code, Intent::Place),
+                Verdict::Unknown(None),
+                "{code}"
+            );
+        }
     }
 
     #[test]

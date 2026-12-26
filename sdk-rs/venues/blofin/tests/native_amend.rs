@@ -1222,7 +1222,8 @@ fn a_stale_entry_frame_keeps_the_proven_stop_for_a_later_replacement() {
     h.collect();
     h.reply("order-detail", r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"partially_canceled","filledSize":"4"}}"#);
     let replacement = h.take("batch-orders");
-    let legs = &body(&replacement)[0]["attachAlgoOrders"][0];
+    let legs = &body(&replacement)[0];
+    assert!(legs.get("attachAlgoOrders").is_none(), "{legs}");
     assert_eq!(
         (&legs["slTriggerPrice"], &legs["tpTriggerPrice"]),
         (&serde_json::json!("56000"), &serde_json::json!("66000"))

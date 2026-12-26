@@ -85,7 +85,8 @@ fn an_order_still_reading_live_is_read_again_before_its_replacement() {
     let replacement = h.take("batch-orders");
     let body: serde_json::Value =
         serde_json::from_str(replacement.body.as_deref().unwrap()).unwrap();
-    assert_eq!(body[0]["attachAlgoOrders"][0]["slTriggerPrice"], "56000");
+    assert_eq!(body[0]["slTriggerPrice"], "56000");
+    assert!(body[0].get("attachAlgoOrders").is_none(), "{body}");
 }
 
 #[test]

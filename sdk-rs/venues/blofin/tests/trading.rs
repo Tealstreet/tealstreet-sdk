@@ -857,7 +857,9 @@ fn caller_id_is_verbatim_and_brackets_stay_on_normal_batch() {
     assert_eq!(p[0]["clientOrderId"], "Bare123");
     assert_eq!(p[0]["size"], "1.2");
     assert_eq!(p[0]["price"], "60000");
-    assert_eq!(p[1]["attachAlgoOrders"][0]["slTriggerPrice"], "55000");
+    assert_eq!(p[1]["slTriggerPrice"], "55000");
+    assert_eq!(p[1]["tpTriggerPrice"], "65000");
+    assert!(p[1].get("attachAlgoOrders").is_none(), "{p}");
     h.respond_batch(r, r#"{"code":"0","data":[{"orderId":"1","code":"0","msg":"Order placed"},{"orderId":"2","code":"0","msg":"success"}]}"#);
     assert!(!done(&h));
     assert!(h.e.store().orders().is_empty());
@@ -1968,7 +1970,8 @@ fn editing_inline_virtual_protection_preserves_parent_remainder() {
     assert_eq!(p[0]["orderType"], "limit");
     assert_eq!(p[0]["price"], "60000");
     assert_eq!(p[0]["tpTriggerPrice"], "66000");
-    assert_eq!(p[0]["attachAlgoOrders"][0]["slTriggerPrice"], "55000");
+    assert_eq!(p[0]["slTriggerPrice"], "55000");
+    assert!(p[0].get("attachAlgoOrders").is_none(), "{p}");
 }
 
 #[test]
@@ -2928,9 +2931,8 @@ fn attached_take_profit_and_stop_loss_are_rounded_to_the_price_tick() {
     );
     let r = h.take("batch-orders");
     let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
-    let attached = &p[0]["attachAlgoOrders"][0];
-    assert_eq!(attached["tpTriggerPrice"], "65000");
-    assert_eq!(attached["slTriggerPrice"], "55000.1");
+    assert_eq!(p[0]["tpTriggerPrice"], "65000");
+    assert_eq!(p[0]["slTriggerPrice"], "55000.1");
 }
 
 #[test]

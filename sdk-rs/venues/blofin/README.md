@@ -55,6 +55,10 @@ move past the band (`102123`) and a matching post-only move (`102060`, Rejected
 for amends only) left the order resting unchanged; that refusal's message ends
 with the engine's `POST_ONLY_REFUSED` (TEAL-209).
 
+A limit or market entry sends its attached TP/SL in the plain `tp*`/`sl*` fields only; a
+trigger order sends them in `attachAlgoOrders` only. BloFin refuses both forms on one order
+(`152612`, since 2026-12-23) and places nothing (TEAL-1216).
+
 An entry with attached TP/SL moves the same way (TEAL-247). BloFin's amend-order
 edits "a single limit order" and leaves TP/SL fields it is not sent unchanged.
 Live 2026-12-03 on DOGE-USDT (TP 0.07, SL 0.045): in-band moves kept the orderId

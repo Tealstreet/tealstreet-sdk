@@ -630,6 +630,9 @@ fn entry_brackets_without_a_chosen_source_send_no_trigger_type() {
         let request = h.take("batch-orders");
         let body: serde_json::Value = serde_json::from_str(request.body.as_ref().unwrap()).unwrap();
         assert_eq!(body[0]["slTriggerPrice"], "55000", "{body}");
+        assert_eq!(body[0]["tpTriggerPrice"], "65000", "{body}");
+        // BloFin refuses an order that carries its legs in both forms (TEAL-1216).
+        assert!(body[0].get("attachAlgoOrders").is_none(), "{body}");
         assert!(
             body[0].get("slTriggerPriceType").is_none(),
             "{shape}: {body}"
