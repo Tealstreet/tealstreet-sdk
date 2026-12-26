@@ -1210,7 +1210,8 @@ HyroTrader validates its configured mode/network URLs before loading WASM and
 reports a missing configuration through the normal error event as
 `invalidInput/notSent`. No venue or simulator address is inferred.
 
-Rust command waits default to 120 seconds. `extra.rustCommandTimeoutMs` sets a
+Rust command waits default to 120 seconds, plus 2 seconds for each order past 32 in one
+`placeOrders` (`commandWaitMs`, TEAL-1219). `extra.rustCommandTimeoutMs` sets a
 positive integer deadline up to 2147482647 ms; long paginated queries may need
 a larger value. The Rust worker RPC allows one additional second for delivery;
 TS worker RPCs retain their five-second wait. Expiry does not cancel the venue
