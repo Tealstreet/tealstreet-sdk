@@ -1375,6 +1375,8 @@
     "loading-markets": "Loading markets...",
     "loading-tickers": "Loading tickers...",
     "loading-balance": "Loading balance...",
+    "sell-tpsl-take-profit-above-stop-loss": "Take profit must be above stop loss on a sell TP/SL order",
+    "okx-spot-buy-trigger-needs-limit-price": "OKX Spot buy triggers need a limit price. Set one in the Conditional ticket.",
     "loading-positions": "Loading positions...",
     "loading-orders": "Loading orders...",
     "custom": "Custom",
