@@ -62,7 +62,10 @@ whether the position holds a lot, it counts beside it: twice puts the stop too n
   order's fill comes, a read asked for after it lands, or the side closes. Time never ends that. The resident asks the
   exchange itself where it has such a read; elsewhere the engine's own next dated read proves it. Not covered: an equal
   order from elsewhere whose position update comes after our fill, which looks exactly like our own.
-- The CLI gate passes no `LandedFills`: it reads one book and keeps nothing between commands.
+- **The CLI** keeps the ledger itself, so it passes no `LandedFills`. Its gate opens a send's fill journal from the position
+  the store proves (`reserve_from_proven`), and its Auto SL reads the same ledger. It holds a loosening more simply than
+  the web and the box: any fill it hears holds it until the position moves by it, a read asked for after it lands, or the
+  leg is flat (`unprovenFills` in the maintainer's view). That can hold a stop a second or two longer, never less.
 
 ## Parity: the TypeScript is the oracle
 
@@ -221,11 +224,16 @@ the stop just placed.
 The reason is the venue's only where the same order goes through once those stops could move. The web applies it to a
 send no row shows yet as well, and to an order with the trader's own stop; both rest on the unported parts below.
 
-**Nothing calls `decide_enforced_risk_opening` yet.** Not ported, because they rest on the web page's own memory or I/O and no host of this crate sends openings:
+**The CLI is the one host that calls `decide_enforced_risk_opening`** (`js/`, TEAL-751), and it differs from the web on
+purpose: it moves the side's stops first and sends the order only once they rest there, where the web sends the add first
+and moves the stops after (TEAL-1004, TEAL-1049). A move that fails or never shows refuses the order, so no add is judged on
+a stop that did not move. The order waits for the venue's answer; that is the price.
+
+Not ported, because they rest on the web page's own memory or I/O:
 deciding on the stop where it rests after a failed move (`isStopMoveFailed`, `autoMoveStuck`), a first stop held
 back (`isFirstStopHeldBack`), the page's sends that no row shows yet (`isAutoStopSend`), an order with the
 trader's own stop (`autoStopFollows`), the 15 s answer deadline, the orders read after an unknown answer, and
-the hand-over to another session. A host that sends openings on this decision needs the first four. The first matters most:
+the hand-over to another session. A host that sends openings before its stops move needs the first four. The first matters most:
 without it, every add after a failed or timed-out move is judged as if the stop had moved, so several adds
 together can risk many times the max loss.
 

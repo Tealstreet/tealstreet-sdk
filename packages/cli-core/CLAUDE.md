@@ -314,7 +314,10 @@ wasm package from cli-core source (the web worker shares it): the standalone CLI
   stand-in also expires after 15 s). The proof is `readPositions` (fresh, only where `capabilities.freshPositions`);
   `refreshAccountOrders` is only a reconcile ask. `fetchPositions` is never evidence. A timed-out send needs a read
   issued 10 s past its timeout. The CLI has no Clear: a restart drops the ledger.
-- Auto SL (web's order: tighten, then admit): where `host.autoStop.active` holds for an opening's side, the gate
+- A send's fill journal starts at the position the store proves (`positionsComplete`; the crate opens it with the
+  reservation). Every fill is also held in `ledger.ts` as unproven until the position moves by it, a read asked for after
+  it lands, or the leg is flat; Auto SL moves no stop on that symbol farther meanwhile (TEAL-1150).
+- Auto SL (tighten, then admit; the web now sends the add first and moves after, the CLI stays with the safer order): where `host.autoStop.active` holds for an opening's side, the gate
   does not decide synchronously. The order is marked pending; at send time the wrapper (or a script admission's
   `beforeSend`) builds the exact `cliAdmitOrder` input, awaits `autoStop.tightenThenAdmit`, and applies the answer
   as the synchronous path does. A refusal or failure is NotSent. A script's `beforeSend` admits each opening LEG the
@@ -333,8 +336,9 @@ wasm package from cli-core source (the web worker shares it): the standalone CLI
   script's fresh object included (the slot is the trader's from then on, so Auto SL never moves it), and
   `restoreFullSlot` only on a definitive refusal, and only if no later stop on the side took the slot since. It is
   refused while an own HyroTrader entry's bracket rests on the side; `gateCliOrder` asks that already while preparing
-  (`fullSlotRefusal`), so `breakeven` does not cancel the stop it replaces for an order it would refuse. Known gap:
-  an own bracket placed during breakeven's cancel still refuses the replacement at its send. The CLI script host
+  (`fullSlotRefusal`), so `breakeven` changes nothing for an order it would refuse. Where `breakeven` edits the stop that
+  covers the position (`moveStop`), `editTraderStop` hands that stop over the same way, on every venue: it may be Auto
+  SL's own, which would move it back. `move` and `bump` of Auto SL's stop hand nothing over. The CLI script host
   installs the wrapper in `getExchange`. Auto SL's own stops go through the same placement marked `asAutoStopSend`,
   which skips the hand-off. Without the hooks the stop simply goes (R3).
 - An opening algo on a side Auto SL runs goes to `autoStop.algoStart` (the side's frozen max loss, refused during a

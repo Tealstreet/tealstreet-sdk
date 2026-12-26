@@ -332,6 +332,13 @@ so two devices never place a stop for the same position:
   maintains the account, as the web app does. If the stop cannot be moved, or
   the settings are out of date, the order is refused and nothing is sent.
 
+- **`breakeven` makes the stop yours.** Auto SL no longer moves a stop you set
+  with `breakeven` or with `stop` for the whole position. `move` and `bump` do
+  not do this: Auto SL moves its own stop back.
+- **It never loosens a stop on a guess.** After a fill, a stop moves farther
+  from the market only once the position is seen to include that fill. It can
+  still move closer at once.
+
 Leaving the CLI (`exit`, Ctrl+D), turning Auto SL off, removing the account or
 logging out releases the lease, so another device takes over at once. Auto SL
 warnings (a stop that could not be placed, a position near liquidation) print
