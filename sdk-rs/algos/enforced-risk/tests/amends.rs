@@ -327,6 +327,44 @@ fn teal_695_uncertain_terms_and_duplicate_sends_do_not_gain_admission() {
     }
 }
 
+/// TEAL-559: the trade already risks 42.25 past a max loss of 18 and the edit adds nothing in any world, but no single
+/// outcome before covers every outcome after.
+#[test]
+fn a_farther_stop_passes_where_each_outcome_after_is_matched_by_some_outcome_before() {
+    for side in [PositionSide::Long, PositionSide::Short] {
+        let mut book = reservation_book(
+            side,
+            &[("full", 84.0, 0.0, None), ("sized", 87.5, 2.0, None)],
+            &[],
+            18.0,
+        );
+        book.ctx.market.precision.price = 0.01;
+        for order in &mut book.orders {
+            let order = Rc::make_mut(order);
+            order.extra = Some(serde_json::from_value(json!({"stopScope":"position"})).unwrap());
+        }
+        let entry_side = if side == PositionSide::Long {
+            "buy"
+        } else {
+            "sell"
+        };
+        book.orders.push(Rc::new(serde_json::from_value(json!({"id":"entry","status":"open","symbol":"SYM","type":"limit","side":entry_side,"price":reflected(side,99.0),"amount":2,"filled":0,"remaining":2,"reduceOnly":false,"stopLoss":reflected(side,85.25),"lastUpdate":0})).unwrap()));
+        book.bracket_stop_of = None;
+        let moved = StopEdit {
+            order_id: "full".into(),
+            from_price: reflected(side, 84.0),
+            to_price: reflected(side, 80.0),
+            from_native_size: None,
+            to_native_size: None,
+            reduce_only: Some(true),
+        };
+        assert_eq!(
+            decide_stop_edit(&book, side, &moved, AmendMode::Refuse),
+            StopEditDecision::Allow(StopEditAllow { warning: None })
+        );
+    }
+}
+
 #[test]
 fn teal_1089_a_smaller_stop_never_strands_an_entry_past_a_position_tied_stop() {
     // The repro of #4290's review, as in enforcedRisk.flatCancels.test.ts: made smaller across its limit, `edit` can

@@ -1,7 +1,8 @@
 //! TEAL-919: Bitunix answers a TP/SL cancel with a typed receipt that only acknowledges the
 //! request. The cancel is Applied only when TP/SL history shows that exact order CANCELED, or,
 //! for a command that places nothing afterwards, SYSTEM_CANCELED or a clean `20007` answer.
-//! Anything else stays Unknown, as #11959's positive-only rule requires.
+//! Anything else stays Unknown, as #11959's positive-only rule requires. History can list the
+//! cancelled order late (live, TEAL-1104), so an unproven answer is read again, a few times.
 mod support;
 use safe_cex_engine::model::*;
 use safe_cex_engine::test_support::prepared_now;
@@ -58,6 +59,37 @@ fn history_read(e: &mut TestEngine) -> Option<HttpRequest> {
     requests(e)
         .into_iter()
         .find(|r| r.method == Method::Get && r.url.contains("/tpsl/get_history_orders?"))
+}
+
+/// Fires the wait before the next history read, and returns that read.
+fn read_again(e: &mut TestEngine, now: &mut f64) -> Option<HttpRequest> {
+    let actions = prepared_now(e);
+    let timer = actions.iter().find_map(|a| match a {
+        Action::SetTimer { timer, at_ms } if *at_ms == *now + 500.0 => Some(*timer),
+        _ => None,
+    })?;
+    *now += 500.0;
+    e.handle(*now, Event::TimerFired { timer });
+    safe_cex_engine::test_support::prepared_actions(e, *now)
+        .into_iter()
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.contains("/tpsl/get_history_orders?") => Some(r),
+            _ => None,
+        })
+}
+
+fn reply_at(e: &mut TestEngine, now: f64, id: safe_cex_engine::RequestId, body: &str) {
+    e.handle(
+        now,
+        Event::HttpResponse {
+            request: id,
+            response: safe_cex_engine::Response {
+                status: 200,
+                headers: "",
+                body,
+            },
+        },
+    );
 }
 
 fn outcome(e: &mut TestEngine, command: u32) -> (Result<String, VenueError>, Vec<Action>) {
@@ -141,9 +173,31 @@ fn history_without_a_canceled_exact_row_stays_unknown() {
     ] {
         let (mut e, ids, cancel) = cancel_stop(2);
         reply(&mut e, cancel.id, RAW_RECEIPT);
-        let read = history_read(&mut e).expect("one TP/SL history read");
-        reply(&mut e, read.id, &body);
+        let mut now = 100.0;
+        let mut read = history_read(&mut e).expect("a TP/SL history read");
+        for _ in 0..3 {
+            reply_at(&mut e, now, read.id, &body);
+            read = read_again(&mut e, &mut now).expect("another history read");
+        }
+        reply_at(&mut e, now, read.id, &body);
         assert_unknown(&mut e, 2, &ids);
+    }
+}
+
+/// Live 2026-12-23: the first history read after a cancel did not list the order yet.
+#[test]
+fn a_late_history_row_still_proves_the_cancel() {
+    let (mut e, ids, cancel) = cancel_stop(5);
+    reply(&mut e, cancel.id, RAW_RECEIPT);
+    let mut now = 100.0;
+    let read = history_read(&mut e).expect("a TP/SL history read");
+    let older = history("4810970689340136299", "BTCUSDT", "CANCELED");
+    reply_at(&mut e, now, read.id, &older);
+    let read = read_again(&mut e, &mut now).expect("another history read");
+    reply_at(&mut e, now, read.id, &history(STOP, "BTCUSDT", "CANCELED"));
+    assert!(outcome(&mut e, 5).0.is_ok());
+    for id in &ids {
+        assert_eq!(e.store().order(id).unwrap().status, OrderStatus::Canceled);
     }
 }
 
