@@ -112,3 +112,50 @@ fn success_and_aggregate_envelopes_keep_their_row_facts() {
         )));
     }
 }
+
+/// TEAL-1216, captured live 2026-12-26: BloFin refused all eight legs of a scaled order, and
+/// the trader was told they were not confirmed. Its reason must reach every leg.
+#[test]
+fn a_ladder_refused_whole_reports_the_venue_reason_on_every_leg() {
+    const SHAPE: &str =
+        "attachAlgoOrders cannot be used together with take-profit/stop-loss parameters";
+    const LIMIT: &str = "Order failed. The maximum available position amount is 90 coins under current leverage 150x";
+    for (code, reason) in [("152612", SHAPE), ("102087", LIMIT)] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        h.requests.clear();
+        let leg = json!({"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":60000});
+        h.handle(
+            1.0,
+            Event::Command(Command::PlaceOrders {
+                command: 7,
+                orders: serde_json::from_value(json!(vec![leg; 8])).unwrap(),
+            }),
+        );
+        h.collect();
+        if code == "152612" {
+            h.reply(
+                "batch-orders",
+                &json!({"code":code,"msg":reason}).to_string(),
+            );
+        } else {
+            let rows = vec![json!({"orderId":"0","msg":reason,"code":code,"positionId":""}); 8];
+            h.reply_batch(
+                &json!({"code":"1","msg":"All operations failed","data":rows}).to_string(),
+            );
+        }
+        let error = h.failures.last().expect("the ladder was refused");
+        assert_ne!(error.outcome, Some(Outcome::Unknown), "{code}");
+        assert!(error.message.contains(reason), "{}", error.message);
+        let legs = error.elements.as_ref().expect("every leg is answered");
+        assert_eq!(legs.len(), 8);
+        for leg in legs {
+            assert!(
+                matches!(&leg.result, ElementResult::NotSent { error: Some(error) }
+                    if error.venue_code.as_deref() == Some(code) && error.message.contains(reason)),
+                "{leg:?}"
+            );
+        }
+    }
+}
