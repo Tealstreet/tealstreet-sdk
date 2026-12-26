@@ -41,6 +41,10 @@ struct Exchange {
     /// What reached it, in order: "place", "cancel" and "list" (a whole scan's first page).
     log: Vec<&'static str>,
     refuses_cancels: bool,
+    /// The user stream says a stop was cancelled, as Coinbase's does; else only the next list shows it gone.
+    streams_cancels: bool,
+    /// Cancelled stops it has yet to say.
+    cancelled: Vec<Row>,
     /// Answers each list as if the newest order were not there.
     hides_newest: bool,
 }
@@ -57,7 +61,12 @@ impl Exchange {
             let ids: Vec<String> = serde_json::from_value(sent()["order_ids"].clone()).unwrap();
             let refuses = self.refuses_cancels;
             if !refuses {
-                self.rows.retain(|row| !ids.contains(&row.id));
+                let rows = std::mem::take(&mut self.rows);
+                let (gone, left) = rows.into_iter().partition(|row| ids.contains(&row.id));
+                self.rows = left;
+                if self.streams_cancels {
+                    self.cancelled = gone;
+                }
             }
             let answers = ids.iter().map(|id| {
                 json!({ "success": !refuses, "order_id": id, "failure_reason": "UNKNOWN_CANCEL_FAILURE_REASON" })
@@ -149,6 +158,12 @@ impl Exchange {
                             },
                         },
                     );
+                    for row in std::mem::take(&mut self.cancelled) {
+                        let mut gone = Self::streamed(&row);
+                        gone["status"] = json!("CANCELLED");
+                        gone["leaves_quantity"] = json!("0");
+                        self.user("update", &json!([gone]).to_string());
+                    }
                 }
                 EngineAction::Notice(Notice::CommandDone { command, result }) => {
                     self.done.insert(command, Ok(result));
@@ -302,6 +317,8 @@ impl Futures {
             rows: Vec::new(),
             log: Vec::new(),
             refuses_cancels: false,
+            streams_cancels: true,
+            cancelled: Vec::new(),
             hides_newest: false,
         }));
         let mut world = world();
@@ -431,6 +448,7 @@ fn cancelled(exchange: &Exchange) -> bool {
 #[tokio::test(start_paused = true)]
 async fn a_us_futures_stop_moves_by_a_full_size_one_the_exchange_lists_first() {
     let mut futures = Futures::protected().await;
+    futures.exchange.borrow_mut().streams_cancels = false;
     futures.enters_at(60_500.0);
     futures.until(40_000.0, placed).await;
     let own = futures.world.venue.store.borrow().orders.len();
