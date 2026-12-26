@@ -126,6 +126,7 @@ function fixture(extraMarkets = false) {
       markets: symbols.map(market),
       tickers: symbols.map(ticker),
       positions: [position()],
+      loaded: { positions: true, positionsComplete: true },
       orders: [openOrder()],
       balance: { free: 1000, total: 1000, used: 0, upnl: 0 },
     },

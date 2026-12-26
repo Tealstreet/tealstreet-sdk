@@ -33,6 +33,8 @@ struct Venue {
     read: Read,
     /// The store loses its rows and its proof when a close is sent.
     resync: bool,
+    /// A read puts its rows in the store, as the engine does.
+    lists: bool,
     refuse: Vec<(&'static str, Outcome)>,
     null_reply: bool,
     /// What the reads answer in turn, before `read` decides; the last one stays.
@@ -142,6 +144,7 @@ impl Venue {
             fill: 1.,
             read: Read::None,
             resync: false,
+            lists: false,
             refuse: Vec::new(),
             null_reply: false,
             answers: Default::default(),
@@ -191,6 +194,11 @@ impl AccountPort for Port {
         let venue = self.0.clone();
         let Command::PlaceOrders { orders, .. } = command else {
             venue.reads.set(venue.reads.get() + 1);
+            if venue.lists {
+                let truth = venue.truth.borrow();
+                let open = truth.iter().filter(|(_, size)| *size > 0.);
+                venue.store.borrow_mut().positions = open.map(|(s, _)| long(s)).collect();
+            }
             return Box::pin(async move {
                 match venue.read {
                     Read::Fails => Err(VenueError::new("down")),
@@ -269,7 +277,7 @@ async fn run(venue: Venue, command: &str) -> (Rc<Venue>, Value) {
     LocalSet::new()
         .run_until(async {
             let _cx = start(&venue, command);
-            for _ in 0..400 {
+            for _ in 0..600 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 if let Some(result) = result(&venue) {
                     return (venue.clone(), result);
@@ -388,7 +396,11 @@ async fn a_fresh_read_speaks_over_an_emptied_store() {
     (venue.resync, venue.read) = (true, Read::Answers);
     let (venue, result) = run(venue, "close").await;
     assert_eq!(result["success"], true, "{result}");
-    assert_eq!(venue.reads.get(), 2, "one before the fill, one after");
+    assert_eq!(
+        venue.reads.get(),
+        3,
+        "for the other side, before the fill, after it"
+    );
     let mut venue = Venue::new(&["XLMUSDT"]);
     (venue.resync, venue.read, venue.fill) = (true, Read::Answers, 0.6);
     let (_, result) = run(venue, "close").await;
@@ -510,15 +522,15 @@ async fn a_close_that_matches_nothing_says_so_only_on_proof() {
         for read in [Read::None, Read::Fails, Read::Hangs, Read::Skips] {
             let (venue, result) = run(incomplete(&[], read), command).await;
             let text = "so one may still be open. Nothing was closed. Check your positions.";
-            failed_with(&result, text, "notSent");
+            failed_with(&result, text, "unknown");
             assert!(venue.sent.borrow().is_empty());
         }
     }
-    // The read shows a position the store has not listed.
+    // The read shows a position the store never lists.
     let venue = incomplete(&[], Read::Answers);
     venue.truth.borrow_mut().push(("XLMUSDT".into(), 100.));
     let (_, result) = run(venue, "close").await;
-    failed_with(&result, "Nothing was closed", "notSent");
+    failed_with(&result, "Nothing was closed", "unknown");
     let (venue, result) = run(Venue::new(&["XLMUSDT"]), "close XLMUSDT,ADAUSDT").await;
     assert_eq!(result["success"], true, "{result}");
     assert_eq!(
@@ -535,15 +547,28 @@ async fn an_incomplete_list_closes_what_it_shows_then_says_others_may_be_open() 
         venue
     };
     for (command, read, text) in [
-        ("close", Read::None, "Another position on XLMUSDT may"),
-        ("close all", Read::None, "Other positions may still be open"),
-        ("close longs", Read::None, "Other long positions may"),
-        ("close all 50%", Read::None, "Other positions may"),
-        ("close all", Read::Answers, "Other positions may"),
+        (
+            "close",
+            Read::None,
+            "Only one side is listed on XLMUSDT, but",
+        ),
+        (
+            "close 50%",
+            Read::None,
+            "Only one side is listed on XLMUSDT, but",
+        ),
+        (
+            "close all",
+            Read::None,
+            "so another position may still be open",
+        ),
+        ("close longs", Read::None, "so another long position may"),
+        ("close all 50%", Read::None, "so another position may"),
+        ("close all", Read::Answers, "so another position may"),
         (
             "close 50% XLMUSDT,ADAUSDT",
             Read::None,
-            "No position is listed on ADAUSDT, but",
+            "No position is listed on ADAUSDT, but the position list couldn't be confirmed",
         ),
     ] {
         let (venue, result) = run(ada(read), command).await;
@@ -552,10 +577,16 @@ async fn an_incomplete_list_closes_what_it_shows_then_says_others_may_be_open() 
         assert_eq!(ids, &json!(["XLMUSDT-id"]), "{command}");
         assert_eq!(venue.sent.borrow().len(), 1);
     }
+    let oneway = || {
+        let venue = Venue::new(&["XLMUSDT"]);
+        venue.store.borrow_mut().positions[0].position_mode = Some(PositionMode::Oneway);
+        venue
+    };
     for (venue, command) in [
         (incomplete(&["XLMUSDT"], Read::Answers), "close all"),
         (ada(Read::Answers), "close"),
-        (ada(Read::None), "close 50%"),
+        (ada(Read::Answers), "close 50%"),
+        (oneway(), "close"),
     ] {
         let (_, result) = run(venue, command).await;
         assert_eq!(result["success"], true, "{command}: {result}");
@@ -579,4 +610,53 @@ async fn an_expired_action_stops_waiting_and_claims_nothing() {
             assert_eq!(venue.sent.borrow().len(), 1, "nothing after the close");
         })
         .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_position_only_the_read_shows_is_closed_too() {
+    for (command, listed, legs, text) in [
+        ("close", &[][..], 1, "Positions closed"),
+        ("close 50%", &[], 1, "Partial close placed"),
+        ("close all", &["XLMUSDT"], 2, "Closed 2 open position(s)"),
+        ("close XLMUSDT,ADAUSDT", &["XLMUSDT"], 2, "Positions closed"),
+    ] {
+        let mut venue = incomplete(listed, Read::Answers);
+        venue.lists = true;
+        let truth = match legs {
+            1 => vec!["XLMUSDT"],
+            _ => vec!["XLMUSDT", "ADAUSDT"],
+        };
+        venue.truth = RefCell::new(truth.iter().map(|s| (s.to_string(), 100.)).collect());
+        let (venue, result) = run(venue, command).await;
+        assert_eq!(result["success"], true, "{command}: {result}");
+        assert_eq!(said(&venue), text, "{command}");
+        assert_eq!(venue.sent.borrow().len(), legs, "each leg once: {command}");
+    }
+}
+
+/// The engine's flag can be older than the position: where the exchange can be asked, it is.
+#[tokio::test(start_paused = true)]
+async fn a_fresh_read_speaks_over_the_complete_flag() {
+    for command in ["close", "close all"] {
+        let mut venue = Venue::new(&[]);
+        (venue.read, venue.lists) = (Read::Answers, true);
+        venue.truth.borrow_mut().push(("XLMUSDT".into(), 100.));
+        let (venue, result) = run(venue, command).await;
+        assert_eq!(result["success"], true, "{command}: {result}");
+        assert_eq!(venue.sent.borrow().len(), 1);
+        let mut venue = Venue::new(&[]);
+        venue.read = Read::Fails;
+        let (_, result) = run(venue, command).await;
+        failed_with(&result, "Nothing was closed", "unknown");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_rows_of_one_leg_close_as_one() {
+    let mut venue = Venue::new(&["XLMUSDT", "XLMUSDT"]);
+    (venue.fill, venue.read) = (0.5, Read::Answers);
+    venue.truth.replace(vec![("XLMUSDT".into(), 200.)]);
+    let (venue, result) = run(venue, "close").await;
+    assert_eq!(venue.sent.borrow().len(), 2);
+    failed_with(&result, "100 of 200 is still open", "unknown");
 }

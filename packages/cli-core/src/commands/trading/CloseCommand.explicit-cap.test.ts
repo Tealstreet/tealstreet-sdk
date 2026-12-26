@@ -22,6 +22,7 @@ const fixture = (side: PositionSide, global: boolean) => {
         markets: [market],
         positions: [{ symbol: market.symbol, side, contracts: 13000, extra: { contractsNative: 130 } }],
         orders: [],
+        loaded: { positions: true, positionsComplete: true },
         tickers: [{ symbol: market.symbol, last: 0.1 }],
       },
       emitter: { emit: vi.fn() },

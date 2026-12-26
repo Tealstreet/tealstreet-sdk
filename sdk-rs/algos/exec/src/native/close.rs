@@ -71,97 +71,268 @@ fn amount(value: f64, step: f64) -> String {
     (if rounded > 0. { rounded } else { value }).to_string()
 }
 
+const UNCONFIRMED: &str = "but the position list couldn't be confirmed, so";
+
+/// What one command's closes came to. A leg is attempted once, however it ends.
+#[derive(Default)]
+struct Closes {
+    attempted: Vec<(String, String)>,
+    /// The accepted full closes, one per leg.
+    sent: Vec<Sent>,
+    full: usize,
+    placed: usize,
+    ids: Vec<Value>,
+    cuts: Vec<String>,
+    failures: Vec<(String, Value)>,
+}
+impl Closes {
+    fn tried(&self, symbol: &str, side: &str) -> bool {
+        let mut attempted = self.attempted.iter();
+        attempted.any(|(s, tried)| s == symbol && tried == side)
+    }
+    fn tried_on(&self, symbol: &str) -> usize {
+        let legs = ["long", "short"].into_iter();
+        legs.filter(|side| self.tried(symbol, side)).count()
+    }
+    /// One leg can be two rows, such as cross and isolated: they close as one.
+    fn accepted_full(&mut self, symbol: &str, side: &str, before: f64) {
+        self.full += 1;
+        let mut sent = self.sent.iter_mut();
+        match sent.find(|close| close.symbol == symbol && close.side == side) {
+            Some(close) => close.before += before,
+            None => self.sent.push(Sent {
+                symbol: symbol.into(),
+                side: side.into(),
+                before,
+                proven: None,
+            }),
+        }
+    }
+}
+/// The symbol and side of a position row.
+fn leg_of(position: &Value) -> (&str, &str) {
+    let text = |field: &str| position[field].as_str().unwrap_or_default();
+    (text("symbol"), text("side"))
+}
+
 impl Adapter {
-    /// `args`: the positions, then the words to say and the `{symbols, side}` it covers, from `protection::close`.
+    /// `args`: what the close covers, `{symbols, side, size}` from `protection::close`.
     pub(super) async fn run_close(&self, args: &Value) -> Result<Value, Value> {
-        let (positions, options) = (args[0].as_array().cloned().unwrap_or_default(), &args[1]);
-        let size = options["size"].as_str();
-        let (mut cuts, mut ids, mut failures) = (Vec::new(), Vec::new(), Vec::new());
-        let (mut sent, mut placed) = (Vec::new(), 0usize);
-        for position in &positions {
-            let symbol = position["symbol"].as_str().unwrap_or_default();
-            let leg = protection::prepare_close(position, size, &self.snapshot())
+        let scope = &args[0];
+        let named: Option<Vec<&str>> = scope["symbols"]
+            .as_array()
+            .map(|symbols| symbols.iter().filter_map(Value::as_str).collect());
+        let (side, sized) = (
+            scope["side"].as_str().unwrap_or_default(),
+            !scope["size"].is_null(),
+        );
+        // As it was before the send: a fill can clear the flag.
+        let complete = self.list_complete();
+        let mut closes = Closes::default();
+        let listed = protection::close_targets(scope, &self.snapshot());
+        // Symbols whose listed rows may not be the whole answer: none, or one leg where there can be two.
+        let unsure: Vec<&str> = named
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|symbol| {
+                let mut rows = listed.iter().filter(|p| p["symbol"] == *symbol);
+                let Some(first) = rows.next() else {
+                    return true;
+                };
+                side.is_empty()
+                    && first["positionMode"] != "oneway"
+                    && rows.all(|row| row["side"] == first["side"])
+            })
+            .collect();
+        let look = named.is_none() || !unsure.is_empty();
+        let mut read = None;
+        if look && sized && named.is_some() {
+            // A second leg makes a partial close ambiguous, so that one looks first.
+            read = self.current_list(complete).await;
+            let listed = protection::close_targets(scope, &self.snapshot());
+            if let Some(message) = protection::ambiguous_close(scope, &listed) {
+                return Err(json!({"message":message,"outcome":"notSent"}));
+            }
+            self.close_listed(listed, scope, &mut closes).await;
+        } else {
+            // The listed ones never wait for the read, which may show positions the store didn't have.
+            self.close_listed(listed, scope, &mut closes).await;
+            if look && (named.is_none() || closes.placed > 0 || closes.failures.is_empty()) {
+                read = self.current_list(complete).await;
+                let listed = protection::close_targets(scope, &self.snapshot());
+                self.close_listed(listed, scope, &mut closes).await;
+            }
+        }
+        if named.is_some()
+            && closes.placed == 0
+            && let Some((_, error)) = closes.failures.first_mut()
+        {
+            let cuts: String = closes.cuts.iter().map(|cut| format!("{cut}\n")).collect();
+            error["message"] = json!(format!("{cuts}{}", message_of(error)));
+            return Err(error.take());
+        }
+        self.confirm_closed(&mut closes.sent).await;
+
+        // Rows only the read has were not closed, so they leave their symbol unproven.
+        let left: Option<Vec<&str>> = read.as_ref().map(|read| {
+            let open = read.open.iter().filter(|row| {
+                row.contracts != 0.
+                    && protection::close_covers(scope, &row.symbol, &row.side)
+                    && !closes.tried(&row.symbol, &row.side)
+            });
+            let open = open.map(|row| row.symbol.as_str());
+            open.chain(read.skipped.iter().map(String::as_str))
+                .collect()
+        });
+        let words = |head: &str| {
+            if side.is_empty() {
+                head.into()
+            } else {
+                format!("{head}{side} ")
+            }
+        };
+        let (mut unproven, mut none) = (String::new(), String::new());
+        if named.is_some() {
+            let on = |tried: usize, proven: bool| {
+                let symbols = unsure.iter().filter(|symbol| {
+                    closes.tried_on(symbol) == tried
+                        && left.as_ref().is_some_and(|left| !left.contains(symbol)) == proven
+                });
+                symbols.copied().collect::<Vec<_>>().join(", ")
+            };
+            let (flat, unlisted, one_leg) = (on(0, true), on(0, false), on(1, false));
+            let mut notes = Vec::new();
+            if !flat.is_empty() {
+                none = format!("{}position on {flat}", words("No open "));
+                if closes.attempted.is_empty() {
+                    notes.push(none.clone());
+                }
+            }
+            if !unlisted.is_empty() {
+                notes.push(format!(
+                    "{}position is listed on {unlisted}, {UNCONFIRMED} one may still be open",
+                    words("No ")
+                ));
+            }
+            if side.is_empty() && !one_leg.is_empty() {
+                notes.push(format!("Only one side is listed on {one_leg}, {UNCONFIRMED} the other may still be open"));
+            }
+            if notes.len() > usize::from(closes.attempted.is_empty() && !none.is_empty()) {
+                unproven = notes.join(". ");
+            }
+        } else if left.as_ref().is_none_or(|left| !left.is_empty()) {
+            unproven = if closes.attempted.is_empty() {
+                let label = if side.is_empty() { "open" } else { side };
+                format!("No {label} positions are listed, {UNCONFIRMED} one may still be open")
+            } else {
+                format!(
+                    "This covers only the listed positions. The position list couldn't be confirmed, so {}position may still be open",
+                    words("another ")
+                )
+            };
+        } else if closes.attempted.is_empty() {
+            none = format!("{}positions", words("No open "));
+        }
+        if closes.attempted.is_empty() {
+            return if unproven.is_empty() {
+                Ok(json!({"summary":none}))
+            } else {
+                Err(json!({
+                    "message":format!("{unproven}. Nothing was closed. Check your positions."),
+                    "outcome":"unknown"
+                }))
+            };
+        }
+        self.settle(closes, named.is_none(), side, &unproven, none)
+    }
+
+    /// Sends one close per listed leg not attempted yet. Named legs stop at a refusal; a sweep goes on.
+    async fn close_listed(&self, mut listed: Vec<Value>, scope: &Value, closes: &mut Closes) {
+        // Filtered before the first send: one leg can be two rows.
+        listed.retain(|position| {
+            let (symbol, side) = leg_of(position);
+            !closes.tried(symbol, side)
+        });
+        for position in &listed {
+            let (symbol, side) = leg_of(position);
+            closes.attempted.push((symbol.into(), side.into()));
+            if !scope["symbols"].is_null() && !closes.failures.is_empty() {
+                let skipped = json!({"message":"not sent","outcome":"notSent"});
+                closes.failures.push((symbol.into(), skipped));
+                continue;
+            }
+            let leg = protection::prepare_close(position, scope["size"].as_str(), &self.snapshot())
                 .map_err(|message| json!({"message":message,"outcome":"notSent"}));
             let placement = match leg {
                 Ok(leg) => {
-                    cuts.extend(leg.cut);
+                    closes.cuts.extend(leg.cut);
                     self.place_close(leg.order).await.map(|ids| (ids, leg.full))
                 }
                 Err(error) => Err(error),
             };
             match placement {
-                Ok((placed_ids, full)) => {
-                    placed += 1;
-                    ids.extend(placed_ids);
+                Ok((ids, full)) => {
+                    closes.placed += 1;
+                    closes.ids.extend(ids);
                     if full {
-                        sent.push(Sent {
-                            symbol: symbol.into(),
-                            side: position["side"].as_str().unwrap_or_default().into(),
-                            before: position["contracts"].as_f64().unwrap_or(0.).abs(),
-                            proven: None,
-                        });
+                        let before = position["contracts"].as_f64().unwrap_or(0.).abs();
+                        closes.accepted_full(symbol, side, before);
                     }
                 }
-                Err(error) => {
-                    failures.push((symbol, error));
-                    if options["all"] != true {
-                        break;
-                    }
-                }
+                Err(error) => closes.failures.push((symbol.into(), error)),
             }
         }
-        let whole = sent.len() == placed;
-        self.confirm_closed(&mut sent).await;
-        let mut said = cuts.join("\n");
-        if !said.is_empty() {
-            said.push('\n');
-        }
-        let may_be_open = options["mayBeOpen"].as_str().unwrap_or_default();
-        // Nothing the close covers can be missing from the list it was read from.
-        let settled =
-            options["proven"] == true || options["symbols"].as_array().is_some_and(Vec::is_empty);
-        if failures.is_empty() && sent.is_empty() {
-            let success = &options[if whole { "closed" } else { "partial" }];
-            let success = success.as_str().unwrap_or_default();
-            said += &success.replace("{ok}", &placed.to_string());
-            let none = options["none"].as_str();
-            if !settled && !self.none_open(&positions, options).await {
-                if placed == 0 {
-                    return Err(json!({
-                        "message":format!("{may_be_open} Nothing was closed. Check your positions."),
-                        "outcome":"notSent"
-                    }));
-                }
-                return Err(json!({
-                    "message":format!("{said}. {may_be_open} Check your positions."),
-                    "outcome":"unknown","partialOrderIds":ids,"partialOrderCount":placed
-                }));
-            }
-            return Ok(json!({"summary":match none {
-                Some(none) if placed == 0 => none.into(),
-                Some(none) => format!("{said}\n{none}"),
-                None => said,
-            }}));
-        }
-        if placed == 0
-            && let [(_, error)] = failures.as_mut_slice()
-        {
-            error["message"] = json!(format!("{said}{}", message_of(error)));
-            return Err(error.take());
-        }
+    }
+
+    /// The one answer: a success only when nothing was refused, is still open or may be missing.
+    fn settle(
+        &self,
+        closes: Closes,
+        global: bool,
+        side: &str,
+        unproven: &str,
+        none: String,
+    ) -> Result<Value, Value> {
+        let Closes {
+            sent,
+            full,
+            placed,
+            mut ids,
+            cuts: mut said,
+            failures,
+            ..
+        } = closes;
         for (symbol, error) in &failures {
-            said += &format!("{symbol}: {}\n", message_of(error));
-            ids.extend(
-                error["partialOrderIds"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .cloned(),
-            );
+            said.push(format!("{symbol}: {}", message_of(error)));
+            let partial = error["partialOrderIds"].as_array();
+            ids.extend(partial.into_iter().flatten().cloned());
+        }
+        let failed = !failures.is_empty() || !sent.is_empty();
+        if !failed {
+            let label = if side.is_empty() { "open" } else { side };
+            said.push(match (global, full == placed) {
+                (true, true) => format!("Closed {placed} {label} position(s)"),
+                (true, false) => {
+                    format!("Partial close placed on {placed} {label} position(s)")
+                }
+                (false, false) => "Partial close placed".into(),
+                (false, true) if unproven.is_empty() => "Positions closed".into(),
+                (false, true) => format!("Closed {placed} listed position(s)"),
+            });
+        }
+        if !none.is_empty() {
+            said.push(none);
+        }
+        if !failed && unproven.is_empty() {
+            return Ok(json!({"summary":said.join("\n")}));
         }
         let outcomes: Vec<_> = failures.iter().map(|(_, e)| call_outcome(e)).collect();
         let unknown = outcomes.iter().filter(|o| **o == "unknown").count();
         let mut parts = Vec::new();
+        if !unproven.is_empty() {
+            parts.push(format!("{unproven}."));
+        }
         if outcomes.len() > unknown {
             parts.push(format!(
                 "{} position(s) not closed.",
@@ -183,24 +354,23 @@ impl Adapter {
                 close.still_open(self.stored(close), step)
             }));
             parts.push("Check your positions before trying again.".into());
+        } else if !unproven.is_empty() {
+            parts.push("Check your positions.".into());
         }
-        let others = !settled && placed > 0;
-        if others {
-            parts.push(may_be_open.into());
-        }
-        let outcome = if unknown > 0 || !sent.is_empty() || others {
+        said.push(parts.join(" "));
+        let outcome = if unknown > 0 || !sent.is_empty() || !unproven.is_empty() {
             "unknown"
         } else if placed > 0 || outcomes.contains(&"rejected") {
             "rejected"
         } else {
             "notSent"
         };
-        let mut error = json!({"message":said + &parts.join(" "),"outcome":outcome});
-        if !ids.is_empty() {
-            error["partialOrderIds"] = json!(ids);
-        }
+        let mut error = json!({"message":said.join("\n"),"outcome":outcome});
         if placed > 0 {
             error["partialOrderCount"] = json!(placed.max(ids.len()));
+        }
+        if !ids.is_empty() {
+            error["partialOrderIds"] = json!(ids);
         }
         Err(error)
     }
@@ -244,37 +414,25 @@ impl Adapter {
         sent.retain(|close| !gone(close));
     }
 
-    /// Proof that nothing else the close covers is open: the engine's complete list, else a read
-    /// issued now. A symbol the read skipped counts as open.
-    async fn none_open(&self, closed: &[Value], options: &Value) -> bool {
-        let covers = |symbol: &str, side: Option<&str>| {
-            let symbols = options["symbols"].as_array();
-            symbols.is_none_or(|symbols| symbols.iter().any(|s| s == symbol))
-                && (options["side"] == "" || side.is_none_or(|side| options["side"] == side))
-                && !closed
-                    .iter()
-                    .any(|p| p["symbol"] == symbol && side.is_some_and(|side| p["side"] == side))
-        };
-        {
-            let store = self.cx.port.store();
-            if store.loaded.is_some_and(|loaded| loaded.positions_complete) {
-                return !store
-                    .positions
-                    .iter()
-                    .any(|p| p.contracts != 0. && covers(&p.symbol, Some(side_text(p.side))));
-            }
+    fn list_complete(&self) -> bool {
+        let store = self.cx.port.store();
+        store.loaded.is_some_and(|loaded| loaded.positions_complete)
+    }
+
+    /// Proof of what is open now, or `None`. Where the venue can be asked, only a read issued now
+    /// counts, never the engine's `complete` flag; the store has its rows afterwards.
+    async fn current_list(&self, complete: bool) -> Option<FreshRead> {
+        if !self.cx.port.capabilities().fresh_positions {
+            return complete.then(|| FreshRead {
+                skipped: Vec::new(),
+                open: Vec::new(),
+            });
         }
-        if !self.cx.port.capabilities().fresh_positions || self.past_deadline() {
-            return false;
+        if self.past_deadline() {
+            return None;
         }
         let read = within(self.read_fresh_positions(), READ_LIMIT_MS as u64).await;
-        read.and_then(Result::ok).is_some_and(|read| {
-            !read.skipped.iter().any(|symbol| covers(symbol, None))
-                && !read
-                    .open
-                    .iter()
-                    .any(|r| r.contracts != 0. && covers(&r.symbol, Some(r.side.as_str())))
-        })
+        read.and_then(Result::ok)
     }
 
     /// Reads a complete current list: one issued now, or the store with the engine's own proof
@@ -297,10 +455,7 @@ impl Adapter {
             }
             return;
         }
-        let complete = {
-            let store = self.cx.port.store();
-            store.loaded.is_some_and(|loaded| loaded.positions_complete)
-        };
+        let complete = self.list_complete();
         for close in left {
             close.proven = complete.then(|| self.stored(close));
         }

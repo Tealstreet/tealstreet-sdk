@@ -2,6 +2,7 @@
 use safe_cex_engine::ControlFrame;
 mod account;
 mod book;
+mod exchange_cancel;
 mod history;
 mod identity;
 mod leverage;

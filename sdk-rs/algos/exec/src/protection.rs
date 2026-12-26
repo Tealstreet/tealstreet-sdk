@@ -91,38 +91,23 @@ fn close(symbol: &str, args: &[String], store: &Value) -> Result<Evaluation, Str
     if symbols.is_empty() {
         symbols.push(symbol.into());
     }
-    let proven = store["loaded"]["positionsComplete"] == true;
-    let mut selected = Vec::new();
-    let mut unmatched = Vec::new();
-    if global {
-        selected.extend(rows(store, "positions").iter().filter(|p| {
-            n(p, "contracts") != 0.
-                && (head != "longs" || p["side"] == "long")
-                && (head != "shorts" || p["side"] == "short")
-        }));
-    } else {
-        for (at, symbol) in symbols.iter().enumerate() {
-            if symbols[..at].contains(symbol) {
-                continue;
-            }
-            let mut held = positions(store, symbol);
-            held.retain(|p| {
-                (!long && !short)
-                    || (long && p["side"] == "long")
-                    || (short && p["side"] == "short")
-            });
-            if size.is_some() && held.len() > 1 {
-                return Err(format!(
-                    "Multiple positions on {symbol} — use 'close long <size>' or 'close short <size>' to disambiguate"
-                ));
-            }
-            if held.is_empty() {
-                unmatched.push(symbol.as_str());
-            }
-            selected.extend(held);
+    let side = match head {
+        "longs" => "long",
+        "shorts" => "short",
+        _ if long => "long",
+        _ if short => "short",
+        _ => "",
+    };
+    let mut seen = std::collections::HashSet::new();
+    symbols.retain(|symbol| seen.insert(symbol.clone()));
+    let scope = json!({"symbols":(!global).then_some(symbols), "side":side, "size":size});
+    // Refused before anything is sent, as every other command is.
+    if !global {
+        let listed = close_targets(&scope, store);
+        if let Some(message) = ambiguous_close(&scope, &listed) {
+            return Err(message);
         }
-        // Refused before anything is sent, as every other command is.
-        if let Some(Err(message)) = selected
+        if let Some(Err(message)) = listed
             .first()
             .map(|position| prepare_close(position, size.as_deref(), store))
         {
@@ -132,66 +117,47 @@ fn close(symbol: &str, args: &[String], store: &Value) -> Result<Evaluation, Str
             })));
         }
     }
-    let side = match head {
-        "longs" => "long ",
-        "shorts" => "short ",
-        _ if long => "long ",
-        _ if short => "short ",
-        _ => "",
-    };
-    let on = unmatched.join(", ");
-    let (closed, partial, none, may_be_open) = if global {
-        let label = if side.is_empty() { "open " } else { side };
-        (
-            format!("Closed {{ok}} {label}position(s)"),
-            format!("Partial close placed on {{ok}} {label}position(s)"),
-            format!("No open {side}positions"),
-            if selected.is_empty() {
-                format!("No {label}positions are listed, {MAY_BE_OPEN}.")
-            } else {
-                format!(
-                    "Other {side}positions may still be open: the position list isn’t complete."
-                )
-            },
-        )
-    } else {
-        (
-            "Positions closed".into(),
-            "Partial close placed".into(),
-            format!("No open {side}position on {on}"),
-            if unmatched.is_empty() {
-                format!(
-                    "Another position on {} may still be open: the position list isn’t complete.",
-                    symbols.join(", ")
-                )
-            } else {
-                format!("No {side}position is listed on {on}, {MAY_BE_OPEN}.")
-            },
-        )
-    };
-    if proven && selected.is_empty() {
-        return Ok(Evaluation::Text {
-            message: none,
-            result: json!({"handled":true,"success":true}),
-        });
-    }
-    // A partial close names one position, so only a symbol with none can be missing from the list.
-    let scope = match (global, size.is_some()) {
-        (true, _) => Value::Null,
-        (_, true) => json!(unmatched),
-        _ => json!(symbols),
-    };
     Ok(Evaluation::Call {
         method: crate::CLOSE_POSITIONS,
-        args: json!([selected, {
-            "size":size, "all":global, "closed":closed, "partial":partial,
-            "none":(selected.is_empty() || !unmatched.is_empty()).then_some(none),
-            "mayBeOpen":may_be_open, "proven":proven, "symbols":scope, "side":side.trim_end()
-        }]),
+        args: json!([scope]),
         success: String::new(),
     })
 }
-const MAY_BE_OPEN: &str = "but the position list isn’t complete, so one may still be open";
+/// Whether a close of `scope` (`{symbols, side, size}`, null `symbols` for all) covers this leg.
+pub(crate) fn close_covers(scope: &Value, symbol: &str, side: &str) -> bool {
+    (scope["side"] == "" || scope["side"] == side)
+        && scope["symbols"]
+            .as_array()
+            .is_none_or(|symbols| symbols.iter().any(|named| named == symbol))
+}
+/// The listed positions a close covers, in the order the symbols were named.
+pub(crate) fn close_targets(scope: &Value, store: &Value) -> Vec<Value> {
+    let mut targets: Vec<_> = rows(store, "positions")
+        .iter()
+        .filter(|p| {
+            let text = |field: &str| p[field].as_str().unwrap_or_default();
+            n(p, "contracts") != 0. && close_covers(scope, text("symbol"), text("side"))
+        })
+        .cloned()
+        .collect();
+    if let Some(symbols) = scope["symbols"].as_array() {
+        targets.sort_by_key(|p| symbols.iter().position(|named| *named == p["symbol"]));
+    }
+    targets
+}
+/// A partial close can't choose between two legs of one symbol.
+pub(crate) fn ambiguous_close(scope: &Value, listed: &[Value]) -> Option<String> {
+    if scope["size"].is_null() || scope["symbols"].is_null() {
+        return None;
+    }
+    let twice = listed
+        .windows(2)
+        .find(|p| p[0]["symbol"] == p[1]["symbol"])?;
+    Some(format!(
+        "Multiple positions on {} — use 'close long <size>' or 'close short <size>' to disambiguate",
+        twice[0]["symbol"].as_str().unwrap_or_default()
+    ))
+}
 /// One leg of a close, sized from the store as it is now.
 pub(crate) struct CloseLeg {
     pub order: Value,
@@ -199,11 +165,11 @@ pub(crate) struct CloseLeg {
     pub full: bool,
     pub cut: Option<String>,
 }
-/// What `closePositions` sends for its `args`, leg by leg.
+/// What `closePositions` sends for its `args` from this store, leg by leg.
 pub fn close_orders(args: &Value, store: &Value) -> Vec<Result<Value, String>> {
-    let size = args[1]["size"].as_str();
-    let positions = args[0].as_array().into_iter().flatten();
-    positions
+    let size = args[0]["size"].as_str();
+    close_targets(&args[0], store)
+        .iter()
         .map(|position| prepare_close(position, size, store).map(|leg| leg.order))
         .collect()
 }

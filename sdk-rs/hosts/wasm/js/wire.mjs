@@ -1188,6 +1188,8 @@ export class Frame {
     const extra = section.length >= 16 ? this.view.getUint32(section.offset + 12, true) : 0;
     record.reduceOnlyMarket = (extra & 1) !== 0;
     record.refusesRestingEntryLegs = (extra & 2) !== 0;
+    // Never framed: a mirror never asks for the referral code, only the engine that signs does.
+    record.referrer = false;
     return record;
   }
 

@@ -149,8 +149,13 @@ by hand as `cancel stops; stop $entry` does not do the same thing: `cancel
 stops` means "everything that is not a limit or a market", which includes every
 rung of a TP ladder. It also leaves you without a stop if the new one is refused.
 
-**`be` never cancels your old stop first.** A stop that covers the whole position is
-edited. `be` places the new stop first and then removes the old ones when:
+**On accounts the CLI trades itself, `be` never cancels your old stop first.** The rest of
+this section describes those accounts. On accounts our servers run (Hosted), `be` still
+cancels the old stop first, so you can be left without a stop if the new one is refused or
+if you are underwater. Check your stop after `be` there.
+
+A stop that covers the whole position is edited. `be` places the new stop first and then
+removes the old ones when:
 
 - you only have smaller stops;
 - your stop has a limit price; or
@@ -166,8 +171,9 @@ then says "Stop moved". `be` exits 1, and names the stops it knows of, when:
 - **An edit fails halfway.** Many exchanges edit a stop by cancelling and placing it
   again. If the old stop can't be put back, `be` says it may be gone. Check your
   position right away.
-- **The new stop isn't confirmed within 10 seconds.** You may have both the old and new
-  stop open.
+- **The new stop isn't confirmed within about 10 seconds.** Your old stops stay, so you may
+  have both the old and new stop open. `be` counts only a stop it can tell is its own,
+  not a similar one attached to an entry that hasn't filled.
 - **The CLI can't confirm it at all.** On Bitunix, KuCoin, MEXC and WOO, `be` can't prove
   the new stop is listed, so it keeps your old stops. Check, then cancel them. With no old
   stops to remove, it exits 0 and says "New stop accepted" instead of "Stop moved".
@@ -241,9 +247,13 @@ size of a close, the command prints the reduced size.
 "No open positions" for the global variants. With several symbols, it closes the ones
 that are open and names the rest.
 
-**If the exchange's position list isn't complete, a position it leaves out may still be
-open.** `close` closes what is listed, then says so and exits 1, the global variants too.
-On Derive the list never counts as complete, so a full close there always ends this way.
+**If a position might be missing from the list, `close` checks before it calls anything
+closed.** That is when the one you name isn't listed, when only one side is listed in hedge
+mode, and always for the global variants. It closes what is listed first (a partial close checks
+first), asks the exchange again where it can, and closes what that shows too. If the list
+can't be confirmed, `close` says a position may still be open and exits 1, even when it closed
+others. On Derive the list never counts as complete, so every full close there, and any close with
+nothing listed, ends this way.
 
 Plain `close` closes both legs in hedge mode.
 
@@ -805,13 +815,6 @@ used by web. Exchange-specific fields include `--passphrase`,
 `--grvt-signer-address`, `--grvt-trading-account-id`, `--vault`,
 `--tealstreet-tunnel`, and `--tealstreet-ws-route`.
 
-`tealstreet account demo` adds Tealstreet's built-in demo account, which trades
-demo money at live Bybit prices. It needs `tealstreet login` first and no
-exchange key. The account gets the same name as in the web app, with a number
-added if another of your accounts already uses it. Each login has one demo account, so running it again only refreshes the
-saved key. `--default` also makes it the default account. Orders, `close`,
-`chase` and the rest work on it as on any other account.
-
 `tealstreet account list` shows the first and last four characters of each
 API key. Paradex and Polymarket store a private key there, so for them it shows
 the account's public address when it has one, and `******` otherwise — never
@@ -1009,7 +1012,7 @@ REPL. With a subcommand, it runs one-shot.
 | `exec <command…>`                                                                     | —                     | One-shot. `-a <account>`, `-s <symbol>` for context scoping                          |
 | `buy` / `sell` / `close` / `cancel` / `scale` / `chase` / `nuke` / `balance` / `stop` | —                     | Shorthand wrappers around `exec <verb> …`. All accept `-a` / `-s`                    |
 | `login` / `logout` / `auth`                                                           | `whoami` (for `auth`) | Sign in through the browser, sign out, show who is signed in                         |
-| `account` (group)                                                                     | `accounts`            | `list` / `add` / `demo` / `remove` / `default` / `symbol` / `exchanges` / `import` / `export` |
+| `account` (group)                                                                     | `accounts`            | `list` / `add` / `remove` / `default` / `symbol` / `exchanges` / `import` / `export` |
 | `cross-trade` (group)                                                                 | `crosstrade`          | Manage and run the cross-trade engine (configs at `~/.tealstreet/cross-trade.json`)  |
 | `tasks list` / `tasks clear`                                                          | —                     | Persisted tasks from `~/.tealstreet/tasks.json` _(see warning below)_                |
 | `record` (group)                                                                      | —                     | `start` / `stop` / `list` / `stats`                                                  |

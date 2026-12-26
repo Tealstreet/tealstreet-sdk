@@ -89,8 +89,8 @@ function exchange() {
     setLeverage: called(undefined),
     changeMarginType: called(undefined),
   };
-  const exchange = fillCloses(mock, ['id']);
-  // Lists what it accepts: `be` succeeds only once its order is listed.
+  const exchange = fillCloses(mock, ['listed']);
+  // Lists what it accepts under the id it returns: `be` succeeds only once that id is listed.
   const place = exchange.placeOrder;
   exchange.placeOrder = vi.fn(async (order: PlaceOrderOpts) => {
     exchange.store.orders = [...exchange.store.orders, { ...order, id: 'listed', status: 'open' }] as never;

@@ -5874,6 +5874,35 @@ This raise includes, from master `e0567c26253` at 3,178,415 B:
 | --- | ---: | ---: | ---: | ---: | --- |
 | bitget | 3203357 | 3200000 | 3214336 | 10979 | `83f1f85455fbbb67b896a01903d353f1a32d4e8330e475d23607412f7e43029c` |
 
+## 2026-12-24 — Exchange cancel events (#4659)
+
+The engine describes an order the exchange ended by itself, and Bitget raises it (TEAL-1190). The shared
+code takes four families over their caps, by 1,937 B (BloFin) to 8,659 B (Bitget).
+Measured by CI at `3db4f01c7f`: Rust SDK run 51629605623, `Rust / wasm family` jobs 159586184876 (`bitget`), 159586185229 (`blofin`), 159586185335 (`kucoinspot`), 159586185100 (`woo`).
+The web, Node and replay outputs are identical. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
+Other families and the combined cap are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3195347 | 3186688 | 3206144 | 10797 | `873bf55117cb281648e49d941f49dbc42778a95ae6aa1da588f23e67d057a525` |
+| blofin | 2450321 | 2448384 | 2460672 | 10351 | `bad5ad306e267cc8c80984c5acaa0e996741e1d329654ff27f37125e3d0879c9` |
+| kucoinspot | 2905107 | 2900992 | 2916352 | 11245 | `60f5562cb38db5e79316e824928fe23ecec573609b319ddbc689ba119a951d14` |
+| woo | 3174756 | 3170304 | 3185664 | 10908 | `00f1b2d75f54e9b5ef5c94d212debcb58ebb6fc5828324fe561da4db28d9a88b` |
+
+## 2026-12-24 — Exchange cancel events merged with master (#4659)
+
+With master `824de05676` merged into #4659 (TEAL-1190), three families are over their caps: Bitget by 45 B,
+Coinbase by 219 B and Bitunix by 2,012 B.
+Measured by CI at `aa218db02d`: Rust SDK run 51659444463, `Rust / wasm family` jobs 159685653540 (`bitget`), 159685653626 (`bitunix`), 159685653607 (`coinbase`).
+The web, Node and replay outputs are identical. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
+Other families and the combined cap are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3214381 | 3214336 | 3225600 | 11219 | `77b022a3c74e59ddf3aa159bc1ec01b709f86f8edd4b829708a8ba20c55fb274` |
+| bitunix | 2362332 | 2360320 | 2372608 | 10276 | `1fa836f9388eca632d07e86daa3473d5bfeb5b3eba5f7be5a3bad4c8939219bb` |
+| coinbase | 2634971 | 2634752 | 2646016 | 11045 | `e78a32e571cc9612b6ca0574b85eb1df67c4e1ab665423779abdc505459e9f8e` |
+
 ## 2026-12-24 — hosted break-even keeps the old stop (#4651)
 
 `be` waits for the exchange to list the new stop before the old one goes (TEAL-1179), which adds about 6 KB
@@ -5914,3 +5943,42 @@ also sets for its own growth, so the two PRs agree. Other families are unchanged
 
 Merged with master `5efe90cc2d`: Bitunix keeps 2361344 above, the higher of this cap and the 2360320 from
 #4567, and Hyperliquid takes the cap from #4655.
+
+## 2026-12-24 — WEEX for hosted break-even (#4651)
+
+Merged with master `e0d52f1952`, WEEX is 36 B over the cap; the other 27 families fit. Measured by CI at
+`c902cb973f` in the `Rust / wasm family (weex)` job linked below. Rule 17 adds the 10,240 B reserve and
+rounds up to a KiB. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| weex | [2320420](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51654515271/job/159669623438) | 2320384 | 2331648 | 11228 | `835f20538e9b66cc6d41f5d77218d799b26a0526f0dd2bf17da9ae6b923fe20f` |
+
+## 2026-12-24 — #4651 merged with master
+
+Master's #4659 raised Bitget, Bitunix, BloFin, Coinbase, KuCoin Spot and WOO on its own measurements. This merge
+takes the higher of master's cap and #4651's cap for each family: #4651's for BloFin, master's for the other five.
+Families only one side changed keep that side's cap. CI on this merge measures the combined sizes; a family that
+comes out over its cap is raised under rule 17.
+
+## 2026-12-24 — ten families and the combined module for hosted break-even (#4651)
+
+Merged with master `b33f0ae1e6`, ten families and the combined module are over their caps. Master alone was
+already over on the combined module, at 20082958 B, since #4659; #4651 adds 7315 B to it. Measured by CI at
+`f2cbf20a2b` in the jobs linked below. The two master merges after it change no wasm input. "Cap before" is
+master's cap. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. The other 18 families fit and are
+unchanged. CI kept no combined module, so that row has no hash.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| apexomni | [2425271](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859350) | 2419712 | 2436096 | 10825 | `a3c3be42f1f787ba886490b42d7263dc70920e5d29d4c09894225de5158d6128` |
+| bitrue | [2226316](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859310) | 2221056 | 2237440 | 11124 | `22b32350b574fb5576e0c81ea907c946c52e53449f9b305d165a0e79a3401bca` |
+| bybit | [3048803](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859345) | 3044352 | 3059712 | 10909 | `c817399612664de7fba2cb23b37cdf3e54022ece241fcec1e31b3b7c2ade0878` |
+| cryptocom | [2126853](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859655) | 2121728 | 2138112 | 11259 | `a69b5a571eb37287c860076a0f6777fbfafa338c61a23e8a40f66ac33c06b760` |
+| derive | [2265216](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859530) | 2259968 | 2276352 | 11136 | `f0cb006f8c4d802937bc7c08dbe1d03735d1f5d7dd66b730ff04ff504e0ca66f` |
+| hyperliquid | [2708190](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859483) | 2702336 | 2718720 | 10530 | `5560ed07f95f1fd8d9fe6061bb50925d95aeb3b2b89b9c449b551410045b29c6` |
+| mexc | [2263537](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859823) | 2257920 | 2274304 | 10767 | `945401fe0854924899c5525cd5e7629cb8f51534f4123098c15099d03e8fd8e7` |
+| orderly | [2060994](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859552) | 2056192 | 2071552 | 10558 | `fa07716d2b4c449c6e2ad237378593e4fc2c433ca1ba1556ca6dfe3d3c402d74` |
+| polymarket | [1930888](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859563) | 1926144 | 1941504 | 10616 | `3f068abb335a4a2bcc99000784961e6824af9cf488eb3f6d19dfad289c237478` |
+| txflow | [2450103](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859536) | 2447360 | 2460672 | 10569 | `c298d32316fcb5e661051b39cac67a710f2687ec522122247c8d57489d52f831` |
+| combined | [20090273](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859116) | 20078592 | 20101120 | 10847 | n/a |

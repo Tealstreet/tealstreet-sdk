@@ -33,6 +33,14 @@ impl Venue for TestVenue {
     fn start(&mut self, _: &mut Cx<'_, ()>) {}
     fn on_open(&mut self, _: &mut Cx<'_, ()>, _: SocketId) {}
     fn on_message(&mut self, cx: &mut Cx<'_, ()>, _: SocketId, text: &str) {
+        if let Some(id) = text.strip_prefix("exchange cancel ") {
+            use safe_cex_engine::exchange_cancel::CancelReason;
+            let mut order = cx.store.orders()[0].clone();
+            order.id = id.into();
+            let error = VenueError::post_only_refused("cancelled", "post_only");
+            cx.exchange_cancelled(&order, CancelReason::PostOnly, &error);
+            return;
+        }
         if let Some(bid) = text.strip_prefix("ticker ") {
             let bid: f64 = bid.parse().unwrap();
             cx.store.set_tickers(vec![Ticker {
@@ -608,6 +616,27 @@ fn dispose_cancels_the_resting_chase_then_aborts_every_task() {
     assert!(stopped.contains(&serde_json::json!({
         "op": "error", "data": "Chases and TWAPs stopped: account disposed"
     })));
+}
+
+// TEAL-1190: a chase re-prices after its own post-only bounce, so only other orders are told.
+#[test]
+fn an_exchange_cancel_of_a_chases_order_is_quiet() {
+    let (mut engine, _) = engine();
+    engine.algo_start("acct", 0.0, WALL).unwrap();
+    engine.algo_op("chaser:start", BUY_ONE, 0.0, WALL).unwrap();
+    let mut level = |id: &str| {
+        let out = engine
+            .ws_message(1.0, &format!("exchange cancel {id}"), 1200.0)
+            .unwrap();
+        let actions: Vec<Value> = serde_json::from_str(&out).unwrap();
+        let event = actions
+            .iter()
+            .find(|action| action["fields"]["orderId"] == id)
+            .unwrap_or_else(|| panic!("{out}"));
+        event["level"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(level("o1"), "info");
+    assert_eq!(level("mine"), "error");
 }
 
 #[test]

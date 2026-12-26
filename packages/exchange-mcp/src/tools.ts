@@ -100,7 +100,13 @@ const prepare = async (
   ]);
   const like: ExchangeLike = exchange;
   return prepareCliOrder(
-    { ...like, name: like.name, store: { markets: exchange.store.markets, positions, orders, tickers } },
+    {
+      ...like,
+      // Getters on the engine's exchange, which a spread leaves out.
+      name: like.name,
+      bitgetAccountMode: like.bitgetAccountMode,
+      store: { markets: exchange.store.markets, positions, orders, tickers },
+    },
     opts,
     notice,
   );

@@ -39,6 +39,7 @@ function record(extra = {}) {
     publicCatalogueValidation: false, isolatedBookSubscriptions: false,
     inverseClosedPositions: false, scheduleCancel: false, orderHistoryNeedsSymbol: false, freshPositions: false,
     nukeAccountCancel: false, symbolCancelMissesUnseen: false, orderReadCovers: false, enforcesReduceOnly: false, reduceOnlyMarket: false, refusesRestingEntryLegs: false,
+    referrer: false,
     ...extra,
   };
 }
