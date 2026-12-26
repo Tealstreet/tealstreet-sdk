@@ -10,13 +10,14 @@ measurement tables, so new rows here are only needed for a hand-approved ceiling
 ## 2026-12-26 — #4355 raises the combined ceiling
 
 The combined engine now carries the enforced-risk crate and its Auto SL maintainer, so the CLI runs the hosted
-engine's rules (TEAL-751). Family builds leave the feature out, so no family cap changes. Not yet measured in CI:
-built locally with the pinned Binaryen 132, master `fce64a645a9` is 20105005 B (CI: 20104162 B) and this branch is
-22704818 B, so about 22703975 B in CI. The cap is rule 17 on that: plus the 10240 B reserve, rounded up to a KiB.
+engine's rules (TEAL-751). Family builds leave the feature out, so no family cap changes. CI measured `f1d3bd333d`
+at the size below, 314 B over the local estimate the first cap (22714368) came from. The cap is rule 17 on CI's
+number: plus the 10240 B reserve, rounded up to a KiB. The review fixes on top add about 4.1 KB (local build 22708939 B,
+against 22704818 B before them), which the reserve holds.
 
-| module | PR B, estimated | cap before | cap after |
+| module | PR B | cap before | cap after |
 | --- | ---: | ---: | ---: |
-| combined | 22703975 | 20114432 | 22714368 |
+| combined | [22704289](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52018098629/job/160836509438) | 20114432 | 22715392 |
 
 ## 2026-12-26 — #4682 raises the combined ceiling
 
