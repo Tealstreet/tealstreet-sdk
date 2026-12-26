@@ -128,6 +128,12 @@ stop). Once a move lands its warning goes, and a stop still refused is warned ab
 kept on its backoff. A replacement with
 no answer warns `auto_move_unanswered` and keeps the warning until the stop rests or the side is flat.
 
+**Every pass waits for a refused move, not only the retry** (`move_holds`, TEAL-1176). The stop whose move or resize was
+refused is left as it is until the side's wait ends, while its warning stays; the side's other stops are still moved. A side
+with no stop is still sent one at once, and so is a tighter price, or a bigger size, once the position has grown since the
+refusal. An opening's tighten never waits. The web's `retryMove` still only sets the timer, so the maintainer parity
+families differ after a refused move until it does the same.
+
 **A side has one recheck, and its earliest wait wins** (`Event::RecheckAfter`, TEAL-1086). A host never lets a later one put off a
 nearer one, and nothing cancels it, since another wait may rest on it. In turn every pass, as it ends, asks again for the waits it may
 have returned on without asking (`rearm_waits`: the hold for a sent stop's row and the refusal backoffs), because a nearer wait may have
