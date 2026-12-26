@@ -118,6 +118,17 @@ ENFORCED_RISK_NX_ROOT=<nx checkout with node_modules> \
 `ENFORCED_RISK_PARITY_SCALE` and `_SEED` work as for the mirror tier. Each case starts with an empty diagnostic
 ring: `autoStopTelemetry` only records, but the ring re-redacts all of its entries on every write.
 
+**The four slowest families run a sample by default (TEAL-1213).** At their full 200-600 cases, `web.maintainer`,
+`web.blofinSlot`, `web.closedTrade` and `web.lateReplacement` took 60 to over 120 s a test on slow CI runners, and
+the cap then stopped the run. Each now draws its `sample` in `oracle.ts`: the first cases, plus `keep`, later ones CI has
+named as divergent or that catch a broken rule. When a case outside the sample finds a difference, add its id to `keep`.
+After changing `host/`, run them all, which no cap limits outside CI:
+
+```
+ENFORCED_RISK_WEB_RUNS=600 ENFORCED_RISK_NX_ROOT=<nx checkout with node_modules> \
+  cargo test -p safe-cex-enforced-risk --test parity_web -- --include-ignored
+```
+
 A change to the web TS in NX is caught by the next SDK PR's run. NX's own path-filtered job for that direction
 needs this crate imported there first, so it lands after the import (TEAL-657).
 
