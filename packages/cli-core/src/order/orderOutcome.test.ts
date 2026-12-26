@@ -17,17 +17,20 @@ const failed = (message: string, outcome?: string) => Object.assign(new Error(me
 
 const fixture = (command: string, answers: Answer[]) => {
   const side = command.includes('shorts') ? PositionSide.Short : PositionSide.Long;
-  const venue = vi.fn(async (_request: unknown) => {
+  const venue = vi.fn(async (request: unknown) => {
     const answer = answers.shift();
     if (answer === undefined) throw new Error('unexpected request');
     if (answer instanceof Error) throw answer;
+    // `close` succeeds only once the position is gone from the list.
+    const { reduceOnly, symbol } = request as { reduceOnly?: boolean; symbol?: string };
+    if (reduceOnly) exchange.store!.positions = exchange.store!.positions.filter((held) => held.symbol !== symbol);
     return answer;
   });
   const order = (id: string) => ({
     id, symbol: 'BTCUSDT', side: OrderSide.Buy, type: OrderType.Limit, status: OrderStatus.Open,
     price: 49000, amount: 1, filled: 0, remaining: 1, reduceOnly: false,
   });
-  const exchange = {
+  const exchange: ExchangeLike = {
     name: 'binance',
     store: {
       markets: ['BTC', 'ETH'].map((base) => ({
@@ -36,6 +39,7 @@ const fixture = (command: string, answers: Answer[]) => {
       tickers: [{ symbol: 'BTCUSDT', last: 50000 }, { symbol: 'ETHUSDT', last: 2000 }],
       positions: ['BTCUSDT', 'ETHUSDT'].map((symbol) => ({ symbol, side, contracts: 1, entryPrice: 1000 })),
       orders: [order('one'), order('two')],
+      loaded: { positions: true, positionsComplete: true },
     },
     emitter: { on: vi.fn(), off: vi.fn(), emit: vi.fn() },
     placeOrder: venue,
@@ -45,7 +49,7 @@ const fixture = (command: string, answers: Answer[]) => {
     print: vi.fn(), printInfo: vi.fn(), printError: vi.fn(), printSuccess: vi.fn(), printWarning: vi.fn(),
   } as unknown as CLIPlatformAdapter;
   const run = () => executeCommand(command, 'BTCUSDT', 'main', exchange, adapter);
-  return { run, venue, adapter };
+  return { run, venue, adapter, exchange };
 };
 const run = (command: string, ...answers: Answer[]) => fixture(command, answers).run();
 
@@ -83,19 +87,18 @@ describe.each(ENTRIES)('%s', (command) => {
 });
 
 describe.each(CLOSES)('%s', (command) => {
-  const side = command.includes('shorts') ? 'short' : 'long';
   it.each([
     ['notSent', false], ['notSent', true], ['rejected', false], ['rejected', true],
-  ])('fails and names each position when one is %s (first: %s)', async (outcome, first) => {
+  ])('fails, names the open position and keeps the accepted ID when one is %s (first: %s)', async (outcome, first) => {
     const answers: Answer[] = [['real-1'], failed('no', outcome)];
-    const [closed, open] = first ? ['ETHUSDT', 'BTCUSDT'] : ['BTCUSDT', 'ETHUSDT'];
     const { run: execute, venue, adapter } = fixture(command, first ? answers.reverse() : answers);
     expect(await execute()).toMatchObject({
       success: false,
-      error: `Closing: ${closed} ${side} (order IDs real-1). Not closed: ${open} ${side} (no).`,
-      errorDetails: { outcome: 'rejected', partialOrderIds: ['real-1'] },
+      error: '1 position(s) not closed.',
+      errorDetails: { outcome: 'rejected', partialOrderIds: ['real-1'], partialOrderCount: 1 },
     });
     expect(venue).toHaveBeenCalledTimes(2);
+    expect(adapter.printError).toHaveBeenCalledWith(`${first ? 'BTCUSDT' : 'ETHUSDT'}: no`);
     expect(adapter.printSuccess).not.toHaveBeenCalled();
   });
 
@@ -105,23 +108,31 @@ describe.each(CLOSES)('%s', (command) => {
     for (const answers of [[other, failed('lost', 'unknown')], [failed('lost', 'unknown'), other]]) {
       const result = await run(command, ...answers);
       expect(result).toMatchObject({ success: false, errorDetails: { outcome: 'unknown' } });
-      expect(result.error).toMatch(new RegExp(`${UNCONFIRMED}$`));
+      expect(result.error).toContain('may still be open');
+      expect(result.errorDetails?.partialOrderIds).toEqual(Array.isArray(other) ? other : undefined);
     }
   });
 
   it.each(['notSent', 'rejected'])('is not sent only when every close was (second: %s)', async (outcome) => {
-    expect(await run(command, failed('a', 'notSent'), failed('b', outcome))).toMatchObject({
-      success: false, errorDetails: { outcome, partialOrderIds: [], partialOrderCount: 0 },
-    });
+    const result = await run(command, failed('a', 'notSent'), failed('b', outcome));
+    expect(result).toMatchObject({ success: false, errorDetails: { outcome } });
+    expect(result.errorDetails?.partialOrderCount).toBeUndefined();
   });
 });
 
 it('close of named symbols keeps the first when the second is refused', async () => {
   expect(await run('close BTC,ETH', ['real-1'], failed('no', 'notSent'))).toMatchObject({
     success: false,
-    error: 'Closing: BTCUSDT long (order IDs real-1). Not closed: ETHUSDT long (no).',
+    error: '1 position(s) not closed.',
     errorDetails: { outcome: 'rejected', partialOrderIds: ['real-1'] },
   });
+});
+
+it('a close whose size cannot be worked out was not sent', async () => {
+  const { exchange, run: execute, venue } = fixture('close BTC', []);
+  exchange.store!.markets = [];
+  await expect(execute()).resolves.toMatchObject({ success: false, errorDetails: { outcome: 'notSent' } });
+  expect(venue).not.toHaveBeenCalled();
 });
 
 describe('bump', () => {

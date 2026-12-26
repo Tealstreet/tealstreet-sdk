@@ -21,15 +21,6 @@ pub(crate) fn call_outcome(error: &Value) -> &'static str {
     }
 }
 
-/// Definite only when none of these calls can still take effect.
-pub(crate) fn combined_outcome(errors: &[&Value]) -> &'static str {
-    OUTCOMES[errors
-        .iter()
-        .map(|e| rank(call_outcome(e)))
-        .max()
-        .unwrap_or(0)]
-}
-
 /// `outcome`, or the least it can be once an earlier part went through.
 #[inline(never)]
 pub(crate) fn at_least(error: &mut Value, earlier: usize) {
@@ -172,7 +163,7 @@ pub(crate) fn settle(results: Vec<Result<Value, Value>>, amended: &[Value]) -> S
 
 /// Least to most uncertain.
 const OUTCOMES: [&str; 3] = ["notSent", "rejected", "unknown"];
-pub(crate) const REJECTED: usize = 1;
+const REJECTED: usize = 1;
 pub(crate) const UNKNOWN: usize = 2;
 
 // Kept out of line: inlined map writes made this several kilobytes in every venue's wasm.

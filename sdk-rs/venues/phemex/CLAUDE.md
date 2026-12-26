@@ -77,3 +77,6 @@ never trusted while a write is unfinished (`trading.settled()`): it may show eit
 and taken as the truth it lost a stop being moved. An unsafe list keeps rows it left out, so
 `loaded.ordersStale` stays set until the next reconnect. Do not reopen the stream to get a clean list:
 a stop being moved waits on that stream for its cancel.
+
+An untriggered trigger order's `leavesQtyRq` is `0`, not its size; `OrderRow::orders` ignores it
+until the order fires, so `remaining` comes from the order size.

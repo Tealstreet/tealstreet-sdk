@@ -3,7 +3,7 @@
 use crate::message_of;
 use crate::outcome::Settled;
 use crate::placement::{Placement, n, prepare_order};
-use crate::{Host, resolve, rows};
+use crate::{Host, priced, resolve, rows};
 use safe_cex_engine::error::UNCONFIRMED_ORDER;
 use serde_json::{Value, json};
 pub(crate) fn prepare(
@@ -62,11 +62,7 @@ pub(crate) fn prepare(
     if market["isOption"] == true {
         return Err(safe_cex_algos::option_refusal("Swarm", &target));
     }
-    let last = rows(store, "tickers")
-        .iter()
-        .find(|t| t["symbol"] == target)
-        .map(|t| n(t, "last"))
-        .unwrap_or(0.);
+    let last = n(priced(store, &target), "last");
     let lot = market["precision"]["amount"]
         .as_f64()
         .filter(|n| *n != 0.)

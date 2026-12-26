@@ -141,12 +141,11 @@ export const swarmSummary = (
 
 const LABELS = {
   place: ['Placed', 'Not placed'],
-  close: ['Closing', 'Not closed'],
   bump: ['Bumped', 'Not bumped'],
 } as const;
 
 export type OrderLeg = {
-  /** What the user calls it: a symbol, a position or an order ID. */
+  /** What the user calls it: a symbol or an order ID. */
   name: string;
   /** The resting order this request moves. */
   amends?: string;

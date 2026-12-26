@@ -20,6 +20,7 @@ const REASONS = new Set([
   'invalidSymbol',
   'missingSize',
   'invalidSize',
+  'plainSize',
   'missingPrice',
   'invalidPrice',
   'unsupportedPrice',
@@ -58,7 +59,10 @@ function assertWellFormed(text: string, result: OrderCommandClassification): voi
       expect(wellFormedAction(action), `${text} -> ${JSON.stringify(action)}`).toBe(true);
   } else {
     expect(REASONS.has(result.refusal.reason), text).toBe(true);
-    expect(typeof result.refusal.message, text).toBe('string');
+    expect(
+      Object.keys(result.refusal).every((key) => ['reason', 'segment', 'token'].includes(key)),
+      text,
+    ).toBe(true);
     expect(Number.isInteger(result.refusal.segment), text).toBe(true);
   }
 }

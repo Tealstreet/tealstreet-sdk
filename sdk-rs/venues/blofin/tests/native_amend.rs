@@ -364,7 +364,7 @@ fn a_post_only_move_that_would_match_is_refused_in_place() {
     assert!(!destructive(&h));
 }
 
-/// The 102060 refusal keeps its old text and ends with the engine's post-only reason.
+/// The 102060 refusal keeps BloFin's text, trailing stop trimmed, and ends with the engine's post-only reason.
 #[test]
 fn a_post_only_move_refusal_ends_with_the_engine_reason() {
     use safe_cex_engine::error::POST_ONLY_REFUSED;
@@ -384,7 +384,7 @@ fn a_post_only_move_refusal_ends_with_the_engine_reason() {
     );
     assert!(
         error.message.contains(
-            "is unchanged: BloFin refused the edit (102060: Post-only amend rejected, order would immediately match.)"
+            "is unchanged: BloFin refused the edit (102060: Post-only amend rejected, order would immediately match)"
         ),
         "{}",
         error.message

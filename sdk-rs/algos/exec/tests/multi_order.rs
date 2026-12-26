@@ -377,26 +377,6 @@ fn a_two_sided_close_never_reads_as_not_sent_once_one_side_went_through() {
     );
 }
 #[test]
-fn a_break_even_never_reads_as_not_sent_once_the_old_stop_was_cancelled() {
-    for (cancel, place, expected) in [
-        (Ok(Value::Null), "notSent", "rejected"),
-        (Ok(Value::Null), "rejected", "rejected"),
-        (Ok(Value::Null), "unknown", "unknown"),
-        (failed("no", "notSent"), "notSent", "notSent"),
-        // Part of this refused cancel did take effect.
-        (
-            Err(
-                json!({"message":"no","outcome":"rejected","elements":[{"index":0,"status":"applied","effect":"cancel","targetOrderId":"old"}]}),
-            ),
-            "notSent",
-            "unknown",
-        ),
-    ] {
-        let p = hedged("be", true, vec![cancel, failed("no stop", place)]);
-        assert_eq!(outcome(&p), expected, "{place}: {}", result(&p));
-    }
-}
-#[test]
 fn a_command_refused_before_any_request_is_proven_not_sent() {
     let long = "x".repeat(20_000_000);
     for command in [

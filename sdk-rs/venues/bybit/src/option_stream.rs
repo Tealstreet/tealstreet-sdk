@@ -3,7 +3,7 @@
 //! options with an open book, candles or trades (the ticket), and the options the
 //! host named with `SetTickerSymbols` (the chain rows on screen). Every other option
 //! is fetched by `FetchOptionChain`, never streamed. Linear, inverse and spot ticker
-//! topics never read the requested set.
+//! topics never read the requested set; they have their own (`ticker_interest.rs`).
 use crate::{BybitLinear, Category, Pending};
 use safe_cex_engine::Cx;
 use safe_cex_engine::model::ProductKind;

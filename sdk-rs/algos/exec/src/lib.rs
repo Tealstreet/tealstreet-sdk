@@ -1,5 +1,5 @@
 //! Hosted CLI routing. The account runtime owns scheduling, I/O and disposal.
-use outcome::{Legs, REJECTED, Verb, at_least, combined_outcome, refusal, settle, step_rank};
+use outcome::{Legs, Verb, at_least, refusal, settle, step_rank};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 
@@ -18,6 +18,8 @@ mod order_tools;
 mod outcome;
 mod placement;
 mod protection;
+#[doc(hidden)]
+pub use protection::is_leg_of;
 mod swarm;
 mod waits;
 
@@ -35,6 +37,14 @@ pub trait Host {
         false
     }
     fn snapshot(&self) -> Value;
+    /// Some symbol is stale, so a step's symbols are worth working out.
+    fn any_stale(&self) -> bool {
+        false
+    }
+    /// Nothing streams this symbol, so its price is read again before an order uses it.
+    fn is_stale(&self, _symbol: &str) -> bool {
+        false
+    }
     fn call(&mut self, token: u64, method: &str, args: Value) -> Result<(), Value>;
     fn emit(&mut self, op: &str, data: Value);
     fn algo(&mut self, _request: AlgoRequest) -> Result<AlgoReply, Value> {
@@ -68,8 +78,12 @@ pub struct Exec {
     pending: HashMap<u64, Pending>,
     disposed: bool,
     swarms: HashMap<u64, Swarm>,
+    /// The [`READ_PRICES`] calls in flight and the chain each one holds.
+    reads: Vec<(u64, u64)>,
 }
 struct Chain {
+    /// The next step's prices were read, or could not be.
+    priced: bool,
     wait_barrier: bool,
     symbol: String,
     req_id: Option<Value>,
@@ -113,8 +127,8 @@ struct Pending {
     group: Option<(u64, usize)>,
     current_place: bool,
     native_summary: bool,
-    failure_context: Option<String>,
-    unconfirmed_cancel: Option<UnconfirmedCancel>,
+    /// A failure is also an `error` event: a macro button reads no reply.
+    notify_failure: bool,
 }
 impl Pending {
     fn success_message(&self) -> String {
@@ -131,49 +145,6 @@ impl Pending {
     }
 }
 
-/// Old stops whose cancel failed or went unanswered; their replacement is still placed.
-struct UnconfirmedCancel {
-    error: Value,
-    order: Value,
-    stops: Vec<Value>,
-}
-impl UnconfirmedCancel {
-    fn context(&self, placed: bool, store: &Value) -> String {
-        let symbol = self.order["symbol"].as_str().unwrap_or("unknown symbol");
-        let open: Vec<_> = self
-            .stops
-            .iter()
-            .filter(|stop| rows(store, "orders").iter().any(|o| o["id"] == stop["id"]))
-            .map(|stop| {
-                format!(
-                    "{} ({})",
-                    placement::n(stop, "price"),
-                    stop["id"].as_str().unwrap_or("?")
-                )
-            })
-            .collect();
-        let open = if open.is_empty() {
-            "No old stop is listed as open now, check your open orders".into()
-        } else {
-            format!("Old stops still listed as open: {}", open.join(", "))
-        };
-        let kind = if self.order["type"] == "take_profit_market" {
-            "take-profit"
-        } else {
-            "stop"
-        };
-        if placed {
-            format!(
-                "{symbol}: new {kind} placed at {}, but cancelling the old stops was not confirmed. {open}",
-                placement::n(&self.order, "price")
-            )
-        } else {
-            format!(
-                "{symbol}: cancelling the old stops was not confirmed, and neither was the new {kind}. {open}"
-            )
-        }
-    }
-}
 fn message_of(error: &Value) -> &str {
     error["message"].as_str().unwrap_or("Command failed")
 }
@@ -208,10 +179,6 @@ enum Evaluation {
 enum Action {
     Buy(placement::Placement),
     Order(Value),
-    Replacement {
-        order: Value,
-        stops: Vec<Value>,
-    },
     Amend {
         order: Value,
         price: f64,
@@ -222,32 +189,19 @@ enum Action {
     },
     Call(&'static str, Value),
 }
-/// `placeOrder` for a stop whose predecessor was just cancelled: the host waits out the
-/// block an "order not found" cancel leaves on the symbol (TEAL-929).
-pub(crate) const PLACE_REPLACEMENT: &str = "placeReplacement";
-const UNPROTECTED: &str = "position unprotected; no stop is in place";
-const MAYBE_UNPROTECTED: &str =
-    "the position may be unprotected, check your open orders for a new stop";
+/// `be`'s one host call: the new stop goes in before the old one goes (`protection::move_stop`).
+pub(crate) const MOVE_STOP: &str = "moveStop";
+/// Only a venue with a ticker interest has prices nothing streams; no other wasm links the reads.
+pub(crate) const READS: bool = cfg!(feature = "ticker-interest");
+/// Reads the named symbols' prices into the store. It always succeeds: a price that could not
+/// be read stays stale, and whatever needs it then refuses (`priced`).
+pub(crate) const READ_PRICES: &str = "readPrices";
 impl Action {
-    fn failure_context(&self) -> Option<String> {
-        if let Self::Replacement { order, .. } = self {
-            Some(format!(
-                "{}: stop-loss removed, replacement not confirmed — {UNPROTECTED}",
-                order["symbol"].as_str().unwrap_or("unknown symbol")
-            ))
-        } else {
-            None
-        }
-    }
     fn prepare(self, store: &Value) -> Result<(&'static str, Value), String> {
         match self {
             Self::Buy(spec) => Ok(("placeOrder", json!([spec.prepare(store)?]))),
             Self::Order(order) => Ok((
                 "placeOrder",
-                json!([placement::prepare_order(order, store)?]),
-            )),
-            Self::Replacement { order, .. } => Ok((
-                PLACE_REPLACEMENT,
                 json!([placement::prepare_order(order, store)?]),
             )),
             Self::Call(method, args) => Ok((method, args)),
@@ -344,6 +298,7 @@ impl Exec {
         self.chains.insert(
             id,
             Chain {
+                priced: false,
                 wait_barrier: false,
                 symbol: object
                     .get("symbol")
@@ -365,6 +320,10 @@ impl Exec {
     pub fn complete(&mut self, token: u64, result: Result<Value, Value>, host: &mut impl Host) {
         if self.disposed {
             return;
+        }
+        if READS && let Some(at) = self.reads.iter().position(|(read, _)| *read == token) {
+            let (_, chain) = self.reads.swap_remove(at);
+            return self.drive(chain, host);
         }
         let Some(pending) = self.pending.remove(&token) else {
             return;
@@ -412,17 +371,6 @@ impl Exec {
         } else {
             pending.failed += 1;
         }
-        // A failed cancel may have removed some stops, so the replacement still goes out.
-        if let (Err(error), Some(Action::Replacement { order, stops })) =
-            (&result, pending.actions.front())
-        {
-            pending.unconfirmed_cancel = Some(UnconfirmedCancel {
-                error: error.clone(),
-                order: order.clone(),
-                stops: stops.clone(),
-            });
-            result = Ok(Value::Null);
-        }
         let attempt_all = pending.legs.as_ref().is_some_and(|legs| legs.attempt_all);
         if result.is_ok() || attempt_all {
             if let Err(error) = &result {
@@ -436,13 +384,8 @@ impl Exec {
                 );
             }
             while let Some(action) = pending.actions.pop_front() {
-                pending.failure_context = action.failure_context();
                 match action.prepare(&host.snapshot()) {
                     Ok((method, args)) => {
-                        // Report the rounded order that is sent, not the raw one.
-                        if let Some(cancel) = pending.unconfirmed_cancel.as_mut() {
-                            cancel.order = args[0].clone();
-                        }
                         self.issue(pending, method, args, host);
                         return;
                     }
@@ -467,36 +410,6 @@ impl Exec {
             result = settled.error.map_or(Ok(Value::Null), Err);
             pending.leg_summary = result.is_err().then_some(message);
         }
-        // Without `legs`, an earlier part still went through (break-even's cancel).
-        if pending.succeeded > 0
-            && let Err(error) = &mut result
-        {
-            at_least(error, REJECTED);
-        }
-        // An unknown replacement may be resting, so its absence is not claimed.
-        if let (Err(error), Some(context)) = (&result, pending.failure_context.as_mut())
-            && combined_outcome(&[error]) == "unknown"
-        {
-            *context = context.replace(UNPROTECTED, MAYBE_UNPROTECTED);
-        }
-        if let Some(cancel) = pending.unconfirmed_cancel.take() {
-            pending.failure_context = Some(cancel.context(result.is_ok(), &host.snapshot()));
-            let mut message = message_of(&cancel.error).to_string();
-            let mut outcome = "unknown";
-            // Keeps one error's venue details, the placement's when it failed.
-            let mut details = cancel.error.clone();
-            if let Err(error) = result {
-                message = format!("{message}; {}", message_of(&error));
-                outcome = combined_outcome(&[&cancel.error, &error]);
-                details = error;
-            }
-            if !details.is_object() {
-                details = json!({});
-            }
-            details["message"] = json!(message);
-            details["outcome"] = json!(outcome);
-            result = Err(details);
-        }
         let result = match result {
             Ok(_) => {
                 let message = pending.success_message();
@@ -518,13 +431,10 @@ impl Exec {
                     .get("message")
                     .and_then(Value::as_str)
                     .unwrap_or("Command failed");
-                let message = pending.leg_summary.take().unwrap_or_else(|| {
-                    pending
-                        .failure_context
-                        .as_ref()
-                        .map(|context| format!("{context}: {original}"))
-                        .unwrap_or_else(|| original.into())
-                });
+                let message = pending
+                    .leg_summary
+                    .take()
+                    .unwrap_or_else(|| original.to_string());
                 log(
                     host,
                     &pending.req_id,
@@ -533,7 +443,7 @@ impl Exec {
                 // A macro button reads no reply, so an order that may be live is also an `error` event.
                 let unconfirmed = error["outcome"] == "unknown"
                     || pending.current_place && error["outcome"].is_null();
-                if unconfirmed || pending.failure_context.is_some() {
+                if unconfirmed || pending.notify_failure {
                     host.emit("error", json!(message));
                 }
                 let mut result = json!({"handled":true,"success":false,"error":message,"errorReported":true,"errorDetails":error});
@@ -567,7 +477,7 @@ impl Exec {
         self.activities.context(pending.activity, &args, true, host);
         let token = self.id();
         let parallel = pending.parallel;
-        pending.current_place = matches!(method, "placeOrder" | "placeOrders" | PLACE_REPLACEMENT);
+        pending.current_place = matches!(method, "placeOrder" | "placeOrders");
         self.pending.insert(token, pending);
         if let Err(error) = host.call_scoped(token, method, args, parallel) {
             self.complete(token, Err(error), host);
@@ -656,6 +566,7 @@ impl Exec {
         self.pending.clear();
         self.chains.clear();
         self.swarms.clear();
+        self.reads.clear();
     }
 
     fn id(&mut self) -> u64 {
@@ -668,6 +579,24 @@ impl Exec {
 
     fn drive(&mut self, id: u64, host: &mut impl Host) {
         while let Some(mut chain) = self.chains.remove(&id) {
+            if READS
+                && !std::mem::take(&mut chain.priced)
+                && host.any_stale()
+                && let Some(text) = chain.steps.front()
+            {
+                let mut symbols = step_symbols(&chain.symbol, text, &host.snapshot());
+                symbols.retain(|symbol| host.is_stale(symbol));
+                if !symbols.is_empty() {
+                    chain.priced = true;
+                    self.chains.insert(id, chain);
+                    let token = self.id();
+                    self.reads.push((token, id));
+                    if host.call(token, READ_PRICES, json!(symbols)).is_err() {
+                        self.complete(token, Ok(Value::Null), host);
+                    }
+                    return;
+                }
+            }
             let Some(text) = chain.steps.pop_front() else {
                 #[cfg(not(target_arch = "wasm32"))]
                 self.activities.dispatched(id, false, host);
@@ -770,8 +699,7 @@ impl Exec {
                         group: None,
                         current_place: false,
                         native_summary: false,
-                        failure_context: None,
-                        unconfirmed_cancel: None,
+                        notify_failure: false,
                     };
                     self.chains.insert(id, chain);
                     match order {
@@ -844,8 +772,7 @@ impl Exec {
                             group: Some((group, index)),
                             current_place: false,
                             native_summary: false,
-                            failure_context: None,
-                            unconfirmed_cancel: None,
+                            notify_failure: false,
                         };
                         self.issue(pending, "placeOrder", json!([order]), host);
                     }
@@ -870,8 +797,7 @@ impl Exec {
                         group: None,
                         current_place: false,
                         native_summary: false,
-                        failure_context: None,
-                        unconfirmed_cancel: None,
+                        notify_failure: false,
                     };
                     self.chains.insert(id, chain);
                     self.issue(pending, "placeOrders", json!([orders]), host);
@@ -911,12 +837,9 @@ impl Exec {
                         group: None,
                         current_place: false,
                         native_summary: false,
-                        failure_context: None,
-                        unconfirmed_cancel: None,
+                        notify_failure: false,
                     };
                     self.chains.insert(id, chain);
-                    let mut pending = pending;
-                    pending.failure_context = first.failure_context();
                     match first.prepare(&host.snapshot()) {
                         Ok((method, args)) => self.issue(pending, method, args, host),
                         Err(message) => {
@@ -956,9 +879,8 @@ impl Exec {
                             failed: 0,
                             group: None,
                             current_place: false,
-                            native_summary: matches!(method, "nuke" | "fetchOHLCV"),
-                            failure_context: None,
-                            unconfirmed_cancel: None,
+                            native_summary: matches!(method, "nuke" | "fetchOHLCV" | MOVE_STOP),
+                            notify_failure: method == MOVE_STOP,
                         },
                     );
                     self.chains.insert(id, chain);
@@ -1021,6 +943,56 @@ fn rows<'a>(store: &'a Value, key: &str) -> &'a [Value] {
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[])
+}
+/// The ticker an order may be priced from: absent while its price is old, so the command
+/// refuses as it does before any price has arrived.
+fn priced<'a>(store: &'a Value, symbol: &str) -> &'a Value {
+    if READS
+        && rows(store, "staleTickers")
+            .iter()
+            .any(|stale| stale == symbol)
+    {
+        return &Value::Null;
+    }
+    rows(store, "tickers")
+        .iter()
+        .find(|ticker| ticker["symbol"] == symbol)
+        .unwrap_or(&Value::Null)
+}
+/// The symbols whose price a step uses to size or price an order.
+fn step_symbols(focused: &str, text: &str, store: &Value) -> Vec<String> {
+    let args = positional(text.strip_prefix('@').unwrap_or(text));
+    let Some(head) = args.first().map(|head| head.to_ascii_lowercase()) else {
+        return Vec::new();
+    };
+    let args = &args[1..];
+    match display::canonical(&head).unwrap_or(&head) {
+        "buy" | "sell" | "stop" | "be" | "trail" | "scale" | "swarm" | "chase" | "twap" => {}
+        // Closing all of a position, or a part of it, uses no price.
+        "close" | "c"
+            if args
+                .iter()
+                .any(|arg| arg.contains('$') || arg.contains("bal")) =>
+        {
+            if matches!(args[0].as_str(), "longs" | "shorts" | "allpos" | "all") {
+                let held = rows(store, "positions").iter();
+                return held
+                    .filter_map(|position| position["symbol"].as_str().map(str::to_owned))
+                    .collect();
+            }
+        }
+        _ => return Vec::new(),
+    }
+    let named = args
+        .iter()
+        .filter(|arg| !placement::KEYWORDS.contains(&arg.to_ascii_lowercase().as_str()))
+        .flat_map(|arg| arg.split(','));
+    let mut symbols: Vec<String> = named.filter_map(|part| resolve(store, part)).collect();
+    // Always: another word (`to`, `into`) can also name a market.
+    if !symbols.iter().any(|symbol| symbol == focused) {
+        symbols.push(focused.to_owned());
+    }
+    symbols
 }
 fn resolve(store: &Value, symbol: &str) -> Option<String> {
     let upper = symbol.trim().to_uppercase();
