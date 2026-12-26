@@ -872,15 +872,16 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
   };
 };
 
-/** A later leg's classified failure, which alone would deny the closes already sent. A host's own error stays as it is. */
+/**
+ * A later leg's classified failure alone would deny the closes already sent. The same error is kept, because hosts
+ * recognise theirs by type; one with no outcome is left as it is.
+ */
 const partlyClosed = (error: unknown, sentLegs: number, orderIds: readonly string[]): unknown => {
-  const { outcome, ...details } = serializeCommandError(error);
+  const { outcome, message, partialOrderIds } = serializeCommandError(error);
   if (outcome === undefined) return error;
-  const known = [...orderIds, ...(details.partialOrderIds ?? [])];
-  const sent = known.length > 0 ? `Orders already sent: ${known.join(', ')}` : 'An earlier close was already sent';
-  return Object.assign(new Error(details.message, { cause: error }), {
-    ...details,
-    message: `${details.message} (${sent})`,
+  const known = [...orderIds, ...(partialOrderIds ?? [])];
+  return Object.assign(error as Error, {
+    message: known.length > 0 ? `${message} (Orders already sent: ${known.join(', ')})` : message,
     outcome: outcome === 'notSent' ? 'rejected' : outcome,
     partialOrderIds: known,
     partialOrderCount: Math.max(sentLegs, known.length),

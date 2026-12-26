@@ -978,9 +978,23 @@ describe('position close hook and id-targeted close', () => {
       partialOrderIds: ['accepted'],
       partialOrderCount: 1,
       venueCode: '110',
-      cause: failure,
       outcome,
     });
+    expect(error).toBe(failure);
+  });
+
+  it("keeps a host's own error type and words when the close already sent returned no id", async () => {
+    class HostBindingError extends Error {
+      readonly outcome = 'notSent';
+    }
+    const f = fakeHost({ getStore: book as never });
+    const failure = new HostBindingError('account changed');
+    f.placeOrder.mockResolvedValueOnce([]).mockRejectedValueOnce(failure);
+    const error = await createCoreAdapter(f.host)
+      .closePosition({ symbol: 'BTCUSDT' }, 'main')
+      .catch((thrown: unknown) => thrown);
+    expect(error).toBeInstanceOf(HostBindingError);
+    expect(error).toMatchObject({ message: 'account changed', outcome: 'rejected', partialOrderCount: 1 });
   });
 
   it('propagates an unknown send outcome once, retaining earlier ids in the audit', async () => {
