@@ -7,6 +7,16 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-26 — #4652 raises the Bitget ceiling
+
+Keeping the other leg of a whole-position stop right when it changes around a placement, and sizing one
+leg alone (TEAL-1189). CI measured `e6d48ad49b` at the size below. The cap is rule 17 on that: plus the
+10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitget | [3251370](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52013187156/job/160820996785) | 3240960 | 3262464 |
+
 ## 2026-12-24 — #4652 raises the combined ceiling
 
 Bitget's whole-position stops (TEAL-1189), merged with master `256f56b292`, put the combined module over its cap.
