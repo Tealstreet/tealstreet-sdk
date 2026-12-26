@@ -29,8 +29,8 @@ inverse only where its sizing and collateral behavior can be verified.
 ## Risks and decisions
 
 - Classic v2 public streams stay shared across Classic/UTA private accounts.
-- A sized TPSL is clamped to the protected side, floored to the lot; zero is
-  a full-position sentinel. Cancel uses immutable native plan type.
+- A sized TPSL is clamped to the protected side, floored to the lot, and keeps the
+  typed size while no position is seen; zero is a full-position sentinel. Cancel uses immutable native plan type.
 - Native modify-order sends both price and size plus a fresh client id.
 - Successful error envelopes and malformed streamed records must not clear
   last-known-good account state.

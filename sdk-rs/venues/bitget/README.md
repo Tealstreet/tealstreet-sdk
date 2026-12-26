@@ -366,3 +366,11 @@ Stop triggers are not checked. An accepted native modify is itself cancel-then-c
 on Bitget's side ("Modifying size and price will cancel the old order; then create a new
 order asynchronously"), so an asynchronous create failure can still end the order; the
 band check narrows that before the write.
+
+## A sized stop before its position is seen (TEAL-1165)
+
+A stop or take profit with a size is sent with that size even when the SDK sees no position
+yet, or one under a lot. An entry sent just before it can fill first, and a whole-position stop
+would then close all of it. While the side is flat Bitget refuses both kinds with `31008`.
+Checked live on a unified account on 2026-12-24: right after an entry of 16, a whole-position
+stop covered all 16 and one of size 4 stayed at 4. No Classic account was available to check.
