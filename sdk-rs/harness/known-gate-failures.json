@@ -3969,7 +3969,7 @@
     },
     {
       "venue": "blofin",
-      "tapeSha256": "32f9c493240cf07f5465e3c0833f07afd1a7eb8634d5d6e1798f4892ba062a85",
+      "tapeSha256": "c88c25276644827647a5a67d6305a2839ef11b156cfe9a8f983c1630bae26b37",
       "tape": "sdk-rs/harness/tapes/blofin-private.jsonl",
       "diagnostics": [
         {
