@@ -1557,6 +1557,40 @@ async fn the_first_complete_list_after_a_restart_ends_an_unseen_trade_where_ther
     assert_eq!(frozen_value(&world.resident), None);
 }
 
+// TEAL-1099: a list the private stream missed changes to is no proof that the trade is over.
+#[tokio::test]
+async fn an_out_of_date_list_ends_no_unseen_trade() {
+    let _clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    // held before the engine has read a list, as after a restart
+    world.venue.store.borrow_mut().positions.clear();
+    world
+        .venue
+        .store
+        .borrow_mut()
+        .loaded
+        .as_mut()
+        .unwrap()
+        .positions = false;
+    world.resident.deliver(&frozen_long(1));
+    assert!(!world.resident.follow_trades(true));
+    let show = |world: &World, orders_stale, positions_stale| {
+        let mut store = world.venue.store.borrow_mut();
+        store.positions_requested_at = Some(1_000_001.0);
+        let loaded = store.loaded.as_mut().unwrap();
+        loaded.positions = true;
+        (loaded.orders_stale, loaded.positions_stale) = (orders_stale, positions_stale);
+    };
+    for (orders_stale, positions_stale) in [(false, true), (true, false)] {
+        show(&world, orders_stale, positions_stale);
+        assert!(!world.resident.follow_trades(true));
+        assert_eq!(frozen_value(&world.resident), Some(25.0));
+    }
+    show(&world, false, false);
+    assert!(world.resident.follow_trades(true));
+    assert_eq!(frozen_value(&world.resident), None);
+}
+
 // TEAL-1071: a list on its way before the settings came may be older than the trade, however long ago it landed. The
 // next one asked for counts.
 #[tokio::test]

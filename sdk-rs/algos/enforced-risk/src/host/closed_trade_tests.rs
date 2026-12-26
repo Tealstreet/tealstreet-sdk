@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use serde_json::json;
 
-use super::closed_trade::{SideAsk, SidePosition, TradesView};
+use super::closed_trade::{SideAsk, SidePosition, TradesView, lists_live};
 use super::fixtures::*;
 use super::flat_side_tests::{Scene, percent};
 use super::maintainer::{CorePricing, MaintainerState, plan_side};
@@ -94,7 +94,7 @@ impl Trade {
                 positions_loaded: view.positions_loaded,
                 positions_complete: view.positions_complete,
                 balance_loaded: view.balance_loaded,
-                live: view.private_live && !view.orders_stale && !view.positions_stale,
+                live: lists_live(view.private_live, view.orders_stale, view.positions_stale),
                 positions_requested_at: view.positions_requested_at,
                 positions_undated: view.positions_undated,
                 has_market: &|symbol| symbol == SYMBOL,

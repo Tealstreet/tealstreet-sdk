@@ -11,7 +11,7 @@ mod parity {
 
 use parity::book;
 use parity::wire::{Wire, diff};
-use safe_cex_enforced_risk::host::closed_trade::{SideAsk, SidePosition, TradesView};
+use safe_cex_enforced_risk::host::closed_trade::{SideAsk, SidePosition, TradesView, lists_live};
 use safe_cex_enforced_risk::host::maintainer::{
     Action, AmountLimits, CorePricing, Event, MaintainerState, PassContext, PassStep, SendResult,
     SidePass, StoreView, opening_on_its_way,
@@ -639,7 +639,11 @@ impl Replay {
             positions_loaded: self.loads.positions,
             positions_complete: self.loads.positions_complete,
             balance_loaded: self.loads.balance,
-            live: self.loads.live && !self.loads.orders_stale && !self.loads.positions_stale,
+            live: lists_live(
+                self.loads.live,
+                self.loads.orders_stale,
+                self.loads.positions_stale,
+            ),
             positions_requested_at: self.loads.asked_at,
             positions_undated: self.loads.tables,
             has_market: &|symbol| symbol == SYMBOL,
