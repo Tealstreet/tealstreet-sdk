@@ -471,6 +471,7 @@ async fn shut_down(registry: &Arc<Registry>, account: &Arc<Account>) {
         reason: "the server is restarting".into(),
         stopped: None,
         server_stopped: Some(begun),
+        signer_failed: false,
     };
     assert!(account.algos.as_ref().unwrap().send(dispose).is_ok());
     stopping.await.unwrap();
