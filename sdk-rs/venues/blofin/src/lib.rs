@@ -534,6 +534,12 @@ impl Venue for Blofin {
         Some(unknown_telemetry::project)
     }
 
+    fn trigger_entries(&self) -> safe_cex_engine::model::TriggerEntries {
+        safe_cex_engine::model::TriggerEntries::Conditional {
+            reduce_only: true,
+            time_in_force: false,
+        }
+    }
     fn display_name(&self) -> Option<&str> {
         Some("BloFin")
     }

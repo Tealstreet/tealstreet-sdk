@@ -5157,6 +5157,21 @@ pub trait Venue {
         false
     }
 
+    /// Whether placement sends a stop-loss or take-profit whose `price` differs from its
+    /// `triggerPrice` as a native stop-limit (TEAL-1178). The engine refuses that order
+    /// `NotSent` elsewhere; a declaring venue formats `PlaceOrderOpts::stop_limit_price`.
+    #[inline]
+    fn places_stop_limits(&self) -> bool {
+        false
+    }
+
+    /// How placement takes a limit or market order carrying a `triggerPrice` (TEAL-1194). An
+    /// adapter that ignores the trigger would put it straight on the book, so the default refuses.
+    #[inline]
+    fn trigger_entries(&self) -> crate::model::TriggerEntries {
+        crate::model::TriggerEntries::Unsupported
+    }
+
     /// Whether every write a command makes is a managed request owned by that command's entry
     /// (or an execution it joins), so a host send authority reaches it (TEAL-872). A venue with
     /// any unmanaged command write (`Cx::request` plus a legacy signing selection) keeps false,
@@ -7773,6 +7788,22 @@ impl<V: Venue> Engine<V> {
                             self.venue.display_name(),
                         ))
                         .outcome(crate::Outcome::NotSent),
+                    );
+                    return;
+                }
+                let mut command = command;
+                if let Command::PlaceOrders { command, orders } = &mut command
+                    && let Some(reason) = orders.iter_mut().find_map(|order| {
+                        order.settle_trigger(
+                            self.venue.display_name(),
+                            self.venue.places_stop_limits(),
+                            self.venue.trigger_entries(),
+                        )
+                    })
+                {
+                    cx.refuse_before_entry(
+                        *command,
+                        VenueError::new(reason).outcome(crate::Outcome::NotSent),
                     );
                     return;
                 }

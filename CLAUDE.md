@@ -61,6 +61,11 @@ A reduce-only or `close` order carrying a non-zero stop-loss or take-profit is r
 (`PlaceOrderOpts::reduce_only_with_attached_legs`, AGT-120). The TS reference mirrors it in
 every `placeOrder`/`placeOrders` with `reduceOnlyWithAttachedLegs`.
 
+A stop-loss or take-profit whose `price` differs from its `triggerPrice` is a stop-limit; the engine
+refuses it `NotSent` unless the venue declares `Venue::places_stop_limits` (TEAL-1178, `sdk-rs/README.md`).
+A `limit` or `market` order with a `triggerPrice` becomes `conditional` where `Venue::trigger_entries`
+says so and is refused `NotSent` elsewhere, by the same rule (TEAL-1194).
+
 The capability `refusesRestingEntryLegs` (TEAL-1181, extension word bit 1) says the venue cannot tie
 a stop-loss or take-profit to a limit that may rest. The engine refuses such an order whole, `NotSent`,
 on that flag alone, so forms and the refusal cannot disagree. Unknown or older records read `false`.

@@ -2612,3 +2612,28 @@ fn malformed_position_notification_fences_an_older_empty_census() {
     h.reply(config.id, 200, "", SYMBOL_CONFIG);
     assert!(!h.engine.store().positions_complete());
 }
+
+// TEAL-1194: a triggered limit went to /fapi/v1/order as a plain limit.
+#[test]
+fn an_entry_with_a_trigger_goes_to_the_algo_endpoint() {
+    let mut h = ready();
+    let mark = h.engine.store().ticker("BTCUSDT").unwrap().mark;
+    for (command, kind, native) in [
+        (7, OrderType::Limit, "STOP"),
+        (8, OrderType::Market, "STOP_MARKET"),
+    ] {
+        let mut opts = conditional(mark * 1.1, Some(mark * 0.9));
+        opts.kind = kind;
+        opts.reduce_only = Some(true);
+        place(&mut h, command, vec![opts]);
+        assert!(!h.has_request("/fapi/v1/order?"));
+        let sent = h.take("/fapi/v1/algoOrder");
+        let q = query_of(&sent.url);
+        let get = |name: &str| q.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+        assert_eq!(get("type"), Some(native));
+        assert!(get("triggerPrice").is_some());
+        assert_eq!(get("price").is_some(), kind == OrderType::Limit);
+        assert_eq!(get("reduceOnly"), Some("true"));
+        h.reply(sent.id, 200, "", r#"{"algoId":1,"clientAlgoId":"x"}"#);
+    }
+}

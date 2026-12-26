@@ -2654,3 +2654,38 @@ fn a_stop_entry_with_attached_legs_is_refused_before_any_write() {
     );
     assert_eq!(body(&writes(&actions)[0])["presetStopLossPrice"], "60000");
 }
+
+// TEAL-1194: a triggered limit is WEEX's own trigger order; one it can't hold is refused.
+#[test]
+fn an_entry_with_a_trigger_goes_to_the_algo_endpoint() {
+    let place = |reduce_only| {
+        let mut input = opts("");
+        input.client_order_id = None;
+        input.kind = OrderType::Limit;
+        input.trigger_price = Some(68000.0);
+        input.reduce_only = Some(reduce_only);
+        let mut e = engine();
+        command(
+            &mut e,
+            Command::PlaceOrders {
+                command: 1,
+                orders: vec![input],
+            },
+        )
+    };
+    let requests = writes(&place(false));
+    let [request] = requests.as_slice() else {
+        panic!("one trigger order")
+    };
+    assert!(request.url.ends_with("/capi/v3/algoOrder"));
+    let payload = body(request);
+    assert_eq!(payload["type"], "STOP");
+    assert_eq!(payload["triggerPrice"], "68000");
+    assert!(payload["price"].is_string());
+
+    let refused = place(true);
+    assert!(writes(&refused).is_empty());
+    assert!(refused.iter().any(|a| matches!(a,
+        Action::Notice(Notice::CommandFailed { command: 1, error })
+        if error.message.contains("reduce-only"))));
+}

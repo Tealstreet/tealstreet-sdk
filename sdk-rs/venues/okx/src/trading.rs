@@ -22,6 +22,7 @@ use safe_cex_engine::{
     Command, CommandId, CredentialSlot, Cx, ErrorKind, Method, Outcome, Response, VenueError, num,
 };
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 pub(crate) const BROKER: &str = "4415b2ef965e42BC";
@@ -840,13 +841,13 @@ struct OrderPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     sl_trigger_px: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    sl_ord_px: Option<&'static str>,
+    sl_ord_px: Option<Cow<'static, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sl_trigger_px_type: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tp_trigger_px: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tp_ord_px: Option<&'static str>,
+    tp_ord_px: Option<Cow<'static, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tp_trigger_px_type: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -879,13 +880,13 @@ struct LegAmend {
     #[serde(skip_serializing_if = "Option::is_none")]
     new_sl_trigger_px: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    new_sl_ord_px: Option<&'static str>,
+    new_sl_ord_px: Option<Cow<'static, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     new_sl_trigger_px_type: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     new_tp_trigger_px: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    new_tp_ord_px: Option<&'static str>,
+    new_tp_ord_px: Option<Cow<'static, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     new_tp_trigger_px_type: Option<&'static str>,
 }
@@ -910,11 +911,11 @@ impl LegAmend {
         let mut amend = Self::new(inst_id, algo_id);
         if payload.sl_trigger_px.is_some() {
             amend.new_sl_trigger_px = payload.sl_trigger_px.clone();
-            amend.new_sl_ord_px = payload.sl_ord_px;
+            amend.new_sl_ord_px = payload.sl_ord_px.clone();
             amend.new_sl_trigger_px_type = payload.sl_trigger_px_type;
         } else {
             amend.new_tp_trigger_px = payload.tp_trigger_px.clone();
-            amend.new_tp_ord_px = payload.tp_ord_px;
+            amend.new_tp_ord_px = payload.tp_ord_px.clone();
             amend.new_tp_trigger_px_type = payload.tp_trigger_px_type;
         }
         amend
@@ -924,10 +925,10 @@ impl LegAmend {
         let mut amend = Self::new(inst_id, algo_id);
         if stop {
             amend.new_sl_trigger_px = Some("0".into());
-            amend.new_sl_ord_px = Some("0");
+            amend.new_sl_ord_px = Some("0".into());
         } else {
             amend.new_tp_trigger_px = Some("0".into());
-            amend.new_tp_ord_px = Some("0");
+            amend.new_tp_ord_px = Some("0".into());
         }
         amend
     }
@@ -1353,6 +1354,7 @@ impl Okx {
                         leg.kind = kind;
                         leg.side = o.side.opposite();
                         leg.price = Some(price);
+                        leg.trigger_price = None;
                         leg.client_order_id = None;
                         leg.stop_loss = None;
                         leg.take_profit = None;
@@ -1675,17 +1677,24 @@ impl Okx {
                     p.close_fraction = Some("1");
                 }
                 p.reduce_only = Some(true);
-                let price =
-                    num::format(adjusted(o.price.unwrap_or(0.0), m.precision.price, false)?);
+                let price = num::format(adjusted(
+                    o.stop_trigger().unwrap_or(0.0),
+                    m.precision.price,
+                    false,
+                )?);
+                let execution = match o.stop_limit_price() {
+                    Some(limit) => num::format(adjusted(limit, m.precision.price, false)?).into(),
+                    None => Cow::Borrowed("-1"),
+                };
                 if o.kind == OrderType::StopLoss {
                     p.sl_trigger_px = Some(price);
-                    p.sl_ord_px = Some("-1");
+                    p.sl_ord_px = Some(execution);
                     p.sl_trigger_px_type = Some(trigger_name(
                         o.sl_trigger_type.or(Some(StopTriggerType::MarkPrice)),
                     ));
                 } else {
                     p.tp_trigger_px = Some(price);
-                    p.tp_ord_px = Some("-1");
+                    p.tp_ord_px = Some(execution);
                     p.tp_trigger_px_type = Some(trigger_name(o.tp_trigger_type));
                 }
             }

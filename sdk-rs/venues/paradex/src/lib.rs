@@ -99,6 +99,12 @@ impl Venue for Paradex {
             Pending::Trade(_) | Pending::Account(account::Request::Auth { .. })
         ))
     }
+    fn trigger_entries(&self) -> safe_cex_engine::model::TriggerEntries {
+        safe_cex_engine::model::TriggerEntries::Conditional {
+            reduce_only: false,
+            time_in_force: true,
+        }
+    }
     fn display_name(&self) -> Option<&str> {
         Some("Paradex")
     }

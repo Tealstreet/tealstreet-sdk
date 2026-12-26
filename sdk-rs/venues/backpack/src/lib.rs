@@ -795,6 +795,9 @@ impl Venue for Backpack {
         true
     }
 
+    fn trigger_entries(&self) -> safe_cex_engine::model::TriggerEntries {
+        safe_cex_engine::model::TriggerEntries::AsTyped
+    }
     fn display_name(&self) -> Option<&str> {
         Some("Backpack")
     }

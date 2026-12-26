@@ -101,7 +101,6 @@ describe('audit regression: OKX opening conditional orders', () => {
         side: OrderSide.Buy,
         amount: 0.1254,
         triggerPrice: 60_123.16,
-        reduceOnly: true,
       }),
     ).resolves.toEqual(['algo-1']);
 
@@ -150,18 +149,37 @@ describe('audit regression: OKX opening conditional orders', () => {
     });
   });
 
-  it('keeps opening conditional posSide even when a reduceOnly flag is present in hedge mode', async () => {
+  it.each([
+    [OrderType.StopLoss, OrderSide.Sell, 59_000, 58_900, 'sl'],
+    [OrderType.StopLoss, OrderSide.Buy, 61_000, 61_100, 'sl'],
+    [OrderType.TakeProfit, OrderSide.Sell, 61_000, 60_900, 'tp'],
+    [OrderType.TakeProfit, OrderSide.Buy, 59_000, 59_100, 'tp'],
+  ])('sends a %s %s stop-limit with both its prices', async (type, side, triggerPrice, price, leg) => {
+    const { exchange, post } = createExchange();
+    const order = { symbol: 'BTCUSDT', type, side, amount: 0.1, triggerPrice, reduceOnly: true };
+    await exchange.placeOrder({ ...order, price });
+    await exchange.placeOrder({ ...order, price: triggerPrice });
+    expect(post.mock.calls.map(([, body]) => [body[`${leg}TriggerPx`], body[`${leg}OrdPx`]])).toEqual([
+      [`${triggerPrice}`, `${price}`],
+      [`${triggerPrice}`, '-1'],
+    ]);
+  });
+
+  it('names the opening posSide in hedge mode, and refuses a reduce-only trigger it would drop', async () => {
     const { exchange, post } = createExchange();
     exchange._accountPositionMode = PositionMode.Hedged;
-
-    await exchange.placeOrder({
+    vi.spyOn(exchange, 'emitAndLogError').mockImplementation(() => undefined as any);
+    const order = {
       symbol: 'BTCUSDT',
       type: OrderType.Conditional,
       side: OrderSide.Buy,
       amount: 0.25,
       triggerPrice: 60_000,
-      reduceOnly: true,
-    });
+    };
+
+    await expect(exchange.placeOrder({ ...order, reduceOnly: true })).rejects.toThrow(/reduce-only/);
+    expect(post).not.toHaveBeenCalled();
+    await exchange.placeOrder(order);
 
     expect(post).toHaveBeenCalledWith(
       ENDPOINTS.PLACE_ALGO_ORDER,

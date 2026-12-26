@@ -825,6 +825,21 @@ pub struct PlaceOrderOpts {
     pub replaces_order_id: Option<String>,
 }
 
+/// How a venue takes a limit or market order that waits for `triggerPrice` (TEAL-1194).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TriggerEntries {
+    /// Refused `NotSent`: the adapter has no opening trigger order.
+    Unsupported,
+    /// Sent as `OrderType::Conditional`. Each flag says whether the adapter's conditional
+    /// carries that field; an order needing one it drops is refused.
+    Conditional {
+        reduce_only: bool,
+        time_in_force: bool,
+    },
+    /// The adapter formats the limit or market order's own trigger.
+    AsTyped,
+}
+
 impl PlaceOrderOpts {
     /// The app sends protective orders with `triggerPrice` equal to `price`;
     /// venues that trigger on `price` accept that redundancy and nothing else.
@@ -834,6 +849,110 @@ impl PlaceOrderOpts {
             OrderType::StopLoss | OrderType::TakeProfit | OrderType::TrailingStopLoss
         ) && self.trigger_price.is_some()
             && self.trigger_price == self.price
+    }
+
+    /// The level a standalone stop-loss or take-profit fires at: `triggerPrice`, else `price`.
+    pub fn stop_trigger(&self) -> Option<f64> {
+        self.trigger_price
+            .filter(|trigger| *trigger != 0.0)
+            .or(self.price)
+    }
+
+    /// TEAL-1178: the limit price of a stop-loss or take-profit that fires at one price and
+    /// rests at another. `None` for a market stop, whose two prices agree.
+    pub fn stop_limit_price(&self) -> Option<f64> {
+        let trigger = self.trigger_price.filter(|trigger| *trigger != 0.0)?;
+        self.price.filter(|price| {
+            matches!(self.kind, OrderType::StopLoss | OrderType::TakeProfit)
+                && *price != 0.0
+                && *price != trigger
+        })
+    }
+
+    /// The one rule for an order carrying both `price` and `triggerPrice` (TEAL-1178, TEAL-1194),
+    /// judged before any venue sees it: an adapter that reads only one of them places a different
+    /// order. Rewrites a triggered entry to the venue's own shape, or says why it can't be sent.
+    pub(crate) fn settle_trigger(
+        &mut self,
+        venue: Option<&str>,
+        stop_limits: bool,
+        entries: TriggerEntries,
+    ) -> Option<String> {
+        let venue = venue.unwrap_or("this exchange");
+        if matches!(
+            self.kind,
+            OrderType::Limit | OrderType::Market | OrderType::Conditional
+        ) {
+            return self.settle_trigger_entry(venue, entries);
+        }
+        self.stop_limit_price()?;
+        if !stop_limits {
+            return Some(format!(
+                "Stops with a limit price aren't supported on {venue}. Use one price for a market stop."
+            ));
+        }
+        if self.amount == 0.0 {
+            return Some(format!(
+                "A stop with a limit price needs a size on {venue}. Only a market stop can cover the whole position."
+            ));
+        }
+        self.leaves_good_till_cancelled()
+            .then(|| format!("A stop with a limit price must be good till cancelled on {venue}."))
+    }
+
+    /// A limit or market order with a non-zero `triggerPrice` waits for the trigger, then goes
+    /// out at its limit price or at market: the order type `Conditional` already names. One typed
+    /// `Conditional` is left to its adapter, unless that would drop its reduce-only flag.
+    fn settle_trigger_entry(&mut self, venue: &str, entries: TriggerEntries) -> Option<String> {
+        self.trigger_price.filter(|trigger| *trigger != 0.0)?;
+        let market = self.kind == OrderType::Market;
+        let typed = self.kind == OrderType::Conditional;
+        let (reduce_only, time_in_force) = match entries {
+            TriggerEntries::AsTyped => return None,
+            // An adapter without opening triggers refuses the type itself.
+            TriggerEntries::Unsupported if typed => return None,
+            TriggerEntries::Unsupported => {
+                let kind = if market { "Market" } else { "Limit" };
+                return Some(format!(
+                    "{kind} orders with a trigger price aren't supported on {venue}. Remove the trigger price to send it now."
+                ));
+            }
+            TriggerEntries::Conditional {
+                reduce_only,
+                time_in_force,
+            } => (reduce_only, time_in_force),
+        };
+        let closing = self.close == Some(true);
+        if (closing || self.reduce_only == Some(true)) && !reduce_only {
+            return Some(format!(
+                "{venue} can't hold a reduce-only order with a trigger price. Use a stop-loss or take-profit instead."
+            ));
+        }
+        if typed {
+            return None;
+        }
+        if closing {
+            return Some(format!(
+                "A closing order can't wait for a trigger price on {venue}. Use a stop-loss or take-profit instead."
+            ));
+        }
+        if !market && !time_in_force && self.leaves_good_till_cancelled() {
+            return Some(format!(
+                "A limit order with a trigger price must be good till cancelled on {venue}."
+            ));
+        }
+        self.kind = OrderType::Conditional;
+        if market {
+            // A conditional with a price would rest at it instead of running at market.
+            self.price = None;
+            self.time_in_force = None;
+        }
+        None
+    }
+
+    fn leaves_good_till_cancelled(&self) -> bool {
+        self.time_in_force
+            .is_some_and(|tif| tif != TimeInForce::GoodTillCancel)
     }
 
     /// AGT-115: a stop-type, trigger or trailing entry carrying a non-zero attached
@@ -1082,6 +1201,134 @@ mod tests {
         assert!(serde_json::from_str::<PlaceOrderOpts>(
             r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"clientOrderId":null}"#,
         ).is_err());
+    }
+
+    #[test]
+    fn a_limit_or_market_order_with_a_trigger_becomes_conditional_or_is_refused() {
+        let parse = |kind: &str, fields: &str| {
+            serde_json::from_str::<PlaceOrderOpts>(&format!(
+                r#"{{"symbol":"BTCUSDT","type":"{kind}","side":"buy","amount":1{fields}}}"#
+            ))
+            .unwrap()
+        };
+        let settle = |kind: &str, fields: &str, entries| {
+            let mut order = parse(kind, fields);
+            let refusal = order.settle_trigger(Some("Venue"), false, entries);
+            (order, refusal)
+        };
+        let conditional = |reduce_only, time_in_force| TriggerEntries::Conditional {
+            reduce_only,
+            time_in_force,
+        };
+        let two = r#","price":90,"triggerPrice":110"#;
+
+        let (order, refusal) = settle("limit", two, conditional(false, false));
+        assert_eq!(refusal, None);
+        assert_eq!(order.kind, OrderType::Conditional);
+        assert_eq!((order.price, order.trigger_price), (Some(90.), Some(110.)));
+
+        let market = r#","price":90,"triggerPrice":110,"timeInForce":"ImmediateOrCancel""#;
+        let (order, refusal) = settle("market", market, conditional(false, false));
+        assert_eq!(refusal, None);
+        assert_eq!(order.kind, OrderType::Conditional);
+        assert_eq!((order.price, order.time_in_force), (None, None));
+
+        for kind in ["limit", "market"] {
+            let (order, refusal) = settle(kind, two, TriggerEntries::Unsupported);
+            assert!(
+                refusal
+                    .unwrap()
+                    .contains("trigger price aren't supported on Venue")
+            );
+            assert_ne!(order.kind, OrderType::Conditional);
+            assert_eq!(
+                settle(kind, two, TriggerEntries::AsTyped),
+                (parse(kind, two), None)
+            );
+            // No trigger, or a zero one, is an ordinary order everywhere.
+            for plain in [r#","price":90"#, r#","price":90,"triggerPrice":0"#] {
+                let kept = settle(kind, plain, TriggerEntries::Unsupported);
+                assert_eq!(kept, (parse(kind, plain), None));
+            }
+        }
+
+        let reduce = r#","price":90,"triggerPrice":110,"reduceOnly":true"#;
+        let (order, refusal) = settle("limit", reduce, conditional(true, false));
+        assert_eq!((refusal, order.reduce_only), (None, Some(true)));
+        let (_, refusal) = settle("limit", reduce, conditional(false, true));
+        assert!(refusal.unwrap().contains("reduce-only"));
+        let close = r#","price":90,"triggerPrice":110,"close":true"#;
+        let (_, refusal) = settle("limit", close, conditional(true, true));
+        assert!(refusal.unwrap().contains("closing order"));
+
+        // A typed conditional is the adapter's own, except for a reduce-only flag it would drop.
+        for fields in [reduce, close] {
+            let (_, refusal) = settle("conditional", fields, conditional(false, false));
+            assert!(refusal.unwrap().contains("reduce-only"));
+            for entries in [conditional(true, false), TriggerEntries::Unsupported] {
+                let kept = settle("conditional", fields, entries);
+                assert_eq!(kept, (parse("conditional", fields), None));
+            }
+        }
+        let opening = settle("conditional", two, conditional(false, false));
+        assert_eq!(opening, (parse("conditional", two), None));
+
+        let post = r#","price":90,"triggerPrice":110,"timeInForce":"PostOnly""#;
+        let (order, refusal) = settle("limit", post, conditional(false, true));
+        assert_eq!(
+            (refusal, order.time_in_force),
+            (None, Some(TimeInForce::PostOnly))
+        );
+        let (_, refusal) = settle("limit", post, conditional(true, false));
+        assert!(refusal.unwrap().contains("good till cancelled"));
+    }
+
+    #[test]
+    fn a_stop_with_two_prices_is_a_stop_limit_and_refused_where_unsupported() {
+        let parse = |kind: &str, fields: &str| {
+            serde_json::from_str::<PlaceOrderOpts>(&format!(
+                r#"{{"symbol":"BTCUSDT","type":"{kind}","side":"sell"{fields}}}"#
+            ))
+            .unwrap()
+        };
+        let two = r#","amount":1,"price":95,"triggerPrice":96"#;
+        for kind in ["stop_market", "take_profit_market"] {
+            let order = parse(kind, two);
+            assert_eq!(order.stop_limit_price(), Some(95.));
+            assert_eq!(order.stop_trigger(), Some(96.));
+            assert_eq!(
+                order
+                    .clone()
+                    .settle_trigger(Some("OKX"), true, TriggerEntries::Unsupported),
+                None
+            );
+            let refusal = order
+                .clone()
+                .settle_trigger(Some("Bybit"), false, TriggerEntries::Unsupported)
+                .unwrap();
+            assert!(refusal.contains("supported on Bybit"), "{refusal}");
+        }
+        for (kind, fields) in [
+            ("stop_market", r#","amount":1,"price":95,"triggerPrice":95"#),
+            ("stop_market", r#","amount":0,"price":95"#),
+            ("stop_market", r#","amount":1,"triggerPrice":95"#),
+            ("stop_market", r#","amount":1,"price":95,"triggerPrice":0"#),
+            ("trailing_stop_market", two),
+            ("conditional", two),
+        ] {
+            let order = parse(kind, fields);
+            assert_eq!(order.stop_limit_price(), None, "{kind} {fields}");
+            assert_eq!(
+                order
+                    .clone()
+                    .settle_trigger(None, false, TriggerEntries::Unsupported),
+                None
+            );
+        }
+        assert_eq!(
+            parse("stop_market", r#","amount":1,"price":95,"triggerPrice":0"#).stop_trigger(),
+            Some(95.)
+        );
     }
 
     #[test]

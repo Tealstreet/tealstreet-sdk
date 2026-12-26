@@ -942,6 +942,17 @@ impl Venue for Okx {
         Some(unknown_telemetry::project)
     }
 
+    fn places_stop_limits(&self) -> bool {
+        true
+    }
+
+    // OKX documents `reduceOnly` for stop, trailing and chase algos only, not `trigger` ones.
+    fn trigger_entries(&self) -> safe_cex_engine::model::TriggerEntries {
+        safe_cex_engine::model::TriggerEntries::Conditional {
+            reduce_only: false,
+            time_in_force: false,
+        }
+    }
     fn display_name(&self) -> Option<&str> {
         Some("OKX")
     }

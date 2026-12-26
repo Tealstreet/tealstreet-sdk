@@ -1449,6 +1449,17 @@ impl Venue for BinanceFutures {
         true
     }
 
+    fn trigger_entries(&self) -> safe_cex_engine::model::TriggerEntries {
+        match self.options.variant {
+            Variant::UsdM | Variant::PortfolioMargin => {
+                safe_cex_engine::model::TriggerEntries::Conditional {
+                    reduce_only: true,
+                    time_in_force: true,
+                }
+            }
+            _ => safe_cex_engine::model::TriggerEntries::Unsupported,
+        }
+    }
     fn display_name(&self) -> Option<&str> {
         Some("Binance")
     }
