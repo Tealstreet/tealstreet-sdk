@@ -2722,8 +2722,8 @@ pub struct SidePass {
     uncovered: Option<(f64, f64)>,
     /// The backoff this pass's last refused write began, whose warning `finish` keeps with it.
     refused: Option<RefusedWrite>,
-    /// The stop whose move or resize is out, by `side_entry`, and the price asked for.
-    asking: Option<(String, Option<f64>)>,
+    /// The stop whose move or resize is out, by `side_entry`, the price asked for and the position then.
+    asking: Option<(String, Option<f64>, Option<f64>)>,
     /// The moves this pass had refused. `finish` holds them until the side's retry (TEAL-1176).
     refused_moves: Vec<(String, RefusedMove)>,
     /// What the first move this pass held back was refused with.
@@ -4253,7 +4253,7 @@ impl SidePass {
 
     /// Keeps what a move or resize was refused with, or ends its hold once the exchange took it.
     fn note_move_answer(&mut self, ctx: &mut PassContext<'_, '_>, result: &SendResult) {
-        let Some((key, price)) = self.asking.take() else {
+        let Some((key, price, position)) = self.asking.take() else {
             return;
         };
         let SendResult::Failed {
@@ -4279,10 +4279,14 @@ impl SidePass {
         }
         let refused = RefusedMove {
             price,
-            position: self.position_now(ctx),
+            position,
             error: Param::Text(message.clone()),
         };
         self.refused_moves.push((key, refused));
+    }
+
+    fn note_asking(&mut self, ctx: &PassContext<'_, '_>, key: String, price: Option<f64>) {
+        self.asking = Some((key, price, self.position_now(ctx)));
     }
 
     fn position_now(&self, ctx: &PassContext<'_, '_>) -> Option<f64> {
@@ -4325,8 +4329,11 @@ impl SidePass {
             k: self.k.clone(),
             delay_ms: left,
         });
-        self.landed = false;
-        ctx.maintainer.failed_moves.insert(self.k.clone());
+        // only a stop left at the wrong price makes openings count on the stops where they rest
+        if price.is_some() {
+            self.landed = false;
+            ctx.maintainer.failed_moves.insert(self.k.clone());
+        }
         true
     }
 
@@ -4498,7 +4505,7 @@ impl SidePass {
         }
         ctx.maintainer.part_filled_refusals.remove(&pending_key);
         ctx.maintainer.note_own_write(&k, price, now);
-        self.asking = Some((pending_key, Some(price)));
+        self.note_asking(ctx, pending_key, Some(price));
         let after = After::Stop(index + 1);
         self.stage = if of_entry {
             Stage::AwaitEntryStopAmend {
@@ -4680,7 +4687,7 @@ impl SidePass {
                 price,
                 amount: size,
             };
-            self.asking = Some((pending_key, Some(price)));
+            self.note_asking(ctx, pending_key, Some(price));
             self.stage = Stage::AwaitReplacement {
                 stop,
                 price,
@@ -5292,7 +5299,7 @@ impl SidePass {
             if self.move_held(ctx, &key, None) {
                 return self.done(ctx);
             }
-            self.asking = Some((key, None));
+            self.note_asking(ctx, key, None);
             self.stage = Stage::AwaitAmend(After::Done);
             return Ok(Some(Action::Amend {
                 order,
@@ -5553,7 +5560,7 @@ impl SidePass {
                 if places_before_cancel(view.exchange_name) {
                     return self.replace(ctx, kept, price, &plan, Some(sized), After::Done);
                 }
-                self.asking = Some((key, None));
+                self.note_asking(ctx, key, None);
                 self.stage = Stage::AwaitAmend(After::Done);
                 return Ok(Some(Action::Amend {
                     order: kept,
@@ -5757,19 +5764,24 @@ impl SidePass {
             self.tighten = Some(Some(result));
             return;
         }
+        let placement_refused = ctx.maintainer.first_stop_refusals.contains_key(&m)
+            || ctx.maintainer.part_refusals.contains_key(&m);
+        if outcome.is_ok()
+            && !placement_refused
+            && let Some(error) = self.held_error.take()
+        {
+            let of_move = ctx.maintainer.failed_moves.contains(&self.k);
+            let reason = Param::reason(error);
+            let message = messages::auto_move_failed(&self.symbol, side, price, reason);
+            return ctx.maintainer.warn(&m, message, of_move, now);
+        }
         match &outcome {
             Err(PassError::Move(_) | PassError::StopsTooLarge(_)) if self.moving => {
                 ctx.maintainer.failed_moves.insert(self.k.clone());
             }
             // a replacement still unanswered, or a pass that could not act: the side keeps its warning
             Ok(()) if ctx.maintainer.failed_moves.contains(&self.k) => {
-                let placement_refused = ctx.maintainer.first_stop_refusals.contains_key(&m)
-                    || ctx.maintainer.part_refusals.contains_key(&m);
-                if let Some(error) = self.held_error.take().filter(|_| !placement_refused) {
-                    let reason = Param::reason(error);
-                    let message = messages::auto_move_failed(&self.symbol, side, price, reason);
-                    ctx.maintainer.warn(&m, message, true, now);
-                } else if !ctx.maintainer.warned.contains_key(&m) {
+                if !ctx.maintainer.warned.contains_key(&m) {
                     let is_past = ctx.maintainer.missed_replacement(&self.k)
                         && self.rests_past(ctx, price, &initial.market).is_some();
                     let message = if is_past {
