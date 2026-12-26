@@ -32,7 +32,8 @@ interface DispatchInputs {
   readonly policy: HostOpeningOrderPolicy;
   readonly market: (symbol: string) => Market;
   readonly positions: (symbol: string) => readonly Position[];
-  readonly prepare: (order: PlaceOrderOpts) => PlaceOrderOpts;
+  /** `index` is the place in `orders` of the order this one comes from. */
+  readonly prepare: (order: PlaceOrderOpts, index: number) => PlaceOrderOpts;
   readonly dispatch: (order: PlaceOrderOpts) => Promise<readonly string[]>;
   readonly assertCurrent: () => void;
   readonly batchAdmission?: HostOpeningAdmission;
@@ -123,9 +124,9 @@ export const dispatchAcknowledgedOrders = async ({
     ) {
       throw notSent('Opening admission changed the order identity or increased its size');
     }
-    const order = prepare(admitted);
+    const order = prepare(admitted, part.index);
     // and never more whole lots than its part
-    const partLots = prepare({ ...admitted, amount: part.order.amount }).amount;
+    const partLots = prepare({ ...admitted, amount: part.order.amount }, part.index).amount;
     if ((order.amount > admitted.amount && !noise(order.amount, admitted.amount)) || order.amount > partLots)
       throw notSent('Opening admission increased the order size');
     if (
@@ -222,7 +223,7 @@ export const dispatchAcknowledgedOrders = async ({
       order: source,
     };
     try {
-      const order = prepare(source);
+      const order = prepare(source, index);
       const closeOnly = isClosing(order);
       const key = JSON.stringify([order.symbol, order.side]);
       const exposure = closeOnly
@@ -257,7 +258,7 @@ export const dispatchAcknowledgedOrders = async ({
             clientOrderId: _id,
             ...rest
           } = order;
-          closing = prepare({ ...rest, amount: exposure.reducingSize, reduceOnly: true });
+          closing = prepare({ ...rest, amount: exposure.reducingSize, reduceOnly: true }, index);
         }
         closingCredit.set(key, (closingCredit.get(key) ?? 0) + (closing.amount || Infinity));
         pending.push(send({ index, kind: 'closing', order: closing }));

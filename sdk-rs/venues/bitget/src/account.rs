@@ -408,8 +408,15 @@ impl BitgetFutures {
         self.account_request(cx, paths::SETTINGS.to_owned(), None, Request::Probe);
     }
 
+    /// Follows every change of the detected mode: exec sizes a full close by it.
+    pub(crate) fn publish_account_mode(&self, cx: &mut Cx<'_, Pending>) {
+        cx.store
+            .set_unified_account(self.account.detected && self.account.uta);
+    }
+
     fn private_detected(&mut self, cx: &mut Cx<'_, Pending>) {
         self.account.detected = true;
+        self.publish_account_mode(cx);
         self.account.signature_rejections = 0;
         self.account.probe.succeeded(cx, &());
         self.connect(cx, 3);
@@ -1733,6 +1740,7 @@ impl BitgetFutures {
         }
         self.account.probe.succeeded(cx, &());
         self.account.detected = false;
+        self.publish_account_mode(cx);
         self.account.generation += 1;
         self.account.fresh_positions.failed(cx, 0, u32::MAX, &error);
         for timer in [
@@ -1915,6 +1923,7 @@ impl BitgetFutures {
         self.account.uta = true;
         self.account.generation += 1;
         self.account.detected = false;
+        self.publish_account_mode(cx);
         self.account.positions_in_flight = false;
         self.account.balance_in_flight = false;
         self.account.orders_in_flight = false;
@@ -2731,23 +2740,7 @@ impl BitgetFutures {
                     let Some(order) = orders.first() else {
                         continue;
                     };
-                    // post_only_cancel: native cancelReason on the private order channel.
-                    // https://www.bitget.com/api-doc/contract/websocket/private/Orders-Channel
-                    if raw.cancel_reason == "post_only_cancel"
-                        && order.status == OrderStatus::Canceled
-                        && !self
-                            .account
-                            .terminal
-                            .get(&order.id)
-                            .is_some_and(|until| *until > cx.now)
-                    {
-                        let error = VenueError::post_only_refused(
-                            "Bitget post-only order cancelled",
-                            raw.cancel_reason.as_ref(),
-                        )
-                        .venue_code("post_only_cancel");
-                        cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
-                    }
+                    self.note_exchange_cancel(cx, &raw, order);
                     useful = true;
                     let status = raw_status(&raw);
                     let explicit_fill = matches!(
@@ -3042,6 +3035,13 @@ impl BitgetFutures {
             .ws_order_revisions
             .insert(id.to_owned(), self.account.ws_order_clock);
         self.account.opened.insert(id.to_owned(), now + 5_000.0);
+    }
+
+    pub(crate) fn order_terminal_now(&self, id: &str, now: f64) -> bool {
+        self.account
+            .terminal
+            .get(id)
+            .is_some_and(|until| *until > now)
     }
 
     pub(crate) fn order_terminal(&self, id: &str) -> bool {
@@ -3673,7 +3673,7 @@ impl BitgetFutures {
             }),
         };
         let mut base = base;
-        if raw.cancel_reason == "post_only_cancel" {
+        if crate::exchange_cancel::post_only(&raw.cancel_reason) {
             base.extra
                 .get_or_insert_with(OrderExtra::default)
                 .reject_reason = Some(RejectReason::PostOnly);
@@ -4011,11 +4011,14 @@ fn trailing_state(raw: &OrderRow<'_>) -> Option<(String, f64)> {
 }
 
 /// Bitget key refusals no retry can fix (REST common codes): empty or invalid
-/// key/passphrase, missing key, permission or IP, wrong environment. 40009 (bad
-/// signature) is final only after one re-signed resend; others stay transient.
+/// key/passphrase, missing key, permission or IP, wrong environment (40099, a
+/// demo-trading key on live). 40009 (bad signature) is final only after one
+/// re-signed resend; others stay transient. A fractional code matches none, as
+/// in `trading::native_code`.
 fn key_rejection(code: f64, msg: &str) -> Option<ErrorKind> {
-    match code as i64 {
-        40001 | 40006 | 40009 | 40011 | 40012 | 40037 => Some(ErrorKind::AuthInvalid),
+    let code = if code.fract() == 0.0 { code as i64 } else { 0 };
+    match code {
+        40001 | 40006 | 40009 | 40011 | 40012 | 40037 | 40099 => Some(ErrorKind::AuthInvalid),
         40014 | 40018 => Some(ErrorKind::AuthPermission),
         _ if msg
             .to_ascii_lowercase()
@@ -4177,6 +4180,13 @@ mod secondary_policy_tests {
 mod key_refusal_tests {
     use super::*;
     use safe_cex_engine::classify::{Intent, Native, NativeCode, Verdict};
+
+    #[test]
+    fn a_fractional_code_is_not_a_key_refusal() {
+        assert_eq!(key_rejection(40099.0, ""), Some(ErrorKind::AuthInvalid));
+        assert_eq!(key_rejection(40099.5, ""), None);
+        assert_eq!(key_rejection(40006.25, ""), None);
+    }
 
     /// A write and a read refused with the same key code carry the same kind;
     /// 40009 keeps its one re-signed resend first.

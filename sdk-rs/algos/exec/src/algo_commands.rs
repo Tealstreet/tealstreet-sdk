@@ -1,6 +1,6 @@
 //! CLI entry points into the account's existing typed algo instances.
 use crate::placement::{Placement, n, number, tradfi_preflight};
-use crate::{Evaluation, Host, failed, log, resolve, rows};
+use crate::{Evaluation, Host, failed, log, priced, resolve, rows};
 use serde_json::{Value, json};
 #[derive(Clone, Debug, PartialEq)]
 pub enum AlgoRequest {
@@ -89,11 +89,7 @@ fn size(
         .find(|m| m["symbol"] == symbol)
         .ok_or_else(|| format!("Market not found for {symbol}"))?;
     tradfi_preflight(store, market)?;
-    let last = rows(store, "tickers")
-        .iter()
-        .find(|t| t["symbol"] == symbol)
-        .map(|t| n(t, "last"))
-        .unwrap_or(0.);
+    let last = n(priced(store, symbol), "last");
     let lot = market["precision"]["amount"]
         .as_f64()
         .filter(|n| *n != 0.)
@@ -176,10 +172,7 @@ fn chase(symbol: &str, args: &[String], store: &Value) -> Result<AlgoRequest, St
         };
         let mut option = json!({"symbol":symbol,"side":side,"size":amount,"reduceOnly":reduce,"maxAttempts":1000,"origin":"cli"});
         if let Some((kind, value)) = terminate {
-            let anchor = rows(store, "tickers")
-                .iter()
-                .find(|t| t["symbol"] == symbol)
-                .map(|t| n(t, "last"))
+            let anchor = Some(n(priced(store, &symbol), "last"))
                 .filter(|p| *p > 0.)
                 .ok_or_else(|| {
                     format!("No anchor price available for {symbol} — can't compute 'to' threshold")

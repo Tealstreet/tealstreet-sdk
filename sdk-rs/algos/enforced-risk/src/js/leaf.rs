@@ -66,7 +66,7 @@ fn answer(family: &str, input: &Wire) -> Res<Wire> {
                             .iter()
                             .map(|order| {
                                 Wire::Bool(attached_legs::is_working_opening_row(
-                                    order, side, orders,
+                                    order, side, orders, None,
                                 ))
                             })
                             .collect(),
@@ -107,6 +107,10 @@ fn answer(family: &str, input: &Wire) -> Res<Wire> {
                         venue,
                         input.get("conditional").is_true(),
                     )),
+                ),
+                (
+                    "attachedStopHeldBy",
+                    Wire::of(&venues::attached_stop_held_by(venue)),
                 ),
                 (
                     "realStopWhileFlat",

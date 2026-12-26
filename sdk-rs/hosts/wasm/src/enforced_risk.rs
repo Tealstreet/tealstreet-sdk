@@ -80,6 +80,27 @@ impl AutoStopMaintainer {
             .map_err(|error| JsError::new(&error))
     }
 
+    #[wasm_bindgen(js_name = noteStore)]
+    pub fn note_store(&mut self, input: &str) -> Result<String, JsError> {
+        self.inner
+            .note_store(input)
+            .map_err(|error| JsError::new(&error))
+    }
+
+    #[wasm_bindgen(js_name = noteSideAnswer)]
+    pub fn note_side_answer(&mut self, input: &str) -> Result<bool, JsError> {
+        self.inner
+            .note_side_answer(input)
+            .map_err(|error| JsError::new(&error))
+    }
+
+    #[wasm_bindgen(js_name = endMaintenance)]
+    pub fn end_maintenance(&mut self, input: &str) -> Result<(), JsError> {
+        self.inner
+            .end_maintenance(input)
+            .map_err(|error| JsError::new(&error))
+    }
+
     #[wasm_bindgen(js_name = beginRound)]
     pub fn begin_round(&mut self, input: &str) -> Result<String, JsError> {
         self.inner

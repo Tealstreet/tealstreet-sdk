@@ -36,4 +36,20 @@ describe('jsonExitCode', () => {
       write.mockRestore();
     }
   });
+
+  it('is 129 when the terminal ended the run before its document, as a SIGHUP did', async () => {
+    const write = writes();
+    try {
+      const unfinished = await fresh();
+      expect(unfinished.jsonTerminalGoneExitCode()).toBe(129);
+      const failed = await fresh();
+      await failed.emitJson({ ok: false, code: 'INTERNAL_ERROR' });
+      expect(failed.jsonTerminalGoneExitCode()).toBe(1);
+      const passed = await fresh();
+      await passed.emitJson({ ok: true });
+      expect(passed.jsonTerminalGoneExitCode()).toBe(0);
+    } finally {
+      write.mockRestore();
+    }
+  });
 });

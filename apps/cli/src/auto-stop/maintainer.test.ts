@@ -206,6 +206,9 @@ const fakeCore = () => {
       if (result.kind !== 'done') return { finished: true };
       return results.length === 1 ? amend(59_100) : { finished: true };
     }),
+    noteStore: vi.fn(() => ({ round: false, asks: [] })),
+    noteSideAnswer: vi.fn(() => false),
+    endMaintenance: vi.fn(),
     active: vi.fn(() => true),
     admitOrder: vi.fn(() => admitted),
     takeEvents: vi.fn(() => []),

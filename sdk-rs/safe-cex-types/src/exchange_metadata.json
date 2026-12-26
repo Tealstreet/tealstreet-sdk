@@ -700,7 +700,7 @@
       "autoDownSizeReduceOrders": false,
       "reduceOrdersLockPositionSize": false,
       "tickInterval": 500,
-      "supportsChaser": false,
+      "supportsChaser": true,
       "supportsPositionMargin": false,
       "supportsClosedPnLEndpoint": false,
       "supportsPartialStops": true,

@@ -28,7 +28,16 @@ export interface AutoStopStoreView {
   readonly positions: readonly Position[];
   readonly positionsLoaded: boolean;
   readonly positionsComplete: boolean;
+  /** Complete lists this process has seen, counted: the crate tells a new one from the one it saw before. */
+  readonly positionsUndated: number;
+  readonly balanceLoaded: boolean;
+  readonly privateLive: boolean;
   readonly ordersLoaded: boolean;
+  /** `loaded.orders === true`, where `ordersLoaded` is `!== false`. */
+  readonly ordersRead: boolean;
+  readonly ordersStale: boolean;
+  /** When the account's whole order list now shown was asked for. */
+  readonly accountOrdersReadAt?: number;
   readonly nativeRemaining: Readonly<Record<string, number>>;
   /** What the store shows per symbol the call may visit; the crate builds each live book from it. */
   readonly trades: Readonly<Record<string, CliTradeSpec>>;
@@ -61,12 +70,16 @@ export type AutoStopAction =
       /** The crate's trigger source for an Auto SL stop (TEAL-755): mark where the venue offers it. */
       readonly slTriggerType?: OrderStopTriggerType;
     }
-  | { readonly kind: 'cancel'; readonly orders: readonly Order[] };
+  | { readonly kind: 'cancel'; readonly orders: readonly Order[] }
+  /** No write: answer `done` after the wait. */
+  | { readonly kind: 'pause'; readonly delayMs: number }
+  /** No write: `done` only once the store holds a read of the symbol's orders sent after this ask. */
+  | { readonly kind: 'readOrders'; readonly symbol: string };
 
 /** How a send ended; `poll` answers a `wait`. */
 export type AutoStopSendResult =
   | { readonly kind: 'done'; readonly ids: readonly string[] }
-  | { readonly kind: 'failed'; readonly message: string; readonly mayHaveTakenEffect: boolean }
+  | { readonly kind: 'failed'; readonly message: string; readonly mayHaveTakenEffect: boolean; readonly venueCode?: string }
   | { readonly kind: 'accountChanged' }
   | { readonly kind: 'poll' };
 
@@ -86,8 +99,23 @@ export type AutoStopEvent =
   | { readonly kind: 'warn'; readonly m: string; readonly message: AutoStopMessage }
   | { readonly kind: 'clearWarning'; readonly m: string }
   | { readonly kind: 'nearLiquidation'; readonly m: string; readonly message: AutoStopMessage }
-  | { readonly kind: 'recheckAfter'; readonly k: string; readonly delayMs: number; readonly account?: string }
-  | { readonly kind: 'cancelRecheck'; readonly k: string; readonly account?: string };
+  /** Each kind is a timer of its own for `k`; its round runs `delayMs` later. */
+  | {
+      readonly kind: 'recheckAfter' | 'retryAfter' | 'checkPastLossAfter';
+      readonly k: string;
+      readonly delayMs: number;
+      readonly account?: string;
+    }
+  | { readonly kind: 'cancelRetry' | 'cancelPastLossCheck'; readonly k: string; readonly account?: string }
+  /** Run the account's round again as soon as this one ends. */
+  | { readonly kind: 'passAgain'; readonly k: string; readonly account?: string };
+
+/** One side whose position the exchange itself must be asked for. */
+export interface AutoStopSideAsk {
+  readonly symbol: string;
+  readonly side: AutoStopSide;
+  readonly id: number;
+}
 
 /** The raw stored records the maintainer reads: the mode, and what the server keeps per side. */
 export interface AutoStopCoreSettings {
@@ -120,6 +148,26 @@ interface RunOwner {
 
 export interface AutoStopCore {
   setSettings(settings: AutoStopCoreSettings): void;
+  /**
+   * The account's store changed, whoever maintains it: the crate follows its open trades, its connection and stops on
+   * their way back. `round`: run one. `asks`: read these sides and answer `noteSideAnswer`. Call again at `dueAt`.
+   */
+  noteStore(input: {
+    readonly account: string;
+    readonly owner: string;
+    readonly view: AutoStopStoreView;
+    readonly listedMarkets: readonly string[];
+    readonly privateConnected: boolean;
+    readonly privateCloses: number;
+    readonly canAsk: boolean;
+    readonly now: number;
+  }): { readonly round: boolean; readonly asks: readonly AutoStopSideAsk[]; readonly dueAt?: number };
+  /** The exchange's answer to an ask; true when it ended the trade. A failed read is no answer. */
+  noteSideAnswer(
+    input: AutoStopSideAsk & { readonly account: string; readonly position: 'flat' | 'open' | 'unlisted' },
+  ): boolean;
+  /** This process stopped maintaining the account: its retries start over when it does again. */
+  endMaintenance(input: { readonly account: string; readonly handedOver: boolean; readonly now: number }): void;
   /** One account round, every side planned before any applies; its first step. One run at a time. */
   beginRound(input: RunOwner & RunContext): AutoStopStep;
   /** `{account, market, exchangeName, side?}`: Auto SL governs that market (and side) here. */
@@ -180,6 +228,9 @@ export interface AutoStopCore {
 
 /** The wasm-bindgen class (`sdk-rs/hosts/wasm/js/engine.d.mts`): JSON strings both ways. */
 export interface WasmAutoStopMaintainer {
+  noteStore(json: string): string;
+  noteSideAnswer(json: string): boolean;
+  endMaintenance(json: string): void;
   setSettings(json: string): void;
   active(json: string): boolean;
   admitOrder(json: string): string;
@@ -214,6 +265,9 @@ export const wrapWasmMaintainer = (
     noteTraderFullStop: (input) => decodeWire(inner.noteTraderFullStop(encodeWire(input))),
     traderFullStopRefusal: (input) => decodeWire(inner.traderFullStopRefusal(encodeWire(input))),
     restoreOwnAutoStops: (input) => inner.restoreOwnAutoStops(encodeWire(input)),
+    noteStore: (input) => decodeWire(inner.noteStore(encodeWire(input))),
+    noteSideAnswer: (input) => inner.noteSideAnswer(encodeWire(input)),
+    endMaintenance: (input) => inner.endMaintenance(encodeWire(input)),
     beginRound: (input) => decodeWire(inner.beginRound(encodeWire(input))),
     beginTighten: (input) => decodeWire(inner.beginTighten(encodeWire(input))),
     resolve: (input) => decodeWire(inner.resolve(encodeWire(input))),

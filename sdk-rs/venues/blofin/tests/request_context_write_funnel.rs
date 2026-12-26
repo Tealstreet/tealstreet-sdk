@@ -90,6 +90,12 @@ fn reply(
     answer(h, &request, status, body)
 }
 
+fn reply_batch(h: &mut Harness, body: &str) -> HashMap<RequestId, RoutingIntent> {
+    let request = h.take("batch-orders");
+    let body = batch_placement_ack(&request, body);
+    answer(h, &request, 200, &body)
+}
+
 fn answer(
     h: &mut Harness,
     request: &HttpRequest,
@@ -361,10 +367,8 @@ fn a_placement_batch_is_a_primary_managed_mutation() {
     let rows: serde_json::Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
     assert_eq!(rows[0]["instId"], "BTC-USDT");
     assert_eq!(rows[0]["size"], "1");
-    reply(
+    reply_batch(
         &mut h,
-        "batch-orders",
-        200,
         r#"{"code":"0","data":[{"orderId":"1","code":"0","msg":"success"}]}"#,
     );
     assert_eq!(succeeded(&h, 7), r#"["1"]"#);
@@ -457,10 +461,8 @@ fn queued_commands_wait_without_io_and_run_in_fifo_order() {
     command(&mut h, cancel(8));
     command(&mut h, margin(9, true));
     assert_eq!(h.pending.len(), 1, "only the active job sends");
-    let intents = reply(
+    let intents = reply_batch(
         &mut h,
-        "batch-orders",
-        200,
         r#"{"code":"0","data":[{"orderId":"1","code":"0","msg":"success"}]}"#,
     );
     managed(&h, &intents, "cancel-batch-orders");
@@ -478,10 +480,8 @@ fn a_dequeue_replan_refusal_is_not_sent_and_wakes_the_next() {
     command(&mut h, margin(9, true));
     // The amend target is gone by the time the amend is planned.
     h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","price":"60000","state":"canceled"}]}"#);
-    let intents = reply(
+    let intents = reply_batch(
         &mut h,
-        "batch-orders",
-        200,
         r#"{"code":"0","data":[{"orderId":"1","code":"0","msg":"success"}]}"#,
     );
     assert_eq!(failure(&h, 8).outcome, Some(Outcome::NotSent));
@@ -500,10 +500,8 @@ fn an_expired_parked_command_fails_once_and_never_sends() {
     command(&mut h, margin(9, true));
     // The caller's wait lapses while the command is parked behind job 7.
     fire_until(&mut h, 200.0);
-    let intents = reply(
+    let intents = reply_batch(
         &mut h,
-        "batch-orders",
-        200,
         r#"{"code":"0","data":[{"orderId":"1","code":"0","msg":"success"}]}"#,
     );
     assert_eq!(
@@ -525,10 +523,8 @@ fn an_expired_parked_command_fails_once_and_never_sends() {
 fn a_documented_row_refusal_is_rejected_with_its_code() {
     let mut h = seeded();
     command(&mut h, place(7, 1.0));
-    reply(
+    reply_batch(
         &mut h,
-        "batch-orders",
-        200,
         r#"{"code":"0","data":[{"orderId":"","code":"102015","msg":"Order price is not within the price limit"}]}"#,
     );
     let error = failure(&h, 7);
@@ -554,10 +550,8 @@ fn a_documented_setting_refusal_is_rejected() {
 fn an_unlisted_row_code_is_unknown() {
     let mut h = seeded();
     command(&mut h, place(7, 1.0));
-    reply(
+    reply_batch(
         &mut h,
-        "batch-orders",
-        200,
         r#"{"code":"0","data":[{"orderId":"","code":"999999","msg":"new"}]}"#,
     );
     assert_eq!(failure(&h, 7).outcome, Some(Outcome::Unknown));
@@ -567,10 +561,8 @@ fn an_unlisted_row_code_is_unknown() {
 fn a_cancel_scoped_gone_code_on_a_placement_is_unknown() {
     let mut h = seeded();
     command(&mut h, place(7, 1.0));
-    reply(
+    reply_batch(
         &mut h,
-        "batch-orders",
-        200,
         r#"{"code":"0","data":[{"orderId":"","code":"1000","msg":"The order has been canceled"}]}"#,
     );
     assert_eq!(failure(&h, 7).outcome, Some(Outcome::Unknown));
@@ -726,17 +718,15 @@ fn a_refusal_mid_split_keeps_the_earlier_accepted_ids() {
         .map(|id| serde_json::json!({"orderId": id, "code": "0", "msg": "success"}))
         .collect();
     let body = serde_json::json!({"code": "0", "data": rows}).to_string();
-    reply(&mut h, "batch-orders", 200, &body);
+    reply_batch(&mut h, &body);
     let at = h.now + 350.0;
     let intents = fire_until(&mut h, at);
     let (request, _) = managed(&h, &intents, "batch-orders");
     let sent: Vec<serde_json::Value> =
         serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
     assert_eq!(sent.len(), 1);
-    reply(
+    reply_batch(
         &mut h,
-        "batch-orders",
-        200,
         r#"{"code":"0","data":[{"orderId":"","code":"103003","msg":"Insufficient balance"}]}"#,
     );
     let error = failure(&h, 7);
@@ -767,7 +757,7 @@ fn a_maximum_split_streams_fifty_calls_through_one_plan() {
             .collect();
         all.extend(ids);
         let body = serde_json::json!({"code": "0", "data": rows}).to_string();
-        reply(&mut h, "batch-orders", 200, &body);
+        reply_batch(&mut h, &body);
         let at = h.now + 350.0;
         intents = fire_until(&mut h, at);
     }
@@ -1091,10 +1081,8 @@ fn a_queued_leverage_is_planned_against_the_state_at_its_wake() {
     command(&mut h, mode(9, true));
     // Planned at entry this would be one net leg; at its wake it is the join.
     command(&mut h, leverage(10));
-    reply(
+    reply_batch(
         &mut h,
-        "batch-orders",
-        200,
         r#"{"code":"0","data":[{"orderId":"1","code":"0","msg":"success"}]}"#,
     );
     reply(
@@ -1342,7 +1330,15 @@ fn a_reduce_only_close_waits_for_the_reconcile_read() {
 #[test]
 fn a_captured_refusal_with_order_id_zero_is_not_an_unknown_outcome() {
     let mut h = seeded();
-    command(&mut h, place(830, 1.0));
+    let mut order = limit(1.0);
+    order.client_order_id = Some("x".into());
+    command(
+        &mut h,
+        Command::PlaceOrders {
+            command: 830,
+            orders: vec![order],
+        },
+    );
     reply(
         &mut h,
         "batch-orders",
@@ -1364,7 +1360,15 @@ fn a_captured_refusal_with_order_id_zero_is_not_an_unknown_outcome() {
 #[test]
 fn a_price_above_the_sell_band_is_rejected_with_the_venue_limit() {
     let mut h = seeded();
-    command(&mut h, place(832, 1.0));
+    let mut order = limit(1.0);
+    order.client_order_id = Some("probe102125a".into());
+    command(
+        &mut h,
+        Command::PlaceOrders {
+            command: 832,
+            orders: vec![order],
+        },
+    );
     reply(
         &mut h,
         "batch-orders",
@@ -1394,10 +1398,8 @@ fn listed_refusal_codes_in_a_successful_envelope_are_not_unknown() {
     for code in ["102122", "102123", "102124", "102125", "102016"] {
         let mut h = seeded();
         command(&mut h, place(840, 1.0));
-        reply(
+        reply_batch(
             &mut h,
-            "batch-orders",
-            200,
             &format!(
                 r#"{{"code":"0","msg":"","data":[{{"orderId":"","code":"{code}","msg":"refused"}}]}}"#
             ),
@@ -1542,10 +1544,8 @@ fn mixed_cancel_outcomes_reference_targets_without_placing_them() {
 fn a_code_zero_row_retains_acceptance_when_legacy_message_policy_stops() {
     let mut h = seeded();
     command(&mut h, place(860, 1.0));
-    reply(
+    reply_batch(
         &mut h,
-        "batch-orders",
-        200,
         r#"{"code":"0","msg":"","data":[{"orderId":"9","code":"0","msg":"Order placed successfully"}]}"#,
     );
     // TS:2254 stops on this message; code 0 still proves the order was placed.

@@ -126,21 +126,32 @@ pub struct Page {
     socket: Socket,
     pub seen: Vec<Value>,
     pub resume_id: Option<String>,
+    /// The in-band companion a later resume of `resume_id` must present.
+    pub resume_proof: Option<String>,
 }
 
 impl Page {
-    /// `token` is the user's proxy token; `resume` a session id to resume.
-    pub async fn open(address: &str, token: &str, resume: Option<&str>) -> Self {
-        let resume = resume.map(|id| format!("&resume={id}")).unwrap_or_default();
-        let url = format!("ws://{address}/account?proxyToken={token}&resumable=1{resume}");
+    /// `token` is the user's proxy token; `resume` a session id to resume and its in-band
+    /// proof, which the page sends as its first frame, as the client does.
+    pub async fn open(address: &str, token: &str, resume: Option<(&str, &str)>) -> Self {
+        let query = resume
+            .map(|(id, _)| format!("&resume={id}"))
+            .unwrap_or_default();
+        let url = format!("ws://{address}/account?proxyToken={token}&resumable=1{query}");
         let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
         let mut page = Self {
             socket,
             seen: Vec::new(),
             resume_id: None,
+            resume_proof: None,
         };
+        if let Some((_, proof)) = resume {
+            page.send(json!({"t": "resume", "d": {"resumeProof": proof}}))
+                .await;
+        }
         let session = page.until("session", |_| true).await;
         page.resume_id = session["resumeId"].as_str().map(str::to_owned);
+        page.resume_proof = session["resumeProof"].as_str().map(str::to_owned);
         page
     }
 

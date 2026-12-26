@@ -126,7 +126,9 @@ fn working_opening_row(input: &Wire) -> Res<Wire> {
         .into_iter()
         .map(Rc::new)
         .collect();
-    Ok(Wire::Bool(is_working_opening_row(&order, side, &orders)))
+    Ok(Wire::Bool(is_working_opening_row(
+        &order, side, &orders, None,
+    )))
 }
 
 /// Raw stored JSON members read as plain JSON.

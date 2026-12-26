@@ -301,3 +301,17 @@ continuation behavior.
 `plan_place_inner` builds stop-loss/take-profit legs only after a limit/market entry, as
 the TS reference does. Any other entry with a non-zero attached leg used to be placed with
 its legs cleared; the whole command now refuses before any write with the engine's shared `stop_entry_legs_refusal` copy.
+
+## Causal open-orders read (TEAL-1006)
+
+`refreshes_orders` is true: every accepted `openOrders` read commits an account cover.
+[GET openOrders](https://github.com/asterdex/api-docs/blob/master/V3(Recommended)/EN/aster-finance-futures-api-v3.md)
+without a symbol lists the whole account in one answer (weight 40, no paging or limit
+parameter), and its documented example row is a `TRAILING_STOP_MARKET`, so stops are in it.
+A failed read, a row that does not map, a listed order whose end Aster already reported, and
+any order change or placement answer while the read was out all leave it without a cover.
+Untriggered legs of a venue strategy order (OTO/OCO) are readable only by strategy ID, so
+they are outside this read; this SDK places none.
+
+The cover speaks only for markets the client carries: an order on any other market neither blocks
+it nor is claimed absent. A row naming no market leaves the read without one.

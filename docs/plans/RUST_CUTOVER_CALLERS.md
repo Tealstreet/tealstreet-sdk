@@ -3944,9 +3944,10 @@ setup: its TS combination never completes the private handshake. Hyro RemoteSign
 is supported with its existing streaming handshake; no REST-only readiness is
 invented for it. Existing external WS signers receive the legacy labels and
 metadata: `bybit` plus `{expires}` for all five Bybit aliases; Binance Spot keeps
-its alias, fixed subscription id and `{apiKey, recvWindow, timestamp}`. These
+its alias and `{apiKey, recvWindow, timestamp}`, under a fresh id like every other
+request, because one socket carries every account's requests (TEAL-1098). These
 values come from exact prepared work, owned public identity and its receipt;
-HTTP does not inherit WS metadata or fixed ids even when query bytes coincide.
+HTTP does not inherit WS metadata even when query bytes coincide.
 Production routing never imports a TS venue class. Wire-comparison tests retain
 the legacy WS methods only as independent test references.
 

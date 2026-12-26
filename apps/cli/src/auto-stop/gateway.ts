@@ -1,9 +1,18 @@
 // The REPL's one authed news-gateway socket for account-critical frames: the Auto SL maintainer lease (`lease.*`,
 // TEAL-648) and critical-settings revisions (`settings.*`, TEAL-647). The CLI's port of the web's
-// `accountGatewaySocket`, over the same `rpc.auth` handshake as the hosted-webhook relay (cli-core
-// `WebhookRelayClient`). Started from `startRepl` only; one-shot commands never open it.
+// `accountGatewaySocket`. Started from `startRepl` only; one-shot commands never open it.
 
-import { DEFAULT_NEWS_WS_URL, type RelaySocket } from '@tealstreet/cli-core';
+const DEFAULT_NEWS_WS_URL = 'wss://news.tealstreet.io/ws';
+
+/** The part of `WebSocket` the gateway uses. */
+export interface RelaySocket {
+  send(data: string): void;
+  close(): void;
+  onopen: (() => void) | null;
+  onmessage: ((event: { data: unknown }) => void) | null;
+  onclose: (() => void) | null;
+  onerror: ((event: unknown) => void) | null;
+}
 
 export type GatewayStatus = 'closed' | 'connecting' | 'authed' | 'auth_failed';
 

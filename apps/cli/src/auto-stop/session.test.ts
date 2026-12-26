@@ -13,7 +13,7 @@ vi.mock('../auth', () => ({
   getTealstreetApiBaseUrl: vi.fn(() => 'http://localhost:3000'),
 }));
 
-import type { RelaySocket } from '@tealstreet/cli-core';
+import type { RelaySocket } from './gateway';
 import { createGatewaySocket } from './gateway';
 
 /** A socket the test drives: `open`, then `receive` frames. */
@@ -53,7 +53,11 @@ describe('one-shot commands never open the Auto SL socket', () => {
   it('starts the maintainer only from startRepl, and stops it on every REPL exit', () => {
     expect(repl.match(/startAutoStop\(/g)).toHaveLength(1);
     expect(section('export async function startRepl')).toMatch(/startAutoStop\(/);
-    expect(section('export async function startRepl').match(/stopAutoStop\(\)/g)).toHaveLength(2);
+    // every end of the session awaits this one stop (`repl-session-end.ts`)
+    expect(section('export async function startRepl')).toMatch(
+      /const stopSession = stopOnce\(async \(\) => \{[^]*?stopAutoStop\(\);[^]*?\}\);\n  onTerminalGone\(stopSession\);\n  setReplSessionStop\(stopSession\);/,
+    );
+    expect(repl.match(/stopAutoStop\(\)/g)).toHaveLength(1);
     expect(section('export async function runSingleCommand')).not.toMatch(/AutoStop\(/);
     expect(repl.slice(repl.indexOf('async function runSingleCommandJson'))).not.toMatch(/startAutoStop/);
   });

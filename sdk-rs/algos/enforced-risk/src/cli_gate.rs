@@ -157,7 +157,7 @@ pub fn fill_event_units(exchange_name: &str) -> Option<FillEventUnits> {
     match exchange_name {
         "bybit" | "bybitdemo" | "bybitinverse" | "bybitspot" | "hyrotrader" | "paper"
         | "bitrue" | "binance" | "binancepm" | "binancespot" | "hyperliquid"
-        | "hyperliquidspot" | "grvt" | "asterdex" | "weex" | "backpack" => {
+        | "hyperliquidspot" | "grvt" | "asterdex" | "weex" | "backpack" | "paradex" => {
             Some(FillEventUnits::Native)
         }
         "okx" | "okxeu" | "okxdemo" | "okxeudemo" | "kucoin" | "blofin" | "mexc" => {
@@ -557,6 +557,7 @@ pub fn build_cli_enforced_risk_book(
         reservation_of: None,
         frozen_max_loss: None,
         auto_stop_max_adverse_move_bps: None,
+        auto_stop_loss: false,
     }
 }
 
@@ -1145,7 +1146,7 @@ fn full_stop_covering(
             PositionSide::Short => at <= stop + slack,
         }
     };
-    let own = state.whole_stop_of(account, &open, symbol, side, now);
+    let own = state.whole_stop_of(account, &open, orders, symbol, side, now);
     let own_at = own
         .filter(|own| is_full_stop(own))
         .and_then(|own| stop_trigger_of(&own));
@@ -1471,8 +1472,9 @@ fn auto_order_decision(
     let symbol = trade.market.symbol.as_str();
     let account = governed.account;
     let own_stop_under_auto = own.is_some();
-    let state: &AutoStopState = auto.state;
-    let frozen = state.with_frozen_max_loss(book, account, symbol, false);
+    let frozen = auto
+        .state
+        .with_frozen_max_loss(book, account, symbol, false);
     let candidate = Candidate {
         side: order.side,
         legs: vec![leg.clone()],
@@ -1482,13 +1484,12 @@ fn auto_order_decision(
         attached_stop: own,
     };
     let decided = decide_enforced_risk_opening(
-        state,
+        auto.state,
         &frozen,
         &candidate,
         GateMode::Cap,
         !own_stop_under_auto,
         OpeningOptions {
-            preview: false,
             account,
             exchange_name: Some(scene.exchange_name),
         },
@@ -1682,6 +1683,7 @@ mod tests {
     #[test]
     fn only_verified_fill_events_count() {
         assert_eq!(fill_event_units("binance"), Some(FillEventUnits::Native));
+        assert_eq!(fill_event_units("paradex"), Some(FillEventUnits::Native));
         assert_eq!(fill_event_units("okx"), Some(FillEventUnits::Base));
         assert_eq!(fill_event_units("phemex"), None);
     }

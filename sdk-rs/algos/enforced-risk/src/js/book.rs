@@ -143,6 +143,7 @@ pub fn build(spec: &Wire) -> Res<Book> {
         reservation_of,
         frozen_max_loss: spec.maybe::<PerSide>("frozenMaxLoss")?,
         auto_stop_max_adverse_move_bps: spec.maybe::<PerSide>("autoStopMaxAdverseMoveBps")?,
+        auto_stop_loss: spec.get("autoStopLoss").is_true(),
     })
 }
 
@@ -276,6 +277,10 @@ pub fn out(book: &Book) -> Wire {
     put(
         "autoStopMaxAdverseMoveBps",
         book.auto_stop_max_adverse_move_bps.as_ref().map(Wire::of),
+    );
+    put(
+        "autoStopLoss",
+        book.auto_stop_loss.then_some(Wire::Bool(true)),
     );
     data.insert("hooks".to_string(), Wire::Obj(hooks));
     Wire::Obj(data)

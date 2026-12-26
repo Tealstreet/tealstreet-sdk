@@ -1,7 +1,10 @@
+// The protected signer store is Linux-only, so tests that need it are Linux-only too.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 use super::*;
 use safe_cex_engine::signing::{Algorithm, Capability, KeyRef};
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn stopped_delegated_account_is_released_by_resumable_session_close() {
     let f = fixture().await;
@@ -132,6 +135,7 @@ async fn restart_notice_precedes_handover_and_echoes_only_the_current_registrati
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn retained_dispose_requires_this_sockets_admitted_label() {
     let f = fixture().await;
@@ -184,6 +188,7 @@ async fn retained_dispose_requires_this_sockets_admitted_label() {
     returning.close();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn switching_login_during_retention_keeps_the_expiry_on_the_disconnected_user() {
     let f = fixture().await;
@@ -230,6 +235,7 @@ async fn switching_login_during_retention_keeps_the_expiry_on_the_disconnected_u
 
 // AGT-79: switching one device to LOCAL/COSIGNED sends a page dispose first. That
 // detaches only that device; the other device's DELEGATED account keeps running.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn one_devices_dispose_keeps_the_shared_account_for_the_other_device() {
     let f = fixture().await;

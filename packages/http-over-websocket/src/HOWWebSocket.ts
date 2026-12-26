@@ -3,7 +3,7 @@ import Emitter from 'tiny-emitter';
 
 import { ReconnectingWebSocket } from '@tealstreet/reconnecting-websocket/src/ReconnectingWebsocket';
 
-import { getUniqueLatencyDomains, syncServerTime } from './config';
+import { getUniqueLatencyDomains, isTokenExpired, syncServerTime } from './config';
 import { diagnosticUrl, stripDiagnosticUrlQueries } from './diagnosticUrl';
 import { decodeTradeTunnelMessage } from './tradeTunnelBinaryFrame';
 import { noteTunnelDialFailed, noteTunnelDialOpened, tunnelDialUrl } from './tunnelEndpoints';
@@ -70,6 +70,11 @@ export class HOWWebSocket {
   isTokenSent = false;
   tokenSentAt = 0;
   authState = HOWWebSocketAuthState.Unknown;
+  /** The token this session was accepted with; empty when the tunnel admitted it without one. */
+  acceptedToken = '';
+  private sentToken = '';
+  /** The tunnel asked for a new token before the accepted one ends: not tried yet, or tried and failed. */
+  renewal?: 'due' | 'failed';
 
   lastGoodPong = +new Date();
   lastMessageTimeout?: NodeJS.Timeout;
@@ -199,6 +204,21 @@ export class HOWWebSocket {
     );
     return false;
   };
+
+  /** Whether to renew before sending. Once the accepted token ends, the ordinary Bad state renews instead. */
+  isRenewalDue(): boolean {
+    if (this.renewal && this.authState === HOWWebSocketAuthState.Good && isTokenExpired(this.acceptedToken)) {
+      this.renewal = undefined;
+      this.reportAuthFailure('ExpiredSignature');
+    }
+    return this.renewal === 'due';
+  }
+
+  private clearAcceptedToken() {
+    this.acceptedToken = '';
+    this.sentToken = '';
+    this.renewal = undefined;
+  }
 
   private reportAuthFailure(error: string) {
     this.epoch++;
@@ -371,6 +391,7 @@ export class HOWWebSocket {
       this.isTokenSent = false;
       this.tokenSentAt = 0;
       this.authState = HOWWebSocketAuthState.Unknown;
+      this.clearAcceptedToken();
       clearTimeout(this.connectCheckTimeout);
       this.connectCheckTimeout = undefined;
 
@@ -416,6 +437,7 @@ export class HOWWebSocket {
     this.epoch++;
     this.isTokenSent = true;
     this.tokenSentAt = Date.now();
+    this.sentToken = data.token;
     this.authState = HOWWebSocketAuthState.Unknown;
     const message = JSON.stringify(data);
     this.validateAndSend(message, data, true);
@@ -427,10 +449,16 @@ export class HOWWebSocket {
         const json = await decodeTradeTunnelMessage(msgData);
         if (json?.type === 'rpc.auth') {
           //{"type":"rpc.auth","error":"ExpiredSignature"}
-          if (Boolean(json?.error)) {
+          const accepted = this.authState === HOWWebSocketAuthState.Good ? this.acceptedToken : '';
+          if (json?.error === 'ExpiredSignature' && accepted && !isTokenExpired(accepted)) {
+            // Unprompted on a signed-in socket: the token ends soon and still works until then.
+            this.renewal = 'due';
+          } else if (Boolean(json?.error)) {
             this.reportAuthFailure(String(json.error));
           } else {
             this.epoch++;
+            this.acceptedToken = this.sentToken;
+            this.renewal = undefined;
             this.authState = HOWWebSocketAuthState.Good;
           }
         }
@@ -482,6 +510,7 @@ export class HOWWebSocket {
     this.isTimeSynced = false;
     this.isTokenSent = false;
     this.authState = HOWWebSocketAuthState.Unknown;
+    this.clearAcceptedToken();
     clearTimeout(this.lastMessageTimeout);
     if (!this.isDisposed) {
       if (event?.code === 4000 && this.ws?.loopState.phase === 'stopped') {
@@ -673,6 +702,7 @@ export class HOWWebSocket {
     this.isTimeSynced = false;
     this.isTokenSent = false;
     this.authState = HOWWebSocketAuthState.Unknown;
+    this.clearAcceptedToken();
 
     if (this.pingTimeoutId) {
       clearTimeout(this.pingTimeoutId);

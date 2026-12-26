@@ -197,6 +197,9 @@ impl<V: Venue> Engine<V> {
         activation
             .try_reserve_exact(ids.len())
             .map_err(|_| (request, Error::Capacity))?;
+        // Each signing member's guards, held until its signature completes (TEAL-872).
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut guards = Vec::new();
         for id in &ids {
             let managed = &self.io.core.managed_http[id];
             if managed.lifecycle.group_needs_activation() {
@@ -210,6 +213,15 @@ impl<V: Venue> Engine<V> {
                         .signing
                         .validate_managed_activation(attempt, managed.lifecycle.deadline())
                         .map_err(|_| (*id, Error::State))?;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    guards.push((
+                        *id,
+                        self.io
+                            .core
+                            .request_contexts
+                            .authorize(managed.lifecycle.context().owner())
+                            .map_err(|error| (*id, error))?,
+                    ));
                     activation.push((*id, None));
                 } else {
                     let mut packet = managed.original.clone();
@@ -246,6 +258,12 @@ impl<V: Venue> Engine<V> {
                 let member = managed.group.as_mut().unwrap();
                 member.packet = packet;
                 member.permit = Some(permit);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        for (id, held) in guards {
+            if let Some(managed) = self.io.core.managed_http.get_mut(&id) {
+                managed.signing_authority = Some(held);
             }
         }
         self.announce_mutation_group(ids)

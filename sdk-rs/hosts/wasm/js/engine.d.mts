@@ -139,7 +139,10 @@ export function enforcedRiskCall(op: string, input: string): string;
  * tighten runs at a time: drive each to `finished` before starting the next.
  *
  * `view` (the account's store, every call): `{exchangeName, orders, positions: (Position &
- * {liquidationPrice?})[], positionsLoaded, positionsComplete, ordersLoaded?, nativeRemaining?,
+ * {liquidationPrice?})[], positionsLoaded, positionsComplete, balanceLoaded? (`!== false`),
+ * positionsUndated? (complete lists seen so far, counted), positionsRequestedAt?, privateLive?
+ * (initialized and healthy, each `!== false`), ordersLoaded? (`!== false`), ordersRead?
+ * (`=== true`), ordersStale?, accountOrdersReadAt? (`store.ordersReadCover('')`), nativeRemaining?,
  * trades: {[symbol]: TradeSpec (positions and orders may be left out: the view's are used)},
  * plannedStops?, sentBrackets?: {[symbol]: {long?, short?}}, ledger?, chases?, twaps?}`.
  *
@@ -149,8 +152,10 @@ export function enforcedRiskCall(op: string, input: string): string;
  * `{finished: true, retired: true}` (the account changed: send nothing).
  * `Action`: `{kind:'amend', order, price?, amount?}` | `{kind:'placeStop', symbol, side, price,
  * amount, reduceOnly: true}` (`amount` 0 is a Full stop; mint its client order id through
- * `tagAutoStopClientOrderId`) | `{kind:'cancel', orders}`.
- * A result: `{kind:'done', ids?}` | `{kind:'failed', message, mayHaveTakenEffect}` (false only for
+ * `tagAutoStopClientOrderId`) | `{kind:'cancel', orders}` | `{kind:'pause', delayMs}` (no write:
+ * answer `done` after it) | `{kind:'readOrders', symbol}` (no write: `done` only once the store holds
+ * a read of the symbol's orders sent after this ask, else `failed`).
+ * A result: `{kind:'done', ids?}` | `{kind:'failed', message, mayHaveTakenEffect, venueCode?}` (false only for
  * a definitive notSent/rejected) | `{kind:'accountChanged'}` | `{kind:'poll'}`.
  * `RuntimeMessage`: `{key, params, text}`, the web's i18n key and its English text.
  */
@@ -187,6 +192,20 @@ export class AutoStopMaintainer {
   /** `{account, ids, now}`: the ids are Auto SL's again. */
   restoreOwnAutoStops(inputJson: string): void;
   /**
+   * `{account, owner?, view (its `trades` may be empty), listedMarkets: string[], privateConnected?,
+   * privateCloses?, canAsk?, now}`: the account's store changed, whether or not this process maintains
+   * it. `{round: boolean, asks: {symbol, side: 'long' | 'short', id}[], dueAt?}`: run a round; read each
+   * asked side's position from the exchange and answer it through `noteSideAnswer`; call again at `dueAt`.
+   */
+  noteStore(inputJson: string): string;
+  /**
+   * `{account, symbol, side, id, position: 'flat' | 'open' | 'unlisted'}`: the exchange's answer to an
+   * ask (a failed read is none). True when it ended the trade: run a round, which saves that.
+   */
+  noteSideAnswer(inputJson: string): boolean;
+  /** `{account, handedOver?, now}`: this process stopped maintaining the account; its retries start over. */
+  endMaintenance(inputJson: string): void;
+  /**
    * `{account, owner?, lifetime?, view, now, settingsCurrent}`: the account's round (every symbol it
    * holds, both sides), as web's maintenance runs it. `owner`/`lifetime` key its memory (default
    * `cli`/`0`; a new lifetime per sign-in). Returns the first step.
@@ -209,8 +228,10 @@ export class AutoStopMaintainer {
    * Events since the last call, as a JSON array. Each names the side's `account`, `symbol`, `side`:
    * `{kind:'warn', m, message: RuntimeMessage}` (show until cleared) | `{kind:'clearWarning', m}` |
    * `{kind:'nearLiquidation', m, committedLoss, currency, message}` (an info notice) |
-   * `{kind:'recheckAfter', k, delayMs}` (run the account's round `delayMs + 100` later, replacing an
-   * earlier timer for `k`) | `{kind:'cancelRecheck', k}`.
+   * `{kind:'recheckAfter', k, delayMs}` (run the account's round `delayMs + 100` later; one timer a `k`,
+   * at the earliest asked for) | `{kind:'retryAfter', k, delayMs}` (the same on its own timer; one
+   * already set stays) | `{kind:'cancelRetry', k}` | `{kind:'checkPastLossAfter', k, delayMs}` (its own
+   * timer too) | `{kind:'cancelPastLossCheck', k}` | `{kind:'passAgain', k}` (a round right after this one).
    */
   takeEvents(): string;
   /** The frozen max loss record as held now (`trade.enforcedRiskAutoStopFrozen`), JSON. */

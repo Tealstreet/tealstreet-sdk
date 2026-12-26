@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { TwapInstance } from './TwapInstance';
 import { TwapOptions } from './TwapOptions';
-import { OrderSide, OrderType, Market } from '../../types';
+import { OrderSide, OrderStatus, OrderType, Market } from '../../types';
 import { Exchange } from '../../exchanges/base';
 import { chaserOrderManagerInstance } from '../chaserOrder/ChaserOrderManager';
 import type { ChaserOrderInstance } from '../chaserOrder/ChaserOrderInstance';
@@ -124,6 +124,46 @@ describe('TwapInstance — twap chase timeout/fail policy', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it('does not resend a capacity-refused Phemex split cancel at the deadline', async () => {
+    const exchange = makeExchange();
+    Object.assign(exchange, { name: 'phemex' });
+    Object.assign(exchange.store, {
+      observationIds: { orders: 0, positions: 0 },
+      subscribeAccountObservations: () => () => {},
+    });
+    const split = ['first', 'second'].map((id) => ({
+      id, symbol: 'BTCUSDT', price: 49995, amount: 0.1, filled: 0, status: OrderStatus.Open,
+    }));
+    exchange.store.orders.push(...(split as never[]));
+    vi.mocked(exchange.placeOrder).mockResolvedValueOnce(['first', 'second']);
+    const repricing = Promise.withResolvers<void>();
+    const cleanupCancel = Promise.withResolvers<void>();
+    vi.mocked(exchange.cancelOrders).mockReturnValueOnce(repricing.promise).mockReturnValueOnce(cleanupCancel.promise);
+    const twap = new TwapInstance(exchange, makeWorker(), baseOptions({ timeoutPct: 50 }), vi.fn());
+    await twap.placeOrder(0.2);
+    await vi.advanceTimersByTimeAsync(1000);
+    const update = vi.mocked(exchange.on).mock.calls.find(([name]) => name === 'update')?.[1] as
+      (store: Exchange['store']) => Promise<void>;
+    await update(exchange.store);
+    Object.assign(exchange.store.tickersBySymbol.BTCUSDT, { bid: 49996, ask: 50006 });
+    exchange.store.updateIds.orders += 1;
+    const repricingUpdate = update(exchange.store);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(exchange.cancelOrders).toHaveBeenCalledExactlyOnceWith(split);
+    await vi.advanceTimersByTimeAsync(59_000);
+    repricing.reject(Object.assign(new Error('Phemex trading is busy'), {
+      kind: 'rateLimited', outcome: 'notSent', causeCode: 'PHEMEX_TRADING_CAPACITY',
+    }));
+    await repricingUpdate;
+    cleanupCancel.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(exchange.cancelOrders).toHaveBeenCalledExactlyOnceWith(split);
+    expect(exchange.emitter.emit).toHaveBeenCalledWith('warning', expect.stringMatching(/first, second may still be open/));
+    expect(marketCalls(exchange)).toHaveLength(1);
+    await twap.terminate();
   });
 
   it('does not schedule a timeout when timeoutPct is undefined (legacy useChaserOrders path)', async () => {

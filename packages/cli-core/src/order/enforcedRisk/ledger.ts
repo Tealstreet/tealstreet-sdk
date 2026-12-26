@@ -1,5 +1,5 @@
 import type { ExchangeLike } from '../../types';
-import type { Order, OrderFillEvent } from '@tealstreet/safe-cex/src/types';
+import type { Market, Order, OrderFillEvent } from '@tealstreet/safe-cex/src/types';
 import type { EnforcedRiskReservations, ReservationLeg, ReservationOp, SentBrackets } from './policy';
 
 import { fillEventUnits } from '@tealstreet/safe-cex/src/exchanges/fillEventUnits';
@@ -14,16 +14,13 @@ import { EMPTY_RESERVATIONS, isWorkingOpeningRow, legPositions, reservationOp } 
  */
 
 /** The fresh reads the release loop needs; the Rust engine exchange implements both. */
-type ReadableExchange = ExchangeLike & {
+export type ReadableExchange = ExchangeLike & {
   refreshAccountOrders?: (symbols?: string[]) => Promise<void>;
-  readPositions?: () => Promise<unknown>;
-  capabilities?: { freshPositions?: boolean };
 };
 
 /** The venue can prove its positions with a read issued now (the engine refuses `readPositions` otherwise). */
 export const hasFreshPositionsRead = (exchange: ExchangeLike): boolean => {
-  const readable = exchange as ReadableExchange;
-  return typeof readable.readPositions === 'function' && readable.capabilities?.freshPositions === true;
+  return typeof exchange.readPositions === 'function' && exchange.capabilities?.freshPositions === true;
 };
 
 interface Flight {
@@ -113,6 +110,15 @@ export const releaseCliSend = (account: string, sendId: string): void => {
   stepCliLedger(account, { op: 'releaseNotSent', id: sendId });
 };
 
+/** `legPositions` of the store, null where it proves nothing: not loaded, or a leg missing from an incomplete list. */
+const provenLegs = (exchange: ExchangeLike, symbol: string, market: Market): ReturnType<typeof legPositions> => {
+  const { hedged, legs } = legPositions(exchange.store?.positions ?? [], symbol, market);
+  const { positions, positionsComplete } = exchange.store?.loaded ?? {};
+  const proven = (size: number | null) =>
+    positions !== true || (size === 0 && positionsComplete !== true) ? null : size;
+  return { hedged, legs: { long: proven(legs.long), short: proven(legs.short), net: proven(legs.net) } };
+};
+
 const marketOf = (exchange: ExchangeLike, symbol: string) => exchange.store?.markets?.find((m) => m.symbol === symbol);
 
 /**
@@ -127,7 +133,7 @@ export const noteCliFill = (account: string, exchange: ExchangeLike, fill: Order
   const nativeSize =
     units === 'native' ? fill.amount : (market.isInverse ? fill.amount * fill.price : fill.amount) / contractSize;
   if (!Number.isFinite(nativeSize) || nativeSize <= 0) return;
-  const { hedged, legs } = legPositions(exchange.store?.positions ?? [], fill.symbol, market);
+  const { hedged, legs } = provenLegs(exchange, fill.symbol, market);
   let leg: ReservationLeg = 'net';
   if (hedged) {
     // a hedge fill moves the leg its order targets: an opening buy the long, a closing buy the short
@@ -156,7 +162,7 @@ export const noteCliPositions = (account: string, exchange: ExchangeLike, symbol
   if (!ledgers.has(account)) return;
   const market = marketOf(exchange, symbol);
   if (!market) return;
-  const { legs } = legPositions(exchange.store?.positions ?? [], symbol, market);
+  const { legs } = provenLegs(exchange, symbol, market);
   stepCliLedger(account, { op: 'absorbFills', account, symbol, positions: legs });
 };
 

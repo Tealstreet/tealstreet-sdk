@@ -69,6 +69,12 @@ snapshot. A cancel then sends for the
 engine to answer; an amend, which those rows would size, is refused `PAGE_ORDERS_LOADING`; symbol cancels (a nuke sends one per symbol) never wait. Public-only
 mirrors accept source frames without constructing a page engine.
 
+`bitgetAccountMode` reads the flags of the last VENUE_STATE section (TEAL-1090).
+A delta carries that section only when it changed; a snapshot without it, or an
+undetected flag, makes the mode unknown again. It is not `StoreData` and notifies
+nobody: read it when sizing. Only ask it on a Bitget stream, since each venue
+encodes its own bytes.
+
 Derived sections replace socketHealth, activeChasers, activeTWAPs, ordersRisk,
 displayedPositions, displayedMargin and balance.info. Absence preserves state;
 explicit empty values clear it. A connection that sent `scxfSectionDeltas: 2`

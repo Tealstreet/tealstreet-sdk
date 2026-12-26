@@ -4,7 +4,7 @@ use super::book;
 use super::wire::{Res, Wire, obj};
 use crate as er;
 use crate::types::{
-    AssumedFill, AutoStopOpeningOptions, AutoStopOptions, Candidate, ClassifyOptions,
+    AmendMode, AssumedFill, AutoStopOpeningOptions, AutoStopOptions, Candidate, ClassifyOptions,
     EntryStopAmend, GateMode, Leg, OrderSide, Position, PositionSide, StopSize,
     UnknownBracketEntry,
 };
@@ -29,7 +29,9 @@ pub const FAMILIES: &[&str] = &[
     "decideEntryStopAmend",
     "decideStopEdit",
     "decideStopCloser",
+    "decideStopSmaller",
     "decideOpeningAmend",
+    "partialBesideFull",
     "unknownBracketMessage",
     "beyondUnknownMessage",
 ];
@@ -40,17 +42,43 @@ pub fn run(family: &str, input: &Wire) -> Option<Res<Wire>> {
 
 fn answer(family: &str, input: &Wire) -> Res<Wire> {
     Ok(match family {
-        "decideStopEdit" | "decideStopCloser" => Wire::of(&er::decide_stop_edit(
-            &book::build(input.get("book"))?,
-            input.get("side").read()?,
-            &input.get("edit").read()?,
-            input.get("mode").read()?,
-        )),
+        "decideStopEdit" | "decideStopCloser" | "decideStopSmaller" => {
+            Wire::of(&er::decide_stop_edit(
+                &book::build(input.get("book"))?,
+                input.get("side").read()?,
+                &input.get("edit").read()?,
+                input.get("mode").read()?,
+            ))
+        }
         "decideOpeningAmend" => Wire::of(&er::decide_opening_amend(
             &book::build(input.get("book"))?,
             &input.get("amend").read()?,
             input.get("mode").read()?,
         )),
+        "partialBesideFull" => {
+            let built = book::build(input.get("book"))?;
+            let side: PositionSide = input.get("side").read()?;
+            let candidate: Candidate = input.get("candidate").read()?;
+            obj([
+                (
+                    "opening",
+                    Wire::of(&er::enforce_opening_risk(&built, &candidate, GateMode::Cap)),
+                ),
+                (
+                    "budget",
+                    Wire::of(&er::read_enforced_risk_budget(&built, side, None, None)),
+                ),
+                (
+                    "edit",
+                    Wire::of(&er::decide_stop_edit(
+                        &built,
+                        side,
+                        &input.get("edit").read()?,
+                        AmendMode::Refuse,
+                    )),
+                ),
+            ])
+        }
         "isWorkingOpeningOrder" => {
             let built = book::build(input.get("book"))?;
             let index = input.get("index").num()? as usize;
@@ -145,10 +173,13 @@ fn answer(family: &str, input: &Wire) -> Res<Wire> {
         }
         "autoStopBook" => {
             let side: PositionSide = input.get("side").read()?;
+            let built = book::build(input.get("book"))?;
+            let (_, owns_entry_bracket) = ownership(&built, input)?;
             book::out(&er::auto_stop_book(
-                &book::build(input.get("book"))?,
+                &built,
                 side,
                 input.get("price").num()?,
+                owns_entry_bracket.as_ref(),
             ))
         }
         "autoStopOpening" => {

@@ -7706,7 +7706,7 @@
     {
       "venue": "blofin",
       "tape": "sdk-rs/harness/tapes/blofin-private.jsonl",
-      "tapeSha256": "9276017a678740a2c93fb17bf58c092f921816286af99f1cc9671409f67e09f2",
+      "tapeSha256": "c88c25276644827647a5a67d6305a2839ef11b156cfe9a8f983c1630bae26b37",
       "diagnostics": [
         {
           "failures": [
@@ -8698,7 +8698,7 @@
     {
       "venue": "hyperliquid",
       "tape": "sdk-rs/harness/tapes/hyperliquid-private.jsonl",
-      "tapeSha256": "7b13a769157f3523faf2f64109c8594ffaca9e681561e43b59ae7f426d1aeb2e",
+      "tapeSha256": "ecb4bb13147e746fefe8401f1c2d44ebcc02b21e2410d1f049041575fce78bf5",
       "diagnostics": [
         {
           "failures": [
@@ -8714,7 +8714,7 @@
     {
       "venue": "hyperliquid",
       "tape": "sdk-rs/harness/tapes/hyperliquid-spot-private.jsonl",
-      "tapeSha256": "7b2e2323e0e367eaf716b9a80dc458cf6d3f2e00643cc021504dd3e8e7590f46",
+      "tapeSha256": "6c72bb6a05f2415ad55839b1f54caf79dfee0ff3288d9d89c9d090c2d0772d0d",
       "diagnostics": [
         {
           "failures": [

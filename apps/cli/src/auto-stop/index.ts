@@ -3,7 +3,7 @@
 // commands never open the socket and never maintain. A login change tears it down (releasing every lease while the
 // old login's socket is still up) and builds it again for the new user.
 
-import type { ExchangeLike, RelaySocket } from '@tealstreet/cli-core';
+import type { ExchangeLike } from '@tealstreet/cli-core';
 import type { CliAutoStopAdmitRequest, CliAutoStopHost } from '@tealstreet/cli-core/src/order/enforcedRisk/host';
 import { getProxyTokenFromConfig } from '../auth';
 import {
@@ -23,7 +23,7 @@ import {
 import { loadBundledRustEngine, autoStopMaintainerClass } from '../rust-engine';
 import { getStorageEpoch, getStorageOwner, isStorageSessionCurrent, onStorageOwnerChange } from '../storage-context';
 import { wrapWasmMaintainer, type AutoStopSide } from './core';
-import { createGatewaySocket, type GatewayFrame, type GatewaySocket, type GatewayStatus } from './gateway';
+import { createGatewaySocket, type GatewayFrame, type GatewaySocket, type GatewayStatus, type RelaySocket } from './gateway';
 import { autoStopDeviceId, createAutoStopLeases, type AutoStopLeases } from './lease';
 import { createAutoStopDriver, type AutoStopDriver, type MaintainedAccount } from './maintainer';
 

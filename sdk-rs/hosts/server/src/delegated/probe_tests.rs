@@ -1014,6 +1014,7 @@ async fn hyrotrader_server_options_refuse_wrong_private_read_material() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn hosted_venues_use_real_delegated_construction_and_the_existing_probe() {
     tokio::task::LocalSet::new()

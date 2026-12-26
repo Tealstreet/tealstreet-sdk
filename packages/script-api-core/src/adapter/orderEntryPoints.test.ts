@@ -142,7 +142,10 @@ const ENTRY_POINTS: Readonly<Record<string, string>> = Object.freeze({
   'packages/cli-core/src/commands/trading/CloseCommand.ts': 'close',
   'packages/cli-core/src/commands/trading/ScaleCommand.ts': 'scale',
   'packages/cli-core/src/commands/trading/StopCommand.ts': 'stop',
-  'packages/cli-core/src/commands/trading/BreakevenCommand.ts': 'be — a reduce-only stop at the break-even price',
+  // TEAL-1171: be's stop placement moved out of BreakevenCommand.ts, which still sends its take profit.
+  // It sends only an order `prepareCliOrder` prepared, or a price-only `updateOrder`.
+  'packages/cli-core/src/order/moveStop.ts': 'be — the new stop, placed before any old one is cancelled',
+  'packages/cli-core/src/commands/trading/BreakevenCommand.ts': 'be — a take profit when break-even is past the market',
   'packages/cli-core/src/commands/trading/TrailCommand.ts': 'trail — a trailing stop on the open position',
   'packages/cli-core/src/commands/trading/SwarmCommand.ts': 'swarm',
   // TEAL-751: the Auto SL stop is priced and sized by the enforced-risk crate (wasm), not
@@ -156,6 +159,10 @@ const ENTRY_POINTS: Readonly<Record<string, string>> = Object.freeze({
   'apps/web/src/components/agent/executeOemsCommands.ts': 'the Agent, through createWebCoreAdapter',
   'packages/safe-cex/src/crossTrade/runtime/crossTradePlaceOrder.ts': 'the cross-trade copier',
   'packages/exchange-mcp/src/tools.ts': 'the MCP server’s place_order, prepared with `prepareCliOrder`',
+  // Added with the COSIGNED browser client (TEAL-1000). `prepareCliOrder` would make this
+  // example need more than safe-cex-web; the Bybit engine rounds price and amount itself.
+  'packages/safe-cex-web/examples/cosigned-vite/main.ts':
+    'the COSIGNED example page — one limit order, exactly as typed into its form',
 
   /**
    * The long-running managers. A chaser replaces its order up to 1000 times

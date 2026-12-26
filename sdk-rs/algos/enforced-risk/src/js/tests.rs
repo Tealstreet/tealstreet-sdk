@@ -671,6 +671,13 @@ fn a_sides_follow_up_write_goes_before_another_symbols() {
     let mut m = two_symbol_maintainer();
     let mut steps = vec![begin(&mut m, scene.clone(), T0)];
     while steps.len() < 6 && steps.last().unwrap().get("send").is_some() {
+        // the old stop goes only once the store shows its replacement
+        let sent = steps.last().unwrap();
+        if sent["symbol"] == "BTCUSDT" && sent["send"]["kind"] == "placeStop" {
+            let (price, amount) = (&sent["send"]["price"], &sent["send"]["amount"]);
+            let shown = own_stop("n", price.as_f64().unwrap(), amount.as_f64().unwrap());
+            scene["orders"] = json!([own_stop("o1", 59_990.0, 1.0), shown]);
+        }
         let next = resolve(
             &mut m,
             json!({ "kind": "done", "ids": ["n"] }),
@@ -698,7 +705,7 @@ fn a_sides_follow_up_write_goes_before_another_symbols() {
     };
     let (place, cancel) = (
         at("BTCUSDT", "placeStop").unwrap(),
-        at("BTCUSDT", "cancel").unwrap(),
+        at("BTCUSDT", "cancel").unwrap_or_else(|| panic!("no cancel: {steps:?}")),
     );
     assert_eq!(cancel, place + 1, "{sends:?}");
     assert!(at("ETHUSDT", "placeStop").is_some(), "{sends:?}");

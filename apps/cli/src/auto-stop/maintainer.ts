@@ -8,7 +8,7 @@
 
 import { cliTradeSpec, runningCliChases, runningCliTwaps } from '@tealstreet/cli-core/src/order/enforcedRisk/book';
 import { asAutoStopSend } from '@tealstreet/cli-core/src/order/enforcedRisk/gate';
-import { cliLedgerOf, sentBracketsOf } from '@tealstreet/cli-core/src/order/enforcedRisk/ledger';
+import { cliLedgerOf, hasFreshPositionsRead, sentBracketsOf } from '@tealstreet/cli-core/src/order/enforcedRisk/ledger';
 import {
   callEnforcedRisk,
   type CliAdmitOutcome,
@@ -19,6 +19,7 @@ import {
   type EnforcedRiskModeSettings,
   type EnforcedRiskPlannedStops,
 } from '@tealstreet/cli-core/src/order/enforcedRisk/policy';
+import { answered, READ_LIMIT_MS } from '@tealstreet/cli-core/src/order/positionProof';
 import type { ExchangeAccountConfig, ExchangeLike } from '@tealstreet/cli-core';
 import type {
   CliAutoStopAdmitRequest,
@@ -49,6 +50,10 @@ export const SYNC_INTERVAL_MS = 5_000;
 export const SAFETY_ROUND_MS = 30_000;
 /** The crate's recheck delay is padded by this, as the web host pads it. */
 const RECHECK_PAD_MS = 100;
+/** How long a proof of the symbol's orders is waited for, and how often it is asked for again (as web). */
+const ORDERS_READ_WAIT_MS = 3_000;
+const ORDERS_REASK_MS = 1_000;
+const ORDERS_READ_POLL_MS = 50;
 /** A pre-entry tighten waits this long for a running pass before it refuses the opening. */
 const TIGHTEN_WAIT_MS = 5_000;
 /** A run the crate keeps going after it was told to stop is abandoned after this many answers. */
@@ -168,7 +173,7 @@ export const frozenChange = (stored: unknown, held: unknown): Record<string, unk
       for (const side of ['long', 'short'] as const) {
         const was = sideOf(stored, account, symbol, side);
         const now = sideOf(held, account, symbol, side);
-        if (JSON.stringify(was ?? null) === JSON.stringify(now ?? null)) continue;
+        if (canonical(was ?? null) === canonical(now ?? null)) continue;
         change ??= emptyRecord();
         setFrozenSide(change, account, symbol, side, isPlainRecord(now) ? now : null, true);
       }
@@ -256,6 +261,10 @@ interface Tracked {
   readonly unsubscribe: () => void;
   lastOrders: unknown;
   lastPositions: unknown;
+  /** What `noteStore` last saw, and when the crate asked to look again. */
+  lastNoted?: string;
+  dueTimer?: ReturnType<typeof setTimeout>;
+  asking?: boolean;
   debounce?: ReturnType<typeof setTimeout>;
   lastAction?: { text: string; at: number };
   /** Bumped on every grant and every loss: a round writes only under the grant it started with. */
@@ -335,6 +344,23 @@ const bookLoaded = (store: StoreOf): boolean => store.loaded?.positions === true
 const accountObserved = (store: StoreOf): boolean =>
   store.socketHealth?.privateInitialized === true && store.socketHealth.privateHealthy === true && bookLoaded(store);
 
+const privateLive = (store: StoreOf): boolean =>
+  store.socketHealth?.privateInitialized !== false && store.socketHealth?.privateHealthy !== false;
+
+/**
+ * Complete position lists seen per exchange. One counts when a new table arrives already proven complete, as web tells
+ * tables apart; a store that does not number its tables never counts one.
+ */
+const completeLists = new WeakMap<ExchangeLike, { table: number | undefined; count: number }>();
+const completeListsOf = (exchange: ExchangeLike): number => {
+  const table = exchange.store?.observationIds?.positions;
+  const seen = completeLists.get(exchange) ?? { table: undefined, count: 0 };
+  if (table !== undefined && table !== seen.table && exchange.store?.loaded?.positionsComplete === true) seen.count++;
+  seen.table = table;
+  completeLists.set(exchange, seen);
+  return seen.count;
+};
+
 /** The symbols `account` has an excluded side on, in an exclusions record. */
 const excludedSymbolsOf = (excluded: unknown, account: string): string[] =>
   Object.keys(isPlainRecord(own(excluded, account)) ? (own(excluded, account) as object) : {});
@@ -348,6 +374,28 @@ const symbolsOf = (exchange: ExchangeLike, extra: readonly string[]): string[] =
   return [...symbols];
 };
 
+/** The account's rows and what is known of them, without any symbol's book. */
+const accountRowsOf = (exchange: ExchangeLike) => {
+  const store = exchange.store ?? {};
+  const orders = store.orders ?? [];
+  const readAt = store.ordersReadCover?.('');
+  return {
+    exchangeName: exchange.name,
+    orders,
+    positions: store.positions ?? [],
+    positionsLoaded: store.loaded?.positions === true,
+    positionsComplete: store.loaded?.positionsComplete === true,
+    positionsUndated: completeListsOf(exchange),
+    balanceLoaded: store.loaded?.balance !== false,
+    privateLive: privateLive(store),
+    ordersLoaded: store.loaded?.orders !== false,
+    ordersRead: store.loaded?.orders === true,
+    ordersStale: store.loaded?.ordersStale === true,
+    ...(readAt !== undefined ? { accountOrdersReadAt: readAt } : {}),
+    nativeRemaining: Object.fromEntries(orders.map((o) => [o.id, o.extra?.remainingNative ?? o.remaining])),
+  };
+};
+
 /** The account's store as the crate reads it: the rows, and what the store shows for each symbol it may visit. */
 export const storeViewOf = (
   account: string,
@@ -356,7 +404,6 @@ export const storeViewOf = (
   extra: readonly string[] = [],
 ): AutoStopStoreView => {
   const store = exchange.store ?? {};
-  const orders = store.orders ?? [];
   const trades: Record<string, ReturnType<typeof cliTradeSpec>> = {};
   const sentBrackets: Record<string, { long?: number; short?: number }> = {};
   const chases: ReturnType<typeof runningCliChases> = [];
@@ -374,13 +421,7 @@ export const storeViewOf = (
     twaps.push(...runningCliTwaps(exchange, symbol));
   }
   return {
-    exchangeName: exchange.name,
-    orders,
-    positions: store.positions ?? [],
-    positionsLoaded: store.loaded?.positions === true,
-    positionsComplete: store.loaded?.positionsComplete === true,
-    ordersLoaded: store.loaded?.orders !== false,
-    nativeRemaining: Object.fromEntries(orders.map((o) => [o.id, o.extra?.remainingNative ?? o.remaining])),
+    ...accountRowsOf(exchange),
     trades,
     ...(plannedStops ? { plannedStops } : {}),
     sentBrackets,
@@ -390,7 +431,9 @@ export const storeViewOf = (
   };
 };
 
-const describe = (action: AutoStopAction): string => {
+type AutoStopWrite = Exclude<AutoStopAction, { readonly kind: 'pause' | 'readOrders' }>;
+
+const describe = (action: AutoStopWrite): string => {
   switch (action.kind) {
     case 'placeStop':
       return `placed a stop on ${action.symbol} at ${action.price}`;
@@ -409,7 +452,11 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
   const now = env.now ?? Date.now;
   const tracked = new Map<string, Tracked>();
   const warned = new Map<string, string>();
-  const rechecks = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Every round the crate asked for later, by kind and side: none of the kinds replaces another's. */
+  const timers = new Map<
+    string,
+    { readonly account: string; readonly at: number; readonly timer: ReturnType<typeof setTimeout> }
+  >();
   let core: AutoStopCore | undefined;
   let coreSettingsKey = '';
   /** Bumped whenever the core is retired: work queued under an older one must not admit. */
@@ -613,6 +660,8 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     const changed = frozenChange(before, after);
     if (!changed) return;
     for (const [account, symbols] of Object.entries(changed)) {
+      // a round speaks for its own account only: a trade another one saw end is that one's round's to save
+      if (entry && account !== entry.account.name) continue;
       for (const [symbol, sides] of Object.entries(symbols as Record<string, Record<string, unknown>>)) {
         for (const [side, record] of Object.entries(sides)) {
           const key = frozenKey(account, symbol, side);
@@ -974,8 +1023,44 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     }
   };
 
+  /** Whether the store came to hold a read of the symbol's orders sent after this ask. */
+  const readOrdersAgain = async (target: WriteTarget, symbol: string): Promise<boolean> => {
+    const { exchange } = target;
+    if (!exchange.requestOrdersRead || typeof exchange.store?.hasOrdersReadCover !== 'function') return false;
+    const until = performance.now() + ORDERS_READ_WAIT_MS;
+    const tokens: string[] = [];
+    let askedAt = -Infinity;
+    let refused = false;
+    while (target.current()) {
+      exchange.syncAccountState?.();
+      if (tokens.some((token) => exchange.store?.hasOrdersReadCover?.(symbol, token))) return true;
+      if (refused || performance.now() >= until) return false;
+      // a row change during a read's flight leaves it unproven: ask again
+      if (performance.now() - askedAt >= ORDERS_REASK_MS) {
+        askedAt = performance.now();
+        exchange.requestOrdersRead([symbol]).then(
+          (token) => tokens.push(token),
+          () => (refused = true),
+        );
+      }
+      await sleep(ORDERS_READ_POLL_MS);
+    }
+    return false;
+  };
+
   const execute = async (target: WriteTarget, action: AutoStopAction): Promise<AutoStopSendResult> => {
     const { exchange } = target;
+    if (action.kind === 'pause') {
+      await sleep(action.delayMs);
+      return target.current() ? { kind: 'done', ids: [] } : { kind: 'accountChanged' };
+    }
+    if (action.kind === 'readOrders') {
+      const proven = await readOrdersAgain(target, action.symbol);
+      if (!target.current()) return { kind: 'accountChanged' };
+      return proven
+        ? { kind: 'done', ids: [] }
+        : { kind: 'failed', message: 'the open orders could not be read again', mayHaveTakenEffect: false };
+    }
     try {
       let ids: string[] = [];
       if (action.kind === 'placeStop') {
@@ -1012,7 +1097,13 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     } catch (error) {
       if (!target.current()) return { kind: 'accountChanged' };
       target.noteAction(`${describe(action)}: failed (${errorMessage(error)})`);
-      return { kind: 'failed', message: errorMessage(error), mayHaveTakenEffect: mayHaveTakenEffect(error) };
+      const venueCode = (error as { venueCode?: unknown } | null)?.venueCode;
+      return {
+        kind: 'failed',
+        message: errorMessage(error),
+        mayHaveTakenEffect: mayHaveTakenEffect(error),
+        ...(typeof venueCode === 'string' ? { venueCode } : {}),
+      };
     }
   };
 
@@ -1031,7 +1122,33 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     };
   };
 
-  const recheckAccount = (k: string): string | undefined => k.split('\u0000')[1];
+  const accountOf = (event: { readonly k: string; readonly account?: string }): string | undefined =>
+    event.account ?? event.k.split('\u0000')[1];
+  const timerKey = (kind: string, k: string) => `${kind}\u0000${k}`;
+  const cancelTimer = (key: string): void => {
+    clearTimeout(timers.get(key)?.timer);
+    timers.delete(key);
+  };
+  /** The event's round, at the earliest time asked for: a later ask never puts it off. */
+  const roundAfter = (
+    event: { readonly kind: string; readonly k: string; readonly account?: string },
+    delayMs: number,
+  ): void => {
+    const account = accountOf(event);
+    if (!account) return;
+    const key = timerKey(event.kind, event.k);
+    const delay = Math.max(delayMs, 0);
+    const at = now() + delay;
+    if ((timers.get(key)?.at ?? Infinity) <= at) return;
+    cancelTimer(key);
+    const timer = unref(
+      setTimeout(() => {
+        timers.delete(key);
+        scheduleRound(account, 0);
+      }, delay),
+    );
+    timers.set(key, { account, at, timer });
+  };
   const sleep = (ms: number) => new Promise<void>((resolve) => unref(setTimeout(resolve, Math.max(ms, 0))));
 
   const drainEvents = (): void => {
@@ -1057,27 +1174,27 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
           warned.delete(`warn\u0000${event.m}`);
           warned.delete(`nearLiquidation\u0000${event.m}`);
           break;
-        case 'recheckAfter': {
-          clearTimeout(rechecks.get(event.k));
-          const account = event.account ?? recheckAccount(event.k);
-          rechecks.set(
-            event.k,
-            unref(
-              setTimeout(
-                () => {
-                  rechecks.delete(event.k);
-                  if (account) scheduleRound(account, 0);
-                },
-                Math.max(event.delayMs, 0) + RECHECK_PAD_MS,
-              ),
-            ),
-          );
+        case 'recheckAfter':
+          roundAfter(event, event.delayMs + RECHECK_PAD_MS);
+          break;
+        case 'checkPastLossAfter':
+          roundAfter(event, event.delayMs);
+          break;
+        // one already set stays: a later refusal never puts the retry off
+        case 'retryAfter':
+          if (!timers.has(timerKey(event.kind, event.k))) roundAfter(event, event.delayMs);
+          break;
+        case 'cancelRetry':
+          cancelTimer(timerKey('retryAfter', event.k));
+          break;
+        case 'cancelPastLossCheck':
+          cancelTimer(timerKey('checkPastLossAfter', event.k));
+          break;
+        case 'passAgain': {
+          const account = accountOf(event);
+          if (account) scheduleRound(account, 0);
           break;
         }
-        case 'cancelRecheck':
-          clearTimeout(rechecks.get(event.k));
-          rechecks.delete(event.k);
-          break;
       }
     }
   };
@@ -1159,7 +1276,8 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     if (!ensureCore(read, true)) return;
     entry.grantReadSeq = undefined;
     const grant = entry.grants;
-    const frozenBefore = core.frozen();
+    // the record as stored, not as the core holds it: a trade the core already saw end goes out as this round's removal
+    const frozenBefore = frozenFor(read.frozen, read.frozenRevision ?? 0);
     const frozenStart = frozenRunStart({ frozen: read.frozen, revision: read.frozenRevision ?? 0 });
     const excludedBefore = core.excluded();
     let first: AutoStopStep;
@@ -1207,18 +1325,99 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     );
   }
 
+  const endMaintenance = (account: string, handedOver: boolean): void => {
+    try {
+      core?.endMaintenance({ account, handedOver, now: now() });
+    } catch {
+      // the next round starts from what the crate holds
+    }
+  };
+
+  /**
+   * The store changed: the crate follows what only a store seen as it changes shows (an open trade's row leaving, the
+   * connection dropping, a shared stop on its way back). It writes nothing; what it ends is saved by the next round.
+   */
+  const noteStore = (entry: Tracked): void => {
+    const { name, exchange } = entry.account;
+    if (!running || !core || tracked.get(name) !== entry || !env.sessionCurrent()) return;
+    clearTimeout(entry.dueTimer);
+    entry.dueTimer = undefined;
+    const store = exchange.store ?? {};
+    const asking = core;
+    let noted: ReturnType<AutoStopCore['noteStore']>;
+    try {
+      noted = core.noteStore({
+        account: name,
+        owner: env.owner(),
+        view: { ...accountRowsOf(exchange), trades: {} },
+        listedMarkets: (store.markets ?? []).map((m) => m.symbol),
+        privateConnected: store.socketHealth?.privateInitialized !== false,
+        privateCloses: store.socketHealth?.privateCloseCountTotal ?? 0,
+        // the lease holder asks: one device's read is enough
+        canAsk: entry.asking !== true && hasFreshPositionsRead(exchange) && writable(entry),
+        now: now(),
+      });
+    } catch (error) {
+      env.warn(`Auto stop loss could not follow ${name}: ${errorMessage(error)}`);
+      return;
+    }
+    if (noted.round) scheduleRound(name);
+    if (noted.dueAt !== undefined)
+      entry.dueTimer = unref(setTimeout(() => noteStore(entry), Math.max(noted.dueAt - now(), 0) + RECHECK_PAD_MS));
+    if (noted.asks.length === 0) return;
+    entry.asking = true;
+    void answered(exchange.readPositions!(), READ_LIMIT_MS)
+      .then(
+        (read) => {
+          if (core !== asking || tracked.get(name) !== entry) return;
+          // no answer in time, or a malformed one, says nothing about any side
+          if (!Array.isArray(read?.open) || !Array.isArray(read.skipped)) return;
+          let ended = false;
+          for (const ask of noted.asks) {
+            const position = read.skipped.includes(ask.symbol)
+              ? 'unlisted'
+              : read.open.some((p) => p.symbol === ask.symbol && p.side === ask.side && p.contracts !== 0)
+                ? 'open'
+                : 'flat';
+            if (core.noteSideAnswer({ account: name, ...ask, position })) ended = true;
+          }
+          if (ended) scheduleRound(name);
+        },
+        () => undefined,
+      )
+      .finally(() => {
+        entry.asking = false;
+        noteStore(entry);
+      });
+  };
+
+  /** What `noteStore` reads beside the rows, so a price tick alone never calls it. */
+  const notedKey = (store: StoreOf): string => {
+    const { loaded, socketHealth, observationIds } = store;
+    return JSON.stringify([
+      observationIds?.positions,
+      loaded?.positions,
+      loaded?.positionsComplete,
+      loaded?.balance,
+      loaded?.orders,
+      loaded?.ordersStale,
+      socketHealth?.privateInitialized,
+      socketHealth?.privateHealthy,
+      socketHealth?.privateCloseCountTotal,
+      store.markets?.length,
+    ]);
+  };
+
   const untrack = (name: string, release: boolean): void => {
     const entry = tracked.get(name);
     if (!entry) return;
     tracked.delete(name);
     clearTimeout(entry.debounce);
+    clearTimeout(entry.dueTimer);
+    endMaintenance(name, false);
     entry.unsubscribe();
     env.leases.leave(name, release);
-    for (const [k, timer] of rechecks)
-      if (recheckAccount(k) === name) {
-        clearTimeout(timer);
-        rechecks.delete(k);
-      }
+    for (const [key, { account }] of [...timers]) if (account === name) cancelTimer(key);
   };
 
   const subscribeStore = (account: MaintainedAccount, onUpdate: () => void): (() => void) => {
@@ -1244,7 +1443,13 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       if (env.settingsCurrent())
         env.leases.noteFrame(account.name, store.socketHealth as PrivateSocketHealth | undefined);
       if (entry.settling && now() >= entry.settling.after && accountObserved(store)) entry.settling.fresh = true;
-      if (store.orders !== entry.lastOrders || store.positions !== entry.lastPositions) {
+      const moved = store.orders !== entry.lastOrders || store.positions !== entry.lastPositions;
+      const noted = notedKey(store);
+      if (moved || noted !== entry.lastNoted) {
+        entry.lastNoted = noted;
+        noteStore(entry);
+      }
+      if (moved) {
         entry.lastOrders = store.orders;
         entry.lastPositions = store.positions;
         scheduleRound(account.name);
@@ -1274,6 +1479,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
         // a takeover lost before its read landed no longer holds anything here, nor refuses this device's openings
         tracking.grantReadSeq = undefined;
         dropStaleFrozen(account.name);
+        endMaintenance(account.name, true);
       },
     });
   };
@@ -1442,7 +1648,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       if (takingOver()) return { applied: apply(takeover) };
       const read = autoStopOn();
       if (!read || !ensureCore(read, true)) return { applied: apply(turnedOff) };
-      const frozenBefore = core!.frozen();
+      const frozenBefore = frozenFor(read.frozen, read.frozenRevision ?? 0);
       const frozenStart = frozenRunStart({ frozen: read.frozen, revision: read.frozenRevision ?? 0 });
       const begin = inputOf();
       const firstStep = core!.beginTighten({
@@ -1514,8 +1720,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       running = false;
       clearInterval(syncTimer);
       clearInterval(roundTimer);
-      for (const timer of rechecks.values()) clearTimeout(timer);
-      rechecks.clear();
+      for (const key of [...timers.keys()]) cancelTimer(key);
       warned.clear();
       retireCore();
     },

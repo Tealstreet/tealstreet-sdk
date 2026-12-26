@@ -127,19 +127,8 @@ export {
 // Import directly from '@tealstreet/cli-core/src/terminal' or '@tealstreet/cli-core/src/executor'
 // in the CLI app instead of through the main package export
 
-// Webhook trust boundary, shared by the standalone CLI and the web listener
+// Webhook trust boundary for untrusted alert bodies (reused by DELEGATED webhooks, TEAL-566)
 export { webhookBodyRefusal, webhookChainRefusal, webhookRefusal } from './webhook/webhookGuard';
-export {
-  WebhookRelayClient,
-  DEFAULT_NEWS_WS_URL,
-  type RelayNotice,
-  type RelaySocket,
-  type RunWebhookBody,
-  type WebhookPrintKind,
-  type WebhookRelayOptions,
-  type WebhookRelayState,
-  type WebhookRunContext,
-} from './webhook/WebhookRelayClient';
 
 // CLI aliases that follow the user across the CLI and browsers
 export {
