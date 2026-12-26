@@ -21,6 +21,8 @@ pub struct AlgoStore {
     pub filled_stop_groups:
         Option<std::sync::Arc<std::collections::VecDeque<safe_cex_engine::model::FilledStopGroup>>>,
     pub positions: Vec<Position>,
+    /// The engine's `Store::unified_account`: a known Bitget UTA account.
+    pub unified_account: bool,
     /// The engine's `Store::positions_requested_at`.
     #[cfg(not(target_arch = "wasm32"))]
     pub positions_requested_at: Option<f64>,

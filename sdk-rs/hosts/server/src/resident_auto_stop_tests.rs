@@ -1748,6 +1748,45 @@ async fn an_empty_list_with_no_balance_read_ends_nothing() {
     assert_eq!(frozen_value(&world.resident), Some(25.0));
 }
 
+/// A resident that saw the frozen long, whose row is then gone from a loaded list while the balance
+/// reads NaN. Its stop still rests, so the symbol is still planned.
+fn closed_on_a_nan_balance(frozen: &Delivery) -> World {
+    let mut world = world();
+    let stop = full_stop_at("auto-1", 59_700.0);
+    world.venue.store.borrow_mut().orders.push(stop);
+    world.resident.deliver(frozen);
+    world.resident.follow_trades(true);
+    let mut store = world.venue.store.borrow_mut();
+    store.balance.as_mut().unwrap().total = f64::NAN;
+    drop(store);
+    world.venue.show(vec![]);
+    assert_eq!(frozen_value(&world.resident), Some(25.0));
+    world
+}
+
+// TEAL-1058: a balance of NaN still proves the list was read, as on the page: the account-wide check
+// ends the closed trade's max loss
+#[tokio::test]
+async fn a_nan_balance_does_not_keep_a_closed_trades_max_loss() {
+    let mut frozen = percent_delivery(1, json!({}));
+    frozen.frozen = json!({ ACCOUNT: { SYMBOL: { "long": {
+        "value": 25.0,
+        "from": { "kind": "percentOfAdjustedBalance", "value": 1 },
+    } } } });
+    let mut world = closed_on_a_nan_balance(&frozen);
+    assert!(world.resident.follow_trades(false));
+    assert_eq!(frozen_value(&world.resident), None);
+}
+
+// TEAL-1058: so does a pass over the symbol that comes first, which else forgets it saw the trade. Under a
+// percentage the pass waits for the balance before it looks, so the max loss is a fixed one here
+#[tokio::test]
+async fn a_pass_on_a_nan_balance_ends_a_closed_trades_max_loss_too() {
+    let mut world = closed_on_a_nan_balance(&frozen_long(1));
+    world.round(true).await;
+    assert_eq!(frozen_value(&world.resident), None);
+}
+
 // TEAL-1071: while a client writes, the exchange is not asked, and nor does the resident wake itself to ask.
 #[tokio::test]
 async fn the_exchange_is_asked_only_while_the_resident_writes() {
@@ -6684,41 +6723,125 @@ async fn an_unread_balance_moves_nothing_and_a_fixed_max_loss_needs_none() {
     drop(clock);
 }
 
+// TEAL-1043: with no page open the resident judges the side itself, once its balance loads. `last`
+// is the price then: 1% of 10,000 on 0.1 BTC puts the max loss near 59,000.
 #[tokio::test]
-async fn a_pending_side_is_never_taken_over_until_it_is_judged() {
-    let pending = serde_json::json!({ACCOUNT: {SYMBOL: {"long": "pending"}}});
-    let mut world = world();
+async fn a_pending_side_is_judged_when_the_balance_loads_on_the_server_first() {
+    for (last, stops) in [(60_000.0, 1), (58_000.0, 0)] {
+        let mut world = unread_world();
+        world.resident.deliver(&percent_delivery(1, pending_long()));
+        world.rounds().await;
+        assert!(world.placed().is_empty(), "nothing is known yet");
+        set_last(&world, last);
+        world.load_balance().await;
+        assert_eq!(world.placed().len(), stops, "{last}");
+        // the settings still say pending, and the price recovers: the verdict stands
+        set_last(&world, 60_000.0);
+        for revision in 2..4 {
+            world
+                .resident
+                .deliver(&percent_delivery(revision, pending_long()));
+            world.rounds().await;
+        }
+        assert_eq!(world.placed().len(), stops, "{last}: {:?}", world.writes());
+        assert_eq!(world.writes().len(), stops);
+        // a page judged it within: its word wins over the resident's
+        world.resident.deliver(&percent_delivery(4, json!({})));
+        world.rounds().await;
+        assert_eq!(world.placed().len(), 1, "{last}");
+    }
+}
+
+// TEAL-1043: "not known" is never "within its max loss"
+#[tokio::test]
+async fn a_pending_side_is_not_judged_before_its_price_arrives() {
+    let mut world = unread_world();
+    let ticker = world
+        .venue
+        .store
+        .borrow_mut()
+        .tickers
+        .remove(SYMBOL)
+        .unwrap();
+    world.resident.deliver(&percent_delivery(1, pending_long()));
+    world.rounds().await;
+    world.load_balance().await;
+    assert!(world.placed().is_empty());
+    assert!(world.long_is_pending(), "no price, so no verdict");
     world
         .venue
         .store
         .borrow_mut()
-        .loaded
-        .as_mut()
-        .unwrap()
-        .balance = false;
-    world.venue.store.borrow_mut().balance = None;
-    world.resident.deliver(&percent_delivery(1, pending));
-    world.rounds().await;
-    world.load_balance().await;
-    assert!(world.placed().is_empty(), "loaded, but not judged");
-    // the page judged it within its max loss, or past it
-    world.resident.deliver(&percent_delivery(
-        2,
-        serde_json::json!({ACCOUNT: {SYMBOL: {"long": true}}}),
-    ));
-    world.rounds().await;
-    assert!(world.placed().is_empty(), "excluded");
-    world.resident.deliver(&percent_delivery(3, json!({})));
+        .tickers
+        .insert(SYMBOL.into(), ticker);
+    let priced = Change {
+        tickers: true,
+        ..Change::default()
+    };
+    assert!(world.resident.wakes(&priced), "the price wakes it");
     world.rounds().await;
     assert_eq!(world.placed().len(), 1);
 }
 
-/// Auto SL turned on with the long's balance unread, which has loaded since.
+// TEAL-1043: a page may judge the side past its max loss after the resident took it over, as the price
+// moved between. The stop then stays as it is and is the trader's: cancelling it would leave none.
+#[tokio::test]
+async fn a_pages_exclusion_after_the_stop_leaves_it_resting() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    world.resident.deliver(&percent_delivery(1, pending_long()));
+    world.rounds().await;
+    assert_eq!(world.writes(), vec!["place"]);
+    let trigger = world.placed()[0].trigger_price.unwrap();
+    world
+        .venue
+        .store
+        .borrow_mut()
+        .orders
+        .push(full_stop_at("auto-1", trigger));
+    clock.set(1_060_000.0);
+    world.rounds().await;
+    // the max loss doubles as well, which would move a stop that was still auto stop loss's
+    let mut excluded = percent_delivery(2, json!({ACCOUNT: {SYMBOL: {"long": true}}}));
+    excluded.mode["maxLoss"]["value"] = json!(2);
+    world.resident.deliver(&excluded);
+    for minute in 2..5 {
+        clock.set(1_000_000.0 + 60_000.0 * f64::from(minute));
+        world.rounds().await;
+    }
+    assert_eq!(world.writes(), vec!["place"], "neither moved nor cancelled");
+}
+
+fn unread_world() -> World {
+    let world = world();
+    {
+        let mut store = world.venue.store.borrow_mut();
+        store.loaded.as_mut().unwrap().balance = false;
+        store.balance = None;
+    }
+    world
+}
+
+fn set_last(world: &World, last: f64) {
+    let mut store = world.venue.store.borrow_mut();
+    store.tickers.get_mut(SYMBOL).unwrap().last = last;
+}
+
+/// The long was open when auto SL was turned on, with its balance unread.
 fn pending_long() -> Value {
     json!({ACCOUNT: {SYMBOL: {"long": "pending"}}})
 }
 
 impl World {
+    fn long_is_pending(&self) -> bool {
+        self.resident
+            .policy
+            .as_ref()
+            .unwrap()
+            .state
+            .is_auto_stop_exclusion_pending(ACCOUNT, SYMBOL, PositionSide::Long)
+    }
+
     /// The long closes, and the resident sees the side flat; it returns the row to open again.
     async fn close_long(&mut self) -> engine::Position {
         let long = self.venue.store.borrow_mut().positions.remove(0);
@@ -6727,13 +6850,14 @@ impl World {
     }
 }
 
-// TEAL-1039 (#4521 review A 1): the settings carry a mark until a page saves its end
+// TEAL-1039 (#4521 review A 1): the settings carry a mark until a page saves its end. The balance
+// stays unread, so only the side seen flat can have ended the mark.
 #[tokio::test]
-async fn a_new_trade_after_a_pending_side_closed_gets_its_stop_despite_a_redelivery() {
-    let mut world = world();
+async fn a_new_trade_after_a_pending_side_closed_is_not_pending_despite_a_redelivery() {
+    let mut world = unread_world();
     world.resident.deliver(&percent_delivery(1, pending_long()));
     world.rounds().await;
-    assert!(world.placed().is_empty(), "not judged");
+    assert!(world.long_is_pending());
     let long = world.close_long().await;
     // another setting changed, twice, with no page to save that the side was flat
     world.resident.deliver(&percent_delivery(2, pending_long()));
@@ -6741,33 +6865,31 @@ async fn a_new_trade_after_a_pending_side_closed_gets_its_stop_despite_a_redeliv
     world.resident.deliver(&percent_delivery(3, pending_long()));
     world.venue.store.borrow_mut().positions.push(long);
     world.rounds().await;
+    assert!(!world.long_is_pending());
+    world.load_balance().await;
     assert_eq!(world.placed().len(), 1, "{:?}", world.venue.sent.borrow());
 }
 
-// A box roll or an account rebuild keeps no memory of a side seen flat: it reads the settings anew.
+// A box roll or an account rebuild keeps no verdict: the new resident judges the open side anew, at
+// the price it finds, and leaves a stop already resting where it is.
 #[tokio::test]
-async fn a_rebuilt_resident_forgets_a_pending_mark_only_where_it_sees_the_side_flat() {
-    // the side is flat when it starts: seen flat again, so the next trade gets its stop
-    let mut flat = world();
-    let long = flat.venue.store.borrow_mut().positions.remove(0);
-    flat.resident.deliver(&percent_delivery(1, pending_long()));
-    flat.rounds().await;
-    flat.venue.store.borrow_mut().positions.push(long);
-    flat.rounds().await;
-    assert_eq!(flat.placed().len(), 1);
-
-    // the next trade is already open: nothing tells it from the one marked, so it is left alone
-    let mut open = world();
-    open.resident.deliver(&percent_delivery(1, pending_long()));
-    open.rounds().await;
-    assert!(open.placed().is_empty());
+async fn a_rebuilt_resident_judges_a_pending_side_anew() {
+    for (last, stops) in [(60_000.0, 1), (58_000.0, 0)] {
+        let mut rebuilt = world();
+        set_last(&rebuilt, last);
+        rebuilt
+            .resident
+            .deliver(&percent_delivery(1, pending_long()));
+        rebuilt.rounds().await;
+        assert_eq!(rebuilt.writes().len(), stops, "{last}");
+        assert!(!rebuilt.long_is_pending());
+    }
 }
 
-// As NX #12235: only an unread balance waits. A loaded one with no positive, finite amount is a max
-// loss of 0: at entry the trade is past it, and in profit the stop goes about breakeven.
+// A loaded balance of 0 or below is a reading, as in NX #12235: a max loss of 0. At entry the trade is past it, and in profit the stop goes about breakeven.
 #[tokio::test]
-async fn a_loaded_balance_of_no_amount_is_a_max_loss_of_zero() {
-    for total in [0.0, -50.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+async fn a_loaded_balance_of_zero_or_less_is_a_max_loss_of_zero() {
+    for total in [0.0, -50.0] {
         for (last, stops) in [(60_000.0, 0), (62_000.0, 1)] {
             let mut world = world();
             {
@@ -6788,6 +6910,93 @@ async fn a_loaded_balance_of_no_amount_is_a_max_loss_of_zero() {
             }
         }
     }
+}
+
+// TEAL-1058: NaN or infinity is no reading: at a max loss of 0 the trade in profit got a stop at
+// about breakeven. It waits, is reported once with its venue, and a real number resumes it.
+#[tokio::test]
+async fn a_balance_that_is_no_finite_number_waits_and_is_reported_once() {
+    let set = |world: &World, total: f64, upnl: f64| {
+        let mut store = world.venue.store.borrow_mut();
+        let balance = store.balance.as_mut().unwrap();
+        (balance.total, balance.upnl) = (total, upnl);
+    };
+    for (total, upnl) in [
+        (f64::NAN, 0.0),
+        (f64::INFINITY, 0.0),
+        (f64::NEG_INFINITY, 0.0),
+        (10_000.0, f64::NAN),
+    ] {
+        let mut world = world();
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.loaded.as_mut().unwrap().balance = false;
+            store.tickers.get_mut(SYMBOL).unwrap().last = 62_000.0;
+        }
+        world.resident.deliver(&percent_delivery(1, json!({})));
+        world.rounds().await;
+        let log = crate::state::log_capture::capture();
+        set(&world, total, upnl);
+        world
+            .venue
+            .store
+            .borrow_mut()
+            .loaded
+            .as_mut()
+            .unwrap()
+            .balance = true;
+        assert!(
+            world.resident.wakes(&Change::default()),
+            "so it is reported"
+        );
+        world.rounds().await;
+        world.rounds().await;
+        assert!(
+            !world.resident.wakes(&Change::default()),
+            "still no reading"
+        );
+        assert!(world.placed().is_empty(), "{total}: {:?}", world.placed());
+        let reports = log.reports();
+        assert_eq!(reports.len(), 1, "{reports:#?}");
+        assert!(
+            reports[0].contains("kind=resident_auto_stop.balance_not_finite")
+                && reports[0].contains(r#"venue=Some("bybit")"#)
+                && !reports[0].contains(ACCOUNT)
+                && !reports[0].contains("user-1"),
+            "{reports:#?}"
+        );
+        drop(log);
+        set(&world, 10_000.0, 0.0);
+        assert!(world.resident.wakes(&Change::default()));
+        world.rounds().await;
+        let placed = world.placed();
+        assert_eq!(placed.len(), 1);
+        let trigger = placed[0].trigger_price.unwrap();
+        assert!(trigger < 59_500.0, "1% of 10,000: {trigger}");
+    }
+}
+
+// TEAL-1058: a stop already there stays where it is
+#[tokio::test]
+async fn a_balance_that_is_no_finite_number_moves_no_stop() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    world.resident.deliver(&percent_delivery(1, json!({})));
+    world.rounds().await;
+    let trigger = world.placed()[0].trigger_price.unwrap();
+    {
+        let mut store = world.venue.store.borrow_mut();
+        store.orders.push(full_stop_at("auto-1", trigger));
+        store.balance.as_mut().unwrap().total = f64::NAN;
+        store.tickers.get_mut(SYMBOL).unwrap().last = 62_000.0;
+    }
+    // a newer setting, so nothing frozen at the first one prices the side
+    let mut newer = percent_delivery(2, json!({}));
+    newer.mode["maxLoss"]["value"] = json!(2);
+    world.resident.deliver(&newer);
+    clock.set(1_060_000.0);
+    world.rounds().await;
+    assert_eq!(world.writes(), vec!["place"]);
 }
 
 /// Where the fixture's own auto stop goes.
@@ -7361,5 +7570,137 @@ async fn clients_hear_that_an_unproven_stop_may_have_joined_another() {
         world.resident.deliver(&delivery(1, true));
         first_stop_after(&mut world, &clock, 1_000_000.0).await;
         assert_eq!(*world.venue.warned.borrow(), heard);
+    }
+}
+
+/// Phemex's own test signer setup: its engine takes private rows only with an identity.
+#[path = "../../../venues/phemex/tests/support/mod.rs"]
+mod phemex_support;
+
+/// `rows` as Phemex pushes them, read by its real decoder.
+fn phemex_orders(rows: &[String]) -> Vec<engine::Order> {
+    use safe_cex_engine::{Action, Event, Response, SocketChannel};
+    const NOW: f64 = 1_700_000_000_000.0;
+    const PRODUCTS: &str = r#"{"code":0,"data":{"perpProductsV2":[{"symbol":"BTCUSDT","type":"PerpetualV2","settleCurrency":"USDT","baseCurrency":"BTC","quoteCurrency":"USDT","qtyStepSize":"0.001","tickSize":"0.1","maxOrderQtyRq":"1000","maxLeverage":"100"}]}}"#;
+    let mut phemex = phemex_support::prepared_engine(phemex_support::Options {
+        key: Some("key".into()),
+        secret: Some("secret".into()),
+        ..Default::default()
+    });
+    phemex.start(NOW);
+    let products = phemex
+        .drain_actions()
+        .find_map(|action| match action {
+            Action::Http(request) if request.url.contains("products") => Some(request.id),
+            _ => None,
+        })
+        .expect("the products read");
+    phemex.handle(
+        NOW,
+        Event::HttpResponse {
+            request: products,
+            response: Response {
+                status: 200,
+                headers: "",
+                body: PRODUCTS,
+            },
+        },
+    );
+    let socket = phemex
+        .drain_actions()
+        .find_map(|action| match action {
+            Action::WsConnect {
+                socket,
+                channel: Some(SocketChannel::Private),
+                ..
+            } => Some(socket),
+            _ => None,
+        })
+        .expect("the private socket");
+    phemex.handle(NOW, Event::WsOpened { socket });
+    let pushed = format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{}]}}"#,
+        rows.join(",")
+    );
+    for text in [
+        r#"{"id":999,"error":null,"result":{"status":"success"}}"#,
+        &pushed,
+    ] {
+        phemex.handle(NOW + 100.0, Event::WsMessage { socket, text });
+    }
+    let orders = phemex.store().orders().to_vec();
+    assert_eq!(orders.len(), rows.len(), "every row was read");
+    orders
+}
+
+/// An untriggered Phemex stop as it lists one: leaves 0 until it fires, and size 0 for a whole one.
+fn phemex_stop_row(id: &str, size: &str, price: f64) -> String {
+    format!(
+        r#"{{"orderID":"{id}","symbol":"BTCUSDT","side":"Sell","posSide":"Merged","orderType":"Stop","ordStatus":"Untriggered","orderQtyRq":"{size}","cumQtyRq":"0","leavesQtyRq":"0","stopPxRp":"{price}","reduceOnly":true,"closeOnTrigger":true,"transactTimeNs":1700000000000000001}}"#
+    )
+}
+
+/// TEAL-1175: its own stop reads as whole and the trader's at its full size, so it keeps one stop.
+#[tokio::test]
+async fn keeps_its_whole_stop_as_phemex_lists_it_beside_the_traders_sized_one() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let (mut world, mut trigger) = placed_auto_1("phemex").await;
+    let show = |world: &World, trigger: f64| {
+        rest(
+            world,
+            phemex_orders(&[
+                phemex_stop_row("auto-1", "0", trigger),
+                phemex_stop_row("trader", "0.05", 59_500.0),
+            ]),
+        );
+    };
+    show(&world, trigger);
+    clock.set(1_100_000.0);
+    let capture = crate::state::log_capture::capture();
+    world.round(true).await;
+    let lines = capture.finish();
+    assert_eq!(world.writes(), ["place"], "both stops are left alone");
+
+    let decision = lines
+        .iter()
+        .find(|line| line.contains("resident auto-sl decision") && line.contains("side=long"))
+        .unwrap_or_else(|| panic!("no decision in {lines:?}"));
+    // `sizedLadder` if its whole stop were read with a size
+    assert!(decision.contains("decision.stopState=fully"), "{decision}");
+    // the trader's stop closes half at a nearer price; with nothing left to close it would not count
+    let committed: f64 = decision
+        .split("decision.committedLoss=")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next()?.parse().ok())
+        .unwrap_or_else(|| panic!("no committed loss in {decision}"));
+    let all_at_own = 0.1 * (60_000.0 - trigger);
+    assert!(
+        committed < all_at_own,
+        "{committed} is not under {all_at_own}"
+    );
+
+    // a new position size only moves the one stop's price
+    for (step, size) in [0.2, 0.05].into_iter().enumerate() {
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.positions[0].contracts = size;
+            store.positions[0].notional = size * 60_000.0;
+        }
+        clock.set(1_200_000.0 + step as f64 * 100_000.0);
+        world.round(true).await;
+        assert_eq!(world.writes().len(), step + 2, "{:?}", world.writes());
+        trigger = match world.venue.sent.borrow().last() {
+            Some(Command::AmendOrder {
+                id,
+                price: Some(price),
+                amount: None,
+                ..
+            }) if id == "auto-1" => *price,
+            other => panic!("not a price move of its own stop: {other:?}"),
+        };
+        show(&world, trigger);
+        clock.set(1_250_000.0 + step as f64 * 100_000.0);
+        world.round(true).await;
+        assert_eq!(world.writes().len(), step + 2, "settled at its new price");
     }
 }

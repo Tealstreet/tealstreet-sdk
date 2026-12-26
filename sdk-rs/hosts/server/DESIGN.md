@@ -815,7 +815,7 @@ with `signStop: true` (TEAL-1102). It gets exactly one answer,
 - `held`: another holder keeps the account, and its algos keep running.
 - `stopped`: the last holder left and the algos have stopped. `open` lists their orders
   with no confirmed cancel as `{symbol, side, orderId?}`; without `orderId` the
-  placement itself was never confirmed (its answer was lost, and the search for it still runs or ended within the last 60 s). A
+  placement itself was never confirmed (its answer was lost, and neither its own row nor a complete order read 60 s later has shown what became of it). A
   cancel is confirmed when the venue accepts it; the server does not wait for the
   order's own end, so a fill that beats an accepted cancel is not listed.
 - `unknown`: the stop ended without a result, or the algo host was already gone.
@@ -1795,8 +1795,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   admission, makes admission refuse it (the count rose past the one it carries), and the settle
   starts again from the refusal, with a recheck when it ends (#4464 review J2).
 - **Risk events (TEAL-984).** A stop placement that fails sends `risk.autoStop.failed`
-  `{symbol, side, reason}` (T1 the stop price) through the account's host-notify lane
-  (`AlgoNotify::push_event`, v1 ingest; `DELEGATED_RETENTION.md` "Host notification lane"). Reasons
+  `{symbol, side, reason}` (T1 the stop price) over the event link
+  (`AlgoNotify::push_risk`; `DELEGATED_RETENTION.md` "Host notification lane"). Reasons
   are closed: `notSent` (the engine proved it unsent), `venueRejected` (refused, no order kept) and
   `unconfirmed` (no answer, an unreadable one, one that may have rested, or a stop taken and not listed
   15 s later: its side is held); the
@@ -1854,9 +1854,11 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   One refused with the private connection down is tried again once on the reconnect, refuted or not, and
   a refusal then backs off from 10 s again, as on the web (TEAL-1060). Keeping an own whole stop ends the hold.
   A trade closed and reopened between two views is never seen flat, so its position tells the two apart: an entry
-  that moved on a position that did not grow starts the slot clean, and a position that grew, which may be an add,
-  waits until 10 s after the last refusal at most. One reopened at the same entry and no larger still waits the
-  backoff out (TEAL-1063).
+  that moved on a position that did not grow forgets the slot 10 s after the last refusal, and a position that grew,
+  which may be an add, ends its backoff then and still needs a relist, so 10 to 20 s. Neither is sooner, since an
+  entry can move on every update. Forgetting the slot forgets it was refuted too, so an entry that keeps moving beside
+  a view that keeps dropping the order draws up to about two refused stops per 10 s, as on the web. One reopened at
+  the same entry and no larger still waits the backoff out (TEAL-1063).
   Each refusal keeps its warning, with BloFin's reason, up while the side is held. A new read cover
   wakes a held side even if the order rows are unchanged (TEAL-969).
   A placement that is or may be resting holds its side (`Unresolved`), reserved inside the admission step before
@@ -2165,16 +2167,25 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
 - **Unread balance and pending sides (TEAL-1039).** Until the account's balance loads (`loaded.balance`, false
   again after a reset even though the old balance is kept), a side whose max loss is a percentage of it
   is not priced, frozen, placed or moved (`waits_for_balance`, NX's `waitsForBalance`); a fixed max loss or
-  one already frozen for the open trade goes on. The frame that loads the balance wakes a round. A side the
-  turn-on marked `'pending'` in `enforcedRiskAutoStopExcluded` (open then, balance unread) is left alone,
-  balance or not, until a delivery drops the mark or excludes the side, or the side is seen flat. **Only a page
-  judges it (NX #12235):** with none open since the balance loaded, that position keeps no auto stop. Both
-  show as `balanceUnread` unprotected windows. **A mark ends at flat, but only a page saves that:** the resident
-  keeps the marks it saw flat and drops them again from each delivery that still carries them, until one does
-  not or Auto SL is off. That memory goes with a box roll or an account rebuild. The new resident then forgets a mark
-  again if it sees the side flat; a trade already open on it by then reads as the marked one and is left alone
-  until a page judges it or it closes. A loaded balance of no positive, finite amount does not wait: as in NX, it is
-  a max loss of 0.
+  one already frozen for the open trade goes on. The frame that loads the balance wakes a round. It shows
+  as a `balanceUnread` unprotected window.
+- **Pending sides (TEAL-1043).** A side the turn-on marked `'pending'` in `enforcedRiskAutoStopExcluded` (open
+  then, balance unread) is judged once, by whoever can first: a page (NX #12235, `judgePendingExclusion`), or
+  the resident itself, since no page may be open and a side within its max loss must not go without a
+  stop for that. The rule is the same (`judge_max_loss_alone`): **within** its max loss the resident takes the
+  side over, **past** it the side is the trader's, as a turn-on's exclusion is. **Unknown is no verdict:** until
+  the balance, price and position are all known the side stays pending and untouched, with an open unprotected
+  window (`balanceUnread`, else `unknown`). Each verdict is a journal line. Only a page saves one: the settings go on
+  saying `'pending'`, so the next page to open judges the side too and tells the trader.
+  **The resident's verdict, and a mark's end at flat, stand across deliveries** that still carry the same mark. A
+  delivery with another mark or none is a page's newer word and wins, and Auto SL off ends every one.
+  **Excluded by a page after the resident placed its stop** (the price moved between the two verdicts): that stop
+  stays resting as it is and is the trader's from then on, neither moved nor cancelled, since cancelling it would
+  leave the position with none. **After a box roll or an account rebuild** the verdicts and ended marks are gone
+  (memory only): the new resident judges a side still open anew at the price it finds, and a stop already resting stays either way.
+- **Balance readings (TEAL-1058).** A loaded balance of 0 or below is a reading: as in NX, a max loss of 0.
+  **NaN or infinity is none (TEAL-1058):** it waits as an unread one does and is reported once per spell as
+  `resident_auto_stop.balance_not_finite`, an error line and a Sentry event with the venue only.
 - **A closed trade's max loss (TEAL-1071).** The resident follows each open trade's frozen max loss from the delivery that
   brings it, then on every positions read and every change of rows, of what is loaded or of the private connection, writer
   or not, and while a write of its own is out. Only proof that the trade closed ends it, never time (`closed_trade.rs`;
@@ -2186,7 +2197,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   it is. `Store::positions_undated` counts the lists proven over a stream, which have no date. A page may still hold the
   ended record in its settings, so the resident drops it from each delivery that carries it unchanged. The resident of an
   account rebuilt on this box takes that over beside the holds (`HeldSides::keep_trades`), with which trades are in
-  doubt. Neither outlives the process.
+  doubt. Neither outlives the process. A loaded balance that is no finite number still proves the list was read, as in
+  NX, so a trade that closes meanwhile is over.
 - **Not yet.** `risk.*` events (warnings go to the journal, but for the two notices above), sizing
   automated openings, running chases/TWAPs in the book, and the store extras the CLI reads
   (`currency_balances`, `balance_info`, `contracts_native`): a percent max loss on a coin-margined or unified account can

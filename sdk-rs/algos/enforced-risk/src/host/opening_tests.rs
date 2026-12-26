@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::auto_stop_entry_bracket_movable;
+use crate::auto_stop_price;
 use crate::core::auto_stop::TRADE_ROOM_REFUSALS;
 use crate::currency::RiskCurrencyContext;
 use crate::host::fixtures::{ACCOUNT, T0, state};
@@ -1735,5 +1736,34 @@ fn the_floor_probe_walks_past_resting_entries() {
             Some(&messages::auto_no_fit_distance(10.0)),
             "{name}: {decision:?}"
         );
+    }
+}
+
+// TEAL-1043: TS answers "not past" for a book that cannot say; the verdict keeps the two apart
+#[test]
+fn a_book_that_cannot_say_gives_no_verdict() {
+    let mut known = crate::host::fixtures::book(&[], MaxLoss::Amount { value: 100.0 });
+    known.ctx.market.taker_fee = Some(0.0005);
+    let positioned = |change: fn(&mut Book)| {
+        let mut book = known.clone();
+        book.positions = vec![crate::host::fixtures::long(0.1).position];
+        change(&mut book);
+        book
+    };
+    let judge = |book: &Book| judge_max_loss_alone(&CorePricing, book, PositionSide::Long);
+    assert_eq!(judge(&positioned(|_| {})), Some(false));
+    assert_eq!(
+        judge(&positioned(|book| book.reference_price = Some(55_000.0))),
+        Some(true)
+    );
+    let unknowns: [fn(&mut Book); 3] = [
+        |book| book.reference_price = None,
+        |book| book.positions_loaded = false,
+        |book| book.positions = Vec::new(),
+    ];
+    for unknown in unknowns {
+        let book = positioned(unknown);
+        assert_eq!(judge(&book), None);
+        assert!(!past_max_loss_alone(&book, PositionSide::Long), "as TS");
     }
 }
