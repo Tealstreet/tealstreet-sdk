@@ -643,7 +643,8 @@ impl Maintainer {
     }
 
     /// `cliAdmitOrder` under this process's Auto SL state: where Auto SL is active for the order's
-    /// side, the web gate's opening decision. Positions may carry `liquidationPrice`.
+    /// side, the web gate's opening decision. Positions may carry `liquidationPrice`. `stopsStay`: no
+    /// tighten ran, so the order must also fit with the side's stops where they are.
     pub fn admit_order(&mut self, input: &str) -> Res<String> {
         let input = Wire::parse(input)?;
         let positions = host_positions(input.get("trade").get("positions"))?;
@@ -651,6 +652,7 @@ impl Maintainer {
             state: &mut self.state,
             positions: &positions,
             now: input.get("at").num()?,
+            stops_stay: input.get("stopsStay").is_true(),
         };
         Ok(super::cli::admit_order(&input, Some(&mut host))?.to_text())
     }

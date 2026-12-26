@@ -168,7 +168,10 @@ export class AutoStopMaintainer {
   setSettings(settingsJson: string): void;
   /** `{account, market, exchangeName, side?}`: `autoStopActive` (`autoStopActiveForSide` with a side). */
   active(inputJson: string): boolean;
-  /** `cliAdmitOrder`, deciding as web does where Auto SL is active for the order's side. */
+  /**
+   * `cliAdmitOrder`, deciding as web does where Auto SL is active for the order's side. `stopsStay: true` when no
+   * tighten ran and nothing here will move the side's stops: the order must also fit with them where they are.
+   */
   admitOrder(inputJson: string): string;
   /** `cliAlgoStart`, a side Auto SL runs priced at its frozen max loss as `admitOrder` prices it. */
   algoStart(inputJson: string): string;

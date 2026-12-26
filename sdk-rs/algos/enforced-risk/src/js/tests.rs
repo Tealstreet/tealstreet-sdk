@@ -441,6 +441,71 @@ fn admit_input(order: Value, stops: Vec<Value>) -> Value {
     })
 }
 
+/// A one-shot command's admission: nothing tightened, and nothing here moves the side's stops.
+fn admit_staying(positions: Vec<Value>, stops: Vec<Value>, amount: f64) -> Value {
+    let order = json!({ "symbol": "BTCUSDT", "side": "buy", "type": "market", "amount": amount });
+    let mut input = admit_input(order, stops);
+    input["trade"]["positions"] = json!(positions);
+    input["stopsStay"] = json!(true);
+    serde_json::from_str(&maintainer().admit_order(&input.to_string()).unwrap()).unwrap()
+}
+
+#[test]
+fn an_order_no_maintainer_follows_must_fit_with_the_stops_where_they_are() {
+    // flat: the order's own stop is the whole risk
+    let flat = admit_staying(vec![], vec![], 0.2);
+    assert_eq!(flat["kind"], "admitted", "{flat}");
+    assert_eq!(flat["amount"].as_f64(), Some(0.2), "{flat}");
+    let stop = flat["stopLoss"].as_f64().expect("an auto stop");
+    assert!((57_000.0..58_000.0).contains(&stop), "{flat}");
+    assert!(flat["autoStopLeg"].is_object(), "{flat}");
+    // the position's stop leaves room for the add: it goes, with Auto SL's stop on it
+    let fits = admit_staying(
+        vec![position(1.0)],
+        vec![own_stop("own", 59_800.0, 0.0)],
+        0.2,
+    );
+    assert_eq!(fits["kind"], "admitted", "{fits}");
+    assert!(fits["autoStopLeg"].is_object(), "{fits}");
+    // the position alone nearly uses the max loss up: web would tighten first, and nothing does here
+    let over = admit_staying(
+        vec![position(1.0)],
+        vec![own_stop("own", 59_570.0, 0.0)],
+        0.2,
+    );
+    assert_eq!(over["kind"], "refused", "{over}");
+    let message = over["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("Not sent. With the stops in place now"),
+        "{message}"
+    );
+    assert!(message.contains("the max loss of 500 USDT"), "{message}");
+    assert!(
+        message.contains("only while the interactive CLI is running"),
+        "{message}"
+    );
+    assert_eq!(over["ledger"]["sends"], json!([]), "nothing is reserved");
+    // an open position without a stop has no bounded loss to add to
+    let bare = admit_staying(vec![position(1.0)], vec![], 0.2);
+    assert_eq!(bare["kind"], "refused", "{bare}");
+    assert!(
+        bare["message"]
+            .as_str()
+            .unwrap()
+            .contains("interactive CLI"),
+        "{bare}"
+    );
+    // the same add is admitted where the maintainer has tightened or will
+    let order = json!({ "symbol": "BTCUSDT", "side": "buy", "type": "market", "amount": 0.2 });
+    let moved: Value = serde_json::from_str(
+        &maintainer()
+            .admit_order(&admit_input(order, vec![own_stop("own", 59_570.0, 0.0)]).to_string())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(moved["kind"], "admitted", "{moved}");
+}
+
 #[test]
 fn an_order_is_admitted_through_the_op_and_under_auto_stop_loss_through_the_maintainer() {
     let order = json!({ "symbol": "BTCUSDT", "side": "buy", "type": "market", "amount": 0.2 });

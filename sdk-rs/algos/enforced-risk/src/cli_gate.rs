@@ -238,6 +238,17 @@ pub mod messages {
         "Not sent. Enforced risk mode sends this order with the stop loss it was checked against, and the order carries a different one. Remove the order’s own stop loss, or set the planned stop to it.".into()
     }
 
+    /// A one-shot command's order that fits only once Auto SL has moved the position's stop.
+    pub fn stops_must_move(max_loss: Option<f64>, currency: &str) -> String {
+        let max_loss = match max_loss {
+            Some(max_loss) => format!("the max loss of {} {currency}", display_loss(max_loss)),
+            None => "the max loss".into(),
+        };
+        format!(
+            "Not sent. With the stops in place now, this order could take the position past {max_loss}. Auto SL can move the stop only while the interactive CLI is running: start it and send the order there."
+        )
+    }
+
     pub fn not_sent(message: &str) -> String {
         format!("Not sent. {message}")
     }
@@ -1359,6 +1370,9 @@ pub struct AutoStopHost<'a> {
     pub state: &'a mut AutoStopState,
     pub positions: &'a [HostPosition],
     pub now: f64,
+    /// Nothing in this process moves the side's stops (a one-shot command): an order carrying Auto SL's stop must
+    /// also fit the max loss with every other stop where it is now.
+    pub stops_stay: bool,
 }
 
 /// TS: admitGated, the decision half. One governed opening decided and its send reserved under
@@ -1580,6 +1594,9 @@ fn auto_order_decision(
         return Err(messages::flip_refused());
     }
     let part = outcome.sends[0].clone();
+    if auto.stops_stay && !own_stop_under_auto && !part.reduce_only {
+        fits_with_stops_as_they_are(&frozen, &admitted, &part, &outcome.decision)?;
+    }
     let Some((opening, reducing, max_loss)) = decision_sizes(&outcome.decision) else {
         return Ok(OrderDecision {
             part,
@@ -1667,6 +1684,40 @@ fn auto_order_decision(
                 trigger,
                 restless: cannot_rest(order),
             }),
+    })
+}
+
+/// The Auto SL decision counts the side's own stops as already moved to the price that holds with the order. Where
+/// nothing here will move them, the order goes only if the max loss also holds on the book as it is.
+fn fits_with_stops_as_they_are(
+    book: &Book,
+    admitted: &Candidate,
+    part: &SendPart,
+    decision: &Decision,
+) -> Result<(), String> {
+    let mut sent = admitted.clone();
+    if let [leg] = sent.legs.as_mut_slice() {
+        leg.native_size = part.native_size;
+    }
+    let Outcome::NotSent(refused) = enforce_opening_risk(book, &sent, GateMode::Refuse) else {
+        return Ok(());
+    };
+    let over_max_loss = matches!(
+        &refused.decision,
+        Decision::Refuse(refuse) if matches!(
+            refuse.reason,
+            Refusal::OverRisked
+                | Refusal::ExceedsMaxLoss
+                | Refusal::NoStop
+                | Refusal::NotFullyStopped
+                | Refusal::BeyondLastStop
+        )
+    ) || !matches!(refused.decision, Decision::Refuse(_));
+    Err(if over_max_loss {
+        let max_loss = decision_sizes(decision).and_then(|(_, _, max_loss)| max_loss);
+        messages::stops_must_move(max_loss, &risk_currency_of(&book.ctx))
+    } else {
+        refusal_text(&refused.message)
     })
 }
 

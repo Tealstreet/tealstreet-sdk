@@ -259,6 +259,10 @@ at a time; a tighten is `tightenAutoStopBeforeOpening`'s state machine, its wait
 returned to the host as `{wait}` steps. Timers, leases and the venue calls stay the
 host's.
 
+`admitOrder` prices an opening on the book as the tighten leaves it, the side's own stops already moved. A host that
+ran no tighten and moves no stop (a one-shot CLI command) sends `stopsStay: true`: the admitted order must then also
+fit the side's frozen max loss with every stop where it is (`fits_with_stops_as_they_are`), or it is refused.
+
 ### Auto SL telemetry (TEAL-631)
 
 `host::telemetry` records every Auto SL decision, write, lifecycle event, unprotected window and gate
