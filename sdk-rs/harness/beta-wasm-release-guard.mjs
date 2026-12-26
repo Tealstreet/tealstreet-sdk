@@ -12,6 +12,20 @@
 //   node sdk-rs/harness/beta-wasm-release-guard.mjs superseded <owner/repo> <sha>
 import { pathToFileURL } from 'node:url';
 
+const FETCH_TIMEOUT_MS = 30_000;
+
+/** Fetch a whole reply, headers and body, or fail naming the request that stalled. */
+export const fetchText = async (url, init = {}, { fetchImpl = fetch, timeoutMs = FETCH_TIMEOUT_MS } = {}) => {
+  const signal = AbortSignal.timeout(timeoutMs);
+  try {
+    const response = await fetchImpl(url, { ...init, signal });
+    return { ok: response.ok, status: response.status, text: await response.text() };
+  } catch (error) {
+    if (!signal.aborted) throw error;
+    throw new Error(`${init.method ?? 'GET'} ${url} did not finish within ${timeoutMs / 1000}s`, { cause: error });
+  }
+};
+
 /** `api(method, path, body?)` resolves to `{ status, json }`; it never throws for an HTTP status. */
 const absent = async (api, path, what) => {
   const { status } = await api('GET', path);
@@ -144,9 +158,9 @@ export const publishedFingerprint = async ({ api, repo, fingerprint, fetchImpl =
     if (release.draft || !/^rust-beta-wasm-[0-9a-f]{11}$/.test(release.tag_name ?? '')) continue;
     const asset = release.assets?.find((candidate) => candidate.name === 'rust-beta-wasm.pin.json');
     if (!asset) continue;
-    const response = await fetchImpl(asset.browser_download_url, { redirect: 'follow' });
+    const response = await fetchText(asset.browser_download_url, { redirect: 'follow' }, { fetchImpl });
     if (!response.ok) throw new Error(`${release.tag_name} pin returned HTTP ${response.status}`);
-    if ((await response.json()).inputs?.fingerprint === fingerprint) return release.tag_name;
+    if (JSON.parse(response.text).inputs?.fingerprint === fingerprint) return release.tag_name;
   }
   return undefined;
 };
@@ -170,7 +184,7 @@ export const supersededBy = async ({ api, repo, sha }) => {
 };
 
 const githubApi = (token) => async (method, path, body) => {
-  const response = await fetch(`https://api.github.com${path}`, {
+  const { status, text } = await fetchText(`https://api.github.com${path}`, {
     method,
     headers: {
       Authorization: `Bearer ${token}`,
@@ -180,8 +194,7 @@ const githubApi = (token) => async (method, path, body) => {
     },
     body: body ? JSON.stringify(body) : undefined,
   });
-  const text = await response.text();
-  return { status: response.status, json: text ? JSON.parse(text) : null };
+  return { status, json: text ? JSON.parse(text) : null };
 };
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {

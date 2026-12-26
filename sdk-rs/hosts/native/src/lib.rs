@@ -679,7 +679,6 @@ impl<V: Venue, T: Transport> Host<V, T> {
                     // running: an abort never lets a revocation return while the signer signs
                     let lease = self.engine.take_signing_authority(attempt);
                     let task = tokio::spawn(async move {
-                        let _lease = lease;
                         use safe_cex_engine::signing::SignError;
                         if events.is_closed() {
                             return;
@@ -690,7 +689,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
                                 _ = events.closed() => return,
                                 result = tokio::time::timeout(
                                     Duration::from_millis(u64::from(timeout_ms)),
-                                    signer.sign(work),
+                                    signer.sign_under(work, &lease),
                                 ) => result.unwrap_or(Err(SignError::TimedOut)),
                             },
                             None => Err(SignError::Unavailable),

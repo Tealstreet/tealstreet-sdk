@@ -12,6 +12,10 @@ import { baseToNativeContracts } from '@tealstreet/safe-cex/src/utils/baseToNati
  *
  *   OKX `DOGE-USDT-SWAP` is 1000 DOGE per contract, `BTC-USDT-SWAP` is 0.01 BTC.
  *
+ * `contractSize` is what one unit of an order amount is worth. Venues ordered in
+ * coin publish 1 whatever contract value their catalogue names (WEEX, Coinbase
+ * perps), so no caller needs a venue table (TEAL-1113).
+ *
  * Linear and inverse need different arithmetic, which is the trap. On an
  * inverse market a contract is a fixed QUOTE amount, so the base amount is not
  * an intermediate step at all — the conversion is `notional / contractSize`

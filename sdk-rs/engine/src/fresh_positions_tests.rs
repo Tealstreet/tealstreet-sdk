@@ -381,3 +381,20 @@ fn a_leg_already_satisfied_takes_no_skips_from_a_later_read() {
         )]
     );
 }
+
+/// TEAL-1071: a proven list is dated by its request, not its arrival.
+#[cfg(all(feature = "order-locks", not(target_arch = "wasm32")))]
+#[test]
+fn a_proven_list_is_dated_by_its_request() {
+    let mut engine = engine(true);
+    read_positions(&mut engine, 5., 1);
+    let actions = crate::test_support::prepared_actions(&mut engine, 5.);
+    let request = actions.into_iter().find_map(|action| match action {
+        Action::Http(request) => Some(request.id),
+        _ => None,
+    });
+    assert_eq!(engine.store().positions_requested_at(), None);
+    reply(&mut engine, 900., request.expect("a positions read"), 200);
+    assert!(engine.store().positions_complete());
+    assert_eq!(engine.store().positions_requested_at(), Some(5.));
+}
