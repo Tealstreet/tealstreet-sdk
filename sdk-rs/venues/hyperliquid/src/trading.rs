@@ -106,6 +106,8 @@ pub struct Trading {
     amend_wait: Option<(TimerId, AmendRead)>,
     amend_issuing: bool,
     amend_retry: Option<(TimerId, String, AmendRead)>,
+    /// The amend read handed to the host and not yet answered (TEAL-804).
+    pub(crate) amend_read: Option<IssuedAmendRead>,
     retired_intent_timers: Vec<TimerId>,
     /// The caller's time in force for orders a modify moved: HL rests them as ALO,
     /// which must not make a later amend through the mid post-only.
@@ -129,6 +131,12 @@ impl AmendRead {
             deadline: 0.,
         }
     }
+}
+pub(crate) struct IssuedAmendRead {
+    pub(crate) amend: AmendRead,
+    pub(crate) request_id: safe_cex_engine::RequestId,
+    pub(crate) context: safe_cex_engine::request_context::Context,
+    pub(crate) kind: &'static str,
 }
 
 struct Job {
@@ -2430,6 +2438,23 @@ impl Hyperliquid {
         } else {
             "Hyperliquid amendment not sent: the order read did not answer".into()
         };
+        // The host joins this request ID to its admission stage (still queued, or sent
+        // and unanswered) before the cancel releases it; the late answer was moot anyway.
+        if let Some(read) = self.trading.amend_read.take()
+            && self.trading.active.as_ref().and_then(Job::amend_owner) == Some(read.amend)
+        {
+            cx.event(
+                safe_cex_engine::Level::Warn,
+                safe_cex_engine::log::code::REQUEST_FAILED,
+                "Hyperliquid amendment read did not answer before its deadline",
+                vec![
+                    ("readKind", read.kind.into()),
+                    ("kind", ErrorKind::Timeout.as_str().into()),
+                    ("httpTimeoutRequest", read.request_id.0.to_string().into()),
+                ],
+            );
+            let _ = cx.finish_http_context(&read.context);
+        }
         self.finish_trade(cx, Err(not_sent(message).kind(ErrorKind::Timeout)));
     }
     /// The frame-fed entry-link proof `id`'s amend still needs: a sized TP/SL, unread.

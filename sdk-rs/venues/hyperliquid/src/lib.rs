@@ -449,6 +449,15 @@ impl Hyperliquid {
         }
     }
     fn discard_retired_amend_read(&mut self, cx: &mut Cx<'_, Pending>, pending: &Pending) -> bool {
+        if let Pending::ManagedInfo(read) = pending
+            && self
+                .trading
+                .amend_read
+                .as_ref()
+                .is_some_and(|issued| issued.context == read.context)
+        {
+            self.trading.amend_read = None;
+        }
         let inner = match pending {
             Pending::ManagedInfo(read) => &read.pending,
             other => other,
@@ -522,6 +531,12 @@ impl Hyperliquid {
                 return;
             }
         };
+        let amend = match &pending {
+            Pending::Account(request) => request
+                .amend_read()
+                .map(|(_, amend)| (amend, request.read_kind())),
+            _ => None,
+        };
         let pending = Pending::ManagedInfo(Box::new(ManagedInfoRead {
             context: context.clone(),
             pending,
@@ -530,7 +545,7 @@ impl Hyperliquid {
             read_class,
         }));
         match cx.request_managed_with_headers(
-            context,
+            context.clone(),
             None,
             Method::Post,
             format!("{}/info", self.rest()),
@@ -539,6 +554,14 @@ impl Hyperliquid {
             pending,
         ) {
             Ok(id) => {
+                if let Some((amend, kind)) = amend {
+                    self.trading.amend_read = Some(trading::IssuedAmendRead {
+                        amend,
+                        request_id: id,
+                        context: context.clone(),
+                        kind,
+                    });
+                }
                 if let Some(at) = streamed {
                     cx.stream_response(id, at);
                 }

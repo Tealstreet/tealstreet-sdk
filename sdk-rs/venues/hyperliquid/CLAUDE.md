@@ -17,6 +17,10 @@ after the cancel is a known partial, unfenced (F23). A GTC price that may execut
 cancel-then-replace; a post-only one, or an ALO row of unknown intent after a reload, is
 refused `notSent`, never switched to GTC. See `sdk-rs/venues/hyperliquid/README.md` "Native limit amends".
 
+An amend whose issued read misses its budget emits `request.failed` (`readKind`, `kind:
+timeout`, `httpTimeoutRequest`) before cancelling that read, so the host records whether it
+was still in admission or sent and unanswered (TEAL-804). No event: never issued, or answered late.
+
 Hyperliquid pre-send `/info` admission diagnostics retain timeout/NotSent with the
 closed `info_admission` cause. The relay/post-handoff boundary is documented in
 `sdk-rs/README.md` under Browser request-failure diagnostics.
