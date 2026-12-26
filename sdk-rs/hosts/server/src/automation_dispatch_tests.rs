@@ -624,7 +624,7 @@ async fn a_shutdown_between_two_closes_keeps_the_first_result_and_never_sends_th
         .await;
 }
 
-/// The return to the browser is asked for right after the hand-off, before the engine signs.
+/// The account stays on the server's key until the order is answered.
 #[cfg(feature = "delegated-order-frames")]
 #[tokio::test]
 async fn an_order_handed_off_by_the_server_is_never_signed_by_the_browser() {
@@ -643,7 +643,7 @@ async fn an_order_handed_off_by_the_server_is_never_signed_by_the_browser() {
             let (asking, answered, asked) = (account.clone(), returned.clone(), browser.clone());
             let answer = hand_over(&registry, &account, |run| {
                 run.work = closes(1);
-                // A venue that does not fence its writes gives its commands no send authority.
+                // As on a venue whose commands carry no send authority.
                 run.authority = None;
                 let take = run.may_start.clone();
                 run.may_start = Arc::new(move || {
@@ -701,7 +701,7 @@ async fn a_started_chase_is_listed_before_a_drain_may_look() {
                     let (admitted, drain) = channel();
                     let (running, user) = (running.clone(), user.clone());
                     let early = early.lock().unwrap().clone();
-                    // Keeps the job list from being written, so the chase cannot be listed yet.
+                    // Holds the job list, which the chase start must write.
                     std::thread::spawn(move || {
                         let jobs = running.hold_jobs_for_test();
                         locked.send(()).unwrap();

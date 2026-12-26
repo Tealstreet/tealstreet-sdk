@@ -2862,7 +2862,7 @@ pub(crate) async fn run_with_identity(
                             let started = serde_json::from_value::<safe_cex_chaser::ChaserOptions>(options)
                                 .map_err(|_| "The chase wasn't started".to_owned())
                                 .and_then(|options| book.start(options));
-                            // Listed as running before the admission ends, so a drain sees it.
+                            // Listed as running under the same admission.
                             running.refresh(&book.active_chasers(), &twap.active_twaps(&name), exec.pending_operations() + twap.pending_placements());
                             drop((key, admission));
                             let mut fields = audit;
