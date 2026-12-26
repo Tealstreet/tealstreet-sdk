@@ -150,7 +150,7 @@ fn a_ladder_refused_whole_reports_the_venue_reason_on_every_leg() {
         assert!(error.message.contains(reason), "{}", error.message);
         let legs = error.elements.as_ref().expect("every leg is answered");
         assert_eq!(legs.len(), 8);
-        for leg in legs {
+        for leg in legs.iter() {
             assert!(
                 matches!(&leg.result, ElementResult::NotSent { error: Some(error) }
                     if error.venue_code.as_deref() == Some(code) && error.message.contains(reason)),
