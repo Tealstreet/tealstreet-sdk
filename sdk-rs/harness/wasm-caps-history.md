@@ -7,6 +7,44 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-26 — 27 families for the named unknown-outcome reason (#4687)
+
+An unconfirmed write now names the exchange's own code and text (TEAL-1221). The engine reads the common error
+envelope and presents the reason on the command and its legs, and every family links that code. Five families
+measured with and without it grew by 17 to 30 KB: BloFin, Kraken, Bitget, KuCoin Spot and WOO. CI measured
+`bd08490deb` at the sizes below. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Phemex and the
+combined module are raised separately, once CI has measured them with #4682.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| apexomni | [2439458](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52004076314/job/160791629129) | 2436096 | 2450432 | 10974 | `d4e4f826921d6d1b72abb7eff7b92e8e7f5bfd6b1b7ebd891e6adf8a24942434` |
+| asterdex | [2644967](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52004076314/job/160791629114) | 2634752 | 2655232 | 10265 | `47dc747ae33f8c36c46631c1011d52942b6f3244b5f85acea2ff8ea92da64c40` |
+| backpack | [2471764](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52004076314/job/160791629168) | 2459648 | 2482176 | 10412 | `c81e5746202d8d24bd38884aa96bdff9e32ae6e5bb670a987c24fc37f839a289` |
+| binance | [2782147](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52004076314/job/160791629033) | 2778112 | 2792448 | 10301 | `f70fe8965b95035241b49a3c5777c588e56751e7bedfeb06d7b339808d0b3d4e` |
+| bingx | [2656055](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52004076314/job/160791629123) | 2646016 | 2666496 | 10441 | `7049abd36e51aa06026db2b31be8daa99b46b65ce9cca9e081186e568a970314` |
+| bitget | [3250858](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52004076314/job/160791629068) | 3225600 | 3261440 | 10582 | `e823a769efbacb8b9c1827bf7319058220b309d804e35d19af9a700ef81eb07d` |
+| bitrue | [2240554](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52004076314/job/160791629192) | 2237440 | 2251776 | 11222 | `3739c13bb9aaac21dfa19d6c8f2783cdcc9bac4129971aa48cba98dd335af981` |
+| bitunix | [2383357](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52004076314/job/160791629166) | 2372608 | 2394112 | 10755 | `80e11909c51356b9cfa177d7d003005857bae59759429b54da9d64cc39f2406e` |
+| blofin | [2474624](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52004076314/job/160791629175) | 2461696 | 2485248 | 10624 | `b4073ba7d37779d8fef6b47ecf4f8cc6b92c6b1858b732e10fd327ce41c38d5f` |
+| bybit | [3070967](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52004076314/job/160791629131) | 3059712 | 3081216 | 10249 | `55e6ab435270f78798602f29a1aa533170f898b95284c77e8d3fe5283519382c` |
+| coinbase | [2658200](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52004076314/job/160791629144) | 2646016 | 2668544 | 10344 | `d59933a6718b8095f2c6cfcfe844de1429c999f30bae16f15808fe695a521977` |
+| cryptocom | [2141766](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52004076314/job/160791629165) | 2138112 | 2152448 | 10682 | `1363595dcf46aab5c41948d2e334c2acd7ba3e5524419d762760e903b2148009` |
+| derive | [2280217](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52004076314/job/160791629280) | 2276352 | 2290688 | 10471 | `560c44cb3e71ef8fa43eb33029a9bdfbd221aa8dc89ffe6ce94f5c42230fc1be` |
+| grvt | [2442754](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52004076314/job/160791629331) | 2433024 | 2453504 | 10750 | `2fd35f2c60d1a3db6de62397eb0885cbaeea11afa78f17cb461f9145cdd6237f` |
+| hyperliquid | [2731189](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52004076314/job/160791629200) | 2718720 | 2742272 | 11083 | `5e80df3288ffc9fba00e1fd36f1c95fceb511810a1f53b63d3a083ee9677a6f1` |
+| kraken | [2601486](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52004076314/job/160791629340) | 2587648 | 2612224 | 10738 | `3fbe0da2fe517826df01da9d9b7d5100fadc06c42055b4b3b0ee5559e3a904c8` |
+| kucoin | [2197647](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52004076314/job/160791629230) | 2188288 | 2208768 | 11121 | `8a0927880c22f68e929590358f51adf369e1f435b84707169a4efee3698528f2` |
+| kucoinspot | [2943076](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52004076314/job/160791629208) | 2916352 | 2954240 | 11164 | `bb3d745a401525ed176344c56ff0d11c45d4f3a941d5069c0b64e610271b28ff` |
+| lighter | [2635615](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52004076314/job/160791629270) | 2625536 | 2646016 | 10401 | `ea3c6431bdcb194a1ef916fc05a72b2962e8c0b73e32bea965d3e9dd6f1c2355` |
+| mexc | [2280652](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52004076314/job/160791629284) | 2274304 | 2291712 | 11060 | `ca4a3f77b841a2b00f3b9f57907a77f481d7b2b204b15fb76e3d638916707c82` |
+| okx | [2451427](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52004076314/job/160791629268) | 2441216 | 2461696 | 10269 | `dc92584265ffd0d65e2fe2fc90f097c25b61ec5bf830a262d5d5c971734ddab1` |
+| orderly | [2077769](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52004076314/job/160791629204) | 2071552 | 2088960 | 11191 | `a2b120c4fa1ff232f0c072dfadbcd1daaede0f032ae951b5158d265c009ae76f` |
+| paradex | [2674074](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52004076314/job/160791629278) | 2660352 | 2684928 | 10854 | `781579ee99f910aaadfec8b6db6381e997e0fa0447e3e597c6bd5f09b1d4a6e7` |
+| polymarket | [1947548](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52004076314/job/160791629302) | 1941504 | 1957888 | 10340 | `20c76c711647a07c8b8e397ca60a5dd4fcf9957313a1981e5a0391e620222aaf` |
+| txflow | [2467076](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52004076314/job/160791629355) | 2460672 | 2478080 | 11004 | `0f5f842b8b71c713ce239029f846893278cd92237d98e19ac993775e35a18854` |
+| weex | [2339553](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52004076314/job/160791629202) | 2331648 | 2350080 | 10527 | `70449e58c9aefdb1c40f101dc7abf11caa155bc5eaaccacf8201046a2b9474a2` |
+| woo | [3213140](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52004076314/job/160791629292) | 3185664 | 3223552 | 10412 | `8facf1f30a8928cf2fc1fbc6e7e26b906a3c2fb9ca464c5ff920bdf4bce962f5` |
+
 ## 2026-12-26 — #4682 raises the combined ceiling
 
 The long scaled order fix (TEAL-1219) on a master already 10847 B under the combined cap. CI measured
