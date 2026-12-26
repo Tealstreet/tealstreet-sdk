@@ -1448,6 +1448,9 @@ timers, up to 45 s apart (Kraken's public connect timeout, 30 s backoff caps), a
 tab's timers run once a minute. At 20 s each of those gaps read as a wake and the notice
 never fired. A sleep under 120 s can still notice on wake. A feed still failing a full wait
 after resuming is noticed, at error level, as before.
+When a public socket opens after that notice, the engine emits `ws.public_recovered` (info) once, so a
+host can take the notice down. The socket retries on its own backoff either way. A venue's public connect
+timeout should stay well under the 20 s wait, or one hung dial is noticed before its retry (TEAL-1226).
 
 A soft-shape read (`[]` plus `commandError`) is downgraded to a warning tagged
 `kind: 'network'` only for the transport causes that mean no answer arrived:

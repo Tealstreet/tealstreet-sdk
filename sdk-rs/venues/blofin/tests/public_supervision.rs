@@ -1,5 +1,6 @@
 use safe_cex_engine::{
-    Action, Command, Engine, Event, PublicFeedPolicy, RequestId, Response, SocketId, TimerId,
+    Action, Command, Engine, Event, Notice, PublicFeedPolicy, RequestId, Response, SocketId,
+    TimerId,
 };
 use safe_cex_venue_blofin::{Blofin, Options};
 
@@ -15,6 +16,7 @@ struct Harness {
     sockets: Vec<SocketId>,
     sent: Vec<(SocketId, String)>,
     closed: Vec<SocketId>,
+    feed_notices: Vec<(f64, &'static str)>,
     fired: usize,
 }
 
@@ -37,6 +39,7 @@ impl Harness {
             sockets: vec![],
             sent: vec![],
             closed: vec![],
+            feed_notices: vec![],
             fired: 0,
         };
         h.engine.start(0.0);
@@ -76,6 +79,9 @@ impl Harness {
                 Action::WsConnect { socket, .. } => self.sockets.push(socket),
                 Action::WsSend { socket, text } => self.sent.push((socket, text)),
                 Action::WsClose { socket } => self.closed.push(socket),
+                Action::Notice(Notice::Event(event)) if event.code.starts_with("ws.public_") => {
+                    self.feed_notices.push((self.now, event.code));
+                }
                 _ => {}
             }
         }
@@ -200,7 +206,7 @@ fn open_socket_pings_every_five_seconds_and_silence_retires_it_at_twenty() {
 }
 
 #[test]
-fn traffic_keeps_socket_alive_and_never_opened_socket_expires_at_twenty_seconds() {
+fn traffic_keeps_socket_alive_and_never_opened_socket_expires_at_ten_seconds() {
     let mut h = Harness::new();
     let socket = h.socket();
     h.event(Event::WsOpened { socket });
@@ -218,9 +224,9 @@ fn traffic_keeps_socket_alive_and_never_opened_socket_expires_at_twenty_seconds(
     h.reconnect(delay);
     let pending = h.socket();
     let connecting = h.now;
-    h.advance(connecting + 19_999.0);
+    h.advance(connecting + 9_999.0);
     assert!(!h.closed.contains(&pending));
-    h.advance(connecting + 20_000.0);
+    h.advance(connecting + 10_000.0);
     assert!(h.closed.contains(&pending));
 }
 
@@ -291,4 +297,59 @@ fn an_unchanged_ticker_last_keeps_its_references_fresh() {
             Some(7_000.0)
         );
     }
+}
+
+/// TEAL-1226: with a 20 s connect timeout this one hung dial was noticed before any retry.
+#[test]
+fn one_hung_dial_is_retried_and_prices_return_without_a_notice() {
+    let mut h = Harness::new();
+    let hung = h.socket();
+    let started = h.now;
+    h.advance(started + 12_000.0);
+    assert!(h.closed.contains(&hung));
+    let socket = h.socket();
+    assert_ne!(socket, hung, "a second dial goes out by itself");
+    h.event(Event::WsOpened { socket });
+    h.event(Event::WsMessage {
+        socket,
+        text: TICKER,
+    });
+    assert_eq!(h.engine.store().tickers()[0].last, 101.0);
+    for _ in 0..12 {
+        h.advance(h.now + 5_000.0);
+        h.event(Event::WsMessage {
+            socket,
+            text: "pong",
+        });
+    }
+    assert!(h.feed_notices.is_empty(), "{:?}", h.feed_notices);
+}
+
+#[test]
+fn a_long_outage_is_noticed_once_keeps_retrying_and_reports_its_recovery_once() {
+    let mut h = Harness::new();
+    let started = h.now;
+    h.advance(started + 600_000.0);
+    let codes: Vec<_> = h.feed_notices.iter().map(|(_, code)| *code).collect();
+    assert_eq!(codes, ["ws.public_unavailable"]);
+    assert!(h.feed_notices[0].0 >= started + 20_000.0);
+    // Each round is at most a 10 s dial and a 16 s backoff, for as long as the outage lasts.
+    assert!(h.sockets.len() >= 23, "{} dials", h.sockets.len());
+    let dials = h.sockets.len();
+    h.advance(h.now + 26_000.0);
+    assert!(h.sockets.len() > dials, "still retrying after ten minutes");
+
+    while h.closed.contains(&h.socket()) {
+        h.advance(h.now + 1_000.0);
+    }
+    let socket = h.socket();
+    h.event(Event::WsOpened { socket });
+    h.event(Event::WsMessage {
+        socket,
+        text: TICKER,
+    });
+    assert_eq!(h.engine.store().tickers()[0].last, 101.0);
+    h.event(Event::WsOpened { socket });
+    let codes: Vec<_> = h.feed_notices.iter().map(|(_, code)| *code).collect();
+    assert_eq!(codes, ["ws.public_unavailable", "ws.public_recovered"]);
 }

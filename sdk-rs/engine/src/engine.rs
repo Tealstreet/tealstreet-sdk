@@ -4767,7 +4767,8 @@ impl<V: Venue> Clone for HttpRelease<V> {
 }
 
 /// One exchange implementation. All methods are synchronous and must not block.
-const PUBLIC_FEED_UNAVAILABLE_TEXT: &str = "Live market data couldn’t connect; charts and order books aren’t updating. Check your network connection.";
+const PUBLIC_FEED_UNAVAILABLE_TEXT: &str = "Live market data couldn’t connect; charts and order books aren’t updating. We’re still trying. If this continues, your network or region may be blocking the exchange.";
+const PUBLIC_FEED_RECOVERED_TEXT: &str = "Live market data reconnected";
 
 /// One notice per outage when no public socket opens. A connect timeout or a backoff
 /// timer always delivers an event while a feed is failing, so `is_due` needs no timer.
@@ -4794,11 +4795,13 @@ impl PublicFeedWatch {
         self.attempts.insert(socket);
         self.serial += 1;
     }
-    fn opened(&mut self, socket: SocketId) {
-        if self.attempts.remove(&socket) {
-            self.deadline = None;
-            self.noticed = false;
+    /// True when this open ends an outage that was noticed.
+    fn opened(&mut self, socket: SocketId) -> bool {
+        if !self.attempts.remove(&socket) {
+            return false;
         }
+        self.deadline = None;
+        std::mem::take(&mut self.noticed)
     }
     fn closed(&mut self, socket: SocketId) {
         self.attempts.remove(&socket);
@@ -4844,7 +4847,7 @@ mod public_feed_watch_tests {
     fn a_connect_that_opened_before_the_first_check_arms_no_deadline() {
         let mut watch = PublicFeedWatch::default();
         watch.attempted(SocketId(1));
-        watch.opened(SocketId(1));
+        assert!(!watch.opened(SocketId(1)), "nothing was noticed");
         assert!(!watch.is_due(300.));
         watch.attempted(SocketId(2));
         assert!(!watch.is_due(19000.));
@@ -4868,7 +4871,7 @@ mod public_feed_watch_tests {
         assert!(watch.is_due(20000.));
         watch.attempted(SocketId(1));
         assert!(!watch.is_due(45000.), "one notice per outage");
-        watch.opened(SocketId(1));
+        assert!(watch.opened(SocketId(1)), "the noticed outage is over");
         watch.attempted(SocketId(1));
         assert!(!watch.is_due(50000.));
         assert!(
@@ -6770,7 +6773,21 @@ impl<V: Venue> Engine<V> {
             self.io.receive_command_wait(id, deadline, now);
         }
         match &event {
-            Event::WsOpened { socket } => self.io.core.public_feed_watch.opened(*socket),
+            Event::WsOpened { socket } => {
+                if self.io.core.public_feed_watch.opened(*socket) {
+                    push_event(
+                        &mut self.io.core.actions,
+                        &mut self.io.core.health,
+                        self.io.core.min_level,
+                        LogEvent {
+                            level: Level::Info,
+                            code: log_code::PUBLIC_FEED_RECOVERED,
+                            message: PUBLIC_FEED_RECOVERED_TEXT.to_owned(),
+                            fields: Vec::new(),
+                        },
+                    );
+                }
+            }
             Event::WsClosed { socket, .. } | Event::WsRouteExhausted { socket } => {
                 self.io.core.public_feed_watch.closed(*socket)
             }
