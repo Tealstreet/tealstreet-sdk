@@ -99,12 +99,12 @@ fn seed_market(h: &mut Harness) {
         quote: "USDT".into(),
         active: true,
         precision: Precision {
-            amount: 0.001,
+            amount: 1.0,
             price: 0.1,
         },
         limits: Limits {
             amount: MinMax {
-                min: 0.001,
+                min: 1.0,
                 max: 100.,
             },
             leverage: MinMax { min: 1., max: 100. },

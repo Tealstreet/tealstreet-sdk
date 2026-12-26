@@ -113,7 +113,7 @@ fn an_unclear_replacement_answer_stays_unknown_and_is_never_resent() {
 fn a_new_order_keeps_its_ordinary_classification() {
     // The replacement table applies to an amend's replacement only.
     let mut h = Harness::new();
-    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.01,"price":2000}]"#);
+    h.place(r#"[{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":10,"price":2000}]"#);
     let create = h.take(Method::Post, "/fapi/v2/order");
     h.reply(create, r#"{"code":"-1155","msg":"price refused"}"#);
     assert_eq!(failure(&h).outcome, Some(Outcome::Unknown));

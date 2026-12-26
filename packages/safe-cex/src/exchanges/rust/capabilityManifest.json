@@ -679,7 +679,7 @@
     "orderBookQuery": false,
     "options": false,
     "optionCapabilities": null,
-    "quantityUnits": "base",
+    "quantityUnits": "nativePlacement",
     "accountTier": false,
     "closedPositions": false,
     "balanceInfo": false,

@@ -90,7 +90,7 @@ fn guarded_stop() -> Harness {
 }
 fn detail(status: &str, filled: f64) -> String {
     format!(
-        r#"{{"code":"0","data":[{{"orderId":456,"contractName":"E-BTC-USDT","status":"{status}","origQty":0.001,"executedQty":{filled},"side":"SELL","type":"MARKET","action":"CLOSE","conditionOrder":true,"triggerType":1,"triggerPriceType":2,"triggerPrice":1800}}]}}"#
+        r#"{{"code":"0","data":[{{"orderId":456,"contractName":"E-BTC-USDT","status":"{status}","origQty":1,"executedQty":{filled},"side":"SELL","type":"MARKET","action":"CLOSE","conditionOrder":true,"triggerType":1,"triggerPriceType":2,"triggerPrice":1800}}]}}"#
     )
 }
 fn amend(h: &mut Harness) {
@@ -250,7 +250,7 @@ fn a_stop_that_fired_during_its_cancel_reports_the_fill() {
     let cancel = to_cancel(&mut h);
     h.reply(cancel, r#"{"code":"0","data":{"orderId":456}}"#);
     let verify = h.take(Method::Get, "/fapi/v2/order?");
-    h.reply(verify, &detail("FILLED", 0.001));
+    h.reply(verify, &detail("FILLED", 1.0));
     let error = failure(&h);
     assert!(
         error.message.contains("filled before its cancel landed"),
@@ -288,7 +288,7 @@ fn a_definitely_refused_replacement_puts_the_original_back_once() {
     h.reply(
         census,
         &format!(
-            r#"{{"code":"0","data":[{{"orderId":789,"clientOrderId":"{client}","contractName":"E-BTC-USDT","type":"MARKET","side":"SELL","status":"INIT","action":"CLOSE","origQty":0.001,"executedQty":0,"triggerPrice":1800,"triggerType":1,"triggerPriceType":2,"conditionOrder":true}}]}}"#
+            r#"{{"code":"0","data":[{{"orderId":789,"clientOrderId":"{client}","contractName":"E-BTC-USDT","type":"MARKET","side":"SELL","status":"INIT","action":"CLOSE","origQty":1,"executedQty":0,"triggerPrice":1800,"triggerType":1,"triggerPriceType":2,"conditionOrder":true}}]}}"#
         ),
     );
     let error = failure(&h);
@@ -361,7 +361,7 @@ fn a_stop_that_partly_filled_during_its_cancel_is_not_replaced() {
     let cancel = to_cancel(&mut h);
     h.reply(cancel, r#"{"code":"0","data":{"orderId":456}}"#);
     let verify = h.take(Method::Get, "/fapi/v2/order?");
-    h.reply(verify, &detail("CANCELED", 0.0005));
+    h.reply(verify, &detail("CANCELED", 0.5));
     let error = failure(&h);
     assert!(
         error.message.contains("was removed") && error.message.contains("please re-place it"),
@@ -381,7 +381,7 @@ fn a_size_edit_put_back_restores_the_original_volume() {
         command: 7,
         id: "456".into(),
         price: Some(1790.0),
-        amount: Some(0.002),
+        amount: Some(2.0),
     });
     let inspect = h.take(Method::Get, "/fapi/v2/order?");
     h.reply(inspect, &detail("INIT", 0.0));
@@ -394,9 +394,9 @@ fn a_size_edit_put_back_restores_the_original_volume() {
     h.reply(create, REFUSED);
     let restore = h.take(Method::Post, "/fapi/v2/order");
     let original = body(&restore);
-    assert_eq!(edited["volume"], "0.002", "the edit");
+    assert_eq!(edited["volume"], "2", "the edit");
     assert_eq!(
-        original["volume"], "0.001",
+        original["volume"], "1",
         "the original's size, not the edit's"
     );
     assert_eq!(original["triggerPrice"], 1800.0);
@@ -418,7 +418,7 @@ fn documented_protective_refusals_restore_the_exact_original_once() {
         let restore = h.take(Method::Post, "/fapi/v2/order");
         let original = body(&restore);
         assert_eq!(original["triggerPrice"], 1800.0, "{code}");
-        assert_eq!(original["volume"], "0.001", "{code}");
+        assert_eq!(original["volume"], "1", "{code}");
         assert_eq!(original["type"], "MARKET", "{code}");
         assert_eq!(original["triggerType"], 1, "{code}");
         // Refusal of that one put-back is explicit, not a third placement.
@@ -603,18 +603,18 @@ fn ordinary_amend_refusal_wire_and_outcome_match_master() {
 
 #[test]
 fn an_inexact_or_split_original_is_never_guessed_back() {
-    for (amount, trigger) in [(0.0015, 1800.), (0.025, 1800.), (0.001, 1800.05)] {
+    for (amount, trigger) in [(1.5, 1800.), (25., 1800.), (1., 1800.05)] {
         let mut h = guarded_stop();
         h.e.store_mut().update_order("456", |order| {
-            order.amount = amount;
-            order.remaining = amount;
+            order.amount = amount * 0.001;
+            order.remaining = amount * 0.001;
             order.price = trigger;
         });
         h.command(Command::AmendOrder {
             command: 7,
             id: "456".into(),
             price: Some(1790.),
-            amount: Some(0.001),
+            amount: Some(1.0),
         });
         let native = |status| {
             let mut row: serde_json::Value = serde_json::from_str(&detail(status, 0.)).unwrap();

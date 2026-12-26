@@ -37,6 +37,7 @@ import {
   UpdateOrderOpts,
 } from '../../../types';
 import { createPositionId } from '../../../utils/createPositionId';
+import { cleanFloat } from '../../../utils/incrementalFills';
 import { inverseObj } from '../../../utils/inverseObj';
 import { loop } from '../../../utils/loop';
 import { omitUndefined } from '../../../utils/omitUndefined';
@@ -235,6 +236,10 @@ export class BitrueExchange extends BaseExchange {
     // The other side identifies a counterparty's order, never our fallback.
     return requireId(side === 'BUY' ? entry.bidId : entry.askId, 'order ID');
   };
+
+  /** Contracts from a REST row, in coins as rows and positions keep them. */
+  private coinQuantity = (symbol: string, contracts: number) =>
+    cleanFloat(Number(contracts) * (this.store.marketsBySymbol[symbol]?.contractSize || 1));
 
   private resolveTradeQty = (
     entry: FETCH_MY_TRADES_RESPONSE['data'][number],
@@ -435,7 +440,8 @@ export class BitrueExchange extends BaseExchange {
       type: order.type,
       side: order.side,
       price: order.price,
-      amount: order.amount,
+      // Rows are in coins and placements in contracts.
+      amount: adjust(order.amount / (this.store.marketsBySymbol[order.symbol]?.contractSize || 1), 1),
       reduceOnly: order.reduceOnly || false,
     };
 
@@ -717,10 +723,10 @@ export class BitrueExchange extends BaseExchange {
               const id = createPositionId(positionVo.contractName, side, positionMode);
               const existingPosition = this.store.positions.find((p) => p.id === id);
               const ticker = this.store.tickersBySymbol[symbol];
-              const contracts = position.volume;
+              const contracts = this.coinQuantity(symbol, position.volume);
               const lastPrice = ticker?.last || 0;
               const entryPrice = position.openPrice;
-              const unrealizedPnl = (side === PositionSide.Long ? 1 : -1) * (lastPrice - entryPrice) * position.volume;
+              const unrealizedPnl = (side === PositionSide.Long ? 1 : -1) * (lastPrice - entryPrice) * contracts;
               const parsedLiquidationPrice = [position.forceLiquidationPrice, position.reducePrice]
                 .map((value) => Number(value))
                 .find((value) => Number.isFinite(value) && value > 0);
@@ -896,9 +902,11 @@ export class BitrueExchange extends BaseExchange {
         if (!type || !status || !side) throw new Error('Malformed Bitrue order schema');
         const conditional = type === OrderType.StopLoss || type === OrderType.TakeProfit;
         if (parent && !conditional) throw new Error('Malformed Bitrue protective child');
-        const amount =
+        const nativeAmount =
           conditional && !parent && Number(order.executedQty) > 0 ? Number(order.executedQty) : Number(order.origQty);
-        const filled = conditional ? 0 : Number(order.executedQty);
+        const nativeFilled = conditional ? 0 : Number(order.executedQty);
+        const amount = this.coinQuantity(symbol, nativeAmount);
+        const filled = this.coinQuantity(symbol, nativeFilled);
         const price = Number(conditional ? order.triggerPrice : order.price);
         if (![amount, filled, price].every(Number.isFinite) || amount < 0 || filled < 0 || filled > amount || price < 0)
           throw new Error('Malformed Bitrue order quantities');
@@ -919,6 +927,7 @@ export class BitrueExchange extends BaseExchange {
           amount,
           filled,
           remaining: amount - filled,
+          extra: { remainingNative: nativeAmount - nativeFilled, filledInPlacementUnits: nativeFilled },
           reduceOnly: Boolean(parent) || order.action === 'CLOSE',
           ...(parent && { parentId: parent.id }),
           ...(order.clientOrderId !== undefined && { clientOrderId: String(order.clientOrderId) }),
@@ -1103,14 +1112,15 @@ export class BitrueExchange extends BaseExchange {
         quote: market.symbol.split('-')[2],
         active: market.status === 1,
         contractSize: multiplier,
+        // `volume` counts whole contracts, and so do the listed limits.
         precision: {
-          amount: multiplier,
+          amount: 1,
           price: 1 / 10 ** market.pricePrecision,
         },
         limits: {
           amount: {
-            min: market.minOrderVolume * multiplier,
-            max: market.maxMarketVolume * multiplier,
+            min: market.minOrderVolume,
+            max: market.maxMarketVolume,
           },
           leverage: {
             min: 1,
@@ -1272,7 +1282,9 @@ export class BitrueExchange extends BaseExchange {
       payloads = payloads.map(({ volume, ...rest }) => {
         // bitrue supports 4 decimals for amount. Add 1/3 of step size (amount precision) as we are already using exact base size, and bitrue
         // will round down if quote size is any units below. We may have a different reference price, rounding error, etc
-        const amount = adjust((parseFloat(volume) + market.precision.amount / 3) * referencePrice, 0.0001);
+        // This amount is money, so contracts go through the contract size.
+        const coins = (parseFloat(volume) + market.precision.amount / 3) * (market.contractSize || 1);
+        const amount = adjust(coins * referencePrice, 0.0001);
         return { ...rest, amount: Math.max(amount, market.info.minOrderMoney) };
       });
     }

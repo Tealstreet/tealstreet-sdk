@@ -12,7 +12,7 @@ const POLL_MS: f64 = 2_000.0;
 const MARKET: &str = r#"[{"symbol":"E-BTC-USDT","pricePrecision":1,"multiplier":10,"minOrderVolume":1,"maxMarketVolume":10000,"status":1}]"#;
 const EMPTY: &str = r#"{"code":"0","data":{"account":[{"marginCoin":"USDT","totalEquity":100,"accountNormal":80,"accountLock":5,"totalPositionNormal":7,"sumOpenRealizedAmount":2,"positionVos":[]}]}}"#;
 const POSITION: &str = r#"{"code":"0","data":{"account":[{"marginCoin":"USDT","totalEquity":100,"accountNormal":80,"accountLock":5,"totalPositionNormal":7,"sumOpenRealizedAmount":2,"positionVos":[{"contractName":"E-BTC-USDT","positions":[{"side":"BUY","volume":2,"openPrice":100,"leverageLevel":25,"positionType":2,"positionBalance":200,"forceLiquidationPrice":50}]}]}]}}"#;
-const ORDER: &str = r#"{"code":"0","data":[{"orderId":2334151155877155281,"clientOrderId":"caller","type":"LIMIT","side":"BUY","status":"NEW","action":"OPEN","price":100,"origQty":100,"executedQty":0,"transactTime":1}]}"#;
+const ORDER: &str = r#"{"code":"0","data":[{"orderId":2334151155877155281,"clientOrderId":"caller","type":"LIMIT","side":"BUY","status":"NEW","action":"OPEN","price":100,"origQty":10,"executedQty":0,"transactTime":1}]}"#;
 struct Harness {
     e: Engine<Bitrue>,
     pending: Vec<HttpRequest>,
@@ -250,7 +250,7 @@ fn private_socket_watchdog_recovers_without_a_spot_fallback() {
 fn account_positions_and_settings_are_authoritative_and_missing_schema_is_not_empty() {
     let mut h = Harness::new();
     h.reply("/account", POSITION);
-    assert_eq!(h.e.store().positions()[0].contracts, 2.0);
+    assert_eq!(h.e.store().positions()[0].contracts, 20.0);
     assert_eq!(h.e.store().positions()[0].liquidation_price, 50.0);
     let setting = h.e.store().setting("E-BTC-USDT").unwrap();
     assert_eq!(setting.leverage, 25.0);
@@ -414,7 +414,7 @@ impl Harness {
 fn one_malformed_order_row_keeps_its_stored_copy_while_valid_peers_commit() {
     let order = |id: &str, side: &str, price: u32| {
         format!(
-            r#"{{"orderId":"{id}","type":"LIMIT","side":"{side}","status":"NEW","action":"OPEN","price":{price},"origQty":100,"executedQty":0,"transactTime":1}}"#
+            r#"{{"orderId":"{id}","type":"LIMIT","side":"{side}","status":"NEW","action":"OPEN","price":{price},"origQty":10,"executedQty":0,"transactTime":1}}"#
         )
     };
     let list = |rows: &[String]| format!(r#"{{"code":"0","data":[{}]}}"#, rows.join(","));
@@ -447,12 +447,12 @@ fn one_malformed_order_row_keeps_its_stored_copy_while_valid_peers_commit() {
 fn a_malformed_child_without_an_id_keeps_the_cached_protective_child() {
     let child = |id: &str| {
         format!(
-            r#"{{{id}"type":"MARKET","conditionOrder":true,"triggerType":1,"triggerPrice":90,"triggerPriceType":1,"side":"BUY","status":"NEW","action":"OPEN","origQty":100,"executedQty":0}}"#
+            r#"{{{id}"type":"MARKET","conditionOrder":true,"triggerType":1,"triggerPrice":90,"triggerPriceType":1,"side":"BUY","status":"NEW","action":"OPEN","origQty":10,"executedQty":0}}"#
         )
     };
     let tree = |children: &str| {
         format!(
-            r#"{{"code":"0","data":[{{"orderId":"parent","type":"LIMIT","side":"BUY","status":"NEW","action":"OPEN","price":100,"origQty":100,"executedQty":0,"childOrders":[{children}]}}]}}"#
+            r#"{{"code":"0","data":[{{"orderId":"parent","type":"LIMIT","side":"BUY","status":"NEW","action":"OPEN","price":100,"origQty":10,"executedQty":0,"childOrders":[{children}]}}]}}"#
         )
     };
     let mut h = Harness::new();
@@ -500,7 +500,7 @@ fn one_malformed_position_row_keeps_its_stored_copy_while_valid_peers_commit() {
     ]);
     for round in 0..2 {
         let logs = h.reread(Some(&snapshot), None);
-        assert_eq!(h.e.store().position("E-BTC-USDT").unwrap().contracts, 4.0);
+        assert_eq!(h.e.store().position("E-BTC-USDT").unwrap().contracts, 40.0);
         assert_eq!(h.e.store().position("E-ETH-USDT"), Some(&eth));
         assert_eq!(h.e.store().balance().total, 100.0);
         let skips: Vec<_> = logs.iter().filter(|l| l.contains("skipped")).collect();
@@ -525,7 +525,7 @@ fn one_malformed_position_row_keeps_its_stored_copy_while_valid_peers_commit() {
 fn conditional_type_and_atomic_attached_children_preserve_native_identity() {
     let mut h = Harness::new();
     h.reply("/account", EMPTY);
-    h.reply("/openOrders",r#"{"code":"0","data":[{"orderId":"parent","clientOrderId":"parent-client","type":"LIMIT","side":"BUY","status":"NEW","action":"OPEN","price":100,"origQty":100,"executedQty":0,"childOrders":[{"orderId":2334151155877155282,"clientOrderId":2334151155877155283,"type":"MARKET","conditionOrder":true,"triggerType":1,"triggerPrice":90,"side":"BUY","status":"NEW","action":"OPEN","origQty":100,"executedQty":0}]}]}"#);
+    h.reply("/openOrders",r#"{"code":"0","data":[{"orderId":"parent","clientOrderId":"parent-client","type":"LIMIT","side":"BUY","status":"NEW","action":"OPEN","price":100,"origQty":10,"executedQty":0,"childOrders":[{"orderId":2334151155877155282,"clientOrderId":2334151155877155283,"type":"MARKET","conditionOrder":true,"triggerType":1,"triggerPrice":90,"side":"BUY","status":"NEW","action":"OPEN","origQty":10,"executedQty":0}]}]}"#);
     let rows = h.e.store().orders();
     assert_eq!(rows.len(), 2);
     let child = &rows[1];
@@ -577,7 +577,7 @@ fn cumulative_average_fallback_recovers_execution_price_without_replaying() {
 fn private_deltas_preserve_authoritative_child_parent_direction_and_reference() {
     let mut h = Harness::new();
     h.reply("/account", EMPTY);
-    h.reply("/openOrders", r#"{"code":"0","data":[{"orderId":"parent","type":"LIMIT","side":"BUY","status":"NEW","action":"OPEN","price":100,"origQty":100,"executedQty":0,"childOrders":[{"orderId":"child","type":"MARKET","conditionOrder":true,"triggerType":1,"triggerPrice":90,"triggerPriceType":1,"side":"BUY","status":"NEW","action":"OPEN","origQty":100,"executedQty":0}]}]}"#);
+    h.reply("/openOrders", r#"{"code":"0","data":[{"orderId":"parent","type":"LIMIT","side":"BUY","status":"NEW","action":"OPEN","price":100,"origQty":10,"executedQty":0,"childOrders":[{"orderId":"child","type":"MARKET","conditionOrder":true,"triggerType":1,"triggerPrice":90,"triggerPriceType":1,"side":"BUY","status":"NEW","action":"OPEN","origQty":10,"executedQty":0}]}]}"#);
     h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":"child","S":"BUY","o":"MARKET","x":"NEW","X":"NEW","q":"100","z":"0","p":"0"}}"#);
     let child =
         h.e.store()
@@ -617,7 +617,7 @@ fn rest_progress_reseeds_the_quote_basis_before_an_average_only_execution() {
     let mut h = Harness::new();
     h.seed();
     h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"1","ap":"100"}}"#);
-    h.reply("/openOrders", r#"{"code":"0","data":[{"orderId":2334151155877155281,"type":"LIMIT","side":"BUY","status":"PART_FILLED","action":"OPEN","price":100,"origQty":100,"executedQty":30,"avgPrice":110}]}"#);
+    h.reply("/openOrders", r#"{"code":"0","data":[{"orderId":2334151155877155281,"type":"LIMIT","side":"BUY","status":"PART_FILLED","action":"OPEN","price":100,"origQty":10,"executedQty":3,"avgPrice":110}]}"#);
     h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"4","ap":"115"}}"#);
     assert_eq!(h.fills(), vec![(100.0, 10.0), (130.0, 10.0)]);
 }
@@ -628,7 +628,7 @@ fn overflowing_average_cannot_replace_a_trusted_rest_quote_basis() {
     h.seed();
     h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"1","ap":"100"}}"#);
     assert_eq!(h.fills(), [(100.0, 10.0)]);
-    h.reply("/openOrders", r#"{"code":"0","data":[{"orderId":2334151155877155281,"type":"LIMIT","side":"BUY","status":"PART_FILLED","action":"OPEN","price":100,"origQty":100,"executedQty":30,"avgPrice":110}]}"#);
+    h.reply("/openOrders", r#"{"code":"0","data":[{"orderId":2334151155877155281,"type":"LIMIT","side":"BUY","status":"PART_FILLED","action":"OPEN","price":100,"origQty":10,"executedQty":3,"avgPrice":110}]}"#);
     assert_eq!(h.e.store().orders()[0].filled, 30.0);
     // Every input is finite, but 30 * 1e308 is not a usable quote anchor.
     h.ws(r#"{"e":"ORDER_TRADE_UPDATE","o":{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"100","z":"3","ap":"1e308"}}"#);
@@ -756,7 +756,7 @@ fn rest_ahead_of_delayed_stream_execution_does_not_consume_the_fill() {
     assert_eq!(h.fills(), [(110.0, 10.0)]);
     h.reply(
         "/openOrders",
-        &ORDER.replace("\"executedQty\":0", "\"executedQty\":20"),
+        &ORDER.replace("\"executedQty\":0", "\"executedQty\":2"),
     );
     assert_eq!(h.e.store().orders()[0].filled, 20.0);
     h.order(2, "PART_FILLED", "LIMIT", 112);
@@ -777,7 +777,7 @@ fn native_last_execution_quantity_never_reprices_a_rest_gap_and_late_intervals_d
     };
     h.ws(&event(1, 1, 100));
     assert_eq!(h.fills(), [(100.0, 10.0)]);
-    h.reply("/openOrders", r#"{"code":"0","data":[{"orderId":2334151155877155281,"type":"LIMIT","side":"BUY","status":"PART_FILLED","action":"OPEN","price":100,"origQty":100,"executedQty":30,"avgPrice":110}]}"#);
+    h.reply("/openOrders", r#"{"code":"0","data":[{"orderId":2334151155877155281,"type":"LIMIT","side":"BUY","status":"PART_FILLED","action":"OPEN","price":100,"origQty":10,"executedQty":3,"avgPrice":110}]}"#);
     h.ws(&event(3, 1, 120));
     h.ws(&event(3, 1, 120));
     assert_eq!(
@@ -1567,12 +1567,12 @@ fn unidentified_malformed_children_keep_cached_protection_while_valid_peers_comm
         h.reply("/account", EMPTY);
         let mut payload = json!({"code":"0","data":[
             {"orderId":"parent","type":"LIMIT","side":"BUY","status":"NEW",
-             "action":"OPEN","price":100,"origQty":100,"executedQty":0,
+             "action":"OPEN","price":100,"origQty":10,"executedQty":0,
              "childOrders":[{"orderId":"child","type":"MARKET","conditionOrder":true,
                  "triggerType":1,"triggerPrice":90,"triggerPriceType":1,"side":"BUY",
-                 "status":"NEW","action":"OPEN","origQty":100,"executedQty":0}]},
+                 "status":"NEW","action":"OPEN","origQty":10,"executedQty":0}]},
             {"orderId":"peer","type":"LIMIT","side":"SELL","status":"NEW",
-             "action":"OPEN","price":120,"origQty":100,"executedQty":0}
+             "action":"OPEN","price":120,"origQty":10,"executedQty":0}
         ]});
         h.reply("/openOrders", &payload.to_string());
         let parent = h.e.store().order("parent").unwrap().clone();
@@ -1645,7 +1645,7 @@ fn a_reopened_stream_lists_orders_of_held_markets_first() {
     assert!(first.url.contains("BTC"), "{}", first.url);
 }
 
-const CONDITIONAL: &str = r#"{"code":"0","data":[{"orderId":"stop","clientOrderId":"stop-client","type":"MARKET","conditionOrder":true,"triggerType":1,"triggerPrice":90,"side":"SELL","status":"NEW","action":"CLOSE","price":0,"origQty":100,"executedQty":0}]}"#;
+const CONDITIONAL: &str = r#"{"code":"0","data":[{"orderId":"stop","clientOrderId":"stop-client","type":"MARKET","conditionOrder":true,"triggerType":1,"triggerPrice":90,"side":"SELL","status":"NEW","action":"CLOSE","price":0,"origQty":10,"executedQty":0}]}"#;
 const NONE: &str = r#"{"code":"0","data":[]}"#;
 
 fn covered(h: &mut Harness) -> bool {
@@ -1685,7 +1685,7 @@ fn a_markets_open_orders_with_its_conditionals_answer_a_causal_ask() {
 }
 #[test]
 fn a_failed_or_partly_unreadable_order_read_never_covers() {
-    let bad = CONDITIONAL.replace(r#""origQty":100"#, r#""origQty":{}"#);
+    let bad = CONDITIONAL.replace(r#""origQty":10"#, r#""origQty":{}"#);
     for body in [r#"{"code":"-1","msg":"unavailable"}"#, "{}", bad.as_str()] {
         let mut h = asked();
         h.reply("/openOrders", body);
@@ -1697,8 +1697,8 @@ fn a_failed_or_partly_unreadable_order_read_never_covers() {
 fn a_list_behind_the_stream_never_covers() {
     let partly = ORDER
         .replace(r#""status":"NEW""#, r#""status":"PART_FILLED""#)
-        .replace(r#""executedQty":0"#, r#""executedQty":40"#);
-    // The stream counts contracts, ten of the list's units each.
+        .replace(r#""executedQty":0"#, r#""executedQty":4"#);
+    // Both count contracts of ten coins.
     for (filled, status, current) in [(10, "FILLED", NONE), (4, "PART_FILLED", partly.as_str())] {
         for (body, covers) in [(ORDER, false), (current, true)] {
             let mut h = Harness::new();
@@ -1730,4 +1730,60 @@ fn an_order_placed_after_the_read_went_out_is_covered_only_by_the_next_read() {
     h.fire_at(h.now + 500.0);
     h.reply("/openOrders", ORDER);
     assert!(covered(&mut h));
+}
+
+/// TEAL-1192: REST and the stream both count contracts; rows, fills and positions hold coins.
+#[test]
+fn contracts_become_coins_on_small_and_large_contracts() {
+    for size in [0.0001, 0.3, 1.0, 100.0] {
+        let coins = |contracts: f64| contracts * size;
+        let near = |left: f64, right: f64| {
+            assert!(
+                (left - right).abs() < 1e-9 * right.max(1.0),
+                "{size}: {left} {right}"
+            );
+        };
+        let mut h = Harness::with_market(
+            &MARKET.replace(r#""multiplier":10"#, &format!(r#""multiplier":{size}"#)),
+        );
+        h.reply(
+            "/account",
+            &POSITION.replace(r#""volume":2"#, r#""volume":30"#),
+        );
+        near(h.e.store().positions()[0].contracts, coins(30.0));
+        h.reply(
+            "/openOrders",
+            &ORDER.replace(r#""origQty":10"#, r#""origQty":40"#),
+        );
+        near(h.e.store().orders()[0].amount, coins(40.0));
+        h.ws(&format!(
+            r#"{{"e":"ORDER_TRADE_UPDATE","o":{{"s":"E_BTCUSDT","i":2334151155877155281,"S":"BUY","o":"LIMIT","x":"TRADE","X":"PART_FILLED","q":"{}","z":"7","l":"7","p":"100","L":"100"}}}}"#,
+            coins(40.0)
+        ));
+        let fills = h.fills();
+        assert_eq!(fills.len(), 1, "{size}");
+        near(fills[0].1, coins(7.0));
+        let partly = ORDER
+            .replace(r#""origQty":10"#, r#""origQty":40"#)
+            .replace(r#""executedQty":0"#, r#""executedQty":7"#)
+            .replace(r#""status":"NEW""#, r#""status":"PART_FILLED""#);
+        let check = |h: &Harness| {
+            let order = &h.e.store().orders()[0];
+            near(order.amount, coins(40.0));
+            near(order.filled, coins(7.0));
+            near(order.remaining, coins(33.0));
+            let extra = order.extra.as_ref().unwrap();
+            assert_eq!(extra.remaining_native, Some(33.0), "{size}");
+            assert_eq!(extra.filled_in_placement_units, Some(7.0), "{size}");
+        };
+        check(&h);
+        let streamed = h.e.store().orders()[0].filled;
+        h.reply("/openOrders", &partly);
+        check(&h);
+        assert_eq!(
+            h.e.store().orders()[0].filled,
+            streamed,
+            "{size}: one rounding"
+        );
+    }
 }

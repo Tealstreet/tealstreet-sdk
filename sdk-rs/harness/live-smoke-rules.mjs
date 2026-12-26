@@ -202,8 +202,8 @@ export function venueMarketRules(venue, records, market) {
       case 'bitrue':
         if (method !== 'GET' || path !== '/fapi/v1/contracts' || !Array.isArray(payload)) continue;
         rows = payload;
-        rule = (row) => known(row.minOrderMoney, positive(row.minOrderVolume) * positive(row.multiplier), row.multiplier,
-          1, false, undefined, positive(row.maxLimitVolume) * positive(row.multiplier)); break;
+        rule = (row) => known(row.minOrderMoney, row.minOrderVolume, 1, row.multiplier,
+          false, undefined, row.maxLimitVolume); break;
       case 'bingx':
         if (method !== 'GET' || path !== '/openApi/swap/v2/quote/contracts' || !code(payload.code)) continue;
         rows = array(payload.data);

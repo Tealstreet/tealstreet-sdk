@@ -125,7 +125,7 @@ const fixtures = [
   ['bitget', 'bitget', market,
     http('https://api.bitget.com/api/v2/mix/market/contracts?productType=susdt-futures', { code: '00000', data: [{ symbol: 'BTCUSDT', minTradeNum: '0.001', sizeMultiplier: '0.001', minTradeUSDT: '5', maxOrderQty: '100' }] }), 5, 0.001, 0.001, 1],
   ['bitrue', 'bitrue', market,
-    http('https://fapi.bitrue.com/fapi/v1/contracts', [{ symbol: 'BTCUSDT', multiplier: 0.001, minOrderVolume: 1, minOrderMoney: 5, maxLimitVolume: 1000 }]), 5, 0.001, 0.001, 1],
+    http('https://fapi.bitrue.com/fapi/v1/contracts', [{ symbol: 'BTCUSDT', multiplier: 0.001, minOrderVolume: 1, minOrderMoney: 5, maxLimitVolume: 1000 }]), 5, 1, 1, 0.001],
   ['bingx', 'bingx', market,
     http('https://open-api.bingx.com/openApi/swap/v2/quote/contracts', { code: 0, data: [{ symbol: 'BTCUSDT', tradeMinQuantity: 0.001, tradeMinUSDT: 2, quantityPrecision: 3 }] }), 2, 0.001, 0.001, 1],
   ['bingxspot', 'bingxspot', bingxSpotMarket, bingxSpotDiscovery(), 5, 0.0001, 0.00001, 1],

@@ -30,7 +30,7 @@
     "url": "https://fapi.bitrue.com/fapi/v2/cancel"
   },
   "create": {
-    "body": "{\"contractName\":\"E-BTC-USDT\",\"clientOrderId\":\"pqV3rlMxg4abZkEOJ6Sr\",\"leverage\":20.0,\"price\":1990.0,\"volume\":\"0.01\",\"type\":\"LIMIT\",\"side\":\"BUY\",\"open\":\"OPEN\",\"positionType\":1,\"futureModel\":\"normal\"}",
+    "body": "{\"contractName\":\"E-BTC-USDT\",\"clientOrderId\":\"pqV3rlMxg4abZkEOJ6Sr\",\"leverage\":20.0,\"price\":1990.0,\"volume\":\"10\",\"type\":\"LIMIT\",\"side\":\"BUY\",\"open\":\"OPEN\",\"positionType\":1,\"futureModel\":\"normal\"}",
     "headers": [
       [
         "Content-Type",
@@ -54,7 +54,7 @@
       ],
       [
         "X-CH-SIGN",
-        "6567044dbe5224300a71bbeec7f4d4ef4d4b71731b7ef404175458966aecafed"
+        "26ab250475ec3a3462b4d8535df2d65c1d31507ffebbe347aa80b1544cbc815f"
       ]
     ],
     "url": "https://fapi.bitrue.com/fapi/v2/order"

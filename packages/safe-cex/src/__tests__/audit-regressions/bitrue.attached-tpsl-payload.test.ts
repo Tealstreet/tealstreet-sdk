@@ -23,9 +23,10 @@ const MARKET: Market = {
   base: 'BTC',
   quote: 'USDT',
   active: true,
-  precision: { amount: 0.001, price: 0.1 },
+  contractSize: 0.001,
+  precision: { amount: 1, price: 0.1 },
   limits: {
-    amount: { min: 0.001, max: 1_000 },
+    amount: { min: 1, max: 1_000 },
     leverage: { min: 1, max: 100 },
   },
   info: { minOrderMoney: 5 },
@@ -77,7 +78,7 @@ describe('audit regression: Bitrue attached TP/SL payloads', () => {
           type,
           side: OrderSide.Sell,
           status: OrderStatus.Open,
-          amount: 0.01,
+          amount: 10,
           filled: 0,
           remaining: 0.01,
           price: 59_000,
@@ -107,7 +108,7 @@ describe('audit regression: Bitrue attached TP/SL payloads', () => {
         symbol: MARKET.symbol,
         type,
         side,
-        amount: 0.01,
+        amount: 10,
         clientOrderId: 'namespace123456789012345',
         price: type === OrderType.Limit ? 60_000 : undefined,
         stopLoss: side === OrderSide.Buy ? 59_000 : 61_000,
@@ -130,7 +131,7 @@ describe('audit regression: Bitrue attached TP/SL payloads', () => {
     expect(parent.clientOrderId).toBe('namespace123456789012345');
     expect(parent).not.toHaveProperty('conditionOrder');
     if (type === OrderType.Limit) {
-      expect(parent.volume).toBe('0.01');
+      expect(parent.volume).toBe('10');
     } else {
       expect(parent.amount).toEqual(expect.any(Number));
       expect(parent).not.toHaveProperty('volume');
@@ -184,7 +185,7 @@ describe('audit regression: Bitrue attached TP/SL payloads', () => {
         symbol: MARKET.symbol,
         type: OrderType.Limit,
         side: OrderSide.Buy,
-        amount: 0.01,
+        amount: 10,
         price: 60_000,
         stopLoss: 59_000,
       }),
@@ -205,7 +206,7 @@ describe('Bitrue protective caller IDs', () => {
       symbol: MARKET.symbol,
       type: OrderType.StopLoss,
       side: OrderSide.Sell,
-      amount: 0.01,
+      amount: 10,
       price: 59000,
       triggerPrice: 59000,
       reduceOnly: true,

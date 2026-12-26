@@ -41,7 +41,7 @@ const VENUES = {
   'bitget unified': venue('BTCUSDT', 0.01, 'bitget-uta', [], { venue: 'bitget' }),
   bitgetinverse: venue('BTCUSD', 1, 'bitgetinverse'),
   bitgetusdc: venue('BTCUSDC', 0.01, 'bitgetusdc'),
-  bitrue: venue('E-BTC-USDT', 0.004, 'bitrue'),
+  bitrue: venue('E-BTC-USDT', 4, 'bitrue'),
   bitunix: venue('BTCUSDT', 0.01, 'bitunix'),
   blofin: venue('BTCUSDT', 1, 'blofin'),
   bybit: venue('BTCUSDT', 0.01, 'bybit'),

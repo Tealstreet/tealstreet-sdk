@@ -2792,7 +2792,7 @@ mod tests {
                     venue,
                 ),
                 quantity_units: match venue {
-                    "mexc" | "blofin" | "kucoin" | "coinbase" | "coinbasespot" => {
+                    "mexc" | "blofin" | "kucoin" | "coinbase" | "coinbasespot" | "bitrue" => {
                         QuantityUnits::NativePlacement
                     }
                     "bitgetinverse" => QuantityUnits::InverseNative,
