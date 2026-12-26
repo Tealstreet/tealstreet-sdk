@@ -7,6 +7,17 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-26 — #4355 raises the combined ceiling
+
+The combined engine now carries the enforced-risk crate and its Auto SL maintainer, so the CLI runs the hosted
+engine's rules (TEAL-751). Family builds leave the feature out, so no family cap changes. Not yet measured in CI:
+built locally with the pinned Binaryen 132, master `fce64a645a9` is 20105005 B (CI: 20104162 B) and this branch is
+22704818 B, so about 22703975 B in CI. The cap is rule 17 on that: plus the 10240 B reserve, rounded up to a KiB.
+
+| module | PR B, estimated | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 22703975 | 20114432 | 22714368 |
+
 ## 2026-12-26 — #4682 raises the combined ceiling
 
 The long scaled order fix (TEAL-1219) on a master already 10847 B under the combined cap. CI measured
