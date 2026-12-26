@@ -31,3 +31,7 @@ protection field reads as stored, and never for a leg edit (it reads its entry).
 
 BloFin sizes whole-position protection `-1`. Every row, TP/SL and trigger alike, lists it at amount 0, the
 amount it is placed with (TEAL-939); web knows a whole stop by that. `remaining_native` still carries the `-1`.
+
+**The first balance is a REST read's (TEAL-1133).** A `positions` push carries the margin in use and PnL, an
+`account` push the equity; neither alone is a balance. Until `loaded.balance`, both leave it alone and do not
+bump `balance_revision`, so the read still out is not discarded.

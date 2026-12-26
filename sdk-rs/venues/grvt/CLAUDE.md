@@ -18,3 +18,7 @@ signs the plain `Order` type with no `b`/`bf`, never reads `get_authorized_build
 skips the authorization gate. Hosted statements carry `builderFeeExempt: true` only when
 exempt, so a device rederives the same plain digest; a fee-carrying statement keeps its
 original text. A device older than this field refuses an exempt statement (fail closed).
+
+**A failed first summary is no zero balance (TEAL-1133).** The balance stays unloaded and the summary is asked
+again every 5 s (60 s once loaded). `sync_balance_upnl` never loads it. A login finding no summary timer asks
+too, since a poll that came due without a session leaves none.
