@@ -16,6 +16,7 @@ import type {
 } from '@tealstreet/safe-cex-wasm/host';
 import type { ExchangeErrorKind } from '../../commandOutcome';
 import type { JoinProofResponse } from '../../joinProof.types';
+import type { VenuePositionHistory } from '../../journal/venueRecords';
 import type { CancelTelemetry } from '../../telemetry';
 import type {
   AccountGreeks,
@@ -86,12 +87,9 @@ import {
   markErrorReported,
 } from '../../commandOutcome';
 import { exchangeMetadata, getExchangeMetadata } from '../../exchangeMetadata';
-import { copyHistoryCompleteness, historyCompletenessOf, withHistoryCompleteness } from '../../historyCompleteness';
-import { mapBitunixPositionHistory } from '../../journal/bitunix.position-adapter';
-import { mapBlofinPositionHistory } from '../../journal/blofin.position-adapter';
+import { copyHistoryCompleteness, historyCompletenessOf } from '../../historyCompleteness';
 import { aggregateBybitClosedPnl } from '../../journal/bybit.position-adapter';
-import { mapOkxPositionHistory } from '../../journal/okx.position-adapter';
-import { wooOrdersToPositionRecords } from '../../journal/woo.position-adapter';
+import { buildVenuePositionRecords } from '../../journal/venueRecords';
 import { SECONDARY_READ_KEYS_ENABLED } from '../../secondaryReadKeys';
 import { FrameApplyError, FrameStore } from '../../store/frameStore';
 import { WorkerFrameRecoveryScopes } from '../../store/workerFrameRecoveryScopes';
@@ -104,7 +102,6 @@ import { LogSeverity, OrderSide, OrderStatus, OrderType, PositionSide } from '..
 import { algoActionLabel } from '../../utils/algoActionLabel';
 import { diagnosticConsole } from '../../utils/diagnosticRedaction';
 import { nativePositionSize } from '../../utils/nativePositionSize';
-import { multiply } from '../../utils/safe-math';
 import { subscribeTickIntervalMultipliers } from '../../utils/tickIntervalOverride';
 import { uuid } from '../../utils/uuid';
 import { virtualClock } from '../../utils/virtualClock';
@@ -1395,29 +1392,29 @@ export class RustEngineExchange extends BaseExchange {
       case 'bybit':
         return this.bybitJournal(opts);
       case 'okx':
-        return this.okxJournal(opts);
       case 'blofin':
-        return this.blofinJournal(opts);
-      case 'wooOrders':
-        return this.wooJournal(opts);
       case 'bitunix':
-        return this.bitunixJournal(opts);
+        if (this.isPublicDataOnly) return [];
+        return this.venueJournal(capabilities.positionHistory, opts);
+      case 'wooOrders':
+        return this.venueJournal(capabilities.positionHistory, opts);
       case 'unsupported':
         return this.defaultHistoricalPositions(opts);
     }
   };
 
-  private wooJournal = async (opts: Parameters<BaseExchange['fetchHistoricalPositions']>[0]) => {
-    const to = opts.to ?? this.utcNow();
-    const from = opts.from ?? to - 30 * 24 * 60 * 60 * 1000;
-    const orders = await this.fetchHistoricalOrders({ from, to });
-    const records = wooOrdersToPositionRecords(orders, {
-      account: opts.account,
-      from,
-      resolveSettleCurrency: (symbol) => this.store.marketsBySymbol[symbol]?.quote || 'USDT',
-    });
-    return copyHistoryCompleteness(orders, records);
-  };
+  private venueJournal = (
+    history: VenuePositionHistory,
+    opts: Parameters<BaseExchange['fetchHistoricalPositions']>[0],
+  ) =>
+    buildVenuePositionRecords(
+      history,
+      {
+        fetchClosedPositions: (range) => this.fetchClosedPositionRows(range, false),
+        fetchHistoricalOrders: (range) => this.fetchHistoricalOrders(range),
+      },
+      { account: opts.account, from: opts.from, to: opts.to, markets: this.store, now: () => this.utcNow() },
+    );
 
   get isPublicDataOnly(): boolean {
     return (
@@ -4980,65 +4977,6 @@ export class RustEngineExchange extends BaseExchange {
     }
   };
 
-  private okxJournal = async (opts: { account: string; from?: number; to?: number }) => {
-    if (this.isPublicDataOnly) return [];
-    const rows = await this.fetchClosedPositionRows({ from: opts.from, to: opts.to }, false);
-    const records = [];
-    let unresolvedMarket = false;
-    for (const row of rows) {
-      const market = this.store.marketsById[String(row.instId ?? '')];
-      if (!market) {
-        unresolvedMarket = true;
-        continue;
-      }
-      // As TS: inverse rows need a reference price the adapter lacks, so they are skipped.
-      if (market.isInverse) continue;
-      const record = mapOkxPositionHistory(row, {
-        account: opts.account,
-        toBase: (contracts: number, instId: string) =>
-          this.okxContractsToBase(contracts, this.store.marketsById[instId] ?? market),
-        resolveSymbol: (instId: string) => this.store.marketsById[instId]?.symbol,
-        resolveSettleCurrency: (instId: string) => this.store.marketsById[instId]?.quote,
-      });
-      if (record) records.push(record);
-    }
-    if (unresolvedMarket) withHistoryCompleteness(records, { incomplete: true, reason: 'coverageGap' });
-    return copyHistoryCompleteness(rows, records);
-  };
-
-  private blofinJournal = async (opts: { account: string; from?: number; to?: number }) => {
-    if (this.isPublicDataOnly) return [];
-    const rows = await this.fetchClosedPositionRows({ from: opts.from, to: opts.to }, false);
-    const records = [];
-    for (const row of rows) {
-      const record = mapBlofinPositionHistory(row, {
-        account: opts.account,
-        resolveSymbol: (instId: string) => this.store.marketsById[instId]?.symbol,
-        resolveSettleCurrency: (instId: string) => this.store.marketsById[instId]?.quote,
-      });
-      if (record) records.push(record);
-    }
-    return copyHistoryCompleteness(rows, records);
-  };
-
-  /**
-   * The reported closed axis TS `BitunixExchange.fetchHistoricalPositions` reads (fills fold to nothing).
-   * Unlike TS, which returned [] or partial rows, a failed read throws under the journal rule above.
-   */
-  private bitunixJournal = async (opts: { account: string; from?: number; to?: number }) => {
-    if (this.isPublicDataOnly) return [];
-    const rows = await this.fetchClosedPositionRows({ from: opts.from, to: opts.to }, false);
-    const records = [];
-    for (const row of rows) {
-      const record = mapBitunixPositionHistory(row, {
-        account: opts.account,
-        resolveSettleCurrency: (symbol: string) => this.store.marketsBySymbol[symbol]?.quote || 'USDT',
-      });
-      if (record) records.push(record);
-    }
-    return copyHistoryCompleteness(rows, records);
-  };
-
   /** Reported rows only, newest close first; failures propagate so refreshes keep their last result. */
   private fetchReportedClosedPnl = async (opts: HistoricalTradeOptions): Promise<ClosedPnlEntry[]> => {
     if (this.routesToWorker) {
@@ -5057,20 +4995,6 @@ export class RustEngineExchange extends BaseExchange {
       to: opts.to,
       account: opts.accountName || '',
     });
-  };
-
-  /**
-   * OKX `contractsToBase`. Engine markets carry no `ctValCcy`; an OKX inverse swap's
-   * contract value is always quote-denominated, which is the case TS converts by price.
-   */
-  private okxContractsToBase = (contractsNative: number, market: Market, referencePrice?: number) => {
-    const contractSize = market.contractSize || 1;
-    if (!market.isInverse) return multiply(contractsNative, contractSize);
-    const ticker = this.store.tickersById[market.id] ?? this.store.tickersBySymbol[market.symbol];
-    const price = [referencePrice, ticker?.mark, ticker?.last].find(
-      (value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0,
-    );
-    return price ? (contractsNative * contractSize) / price : 0;
   };
 
   fetchPublicTrades = (symbol: string, limit?: number) =>
