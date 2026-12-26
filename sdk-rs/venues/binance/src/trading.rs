@@ -732,7 +732,7 @@ impl Cascade {
                 // Unconfirmed, so it keeps NX's persistent wording.
                 FillEvidence::Doubt(doubt) => format!(
                     "{} {}. Its {} {stay} open",
-                    bracket_link::UNCONFIRMED_ORDER,
+                    safe_cex_engine::error::UNCONFIRMED_ORDER,
                     may_have(doubt),
                     names(kept)
                 ),
@@ -756,7 +756,7 @@ impl Cascade {
             entry: self.entry.clone(),
             text: format!(
                 "{} {filled}{kept}, but its {} {were} already cancelled, so that position may be unprotected. Place {them} again if you still want {them}",
-                bracket_link::UNCONFIRMED_ORDER,
+                safe_cex_engine::error::UNCONFIRMED_ORDER,
                 names(self.cut.clone())
             ),
         }
@@ -5356,6 +5356,7 @@ impl BinanceFutures {
             close: Some(order.close.unwrap_or(false)),
             stp_mode: None,
             attached_stop_scope: None,
+            replaces_order_id: None,
         };
         // A replacement below the value minimum would be refused after the old order is gone.
         let left = (replacement.amount - order.filled).max(0.0);
@@ -6930,6 +6931,7 @@ mod audit_tests {
             close: None,
             stp_mode: None,
             attached_stop_scope: None,
+            replaces_order_id: None,
         }
     }
 

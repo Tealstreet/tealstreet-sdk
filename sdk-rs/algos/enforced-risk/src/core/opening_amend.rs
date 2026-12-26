@@ -159,7 +159,7 @@ fn refusal(
             MessageInfo::OpeningAmendOver(EmptyParams {}),
             "It would take the trade past the max loss.".to_string(),
         ),
-        OpeningAmendRefusal::Risk(reason) => refusal_message(reason, entries),
+        OpeningAmendRefusal::Risk(reason) => refusal_message(reason, entries, false),
     };
     let suffix = fitting_price
         .map(|price| format!(" The farthest price that fits is {}.", size_text(price)))

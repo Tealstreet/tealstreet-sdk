@@ -462,26 +462,10 @@ pub fn settle(
             }
         }
         Err(error) => {
-            // A later unsent leg cannot erase earlier native effects in a batch.
-            let partial = error["partialOrderIds"]
-                .as_array()
-                .is_some_and(|v| !v.is_empty())
-                || error["partialOrderCount"].as_u64().is_some_and(|v| v > 0)
-                || error["elements"].as_array().is_some_and(|v| !v.is_empty());
-            // The engine's `rejected` means every released leg was definitively
-            // refused (AGT-68): no-effect proof, as for placement intents. Any
-            // partial, protection change or non-notSent element keeps it unknown.
-            let rejected = error["outcome"] == "rejected"
-                && !error["partial"].is_object()
-                && !error["protection"].is_string()
-                && error["partialOrderIds"]
-                    .as_array()
-                    .is_none_or(|v| v.is_empty())
-                && error["partialOrderCount"].as_u64().is_none_or(|v| v == 0)
-                && error["elements"]
-                    .as_array()
-                    .is_none_or(|v| v.iter().all(|e| e["status"] == "notSent"));
-            let not_sent = (error["outcome"] == "notSent" && !partial) || rejected;
+            // The engine's `notSent`, or its `rejected` (every released leg definitively
+            // refused, AGT-68), proves no effect unless some leg or side effect landed.
+            let not_sent = matches!(error["outcome"].as_str(), Some("notSent" | "rejected"))
+                && !crate::session::order_frames::partial_effects(&error);
             data["outcome"] = if not_sent { "refused" } else { "unknown" }.into();
             let message: String = error["message"]
                 .as_str()
@@ -866,6 +850,25 @@ mod tests {
                 "setMarginType",
                 Err(json!({"outcome":"notSent","message":"unsupported"})),
                 "refused",
+            ),
+            // TEAL-1015: a wholly unsent batch still names its rows.
+            (
+                "cancelOrders",
+                Err(json!({"outcome":"notSent","message":"refused before send",
+                    "partial":{"orderIds":[],"total":1,"failedIndex":0},
+                    "elements":[{"index":0,"status":"notSent"}]})),
+                "refused",
+            ),
+            (
+                "place",
+                Err(json!({"outcome":"notSent","partial":{"orderIds":["native-first"]}})),
+                "unknown",
+            ),
+            (
+                "cancelOrders",
+                Err(json!({"outcome":"notSent","elements":[
+                    {"index":0,"status":"notSent"},{"index":1,"status":"unknown"}]})),
+                "unknown",
             ),
             ("algo", Ok(Value::Null), "unknown"),
         ] {

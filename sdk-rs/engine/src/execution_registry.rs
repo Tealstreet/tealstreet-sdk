@@ -377,6 +377,13 @@ impl ContextRegistry {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::engine) fn execution_leg_withdrawn(&mut self, context: &Context) {
+        if let Some(execution) = self.execution_of(context) {
+            self.executions.groups.leg_withdrawn(execution);
+        }
+    }
+
     pub(in crate::engine) fn execution_leg_retired(&mut self, context: &Context) {
         if let Some(execution) = self.execution_of(context) {
             let _ = self.executions.groups.leg_retired(execution);

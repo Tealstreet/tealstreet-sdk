@@ -605,6 +605,10 @@ impl Venue for Derive {
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
         self.request_snapshot(cx);
     }
+    // Every published snapshot commits both order lists' cover (`ORDERS_READ`).
+    fn refreshes_orders(&self) -> bool {
+        true
+    }
     fn on_http_owner_retired_preflight(
         &mut self,
         retired: &safe_cex_engine::request_context::HttpOwnerRetirement,
@@ -665,6 +669,7 @@ impl Venue for Derive {
         safe_cex_engine::Capabilities {
             reduce_only_market: true,
             reject_order_history_filters: true,
+            order_read_covers: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

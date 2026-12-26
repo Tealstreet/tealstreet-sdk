@@ -139,7 +139,7 @@ pub fn fill_event_units(exchange_name: &str) -> Option<FillEventUnits> {
     match exchange_name {
         "bybit" | "bybitdemo" | "bybitinverse" | "bybitspot" | "hyrotrader" | "paper"
         | "bitrue" | "binance" | "binancepm" | "binancespot" | "hyperliquid"
-        | "hyperliquidspot" | "grvt" | "asterdex" | "weex" | "backpack" => {
+        | "hyperliquidspot" | "grvt" | "asterdex" | "weex" | "backpack" | "paradex" => {
             Some(FillEventUnits::Native)
         }
         "okx" | "okxeu" | "okxdemo" | "okxeudemo" | "okxspot" | "okxdemospot" | "kucoin"
@@ -476,6 +476,7 @@ pub fn build_cli_enforced_risk_book(
         reservation_of: None,
         frozen_max_loss: None,
         auto_stop_max_adverse_move_bps: None,
+        auto_stop_loss: false,
     }
 }
 
@@ -759,6 +760,7 @@ mod tests {
     #[test]
     fn only_verified_fill_events_count() {
         assert_eq!(fill_event_units("binance"), Some(FillEventUnits::Native));
+        assert_eq!(fill_event_units("paradex"), Some(FillEventUnits::Native));
         assert_eq!(fill_event_units("okx"), Some(FillEventUnits::Base));
         assert_eq!(fill_event_units("phemex"), None);
     }

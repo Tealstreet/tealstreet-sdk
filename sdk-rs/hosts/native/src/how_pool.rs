@@ -10,6 +10,7 @@ use crate::routing::{
     ProxyTokenProvider, Socket, TunnelMessage, authenticate_how, decode_binary, http_response,
     ping, report_response,
 };
+use crate::transport::{SendFailure, SendRefusal};
 use futures_util::{SinkExt, StreamExt};
 use safe_cex_engine::RequestId;
 use std::collections::HashMap;
@@ -120,7 +121,7 @@ struct Job {
     packet: String,
     request: RequestId,
     events: Events,
-    done: oneshot::Sender<Result<(), String>>,
+    done: oneshot::Sender<Result<(), SendFailure>>,
     guard: Option<crate::transport::IoGuard>,
 }
 
@@ -155,7 +156,7 @@ impl HowConnection {
         packet: String,
         events: Events,
         guard: Option<crate::transport::IoGuard>,
-    ) -> Result<(), String> {
+    ) -> Result<(), SendFailure> {
         let (done, finished) = oneshot::channel();
         let job = Job {
             nonce: format!("native-{}", request.0),
@@ -167,10 +168,10 @@ impl HowConnection {
         };
         self.commands
             .send(Command::Send(job))
-            .map_err(|_| "HTTP tunnel handoff failed".to_owned())?;
+            .map_err(|_| SendFailure::NotSent(SendRefusal::Tunnel))?;
         finished
             .await
-            .unwrap_or_else(|_| Err("HTTP tunnel closed".into()))
+            .unwrap_or_else(|_| Err(SendFailure::Unconfirmed("HTTP tunnel closed".into())))
     }
 }
 
@@ -288,7 +289,9 @@ fn after_drop(opened_at: Instant, failures: &mut u32, next_open: &mut Instant, b
 
 fn fail_all(in_flight: &mut HashMap<String, Job>, error: &str) {
     for (_, job) in in_flight.drain() {
-        let _ = job.done.send(Err(error.to_owned()));
+        let _ = job
+            .done
+            .send(Err(SendFailure::Unconfirmed(error.to_owned())));
     }
 }
 
@@ -317,7 +320,7 @@ async fn run(route: Route, mut commands: mpsc::UnboundedReceiver<Command>) {
                         None => return,
                         Some(Command::Ready(waiter)) => waiting.push(waiter),
                         Some(Command::Send(job)) => {
-                            let _ = job.done.send(Err("HTTP tunnel handoff failed".into()));
+                            let _ = job.done.send(Err(SendFailure::NotSent(SendRefusal::Tunnel)));
                         }
                     },
                 }
@@ -354,11 +357,11 @@ async fn run(route: Route, mut commands: mpsc::UnboundedReceiver<Command>) {
                 Some(Command::Send(job)) => {
                     if job.done.is_closed() { continue; }
                     if !job.guard.as_ref().is_none_or(|guard| guard()) {
-                        let _ = job.done.send(Err("account IO authority expired".into()));
+                        let _ = job.done.send(Err(SendFailure::NotSent(SendRefusal::AccountAuthority)));
                         continue;
                     }
                     let Some(open) = socket.as_mut() else {
-                        let _ = job.done.send(Err("HTTP tunnel handoff failed".into()));
+                        let _ = job.done.send(Err(SendFailure::NotSent(SendRefusal::Tunnel)));
                         continue;
                     };
                     let deadline = Instant::now() + WRITE_TIMEOUT;
@@ -367,9 +370,11 @@ async fn run(route: Route, mut commands: mpsc::UnboundedReceiver<Command>) {
                     // A ready socket takes the frame at once, so nothing waits between this
                     // check and the write.
                     if matches!(ready, Ok(Ok(()))) && !job.guard.as_ref().is_none_or(|guard| guard()) {
-                        let _ = job.done.send(Err("account IO authority expired".into()));
+                        let _ = job.done.send(Err(SendFailure::NotSent(SendRefusal::AccountAuthority)));
                         continue;
                     }
+                    // A socket that never became ready was never given this frame.
+                    let handed = matches!(ready, Ok(Ok(())));
                     let packet = Message::text(job.packet.clone());
                     let sent = match ready {
                         Ok(Ok(())) => tokio::time::timeout_at(deadline, open.send(packet)).await,
@@ -380,7 +385,11 @@ async fn run(route: Route, mut commands: mpsc::UnboundedReceiver<Command>) {
                             in_flight.insert(job.nonce.clone(), job);
                         }
                         Ok(Err(_)) | Err(_) => {
-                            let _ = job.done.send(Err("HTTP tunnel handoff failed".into()));
+                            let _ = job.done.send(Err(if handed {
+                                SendFailure::Unconfirmed("HTTP tunnel handoff failed".into())
+                            } else {
+                                SendFailure::NotSent(SendRefusal::Tunnel)
+                            }));
                             socket = None;
                             after_drop(opened_at, &mut failures, &mut next_open, route.base_backoff);
                             fail_all(&mut in_flight, "HTTP tunnel closed");
@@ -428,7 +437,7 @@ async fn run(route: Route, mut commands: mpsc::UnboundedReceiver<Command>) {
                         };
                         let result = http_response(message, binary).map(|(status, headers, body)| {
                             report_response(job.request, status, headers, &body, &job.events);
-                        });
+                        }).map_err(SendFailure::Unconfirmed);
                         let _ = job.done.send(result);
                     }
                     Err(error) => {
@@ -583,11 +592,11 @@ mod tests {
         })
         .await;
         allowed.store(false, Ordering::SeqCst);
-        assert!(
+        assert_eq!(
             tokio::time::timeout(Duration::from_secs(1), queued)
                 .await
-                .unwrap()
-                .is_err()
+                .unwrap(),
+            Err(SendFailure::NotSent(SendRefusal::AccountAuthority))
         );
         assert_eq!(received.load(Ordering::SeqCst), 0);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(1);
@@ -604,11 +613,11 @@ mod tests {
         .await;
         // Hold this actor turn so the queued HOW task first sees an expired deadline.
         std::thread::sleep(Duration::from_millis(2));
-        assert!(
+        assert_eq!(
             tokio::time::timeout(Duration::from_secs(1), expired)
                 .await
-                .unwrap()
-                .is_err()
+                .unwrap(),
+            Err(SendFailure::NotSent(SendRefusal::AccountAuthority))
         );
         assert_eq!(received.load(Ordering::SeqCst), 0);
         let monotonic_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
@@ -629,11 +638,11 @@ mod tests {
         .await;
         std::thread::sleep(Duration::from_millis(3));
         assert!(tokio::time::Instant::now() < monotonic_deadline);
-        assert!(
+        assert_eq!(
             tokio::time::timeout(Duration::from_secs(1), wall_expired)
                 .await
-                .unwrap()
-                .is_err()
+                .unwrap(),
+            Err(SendFailure::NotSent(SendRefusal::AccountAuthority))
         );
         assert_eq!(received.load(Ordering::SeqCst), 0);
         let mut abandoned = Box::pin(connection.request(
@@ -737,7 +746,11 @@ mod tests {
         let (events, _received) = mpsc::unbounded_channel();
         let packet = serde_json::json!({"type": "rpc.http", "nonce": "native-1"}).to_string();
         let failed = connection.request(RequestId(1), packet, events, None).await;
-        assert!(failed.unwrap_err().starts_with("HTTP tunnel closed"));
+        // The tunnel took this request, so it may have reached the venue.
+        assert!(
+            matches!(&failed, Err(SendFailure::Unconfirmed(error)) if error.starts_with("HTTP tunnel closed")),
+            "{failed:?}"
+        );
         connection.ready().await.unwrap();
         assert_eq!(
             opened.load(Ordering::SeqCst),
@@ -825,7 +838,13 @@ mod tests {
         .await
         .expect("a stalled write must not wedge the request");
         let waited = started.elapsed();
-        assert_eq!(failed, Err("HTTP tunnel handoff failed".into()));
+        assert_eq!(
+            failed,
+            Err(SendFailure::Unconfirmed(
+                "HTTP tunnel handoff failed".into()
+            )),
+            "part of a stalled write may have left"
+        );
         assert!(
             waited >= WRITE_TIMEOUT && waited < WRITE_TIMEOUT + Duration::from_secs(3),
             "failed after {waited:?}"
@@ -925,7 +944,7 @@ mod tests {
             let refused = connection
                 .request(RequestId(0), packet, events.clone(), None)
                 .await;
-            assert_eq!(refused, Err("HTTP tunnel handoff failed".into()));
+            assert_eq!(refused, Err(SendFailure::NotSent(SendRefusal::Tunnel)));
         }
         let opens = attempts.lock().unwrap().clone();
         for (failures, pair) in opens.windows(2).enumerate() {

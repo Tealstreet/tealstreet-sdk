@@ -3,6 +3,7 @@
 #[path = "managed_http_group.rs"]
 mod group;
 use super::*;
+use crate::transport::SendRefusal;
 use safe_cex_engine::VenueError;
 use safe_cex_engine::request_context::{Claim, Error, HttpAction, Permit, Preparation, Prepared};
 
@@ -82,7 +83,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
         &self,
         request: RequestId,
         packet: Box<dyn BoundHttp>,
-    ) -> Option<AbortHandle> {
+    ) -> Result<AbortHandle, SendRefusal> {
         packet.dispatch_with_fence(self.events.clone(), self.write_fence(request))
     }
 
@@ -420,15 +421,14 @@ impl<V: Venue, T: Transport> Host<V, T> {
         match self.engine.claim_http(now, permit) {
             Ok(Claim::Released(_)) => {
                 // The transport keeps the command fence until its send begins.
-                let Some(task) = self.dispatch_http_packet(request, packet) else {
-                    self.engine.handle(
-                        (self.clock)(),
-                        Event::HttpFailed {
-                            request,
-                            error: "Command authority expired before transport handoff",
-                        },
-                    );
-                    return;
+                let task = match self.dispatch_http_packet(request, packet) {
+                    Ok(task) => task,
+                    Err(refusal) => {
+                        let (reason, error) = refusal.into_parts();
+                        self.engine
+                            .http_not_sent((self.clock)(), request, reason, error);
+                        return;
+                    }
                 };
                 self.managed_http.resources.insert(
                     request,
@@ -464,3 +464,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
 #[cfg(test)]
 #[path = "managed_http_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "managed_http_not_sent_tests.rs"]
+mod not_sent_tests;

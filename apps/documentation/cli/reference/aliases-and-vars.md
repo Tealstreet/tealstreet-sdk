@@ -139,7 +139,7 @@ Multi-statement bodies splice back into the outer chain — so chain operators
 Aliases persist to `~/.tealstreet/aliases.json` (standalone) or browser
 storage (web), and **sync between the CLI and every browser signed in to the
 same account**. An alias you define in one shows up in the others within a
-few seconds.
+few seconds (a running REPL checks every few minutes).
 
 If the same alias is changed in two places, the change the server receives
 last wins. The first time a device syncs, aliases it already had are uploaded

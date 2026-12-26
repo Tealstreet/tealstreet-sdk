@@ -1430,6 +1430,25 @@ impl ContextRegistry {
         }
     }
 
+    /// Undo a release the host proved never left it. An error leaves the release standing.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn withdraw_release(
+        &mut self,
+        context: &Context,
+        request: RequestId,
+    ) -> Result<(), Error> {
+        if matches!(context.owner(), Owner::Session { .. }) {
+            return self.sessions.withdraw_release(context, request);
+        }
+        self.command_mut(context)?
+            .writes
+            .as_mut()
+            .ok_or(Error::State)?
+            .withdraw_release(request)?;
+        self.execution_leg_withdrawn(context);
+        Ok(())
+    }
+
     pub(super) fn result(&mut self, delivery: &Delivery, result: WriteResult) -> Result<(), Error> {
         if delivery.context.operation() != Operation::Mutation {
             return Err(Error::Invalid);

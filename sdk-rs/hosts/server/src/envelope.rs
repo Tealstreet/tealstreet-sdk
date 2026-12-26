@@ -257,6 +257,9 @@ pub enum Inbound {
     Dispose {
         #[serde(rename = "accountName")]
         account_name: String,
+        /// The page keeps its signer for the algos' stop cancels until `account:stopped`.
+        #[serde(default, rename = "signStop")]
+        sign_stop: bool,
     },
     EchoRes(Value),
     Ping(Option<PingData>),
@@ -944,12 +947,8 @@ impl ResidentRefusal {
     }
 
     /// Capacity that frees up without a new choice by the user, so retrying later can succeed.
-    /// A Flowstack user's own closed accounts leave their share when their resume window ends.
     pub(crate) fn transient(self) -> bool {
-        matches!(
-            self,
-            Self::Box | Self::FlowstackBox | Self::FlowstackApp | Self::FlowstackUser
-        )
+        matches!(self, Self::Box | Self::FlowstackBox | Self::FlowstackApp)
     }
 
     pub(crate) fn from_message(message: &str) -> Option<Self> {
@@ -1059,6 +1058,12 @@ pub fn session_with_delegated(
         data["delegatedResume"] = json!(delegated);
     }
     envelope("session", data)
+}
+
+/// A `{"t":"resume","d":{"resumeProof":..}}` frame: `Some` with its proof, if any.
+pub fn resume_frame(text: &str) -> Option<Option<String>> {
+    let frame = serde_json::from_str::<Value>(text).ok()?;
+    (frame["t"] == "resume").then(|| frame["d"]["resumeProof"].as_str().map(str::to_owned))
 }
 
 /// The `resume` init found nothing to claim; the client falls back to a handover.

@@ -358,6 +358,22 @@ impl Signer for EngineSigner {
             provider.sign(request).await
         })
     }
+    fn sign_under(
+        &self,
+        request: SignRequest,
+        lease: &safe_cex_engine::SigningLease,
+    ) -> SignFuture {
+        match self.acquire(request) {
+            Ok((provider, request, held)) => {
+                let work = provider.sign_under(request, lease);
+                Box::pin(async move {
+                    let _held = held;
+                    work.await
+                })
+            }
+            Err(error) => Box::pin(async move { Err(error) }),
+        }
+    }
     fn immediate(&self) -> bool {
         self.state
             .lock()

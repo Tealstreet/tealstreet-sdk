@@ -105,6 +105,10 @@ pub fn run(family: &str, input: &Wire) -> Option<Wire> {
                     )),
                 ),
                 (
+                    "attachedStopHeldBy",
+                    Wire::of(&venues::attached_stop_held_by(venue)),
+                ),
+                (
                     "realStopWhileFlat",
                     Wire::Bool(venues::places_real_stop_while_flat(venue)),
                 ),

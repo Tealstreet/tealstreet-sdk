@@ -4,7 +4,10 @@ type Entries = readonly EnforcedRiskUnknownBracketEntry[];
 type StopAction = 'move' | 'moveFarther' | 'makeLarger' | 'makeSmaller';
 type Recovery = 'none' | 'closer' | 'largerOrCloser' | 'cancelOrPastMarket';
 
-/** Stable semantic variants for hosts to translate without parsing the English fallback. */
+/**
+ * Stable semantic variants for hosts to translate without parsing the English fallback. `autoStop: true` (only on a book
+ * with `autoStopLoss`) marks the auto stop loss wording: its translation must not ask the trader for a stop.
+ */
 export type EnforcedRiskMessageInfo =
   // Checked actions have no translation variant yet; hosts use the whole English fallback.
   | {
@@ -13,7 +16,7 @@ export type EnforcedRiskMessageInfo =
     }
   | {
       readonly kind: 'riskReason';
-      readonly params: { readonly reason: EnforcedRiskRefusal; readonly entries?: Entries };
+      readonly params: { readonly reason: EnforcedRiskRefusal; readonly entries?: Entries; readonly autoStop?: true };
     }
   | { readonly kind: 'stopMissing'; readonly params: Record<string, never> }
   | { readonly kind: 'stopPastLimit'; readonly params: { readonly limit: number } }
@@ -24,7 +27,10 @@ export type EnforcedRiskMessageInfo =
       readonly params: { readonly stopPrice: number; readonly size?: string };
     }
   | { readonly kind: 'marketAlternativeRefused'; readonly params: { readonly why: EnforcedRiskMessageInfo } }
-  | { readonly kind: 'restingOrderUnsupported'; readonly params: { readonly advice: EnforcedRiskMessageInfo } }
+  | {
+      readonly kind: 'restingOrderUnsupported';
+      readonly params: { readonly advice: EnforcedRiskMessageInfo; readonly autoStop?: true };
+    }
   | { readonly kind: 'openingSizeCap'; readonly params: { readonly availableSize: number } }
   | { readonly kind: 'openingUnreadBlockers'; readonly params: { readonly entries: Entries } }
   | {
@@ -74,11 +80,16 @@ export type EnforcedRiskMessageInfo =
         readonly entries: Entries;
         readonly preceding?: EnforcedRiskMessageInfo;
         readonly cancellable?: false;
+        readonly autoStop?: true;
       };
     }
   | {
       readonly kind: 'stopEditUnbounded';
-      readonly params: { readonly refusal?: EnforcedRiskMessageInfo; readonly entries: Entries };
+      readonly params: {
+        readonly refusal?: EnforcedRiskMessageInfo;
+        readonly entries: Entries;
+        readonly autoStop?: true;
+      };
     }
   | {
       readonly kind: 'stopEntriesStranded';

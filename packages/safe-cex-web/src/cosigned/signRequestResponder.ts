@@ -41,6 +41,13 @@ export interface SignResponderAccount {
 
 export interface SignRequestHost<Account extends SignResponderAccount> {
   accounts: ReadonlyMap<string, Account>;
+  /** Removed accounts whose algos are stopping, by `instanceId`: only `stopCancel` requests reach them. */
+  stopping?: ReadonlyMap<string, Account>;
+  /**
+   * This host is the page itself and signs for every account it holds. There is nobody to forward
+   * a signing request to, so one it cannot sign is refused at once.
+   */
+  isPage?: boolean;
   /** Names the current connection; it changes on every open and every close. */
   generation(): number;
   isOpen(): boolean;
@@ -48,6 +55,11 @@ export interface SignRequestHost<Account extends SignResponderAccount> {
   send(message: object): void;
   /** Hand a request to the account's owner, which answers through `acceptReply` / `acceptJoinProof`. */
   forward(portId: number, payload: Record<string, unknown>): void;
+  /**
+   * Whether the server may still run an account of this name that was removed here
+   * (`createOwedRemovals().has`). A host that can re-add an account under the same name must pass it.
+   */
+  removalOwed?(accountName: string): boolean;
   report(report: HostSignRefusalReport): void;
   /** An addressed request left for the account's owner. */
   onForwarded?(account: Account, request: Record<string, unknown>, receivedMonotonicAt: number): void;
@@ -94,6 +106,9 @@ export function createSignRequestResponder<Account extends SignResponderAccount>
   const joinProofReplies = new Map<number, JoinProofReply>();
   let lastForwardSeq = 0;
   let nextJoinProofToken = 0;
+
+  const holds = (accountName: string, entry: Account) =>
+    accounts.get(accountName) === entry || host.stopping?.get(entry.initPayload?.instanceId as string) === entry;
 
   const isConnection = (generation: number) => generation === host.generation() && host.isOpen();
 
@@ -155,7 +170,7 @@ export function createSignRequestResponder<Account extends SignResponderAccount>
     const current = forward.recipients.some(
       ({ accountName, entry, admission }) =>
         entry.portId === portId &&
-        accounts.get(accountName) === entry &&
+        holds(accountName, entry) &&
         entry.admissionRevision === admission &&
         !entry.stopNoticesRetired &&
         (instanceId === entry.initPayload?.instanceId || (instanceId === undefined && refusal)),
@@ -172,7 +187,8 @@ export function createSignRequestResponder<Account extends SignResponderAccount>
     const pending: PendingSign = {
       id,
       slowTimer: setTimeout(() => {
-        if (pendingSigns.get(id) === pending) host.report(reportFor(request, 'worker_sign_slow'));
+        if (pendingSigns.get(id) === pending)
+          host.report(reportFor(request, host.isPage ? 'page_sign_slow' : 'worker_sign_slow'));
       }, SIGN_SLOW_AFTER_MS),
     };
     pendingSigns.set(id, pending);
@@ -233,19 +249,19 @@ export function createSignRequestResponder<Account extends SignResponderAccount>
     }
   }
 
-  function signHere(accountName: string, entry: Account | undefined, request: Record<string, unknown>): void {
+  function signHere(accountName: string, signer: string, entry: Account, request: Record<string, unknown>): void {
     const generation = host.generation();
     const receivedAt = Date.now();
     const receivedMonotonicAt = performance.now();
-    const admission = entry?.admissionRevision;
+    const admission = entry.admissionRevision;
     const current = () =>
       isConnection(generation) &&
-      accounts.get(accountName) === entry &&
-      entry?.admissionRevision === admission &&
-      !entry?.stopNoticesRetired &&
+      holds(accountName, entry) &&
+      entry.admissionRevision === admission &&
+      !entry.stopNoticesRetired &&
       signWindowOpen(receivedAt, receivedMonotonicAt);
     const pending = trackSign(request);
-    void signRequest(accountName, request)
+    void signRequest(signer, request)
       .then(({ response, timing }) => {
         if (settleSign(pending) && current()) respond(response, timing);
       })
@@ -258,12 +274,30 @@ export function createSignRequestResponder<Account extends SignResponderAccount>
   }
 
   /** Answer one `sign-req` frame: `raw` as received, `request` its parsed `d`. */
-  function receive(raw: string, request: Record<string, unknown> | undefined): void {
+  function receive(raw: string, received: Record<string, unknown> | undefined): void {
+    // The mark is for this host alone; the signer sees the request without it.
+    const { stopCancel, ...unmarked } = received ?? {};
+    const request = received && 'stopCancel' in received ? unmarked : received;
     const accountName = request?.accountName as string | undefined;
-    const entry = accountName ? accounts.get(accountName) : undefined;
+    const stopping = stopCancel === true ? host.stopping?.get(request?.instanceId as string) : undefined;
+    const entry = stopping ?? (accountName ? accounts.get(accountName) : undefined);
+    const signer = stopping ? (request?.instanceId as string) : accountName;
     // Admission proofs have a separate raw, single-session route; never broadcast or downgrade them.
     if (isRecord(request) && (request.type === 'join-proof' || 'joinProof' in request)) {
       if (entry && accountName) receiveJoinProof(raw, entry, accountName);
+      return;
+    }
+    if (host.isPage && !accountName) {
+      // Never guess whose key was meant, nor touch a named request that shares the id.
+      respond({ id: request?.id, error: 'The signing request names no account', reason: 'no_account' });
+      host.report(reportFor(request, 'no_account'));
+      return;
+    }
+    if (accountName && request?.instanceId === undefined && host.removalOwed?.(accountName)) {
+      // Only a stamped request names a registration; one that shares the id is left alone.
+      const error = `The signing request names no registration of ${accountName}`;
+      respond({ id: request?.id, error, reason: 'no_account' });
+      host.report(reportFor(request, 'no_account'));
       return;
     }
     if (entry?.delegated || entry?.stopNoticesRetired) return;
@@ -287,10 +321,12 @@ export function createSignRequestResponder<Account extends SignResponderAccount>
 
     // Before the type check, deliberately: a WS-auth request arriving first warms the
     // exchange the next HTTP request needs.
-    const canSignHere = accountName ? warmSigningExchange(accountName) : false;
+    // Signing state alone is not enough: only a registered account may sign.
+    const canSignHere = signer && entry ? warmSigningExchange(signer) : false;
     // An explicit type only: a missing type is not guessed.
-    if (canSignHere && accountName && request && (request.type === 'http' || request.type === 'ws-auth')) {
-      signHere(accountName, entry, request);
+    const knownType = request?.type === 'http' || request?.type === 'ws-auth';
+    if (canSignHere && accountName && signer && entry && request && knownType) {
+      signHere(accountName, signer, entry, request);
       return;
     }
 
@@ -298,6 +334,12 @@ export function createSignRequestResponder<Account extends SignResponderAccount>
       if (!entry) {
         // Unanswered, the server would wait out its sign timeout on every request.
         refuse(host.generation(), request, 'no_account', `No signer for ${accountName} on this page`);
+        return;
+      }
+      if (host.isPage) {
+        if (knownType)
+          refuse(host.generation(), request, 'engine_disposed', `No signer for ${accountName} on this page`);
+        else refuse(host.generation(), request, 'unsupported_type', 'This page cannot sign this kind of request');
         return;
       }
       if (request) host.onForwarded?.(entry, request, receivedMonotonicAt);
@@ -308,7 +350,7 @@ export function createSignRequestResponder<Account extends SignResponderAccount>
     // No accountName on the request: broadcast to every account that could sign it.
     const recipients: Recipient[] = [];
     for (const [name, candidate] of accounts) {
-      if (candidate.delegated || candidate.stopNoticesRetired) continue;
+      if (candidate.delegated || candidate.stopNoticesRetired || host.removalOwed?.(name)) continue;
       recipients.push({ accountName: name, entry: candidate, admission: candidate.admissionRevision });
     }
     const signRoute = routeFor(id, true, recipients);

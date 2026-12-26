@@ -80,7 +80,7 @@ impl FlowstackLimits {
         Some(format!("This app supports {} only", names.join(", ")))
     }
 
-    /// Always leaves a slot of an app's share for its other users, however these are set.
+    /// Below the app share, so its other users keep a slot; an app share of 1 has none to keep.
     pub(crate) fn user_share(&self) -> usize {
         self.per_user.min(self.per_app.saturating_sub(1)).max(1)
     }

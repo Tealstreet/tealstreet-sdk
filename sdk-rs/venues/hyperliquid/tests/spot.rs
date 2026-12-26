@@ -805,18 +805,15 @@ fn amend_waits_for_cancel_then_places_with_new_client_id() {
         5001.0,
         r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#,
     );
-    let timer = e
-        .drain_plain()
-        .find_map(|a| {
-            if let Action::SetTimer { timer, .. } = a {
-                Some(timer)
-            } else {
-                None
-            }
+    let actions = support::prepared_now(&mut e);
+    let actions = support::advance_packet_timers(&mut e, actions, 5500.0);
+    let r = actions
+        .into_iter()
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.ends_with("/exchange") => Some(r),
+            _ => None,
         })
         .unwrap();
-    e.handle(5500.0, Event::TimerFired { timer });
-    let r = take_http(&mut e);
     let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
     let w = &p["action"]["orders"][0];
     assert_eq!(w["a"], 10001);
@@ -824,8 +821,48 @@ fn amend_waits_for_cancel_then_places_with_new_client_id() {
     assert_eq!(w["p"], "0.002");
     assert_ne!(w["c"], "0x00000000000000000000000000000001");
 }
+/// A spot fill seen while the cancel is in flight shrinks the replacement (TEAL-1185).
+#[test]
+fn a_partial_fill_during_an_amend_cancel_places_only_what_is_left() {
+    support::answer_final_by_hand();
+    let (mut e, s) = placed();
+    let size = e.store().order("101").unwrap().amount;
+    e.handle(
+        5000.0,
+        Event::Command(Command::AmendOrder {
+            command: 2,
+            id: "101".into(),
+            price: Some(0.002),
+            amount: None,
+        }),
+    );
+    size_only(&mut e);
+    let r = take_http(&mut e);
+    let fill = r#"{"channel":"userFills","data":{"isSnapshot":false,"fills":[{"coin":"@1","side":"B","px":"0.000937","sz":"1","time":5001,"tid":9,"oid":101}]}}"#;
+    support::message(&mut e, s, 5001.0, fill);
+    acknowledge(
+        &mut e,
+        &r,
+        5002.0,
+        r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#,
+    );
+    let read = take_http(&mut e);
+    support::answer_final(&mut e, &read, "canceled", size, size - 1.);
+    let actions = support::prepared_now(&mut e);
+    let actions = support::advance_packet_timers(&mut e, actions, 5500.0);
+    let r = actions
+        .into_iter()
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.ends_with("/exchange") => Some(r),
+            _ => None,
+        })
+        .expect("what is left is placed");
+    let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
+    assert_eq!(p["action"]["orders"][0]["s"], (size - 1.).to_string());
+}
 #[test]
 fn fill_during_amend_cancel_stops_the_replacement_and_deduplicates_executions() {
+    support::answer_final_by_hand();
     let (mut e, s) = placed();
     e.handle(
         5000.0,
@@ -859,6 +896,8 @@ fn fill_during_amend_cancel_stops_the_replacement_and_deduplicates_executions() 
         5002.0,
         r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#,
     );
+    let read = take_http(&mut e);
+    support::answer_final(&mut e, &read, "filled", 10000., 0.);
     let a = e.drain_plain().collect::<Vec<_>>();
     assert!(
         !a.iter()

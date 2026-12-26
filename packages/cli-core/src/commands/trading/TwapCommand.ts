@@ -6,6 +6,7 @@ import { twapSliceMinimumError } from '@tealstreet/safe-cex/src/webworker/twap/t
 import { TwapStatus } from '@tealstreet/safe-cex/src/webworker/twap/TwapStatus';
 import { GREEN, RED, YELLOW, CYAN, RESET, DIM, BOLD } from './colors';
 import { formatPrice } from '@tealstreet/utils/src/formatting/formatPrice';
+import { formatValue } from '@tealstreet/utils/src/formatting/formatValue';
 import type { TwapTaskParams } from '../../types';
 import { isOptionMarket, optionRefusal } from '../../order/optionMarket';
 import { gateCliAlgoStart } from '../../order/enforcedRisk/gate';
@@ -451,7 +452,15 @@ export class TwapCommand extends TradingBaseCommand {
     const rules = exchange.sliceMinimum?.(symbol, { market: !chases, reduceOnly, slices });
     const unplaceable =
       rules &&
-      twapSliceMinimumError({ symbol, size: totalSize, ordersCount: slices, randomnessPercentage: 0, ...rules });
+      twapSliceMinimumError({
+        symbol,
+        size: totalSize,
+        ordersCount: slices,
+        randomnessPercentage: 0,
+        ...rules,
+        market,
+        price: exchange.store?.tickers?.find((ticker) => ticker.symbol === symbol)?.last,
+      });
     if (unplaceable) return this.error(unplaceable);
 
     // Fatfinger — gate on per-slice size. Total / slices is the
@@ -470,7 +479,7 @@ export class TwapCommand extends TradingBaseCommand {
 
     this.printInfo(
       ctx,
-      `Starting TWAP ${side} ${formatPrice(totalSizeNum, market.precision.amount)} ${symbol} over ${formatDuration(durationMs)} in ${slices} slices${useChaserOrders ? ' (using chaser orders)' : ''}`,
+      `Starting TWAP ${side} ${formatValue(this.sizeToNotional(exchange, symbol, totalSizeNum))} of ${symbol} over ${formatDuration(durationMs)} in ${slices} slices${useChaserOrders ? ' (using chaser orders)' : ''}`,
     );
 
     return {
