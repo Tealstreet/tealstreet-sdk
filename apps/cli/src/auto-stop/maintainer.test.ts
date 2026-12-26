@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ExchangeAccountConfig, ExchangeLike } from '@tealstreet/cli-core';
 import { OrderSide, type Order } from '@tealstreet/safe-cex/src/types';
-import type { AutoStopCore, AutoStopSendResult, AutoStopStep } from './core';
+import type { AutoStopAction, AutoStopCore, AutoStopSendResult, AutoStopStep } from './core';
 import type { GatewayFrame, GatewayStatus } from './gateway';
 import {
   autoStopDeviceId,
@@ -2450,6 +2450,114 @@ describe('Auto SL frozen writes and the server contract (review of #4355, 8pjzhk
     expect(persisted).toHaveLength(1);
     expect(storedFrozen).toEqual({});
     expect(frozenHeld).toEqual({});
+  });
+});
+
+describe('Auto SL steps that send nothing (TEAL-1176, TEAL-1150)', () => {
+  const step = (send: AutoStopAction) =>
+    vi.mocked(crate.core.beginRound).mockImplementation(() => ({ send, symbol: 'BTCUSDT', side: 'long' }));
+  type ReadVenue = {
+    requestOrdersRead?: (symbols: string[]) => Promise<string>;
+    readPositions?: () => Promise<unknown>;
+    capabilities?: unknown;
+  };
+  const reads = () => venue.exchange as unknown as ReadVenue;
+
+  it('waits out a pause, then answers done', async () => {
+    step({ kind: 'pause', delayMs: 2_000 });
+    driver.start();
+    await vi.waitFor(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+      venue.emit();
+      expect(crate.core.beginRound).toHaveBeenCalled();
+    });
+    await run(1_000);
+    expect(crate.results).toEqual([]);
+    await run(1_500);
+    expect(crate.results[0]).toEqual({ kind: 'done', ids: [] });
+    expect(venue.exchange.placeOrder).not.toHaveBeenCalled();
+  });
+
+  it('answers an orders read done only once the store holds a read asked for after it', async () => {
+    let covered = false;
+    reads().requestOrdersRead = vi.fn(async () => 'token-1');
+    Object.assign(venue.exchange.store, {
+      hasOrdersReadCover: (symbol: string, token: string) => covered && symbol === 'BTCUSDT' && token === 'token-1',
+    });
+    step({ kind: 'readOrders', symbol: 'BTCUSDT' });
+    driver.start();
+    await vi.waitFor(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+      venue.emit();
+      expect(reads().requestOrdersRead).toHaveBeenCalledWith(['BTCUSDT']);
+    });
+    await run(500);
+    expect(crate.results).toEqual([]);
+    covered = true;
+    await run(500);
+    expect(crate.results[0]).toEqual({ kind: 'done', ids: [] });
+  });
+
+  it('fails an orders read no answer proved, or a venue cannot give', async () => {
+    step({ kind: 'readOrders', symbol: 'BTCUSDT' });
+    driver.start();
+    await run(6_000);
+    expect(crate.results[0]).toMatchObject({ kind: 'failed', mayHaveTakenEffect: false });
+  });
+
+  it.each([
+    ['flat', { open: [], skipped: [] }],
+    ['open', { open: [{ symbol: 'BTCUSDT', side: 'long', contracts: 1 }], skipped: [] }],
+    ['unlisted', { open: [], skipped: ['BTCUSDT'] }],
+  ])('answers an asked side %s from a fresh read', async (position, read) => {
+    reads().capabilities = { freshPositions: true };
+    reads().readPositions = vi.fn(async () => read);
+    let asked = false;
+    vi.mocked(crate.core.noteStore).mockImplementation(({ canAsk }) => {
+      if (!canAsk || asked) return { round: false, asks: [] };
+      asked = true;
+      return { round: false, asks: [{ symbol: 'BTCUSDT', side: 'long', id: 7 }] };
+    });
+    driver.start();
+    await run(3_000);
+    venue.change();
+    await run(1_000);
+    expect(crate.core.noteSideAnswer).toHaveBeenCalledWith({
+      account: 'main',
+      symbol: 'BTCUSDT',
+      side: 'long',
+      id: 7,
+      position,
+    });
+  });
+
+  it('a positions read that failed answers no side', async () => {
+    reads().capabilities = { freshPositions: true };
+    reads().readPositions = vi.fn(async () => {
+      throw new Error('read failed');
+    });
+    // one ask is enough: the crate paces them
+    let left = 1;
+    vi.mocked(crate.core.noteStore).mockImplementation(({ canAsk }) => ({
+      round: false,
+      asks: canAsk && left-- > 0 ? [{ symbol: 'BTCUSDT', side: 'long', id: 7 }] : [],
+    }));
+    driver.start();
+    await run(3_000);
+    venue.change();
+    await run(1_000);
+    expect(reads().readPositions).toHaveBeenCalled();
+    expect(crate.core.noteSideAnswer).not.toHaveBeenCalled();
+  });
+
+  it('tells the crate maintenance was handed over when a browser takes the lease', async () => {
+    driver.start();
+    await run(3_500);
+    gateway.claim(BROWSER, true, leaseKey, false);
+    await vi.advanceTimersByTimeAsync(LATENCY_MS + 1);
+    expect(crate.core.endMaintenance).toHaveBeenCalledWith(
+      expect.objectContaining({ account: 'main', handedOver: true }),
+    );
   });
 });
 

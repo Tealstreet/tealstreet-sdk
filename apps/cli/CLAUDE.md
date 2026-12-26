@@ -419,8 +419,12 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
   the last call travels, and each change is sent once, in turn; a failed one stays at the head for the next run.
 - **An Auto SL opening carries its stop** (the crate's CLI gate, as web's `applyBracketStop`): the order holds the
   bracket the reservation priced, so a fill is stopped even if the REPL drops before the maintainer's next round.
-  Web sends an add bare where a Full stop already covers its fill; that check is not ported, so such an add carries
-  a Partial beside the Full stop (the safe direction).
+  As on web, an add goes bare where a Full stop already covers its fill.
+- **A stop never moves farther on a count that may be low** (TEAL-1150): the driver gives the maintainer the fills the
+  position has not shown yet (`unprovenCliFills`, cli-core's `ledger.ts`), and a read that proves them schedules a round.
+- **`pause` and `readOrders` steps send nothing**: a pause answers `done` after its wait, and an orders read only once
+  the store holds a read asked for after the step. Of the crate's recheck times for a side, the earliest wins.
+- **`breakeven` on Auto SL's own stop makes it the trader's** (cli-core's `editTraderStop`); `move` and `bump` do not.
 - **An exclusion the crate forgot is scoped to its revision and written back** (TEAL-600): an excluded flat symbol is
   visited so the crate can forget the mark when it sees the side flat. Each forgotten mark keeps the critical
   `revision` of the read it was seen under; reads at that revision are applied without it until the stored record
