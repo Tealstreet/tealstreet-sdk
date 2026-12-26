@@ -49,7 +49,7 @@ const ORDERS_WAIT_STEADY_MS: f64 = 60_000.0;
 /// TS: OWN_WRITE_MS.
 pub const OWN_WRITE_MS: f64 = 30_000.0;
 /// TS: WHOLE_PENDING_MS.
-pub const WHOLE_PENDING_MS: f64 = 10_000.0;
+pub const WHOLE_PENDING_MS: f64 = safe_cex_engine::stop_move::SHOWN_WAIT_MS;
 /// TS: FIRST_STOP_MAX_BACKOFF_MS.
 pub const FIRST_STOP_MAX_BACKOFF_MS: f64 = 180_000.0;
 /// TS: CONSOLIDATE_RETRY_MS.
@@ -1537,12 +1537,12 @@ impl MaintainerState {
         self.blofin_stop_slot_retries.remove(m);
     }
 
-    /// TEAL-1063: a trade closed and reopened between two views is never seen flat, and must not wait out the last
-    /// one's refusal. An entry that moved on a position that did not grow is a new trade. One that grew may be an
-    /// add, so it only stops waiting 10 s after the refusal: fills cannot make it send faster than that.
+    /// TS: noteSlotPosition. A trade closed and reopened between two views is never seen flat, and must not wait out
+    /// the last one's refusal (TEAL-1063). An entry that moved on a position that did not grow is a new trade, and
+    /// forgets the slot 10 s after the refusal. One that grew may be an add, so its backoff only ends then. Never
+    /// sooner: entries can move without end.
     fn note_blofin_position(
         &mut self,
-        k: &str,
         m: &str,
         view: StoreView<'_>,
         symbol: &str,
@@ -1555,24 +1555,31 @@ impl MaintainerState {
         let Some(seen) = seen_position(view, symbol, side) else {
             return;
         };
-        let Some(last) = retry.position.replace(seen) else {
-            return;
-        };
-        if seen.contracts > last.contracts * (1.0 + 1e-9) {
-            let retry_at = retry.refused_at + WHOLE_PENDING_MS;
-            if retry.retry_at <= retry_at {
-                return;
-            }
-            retry.retry_at = retry_at;
-            if let Some(refusal) = self.first_stop_refusals.get_mut(m) {
-                refusal.retry_at = math_min(refusal.retry_at, retry_at);
-            }
-            if retry_at > now {
-                self.recheck_after(k, retry_at - now);
-            }
-        } else if (seen.entry_price - last.entry_price).abs() > 1e-9 * last.entry_price.abs() {
+        let last = retry.position.unwrap_or(seen);
+        let grew = seen.contracts > last.contracts * (1.0 + 1e-9);
+        let reopened =
+            !grew && (seen.entry_price - last.entry_price).abs() > 1e-9 * last.entry_price.abs();
+        let release_at = retry.refused_at + WHOLE_PENDING_MS;
+        // a later refusal for another reason keeps its own backoff
+        let of_slot = self
+            .first_stop_refusals
+            .get(m)
+            .is_some_and(|refusal| refusal.retry_at == retry.retry_at);
+        if reopened && release_at <= now {
             self.forget_blofin_stop_slot(m);
-            self.first_stop_refusals.remove(m);
+            if of_slot {
+                self.first_stop_refusals.remove(m);
+            }
+            return;
+        }
+        // the old position is kept until then, so that the pass at `release_at` still sees the reopened one
+        retry.position = Some(if reopened { last } else { seen });
+        if !(grew || reopened) || retry.retry_at <= release_at {
+            return;
+        }
+        retry.retry_at = release_at;
+        if of_slot && let Some(refusal) = self.first_stop_refusals.get_mut(m) {
+            refusal.retry_at = release_at;
         }
     }
 
@@ -1586,7 +1593,6 @@ impl MaintainerState {
 
     fn wait_for_blofin_stop_slot(
         &mut self,
-        k: &str,
         m: &str,
         view: StoreView<'_>,
         symbol: &str,
@@ -1625,7 +1631,6 @@ impl MaintainerState {
             0.0
         };
         if !canceled && refuted_left > 0.0 {
-            self.recheck_after(k, refuted_left);
             return true;
         }
         // the slot was seen taken then free, or its stop cancelled: retry at once. The refusal stays until a stop
@@ -1633,7 +1638,7 @@ impl MaintainerState {
         if hold.seen_occupied || canceled {
             self.blofin_stop_slot_holds.remove(m);
             if let Some(refusal) = self.first_stop_refusals.get_mut(m) {
-                refusal.retry_at = now;
+                refusal.retry_at = 0.0;
             }
             return false;
         }
@@ -2343,42 +2348,47 @@ pub fn side_ownership_pending(
     wait
 }
 
-/// TS: kucoinFilledContracts. Converted as KuCoin's own replacement converts them.
-fn kucoin_filled_contracts(view: &StoreView<'_>, order: &Order) -> Option<f64> {
-    if order.filled == 0.0 {
-        return Some(0.0);
-    }
-    let multiplier = view.market?.contract_size?;
-    if !multiplier.is_finite() || multiplier <= 0.0 {
-        return None;
-    }
-    let filled = order.filled / multiplier;
-    (filled.is_finite() && filled >= 0.0).then_some(filled)
+/// TS: sameNativeAmount.
+fn same_native_amount(a: f64, b: f64) -> bool {
+    a.is_finite()
+        && b.is_finite()
+        && (a - b).abs() <= f64::EPSILON * math_max(1.0, math_max(a.abs(), b.abs())) * 8.0
 }
 
-/// TS: placementAmountOf. `nativeSize` in the order's own amount unit.
-// ports JS `!(a > b)`, which NaN satisfies
-#[allow(clippy::neg_cmp_op_on_partial_ord)]
+/// TS: orderNativeFilled. An order's fills in the unit an amend's amount is in. Beside native leaves
+/// `filled` is native only where the two add up to `amount`; else it is coins, and unknown (TEAL-1161).
+fn filled_native_of(view: &StoreView<'_>, order: &Order) -> Option<f64> {
+    let known = order
+        .extra
+        .as_ref()
+        .and_then(|extra| extra.filled_in_placement_units);
+    let filled = known.unwrap_or(order.filled);
+    if !filled.is_finite() || filled < 0.0 {
+        return None;
+    }
+    match (view.remaining_native)(order) {
+        Some(remaining) if known.is_none() && filled != 0.0 => {
+            same_native_amount(filled + remaining, order.amount).then_some(filled)
+        }
+        _ => Some(filled),
+    }
+}
+
+/// TS: placementAmountOf. The amend amount that leaves `native_size` working: on every venue the
+/// order's new native total, fills included, never a share of its base `remaining` (TEAL-866).
+/// `None` where the fills are unknown.
 pub fn placement_amount_of(view: &StoreView<'_>, order: &Order, native_size: f64) -> Option<f64> {
     if !native_size.is_finite() || native_size < 0.0 {
         return None;
     }
-    if view.exchange_name == "kucoin" {
-        // KuCoin Futures stores base amounts but its replacement takes a total in contracts (TEAL-866).
-        let total = native_size + kucoin_filled_contracts(view, order)?;
-        return total.is_finite().then_some(total);
-    }
-    let current_native = (view.remaining_native)(order).unwrap_or(order.remaining);
-    if !(current_native > 0.0) || !(order.remaining > 0.0) {
-        return None;
-    }
-    if current_native == order.remaining {
+    let filled = filled_native_of(view, order)?;
+    if filled == 0.0 {
         return Some(native_size);
     }
-    Some(number_from_string(
-        &js_to_precision(native_size * order.remaining / current_native, 12.0)
-            .expect("precision is in 1..=100"),
-    ))
+    let total = native_size + filled;
+    total.is_finite().then(|| {
+        number_from_string(&js_to_precision(total, 12.0).expect("precision is in 1..=100"))
+    })
 }
 
 /// A side's own sized stops counted as one, oldest first, and what they cover (WOO, TEAL-961).
@@ -2838,7 +2848,7 @@ impl SidePass {
             hold.seen_occupied |= has_whole_position_tpsl(view, &symbol, side);
         }
         ctx.maintainer
-            .note_blofin_position(&k, &m, view, &symbol, side, now);
+            .note_blofin_position(&m, view, &symbol, side, now);
         // TEAL-1039: a side not judged yet is left alone until it is, or is seen flat
         if side_open(&view, &symbol, side) == Some(false) {
             ctx.state
@@ -4624,12 +4634,14 @@ impl SidePass {
             .collect();
         let rows_of = |sent: &ReplacementSend| -> Vec<Rc<Order>> {
             let is_size = |sum: f64| (sum - sent.size).abs() <= 1e-9 * math_max(1.0, sent.size);
-            let listed = |id: &String| sent.ids.contains(id);
             let named: Vec<Rc<Order>> = free
                 .iter()
                 .filter(|o| {
-                    let client_id = o.client_order_id.as_ref();
-                    listed(&o.id) || client_id.is_some_and(|id| !id.is_empty() && listed(id))
+                    safe_cex_engine::stop_move::names(
+                        &sent.ids,
+                        &o.id,
+                        o.client_order_id.as_deref(),
+                    )
                 })
                 .map(|o| Rc::clone(o))
                 .collect();
@@ -5525,9 +5537,17 @@ impl SidePass {
         ctx.maintainer.part_refusals.remove(&m);
         if ctx
             .maintainer
-            .wait_for_blofin_stop_slot(&k, &m, view, &symbol, side, now)
-            || ctx.maintainer.whole_pending(&k, now)
+            .wait_for_blofin_stop_slot(&m, view, &symbol, side, now)
         {
+            // no view may come to wake it
+            let refusal = ctx.maintainer.first_stop_refusals.get(&m);
+            let left = refusal.map_or(0.0, |refusal| refusal.retry_at - now);
+            if left > 0.0 {
+                ctx.maintainer.recheck_after(&k, left);
+            }
+            return self.done(ctx);
+        }
+        if ctx.maintainer.whole_pending(&k, now) {
             return self.done(ctx);
         }
         ctx.maintainer.unseen_stops.remove(&k); // TS: stopMayStillShow

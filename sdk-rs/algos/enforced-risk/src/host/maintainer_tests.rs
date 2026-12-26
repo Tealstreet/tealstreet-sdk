@@ -1416,7 +1416,7 @@ fn blofin_refuted_world() -> World {
 }
 
 // TEAL-1063: closed and reopened between two views, so never seen flat. Its entry moved and it did not grow, which no
-// add or partial close does: the new trade does not wait out the old one's refusal.
+// add or partial close does: the new trade waits 10 s from the old one's refusal, not its backoff. No relist is needed.
 #[test]
 fn blofin_a_reopened_position_does_not_wait_out_the_last_trades_refusal() {
     for contracts in [0.002, 0.001] {
@@ -1426,12 +1426,56 @@ fn blofin_a_reopened_position_does_not_wait_out_the_last_trades_refusal() {
         reopened.position.entry_price = 59_900.0;
         world.positions = vec![reopened];
         world.pass();
+        assert_eq!(world.placed().len(), sent, "{contracts}: not at once");
+        let wait = world.recheck().expect("a recheck is asked for");
+        assert!(wait <= WHOLE_PENDING_MS, "{wait}");
+        world.advance(wait - 1.0);
+        world.pass();
+        assert_eq!(world.placed().len(), sent, "{contracts}: not before");
+        world.advance(1.0);
+        world.events.clear();
+        world.pass();
         assert_eq!(world.placed().len(), sent + 1, "{contracts}");
         assert_eq!(
             world.recheck(),
             Some(WHOLE_PENDING_MS),
             "and a refusal of its own starts at 10 s"
         );
+    }
+}
+
+// An add with a partial close, an entry REST and the WebSocket round differently, and a row with no average price:
+// each moves the entry at the same size, again and again.
+#[test]
+fn blofin_an_entry_that_keeps_moving_never_sends_sooner_than_ten_seconds_after_a_refusal() {
+    let entries: [fn(i32) -> f64; 3] = [
+        |update| 60_000.0 - f64::from(update),
+        |update| if update % 2 == 0 { 60_000.0 } else { 60_000.01 },
+        |update| if update % 2 == 0 { 60_000.0 } else { 0.0 },
+    ];
+    for (case, entry_at) in entries.into_iter().enumerate() {
+        let mut world = blofin_refuted_world();
+        let refused_at = world.now - 4_000.0;
+        let mut sent_at = vec![refused_at];
+        for update in 1..=60 {
+            let mut moved = long(0.002);
+            moved.position.entry_price = entry_at(update);
+            world.positions = vec![moved];
+            world.orders_read_at = Some(world.now);
+            let before = world.placed().len();
+            world.pass();
+            if world.placed().len() > before {
+                sent_at.push(world.now);
+            }
+            world.advance(1_000.0);
+        }
+        assert!(
+            sent_at
+                .windows(2)
+                .all(|sent| sent[1] - sent[0] >= WHOLE_PENDING_MS),
+            "{case}: {sent_at:?}"
+        );
+        assert!(sent_at.len() >= 4, "{case}: {sent_at:?}");
     }
 }
 
@@ -1470,8 +1514,56 @@ fn blofin_a_partial_close_keeps_the_backoff() {
     let mut world = blofin_refuted_world();
     let sent = world.placed().len();
     world.positions = vec![long(0.001)];
-    world.pass();
+    for _ in 0..20 {
+        world.orders_read_at = Some(world.now);
+        world.pass();
+        world.advance(1_000.0);
+    }
     assert_eq!(world.placed().len(), sent);
+}
+
+// TEAL-1063: a position that grew may still be the trade BloFin refused, so only a relist frees its slot.
+#[test]
+fn blofin_a_position_that_grew_still_waits_for_a_relist() {
+    let mut world = blofin_refuted_world();
+    let sent = world.placed().len();
+    let mut grown = long(0.004);
+    grown.position.entry_price = 59_900.0;
+    world.positions = vec![grown];
+    for _ in 0..20 {
+        world.pass();
+        world.advance(1_000.0);
+    }
+    assert_eq!(world.placed().len(), sent);
+    world.orders_read_at = Some(world.now);
+    world.pass();
+    assert_eq!(world.placed().len(), sent + 1);
+}
+
+// TEAL-1063: only the slot's own refusal is cut short: one for another reason since keeps its backoff.
+#[test]
+fn blofin_a_moved_entry_keeps_the_backoff_of_another_refusal() {
+    let mut world = blofin_refuted_world();
+    let sent = world.placed().len();
+    world.venue = Box::new(|_, _| SendResult::Failed {
+        message: "Insufficient margin.".into(),
+        may_have_taken_effect: false,
+        fields: FailureFields::default(),
+    });
+    for _ in 0..90 {
+        world.orders_read_at = Some(world.now);
+        world.pass();
+        world.advance(1_000.0);
+    }
+    assert_eq!(world.placed().len(), sent + 1, "refused for margin once");
+    let mut moved = long(0.002);
+    moved.position.entry_price = 59_900.0;
+    world.positions = vec![moved];
+    for _ in 0..12 {
+        world.pass();
+        world.advance(1_000.0);
+    }
+    assert_eq!(world.placed().len(), sent + 1);
 }
 
 // TEAL-995: the slot's backoff wakes the side by itself, held or with a sized stop kept: no frame need come.
@@ -1780,6 +1872,7 @@ fn names_an_own_stop_limit_a_market_stop_would_replace() {
         extra: Some(OrderExtra {
             stop_scope: None,
             conditional_order_price: Some(56_900.0),
+            filled_in_placement_units: None,
         }),
         ..stop("sl", 57_000.0)
     }]);
@@ -1806,6 +1899,7 @@ fn never_names_the_stop_limit_of_a_trade_past_its_max_loss() {
         extra: Some(OrderExtra {
             stop_scope: None,
             conditional_order_price: Some(56_900.0),
+            filled_in_placement_units: None,
         }),
         ..stop("sl", 57_000.0)
     }]);
@@ -1984,64 +2078,189 @@ fn view_of<'a>(
     }
 }
 
-// TS: placementAmountOf — the native size in the order's own unit, None where it cannot convert
+// TS: placementAmountOf — the native total an amend sends, None where the fills are unknown
 #[test]
 fn converts_a_placement_amount() {
     let market = market();
     let order = sized("a", 2.0, 58_000.0);
     let none = |_: &Order| None;
-    assert_eq!(
-        placement_amount_of(&view_of("bybit", &market, &none), &order, 3.0),
-        Some(3.0)
-    );
-    let zero = |_: &Order| Some(0.0);
-    assert_eq!(
-        placement_amount_of(&view_of("bybit", &market, &zero), &order, 3.0),
-        None
-    );
+    let amount = |order: &Order, native: &dyn Fn(&Order) -> Option<f64>, size: f64| {
+        placement_amount_of(&view_of("bybit", &market, native), order, size)
+    };
+    assert_eq!(amount(&order, &none, 3.0), Some(3.0));
+    // the row's own unit never scales it (TEAL-866): this sent 1.5
     let four = |_: &Order| Some(4.0);
-    let converted = placement_amount_of(&view_of("bybit", &market, &four), &order, 3.0).unwrap();
-    assert_eq!(
-        converted,
-        number_from_string(&js_to_precision(3.0 * 2.0 / 4.0, 12.0).unwrap())
-    );
-    assert_eq!(
-        placement_amount_of(&view_of("bybit", &market, &four), &order, f64::NAN),
-        None
-    );
+    assert_eq!(amount(&order, &four, 3.0), Some(3.0));
+    assert_eq!(amount(&order, &four, f64::NAN), None);
+    assert_eq!(amount(&order, &four, -1.0), None);
+    // inverse rows: amount and filled native, remaining in coin
+    let inverse = Order {
+        amount: 13.0,
+        filled: 3.0,
+        remaining: 0.0002,
+        ..order
+    };
+    let ten = |_: &Order| Some(10.0);
+    assert_eq!(amount(&inverse, &ten, 2.0), Some(5.0));
+    // 12 contracts of 10 coins, 11 filled, no native fills: amount less leaves would mix the two (TEAL-1161)
+    let coins = Order {
+        amount: 120.0,
+        filled: 110.0,
+        remaining: 10.0,
+        ..inverse
+    };
+    let one = |_: &Order| Some(1.0);
+    assert_eq!(amount(&coins, &one, 2.0), None);
 }
 
 // TEAL-866: KuCoin Futures rows keep base amounts, but its replacement takes total contracts
 #[test]
 fn a_kucoin_resize_is_total_contracts_with_the_filled_ones() {
-    // XBTUSDTM: 0.001 BTC a contract; a stop of 12 contracts, 2 filled, 10 (0.01 BTC) left
-    let market = Market {
-        contract_size: Some(0.001),
-        ..market()
-    };
-    let order = Order {
-        amount: 0.012,
-        filled: 0.002,
-        ..sized("k", 0.01, 58_000.0)
-    };
+    let market = market();
     let ten = |_: &Order| Some(10.0);
     let view = view_of("kucoin", &market, &ten);
-    // two contracts left is a total of four; the ratio sent 0.002, which KuCoin reads as contracts
-    let total = placement_amount_of(&view, &order, 2.0).unwrap();
-    assert!((total - 4.0).abs() < 1e-9, "{total}");
-    let unfilled = Order {
-        filled: 0.0,
-        ..order.clone()
-    };
-    assert_eq!(placement_amount_of(&view, &unfilled, 2.0), Some(2.0));
-    let unknown = Market {
-        contract_size: None,
-        ..market.clone()
+    let order = |filled_in_placement_units| Order {
+        amount: 0.012,
+        filled: 0.002,
+        extra: Some(OrderExtra {
+            filled_in_placement_units,
+            ..OrderExtra::default()
+        }),
+        ..sized("k", 0.01, 58_000.0)
     };
     assert_eq!(
-        placement_amount_of(&view_of("kucoin", &unknown, &ten), &order, 2.0),
-        None
+        placement_amount_of(&view, &order(Some(2.0)), 2.0),
+        Some(4.0)
     );
+    assert_eq!(placement_amount_of(&view, &order(None), 2.0), None);
+}
+
+/// How a venue's engine writes a stop row of 13 native units, 3 of them filled.
+#[derive(Clone, Copy, PartialEq)]
+enum Row {
+    /// One unit throughout, no native fields.
+    Plain,
+    /// One unit, native leaves beside it.
+    Leaves,
+    /// One unit, native leaves and fills beside it.
+    Both,
+    /// Base amounts at 0.01 a contract, native leaves and fills beside them.
+    Base,
+}
+
+/// Every venue whose auto stop is sized.
+const SIZED_ROWS: [(&str, Row); 19] = [
+    ("backpack", Row::Plain),
+    ("binanceoptions", Row::Plain),
+    ("binancespot", Row::Plain),
+    ("weex", Row::Plain),
+    ("coinbase", Row::Base),
+    ("cryptocom", Row::Plain),
+    ("derive", Row::Plain),
+    ("grvt", Row::Plain),
+    ("bingxspot", Row::Plain),
+    ("bitrue", Row::Both),
+    ("lighter", Row::Leaves),
+    ("lighter-robinhood", Row::Leaves),
+    ("coinbasespot", Row::Both),
+    ("txflow", Row::Plain),
+    ("apexomni", Row::Plain),
+    ("kraken", Row::Plain),
+    ("krakenspot", Row::Plain),
+    ("paradex", Row::Plain),
+    ("polymarket", Row::Plain),
+];
+
+/// A long of 20 native units under one auto stop that leaves 10 working, as the port reads it.
+fn resize_world(venue: &str, row: Row, filled: f64) -> World {
+    let unit = if row == Row::Base { 0.01 } else { 1.0 };
+    let mut world = World::new();
+    world.exchange = venue.into();
+    world.market.contract_size = Some(unit);
+    world.positions = vec![long(20.0 * unit)];
+    let mut stop = sized("s", 10.0 * unit, 58_000.0);
+    stop.filled = filled * unit;
+    stop.amount = (10.0 + filled) * unit;
+    if matches!(row, Row::Both | Row::Base) {
+        stop.extra = Some(OrderExtra {
+            filled_in_placement_units: Some(filled),
+            ..OrderExtra::default()
+        });
+    }
+    if row != Row::Plain {
+        world.native.insert("s".into(), 10.0);
+    }
+    world.set_orders(vec![stop]);
+    world
+}
+
+#[test]
+fn the_resize_table_names_every_sized_venue() {
+    let sized: Vec<&str> = crate::venues::KNOWN_VENUES
+        .into_iter()
+        .filter(|venue| {
+            matches!(
+                auto_stop_venue_support(venue),
+                AutoStopVenueSupport::Supported {
+                    stop: AutoStopKind::Sized,
+                    ..
+                }
+            )
+        })
+        .collect();
+    let mut tabled: Vec<&str> = SIZED_ROWS.iter().map(|(venue, _)| *venue).collect();
+    let mut expected = sized;
+    tabled.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(tabled, expected);
+}
+
+// TEAL-866: an amend's amount is the new native total, so the fills are added to the size wanted
+#[test]
+fn every_sized_venue_resizes_by_native_total() {
+    let mut wrong = Vec::new();
+    for (venue, row) in SIZED_ROWS {
+        for filled in [0.0, 3.0] {
+            let mut world = resize_world(venue, row, filled);
+            world.pass();
+            let (got, want) = if cannot_amend_stops(venue) {
+                // Coinbase refuses every amend: one more stop for the size missing (TEAL-1103)
+                assert!(world.amends().is_empty(), "{venue}");
+                (world.placed(), vec![(58_000.0, 10.0)])
+            } else if places_before_cancel(venue) {
+                // Bitrue places a new stop of the wanted size instead, so its fills do not count
+                (world.placed(), vec![(58_000.0, 20.0)])
+            } else {
+                let amends = world.amends();
+                let resized = amends
+                    .iter()
+                    .all(|(id, price, _)| id == "s" && price.is_none());
+                assert!(resized, "{venue}: {amends:?}");
+                let totals = amends.into_iter();
+                let totals = totals.map(|(_, _, amount)| (58_000.0, amount.unwrap_or(f64::NAN)));
+                (totals.collect(), vec![(58_000.0, 20.0 + filled)])
+            };
+            if got != want {
+                wrong.push(format!("{venue}, {filled} filled: {got:?}, not {want:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_resize_with_unreadable_fills_is_not_sent() {
+    // base fills with no native count, and a fill the venue sent as no number
+    for (row, filled) in [(Row::Base, 3.0), (Row::Plain, f64::NAN)] {
+        // a venue that amends: Coinbase, here before, now places another stop instead (TEAL-1103)
+        let mut world = resize_world("cryptocom", row, filled);
+        let mut stop = (*world.orders[0]).clone();
+        stop.extra = None;
+        world.set_orders(vec![stop]);
+        world.pass();
+        assert!(world.sent.is_empty());
+        assert_eq!(world.warnings().len(), 1);
+    }
 }
 
 // TS: samePrice / loosens
