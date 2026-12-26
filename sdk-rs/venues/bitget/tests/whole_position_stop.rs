@@ -524,9 +524,10 @@ fn a_stop_already_cancelled_is_not_sent_again() {
     }
 }
 
-/// The copied leg comes off after each order of one command, not only after the first.
+/// Once the answer shows the unmarked order is a separate one, a later order of the same command
+/// does not copy its leg again.
 #[test]
-fn a_copied_leg_is_taken_off_again_for_every_order_of_a_command() {
+fn a_leg_found_to_be_separate_is_not_copied_again_in_the_same_command() {
     let mut h = uta();
     let size = held(&h);
     row(&mut h, "1520", "1520", size, "", "120");
@@ -534,21 +535,43 @@ fn a_copied_leg_is_taken_off_again_for_every_order_of_a_command() {
         &mut h,
         vec![order("stop_market", 80.0), order("stop_market", 85.0)],
     );
-    for stop in ["80", "85"] {
-        let (request, body) = sent(&mut h, "/place-strategy-order");
-        assert_eq!(
-            (&body["stopLoss"], &body["takeProfit"]),
-            (&json!(stop), &json!("120"))
-        );
-        accept(&mut h, request, "new");
-        let (request, body) = sent(&mut h, "/modify-strategy-order");
-        assert_eq!(
-            (&body["orderId"], &body["stopLoss"], &body["takeProfit"]),
-            (&json!("new"), &json!(stop), &json!("0"))
-        );
-        accept(&mut h, request, "new");
-    }
+    let (request, body) = sent(&mut h, "/place-strategy-order");
+    assert_eq!(body["takeProfit"], "120");
+    accept(&mut h, request, "new");
+    let (request, body) = sent(&mut h, "/modify-strategy-order");
+    assert_eq!(
+        (&body["orderId"], &body["stopLoss"], &body["takeProfit"]),
+        (&json!("new"), &json!("80"), &json!("0"))
+    );
+    accept(&mut h, request, "new");
+    let (request, body) = sent(&mut h, "/place-strategy-order");
+    assert_eq!(body["stopLoss"], "85");
+    assert!(body.get("takeProfit").is_none(), "{body}");
+    accept(&mut h, request, "new");
     assert!(h.failures.is_empty(), "{:?}", h.failures);
+}
+
+/// The other leg is read when the order is sent, not when its command was planned.
+#[test]
+fn a_leg_changed_while_its_order_waits_its_turn_is_not_put_back() {
+    for moved in ["85", ""] {
+        let mut h = uta();
+        let size = held(&h);
+        row(&mut h, "whole", MARK, size, "80", "120");
+        let mut first = order("stop_market", 70.0);
+        first["symbol"] = json!("ETHUSDT");
+        place(&mut h, vec![first, order("take_profit_market", 130.0)]);
+        let (request, body) = sent(&mut h, "/place-strategy-order");
+        assert_eq!(body["symbol"], "ETHUSDT");
+        row(&mut h, "whole", MARK, size, moved, "120");
+        accept(&mut h, request, "other");
+        let (_, body) = sent(&mut h, "/place-strategy-order");
+        assert_eq!(body["takeProfit"], "130");
+        assert_eq!(
+            body.get("stopLoss").and_then(Value::as_str).unwrap_or(""),
+            moved
+        );
+    }
 }
 
 #[test]

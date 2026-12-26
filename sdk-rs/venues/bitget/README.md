@@ -260,7 +260,7 @@ its position; following a size change was not checked there. A one-way row for a
   whole-position stop placed in Bitget's own app, and a full stop that joined one (Bitget keeps its ID).
 - **One per side.** Bitget keeps a single whole-position order per side for both legs. Placing another
   answers success with the first one's `orderId` and `clientOid`, and removes any leg it leaves out. So
-  the other leg is always sent again: from the same command, one accepted in the last 10 s, or its row.
+  the other leg is always sent again: one accepted in the last 10 s, or its row, read when the order is sent.
   The accepted one is a stand-in until its own row streams; after that, newer rows replace it.
 - **A leg that may be whole-position.** A row Bitget named itself (`clientOid` equal to `orderId`) at the
   position's size could be either kind. Its price goes along; if the answer names another order, one edit

@@ -439,6 +439,9 @@ struct Payload {
     /// Set when the other leg was copied from a row that may not be whole-position.
     #[serde(skip)]
     copied_from: Option<(String, OrderType)>,
+    /// The whole-position TP/SL this places, until it is sent.
+    #[serde(skip)]
+    whole: Option<Box<PlaceOrderOpts>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     long_leverage: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -961,7 +964,14 @@ impl BitgetFutures {
             job.planned = true;
         }
         match job.calls.pop_front() {
-            Some(call) => {
+            Some(mut call) => {
+                // The leg sent along is read now: it may have changed since this was planned.
+                if let Some(order) = call.payload.whole.take() {
+                    match self.whole_payload(cx, &order) {
+                        Ok(payload) => call.payload = payload,
+                        Err(error) => return Step::Fail(not_sent(error)),
+                    }
+                }
                 if matches!(
                     call.effect,
                     Effect::Cancel { .. } | Effect::ProtectiveAmend { .. }
@@ -2489,7 +2499,10 @@ impl BitgetFutures {
         for o in orders.iter().filter(|o| is_algo(o.kind)) {
             let (path, payload) = if self.account.uta {
                 let payload = if whole_position(o) {
-                    self.whole_payload(cx, o, &calls)?
+                    Payload {
+                        whole: Some(Box::new(o.clone())),
+                        ..self.whole_payload(cx, o)?
+                    }
                 } else {
                     self.strategy_payload(cx, o)?
                 };
@@ -2720,12 +2733,7 @@ impl BitgetFutures {
 
     /// Bitget keeps one whole-position TP/SL per side and placing another replaces both its
     /// legs, so the leg this order does not set is sent again (live, 2026-12-24).
-    fn whole_payload(
-        &self,
-        cx: &Cx<'_, Pending>,
-        o: &PlaceOrderOpts,
-        planned: &[Planned],
-    ) -> Result<Payload, String> {
+    fn whole_payload(&self, cx: &Cx<'_, Pending>, o: &PlaceOrderOpts) -> Result<Payload, String> {
         let mut payload = self.strategy_payload(cx, o)?;
         let sized = payload.clone();
         payload.tpsl_mode = Some("full");
@@ -2736,21 +2744,6 @@ impl BitgetFutures {
         } else {
             OrderType::StopLoss
         };
-        let same_slot = |p: &Payload| {
-            p.tpsl_mode == Some("full")
-                && p.symbol == payload.symbol
-                && p.pos_side == payload.pos_side
-        };
-        if let Some(earlier) = planned.iter().rev().find(|c| same_slot(&c.payload)) {
-            payload.copy_leg(&earlier.payload, other);
-            // Still a copy: the earlier order's answer may show it has to come off again.
-            payload.copied_from = earlier
-                .payload
-                .copied_from
-                .clone()
-                .filter(|(_, leg)| *leg == other);
-            return Ok(payload);
-        }
         let recent = whole_slot(&payload)
             .and_then(|slot| self.trading.whole_placed.get(&slot))
             .filter(|placed| {
