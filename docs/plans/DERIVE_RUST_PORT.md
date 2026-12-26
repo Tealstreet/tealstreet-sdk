@@ -172,6 +172,12 @@ fails construction.
   - positions are perps only, id = symbol, cross margin, one-way, leverage from the
     row (1 when absent). Each position's leverage is that market's setting; a
     market with no position keeps its last setting;
+  - the position list is complete (`positionsComplete`, TEAL-1200) when every row is shown or
+    is a plain zero. An option, an unlisted market, or a zero size with a `mark_value` leaves it
+    incomplete. A failed, unreadable or rate-limited read, and one marked `failed_to_fetch`,
+    withdraw it and keep the stored rows. So do a `trades` or `balances` frame (the second also
+    reports position changes) and a write reply that filled or may have. Only a
+    `get_subaccount` sent after them restores it;
   - open orders commit only if no streamed order row landed while the read was in
     flight. Otherwise another read follows;
   - after a [rate-limit refusal](https://docs.derive.xyz/reference/rate-limits) (error codes

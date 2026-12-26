@@ -52,6 +52,8 @@ type DeriveSubaccount = {
   subaccount_id: number;
   subaccount_value: DeriveDecimal;
   initial_margin: DeriveDecimal;
+  /** The portfolio could not be built: the lists are placeholders, not an empty account. */
+  failed_to_fetch?: boolean;
   positions: DeriveWirePosition[];
   open_orders: DeriveWireOrder[];
 };
@@ -159,6 +161,8 @@ export class DeriveAccount {
   private ordersRevision = 0;
   private inflight = false;
   private due = false;
+  /** Positions may have changed since the subaccount read in flight was asked for. */
+  private positionsMoved = false;
   private loaded = false;
   private timer?: ReturnType<typeof setTimeout>;
   private readonly seen = new Set<string>();
@@ -204,10 +208,19 @@ export class DeriveAccount {
       // reading its list first means one that fires in between is never missed.
       const triggers = await this.triggerOrders();
       if (this.cx.disposed()) return;
+      this.positionsMoved = false;
       const row = await deriveCall<DeriveSubaccount>(this.cx.xhr, 'private/get_subaccount', {
         subaccount_id: this.subaccountId,
       });
       if (this.cx.disposed() || row.subaccount_id !== this.subaccountId) return;
+      if (row.failed_to_fetch) throw new Error('Derive account read failed');
+      const complete =
+        !this.positionsMoved &&
+        row.positions.every((p) =>
+          num(p.amount) === 0
+            ? num(p.mark_value) === 0
+            : p.instrument_type === 'perp' && this.cx.marketById(p.instrument_name) !== undefined,
+        );
       const positions = row.positions.flatMap((p) => {
         const market = this.cx.marketById(p.instrument_name);
         const position = market && mapPosition(p, market);
@@ -223,7 +236,7 @@ export class DeriveAccount {
       };
       applyReferenceFixture(
         this.cx.store,
-        { positions, balance, loaded: { positions: true, balance: true } },
+        { positions, balance, loaded: { positions: true, positionsComplete: complete, balance: true } },
         this.cx.store.markets.map((m) => m.symbol),
       );
       if (!triggers) return;
@@ -246,11 +259,23 @@ export class DeriveAccount {
       }
       this.loaded = true;
     } catch (error) {
+      this.withdrawPositionProof();
       this.cx.reportError(error instanceof Error ? error : new Error('Derive account read failed'));
     } finally {
       this.inflight = false;
       if (this.due && !this.cx.disposed()) void this.snapshot();
     }
+  };
+
+  private withdrawPositionProof() {
+    if (!this.cx.disposed()) applyReferenceFixture(this.cx.store, { loaded: { positionsComplete: false } });
+  }
+
+  /** A trade or balance frame: the stored positions, and a read already in flight, may be older. */
+  onPositionsChanged = () => {
+    this.positionsMoved = true;
+    this.withdrawPositionProof();
+    void this.snapshot();
   };
 
   /** Undefined when the read failed: positions and balance still refresh, orders do not. */
@@ -306,7 +331,7 @@ export class DeriveAccount {
         fee: num(row.trade_fee),
       });
     }
-    void this.snapshot();
+    this.onPositionsChanged();
   };
 
   dispose() {

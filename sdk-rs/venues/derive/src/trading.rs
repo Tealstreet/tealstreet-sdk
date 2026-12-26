@@ -863,6 +863,24 @@ impl Derive {
         Ok((url, Some(body), Box::new(recipe)))
     }
 
+    /// Stores a write reply's order. A fill, or a row that does not decode and is left to the
+    /// snapshot that follows, may have changed the position.
+    fn commit_reply_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        row: Option<crate::account::WireOrder>,
+    ) {
+        let order = row.and_then(|row| self.order_row(cx, &row));
+        if order.as_ref().is_none_or(|order| order.filled != 0.) {
+            self.account.positions_moved = true;
+        }
+        match order {
+            Some(order) if order.status == OrderStatus::Open => cx.store.upsert_order(order),
+            Some(order) => cx.store.remove_orders(&[order.id.as_str()]),
+            None => {}
+        }
+    }
+
     pub(crate) fn trade_response(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -911,6 +929,9 @@ impl Derive {
                 } else if response.is_ok() {
                     let _ = cx.http_write_unproven(&request.context, &error.message);
                 }
+                if error.outcome != Some(Outcome::Rejected) {
+                    self.account.positions_moved = true;
+                }
                 self.request_snapshot(cx);
                 self.finish_trade(cx, Err(error));
                 return;
@@ -920,18 +941,13 @@ impl Derive {
         let order_ids = match &request.effect {
             Effect::Place => match placed_order(result) {
                 Some((id, row)) => {
-                    // A row that does not decode is left to the snapshot that follows.
-                    if let Some(order) = row.and_then(|row| self.order_row(cx, &row)) {
-                        match order.status {
-                            OrderStatus::Open => cx.store.upsert_order(order),
-                            _ => cx.store.remove_orders(&[order.id.as_str()]),
-                        }
-                    }
+                    self.commit_reply_order(cx, row);
                     vec![id]
                 }
                 None => {
                     let error = unknown("Derive order reply has no order id");
                     let _ = cx.http_write_unproven(&request.context, &error.message);
+                    self.account.positions_moved = true;
                     self.request_snapshot(cx);
                     self.finish_trade(cx, Err(error));
                     return;
@@ -944,12 +960,7 @@ impl Derive {
                     match (placed, replaced.create_order_error) {
                         (Some((id, row)), _) => {
                             cx.store.remove_orders(&[old.as_str()]);
-                            if let Some(order) = row.and_then(|row| self.order_row(cx, &row)) {
-                                match order.status {
-                                    OrderStatus::Open => cx.store.upsert_order(order),
-                                    _ => cx.store.remove_orders(&[order.id.as_str()]),
-                                }
-                            }
+                            self.commit_reply_order(cx, row);
                             vec![id]
                         }
                         (None, Some(refused)) => {
@@ -965,6 +976,7 @@ impl Derive {
                             // Unknown: the old row stays until a snapshot settles it.
                             let error = unknown("Derive replace reply has no new order");
                             let _ = cx.http_write_unproven(&request.context, &error.message);
+                            self.account.positions_moved = true;
                             self.request_snapshot(cx);
                             self.finish_trade(cx, Err(error));
                             return;
@@ -974,6 +986,7 @@ impl Derive {
                 Err(_) => {
                     let error = unknown("Derive replace reply is not readable");
                     let _ = cx.http_write_unproven(&request.context, &error.message);
+                    self.account.positions_moved = true;
                     self.request_snapshot(cx);
                     self.finish_trade(cx, Err(error));
                     return;
@@ -1057,6 +1070,8 @@ impl Derive {
             .is_some_and(|job| retired.matches_preflight(&job.custody.preflight))
         {
             self.trading.active = self.trading.queue.pop_front();
+            // The engine settles a lost or HTTP 5xx reply itself; that write may have filled.
+            self.account.positions_moved |= self.trading.inflight;
             self.trading.inflight = false;
         }
         self.trading

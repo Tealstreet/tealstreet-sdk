@@ -601,3 +601,218 @@ fn an_uncarried_market_leaves_the_carried_ones_covered_and_an_unnamed_one_does_n
         assert!(h.e.store().order("t-1").is_none(), "never claimed");
     }
 }
+
+const REFUSED: &str = r#"{"error":{"code":-32603,"message":"unavailable"}}"#;
+const LONG: &str = r#"{"instrument_name":"ETH-PERP","instrument_type":"perp","amount":"0.5","average_price":"1600","mark_price":"1669","mark_value":"834.5","unrealized_pnl":"34.5","liquidation_price":"0","leverage":"2","initial_margin":"-50"}"#;
+
+/// The table's rows and whether a missing one proves flat, as the engine and as a host read it.
+fn held(h: &mut Harness) -> (usize, bool) {
+    use safe_cex_engine::wire::{section, sections};
+    const COMPLETE: u32 = 1 << 5;
+    let status = sections(h.e.snapshot_frame(NOW))
+        .find(|(kind, _)| *kind == section::STATUS)
+        .map(|(_, body)| u32::from_le_bytes(body[..4].try_into().unwrap()))
+        .expect("status section");
+    let store = h.e.store();
+    assert_eq!(status & COMPLETE != 0, store.positions_complete());
+    (store.positions().len(), store.positions_complete())
+}
+fn loaded(positions: &str) -> Harness {
+    let mut h = Harness::new(Some(9));
+    h.seed_public();
+    assert!(!held(&mut h).1, "nothing read yet");
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    h.reply("/private/get_subaccount", &snapshot("", positions));
+    h
+}
+/// Fires the 10 s refresh, which starts the next pair of reads.
+fn refresh(h: &mut Harness) {
+    let timer = h
+        .actions
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms == NOW + 10_000. => Some(*timer),
+            _ => None,
+        })
+        .expect("refresh timer");
+    h.e.handle(NOW, Event::TimerFired { timer });
+    h.collect();
+}
+/// Opens the private socket (the newest one), logs in and returns it.
+fn log_in(h: &mut Harness) -> SocketId {
+    let socket = h.sockets().last().unwrap().0;
+    h.open(socket);
+    h.ws(socket, r#"{"id":"login","result":[9]}"#);
+    socket
+}
+fn stream(h: &mut Harness, socket: SocketId, channel: &str, data: &str) {
+    h.ws(
+        socket,
+        &format!(
+            r#"{{"method":"subscription","params":{{"channel":"9.{channel}","data":{data}}}}}"#
+        ),
+    );
+}
+const BOUGHT: &str = r#"[{"trade_id":"t-9","order_id":"o-9","subaccount_id":9,"instrument_name":"ETH-PERP","direction":"buy","trade_price":"1600","trade_amount":"0.5","trade_fee":"0.1","realized_pnl":"0"}]"#;
+const LIQUIDATED: &str = r#"[{"name":"ETH-PERP","new_balance":"0","previous_balance":"0.5","update_type":"liquidation"}]"#;
+
+#[test]
+fn a_complete_position_list_proves_a_missing_row_flat() {
+    assert_eq!(held(&mut loaded("")), (0, true));
+    assert_eq!(held(&mut loaded(LONG)), (1, true));
+    let closed = LONG
+        .replace(r#""amount":"0.5""#, r#""amount":"0""#)
+        .replace("834.5", "0");
+    assert_eq!(held(&mut loaded(&closed)), (0, true));
+}
+/// Exposure the table cannot show must not read as flat.
+#[test]
+fn a_list_with_a_row_the_table_cannot_show_is_not_complete() {
+    for odd in [
+        LONG.replace("ETH-PERP", "DOGE-PERP"),
+        LONG.replace("ETH-PERP", "ETH-20261225-2000-C")
+            .replace(r#""perp""#, r#""option""#),
+        LONG.replace(r#""amount":"0.5""#, r#""amount":"0""#),
+    ] {
+        assert_eq!(held(&mut loaded(&odd)), (0, false), "{odd}");
+        assert_eq!(
+            held(&mut loaded(&format!("{POSITION},{odd}"))),
+            (1, false),
+            "{odd}"
+        );
+    }
+}
+#[test]
+fn a_failed_or_partial_read_keeps_the_rows_and_withdraws_the_proof() {
+    let empty = snapshot("", "");
+    for body in [
+        REFUSED.to_string(),
+        "{}".into(),
+        "not json".into(),
+        empty.replace(r#""positions":[],"#, ""),
+        empty.replace(r#""positions":[]"#, r#""positions":null"#),
+        snapshot("", &LONG.replace(r#""amount":"0.5","#, "")),
+        empty.replace(r#""subaccount_id":9"#, r#""subaccount_id":10"#),
+        empty.replace(r#""label":"""#, r#""label":"","failed_to_fetch":true"#),
+    ] {
+        let mut h = loaded(LONG);
+        refresh(&mut h);
+        h.reply("/private/get_trigger_orders", NO_STOPS);
+        h.reply("/private/get_subaccount", &body);
+        assert_eq!(held(&mut h), (1, false), "{body}");
+        refresh(&mut h);
+        h.reply("/private/get_trigger_orders", NO_STOPS);
+        h.reply("/private/get_subaccount", &empty);
+        assert_eq!(held(&mut h), (0, true), "{body}");
+    }
+}
+#[test]
+fn a_read_that_never_answers_or_is_rate_limited_withdraws_the_proof() {
+    let mut h = loaded("");
+    refresh(&mut h);
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    let i = h
+        .requests
+        .iter()
+        .position(|r| r.url.ends_with("/private/get_subaccount"))
+        .unwrap();
+    let request = h.requests.remove(i).id;
+    h.e.handle(
+        NOW,
+        Event::HttpFailed {
+            request,
+            error: "timeout",
+        },
+    );
+    assert_eq!(held(&mut h), (0, false));
+
+    for needle in ["/private/get_trigger_orders", "/private/get_subaccount"] {
+        let mut h = loaded("");
+        refresh(&mut h);
+        if needle.ends_with("subaccount") {
+            h.reply("/private/get_trigger_orders", NO_STOPS);
+        }
+        let limited = Response {
+            status: 429,
+            headers: "",
+            body: "",
+        };
+        h.limit(needle, limited, 10_000.);
+        assert_eq!(held(&mut h), (0, false), "{needle}");
+    }
+}
+/// The trigger list says nothing about positions.
+#[test]
+fn a_failed_trigger_list_does_not_withhold_the_position_proof() {
+    let mut h = Harness::new(Some(9));
+    h.seed_public();
+    h.reply("/private/get_trigger_orders", REFUSED);
+    h.reply("/private/get_subaccount", &snapshot("", ""));
+    assert_eq!(held(&mut h), (0, true));
+}
+#[test]
+fn a_position_closing_while_subscribed_is_proven_closed_by_the_next_read() {
+    for (channel, data) in [
+        ("trades", BOUGHT.replace(r#""buy""#, r#""sell""#)),
+        ("balances", LIQUIDATED.into()),
+        ("trades", "[{}]".into()),
+    ] {
+        let mut h = loaded(LONG);
+        let socket = log_in(&mut h);
+        h.reply("/private/get_trigger_orders", NO_STOPS);
+        h.reply("/private/get_subaccount", &snapshot("", LONG));
+        assert_eq!(held(&mut h), (1, true));
+        stream(&mut h, socket, channel, &data);
+        assert_eq!(held(&mut h), (1, false), "{channel} {data}");
+        h.reply("/private/get_trigger_orders", NO_STOPS);
+        h.reply("/private/get_subaccount", &snapshot("", ""));
+        assert_eq!(held(&mut h), (0, true), "{channel} {data}");
+    }
+}
+/// The read left before the fill, so its empty list is older than the position.
+#[test]
+fn an_empty_list_overtaken_by_a_fill_does_not_prove_flat() {
+    let mut h = loaded("");
+    let socket = log_in(&mut h);
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    stream(&mut h, socket, "trades", BOUGHT);
+    h.reply("/private/get_subaccount", &snapshot("", ""));
+    assert_eq!(held(&mut h), (0, false));
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    h.reply("/private/get_subaccount", &snapshot("", LONG));
+    assert_eq!(held(&mut h), (1, true));
+}
+/// The close happened while the stream was down, so only the read after login can tell.
+#[test]
+fn a_position_closed_during_a_disconnect_is_proven_closed_after_the_reconnect() {
+    for fails in [false, true] {
+        let mut h = loaded(LONG);
+        let socket = log_in(&mut h);
+        h.reply("/private/get_trigger_orders", NO_STOPS);
+        h.reply("/private/get_subaccount", &snapshot("", LONG));
+        h.actions.clear();
+        h.e.handle(NOW, Event::WsClosed { socket, code: 1006 });
+        h.collect();
+        let timer = h
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+                _ => None,
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("reconnect timer");
+        h.e.handle(timer.1, Event::TimerFired { timer: timer.0 });
+        h.collect();
+        log_in(&mut h);
+        h.reply("/private/get_trigger_orders", NO_STOPS);
+        if fails {
+            h.reply("/private/get_subaccount", REFUSED);
+            assert_eq!(held(&mut h), (1, false));
+        } else {
+            h.reply("/private/get_subaccount", &snapshot("", ""));
+            assert_eq!(held(&mut h), (0, true));
+        }
+    }
+}
