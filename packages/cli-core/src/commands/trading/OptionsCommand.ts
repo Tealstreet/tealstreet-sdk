@@ -58,9 +58,7 @@ const parseStrike = (value: string | undefined, flag: string): number | undefine
  *
  * Read-only. The rows come from the same `optionReads` helpers scripts and the
  * Agent reach through `createCoreAdapter`, so an account without option markets
- * refuses here exactly as it does there. Orders on an option use the ordinary
- * `buy` / `sell` commands with the option symbol, plus `--iv` to price by
- * implied volatility.
+ * refuses here exactly as it does there.
  */
 export class OptionsCommand extends BaseCommand {
   readonly name = 'options';

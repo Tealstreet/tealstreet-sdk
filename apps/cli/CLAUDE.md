@@ -889,9 +889,9 @@ name}` footer segment auto-runs the named script ~1×/sec
   An on-demand `fetchHistoricalFills` call would be a thinner,
   venue-limited contract, not parity.
 - **Shorthand flags are forwarded, never allowed through wholesale.** The
-  `tealstreet buy|sell|options …` wrappers in `src/index.ts` declare each
-  REPL flag they pass on (`--iv`, and `options`'s `--chain`/`--expiry`/
-  `--right`/`--min`/`--max`) and re-append it as `--flag=value`. Do not switch a
+  `tealstreet options …` wrapper in `src/index.ts` declares each REPL flag it
+  passes on (`--chain`/`--expiry`/`--right`/`--min`/`--max`) and re-appends it
+  as `--flag=value`. Do not switch a
   wrapper to `allowUnknownOption`: commander would then hand a mistyped flag to
   the REPL parser, which ignores unknown names, and a one-shot order would go
   out without it.

@@ -292,7 +292,7 @@ export const CORE_READ_MANIFEST: readonly ReadManifestEntry[] = [
   {
     "method": "getOptionChain",
     "path": "api.getOptionChain",
-    "summary": "One option chain's markets, each with its ticker: bid, ask, mark, and ticker.option for IV, greeks (with their convention) and the underlying price.",
+    "summary": "One option chain's markets, each with its ticker: bid, ask, mark, and ticker.option for IV, greeks (with their convention) and the underlying price. IVs are fractions: 0.62 is 62%. A bid, ask or mark of 0 is unpublished, not a price.",
     "params": {
       "type": "object",
       "properties": {
@@ -316,7 +316,7 @@ export const CORE_READ_MANIFEST: readonly ReadManifestEntry[] = [
             "number",
             "null"
           ],
-          "description": "One expiry, epoch milliseconds, from getOptionChains. Null means every expiry."
+          "description": "One expiry, epoch milliseconds, from getOptionChains. Pass one unless every expiry is needed: null reads them all, which is slow and is cut to a few rows."
         },
         "right": {
           "type": [

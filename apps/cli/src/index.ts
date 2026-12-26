@@ -913,15 +913,10 @@ program
 // ============ Shorthand Trading Commands ============
 // `forwarded` long options are declared to commander and passed through to the
 // REPL command, which reads them from its parsed flags. Declared rather than
-// `allowUnknownOption`, so a mistyped flag still fails before an order is built.
-const IV_OPTION = {
-  flag: 'iv',
-  value: 'volatility',
-  desc: 'Price an option limit order by implied volatility (0.62 or 62%)',
-};
+// `allowUnknownOption`, so a mistyped flag still fails.
 const tradingCommands: { name: string; desc: string; forwarded?: { flag: string; value: string; desc: string }[] }[] = [
-  { name: 'buy', desc: 'Buy market/limit order', forwarded: [IV_OPTION] },
-  { name: 'sell', desc: 'Sell market/limit order', forwarded: [IV_OPTION] },
+  { name: 'buy', desc: 'Buy market/limit order' },
+  { name: 'sell', desc: 'Sell market/limit order' },
   { name: 'close', desc: 'Close position' },
   { name: 'cancel', desc: 'Cancel orders' },
   { name: 'scale', desc: 'Scale into position' },

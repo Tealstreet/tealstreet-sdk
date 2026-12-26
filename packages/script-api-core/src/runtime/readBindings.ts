@@ -402,12 +402,12 @@ export const CORE_READ_BINDINGS: Readonly<Record<ReadMethodName, ReadBinding>> =
     method: 'getOptionChain',
     path: 'api.getOptionChain',
     summary:
-      "One option chain's markets, each with its ticker: bid, ask, mark, and ticker.option for IV, greeks (with their convention) and the underlying price.",
+      "One option chain's markets, each with its ticker: bid, ask, mark, and ticker.option for IV, greeks (with their convention) and the underlying price. IVs are fractions: 0.62 is 62%. A bid, ask or mark of 0 is unpublished, not a price.",
     params: objectSchema({
       account: ACCOUNT,
       underlying: text('Underlying asset, e.g. BTC.'),
       chain: nullableText('Chain id from getOptionChains. Required when the underlying has more than one chain.'),
-      expiry: nullableCount('One expiry, epoch milliseconds, from getOptionChains. Null means every expiry.'),
+      expiry: nullableCount('One expiry, epoch milliseconds, from getOptionChains. Pass one unless every expiry is needed: null reads them all, which is slow and is cut to a few rows.'),
       right: {
         type: ['string', 'null'],
         enum: ['call', 'put', null],
