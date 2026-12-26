@@ -1333,6 +1333,7 @@ const CLOSED_TRADE_KINDS = [
   'complete',
   'complete',
   'positionsLoaded',
+  'positionsStale',
   'rebuild',
 ];
 /**
@@ -1441,6 +1442,7 @@ const closedTradeCase = async (rng: Rng) => {
     positionsComplete: script === 'firstList' || (script === undefined && rng.chance(0.4)),
     orders: true,
     ordersStale: false,
+    positionsStale: false,
     balance: true,
   };
   let balance = base;
@@ -1579,6 +1581,9 @@ const closedTradeCase = async (rng: Rng) => {
         break;
       case 'ordersStale':
         loaded.ordersStale = !loaded.ordersStale;
+        break;
+      case 'positionsStale':
+        loaded.positionsStale = !loaded.positionsStale;
         break;
       case 'privateSocket':
         live = !live;
