@@ -35,11 +35,14 @@ function provider(answer: (request: RemoteSignerRequest) => string) {
   };
 }
 
-it('signs with a wallet provider and refuses keyless custody without a remote signer', () => {
+it('signs with a wallet provider and refuses keyless custody without a remote signer', async () => {
   expect(remoteSignerAlgorithms('derive')).toEqual(['secp256k1Digest']);
-  expect(() =>
-    createRemoteSignerProvider({ exchangeName: 'derive', identities: { primary }, payloadSigner: vi.fn() }),
-  ).toThrow();
+  const payloadSigner = vi.fn();
+  const signer = createRemoteSignerProvider({ exchangeName: 'derive', identities: { primary }, payloadSigner });
+  for (const operations of [[op.address], [op.statement, op.address, op.sign]]) {
+    await expect(signer(work(operations), signal())).rejects.toThrow('This request couldn’t be signed');
+  }
+  expect(payloadSigner).not.toHaveBeenCalled();
 });
 
 it('binds the session key, then answers a login and an order from their statement alone', async () => {

@@ -24,6 +24,7 @@ vi.mock('@tealstreet/math/src/roundToNearestMultiple', () => ({
 }));
 
 const mockMarket: Market = {
+  reduceOnlyMarket: false,
   id: 'BTCUSD',
   symbol: 'BTCUSD',
   base: 'BTC',
@@ -468,6 +469,7 @@ describe('downSizeReduceOrder', () => {
     // (the "close only closes 1 lot" bug). The clamp now runs in base units and converts
     // back to native, so full-close and partial-close intent survives.
     const mexcMarket: Market = {
+      reduceOnlyMarket: false,
       id: 'BTC_USDT',
       symbol: 'BTCUSDT',
       base: 'BTC',

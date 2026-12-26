@@ -13,6 +13,7 @@ import { createFaultAdapter } from './faultAdapter';
 // chase read as "not placed" and placed again on top of the live order.
 
 const MARKET: Market = {
+  reduceOnlyMarket: false,
   id: 'BTCUSDT',
   symbol: 'BTCUSDT',
   base: 'BTC',

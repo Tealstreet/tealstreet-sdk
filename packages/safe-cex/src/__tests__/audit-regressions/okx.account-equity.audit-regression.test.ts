@@ -12,6 +12,7 @@ const exchanges: OKXExchange[] = [];
 const fixture = () => {
   const store = new FrameStore();
   const market: Market = {
+    reduceOnlyMarket: true,
     id: 'BTC-USD-SWAP',
     symbol: 'BTCUSD',
     base: 'BTC',

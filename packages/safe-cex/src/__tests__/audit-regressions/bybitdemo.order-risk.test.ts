@@ -7,6 +7,7 @@ import { applyReferenceFixture } from '../cutover/referenceFixture';
 import { BybitDemoExchange } from '../reference/bybit/bybitdemo.exchange';
 
 const market = {
+  reduceOnlyMarket: true,
   id: 'ARBUSDT',
   symbol: 'ARBUSDT',
   base: 'ARB',

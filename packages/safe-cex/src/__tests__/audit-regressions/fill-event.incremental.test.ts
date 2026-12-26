@@ -13,6 +13,7 @@ import { BybitInverseExchange } from '../reference/bybit/bybitinverse.exchange';
 // provisional positions), so a cumulative amount double-counts every partial.
 
 const MARKET: Market = {
+  reduceOnlyMarket: false,
   id: 'BTCUSDT',
   symbol: 'BTCUSDT',
   base: 'BTC',

@@ -1933,6 +1933,23 @@ exports[`transport adapter selection per exchange > okxeudemo 1`] = `
 }
 `;
 
+exports[`transport adapter selection per exchange > paper 1`] = `
+{
+  "private direct": {},
+  "private proxy+tunnel-JA": {},
+  "private proxy+tunnel-SG": {},
+  "private proxy-JA": {},
+  "private proxy-SG": {},
+  "private tunnel-only": {},
+  "public direct": {},
+  "public proxy+tunnel-JA": {},
+  "public proxy+tunnel-SG": {},
+  "public proxy-JA": {},
+  "public proxy-SG": {},
+  "public tunnel-only": {},
+}
+`;
+
 exports[`transport adapter selection per exchange > paradex 1`] = `
 {
   "private direct": {

@@ -57,6 +57,22 @@ fn ascii_digits_share_a_site_shape_without_sliding_its_error_deadline() {
 }
 
 #[test]
+fn a_failure_detail_is_appended_without_changing_its_level() {
+    let (mut store, mut io) = (Store::default(), Io::<()>::default());
+    let mut cx = context(&mut store, &mut io);
+    cx.retried_failure_detail("site", "refused", "offset +0 ms, not measured");
+    let first = events(&mut cx);
+    assert_eq!(
+        (first[0].level, first[0].message.as_str()),
+        (Level::Error, "refused (offset +0 ms, not measured)")
+    );
+    // A different detail is still the same failure: a repeat stays a warning.
+    cx.retried_failure_detail("site", "refused", "offset -3005 ms, measured");
+    assert_eq!(events(&mut cx)[0].level, Level::Warn);
+    assert_eq!(cx.io.core.retried_failures["site"].1, "refused");
+}
+
+#[test]
 fn unicode_digits_and_ascii_digit_count_remain_distinct_shapes() {
     let (mut store, mut io) = (Store::default(), Io::<()>::default());
     let mut cx = context(&mut store, &mut io);

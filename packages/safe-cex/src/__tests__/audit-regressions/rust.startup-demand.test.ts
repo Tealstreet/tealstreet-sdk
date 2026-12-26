@@ -26,6 +26,7 @@ const flags = (publicReady = false, privateReady = false) => ({
   positions: privateReady,
 });
 const market = (symbol: string): Market => ({
+  reduceOnlyMarket: false,
   id: symbol,
   symbol,
   base: symbol,

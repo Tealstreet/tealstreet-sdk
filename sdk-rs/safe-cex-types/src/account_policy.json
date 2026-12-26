@@ -64,6 +64,20 @@
     "requiresCors": false,
     "defaultProxyRegion": "SG"
   },
+  "paper": {
+    "prettyName": "Tealstreet Demo",
+    "requiresNoSecret": false,
+    "requiresPassphrase": false,
+    "requiresApplicationId": false,
+    "requiresApiKeyIndex": false,
+    "requiresOmniKeySeed": false,
+    "supportsVault": false,
+    "supportsTestnet": false,
+    "enabled": true,
+    "hiddenFromNewAccountPicker": true,
+    "requiresCors": false,
+    "defaultProxyRegion": "SG"
+  },
   "bybitspot": {
     "prettyName": "Bybit Spot",
     "requiresNoSecret": false,

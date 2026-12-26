@@ -6,6 +6,7 @@
 //! the tag and two-digit write count sit at a fixed offset, so recognition
 //! never depends on the cancelling client's broker prefix. The entry's mark
 //! names the legs it was placed with; each leg's mark is its own kind.
+use crate::error::UNCONFIRMED_ORDER;
 use crate::model::OrderType;
 use crate::text::JoinWith;
 
@@ -15,12 +16,6 @@ const TAG: &str = "LK";
 const COUNT_DIGITS: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 /// Terminal text is budgeted at about 4 KB; notes past this are listed compactly.
 const NOTE_BUDGET: usize = 3_500;
-/// Opens every unprotected note: an entry whose cancel was read back unfilled
-/// but which may have filled has no confirmed outcome. NX keeps this exact text on
-/// screen (`UNKNOWN_ORDER_OUTCOME_MESSAGE`), as it does "may still be open".
-pub const UNCONFIRMED_ORDER: &str =
-    "We couldn’t confirm this order. Check Open Orders and Positions before trying again.";
-
 /// Where a venue's link sits in its client IDs.
 #[derive(Clone, Copy)]
 pub struct Layout {

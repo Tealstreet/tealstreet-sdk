@@ -119,6 +119,8 @@ pub struct Account {
     pub account_index: Option<u64>,
     pub api_key_index: Option<u8>,
     pub identity: Option<safe_cex_engine::signing::Identity>,
+    /// The identity's API key type, read from what its provider can sign.
+    pub(crate) key_scheme: sign::KeyScheme,
     setting_epochs: HashMap<String, u64>,
     pub records: HashMap<String, Order>,
     lookup_failed: bool,
@@ -705,7 +707,7 @@ impl Lighter {
             // The data source owns the account rows, settings and lookup; the
             // account index arrives in VENUE_STATE. Only the own credential loads.
             if !self.options.public_data_only {
-                self.load_credential();
+                self.load_credential(cx);
             }
             return;
         }
@@ -735,15 +737,33 @@ impl Lighter {
             cx.store.set_balance(Balance::default());
             return;
         }
-        self.load_credential();
+        self.load_credential(cx);
         self.next_lookup(cx, self.lookup_candidates());
     }
-    fn load_credential(&mut self) {
+    fn load_credential(&mut self, cx: &Cx<'_, Pending>) {
+        use safe_cex_engine::signing::{Algorithm, KeyUse, Need};
         self.account.identity = self
             .options
             .identity
             .clone()
             .filter(|identity| identity.signing_ref().is_ok());
+        // Setup declares a 64-hex ECDSA key `Secp256k1Digest`; every other
+        // provider (a standard key, remote signer, hosted wallet) signs Schnorr.
+        // A host declaring both cannot tell the key apart, so it stays Schnorr.
+        let supports = |algorithm| {
+            let need = Need {
+                key: KeyUse::Signing,
+                algorithm,
+            };
+            cx.can_sign(safe_cex_engine::CredentialSlot::Primary, &[need])
+                .is_ok()
+        };
+        self.account.key_scheme =
+            if supports(Algorithm::Secp256k1Digest) && !supports(Algorithm::SchnorrDigest) {
+                sign::KeyScheme::Ecdsa
+            } else {
+                sign::KeyScheme::Schnorr
+            };
         self.account.api_key_index = self
             .options
             .api_key_index
@@ -916,7 +936,8 @@ impl Lighter {
             self.account
                 .api_key_index
                 .ok_or("Invalid Lighter API key index")?,
-        )?;
+        )?
+        .with_scheme(self.account.key_scheme);
         Ok(Box::new(sign::FormRecipe(sign::AuthRecipe::new(
             identity,
             account,
@@ -1116,8 +1137,19 @@ impl Lighter {
         self.account.suppressed.insert(id.into());
         self.account.records.remove(id);
     }
-    pub(crate) fn record_modify(&mut self, id: &str) {
-        if let Some(original) = self.protection.originals.remove(id) {
+    /// `captured` is the modify's own original: a venue state that arrived since it was
+    /// sent may have cleared the cache, and the retirement must still block its replay.
+    pub(crate) fn record_modify(
+        &mut self,
+        id: &str,
+        captured: Option<&crate::trading::protection::Original>,
+    ) {
+        if let Some(original) = self
+            .protection
+            .originals
+            .remove(id)
+            .or_else(|| captured.filter(|o| o.observed.id == id).cloned())
+        {
             self.protection
                 .retired_frame_originals
                 .insert(id.into(), original);

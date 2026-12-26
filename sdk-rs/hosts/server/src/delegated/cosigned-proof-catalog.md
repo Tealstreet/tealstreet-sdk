@@ -57,9 +57,11 @@ node --test sdk-rs/harness/cosigned-catalog.test.mjs
 
 The accounting guard also removes a stale origin filter: NX #9737 removed that
 gate after SDK #3567/#3570 supplied HyroTrader/Binance Options origins. Both
-remain metadata-disabled and unproved. The census is 41 declared, 40 helper
-eligible and 33 production offered. The seven disabled helper entries stay
-visible. This guard correction does not admit either venue.
+remain metadata-disabled and unproved. The census is 42 declared, 40 helper
+eligible and 35 production offered. The five disabled helper entries stay
+visible. This guard correction does not admit either venue. Derive (SDK #4169)
+declares remote signing but, like Paradex, awaits a funded live test, so it
+counts as declared and not helper eligible.
 
 The records and generator live entirely in the server crate, which the canonical
 beta-WASM input walk excludes. The guard is an exempt harness test. This layout

@@ -4,11 +4,21 @@ use crate::wire::OrderRow;
 use safe_cex_engine::Store;
 use safe_cex_engine::error::Protection;
 
+/// Native linkage the SDK cannot carry refuses NotSent as a typed protective-amend
+/// warning (DZG): expected, with a way forward in the text.
+pub(crate) const LINKED_LEG: &str = "Hyperliquid can't safely edit a TP/SL attached to an entry order; order unchanged. Edit it on Hyperliquid.";
+/// HL's modify keeps an entry's children but not their size (live 2026-12-09).
+pub(crate) const LINKED_ENTRY: &str = "With TP/SL attached, Hyperliquid can only move an unfilled order's price, not its size or past the current price; order unchanged. Edit it on Hyperliquid.";
+/// Stays an untyped NotSent: NX groups its exact prefixed text as its own expected refusal (F1W).
+pub(crate) const UNVERIFIED_ENTRY_LINK: &str = "Hyperliquid cannot verify this protective order's entry linkage; order unchanged. Edit its TP/SL on Hyperliquid.";
 pub(crate) const STALE_MARK: &str =
     "Hyperliquid requires a fresh mark price before editing protection; order unchanged";
 /// A mark that would not stay fresh this long past sizing (or until the amend bound,
 /// the latest possible cancel release) is re-read before the cancel is released.
 const MARK_HEADROOM_MS: f64 = 1_000.0;
+
+/// Starts the warning of a put-back with no known outcome (`terminal_failure_text` keeps it).
+pub(super) const RESTORE_UNCONFIRMED: &str = "Restoring your";
 
 pub(super) struct Amend {
     before: Order,
@@ -28,10 +38,7 @@ impl Hyperliquid {
         row: &OrderRow<'_>,
     ) -> Result<(), String> {
         self.observe_order_links(row);
-        let old = cx
-            .store
-            .order(id)
-            .ok_or("Hyperliquid amendment source is no longer open")?;
+        let old = cx.store.order(id).ok_or(crate::trading::SOURCE_ENDED)?;
         if row.oid.to_string() != id
             || self.coin(cx, &old.symbol) != Some(row.coin.as_ref())
             || !matches!(row.side.as_ref(), "A" | "B")
@@ -39,8 +46,8 @@ impl Hyperliquid {
         {
             return Err("Hyperliquid sizing response does not identify the amended order".into());
         }
-        if self.account.native_linked_orders.contains(id) {
-            return Err("Hyperliquid cannot safely amend an order with attached TP/SL children; order unchanged".into());
+        if self.account.native_linked_orders.contains(id) || self.amend_entry_link() == Some(true) {
+            self.admit_linked_entry(row)?;
         }
         if !matches!(old.kind, OrderType::StopLoss | OrderType::TakeProfit) {
             if row.children.is_none()
@@ -140,9 +147,10 @@ impl Hyperliquid {
             && row.sz == 0.
             && row.reduce_only == Some(true))
         .then_some("positionTpsl");
-        // A child's empty children list does not prove it has no entry parent.
-        if cx.frame_fed() && grouping.is_none() {
-            return Err("Hyperliquid cannot verify this protective order's entry linkage; order unchanged. Edit its TP/SL on Hyperliquid.".into());
+        // A child's empty children list does not prove it has no entry parent; only a
+        // fresh open-orders read that lists no entry holding it does.
+        if cx.frame_fed() && grouping.is_none() && self.amend_entry_link() != Some(false) {
+            return Err(UNVERIFIED_ENTRY_LINK.into());
         }
         if !cx.store.loaded().positions {
             return Err("Hyperliquid positions still loading; try again".into());
@@ -176,6 +184,26 @@ impl Hyperliquid {
         };
         let job = self.trading.active.as_mut().unwrap();
         job.protection = Some(Box::new(captured));
+        Ok(())
+    }
+    /// A price-only native modify of an unfilled entry keeps its TP/SL children: HL
+    /// rests the new oid with the same children (live 2026-12-09). Anything else refuses.
+    fn admit_linked_entry(&mut self, row: &OrderRow<'_>) -> Result<(), String> {
+        let parent = row.children.as_ref().is_some_and(|c| !c.is_empty());
+        if !parent {
+            return Err(LINKED_LEG.into());
+        }
+        let job = self
+            .trading
+            .active
+            .as_mut()
+            .ok_or("Hyperliquid amendment owner is unavailable")?;
+        let unfilled = row.sz > 0. && row.sz == row.orig_sz;
+        let price_only = job.amend_total.is_none_or(|total| total == row.orig_sz);
+        if !(matches!(job.steps.front(), Some(Step::Modify { .. })) && unfilled && price_only) {
+            return Err(LINKED_ENTRY.into());
+        }
+        job.linked_entry = true;
         Ok(())
     }
     /// The protected symbol, when its mark must be re-read before the cancel.
@@ -271,12 +299,7 @@ impl Hyperliquid {
         after.last_update = cx.now;
         after.client_order_id = (!wire.c.is_empty()).then(|| wire.c.clone());
         let grouping = if keep_full { "positionTpsl" } else { "na" };
-        let builder = self
-            .trading
-            .active
-            .as_ref()
-            .and_then(|job| job.amend_builder.clone())
-            .filter(|_| self.account.builder_approved == Some(true));
+        let builder = self.placement_builder(std::slice::from_ref(&wire));
         Ok((
             Action::Order {
                 orders: vec![wire],
@@ -305,7 +328,36 @@ impl Hyperliquid {
                 record.order.price,
                 release.time.protocol_ms,
             )
-            .map_err(|detail| not_sent(modify::unchanged(&source.symbol, detail)))?;
+            .map_err(|detail| {
+                modify::quote_refusal(
+                    &source.symbol,
+                    detail,
+                    self.trading
+                        .active
+                        .as_ref()
+                        .is_some_and(|job| job.command == trade.command && job.linked_entry),
+                )
+            })?;
+            // HL keeps an admitted entry's children but never resizes them: a fill
+            // seen after the sizing read withdraws the admission.
+            let cutting = self.trading.active.as_ref().is_some_and(Job::cutting);
+            let admitted = self
+                .trading
+                .active
+                .as_ref()
+                .is_some_and(|j| j.command == trade.command && j.linked_entry);
+            if admitted
+                && store.order(&source.id).is_none_or(|live| {
+                    live.filled > 0.
+                        || !cutting
+                            && (live.remaining - record.order.amount).abs()
+                                > record.order.amount * 1e-9
+                })
+            {
+                return Err(safe_cex_engine::protective_amend::refused(Some(
+                    LINKED_ENTRY.into(),
+                )));
+            }
         }
         let Some(job) = self
             .trading
@@ -315,13 +367,7 @@ impl Hyperliquid {
         else {
             return Ok(());
         };
-        if !job.effective
-            && !job.cancel_missed
-            && job
-                .amend_source
-                .as_ref()
-                .is_some_and(|id| self.account.native_linked_orders.contains(id))
-        {
+        if !job.effective && !job.cancel_missed && self.linkage_fenced(job) {
             return Err(not_sent(
                 "Hyperliquid attached TP/SL children were observed during amendment; pending write not sent. Check the order and protection.",
             ));
@@ -351,8 +397,15 @@ impl Hyperliquid {
         let Some(protected) = job.protection.as_ref() else {
             return Ok(());
         };
+        let placing = job
+            .stop_move
+            .as_ref()
+            .is_some_and(|moving| moving.placing());
+        if let (Some(moving), Effect::Cancel(_)) = (&job.stop_move, &trade.effect) {
+            return moving.cancel_veto(store);
+        }
         let restoring = protected.restoring && matches!(trade.effect, Effect::Place(_));
-        if !restoring && !matches!(trade.effect, Effect::Cancel(_)) {
+        if !restoring && !placing && !matches!(trade.effect, Effect::Cancel(_)) {
             return Ok(());
         }
         if restoring {
@@ -427,13 +480,14 @@ impl Hyperliquid {
             .as_ref()
             .and_then(|j| j.protection.as_ref())
             .ok_or("Original protection is unavailable")?;
-        let grouping = p
-            .grouping
-            .ok_or("Original placement semantics are unavailable")?;
+        // A sized original goes back standalone, the way its replacement was sent.
+        let grouping = p.grouping.unwrap_or("na");
         // HL documents cloid format, without guaranteeing reuse after cancellation.
-        // Put-back preserves economic parameters but is a new order/identity.
+        // Put-back preserves economic parameters but is a new order/identity. It keeps the
+        // original's namespace: Auto SL knows its own stop by that tag alone (TEAL-1182).
         let mut wire = p.original.clone();
-        wire.c = mint_cloid(cx)?;
+        let original = Some(wire.c.as_str()).filter(|cloid| !cloid.is_empty());
+        wire.c = keep_namespace(original, mint_cloid(cx)?);
         let mut order = p.before.clone();
         order.id.clear();
         order.status = OrderStatus::Creating;
@@ -441,9 +495,10 @@ impl Hyperliquid {
         order.client_order_id = Some(wire.c.clone());
         Ok((
             Action::Order {
+                // A put-back restores protection, so it never needs an approval it may lack.
+                builder: self.reducing_builder(),
                 orders: vec![wire],
                 grouping,
-                builder: None,
             },
             Effect::Place(vec![Placement { at: cx.now, order }]),
         ))
@@ -451,6 +506,22 @@ impl Hyperliquid {
 }
 
 impl Amend {
+    /// A proven whole stop that stays a stop. Take profits were not proven to rest side by side.
+    pub(super) fn moves_whole_stop(&self) -> bool {
+        self.grouping.is_some()
+            && self.before.kind == OrderType::StopLoss
+            && self.target_kind == OrderType::StopLoss
+    }
+    fn restore_unconfirmed(&self) -> String {
+        let noun = match self.before.kind {
+            OrderType::TakeProfit => "take profit",
+            _ => "stop",
+        };
+        format!(
+            "{RESTORE_UNCONFIRMED} {} {noun} wasn’t confirmed, so your position may have no {noun}. Check your open orders before adding protection.",
+            self.before.symbol
+        )
+    }
     pub(super) fn restored_error(&self) -> Option<VenueError> {
         if !self.restoring {
             return None;
@@ -469,10 +540,20 @@ impl Amend {
 }
 impl Hyperliquid {
     pub(super) fn protective_replacement_active(&self) -> bool {
+        self.trading.active.as_ref().is_some_and(|j| {
+            j.protection.is_some()
+                && match &j.stop_move {
+                    Some(moving) => moving.placing(),
+                    None => j.effective,
+                }
+        })
+    }
+    pub(super) fn placing_stop_first(&self) -> bool {
         self.trading
             .active
             .as_ref()
-            .is_some_and(|j| j.effective && j.protection.is_some())
+            .and_then(|job| job.stop_move.as_ref())
+            .is_some_and(|moving| moving.placing())
     }
     pub(super) fn protective_trade_failure(
         &mut self,
@@ -482,6 +563,10 @@ impl Hyperliquid {
         let Some(job) = self.trading.active.as_mut() else {
             return Some(error);
         };
+        if let Some(moving) = &job.stop_move {
+            job.stop_note = moving.explain(cx.store, &mut error);
+            return Some(error);
+        }
         let Some(p) = job.protection.as_mut() else {
             return Some(error);
         };
@@ -489,14 +574,11 @@ impl Hyperliquid {
             if !matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent))
                 || error.kind == Some(ErrorKind::RateLimited)
             {
-                error.message = format!(
-                    "Restoring your Hyperliquid {} wasn’t confirmed: {}. Check your open orders before adding protection.",
-                    p.before.symbol, error.message
-                );
+                error.message = p.restore_unconfirmed();
                 error.outcome = Some(Outcome::Unknown);
                 error.protection = None;
+                error.presents = true;
                 job.replacing_stop = None;
-                job.stop_note = Some(error.message.clone());
                 return Some(error);
             }
             if error.outcome == Some(Outcome::NotSent) && restore_obsolete(cx.store, p) {
@@ -522,12 +604,18 @@ impl Hyperliquid {
         if !job.effective || !definitive || job.amend_filled {
             return Some(error);
         }
+        // A stop entry protects no position: its loss reads as any replaced order's.
+        if !p.before.reduce_only && !closes_position(cx.store, &p.before) {
+            job.replacing_order = job.replacing_stop.take().map(|(symbol, ..)| symbol);
+            return Some(error);
+        }
         if restore_obsolete(cx.store, p) {
             job.stop_note = Some("Original protection was not restored because the position closed or newer protection superseded it".into());
             job.replacing_stop = None;
             return Some(error);
         }
-        if p.grouping.is_none() {
+        // An original already closed by the venue, or with no provable size, is not put back.
+        if p.grouping.is_none() && (job.cancel_missed || p.before.remaining <= 0.) {
             // A terminal-miss cancel cannot say whether the stop triggered (TEAL-58).
             error.message = if job.cancel_missed {
                 format!(
@@ -545,6 +633,10 @@ impl Hyperliquid {
         }
         p.refusal = Some(error);
         p.restoring = true;
+        // The engine settles a 429 or a retired owner itself: those need these words staged.
+        if let Some(plan) = job.custody.as_ref().and_then(|c| c.plan.as_ref()) {
+            let _ = cx.present_plan_failure(plan, p.restore_unconfirmed());
+        }
         job.steps.clear();
         job.steps.push_back(Step::Restore);
         self.pump_trades(cx);
@@ -566,7 +658,13 @@ pub(super) fn apply_read_mark(cx: &mut Cx<'_, Pending>, symbol: &str, mark: f64,
     cx.store.observe_ticker_fields(symbol, 1 << 3);
 }
 
+/// A reduce-only trigger needs the position it closes; a stop entry opens or adds
+/// to one and needs none (TEALSTREET-NEXT-DZG variant).
 fn has_position(store: &Store, order: &Order) -> bool {
+    !order.reduce_only || closes_position(store, order)
+}
+
+pub(super) fn closes_position(store: &Store, order: &Order) -> bool {
     store.positions().iter().any(|p| {
         p.symbol == order.symbol
             && p.contracts > 0.
@@ -578,7 +676,8 @@ fn has_position(store: &Store, order: &Order) -> bool {
 fn restore_obsolete(store: &Store, p: &Amend) -> bool {
     !store.loaded().positions
         || !has_position(store, &p.before)
-        || store.orders().iter().any(|o| {
+        // Sized and whole stops rest side by side, so nothing newer supersedes a sized one.
+        || p.grouping.is_some() && store.orders().iter().any(|o| {
             o.symbol == p.before.symbol
                 && o.side == p.before.side
                 && o.kind == p.before.kind

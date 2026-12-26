@@ -13,6 +13,7 @@ describe('TwapManager', () => {
   let twapManager: any;
 
   const mockMarket: Market = {
+    reduceOnlyMarket: false,
     id: 'btcusdt',
     symbol: 'BTCUSDT',
     base: 'BTC',

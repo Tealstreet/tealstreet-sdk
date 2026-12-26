@@ -20,6 +20,11 @@ An exact pre-login `30014` samples the unsigned `/api/v2/public/time` clock once
 per in-flight recovery. A reconnect waits at most five seconds for that sample;
 only a live successful reply with a valid integer timestamp calibrates protocol
 time. Failed or invalid samples retain the previous clock and existing backoff.
+A REST `40008` ("Request timestamp expired") on any reply starts the same
+sample when none is in flight, so a drifted clock is corrected before the next
+login rather than failing every signed read until the socket drops
+(TEALSTREET-NEXT-F6P). The refused request itself is not resent here; its
+caller's existing retry or poll signs again on the corrected clock.
 Login is signed at dispatch, including after delayed reconnects; retired sockets
 receive no deferred login. Account refreshes, scheduling time and write retries
 are unchanged.
@@ -27,8 +32,9 @@ are unchanged.
 A `30014` is `stream.unavailable` at warn while that sample and the reconnect
 re-sign the login: one signed before a sleep or a frozen page lapses, and is
 no evidence against the key (TEALSTREET-NEXT-ES0). It becomes `auth.rejected`
-when the sample after the previous `30014` answered with Bitget's time, or on
-the third in a row whatever the samples did, so a private stream never goes
+when that login was sent after a sample answered with Bitget's time (a sample a
+REST `40008` started while the login was in flight does not count), or on the
+third in a row whatever the samples did, so a private stream never goes
 silent; an accepted login resets both. Every other login refusal is
 `auth.rejected` at once and carries its `venueCode`.
 
@@ -101,9 +107,9 @@ settings. Native amendments send a fresh `newClientOid`; cancellation retains
 the original native `loss_plan` or `pos_loss` identity. Ambiguous writes halt the remaining writes of that action and are
 never retried. This is the recorded stop-after-UNKNOWN parity exception
 (Sean/daxx, 2026-11-08): legacy TS can continue after an unproven acknowledgement.
-Venue-authored terminal write failures retain acknowledged IDs and name the
-unconfirmed request with
-`We couldn’t confirm this change. Check your open orders before trying again.`; the companion
+Venue-authored terminal write failures retain acknowledged IDs and say
+`We couldn’t confirm this change. Check your open orders before trying again.`.
+The request itself stays out of that text (TEAL-481); the Requests Log records it. The companion
 `order.outcome_unknown` event emits once for native uncertainty or an engine-sealed
 Unknown, including frame-fed HTTP and transport failures. Its fields match NX
 #9262: `command` is `command-<ID>`, `outcome` is `unknown`, `request` is the opaque
@@ -155,7 +161,10 @@ copy unsent rather than guessing a plan type or endpoint. A UTA entry preset can
 also prove its regular cancel route from its listed or kept limit parent on the
 same symbol, when neither has strategy metadata. Naming the entry with its
 dropped presets then sends one regular cancel for their shared native identity;
-a preset named alone still refuses rather than cancelling its entry. 25204 ends it as done,
+a preset named alone still refuses rather than cancelling its entry. In a cancel of several
+orders, a preset that cannot go alone stays and the rest are cancelled; an order Bitget refuses
+does not stop the ones after it, and the command fails naming each that stayed (TEAL-1169).
+An unclear answer still stops the rest. 25204 ends it as done,
 like a listed row; an Unknown or refused answer keeps the copy and is never
 resent. An entry's presets share its native id, so its accepted or 25204 cancel
 also ends the kept copies of `<id>__stop_loss` / `<id>__take_profit` that name
@@ -211,11 +220,29 @@ placement selections remain `invalidInput` / `notSent` (the caller's order-rejec
 warning category) with a short action rather than internal account-mode wording.
 See [Classic modify contract](https://www.bitget.com/docs/catalog/classic-contract-trade/classic-contract-trade#modify-order).
 
-A whole-position TP/SL (`pos_loss`/`pos_profit`, or UTA `tpslMode: full`) is
+A whole-position TP/SL (`pos_loss`/`pos_profit`, or a row marked `tpslMode: full`) is
 stored with amount 0 even when its row reports the current position size: it
 closes whatever is open when it triggers and holds no size. The close
 reservation (`reduceOrdersLockPositionSize`) therefore never counts it against a
 manual partial close (AGT-70); sized `loss_plan`/`profit_plan` rows keep their size.
+
+A unified account never says which kind a resting TP/SL is. Checked live 2026-12-24 in hedge
+mode: `unfilled-strategy-orders` and the `strategy-order` topic both leave `tpslMode` out, and a
+whole-position row carries the position's current size, updated as the position changes. Only
+`history-strategy-orders` names the mode, once the order has ended. So on UTA such a stop is
+stored with a size. What follows, all checked live:
+
+- A price move is safe. `modify-strategy-order` keeps a whole-position stop whole, whatever `qty` is sent.
+- A size cannot be set on it. With a new price Bitget answers success and keeps its own size, so an
+  edit of both re-reads the row before it reports success. Only a row at the new price with the
+  requested size confirms it; the new price with another size reports the kept size. Every other
+  answer ends Unknown, sends nothing again and never stores the requested size. A size alone answers `25600`.
+- TP/SL orders of either kind hold no position size on UTA (`available` stays full and a partial
+  close is accepted). `reduceOrdersLockPositionSize` was established on Classic; hosts that apply it to a
+  UTA account refuse closes Bitget would accept.
+
+Not checked: whether Bitget ever lists a fixed-size stop with a `qty` other than its own, for
+example capped to a smaller position. Such an edit would be reported as a kept size.
 
 Inverse sizing and UTA bills/trailing remain outside the verified scope.
 Phase verification and review results live in `docs/plans/RUST_BITGET.md`.
@@ -227,8 +254,13 @@ frames. This includes the documented `psl`, `ptp`, `sl` and `tp`
 normalized to their position-level or sized TPSL kind. Native TPSL amendments
 send `executePrice="0"`, the documented market
 form, while preserving the order identity, quantity and trigger reference.
-Unknown or malformed execution evidence stays refused; it never borrows a live
-price. Version-1 frames still lack this evidence and require re-placing the stop.
+A Classic TP/SL amend with no recorded execution price first reads that stop's
+own `profit_loss` plan row by `orderId` and records its evidence. Classic's
+steady poll reads only normal orders, so a stream update that superseded the
+census's evidence (TEALSTREET-NEXT-F6M) or a version-1 frame would otherwise
+leave the stop unmovable. If the row is unlisted, ambiguous or malformed, the
+amend is refused `notSent` with `PROTECTIVE_AMEND_REFUSED`; it never borrows a
+live price or guesses market execution.
 See [Classic modify TPSL](https://www.bitget.com/docs/catalog/classic-contract-plan/classic-contract-plan).
 
 ## Planned maintenance reconnect

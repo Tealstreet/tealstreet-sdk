@@ -1,7 +1,6 @@
 /**
- * AGT-391: a published `unrealizedPnl` is quote-valued on every market; inverse venues report it in the settle
- * coin, which stays in `extra.unrealizedPnlNative`. Mirrors native `position_output::unrealized_pnl`: valued at the
- * row's sizing price (USD `notional` over coin `contracts`), else the mark, else 0 as the native frame publishes.
+ * Mirrors native position_output: public inverse PnL is quote-valued; extra.unrealizedPnlNative stays in coin.
+ * Value at mark, else the row's sizing price, else the native frame's zero display default (AGT-391, TEAL-146).
  */
 export const inverseUnrealizedPnlInQuote = (
   coin: number,
@@ -10,8 +9,10 @@ export const inverseUnrealizedPnlInQuote = (
   mark?: number,
 ): number => {
   const value =
-    typeof notional === 'number' && Number.isFinite(notional) && contracts !== 0
-      ? (coin * Math.abs(notional)) / Math.abs(contracts)
-      : coin * (mark && mark > 0 ? mark : NaN);
+    typeof mark === 'number' && Number.isFinite(mark) && mark > 0
+      ? coin * mark
+      : typeof notional === 'number' && Number.isFinite(notional) && Number.isFinite(contracts) && contracts !== 0
+        ? (coin * Math.abs(notional)) / Math.abs(contracts)
+        : NaN;
   return Number.isFinite(value) ? value : 0;
 };

@@ -1,7 +1,7 @@
 // Rule 5 (Sam, 2026-11-20): display pins move; outcome and no-resend assertions stay.
 //! Released writes cannot prove refusal from an ambiguous status or native rate code.
 mod support;
-use safe_cex_engine::model::{OrderType, PlaceOrderOpts};
+use safe_cex_engine::model::{OrderStatus, OrderType, PlaceOrderOpts};
 use safe_cex_engine::{Action, Command, Event, Method, Notice, Outcome, Response};
 use support::*;
 
@@ -62,7 +62,11 @@ fn probe(status: u16, code: i64, unknown: bool) {
         "leverage",
         "margin",
     ] {
-        let (mut e, _) = startup();
+        let (mut e, socket) = startup();
+        if case == "protective cancel" {
+            event(&mut e, socket, TPSL_SIZED);
+            requests(&mut e);
+        }
         e.handle(100.0, Event::Command(command(case)));
         let writes = requests(&mut e);
         assert_eq!(
@@ -84,31 +88,7 @@ fn probe(status: u16, code: i64, unknown: bool) {
                 },
             },
         );
-        let mut actions = safe_cex_engine::test_support::prepared_actions(&mut e, 110.0);
-        let restores_kept_leg =
-            case == "protective cancel" && (200..300).contains(&status) && !unknown;
-        if restores_kept_leg {
-            let index = actions.iter().position(|action| matches!(action, Action::Http(request) if request.method == Method::Post))
-                .expect("TS cancellation continues after a resolved native refusal");
-            let Action::Http(kept) = actions.remove(index) else {
-                unreachable!()
-            };
-            assert!(kept.url.ends_with("/tpsl/place_order"));
-            e.handle(
-                110.0,
-                Event::HttpResponse {
-                    request: kept.id,
-                    response: Response {
-                        status: 200,
-                        headers: "",
-                        body: r#"{"code":0,"data":{"orderId":"kept"}}"#,
-                    },
-                },
-            );
-            actions.extend(safe_cex_engine::test_support::prepared_actions(
-                &mut e, 110.0,
-            ));
-        }
+        let actions = safe_cex_engine::test_support::prepared_actions(&mut e, 110.0);
         let failures: Vec<_> = actions
             .iter()
             .filter_map(|a| match a {
@@ -126,8 +106,6 @@ fn probe(status: u16, code: i64, unknown: bool) {
             error.outcome,
             if unknown {
                 Some(Outcome::Unknown)
-            } else if restores_kept_leg {
-                None
             } else {
                 Some(Outcome::Rejected)
             },
@@ -135,12 +113,16 @@ fn probe(status: u16, code: i64, unknown: bool) {
         );
         if unknown {
             let message = error.message.to_ascii_lowercase();
+            // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+            let guidance = if matches!(case, "leverage" | "margin") {
+                message.contains("check the setting before trying again")
+            } else {
+                message
+                    .replace("check your open orders", "check open orders")
+                    .contains("check open orders")
+            };
             assert!(
-                message.contains("confirm")
-                    && message
-                        .to_ascii_lowercase()
-                        .replace("check your open orders", "check open orders")
-                        .contains("check open orders"),
+                message.contains("confirm") && guidance,
                 "{case}/{status}/{code}: {error:?}"
             );
             assert!(
@@ -154,8 +136,7 @@ fn probe(status: u16, code: i64, unknown: bool) {
                 .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 7, .. }))),
             "{actions:?}"
         );
-        // After the expected legacy put-back, completion cannot hide a resend
-        // or another placement behind a recovery/backoff timer.
+        // Completion cannot hide another write behind a recovery timer.
         let timers: Vec<_> = actions
             .iter()
             .filter_map(|a| match a {
@@ -224,6 +205,13 @@ fn replacement_stale_refusal(status: u16, code: i64, unknown: bool) {
         cancel.id,
         r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[]}}"#,
     );
+    let read = requests(&mut e).remove(0);
+    assert!(read.url.contains("/trade/get_order_detail"));
+    reply(
+        &mut e,
+        read.id,
+        r#"{"code":0,"data":{"symbol":"BTCUSDT","orderId":"one","qty":"3","tradeQty":"1","status":"CANCELED"}}"#,
+    );
     let replacement = requests(&mut e).remove(0);
     assert!(replacement.url.ends_with("/trade/place_order"));
     assert_eq!(replacement.method, Method::Post);
@@ -232,7 +220,7 @@ fn replacement_stale_refusal(status: u16, code: i64, unknown: bool) {
             .body
             .as_deref()
             .unwrap()
-            .contains(r#""qty":"3""#)
+            .contains(r#""qty":"2""#)
     );
     e.handle(
         110.0,
@@ -585,4 +573,53 @@ fn native_10001_cancel_rows_with_refused_siblings_present_unknown_guidance() {
         },
     );
     assert_batch_unknown(&mut e, 110.0, 10001, true);
+}
+
+/// A bare `20007` for two orders does not say which one is gone.
+#[test]
+fn a_whole_answer_not_found_for_two_orders_stays_refused() {
+    let (mut e, socket) = startup();
+    for id in ["two", "three"] {
+        event(
+            &mut e,
+            socket,
+            &serde_json::json!({"ch":"order", "data":{
+                "event":"CREATE", "symbol":"BTCUSDT", "orderId":id,
+                "side":"Buy", "type":"LIMIT", "qty":"1", "price":"90", "dealAmount":"0",
+            }})
+            .to_string(),
+        );
+    }
+    e.handle(
+        100.0,
+        Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["two".into(), "three".into()],
+        }),
+    );
+    let writes = requests(&mut e);
+    assert_eq!(writes.len(), 1);
+    reply(
+        &mut e,
+        writes[0].id,
+        r#"{"code":20007,"msg":"Order not found"}"#,
+    );
+    let actions = safe_cex_engine::test_support::prepared_actions(&mut e, 110.0);
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 7, error }) => Some(error),
+            _ => None,
+        })
+        .expect("refused cancel");
+    assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.method != Method::Get)),
+        "nothing is sent again"
+    );
+    for id in ["two", "three"] {
+        assert_eq!(e.store().order(id).unwrap().status, OrderStatus::Open);
+    }
 }

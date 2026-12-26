@@ -523,6 +523,11 @@ impl Cryptocom {
 }
 
 impl Venue for Cryptocom {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some("Crypto.com")
     }
@@ -535,9 +540,14 @@ impl Venue for Cryptocom {
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             account: safe_cex_engine::AccountLookup::Query,
             order_book_query: true,
             fresh_positions: true,
+            order_read_covers: true,
+            // `plan_place` sends exec_inst REDUCE_ONLY; it "can only reduce an existing position, not
+            // increase or open a new position" (exchange-developer.crypto.com trading.md, TEAL-486).
+            enforces_reduce_only: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -593,13 +603,14 @@ impl Venue for Cryptocom {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
-        true
-    }
     /// The engine asks once per uncertain seal and re-asks while fenced; the fresh
     /// order read reports through `orders_reconciled`.
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
         self.reconcile_uncertain_placement(cx);
+    }
+    // Every census of both order lists commits its cover (`ORDERS_READ`).
+    fn refreshes_orders(&self) -> bool {
+        true
     }
 
     type Pending = Pending;

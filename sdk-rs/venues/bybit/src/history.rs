@@ -486,7 +486,8 @@ impl BybitLinear {
             let _ = cx.done_context(&root, "[]".into());
             return;
         }
-        if matches!(read, Read::Income { .. }) && (self.variant.is_spot() || self.variant.is_hyro())
+        if matches!(read, Read::Income { .. })
+            && (self.variant.is_spot() || self.variant.is_hyro() || self.variant.is_paper())
         {
             let _ = cx.fail_context(
                 &root,

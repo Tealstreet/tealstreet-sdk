@@ -315,6 +315,15 @@ linear notional needs a price; one with no limit price and no `lastPrice` used
 to compute as 0 and pass the limit. The command bar made it reachable, since it
 can name a symbol whose ticker never loaded.
 
+**Options are refused, all of them (TEAL-426, Sam 2026-12-09).** `isOption`
+rides positions, orders and markets, optional so older producers stay valid;
+`boundContext` keeps only a literal `true` and adds no key otherwise. A symbol
+is an option when ANY ref on that account and symbol says so. A bulk reduce or
+close (no `symbols` named) skips options in ONE row naming them; naming one, or
+any place, stop, amend, leverage or cancel touching one, is refused with the
+exported `OEMS_OPTION_REFUSAL`. A cancel still cancels its non-option orders.
+Lift this only once the confirm card shows premium, maximum loss and breakeven.
+
 A stale context refuses the WHOLE plan rather than resolving against it. "Reduce
 by 30%" against minute-old sizes is a wrong number wearing a confirm button.
 
@@ -457,3 +466,18 @@ Absent on cancels, amends, leverage changes and hedged `reduce_positions`
 commands, whose bare placement cannot carry a position address. Id-targeted
 `close_positions` commands can retain the address while editing the native amount.
 Closes and market orders omit editable `price`, which the resolver refuses.
+
+## Model-visible enforced risk
+
+`OemsMarketRef.enforcedRisk` is optional: omit it when the account/market is not
+in enforced-risk mode. Producers project `readEnforcedRiskBudget` from the shared
+core, including reservations, rather than compute risk locally. It contains a
+market fill reference and two fixed side slots (long = buy, short = sell), so
+bounding markets also bounds budgets; never append an unbounded trade list.
+A null side or opening size is unknown, not zero or unlimited. `stopState`
+keeps planned protection distinct from live protection: the Agent cannot attach
+entry stops. These are planning hints only; confirmation and live enforcement
+remain authoritative. `parseOemsEnforcedRiskBudget` validates the optional shape
+and projects fields by name on each bounding pass, rejecting malformed data
+with `OemsContextError` before any model spend. The SDK read manifest describes
+callable reads, not context fields, and requires no new method for this data.

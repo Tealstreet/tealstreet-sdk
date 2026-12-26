@@ -15,6 +15,7 @@ const options: ExchangeOptions = {
 };
 
 const market: Market = {
+  reduceOnlyMarket: true,
   id: 'BTC-USDT-SWAP',
   symbol: 'BTCUSDT',
   base: 'BTC',

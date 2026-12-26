@@ -149,6 +149,8 @@ fn market(
         is_perpetual: None,
         is_inverse: None,
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
         taker_fee: None,
         maker_fee: None,
     }
@@ -765,18 +767,12 @@ impl Coinbase {
                     {
                         return;
                     }
-                    let contract = row.future_product_details.as_ref().map_or(Some(1.), |f| {
-                        if f.contract_size.is_empty() {
-                            if expiring { None } else { Some(1.) }
-                        } else {
-                            f.contract_size.parse::<f64>().ok()
-                        }
-                    });
+                    // Only CFM futures are ordered in contracts; INTX and spot take coin (TEAL-1113).
+                    let contract = match &row.future_product_details {
+                        Some(future) if expiring => future.contract_size.parse::<f64>().ok(),
+                        _ => Some(1.),
+                    };
                     let Some(contract) = contract.filter(|n| n.is_finite() && *n > 0.) else {
-                        if !expiring {
-                            *invalid = true;
-                            safe_cex_engine::startup::skipped_row(cx);
-                        }
                         return;
                     };
                     if row.base_increment <= 0.

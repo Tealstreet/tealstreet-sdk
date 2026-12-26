@@ -117,6 +117,9 @@ export const legacyVenueRegistry: Record<ExchangeName, ExchangeLoader> = {
       (m) => m.HyrotraderExchange,
     ),
 
+  // Tealstreet Demo has no legacy adapter; it is Rust-only (TEAL-590).
+  paper: () => import('../../exchanges/rust/rust.exchange').then((m) => m.RustEngineExchange),
+
   // Bybit Inverse
   bybitinverse: () =>
     import(/* webpackChunkName: "exchange-bybitinverse" */ './bybit/bybitinverse.exchange').then(

@@ -168,7 +168,7 @@ it('ignores an older in-flight recovery snapshot after an accepted replacement f
   exchange.listenOrderBookWebworker('ZERO/USD', () => {}, rejection);
   exchange.applyWorkerFrame(new ArrayBuffer(0));
   await settle();
-  exchange.applyWorkerFrame(valid());
+  exchange.applyWorkerFrame(valid(), true);
   if (!reply) throw new Error('Expected pending snapshot request');
   reply({ frame: new ArrayBuffer(0) });
   await settle();
@@ -226,7 +226,7 @@ it('queues a newer rejection received while a now-stale snapshot RPC is in fligh
   });
   exchange.applyWorkerFrame(new ArrayBuffer(0));
   await settle();
-  exchange.applyWorkerFrame(valid());
+  exchange.applyWorkerFrame(valid(), true);
   exchange.applyWorkerFrame(new ArrayBuffer(0));
   expect(requests).toBe(1);
   if (!reply) throw new Error('Expected pending snapshot');
@@ -262,6 +262,7 @@ function identityFrame(name: string, market = 0, interval = '1m', snapshot = fal
 function identityMirror(snapshot: () => ArrayBuffer) {
   const result = mirror(() => ({ frame: snapshot() }));
   const market = (symbol: string, id: string) => ({
+    reduceOnlyMarket: false,
     symbol,
     id,
     base: id,

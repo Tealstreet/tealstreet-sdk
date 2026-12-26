@@ -4,6 +4,7 @@ members = [
     "algos/*",
     "crypto",
     "engine",
+    "events",
     "position-math",
     "hosts/candle-server",
     "hosts/native",
@@ -18,6 +19,7 @@ members = [
     "safe-cex-candle-cache",
     "safe-cex-num",
     "safe-cex-types",
+    "symbols",
     "venues/*",
     "venues/txflow/public-wire",
 ]
@@ -27,12 +29,14 @@ default-members = [
     "algos/*",
     "crypto",
     "engine",
+    "events",
     "hosts/candle-server",
     "hosts/native",
     "hosts/scxf-native",
     "hosts/wasm",
     "hosts/store-frames",
     "registry",
+    "symbols",
     "venues/*",
     "venues/txflow/public-wire",
 ]
@@ -47,6 +51,7 @@ publish = false
 # native store frame production links them at the host boundary.
 safe-cex-types = { path = "safe-cex-types" }
 safe-cex-num = { path = "safe-cex-num" }
+safe-cex-symbols = { path = "symbols" }
 ryu-js = "1"
 ts-rs = "12.0.1"
 syn = { version = "3.0.7", features = ["full", "visit"] }

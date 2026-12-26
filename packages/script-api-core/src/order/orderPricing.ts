@@ -148,6 +148,24 @@ export const isStopLikeOrderType = (type: OrderType): boolean => STOP_LIKE_ORDER
 export const venueSupportsInfinityStops = (exchangeName: ExchangeName): boolean =>
   getExchangeMetadata(exchangeName).supportsInfinityStops;
 
+/**
+ * The one check on a size after rounding, for placements and amends (TEAL-1165).
+ * An explicit 0 on a stop-like order is the whole position; a size that only ROUNDS to 0
+ * would read the same at the venue, so it is refused, as are NaN and negative sizes.
+ */
+export const assertSendableOrderSize = (
+  requested: number,
+  rounded: number,
+  order: Pick<PlaceOrderOpts, 'symbol' | 'type'>,
+): void => {
+  if (requested === 0 && isStopLikeOrderType(order.type)) return;
+  if (!(requested > 0) || !Number.isFinite(rounded) || rounded <= 0) {
+    throw new ScriptValidationError(
+      `order size ${requested} rounds to ${rounded} for '${order.symbol}' — below the venue lot step`,
+    );
+  }
+};
+
 /** Protective kinds close by nature, even when the caller omits reduceOnly. */
 export const assertCloseLikeOrderAmount = (
   amount: number,
@@ -182,6 +200,6 @@ export const assertCloseLikeOrderAmount = (
 export const venueAutoDownsizesReduceOrders = (exchangeName: ExchangeName): boolean =>
   Boolean(exchangeMetadata[exchangeName]?.autoDownSizeReduceOrders);
 
-/** Resting close orders hold position size on this venue (Bitget family): only the free part closes. */
+/** Resting reduce-only limits hold position size on this venue (Bitget family): only the free part closes. */
 export const venueReduceOrdersLockPositionSize = (exchangeName: ExchangeName): boolean =>
   Boolean(exchangeMetadata[exchangeName]?.reduceOrdersLockPositionSize);

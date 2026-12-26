@@ -1,5 +1,33 @@
+// A webhook URL's last segment is its secret (REALTIME_EVENTS_v1 §13.3, TEAL-656): plain,
+// JSON-escaped or percent-encoded slashes, any case, escapes inside the secret included. The
+// webhook id before it is kept; one exposed only by decoding redacts the whole string.
+const HOOK_SECRET = /((?:\/|\\\/|%2F)hooks(?:\/|\\\/|%2F)v1(?:\/|\\\/|%2F)[^/\\%\s?#"'<>`]+(?:\/|\\\/|%2F))(?:%(?!2F)[0-9A-F]{2}|[^/\\%\s?#&"'<>`])+/gi;
+
+/** Replaces a webhook URL's secret segment; every diagnostic sink applies it. */
+export const redactHookSecrets = (text: string): string => text.replace(HOOK_SECRET, '$1[REDACTED]');
+
 /** Diagnostic context only: the original signed URL must remain unchanged on the wire. */
-export const diagnosticUrl = (url: string): string => {
+export const diagnosticUrl = (url: string): string => redactEncodedHookSecrets(projectDiagnosticUrl(url));
+
+/** A projection keeps path escapes: a webhook path visible only once decoded is shown decoded and redacted. */
+const redactEncodedHookSecrets = (projected: string): string => {
+  let layer = projected;
+  for (let depth = 0; depth < 4; depth++) {
+    const redacted = redactHookSecrets(layer);
+    if (redacted !== layer) return redacted;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(layer);
+    } catch {
+      return projected;
+    }
+    if (decoded === layer) return projected;
+    layer = decoded;
+  }
+  return redactHookSecrets(layer) !== layer ? redactHookSecrets(layer) : projected;
+};
+
+const projectDiagnosticUrl = (url: string): string => {
   if (typeof url !== 'string') return '[invalid URL]';
   try {
     const parsed = new URL(url);
@@ -63,6 +91,7 @@ export const isDiagnosticSecretKey = (key: string, includeAuthTiming = false): b
   const normalized = decoded.replace(/[^a-z0-9]/gi, '').toLowerCase();
   return (
     /^(?:key|sign|sig|auth|session|.*(?:api|access)sign)$/.test(normalized) ||
+    /^(?:sub)?accountid$/.test(normalized) ||
     /apikey|secret|password|passphrase|privatekey|accesskey|token|signature|authorization|listenkey|cookie/.test(
       normalized,
     ) ||
@@ -144,7 +173,9 @@ const isCredentialProse = (tokens: string[], index: number): boolean => {
   return seen > 0;
 };
 export const isSafeDiagnosticPrefix = (text: string): boolean => {
-  const tokens = text.split(/\s+/).filter((token) => token !== '');
+  // The worker's fixed timeout template has a duration, not an identifier.
+  const prefix = text.replace(/\b(Exchange start timed out after) [0-9]{1,8}s(?=;|$)/g, '$1');
+  const tokens = prefix.split(/\s+/).filter((token) => token !== '');
   return tokens.every((token, index) => {
     const word = stripWord(token);
     return (
@@ -202,7 +233,7 @@ const redactAssignments = (message: string): string => {
 
 const redactParameterValues = (message: string): string =>
   redactAssignments(
-    message
+    redactHookSecrets(message)
       .replace(/\bBearer\s+[A-Za-z0-9._~+\/-]+=*/gi, 'Bearer [REDACTED]')
       .replace(/([?&]([^?&#\s="'<>]+)=)([^&#\s"'<>]*)/g, (match, prefix, key) =>
         isDiagnosticSecretKey(key, true) ? `${prefix}${REDACTED}` : match,
@@ -268,4 +299,4 @@ const redactBase64Tokens = (message: string, depth = 0, budget = { remaining: MA
   });
 
 export const redactDiagnosticSecrets = (message: string): string =>
-  redactBase64Tokens(redactDiagnosticParameters(message));
+  redactBase64Tokens(redactDiagnosticParameters(redactHookSecrets(message)));

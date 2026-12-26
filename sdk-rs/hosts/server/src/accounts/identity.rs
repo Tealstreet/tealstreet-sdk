@@ -80,6 +80,29 @@ pub(super) fn backpack_projection(
         .map_err(|_| invalid())
 }
 
+/// Freeze a COSIGNED init's account address and subkey public key; a proof reply
+/// cannot replace either. Its `key` is the account address.
+pub(super) fn paradex_projection(
+    user: &str,
+    init: &InitPayload,
+) -> Result<safe_cex_crypto::admission::identity::Projection, String> {
+    let account = stark_address(init.paradex_address.as_deref())?;
+    let public = stark_public(init.subkey_address.as_deref())?;
+    if init.exchange_name != "paradex"
+        || init.signing_mode.as_deref() == Some("delegated")
+        || stark_address(Some(&init.key))? != account
+    {
+        return Err(INVALID.into());
+    }
+    let facts = serde_json::json!({
+        "venue": "paradex",
+        "network": if init.testnet == Some(true) { "testnet" } else { "mainnet" },
+        "credential": { "kind": "stark", "account": account, "publicKey": public }
+    });
+    safe_cex_crypto::admission::identity::Projection::from_json(user, &facts.to_string())
+        .map_err(|_| INVALID.into())
+}
+
 /// Lighter keeps its label identity: its registered-key admission owns that read.
 pub(crate) fn enabled(init: &InitPayload) -> bool {
     crate::delegated::enabled(&init.exchange_name)
@@ -126,7 +149,7 @@ fn address(text: Option<&str>) -> Result<String, String> {
 }
 
 /// Master's Hyperliquid engine read `key` and `vault` with or without `0x`
-/// (`ethereum::get_address`), so identity accepts both spellings.
+/// (`ethereum::get_address`), so identity accepts both spellings; Derive too.
 fn prefixed(text: &str) -> String {
     if text.starts_with("0x") || text.starts_with("0X") {
         text.to_owned()
@@ -171,7 +194,7 @@ pub(crate) fn check_sealed_signer(
             address(init.grvt_signer_address.as_deref())?,
         ),
         // Derive's `key` is the session key's address.
-        "derive" => (Family::Ethereum, address(Some(&init.key))?),
+        "derive" => (Family::Ethereum, address(Some(&prefixed(&init.key)))?),
         "paradex" => (Family::Stark, stark_public(init.subkey_address.as_deref())?),
         _ => return Ok(()),
     };
@@ -214,10 +237,15 @@ pub(super) fn key_id(init: &InitPayload) -> Result<String, String> {
             decimal(init.grvt_trading_account_id.as_deref(), u64::MAX)?.to_string(),
             address(init.grvt_signer_address.as_deref())?,
         ])),
-        // One session key for one owner wallet (the Application ID).
+        // A session key covers every subaccount of its owner wallet (the Application ID),
+        // so the subaccount, read as the venue reads it, is part of the identity.
         "derive" => Ok(tuple(&[
-            address(Some(&init.key))?,
-            address(init.application_id.as_deref())?,
+            address(Some(&prefixed(&init.key)))?,
+            address(init.application_id.as_deref().map(prefixed).as_deref())?,
+            match init.subaccount.as_deref().map(str::trim) {
+                None | Some("") => String::new(),
+                Some(id) => id.parse::<u64>().map_err(|_| INVALID)?.to_string(),
+            },
         ])),
         "paradex" => Ok(tuple(&[
             stark_address(init.paradex_address.as_deref())?,

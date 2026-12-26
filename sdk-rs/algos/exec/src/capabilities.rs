@@ -6,6 +6,7 @@ pub(crate) fn infinity(venue: &str) -> bool {
             | "bybit"
             | "bybitdemo"
             | "hyrotrader"
+            | "paper"
             | "bybitspot"
             | "bybitinverse"
             | "binance"
@@ -50,6 +51,15 @@ pub(crate) fn trailing(venue: &str) -> bool {
             | "kraken"
             | "krakenspot"
     )
+}
+/// Measured live in hedge mode: a full-size market close fills whatever is resting.
+/// Bitget only on a known unified account; Classic is unmeasured.
+pub(crate) fn full_close_ignores_resting(venue: &str, unified_account: bool) -> bool {
+    match venue {
+        "bitget" | "bitgetusdc" => unified_account,
+        "bitunix" => true,
+        _ => false,
+    }
 }
 pub(crate) fn clamp(venue: &str) -> bool {
     matches!(

@@ -227,6 +227,8 @@ impl Grvt {
             bybit_bbo: None,
             bybit_slippage_tolerance_ticks: None,
             implied_volatility: None,
+            attached_stop_scope: None,
+            replaces_order_id: None,
         };
         let mut step =
             self.placement(cx, &opts, None, Some(edit.execution), &mut HashSet::new())?;

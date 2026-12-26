@@ -53,6 +53,9 @@ export function chaserOrderUpdates(
 export class ChaserOrderEnrichmentPostprocessor extends BasePostprocessor {
   process(store: Writable<StoreData>): void {
     const updates = chaserOrderUpdates(store);
-    for (const { order, extra } of updates) (order as Writable<Order>).extra = extra;
+    if (updates.length === 0) return;
+    // FrameStore keeps order rows across frames (TEAL-388): replace them, never write into them.
+    const tags = new Map(updates.map(({ order, extra }) => [order, extra]));
+    store.orders = store.orders.map((order) => (tags.has(order) ? { ...order, extra: tags.get(order) } : order));
   }
 }

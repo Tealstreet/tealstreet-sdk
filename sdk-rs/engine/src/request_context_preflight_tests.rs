@@ -48,6 +48,9 @@ impl Probe {
 
 impl Venue for Probe {
     type Pending = ();
+    fn fences_command_writes() -> bool {
+        true
+    }
     fn on_http_owner_retired(&mut self, token: &HttpOwnerRetirement) {
         self.retired.push(token.clone());
         assert!(!self.panic_hook, "native cleanup panic control");
@@ -1071,4 +1074,21 @@ fn f<R>(engine: &mut Engine<Planless>, op: impl FnOnce(&mut Cx<'_, ()>) -> R) ->
         store: &mut engine.store,
         io: &mut engine.io,
     })
+}
+
+/// TEAL-872 (Claude r2 3, P1): a Preflight command's retirement drops its authority with its
+/// entry, so the id's next command is given its own.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_retired_preflight_command_drops_its_authority() {
+    use crate::test_support::Revocable;
+    let mut engine = engine();
+    assert!(engine.set_command_authority(0., 7, Revocable::default().authority()));
+    let owner = begin(&mut engine, 7, PreflightPurpose::ReadOnly);
+    cx(&mut engine, 1., |cx| {
+        cx.done_preflight(&owner, "cached".into()).unwrap()
+    });
+    engine.drain_actions().for_each(drop);
+    assert_eq!(engine.venue.retired.len(), 1);
+    assert!(!engine.has_command_authority(7));
 }

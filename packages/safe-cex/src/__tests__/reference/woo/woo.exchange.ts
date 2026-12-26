@@ -1202,6 +1202,7 @@ export class WOOXExchange extends BaseExchange {
           const maxLeverage = Math.floor(1 / imr);
 
           return {
+            reduceOnlyMarket: true,
             id: `${baseAsset}/${quoteAsset}:USDT`,
             symbol: `${baseAsset}${quoteAsset}`,
             base: baseAsset,

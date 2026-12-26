@@ -1,3 +1,5 @@
+// The protected signer store is Linux-only, so tests that need it are Linux-only too.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 use super::*;
 use safe_cex_crypto::{Encoding, hmac_sha256};
 
@@ -12,6 +14,7 @@ fn cosigned(name: &str, id: &str) -> InitPayload {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn proof_queue_serializes_modes_across_sockets_and_labels() {
     let f = fixture().await;
@@ -84,7 +87,8 @@ async fn proof_queue_serializes_modes_across_sockets_and_labels() {
         vec![json!({"t":"msg","d":{
             "op":"account-signing-mode", "accountName":"renamed", "instanceId":"second",
             "data":{"version":1,"requestedMode":"cosigned","actualMode":"delegated",
-                "attached":true,"reason":"delegated-enabled-elsewhere","returnsInPlace":false}
+                "attached":true,"reason":"delegated-enabled-elsewhere","returnsInPlace":false,
+                "accountDigest":resident.notify_scope().account_digest}
         }})]
     );
     assert_eq!(f.private_writes.load(Ordering::SeqCst), 0);
@@ -150,6 +154,7 @@ async fn proof_queue_capacity_is_shared_and_cancel_releases_reservations() {
     drop(recovered);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn proof_queue_cancelled_waiter_never_uses_another_users_socket() {
     let f = fixture().await;
@@ -195,6 +200,7 @@ async fn proof_queue_cancelled_waiter_never_uses_another_users_socket() {
     bob.close();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn proof_queue_rechecks_the_captured_expiry_after_waiting() {
     let f = fixture().await;

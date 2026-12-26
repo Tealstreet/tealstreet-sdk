@@ -12,8 +12,8 @@ use safe_cex_engine::execution::{Arithmetic, CumulativePrice, Cursor, Rejection,
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
     Balance, CoinBalance, MarginType, OptionGreeks, Order, OrderExtra, OrderSide, OrderStatus,
-    OrderType, Position, PositionGreeks, PositionMode, PositionSide, RejectReason, StopTriggerType,
-    TimeInForce,
+    OrderType, Position, PositionGreeks, PositionMode, PositionSide, RejectReason, StopScope,
+    StopTriggerType, TimeInForce,
 };
 use safe_cex_engine::store::MarketSetting;
 use safe_cex_engine::text::JoinWith;
@@ -22,13 +22,16 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Account info that got no answer is read again after this wait, doubling to the cap.
 const ACCOUNT_INFO_RETRY_MIN_MS: f64 = 5_000.0;
-/// Code-less auth refusals reported as the key's even though no read of Bybit's
-/// time answered: a private stream that never authenticates is never silent.
+/// Code-less auth refusals in a row after which the stream is reported at error,
+/// as the key's only for unrecognised words: a private stream is never silent.
 const UNVERIFIED_AUTH_REFUSALS: u8 = 3;
 const ACCOUNT_INFO_RETRY_MAX_MS: f64 = 60_000.0;
 /// Positions and the wallet are re-read this often; the stream carries
 /// changes in between, so this only repairs what a dropped frame missed.
 const RECONCILE_INTERVAL_MS: f64 = 5_000.0;
+/// HyroTrader publishes no rate limit: snapshots that outside asks start stay this far
+/// from the previous one, so any number of asks costs at most one (three reads) a second.
+const HYRO_REFRESH_SPACING_MS: f64 = 1_000.0;
 /// While the private topics are live and no position is open, positions and the
 /// wallet come from them; REST re-reads them only this often as a safety
 /// reconcile (TS polled every tick). An open position keeps both per-tick reads.
@@ -187,6 +190,13 @@ pub enum Request {
         filled: f64,
         pages: u8,
     },
+    /// The parent of an attached leg whose clear Bybit answered "order not modified".
+    AttachedLeg {
+        command: safe_cex_engine::CommandId,
+        parent: String,
+        symbol: String,
+        stop_loss: bool,
+    },
 }
 
 /// One order row as the store holds it: the order and its attached
@@ -204,6 +214,8 @@ pub struct Mapped {
     /// A spot TP/SL classified with neither a trigger direction nor a price
     /// to compare against; reclassified once tickers are seeded.
     unpriced_tpsl: bool,
+    /// A spot TP/SL typed by its trigger against the stored last price.
+    price_typed: bool,
 }
 
 pub struct MappedPosition {
@@ -278,6 +290,37 @@ struct HyroSnapshot {
     coins: Vec<CoinBalance>,
 }
 
+/// Bybit's private auth refusals carry no code, only these words (probed on
+/// live and Demo, 2026-12-16).
+enum AuthRefusal {
+    /// "Params Error": the `expires` lapsed, checked before the key is read.
+    Lapsed,
+    /// "API key is invalid.", REST's 10003 in the same words.
+    KeyInvalid,
+    Unrecognised,
+}
+
+impl AuthRefusal {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Lapsed => "lapsed",
+            Self::KeyInvalid => "keyInvalid",
+            Self::Unrecognised => "unrecognised",
+        }
+    }
+
+    fn of(message: &str) -> Self {
+        let words = message.trim().trim_end_matches('.');
+        if words.eq_ignore_ascii_case("Params Error") {
+            Self::Lapsed
+        } else if words.eq_ignore_ascii_case("API key is invalid") {
+            Self::KeyInvalid
+        } else {
+            Self::Unrecognised
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct AccountState {
     started: bool,
@@ -316,6 +359,10 @@ pub struct AccountState {
     /// Admits the third read in a row that the private stream overtook.
     snapshot_guard: safe_cex_engine::fence::StaleGuard,
     snapshot: Option<HyroSnapshot>,
+    snapshot_started_at: Option<f64>,
+    /// A refresh ask no snapshot started since has answered, and its spaced start.
+    hyro_refresh_owed: bool,
+    hyro_refresh_timer: Option<TimerId>,
     pub margin_type: Option<MarginType>,
     /// `unifiedMarginStatus` 1 is a classic account: USDT only, CONTRACT wallet.
     classic: bool,
@@ -347,6 +394,9 @@ pub struct AccountState {
     /// Stale only because the last read rejected rows, on these markets: it is
     /// retried, but it still proves absence everywhere else.
     orders_stale_unproven: Option<Vec<String>>,
+    /// Markets the last read left out because they changed meanwhile (`""`: all of them).
+    /// Retried like a stale read, and their fences stay up; what the read did admit stands.
+    orders_refused: Vec<String>,
     last_orders_retry_at: f64,
     wallet_in_flight: bool,
     wallet_follow_up: bool,
@@ -362,7 +412,15 @@ pub struct AccountState {
     pub trailing_profit: HashSet<String>,
     /// Frame-fed: the mode this engine switched to, held over the data source
     /// until its VENUE_STATE agrees (`SettingKey::Venue(MODE_HOLD, category)`).
-    pub held_mode: Option<bool>,
+    pub held_mode: Option<HeldMode>,
+}
+
+/// A confirmed switch and the symbols it moved; a partial one leaves out
+/// those Bybit kept on their old mode.
+#[derive(Clone)]
+pub struct HeldMode {
+    pub hedged: bool,
+    pub symbols: HashSet<String>,
 }
 
 impl Request {
@@ -522,8 +580,8 @@ fn valid_hyro_position(row: &PositionRow<'_>) -> bool {
                     .all(|value| float_of(value).is_finite())))
 }
 
-/// The first account of a wallet-balance body, verbatim.
-fn raw_wallet_account(body: &str) -> Option<String> {
+/// The first row of a body's `result.list`, verbatim.
+pub(crate) fn raw_first_row(body: &str) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct Envelope<'a> {
         #[serde(borrow)]
@@ -586,21 +644,59 @@ pub(crate) fn success_with_null_list(body: &str) -> bool {
         .is_ok_and(|envelope| envelope.ret_code == 0 && envelope.result.list.get() == "null")
 }
 
-pub(crate) fn valid_snapshot_list(body: &str, cursor: &str) -> bool {
+#[derive(serde::Deserialize)]
+struct DeclaredCategory<'a> {
+    #[serde(borrow, default, deserialize_with = "present_category")]
+    category: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    symbol: Option<&'a serde_json::value::RawValue>,
+}
+
+fn present_category<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<&'de serde_json::value::RawValue>, D::Error> {
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
+fn decode_identity_text(raw: &serde_json::value::RawValue) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    serde_json::from_str::<&str>(raw.get())
+        .map(Cow::Borrowed)
+        .or_else(|_| serde_json::from_str::<String>(raw.get()).map(Cow::Owned))
+        .ok()
+}
+
+impl DeclaredCategory<'_> {
+    fn matches(&self, expected: Category) -> bool {
+        self.category.is_none_or(|category| {
+            decode_identity_text(category).is_some_and(|value| value == expected.as_str())
+        })
+    }
+}
+
+pub(crate) fn valid_snapshot_list(body: &str, cursor: &str, category: Option<Category>) -> bool {
     #[derive(serde::Deserialize)]
-    struct Envelope {
-        result: List,
+    struct Envelope<'a> {
+        #[serde(borrow)]
+        result: List<'a>,
     }
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
-    struct List {
+    struct List<'a> {
         list: Option<Vec<serde::de::IgnoredAny>>,
-        #[serde(default)]
+        #[serde(borrow, default, deserialize_with = "present_category")]
+        category: Option<&'a serde_json::value::RawValue>,
         next_page_cursor: Option<String>,
     }
-    serde_json::from_str::<Envelope>(body).is_ok_and(|envelope| {
+    serde_json::from_str::<Envelope<'_>>(body).is_ok_and(|envelope| {
         let _ = envelope.result.list;
-        envelope
+        category.is_none_or(|expected| {
+            DeclaredCategory {
+                category: envelope.result.category,
+                symbol: None,
+            }
+            .matches(expected)
+        }) && envelope
             .result
             .next_page_cursor
             .is_none_or(|next| next.is_empty() || next != cursor)
@@ -752,7 +848,13 @@ fn unsupported_detail(o: &OrderRow<'_>) -> String {
 
 pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Option<Mapped> {
     let stop_order_type = present(&o.stop_order_type);
-    let tpsl_mode = present(&o.tpsl_mode);
+    // HyroTrader's live push has no `tpslMode`; its stop type still tells a whole-position
+    // TP/SL from a sized one (live 2026-12-23, TEAL-972).
+    let tpsl_mode = present(&o.tpsl_mode).or(match stop_order_type {
+        Some("StopLoss" | "TakeProfit") if hyro => Some("Full"),
+        Some("PartialStopLoss" | "PartialTakeProfit") if hyro => Some("Partial"),
+        _ => None,
+    });
     let position_bound = matches!(tpsl_mode, Some("Full" | "Partial"));
     let create_type = present(&o.create_type);
     let from_create_type = position_bound
@@ -771,7 +873,8 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Optio
         Some("tpslOrder" | "OcoOrder" | "BidirectionalTpslOrder")
     );
     let last = store.ticker(&o.symbol).map_or(0.0, |ticker| ticker.last);
-    let unpriced_tpsl = spot_tpsl && o.trigger_direction.is_none() && last <= 0.0;
+    let price_typed = spot_tpsl && o.trigger_direction.is_none();
+    let unpriced_tpsl = price_typed && last <= 0.0;
     let spot_tpsl_kind = spot_tpsl.then(|| {
         let below = match o.trigger_direction {
             Some(1) => false,
@@ -845,16 +948,42 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Optio
         .then(|| o.price.as_deref().map(float))
         .flatten()
         .filter(|price| price.is_finite() && *price > 0.0);
-    let extra =
-        (inverse || reject == Some(POST_ONLY_REJECT_REASON) || stop_limit.is_some()).then(|| {
-            OrderExtra {
-                remaining_native: inverse.then_some(remaining),
-                remaining_notional: inverse.then_some(remaining),
-                reject_reason: (reject == Some(POST_ONLY_REJECT_REASON))
-                    .then_some(RejectReason::PostOnly),
-                conditional_order_price: stop_limit,
-                ..OrderExtra::default()
-            }
+    let leg_scope = if hyro {
+        None
+    } else {
+        match tpsl_mode {
+            Some("Full" | "Partial") => Some(StopScope::Position),
+            _ => None,
+        }
+    };
+    let stop_scope = if is_stop && protective && !hyro {
+        leg_scope.or_else(|| {
+            (tpsl_mode.is_none() && matches!(stop_order_type, Some("Stop" | "StopOrder")))
+                .then_some(StopScope::Standalone)
+        })
+    } else {
+        None
+    };
+    // Bybit sends "" or "0" for an order without a stop-loss; an absent field says nothing.
+    // HyroTrader's empty fields are not proven to mean the same (TEAL-963).
+    let stop_loss_absent = !hyro
+        && o.stop_loss
+            .as_deref()
+            .is_some_and(|text| text.is_empty() || float(text) == 0.0);
+    let extra = (inverse
+        || reject == Some(POST_ONLY_REJECT_REASON)
+        || stop_limit.is_some()
+        || stop_scope.is_some()
+        || stop_loss_absent)
+        .then(|| OrderExtra {
+            stop_scope,
+            stop_loss_absent,
+            remaining_native: inverse.then_some(remaining),
+            remaining_notional: inverse.then_some(remaining),
+            reject_reason: (reject == Some(POST_ONLY_REJECT_REASON))
+                .then_some(RejectReason::PostOnly),
+            conditional_order_price: stop_limit,
+            ..OrderExtra::default()
         });
     let id = o.order_id.to_string();
     let parent = Order {
@@ -884,8 +1013,9 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Optio
         } else {
             remaining
         },
-        reduce_only: o.reduce_only,
-        close: Some(o.close_on_trigger),
+        // closeOnTrigger prevents opening exposure; Full mode or zero quantity closes the whole position.
+        reduce_only: o.reduce_only || (!hyro && o.close_on_trigger),
+        close: Some(o.close_on_trigger && (hyro || tpsl_mode == Some("Full") || amount == 0.0)),
         client_order_id: present(&o.order_link_id).map(str::to_owned),
         time_in_force: time_in_force(present(&o.time_in_force)),
         last_update: now,
@@ -925,9 +1055,10 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Optio
                 },
                 client_order_id: None,
                 trigger_type: trigger(present(by)),
-                extra: inverse.then(|| OrderExtra {
-                    remaining_native: Some(remaining),
-                    remaining_notional: Some(remaining),
+                extra: (inverse || leg_scope.is_some()).then(|| OrderExtra {
+                    stop_scope: leg_scope,
+                    remaining_native: inverse.then_some(remaining),
+                    remaining_notional: inverse.then_some(remaining),
                     ..OrderExtra::default()
                 }),
                 ..parent.clone()
@@ -940,6 +1071,7 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Optio
         position_bound,
         trailing_profit: wire_type == "TrailingProfit",
         unpriced_tpsl,
+        price_typed,
         terminal,
         fill_cursor: Cursor::seed_with_average(
             filled,
@@ -977,6 +1109,7 @@ pub fn map_position(
     store: &Store,
     margin_type: MarginType,
     now: f64,
+    ticker_stale: bool,
 ) -> MappedPosition {
     let entry_price = present(&p.avg_price)
         .or(present(&p.entry_price))
@@ -985,14 +1118,15 @@ pub fn map_position(
     let inverse = is_inverse_symbol(&p.symbol);
     let option = Category::for_symbol(&p.symbol) == Category::Option;
     let ticker = store.ticker(&p.symbol);
-    let reference = ticker
-        .map(|ticker| ticker.mark)
-        .filter(|mark| mark.is_finite() && *mark > 0.0)
-        .or_else(|| {
-            present(&p.mark_price)
-                .map(float)
-                .filter(|mark| mark.is_finite() && *mark > 0.0)
-        })
+    let priced = |mark: &f64| mark.is_finite() && *mark > 0.0;
+    let stored_mark = ticker.map(|ticker| ticker.mark).filter(priced);
+    let mut valued_at = present(&p.mark_price).map(float).filter(priced);
+    let mark = if ticker_stale {
+        valued_at.or(stored_mark)
+    } else {
+        stored_mark.or(valued_at)
+    };
+    let reference = mark
         .or_else(|| {
             ticker
                 .map(|ticker| ticker.last)
@@ -1018,26 +1152,22 @@ pub fn map_position(
         }
     });
     let mut unrealized = or_zero(&p.unrealised_pnl);
-    let mut valued_at = present(&p.mark_price)
-        .map(float)
-        .filter(|mark| mark.is_finite() && *mark > 0.0);
     let mut marked_on_arrival = false;
     // USDC contracts report PnL settled differently; TS values them at mark.
     if !option
         && valued_at.is_some()
         && !p.symbol.ends_with("USDT")
         && store.market(&p.symbol).is_some_and(|m| m.quote == "USDC")
-        && let Some(ticker) = store.ticker(&p.symbol)
-        && ticker.mark.is_finite()
-        && ticker.mark > 0.0
+        && stored_mark.is_some()
+        && let Some(mark) = mark
     {
         let direction = if side == PositionSide::Long {
             1.0
         } else {
             -1.0
         };
-        unrealized = direction * (ticker.mark * contracts - entry_price * contracts);
-        valued_at = Some(ticker.mark);
+        unrealized = direction * (mark * contracts - entry_price * contracts);
+        valued_at = Some(mark);
         marked_on_arrival = true;
     }
     let margin = or_zero(&p.position_im);
@@ -1391,6 +1521,11 @@ impl BybitLinear {
 
     /// A fresh order read after the venue changed orders no row of ours names.
     pub(crate) fn refresh_order_source(&mut self, cx: &mut Cx<'_, Pending>) {
+        // The data source owns the rows: a read made here would be undone by its next frame.
+        if cx.frame_fed() {
+            cx.ask_source_orders("A Bybit write needs a fresh source orders read");
+            return;
+        }
         if self.variant.is_hyro() {
             if self.account.authed && self.account.handshake.is_none() {
                 if self.account.snapshot.is_some() {
@@ -1402,6 +1537,42 @@ impl BybitLinear {
         } else {
             self.account.orders_follow_up |= self.account.orders.is_some();
             self.fetch_orders(cx);
+        }
+    }
+
+    /// Answer an outside refresh ask with a snapshot started after it: a running one
+    /// predates the ask, so one successor follows it. Asks waiting together share it.
+    pub(crate) fn refresh_hyro_snapshot(&mut self, cx: &mut Cx<'_, Pending>) {
+        // Before the subscribe ack, its own snapshot follows and answers.
+        if !self.account.authed || self.account.handshake.is_some() {
+            return;
+        }
+        self.account.hyro_refresh_owed = true;
+        self.start_owed_hyro_snapshot(cx);
+    }
+
+    fn start_owed_hyro_snapshot(&mut self, cx: &mut Cx<'_, Pending>) {
+        if !self.account.hyro_refresh_owed
+            || self.account.snapshot.is_some()
+            || self.account.hyro_refresh_timer.is_some()
+        {
+            return;
+        }
+        let wait = self
+            .account
+            .snapshot_started_at
+            .map_or(0.0, |at| at + HYRO_REFRESH_SPACING_MS - cx.now);
+        if wait > 0.0 {
+            self.account.hyro_refresh_timer = Some(cx.set_timer(wait));
+        } else {
+            self.start_hyro_snapshot(cx);
+        }
+    }
+
+    fn clear_hyro_refresh(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.account.hyro_refresh_owed = false;
+        if let Some(timer) = self.account.hyro_refresh_timer.take() {
+            cx.clear_timer(timer);
         }
     }
 
@@ -1469,6 +1640,17 @@ impl BybitLinear {
         is_linear(category, symbol) && (!self.variant.is_hyro() || symbol.ends_with("USDT"))
     }
 
+    fn unlisted_spot_order(&self, category: Option<&str>, symbol: &str) -> bool {
+        self.variant.is_spot()
+            && category == Some(Category::Spot.as_str())
+            && !symbol.is_empty()
+            && symbol
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+            && Category::for_symbol(symbol) == Category::Linear
+            && !self.owns_orders_symbol(symbol)
+    }
+
     /// A REST row answers the category requested: spot rows carry it only at the top level.
     fn read_row_trades(&self, category: &Option<Str<'_>>, symbol: &str) -> bool {
         self.trades_row(category, symbol) || self.variant.is_spot() && present(category).is_none()
@@ -1480,7 +1662,13 @@ impl BybitLinear {
         store: &Store,
         now: f64,
     ) -> MappedPosition {
-        let mut mapped = map_position(row, store, self.margin_type(), now);
+        let mut mapped = map_position(
+            row,
+            store,
+            self.margin_type(),
+            now,
+            self.ticker_stale(store, &row.symbol, now),
+        );
         if self.variant.is_hyro() {
             mapped.position.id = row.symbol.to_string();
             mapped.position.position_mode = Some(PositionMode::Oneway);
@@ -1533,6 +1721,7 @@ impl BybitLinear {
         self.account.ready = false;
         self.account.handshake = None;
         self.account.snapshot = None;
+        self.clear_hyro_refresh(cx);
         self.drop_account_reads(cx);
         self.account.wallet_in_flight = false;
         if let Some(timer) = self.account.tick_timer.take() {
@@ -1579,6 +1768,8 @@ impl BybitLinear {
             self.account.positions_generation += 1;
             self.account.wallet_in_flight = false;
             self.account.wallet_epoch = self.account.wallet_epoch.wrapping_add(1);
+            // An ask this failed snapshot kept waiting still gets its own.
+            self.start_owed_hyro_snapshot(cx);
             return;
         }
         self.fail_hyro(cx, message);
@@ -1678,6 +1869,8 @@ impl BybitLinear {
     }
 
     fn start_hyro_snapshot(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.clear_hyro_refresh(cx);
+        self.account.snapshot_started_at = Some(cx.now);
         self.account.hyro_local_refusal = false;
         self.account.snapshot = Some(HyroSnapshot {
             revision: self.account.revision,
@@ -1809,6 +2002,7 @@ impl BybitLinear {
         let key = category_code(self.category);
         self.fresh_positions
             .committed(cx, key, snapshot.generation, &snapshot.unlisted);
+        self.start_owed_hyro_snapshot(cx);
     }
 
     fn settle_coins(&self) -> &'static [&'static str] {
@@ -2033,6 +2227,12 @@ impl BybitLinear {
         if self.account.orders.is_some() {
             return;
         }
+        // An earlier read that was dropped leaves labels to correct on rows never stored.
+        // One still to commit queues its own again.
+        let store = &cx.store;
+        self.account
+            .unpriced_tpsl
+            .retain(|id| store.order(id).is_some());
         self.account.orders_generation += 1;
         let generation = self.account.orders_generation;
         let coins = self.settle_coins();
@@ -2288,6 +2488,11 @@ impl BybitLinear {
             self.refresh_order_source(cx);
             return;
         }
+        if self.account.hyro_refresh_timer == Some(timer) {
+            self.account.hyro_refresh_timer = None;
+            self.start_owed_hyro_snapshot(cx);
+            return;
+        }
         if self.account.handshake_timer == Some(timer) {
             self.account.handshake_timer = None;
             self.fail_hyro(cx, "private handshake acknowledgement timed out");
@@ -2314,7 +2519,9 @@ impl BybitLinear {
             }
             return;
         }
-        if self.account.orders_stale && now - self.account.last_orders_retry_at >= ORDERS_RETRY_MS {
+        if (self.account.orders_stale || !self.account.orders_refused.is_empty())
+            && now - self.account.last_orders_retry_at >= ORDERS_RETRY_MS
+        {
             self.account.last_orders_retry_at = now;
             self.fetch_orders(cx);
         }
@@ -2661,24 +2868,39 @@ impl BybitLinear {
                 if op == "auth" {
                     // Each refusal's own clock read decides the next one.
                     let verified = std::mem::take(&mut self.account.auth_clock_verified);
-                    match frame.venue_code() {
-                        Some(code) => {
-                            error = error.venue_code(code);
-                            cx.notice_error(Level::Error, code::AUTH_REJECTED, &error);
-                        }
-                        // Bybit refuses a lapsed `expires` with no code, as when the auth was
-                        // signed before a frozen page or stalled relay (TEALSTREET-NEXT-ERM).
-                        // Only a refused re-auth on Bybit's read clock is the key's refusal.
-                        None => {
-                            let refusals = &mut self.account.auth_refusals;
-                            *refusals = refusals.saturating_add(1);
-                            if (*refusals > 1 && verified) || *refusals >= UNVERIFIED_AUTH_REFUSALS
-                            {
-                                cx.notice_error(Level::Error, code::AUTH_REJECTED, &error);
-                            } else {
-                                cx.notice(Level::Warn, code::STREAM_UNAVAILABLE, error.message);
+                    let refusal = AuthRefusal::of(message);
+                    if let Some(code) = frame.venue_code() {
+                        error = error.venue_code(code);
+                        cx.notice_error(Level::Error, code::AUTH_REJECTED, &error);
+                    } else {
+                        let refusals = &mut self.account.auth_refusals;
+                        *refusals = refusals.saturating_add(1);
+                        let refusals = *refusals;
+                        let (level, code) = match refusal {
+                            AuthRefusal::KeyInvalid => (Level::Error, code::AUTH_REJECTED),
+                            // A lapsed auth says nothing of the key, whatever clock signed it
+                            // (TEALSTREET-NEXT-ERT): a stream that stays down is reported once.
+                            AuthRefusal::Lapsed if refusals == UNVERIFIED_AUTH_REFUSALS => {
+                                (Level::Error, code::STREAM_UNAVAILABLE)
                             }
+                            AuthRefusal::Lapsed => (Level::Warn, code::STREAM_UNAVAILABLE),
+                            // Unrecognised words: only a refused re-auth on Bybit's read clock
+                            // is the key's refusal (TEALSTREET-NEXT-ERM).
+                            AuthRefusal::Unrecognised
+                                if (refusals > 1 && verified)
+                                    || refusals >= UNVERIFIED_AUTH_REFUSALS =>
+                            {
+                                (Level::Error, code::AUTH_REJECTED)
+                            }
+                            AuthRefusal::Unrecognised => (Level::Warn, code::STREAM_UNAVAILABLE),
+                        };
+                        // The closed-set reading reaches telemetry; the venue's words stay
+                        // in the message alone.
+                        let mut fields = vec![("authRefusal", refusal.as_str().into())];
+                        if matches!(refusal, AuthRefusal::KeyInvalid) {
+                            fields.push(("kind", ErrorKind::AuthInvalid.as_str().into()));
                         }
+                        cx.event(level, code, error.message, fields);
                     }
                 } else {
                     cx.notice(Level::Error, code::SUBSCRIPTION_REJECTED, error.message);
@@ -2795,7 +3017,8 @@ impl BybitLinear {
         let Some(order) = mapped.orders.first() else {
             return;
         };
-        if mapped.unpriced_tpsl {
+        // An unstreamed ticker's price is up to a refresh old: retype on its first tick.
+        if mapped.unpriced_tpsl || (mapped.price_typed && self.ticker_unstreamed(&order.symbol)) {
             self.account.unpriced_tpsl.insert(order.id.clone());
         } else {
             self.account.unpriced_tpsl.remove(&order.id);
@@ -2803,15 +3026,24 @@ impl BybitLinear {
     }
 
     /// Spot TP/SL rows read before the ticker seed were labelled against a
-    /// zero price; relabel them from their trigger now that one exists.
-    pub(crate) fn reclassify_unpriced_tpsl(&mut self, cx: &mut Cx<'_, Pending>) {
+    /// zero price; relabel them from their trigger now that one exists. `symbol` limits
+    /// it to the one ticker that just arrived.
+    pub(crate) fn reclassify_unpriced_tpsl(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        symbol: Option<&str>,
+    ) {
         for id in std::mem::take(&mut self.account.unpriced_tpsl) {
-            if let Some(kind) = cx
-                .store
-                .order(&id)
-                .and_then(|o| priced_tpsl_kind(o, cx.store))
-            {
-                cx.store.update_order(&id, |order| order.kind = kind);
+            match cx.store.order(&id) {
+                Some(order) if symbol.is_none_or(|symbol| order.symbol == symbol) => {
+                    if let Some(kind) = priced_tpsl_kind(order, cx.store) {
+                        cx.store.update_order(&id, |order| order.kind = kind);
+                    }
+                }
+                // Another market's order, or one whose read has not committed yet.
+                _ => {
+                    self.account.unpriced_tpsl.insert(id);
+                }
             }
         }
     }
@@ -3148,6 +3380,23 @@ impl BybitLinear {
                 rejected,
                 ..
             } => {
+                if serde_json::from_str::<DeclaredCategory<'_>>(item).is_ok_and(|declared| {
+                    !declared.matches(self.category)
+                        || declared
+                            .symbol
+                            .and_then(decode_identity_text)
+                            .is_some_and(|symbol| {
+                                !symbol.is_empty()
+                                    && !self.owns_orders_symbol(&symbol)
+                                    && !self.unlisted_spot_order(
+                                        declared.category.and_then(decode_identity_text).as_deref(),
+                                        &symbol,
+                                    )
+                            })
+                }) {
+                    *invalid = true;
+                    return;
+                }
                 let Ok(row) = serde_json::from_str::<OrderRow>(item) else {
                     if self.variant.is_hyro() {
                         *invalid = true;
@@ -3164,7 +3413,14 @@ impl BybitLinear {
                     }
                     return;
                 }
-                if !self.read_row_trades(&row.category, &row.symbol) {
+                if self.unlisted_spot_order(row.category.as_deref(), &row.symbol) {
+                    rejected.reject_in(Some(row.order_id.to_string()), &row.symbol);
+                    return;
+                }
+                if !self.owns_orders_symbol(&row.symbol)
+                    || !self.read_row_trades(&row.category, &row.symbol)
+                {
+                    *invalid = true;
                     return;
                 }
                 let mapped = map_order(&row, cx.store, cx.now, self.variant.is_hyro());
@@ -3295,6 +3551,18 @@ impl BybitLinear {
             }
         }
         match request {
+            Request::AttachedLeg {
+                command,
+                parent,
+                symbol,
+                stop_loss,
+            } => {
+                use crate::trading::ordinary::{LegState, attached_leg_state};
+                let state = outcome.map_or(LegState::Unproven, |body| {
+                    attached_leg_state(body, &parent, &symbol, stop_loss)
+                });
+                self.attached_leg_read(cx, command, &parent, stop_loss, state);
+            }
             Request::FillRepair {
                 order_id,
                 symbol,
@@ -3421,7 +3689,7 @@ impl BybitLinear {
                 let malformed = invalid
                     || outcome
                         .as_ref()
-                        .is_ok_and(|body| !valid_snapshot_list(body, &cursor));
+                        .is_ok_and(|body| !valid_snapshot_list(body, &cursor, Some(self.category)));
                 let outcome = if malformed {
                     Err("Malformed Bybit private snapshot".to_owned())
                 } else {
@@ -3483,7 +3751,7 @@ impl BybitLinear {
                 let malformed = invalid
                     || outcome
                         .as_ref()
-                        .is_ok_and(|body| !valid_snapshot_list(body, &cursor));
+                        .is_ok_and(|body| !valid_snapshot_list(body, &cursor, None));
                 let outcome = if malformed {
                     Err("Malformed Bybit private snapshot".to_owned())
                 } else {
@@ -3577,7 +3845,7 @@ impl BybitLinear {
                     Ok((wallet, coins)) => {
                         // TS keeps the venue's first account verbatim as `balance.info`.
                         self.balance_info = outcome_body
-                            .and_then(raw_wallet_account)
+                            .and_then(raw_first_row)
                             .or(self.balance_info.take());
                         if self.variant.is_hyro() {
                             if let Some(snapshot) = &mut self.account.snapshot {
@@ -3684,12 +3952,17 @@ impl BybitLinear {
             if self.stale_terminal_snapshot(&mapped) {
                 continue;
             }
-            // Rows parsed before a seed that has since landed are relabelled here.
-            if mapped.unpriced_tpsl
-                && let Some(kind) = priced_tpsl_kind(&mapped.orders[0], cx.store)
-            {
-                mapped.orders[0].kind = kind;
-                priced.push((mapped.orders[0].id.clone(), mapped.orders[0].symbol.clone()));
+            // Rows parsed before a seed or tick that has since landed are relabelled here.
+            if mapped.unpriced_tpsl || (mapped.price_typed && self.tickers_narrowed()) {
+                let kind = priced_tpsl_kind(&mapped.orders[0], cx.store);
+                let order = &mut mapped.orders[0];
+                order.kind = kind.unwrap_or(order.kind);
+                if kind.is_some() && !self.ticker_unstreamed(&order.symbol) {
+                    priced.push((order.id.clone(), order.symbol.clone()));
+                } else {
+                    // Queued here, for its first tick: another read may have cleared it.
+                    self.account.unpriced_tpsl.insert(order.id.clone());
+                }
             }
             let identity = || (mapped.orders[0].id.clone(), mapped.orders[0].symbol.clone());
             if mapped.position_bound {
@@ -3753,8 +4026,10 @@ impl BybitLinear {
         // This category's rows and the cover its read proves, together: a symbol
         // whose rows changed after the read went out keeps them, and a newer
         // committed read of this category refuses this one whole.
+        // Public startup can degrade options, but an account order cover
+        // must still wait for every enabled product's order census.
         let account: Vec<&str> = self
-            .required_categories()
+            .categories()
             .into_iter()
             .map(Category::as_str)
             .collect();
@@ -3773,6 +4048,8 @@ impl BybitLinear {
             merged,
             &unproven,
         );
+        // Nothing else would list the dropped rows again.
+        self.account.orders_refused = committed.clone().unwrap_or_else(|| vec![String::new()]);
         if let Some(refused) = committed {
             let refused_id = |id: &String| {
                 route_symbols
@@ -3812,8 +4089,9 @@ impl BybitLinear {
                 .iter()
                 .all(|state| state.account.orders.is_none() && state.account.orders_read_proves())
         {
-            // Only the markets of rejected rows stay fenced.
+            // Only the markets of rejected rows, and those a read left out, stay fenced.
             let mut unproven = join.rejected.unproven().to_vec();
+            unproven.extend(self.account.orders_refused.iter().cloned());
             for state in &self.products {
                 unproven.extend(
                     state
@@ -3821,6 +4099,7 @@ impl BybitLinear {
                         .orders_stale_unproven
                         .iter()
                         .flatten()
+                        .chain(&state.account.orders_refused)
                         .cloned(),
                 );
             }
@@ -4301,6 +4580,8 @@ mod tests {
             is_spot: Some(false),
             is_perpetual: Some(true),
             is_read_only: None,
+            isolated_only: None,
+            reduce_only_market: false,
             taker_fee: None,
             maker_fee: None,
         };
@@ -4316,7 +4597,7 @@ mod tests {
                     ..Default::default()
                 }]);
             }
-            let mapped = map_position(&native, &store, MarginType::Cross, 1000.0).position;
+            let mapped = map_position(&native, &store, MarginType::Cross, 1000.0, false).position;
             assert_eq!(mapped.contracts, 2.0);
             assert_eq!(
                 mapped.unrealized_pnl,
@@ -4332,6 +4613,153 @@ mod row_class_tests {
     use super::*;
 
     #[test]
+    fn normalized_stops_retain_native_scope() {
+        for symbol in ["BTCUSDT", "BTCUSD"] {
+            for (mode, scope) in [
+                (Some("Full"), Some(StopScope::Position)),
+                (Some("Partial"), Some(StopScope::Position)),
+                (None, None),
+                (Some("Future"), None),
+            ] {
+                let mut value = serde_json::json!({"orderId":"stop", "symbol":symbol,
+                    "side":"Sell", "orderType":"Market", "orderStatus":"Untriggered",
+                    "stopOrderType":"StopLoss", "qty":"2", "leavesQty":"2",
+                    "triggerPrice":"80", "reduceOnly":true, "closeOnTrigger":true});
+                if let Some(mode) = mode {
+                    value["tpslMode"] = mode.into();
+                }
+                let json = value.to_string();
+                let row: OrderRow<'_> = serde_json::from_str(&json).unwrap();
+                let mapped = map_order(&row, &Store::default(), 1., false).unwrap();
+                assert_eq!(
+                    mapped.orders[0]
+                        .extra
+                        .as_ref()
+                        .and_then(|extra| extra.stop_scope),
+                    scope
+                );
+                assert_eq!(
+                    mapped.orders[0].amount,
+                    if mode == Some("Full") { 0. } else { 2. }
+                );
+                assert_eq!(mapped.orders[0].close, Some(mode == Some("Full")));
+                let hyro = map_order(&row, &Store::default(), 1., true).unwrap();
+                // Its live push has no mode, and `StopLoss` alone names the whole position.
+                let whole = mode.is_none() || mode == Some("Full");
+                assert_eq!(hyro.orders[0].amount, if whole { 0. } else { 2. });
+                assert_eq!(hyro.orders[0].close, Some(true));
+                assert_eq!(
+                    hyro.orders[0]
+                        .extra
+                        .as_ref()
+                        .and_then(|extra| extra.stop_scope),
+                    None
+                );
+            }
+        }
+    }
+
+    /// TEAL-963: Bybit's empty or `0` stopLoss says the entry has no stop; an absent
+    /// field, a priced stop or a HyroTrader row says nothing more.
+    #[test]
+    fn empty_or_zero_stop_loss_marks_the_entry_as_having_no_stop() {
+        for (stop_loss, absent) in [
+            (Some(""), true),
+            (Some("0"), true),
+            (Some("0.00"), true),
+            (None, false),
+            (Some("95"), false),
+        ] {
+            let mut value = serde_json::json!({"orderId":"entry", "symbol":"BTCUSDT",
+                "side":"Buy", "orderType":"Limit", "orderStatus":"New", "qty":"1",
+                "leavesQty":"1", "price":"100", "stopOrderType":"", "reduceOnly":false,
+                "closeOnTrigger":false});
+            if let Some(stop_loss) = stop_loss {
+                value["stopLoss"] = stop_loss.into();
+            }
+            let json = value.to_string();
+            let row: OrderRow<'_> = serde_json::from_str(&json).unwrap();
+            let flag = |mapped: &Mapped| {
+                mapped.orders[0]
+                    .extra
+                    .as_ref()
+                    .is_some_and(|extra| extra.stop_loss_absent)
+            };
+            let mapped = map_order(&row, &Store::default(), 1., false).unwrap();
+            assert_eq!(flag(&mapped), absent, "{stop_loss:?}");
+            assert_eq!(mapped.orders[0].stop_loss, None);
+            assert_eq!(
+                mapped.orders.len(),
+                if stop_loss == Some("95") { 2 } else { 1 }
+            );
+            assert!(mapped.orders[1..].iter().all(|leg| {
+                !leg.extra
+                    .as_ref()
+                    .is_some_and(|extra| extra.stop_loss_absent)
+            }));
+            assert!(!flag(
+                &map_order(&row, &Store::default(), 1., true).unwrap()
+            ));
+        }
+    }
+
+    #[test]
+    fn close_on_trigger_stop_is_sized_reduce_only_and_standalone() {
+        let json = r#"{"orderId":"stop", "symbol":"BTCUSDT", "side":"Sell",
+            "orderType":"Market", "orderStatus":"Untriggered", "stopOrderType":"Stop",
+            "qty":"2", "leavesQty":"2", "triggerPrice":"80", "reduceOnly":false,
+            "closeOnTrigger":true}"#;
+        let row: OrderRow<'_> = serde_json::from_str(json).unwrap();
+        let mapped = map_order(&row, &Store::default(), 1., false).unwrap();
+        assert!(mapped.orders[0].reduce_only);
+        assert_eq!(mapped.orders[0].close, Some(false));
+        assert_eq!(mapped.orders[0].amount, 2.);
+        assert_eq!(
+            mapped.orders[0]
+                .extra
+                .as_ref()
+                .and_then(|extra| extra.stop_scope),
+            Some(StopScope::Standalone)
+        );
+    }
+
+    #[test]
+    fn virtual_attached_legs_retain_scope_without_marking_the_entry() {
+        for (symbol, mode, scope) in [
+            ("BTCUSDT", "Full", StopScope::Position),
+            ("BTCUSDT", "Partial", StopScope::Position),
+            ("BTCUSD", "Full", StopScope::Position),
+            ("BTCUSD", "Partial", StopScope::Position),
+        ] {
+            let inverse = symbol == "BTCUSD";
+            let json = serde_json::json!({"orderId":"entry", "symbol":symbol,
+                "side":"Buy", "orderType":"Limit", "orderStatus":"New",
+                "qty":"2", "leavesQty":"2", "price":"100", "stopLoss":"80",
+                "takeProfit":"120", "tpslMode":mode})
+            .to_string();
+            let row: OrderRow<'_> = serde_json::from_str(&json).unwrap();
+            let mapped = map_order(&row, &Store::default(), 1., false).unwrap();
+            assert_eq!(mapped.orders.len(), 3);
+            assert_eq!(
+                mapped.orders[0]
+                    .extra
+                    .as_ref()
+                    .and_then(|extra| extra.stop_scope),
+                None
+            );
+            for leg in &mapped.orders[1..] {
+                let native = inverse.then_some(2.);
+                assert_eq!(leg.extra.as_ref().unwrap().remaining_native, native);
+                assert_eq!(leg.extra.as_ref().unwrap().remaining_notional, native);
+                assert_eq!(
+                    leg.extra.as_ref().and_then(|extra| extra.stop_scope),
+                    Some(scope)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn documented_stop_order_types_map() {
         assert_eq!(order_type("MmRateClose"), Some(OrderType::StopLoss));
     }
@@ -4340,7 +4768,7 @@ mod row_class_tests {
     fn a_null_list_counts_only_on_success() {
         let null = r#"{"retCode":0,"result":{"list":null}}"#;
         assert!(success_with_null_list(null));
-        assert!(valid_snapshot_list(null, ""));
+        assert!(valid_snapshot_list(null, "", None));
         assert!(!success_with_null_list(
             r#"{"retCode":10001,"result":{"list":null}}"#
         ));

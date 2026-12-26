@@ -83,9 +83,11 @@ struct Envelope {
     #[serde(default)]
     error: Option<RpcError>,
 }
+/// Trade and order pages name their subaccount; funding pages carry it on each event instead.
 #[derive(Deserialize)]
 struct PageResult {
-    subaccount_id: u64,
+    #[serde(default)]
+    subaccount_id: Option<u64>,
     pagination: Pagination,
 }
 #[derive(Deserialize)]
@@ -116,9 +118,27 @@ struct HistoryOrder {
 #[derive(Deserialize)]
 struct Funding<'a> {
     batch_uuid: &'a str,
+    batch_status: BatchStatus,
     instrument_name: &'a str,
     funding: N,
+    subaccount_id: u64,
     timestamp: u64,
+}
+/// A funding event's batch lifecycle; only a `Settled` batch has paid or charged the account.
+#[derive(Deserialize, PartialEq)]
+enum BatchStatus {
+    Batching,
+    Executing,
+    Da,
+    Proving,
+    Settling,
+    Settled,
+    BatchingError,
+    ExecutingError,
+    DaError,
+    ProvingError,
+    SettlingError,
+    SettledError,
 }
 
 #[derive(Serialize)]
@@ -557,11 +577,16 @@ impl Derive {
 
     fn history_funding(&self, cx: &Cx<'_, Pending>, r: &mut Request, item: &str) -> Option<()> {
         let f: Funding<'_> = serde_json::from_str(item).ok()?;
+        if f.subaccount_id != r.subaccount {
+            return None;
+        }
         let tran_id = format!("{}:{}:{}", f.batch_uuid, f.instrument_name, f.timestamp);
         let row = cx
             .store
             .market_by_id(f.instrument_name)
-            .filter(|_| r.within(f.timestamp) && f.funding.0 != 0.)
+            .filter(|_| {
+                f.batch_status == BatchStatus::Settled && r.within(f.timestamp) && f.funding.0 != 0.
+            })
             .map(|market| Row {
                 time: f.timestamp as f64,
                 id: tran_id.clone(),
@@ -602,7 +627,8 @@ impl Derive {
                 result: Some(result),
                 ..
             }) if (200..300).contains(&response.status)
-                && result.subaccount_id == r.subaccount
+                && (result.subaccount_id == Some(r.subaccount)
+                    || r.kind == Kind::Funding && result.subaccount_id.is_none())
                 && !r.invalid =>
             {
                 result.pagination.num_pages

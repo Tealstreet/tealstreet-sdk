@@ -1,9 +1,120 @@
+// The protected signer store is Linux-only, so tests that need it are Linux-only too.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 // Rule 5: display text changes; key waiting, notice ordering and owner fences stay pinned.
 use super::*;
 use crate::delegated::{DelegatedPair, prepare_delegated};
 use safe_cex_engine::signing::{Algorithm, Capability, KeyRef};
 
 const RETAIN: Duration = Duration::from_secs(48 * 60 * 60);
+
+#[tokio::test]
+async fn rebalance_start_rejects_a_retry_bound_to_another_source_boot() {
+    let registry = tests::registry();
+    let socket = registry.user_drains.reserve_socket("fixture").unwrap();
+    let list = registry.user_drains.list().unwrap();
+    let token = list["users"][0]["rebalanceStartToken"].as_str().unwrap();
+    drop(socket);
+    let result = registry.start_rebalance_user_drain(
+        "fixture",
+        1000,
+        false,
+        crate::user_drain::RebalanceAttempt {
+            boot_id: "00000000-0000-4000-8000-000000000000".into(),
+            start_token: token.into(),
+            attempt_id: "0123456789abcdef".into(),
+        },
+    );
+    assert_eq!(result, Err("source-restarted"));
+    assert!(registry.user_drains.status("fixture")["drainId"].is_null());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn resident_transfer_movement_guards_preserve_retained_signing_and_install_no_latch() {
+    tokio::task::LocalSet::new().run_until(async {
+        let registry = tests::registry();
+        let (account, mut inbox) = resident(&registry, "transfer-guard");
+        let provider = account.delegated().unwrap().provider();
+        let key = KeyRef("primary.signing".into());
+        let socket = registry.user_drains.reserve_socket("transfer-guard").unwrap();
+        assert!(!registry.has_retained_delegated("transfer-guard"));
+        assert_eq!(registry.start_protected_user_drain("transfer-guard", 1000), Err("live-socket"));
+        registry.park("guard-resume".into(), "transfer-guard", vec![(account.clone(), 7)]);
+        drop(socket);
+        assert!(registry.has_retained_delegated("transfer-guard"));
+        assert_eq!(registry.start_protected_user_drain("transfer-guard", 1000), Err("delegated-resident"));
+        assert!(matches!(registry.return_home_release("transfer-guard", "return-home", Duration::from_secs(20)),
+            Err(crate::user_drain::IdleReleaseError::Refused(refusal)) if refusal["reason"] == "delegated-resident"));
+        assert!(registry.user_drains.status("transfer-guard")["drainId"].is_null());
+        assert_eq!(provider.can_sign(&key, Algorithm::HmacSha256), Capability::Supported);
+        assert!(inbox.try_recv().is_err());
+        assert_eq!(registry.account_count(), 1);
+        assert!(registry.user_drains.list().unwrap()["users"].as_array().unwrap().iter()
+            .any(|row| row["userId"] == "transfer-guard"));
+    }).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn resident_transfer_movement_guards_leave_recovery_and_explicit_operator_drains_available() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (account, _inbox) = resident(&registry, "transfer-recovery");
+            registry.park(
+                "recovery-resume".into(),
+                "transfer-recovery",
+                vec![(account, 7)],
+            );
+            let proof = registry
+                .user_drains
+                .idle_release("transfer-recovery", "recovery", Duration::from_secs(20))
+                .unwrap();
+            assert_eq!(proof["released"], true);
+            assert!(
+                registry
+                    .user_drains
+                    .cancel("transfer-recovery", proof["drainId"].as_str().unwrap())
+            );
+            assert_eq!(
+                registry.start_user_drain("transfer-recovery", 1000)["released"],
+                true
+            );
+        })
+        .await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn resident_transfer_movement_guards_do_not_keep_an_expired_key_or_another_users_resident() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (account, _inbox) = resident(&registry, "transfer-expiry");
+            registry.park(
+                "expiry-resume".into(),
+                "transfer-expiry",
+                vec![(account.clone(), 7)],
+            );
+            assert!(
+                registry
+                    .return_home_release("other-user", "other", Duration::from_secs(20))
+                    .is_ok()
+            );
+            account
+                .delegated()
+                .unwrap()
+                .retain_until(tokio::time::Instant::now());
+            assert!(!registry.has_retained_delegated("transfer-expiry"));
+            assert!(
+                registry
+                    .return_home_release("transfer-expiry", "expired", Duration::from_secs(20))
+                    .is_ok()
+            );
+            assert!(!account.delegated().unwrap().available());
+        })
+        .await;
+}
 
 fn resident(
     registry: &Registry,
@@ -123,6 +234,7 @@ async fn advance(duration: Duration) {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn delegated_retention_outlives_resume_grace_then_stops_and_revokes_existing_provider_clones()
 {
@@ -164,6 +276,7 @@ async fn delegated_retention_outlives_resume_grace_then_stops_and_revokes_existi
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn delegated_retention_also_covers_nonresumable_disconnects() {
     tokio::task::LocalSet::new()
@@ -187,6 +300,7 @@ async fn delegated_retention_also_covers_nonresumable_disconnects() {
 // AGT-79 replaced `delegated_removal_is_immediate_even_with_another_live_holder`:
 // a page dispose (or orphan) now detaches only its own holder, and the account stops
 // with the last live holder. The hard stops below still stop every holder.
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_page_dispose_detaches_only_its_holder_until_the_last_live_holder_leaves() {
     tokio::task::LocalSet::new()
@@ -229,6 +343,7 @@ async fn a_page_dispose_detaches_only_its_holder_until_the_last_live_holder_leav
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_parked_holder_never_keeps_a_disposed_account_resident() {
     tokio::task::LocalSet::new()
@@ -252,6 +367,7 @@ async fn a_parked_holder_never_keeps_a_disposed_account_resident() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_cosigned_holder_never_keeps_the_delegated_key_resident() {
     tokio::task::LocalSet::new()
@@ -284,6 +400,7 @@ async fn a_cosigned_holder_never_keeps_the_delegated_key_resident() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn hard_stops_still_stop_every_holder() {
     tokio::task::LocalSet::new()
@@ -314,6 +431,7 @@ async fn hard_stops_still_stop_every_holder() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_dispose_never_counts_its_own_registrations_stale_socket() {
     tokio::task::LocalSet::new()
@@ -353,6 +471,7 @@ async fn a_dispose_never_counts_its_own_registrations_stale_socket() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_stale_socket_keeps_only_its_other_registrations_labels() {
     tokio::task::LocalSet::new()
@@ -429,6 +548,7 @@ fn hold_alias(
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn disposing_every_alias_never_leaves_an_earlier_registrations_stale_socket() {
     tokio::task::LocalSet::new()
@@ -454,6 +574,7 @@ async fn disposing_every_alias_never_leaves_an_earlier_registrations_stale_socke
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_remaining_cosigned_alias_never_keeps_the_key_after_its_last_delegated_alias() {
     tokio::task::LocalSet::new()
@@ -476,6 +597,7 @@ async fn a_remaining_cosigned_alias_never_keeps_the_key_after_its_last_delegated
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_detached_label_loses_its_holder_authority_but_the_other_alias_keeps_it() {
     tokio::task::LocalSet::new()
@@ -492,6 +614,7 @@ async fn a_detached_label_loses_its_holder_authority_but_the_other_alias_keeps_i
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn an_admitted_dispose_stops_the_account_without_another_delegated_holder() {
     tokio::task::LocalSet::new()
@@ -514,6 +637,7 @@ async fn an_admitted_dispose_stops_the_account_without_another_delegated_holder(
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn admitted_reconnect_resets_retention_and_another_user_does_not() {
     tokio::task::LocalSet::new()
@@ -586,6 +710,7 @@ async fn admitted_reconnect_resets_retention_and_another_user_does_not() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn retained_jobs_still_refuse_idle_release_after_resume_grace() {
     tokio::task::LocalSet::new()
@@ -623,6 +748,7 @@ async fn retained_jobs_still_refuse_idle_release_after_resume_grace() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn last_live_holder_starts_the_clock_and_stale_account_work_is_dropped() {
     tokio::task::LocalSet::new()
@@ -654,6 +780,7 @@ async fn last_live_holder_starts_the_clock_and_stale_account_work_is_dropped() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn fresh_verified_admission_after_resume_grace_resets_retention_but_a_pending_init_does_not()
 {
@@ -746,6 +873,7 @@ async fn restart_marker_reports_waiting_for_key_and_keeps_restores_paused() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn delegated_cleanup_does_not_leave_a_copy_behind_an_old_resume_holder() {
     tokio::task::LocalSet::new()
@@ -788,6 +916,7 @@ async fn delegated_cleanup_does_not_leave_a_copy_behind_an_old_resume_holder() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn delegated_stopped_accounts_retire_without_rearming_retention() {
     tokio::task::LocalSet::new()
@@ -825,6 +954,7 @@ async fn delegated_stopped_accounts_retire_without_rearming_retention() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn stopped_delegated_resumable_holders_release_only_their_own_incarnation() {
     tokio::task::LocalSet::new()
@@ -861,6 +991,7 @@ async fn stopped_delegated_resumable_holders_release_only_their_own_incarnation(
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn retention_and_explicit_disposal_use_the_identity_key_after_alias_grace() {
     tokio::task::LocalSet::new()
@@ -932,6 +1063,7 @@ async fn retention_and_explicit_disposal_use_the_identity_key_after_alias_grace(
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn retiring_old_settings_preserves_only_the_published_successors_resident() {
     tokio::task::LocalSet::new()
@@ -974,6 +1106,7 @@ async fn retiring_old_settings_preserves_only_the_published_successors_resident(
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn ambiguous_retained_labels_require_an_exact_account_for_holder_release() {
     tokio::task::LocalSet::new()
@@ -1021,6 +1154,7 @@ async fn ambiguous_retained_labels_require_an_exact_account_for_holder_release()
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn rejoined_disconnected_alias_disposes_only_its_own_resident() {
     tokio::task::LocalSet::new()
@@ -1072,6 +1206,7 @@ async fn rejoined_disconnected_alias_disposes_only_its_own_resident() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn disconnected_alias_on_a_still_live_socket_can_rejoin_before_disposal() {
     tokio::task::LocalSet::new()
@@ -1104,6 +1239,7 @@ async fn disconnected_alias_on_a_still_live_socket_can_rejoin_before_disposal() 
 
 // Interim authority fence; the maintainer keeps renewal versus long-term early
 // stop undecided. A selected proxy cannot extend its socket-issued authority.
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn retained_proxy_expiry_stops_and_erases_with_a_recorded_reason() {
     tokio::task::LocalSet::new()
@@ -1136,6 +1272,7 @@ async fn retained_proxy_expiry_stops_and_erases_with_a_recorded_reason() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn direct_retention_does_not_inherit_the_socket_proxy_expiry() {
     tokio::task::LocalSet::new()
@@ -1159,6 +1296,7 @@ async fn direct_retention_does_not_inherit_the_socket_proxy_expiry() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn admitted_proxy_reconnect_replaces_the_old_expiry_without_affecting_another_user() {
     tokio::task::LocalSet::new()
@@ -1207,6 +1345,7 @@ async fn admitted_proxy_reconnect_replaces_the_old_expiry_without_affecting_anot
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn retained_proxy_without_transport_authority_stops_and_erases_immediately() {
     tokio::task::LocalSet::new().run_until(async {
@@ -1331,6 +1470,7 @@ async fn successor_publication_control(published: bool) {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn unpublished_settings_successor_cannot_clear_the_residents_retention_deadline() {
     tokio::task::LocalSet::new()
@@ -1338,6 +1478,7 @@ async fn unpublished_settings_successor_cannot_clear_the_residents_retention_dea
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn published_settings_successor_cancels_the_residents_old_retention_deadline() {
     tokio::task::LocalSet::new()
@@ -1389,23 +1530,23 @@ fn keyless_resident(
     })
 }
 
-fn notifying_registry() -> (Arc<Registry>, crate::host_notify::HostNotifier) {
-    let notifier = crate::host_notify::HostNotifier::unstarted();
+fn notifying_registry() -> (Arc<Registry>, Arc<crate::event_link::Outbox>) {
+    let notifier = crate::event_link::Outbox::new("exchange-01");
     (registry_notifying(&notifier), notifier)
 }
 
-fn registry_notifying(notifier: &crate::host_notify::HostNotifier) -> Arc<Registry> {
+fn registry_notifying(notifier: &Arc<crate::event_link::Outbox>) -> Arc<Registry> {
     let mut registry = Registry::new(
         EngineThreads::start(1).unwrap(),
         Duration::from_millis(1),
         Duration::from_secs(60),
     )
-    .with_host_notify(Some(notifier.clone()));
+    .with_events(Some(notifier.clone()));
     testing::set_join_admission(&mut registry, false);
     Arc::new(registry)
 }
 
-fn notified(notifier: &crate::host_notify::HostNotifier) -> Vec<serde_json::Value> {
+fn notified(notifier: &crate::event_link::Outbox) -> Vec<serde_json::Value> {
     notifier
         .queued()
         .iter()
@@ -1431,13 +1572,13 @@ async fn shutdown_warning_fires_one_hour_before_retention_expiry_then_shutdown()
             assert_eq!(queued.len(), 1);
             let warning = &queued[0];
             assert_eq!(warning["kind"], "delegated.shutdownWarning");
-            assert_eq!(warning["severity"], "warning");
-            assert_eq!(warning["user"], "warned");
-            assert_eq!(warning["venue"], "bybit");
+            assert_eq!(warning["owner"], "warned");
+            assert_eq!(warning["account"]["venue"], "bybit");
             assert_eq!(warning["clientPresent"], false);
-            assert_eq!(warning["fields"], serde_json::json!({"cause": "noClient48h"}));
+            assert_eq!(warning["t0"]["cause"], "noClient48h");
             // The wall clock does not move under paused Tokio time.
-            let lead = warning["deadline"].as_u64().unwrap() - warning["occurredAt"].as_u64().unwrap();
+            let lead =
+                warning["t0"]["deadline"].as_u64().unwrap() - warning["observedAt"].as_u64().unwrap();
             let retain_ms = RETAIN.as_millis() as u64;
             assert!((retain_ms - 5_000..=retain_ms).contains(&lead), "{lead}");
             assert!(inbox.try_recv().is_err(), "the warning stops nothing");
@@ -1450,11 +1591,17 @@ async fn shutdown_warning_fires_one_hour_before_retention_expiry_then_shutdown()
             assert_eq!(queued.len(), 2);
             let shutdown = &queued[1];
             assert_eq!(shutdown["kind"], "delegated.shutdown");
-            assert_eq!(shutdown["severity"], "critical");
             assert_eq!(shutdown["clientPresent"], false);
-            assert_eq!(shutdown["fields"], serde_json::json!({"cause": "noClient48h"}));
-            assert!(shutdown.get("deadline").is_none());
-            assert_eq!(shutdown["accountDigest"], warning["accountDigest"]);
+            assert_eq!(shutdown["t0"], serde_json::json!({"cause": "noClient48h"}));
+            assert_eq!(shutdown["account"], warning["account"]);
+            assert_eq!(
+                shutdown["stream"]["epoch"], warning["stream"]["epoch"],
+                "both carry the resident's epoch"
+            );
+            assert_eq!(
+                (warning["stream"]["seq"].as_u64(), shutdown["stream"]["seq"].as_u64()),
+                (Some(1), Some(2))
+            );
             assert_ne!(shutdown["id"], warning["id"]);
         })
         .await;
@@ -1504,7 +1651,7 @@ async fn short_proxy_interval_skips_the_warning_and_reports_its_cause() {
             assert_eq!(queued.len(), 1, "an interval under one hour has no warning");
             assert_eq!(queued[0]["kind"], "delegated.shutdown");
             assert_eq!(
-                queued[0]["fields"],
+                queued[0]["t0"],
                 serde_json::json!({"cause": "proxyTokenExpired"})
             );
         })
@@ -1530,14 +1677,14 @@ async fn drain_reports_server_restart_for_delegated_residents_with_client_presen
             for notification in &queued {
                 assert_eq!(notification["kind"], "delegated.shutdown");
                 assert_eq!(
-                    notification["fields"],
+                    notification["t0"],
                     serde_json::json!({"cause": "serverRestart"})
                 );
-                let present = notification["user"] == "held-user";
+                let present = notification["owner"] == "held-user";
                 assert_eq!(notification["clientPresent"], present, "{notification}");
             }
             assert_eq!(
-                queued.iter().filter(|n| n["user"] == "held-user").count(),
+                queued.iter().filter(|n| n["owner"] == "held-user").count(),
                 1
             );
             drop(held);
@@ -1550,18 +1697,34 @@ async fn drain_flushes_the_algo_stops_each_host_queues_after_its_dispose() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let delivered = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
-            let transport: crate::host_notify::Transport = {
-                let delivered = delivered.clone();
-                Arc::new(move |body: Vec<u8>| {
-                    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                    delivered
-                        .lock()
-                        .unwrap()
-                        .extend(body["notifications"].as_array().unwrap().iter().cloned());
-                    Box::pin(std::future::ready(crate::host_notify::Delivery::Accepted))
+            let notifier = crate::event_link::Outbox::new("exchange-01");
+            // A hub that acks every frame the link would send.
+            let hub = {
+                let (delivered, outbox) = (delivered.clone(), notifier.clone());
+                tokio::task::spawn_local(async move {
+                    loop {
+                        outbox.wake.notified().await;
+                        let mut ids = Vec::new();
+                        for frame in outbox.unsent() {
+                            match frame {
+                                tealstreet_events::v1::BoxFrame::Events { events } => {
+                                    for event in events {
+                                        ids.push(event.meta.id.clone());
+                                        delivered
+                                            .lock()
+                                            .unwrap()
+                                            .push(serde_json::to_value(&event).unwrap());
+                                    }
+                                }
+                                tealstreet_events::v1::BoxFrame::Epoch(epoch) => ids.push(epoch.id),
+                                tealstreet_events::v1::BoxFrame::Gap(gap) => ids.push(gap.id),
+                                _ => {}
+                            }
+                        }
+                        outbox.ack(&ids, &[]);
+                    }
                 })
             };
-            let notifier = crate::host_notify::HostNotifier::with_transport(transport);
             let registry = registry_notifying(&notifier);
             let (account, mut inbox) = keyless_resident(&registry, "running-user", false);
             // Stands in for the algo host, which queues its stops after the Dispose
@@ -1577,23 +1740,21 @@ async fn drain_flushes_the_algo_stops_each_host_queues_after_its_dispose() {
                         panic!("a drain marks its Dispose as a box stop");
                     };
                     tokio::time::sleep(Duration::from_millis(500)).await;
-                    use crate::host_notify::*;
-                    notifier.push(HostNotification::build(
-                        &scope,
-                        Draft {
-                            kind: Kind::AlgoStopped,
-                            severity: Severity::Warning,
-                            natural_key: "chase\0c1".into(),
-                            fields: Fields::default()
-                                .algo(Algo::Chase)
-                                .verb(Verb::Stopped)
-                                .cause(Cause::ServerRestart),
-                            deadline: None,
-                            collapse: None,
+                    use tealstreet_events::v1::*;
+                    let body = AccountBody::AlgoStopped {
+                        t0: AlgoStoppedT0 {
+                            algo: AlgoType::Chase,
+                            cause: AlgoStopCause::ServerRestart,
+                            symbol: None,
+                            side: None,
                         },
-                        false,
-                        now_ms(),
-                    ));
+                        t1: T1::Absent,
+                    };
+                    notifier.push(
+                        crate::host_notify::Draft::new(body, "chase\0c1".into(), Source::Algo)
+                            .build(&scope, false, now_ms()),
+                        None,
+                    );
                     queued.send(()).unwrap();
                 })
             };
@@ -1608,11 +1769,12 @@ async fn drain_flushes_the_algo_stops_each_host_queues_after_its_dispose() {
                 kinds,
                 [
                     serde_json::json!("delegated.shutdown"),
-                    serde_json::json!("algoStopped")
+                    serde_json::json!("algo.stopped")
                 ],
                 "the drain returns only once the host's stops are delivered"
             );
             host.await.unwrap();
+            hub.abort();
         })
         .await;
 }
@@ -1667,7 +1829,7 @@ async fn without_a_notifier_retention_arms_no_warning_and_queues_nothing() {
         .run_until(async {
             let registry = tests::registry();
             let (account, mut inbox) = keyless_resident(&registry, "off", false);
-            assert!(registry.host_notify.is_none());
+            assert!(registry.events.is_none());
             registry.release(&account, 7, Disposal::SocketClosed);
             advance(RETAIN).await;
             assert!(matches!(
@@ -1721,6 +1883,7 @@ async fn joined_as(
 }
 
 // Sam 2026-11-15, "picking one switches at once": the newest explicit choice wins.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_explicit_cosigned_join_erases_the_delegated_key_and_audits_the_algo_stop() {
     tokio::task::LocalSet::new()
@@ -1768,6 +1931,7 @@ async fn an_explicit_cosigned_join_erases_the_delegated_key_and_audits_the_algo_
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_cosigned_join_without_release_still_attaches_to_the_delegated_resident() {
     tokio::task::LocalSet::new()
@@ -1790,6 +1954,7 @@ async fn a_cosigned_join_without_release_still_attaches_to_the_delegated_residen
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_release_from_a_stale_account_never_revokes_a_successor_sharing_the_resident() {
     tokio::task::LocalSet::new()
@@ -1896,6 +2061,7 @@ async fn delegated_joined_as(
 
 // Review B on #3844: a backgrounded phone is parked, so its confirmation is gone; the
 // bar must still refuse it, and lapse with the retention window it could return within.
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn a_release_bars_a_parked_device_until_the_retention_window_lapses() {
     tokio::task::LocalSet::new()
@@ -1923,6 +2089,7 @@ async fn a_release_bars_a_parked_device_until_the_retention_window_lapses() {
 
 // Review B on #3844: a stale device's ordinary handover must not quietly put the key back
 // on the account the user just moved to Cosigned.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_released_account_is_not_quietly_upgraded_back_to_delegated() {
     tokio::task::LocalSet::new()
@@ -2017,6 +2184,7 @@ async fn a_release_during_a_claims_proof_is_the_newer_choice_and_keeps_its_bar()
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_release_tells_every_other_delegated_registration_and_bars_its_silent_reupgrade() {
     tokio::task::LocalSet::new()
@@ -2099,6 +2267,7 @@ async fn a_release_tells_every_other_delegated_registration_and_bars_its_silent_
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_release_without_this_sockets_proof_is_refused_and_keeps_the_key() {
     tokio::task::LocalSet::new()
@@ -2122,6 +2291,7 @@ async fn a_release_without_this_sockets_proof_is_refused_and_keeps_the_key() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn another_users_release_never_touches_the_resident() {
     tokio::task::LocalSet::new()
@@ -2144,6 +2314,7 @@ async fn another_users_release_never_touches_the_resident() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_racing_release_and_plain_join_never_leave_a_delegated_key() {
     tokio::task::LocalSet::new()
@@ -2189,6 +2360,7 @@ async fn a_racing_release_and_plain_join_never_leave_a_delegated_key() {
 
 // Review B on #10541: the release stops TWAPs with no twap:complete, and the owner binding
 // survives the rebuild, so a device's saved copy would restart under Cosigned.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_twap_the_release_stopped_is_never_restored_on_the_rebuilt_account() {
     tokio::task::LocalSet::new()
@@ -2268,6 +2440,7 @@ async fn a_fenced_release_records_the_twaps_its_fence_stops() {
 
 // Review B on #3844 @d401b068: each release reset its account's single deadline, so an
 // account that keeps cycling never lapsed and its id set only grew.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_earlier_releases_twaps_lapse_on_their_own_deadline() {
     tokio::task::LocalSet::new()
@@ -2329,6 +2502,7 @@ fn the_released_twap_record_is_bounded() {
 
 // Review B on #3844 @d401b068: nothing failed if the release stopped marking `Running`.
 // The release's snapshot is stale here, so only the host's final list can record the TWAP.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_release_records_a_twap_its_snapshot_missed() {
     tokio::task::LocalSet::new()
@@ -2361,6 +2535,7 @@ async fn a_release_records_a_twap_its_snapshot_missed() {
         .await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_resident_capacity_refuses_publication_without_evicting_live_accounts() {
     tokio::task::LocalSet::new()
@@ -2398,4 +2573,595 @@ async fn delegated_resident_capacity_refuses_publication_without_evicting_live_a
             }
         })
         .await;
+}
+
+/// The holder `resident` adds, parked: the account is held, but by no live client.
+fn park(account: &Account, id: u64) {
+    account.holders.lock().unwrap().by_id.insert(id, None);
+}
+
+/// The holds recorded for a client that maintains, as the resident's settle check reads them.
+fn seen(account: &Account) -> u64 {
+    account.holders.lock().unwrap().maintaining_holds
+}
+
+/// `seen`, read by a resident under the account's gate.
+fn counted(account: &Arc<Account>) -> impl Fn() -> u64 + 'static {
+    let account = account.clone();
+    move || seen(&account)
+}
+
+fn auto_stop_gate(registry: &Registry, account: &Arc<Account>) -> crate::resident_auto_stop::Gate {
+    *account.algo_owner.lock().unwrap() = Some(Arc::downgrade(account));
+    resident_auto_stop_gate_when(
+        true,
+        false,
+        &account.signing,
+        &account.algo_owner,
+        &registry.accounts,
+        Default::default(),
+    )
+    .unwrap()
+}
+
+/// TEAL-835: the resident Auto SL gate follows the box flag, the resident key and publication,
+/// and holds the signer and account weakly.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn resident_auto_stop_gate_follows_the_flag_the_resident_key_and_publication() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (account, _inbox) = resident(&registry, "A");
+            let gate = |enabled, public_only| {
+                resident_auto_stop_gate_when(
+                    enabled,
+                    public_only,
+                    &account.signing,
+                    &account.algo_owner,
+                    &registry.accounts,
+                    Default::default(),
+                )
+            };
+            assert!(gate(false, false).is_none(), "the flag off builds no gate");
+            assert!(gate(true, false).is_some(), "the flag on builds one");
+            assert!(gate(true, true).is_none(), "a public-only account has none");
+            let (signers, accounts) = (
+                Arc::strong_count(&account.signing),
+                Arc::strong_count(&account),
+            );
+            let delegated = auto_stop_gate(&registry, &account);
+            assert_eq!(
+                (
+                    Arc::strong_count(&account.signing),
+                    Arc::strong_count(&account)
+                ),
+                (signers, accounts),
+                "held weakly"
+            );
+            assert!((delegated.may_write)());
+            let unpublished = resident_auto_stop_gate_when(
+                true,
+                false,
+                &account.signing,
+                &Arc::default(),
+                &registry.accounts,
+                Default::default(),
+            )
+            .unwrap();
+            assert!(
+                !(unpublished.may_write)(),
+                "never before its account is published"
+            );
+
+            // a COSIGNED account has no resident key
+            let (cosigned, _inbox) = testing::account_on(
+                testing::HeldLoad {
+                    placed: Arc::default(),
+                    load_after_ms: None,
+                    ticker: false,
+                },
+                ("B", "synthetic-main", "bybit"),
+                Some(SignerLink::new(0, Arc::new(|_| false))),
+                "fingerprint".into(),
+                Arc::new(crate::algos::Running::new(registry.algos_ended.clone())),
+            );
+            assert!(!(auto_stop_gate(&registry, &cosigned).may_write)());
+            registry.dispose(&account, Disposal::PageDisposed);
+            assert!(!(delegated.may_write)());
+        })
+        .await;
+}
+
+/// TEAL-835 (CodeRabbit r4972466793): a settings rebuild retires the old account while its
+/// successor keeps the shared resident key signing. The old algo host reads its `Dispose` only
+/// later; until then its resident must write nothing, so the fence is the retirement itself.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_retired_resident_writes_nothing_before_its_dispose_arrives() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (account, mut inbox) = resident(&registry, "A");
+            park(&account, 7);
+            let resident = account.delegated().as_ref().unwrap().clone();
+            let provider = resident.provider();
+            let gate = auto_stop_gate(&registry, &account);
+            assert_eq!(
+                crate::resident_auto_stop::tests::placements_under(gate.clone(), counted(&account))
+                    .await,
+                1,
+                "control: the published resident places its stop"
+            );
+
+            let running = Arc::new(crate::algos::Running::new(registry.algos_ended.clone()));
+            let (mut successor, _successor_inbox) = testing::account_on(
+                testing::HeldLoad {
+                    placed: Arc::default(),
+                    load_after_ms: Some(0.),
+                    ticker: true,
+                },
+                ("A", &account.name, &account.venue),
+                None,
+                "changed-settings".into(),
+                running,
+            );
+            let inner = Arc::get_mut(&mut successor).unwrap();
+            inner.identity = account.identity.clone();
+            inner.public_only = false;
+            inner.signing.set_test_resident(resident);
+            testing::register(&registry, &successor);
+            registry.stop_for_new_settings(&account, Arc::new(|_| true), Disposal::SettingsChanged);
+
+            assert!(
+                inbox.try_recv().is_ok(),
+                "its Dispose is queued, not yet read"
+            );
+            assert_eq!(
+                provider.can_sign(&KeyRef("primary.signing".into()), Algorithm::HmacSha256),
+                Capability::Supported,
+                "the successor keeps the shared key signing"
+            );
+            assert_eq!(
+                crate::resident_auto_stop::tests::placements_under(gate, counted(&account)).await,
+                0,
+                "the retired resident writes nothing"
+            );
+            assert!((auto_stop_gate(&registry, &successor).may_write)());
+            registry.dispose(&successor, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+/// TEAL-835 (Codex 2): a resident Auto SL write holds the resident key from before it is queued
+/// until it settles, so a return to COSIGNED in place refuses Busy rather than the browser
+/// signing it; once the write settles the return is no longer held back.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_return_to_cosigned_waits_for_a_resident_auto_stop_write() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (account, _inbox) = resident(&registry, "A");
+            park(&account, 7);
+            let gate = auto_stop_gate(&registry, &account);
+            let write =
+                (gate.admit)(1, seen(&account), &mut || {}).expect("the resident may write");
+            assert!(matches!(
+                account.signing.return_to_browser(7, Arc::new(|_| true)),
+                Err(crate::envelope::ModeTransitionRefusal::Busy)
+            ));
+            drop(write);
+            assert!(!matches!(
+                account.signing.return_to_browser(7, Arc::new(|_| true)),
+                Err(crate::envelope::ModeTransitionRefusal::Busy)
+            ));
+            registry.dispose(&account, Disposal::PageDisposed);
+            assert!(
+                (gate.admit)(1, seen(&account), &mut || {}).is_none(),
+                "no write once the key is gone"
+            );
+        })
+        .await;
+}
+
+/// TEAL-835 (CodeRabbit, #4417): the registry installs a replacement before it disposes the old
+/// account's holders. In that window the old resident must admit no write, though its holders
+/// are not yet disposed and the shared key still signs.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_replaced_resident_admits_no_write_before_its_holders_are_disposed() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (account, _inbox) = resident(&registry, "A");
+            park(&account, 7);
+            let resident = account.delegated().as_ref().unwrap().clone();
+            let gate = auto_stop_gate(&registry, &account);
+            assert!((gate.may_write)());
+            drop(
+                (gate.admit)(1, seen(&account), &mut || {})
+                    .expect("control: the published resident writes"),
+            );
+
+            let running = Arc::new(crate::algos::Running::new(registry.algos_ended.clone()));
+            let (mut successor, _successor_inbox) = testing::account_on(
+                testing::HeldLoad {
+                    placed: Arc::default(),
+                    load_after_ms: Some(0.),
+                    ticker: true,
+                },
+                ("A", &account.name, &account.venue),
+                None,
+                "changed-settings".into(),
+                running,
+            );
+            let inner = Arc::get_mut(&mut successor).unwrap();
+            inner.identity = account.identity.clone();
+            inner.public_only = false;
+            inner.signing.set_test_resident(resident);
+            testing::register(&registry, &successor);
+
+            assert!(
+                !account.holders.lock().unwrap().disposed,
+                "not yet disposed"
+            );
+            let mut queued = 0;
+            assert!((gate.admit)(1, seen(&account), &mut || queued += 1).is_none());
+            assert_eq!(queued, 0);
+            assert!(!(gate.may_write)());
+            assert!((auto_stop_gate(&registry, &successor).may_write)());
+            registry.dispose(&successor, Disposal::PageDisposed);
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+/// TEAL-835 (CodeRabbit, #4417): a round on a revision older than the account's newest delivered
+/// one is refused at admission, in the same locked step that queues the write.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_round_on_an_older_revision_is_refused_at_admission() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (account, _inbox) = resident(&registry, "A");
+            park(&account, 7);
+            let gate = auto_stop_gate(&registry, &account);
+            assert!(
+                account.deliver_risk_policy(crate::resident_auto_stop::Delivery {
+                    revision: 2,
+                    ..Default::default()
+                })
+            );
+            let mut queued = 0;
+            assert!(
+                (gate.admit)(1, seen(&account), &mut || queued += 1).is_none(),
+                "revision 2 is newer"
+            );
+            assert_eq!(queued, 0);
+            let write = (gate.admit)(2, seen(&account), &mut || queued += 1);
+            assert!(write.is_some(), "control: the newest revision writes");
+            assert_eq!(queued, 1);
+            drop(write);
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+/// TEAL-835 (Codex r3 8, #4417): a write is queued under the registry's accounts lock and the
+/// account's holders lock, the locks a replacement and a delivered revision publish under, so
+/// neither can land between the admission's checks and its enqueue. And a delivery waits for an
+/// admission in progress.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_resident_write_is_queued_under_the_locks_publication_takes() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (account, _inbox) = resident(&registry, "A");
+            park(&account, 7);
+            let gate = auto_stop_gate(&registry, &account);
+            let mut locked = None;
+            let write = (gate.admit)(1, seen(&account), &mut || {
+                locked = Some((registry.accounts.is_locked(), account.holders.is_locked()));
+            });
+            assert!(write.is_some());
+            assert_eq!(locked, Some((true, true)));
+            drop(write);
+
+            let holders = account.holders.lock().unwrap();
+            let delivering = {
+                let account = account.clone();
+                std::thread::spawn(move || {
+                    account.deliver_risk_policy(crate::resident_auto_stop::Delivery {
+                        revision: 2,
+                        ..Default::default()
+                    })
+                })
+            };
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(
+                account.running.risk_revision(),
+                0,
+                "not published while the holders lock is held"
+            );
+            drop(holders);
+            delivering.join().unwrap();
+            assert_eq!(account.running.risk_revision(), 2);
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+/// TEAL-835 (Codex r2 5): a write is admitted, its signer held and the command queued in one
+/// step under the holders lock: with a client live nothing is queued, and parked it is.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_resident_write_is_queued_only_while_no_client_holds_the_account_live() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (account, _inbox) = resident(&registry, "A");
+            let gate = auto_stop_gate(&registry, &account);
+            let mut queued = 0;
+            assert!(
+                (gate.admit)(1, seen(&account), &mut || queued += 1).is_none(),
+                "holder 7 is live"
+            );
+            assert_eq!(queued, 0, "a refused write queues nothing");
+            park(&account, 7);
+            let write = (gate.admit)(1, seen(&account), &mut || queued += 1);
+            assert!(write.is_some());
+            assert_eq!(queued, 1);
+            drop(write);
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+/// TEAL-835: with `TEALSTREET_RESIDENT_AUTO_STOP=0` a DELEGATED account's algo host runs no
+/// resident: no task holding the account, no signer reference, and a delivered policy reaches
+/// nothing. The control is the flag on, its default since Sam's 2026-12-18 decision.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn with_the_flag_off_a_delegated_account_runs_no_resident() {
+    for flag_on in [false, true] {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = tests::registry();
+                let (account, inbox) = resident(&registry, "A");
+                park(&account, 7);
+                let (owners, signers) = (
+                    Arc::strong_count(&account.algo_owner),
+                    Arc::strong_count(&account.signing),
+                );
+                let gate = resident_auto_stop_gate_when(
+                    flag_on,
+                    false,
+                    &account.signing,
+                    &account.algo_owner,
+                    &registry.accounts,
+                    Default::default(),
+                );
+                assert_eq!(gate.is_some(), flag_on);
+                let link = SignerLink::new(7, Arc::new(|_| true));
+                let account = testing::run_algos_with(account, link, inbox, None, gate);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert!(
+                    account
+                        .algos
+                        .as_ref()
+                        .unwrap()
+                        .send(crate::algos::AlgoInput::RiskPolicy(Box::new(
+                            crate::resident_auto_stop::Delivery {
+                                revision: 1,
+                                ..Default::default()
+                            }
+                        )))
+                        .is_ok()
+                );
+                tokio::time::sleep(Duration::from_secs(12)).await;
+                assert_eq!(
+                    Arc::strong_count(&account.signing),
+                    signers,
+                    "flag_on={flag_on}: never a signer reference"
+                );
+                // the host's reach holds the owner slot twice; a resident's gate holds it too
+                assert_eq!(
+                    Arc::strong_count(&account.algo_owner) > owners + 2,
+                    flag_on,
+                    "flag_on={flag_on}: {} owners against {owners}",
+                    Arc::strong_count(&account.algo_owner)
+                );
+                registry.dispose(&account, Disposal::PageDisposed);
+            })
+            .await;
+    }
+}
+
+/// TEAL-872..874: the authority a resident write goes out under is read again at each signature
+/// and IO handoff, so a write already queued is fenced: it ends once a newer revision is
+/// delivered (TEAL-873), a client holds the account live or the account is retired (TEAL-874),
+/// or the resident key can no longer sign (TEAL-872). Each has its control.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_queued_resident_write_is_fenced_by_its_authority() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (account, _inbox) = resident(&registry, "A");
+            let live = account
+                .holders
+                .lock()
+                .unwrap()
+                .by_id
+                .get_mut(&7)
+                .unwrap()
+                .take();
+            let gate = auto_stop_gate(&registry, &account);
+            let authority = (gate.authority)(1, seen(&account)).expect("the resident may write");
+            assert!(
+                authority().is_some(),
+                "control: queued on the newest revision"
+            );
+
+            assert!(
+                account.deliver_risk_policy(crate::resident_auto_stop::Delivery {
+                    revision: 2,
+                    ..Default::default()
+                })
+            );
+            assert!(authority().is_none(), "revision 2 was delivered after it");
+            let authority = (gate.authority)(2, seen(&account)).unwrap();
+            assert!(authority().is_some(), "control: a write on revision 2");
+
+            *account.holders.lock().unwrap().by_id.get_mut(&7).unwrap() = live;
+            assert!(authority().is_none(), "a client holds the account live");
+            park(&account, 7);
+            assert!(authority().is_some(), "control: parked again");
+
+            // #4464 review J2: a maintaining client held the account since and left again
+            account.holders.lock().unwrap().maintaining_holds += 1;
+            assert!(authority().is_none(), "a maintaining client came and went");
+            let authority = (gate.authority)(2, seen(&account)).unwrap();
+            assert!(
+                authority().is_some(),
+                "control: a write authorized after it"
+            );
+
+            let guard = authority().unwrap();
+            assert!(
+                crate::accounts::testing::signer_busy(&account),
+                "a held guard holds a return to the browser off"
+            );
+            drop(guard);
+            registry.dispose(&account, Disposal::PageDisposed);
+            assert!(authority().is_none(), "the account is retired");
+
+            let (other, _inbox) = resident(&registry, "B");
+            park(&other, 7);
+            let gate = auto_stop_gate(&registry, &other);
+            let authority = (gate.authority)(0, seen(&other)).unwrap();
+            assert!(authority().is_some(), "control");
+            other.delegated().unwrap().revoke();
+            assert!(authority().is_none(), "the resident key is erased");
+            registry.dispose(&other, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+/// #4464 review J2 (b6fa480d): a maintaining page that joins, queues its own stop and leaves
+/// after the resident's settle check read the holder count, but before its send authority, is
+/// refused: admission and the engine's claim compare against the count the settle check read,
+/// not a fresh one taken after the page came and went. The control is the same round with no
+/// page slipping in, which places.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_maintaining_page_slipping_in_after_the_settle_check_refuses_the_write() {
+    for slips in [false, true] {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = tests::registry();
+                let (account, _inbox) = resident(&registry, "A");
+                park(&account, 7);
+                let mut gate = auto_stop_gate(&registry, &account);
+                let (authority, page) =
+                    (gate.authority.clone(), (registry.clone(), account.clone()));
+                let slipped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                // the resident reads its send authority right after the settle check passes
+                gate.authority = Arc::new(move |revision, maintaining| {
+                    if slips && !slipped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        let (registry, account) = &page;
+                        let (out, _frames) = capture();
+                        assert_eq!(
+                            account.hold_registration(
+                                41,
+                                out,
+                                None,
+                                &account.name,
+                                crate::envelope::AccountSigningMode::Delegated,
+                            ),
+                            HoldOutcome::Held,
+                            "the page maintains Auto SL itself"
+                        );
+                        // it queues its own stop on its socket and leaves before the resident reads again
+                        registry.release(account, 41, Disposal::SocketClosed);
+                    }
+                    authority(revision, maintaining)
+                });
+                assert_eq!(
+                    crate::resident_auto_stop::tests::placements_under(gate, counted(&account))
+                        .await,
+                    usize::from(!slips),
+                    "slips={slips}"
+                );
+                registry.dispose(&account, Disposal::PageDisposed);
+            })
+            .await;
+    }
+}
+
+/// TEAL-873 (c): the one ingress publishes a policy's revision to the account before its algo
+/// host reads it, and the resident's gate reads it from there.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_delivered_policy_publishes_its_revision_before_the_host_reads_it() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (account, mut inbox) = resident(&registry, "A");
+            let gate = auto_stop_gate(&registry, &account);
+            assert_eq!((gate.delivered)(), 0);
+            let delivery = |revision| crate::resident_auto_stop::Delivery {
+                revision,
+                ..Default::default()
+            };
+            assert!(account.deliver_risk_policy(delivery(3)));
+            assert!(account.deliver_risk_policy(delivery(2)));
+            assert_eq!((gate.delivered)(), 3, "the newest, not the last");
+            for revision in [3, 2] {
+                assert!(matches!(
+                    inbox.try_recv(),
+                    Ok(crate::algos::AlgoInput::RiskPolicy(delivered)) if delivered.revision == revision
+                ));
+            }
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+/// #4464 review A3/B3: an entry whose resident confirmed stops is kept for a rebuild that disposes
+/// the old account before building the new one, when no account holds the entry meanwhile. Its
+/// control is an entry with nothing held or confirmed, which is dropped.
+#[test]
+fn an_entry_with_confirmed_stops_outlives_its_accounts() {
+    let registry = tests::registry();
+    crate::resident_auto_stop::tests::confirm(&registry.resident_holds("A", "key"), "auto-1");
+    drop(registry.resident_holds("B", "key"));
+    let _ = registry.resident_holds("C", "key");
+    let kept = registry.resident_holds.lock().unwrap();
+    assert!(kept.contains_key(&("A".to_owned(), "key".to_owned())));
+    assert!(
+        !kept.contains_key(&("B".to_owned(), "key".to_owned())),
+        "control"
+    );
+}
+
+/// TEAL-875 (e, same box): every account built for one identity shares its resident's holds;
+/// an entry nothing uses and that holds nothing is dropped.
+#[test]
+fn a_rebuilt_account_shares_its_residents_holds() {
+    let registry = tests::registry();
+    let first = registry.resident_holds("A", "key");
+    assert!(Arc::ptr_eq(&first, &registry.resident_holds("A", "key")));
+    assert!(!Arc::ptr_eq(&first, &registry.resident_holds("B", "key")));
+    assert!(!Arc::ptr_eq(&first, &registry.resident_holds("A", "other")));
+    drop(first);
+    let _ = registry.resident_holds("C", "key");
+    assert_eq!(
+        registry.resident_holds.lock().unwrap().len(),
+        1,
+        "only the entry just taken"
+    );
 }

@@ -28,6 +28,7 @@ function createExchange(store = new FrameStore()) {
     {
       markets: [
         {
+          reduceOnlyMarket: false,
           id: TOKEN_ID,
           symbol: SYMBOL,
           base: 'safe-market',

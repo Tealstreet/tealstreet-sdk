@@ -51,6 +51,7 @@ type FixtureOptions = {
   reversedMarkets?: boolean;
   fillSymbol?: string;
   loaded?: number;
+  ordersToken?: string;
 };
 
 // Independent binary sections exercise the real readers and caller recovery.
@@ -78,6 +79,7 @@ const fixture = ({
   reversedMarkets = false,
   fillSymbol = 'BTCUSDT',
   loaded,
+  ordersToken,
 }: FixtureOptions = {}) => {
   const fillIds = Array.from({ length: fills }, (_, i) => `execution-${i + 1}`);
   const strings = ['BTCUSDT', 'BTC', 'USDT', 'order-1', '1m', 'ETHUSDT', 'ETH', ...fillIds];
@@ -132,6 +134,10 @@ const fixture = ({
     );
   }
   if (loaded !== undefined) table(SECTION.STATUS, [loaded, 0], [0]);
+  if (ordersToken) {
+    const tokenRef = strings.push(ordersToken) - 1;
+    table(SECTION.ORDERS_READ_TOKEN, [tokenRef, 1, 0], []);
+  }
   const encoded = strings.map((value) => new TextEncoder().encode(value));
   const stringBytes = new Uint8Array(
     align8(4 + (strings.length + 1) * 4 + encoded.reduce((size, value) => size + value.length, 0)),
@@ -567,6 +573,172 @@ describe('Rust frame recovery callers', () => {
     },
   );
 
+  it.each(['direct', 'worker'] as const)(
+    'recovers a malformed %s envelope even when market invalidation has a throwing subscriber',
+    async (path) => {
+      const store = new FrameStore();
+      const direct = path === 'direct';
+      const exchange = direct
+        ? new RustEngineExchange('binance', { key: '', secret: '' }, store)
+        : new BaseExchange('binance', { key: '', secret: '' }, store);
+      const snapshot = vi.fn(() => fixture({ total: 100 }));
+      if (exchange instanceof RustEngineExchange) installHost(exchange, snapshot);
+      else vi.spyOn(exchange, 'callMethodInWorker').mockImplementation(async () => bundle(snapshot()) as never);
+      const apply = (frame: ArrayBuffer) => {
+        if (exchange instanceof RustEngineExchange) receive(exchange, frame);
+        else exchange.applyWorkerFrame(frame);
+      };
+      apply(
+        fixture({
+          loaded:
+            LOADED_FLAG.MARKETS |
+            LOADED_FLAG.BALANCE |
+            LOADED_FLAG.ORDERS |
+            LOADED_FLAG.POSITIONS |
+            LOADED_FLAG.POSITIONS_COMPLETE,
+        }),
+      );
+      expect(store.loaded.positionsComplete).toBe(true);
+      const subscriber = vi.fn(() => {
+        throw new Error('market invalidation observer failed');
+      });
+      const unsubscribe = store.subscribe(subscriber);
+      try {
+        expect(() => apply(new ArrayBuffer(0))).not.toThrow();
+        expect(subscriber).toHaveBeenCalled();
+        await settle();
+        expect(snapshot).toHaveBeenCalledOnce();
+        expect(store.balance.total).toBe(100);
+      } finally {
+        unsubscribe();
+        exchange.dispose();
+      }
+    },
+  );
+
+  it.each(['time', 'status', 'capabilities'])(
+    'rejects invalid direct source %s while delivering original fills',
+    (metadata) => {
+      const store = new FrameStore();
+      const exchange = new RustEngineExchange('binance', { key: '', secret: '' }, store);
+      const snapshot = vi.fn(() => fixture({ fills: 0, total: 100 }));
+      installHost(exchange, snapshot);
+      const fill = vi.fn();
+      exchange.on('fill', fill);
+      const original = fixture();
+      const frame = new Uint8Array(original.byteLength + (metadata === 'time' ? 0 : 8));
+      frame.set(new Uint8Array(original));
+      const view = new DataView(frame.buffer);
+      if (metadata === 'time') view.setFloat64(8, NaN, true);
+      else {
+        view.setUint16(6, view.getUint16(6, true) + 1, true);
+        view.setUint16(original.byteLength, metadata === 'status' ? SECTION.STATUS : SECTION.CAPABILITIES, true);
+      }
+      const apply = vi.spyOn(store, 'apply');
+      receive(exchange, frame.buffer);
+      expect(snapshot).toHaveBeenCalledOnce();
+      expect(apply).toHaveBeenCalledOnce();
+      expect(fill).toHaveBeenCalledTimes(2);
+      expect(store.balance.total).toBe(100);
+      exchange.dispose();
+    },
+  );
+
+  it('forwards rejected worker frames so page fills and proof invalidation survive failed recovery', async () => {
+    const token = '01234567-89ab-4def-8123-456789abcdef-000000000001';
+    const worker = new RustEngineExchange('binance', { key: '', secret: '' }, new FrameStore());
+    const store = new FrameStore();
+    const main = new BaseExchange('binance', { key: '', secret: '' }, store);
+    const unavailable = vi.fn(() => {
+      throw new Error('snapshot unavailable');
+    });
+    installHost(worker, unavailable);
+    const request = vi.spyOn(main, 'callMethodInWorker').mockRejectedValue(new Error('worker unavailable'));
+    worker.framesCarryMarketData = true;
+    worker.onFrame = (frame, snapshot) => { main.applyWorkerFrame(frame, snapshot); };
+    const fill = vi.fn();
+    main.on('fill', fill);
+    try {
+      receive(worker, fixture({ ordersToken: token, fills: 0 }));
+      expect(store.hasOrdersReadCover('BTCUSDT', token)).toBe(true);
+      const bad = fixture();
+      new DataView(bad).setFloat64(8, NaN, true);
+      receive(worker, bad);
+      await settle();
+      expect(unavailable).toHaveBeenCalledOnce();
+      expect(request).toHaveBeenCalledOnce();
+      expect(fill).toHaveBeenCalledTimes(2);
+      expect(store.hasOrdersReadCover('BTCUSDT', token)).toBe(false);
+    } finally {
+      worker.dispose();
+      main.dispose();
+    }
+  });
+
+  it('delivers original fills once when source metadata is rejected', async () => {
+    const store = new FrameStore();
+    const exchange = new BaseExchange('binance', { key: '', secret: '' }, store);
+    vi.spyOn(exchange, 'callMethodInWorker').mockResolvedValue(bundle(fixture({ fills: 0 })) as never);
+    const fill = vi.fn();
+    exchange.on('fill', fill);
+    const valid = fixture();
+    const bad = new Uint8Array(valid.byteLength + 8);
+    bad.set(new Uint8Array(valid));
+    const view = new DataView(bad.buffer);
+    view.setUint16(6, view.getUint16(6, true) + 1, true);
+    view.setUint16(valid.byteLength, SECTION.STATUS, true);
+    expect(exchange.applyWorkerFrame(bad.buffer)).toBe(false);
+    expect(fill).toHaveBeenCalledTimes(2);
+    await settle();
+    expect(fill).toHaveBeenCalledTimes(2);
+    exchange.dispose();
+  });
+
+  it('keeps the proof recovery snapshot after a full book repairs the stream', async () => {
+    const store = new FrameStore();
+    const exchange = new BaseExchange('binance', { key: '', secret: '' }, store);
+    const request = vi.spyOn(exchange, 'callMethodInWorker').mockResolvedValue(
+      bundle(fixture({ total: 100, fills: 0 })) as never,
+    );
+    expect(exchange.applyWorkerFrame(fixture({ bookDelta: true }))).toBe(false);
+    expect(exchange.applyWorkerFrame(fixture())).toBe(true);
+    expect(store.needsOrdersProofSnapshot).toBe(true);
+    await settle();
+    expect(request).toHaveBeenCalledOnce();
+    expect(store.balance.total).toBe(100);
+    expect(store.needsOrdersProofSnapshot).toBe(false);
+    exchange.dispose();
+  });
+
+  it.each(['rejected', 'refused'] as const)(
+    'retries a %s recovery snapshot after the book has repaired',
+    async (failure) => {
+      vi.useFakeTimers();
+      const store = new FrameStore();
+      const exchange = new BaseExchange('binance', { key: '', secret: '' }, store);
+      const request = vi.spyOn(exchange, 'callMethodInWorker');
+      if (failure === 'rejected') request.mockRejectedValueOnce(new Error('snapshot unavailable'));
+      else request.mockResolvedValueOnce(bundle(new ArrayBuffer(0)) as never);
+      request.mockResolvedValue(bundle(fixture({ total: 100, fills: 0 })) as never);
+      try {
+        expect(exchange.applyWorkerFrame(fixture({ bookDelta: true }))).toBe(false);
+        expect(exchange.applyWorkerFrame(fixture())).toBe(true);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(request).toHaveBeenCalledOnce();
+        expect(store.needsOrdersProofSnapshot).toBe(true);
+        await vi.advanceTimersByTimeAsync(500);
+        expect(request).toHaveBeenCalledTimes(2);
+        expect(store.balance.total).toBe(100);
+        expect(store.needsOrdersProofSnapshot).toBe(false);
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(request).toHaveBeenCalledTimes(2);
+      } finally {
+        exchange.dispose();
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it('isolates main-thread listener errors from recovery and still emits later fills and sections', async () => {
     const exchange = new BaseExchange('binance', { key: '', secret: '' }, new FrameStore());
     const rpc = vi.spyOn(exchange, 'callMethodInWorker');
@@ -827,20 +999,24 @@ describe('Rust frame recovery callers', () => {
     receive(worker, new ArrayBuffer(0));
     receive(worker, new ArrayBuffer(0));
     expect(snapshot).toHaveBeenCalledTimes(2);
-    const recoveryClock = vi.spyOn(performance, 'now').mockReturnValue(1000);
+    vi.useFakeTimers();
     const main = new BaseExchange('binance', { key: '', secret: '' }, new FrameStore());
     const rpc = vi
       .spyOn(main, 'callMethodInWorker')
       .mockRejectedValueOnce(new Error('worker unavailable'))
       .mockResolvedValue(bundle(fixture({ fills: 0 })) as never);
-    main.applyWorkerFrame(new ArrayBuffer(0));
-    await settle();
-    recoveryClock.mockReturnValue(1500);
-    main.applyWorkerFrame(new ArrayBuffer(0));
-    await settle();
-    expect(rpc).toHaveBeenCalledTimes(2);
-    worker.dispose();
-    main.dispose();
+    try {
+      main.applyWorkerFrame(new ArrayBuffer(0));
+      await vi.advanceTimersByTimeAsync(0);
+      main.applyWorkerFrame(new ArrayBuffer(0));
+      expect(rpc).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(rpc).toHaveBeenCalledTimes(2);
+    } finally {
+      worker.dispose();
+      main.dispose();
+      vi.useRealTimers();
+    }
   });
 
   it('retains query-only leverage during worker-local book recovery without replaying original executions', () => {

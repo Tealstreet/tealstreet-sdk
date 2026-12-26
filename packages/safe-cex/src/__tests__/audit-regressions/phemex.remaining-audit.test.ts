@@ -21,6 +21,7 @@ const createExchange = () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: 'BTC/USDT:USDT',
             symbol: 'BTCUSDT',
             base: 'BTC',
@@ -92,6 +93,7 @@ describe('audit regression: Phemex dormant orders and public subscription cap', 
     const exchange = new PhemexExchange('phemex' as any, { key: 'test', secret: 'test' } as any, store);
     vi.spyOn(exchange, 'fetchMarkets').mockResolvedValue([
       {
+        reduceOnlyMarket: true,
         id: 'ADA/USDT:USDT',
         symbol: 'ADAUSDT',
         base: 'ADA',

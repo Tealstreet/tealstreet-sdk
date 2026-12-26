@@ -1,7 +1,7 @@
-import { failureErrorName, requestFailureFields, transportFailureMessage } from './request-failure.mjs';
+import { failureErrorName, preparationDetail, requestFailureFields, transportFailureMessage } from './request-failure.mjs';
 import { bindGroup, observeResponse } from './managed-http-group.mjs';
 
-/** Closed transport preparation errors; arbitrary provider text never crosses the wire. */
+/** Closed transport preparation errors; provider text crosses only as `preparationDetail`'s redacted form. */
 export class HttpPreparationError extends Error {
   constructor(reason, cause) {
     const admission = reason === 'timedOut' && cause === 'info_admission';
@@ -32,6 +32,9 @@ function preparationReason(error, fallback) {
 
 // Closed /info admission state a host attaches to its refusal; anything else is dropped.
 const admissionCounts = Object.freeze(['info_weight', 'info_queue_depth', 'info_queue_ahead', 'info_debt_ms', 'info_pause_ms']);
+const spendCounts = ['window_ms'];
+for (let i = 1; i <= 3; i++) for (const suffix of ['count', 'weight', 'ms', 'engines']) spendCounts.push(`${i}_${suffix}`);
+const spendOwners = new Set(['page-candle-source', 'page-frame-fed-writer', 'account-worker', 'public-only']);
 const admissionLabels = Object.freeze({
   info_read_class: new Set(['normal', 'critical', 'bulk', 'reconciliation']),
   info_admission_stage: new Set(['prepare', 'dispatch']),
@@ -53,6 +56,20 @@ function admissionFields(error) {
       const value = Object.getOwnPropertyDescriptor(facts, name)?.value;
       if (allowed.has(value)) fields[name] = value;
     }
+    for (const suffix of spendCounts) {
+      const name = `info_spend_${suffix}`;
+      const value = Object.getOwnPropertyDescriptor(facts, name)?.value;
+      if (Number.isFinite(value)) fields[name] = duration(value);
+    }
+    for (let i = 1; i <= 3; i++) {
+      for (const [suffix, allowed] of [['owner', spendOwners], ['class', admissionLabels.info_read_class]]) {
+        const name = `info_spend_${i}_${suffix}`;
+        const value = Object.getOwnPropertyDescriptor(facts, name)?.value;
+        if (allowed.has(value)) fields[name] = value;
+      }
+    }
+    const truncated = Object.getOwnPropertyDescriptor(facts, 'info_spend_truncated')?.value;
+    if (typeof truncated === 'boolean') fields.info_spend_truncated = truncated;
     const changed = Object.getOwnPropertyDescriptor(facts, 'info_generation_changed')?.value;
     if (typeof changed === 'boolean') fields.info_generation_changed = changed;
   } catch { return {}; }
@@ -161,9 +178,14 @@ export class ManagedHttp {
     const admission = code === 'infoAdmissionTimedOut';
     this.failure(resource, admission || code === 'timedOut' ? 'timeout' : code, admission ? 'info_admission' : undefined,
       admission ? admissionFields(error) : {});
+    // Our own closed errors and timeouts carry no extra cause; anything else names its class.
+    const detail = error === undefined || error instanceof HttpPreparationError || code === 'timedOut' || admission
+      ? undefined : preparationDetail(error);
     this.cancel(token);
     const { host } = this;
-    host.run(host.invoke(host.engine.httpPreparationFailed, token, code, host.transport.now()));
+    host.run(detail === undefined
+      ? host.invoke(host.engine.httpPreparationFailed, token, code, host.transport.now())
+      : host.invoke(host.engine.httpPreparationFailed, token, code, host.transport.now(), detail));
   }
 
   execute(action) {
@@ -331,8 +353,10 @@ export class ManagedHttp {
     const { host } = this;
     try {
       const value = await response;
+      if (!this.live(token, resource)) return;
+      // Only a response handed to the engine is evidence that it answered (TEALSTREET-NEXT-F87).
       try { host.noteResponse(resource.owner); } catch { /* Evidence cannot change a response. */ }
-      if (this.live(token, resource)) await host.receive(request, value, () => {
+      await host.receive(request, value, () => {
         this.assertCurrent(resource);
         return this.live(token, resource);
       });
@@ -377,6 +401,10 @@ export function prepareFetch(request, fetcher = globalThis.fetch) {
           sent = true;
           // Start fetch before constructing the response continuation.
           const response = fetcher(url.href, init);
+          try {
+            const observation = packet.onHttpHandoff?.();
+            if (observation !== undefined) void Promise.resolve(observation).catch(() => undefined);
+          } catch { /* Diagnostics cannot affect fetch. */ }
           return Promise.resolve(response).then((value) => {
             const lines = [];
             value.headers.forEach((v, name) => lines.push(`${name}: ${v}`));

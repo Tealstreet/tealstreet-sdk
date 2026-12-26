@@ -38,6 +38,7 @@ function pair() {
 }
 
 const market = (symbol: string, flags: Partial<Market> = {}): Market => ({
+  reduceOnlyMarket: false,
   id: `native-${symbol}`,
   symbol,
   base: symbol.startsWith('BTC') ? 'BTC' : 'ETH',
@@ -95,7 +96,7 @@ describe('independent frame metadata and market identities', () => {
   it('maps reordered multi-market rows and later sections to their actual symbol indices', () => {
     const { deliver, stores } = pair();
     const markets = [
-      market('ETHUSDT', { isExpiring: true, isReadOnly: true }),
+      market('ETHUSDT', { isExpiring: true, isReadOnly: true, isolatedOnly: true }),
       market('BTCUSDT', { isPerpetual: true }),
     ];
     deliver(
@@ -116,9 +117,15 @@ describe('independent frame metadata and market identities', () => {
       }),
     );
     for (const store of stores) {
-      expect(store.markets[0]).toMatchObject({ symbol: 'ETHUSDT', isExpiring: true, isReadOnly: true });
+      expect(store.markets[0]).toMatchObject({
+        symbol: 'ETHUSDT',
+        isExpiring: true,
+        isReadOnly: true,
+        isolatedOnly: true,
+      });
       expect(store.markets[1]).toMatchObject({ symbol: 'BTCUSDT', isPerpetual: true });
       expect(store.markets[1].isExpiring).toBeUndefined();
+      expect(store.markets[1].isolatedOnly).toBeUndefined();
       expect(store.tickers.map((row) => [row.symbol, row.last])).toEqual([
         ['BTCUSDT', 100],
         ['ETHUSDT', 200],

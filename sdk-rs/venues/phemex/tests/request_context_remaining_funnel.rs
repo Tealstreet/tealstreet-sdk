@@ -55,6 +55,8 @@ fn seeded(primary: bool, secondary: bool) -> TestEngine {
         is_spot: None,
         is_perpetual: None,
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
         taker_fee: None,
         maker_fee: None,
     }]);
@@ -230,6 +232,8 @@ fn opt(id: &str) -> PlaceOrderOpts {
         bybit_bbo: None,
         bybit_slippage_tolerance_ticks: None,
         implied_volatility: None,
+        attached_stop_scope: None,
+        replaces_order_id: None,
     }
 }
 fn value(r: &HttpRequest, key: &str) -> String {
@@ -770,21 +774,22 @@ fn native_thousand_split_lots_complete_with_every_id_in_order() {
     let mut order = opt("caller-a");
     order.client_order_id = None;
     order.amount = 1000.;
-    let a = at(
-        &mut e,
-        NOW + 10.,
-        Event::Command(Command::PlaceOrders {
-            command: 51,
-            orders: vec![order],
-        }),
-    );
+    // One order in a thousand lots outlasts the default wait, so its caller names a longer one.
+    let place = Command::PlaceOrders {
+        command: 51,
+        orders: vec![order],
+    };
+    e.handle_command(NOW + 10., place, Some(600_000)).unwrap();
+    e.prepare_dispatch(NOW + 10.);
+    let a = e.drain_actions().collect();
     let mut a = release(&mut e, NOW + 10., a);
     let expected: Vec<_> = (0..1000).map(|i| format!("placed-{i}")).collect();
     for (i, id) in expected.iter().enumerate() {
         let request = wire(&a, "g-orders/create");
         assert_eq!(value(&request, "orderQtyRq"), "1");
         let body=json!({"code":0,"data":{"orderID":id,"clOrdID":value(&request,"clOrdID"),"symbol":"BTCUSDT","side":"Buy","posSide":"Merged","orderType":"Limit","orderQtyRq":"1","priceRp":"69000","ordStatus":"New","execStatus":"New","timeInForce":"GoodTillCancel"}}).to_string();
-        let now = NOW + 11. + i as f64;
+        // Slower than the pace, so each lot goes out on its predecessor's answer.
+        let now = NOW + 11. + 250. * i as f64;
         a = reply(&mut e, now, &request, 200, &body);
         a = release(&mut e, now, a);
     }
@@ -1179,9 +1184,94 @@ fn unsupported_trading_keeps_native_thirty_two_job_precedence() {
     assert_refusal(
         &output,
         950,
-        "Phemex too many active trading commands",
-        None,
+        "Too many requests are in progress for Phemex trading. Your request was not sent. Try again shortly.",
+        Some(ErrorKind::RateLimited),
     );
+}
+
+#[test]
+fn full_trading_table_refuses_placement_without_dispatch() {
+    for symbol in ["BTCUSDT", "ETHUSDT"] {
+        let (mut e, _) = started();
+        let btc = e.store().market("BTCUSDT").unwrap().clone();
+        let eth = Market {
+            id: "ETH/USDT:USDT".into(),
+            symbol: "ETHUSDT".into(),
+            base: "ETH".into(),
+            ..btc.clone()
+        };
+        e.store_mut().set_markets(vec![btc, eth]);
+        let mut first = None;
+        for i in 0..32 {
+            let output = at(
+                &mut e,
+                NOW + 10. + i as f64,
+                Event::Command(Command::PlaceOrders {
+                    command: 900 + i,
+                    orders: vec![opt(&format!("held-{i}"))],
+                }),
+            );
+            prepared(&output, "/g-orders/create");
+            if i == 0 {
+                first = output.into_iter().find_map(|action| match action {
+                    Action::ManagedHttp(action) => match *action {
+                        HttpAction::Prepare {
+                            preparation,
+                            request,
+                            ..
+                        } if request.url.contains("/g-orders/create") => Some(preparation),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+            }
+        }
+        let placement = |command| Command::PlaceOrders {
+            command,
+            orders: vec![PlaceOrderOpts {
+                symbol: symbol.into(),
+                ..opt("refused-placement")
+            }],
+        };
+        let output = at(&mut e, NOW + 50., Event::Command(placement(950)));
+        assert_refusal(
+            &output,
+            950,
+            "Too many requests are in progress for Phemex trading. Your request was not sent. Try again shortly.",
+            Some(ErrorKind::RateLimited),
+        );
+        assert_eq!(
+            terminal(&output, 950)[0].as_ref().unwrap_err().cause_code,
+            Some(safe_cex_engine::error::ErrorCause::PhemexTradingCapacity)
+        );
+        assert!(
+            !output
+                .iter()
+                .any(|action| matches!(action, Action::SetTimer { .. }))
+        );
+
+        e.http_preparation_failed(
+            NOW + 51.,
+            first.unwrap(),
+            safe_cex_engine::request_context::Error::Invalid,
+            safe_cex_engine::VenueError::new("Fixture route refused before sending"),
+        );
+        e.prepare_dispatch(NOW + 51.);
+        let settled: Vec<_> = e.drain_actions().collect();
+        assert!(terminal(&settled, 950).is_empty());
+        assert!(!settled.iter().any(|action| matches!(action,
+            Action::ManagedHttp(action) if matches!(action.as_ref(),
+                HttpAction::Prepare { request, .. } if e.http_command_owner(request.id) == Some(950))
+        )));
+        let retry = at(&mut e, NOW + 52., Event::Command(placement(951)));
+        let path = if symbol == "BTCUSDT" {
+            "/g-orders/create"
+        } else {
+            "/g-accounts/accountPositions"
+        };
+        prepared(&retry, path);
+        assert_eq!(e.http_command_owner(capture(&retry, path).id), Some(951));
+    }
 }
 #[test]
 fn retired_place_settles_from_the_immediate_reconcile_hook_once() {

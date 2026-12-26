@@ -1,6 +1,6 @@
 //! One retained-evidence budget, independent of native execution classification.
 use super::{Error, WriteResult};
-use crate::{ErrorKind, Outcome, Partial, VenueError};
+use crate::{ErrorCause, ErrorKind, Outcome, Partial, VenueError};
 use std::collections::HashSet;
 
 pub(super) const MAX_ATTEMPTS: usize = 256;
@@ -18,15 +18,18 @@ const ID_OVERFLOW: &str = " [truncated IDs: reconcile remaining identities throu
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ResponseProof {
     NativeCodec,
-    Unproven(ErrorKind),
+    Unproven(ErrorKind, Option<ErrorCause>),
 }
 
 impl ResponseProof {
     pub(crate) fn from_status(status: u16) -> Self {
         match status {
-            408 => Self::Unproven(ErrorKind::Timeout),
-            429 => Self::Unproven(ErrorKind::RateLimited),
-            500.. => Self::Unproven(ErrorKind::VenueUnavailable),
+            408 => Self::Unproven(ErrorKind::Timeout, Some(ErrorCause::WriteHttp4xx)),
+            429 => Self::Unproven(ErrorKind::RateLimited, Some(ErrorCause::WriteHttp4xx)),
+            500.. => Self::Unproven(
+                ErrorKind::VenueUnavailable,
+                ErrorCause::unproven_write_http(status),
+            ),
             _ => Self::NativeCodec,
         }
     }
@@ -34,11 +37,13 @@ impl ResponseProof {
     pub(crate) fn error(self) -> Option<VenueError> {
         match self {
             Self::NativeCodec => None,
-            Self::Unproven(kind) => Some(
-                VenueError::new(crate::UNKNOWN_HTTP_OUTCOME_TEXT)
+            Self::Unproven(kind, cause) => {
+                let mut error = VenueError::new(crate::UNKNOWN_HTTP_OUTCOME_TEXT)
                     .kind(kind)
-                    .outcome(Outcome::Unknown),
-            ),
+                    .outcome(Outcome::Unknown);
+                error.cause_code = cause;
+                Some(error)
+            }
         }
     }
 }
@@ -333,6 +338,24 @@ pub(super) fn mark_id_overflow(error: &mut VenueError) {
 mod write_plan_tests {
     use super::*;
     use crate::write_plan::{Element, ElementResult, WritePlan};
+
+    #[test]
+    fn unproven_http_status_has_a_closed_serialized_cause() {
+        for (status, cause) in [
+            (408, "WRITE_HTTP_4XX"),
+            (429, "WRITE_HTTP_4XX"),
+            (503, "WRITE_HTTP_5XX"),
+        ] {
+            let error = ResponseProof::from_status(status).error().unwrap();
+            let wire = serde_json::to_value(error).unwrap();
+            assert_eq!(wire["outcome"], "unknown");
+            assert_eq!(wire["causeCode"], cause);
+        }
+        let outside_http_range = ResponseProof::from_status(600).error().unwrap();
+        assert_eq!(outside_http_range.outcome, Some(Outcome::Unknown));
+        assert_eq!(outside_http_range.cause_code, None);
+        assert!(ResponseProof::from_status(400).error().is_none());
+    }
 
     #[cfg(feature = "http-plans")]
     #[test]

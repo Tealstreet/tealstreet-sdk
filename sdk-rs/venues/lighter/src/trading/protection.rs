@@ -179,6 +179,10 @@ fn standalone(row: &NativeRow) -> bool {
         )
 }
 impl Original {
+    /// A whole-position stop: it can only be moved by a native modify that keeps amount 0.
+    pub(super) fn position_tied(&self) -> bool {
+        self.native.amount == 0
+    }
     pub(super) fn market_slippage_pct(&self) -> Option<f64> {
         let native = &self.native;
         if !matches!(native.order_type, 2 | 4) || native.trigger_price == 0 {
@@ -197,9 +201,15 @@ impl Original {
 
     fn from_row(store: &Store, row: &NativeRow, observed: &Order) -> Option<Self> {
         let native_kind = kind(row)?;
+        // Native amount 0 is Lighter's position-tied stop: it closes the whole position,
+        // as a filled bracket's legs and Lighter's own position TP/SL do (TEAL-942).
+        let tied = number(row, "initial_base_amount")? == 0.0;
+        if tied && !(matches!(native_kind, 2..=5) && observed.reduce_only) {
+            return None;
+        }
         if observed.status != OrderStatus::Open
             || observed.filled != 0.0
-            || observed.remaining != observed.amount
+            || (!tied && observed.remaining != observed.amount)
         {
             return None;
         }
@@ -268,7 +278,7 @@ impl Original {
             reduce_only: observed.reduce_only,
             order_expiry: Some(integer(row, "order_expiry")?),
         };
-        if native.amount == 0
+        if (native.amount == 0) != tied
             || native.amount > MAX_CLIENT_INDEX
             || native.price == 0
             || native.market_id == 255
@@ -328,7 +338,10 @@ impl Lighter {
             }
         }
     }
+    // The source resends its rows only when they change, so they stay until the next
+    // venue state: a later frame that re-dates an order re-derives its original (F7X).
     pub(crate) fn ingest_frame_originals(&mut self, store: &Store) {
+        let mut kept = Vec::new();
         for raw in std::mem::take(&mut self.protection.frame_originals) {
             let Ok(row) = serde_json::from_str::<NativeRow>(&raw) else {
                 continue;
@@ -340,10 +353,15 @@ impl Lighter {
                 continue;
             }
             let Some(order) = store.order(&id) else {
-                self.protection.frame_originals.push(raw);
+                kept.push(raw);
                 continue;
             };
-            if let Some(original) = Original::from_row(store, &row, order) {
+            let current = self
+                .protection
+                .originals
+                .get(&id)
+                .is_some_and(|original| &original.observed == order);
+            if !current && let Some(original) = Original::from_row(store, &row, order) {
                 // A replay cannot regrant native parameters retired by a local modify.
                 if self
                     .protection
@@ -357,7 +375,9 @@ impl Lighter {
                 self.protection.complex.remove(&id);
                 self.protection.originals.insert(id, original);
             }
+            kept.push(raw);
         }
+        self.protection.frame_originals = kept;
     }
     pub(crate) fn observe_mark(&mut self, symbol: &str, field: Option<f64>, now: f64) {
         if let Some(value) = field {
@@ -389,19 +409,27 @@ impl Lighter {
         if !matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit) {
             return Ok(());
         }
-        let (mark, at) = self
+        let (mark, _) = self
             .protection
             .marks
             .get(&order.symbol)
             .copied()
             .filter(|(_, at)| now.is_finite() && now >= *at && now - at <= 5000.0)
             .ok_or_else(|| not_sent("Lighter stop not changed: reference stale"))?;
-        let _ = at;
-        if store.ticker(&order.symbol).is_none_or(|t| t.mark != mark) {
+        // A frame or shared quote may move the stored mark past the native receipt (F7M):
+        // freshness comes only from the receipt, and the trigger must be safe against both.
+        // An unknown stored mark proves nothing either way, so it refuses.
+        let Some(stored) = store
+            .ticker(&order.symbol)
+            .map(|t| t.mark)
+            .filter(|m| m.is_finite() && *m > 0.0)
+        else {
             return Err(not_sent("Lighter stop not changed: reference stale"));
-        }
+        };
         let below = (order.kind == OrderType::StopLoss) == (order.side == OrderSide::Sell);
-        if (below && order.price >= mark) || (!below && order.price <= mark) {
+        if [mark, stored].into_iter().any(|reference| {
+            (below && order.price >= reference) || (!below && order.price <= reference)
+        }) {
             return Err(not_sent("Lighter stop not changed: trigger crossed"));
         }
         Ok(())
@@ -542,6 +570,8 @@ impl Lighter {
                 job.effect = None;
                 job.delay_ms = 0;
                 job.retried_nonce = true;
+                // The refusal was the replacement's; the put-back is a new head.
+                job.head_refused = false;
                 self.trade_kick(cx);
                 return true;
             }

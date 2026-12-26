@@ -46,7 +46,8 @@ export interface EngineCapabilities {
   closedPositions: boolean;
   balanceInfo: boolean;
   marketRefresh: boolean;
-  positionHistory: 'unsupported' | 'fillsAccount' | 'fillsSymbol' | 'bybit' | 'okx' | 'blofin' | 'wooOrders' | 'bitunix';
+  positionHistory:
+    'unsupported' | 'fillsAccount' | 'fillsSymbol' | 'bybit' | 'okx' | 'blofin' | 'wooOrders' | 'bitunix';
   closedPositionFormat: 'unsupported' | 'bybit' | 'okx' | 'blofin' | 'bitunix';
   fillHistoryTime: 'asProvided' | 'secondsOrMilliseconds' | 'nonnegativeSecondsOrMilliseconds';
   stpControls: boolean;
@@ -67,4 +68,23 @@ export interface EngineCapabilities {
   symbolCancelMissesUnseen: boolean;
   /** The source writes read covers; a frame-fed page lifts fences on them (Rust ingest only). */
   orderReadCovers: boolean;
+  /**
+   * The venue itself refuses or clips a reduce-only order that would open or increase a
+   * position (TEAL-486). False for any venue not verified, and absent from older engines.
+   * It describes derivative markets: for a spot symbol on `hyperliquid`, whose perp engine
+   * also lists spot markets, rely on each order's own recorded `reduceOnly` (false there).
+   */
+  enforcesReduceOnly: boolean;
+  /** Conservative default for reduce-only MARKET support; individual Market records take precedence. */
+  reduceOnlyMarket: boolean;
+  /**
+   * The engine refuses, unsent, a limit order that may rest with a stop-loss or take-profit attached:
+   * the venue cannot tie one to the entry (TEAL-1181). Market, IOC and FOK entries still carry legs.
+   */
+  refusesRestingEntryLegs: boolean;
+  /**
+   * The `ensureReferrer` op (Hyperliquid perps): sets Tealstreet's referral code on an account
+   * with none. Only the engine that reads and signs for the account asks, again while it answers `pending`.
+   */
+  referrer: boolean;
 }

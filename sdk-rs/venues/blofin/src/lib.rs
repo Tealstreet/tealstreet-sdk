@@ -29,6 +29,9 @@ pub struct Options {
     pub testnet: bool,
     /// TS enables payload attribution in production builds or with tealstreetProxy.
     pub broker_attribution: bool,
+    /// The account's affiliate BrokerID for the payload `brokerId` (TEAL-634); one that is
+    /// not 1-32 ASCII alphanumerics sends the default. Never the client order ID prefix.
+    pub broker_id: Option<String>,
     pub public_data_only: bool,
     /// Opaque refs from trusted setup; the provider holds the key material.
     pub identities: safe_cex_engine::signing::Identities,
@@ -365,6 +368,12 @@ impl Blofin {
                 t.quote_volume = row.vol24h.0;
             }
         });
+        if !funding {
+            // Every tickers row carries `last`, which is also mark and index: an unchanged
+            // value was still observed, so a quiet price stays fresh for protective edits.
+            cx.store
+                .observe_ticker_fields(&symbol, (1 << 2) | (1 << 3) | (1 << 4));
+        }
         let mask = if funding {
             (1 << 7) | (1 << 8)
         } else {
@@ -516,6 +525,11 @@ impl Blofin {
 }
 
 impl Venue for Blofin {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(unknown_telemetry::project)
     }
@@ -607,9 +621,6 @@ impl Venue for Blofin {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
-        true
-    }
 
     fn guard_pending_placements(&self) -> bool {
         true
@@ -696,6 +707,7 @@ impl Venue for Blofin {
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             position_history: safe_cex_engine::PositionHistory::Blofin,
             closed_position_format: safe_cex_engine::ClosedPositionFormat::Blofin,
             fill_history_time: safe_cex_engine::FillHistoryTime::SecondsOrMilliseconds,
@@ -906,6 +918,8 @@ impl Venue for Blofin {
                             is_spot: None,
                             is_perpetual: None,
                             is_read_only: None,
+                            isolated_only: None,
+                            reduce_only_market: true,
                             taker_fee: None,
                             maker_fee: None,
                         })

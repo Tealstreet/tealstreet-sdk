@@ -54,6 +54,18 @@ test('the NX diagnostic consumer runs only after its TypeScript/Jotai dependenci
   assert.ok(install >= 0 && consumer > install, 'diagnostic consumer requires the frozen NX install first');
 });
 
+test('the enforced-risk web parity step runs every ignored family against the NX checkout', () => {
+  const start = workflow.indexOf('        id: enforced-risk-web\n');
+  assert.ok(start >= 0, 'enforced-risk-web step is missing');
+  const step = workflow.slice(start, workflow.indexOf('\n      - name:', start));
+  // without --include-ignored only the roster test runs, and the step passes having checked no case
+  assert.match(step, /cargo test --locked -p safe-cex-enforced-risk --test parity_web -- --include-ignored\n/);
+  assert.ok(step.includes('ENFORCED_RISK_NX_ROOT: ${{ github.workspace }}/nx\n'));
+  assert.ok(step.includes('working-directory: nx/sdk-rs\n'));
+  assert.ok(step.includes("if: ${{ !cancelled() && steps.install.outcome == 'success' }}\n"));
+  assert.match(step, /\n        run: node harness\/run-all-checks\.mjs\n/);
+});
+
 test('native production Dockerfiles already have a cache-only PR build', () => {
   const image = readFileSync(join(__dirname, '../workflows/docker-native-server-pr.yml'), 'utf8');
   assert.match(image, /dockerfile: sdk-rs\/hosts\/server\/Dockerfile/);

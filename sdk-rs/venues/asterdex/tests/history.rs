@@ -19,6 +19,7 @@ struct Harness {
     events: Vec<(&'static str, String)>,
     /// Command-scoped HISTORY_INCOMPLETE events as (command, reason).
     incomplete: Vec<(f64, String)>,
+    failures: Vec<(u32, safe_cex_engine::VenueError)>,
 }
 
 impl Harness {
@@ -48,6 +49,7 @@ impl Harness {
             done: Vec::new(),
             events: Vec::new(),
             incomplete: Vec::new(),
+            failures: Vec::new(),
         }
     }
     fn collect(&mut self) {
@@ -60,7 +62,8 @@ impl Harness {
                     self.done.push((command, Ok(result)))
                 }
                 Action::Notice(Notice::CommandFailed { command, error }) => {
-                    self.done.push((command, Err(error.legacy_text())))
+                    self.done.push((command, Err(error.legacy_text())));
+                    self.failures.push((command, error.clone()));
                 }
                 Action::Notice(Notice::Event(event)) => {
                     if event.code == code::HISTORY_INCOMPLETE
@@ -1237,4 +1240,17 @@ fn ingestion_windows_map_venue_refusals_and_empty_answers_without_malformed() {
         h.reply(request, 200, "[]");
         assert_eq!(h.result(1).unwrap(), json!([]), "{endpoint}");
     }
+}
+
+#[test]
+fn a_history_read_refused_for_a_missing_agent_is_an_auth_refusal() {
+    // TEALSTREET-NEXT-F8E: the background fills read reached the host untyped.
+    let mut h = Harness::new();
+    h.query(1, fills());
+    let request = h.take("/userTrades");
+    h.reply(request, 200, r#"{"code":-1000,"msg":"No agent found"}"#);
+    let (_, error) = h.failures.iter().find(|(id, _)| *id == 1).expect("failed");
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::AuthInvalid));
+    assert_eq!(error.venue_code.as_deref(), Some("-1000"));
+    assert_eq!(error.message, "No agent found");
 }

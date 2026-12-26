@@ -159,7 +159,8 @@ fn short_aliases_still_require_explicit_market_and_unambiguous_execution() {
                 (Some(json!(-1)), Some("market")),
                 (Some(json!(true)), Some("market")),
             ] {
-                let mut h = ingest(&row(alias, execution, order_type), rest);
+                let ambiguous = row(alias, execution, order_type);
+                let mut h = ingest(&ambiguous, rest);
                 assert!(!state(&mut h).execution_prices.contains_key("alias-stop"));
                 if matches!(alias, "ptp" | "tp") {
                     h.engine
@@ -167,8 +168,19 @@ fn short_aliases_still_require_explicit_market_and_unambiguous_execution() {
                         .update_ticker("BTCUSDT", |t| t.mark = 70.0);
                 }
                 amend(&mut h);
+                // The amend reads the row back once; the same ambiguity still refuses.
+                h.respond(
+                    "orderId=alias-stop",
+                    200,
+                    &json!({"code":"00000","data":{"entrustedList":[ambiguous],"endId":""}})
+                        .to_string(),
+                );
                 let error = h.failures.last().unwrap();
                 assert_eq!(error.outcome, Some(Outcome::NotSent));
+                assert_eq!(
+                    error.cause_code,
+                    Some(safe_cex_engine::error::ErrorCause::ProtectiveAmendRefused)
+                );
                 assert!(error.message.contains("execution price is unavailable"));
                 assert!(!h.requests.iter().any(|r| r.method == Method::Post));
             }

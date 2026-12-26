@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 fn market() -> Value {
     json!({"id":"BTC-27DEC26-100000-C", "symbol":"BTC-27DEC26-100000-C", "base":"BTC",
-        "quote":"USDC", "active":true, "precision":{"amount":0.01,"price":5},
+        "quote":"USDC", "active":true, "reduceOnlyMarket":false, "precision":{"amount":0.01,"price":5},
         "limits":{"amount":{"min":0.01,"max":500},"leverage":{"min":1,"max":1}}})
 }
 

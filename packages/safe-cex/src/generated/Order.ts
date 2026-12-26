@@ -2,6 +2,7 @@
 import type { OrderRejectReason } from "./OrderRejectReason";
 import type { OrderSide } from "./OrderSide";
 import type { OrderStatus } from "./OrderStatus";
+import type { OrderStopScope } from "./OrderStopScope";
 import type { OrderStopTriggerType } from "./OrderStopTriggerType";
 import type { OrderTimeInForce } from "./OrderTimeInForce";
 import type { OrderType } from "./OrderType";
@@ -28,6 +29,7 @@ export type Order = {
     readonly takeProfit?: number;
     readonly stopLoss?: number;
     readonly extra?: {
+        readonly stopScope?: OrderStopScope;
         readonly remainingNative?: number;
         readonly filledInPlacementUnits?: number;
         readonly remainingNotional?: number;

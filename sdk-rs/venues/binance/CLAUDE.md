@@ -22,3 +22,8 @@ USD-M cascade cancels use the algo endpoint; its `-2011`/`-2013` settles the leg
 journal outcomes and warnings while independent remaining legs continue. Unknown
 is never resent; the engine-owned independent plan also continues bounded sibling
 cleanup after transport/503 Unknown, retaining per-leg deadline warnings (TEAL-362).
+
+A refused Spot user-data subscription names Binance's code and message, with any
+`request ip` suffix cut (TEALSTREET-NEXT-EFC). A -1021 reads `/api/v3/time` once per socket
+and resubscribes on that socket; a second -1021 or an unreadable time retires it. Other
+refusals, such as -2015, retire straight away as before.

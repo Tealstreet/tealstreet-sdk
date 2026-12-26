@@ -99,8 +99,27 @@ pub fn login_digest_for(text: &str, owner: &str, now_ms: f64) -> Result<[u8; 32]
     Ok(login_digest(statement.timestamp))
 }
 
-/// The action digest and the login digest of an order statement.
+/// The action digest and the login digest of an order statement, as the device
+/// checks it: the nonce must also sit within the freshness window of the stamp.
 pub fn order_digests(text: &str, signer: &Signer<'_>) -> Result<([u8; 32], [u8; 32]), SignError> {
+    digests(text, signer, true)
+}
+
+/// The engine's own derivation. Its nonce comes from the raw host clock and its
+/// stamp from the calibrated protocol clock, which can sit apart after a suspend
+/// or a clock correction, so it does not bind one to the other.
+pub(crate) fn engine_order_digests(
+    text: &str,
+    signer: &Signer<'_>,
+) -> Result<([u8; 32], [u8; 32]), SignError> {
+    digests(text, signer, false)
+}
+
+fn digests(
+    text: &str,
+    signer: &Signer<'_>,
+    bind_nonce: bool,
+) -> Result<([u8; 32], [u8; 32]), SignError> {
     if text.len() > MAX_LEN {
         return Err(SignError::InvalidRequest);
     }
@@ -110,8 +129,10 @@ pub fn order_digests(text: &str, signer: &Signer<'_>) -> Result<([u8; 32], [u8; 
     if s.kind != ORDER
         || s.testnet != signer.testnet
         || s.expiry <= stamp_sec
+        // A stamp within the freshness window can still carry an expiry already past.
+        || (s.expiry as f64) * 1000. <= signer.now_ms
         || s.expiry > stamp_sec + MAX_LIFETIME_SEC
-        || (s.nonce / 1_000_000).abs_diff(s.timestamp) > FRESH_MS
+        || bind_nonce && (s.nonce / 1_000_000).abs_diff(s.timestamp) > FRESH_MS
     {
         return Err(SignError::InvalidRequest);
     }

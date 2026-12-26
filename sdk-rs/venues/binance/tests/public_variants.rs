@@ -57,6 +57,7 @@ fn spot_uses_filter_increments_and_daily_bid_ask_without_futures_requests() {
     let m = &h.engine.store().markets()[0];
     assert_eq!(m.id, "BTC/USDT");
     assert_eq!(m.is_spot, Some(true));
+    assert!(!m.reduce_only_market);
     assert_eq!(m.precision.amount, 0.00001);
     assert_eq!(m.precision.price, 0.01);
     assert_eq!(m.limits.amount.max, 9000.0);
@@ -123,6 +124,7 @@ fn coin_m_uses_contract_status_size_and_base_volume() {
     assert_eq!(m.id, "BTC/USD:BTC");
     assert_eq!(m.contract_size, Some(100.0));
     assert_eq!(m.is_inverse, Some(true));
+    assert!(m.reduce_only_market);
     assert_eq!(m.precision.amount, 1.0);
     assert_eq!(m.limits.amount.max, 120.0);
     let t = &h.engine.store().tickers()[0];
@@ -502,4 +504,24 @@ fn replaced_book_subscription_ignores_its_old_snapshot_after_the_new_reply() {
         assert_eq!(h.engine.book(symbol).unwrap().best_bid(), Some(101.0));
         assert!(!h.has_request(depth));
     }
+}
+
+#[test]
+fn spot_reads_its_minimum_order_value_from_the_notional_filter() {
+    let mut h = Harness::started(Options {
+        variant: Variant::Spot,
+        public_data_only: true,
+        ..Options::default()
+    });
+    let info = SPOT_INFO.replace(
+        r#""filters":["#,
+        r#""filters":[{"filterType":"NOTIONAL","minNotional":"5.00000000","applyMinToMarket":true,"maxNotional":"9000000.00000000","applyMaxToMarket":false,"avgPriceMins":5},"#,
+    );
+    h.respond("/api/v3/exchangeInfo", 200, &info);
+    h.respond("/api/v3/ticker/24hr", 200, SPOT_DAILY);
+    let market = h.engine.store().market("BTCUSDT").unwrap();
+    let minimum = h
+        .engine
+        .order_minimum(market, safe_cex_engine::model::OrderType::Market);
+    assert_eq!(minimum.value, 5.0);
 }

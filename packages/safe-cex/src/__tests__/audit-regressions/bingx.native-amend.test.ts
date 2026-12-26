@@ -20,6 +20,7 @@ import { BingxExchange } from '../reference/bingx/bingx.exchange';
 import { ENDPOINTS } from '../reference/bingx/bingx.types';
 
 const MARKET: Market = {
+  reduceOnlyMarket: true,
   id: 'BTC-USDT',
   symbol: 'BTCUSDT',
   base: 'BTC',

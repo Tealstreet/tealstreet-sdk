@@ -1354,110 +1354,75 @@
   ],
   "coinbase": [
     {
-      "symbol": "BTC-PERP-INTX",
+      "symbol": "BTC_USDC-PERPETUAL",
       "base": "BTC",
       "quote": "USDC",
-      "id": "BTC-PERP-INTX",
+      "id": "BTC_USDC-PERPETUAL",
       "_source": "live",
       "binance": "BTCUSDC"
     },
     {
-      "symbol": "ETH-PERP-INTX",
+      "symbol": "ETH_USDC-PERPETUAL",
       "base": "ETH",
       "quote": "USDC",
-      "id": "ETH-PERP-INTX",
+      "id": "ETH_USDC-PERPETUAL",
       "binance": "ETHUSDC"
     },
     {
-      "symbol": "1000PEPE-PERP-INTX",
-      "base": "PEPE",
+      "symbol": "SOL_USDC-PERPETUAL",
+      "base": "SOL",
       "quote": "USDC",
-      "id": "1000PEPE-PERP-INTX",
+      "id": "SOL_USDC-PERPETUAL",
+      "binance": "SOLUSDC"
+    },
+    {
+      "symbol": "1000PEPE_USDC-PERPETUAL",
+      "base": "1000PEPE",
+      "quote": "USDC",
+      "id": "1000PEPE_USDC-PERPETUAL",
       "binance": "1000PEPEUSDC"
     },
     {
-      "symbol": "W-PERP-INTX",
+      "symbol": "W_USDC-PERPETUAL",
       "base": "W",
       "quote": "USDC",
-      "id": "W-PERP-INTX",
+      "id": "W_USDC-PERPETUAL",
       "binance": "WUSDC"
     },
     {
-      "symbol": "INJ-PERP-INTX",
+      "symbol": "INJ_USDC-PERPETUAL",
       "base": "INJ",
       "quote": "USDC",
-      "id": "INJ-PERP-INTX",
+      "id": "INJ_USDC-PERPETUAL",
       "binance": "INJUSDC"
     },
     {
-      "symbol": "ORDI-PERP-INTX",
-      "base": "ORDI",
-      "quote": "USDC",
-      "id": "ORDI-PERP-INTX",
-      "binance": "ORDIUSDC"
-    },
-    {
-      "symbol": "EIGEN-PERP-INTX",
+      "symbol": "EIGEN_USDC-PERPETUAL",
       "base": "EIGEN",
       "quote": "USDC",
-      "id": "EIGEN-PERP-INTX",
+      "id": "EIGEN_USDC-PERPETUAL",
       "binance": "EIGENUSDC"
     },
     {
-      "symbol": "MEME-PERP-INTX",
-      "base": "MEME",
-      "quote": "USDC",
-      "id": "MEME-PERP-INTX",
-      "binance": "MEMEUSDC"
-    },
-    {
-      "symbol": "RAY-PERP-INTX",
-      "base": "RAY",
-      "quote": "USDC",
-      "id": "RAY-PERP-INTX",
-      "binance": "RAYUSDC"
-    },
-    {
-      "symbol": "1000TOSHI-PERP-INTX",
-      "base": "TOSHI",
-      "quote": "USDC",
-      "id": "1000TOSHI-PERP-INTX",
-      "binance": "1000TOSHIUSDC"
-    },
-    {
-      "symbol": "CAKE-PERP-INTX",
-      "base": "CAKE",
-      "quote": "USDC",
-      "id": "CAKE-PERP-INTX",
-      "binance": "CAKEUSDC"
-    },
-    {
-      "symbol": "A-PERP-INTX",
-      "base": "A",
-      "quote": "USDC",
-      "id": "A-PERP-INTX",
-      "binance": "AUSDC"
-    },
-    {
-      "symbol": "WLFI-PERP-INTX",
+      "symbol": "WLFI_USDC-PERPETUAL",
       "base": "WLFI",
       "quote": "USDC",
-      "id": "WLFI-PERP-INTX",
+      "id": "WLFI_USDC-PERPETUAL",
       "binance": "WLFIUSDC"
     },
     {
-      "symbol": "SENT-PERP-INTX",
-      "base": "SENT",
-      "quote": "USDC",
-      "id": "SENT-PERP-INTX",
-      "binance": "SENTUSDC"
-    },
-    {
-      "symbol": "MSFT-PERP-INTX",
+      "symbol": "MSFT_USDC-PERPETUAL",
       "base": "MSFT",
       "quote": "USDC",
-      "id": "MSFT-PERP-INTX",
+      "id": "MSFT_USDC-PERPETUAL",
       "binance": "MSFTUSDC"
+    },
+    {
+      "symbol": "PUMP_USDC-PERPETUAL",
+      "base": "PUMP",
+      "quote": "USDC",
+      "id": "PUMP_USDC-PERPETUAL",
+      "binance": "PUMPUSDC"
     }
   ],
   "coinbasespot": [
@@ -1618,7 +1583,7 @@
   ],
   "derive": [
     {
-      "symbol": "BTC-PERP",
+      "symbol": "BTCUSDC",
       "base": "BTC",
       "quote": "USDC",
       "id": "BTC-PERP",
@@ -1626,32 +1591,32 @@
       "binance": "BTCUSDC"
     },
     {
-      "symbol": "ETH-PERP",
+      "symbol": "ETHUSDC",
       "base": "ETH",
       "quote": "USDC",
       "id": "ETH-PERP",
       "binance": "ETHUSDC"
     },
     {
-      "symbol": "US500-PERP",
+      "symbol": "XAUTUSDC",
+      "base": "XAUT",
+      "quote": "USDC",
+      "id": "XAUT-PERP",
+      "binance": "XAUTUSDC"
+    },
+    {
+      "symbol": "US500USDC",
       "base": "US500",
       "quote": "USDC",
       "id": "US500-PERP",
       "binance": "US500USDC"
     },
     {
-      "symbol": "PUMP-PERP",
+      "symbol": "PUMPUSDC",
       "base": "PUMP",
       "quote": "USDC",
       "id": "PUMP-PERP",
       "binance": "PUMPUSDC"
-    },
-    {
-      "symbol": "XAUT-PERP",
-      "base": "XAUT",
-      "quote": "USDC",
-      "id": "XAUT-PERP",
-      "binance": "XAUTUSDC"
     }
   ],
   "hyperliquid": [
@@ -1917,22 +1882,22 @@
   ],
   "kucoin": [
     {
-      "symbol": "XBTUSDTM",
-      "base": "XBT",
+      "symbol": "BTCUSDT",
+      "base": "BTC",
       "quote": "USDT",
       "id": "XBTUSDTM",
-      "_source": "code-verified",
+      "_source": "live",
       "binance": "BTCUSDT"
     },
     {
-      "symbol": "ETHUSDTM",
+      "symbol": "ETHUSDT",
       "base": "ETH",
       "quote": "USDT",
       "id": "ETHUSDTM",
       "binance": "ETHUSDT"
     },
     {
-      "symbol": "SOLUSDTM",
+      "symbol": "SOLUSDT",
       "base": "SOL",
       "quote": "USDT",
       "id": "SOLUSDTM",
@@ -2523,6 +2488,61 @@
       "quote": "USDC",
       "id": "ETH/USDC:USDC",
       "binance": "ETHUSDC"
+    }
+  ],
+  "binanceinverse": [
+    {
+      "symbol": "BTCUSD_PERP",
+      "base": "BTC",
+      "quote": "USD",
+      "id": "BTC/USD:BTC",
+      "_source": "live",
+      "binance": "BTCUSD"
+    },
+    {
+      "symbol": "ETHUSD_PERP",
+      "base": "ETH",
+      "quote": "USD",
+      "id": "ETH/USD:ETH",
+      "binance": "ETHUSD"
+    },
+    {
+      "symbol": "DOGEUSD_PERP",
+      "base": "DOGE",
+      "quote": "USD",
+      "id": "DOGE/USD:DOGE",
+      "binance": "DOGEUSD"
+    }
+  ],
+  "krakenspot": [
+    {
+      "symbol": "XBT/USD",
+      "base": "BTC",
+      "quote": "USD",
+      "id": "BTC/USD",
+      "_source": "live",
+      "binance": "BTCUSD"
+    },
+    {
+      "symbol": "XBT/USDT",
+      "base": "BTC",
+      "quote": "USDT",
+      "id": "BTC/USDT",
+      "binance": "BTCUSDT"
+    },
+    {
+      "symbol": "ETH/USD",
+      "base": "ETH",
+      "quote": "USD",
+      "id": "ETH/USD",
+      "binance": "ETHUSD"
+    },
+    {
+      "symbol": "AIXBT/USD",
+      "base": "AIXBT",
+      "quote": "USD",
+      "id": "AIXBT/USD",
+      "binance": "AIXBTUSD"
     }
   ]
 }

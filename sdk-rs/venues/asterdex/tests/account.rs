@@ -2896,3 +2896,113 @@ fn a_venue_cancelled_leg_stays_cancelled_when_aster_has_no_record() {
         );
     }
 }
+
+const READ_TOKEN: &str = "01234567-89ab-4def-8123-456789abcdef-000000000001";
+const COVER_LIMIT: &str = r#"{"orderId":200,"symbol":"BTCUSDT","type":"LIMIT","side":"SELL","price":"110","origQty":"1","executedQty":"0","status":"NEW","timeInForce":"GTC","reduceOnly":false,"closePosition":false}"#;
+const COVER_STOP: &str = r#"{"orderId":992,"symbol":"BTCUSDT","type":"STOP_MARKET","side":"SELL","price":"0","stopPrice":"90","origQty":"1","executedQty":"0","reduceOnly":true,"closePosition":false,"workingType":"MARK_PRICE","priceProtect":false,"status":"NEW"}"#;
+
+/// Asks for a causal read of BTCUSDT; only a read released after this can answer.
+fn ask_for_cover(h: &mut H) {
+    h.event(Event::Command(safe_cex_engine::Command::Venue {
+        command: 900,
+        action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+            symbols: Some(vec!["BTCUSDT".into()]),
+            token: READ_TOKEN.into(),
+        },
+    }));
+    assert!(h.failures.is_empty(), "{:?}", h.failures);
+}
+fn covered(h: &mut H) -> bool {
+    use safe_cex_engine::wire::{section, sections};
+    sections(h.engine.snapshot_frame(h.now)).any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+}
+
+/// One `openOrders` answer lists limits and conditional orders alike.
+#[test]
+fn a_complete_orders_read_with_its_stops_answers_a_causal_ask() {
+    let mut h = H::new();
+    assert!(!covered(&mut h));
+    ask_for_cover(&mut h);
+    assert!(!covered(&mut h), "nothing answered yet");
+    h.reply("/openOrders", &format!("[{COVER_LIMIT},{COVER_STOP}]"));
+    assert!(covered(&mut h));
+    let stop = h.engine.store().order("992").unwrap();
+    assert_eq!(
+        (stop.kind, stop.price),
+        (safe_cex_engine::model::OrderType::StopLoss, 90.0)
+    );
+    assert!(h.engine.store().order("200").is_some());
+}
+#[test]
+fn a_read_released_before_the_ask_does_not_answer_it() {
+    let mut h = H::new();
+    h.ws(order(10.0, "NEW", "0", 0));
+    h.fire_after(10_000.0);
+    let earlier = h.take("/openOrders");
+    ask_for_cover(&mut h);
+    h.respond(earlier, "[]");
+    assert!(!covered(&mut h));
+    h.reply("/openOrders", "[]");
+    assert!(covered(&mut h));
+}
+#[test]
+fn a_failed_or_partly_unreadable_orders_read_never_covers() {
+    let unreadable = format!(
+        "[{COVER_LIMIT},{}]",
+        COVER_STOP.replace(r#""origQty":"1""#, r#""origQty":"bad""#)
+    );
+    for (status, body) in [
+        (503, "Service Unavailable"),
+        (200, r#"{"code":-1000,"msg":"unknown"}"#),
+        (200, unreadable.as_str()),
+    ] {
+        let mut h = H::new();
+        ask_for_cover(&mut h);
+        let read = h.take("/openOrders");
+        h.respond_status(read, status, body);
+        assert!(!covered(&mut h), "{status} {body}");
+    }
+}
+#[test]
+fn an_order_placed_after_the_read_started_leaves_it_without_a_cover() {
+    let mut h = H::new();
+    ask_for_cover(&mut h);
+    let read = h.take("/openOrders");
+    h.ws(order(10.0, "NEW", "0", 0));
+    h.respond(read, "[]");
+    assert!(!covered(&mut h));
+    assert!(h.engine.store().order("123").is_some(), "the order stays");
+    h.fire_after(10_000.0);
+    h.reply(
+        "/openOrders",
+        r#"[{"symbol":"BTCUSDT","orderId":123,"price":"100","origQty":"2","executedQty":"0","status":"NEW","side":"BUY","type":"LIMIT","time":10}]"#,
+    );
+    assert!(covered(&mut h), "the next read covers it");
+    assert!(h.engine.store().order("123").is_some());
+}
+/// Aster can still list an order whose end it already reported: that list proves nothing.
+#[test]
+fn a_list_that_still_holds_an_ended_order_never_covers() {
+    let mut h = H::new();
+    h.ws(order(10.0, "NEW", "0", 0));
+    h.ws(order(11.0, "CANCELED", "0", 0));
+    ask_for_cover(&mut h);
+    h.reply(
+        "/openOrders",
+        r#"[{"symbol":"BTCUSDT","orderId":123,"price":"100","origQty":"2","executedQty":"0","status":"NEW","side":"BUY","type":"LIMIT","time":10}]"#,
+    );
+    assert!(!covered(&mut h));
+}
+/// The cover speaks only for carried markets; an unreadable row naming none might be on one.
+#[test]
+fn an_uncarried_market_leaves_the_carried_ones_covered_and_an_unnamed_one_does_not() {
+    let unreadable = COVER_STOP.replace(r#""origQty":"1""#, r#""origQty":"bad""#);
+    for (symbol, proves) in [("GONEUSDT", true), ("", false)] {
+        let mut h = H::new();
+        ask_for_cover(&mut h);
+        let other = unreadable.replace("BTCUSDT", symbol);
+        h.reply("/openOrders", &format!("[{COVER_LIMIT},{other}]"));
+        assert_eq!(covered(&mut h), proves, "{symbol}");
+        assert!(h.engine.store().order("200").is_some());
+    }
+}

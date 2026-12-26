@@ -77,10 +77,14 @@ it('keeps the default cached path when fresh-context support is undeclared, incl
   expect(command).not.toHaveBeenCalled();
 });
 
-it('the shared construction declaration enables only the Phemex resolver until another venue declares a helper', () => {
+it('the shared construction declaration enables a helper only on the venues that declare it', () => {
   expect(construction.deriveBridgeConstruction('phemex', { key: '', secret: '' }).helpers).toEqual({
     resolveLeverageContext: true,
   });
-  for (const name of ['bybit', 'okx', 'binance'] as const)
+  for (const name of ['bybit', 'bybitinverse', 'bybitspot', 'bybitdemo'] as const)
+    expect(construction.deriveBridgeConstruction(name, { key: '', secret: '' }).helpers).toEqual({
+      tickerInterest: true,
+    });
+  for (const name of ['hyrotrader', 'okx', 'binance'] as const)
     expect(construction.deriveBridgeConstruction(name, { key: '', secret: '' }).helpers).toBeUndefined();
 });

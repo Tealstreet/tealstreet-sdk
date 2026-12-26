@@ -405,6 +405,24 @@ describe('Worker-mirror manual writes without a frame-fed implementation', () =>
     expect(calls.map(({ method }) => method)).toEqual(['fetchOHLCV', 'fetchOHLCV']);
   });
 
+  it('leaves a placement its source blocked until orders are re-read to the caller', async () => {
+    const fake = fakeModule('mexc', false);
+    setWasmEngineLoader(async () => fake.module);
+    const { exchange, bridge } = mirror('mexc', {});
+    const errors: unknown[] = [];
+    exchange.on('error', (error: unknown) => errors.push(error));
+    exchange.off('callMethod', bridge);
+    exchange.on('callMethod', (event: { requestId: string }) => {
+      exchange.emitter.emit('callMethod:done', {
+        requestId: event.requestId,
+        success: false,
+        result: { message: 'blocked', outcome: 'notSent', causeCode: 'ORDER_FENCED' },
+      });
+    });
+    await expect(exchange.placeOrder(placed)).rejects.toMatchObject({ causeCode: 'ORDER_FENCED' });
+    expect(errors).toEqual([]);
+  });
+
   it.each([false, true])(
     'preserves caller-owned hosted placement error reporting (callerReports=%s)',
     async (callerReportsPlacementFailures) => {

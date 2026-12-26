@@ -12,6 +12,7 @@ import { DEFAULT_ENFORCED_RISK_BUFFER_BPS } from './enforcedRiskSettings';
  */
 
 export const LINEAR_BTCUSDT: Market = {
+  reduceOnlyMarket: false,
   id: 'BTCUSDT',
   symbol: 'BTCUSDT',
   base: 'BTC',
@@ -26,6 +27,7 @@ export const LINEAR_BTCUSDT: Market = {
 
 /** Coin-margined inverse: 1 contract = 1 USD, balance held in BTC. */
 export const INVERSE_BTCUSD: Market = {
+  reduceOnlyMarket: false,
   id: 'BTCUSD',
   symbol: 'BTCUSD',
   base: 'BTC',
@@ -40,6 +42,7 @@ export const INVERSE_BTCUSD: Market = {
 
 /** Quanto: 1 contract = 1 USD per ETH-dollar, settled in BTC (PnL divides by the BTC price). */
 export const QUANTO_ETHUSD: Market = {
+  reduceOnlyMarket: false,
   id: 'ETHUSD',
   symbol: 'ETHUSD',
   base: 'ETH',

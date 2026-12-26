@@ -126,7 +126,15 @@ async fn different_credentials_share_the_users_proof_concurrency_bound() {
         key: "another-key".into(),
         ..Default::default()
     };
-    assert!(registry.probe_permit("alice", &init).is_err());
+    let Err(refusal) = registry.probe_permit("alice", &init) else {
+        panic!("the per-user work limit must refuse another credential");
+    };
+    assert!(refusal.transient);
+    assert!(matches!(refusal.stage, RefusalStage::Capacity));
+    assert_eq!(
+        refusal.error_kind,
+        Some(safe_cex_engine::ErrorKind::RateLimited)
+    );
     assert!(registry.probe_permit("bob", &init).is_ok());
     drop(permits);
     assert!(registry.probe_permit("alice", &init).is_ok());
@@ -188,6 +196,7 @@ async fn canceled_proof_task_and_timeout_return_the_users_admission_place() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn existing_delegated_public_join_waits_for_pacing_and_reuses_its_resident() {
     tokio::task::LocalSet::new()

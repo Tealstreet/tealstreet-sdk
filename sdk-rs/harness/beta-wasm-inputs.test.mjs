@@ -244,7 +244,7 @@ test('the build roots are the scripts the release actually runs', () => {
   assert.deepEqual(specifiers(read('sdk-rs/harness/build.sh')), ['./hosts/wasm/js/venues.mjs']);
   const scripts = JSON.parse(read('package.json')).scripts;
   assert.equal(scripts['rust:build-wasm'], 'bash sdk-rs/harness/build.sh');
-  assert.equal(scripts['rust:test-families'], 'node --test sdk-rs/harness/families.integration.mjs');
+  assert.equal(scripts['rust:test-families'], 'node scripts/node-test.mjs sdk-rs/harness/families.integration.mjs');
   const workflow = read('.github/workflows/rust-beta-wasm-release.yml');
   for (const used of ['rust:build-wasm', 'rust:test-families', 'sdk-rs/hosts/wasm/js/generate-beta-loader.mjs', 'sdk-rs/harness/beta-wasm-inputs.mjs']) {
     assert.ok(workflow.includes(used), used);

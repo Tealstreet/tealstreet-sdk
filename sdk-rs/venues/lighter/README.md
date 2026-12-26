@@ -18,7 +18,11 @@ order indexes from that journal; engine-owned HTTP failures emit through the
 engine hook. This is the approved
 stop-after-UNKNOWN parity exception; uncertain placements are never replayed.
 Acknowledged group legs remain uncertain until individually observed, including
-when a later write fails.
+when a later write fails: that failure is Unknown and lists the unproven legs as
+unknown, while a definitively refused later order is listed as neither (TEAL-913).
+A submission made while legs are unproven stages the same words, so an
+engine-sealed 5xx or timeout lists them too; the Unknown telemetry hook drops
+those staged unknown indexes from its placed ids.
 
 Protective edits use a genuine MARK receipt no older than five seconds. Missing
 or stale proof triggers one unsigned target-market orderBookDetails read under
@@ -38,7 +42,11 @@ loss or uncertainty remains unchanged.
 
 Frame state v2 adds the source's exact validated standalone native parameters;
 receivers validate them against the ingested order without importing any MARK
-receipt. Empty provenance still exports the existing 11-byte v1 form; new readers
+receipt. Receivers keep those rows until the next venue state, because the source
+resends them only when they change. A later frame that changes the order without
+changing its row re-derives the original against the order it now holds
+(TEALSTREET-NEXT-F7X). An unreadable venue state also counts as the next one: it
+drops the rows it replaced. Empty provenance still exports the existing 11-byte v1 form; new readers
 accept both versions. A v1 source grants no protective-edit provenance. Deploy
 matching source and receiver builds to use v2; older readers reject the new
 version. See [protective edits](../../../../docs/plans/callers/lighter-protective-edits.md).
@@ -54,34 +62,26 @@ rows revoke prior edit provenance rather than borrowing missing fields, and v1
 frames cannot grant it. A complete accepted native row can grant it again.
 The shared engine reports this refusal as a warning only with no write effects.
 
+A position-tied stop (native amount 0: a filled bracket's legs, or a position TP/SL
+from Lighter's own site) closes the whole position and is a valid original (TEAL-942).
+It moves only by native ModifyOrder with amount 0 while it waits on MARK, price only:
+a size change, or any edit that would need a cancel and replacement, refuses `NotSent`.
+
+An edit by the ID a placement returned (its client index) targets the native row once the
+stream has named it. Our optimistic copy under that index stays listed until the next
+census but holds no original, so editing it always refused (TEAL-942).
+
 ## Builder-fee exemptions
 
 Attributed Lighter orders carry Tealstreet's builder fee (`builder()` in
-`src/trading.rs`). `Options::builder_exemption` can remove it for one approved
-account, and only with a Tealstreet-signed token (`src/builder_exemption.rs`):
+`src/trading.rs`). `Options::builder_fee_exempt` removes it: the order carries no
+`L2TxAttributes`, and the fee gate's tier check (`accountLimits`) and approval read
+(`/account?`) are skipped with it. The decision is latched per job at the fee gate,
+so a nonce retry re-signs the same way.
 
-- Token `lbx1.<account>.<expires unix s>.<key id>.<signature>`; the Ed25519
-  signature covers a domain-separated payload naming the network (`mainnet` or
-  `robinhood`), the account index, the expiry and the key id.
-- Accepted public keys are the compiled-in `KEYS` list, empty until Tealstreet
-  adds its offline key; `shipped_keys_are_pinned` fails on any unreviewed change.
-- Honoured only when the token verifies, names the account being traded,
-  has not expired and expires within 400 days. Anything else keeps the fee, the
-  tier check and the approval flow unchanged (fail closed).
-- Decided once per job, when it first reaches the fee gate: the tier check, the
-  approval read and every signed transaction of that job follow that decision,
-  even if the token expires or comes into range mid-job.
-- Threat model: a token covers every market of its account (no market field;
-  sub-accounts have their own indices). It has no serial, so a leaked token
-  stays valid until it expires or `KEYS` rotates, and with no issued-at time
-  the 400-day bound applies to the time remaining, not to the issued lifetime.
-- Tests drive the exempt path with a fixed-seed key that only the
-  `builder-exemption-test-key` feature accepts. Only this crate's own
-  dev-dependency enables it, and a WASM build with it fails to compile.
-- Plumbed as `lighterBuilderExemption` in the Rust registry options only; it is
-  not part of the public TS `ExchangeOptions` and is never set from the terminal.
-- Offline tooling: `cargo run -p safe-cex-venue-lighter --example builder_exemption -- keygen|sign|check`.
-  The seed file is the signing key and must stay offline.
+The flag is set only by the registry from the one cross-venue engine option
+`builderFeeExempt` (`EngineOptions::builder_fee_exempt`); there is no Lighter-specific
+public option. The earlier signed `lbx1.` token path was removed: no key was ever shipped.
 
 Note: `lighterIntegratorAccountIndex` (public, mutable) overrides the integrator
 on every network, matching the legacy TS resolver. Whether production should
@@ -182,6 +182,19 @@ take its nonce, so continuing the local sequence made the next write fail
 that expires invalidate the counter, so the next write reads `nextNonce` first.
 An order-status refusal (`canceled-margin-not-allowed`) executed its transaction
 and keeps the sequence.
+
+**Each transaction gets its own nonce resync** (TEALSTREET-NEXT-FC5). The counter is
+per engine, so another tab, device or app signing with the same API key can leave it
+stale. A single, ungrouped place, cancel or setting (never a modify) answered `21104` is
+re-signed once with a fresh `nextNonce`, once per transaction rather than once per command.
+It is never retried when rate-limited (405/429), on 5xx, or for a protective edit answered
+408, and a protective put-back never retries.
+
+Only a definitive lone `21104` refusal, with nothing earlier in the command acknowledged,
+ends `Rejected` with cause `STALE_NONCE` and asks the user to try again. Every other
+`21104` (grouped or batched, rate-limited, unproven, or after an earlier
+acknowledged write) keeps the existing outcome and wording rules: see `Request::Submit` in
+`src/trading.rs` and its tests.
 
 ## Cancel ids (TEAL-303)
 

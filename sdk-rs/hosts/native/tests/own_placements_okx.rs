@@ -373,6 +373,38 @@ fn a_late_first_look_at_a_joined_algo_is_claimed_by_neither_login() {
     assert!(!a_ledger.placed(SYMBOL, CHILD), "A never claims B's leg");
 }
 
+/// The failures `how_pool` reports for an order it had sent: a tunnel closed at its token's
+/// expiry, and one refused there. Neither may read as rejected by the exchange.
+#[test]
+fn an_order_lost_with_its_tunnel_is_unknown_and_never_resent() {
+    for error in [
+        "HTTP tunnel closed: tunnel closed",
+        "tunnel request failed: Unauthorized: Please authenticate first",
+    ] {
+        let (mut e, _, _) = ready();
+        let out = place(&mut e, FULL_SL);
+        let Action::Http(sent) = write(&out).clone() else {
+            unreachable!()
+        };
+        let request = sent.id;
+        e.handle(7.0, Event::HttpFailed { request, error });
+        let after = prepared(&mut e, 7.0);
+        let outcome = after.iter().find_map(|action| match action {
+            Action::Notice(Notice::CommandFailed {
+                command: 1, error, ..
+            }) => error.outcome,
+            _ => None,
+        });
+        assert_eq!(outcome, Some(safe_cex_engine::Outcome::Unknown), "{error}");
+        assert!(
+            !after
+                .iter()
+                .any(|a| matches!(a, Action::Http(r) if r.method != Method::Get)),
+            "{after:?}"
+        );
+    }
+}
+
 /// Review A (8e01a745a1): A's full stop times out (Unknown), so `77` is never
 /// recorded, but its receipt's `algoClOrdId` is, and a child names it too.
 /// The rows carry that client id, so A still tracks `77`'s legs; after B's

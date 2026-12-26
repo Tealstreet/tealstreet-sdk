@@ -170,6 +170,7 @@ describe('MEXC futures audit regressions', () => {
 
   it('normalizes market precision and contract-size sizing', () => {
     expect(market).toMatchObject({
+      reduceOnlyMarket: true,
       id: 'BTC_USDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
@@ -203,6 +204,7 @@ describe('MEXC futures audit regressions', () => {
 
     expect(isTradableMexcMarket(usdcMarket.info as Record<string, any>)).toBe(true);
     expect(usdcMarket).toMatchObject({
+      reduceOnlyMarket: true,
       id: 'BTC_USDC',
       symbol: 'BTCUSDC',
       quote: 'USDC',

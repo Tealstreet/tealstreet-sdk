@@ -106,6 +106,13 @@ A WOO trailing-stop amend is one native `PUT /v3/algo/order/{id}` (TEAL-249): a 
 leaves the stop working. The edit keeps WOO's high-water mark, so the callback is measured from
 it, not from last. See `sdk-rs/venues/woo/README.md` "Trailing-stop amends".
 
+# Positional TP/SL rows
+
+Every `POSITIONAL_TP_SL` leg keeps its pair's root as `parent_id` and carries `StopScope::Standalone`
+(TEAL-939), an entry's own TP/SL included: WOO applies it to the whole position. Clients read a parent
+without that scope as an entry's leg, so dropping it hides the trader's stop from Auto SL. A sparse update
+must keep both the scope and the stored trigger type.
+
 # Entry-cancel TP/SL cascade
 
 Cancelling an unfilled single-lot WOO bracket entry also cancels its linked positional

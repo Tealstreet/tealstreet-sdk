@@ -13,6 +13,8 @@ const ALLOWED: &[&str] = &[
     "engine::CommandId",
     "engine::Fill",
     "engine::Query",
+    // The one venue action the port offers: `AlgoCx::fresh_price`.
+    "engine::VenueAction::ReadTicker",
     "error",
     "write_plan",
     "command::decode_command",
@@ -97,6 +99,21 @@ fn the_algos_name_only_the_ports_engine_vocabulary() {
         "algos must reach the engine only through AccountPort:\n{}",
         violations.join("\n")
     );
+}
+
+/// TEAL-872: the port names the engine's send authority in its own vocabulary; these must stay
+/// the engine's types, or a host's authority could not reach the engine through the port.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_ports_authority_is_the_engines() {
+    fn same(authority: safe_cex_algos::CommandAuthority) -> safe_cex_engine::CommandAuthority {
+        authority
+    }
+    fn guard(guard: safe_cex_algos::AuthorityGuard) -> safe_cex_engine::AuthorityGuard {
+        guard
+    }
+    let authority = same(std::sync::Arc::new(|| Some(guard(Box::new(())))));
+    assert!(authority().is_some());
 }
 
 #[test]

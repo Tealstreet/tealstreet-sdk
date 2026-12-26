@@ -26,6 +26,7 @@ struct Harness {
     private: Vec<SocketId>,
     sent: Vec<(SocketId, String)>,
     closed: Vec<SocketId>,
+    auth_notices: Vec<safe_cex_engine::LogEvent>,
 }
 
 impl Harness {
@@ -42,6 +43,7 @@ impl Harness {
             private: vec![],
             sent: vec![],
             closed: vec![],
+            auth_notices: vec![],
         };
         h.e.start(NOW);
         h.collect();
@@ -74,6 +76,11 @@ impl Harness {
                 Action::WsSend { socket, text } => self.sent.push((socket, text)),
                 Action::WsClose { socket } if self.private.contains(&socket) => {
                     self.closed.push(socket)
+                }
+                Action::Notice(safe_cex_engine::Notice::Event(event))
+                    if event.code == safe_cex_engine::log::code::AUTH_REJECTED =>
+                {
+                    self.auth_notices.push(event)
                 }
                 _ => {}
             }
@@ -304,4 +311,72 @@ fn snapshot_ends_the_deadline_and_stable_traffic_resets_backoff() {
     assert_eq!(h.closed.len(), closed_before_ready);
     h.host_close();
     assert_backoff(h.reconnect(), 1_000.);
+}
+
+fn venue_code(event: &safe_cex_engine::LogEvent) -> Option<String> {
+    event.fields.iter().find_map(|(name, value)| match *name {
+        "venueCode" => value.as_str().map(str::to_owned),
+        _ => None,
+    })
+}
+
+// TEALSTREET-NEXT-ETN / TEAL-806: Phemex documents no user.auth failure, and its live 6012
+// ("invalid login token") covers a wrong key or secret AND an expired or too-distant expiry, so it
+// is evidence, not a closed auth kind: the code survives, the severity stays error, no kind is set.
+#[test]
+fn rejected_auth_keeps_the_phemex_code_at_error_without_a_kind_or_the_reply_text() {
+    for (reply, code) in [
+        (
+            r#"{"error":{"code":6012,"message":"invalid login token"},"id":999,"result":null}"#,
+            "6012",
+        ),
+        (
+            r#"{"error":{"code":6001,"message":"invalid argument"},"id":999,"result":null}"#,
+            "6001",
+        ),
+        (
+            r#"{"error":{"code":6012,"msg":null},"id":999,"result":null}"#,
+            "6012",
+        ),
+        (
+            r#"{"error":{"code":6001,"msg":{"detail":"private refusal text"}},"id":999,"result":null}"#,
+            "6001",
+        ),
+    ] {
+        let mut h = Harness::new();
+        h.open();
+        h.message(reply);
+        let event = h.auth_notices.last().expect("auth.rejected notice");
+        assert_eq!(event.level, safe_cex_engine::Level::Error, "{event:?}");
+        assert_eq!(venue_code(event).as_deref(), Some(code), "{event:?}");
+        assert!(
+            event.fields.iter().all(|(name, _)| *name != "kind"),
+            "{event:?}"
+        );
+        let diagnostic = format!("{event:?}");
+        assert!(
+            !diagnostic.contains("invalid login token") && !diagnostic.contains("invalid argument")
+        );
+        assert!(!diagnostic.contains("private refusal text"), "{event:?}");
+        assert!(!diagnostic.contains("secret"), "{event:?}");
+    }
+}
+
+#[test]
+fn rejected_auth_without_a_numeric_code_reports_no_venue_code() {
+    for reply in [
+        r#"{"error":{"code":"6012","message":"x"},"id":999,"result":null}"#,
+        r#"{"error":{"code":12345678901,"message":"x"},"id":999,"result":null}"#,
+        r#"{"error":[6012],"id":999,"result":null}"#,
+        r#"{"error":"invalid","id":999,"result":null}"#,
+        r#"{"error":null,"id":999,"result":{"status":"failed"}}"#,
+    ] {
+        let mut h = Harness::new();
+        h.open();
+        h.message(reply);
+        let event = h.auth_notices.last().expect("auth.rejected notice");
+        assert_eq!(event.level, safe_cex_engine::Level::Error);
+        assert_eq!(venue_code(event), None, "{reply}: {event:?}");
+        assert!(event.fields.iter().all(|(name, _)| *name != "kind"));
+    }
 }

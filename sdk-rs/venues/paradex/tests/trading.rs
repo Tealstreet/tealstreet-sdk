@@ -51,22 +51,26 @@ const AMBIGUOUS_WRITES: &[(u16, &str)] = &[
     (504, "gateway timeout"),
 ];
 
-fn assert_dispatched_unknown(h: &Harness) {
-    let error = failed(h, 91);
+fn assert_dispatched_unknown(h: &Harness, setting: bool) {
+    // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
+    let error = if setting {
+        failure(h, 91)
+    } else {
+        failed(h, 91)
+    };
     assert_eq!(
         error.outcome,
         Some(safe_cex_engine::Outcome::Unknown),
         "{error:?}"
     );
     let text = error.legacy_text().to_ascii_lowercase();
-    assert!(
-        text.contains("confirm")
-            && text
-                .to_ascii_lowercase()
-                .replace("check your open orders", "check open orders")
-                .contains("check open orders"),
-        "{text}"
-    );
+    let guidance = if setting {
+        text.contains("check the setting before trying again") && !text.contains("open orders")
+    } else {
+        text.replace("check your open orders", "check open orders")
+            .contains("check open orders")
+    };
+    assert!(text.contains("confirm") && guidance, "{text}");
     assert!(
         !text.contains("refused")
             && !text
@@ -118,7 +122,7 @@ fn dispatched_ambiguous_ordinary_writes_are_unknown_without_resend() {
             assert_eq!(writes.len(), 1, "{operation}: {:?}", h.pending);
             let request = h.take(&writes[0].url);
             h.respond(request, status, body);
-            assert_dispatched_unknown(&h);
+            assert_dispatched_unknown(&h, operation == "leverage");
             assert_eq!(
                 h.actions
                     .iter()
@@ -148,6 +152,7 @@ fn dispatched_ambiguous_protective_writes_are_unknown_without_put_back() {
                 let mut order = opts(OrderType::Limit);
                 order.client_order_id = None;
                 order.stop_loss = Some(90.);
+                order.time_in_force = Some(TimeInForce::ImmediateOrCancel);
                 place(&mut h, 91, vec![order]);
                 let entry = h.take("/orders");
                 let payload: Payload =
@@ -187,7 +192,7 @@ fn dispatched_ambiguous_protective_writes_are_unknown_without_put_back() {
             assert_eq!(writes.len(), 1, "{leg}: {:?}", h.pending);
             let request = h.take(&writes[0].url);
             h.respond(request, status, body);
-            assert_dispatched_unknown(&h);
+            assert_dispatched_unknown(&h, false);
         }
     }
 }
@@ -343,6 +348,7 @@ fn brackets_have_individual_signatures_and_accept_child_responses_without_a_clie
     order.client_order_id = None;
     order.take_profit = Some(110.);
     order.stop_loss = Some(90.);
+    order.time_in_force = Some(TimeInForce::ImmediateOrCancel);
     place(&mut h, 9, vec![order]);
     let main = h.take("/orders");
     let payload: Payload = serde_json::from_str(main.body.as_deref().unwrap()).unwrap();
@@ -394,6 +400,7 @@ fn bracket_entry(h: &mut Harness, command: u32, next: Option<PlaceOrderOpts>) {
     order.client_order_id = None;
     order.take_profit = Some(110.);
     order.stop_loss = Some(90.);
+    order.time_in_force = Some(TimeInForce::ImmediateOrCancel);
     place(
         h,
         command,
@@ -458,6 +465,38 @@ fn a_rejected_stop_loss_keeps_the_take_profit_and_the_next_order() {
         "TP/SL stop-loss placement failed: Paradex HTTP 400: REJECTED"
     ));
 }
+/// A flat Paradex account refuses the reduce-only legs, so the entry would fill unprotected.
+#[test]
+fn a_resting_entry_with_a_leg_is_refused_whole_and_unsent() {
+    for (tif, leg_is_stop) in [
+        (None, true),
+        (None, false),
+        (Some(TimeInForce::GoodTillCancel), true),
+        (Some(TimeInForce::PostOnly), false),
+    ] {
+        let mut h = private();
+        let mut plain = opts(OrderType::Limit);
+        plain.client_order_id = Some("plain".into());
+        let mut entry = opts(OrderType::Limit);
+        entry.client_order_id = None;
+        entry.time_in_force = tif;
+        if leg_is_stop {
+            entry.stop_loss = Some(90.);
+        } else {
+            entry.take_profit = Some(110.);
+        }
+        place(&mut h, 9, vec![plain, entry]);
+        assert!(h.pending.is_empty());
+        assert_eq!(
+            h.result(9).unwrap_err(),
+            "Paradex can't attach a stop-loss or take-profit to a limit order that may rest. Place it after the order fills, or use a market order."
+        );
+        assert_eq!(
+            h.failures.last().unwrap().outcome,
+            Some(safe_cex_engine::Outcome::NotSent)
+        );
+    }
+}
 #[test]
 fn a_wrong_side_bracket_rejects_the_whole_command_before_any_write() {
     let mut h = private();
@@ -498,6 +537,7 @@ fn a_wrong_side_bracket_rejects_the_whole_command_before_any_write() {
         order.side = side;
         order.take_profit = Some(take_profit);
         order.stop_loss = Some(stop_loss);
+        order.time_in_force = Some(TimeInForce::ImmediateOrCancel);
         place(&mut h, command, vec![first, order]);
         assert!(h.pending.is_empty());
         let error = h.result(command).unwrap_err();
@@ -604,9 +644,8 @@ fn reconcile_read_only(h: &mut Harness) {
     assert!(h.pending.is_empty(), "{:?}", h.pending);
 }
 
-fn failed(h: &Harness, id: u32) -> safe_cex_engine::VenueError {
-    let error = h
-        .actions
+fn failure(h: &Harness, id: u32) -> safe_cex_engine::VenueError {
+    h.actions
         .iter()
         .rev()
         .find_map(|a| match a {
@@ -617,7 +656,11 @@ fn failed(h: &Harness, id: u32) -> safe_cex_engine::VenueError {
             }
             _ => None,
         })
-        .expect("command failed");
+        .expect("command failed")
+}
+
+fn failed(h: &Harness, id: u32) -> safe_cex_engine::VenueError {
+    let error = failure(h, id);
     if error.outcome == Some(safe_cex_engine::Outcome::Unknown) {
         assert!(
             safe_cex_engine::error::carries_guidance(&error.message, ENGINE_UNKNOWN_TEXT)
@@ -2607,6 +2650,7 @@ fn a_refused_bracket_leg_is_reported_with_the_entry_as_partial() {
     let mut order = opts(OrderType::Limit);
     order.client_order_id = None;
     order.stop_loss = Some(90.);
+    order.time_in_force = Some(TimeInForce::ImmediateOrCancel);
     place(&mut h, 9, vec![order]);
     let main = h.take("/orders");
     let payload: Payload = serde_json::from_str(main.body.as_deref().unwrap()).unwrap();
@@ -3168,6 +3212,7 @@ fn a_clientless_bracket_leg_can_prove_its_cancel_in_the_bounded_history_window()
     entry.amount = 2.;
     entry.client_order_id = None;
     entry.stop_loss = Some(90.);
+    entry.time_in_force = Some(TimeInForce::ImmediateOrCancel);
     place(&mut h, 9, vec![entry]);
     let parent = take_method(&mut h, Method::Post, "/orders");
     let parent_payload: Payload = serde_json::from_str(parent.body.as_deref().unwrap()).unwrap();
@@ -3693,6 +3738,7 @@ fn parity_an_off_tick_child_is_submitted_after_its_parent() {
     let mut order = opts(OrderType::Limit);
     order.client_order_id = None;
     order.stop_loss = Some(90.05);
+    order.time_in_force = Some(TimeInForce::ImmediateOrCancel);
     place(&mut h, 91, vec![order]);
     let parent = h.take("/orders");
     let payload: Payload = serde_json::from_str(parent.body.as_deref().unwrap()).unwrap();

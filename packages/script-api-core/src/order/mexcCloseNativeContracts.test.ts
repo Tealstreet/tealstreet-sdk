@@ -12,6 +12,7 @@ import { clampReduceOnlyOrder, prepareOrder } from './prepareOrder';
 // https://contract.mexc.com/api/v1/contract/detail?symbol=DOGE_USDT (2026-11-10).
 // Native MEXC publishes precision and amount limits in base units (lib.rs::market).
 const market: Market = {
+  reduceOnlyMarket: false,
   id: 'DOGE_USDT',
   symbol: 'DOGEUSDT',
   base: 'DOGE',
@@ -51,6 +52,7 @@ const preparedClose = (native: number, selected = market, held: readonly Order[]
     exchangeName: 'mexc',
     positions: [position(native)],
     restingOrders: held,
+    onCut: vi.fn(),
   });
   return { priced, result };
 };
@@ -149,6 +151,7 @@ describe('MEXC native close quantities through real pricing and downsizing', () 
         exchangeName: 'mexc',
         positions: [position(130)],
         restingOrders: [],
+        onCut: vi.fn(),
       });
     expect(clamp(50).amount).toBe(50);
     expect(() => clamp(150)).toThrow(/150.*130/);
@@ -172,6 +175,7 @@ describe('MEXC native close quantities through real pricing and downsizing', () 
         exchangeName: 'mexc',
         positions: [btcPosition],
         restingOrders: [],
+        onCut: vi.fn(),
       }).amount,
     ).toBe(130);
     expect(roundMarketCloseSize(130, { ...market, precision: { amount: 1, price: 0.00001 } }, 'okx')).toBe(130);

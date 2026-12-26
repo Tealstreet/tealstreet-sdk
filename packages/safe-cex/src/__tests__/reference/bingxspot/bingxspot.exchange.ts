@@ -104,6 +104,7 @@ export class BingxSpotReference {
       const [base, quote] = native.split('-');
       if (!base || !quote || number(r.tickSize) <= 0 || number(r.stepSize) <= 0) throw new Error('Invalid Spot market');
       return {
+        reduceOnlyMarket: false,
         id: native,
         symbol: symbol(native),
         base,

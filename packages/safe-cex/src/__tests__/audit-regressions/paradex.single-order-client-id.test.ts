@@ -4,7 +4,7 @@ import type { Market, PlaceOrderOpts } from '../../types';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { FrameStore } from '../../store/frameStore';
-import { OrderSide, OrderType } from '../../types';
+import { OrderSide, OrderTimeInForce, OrderType } from '../../types';
 import { applyReferenceFixture } from '../cutover/referenceFixture';
 import { ParadexExchange } from '../reference/paradex/paradex.exchange';
 import { ENDPOINTS } from '../reference/paradex/paradex.types';
@@ -13,6 +13,7 @@ const { uuidMock } = vi.hoisted(() => ({ uuidMock: vi.fn() }));
 vi.mock('../../utils/uuid', () => ({ uuid: uuidMock }));
 
 const MARKET: Market = {
+  reduceOnlyMarket: true,
   id: 'BTC-USD-PERP',
   symbol: 'BTC-USD-PERP',
   base: 'BTC',
@@ -23,6 +24,7 @@ const MARKET: Market = {
 };
 
 const DOGE_MARKET: Market = {
+  reduceOnlyMarket: true,
   id: 'DOGE-USD-PERP',
   symbol: 'DOGE-USD-PERP',
   base: 'DOGE',
@@ -298,7 +300,14 @@ describe('Paradex single-order client identity', () => {
     } as unknown as Axios;
 
     await expect(
-      exchange.placeOrder(marketOrder({ type: OrderType.Limit, price: 50_000, takeProfit: 52_000 })),
+      exchange.placeOrder(
+        marketOrder({
+          type: OrderType.Limit,
+          price: 50_000,
+          takeProfit: 52_000,
+          timeInForce: OrderTimeInForce.ImmediateOrCancel,
+        }),
+      ),
     ).resolves.toEqual(['main-order', 'take-profit-child']);
 
     expect(signOrder).toHaveBeenCalledTimes(2);

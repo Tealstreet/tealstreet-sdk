@@ -1,6 +1,6 @@
 //! Order selectors, price-only bump and the batch ladder allocator.
 use crate::placement::{Placement, n, number, prepare_order, price};
-use crate::{Action, Evaluation, failed, resolve, rows};
+use crate::{Action, Evaluation, failed, priced, resolve, rows};
 use serde_json::{Value, json};
 const FILTERS: &[&str] = &[
     "buys", "sells", "buy", "sell", "limits", "stops", "ro", "xro", "top", "bottom", "first",
@@ -161,10 +161,11 @@ fn scale(symbol: &str, args: &[String], store: &Value) -> Result<Evaluation, Str
         .iter()
         .find(|m| m["symbol"] == target)
         .ok_or_else(|| format!("Market not found for {target}"))?;
-    let last = rows(store, "tickers")
-        .iter()
-        .find(|t| t["symbol"] == target)
-        .map(|t| n(t, "last"))
+    #[cfg(feature = "options")]
+    if market["isOption"] == true {
+        return Err(safe_cex_algos::option_refusal("Scale", &target));
+    }
+    let last = Some(n(priced(store, &target), "last"))
         .filter(|n| *n != 0.)
         .ok_or_else(|| format!("Current price is not available for ticker {target}, try again."))?;
     let lot = market["precision"]["amount"]

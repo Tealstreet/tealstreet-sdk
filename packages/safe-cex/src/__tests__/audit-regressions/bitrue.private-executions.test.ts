@@ -6,6 +6,7 @@ import { applyReferenceFixture } from '../cutover/referenceFixture';
 import { BitrueExchange } from '../reference/bitrue/bitrue.exchange';
 
 const market: Market = {
+  reduceOnlyMarket: false,
   id: 'E-BTC-USDT',
   symbol: 'E-BTC-USDT',
   base: 'BTC',

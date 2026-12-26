@@ -1444,3 +1444,42 @@ fn malformed_state_envelopes_revoke_proof_and_fence_older_censuses() {
         assert!(!e.store().positions_complete(), "{text}");
     }
 }
+
+/// TEAL-933: a list asked for before the stream came back proves nothing about the gap and takes
+/// the place of the new ask, and no regular poll would list orders later.
+#[test]
+fn a_list_in_flight_at_a_reopen_is_followed_by_another() {
+    let (mut e, s) = ready("disabled");
+    let requests = |e: &mut safe_cex_engine::Engine<safe_cex_venue_hyperliquid::Hyperliquid>| -> Vec<safe_cex_engine::HttpRequest> {
+        prepared_now(e)
+            .into_iter()
+            .filter_map(|action| match action {
+                Action::Http(request) => Some(request),
+                _ => None,
+            })
+            .collect()
+    };
+    let answer = |e: &mut safe_cex_engine::Engine<safe_cex_venue_hyperliquid::Hyperliquid>,
+                  requests: Vec<safe_cex_engine::HttpRequest>| {
+        for request in requests {
+            let body = match kind(&request) == "frontendOpenOrders" {
+                true => "[]",
+                false => STATE,
+            };
+            reply(e, &request, 200, body);
+        }
+    };
+    let (s, _) = reconnect(&mut e, s, 2000.0);
+    let early = requests(&mut e);
+    assert!(early.iter().any(|r| kind(r) == "frontendOpenOrders"));
+    reconnect(&mut e, s, 4000.0);
+    let late = requests(&mut e);
+    assert!(!late.iter().any(|r| kind(r) == "frontendOpenOrders"));
+    answer(&mut e, early);
+    answer(&mut e, late);
+    assert!(e.store().loaded().orders_stale);
+    let next = requests(&mut e);
+    assert!(next.iter().any(|r| kind(r) == "frontendOpenOrders"));
+    answer(&mut e, next);
+    assert!(!e.store().loaded().orders_stale);
+}

@@ -70,6 +70,20 @@ pacing refusal) may be followed by one immediate Mutation through
 retry. Bybit uses it to put a cancelled partial stop back when its replacement is
 vetoed at release. The journal compacts that attempt as a NotSent refusal.
 
+# Unknown guidance for settings
+
+A setting command (`SetLeverage`, `SetMarginType`, `SetPositionMode`, `SetStpMode`) that
+ends Unknown ends with `SETTING_GUIDANCE` ("Check the setting before trying again.") instead
+of the order guidance. The engine records these commands in `IoCore::setting_commands` at
+dispatch, not in the request registry, because a venue may issue its request after the
+dispatch window. `finish_sealed_command` rewrites the error, its write-plan element errors and
+its reports, and `command_error` rewrites a venue's interim warning; telemetry keeps the engine
+wording. Finishing the command or rejecting it at
+entry clears the record, and any later dispatch reusing the id resets it. A stale completion
+(`Seal::Stale`) is not the command's end and leaves it in place.
+`carries_guidance` counts the setting action alongside order actions and rejects duplicate
+setting actions or a mixture of setting and order actions.
+
 # Integration tests behind `test-support`
 
 Integration tests that use `safe_cex_engine::test_support` start with

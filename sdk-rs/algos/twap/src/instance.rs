@@ -75,6 +75,11 @@ pub struct TwapInstance {
     end: Option<TwapEnd>,
     /// Definite slice refusals since the last placed slice; see [`REFUSALS_BEFORE_PAUSE`].
     consecutive_refusals: u32,
+    /// The read a due slice waits on ([`TwapEffect::ReadPrice`]); any other's answer is late.
+    #[cfg(feature = "ticker-interest")]
+    awaiting_price: Option<u64>,
+    #[cfg(feature = "ticker-interest")]
+    price_reads: u64,
 }
 
 /// Definite refusals in a row that pause a running TWAP (AGT-286): a plan that cannot
@@ -133,6 +138,10 @@ impl TwapInstance {
             elements_per_slice,
             end: None,
             consecutive_refusals: 0,
+            #[cfg(feature = "ticker-interest")]
+            awaiting_price: None,
+            #[cfg(feature = "ticker-interest")]
+            price_reads: 0,
         }
     }
 
@@ -347,7 +356,12 @@ impl TwapInstance {
     /// riding it on let sub-step slices pile into one last-slice order (AGT-144).
     fn whole_steps(&mut self, size: f64, view: &dyn TwapMarketView) -> SliceSize {
         let Some(step) = view
-            .amount_rules(self.options.symbol(), self.options.slice_kind())
+            .amount_rules(
+                self.options.symbol(),
+                self.options.slice_kind(),
+                self.options.reduce_only,
+                self.options.orders_count,
+            )
             .map(|(step, _)| step)
             .filter(|step| step.is_finite() && *step > 0.0)
         else {
@@ -493,6 +507,17 @@ impl TwapInstance {
         view: &dyn TwapMarketView,
         effects: &mut Vec<TwapEffect>,
     ) {
+        self.start_slice(None, env, view, effects);
+    }
+
+    /// `unread` is why the slice's price could not be read: it is then not sent.
+    fn start_slice(
+        &mut self,
+        unread: Option<String>,
+        env: &mut dyn TwapEnv,
+        view: &dyn TwapMarketView,
+        effects: &mut Vec<TwapEffect>,
+    ) {
         if matches!(
             self.state.status,
             TwapStatus::Completed | TwapStatus::Paused
@@ -503,6 +528,34 @@ impl TwapInstance {
         if self.state.status == TwapStatus::Running && self.state.orders_sizes.is_empty() {
             self.complete();
             self.report_shortfall(effects);
+            return;
+        }
+        let now = env.now_ms();
+        if self.state.status == TwapStatus::Idle {
+            self.state.status = TwapStatus::Running;
+            self.state.next_order_at = now;
+            self.state.started_at = Some(now);
+            self.state_changed = true;
+        }
+        // Read before the slice leaves the schedule: until then it is plainly unsent, for a
+        // pause, a stop or a restore alike.
+        #[cfg(feature = "ticker-interest")]
+        {
+            self.awaiting_price = None;
+        }
+        #[cfg(feature = "ticker-interest")]
+        if unread.is_none()
+            && self.options.use_limit_orders
+            && !self.options.use_chaser_orders
+            && view.is_stale(self.options.symbol())
+        {
+            self.price_reads += 1;
+            self.awaiting_price = Some(self.price_reads);
+            effects.push(TwapEffect::ReadPrice {
+                twap_id: self.id.clone(),
+                read: self.price_reads,
+                symbol: self.options.symbol().to_owned(),
+            });
             return;
         }
         let order_size =
@@ -516,27 +569,29 @@ impl TwapInstance {
         );
         let wait_ms = self.slice_interval_ms();
         let wait_ms = wait_ms + wait_ms * rand;
-        let now = env.now_ms();
         let next_order_at = now + wait_ms;
-
-        if self.state.status == TwapStatus::Idle {
-            self.state.status = TwapStatus::Running;
-            self.state.next_order_at = now;
-            self.state.started_at = Some(now);
-            self.state_changed = true;
-        }
 
         let executed_before = self.state.orders_executed;
         let element_index = self.next_element_index;
         self.next_element_index += self.elements_per_slice;
         // Legacy TS sends a sub-step slice and the venue refuses it: a definite
         // refusal for this slice that leaves later slices scheduled.
-        if let Some(SliceSize::BelowStep { size, step }) = order_size {
-            let message = format!(
-                "TWAP {} slice {slice_number} of {} not sent: {size} is below the market's amount step of {step}",
-                self.options.symbol(),
-                self.state.orders_count,
-            );
+        let refusal = match (unread, &order_size) {
+            (Some(reason), _) => Some((
+                format!("TWAP {} slice failed: {reason}", self.options.symbol()),
+                reason,
+            )),
+            (None, Some(SliceSize::BelowStep { size, step })) => Some((
+                format!(
+                    "TWAP {} slice {slice_number} of {} not sent: {size} is below the market's amount step of {step}",
+                    self.options.symbol(),
+                    self.state.orders_count,
+                ),
+                "below the market's amount step".to_owned(),
+            )),
+            _ => None,
+        };
+        if let Some((message, reason)) = refusal {
             self.record(
                 element_index,
                 ElementResult::NotSent {
@@ -549,7 +604,7 @@ impl TwapInstance {
             effects.push(TwapEffect::Log { message });
             self.finish_slice(executed_before, next_order_at, wait_ms, now);
             self.report_shortfall(effects);
-            self.note_refusal("below the market's amount step", effects);
+            self.note_refusal(&reason, effects);
             return;
         }
         let order_size = order_size.and_then(|size| match size {
@@ -671,6 +726,23 @@ impl TwapInstance {
             VenueError::new(format!("unconfirmed {} slice", in_flight.size)),
             effects,
         );
+    }
+
+    /// The answer to [`TwapEffect::ReadPrice`]. A TWAP paused, stopped or rescheduled
+    /// meanwhile starts its slice from its own timer instead, which asks again if need be.
+    #[cfg(feature = "ticker-interest")]
+    pub(crate) fn price_read(
+        &mut self,
+        read: u64,
+        outcome: Result<(), String>,
+        env: &mut dyn TwapEnv,
+        view: &dyn TwapMarketView,
+        effects: &mut Vec<TwapEffect>,
+    ) {
+        let awaited = self.awaiting_price == Some(read);
+        if awaited && self.state.status == TwapStatus::Running && self.slice_due_at.is_none() {
+            self.start_slice(outcome.err(), env, view, effects);
+        }
     }
 
     /// The engine's answer to a slice [`TwapEffect::PlaceOrder`]: the order ids,
@@ -998,6 +1070,10 @@ impl TwapInstance {
         if self.state.status == TwapStatus::Running {
             self.set_status(TwapStatus::Paused);
             self.slice_due_at = None;
+            #[cfg(feature = "ticker-interest")]
+            {
+                self.awaiting_price = None;
+            }
         }
     }
 

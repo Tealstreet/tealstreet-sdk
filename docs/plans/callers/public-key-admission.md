@@ -181,6 +181,11 @@ resolver selects local proof for exact GRVT using its captured
 engine-construction signer and trading-account fields, rejecting missing or
 malformed facts before the challenge. The reply cannot replace either fact.
 Its API-key login remains normal startup authorization, never scalar proof.
+Exact COSIGNED Paradex has the same resolver, from its captured account address
+and subkey public key. Its public
+init key must be the account address; invalid facts refuse without selecting
+private startup. DELEGATED joins are unchanged. Venue authorization remains
+ordinary startup's responsibility.
 Other families retain their existing strategy and require their own activation.
 
 ## Device challenge dispatch
@@ -199,6 +204,10 @@ which contains only the original request ID and signature. A proof expires withi
 the original statement's 15-second budget and the existing five-second signing
 capture limit. Completion is single-use; malformed output, cancellation, expiry
 and replacement retire the capture. There is no HTTP or socket fallback.
+The device accepts a statement issued up to 5 seconds ahead of its own protocol
+clock (TEAL-842): the page's `virtualClock` ignores drift under one second, so a
+fresh challenge from a server whose clock leads the page's read as future-dated
+and its proof was refused. The server still enforces its own deadline on the reply.
 
 The SDK retains its original worker owner/generation, initialization promise and
 signing host across deferred work. An installed unbound owner refuses; callers
@@ -210,7 +219,7 @@ constructor/custody and compiled-feature restrictions still apply; a generic
 method's presence is not proof of venue readiness.
 
 The reusable `hosted-join-proof` WASM feature is linked by default in the
-Backpack, Lighter, GRVT and Hyperliquid families (and therefore the combined
+Backpack, Lighter, GRVT, Hyperliquid and Paradex families (and therefore the combined
 build). Other standalone families retain their existing size-critical composition.
 Their activation slices
 must explicitly opt into the feature and certify their own optimized size before

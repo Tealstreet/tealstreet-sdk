@@ -46,6 +46,7 @@ const fixture = () => {
     {
       markets: [
         {
+          reduceOnlyMarket: true,
           id: 'BTC-USDT',
           symbol: 'BTCUSDT',
           base: 'BTC',

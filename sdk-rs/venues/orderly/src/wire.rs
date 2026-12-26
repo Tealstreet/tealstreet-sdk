@@ -28,6 +28,9 @@ pub struct Rest<'a> {
     pub message: Cow<'a, str>,
     #[serde(borrow)]
     pub data: Option<&'a RawValue>,
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(borrow)]
+    pub timestamp: Option<&'a RawValue>,
 }
 pub fn checked(response: safe_cex_engine::Response<'_>) -> Result<Rest<'_>, String> {
     let r: Rest<'_> = serde_json::from_str(response.body).map_err(|e| e.to_string())?;

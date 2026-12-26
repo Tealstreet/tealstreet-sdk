@@ -14,6 +14,7 @@ use safe_cex_algo_twap::{TwapOptions, factory::TwapFactory};
 use safe_cex_chaser::{ChaserBook, ChaserOptions};
 mod nuke;
 mod tasks;
+pub use nuke::{FreshRead, OpenRow, parse_fresh_read};
 
 /// Register once in the server's account algo registry.
 #[derive(Default)]
@@ -105,7 +106,26 @@ impl ExecFactory {
 
 /// A native host's per-intent fence, independent of shared account identity.
 #[cfg(not(target_arch = "wasm32"))]
-pub type ActionFence = Rc<dyn Fn() -> Result<(), String>>;
+pub type ActionFence = Rc<dyn Fn() -> Result<(), ActionFenceError>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub enum ActionFenceError {
+    Deadline,
+    Closed(&'static str),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ActionFenceError {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Deadline => {
+                "This action expired before it could finish. Check your open orders and positions before trying again."
+            }
+            Self::Closed(message) => message,
+        }
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ExecFactory {
@@ -118,7 +138,7 @@ impl ExecFactory {
         command_port: Rc<dyn AccountPort>,
         action_fence: ActionFence,
     ) -> Result<(), String> {
-        action_fence()?;
+        action_fence().map_err(|error| error.message().to_owned())?;
         if account_cx.scope.is_disposed() {
             return Err("EXEC scope is disposed".into());
         }
@@ -216,11 +236,13 @@ impl Drop for ParallelReservation {
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl Adapter {
+    fn action_status(&self) -> Result<(), ActionFenceError> {
+        self.action_fence.as_ref().map_or(Ok(()), |fence| fence())
+    }
+
     fn check_action(&self) -> Result<(), Value> {
-        if let Some(fence) = &self.action_fence {
-            fence().map_err(|message| json!({"message":message,"outcome":"unknown"}))?;
-        }
-        Ok(())
+        self.action_status()
+            .map_err(|error| json!({"message":error.message(),"outcome":"notSent"}))
     }
 }
 
@@ -235,6 +257,11 @@ fn activity_prefix(cx: &AlgoCx) -> String {
 }
 
 impl Host for Adapter {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn deadline_expired(&self) -> bool {
+        matches!(self.action_status(), Err(ActionFenceError::Deadline))
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn activity(&mut self, state: Value) {
         let side = state["currentStepSide"]
@@ -270,12 +297,22 @@ impl Host for Adapter {
     fn parallel_in_flight(&self) -> usize {
         self.parallel.get()
     }
+    fn any_stale(&self) -> bool {
+        self.cx.port.store().any_stale()
+    }
+    fn is_stale(&self, symbol: &str) -> bool {
+        self.cx.port.store().is_stale(symbol)
+    }
     fn snapshot(&self) -> Value {
         let store = self.cx.port.store();
         let markets: Vec<Value> = store.markets.values().map(|market| {
             let mut value = serde_json::to_value(market).expect("finite market");
             if let Some(labels) = store.instrument_classifications.as_ref().and_then(|map|map.get(&market.symbol)) {
                 value["instrumentClassification"] = json!({"symbolType":labels.symbol_type,"underlyingTicker":labels.underlying_ticker});
+            }
+            #[cfg(feature = "options")]
+            if store.is_option(&market.symbol) {
+                value["isOption"] = json!(true);
             }
             value
         }).collect();
@@ -286,8 +323,14 @@ impl Host for Adapter {
             .iter()
             .filter(|order| !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled))
             .collect();
-        json!({"venue":store.venue,"accountName":self.account_name,"markets":markets,"instrumentClassificationsReady":store.instrument_classifications.is_some(),
-            "tickers":store.tickers.values().collect::<Vec<_>>(),"orders":live_orders,"positions":store.positions,"balance":store.balance,"coins":store.coins,"loaded":store.loaded,"socketHealth":{"privateInitialized":store.private_socket.initialized,"privateHealthy":store.private_socket.healthy}})
+        #[cfg_attr(not(feature = "ticker-interest"), allow(unused_mut))]
+        let mut snapshot = json!({"venue":store.venue,"accountName":self.account_name,"markets":markets,"instrumentClassificationsReady":store.instrument_classifications.is_some(),
+            "tickers":store.tickers.values().collect::<Vec<_>>(),"orders":live_orders,"positions":store.positions,"unifiedAccount":store.unified_account,"balance":store.balance,"coins":store.coins,"loaded":store.loaded,"socketHealth":{"privateInitialized":store.private_socket.initialized,"privateHealthy":store.private_socket.healthy}});
+        #[cfg(feature = "ticker-interest")]
+        {
+            snapshot["staleTickers"] = json!(store.stale_tickers);
+        }
+        snapshot
     }
     fn call(&mut self, token: u64, method: &str, args: Value) -> Result<(), Value> {
         self.call_scoped(token, method, args, false)
@@ -332,19 +375,27 @@ impl Host for Adapter {
         } else {
             None
         };
-        let command = if wait.is_none() && nuke_mode.is_none() {
-            Some(
-                translate(
-                    method,
-                    &args,
-                    self.cx.port.next_command_id(),
-                    &self.cx.port.capabilities(),
+        let move_stop = (method == crate::MOVE_STOP).then(|| args.clone());
+        let read = (crate::READS && method == crate::READ_PRICES).then(|| {
+            let symbols = args.as_array().into_iter().flatten();
+            symbols
+                .filter_map(|symbol| symbol.as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        });
+        let command =
+            if wait.is_none() && nuke_mode.is_none() && read.is_none() && move_stop.is_none() {
+                Some(
+                    translate(
+                        method,
+                        &args,
+                        self.cx.port.next_command_id(),
+                        &self.cx.port.capabilities(),
+                    )
+                    .map_err(|error| json!({"message":error,"outcome":"notSent"}))?,
                 )
-                .map_err(|error| json!({"message":error,"outcome":"notSent"}))?,
-            )
-        } else {
-            None
-        };
+            } else {
+                None
+            };
         let Some(exec) = self.exec.upgrade() else {
             return Err(json!({"message":"EXEC scope is disposed","outcome":"notSent"}));
         };
@@ -372,20 +423,40 @@ impl Host for Adapter {
                 return;
             }
             #[cfg(not(target_arch = "wasm32"))]
-            if adapter.check_action().is_err() {
-                exec.borrow_mut().abandon_activity(&mut adapter);
+            if let Err(error) = adapter.action_status() {
+                let mut exec = exec.borrow_mut();
+                if matches!(error, ActionFenceError::Deadline) {
+                    exec.complete(
+                        token,
+                        Err(json!({"message":"The deadline passed before dispatch.","outcome":"notSent"})),
+                        &mut adapter,
+                    );
+                } else {
+                    exec.abandon_activity(&mut adapter);
+                }
                 return;
             }
             let result = if let Some(mode) = nuke_mode {
                 adapter.run_nuke(&mode).await
+            } else if let Some(symbols) = read {
+                for symbol in symbols {
+                    // Unread, the symbol stays stale and whatever needs its price refuses.
+                    let _ = adapter.cx.fresh_price(&symbol).await;
+                }
+                Ok(Value::Null)
             } else if let Some(wait) = wait {
                 crate::waits::run(wait, &adapter.cx, || adapter.snapshot()).await
+            } else if let Some(args) = move_stop {
+                let may_send = || {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    adapter.check_action()?;
+                    Ok(())
+                };
+                crate::protection::move_stop(&args, &adapter.cx, may_send).await
             } else {
-                adapter
-                    .cx
-                    .port
-                    .command(command.expect("engine call"))
-                    .await
+                let command = command.expect("engine call");
+                let reply = adapter.cx.port.command(command).await;
+                reply
                     .map(|s| serde_json::from_str(&s).unwrap_or(Value::String(s)))
                     .map_err(serialize_error)
                     .and_then(|value| {
@@ -405,10 +476,10 @@ impl Host for Adapter {
             };
             drop(reservation);
             drop(nuke_guard);
-            // Completion can synchronously enter a sibling algo factory, so
-            // the action is checked again after the awaited native/wait result.
+            // A retired registration cannot publish its result. Deadline
+            // expiry still permits completion, which must stop the chain.
             #[cfg(not(target_arch = "wasm32"))]
-            if adapter.check_action().is_err() {
+            if matches!(adapter.action_status(), Err(ActionFenceError::Closed(_))) {
                 exec.borrow_mut().abandon_activity(&mut adapter);
                 return;
             }
@@ -423,7 +494,7 @@ impl Host for Adapter {
     }
     fn emit(&mut self, op: &str, data: Value) {
         #[cfg(not(target_arch = "wasm32"))]
-        if self.check_action().is_err() {
+        if matches!(self.action_status(), Err(ActionFenceError::Closed(_))) {
             return;
         }
         if !self.cx.scope.is_disposed() {

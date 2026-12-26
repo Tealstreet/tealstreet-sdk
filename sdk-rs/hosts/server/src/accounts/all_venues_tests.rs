@@ -91,6 +91,16 @@ fn derive_identity_is_its_session_key_under_its_owner_wallet() {
     );
     alias.account_name = "phone".into();
     assert_eq!(digest(&alias), id, "labels and address case");
+    // The identity holds the wallet, so its spelling cannot refuse a second join.
+    let (lower, mixed) = (
+        init(&address('1'), &address('a')),
+        init(&address('1'), &format!("0x{}", "A".repeat(40))),
+    );
+    assert_eq!(digest(&lower), digest(&mixed), "wallet case");
+    assert!(same_handover_settings(
+        &lower.fingerprint(),
+        &mixed.fingerprint()
+    ));
     assert_ne!(
         digest(&init(&address('3'), &address('2'))),
         id,
@@ -106,6 +116,64 @@ fn derive_identity_is_its_session_key_under_its_owner_wallet() {
         (address('1'), String::new()),
     ] {
         assert!(identity::digest("alice", &init(&key, &wallet)).is_err());
+    }
+    // The venue accepts both addresses without `0x`; so does the identity.
+    let bare = init(&"1".repeat(40), &"2".repeat(40));
+    assert_eq!(digest(&bare), id, "unprefixed addresses");
+    assert!(same_handover_settings(
+        &bare.fingerprint(),
+        &id_init().fingerprint()
+    ));
+}
+
+fn id_init() -> InitPayload {
+    serde_json::from_value(json!({"accountName":"desktop", "exchangeName":"derive",
+        "key":format!("0x{}", "1".repeat(40)), "applicationId":format!("0x{}", "2".repeat(40))}))
+    .unwrap()
+}
+
+#[test]
+fn derive_identity_separates_subaccounts_under_one_session_key() {
+    let with = |subaccount: Option<&str>| {
+        let mut init = id_init();
+        init.subaccount = subaccount.map(str::to_owned);
+        init
+    };
+    let (nine, ten) = (with(Some("9")), with(Some("10")));
+    assert_ne!(digest(&nine), digest(&ten), "another subaccount");
+    assert_ne!(digest(&nine), digest(&with(None)), "a chosen subaccount");
+    assert_eq!(digest(&with(None)), digest(&with(Some(""))), "unset");
+    // Read as the venue reads it: trimmed, then a u64.
+    let spelled = with(Some(" +9 "));
+    assert_eq!(digest(&spelled), digest(&nine), "spelling");
+    assert!(same_handover_settings(
+        &spelled.fingerprint(),
+        &nine.fingerprint()
+    ));
+    assert!(identity::digest("alice", &with(Some("nine"))).is_err());
+}
+
+#[test]
+fn derive_sealed_signer_check_accepts_an_unprefixed_session_key_address() {
+    use safe_cex_engine::signing::{Algorithm, KeyRef, Provider};
+    let key = KeyRef("session".into());
+    let mut signer = safe_cex_crypto::signer::LocalSigner::new();
+    signer
+        .insert_declared(key.clone(), vec![0x11; 32], Algorithm::Secp256k1Digest)
+        .unwrap();
+    let provider: Provider = std::sync::Arc::new(signer);
+    let mut init = id_init();
+    for (claimed, ok) in [
+        ("0x19e7e376e7c213b7e7e7e46cc70a5dd086daff2a", true),
+        ("19E7E376E7C213B7E7E7E46CC70A5DD086DAFF2A", true),
+        ("0x1111111111111111111111111111111111111111", false),
+    ] {
+        init.key = claimed.into();
+        assert_eq!(
+            identity::check_sealed_signer(&init, &provider, &key).is_ok(),
+            ok,
+            "{claimed}"
+        );
     }
 }
 

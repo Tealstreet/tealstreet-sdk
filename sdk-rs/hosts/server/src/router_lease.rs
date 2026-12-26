@@ -206,6 +206,18 @@ impl Permit {
     pub fn allowed(&self) -> bool {
         self.user.allowed(self.generation)
     }
+    /// Whether this permit's grant is still the owner's current one, enforced
+    /// or only shadowed (`allowed` ignores the generation when not enforced).
+    /// The realtime events link attributes positions only to such a grant.
+    pub fn current(&self) -> bool {
+        self.user.current(self.generation)
+    }
+    /// Runs `f` while holding this grant's lock, only if the grant is current
+    /// and not past its expiry: what `f` commits cannot race a fence, a new
+    /// owner epoch or a lapse. `f` must be short and must not take this lock.
+    pub fn while_current<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        self.user.while_current(self.generation, f)
+    }
 }
 
 #[derive(Serialize)]
@@ -256,6 +268,18 @@ impl User {
         let allowed = !state.fenced && state.generation == generation;
         state.authority_issued |= allowed;
         allowed
+    }
+    fn while_current<R>(&self, generation: u64, f: impl FnOnce() -> R) -> Option<R> {
+        let mut policy = self.policy.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        self.observe(&mut policy, &mut state);
+        (!state.fenced && state.generation == generation && !self.expired(&state)).then(f)
+    }
+    fn current(&self, generation: u64) -> bool {
+        let mut policy = self.policy.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        self.observe(&mut policy, &mut state);
+        !state.fenced && state.generation == generation
     }
     fn restore_generation(&self) -> Option<u64> {
         let policy = self.policy.lock().unwrap();

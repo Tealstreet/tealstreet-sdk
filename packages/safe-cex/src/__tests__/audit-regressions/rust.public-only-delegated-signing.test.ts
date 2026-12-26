@@ -5,7 +5,7 @@ import type { ExchangeName, ExchangeOptions, PayloadSigner, RemoteSigner } from 
 import { expect, it, vi } from 'vitest';
 
 import { exchangeMetadata } from '../../exchangeMetadata';
-import { BETA_VENUES } from '../../exchanges/rust/betaVenues';
+import { assertBetaAccount, BETA_VENUES } from '../../exchanges/rust/betaVenues';
 import { deriveRemoteSigningPolicy } from '../../exchanges/rust/construction';
 import rules from '../../exchanges/rust/construction-rules.json';
 import { DelegatedSignerSetup } from '../../exchanges/rust/delegatedSignerSetup';
@@ -277,8 +277,7 @@ const privateRefusal = ({ name, version }: VenueCase, kind: 'remote' | 'payload'
     return 'This signing connection supports AsterDEX V1 but not V3 account keys';
   if (policy.payloadSupported === true) return undefined;
   if (name === 'apexomni') return 'This signing connection doesn’t support ApeX Omni’s account keys';
-  if (name === 'kraken')
-    return 'This signing connection doesn’t support Kraken Futures account keys';
+  if (name === 'kraken') return 'This signing connection doesn’t support Kraken Futures account keys';
   if (name === 'grvt') return 'GRVT PayloadSigner is unsupported';
   if (name === 'kucoin' || name === 'kucoinspot')
     return 'This signing connection doesn’t support KuCoin’s key and passphrase checks';
@@ -681,7 +680,8 @@ it('covers every disabled-delegation beta venue', () => {
   expect(venues).toContain('mexc');
   expect(disabledDelegation.map(({ label }) => label).sort()).toEqual(
     // derive left when its hosted statement signing enabled remote signing (TEAL-229).
-    ['kodiakfi', 'krakenspot', 'mode', 'what', 'woofi'].sort(),
+    // paper is LOCAL only: its construction rule declares no remote signing (TEAL-590).
+    ['kodiakfi', 'krakenspot', 'mode', 'paper', 'what', 'woofi'].sort(),
   );
 });
 
@@ -905,4 +905,18 @@ it.each<ExchangeName>(['apexomni'])('%s disposed public-only setup cannot constr
     setup.construct(Engine as unknown as new (venue: string, json: string) => WasmEngineLike, name, '{}'),
   ).toThrow('disposed');
   expect(Engine).not.toHaveBeenCalled();
+});
+
+it('admits a private Derive RemoteSigner without calling it', () => {
+  const { remoteSigner } = unusedSigners();
+  const keyed: Partial<ExchangeOptions> = {
+    applicationId: '0x2222222222222222222222222222222222222222',
+    key: '0x1111111111111111111111111111111111111111',
+    secret: '',
+    remoteSigner,
+  };
+  expect(() => assertBetaAccount('derive', keyed)).not.toThrow();
+  // An unused callback on a public account is not custody, so it stays admitted.
+  expect(() => assertBetaAccount('derive', { ...keyed, publicDataOnly: true })).not.toThrow();
+  expect(remoteSigner.sign).not.toHaveBeenCalled();
 });

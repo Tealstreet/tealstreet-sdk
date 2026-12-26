@@ -537,6 +537,9 @@ fn ordinary_amend_refusal_wire_and_outcome_match_master() {
             .and_then(|m| m.strip_suffix("and its replacement was declined"))
             .map(str::to_owned);
         match (status, code) {
+            // TEAL-808 adds closed HTTP-class diagnostics to the terminal Unknown.
+            (429, _) => error["causeCode"] = serde_json::json!("WRITE_HTTP_4XX"),
+            (503, _) => error["causeCode"] = serde_json::json!("WRITE_HTTP_5XX"),
             (200 | 400, -1111 | -1136 | -1155) => {
                 error["kind"] = serde_json::json!("rejected");
                 error["venueCode"] = serde_json::json!(code.to_string());

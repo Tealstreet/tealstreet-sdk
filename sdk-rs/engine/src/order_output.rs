@@ -1,5 +1,5 @@
 //! Public Order quantity and trigger projection, before packed-frame publication.
-use crate::model::{Market, Order, OrderType, StopTriggerType};
+use crate::model::{Market, Order, OrderStatus, OrderType, StopTriggerType};
 use crate::wire::{self, FrameWriter, section};
 
 fn finite(value: Option<f64>) -> Option<f64> {
@@ -139,13 +139,34 @@ pub(crate) fn write<'a>(
     for column in 0..4 {
         w.f64s(projected.iter().map(|row| row[column].unwrap_or(f64::NAN)));
     }
+    // Entries with a working stop-loss leg in this table: a frame saying "no stop" (which
+    // may be an older one) must not contradict a leg only a census removes (TEAL-963).
+    let stopped: std::collections::HashSet<&str> = orders
+        .iter()
+        .filter(|o| {
+            o.kind == OrderType::StopLoss
+                && !matches!(o.status, OrderStatus::Closed | OrderStatus::Canceled)
+        })
+        .filter_map(|o| o.parent_id.as_deref())
+        .collect();
     w.u32s(orders.iter().map(|order| {
+        use crate::model::order_trigger_word as word;
         let (tp, sl) = triggers(order);
         let trigger = |value: Option<StopTriggerType>| value.map_or(0, |v| v as u32 + 1);
+        let flag = |set: fn(&crate::model::OrderExtra) -> bool, bit| {
+            if order.extra.as_ref().is_some_and(set) {
+                bit
+            } else {
+                0
+            }
+        };
         trigger(tp)
-            | (trigger(sl) << crate::model::order_trigger_word::SL_SHIFT)
-            | if order.extra.as_ref().is_some_and(|e| e.native_algo) {
-                crate::model::order_trigger_word::NATIVE_ALGO
+            | (trigger(sl) << word::SL_SHIFT)
+            | word::scope_word(order.extra.as_ref().and_then(|extra| extra.stop_scope))
+            | flag(|e| e.native_algo, word::NATIVE_ALGO)
+            // A stop-loss price or working leg outranks a stale absence claim.
+            | if order.stop_loss.is_none() && !stopped.contains(order.id.as_str()) {
+                flag(|e| e.stop_loss_absent, word::STOP_LOSS_ABSENT)
             } else {
                 0
             }

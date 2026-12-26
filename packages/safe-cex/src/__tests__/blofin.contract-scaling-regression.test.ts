@@ -123,6 +123,7 @@ describe('Blofin contract scaling regression', () => {
   it('keeps public orderbook amounts in native contracts for downstream display conversion', () => {
     const { exchange, store } = makeExchange();
     const btcMarket = {
+      reduceOnlyMarket: true,
       id: 'BTC-USDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
@@ -270,6 +271,7 @@ describe('Blofin contract scaling regression', () => {
   it('stores fetched position mode metadata for flat-symbol margin controls', async () => {
     const { exchange, store } = makeExchange();
     const btcMarket = {
+      reduceOnlyMarket: true,
       id: 'BTC-USDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
@@ -453,7 +455,7 @@ describe('Blofin contract scaling regression', () => {
     expect(store.positions.find((position) => position.symbol === 'SOLUSDT')?.marginType).toBe(MarginType.Cross);
   });
 
-  it('includes attachAlgoOrders compatibility payload when TP/SL are attached to normal orders', async () => {
+  it('sends TP/SL attached to normal orders in the plain fields only (TEAL-1216)', async () => {
     const { exchange, store } = makeExchange();
     const markets = await (async () => {
       exchange.xhr = {
@@ -483,14 +485,7 @@ describe('Blofin contract scaling regression', () => {
     expect(payloads).toHaveLength(1);
     expect(payloads[0].slTriggerPrice).toBe('49000');
     expect(payloads[0].tpTriggerPrice).toBe('51000');
-    expect(payloads[0].attachAlgoOrders).toEqual([
-      {
-        slTriggerPrice: '49000',
-        slOrderPrice: '-1',
-        tpTriggerPrice: '51000',
-        tpOrderPrice: '-1',
-      },
-    ]);
+    expect(payloads[0]).not.toHaveProperty('attachAlgoOrders');
   });
 
   it('targets the net position for one-way full-position stop losses', async () => {
@@ -604,6 +599,7 @@ describe('Blofin contract scaling regression', () => {
   it('maps positions from native contracts to base using contractSize', () => {
     const { exchange, store } = makeExchange();
     const btcMarket = {
+      reduceOnlyMarket: true,
       id: 'BTC-USDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
@@ -640,6 +636,7 @@ describe('Blofin contract scaling regression', () => {
     const { exchange, store } = makeExchange();
     seedMarkets(store, [
       {
+        reduceOnlyMarket: true,
         id: 'BTC-USDT',
         symbol: 'BTCUSDT',
         base: 'BTC',
@@ -697,6 +694,7 @@ describe('Blofin contract scaling regression', () => {
   it('preserves liquidation price when Blofin sends a blank position field', () => {
     const { exchange, store } = makeExchange();
     const btcMarket = {
+      reduceOnlyMarket: true,
       id: 'BTC-USDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
@@ -751,6 +749,7 @@ describe('Blofin contract scaling regression', () => {
   it('maps order remaining in base and preserves native remaining in extra', () => {
     const { exchange, store } = makeExchange();
     const btcMarket = {
+      reduceOnlyMarket: true,
       id: 'BTC-USDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
@@ -788,6 +787,7 @@ describe('Blofin contract scaling regression', () => {
   it('ignores non-swap private order rows that collide with swap market ids', () => {
     const { exchange, store } = makeExchange();
     const btcMarket = {
+      reduceOnlyMarket: true,
       id: 'BTC-USDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
@@ -822,6 +822,7 @@ describe('Blofin contract scaling regression', () => {
   it('ignores non-swap private position rows that collide with swap market ids', () => {
     const { exchange, store } = makeExchange();
     const btcMarket = {
+      reduceOnlyMarket: true,
       id: 'BTC-USDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
@@ -855,6 +856,7 @@ describe('Blofin contract scaling regression', () => {
   it('uses native contracts when moving unfilled limit order price', async () => {
     const { exchange, store } = makeExchange();
     const btcMarket = {
+      reduceOnlyMarket: true,
       id: 'BTC-USDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
@@ -913,6 +915,7 @@ describe('Blofin contract scaling regression', () => {
     vi.useFakeTimers();
     const { exchange, store } = makeExchange();
     const btcMarket = {
+      reduceOnlyMarket: true,
       id: 'BTC-USDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
@@ -963,6 +966,7 @@ describe('Blofin contract scaling regression', () => {
     const { exchange, store } = makeExchange();
     seedMarkets(store, [
       {
+        reduceOnlyMarket: true,
         id: 'BTC-USDT',
         symbol: 'BTCUSDT',
         base: 'BTC',
@@ -1011,6 +1015,7 @@ describe('Blofin contract scaling regression', () => {
   it('does not duplicate virtual SL when both normal and algo records carry slTriggerPrice', () => {
     const { exchange, store } = makeExchange();
     const btcMarket = {
+      reduceOnlyMarket: true,
       id: 'BTC-USDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
@@ -1069,6 +1074,7 @@ describe('Blofin contract scaling regression', () => {
   it('does not emit a duplicate main Limit when an algo record echoes orderCategory=normal', () => {
     const { exchange, store } = makeExchange();
     const btcMarket = {
+      reduceOnlyMarket: true,
       id: 'BTC-USDT',
       symbol: 'BTCUSDT',
       base: 'BTC',
@@ -1223,6 +1229,7 @@ describe('Blofin contract scaling regression', () => {
   it('synthesizes fallback TP/SL virtual orders from normal order records when no algo records exist', () => {
     const { exchange, store } = makeExchange();
     const arbMarket = {
+      reduceOnlyMarket: true,
       id: 'ARB-USDT',
       symbol: 'ARBUSDT',
       base: 'ARB',
@@ -1266,6 +1273,7 @@ describe('Blofin contract scaling regression', () => {
   it('does not synthesize normal fallback TP/SL when linked algo records already exist', () => {
     const { exchange, store } = makeExchange();
     const arbMarket = {
+      reduceOnlyMarket: true,
       id: 'ARB-USDT',
       symbol: 'ARBUSDT',
       base: 'ARB',

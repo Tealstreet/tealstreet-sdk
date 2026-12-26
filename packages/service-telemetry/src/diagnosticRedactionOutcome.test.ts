@@ -6,7 +6,7 @@ const omitted = '[unserializable diagnostic]';
 
 describe('closed diagnostic omission outcomes', () => {
   it.each([
-    ['parser_budget', () => Array.from({ length: 65 }, (_, i) => `[entry ${i}]`)],
+    ['parser_budget', () => Array.from({ length: 65 }, (_, i) => `[${i}]`)],
     ['serialized_size', () => '[' + 'x'.repeat(65_536)],
     [
       'serialized_depth',

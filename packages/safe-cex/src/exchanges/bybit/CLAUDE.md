@@ -1511,6 +1511,10 @@ derivatives and spot:
 
 ### TP/SL as Position Stops
 
+The linear/demo and inverse replay references match native normalization:
+`closeOnTrigger` implies reduce-only, while `close` requires Full mode or zero
+quantity. Hyro retains its existing close-on-trigger mapping.
+
 When a full-sized position exists on the opposite side, `StopLoss` and `TakeProfit` orders are placed via `SET_TRADING_STOP` endpoint instead of `CREATE_ORDER`. This endpoint:
 
 - Does NOT return an `orderId` (returns empty array)
@@ -1920,7 +1924,7 @@ yarn test-ci
 6. **WebSocket auth failure**: Retries up to 3 times with time re-sync between attempts.
 7. **TP/SL not updating**: Check if the order is virtual (bracket on parent), position-bound, or free-floating conditional -- each uses a different update path.
 8. **Order "not modified" response**: Treated as success (no-op), not an error.
-9. **Partial position mode switch**: Returns "Partial symbols switched successfully, excluding symbols with open orders or positions." -- logged as error but does not throw.
+9. **Partial position mode switch**: Returns "Partial symbols switched successfully, excluding symbols with open orders or positions." -- logged as error but does not throw. The Rust engine's command error instead names the kept symbols, and it keeps their old mode (see `sdk-rs/venues/bybit/README.md`, "Partial position-mode switch").
 10. **False PartiallyFilled on replace**: When replacing an order, Bybit emits a PartiallyFilled event with 0 price and 0 amount. This is filtered out in `handleOrderTopic`.
 11. **Position pagination**: Position fetches follow `nextPageCursor`; do not collapse them back to a single 200-row request.
 

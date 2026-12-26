@@ -854,7 +854,8 @@ impl<V: Venue> Engine<V> {
         };
         match event {
             Event::WsOpened { .. } => {
-                self.io.core.health.ws_opened = self.io.core.health.ws_opened.saturating_add(1)
+                self.io.core.health.ws_opened = self.io.core.health.ws_opened.saturating_add(1);
+                self.io.core.sockets.end_gap(socket);
             }
             Event::WsMessage { text, .. } => {
                 self.io
@@ -1941,6 +1942,42 @@ mod tests {
         );
         assert_eq!(e.io.core.health.reconnects, 1);
         assert_eq!(e.io.core.health.ws_closed, 1);
+    }
+    /// TEAL-933: a list read before the private stream is back cannot show what the gap hid.
+    #[test]
+    fn a_private_gap_marks_loaded_orders_stale_until_a_list_after_the_reopen() {
+        let (mut e, socket) = engine();
+        e.handle(0., Event::WsOpened { socket });
+        assert!(!e.store().loaded().orders_stale, "nothing loaded yet");
+        e.store_mut().set_orders(Vec::new());
+        e.drain_actions().for_each(drop);
+        e.handle(1., Event::WsClosed { socket, code: 1006 });
+        assert!(e.store().loaded().orders && e.store().loaded().orders_stale);
+        e.store_mut().set_orders(Vec::new());
+        assert!(!e.store().loaded().orders_stale);
+        let (timer, at) = e
+            .drain_actions()
+            .find_map(|action| match action {
+                Action::SetTimer { timer, at_ms } => Some((timer, at_ms)),
+                _ => None,
+            })
+            .unwrap();
+        e.handle(at, Event::TimerFired { timer });
+        let socket = e
+            .drain_actions()
+            .find_map(|action| match action {
+                Action::WsConnect { socket, .. } => Some(socket),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!e.store().loaded().orders_stale);
+        e.handle(at, Event::WsOpened { socket });
+        assert!(
+            e.store().loaded().orders_stale,
+            "read while the stream was down"
+        );
+        e.store_mut().set_orders(Vec::new());
+        assert!(!e.store().loaded().orders_stale);
     }
     #[test]
     fn route_exhaustion_retires_as_exhausted_not_a_close() {

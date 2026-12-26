@@ -49,6 +49,8 @@ fn engine() -> Engine<WeexFutures> {
         is_spot: None,
         is_perpetual: Some(true),
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
         taker_fee: None,
         maker_fee: None,
     }]);
@@ -319,6 +321,46 @@ fn accepted_prefix_is_known_partial_after_a_proven_later_refusal() {
             .map(|partial| partial.order_ids.clone()),
         Some((9_000..9_005).map(|id| id.to_string()).collect())
     );
+}
+
+/// TEAL-1015: the host refused a claimed write before its send.
+#[test]
+fn a_released_write_that_never_left_the_host_is_not_sent() {
+    let refuse = |engine: &mut Engine<WeexFutures>, request, now| {
+        engine.http_not_sent(
+            now,
+            request,
+            safe_cex_engine::request_context::Error::Revoked,
+            VenueError::new("refused before send"),
+        );
+        collect(engine, now)
+    };
+    let mut first_step = engine();
+    place(&mut first_step, 6);
+    let first = packet(&collect(&mut first_step, START));
+    let actions = refuse(&mut first_step, first.id, START + 1.);
+    let errors = failures(&actions);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].outcome, Some(Outcome::NotSent), "{errors:?}");
+    assert!(errors[0].message.contains("refused before send"));
+    assert!(writes(&actions).is_empty(), "never sent again on its own");
+
+    let mut second_step = engine();
+    place(&mut second_step, 6);
+    let first = packet(&collect(&mut second_step, START));
+    let second = packet(&acknowledge(&mut second_step, &first, START + 1., 9_000));
+    let actions = refuse(&mut second_step, second.id, START + 2.);
+    let errors = failures(&actions);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].outcome, None, "{errors:?}");
+    assert_eq!(
+        errors[0]
+            .partial
+            .as_ref()
+            .map(|partial| partial.order_ids.len()),
+        Some(5)
+    );
+    assert!(writes(&actions).is_empty());
 }
 
 #[test]

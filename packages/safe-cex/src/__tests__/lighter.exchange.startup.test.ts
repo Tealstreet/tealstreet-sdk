@@ -41,6 +41,7 @@ const createExchange = (): LighterExchange => {
 
 const coreMarkets: Market[] = [
   {
+    reduceOnlyMarket: true,
     id: '1',
     symbol: 'BTC/USDT',
     base: 'BTC',
@@ -112,9 +113,9 @@ describe('LighterExchange startup sequencing', () => {
     const markets = await exchange.fetchMarkets();
 
     expect(markets.map((market) => market.symbol)).toEqual(['BTC', 'BTCUSDC', 'ETH/USDT']);
-    expect(markets[0]).toMatchObject({ base: 'BTC', quote: 'USDC', isSpot: false });
-    expect(markets[1]).toMatchObject({ base: 'BTC', quote: 'USDC', isSpot: false });
-    expect(markets[2]).toMatchObject({ base: 'ETH', quote: 'USDT', isSpot: false });
+    expect(markets[0]).toMatchObject({ base: 'BTC', quote: 'USDC', isSpot: false, reduceOnlyMarket: true });
+    expect(markets[1]).toMatchObject({ base: 'BTC', quote: 'USDC', isSpot: false, reduceOnlyMarket: true });
+    expect(markets[2]).toMatchObject({ base: 'ETH', quote: 'USDT', isSpot: false, reduceOnlyMarket: true });
   });
 
   it('uses orderBookDetails margin config for flat isolated-only Lighter markets', async () => {
@@ -258,6 +259,7 @@ describe('LighterExchange startup sequencing', () => {
       {
         markets: [
           {
+            reduceOnlyMarket: true,
             id: '183',
             symbol: 'CTR',
             base: 'CTR',

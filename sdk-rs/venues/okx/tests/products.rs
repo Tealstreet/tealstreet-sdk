@@ -168,6 +168,13 @@ fn mixed_catalog_keeps_inverse_and_strict_eea_xperp_products() {
     assert_eq!(future.id, "BTC-USD-261225");
     assert_eq!(future.pretty_symbol.as_deref(), Some("BTC/USD XPERP"));
     assert!(e.store().market("BTCUSD261231").is_none());
+    // The catalogue reads only SWAP and FUTURES, so every loaded row claims reduce-only MARKET.
+    for symbol in ["BTCUSDT", "BTCUSD", "BTCUSD261225", "BTCUSDT261225"] {
+        assert!(
+            e.store().market(symbol).unwrap().reduce_only_market,
+            "{symbol}"
+        );
+    }
     assert_eq!(e.store().tickers().len(), 4);
     let (global, _) = catalog(Options::default());
     assert_eq!(global.store().markets().len(), 2);
@@ -206,6 +213,26 @@ fn index_underlying_updates_every_matching_swap_and_xperp() {
     assert_eq!(e.store().ticker("BTCUSD").unwrap().index, 41000.0);
     assert_eq!(e.store().ticker("BTCUSD261225").unwrap().index, 41000.0);
 }
+#[test]
+fn inverse_public_pnl_is_already_usd_when_ticker_mark_differs() {
+    let (mut e, _, out) = private_catalog();
+    complete(out, &mut e);
+    let mut tickers = e.store().tickers().to_vec();
+    for ticker in &mut tickers {
+        ticker.mark = 60_000.0;
+        ticker.last = 90_000.0;
+    }
+    e.store_mut().set_tickers(tickers);
+    for quote in [40.0, -40.0, 0.0] {
+        e.store_mut().update_positions(|p| p.unrealized_pnl = quote);
+        for i in 0..e.store().positions().len() {
+            assert_eq!(e.store().public_unrealized_pnl(i), Some(quote));
+            assert_eq!(e.store().public_positions()[i].unrealized_pnl, quote);
+            assert_eq!(e.store().position_output_extras(i).unwrap()[1], None);
+        }
+    }
+}
+
 #[test]
 fn mixed_private_snapshots_commit_union_and_inverse_risk_in_usd() {
     let (mut e, _, out) = private_catalog();

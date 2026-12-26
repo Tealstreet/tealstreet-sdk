@@ -164,16 +164,20 @@ fails construction.
   one id is used; none refuses startup ("deposit on Derive first"); several refuse
   startup ("choose one in the account settings"). Error codes 14xxx are
   authentication refusals and fail startup before the first snapshot.
-- **Snapshot.** `private/get_subaccount {subaccount_id}` at startup, on a
-  `balances` or `trades` frame, and every 10 s. It carries positions, open orders
-  and margin:
+- **Snapshot.** `private/get_trigger_orders {subaccount_id}` and then
+  `private/get_subaccount {subaccount_id}` at startup, on a `balances` or `trades`
+  frame, and every 10 s. The second carries positions, open orders and margin:
   - balance total = `subaccount_value`, free = `max(initial_margin, 0)`,
     used = `max(total − free, 0)`, upnl = sum of position PnL;
   - positions are perps only, id = symbol, cross margin, one-way, leverage from the
     row (1 when absent). Each position's leverage is that market's setting; a
     market with no position keeps its last setting;
   - open orders commit only if no streamed order row landed while the read was in
-    flight. Otherwise another read follows.
+    flight. Otherwise another read follows;
+  - after a [rate-limit refusal](https://docs.derive.xyz/reference/rate-limits) (error codes
+    -32000 to -32099, or an HTTP 429) no snapshot read goes out until the wait it names
+    (`"data": "Retry after 3120 ms"`) has passed, or 10 s without one. The pair then starts
+    again from the trigger list.
 - **Streams.** `{id}.balances`, `{id}.orders` and `{id}.trades` in one subscribe
   frame. An open or untriggered order row upserts; filled, cancelled, rejected and
   expired rows remove it. A trade is one fill keyed by `trade_id` (a replayed frame
@@ -228,8 +232,17 @@ Writes run one at a time through an engine serial plan, in `src/trading.rs`.
     `trigger × maxp / mark` for a buy and `trigger × minp / mark` for a sell,
     rounded inward. Derive refuses a trigger whose limit is unfillable (11055).
   - The signature lasts 60 days; Derive requires 30 to 90.
-  - Untriggered orders are not in `open_orders`, so each snapshot also reads
-    `private/get_trigger_orders`; both lists commit together.
+  - Untriggered orders are not in `open_orders`, so each snapshot reads
+    `private/get_trigger_orders` first; both lists commit together. The order matters: a
+    trigger that fires moves from that list to the book, never back, so one that fires
+    between the reads is still in the book. If it is in both, the book row is kept. After a
+    failed trigger read, positions and balance still refresh and orders do not.
+    The pair commits one account read cover, dated from `get_trigger_orders`' release
+    (TEAL-1006). It does not see TWAP orders: they are only in `private/get_algo_orders`,
+    which this read does not fetch, and this adapter places none. A failed list, a carried row
+    that does not map, a row naming no market, or an order change or write answered while the
+    pair was out proves none. An order on a market the client does not carry, such as an option,
+    is skipped and never claimed as absent; an overtaken pair is read again at once.
   - They cancel through `private/cancel_trigger_order {order_id, subaccount_id}`.
     Cancel-by-symbol also cancels each stored trigger on that symbol after
     `cancel_by_instrument`, because one left behind can still fire.
@@ -247,14 +260,20 @@ Writes run one at a time through an engine serial plan, in `src/trading.rs`.
   caller's `to` or the command time, and every later page sends the same value, so rows
   that land during the walk cannot shift a page.
 - **Stop at `num_pages`.** The venue answers a page past `num_pages` with the last page,
-  so a walk that relied on an empty page would loop. A page of only repeated identities
-  stalls the walk as incomplete.
+  so a walk that relied on an empty page would loop. When another page is still needed, a
+  nonempty page of only repeated identities stalls the walk as incomplete; a repeated final
+  page completes it, and an empty page before the last continues it.
 - **Order history has no instrument filter.** The symbol is applied locally. It holds only
   terminal orders; live trigger orders come from `get_trigger_orders`.
+  Derive sets `rejectOrderHistoryFilters`: the venue has no order id or status filter,
+  so a read asking for either is refused rather than answered unfiltered.
 - **Income.** Each trade gives `REALIZED_PNL` (`realized_pnl_excl_fees`) and `COMMISSION`,
   or `REBATE` when the fee is negative, with ids `<trade_id>:pnl` and `<trade_id>:fee`.
-  Funding events give `FUNDING_FEE` with id `<batch_uuid>:<instrument>:<timestamp>`. The
-  funding event's `pnl` is the periodic perp settlement. It is not income: it would double
+  Funding events give `FUNDING_FEE` with id `<batch_uuid>:<instrument>:<timestamp>`, only
+  once their `batch_status` is `Settled`: a batch still in progress or failed at any stage
+  has not reached the account. A funding page names no subaccount; each event does, and one
+  naming another subaccount fails the read. The funding event's `pnl` is the periodic perp
+  settlement. It is not income: it would double
   count the trades' realized PnL. An `incomeType` filter skips any stage it excludes.
 - **Limits.** A window with `from` and no `limit` walks to its start. Otherwise the default
   is 1000 rows. Rows are sorted newest first and truncated.
@@ -267,8 +286,10 @@ Derive joins the Rust beta roster (`BETA_VENUES`, `beta-venues.mjs`), and its
 WASM family joins the generated beta loader. The construction rule sets
 `betaAdmitted: true`. Only local session-key accounts are admitted: remote and
 payload signing stay disabled until hosted signing (PR 8), so beta admission
-refuses an account configured with a signing callback. Production availability
-remains a separate gate, in NX's exchange metadata.
+refuses an account that is not `publicDataOnly` and is configured with a signing callback.
+A `publicDataOnly` account is admitted even with a callback, which it never uses. Hosted
+signing (PR 8) lifts the refusal for server signing, but not for an SDK `remoteSigner`; see
+below. Production availability remains a separate gate, in NX's exchange metadata.
 
 ## Hosted signing (PR 8)
 
@@ -276,8 +297,12 @@ COSIGNED and DELEGATED follow the wallet-venue pattern of GRVT, Hyperliquid and 
 Every Derive sign request opens with `Sha256{statement}`: `derive-login/1` (the login
 stamp and owner wallet) for headers and the socket login, and `derive-order/1` for an order
 or replace. An order statement carries the owner, network, subaccount, nonce, expiry, login
-stamp and the trade data. The venue derives its own digests from the statement through
-`statement::order_digests`, the same function the device runs, so the two cannot disagree.
+stamp and the trade data. The venue derives its own digests from the statement through the
+same derivation the device runs, so the two cannot disagree. Only the device also binds the
+nonce to the stamp: the engine's nonce comes from the raw host clock and its stamp from the
+calibrated protocol clock, which sit apart after a suspend or a clock correction, and a LOCAL
+order must still sign then. A COSIGNED device would refuse such an order; that is one of the
+gaps COSIGNED waits on.
 
 - **Device (`hosted_wallet`).** `derive-address` returns the session key's address only for
   the device's own wallet. `derive-login` and `derive-order` rebuild the digests for the
@@ -298,17 +323,17 @@ stamp and the trade data. The venue derives its own digests from the statement t
   bound address. `rust.derive-hosted-provider.wasm.test.ts` drives a keyless engine through
   the TS provider to the device's WASM, against local custody.
 - **Server.** `remoteSigning` is enabled, so DELEGATED is available on the server. The
-  account identity is the session key's address under the owner wallet. A DELEGATED
-  init's session key address must be the sealed secret's own address.
+  account identity is the session key's address under the owner wallet and subaccount. A
+  DELEGATED init's session key address must be the sealed secret's own address. This settles
+  TEAL-503: a second session key for the same wallet is a separate account.
 - **COSIGNED stays excluded** in the proof catalog until a live Hosted test passes with a
   funded account. NX keeps Derive LOCAL (`AWAITING_LIVE_TEST`) until then.
 
 ## Attribution
 
-The `referral_code` on every order-writing call is the single crate constant
-`REFERRAL_CODE = 0x79a52a6658c23cF7e7Fe4fE43Ff91c5195Eb86Ca` (Tealstreet's
-Derive-connected wallet; Derive still has to confirm it). There is no builder
-fee (`extra_fee`).
+New orders and replacements send the crate's `REFERRAL_CODE` as `referral_code`
+and omit `extra_fee`. Derive's public referral registry lists the case-sensitive
+code `tealstreet` for Tealstreet's wallet. Fee-share credit still needs a fill to verify.
 
 ## Limits (PR 4)
 

@@ -1378,6 +1378,7 @@ export class BitgetExchange extends BaseExchange {
         const marketCap = parseFloat(m.maxMarketOrderQty);
 
         return {
+          reduceOnlyMarket: true,
           id: m.symbol,
           symbol: m.symbol,
           base: m.baseCoin,

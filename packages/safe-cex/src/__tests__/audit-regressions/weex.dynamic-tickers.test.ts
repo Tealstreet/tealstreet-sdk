@@ -10,6 +10,7 @@ const createExchange = () => {
     nativeFixture(
       {
         markets: Array.from({ length: 105 }, (_, index) => ({
+          reduceOnlyMarket: true,
           id: `SYMBOL${index}`,
           symbol: `SYMBOL${index}`,
           base: `BASE${index}`,

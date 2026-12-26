@@ -295,6 +295,7 @@ export class BackpackExchange extends BaseExchange {
           const maxLeverage = imfBase > 0 ? Math.round(1 / imfBase) : 1;
 
           return {
+            reduceOnlyMarket: true,
             id: m.symbol,
             symbol: m.symbol,
             base,

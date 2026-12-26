@@ -1,7 +1,7 @@
 //! Exact `/auth` headers and signed write bodies, captured before signing moved
 //! to the provider: both key forms on both networks must stay byte-identical.
 mod support;
-use safe_cex_engine::model::{OrderType, PlaceOrderOpts};
+use safe_cex_engine::model::{OrderType, PlaceOrderOpts, TimeInForce};
 use safe_cex_engine::{Action, Command, Event, HttpRequest, SocketChannel};
 use safe_cex_venue_paradex::Options;
 use serde_json::{Value, json};
@@ -109,6 +109,7 @@ fn writes(h: &mut Harness) -> Vec<Value> {
     let mut bracket = order(OrderType::Limit, "entry");
     bracket.take_profit = Some(110.);
     bracket.stop_loss = Some(90.);
+    bracket.time_in_force = Some(TimeInForce::ImmediateOrCancel);
     bracket.client_order_id = None;
     h.command(Command::PlaceOrders {
         command: 4,

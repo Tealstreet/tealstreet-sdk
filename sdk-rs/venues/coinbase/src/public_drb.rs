@@ -353,11 +353,13 @@ impl Coinbase {
                             },
                             row.min_trade_amount,
                             1e9,
-                            row.contract_size,
+                            // Linear amounts are coin; the row's size is the lot (TEAL-1113).
+                            1.,
                             Some(false),
                             Some(false),
                         );
                         m.is_perpetual = Some(true);
+                        m.reduce_only_market = true;
                         m.is_inverse = Some(false);
                         m.limits.leverage.max = row.max_leverage;
                         m.maker_fee = row.maker_commission;

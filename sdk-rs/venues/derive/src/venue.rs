@@ -196,11 +196,15 @@ const fn policy() -> Policy {
 }
 impl Derive {
     pub fn new(mut options: Options) -> Self {
-        // `validate` accepts the wallet with or without `0x`; signing and headers use one form.
-        if let Some(wallet) = &mut options.wallet
-            && let Ok(normalized) = safe_cex_crypto::ethereum::get_address(wallet)
+        // `validate` accepts addresses with or without `0x`; signing, headers and the
+        // startup key check use one form.
+        for address in [&mut options.wallet, &mut options.session_key]
+            .into_iter()
+            .flatten()
         {
-            *wallet = normalized;
+            if let Ok(normalized) = safe_cex_crypto::ethereum::get_address(address) {
+                *address = normalized;
+            }
         }
         Self {
             options,
@@ -566,6 +570,11 @@ impl Derive {
     }
 }
 impl Venue for Derive {
+    /// Every command write is a managed request its command owns (TEAL-872).
+    fn fences_command_writes() -> bool {
+        true
+    }
+
     type Pending = Pending;
     fn display_name(&self) -> Option<&str> {
         Some("Derive")
@@ -595,6 +604,10 @@ impl Venue for Derive {
     }
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
         self.request_snapshot(cx);
+    }
+    // Every published snapshot commits both order lists' cover (`ORDERS_READ`).
+    fn refreshes_orders(&self) -> bool {
+        true
     }
     fn on_http_owner_retired_preflight(
         &mut self,
@@ -649,6 +662,16 @@ impl Venue for Derive {
     }
     fn managed_sockets() -> bool {
         true
+    }
+    /// `get_order_history` has no order id or status filter, so the engine refuses both
+    /// rather than ignore them.
+    fn capabilities(&self) -> safe_cex_engine::Capabilities {
+        safe_cex_engine::Capabilities {
+            reduce_only_market: true,
+            reject_order_history_filters: true,
+            order_read_covers: true,
+            ..safe_cex_engine::Capabilities::BASE
+        }
     }
     fn socket_capabilities() -> safe_cex_engine::socket_lifecycle::SocketCapabilities {
         safe_cex_engine::socket_lifecycle::SocketCapabilities { handoff: false }

@@ -31,6 +31,8 @@ pub(crate) fn order(v: &Value, close: bool) -> bool {
         "bybitBbo",
         "bybitSlippageToleranceTicks",
         "impliedVolatility",
+        "attachedStopScope",
+        "replacesOrderId",
     ];
     let Some(fields) = v.as_object() else {
         return false;
@@ -103,6 +105,7 @@ pub(crate) fn order(v: &Value, close: bool) -> bool {
             "stpMode",
             &["EXPIRE_TAKER", "EXPIRE_MAKER", "EXPIRE_BOTH"][..],
         ),
+        ("attachedStopScope", &["position", "order"][..]),
     ] {
         if fields
             .get(key)
@@ -111,11 +114,13 @@ pub(crate) fn order(v: &Value, close: bool) -> bool {
             return false;
         }
     }
-    if fields
-        .get("clientOrderId")
-        .is_some_and(|v| !v.as_str().is_some_and(text))
-    {
-        return false;
+    for key in ["clientOrderId", "replacesOrderId"] {
+        if fields
+            .get(key)
+            .is_some_and(|v| !v.as_str().is_some_and(text))
+        {
+            return false;
+        }
     }
     if let Some(bbo) = fields.get("bybitBbo") {
         let Some(bbo) = bbo.as_object() else {
@@ -487,6 +492,41 @@ pub(crate) fn placement_capabilities(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placement_accepts_only_the_closed_attached_stop_scopes() {
+        // TEAL-644: Auto SL entries ask Bybit for one whole-position stop.
+        let entry = json!({"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.001,
+            "price":50000,"stopLoss":49000});
+        assert!(order(&entry, false));
+        for scope in ["position", "order"] {
+            let mut scoped = entry.clone();
+            scoped["attachedStopScope"] = json!(scope);
+            assert!(order(&scoped, false), "{scope}");
+        }
+        for scope in [
+            json!("Position"),
+            json!("full"),
+            json!(""),
+            json!(1),
+            Value::Null,
+        ] {
+            let mut invalid = entry.clone();
+            invalid["attachedStopScope"] = scope;
+            assert!(!order(&invalid, false), "{invalid}");
+        }
+    }
+    #[test]
+    fn a_replacement_names_the_stop_it_replaces_by_a_bounded_id() {
+        let stop = json!({"symbol":"BTC-CDE","type":"stop_market","side":"buy","amount":2,
+            "triggerPrice":105,"reduceOnly":true,"replacesOrderId":"old-stop"});
+        assert!(order(&stop, false));
+        for name in [json!(""), json!(1), Value::Null] {
+            let mut invalid = stop.clone();
+            invalid["replacesOrderId"] = name;
+            assert!(!order(&invalid, false), "{invalid}");
+        }
+    }
     #[test]
     fn twap_restore_generation_is_optional_wire_evidence_but_never_coerced() {
         let cases: Vec<Value> =

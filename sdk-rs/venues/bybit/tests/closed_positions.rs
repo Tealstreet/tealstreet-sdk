@@ -249,7 +249,7 @@ fn the_page_cap_keeps_rows_and_warns() {
 }
 
 #[test]
-fn inverse_reads_inverse_spot_refuses_and_keyless_is_empty() {
+fn inverse_reads_inverse_spot_and_paper_refuse_and_keyless_is_empty() {
     let mut h = startup(Variant::Inverse, true);
     fetch(&mut h, 7, None, Some(1.0), Some(2.0));
     let request = h.take("/v5/position/closed-pnl");
@@ -261,6 +261,14 @@ fn inverse_reads_inverse_spot_refuses_and_keyless_is_empty() {
         h.result(8),
         Some(&Err("Bybit spot has no closed positions".to_owned()))
     );
+
+    let mut h = startup(Variant::Paper, true);
+    fetch(&mut h, 10, None, None, None);
+    assert_eq!(
+        h.result(10),
+        Some(&Err("Tealstreet Demo has no closed positions".to_owned()))
+    );
+    assert!(!h.has_request("/v5/position/closed-pnl"));
 
     let mut h = startup(Variant::Linear, false);
     fetch(&mut h, 9, None, None, None);

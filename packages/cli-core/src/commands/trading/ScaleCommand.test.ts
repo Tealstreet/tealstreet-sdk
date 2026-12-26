@@ -216,6 +216,44 @@ describe('ScaleCommand — modifier honesty', () => {
   });
 });
 
+describe('ScaleCommand — options (TEAL-426)', () => {
+  const option = (info: Record<string, unknown>, terms?: Record<string, unknown>) => ({
+    symbol: 'BTC-27DEC26-100000-C',
+    base: 'BTC',
+    quote: 'USDT',
+    precision: { amount: 0.01, price: 5 },
+    info,
+    ...(terms && { option: terms }),
+  });
+
+  for (const [label, market] of [
+    ['instrumentKind CALL', option({ instrumentKind: 'CALL' })],
+    ['instrumentKind PUT', option({ instrumentKind: 'PUT' })],
+    ['option terms', option({}, { right: 'call' })],
+  ] as const) {
+    it(`refuses an option market (${label}) before placing anything`, async () => {
+      const ex = makeExchange();
+      (ex.store!.markets as unknown[]).push(market);
+      ex.store!.tickers!.push({ symbol: 'BTC-27DEC26-100000-C', last: 100 } as never);
+      const r = await new ScaleCommand().execute(
+        ctx(['scale', 'buy', '$1000', 'into', '5', 'from', '90', 'to', '95'], ex, 'BTC-27DEC26-100000-C'),
+      );
+      expect(r.success).toBe(false);
+      expect(r.error).toBe(
+        'Scale isn’t available for options: BTC-27DEC26-100000-C is an option market. Place a limit order instead.',
+      );
+      expect(ex.placeOrders).not.toHaveBeenCalled();
+    });
+  }
+
+  it('still scales a future whose instrumentKind is FUTURE', async () => {
+    const ex = makeExchange();
+    (ex.store!.markets![0] as { info?: unknown }).info = { instrumentKind: 'FUTURE' };
+    await new ScaleCommand().execute(ctx(['scale', 'buy', '$1000', 'into', '5', 'from', '49000', 'to', '50000'], ex));
+    expect(placedOrders(ex)).toHaveLength(5);
+  });
+});
+
 describe('ScaleCommand — order distribution', () => {
   let cmd: ScaleCommand;
   beforeEach(() => {

@@ -247,7 +247,6 @@ export function createRemoteSignerProvider(options: RemoteSignerProviderOptions)
   if (apexomni && !remoteSigner) throw refused();
   if (exchangeName === 'kraken' && !remoteSigner) throw refused();
   if (exchangeName === 'grvt' && !remoteSigner) throw refused();
-  if (exchangeName === 'derive' && !remoteSigner) throw refused();
   const kucoin = exchangeName === 'kucoin' || exchangeName === 'kucoinspot';
   const declaration = deriveRemoteSigningPolicy(exchangeName)?.wire;
   const wire = declaration && { ...declaration,
@@ -920,7 +919,7 @@ export function createRemoteSignerProvider(options: RemoteSignerProviderOptions)
         if (item.kind === 'present') { values.push(item.bytes); continue; }
         if (remoteSigner) {
           const { extraData } = item;
-          const id = (extraData && wire?.requestId) || nanoid();
+          const id = nanoid();
           const response = await guarded(signal, remoteSigner, () => remoteSigner.sign({
             id,
             type: 'ws-auth',

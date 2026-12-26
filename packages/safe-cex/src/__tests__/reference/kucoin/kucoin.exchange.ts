@@ -533,6 +533,7 @@ export class KucoinExchange extends BaseExchange {
       const base = m.baseCurrency || m.rootSymbol;
 
       return {
+        reduceOnlyMarket: true,
         id: m.symbol,
         symbol: this.toInternalSymbol(m.symbol),
         base: base === 'XBT' ? 'BTC' : base,

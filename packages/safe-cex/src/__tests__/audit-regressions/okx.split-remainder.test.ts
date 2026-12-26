@@ -17,6 +17,7 @@ const options: ExchangeOptions = {
 };
 
 const createMarket = (amountStep: number, maxAmount: number): Market => ({
+  reduceOnlyMarket: true,
   id: 'BTC-USDT-SWAP',
   symbol: 'BTCUSDT',
   base: 'BTC',

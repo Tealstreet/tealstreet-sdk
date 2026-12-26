@@ -53,12 +53,18 @@ fn modify_limit_code(variant: Variant) -> i64 {
 
 /// Order 12 rests: BUY 7 at the base price with 2 filled. `tif` is its time in force.
 fn ready_with(variant: Variant, tif: &str, reduce_only: bool) -> Harness {
-    ready_inner(variant, tif, reduce_only, "[]")
+    ready_inner(variant, tif, reduce_only, "BUY", "[]")
 }
 fn ready_with_algo(variant: Variant, algo: &str) -> Harness {
-    ready_inner(variant, "GTC", false, algo)
+    ready_inner(variant, "GTC", false, "BUY", algo)
 }
-fn ready_inner(variant: Variant, tif: &str, reduce_only: bool, algo: &str) -> Harness {
+/// A resting post-only (GTX) limit on `side`, with the startup refresh answered.
+fn ready_post_only(variant: Variant, side: &str) -> Harness {
+    let mut h = ready_inner(variant, "GTX", false, side, "[]");
+    settle_startup_refresh_on(&mut h, variant, side);
+    h
+}
+fn ready_inner(variant: Variant, tif: &str, reduce_only: bool, side: &str, algo: &str) -> Harness {
     let mut h = Harness::started(Options {
         variant,
         key: Some("api-key".into()),
@@ -68,7 +74,7 @@ fn ready_inner(variant: Variant, tif: &str, reduce_only: bool, algo: &str) -> Ha
     let symbol = symbol(variant);
     let price = base(variant);
     let order = format!(
-        r#"[{{"symbol":"{symbol}","orderId":12,"clientOrderId":"maker","price":"{price}","origQty":"7","executedQty":"2","type":"LIMIT","side":"BUY","status":"PARTIALLY_FILLED","timeInForce":"{tif}","reduceOnly":{reduce_only}}}]"#
+        r#"[{{"symbol":"{symbol}","orderId":12,"clientOrderId":"maker","price":"{price}","origQty":"7","executedQty":"2","type":"LIMIT","side":"{side}","status":"PARTIALLY_FILLED","timeInForce":"{tif}","reduceOnly":{reduce_only}}}]"#
     );
     if variant == Variant::CoinM {
         h.respond("/dapi/v1/exchangeInfo", 200, COIN_INFO);
@@ -391,13 +397,27 @@ fn answer(
     qty: &str,
     filled: &str,
 ) -> String {
+    answer_on(variant, "BUY", order_id, status, price, qty, filled)
+}
+fn answer_on(
+    variant: Variant,
+    side: &str,
+    order_id: u64,
+    status: &str,
+    price: f64,
+    qty: &str,
+    filled: &str,
+) -> String {
     format!(
-        r#"{{"orderId":{order_id},"symbol":"{}","status":"{status}","clientOrderId":"maker","price":"{price}","origQty":"{qty}","executedQty":"{filled}","timeInForce":"GTC","type":"LIMIT","side":"BUY","origType":"LIMIT","updateTime":1}}"#,
+        r#"{{"orderId":{order_id},"symbol":"{}","status":"{status}","clientOrderId":"maker","price":"{price}","origQty":"{qty}","executedQty":"{filled}","timeInForce":"GTC","type":"LIMIT","side":"{side}","origType":"LIMIT","updateTime":1}}"#,
         symbol(variant)
     )
 }
 /// Answer the open-orders refresh startup schedules, so a later one is the amend's own.
 fn settle_startup_refresh(h: &mut Harness, variant: Variant) {
+    settle_startup_refresh_on(h, variant, "BUY");
+}
+fn settle_startup_refresh_on(h: &mut Harness, variant: Variant, side: &str) {
     h.advance(10_001.0);
     let root = if variant == Variant::CoinM {
         "/dapi/v1"
@@ -405,7 +425,7 @@ fn settle_startup_refresh(h: &mut Harness, variant: Variant) {
         "/fapi/v1"
     };
     let order = format!(
-        r#"[{{"symbol":"{}","orderId":12,"clientOrderId":"maker","price":"{}","origQty":"7","executedQty":"2","type":"LIMIT","side":"BUY","status":"PARTIALLY_FILLED","timeInForce":"GTX"}}]"#,
+        r#"[{{"symbol":"{}","orderId":12,"clientOrderId":"maker","price":"{}","origQty":"7","executedQty":"2","type":"LIMIT","side":"{side}","status":"PARTIALLY_FILLED","timeInForce":"GTX"}}]"#,
         symbol(variant),
         base(variant)
     );
@@ -1360,45 +1380,79 @@ fn a_post_only_amend_clear_of_the_live_book_is_one_modify() {
     }
 }
 
+/// A resting buy amended up, or a sell amended down, toward a book that stays clear.
+fn clear_amend_price(variant: Variant, side: &str) -> f64 {
+    if side == "BUY" {
+        base(variant) + 0.5
+    } else {
+        base(variant) - 0.5
+    }
+}
+
+/// Binance cancelled the post-only order instead of moving it (TEALSTREET-NEXT-DZG): typed
+/// `rejected`, with the code only where Binance sent one. The cancel is a loss, so no
+/// `POST_ONLY_WOULD_TAKE` cause, no TEAL-209 suffix, and the engine journals the modify as
+/// accepted with that effect: neither an effects-free `rejected` nor `unknown` outcome.
+fn assert_post_only_cancelled(
+    error: &safe_cex_engine::VenueError,
+    variant: Variant,
+    side: &str,
+    venue_code: Option<&str>,
+) {
+    assert_eq!(
+        error.message,
+        format!(
+            "Your {} post-only order was cancelled: its new price would have filled immediately",
+            symbol(variant)
+        ),
+        "{variant:?} {side}"
+    );
+    assert_eq!(
+        error.kind,
+        Some(safe_cex_engine::ErrorKind::Rejected),
+        "{variant:?} {side}"
+    );
+    assert_eq!(error.outcome, None, "{variant:?} {side}");
+    assert_eq!(
+        error.venue_code.as_deref(),
+        venue_code,
+        "{variant:?} {side}"
+    );
+    assert_eq!(error.cause_code, None, "{variant:?} {side}");
+    assert!(
+        !error
+            .message
+            .ends_with(safe_cex_engine::error::POST_ONLY_REFUSED)
+    );
+}
+
 #[test]
 fn a_post_only_order_binance_cancels_after_a_clear_quote_says_why() {
     // The book can move between the read and the modify; Binance then answers 200 CANCELED.
     for variant in BOTH {
-        let mut h = ready_with(variant, "GTX", false);
-        settle_startup_refresh(&mut h, variant);
-        let price = base(variant) + 0.5;
-        amend(&mut h, 91, Some(price), None);
-        answer_book(
-            &mut h,
-            variant,
-            200,
-            &book(variant, base(variant) - 1.0, base(variant) + 1.0),
-        );
-        let modify = take_modify(&mut h, variant);
-        h.reply(
-            modify.id,
-            200,
-            "",
-            &answer(variant, 12, "CANCELED", price, "7", "2"),
-        );
-        assert!(writes(&h).is_empty(), "{variant:?}");
-        let error = failure(&h, 91);
-        assert_eq!(
-            error.message,
-            format!(
-                "Your {} post-only order was cancelled: its new price would have filled immediately",
-                symbol(variant)
-            ),
-            "{variant:?}"
-        );
-        assert_ne!(error.outcome, Some(Outcome::Rejected));
-        assert_ne!(error.outcome, Some(Outcome::Unknown));
-        assert!(
-            !error
-                .message
-                .ends_with(safe_cex_engine::error::POST_ONLY_REFUSED)
-        );
-        assert_eq!(row(&h).status, OrderStatus::Canceled);
+        for side in ["BUY", "SELL"] {
+            let mut h = ready_post_only(variant, side);
+            let price = clear_amend_price(variant, side);
+            amend(&mut h, 91, Some(price), None);
+            answer_book(
+                &mut h,
+                variant,
+                200,
+                &book(variant, base(variant) - 1.0, base(variant) + 1.0),
+            );
+            let modify = take_modify(&mut h, variant);
+            assert_eq!(param(&modify.url, "side"), Some(side), "{variant:?}");
+            h.reply(
+                modify.id,
+                200,
+                "",
+                &answer_on(variant, side, 12, "CANCELED", price, "7", "2"),
+            );
+            assert!(writes(&h).is_empty(), "{variant:?} {side}");
+            // A 200 answer carries no Binance code.
+            assert_post_only_cancelled(failure(&h, 91), variant, side, None);
+            assert_eq!(row(&h).status, OrderStatus::Canceled);
+        }
     }
 }
 
@@ -1420,45 +1474,33 @@ fn an_ordinary_limit_amend_reads_no_quote() {
 fn a_post_only_refusal_says_binance_cancelled_the_order() {
     // Binance cancels a GTX order whose new price would execute immediately.
     for variant in BOTH {
-        let mut h = ready_with(variant, "GTX", false);
-        settle_startup_refresh(&mut h, variant);
-        amend(&mut h, 91, Some(base(variant) + 0.5), None);
-        answer_book(
-            &mut h,
-            variant,
-            200,
-            &book(variant, base(variant) - 1.0, base(variant) + 1.0),
-        );
-        let modify = take_modify(&mut h, variant);
-        assert_eq!(modify.method, Method::Put);
-        h.reply(
-            modify.id,
-            400,
-            "",
-            r#"{"code":-5022,"msg":"Due to the order could not be executed as maker, the Post Only order will be rejected."}"#,
-        );
-        assert!(writes(&h).is_empty());
-        let error = failure(&h, 91);
-        assert!(!error.message.contains("not changed"), "{}", error.message);
-        assert_eq!(
-            error.message,
-            format!(
-                "Your {} post-only order was cancelled: its new price would have filled immediately",
-                symbol(variant)
-            ),
-            "{variant:?}"
-        );
-        assert_ne!(error.outcome, Some(Outcome::Rejected));
-        // The resting order is gone, so it carries no harmless post-only reason (TEAL-209).
-        assert!(
-            !error
-                .message
-                .ends_with(safe_cex_engine::error::POST_ONLY_REFUSED)
-        );
-        // No row proof came back: the open-orders snapshot settles it.
-        h.requests.clear();
-        h.advance(10_001.0);
-        assert!(h.has_request("openOrders"), "{variant:?}: {:?}", h.paths());
+        for side in ["BUY", "SELL"] {
+            let mut h = ready_post_only(variant, side);
+            amend(&mut h, 91, Some(clear_amend_price(variant, side)), None);
+            answer_book(
+                &mut h,
+                variant,
+                200,
+                &book(variant, base(variant) - 1.0, base(variant) + 1.0),
+            );
+            let modify = take_modify(&mut h, variant);
+            assert_eq!(modify.method, Method::Put);
+            assert_eq!(param(&modify.url, "side"), Some(side), "{variant:?}");
+            h.reply(
+                modify.id,
+                400,
+                "",
+                r#"{"code":-5022,"msg":"Due to the order could not be executed as maker, the Post Only order will be rejected."}"#,
+            );
+            assert!(writes(&h).is_empty());
+            let error = failure(&h, 91);
+            assert!(!error.message.contains("not changed"), "{}", error.message);
+            assert_post_only_cancelled(error, variant, side, Some("-5022"));
+            // No row proof came back: the open-orders snapshot settles it.
+            h.requests.clear();
+            h.advance(10_001.0);
+            assert!(h.has_request("openOrders"), "{variant:?}: {:?}", h.paths());
+        }
     }
 }
 

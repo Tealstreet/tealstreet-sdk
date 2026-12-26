@@ -1406,6 +1406,7 @@ export class AsterDEXExchange extends BaseExchange {
     const maxLeverage = leverageBrackets.get(market.symbol) || 10;
 
     return {
+      reduceOnlyMarket: true,
       id: market.symbol,
       symbol: market.symbol,
       base: market.baseAsset,

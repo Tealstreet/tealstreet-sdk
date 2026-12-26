@@ -1215,11 +1215,28 @@ struct Reply<'a> {
 }
 
 #[derive(Deserialize)]
-struct ReplyError {
-    code: i64,
+pub(crate) struct ReplyError {
+    pub(crate) code: i64,
     message: String,
     #[serde(default)]
     data: Option<Detail>,
+}
+
+impl ReplyError {
+    pub(crate) fn text(&self) -> Option<&str> {
+        match &self.data {
+            Some(Detail::Text(text)) if !text.is_empty() => Some(text),
+            _ => None,
+        }
+    }
+}
+
+fn reply(body: &str) -> Option<Reply<'_>> {
+    serde_json::from_str(body).ok()
+}
+
+pub(crate) fn reply_error(body: &str) -> Option<ReplyError> {
+    reply(body)?.error
 }
 
 /// An error's `data`: a text detail such as `"Retry after 200 ms"`, or anything else.
@@ -1238,17 +1255,13 @@ const MAY_HAVE_ACTED: [i64; 3] = [-32603, 9000, 9001];
 /// The JSON-RPC result, or why there is none. A well-formed error envelope below
 /// HTTP 500 is a refusal; anything else may have executed.
 fn parse_reply(response: Response<'_>) -> Result<&str, Box<(VenueError, Option<i64>)>> {
-    let reply = serde_json::from_str::<Reply<'_>>(response.body).ok();
-    match reply {
+    match reply(response.body) {
         Some(Reply {
             error: Some(error), ..
         }) if response.status < 500 && !MAY_HAVE_ACTED.contains(&error.code) => {
-            let detail = match &error.data {
-                Some(Detail::Text(text)) if !text.is_empty() => {
-                    format!(": {text}")
-                }
-                _ => String::new(),
-            };
+            let detail = error
+                .text()
+                .map_or(String::new(), |text| format!(": {text}"));
             Err(Box::new((
                 rejected(format!(
                     "Derive refused the request ({}): {}{detail}",

@@ -20,11 +20,11 @@ const PROTECTED_HEADERS: &[&str] = &[
 /// The JSON-RPC id of the socket login; its reply is the only auth evidence.
 pub const LOGIN_ID: &str = "login";
 
-/// The stamp a login signature commits to, its digest and its statement's hash.
+/// The stamp a login signature commits to, and its digest.
 struct Prepared {
     stamp_ms: u64,
     digest: [u8; 32],
-    statement: [u8; 32],
+    statement_hash: [u8; 32],
 }
 
 fn signing(identity: &Identity) -> Result<KeyRef, SignError> {
@@ -78,22 +78,9 @@ fn login_work(
         Prepared {
             stamp_ms,
             digest,
-            statement: statement_hash,
+            statement_hash,
         },
     ))
-}
-
-/// The login signature, from a result whose statement hash is the one we sent.
-fn login_signature(
-    work: &SignRequest,
-    prepared: &Prepared,
-    result: &SignResult,
-) -> Result<String, SignError> {
-    work.validate_result(result)?;
-    if result.values[0] != prepared.statement {
-        return Err(SignError::InvalidResult);
-    }
-    signature(&result.values, 2, &prepared.digest)
 }
 
 /// `0x` + r || s || v (27/28) by the provider's own public address (value 1),
@@ -208,7 +195,11 @@ impl SignStep for Headers {
     fn apply(&mut self, outbound: &mut Action, result: &SignResult) -> Result<(), SignError> {
         let (work, prepared) = self.prepared.take().ok_or(SignError::InvalidResult)?;
         self.attest(outbound)?;
-        let signature = login_signature(&work, &prepared, result)?;
+        work.validate_result(result)?;
+        if result.values[0] != prepared.statement_hash {
+            return Err(SignError::InvalidResult);
+        }
+        let signature = signature(&result.values, 2, &prepared.digest)?;
         let Action::Http(http) = outbound else {
             return Err(SignError::InvalidRequest);
         };
@@ -281,7 +272,11 @@ impl SignStep for WsLogin {
 
     fn apply(&mut self, outbound: &mut Action, result: &SignResult) -> Result<(), SignError> {
         let (work, prepared) = self.prepared.take().ok_or(SignError::InvalidResult)?;
-        let signature = login_signature(&work, &prepared, result)?;
+        work.validate_result(result)?;
+        if result.values[0] != prepared.statement_hash {
+            return Err(SignError::InvalidResult);
+        }
+        let signature = signature(&result.values, 2, &prepared.digest)?;
         let Action::WsSend { text, .. } = outbound else {
             return Err(SignError::InvalidRequest);
         };
@@ -312,5 +307,105 @@ impl SignStep for WsLogin {
 
     fn freshness_ms(&self) -> f64 {
         20_000.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use safe_cex_crypto::signer::LocalSigner;
+    use safe_cex_engine::{HttpRequest, RequestId, SocketId};
+
+    fn fixture() -> (Identity, LocalSigner) {
+        let key = KeyRef("session-fixture".into());
+        let identity = Identity::new(KeyRef("owner-fixture".into()), Some(key.clone()));
+        let mut signer = LocalSigner::new();
+        signer
+            .insert_declared(key, vec![0x11; 32], Algorithm::Secp256k1Digest)
+            .unwrap();
+        (identity, signer)
+    }
+
+    #[test]
+    fn http_login_apply_requires_the_exact_statement_commitment() {
+        const OWNER: &str = "0x2222222222222222222222222222222222222222";
+        const URL: &str = "https://api.derive.xyz/v3/private/get_subaccount";
+        for corrupt in [false, true] {
+            let (identity, signer) = fixture();
+            let (work, prepared) = login_work(
+                identity.signing_ref().unwrap(),
+                OWNER,
+                1_720_512_000_000,
+                "api.derive.xyz",
+                "/v3/private/get_subaccount",
+                "POST",
+            )
+            .unwrap();
+            let mut result = signer.sign_now(&work).unwrap();
+            if corrupt {
+                result.values[0][0] ^= 1;
+            }
+            let mut step = Headers::new(identity, OWNER.into(), URL.into(), Some("{}".into()));
+            step.prepared = Some((work, prepared));
+            let mut action = Action::Http(HttpRequest {
+                id: RequestId(1),
+                method: Method::Post,
+                url: URL.into(),
+                route: None,
+                timeout_ms: None,
+                headers: vec![("Content-Type", "application/json".into())],
+                signer_headers: vec![],
+                body: Some("{}".into()),
+            });
+            let applied = step.apply(&mut action, &result);
+            let Action::Http(http) = action else {
+                unreachable!()
+            };
+            if corrupt {
+                assert_eq!(applied, Err(SignError::InvalidResult));
+                assert_eq!(http.headers.len(), 1);
+            } else {
+                applied.unwrap();
+                assert_eq!(http.headers.len(), 4);
+            }
+        }
+    }
+
+    #[test]
+    fn ws_login_apply_requires_the_exact_statement_commitment() {
+        const OWNER: &str = "0x2222222222222222222222222222222222222222";
+        for corrupt in [false, true] {
+            let (identity, signer) = fixture();
+            let (work, prepared) = login_work(
+                identity.signing_ref().unwrap(),
+                OWNER,
+                1_720_512_000_000,
+                "api.derive.xyz",
+                "/v3/ws",
+                "WS",
+            )
+            .unwrap();
+            let mut result = signer.sign_now(&work).unwrap();
+            if corrupt {
+                result.values[0][0] ^= 1;
+            }
+            let mut step = WsLogin::new(identity, OWNER.into(), "api.derive.xyz");
+            step.prepared = Some((work, prepared));
+            let mut action = Action::WsSend {
+                socket: SocketId(1),
+                text: String::new(),
+            };
+            let applied = step.apply(&mut action, &result);
+            let Action::WsSend { text, .. } = action else {
+                unreachable!()
+            };
+            if corrupt {
+                assert_eq!(applied, Err(SignError::InvalidResult));
+                assert!(text.is_empty());
+            } else {
+                applied.unwrap();
+                assert!(text.contains("public/login"));
+            }
+        }
     }
 }

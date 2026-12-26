@@ -59,6 +59,8 @@ fn engine_with_labels(labels: usize) -> Engine<Coinbase> {
         is_spot: Some(false),
         is_perpetual: Some(true),
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
         taker_fee: None,
         maker_fee: None,
     }]);

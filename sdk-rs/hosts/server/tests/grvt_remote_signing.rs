@@ -455,6 +455,8 @@ fn order() -> PlaceOrderOpts {
         implied_volatility: None,
         close: None,
         stp_mode: None,
+        attached_stop_scope: None,
+        replaces_order_id: None,
     }
 }
 

@@ -215,6 +215,11 @@ const buildExchange = (
       const account = gateAccount('updateOrder', resolve(opts));
       return proxy.callWrite('updateOrder', [orderId, patch, { account }]);
     },
+    amendEntryStop: async (entryOrderId, stopPrice, opts) => {
+      validateWriteCapability('amendEntryStop', capabilities);
+      const account = gateAccount('amendEntryStop', resolve(opts));
+      return proxy.callWrite('amendEntryStop', [entryOrderId, stopPrice, { account }]);
+    },
     closePosition: async (opts) => {
       // `closePosition` is synthesized by both real adapters via
       // `placeOrder({ reduceOnly: true })` because safe-cex doesn't

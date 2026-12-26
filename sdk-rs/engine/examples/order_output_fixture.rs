@@ -3,7 +3,7 @@
 mod order_output;
 use safe_cex_engine::model::{
     Limits, Market, MinMax, Order, OrderExtra, OrderSide, OrderStatus, OrderType, Precision,
-    RejectReason, StopTriggerType,
+    RejectReason, StopScope, StopTriggerType,
 };
 use safe_cex_engine::{QuantityUnits, store::Store, wire::FrameWriter};
 use safe_cex_engine::{model, num, wire};
@@ -33,6 +33,8 @@ fn market(symbol: &str, pretty: Option<&str>) -> Market {
         is_spot: None,
         is_perpetual: Some(true),
         is_read_only: None,
+        isolated_only: None,
+        reduce_only_market: false,
         taker_fee: None,
         maker_fee: None,
     }
@@ -97,10 +99,14 @@ fn main() {
         exact.client_order_id = Some("client".into());
         exact.close = Some(false);
         exact.kind = OrderType::StopLoss;
+        exact.side = OrderSide::Sell;
+        exact.reduce_only = true;
+        exact.price = 95.;
         exact.trigger_type = Some(StopTriggerType::MarkPrice);
         exact.take_profit = Some(0.);
         exact.stop_loss = Some(0.);
         exact.extra = Some(OrderExtra {
+            stop_scope: Some(StopScope::Position),
             remaining_native: Some(7.),
             filled_in_placement_units: Some(3.),
             remaining_notional: Some(700.),
@@ -111,6 +117,7 @@ fn main() {
         let mut terminal = exact.clone();
         terminal.id = "terminal".into();
         terminal.status = OrderStatus::Canceled;
+        terminal.extra.as_mut().unwrap().stop_scope = Some(StopScope::Standalone);
         let mut catalogue = Store::default();
         catalogue.set_quantity_units(units);
         catalogue.set_markets(store.markets().to_vec());
@@ -127,5 +134,24 @@ fn main() {
         );
         frames.push(writer.finish());
     }
+    // Frame 8 (TEAL-963): a venue's "no stop-loss", bare and beside a stop price it yields to.
+    let mut store = Store::default();
+    store.set_markets(vec![market("BTC", None)]);
+    let absent = Some(OrderExtra {
+        stop_loss_absent: true,
+        ..Default::default()
+    });
+    let mut bare = order("BTC", "bare", absent.clone());
+    (bare.take_profit, bare.stop_loss) = (None, None);
+    store.set_orders(vec![bare, order("BTC", "priced", absent)]);
+    let mut writer = FrameWriter::new(Vec::new(), 1000.);
+    order_output::write(
+        store.orders(),
+        |symbol| store.market(symbol),
+        |symbol| store.market_index(symbol).unwrap_or(wire::NONE),
+        QuantityUnits::Base as u32,
+        &mut writer,
+    );
+    frames.push(writer.finish());
     println!("{}", serde_json::to_string(&frames).unwrap());
 }

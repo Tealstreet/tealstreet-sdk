@@ -706,6 +706,7 @@ impl Bitrue {
         // A failed symbol retains its snapshot and retries on its own backoff.
         self.account.initial_orders.remove(&symbol);
         let superseded = matches!(read, OrderRead::Superseded);
+        let reconciled = matches!(read, OrderRead::Reconciled);
         match read {
             OrderRead::Reconciled => {
                 if let Some(backoff) = self.account.order_backoff.remove(&symbol) {
@@ -748,7 +749,22 @@ impl Bitrue {
             }
         }
         if self.account.initial_orders.is_empty() {
-            cx.store.set_orders(cx.store.orders().to_vec());
+            let names: Vec<String> = match reconciled && cx.store.loaded().orders_stale {
+                true => cx
+                    .store
+                    .markets()
+                    .iter()
+                    .map(|m| m.symbol.clone())
+                    .collect(),
+                false => Vec::new(),
+            };
+            // Listing the part again also drops every cover, so only a stream gap does it.
+            if !names.is_empty() {
+                let account: Vec<&str> = names.iter().map(String::as_str).collect();
+                cx.store
+                    .set_orders_part(cx.store.orders().to_vec(), Some((&symbol, &account)));
+            }
+            cx.store.set_orders_loaded();
         }
         if !self.account.order_queue.is_empty() && self.account.order_timer.is_none() {
             self.account.order_timer = Some(cx.set_timer(if superseded { 500.0 } else { 200.0 }));
@@ -895,7 +911,21 @@ impl Bitrue {
         }
         self.account.supervisor.opened(cx);
         self.refresh_account(cx);
-        self.refresh_orders(cx, vec![]);
+        // One market per read, so a whole pass is slow: markets with a position come first.
+        let held = |symbol: &str| {
+            cx.store
+                .positions()
+                .iter()
+                .any(|p| p.symbol == symbol && p.contracts != 0.0)
+        };
+        let mut symbols: Vec<String> = cx
+            .store
+            .markets()
+            .iter()
+            .map(|m| m.symbol.clone())
+            .collect();
+        symbols.sort_by_key(|symbol| !held(symbol));
+        self.refresh_orders(cx, symbols);
         true
     }
     pub(crate) fn account_close(&mut self, cx: &mut Cx<'_, Pending>, socket: SocketId) -> bool {
@@ -2135,13 +2165,8 @@ impl Bitrue {
         // A rejected row may be the order a census is looking for.
         let census = success && rows.rejected() == 0;
         if success {
-            let mut retained = cx
-                .store
-                .orders()
-                .iter()
-                .filter(|o| o.symbol != symbol)
-                .cloned()
-                .collect::<Vec<_>>();
+            let mut retained = Vec::new();
+            let mut unproven = Vec::new();
             if census {
                 let prefix = format!("{symbol} ");
                 self.account
@@ -2164,9 +2189,12 @@ impl Bitrue {
                     || self.account.terminal.get(&row.id) == Some(&OrderStatus::Closed)
                         && row.status == OrderStatus::Canceled
                 {
+                    // Listed but already ended here: the list is behind this client.
+                    unproven.push(symbol.to_owned());
                     continue;
                 }
                 if row.filled < self.filled_native(&row.id) {
+                    unproven.push(symbol.to_owned());
                     if let Some(old) = cx.store.orders().iter().find(|o| o.id == row.id) {
                         retained.push(old.clone());
                     }
@@ -2196,17 +2224,32 @@ impl Bitrue {
                 }
                 retained.push(row);
             }
-            let remove = cx
-                .store
-                .orders()
-                .iter()
-                .filter(|o| o.symbol == symbol)
-                .map(|o| o.id.clone())
-                .collect::<Vec<_>>();
-            cx.store
-                .remove_orders(&remove.iter().map(String::as_str).collect::<Vec<_>>());
-            for order in retained {
-                cx.store.upsert_order(order);
+            if !census {
+                unproven.push(symbol.to_owned());
+            }
+            let covered = cx
+                .commit_orders_read(
+                    safe_cex_engine::order_read_cover::OrderReadScope::Symbols(&[symbol]),
+                    |_| true,
+                    retained.clone(),
+                    &unproven,
+                )
+                .is_some_and(|refused| refused.is_empty());
+            // A command's own check is as old as its plan's first read, and a row may have
+            // moved since: its rows still publish, and prove no cover.
+            if !covered {
+                let remove = cx
+                    .store
+                    .orders()
+                    .iter()
+                    .filter(|o| o.symbol == symbol)
+                    .map(|o| o.id.clone())
+                    .collect::<Vec<_>>();
+                cx.store
+                    .remove_orders(&remove.iter().map(String::as_str).collect::<Vec<_>>());
+                for order in retained {
+                    cx.store.upsert_order(order);
+                }
             }
         }
         if census {

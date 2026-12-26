@@ -37,6 +37,7 @@ import { recordCrossTradeEvent } from './audit-log';
 import { logger } from './logger';
 import { BRAND } from './brand';
 import { G } from './console-glyphs';
+import { onTerminalGone } from './broken-pipe';
 
 const STATUS_INTERVAL_MS = 30_000;
 
@@ -281,8 +282,10 @@ export async function runCrossTradeDaemon(opts: RunCrossTradeDaemonOpts = {}): P
   }, STATUS_INTERVAL_MS);
 
   await new Promise<void>((resolve) => {
-    const shutdown = async (signal: string) => {
-      if (ctx.stopped) return;
+    // Every later signal awaits the first stop rather than returning while it still runs.
+    let stopping: Promise<void> | undefined;
+    const shutdown = (signal: string) => (stopping ??= stopEngine(signal));
+    const stopEngine = async (signal: string) => {
       ctx.stopped = true;
       console.log(chalk.yellow(`\n${signal} received — stopping cross-trade engine…`));
       if (ownerSession.isCurrent()) recordCrossTradeEvent('stop', { ok: true });
@@ -313,5 +316,6 @@ export async function runCrossTradeDaemon(opts: RunCrossTradeDaemonOpts = {}): P
     });
     process.once('SIGINT', () => void shutdown('SIGINT'));
     process.once('SIGTERM', () => void shutdown('SIGTERM'));
+    onTerminalGone(() => shutdown('Terminal hangup'));
   });
 }

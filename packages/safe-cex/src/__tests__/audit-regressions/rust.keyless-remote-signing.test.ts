@@ -35,7 +35,11 @@ describe('Rust-only hosted account selection', () => {
   it('constructs only declared delegated providers, otherwise refuses before I/O', async () => {
     vi.spyOn(virtualClock, 'start').mockResolvedValue(undefined as never);
     for (const name of RUST_VENUES) {
-      const options = hosted({ passphrase: 'hosted-passphrase' });
+      // Derive is private only with its owner wallet (the Application ID).
+      const options = hosted({
+        passphrase: 'hosted-passphrase',
+        ...(name === 'derive' && { applicationId: '0x2222222222222222222222222222222222222222' }),
+      });
       if (deriveRemoteSigningPolicy(name)?.enabled === true) {
         const exchange = await createExchange(name, options);
         expect(exchange).toBeInstanceOf(RustEngineExchange);

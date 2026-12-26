@@ -113,6 +113,8 @@ pub struct PhemexPerpetuals {
     /// The last product read skipped a malformed row, so an unknown symbol may be listed.
     catalogue_partial: bool,
     paused_until: f64,
+    /// Requests left this minute in Phemex's contract group, when the host can see the header.
+    contract_remaining: Option<u32>,
     account: account::State,
     trading: trading::State,
     history: history::State,
@@ -120,6 +122,9 @@ pub struct PhemexPerpetuals {
 }
 impl PhemexPerpetuals {
     fn observe_rate_limit(&mut self, now: f64, r: &Response<'_>) {
+        if let Some(left) = r.header("x-ratelimit-remaining-contract") {
+            self.contract_remaining = left.trim().parse().ok();
+        }
         if r.status == 429 {
             let pause = r
                 .header("x-ratelimit-retry-after-contract")
@@ -176,6 +181,7 @@ impl PhemexPerpetuals {
             discovery: Default::default(),
             catalogue_partial: false,
             paused_until: 0.,
+            contract_remaining: None,
             account: account::State::new(),
             trading: trading::State::default(),
             history: history::State::default(),
@@ -480,10 +486,15 @@ impl Venue for PhemexPerpetuals {
         &mut self,
         now: f64,
         _: f64,
-        _: &Pending,
+        pending: &Pending,
         response: Response<'_>,
     ) {
         self.observe_rate_limit(now, &response);
+        if response.status == 429
+            && let Pending::PlannedTrade(request) = pending
+        {
+            self.trade_rate_limited(request);
+        }
     }
 
     fn managed_sockets() -> bool {
@@ -501,9 +512,6 @@ impl Venue for PhemexPerpetuals {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
-    fn enforces_reduce_only(&self, _store: &safe_cex_engine::Store, _symbol: &str) -> bool {
-        true
-    }
 
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, symbols: Option<&[String]>) {
         self.reconcile_uncertain_orders(cx);
@@ -515,6 +523,10 @@ impl Venue for PhemexPerpetuals {
     // Each owed read commits its symbol's cover (`commit_orders_read`).
     fn refreshes_orders(&self) -> bool {
         true
+    }
+
+    fn refreshes_account_orders(&self) -> bool {
+        false
     }
 
     fn guard_pending_placements(&self) -> bool {
@@ -544,6 +556,7 @@ impl Venue for PhemexPerpetuals {
 
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
+            reduce_only_market: true,
             cancel_all: safe_cex_engine::CancelAll::EachPlacedSymbol,
             client_order_lookup: true,
             account: safe_cex_engine::AccountLookup::Query,
@@ -732,7 +745,7 @@ impl Venue for PhemexPerpetuals {
                             ..Ticker::default()
                         });
                     }
-                    cx.store.update_ticker(&r.0.to_ascii_uppercase(), |t| {
+                    cx.store.update_ticker(&symbol, |t| {
                         t.last = r.4.0;
                         t.volume = r.5.0;
                         t.quote_volume = r.5.0 * r.4.0;
@@ -748,6 +761,10 @@ impl Venue for PhemexPerpetuals {
                             t.ask = a.0
                         }
                     });
+                    // Every packed row carries last, mark and index: a value that held still
+                    // was observed too, so a quiet mark stays fresh for protective edits (F6S).
+                    cx.store
+                        .observe_ticker_fields(&symbol, (1 << 2) | (1 << 3) | (1 << 4));
                 }
                 if !added.is_empty() {
                     let mut rows = cx.store.tickers().to_vec();
@@ -1062,6 +1079,12 @@ impl Venue for PhemexPerpetuals {
             }
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn on_release_withdrawn(&mut self, request: safe_cex_engine::RequestId, pending: &mut Pending) {
+        if let Pending::PlannedTrade(read) = pending {
+            self.trade_release_withdrawn(request, &mut read.native);
+        }
+    }
     fn on_sign_error(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -1198,6 +1221,9 @@ impl Venue for PhemexPerpetuals {
     ) {
         if matches!(pending, Pending::PlannedTrade(_) | Pending::Repair(_)) {
             trading::unproven_diagnostics(response, evidence);
+        }
+        if let Pending::PlannedTrade(request) = pending {
+            self.trade_unproven_evidence(request, evidence);
         }
     }
     fn capture_http_reconciliation(
