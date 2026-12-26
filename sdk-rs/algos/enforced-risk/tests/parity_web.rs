@@ -45,7 +45,7 @@ const ACCOUNT: &str = "main";
 const SYMBOL: &str = "SYM";
 const T0: f64 = 1_765_800_000_000.0;
 /// Every family the oracle prints; one printed by only one side fails.
-const FAMILIES: [&str; 17] = [
+const FAMILIES: [&str; 19] = [
     "web.ownedRecord",
     "web.ownership",
     "web.autoStopOptionsOf",
@@ -63,6 +63,8 @@ const FAMILIES: [&str; 17] = [
     "web.blofinSlot",
     "web.coinbaseEntryStop",
     "web.lateReplacement",
+    "web.gatheredStops",
+    "web.repeatedAdds",
 ];
 
 fn side_of(wire: &Wire) -> PositionSide {
@@ -385,6 +387,8 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
         | "web.maintainerBooks"
         | "web.blofinSlot"
         | "web.lateReplacement"
+        | "web.gatheredStops"
+        | "web.repeatedAdds"
         | "web.coinbase"
         | "web.coinbaseEntryStop" => Replay::new(input).run(),
         "web.closedTrade" => Replay::new(input).run_closed_trade(input.get("notes")),
@@ -404,7 +408,7 @@ enum Timer {
     Debounce,
     Recheck(String),
     Retry(String),
-    /// A pass waiting on a pause or an orders read goes on.
+    /// A pass waiting on a pause, an orders read or a late answer goes on.
     Resume(String),
     PastLoss(String),
     /// The exchange's answer to a positions read.
@@ -815,18 +819,17 @@ impl Replay {
                 continue;
             };
             let done = SendResult::Done { ids: Vec::new() };
-            let wait = match action {
-                Action::Pause { delay_ms } => Some(delay_ms),
+            let (result, wait) = match action {
+                Action::Pause { delay_ms } => (done, Some(delay_ms)),
                 // the web polls the read it asked for every 50 ms
-                Action::ReadOrders { .. } if self.proves => Some(50.0),
-                _ => None,
+                Action::ReadOrders { .. } if self.proves => (done, Some(50.0)),
+                _ => self.answer(&action),
             };
             if let Some(delay) = wait {
-                self.waiting.insert(k.clone(), (pass, done));
+                self.waiting.insert(k.clone(), (pass, result));
                 self.add_timer(self.now + delay, Timer::Resume(k));
                 continue;
             }
-            let result = self.answer(&action);
             let step = self.step(&mut pass, Step::Resolve(result));
             pending.push_back((k, pass, step));
         }
@@ -911,14 +914,15 @@ impl Replay {
         }
     }
 
-    /// The oracle's venue: the answers it drew, in order, and its echo of each landed write.
-    fn answer(&mut self, action: &Action) -> SendResult {
+    /// The oracle's venue: the answers it drew, in order, and its echo of each landed write; with how late one came.
+    fn answer(&mut self, action: &Action) -> (SendResult, Option<f64>) {
         if matches!(action, Action::ReadOrders { .. }) {
-            return SendResult::Failed {
+            let unread = SendResult::Failed {
                 message: String::new(),
                 may_have_taken_effect: false,
                 fields: FailureFields::default(),
             };
+            return (unread, None);
         }
         let (kind, ids, price, amount) = match action {
             Action::Amend {
@@ -956,8 +960,9 @@ impl Replay {
             .answers
             .pop_front()
             .unwrap_or(Wire::Obj(BTreeMap::new()));
+        let late = answer.opt("delay").map(Wire::num);
         if let Some(error) = answer.opt("error") {
-            return SendResult::Failed {
+            let failed = SendResult::Failed {
                 message: error.str().to_string(),
                 may_have_taken_effect: answer.get("outcome").str() == "unknown",
                 fields: FailureFields {
@@ -965,6 +970,7 @@ impl Replay {
                     ..Default::default()
                 },
             };
+            return (failed, late);
         }
         let placed: Vec<String> = answer
             .opt("ids")
@@ -973,7 +979,7 @@ impl Replay {
         if self.echo {
             self.echoed(action, &placed);
         }
-        SendResult::Done { ids: placed }
+        (SendResult::Done { ids: placed }, late)
     }
 
     fn echoed(&mut self, action: &Action, placed: &[String]) {
@@ -1440,6 +1446,11 @@ web_family! {
     web_late_replacement_1 => "web.lateReplacement", shard 1 of 4;
     web_late_replacement_2 => "web.lateReplacement", shard 2 of 4;
     web_late_replacement_3 => "web.lateReplacement", shard 3 of 4;
+    web_gathered_stops_0 => "web.gatheredStops", shard 0 of 4;
+    web_gathered_stops_1 => "web.gatheredStops", shard 1 of 4;
+    web_gathered_stops_2 => "web.gatheredStops", shard 2 of 4;
+    web_gathered_stops_3 => "web.gatheredStops", shard 3 of 4;
+    web_repeated_adds => "web.repeatedAdds";
 }
 
 #[test]

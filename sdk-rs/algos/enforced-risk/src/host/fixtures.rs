@@ -18,7 +18,7 @@ use crate::settings::{
 use crate::types::{
     AutoStopAt, AutoStopOpening, AutoStopOpeningAt, AutoStopOpeningOptions, AutoStopOptions,
     AutoStopOrRefused, Book, Budget, Leg, Market, Order, OrderExtra, OrderSide, OrderStatus,
-    OrderStopScope, OrderType, PerSide, Position, PositionSide, Precision, StopState,
+    OrderStopScope, OrderType, PerSide, Position, PositionSide, Precision, StopState, WorkingEntry,
 };
 
 type PricedAnswer = Box<dyn Fn(&Book) -> AutoStopOrRefused>;
@@ -276,6 +276,8 @@ pub struct World {
     pub maintainer: MaintainerState,
     pub exchange: String,
     pub orders: Vec<Rc<Order>>,
+    /// Openings the live book holds that no list shows.
+    pub sending: Vec<Rc<WorkingEntry>>,
     pub positions: Vec<HostPosition>,
     pub positions_complete: bool,
     pub balance_loaded: bool,
@@ -311,6 +313,7 @@ impl World {
             maintainer: MaintainerState::default(),
             exchange: "bybit".into(),
             orders: vec![Rc::new(stop("a", 57_000.0)), Rc::new(stop("b", 57_000.0))],
+            sending: Vec::new(),
             positions: vec![long(1.0)],
             positions_complete: true,
             balance_loaded: true,
@@ -359,6 +362,7 @@ impl World {
         pass: &mut SidePass,
     ) -> PassStep {
         let mut book = book(&self.orders, MaxLoss::Amount { value: 100.0 });
+        book.extra_entries = (!self.sending.is_empty()).then(|| self.sending.clone());
         book.adjusted_balance = self.adjusted_balance;
         let remaining_native = |_: &Order| None;
         let view = StoreView {

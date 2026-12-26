@@ -1,0 +1,234 @@
+//! TEAL-1205: on Hyperliquid each buy brings its own stop, and one whole stop takes the place of them all.
+//! The nine repeated-buy rounds the web pins run through both hosts in `parity_web.rs` (`web.repeatedAdds`).
+
+use std::rc::Rc;
+
+use super::fixtures::*;
+use super::maintainer::{Action, MaintainerState, SendResult, WHOLE_PENDING_MS};
+use super::messages;
+use crate::types::{Order, OrderSide, PositionSide, WorkingEntry};
+
+fn sized(id: &str, size: f64, price: f64) -> Order {
+    Order {
+        amount: size,
+        remaining: size,
+        ..stop(id, price)
+    }
+}
+
+/// A long of 1 under two own sized stops, on a venue whose list drops a cancelled stop at once and never shows a new one by itself; the auto
+/// price is 58,000. On a page and on the resident.
+fn worlds() -> [World; 2] {
+    [
+        MaintainerState::default(),
+        MaintainerState::arriving_by_id(),
+    ]
+    .map(|maintainer| {
+        let mut world = World::new();
+        world.exchange = "hyperliquid".into();
+        world.maintainer = maintainer;
+        world.venue = Box::new(|action, orders| {
+            if let Action::Cancel { orders: gone } = action {
+                orders.retain(|row| !gone.iter().any(|o| o.id == row.id));
+            }
+            ok_venue(action, orders)
+        });
+        world.set_orders(vec![sized("a", 0.5, 57_000.0), sized("b", 0.5, 57_500.0)]);
+        world
+    })
+}
+
+/// One write per entry: what it placed, or the ids of the one cancel.
+fn wrote(world: &World) -> Vec<String> {
+    let said = |action: &Action| match action {
+        Action::PlaceStop { price, amount, .. } => Some(format!("place {amount} at {price}")),
+        Action::Cancel { orders } => {
+            let ids: Vec<&str> = orders.iter().map(|o| o.id.as_str()).collect();
+            Some(format!("cancel {}", ids.join(" ")))
+        }
+        Action::Amend { order, .. } => Some(format!("amend {}", order.id)),
+        Action::Pause { .. } | Action::ReadOrders { .. } => None,
+    };
+    world.sent.iter().filter_map(said).collect()
+}
+
+const PLACED: &str = "place 0 at 58000";
+
+/// The list shows the whole stop, under the id the venue answered.
+fn list_whole(world: &mut World) {
+    world.orders.push(Rc::new(stop("stop", 58_000.0)));
+}
+
+fn run(world: &mut World, ms: f64) {
+    let until = world.now + ms;
+    while world.now < until {
+        world.pass();
+        world.advance(500.0);
+    }
+}
+
+fn buy(id: Option<&str>, filled: bool) -> Rc<WorkingEntry> {
+    Rc::new(WorkingEntry {
+        price: 60_000.0,
+        native_size: 0.5,
+        market_filled: true,
+        trigger: None,
+        side: OrderSide::Buy,
+        id: id.map(str::to_owned),
+        stop: None,
+        known_stops: None,
+        bracket_unread: false,
+        close_only: false,
+        filled,
+        worst_fill: None,
+        latest_rest: None,
+        alternate_terms: false,
+    })
+}
+
+#[test]
+fn one_whole_stop_is_placed_and_the_old_ones_go_in_one_cancel_once_it_is_listed() {
+    for mut world in worlds() {
+        run(&mut world, 3_000.0);
+        assert_eq!(
+            wrote(&world),
+            [PLACED],
+            "nothing goes before a list shows it"
+        );
+        list_whole(&mut world);
+        world.orders_stale = true;
+        run(&mut world, 1_000.0);
+        assert_eq!(
+            wrote(&world),
+            [PLACED],
+            "an out-of-date list proves nothing"
+        );
+        world.orders_stale = false;
+        world.advance(WHOLE_PENDING_MS);
+        world.pass();
+        assert_eq!(world.cancelled().len(), 2);
+        assert_eq!(world.sent.len(), 2, "one cancel: {:?}", wrote(&world));
+        run(&mut world, 60_000.0);
+        assert_eq!(world.sent.len(), 2);
+        assert!(world.warnings().is_empty());
+    }
+}
+
+#[test]
+fn sized_stops_at_the_right_price_are_not_replaced_to_change_their_kind() {
+    for mut world in worlds() {
+        world.set_orders(vec![sized("a", 0.5, 58_000.0), sized("b", 0.5, 58_000.0)]);
+        run(&mut world, 60_000.0);
+        assert!(world.sent.is_empty(), "{:?}", wrote(&world));
+    }
+}
+
+#[test]
+fn the_traders_own_stops_stay() {
+    for mut world in worlds() {
+        for theirs in [sized("t1", 0.5, 57_000.0), sized("t2", 0.2, 58_500.0)] {
+            world.orders.push(Rc::new(untagged(theirs)));
+        }
+        world.pass();
+        list_whole(&mut world);
+        run(&mut world, 60_000.0);
+        let cancelled = world.cancelled();
+        assert!(cancelled.contains(&"a".into()) && cancelled.contains(&"b".into()));
+        assert!(
+            cancelled.iter().all(|id| id == "a" || id == "b"),
+            "{cancelled:?}"
+        );
+    }
+}
+
+#[test]
+fn a_refused_or_unknown_whole_stop_leaves_every_old_one_and_says_so() {
+    for unknown in [false, true] {
+        for mut world in worlds() {
+            world.venue = Box::new(move |_, _| SendResult::Failed {
+                message: "no".into(),
+                may_have_taken_effect: unknown,
+                fields: Default::default(),
+            });
+            world.pass();
+            assert_eq!(wrote(&world), [PLACED]);
+            if !unknown {
+                let said = world.warnings();
+                assert_eq!(said.len(), 1, "{said:?}");
+                assert!(said[0].text.contains("58000"), "{said:?}");
+            }
+            run(&mut world, 60_000.0);
+            assert!(world.cancelled().is_empty(), "{unknown}");
+            assert!(!world.warnings().is_empty());
+        }
+    }
+}
+
+#[test]
+fn one_never_listed_is_said_once_and_not_sent_for_each_old_stop() {
+    for mut world in worlds() {
+        run(&mut world, 200_000.0);
+        assert_eq!(wrote(&world), [PLACED]);
+        let said = messages::auto_stop_past(SYMBOL, PositionSide::Long, 58_000.0);
+        assert_eq!(world.warnings(), [said]);
+        // it shows after all
+        list_whole(&mut world);
+        run(&mut world, 5_000.0);
+        assert_eq!(world.sent[1..].len(), 1, "{:?}", wrote(&world));
+        assert_eq!(world.cancelled().len(), 2);
+    }
+}
+
+// the add's own stop may be listed before its fill is known: it is one of the rows here
+#[test]
+fn nothing_goes_while_an_add_is_in_flight() {
+    for mut world in worlds() {
+        world.sending = vec![buy(None, false)];
+        world.pass();
+        list_whole(&mut world);
+        world.orders.push(Rc::new(sized("add", 0.5, 58_000.0)));
+        run(&mut world, 30_000.0);
+        assert_eq!(wrote(&world), [PLACED], "the add may not have filled");
+        world.sending = vec![buy(None, true)];
+        world.positions = vec![long(1.5)];
+        run(&mut world, 30_000.0);
+        let left: Vec<&str> = world.orders.iter().map(|o| o.id.as_str()).collect();
+        assert_eq!(left, ["stop"]);
+    }
+}
+
+#[test]
+fn an_algos_rest_holds_nothing_back() {
+    for mut world in worlds() {
+        world.sending = vec![buy(Some("twap"), false)];
+        world.pass();
+        list_whole(&mut world);
+        run(&mut world, 5_000.0);
+        assert_eq!(world.cancelled().len(), 2);
+    }
+}
+
+// the 15 s hold: a nearer stop outlives the others until the side may be loosened
+#[test]
+fn a_nearer_stop_goes_only_after_the_hold() {
+    for mut world in worlds() {
+        world.orders.push(Rc::new(sized("near", 0.2, 58_500.0)));
+        world.maintainer.hold_loosening(K, world.now);
+        world.pass();
+        list_whole(&mut world);
+        run(&mut world, 14_000.0);
+        assert!(!world.cancelled().contains(&"near".into()));
+        assert_eq!(world.cancelled().len(), 2, "{:?}", wrote(&world));
+        run(&mut world, 20_000.0);
+        assert!(world.cancelled().contains(&"near".into()));
+    }
+}
+
+#[test]
+fn no_other_venue_gathers() {
+    let mut world = World::new();
+    world.exchange = "bitrue".into();
+    world.set_orders(vec![sized("a", 0.5, 57_000.0), sized("b", 0.5, 57_500.0)]);
+    world.pass();
+    assert!(world.placed().iter().all(|(_, amount)| *amount > 0.0));
+}
