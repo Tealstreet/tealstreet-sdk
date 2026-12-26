@@ -47,12 +47,21 @@ success. `/capi/v3/modifyTpSlOrder` requires a trigger price above zero and cann
 `/capi/v3/placeTpSlOrder` acts on a position, which a pending entry does not have yet. Placing a
 second entry first could fill both.
 
-A cancel naming a leg without its entry is therefore refused `NotSent`, the whole command with it.
+A cancel naming a leg without its entry therefore leaves that leg in place. With other orders in the
+same command ("cancel all stops"), those are cancelled first and the command then fails naming the
+legs that stayed; with nothing else to cancel it is refused `NotSent` (TEAL-1169). An order WEEX
+refuses to cancel does not stop the ones after it, and the error names each; an unclear reply does.
 Naming the entry, with or without its legs, still cancels it once. Position TP/SL are placed one leg
 per order, each with its own id, so cancelling one leaves the other resting.
 
 PARITY-EXCEPTION: legacy TS cancels the entry. No WEEX key was available, so this follows WEEX's
 documented requests and rows, not a live check.
+
+## Which rows close (TEAL-1145, TEAL-1169)
+
+`placeTpSlOrder` only ever closes, so a TP/SL row is listed reduce-only when its plan, category or flag
+names it one, marked or not. An order-channel row that omits all three keeps what the list said.
+`<entry>__tp` and `<entry>__sl` are listed with the closing side: their row carries the entry's.
 
 ## Limit amends (TEAL-244)
 

@@ -9,7 +9,7 @@ use safe_cex_engine::credential_selection::CredentialRole;
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
-    Balance, MarginType, Order, OrderStatus, Position, PositionMode, PositionSide,
+    Balance, MarginType, Order, OrderStatus, OrderType, Position, PositionMode, PositionSide,
 };
 use safe_cex_engine::request_context::{Context, RetryPolicy};
 use safe_cex_engine::selected_read::{
@@ -266,6 +266,19 @@ impl State {
                 .as_ref()
                 .is_none_or(|id| !self.tombstones.contains_key(id)))
         .then_some(order)
+    }
+}
+/// An order never changes from closing to opening: an update that omits the plan, category and flag
+/// naming a TP/SL keeps what the list said.
+fn keep_closing(order: &mut Order, known: &Order) {
+    if known.reduce_only
+        && matches!(known.kind, OrderType::StopLoss | OrderType::TakeProfit)
+        && order.kind == OrderType::Conditional
+    {
+        order.kind = known.kind;
+        order.reduce_only = true;
+        order.close = order.close.or(known.close);
+        order.trigger_type = order.trigger_type.or(known.trigger_type);
     }
 }
 /// The store ID a malformed row would have produced, when it can be known.
@@ -1027,7 +1040,10 @@ impl WeexFutures {
                 self.account.invalidate_orders();
                 if let Ok(rows) = serde_json::from_str::<Vec<OrderRow<'_>>>(data.get()) {
                     for row in rows {
-                        if let Some(order) = row.normal() {
+                        if let Some(mut order) = row.normal() {
+                            if let Some(old) = cx.store.order(&order.id) {
+                                keep_closing(&mut order, old);
+                            }
                             if self.account.below_order_floor(order.last_update) {
                                 continue;
                             }
