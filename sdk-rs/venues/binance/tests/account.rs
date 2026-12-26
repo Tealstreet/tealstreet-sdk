@@ -1499,14 +1499,14 @@ fn advance_with_account_replies(h: &mut Harness, ms: f64) {
     }
 }
 
+/// The silent stream reconnects during the wait and asks for the positions again each time.
 fn advance_to_position_read(h: &mut Harness, rows: &str) {
-    advance_with_account_replies(h, 75_000.0);
-    h.respond("/fapi/v3/positionRisk", 200, rows);
-    h.respond("/fapi/v1/symbolConfig", 200, SYMBOL_CONFIG);
-    // The silent stream may have reconnected meanwhile, which asks again.
-    while h.has_request("/fapi/v3/positionRisk") {
-        h.respond("/fapi/v3/positionRisk", 200, rows);
-        h.respond("/fapi/v1/symbolConfig", 200, SYMBOL_CONFIG);
+    for _ in 0..75 {
+        advance_with_account_replies(h, 1_000.0);
+        while h.has_request("/fapi/v3/positionRisk") {
+            h.respond("/fapi/v3/positionRisk", 200, rows);
+            h.respond("/fapi/v1/symbolConfig", 200, SYMBOL_CONFIG);
+        }
     }
 }
 
@@ -1668,8 +1668,7 @@ fn a_skipped_position_row_with_no_stored_leg_is_an_error_logged_once_until_it_ma
         &mut h,
         &format!("[{},{malformed}]", risk_row("LONG", "0.010")),
     );
-    // Re-reads the silent stream's reconnects ask for time out unanswered here.
-    assert_eq!(h.errors.iter().filter(|m| *m == message).count(), 1);
+    assert_eq!(h.errors.len(), 1);
     assert_eq!(h.logs.iter().filter(|m| *m == message).count(), 2);
 }
 
