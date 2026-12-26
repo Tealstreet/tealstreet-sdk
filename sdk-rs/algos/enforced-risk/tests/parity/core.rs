@@ -5,7 +5,7 @@ use super::leaf::obj;
 use super::wire::Wire;
 use safe_cex_enforced_risk as er;
 use safe_cex_enforced_risk::types::{
-    AssumedFill, AutoStopOpeningOptions, AutoStopOptions, Candidate, ClassifyOptions,
+    AmendMode, AssumedFill, AutoStopOpeningOptions, AutoStopOptions, Candidate, ClassifyOptions,
     EntryStopAmend, GateMode, Leg, OrderSide, Position, PositionSide, StopSize,
     UnknownBracketEntry,
 };
@@ -33,14 +33,16 @@ pub const FAMILIES: &[&str] = &[
     "decideStopEdit",
     "decideStopCloser",
     "decideStopLimitCross",
+    "decideStopSmaller",
     "decideOpeningAmend",
+    "partialBesideFull",
     "unknownBracketMessage",
     "beyondUnknownMessage",
 ];
 
 pub fn run(family: &str, input: &Wire) -> Option<Wire> {
     Some(match family {
-        "decideStopEdit" | "decideStopCloser" | "decideStopLimitCross" => {
+        "decideStopEdit" | "decideStopCloser" | "decideStopLimitCross" | "decideStopSmaller" => {
             Wire::of(&er::decide_stop_edit(
                 &book::build(input.get("book")),
                 input.get("side").read(),
@@ -53,6 +55,30 @@ pub fn run(family: &str, input: &Wire) -> Option<Wire> {
             &input.get("amend").read(),
             input.get("mode").read(),
         )),
+        "partialBesideFull" => {
+            let built = book::build(input.get("book"));
+            let side: PositionSide = input.get("side").read();
+            let candidate: Candidate = input.get("candidate").read();
+            obj([
+                (
+                    "opening",
+                    Wire::of(&er::enforce_opening_risk(&built, &candidate, GateMode::Cap)),
+                ),
+                (
+                    "budget",
+                    Wire::of(&er::read_enforced_risk_budget(&built, side, None, None)),
+                ),
+                (
+                    "edit",
+                    Wire::of(&er::decide_stop_edit(
+                        &built,
+                        side,
+                        &input.get("edit").read(),
+                        AmendMode::Refuse,
+                    )),
+                ),
+            ])
+        }
         "isWorkingOpeningOrder" => {
             let built = book::build(input.get("book"));
             let index = input.get("index").num() as usize;
@@ -144,10 +170,13 @@ pub fn run(family: &str, input: &Wire) -> Option<Wire> {
         }
         "autoStopBook" => {
             let side: PositionSide = input.get("side").read();
+            let built = book::build(input.get("book"));
+            let (_, owns_entry_bracket) = ownership(&built, input);
             book::out(&er::auto_stop_book(
-                &book::build(input.get("book")),
+                &built,
                 side,
                 input.get("price").num(),
+                owns_entry_bracket.as_ref(),
             ))
         }
         "autoStopOpening" => {

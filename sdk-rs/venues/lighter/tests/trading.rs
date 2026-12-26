@@ -737,32 +737,39 @@ fn approval_requires_unexpired_matching_integrator_and_sufficient_fee_caps() {
 
 #[test]
 fn approved_attribution_is_present_on_signed_order() {
-    let (mut e, _) = ready();
-    place(&mut e, vec![limit()]);
-    let tier = http(&mut e, "accountLimits");
-    reply(
-        &mut e,
-        &tier,
-        200,
-        r#"{"code":200,"user_tier_name":"plus"}"#,
-    );
-    let approval = http(&mut e, "/account?");
-    reply(
-        &mut e,
-        &approval,
-        200,
-        &format!(
-            r#"{{"code":200,"accounts":[{{"approved_integrators":[{{"account_index":"158385","approval_expiry":{},"max_perps_taker_fee":300,"max_perps_maker_fee":0}}]}}]}}"#,
-            NOW as u64 + 100_000
-        ),
-    );
-    let nonce = http(&mut e, "nextNonce");
-    reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
-    let r = http(&mut e, "sendTx");
-    assert_eq!(
-        wire(&r)["L2TxAttributes"],
-        json!({"1":158385,"2":250,"3":0})
-    );
+    for taker in [false, true] {
+        let (mut e, _) = ready();
+        let input = if taker {
+            order(json!({"symbol":"ETH","type":"market","side":"buy","amount":0.2}))
+        } else {
+            limit()
+        };
+        place(&mut e, vec![input]);
+        let tier = http(&mut e, "accountLimits");
+        reply(
+            &mut e,
+            &tier,
+            200,
+            r#"{"code":200,"user_tier_name":"plus"}"#,
+        );
+        let approval = http(&mut e, "/account?");
+        reply(
+            &mut e,
+            &approval,
+            200,
+            &format!(
+                r#"{{"code":200,"accounts":[{{"approved_integrators":[{{"account_index":"158385","approval_expiry":{},"max_perps_taker_fee":300,"max_perps_maker_fee":0}}]}}]}}"#,
+                NOW as u64 + 100_000
+            ),
+        );
+        let nonce = http(&mut e, "nextNonce");
+        reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+        let r = http(&mut e, "sendTx");
+        assert_eq!(
+            wire(&r)["L2TxAttributes"],
+            json!({"1":158385,"2":250,"3":0})
+        );
+    }
 }
 
 #[test]
@@ -2304,9 +2311,14 @@ fn exempt_options(robinhood: bool) -> Options {
 /// Off case: `approved_attribution_is_present_on_signed_order` (tier, approval, attributes).
 #[test]
 fn a_builder_fee_exempt_account_skips_the_tier_and_approval_reads_and_signs_without_attributes() {
-    for robinhood in [false, true] {
+    for (robinhood, taker) in [(false, false), (false, true), (true, false), (true, true)] {
         let (mut e, _) = ready_with(exempt_options(robinhood));
-        place(&mut e, vec![limit()]);
+        let input = if taker {
+            order(json!({"symbol":"ETH","type":"market","side":"buy","amount":0.2}))
+        } else {
+            limit()
+        };
+        place(&mut e, vec![input]);
         let actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
         let reads: Vec<_> = actions
             .iter()
@@ -2322,6 +2334,9 @@ fn a_builder_fee_exempt_account_skips_the_tier_and_approval_reads_and_signs_with
         );
         reply(&mut e, &reads[0], 200, r#"{"code":200,"nonce":10}"#);
         let r = http(&mut e, "sendTx");
+        if taker {
+            assert_eq!(wire(&r)["TimeInForce"], 0, "taker must stay IOC");
+        }
         assert!(
             wire(&r).get("L2TxAttributes").is_none(),
             "robinhood={robinhood}"

@@ -40,6 +40,10 @@ mod legacy {
         SetTickerSymbols {
             symbols: Vec<String>,
         },
+        #[cfg(feature = "command-ticker-interest")]
+        SetTickerInterest {
+            symbols: Option<Vec<String>>,
+        },
         SubscribeOrderBook {
             symbol: String,
         },
@@ -149,6 +153,10 @@ mod legacy {
             tier: String,
         },
         FetchBalanceInfo {
+            command: u32,
+        },
+        #[cfg(feature = "command-referrer")]
+        EnsureReferrer {
             command: u32,
         },
         RefreshSettings {
@@ -288,6 +296,13 @@ mod legacy {
                     },
                 },
                 CommandIn::SetTickerSymbols { symbols } => Self::SetTickerSymbols { symbols },
+                #[cfg(feature = "command-ticker-interest")]
+                CommandIn::SetTickerInterest { symbols } => Self::SetTickerInterest {
+                    interest: symbols.map_or(
+                        crate::ticker_interest::TickerInterest::All,
+                        crate::ticker_interest::TickerInterest::Symbols,
+                    ),
+                },
                 CommandIn::SubscribeOrderBook { symbol } => Self::SubscribeOrderBook { symbol },
                 CommandIn::UnsubscribeOrderBook { symbol } => Self::UnsubscribeOrderBook { symbol },
                 CommandIn::SubscribeCandles { symbol, interval } => {
@@ -388,6 +403,11 @@ mod legacy {
                 CommandIn::FetchBalanceInfo { command } => Self::Venue {
                     command,
                     action: crate::VenueAction::FetchBalanceInfo,
+                },
+                #[cfg(feature = "command-referrer")]
+                CommandIn::EnsureReferrer { command } => Self::Venue {
+                    command,
+                    action: crate::VenueAction::EnsureReferrer,
                 },
                 CommandIn::RefreshSettings { command, symbol } => Self::Venue {
                     command,
@@ -718,6 +738,14 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
             ("to", "2"),
         ],
     ];
+    #[cfg(feature = "command-ticker-interest")]
+    all.extend([
+        vec![("op", r#""setTickerInterest""#), ("symbols", "null")],
+        vec![
+            ("op", r#""setTickerInterest""#),
+            ("symbols", r#"["BTCUSDT"]"#),
+        ],
+    ]);
     #[cfg(feature = "command-options")]
     all.extend([
         vec![("op", r#""fetchOptionChain""#), ("command", "22"), ("query", r#"{"underlying":"BTC","chain":"BTCUSDT","expiry":1800000000000,"right":"put","strikeMin":90000,"strikeMax":110000}"#)],
@@ -755,6 +783,8 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
         ("symbol", r#""BTCUSDT""#),
         ("limit", "50"),
     ]);
+    #[cfg(feature = "command-referrer")]
+    all.push(vec![("op", r#""ensureReferrer""#), ("command", "12")]);
     #[cfg(feature = "command-schedule-cancel")]
     all.push(vec![
         ("op", r#""scheduleCancel""#),
@@ -1017,6 +1047,7 @@ fn nested_corpus(values: &[&str]) -> Vec<String> {
         ("bybitSlippageToleranceTicks", "2"),
         ("impliedVolatility", "0.5"),
         ("attachedStopScope", r#""position""#),
+        ("replacesOrderId", r#""old-stop""#),
     ];
     #[allow(unused_mut)]
     let mut nests: Vec<Nest> = vec![(

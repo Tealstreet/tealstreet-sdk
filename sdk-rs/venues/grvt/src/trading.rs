@@ -87,6 +87,10 @@ impl Request {
             .as_ref()
             .is_some_and(|edit| edit.restoring)
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn command(&self) -> CommandId {
+        self.plan.command
+    }
     pub(crate) fn is_read(&self) -> bool {
         if self.is_public() {
             return true;
@@ -1256,6 +1260,7 @@ impl Grvt {
                                 bybit_slippage_tolerance_ticks: None,
                                 implied_volatility: None,
                                 attached_stop_scope: None,
+                                replaces_order_id: None,
                             };
                             plan.steps.push_back(self.placement_with_maximum_check(
                                 cx,
@@ -2328,6 +2333,7 @@ impl Grvt {
                         bybit_slippage_tolerance_ticks: None,
                         implied_volatility: None,
                         attached_stop_scope: None,
+                        replaces_order_id: None,
                     };
                     let replacement = self.placement(
                         cx,

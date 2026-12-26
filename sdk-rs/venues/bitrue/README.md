@@ -146,3 +146,15 @@ are still cancelled; an id with no row, kept copy or acknowledged placement is
 refused NotSent and never guessed onto a contract: "Open orders are still loading"
 while the store's orders are unloaded, otherwise "isn’t among your open orders".
 Bitrue answers no `CancelOrdersWithSymbols`; the engine refuses it before the venue.
+
+## Causal open-orders read (TEAL-1006)
+
+`refreshes_orders` is true for named markets: each
+[`GET /fapi/v2/openOrders`](https://www.bitrue.com/api_docs_includes_file/futures/index.html) read
+commits that market's cover. `contractName` is required there, so `refreshes_account_orders` is
+false and a whole-account ask is refused rather than answered with one read per market. The answer
+has no paging and carries conditional orders (`conditionOrder`, `triggerPrice`) and their
+`childOrders`. A failed read, a row that does not map, a listed order that already ended here, or
+an order change while the read was out leaves the market without a cover; an overtaken read is sent
+again after 500 ms. After a stream gap every market is listed again, and each of those reads also
+drops the covers proved before it, so an ask can go unanswered until that sweep ends.

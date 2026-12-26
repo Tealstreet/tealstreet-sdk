@@ -2354,7 +2354,7 @@ impl Blofin {
                             }
                             continue;
                         }
-                        for order in orders {
+                        for mut order in orders {
                             if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
                                 self.account.amend_fences.remove(&order.id);
                                 let first_terminal = !self.account.terminal.contains(&order.id);
@@ -2387,7 +2387,31 @@ impl Blofin {
                                     .order(&order.id)
                                     .is_some_and(|existing| existing.status == OrderStatus::Closed)
                                 {
-                                    cx.store.set_order_status(&order.id, order.status);
+                                    let timed_whole_stop_cancel = first_terminal
+                                        && matches!(
+                                            row.state.as_ref(),
+                                            "canceled" | "partially_canceled"
+                                        )
+                                        && matches!(row.size.0, 0.0 | -1.0)
+                                        && matches!(row.side.as_ref(), "buy" | "sell")
+                                        && order.kind == OrderType::StopLoss
+                                        && row.order_id.is_empty()
+                                        && !matches!(row.tpsl_id.as_ref(), "" | "0")
+                                        && updated.0.is_finite()
+                                        && updated.0 > 0.0;
+                                    if timed_whole_stop_cancel {
+                                        // Keep the venue time so replayed cancellations cannot clear a newer hold.
+                                        if !cx.store.update_order(&order.id, |stored| {
+                                            stored.status = order.status;
+                                            stored.last_update = updated.0;
+                                        }) {
+                                            order.last_update = updated.0;
+                                            cx.store.upsert_order(order);
+                                            continue;
+                                        }
+                                    } else {
+                                        cx.store.set_order_status(&order.id, order.status);
+                                    }
                                 }
                                 if notice {
                                     let side = match order.side {

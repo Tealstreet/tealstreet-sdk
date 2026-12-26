@@ -3,6 +3,7 @@
 //! these assert the relation to the core's own answer.
 
 use super::*;
+use crate::auto_stop_entry_bracket_movable;
 use crate::core::auto_stop::TRADE_ROOM_REFUSALS;
 use crate::currency::RiskCurrencyContext;
 use crate::host::fixtures::{ACCOUNT, T0, state};
@@ -141,7 +142,6 @@ fn market_buy(price: f64, native_size: f64) -> Candidate {
 
 fn options() -> OpeningOptions<'static> {
     OpeningOptions {
-        preview: false,
         account: ACCOUNT,
         exchange_name: Some("bybit"),
     }
@@ -219,11 +219,61 @@ fn a_stop_limit_does_not_hide_a_position_past_its_max_loss() {
     assert!(matches!(
         auto_stop_price(&book, PositionSide::Long, &AutoStopOptions::default()),
         AutoStopOrRefused::None(AutoStopNone {
-            reason: AutoStopNoneReason::Unknown | AutoStopNoneReason::PastMaxLoss,
+            reason: AutoStopNoneReason::PastMaxLoss,
             ..
         })
     ));
     assert!(past_max_loss_alone(&book, PositionSide::Long));
+}
+
+// TS (enforcedRiskAutoStop): "reports a stop-limit on the side as its own reason, ..." and "names the
+// stop-limit for an order too big whole when a smaller one fits once it is cancelled"
+#[test]
+fn a_stop_limit_a_market_stop_would_replace_is_its_own_reason() {
+    for (side, trigger, limit) in [
+        (PositionSide::Long, 59_500.0, 59_400.0),
+        (PositionSide::Short, 60_500.0, 60_600.0),
+    ] {
+        let resting = |limit| {
+            let stop = Order {
+                extra: Some(OrderExtra {
+                    stop_scope: None,
+                    conditional_order_price: limit,
+                }),
+                ..stop_order("sl", side, trigger, 0.0)
+            };
+            core_book(vec![open_position(side, 0.1, 60_000.0)], vec![stop])
+        };
+        let (book, market) = (resting(Some(limit)), resting(None));
+        let options = AutoStopOptions::default();
+        assert!(matches!(
+            auto_stop_price(&market, side, &options),
+            AutoStopOrRefused::Price(_)
+        ));
+        let stop_limit = AutoStopNone {
+            reason: AutoStopNoneReason::StopLimit,
+            blocked_by: None,
+            min_stop_distance_percent: None,
+        };
+        assert_eq!(
+            auto_stop_price(&book, side, &options),
+            AutoStopOrRefused::None(stop_limit.clone()),
+            "{side:?}"
+        );
+        for native_size in [0.01, 10.0] {
+            let legs = [Leg {
+                price: 60_000.0,
+                native_size,
+                market_filled: true,
+                trigger: None,
+            }];
+            assert_eq!(
+                auto_stop_opening(&book, side, &legs, &AutoStopOpeningOptions::default()),
+                AutoStopOpening::None(stop_limit.clone()),
+                "{side:?} {native_size}"
+            );
+        }
+    }
 }
 
 // TS: "an unreadable book is not past: auto stop loss takes the position over as before"
@@ -318,7 +368,7 @@ fn maps_every_auto_stop_refusal_to_its_text() {
     ];
     for (reason, text) in cases {
         assert_eq!(
-            auto_stop_refusal(reason, "BTCUSDT", PositionSide::Short),
+            auto_stop_refusal(reason, "BTCUSDT", PositionSide::Short, None),
             text
         );
     }
@@ -327,11 +377,11 @@ fn maps_every_auto_stop_refusal_to_its_text() {
 // TS (enforcedRiskGate.autoStopOwnStop): "keeps the core wording with auto stop loss off"
 #[test]
 fn decides_as_the_core_does_with_auto_stop_loss_off() {
-    let state = state();
+    let mut state = state();
     let book = core_book(Vec::new(), Vec::new());
     let candidate = market_buy(60_000.0, 0.1);
     let decided = decide_enforced_risk_opening(
-        &state,
+        &mut state,
         &book,
         &candidate,
         GateMode::Cap,
@@ -371,15 +421,19 @@ fn admits_an_opening_at_the_auto_stop_the_core_prices() {
 }
 
 fn admits_at_the_core_price(book: Book) {
-    let state = state();
+    let mut state = state();
     let candidate = market_buy(60_000.0, 0.01);
     let decided = decide_enforced_risk_opening(
-        &state,
+        &mut state,
         &book,
         &candidate,
         GateMode::Cap,
         true,
-        options(),
+        // no venue named: no stop is counted on as still to come (TEAL-1049)
+        OpeningOptions {
+            exchange_name: None,
+            ..options()
+        },
         &[],
         T0,
     );
@@ -454,7 +508,7 @@ fn admits_at_the_core_price(book: Book) {
 // TS (enforcedRiskGate.autoStopExcluded): "lets a reduce-only order through, untouched and with no auto stop"
 #[test]
 fn a_reduce_only_order_gets_no_auto_stop() {
-    let state = state();
+    let mut state = state();
     let book = core_book(
         vec![open_position(PositionSide::Long, 0.05, 60_000.0)],
         Vec::new(),
@@ -469,7 +523,7 @@ fn a_reduce_only_order_gets_no_auto_stop() {
         auto_stop,
         ..
     } = decide_enforced_risk_opening(
-        &state,
+        &mut state,
         &book,
         &candidate,
         GateMode::Cap,
@@ -500,7 +554,7 @@ fn a_tightened_book_puts_the_traders_stops_back() {
         vec![ours, theirs],
     );
     let price = 59_000.0;
-    let core = auto_stop_book(&book, PositionSide::Long, price);
+    let core = auto_stop_book(&book, PositionSide::Long, price, None);
     let tightened = tightened_book(&state, &book, ACCOUNT, PositionSide::Long, price, T0);
     // the core moves both looser stops; only its own keeps the move
     assert!(
@@ -513,6 +567,467 @@ fn a_tightened_book_puts_the_traders_stops_back() {
     assert!(Rc::ptr_eq(&tightened.orders[1], &book.orders[1]));
 }
 
+// TS (enforcedRiskAutoStop.gateParity): "moves auto stop loss's own entry brackets with its stops
+// (TEAL-736)" and "keeps a trader's entry bracket": the core moves a resting entry's looser attached
+// stop to the auto price, and the host puts back the trader's own.
+#[test]
+fn the_tighten_moves_an_own_entry_bracket_and_keeps_the_traders() {
+    let state = state();
+    let entry = Order {
+        stop_loss: Some(58_000.0),
+        ..limit_entry("entry", PositionSide::Long, 59_500.0, 0.01)
+    };
+    let book = core_book(
+        vec![open_position(PositionSide::Long, 0.05, 60_000.0)],
+        vec![entry],
+    );
+    let price = 59_000.0;
+    let core = auto_stop_book(&book, PositionSide::Long, price, None);
+    assert_eq!(core.orders[0].stop_loss, Some(price));
+    let bracket = core
+        .bracket_stop_of
+        .as_ref()
+        .expect("a moved entry answers its bracket");
+    assert_eq!(bracket(&core.orders[0]), Some(Some(price)));
+    let kept: OwnsEntryBracket = crate::types::HostFn(Rc::new(|_: BracketEntry<'_>| false));
+    let unowned = auto_stop_book(&book, PositionSide::Long, price, Some(&kept));
+    assert!(Rc::ptr_eq(&unowned.orders[0], &book.orders[0]));
+    // the entry carries a stop no rule names, so it is the trader's bracketed row
+    let tightened = tightened_book(&state, &book, ACCOUNT, PositionSide::Long, price, T0);
+    assert!(Rc::ptr_eq(&tightened.orders[0], &book.orders[0]));
+}
+
+// TS (enforcedRiskAutoStop.bracketProjection): "lists exact worlds with known stops equal to the
+// resolved bracket, but rejects alternatives". The one change here that admits more.
+#[test]
+fn known_stops_repeating_the_bracket_keep_the_exact_walk_and_an_alternative_ends_it() {
+    let loss = |known: Option<Vec<f64>>| {
+        let mut book = core_book(
+            vec![open_position(PositionSide::Long, 0.06, 60_000.0)],
+            vec![
+                stop_order("whole", PositionSide::Long, 58_542.0, 0.0),
+                Order {
+                    stop_loss: Some(58_931.75),
+                    ..limit_entry("entry", PositionSide::Long, 59_190.5, 0.023)
+                },
+            ],
+        );
+        book.farthest_brackets.long = Some(58_931.75);
+        book.known_stops_of = Some(Rc::new(move |order: &Rc<Order>| {
+            (order.id == "entry").then(|| known.clone()).flatten()
+        }));
+        crate::read_enforced_risk_budget(&book, PositionSide::Long, None, None)
+            .expect("a readable budget")
+            .committed_loss
+    };
+    let exact = loss(None);
+    assert!(exact < 100.0, "{exact}");
+    assert_eq!(loss(Some(vec![58_931.75])), exact);
+    assert_eq!(loss(Some(vec![58_931.75, 58_931.75])), exact);
+    assert!(loss(Some(vec![58_931.75, 58_000.0])) > 100.0);
+}
+
+// TS (bracketProjection): "moves an entry by its row's stop only: a child stop row does not make its
+// bracket movable"
+#[test]
+fn a_child_stop_row_does_not_make_its_entrys_bracket_movable() {
+    let entry = limit_entry("entry", PositionSide::Long, 59_500.0, 0.01);
+    let child = Order {
+        parent_id: Some("entry".into()),
+        ..stop_order("child", PositionSide::Long, 58_000.0, 0.01)
+    };
+    for leg in [
+        child.clone(),
+        Order {
+            status: OrderStatus::Canceling,
+            ..child.clone()
+        },
+        Order {
+            order_type: OrderType::TakeProfit,
+            price: 61_000.0,
+            ..child.clone()
+        },
+        Order {
+            symbol: "OTHER".into(),
+            ..child.clone()
+        },
+        Order {
+            price: f64::NAN,
+            ..child.clone()
+        },
+    ] {
+        let mut book = core_book(vec![], vec![entry.clone(), leg]);
+        book.bracket_stop_of = Some(Rc::new(|order: &Rc<Order>| {
+            (order.id == "entry").then_some(Some(58_000.0))
+        }));
+        let row = &book.orders[0];
+        assert!(!auto_stop_entry_bracket_movable(
+            &book,
+            PositionSide::Long,
+            row
+        ));
+        let moved = auto_stop_book(&book, PositionSide::Long, 59_000.0, None);
+        assert!(Rc::ptr_eq(&moved.orders[0], row));
+    }
+    let shown = core_book(
+        vec![],
+        vec![
+            Order {
+                stop_loss: Some(58_000.0),
+                ..entry
+            },
+            child,
+        ],
+    );
+    let moved = auto_stop_book(&shown, PositionSide::Long, 59_000.0, None);
+    assert_eq!(moved.orders[0].stop_loss, Some(59_000.0));
+    assert_eq!(moved.orders[1].price, 59_000.0);
+}
+
+const OLD_STOP: f64 = 43_463.1;
+const OWN_ENTRIES: [&str; 2] = ["e1", "e2"];
+
+/// NX enforcedRiskAutoStop.addTightensEntries.test.ts `bookAt`: a 0.919 long with 1.038 resting in auto stop
+/// loss's own entries. The rows show their stops at `shown`; the reservations still name `reserved`.
+fn own_entries_book(shown: f64, reserved: &[f64]) -> Book {
+    let entry = |id: &str, price, size| Order {
+        stop_loss: Some(shown),
+        client_order_id: Some(format!("tsaslentry1234567890{id}")),
+        ..limit_entry(id, PositionSide::Long, price, size)
+    };
+    let mut book = core_book(
+        vec![open_position(PositionSide::Long, 0.919, 44_512.0)],
+        vec![
+            Order {
+                close: Some(true),
+                client_order_id: Some("tsasl1234567890123456".into()),
+                ..stop_order("whole", PositionSide::Long, shown, 0.0)
+            },
+            entry("e1", 44_200.0, 0.5),
+            entry("e2", 44_000.0, 0.538),
+        ],
+    );
+    book.reference_price = Some(44_535.0);
+    let AccountPolicy::Enforced(policy) = &mut book.policy else {
+        panic!("expected an enforced policy");
+    };
+    policy.max_loss = MaxLoss::Amount { value: 1_729.2 };
+    book.farthest_brackets = PerSide {
+        long: Some(OLD_STOP),
+        short: None,
+    };
+    let own = |order: &Order| OWN_ENTRIES.contains(&order.id.as_str());
+    let farthest = reserved.iter().copied().fold(f64::INFINITY, f64::min);
+    book.bracket_stop_of = Some(Rc::new(move |order: &Rc<Order>| {
+        own(order).then_some(Some(farthest))
+    }));
+    let reserved = reserved.to_vec();
+    book.known_stops_of = Some(Rc::new(move |order: &Rc<Order>| {
+        own(order).then(|| reserved.clone())
+    }));
+    book
+}
+
+fn decide_reported_add(book: &Book) -> OpeningDecision {
+    decide_enforced_risk_opening(
+        &mut state(),
+        book,
+        &market_buy(44_535.0, 0.136),
+        GateMode::Cap,
+        true,
+        options(),
+        &[],
+        T0,
+    )
+}
+
+fn sent_size(decision: &OpeningDecision) -> Option<f64> {
+    match decision {
+        OpeningDecision::Decision {
+            outcome: Outcome::Sent(sent),
+            ..
+        } => Some(sent.native_size),
+        _ => None,
+    }
+}
+
+// TEAL-1049: the add is sent whole while its own stops still rest where they were, and once they moved
+#[test]
+fn an_add_is_sent_whole_before_and_after_the_stop_moves_for_it() {
+    let sent = decide_reported_add(&own_entries_book(OLD_STOP, &[OLD_STOP]));
+    let OpeningDecision::Decision {
+        auto_stop: Some(at),
+        ..
+    } = &sent
+    else {
+        panic!("expected a priced add: {sent:?}");
+    };
+    assert!(at.price > OLD_STOP && at.price < 43_600.0);
+    assert!((sent_size(&sent).expect("sent") - 0.136).abs() < 1e-9);
+    let landed = decide_reported_add(&own_entries_book(at.price, &[OLD_STOP]));
+    assert!((sent_size(&landed).expect("sent") - 0.136).abs() < 1e-9);
+}
+
+/// A 0.05 long nothing stops yet, and what an add to it answers on `venue` with `orders` resting.
+fn add_beside(venue: &'static str, orders: Vec<Order>) -> OpeningDecision {
+    let book = core_book(
+        vec![open_position(PositionSide::Long, 0.05, 60_000.0)],
+        orders,
+    );
+    decide_enforced_risk_opening(
+        &mut state(),
+        &book,
+        &market_buy(60_000.0, 0.01),
+        GateMode::Cap,
+        true,
+        OpeningOptions {
+            exchange_name: Some(venue),
+            ..options()
+        },
+        &[],
+        T0,
+    )
+}
+
+// TEAL-1049: a quick second add, sent before the first one's stop shows, is not refused for having none
+#[test]
+fn an_add_to_a_side_whose_first_stop_is_still_to_come_is_sent() {
+    assert!(sent_size(&add_beside("bybit", vec![])).is_some());
+    // a stop covering part of the side: the rest is still to come
+    let part = Order {
+        client_order_id: Some("tsasl1234567890123456".into()),
+        ..stop_order("part", PositionSide::Long, 58_500.0, 0.02)
+    };
+    assert!(sent_size(&add_beside("bybit", vec![part])).is_some());
+    // Orderly places none by itself, so none is counted on
+    assert_eq!(sent_size(&add_beside("woofi", vec![])), None);
+}
+
+// the trader's Full stop holds the side's one slot: auto stop loss places none beside it, wherever it rests
+#[test]
+fn no_stop_is_counted_on_beside_the_traders_full_one() {
+    let trader = Order {
+        close: Some(true),
+        ..stop_order("mine", PositionSide::Long, 50_000.0, 0.0)
+    };
+    assert_eq!(sent_size(&add_beside("okx", vec![trader])), None);
+}
+
+// TS (NX): "refuses, preview and send alike, while a hand edit leaves an entry two brackets it may carry"
+#[test]
+fn an_entry_that_may_carry_two_brackets_keeps_the_farther_one() {
+    let nearer = 43_538.6;
+    // the same brackets repeated are one bracket
+    let one = own_entries_book(nearer, &[OLD_STOP, OLD_STOP]);
+    let two = own_entries_book(nearer, &[OLD_STOP, nearer]);
+    assert!(sent_size(&decide_reported_add(&one)).is_some());
+    assert_eq!(sent_size(&decide_reported_add(&two)), None);
+    let tightened = tightened_book(&state(), &two, ACCOUNT, PositionSide::Long, 43_600.0, T0);
+    for i in [1, 2] {
+        assert!(Rc::ptr_eq(&tightened.orders[i], &two.orders[i]));
+    }
+}
+
+/// NX enforcedRiskAutoStop.attachedMove.test.ts: how an own entry's attached stop reaches the store.
+#[derive(Clone, Copy, Debug)]
+enum AttachedShape {
+    /// A row attached to the entry, beside the entry's own `stop_loss`.
+    Row,
+    /// Only the entry's own row.
+    EntryOnly,
+    /// A row of its own with no parent, as the engine reports Hyperliquid: only the reservation knows.
+    Separate,
+}
+
+fn attached_book(shape: AttachedShape) -> Book {
+    let mut book = own_entries_book(OLD_STOP, &[OLD_STOP]);
+    let child = |id: &str, size| Order {
+        client_order_id: Some(format!("tsaslchild1234567890{id}")),
+        ..stop_order(&format!("{id}-stop"), PositionSide::Long, OLD_STOP, size)
+    };
+    for (id, size) in [("e1", 0.5), ("e2", 0.538)] {
+        match shape {
+            AttachedShape::Row => book.orders.push(Rc::new(Order {
+                parent_id: Some(id.into()),
+                client_order_id: None,
+                ..child(id, size)
+            })),
+            AttachedShape::EntryOnly => {}
+            AttachedShape::Separate => book.orders.push(Rc::new(child(id, size))),
+        }
+    }
+    if matches!(shape, AttachedShape::Separate) {
+        for order in &mut book.orders {
+            if OWN_ENTRIES.contains(&order.id.as_str()) {
+                *order = Rc::new(Order {
+                    stop_loss: None,
+                    ..(**order).clone()
+                });
+            }
+        }
+    }
+    book
+}
+
+fn decide_on(book: &Book, venue: &'static str) -> OpeningDecision {
+    decide_enforced_risk_opening(
+        &mut state(),
+        book,
+        &market_buy(44_535.0, 0.136),
+        GateMode::Cap,
+        true,
+        OpeningOptions {
+            exchange_name: Some(venue),
+            ..options()
+        },
+        &[],
+        T0,
+    )
+}
+
+const HELD: [(&str, AutoStopRefusalReason); 8] = [
+    ("hyperliquid", AutoStopRefusalReason::AttachedStop),
+    ("bitrue", AutoStopRefusalReason::AttachedStop),
+    ("coinbase", AutoStopRefusalReason::AttachedStop),
+    ("lighter", AutoStopRefusalReason::AttachedStop),
+    ("mexc", AutoStopRefusalReason::AttachedStopUnread),
+    ("bitunix", AutoStopRefusalReason::AttachedStopUnread),
+    ("blofin", AutoStopRefusalReason::AttachedStopUnread),
+    ("kucoin", AutoStopRefusalReason::AttachedStopUnread),
+];
+
+// TS (NX): "refuses the add before anything is sent, as the ticket says"
+#[test]
+fn an_add_is_refused_where_an_entrys_attached_stop_cannot_follow() {
+    for shape in [
+        AttachedShape::Row,
+        AttachedShape::EntryOnly,
+        AttachedShape::Separate,
+    ] {
+        let book = attached_book(shape);
+        for (venue, held_by) in HELD {
+            let decided = decide_on(&book, venue);
+            let OpeningDecision::Refuse { reason, message } = &decided else {
+                panic!("{shape:?} on {venue}: {decided:?}");
+            };
+            assert_eq!(*reason, held_by, "{venue}");
+            assert_eq!(
+                message.text,
+                match held_by {
+                    AutoStopRefusalReason::AttachedStop =>
+                        "Not sent. Auto stop loss could not tighten the stop for this order first (this venue \
+                         cannot move an attached stop without cancelling it first). The stop is unchanged.",
+                    _ =>
+                        "Not sent. Your stop couldn’t be moved, so this add would risk more than your max loss.",
+                }
+            );
+        }
+    }
+    // the control: a venue that moves it admits the same add
+    let movable = decide_on(&attached_book(AttachedShape::EntryOnly), "bybit");
+    assert!(sent_size(&movable).is_some());
+}
+
+// TS (NX): "sends a second market add" / "still refuses it once a limit entry rests beside that row".
+// A market entry's stop is the position's once it fills, so its row before the fill holds nothing.
+#[test]
+fn a_market_order_listed_before_it_fills_holds_no_attached_stop() {
+    let as_market = |book: &mut Book, ids: &[&str]| {
+        for order in &mut book.orders {
+            if ids.contains(&order.id.as_str()) {
+                *order = Rc::new(Order {
+                    order_type: OrderType::Market,
+                    ..(**order).clone()
+                });
+            }
+        }
+    };
+    for shape in [AttachedShape::Row, AttachedShape::EntryOnly] {
+        for (venue, held_by) in HELD {
+            let mut book = attached_book(shape);
+            as_market(&mut book, &OWN_ENTRIES);
+            assert!(
+                own_attached_stops(&state(), &book, options().account, PositionSide::Long, T0)
+                    .is_empty(),
+                "{shape:?} on {venue}"
+            );
+            assert!(
+                !matches!(decide_on(&book, venue), OpeningDecision::Refuse { reason, .. } if reason == held_by),
+                "{shape:?} on {venue}"
+            );
+            // the limit entry left beside it still holds its own
+            let mut mixed = attached_book(shape);
+            as_market(&mut mixed, &OWN_ENTRIES[..1]);
+            assert!(
+                matches!(decide_on(&mixed, venue), OpeningDecision::Refuse { reason, .. } if reason == held_by),
+                "{shape:?} on {venue}"
+            );
+        }
+    }
+}
+
+// TS (NX): "gives the trader's own stop as the reason where a trader's entry is what blocks"
+#[test]
+fn the_venue_is_not_named_where_the_order_is_refused_with_the_stops_moved_too() {
+    for shape in [
+        AttachedShape::Row,
+        AttachedShape::EntryOnly,
+        AttachedShape::Separate,
+    ] {
+        let mut book = attached_book(shape);
+        // the trader's own entry, whose far stop no tighten moves
+        book.orders.push(Rc::new(Order {
+            stop_loss: Some(30_000.0),
+            ..limit_entry("theirs", PositionSide::Long, 44_100.0, 0.2)
+        }));
+        for (venue, held_by) in HELD {
+            let decided = decide_on(&book, venue);
+            assert_eq!(sent_size(&decided), None);
+            assert!(
+                !matches!(decided, OpeningDecision::Refuse { reason, .. } if reason == held_by),
+                "{shape:?} on {venue}"
+            );
+        }
+    }
+}
+
+// TS: AUTO_STOP_REFUSALS — what keeps the stop from sitting nearer (TEAL-736)
+#[test]
+fn names_what_keeps_the_stop_from_sitting_nearer() {
+    let at = |kind, price| AutoStopBlock { kind, price };
+    let refusal = |reason, block: &AutoStopBlock| {
+        auto_stop_refusal(reason, "BTCUSDT", PositionSide::Long, Some(block))
+    };
+    assert_eq!(
+        refusal(
+            AutoStopRefusalReason::NoFit,
+            &at(AutoStopBlockKind::Entry, 49_000.0)
+        ),
+        messages::auto_no_fit_past_entry(49_000.0)
+    );
+    assert_eq!(
+        refusal(
+            AutoStopRefusalReason::NoFit,
+            &at(AutoStopBlockKind::Market, 50_000.0)
+        ),
+        messages::auto_no_fit_at_market(50_000.0)
+    );
+    assert_eq!(
+        refusal(
+            AutoStopRefusalReason::PastMaxLoss,
+            &at(AutoStopBlockKind::Entry, 49_000.0)
+        ),
+        messages::auto_past_max_loss_past_entry(49_000.0)
+    );
+    // past the market the trade itself is out of room, which the general sentence says
+    assert_eq!(
+        refusal(
+            AutoStopRefusalReason::PastMaxLoss,
+            &at(AutoStopBlockKind::Market, 45_000.0)
+        ),
+        messages::auto_past_max_loss()
+    );
+}
 fn add_book(side: PositionSide) -> Book {
     core_book(
         vec![open_position(side, 0.05, 60_000.0)],
@@ -577,15 +1092,12 @@ fn host_names_the_distance_when_it_caps_an_add() {
         vec![stop_order("stop", side, 59_000.0, 0.05)],
     );
     let decision = decide_enforced_risk_opening(
-        &state(),
+        &mut state(),
         &book,
         &market_buy(60_000.0, 0.8),
         GateMode::Cap,
         true,
-        OpeningOptions {
-            preview: true,
-            ..options()
-        },
+        OpeningOptions { ..options() },
         &[],
         T0,
     );
@@ -620,6 +1132,7 @@ fn a_floor_that_leaves_no_lot_names_itself_on_the_no_fit() {
             result,
             AutoStopOpening::None(AutoStopNone {
                 reason: AutoStopNoneReason::NoFit,
+                blocked_by: None,
                 min_stop_distance_percent: Some(50.0),
             }),
             "{side:?}"
@@ -645,7 +1158,7 @@ fn floor_over_max_loss_book(trader_stop: Option<f64>) -> Book {
 
 fn decide_floor_add(book: &Book) -> OpeningDecision {
     decide_enforced_risk_opening(
-        &state(),
+        &mut state(),
         book,
         &market_buy(60_000.0, 0.001),
         GateMode::Cap,
@@ -775,7 +1288,7 @@ fn a_traders_stop_past_the_market_keeps_the_gates_refusal() {
     for mode in [GateMode::Cap, GateMode::Refuse] {
         let book = floor_over_max_loss_book(Some(60_500.0));
         let decision = decide_enforced_risk_opening(
-            &state(),
+            &mut state(),
             &book,
             &market_buy(60_000.0, 0.001),
             mode,
@@ -845,7 +1358,7 @@ fn a_traders_full_stop_keeps_the_gates_refusal_at_the_floor() {
         ..market_buy(60_000.0, 0.001)
     };
     let decision = decide_enforced_risk_opening(
-        &state(),
+        &mut state(),
         &book,
         &candidate,
         GateMode::Cap,
@@ -894,6 +1407,7 @@ fn the_probe_cap_does_not_blame_the_floor() {
         price_add(&book, PositionSide::Long, 2f64.powi(33) * 0.1),
         AutoStopOpening::None(AutoStopNone {
             reason: AutoStopNoneReason::NoFit,
+            blocked_by: None,
             min_stop_distance_percent: None,
         })
     );
@@ -930,6 +1444,7 @@ fn a_floor_that_rounds_to_no_price_gives_no_nearest_tick() {
         ),
         crate::core::auto_stop::SearchedAutoStop::None {
             reason: AutoStopNoneReason::NoFit,
+            blocked_by: None,
             nearest: None,
             min_stop_distance_percent: Some(74.0),
         }
@@ -953,6 +1468,7 @@ fn a_floor_that_rounds_to_no_price_gives_no_nearest_tick() {
         result,
         AutoStopOpening::None(AutoStopNone {
             reason: AutoStopNoneReason::NoFit,
+            blocked_by: None,
             min_stop_distance_percent: None,
         })
     );
@@ -966,6 +1482,7 @@ fn a_floor_that_rounds_to_no_price_names_itself() {
         price_add(&book, PositionSide::Long, 0.8),
         AutoStopOpening::None(AutoStopNone {
             reason: AutoStopNoneReason::NoFit,
+            blocked_by: None,
             min_stop_distance_percent: Some(74.0),
         })
     );
@@ -984,7 +1501,7 @@ fn host_words_a_floor_no_fit() {
         50.0,
     );
     let decision = decide_enforced_risk_opening(
-        &state(),
+        &mut state(),
         &book,
         &market_buy(60_000.0, 0.8),
         GateMode::Cap,
@@ -1025,7 +1542,7 @@ fn a_traders_full_stop_keeps_the_no_fit_generic_where_the_floor_rounds_away() {
     policy.max_loss = MaxLoss::Amount { value: 3.5 };
     policy.buffer_bps = 0.0;
     let decision = decide_enforced_risk_opening(
-        &state(),
+        &mut state(),
         &book,
         &market_buy(3.0, 1.0),
         GateMode::Cap,
@@ -1087,6 +1604,7 @@ fn an_add_whose_floor_is_inside_liquidation_is_not_sized_down() {
         result,
         AutoStopOpening::None(AutoStopNone {
             reason: AutoStopNoneReason::Liquidation,
+            blocked_by: None,
             min_stop_distance_percent: None,
         })
     );
@@ -1107,15 +1625,12 @@ fn a_floor_past_the_venue_band_is_the_stop() {
     assert_eq!(at.price, 59_700.0);
     assert!(at.sent_size > 0.0 && at.sent_size < at.requested_size);
     let decision = decide_enforced_risk_opening(
-        &state(),
+        &mut state(),
         &book,
         &market_buy(60_000.0, 0.8),
         GateMode::Cap,
         true,
-        OpeningOptions {
-            preview: true,
-            ..options()
-        },
+        OpeningOptions { ..options() },
         &[],
         T0,
     );
@@ -1202,7 +1717,7 @@ fn the_floor_probe_walks_past_resting_entries() {
     };
     for (name, book) in [("resting row", resting_row), ("reserved entry", reserved)] {
         let decision = decide_enforced_risk_opening(
-            &state(),
+            &mut state(),
             &book,
             &candidate,
             GateMode::Cap,

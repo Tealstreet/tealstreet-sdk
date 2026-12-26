@@ -230,6 +230,7 @@ fn opts() -> PlaceOrderOpts {
         close: None,
         stp_mode: None,
         attached_stop_scope: None,
+        replaces_order_id: None,
     }
 }
 fn command(e: &mut Engine<Grvt>, c: Command) -> Vec<Action> {
@@ -4453,11 +4454,13 @@ fn budget_refused_snapshot_cancel_restores_row_and_not_sent() {
         ),
         "open_orders",
     );
+    assert!(e.http_write_commands(read.id).is_empty(), "a POST read");
     let cancel = http(reply(&mut e, &read, 200, OPEN_ORDERS), "cancel_order");
     assert_eq!(
         e.store().order("42").unwrap().status,
         OrderStatus::Canceling
     );
+    assert_eq!(e.http_write_commands(cancel.id), [81]);
     e.legacy_http_budget_refused(NOW + 5., cancel.id, "Allowance reached. Try again shortly.");
     let actions: Vec<_> = e.drain_actions().collect();
     let error = actions

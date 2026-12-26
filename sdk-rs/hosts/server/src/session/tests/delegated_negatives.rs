@@ -1,3 +1,5 @@
+// The protected signer store is Linux-only, so tests that need it are Linux-only too.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 use super::*;
 use safe_cex_crypto::{Encoding, hmac_sha256};
 use safe_cex_engine::signing::Provider;
@@ -160,6 +162,7 @@ fn handover(session: &mut Session, key: &str, secret: &str, id: Option<&str>) ->
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_candidates_preserve_the_running_account() {
     for case in ["wrong-secret", "other-pair", "consumed", "new-attempt"] {

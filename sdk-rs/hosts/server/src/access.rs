@@ -189,7 +189,7 @@ async fn fetch_keys(client: &reqwest::Client, issuer: &str) -> Option<JwkSet> {
 }
 
 /// At most forty immediately, then ten per second per peer; bounded source map.
-pub struct Limiter(std::sync::Mutex<HashMap<IpAddr, (Instant, f64)>>, f64, f64);
+pub struct Limiter<K = IpAddr>(std::sync::Mutex<HashMap<K, (Instant, f64)>>, f64, f64);
 
 impl Default for Limiter {
     fn default() -> Self {
@@ -203,14 +203,24 @@ impl Limiter {
         Self(Default::default(), 1024., 512.)
     }
     pub fn allow(&self, peer: IpAddr) -> bool {
-        let peer = peer.to_canonical();
+        self.take(peer.to_canonical(), 1024)
+    }
+}
+
+impl<K: std::hash::Hash + Eq> Limiter<K> {
+    /// `burst` at once, then `per_second`, for each key.
+    pub fn keyed(burst: f64, per_second: f64) -> Self {
+        Self(Default::default(), burst, per_second)
+    }
+    /// One token of `source`'s own budget; at most `most` sources are tracked at once.
+    pub fn take(&self, source: K, most: usize) -> bool {
         let mut sources = self.0.lock().unwrap();
         let now = Instant::now();
         sources.retain(|_, (last, _)| now.duration_since(*last) < Duration::from_secs(60));
-        if !sources.contains_key(&peer) && sources.len() >= 1024 {
+        if !sources.contains_key(&source) && sources.len() >= most {
             return false;
         }
-        let (at, tokens) = sources.entry(peer).or_insert((now, self.1));
+        let (at, tokens) = sources.entry(source).or_insert((now, self.1));
         *tokens = (*tokens + now.duration_since(*at).as_secs_f64() * self.2).min(self.1);
         *at = now;
         if *tokens < 1. {

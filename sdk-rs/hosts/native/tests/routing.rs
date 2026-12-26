@@ -443,6 +443,12 @@ async fn relay_hides_auth_and_delays_open_until_the_upstream_is_ready() {
             relay.upstream.as_deref(),
             Some("wss://venue.invalid/v5/private")
         );
+        // A token about to end is accepted, then the tunnel asks for the next one.
+        ws.send(Message::text(
+            r#"{"type":"rpc.auth","error":"ExpiredSignature"}"#,
+        ))
+        .await
+        .unwrap();
         seen.send(()).unwrap();
         proceed.await.unwrap();
         ws.send(Message::text(r#"{"type":"rpc.relay","status":"open"}"#))
@@ -709,6 +715,76 @@ async fn how_honors_ip_auth_without_fetching_a_token_and_never_replays_a_lost_wr
     server.await.unwrap();
     assert_eq!(writes.load(Ordering::SeqCst), 1);
     assert!(events.try_recv().is_err());
+}
+
+/// The tunnel's half is `infra/tradetunnel`: at a token's `exp` it pushes an auth error, and
+/// closes with 1008 when the client does not renew on the same socket, as this one does not.
+#[tokio::test]
+async fn how_redials_with_a_fresh_token_after_expiry_and_never_replays_a_lost_write() {
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+    let (listener, origin) = listener().await;
+    let server = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        for connection in 0..2 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let clock = r#"{"type":"serverTime","serverTime":1700000000000}"#;
+            ws.send(Message::text(clock)).await.unwrap();
+            let auth = rpc(&mut ws).await;
+            assert_eq!(auth.kind, "rpc.auth");
+            let accepted = r#"{"type":"rpc.auth","status":"success"}"#;
+            ws.send(Message::text(accepted)).await.unwrap();
+            let write = rpc(&mut ws).await;
+            assert_eq!(write.kind, "rpc.http");
+            let nonce = write.nonce.unwrap();
+            if connection == 0 {
+                let expired = r#"{"type":"rpc.auth","error":"ExpiredSignature"}"#;
+                ws.send(Message::text(expired)).await.unwrap();
+                ws.close(Some(CloseFrame {
+                    code: CloseCode::Policy,
+                    reason: "token expired".into(),
+                }))
+                .await
+                .unwrap();
+            } else {
+                let answer = format!(
+                    r#"{{"type":"rpc.http","nonce":"{nonce}","data":{{"status":200,"data_raw":"{{}}"}}}}"#
+                );
+                ws.send(Message::text(answer)).await.unwrap();
+            }
+            seen.push(nonce);
+            // Nothing else arrives on either connection.
+            while let Some(Ok(message)) = ws.next().await {
+                assert!(!matches!(message, Message::Text(_)), "{message:?}");
+            }
+        }
+        seen
+    });
+    let fetched = Arc::new(AtomicUsize::new(0));
+    let count = fetched.clone();
+    let provider: ProxyTokenProvider = Arc::new(move || {
+        let token = format!("token-{}", count.fetch_add(1, Ordering::SeqCst));
+        Box::pin(async move { Ok(token) })
+    });
+    let mut plan = RoutingPlan::default();
+    plan.http.mode = HttpRouteMode::How;
+    plan.http.tunnel_url = Some(origin.replacen("http:", "ws:", 1) + "/tunnel");
+    let transport = NetworkTransport::with_routing(plan, provider);
+    let (send, mut events) = mpsc::unbounded_channel();
+    let order = "https://venue.invalid/order";
+    transport.request(http_request(21, order.into()), send.clone());
+    // A failure without a response: the engine seals a released write as Unknown.
+    assert!(matches!(
+        next(&mut events).await,
+        HostEvent::HttpFailed(RequestId(21), _)
+    ));
+    transport.request(http_request(22, order.into()), send);
+    assert_eq!(http_body(&mut events).await, b"{}");
+    assert!(events.try_recv().is_err());
+    drop(transport);
+    let seen = tokio::time::timeout(Duration::from_secs(3), server);
+    assert_eq!(seen.await.unwrap().unwrap(), ["native-21", "native-22"]);
+    assert_eq!(fetched.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

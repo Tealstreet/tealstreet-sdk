@@ -127,6 +127,13 @@ impl Venue for Paradex {
     }
 
     type Pending = Pending;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
+        match pending {
+            Pending::Trade(request) => self.trading.request_command(request),
+            _ => None,
+        }
+    }
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {
         use safe_cex_engine::startup::Sections as S;
         match pending {
@@ -186,6 +193,9 @@ impl Venue for Paradex {
             // `prepare` sends the REDUCE_ONLY flag, children included; reduce-only orders larger than
             // the position are cancelled (docs.paradex.trade order-instructions, TEAL-486).
             enforces_reduce_only: true,
+            // An order names no parent or group (api.prod.paradex.trade/swagger/doc.json `OrderRequest`)
+            // and a flat account's leg closes `REDUCE_ONLY_WILL_INCREASE` (live, TEAL-1181).
+            refuses_resting_entry_legs: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

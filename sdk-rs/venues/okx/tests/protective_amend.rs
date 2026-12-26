@@ -1105,3 +1105,70 @@ fn lost_source_read_ends_not_sent_without_an_unknown_event() {
     assert_eq!(outcome, Some(Some(safe_cex_engine::Outcome::NotSent)));
     assert_eq!(events, 0, "{out:?}");
 }
+
+/// TEALSTREET-NEXT-FAH (2026-12-16): the stored stop changed while its native parameters
+/// were read. Nothing was sent, so the guard is the expected protective-amend refusal; a
+/// failed, foreign or terminal source read keeps its plain error.
+#[test]
+fn a_stop_changed_during_its_source_read_is_an_expected_unsent_refusal() {
+    for case in ["repriced", "canceled", "foreign", "terminal"] {
+        let mut o = stored("91_sl", OrderType::StopLoss);
+        o.trigger_type = Some(StopTriggerType::LastPrice);
+        let mut e = frame_writer(o);
+        amend(&mut e, "91_sl", Some(36500.), None);
+        let read = source_read(&mut e);
+        let row = r#"{"instId":"BTC-USDT-SWAP","algoId":"91","ordType":"trigger","state":"live","side":"sell","sz":"2","reduceOnly":"true","triggerPx":"36000","triggerPxType":"last"}"#;
+        let response = match case {
+            "foreign" => envelope(&row.replace("\"algoId\":\"91\"", "\"algoId\":\"99\"")),
+            "terminal" => envelope(&row.replace("\"state\":\"live\"", "\"state\":\"canceled\"")),
+            _ => envelope(row),
+        };
+        match case {
+            "repriced" => {
+                let mut changed = e.store().order("91_sl").unwrap().clone();
+                changed.price = 35800.;
+                e.store_mut().upsert_order(changed);
+            }
+            "canceled" => {
+                e.store_mut()
+                    .set_order_status("91_sl", OrderStatus::Canceled);
+            }
+            _ => {}
+        }
+        reply(&mut e, &read, &response, 6.);
+        let out = prepared(&mut e, 6.);
+        assert!(
+            !out.iter()
+                .any(|a| matches!(a, Action::Http(r) if r.method != safe_cex_engine::Method::Get)),
+            "{case}"
+        );
+        let error = out
+            .iter()
+            .find_map(|a| match a {
+                Action::Notice(Notice::CommandFailed { command: 20, error }) => Some(error),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{case}: {out:?}"));
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::NotSent),
+            "{case}"
+        );
+        let changed = matches!(case, "repriced" | "canceled");
+        if changed {
+            assert_eq!(
+                error.message,
+                "OKX order changed while its native parameters were read; the order is unchanged"
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(error).unwrap()["causeCode"],
+            if changed {
+                serde_json::json!("PROTECTIVE_AMEND_REFUSED")
+            } else {
+                serde_json::Value::Null
+            },
+            "{case}"
+        );
+    }
+}

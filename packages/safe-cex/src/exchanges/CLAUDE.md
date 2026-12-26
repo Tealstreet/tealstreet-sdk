@@ -238,6 +238,8 @@ silently and must be checked explicitly when adding support.
 `WORKER_READ_METHODS` classifies venue effects, including reads that refresh worker
 state. Keep `refreshAccountSettings` and `refreshAccountOrders` there so derived
 DELEGATED catalogs bypass write admission; `stopAccountAlgos` remains a write.
+`stopAcceptingNewOrders` is there too: it sends nothing to the venue. A mirror closes its own
+admission and forwards it, so the worker's engine refuses placements and amends as well.
 
 Key methods exchanges typically override:
 
@@ -411,6 +413,10 @@ Each exchange does exactly one of:
 - **Leave it `false`** (the default) if the exchange auto-caps reduce-only
   orders itself (bybit, okx, binance, …) — the order comes back already
   clamped, so no client-side downsizing is needed.
+
+With the flag on, a full market close can still go out whole where the venue was
+measured to fill it beside resting orders: see `fullCloseIgnoresResting` in
+`script-api-core/src/order/downSizeReduceOrder.ts`.
 
 **Do NOT hand-roll a reduce-only clamp in `formatCreateOrder` / `placeOrder`.**
 Bitrue carried a `Math.min(opts.amount, foundPosition.contracts)` there for

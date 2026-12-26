@@ -1,3 +1,5 @@
+// The protected signer store is Linux-only, so tests that need it are Linux-only too.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 use super::*;
 use crate::auth::{Verifier, unsigned_token};
 use crate::out::Out;
@@ -461,31 +463,37 @@ async fn construction_case(switch_user: bool, revoke_a: bool, apply_settings: bo
     assert!(server.await.unwrap_err().is_cancelled());
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_construction_same_authenticated_owner_control() {
     construction_case(false, false, false).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_construction_authenticated_switch_keeps_original_attribution() {
     construction_case(true, false, false).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_construction_authenticated_switch_drops_retired_work_and_builds_fresh_b() {
     construction_case(true, true, false).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_settings_same_authenticated_owner_control() {
     construction_case(false, false, true).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_settings_authenticated_switch_keeps_original_attribution() {
     construction_case(true, false, true).await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_settings_authenticated_switch_drops_retired_work_and_builds_fresh_b() {
     construction_case(true, true, true).await;

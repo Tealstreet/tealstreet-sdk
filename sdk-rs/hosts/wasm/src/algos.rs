@@ -20,6 +20,7 @@ use safe_cex_algos::{
 use safe_cex_chaser::ChaserBook;
 use safe_cex_engine::engine::{Command, CommandId, Fill};
 use safe_cex_engine::error::VenueError;
+use safe_cex_engine::model::OrderType;
 use safe_cex_engine::{Action, Notice};
 use serde_json::Value;
 use wasm_bindgen::prelude::*;
@@ -78,6 +79,8 @@ struct Port {
     capabilities: safe_cex_engine::Capabilities,
     store_inputs: Rc<RefCell<safe_cex_store_frames::Inputs>>,
     placed: RefCell<BTreeSet<String>>,
+    /// Orders the algos watch themselves; their exchange cancels are logged, never shown.
+    managed: RefCell<safe_cex_engine::exchange_cancel::ManagedOrders>,
 }
 
 impl AccountPort for Port {
@@ -98,6 +101,9 @@ impl AccountPort for Port {
             .max(FIRST_COMMAND_ID);
         self.next.set(id);
         id
+    }
+    fn manages(&self, command: &Command) {
+        self.managed.borrow_mut().manage(0, command);
     }
     fn command(&self, command: Command) -> CommandFuture {
         let id = command.completion_id();
@@ -147,20 +153,33 @@ impl Port {
     /// One engine read applied to the algo store; subscribers hear of it when
     /// it carries fills or changed what they watch.
     /// Engines without a store (host test doubles) have nothing to project.
-    fn refresh(&self, engine: &dyn AnyEngine, fills: Vec<Fill>) {
+    #[cfg_attr(not(feature = "ticker-interest"), allow(unused_variables))]
+    fn refresh(&self, engine: &dyn AnyEngine, now_ms: f64, fills: Vec<Fill>) {
         let Some(store) = engine.store() else { return };
-        let change = projection::apply(
-            &mut self.store.borrow_mut(),
-            projection::project(store, &|market, kind| engine.order_minimum(market, kind)),
-            fills,
-            false,
+        let since = self.store.borrow().engine_read;
+        #[cfg_attr(not(feature = "ticker-interest"), allow(unused_mut))]
+        let mut snapshot = projection::project(
+            store,
+            &|market, kind| engine.order_minimum(market, kind),
+            since,
         );
+        // Read whole every time: a price grows old without a write, so no revision tells.
+        #[cfg(feature = "ticker-interest")]
+        {
+            snapshot.stale_tickers = engine.stale_tickers(now_ms);
+        }
+        let change = projection::apply(&mut self.store.borrow_mut(), snapshot, fills, false);
         let algo_store = self.store.borrow();
         self.placed
             .borrow_mut()
             .retain(|symbol| algo_store.markets.contains_key(symbol));
         drop(algo_store);
-        if change.orders || change.positions || change.tickers || !change.fills.is_empty() {
+        if change.orders
+            || change.orders_read
+            || change.positions
+            || change.tickers
+            || !change.fills.is_empty()
+        {
             self.subscribers
                 .borrow_mut()
                 .retain(|tx| tx.send(change.clone()).is_ok());
@@ -177,7 +196,8 @@ impl Port {
 /// What the server's settle rebuilds from a done notice: the message (or the
 /// partial-batch JSON) and the outcome.
 /// The kind travels too: the chaser retries a cancel only on a transport kind. So do
-/// the per-element results, from which a TWAP names only the slices left uncancelled.
+/// the per-element results, from which a TWAP names only the slices left uncancelled,
+/// and whether a refused stop edit put the old stop back, which `be` tells.
 fn completion_error(error: &VenueError) -> VenueError {
     let mut settled = VenueError::new(error.legacy_text());
     settled.kind = error.kind;
@@ -185,6 +205,7 @@ fn completion_error(error: &VenueError) -> VenueError {
     settled.cause_code = error.cause_code;
     settled.partial = error.partial.clone();
     settled.elements = error.elements.clone();
+    settled.protection = error.protection;
     settled
 }
 
@@ -219,8 +240,12 @@ impl Algos {
     }
 
     /// Move the algo clock first, so an op or a disposal reads the host's time.
-    fn advance(&self, now_ms: f64, wall_ms: f64) {
+    #[cfg_attr(not(feature = "ticker-interest"), allow(unused_variables))]
+    fn advance(&self, engine: &dyn AnyEngine, now_ms: f64, wall_ms: f64) {
         let _installed = self.install();
+        // A price can have grown old since the last run, with no frame to say so.
+        #[cfg(feature = "ticker-interest")]
+        self.port.refresh(engine, now_ms, Vec::new());
         self.executor.advance(now_ms, wall_ms);
     }
 
@@ -251,8 +276,9 @@ impl Algos {
             capabilities: engine.capabilities(),
             store_inputs,
             placed: RefCell::default(),
+            managed: RefCell::default(),
         });
-        port.refresh(engine, Vec::new());
+        port.refresh(engine, now_ms, Vec::new());
         let scope = Scope::new();
         let cx = AlgoCx::new(port.clone(), scope.clone());
         if port.capabilities.balance_info || port.capabilities.account_tier {
@@ -389,6 +415,9 @@ impl Algos {
                     if is_algo_command(command) =>
                 {
                     if let Some(algos) = algos {
+                        algos.port.managed.borrow_mut().settled(0, command, || {
+                            safe_cex_engine::exchange_cancel::result_ids(&result)
+                        });
                         algos.port.settle(command, Ok(result));
                     }
                     None
@@ -397,13 +426,39 @@ impl Algos {
                     if is_algo_command(command) =>
                 {
                     if let Some(algos) = algos {
+                        algos.port.managed.borrow_mut().settled(0, command, || {
+                            let partial = error.partial.as_ref();
+                            partial
+                                .map(|partial| partial.order_ids.clone())
+                                .unwrap_or_default()
+                        });
                         algos.port.settle(command, Err(completion_error(&error)));
                     }
                     None
                 }
-                Action::Notice(
-                    Notice::CommandError { command, .. } | Notice::CommandProgress { command, .. },
-                ) if is_algo_command(command) => None,
+                Action::Notice(Notice::CommandProgress { command, receipts })
+                    if is_algo_command(command) =>
+                {
+                    if let Some(algos) = algos {
+                        algos
+                            .port
+                            .managed
+                            .borrow_mut()
+                            .progress(0, command, &receipts);
+                    }
+                    None
+                }
+                Action::Notice(Notice::CommandError { command, .. })
+                    if is_algo_command(command) =>
+                {
+                    None
+                }
+                Action::Notice(Notice::Event(mut event)) => {
+                    if let Some(algos) = algos {
+                        algos.port.managed.borrow().quiet(&mut event);
+                    }
+                    Some(Action::Notice(Notice::Event(event)))
+                }
                 other => Some(other),
             })
             .collect()
@@ -415,7 +470,7 @@ impl Algos {
         let mut out = Vec::new();
         {
             let _installed = self.install();
-            self.port.refresh(engine, Vec::new());
+            self.port.refresh(engine, now_ms, Vec::new());
             self.executor.advance(now_ms, wall_ms);
             for _ in 0..MAX_ROUNDS {
                 let queued = std::mem::take(&mut *self.port.queued.borrow_mut());
@@ -433,7 +488,7 @@ impl Algos {
                     }
                 }
                 out.extend(Self::route(Some(self), engine.drain()));
-                self.port.refresh(engine, Vec::new());
+                self.port.refresh(engine, now_ms, Vec::new());
                 self.executor.run_until_stalled();
             }
         }
@@ -553,9 +608,9 @@ impl AlgoHost {
     }
 
     /// A frame the host took: its fills and the store reach algo subscribers.
-    pub(crate) fn frame(&self, engine: &dyn AnyEngine, fills: Vec<Fill>) {
+    pub(crate) fn frame(&self, engine: &dyn AnyEngine, now_ms: f64, fills: Vec<Fill>) {
         if let Some(algos) = &self.running {
-            algos.port.refresh(engine, fills);
+            algos.port.refresh(engine, now_ms, fills);
         }
     }
 
@@ -683,7 +738,7 @@ impl WasmEngine {
         if algos.disposing {
             return Err(JsError::new("algos are stopping"));
         }
-        algos.advance(now_ms, wall_ms);
+        algos.advance(&*self.inner, now_ms, wall_ms);
         algos
             .dispatch(op, data_json)
             .ok_or_else(|| JsError::new("unhandled op"))?;
@@ -724,7 +779,7 @@ impl WasmEngine {
         let Some(algos) = &mut self.algos.running else {
             return String::new();
         };
-        algos.advance(now_ms, wall_ms);
+        algos.advance(&*self.inner, now_ms, wall_ms);
         algos.dispose(reason.unwrap_or_else(|| "account disposed".to_owned()));
         self.algos.run(&mut *self.inner, now_ms, wall_ms)
     }
@@ -745,9 +800,37 @@ impl WasmEngine {
         if algos.disposing {
             return Err(JsError::new("algos are stopping"));
         }
-        algos.advance(now_ms, wall_ms);
+        algos.advance(&*self.inner, now_ms, wall_ms);
         algos.stop_all(reason.unwrap_or_else(|| "Stopped by nuke".to_owned()));
         Ok(self.algos.run(&mut *self.inner, now_ms, wall_ms))
+    }
+
+    /// `[step, minimum, contracts]` for each of `slices` orders of `symbol` now, in order units, as a
+    /// TWAP start is gated on it (`OrderMinimum::required`); `contracts` is 1 where those units are
+    /// contracts, else 0; `undefined` for an unknown market. A
+    /// `frameFed` engine has no venue rows, so its minimum may be lower than the venue's.
+    #[wasm_bindgen(js_name = sliceMinimum)]
+    pub fn slice_minimum(
+        &self,
+        symbol: &str,
+        market_order: bool,
+        reduce_only: bool,
+        slices: u32,
+    ) -> Option<Vec<f64>> {
+        let store = self.inner.store()?;
+        let market = store.market(symbol)?;
+        let kind = if market_order {
+            OrderType::Market
+        } else {
+            OrderType::Limit
+        };
+        let minimum = self.inner.order_minimum(market, kind);
+        let price = store.ticker(symbol).map_or(0.0, |ticker| ticker.last);
+        Some(vec![
+            minimum.step,
+            minimum.required(market, price, reduce_only, slices),
+            f64::from(u8::from(minimum.contracts)),
+        ])
     }
 
     /// Algos are running or still shutting down.
