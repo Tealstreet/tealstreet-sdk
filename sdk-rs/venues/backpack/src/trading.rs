@@ -1379,7 +1379,7 @@ impl Backpack {
         record_failure(
             &mut job.write_plan,
             &job.elements[write],
-            &VenueError::new("Backpack write awaiting response").outcome(Outcome::Unknown),
+            &VenueError::new(UNKNOWN_TEXT).outcome(Outcome::Unknown),
         );
         job.waiting = true;
         if job.cascade.is_some() || !job.missed.is_empty() {

@@ -2770,9 +2770,10 @@ fn dispatched_write_ambiguity_matrix() {
                         .contains("check open orders"),
                 "{case}"
             );
-            // After the colon it is the exchange's own text, named as such (TEAL-1221).
+            // Only a quote of the exchange's own text may say it (TEAL-1221).
             assert!(
-                !text.split(": ").next().unwrap().contains("refused") && !text.contains("no stop"),
+                !safe_cex_engine::test_support::own_words(&text).contains("refused")
+                    && !text.contains("no stop"),
                 "{case}"
             );
             assert_eq!(h.requests.len(), sent, "no resend/put-back: {case}");

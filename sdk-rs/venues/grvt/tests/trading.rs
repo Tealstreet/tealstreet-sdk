@@ -528,10 +528,9 @@ fn above_max_unknown_create_emits_one_attributed_event() {
         .collect::<Vec<_>>();
     assert_eq!(events.len(), 1, "one venue-decoded Unknown event");
     assert_eq!(events[0].level, safe_cex_engine::Level::Warn);
-    assert_eq!(
-        events[0].message,
-        "We couldn’t confirm this change. Check your open orders before trying again."
-    );
+    // The event names the same cause as the command (TEAL-1221).
+    assert_eq!(events[0].message, above_max_failure(&actions).message);
+    assert!(events[0].message.contains("confirm this change: "));
     // Closed NX #9262 projection: no free-form client identity enters telemetry.
     assert!(
         events[0]

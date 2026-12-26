@@ -102,7 +102,10 @@ fn text<'a>(event: &'a LogEvent, key: &str) -> &'a str {
 
 fn assert_schema(event: &LogEvent, request: RequestId, status: Option<u16>) {
     assert_eq!(event.level, Level::Warn);
-    assert_eq!(event.message, UNKNOWN_OUTCOME_TEXT);
+    assert!(safe_cex_engine::error::carries_guidance(
+        &event.message,
+        UNKNOWN_OUTCOME_TEXT
+    ));
     let mut keys: Vec<_> = event.fields.iter().map(|(key, _)| *key).collect();
     keys.sort_unstable();
     let mut expected = vec![

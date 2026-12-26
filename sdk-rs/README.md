@@ -546,7 +546,12 @@ leaves the engine (`finish_sealed_command`), so no venue composes it.
   with guidance it calls `VenueError::unconfirmed`, never `error.message = …`, which loses it.
 - A 408, 429 or 5xx is sealed before the venue's codec runs. The venue's evidence hook reads the
   reply with `common_body` so its code and text survive.
-- A leg still waiting for its answer takes the command's cause unless another unknown leg has its own.
+- A leg shows only its own request's reply. Without one it keeps the plain sentence: the command's
+  cause may be another leg's.
+- A reply that claims a result ("refused", "failed") is quoted as the exchange's words:
+  `the exchange said "refused" (-1103)`.
+- The command's queued `order.outcome_unknown` and `child_leg.failed` events name the same cause in
+  their message; their fields are unchanged.
 - Exchange text is scrubbed, capped at 160 characters, and dropped when it is markup or JSON. A
   success code is never shown as a cause. "We couldn’t confirm this order" is never altered.
 - Tests compare the sentence with `error::carries_guidance`, which allows the cause inside it.

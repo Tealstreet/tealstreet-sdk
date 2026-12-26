@@ -54,6 +54,10 @@ pub struct UnprovenEvidence {
     budget: EvidenceBudget,
     error: VenueError,
     id_overflow: bool,
+    /// The rows this reply answers, by position. Empty while another request is still out:
+    /// a waiting row may then be that request's, so none takes this reply's words.
+    answered: Vec<usize>,
+    others_out: bool,
 }
 
 impl UnprovenEvidence {
@@ -66,6 +70,8 @@ impl UnprovenEvidence {
             budget,
             error,
             id_overflow: false,
+            answered: Vec::new(),
+            others_out: false,
         })
     }
 
@@ -78,6 +84,8 @@ impl UnprovenEvidence {
             budget,
             error,
             id_overflow: false,
+            answered: Vec::new(),
+            others_out: false,
         }
     }
 
@@ -117,6 +125,11 @@ impl UnprovenEvidence {
         }
     }
 
+    /// Another request of this command was sent and has no answer yet.
+    pub(super) fn others_out(&mut self, out: bool) {
+        self.others_out = out;
+    }
+
     /// The common error body's code and text, when the venue's hook kept neither, also on
     /// the unknown rows its write plan already copied (TEAL-1221).
     pub(crate) fn common_body(&mut self, body: &str) {
@@ -133,8 +146,9 @@ impl UnprovenEvidence {
         let Some(rows) = self.error.elements.as_mut() else {
             return;
         };
-        for row in &mut rows.0 {
-            if let crate::write_plan::ElementResult::Unknown { error } = &mut row.result {
+        for index in &self.answered {
+            if let crate::write_plan::ElementResult::Unknown { error } = &mut rows.0[*index].result
+            {
                 error.venue_code.clone_from(&self.error.venue_code);
                 error.venue_message.clone_from(&self.error.venue_message);
             }
@@ -156,9 +170,22 @@ impl UnprovenEvidence {
         let mut failure = self.error.clone();
         failure.elements = None;
         failure.partial = None;
-        for element in &mut elements {
-            if let crate::write_plan::ElementResult::Unknown { error } = &mut element.result {
+        if self.others_out {
+            failure.venue_code = None;
+            failure.venue_message = None;
+        }
+        self.answered.clear();
+        for (index, element) in elements.iter_mut().enumerate() {
+            // A row another request already answered keeps that request's own reason (TEAL-1221).
+            if let crate::write_plan::ElementResult::Unknown { error } = &mut element.result
+                && error.kind.is_none()
+                && error.venue_code.is_none()
+                && error.venue_message.is_none()
+            {
                 **error = failure.clone();
+                if !self.others_out {
+                    self.answered.push(index);
+                }
             }
         }
         self.error.elements = Some(Box::new(crate::write_plan::ElementOutcomes(elements)));

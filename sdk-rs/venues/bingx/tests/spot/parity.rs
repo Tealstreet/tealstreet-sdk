@@ -89,7 +89,10 @@ fn unknown_event(actions: &[Action]) -> &safe_cex_engine::LogEvent {
     );
     let event = events[0];
     assert_eq!(event.level, safe_cex_engine::Level::Error);
-    assert_eq!(event.message, ENGINE_UNKNOWN_TEXT);
+    assert!(safe_cex_engine::error::carries_guidance(
+        &event.message,
+        ENGINE_UNKNOWN_TEXT
+    ));
     event
 }
 

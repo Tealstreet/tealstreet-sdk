@@ -133,7 +133,10 @@ fn field<'a>(event: &'a LogEvent, key: &str) -> Option<&'a safe_cex_engine::log:
 fn assert_schema(event: &LogEvent, status: Option<u16>) {
     assert_eq!(event.level, safe_cex_engine::Level::Warn);
     assert_eq!(event.code, "order.outcome_unknown");
-    assert_eq!(event.message, safe_cex_engine::UNKNOWN_OUTCOME_TEXT);
+    assert!(safe_cex_engine::error::carries_guidance(
+        &event.message,
+        safe_cex_engine::UNKNOWN_OUTCOME_TEXT
+    ));
     let mut keys = event.fields.iter().map(|(key, _)| *key).collect::<Vec<_>>();
     keys.sort_unstable();
     let mut expected = vec![

@@ -915,6 +915,19 @@ impl crate::signing::Signer for RefusingSigner {
     }
 }
 
+/// The message without what it quotes from the exchange (TEAL-1221).
+pub fn own_words(message: &str) -> String {
+    // The legacy JSON text escapes its quotes.
+    let message = message.replace("\\\"", "\"");
+    match message.split_once("the exchange said \"") {
+        Some((before, quote)) => {
+            let after = quote.split_once('"').map_or("", |(_, after)| after);
+            format!("{before}{after}")
+        }
+        None => message.to_owned(),
+    }
+}
+
 /// Every `order.outcome_unknown` event among `actions`, whoever authored it.
 pub fn outcome_unknown_events(actions: &[Action]) -> Vec<&crate::LogEvent> {
     actions

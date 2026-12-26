@@ -468,7 +468,10 @@ fn oversized_native_unknown_has_one_report_and_indexed_outcomes_without_resend()
                 .filter(|event| event.code == "order.outcome_unknown")
                 .collect();
             assert_eq!(events.len(), 1);
-            assert_eq!(events[0].message, UNKNOWN_OUTCOME_TEXT);
+            assert!(safe_cex_engine::error::carries_guidance(
+                &events[0].message,
+                UNKNOWN_OUTCOME_TEXT
+            ));
             assert!(
                 events[0]
                     .fields
@@ -1967,9 +1970,9 @@ fn aggregation_keeps_unknown_warning_and_stops_after_a_refusal() {
                     .contains("check open orders"),
             "{error:?}"
         );
-        // After the colon it is Polymarket's own text, named as such (TEAL-1221).
+        // Only a quote of Polymarket's own text may say it (TEAL-1221).
         assert!(
-            !text.split(": ").next().unwrap().contains("refused"),
+            !safe_cex_engine::test_support::own_words(&text).contains("refused"),
             "{text}"
         );
         assert_eq!(h.writes(), 0, "no resend or third placement");

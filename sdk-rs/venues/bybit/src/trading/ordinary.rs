@@ -1092,7 +1092,7 @@ impl BybitLinear {
         };
         if let Some(journal) = &mut run.writes {
             let pending =
-                VenueError::new("Write dispatched; awaiting outcome").outcome(Outcome::Unknown);
+                VenueError::new(safe_cex_engine::UNKNOWN_OUTCOME_TEXT).outcome(Outcome::Unknown);
             if let Err(error) = write_plan::record_failure(journal, &leg.elements, pending) {
                 cx.command_error(id, format!("Bybit pending outcome unavailable: {error}"));
             }

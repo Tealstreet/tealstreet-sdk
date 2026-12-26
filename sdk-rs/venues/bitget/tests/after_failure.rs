@@ -660,7 +660,10 @@ fn unknown_pin(h: &Harness, placed: &[String], unknown_identity: &str) {
         .filter(|e| e.code == "order.outcome_unknown")
         .collect();
     assert_eq!(events.len(), 1, "one journal companion event");
-    assert!(events[0].message.contains(ENGINE_UNKNOWN_TEXT));
+    assert!(safe_cex_engine::error::carries_guidance(
+        &events[0].message,
+        ENGINE_UNKNOWN_TEXT
+    ));
     assert!(
         events[0].fields.iter().any(|(key, value)| *key == "outcome"
             && *value == safe_cex_engine::log::Value::from("unknown"))
@@ -716,7 +719,10 @@ fn classic_batch_row_timeout_emits_unknown_once_without_suffix_writes() {
             .iter()
             .find(|event| event.code == "order.outcome_unknown")
             .unwrap();
-        assert_eq!(event.message, ENGINE_UNKNOWN_TEXT);
+        assert!(safe_cex_engine::error::carries_guidance(
+            &event.message,
+            ENGINE_UNKNOWN_TEXT
+        ));
         accepted(&mut h, first, &body);
         unknown_pin(&h, &placed, unknown);
     }

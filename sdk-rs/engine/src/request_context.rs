@@ -2220,6 +2220,11 @@ impl CommandWrites {
             return Err(Error::State);
         }
         let mut evidence = writer(self.evidence)?;
+        evidence.others_out(
+            self.attempts
+                .iter()
+                .any(|other| other.id != id && other.released && other.result.is_none()),
+        );
         capture(&mut evidence);
         let (budget, error, overflow) = evidence.finish();
         self.record_sequence += 1;

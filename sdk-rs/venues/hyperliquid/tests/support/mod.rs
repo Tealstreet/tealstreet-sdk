@@ -692,8 +692,12 @@ pub fn assert_unknown_publication(
     assert_eq!(emitted.len(), 1, "one Unknown telemetry event: {events:?}");
     let event = emitted[0];
     assert_unknown_projection(event);
-    // Telemetry keeps the engine wording; only the user-facing setting text changes.
-    assert!(event.message.contains(ENGINE_UNKNOWN_TEXT), "{event:?}");
+    // Telemetry keeps the engine wording, with the cause (TEAL-1221); only the user-facing
+    // setting text changes.
+    assert!(
+        safe_cex_engine::error::carries_guidance(&event.message, ENGINE_UNKNOWN_TEXT),
+        "{event:?}"
+    );
     let field = |key| {
         event
             .fields

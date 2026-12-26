@@ -506,7 +506,10 @@ fn unknown_exception_protective_cancel_replace() {
             })
             .collect();
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].message, ENGINE_UNKNOWN_TEXT);
+        assert!(safe_cex_engine::error::carries_guidance(
+            &events[0].message,
+            ENGINE_UNKNOWN_TEXT
+        ));
         assert!(events[0].fields.iter().any(
             |(key, value)| *key == "command" && *value == safe_cex_engine::log::Value::Num(20.)
         ));

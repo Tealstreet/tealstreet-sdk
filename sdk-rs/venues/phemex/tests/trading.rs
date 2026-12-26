@@ -835,7 +835,10 @@ fn assert_split_unknown(unknown: usize, body: Value) {
         .collect();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].level, safe_cex_engine::Level::Warn);
-    assert_eq!(events[0].message, GUIDANCE);
+    assert!(safe_cex_engine::error::carries_guidance(
+        &events[0].message,
+        GUIDANCE
+    ));
     assert!(
         events[0]
             .fields

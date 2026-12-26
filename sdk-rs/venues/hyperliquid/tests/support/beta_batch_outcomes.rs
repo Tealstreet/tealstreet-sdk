@@ -275,7 +275,8 @@ fn cancel_batch_with_unknown_row_emits_one_independent_correlated_diagnostic() {
             })
             .collect();
         assert_eq!(events.len(), 1, "independent Unknown diagnostic");
-        assert!(events[0].message.contains(
+        assert!(safe_cex_engine::error::carries_guidance(
+            &events[0].message,
             "We couldn’t confirm this change. Check your open orders before trying again."
         ));
         assert!(

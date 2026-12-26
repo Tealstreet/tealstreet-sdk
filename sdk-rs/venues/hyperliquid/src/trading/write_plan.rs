@@ -117,7 +117,7 @@ impl Journal {
         self.record(
             (0..count)
                 .map(|_| ElementResult::Unknown {
-                    error: Box::new(unproven("Hyperliquid write awaiting native outcome")),
+                    error: Box::new(unproven(ENGINE_UNKNOWN_TEXT)),
                 })
                 .collect(),
         );

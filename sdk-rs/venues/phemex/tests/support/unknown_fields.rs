@@ -6,7 +6,10 @@ fn decimal(value: &str, max: usize) -> bool {
 
 pub fn assert_event(event: &LogEvent, command: u32, request: u64, status: Option<u16>) {
     assert_eq!(event.code, "order.outcome_unknown");
-    assert_eq!(event.message, UNKNOWN_OUTCOME_TEXT);
+    assert!(safe_cex_engine::error::carries_guidance(
+        &event.message,
+        UNKNOWN_OUTCOME_TEXT
+    ));
     assert_eq!(event.level, Level::Warn);
     let allowed = [
         "command",

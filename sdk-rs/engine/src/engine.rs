@@ -4558,8 +4558,12 @@ impl crate::engine::CoreCx<'_> {
             }
         };
         // An Unknown terminal and its Unknown legs name the exchange's own reason (TEAL-1221).
-        if let Err(error) = &mut result {
-            crate::unknown_cause::present(error);
+        let cause = result
+            .as_mut()
+            .err()
+            .and_then(crate::unknown_cause::present);
+        if let Some(cause) = &cause {
+            crate::unknown_cause::log_cause(&mut self.io.core.actions, command, cause);
         }
         // Presentation sees the final journal outcome, including engine-owned
         // failures; it cannot change evidence, partial IDs or reconciliation.
@@ -4710,7 +4714,10 @@ impl crate::engine::CoreCx<'_> {
                     status: source.status,
                     error,
                 };
-                let event = telemetry.unwrap_or(unknown_outcome::closed_event)(&facts);
+                let mut event = telemetry.unwrap_or(unknown_outcome::closed_event)(&facts);
+                if let Some(cause) = &cause {
+                    crate::unknown_cause::insert(&mut event.message, cause);
+                }
                 if source.journal {
                     // The venue saw a definite terminal and may report it itself.
                     self.io.core.journal_unknowns.push((command, event));
@@ -4934,7 +4941,7 @@ mod public_feed_watch_tests {
 }
 
 #[path = "unknown_outcome.rs"]
-mod unknown_outcome;
+pub(crate) mod unknown_outcome;
 pub use unknown_outcome::{
     EngineUnknownOutcome, SETTING_GUIDANCE, UNKNOWN_HTTP_OUTCOME_TEXT, UNKNOWN_OUTCOME_TEXT,
     UnknownOutcomeTelemetry,

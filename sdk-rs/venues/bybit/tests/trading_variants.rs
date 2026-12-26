@@ -5061,10 +5061,10 @@ fn applied_cancel_unknown_emits_one_bounded_outcome_event() {
         .collect();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].level, safe_cex_engine::Level::Warn);
-    assert_eq!(
-        events[0].message,
+    assert!(safe_cex_engine::error::carries_guidance(
+        &events[0].message,
         "We couldn’t confirm this change. Check your open orders before trying again."
-    );
+    ));
     assert_eq!(
         events[0].fields,
         vec![
@@ -5529,8 +5529,10 @@ fn top_level_already_gone_case(native_failure: bool) {
         if native_failure {
             assert_eq!(elements[0]["error"]["venueCode"], code.to_string());
         } else {
-            // The existing unproven-HTTP boundary normalizes Unknown diagnostics.
-            assert_eq!(elements[0]["error"]["kind"], "venueUnavailable");
+            // Each request's rows keep their own reply; the 503 answered only the second.
+            assert_eq!(elements[0]["error"]["venueCode"], code.to_string());
+            assert_eq!(elements[10]["error"]["kind"], "venueUnavailable");
+            assert!(elements[10]["error"].get("venueCode").is_none());
         }
     }
 }

@@ -1,9 +1,11 @@
 //! What an Unknown write shows the user besides "we couldn't confirm it": the exchange's
 //! own code and text (TEAL-1221). Presentation only. Nothing here reads or changes an
 //! outcome, so it can neither prove a refusal nor permit a resend.
+use crate::engine::unknown_outcome::{OUTCOME_UNKNOWN, reported_command};
 use crate::error::split_action;
+use crate::log::code as log_code;
 use crate::write_plan::ElementResult;
-use crate::{Outcome, VenueError};
+use crate::{Action, CommandId, Notice, Outcome, VenueError};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -96,12 +98,30 @@ fn cause(error: &VenueError) -> Option<String> {
         .filter(|code| code.chars().count() <= CODE_CHARS && !success(code));
     let text = text.and_then(readable);
     let text = text.as_deref().map(|text| text.trim_end_matches('.'));
+    // A reply that claims a definite result is quoted: the change is still unconfirmed.
+    let quoted = text
+        .filter(|text| claims(error, code.is_some(), text))
+        .map(|text| format!("the exchange said \"{text}\""));
+    let text = quoted.as_deref().or(text);
     match (text, code) {
         (Some(text), Some(code)) if !text.contains(&code) => Some(format!("{text} ({code})")),
         (Some(text), _) => Some(text.to_owned()),
         (None, Some(code)) => Some(format!("exchange code {code}")),
         (None, None) => None,
     }
+}
+
+/// Whether the text is an exchange's reply that reads as a definite failure, which an unknown
+/// outcome is not. Only an exchange refuses; a failure can also be ours or the connection's.
+fn claims(error: &VenueError, coded: bool, text: &str) -> bool {
+    use crate::ErrorKind as K;
+    let text = text.to_ascii_lowercase();
+    let says = |words: &[&str]| words.iter().any(|word| text.contains(word));
+    let replied = coded || matches!(error.kind, Some(K::RateLimited | K::VenueUnavailable));
+    replied && says(&["fail"])
+        || (coded || error.kind != Some(K::Network))
+            && !text.contains("connection refused")
+            && says(&["refus", "reject", "declin", "denied"])
 }
 
 /// Whether the message already says what the exchange said.
@@ -117,10 +137,8 @@ fn says(error: &VenueError) -> bool {
 }
 
 fn name(error: &mut VenueError, cause: Option<String>) {
-    if let Some(cause) = cause.filter(|_| !says(error))
-        && let Some(end) = gap(&error.message)
-    {
-        error.message.insert_str(end, &format!(": {cause}"));
+    if let Some(cause) = cause.filter(|_| !says(error)) {
+        insert(&mut error.message, &cause);
     }
 }
 
@@ -144,42 +162,20 @@ fn own_facts(error: &VenueError) -> bool {
     }
 }
 
-/// Names the cause in a final Unknown failure and in each of its Unknown legs. A leg still
-/// waiting for its answer takes the command's facts, but only while no other unknown leg
-/// has facts of its own: those would belong to that leg.
-pub(crate) fn present(error: &mut VenueError) {
+/// Names the cause in a final Unknown failure and in each of its Unknown legs, and returns
+/// the command's. A leg shows only its own request's reply: without one it keeps the plain
+/// sentence, since the command's facts may be another leg's.
+pub(crate) fn present(error: &mut VenueError) -> Option<String> {
     if error.outcome != Some(Outcome::Unknown) {
-        return;
+        return None;
     }
     let own = own_facts(error);
-    let facts = (
-        error.kind,
-        error.cause_code,
-        error.venue_code.clone(),
-        error.venue_message.clone(),
-    );
     let mut from_leg = None;
     if let Some(rows) = error.elements.as_deref_mut() {
-        let mut unknown: Vec<&mut VenueError> = rows
-            .0
-            .iter_mut()
-            .filter_map(|row| match &mut row.result {
-                ElementResult::Unknown { error } => Some(&mut **error),
-                _ => None,
-            })
-            .collect();
-        let refusal = !own && (facts.2.is_some() || facts.3.is_some());
-        if !refusal && unknown.iter().all(|leg| cause(leg).is_none()) {
-            for leg in &mut unknown {
-                leg.kind = leg.kind.or(facts.0);
-                leg.cause_code = leg.cause_code.or(facts.1);
-                if own {
-                    leg.venue_code.clone_from(&facts.2);
-                    leg.venue_message.clone_from(&facts.3);
-                }
-            }
-        }
-        for leg in unknown {
+        for row in &mut rows.0 {
+            let ElementResult::Unknown { error: leg } = &mut row.result else {
+                continue;
+            };
             let cause = cause(leg);
             name(leg, cause.clone());
             // A leg its venue explained otherwise keeps its facts to itself.
@@ -191,7 +187,7 @@ pub(crate) fn present(error: &mut VenueError) {
     // The command's fields say what its message says. Its kind stays the engine's own.
     let named = match from_leg {
         Some((cause, code, message)) => {
-            if facts.2.is_none() && facts.3.is_none() {
+            if error.venue_code.is_none() && error.venue_message.is_none() {
                 error.venue_code = code;
                 error.venue_message = message;
             }
@@ -200,7 +196,40 @@ pub(crate) fn present(error: &mut VenueError) {
         None if own => cause(error),
         None => None,
     };
-    name(error, named);
+    name(error, named.clone());
+    if let Some(cause) = &named
+        && error.message.contains(cause.as_str())
+    {
+        return named;
+    }
+    // The venue worded its own reason. What follows it can name client order IDs, which logs omit.
+    named
+        .or_else(|| {
+            let body = split_action(&error.message).0;
+            let detail = &body[gap_before_detail(body)?..];
+            Some(detail.split(". ").next()?.to_owned())
+        })
+        .map(|cause| cause.split("; ").next().unwrap_or_default().to_owned())
+}
+
+/// The same cause in this command's queued log events, which its venue wrote before the
+/// command was sealed. Only an event that still says just "we couldn't confirm it" changes.
+pub(crate) fn log_cause(actions: &mut [Action], command: CommandId, cause: &str) {
+    for action in actions {
+        if let Action::Notice(Notice::Event(event)) = action
+            && [OUTCOME_UNKNOWN, log_code::CHILD_LEG_FAILED].contains(&event.code)
+            && reported_command(&event.fields) == Some(command)
+        {
+            insert(&mut event.message, cause);
+        }
+    }
+}
+
+/// Adds the cause to one of our unconfirmed sentences that names none.
+pub(crate) fn insert(message: &mut String, cause: &str) {
+    if let Some(end) = gap(message) {
+        message.insert_str(end, &format!(": {cause}"));
+    }
 }
 
 /// The common error envelopes: a top-level code and text, or both inside `error`.

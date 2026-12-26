@@ -212,7 +212,10 @@ fn assert_unknown_event(actions: &[Action], request: Option<safe_cex_engine::Req
     assert_eq!(events.len(), 1);
     let event = events[0];
     assert_eq!(event.level, safe_cex_engine::Level::Warn);
-    assert_eq!(event.message, safe_cex_engine::UNKNOWN_OUTCOME_TEXT);
+    assert!(safe_cex_engine::error::carries_guidance(
+        &event.message,
+        safe_cex_engine::UNKNOWN_OUTCOME_TEXT
+    ));
     assert!(
         event
             .fields

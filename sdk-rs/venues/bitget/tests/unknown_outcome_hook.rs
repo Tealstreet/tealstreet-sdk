@@ -60,7 +60,10 @@ fn safe_projection(event: &LogEvent, request: RequestId) {
     assert_eq!(value, request.0.to_string());
     safe_fields(event);
     assert_eq!(event.level, Level::Warn);
-    assert_eq!(event.message, safe_cex_engine::UNKNOWN_OUTCOME_TEXT);
+    assert!(safe_cex_engine::error::carries_guidance(
+        &event.message,
+        safe_cex_engine::UNKNOWN_OUTCOME_TEXT
+    ));
     assert!(
         event
             .fields

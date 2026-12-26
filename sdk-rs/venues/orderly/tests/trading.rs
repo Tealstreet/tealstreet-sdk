@@ -1867,8 +1867,8 @@ fn aggregation_normalizes_transport_and_native_unknown_warnings() {
             "{error:?}"
         );
         assert!(
-            // After the colon it is the exchange's own text, named as such (TEAL-1221).
-            !text.split(": ").next().unwrap().contains("refused"),
+            // Only a quote of the exchange's own text may say it (TEAL-1221).
+            !safe_cex_engine::test_support::own_words(&text).contains("refused"),
             "{text}"
         );
         if first_reply.is_none() || first_reply == refused {
@@ -1974,9 +1974,9 @@ fn aggregation_keeps_unknown_warning_for_mixed_family_cancellation() {
                         .contains("check open orders"),
                 "first ambiguous={ambiguous_first}, response={status}: {error:?}"
             );
-            // After the colon it is the exchange's own text, named as such (TEAL-1221).
+            // Only a quote of the exchange's own text may say it (TEAL-1221).
             assert!(
-                !text.split(": ").next().unwrap().contains("refused"),
+                !safe_cex_engine::test_support::own_words(&text).contains("refused"),
                 "{text}"
             );
             if matches!(status, 200 | 400) {
@@ -2057,8 +2057,9 @@ fn assert_dispatched_unknown(
     };
     assert!(text.contains("confirm") && guidance, "{text}");
     assert!(
-        // After the colon it is Orderly's own text, named as such (TEAL-1221).
-        !text.split(": ").next().unwrap().contains("refused") && !text.contains("no stop"),
+        // Only a quote of Orderly's own text may say it (TEAL-1221).
+        !safe_cex_engine::test_support::own_words(&text).contains("refused")
+            && !text.contains("no stop"),
         "{text}"
     );
 }

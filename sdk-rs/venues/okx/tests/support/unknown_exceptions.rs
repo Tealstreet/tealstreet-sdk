@@ -83,7 +83,10 @@ fn pin(
             })
             .collect();
         assert_eq!(events.len(), 1, "one attributed companion event");
-        assert_eq!(events[0].message, ENGINE_UNKNOWN_TEXT);
+        assert!(safe_cex_engine::error::carries_guidance(
+            &events[0].message,
+            ENGINE_UNKNOWN_TEXT
+        ));
         if events[0].fields.iter().any(|(key, _)| *key == "request") {
             super::unknown_hook::nx_schema(events[0], None);
             let ids = placed

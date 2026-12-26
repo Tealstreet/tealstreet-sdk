@@ -4561,9 +4561,15 @@ impl Blofin {
                 };
             if !proven {
                 let _ = cx.http_write_unproven(context, UNKNOWN_WRITE.to_owned());
-                return Err(unknown(UNKNOWN_WRITE)
-                    .venue_code("102114")
-                    .venue_message(venue_reason(&reply.msg, &reply.code)));
+                let row = rows
+                    .iter()
+                    .find(|row| native(&row.code, row.message()).code == duplicate);
+                return Err(unknown(UNKNOWN_WRITE).venue_code("102114").venue_message(
+                    row.map_or_else(
+                        || venue_reason(&reply.msg, &reply.code),
+                        |row| venue_reason(row.message(), &row.code),
+                    ),
+                ));
             }
             &TPSL_PLACEMENT_CODES
         } else {
@@ -4956,14 +4962,13 @@ impl Blofin {
                 }
                 if unproven {
                     error = Some(unknown(INCOMPLETE_CANCEL).message);
-                } else if maybe_live {
-                    error = Some(UNKNOWN_WRITE.to_owned());
-                }
-                if results
-                    .iter()
-                    .any(|result| matches!(result, ElementResult::Unknown { .. }))
+                } else if maybe_live
+                    || results
+                        .iter()
+                        .any(|result| matches!(result, ElementResult::Unknown { .. }))
                 {
-                    error = Some(unknown(error.clone().unwrap_or_default()).message);
+                    // Never a sibling's refusal: that is not why this row is unconfirmed.
+                    error = Some(UNKNOWN_WRITE.to_owned());
                 }
                 // A reply that misses, repeats or misnames a row proves no refusal in it either (TEAL-994).
                 if unproven {

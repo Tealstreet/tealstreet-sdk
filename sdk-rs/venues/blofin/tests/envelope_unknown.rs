@@ -78,7 +78,7 @@ fn unknown_envelopes_keep_the_journal_and_emit_outcome_unknown_once() {
             .filter(|action| {
                 matches!(action,
                     Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown"
-                        && event.message == "We couldn’t confirm this change. Check your open orders before trying again."
+                        && event.message == text
                 && event.fields.iter().any(|(key, value)| *key == "outcome" && value.as_str() == Some("unknown"))
                 )
             })

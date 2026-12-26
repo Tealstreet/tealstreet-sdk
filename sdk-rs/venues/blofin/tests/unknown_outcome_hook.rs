@@ -64,7 +64,10 @@ fn decimal(value: &str, max: usize) -> bool {
 fn assert_projection(event: &LogEvent) {
     assert_eq!(event.level, Level::Warn);
     assert_eq!(event.code, "order.outcome_unknown");
-    assert_eq!(event.message, safe_cex_engine::UNKNOWN_OUTCOME_TEXT);
+    assert!(safe_cex_engine::error::carries_guidance(
+        &event.message,
+        safe_cex_engine::UNKNOWN_OUTCOME_TEXT
+    ));
     let mut keys: Vec<_> = event.fields.iter().map(|(key, _)| *key).collect();
     keys.sort_unstable();
     let has_status = keys.contains(&"status");

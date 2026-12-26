@@ -72,8 +72,8 @@ fn assert_dispatched_unknown(h: &Harness, setting: bool) {
     };
     assert!(text.contains("confirm") && guidance, "{text}");
     assert!(
-        // After the colon it is Paradex's own text, named as such (TEAL-1221).
-        !text.split(": ").next().unwrap().contains("refused")
+        // Only a quote of Paradex's own text may say it (TEAL-1221).
+        !safe_cex_engine::test_support::own_words(&text).contains("refused")
             && !text
                 .replace(
                     "stop was cancelled, but its replacement wasn’t confirmed",
@@ -2194,7 +2194,8 @@ fn assert_aggregated_unknown_diagnostic(unknown_first: bool, malformed: bool) {
         !unknown_first,
         "{text}"
     );
-    assert!(!error.message.contains(diagnostic), "{error:?}");
+    // The unconfirmed order names its own cause (TEAL-1221).
+    assert!(error.message.contains(diagnostic), "{error:?}");
     assert!(
         !h.pending.iter().any(|r| r.method != Method::Get),
         "no resend or put-back: {:?}",
@@ -2290,7 +2291,7 @@ fn aggregation_normalizes_transport_unknown_warning() {
             "{error:?}"
         );
         assert_eq!(text.contains("definitive refusal"), !lost_first, "{text}");
-        assert!(!text.contains("connection reset"), "{text}");
+        assert!(text.contains("change: fixture connection reset"), "{text}");
         assert!(
             !h.pending.iter().any(|r| r.method != Method::Get),
             "no resend or put-back: {:?}",
@@ -2838,7 +2839,10 @@ fn assert_protection_unknown_event(
     assert_eq!(events.len(), 1, "one independent protection diagnostic");
     let event = events[0];
     assert_eq!(event.level, Level::Warn);
-    assert_eq!(event.message, safe_cex_engine::UNKNOWN_OUTCOME_TEXT);
+    assert!(safe_cex_engine::error::carries_guidance(
+        &event.message,
+        safe_cex_engine::UNKNOWN_OUTCOME_TEXT
+    ));
     let mut fields = vec![
         ("command", Value::from("paradex.13")),
         ("outcome", "unknown".into()),

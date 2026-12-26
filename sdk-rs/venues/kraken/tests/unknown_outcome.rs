@@ -22,7 +22,10 @@ fn check(actions: &[Action], expected: usize, request: RequestId) {
     let events = events(actions);
     assert_eq!(events.len(), expected);
     for event in events {
-        assert_eq!(event.message, safe_cex_engine::UNKNOWN_OUTCOME_TEXT);
+        assert!(safe_cex_engine::error::carries_guidance(
+            &event.message,
+            safe_cex_engine::UNKNOWN_OUTCOME_TEXT
+        ));
         let id = event
             .fields
             .iter()

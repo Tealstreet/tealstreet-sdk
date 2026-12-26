@@ -2148,7 +2148,10 @@ fn assert_split_unknown_contract(sized_stop: bool) {
                 })
                 .collect();
             assert_eq!(events.len(), 1);
-            assert_eq!(events[0].message, UNKNOWN_OUTCOME_TEXT);
+            assert!(safe_cex_engine::error::carries_guidance(
+                &events[0].message,
+                UNKNOWN_OUTCOME_TEXT
+            ));
             assert!(events[0].fields.contains(&("outcome", "unknown".into())));
             assert!(events[0].fields.contains(&("command", "woo-1".into())));
             assert!(

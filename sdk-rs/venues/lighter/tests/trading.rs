@@ -2456,7 +2456,10 @@ fn review_venue_decoded_unknown_uses_the_closed_nx_projection() {
                 .contains(&("request", r.id.0.to_string().into()))
         );
         assert_eq!(event.level, safe_cex_engine::Level::Warn);
-        assert_eq!(event.message, safe_cex_engine::UNKNOWN_OUTCOME_TEXT);
+        assert!(safe_cex_engine::error::carries_guidance(
+            &event.message,
+            safe_cex_engine::UNKNOWN_OUTCOME_TEXT
+        ));
     }
 }
 

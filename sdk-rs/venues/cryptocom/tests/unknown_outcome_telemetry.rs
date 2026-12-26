@@ -115,7 +115,10 @@ fn assert_unknown(h: &Harness, request: safe_cex_engine::RequestId, status: Opti
 fn assert_field_rules(event: &LogEvent) {
     assert_eq!(event.level, safe_cex_engine::Level::Warn);
     assert_eq!(event.code, "order.outcome_unknown");
-    assert_eq!(event.message, safe_cex_engine::UNKNOWN_OUTCOME_TEXT);
+    assert!(safe_cex_engine::error::carries_guidance(
+        &event.message,
+        safe_cex_engine::UNKNOWN_OUTCOME_TEXT
+    ));
     let text = |name| {
         event
             .fields

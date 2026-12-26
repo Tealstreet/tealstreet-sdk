@@ -27,6 +27,11 @@ fn with_rows(error: VenueError, rows: Vec<ElementResult>) -> VenueError {
     plan.attach(error)
 }
 
+fn released(writes: &mut crate::request_context::CommandWrites, id: u64) {
+    writes.register(crate::RequestId(id), id).unwrap();
+    writes.released(crate::RequestId(id)).unwrap();
+}
+
 fn waiting() -> ElementResult {
     ElementResult::Unknown {
         error: Box::new(unknown()),
@@ -167,32 +172,208 @@ fn exchange_text_is_scrubbed_bounded_and_never_a_page() {
     );
 }
 
+/// TEAL-1221 ruling: the command's facts may be another leg's reply, so a leg without its
+/// own never shows them, nor their kind or cause code.
 #[test]
-fn a_leg_waiting_for_its_answer_takes_the_commands_facts() {
+fn a_leg_without_its_own_reply_keeps_the_plain_sentence() {
     let aggregate = unknown()
-        .kind(ErrorKind::Timeout)
-        .venue_code("51149")
-        .venue_message("Order timed out");
+        .kind(ErrorKind::RateLimited)
+        .cause_code(crate::ErrorCause::OrderGone)
+        .venue_code("50011")
+        .venue_message("Too many requests");
     let error = presented(with_rows(aggregate, vec![waiting(), waiting()]));
+    assert!(error.message.contains("Too many requests (50011)"));
     for index in 0..2 {
-        let leg = leg(&error, index);
-        assert_eq!(leg.outcome, Some(Outcome::Unknown));
-        assert_eq!(leg.kind, Some(ErrorKind::Timeout));
-        assert_eq!(leg.venue_code.as_deref(), Some("51149"));
+        assert_eq!(*leg(&error, index), unknown());
+    }
+}
+
+/// One of two requests answers 429 with a body, the other times out: only the first leg
+/// names the reply, whichever ends first.
+#[test]
+fn a_reply_names_only_the_legs_of_its_own_request() {
+    use crate::RequestId;
+    use crate::request_context::{CommandWrites, WriteResult};
+    let timeout = || {
+        VenueError::new(UNKNOWN_OUTCOME_TEXT)
+            .kind(ErrorKind::Timeout)
+            .outcome(Outcome::Unknown)
+    };
+    let body = r#"{"code":"50011","msg":"Too many requests"}"#;
+    for reply_first in [true, false] {
+        let mut writes = CommandWrites::new(2).unwrap();
+        let mut plan = WritePlan::new(
+            (0..2)
+                .map(|index| Element {
+                    index,
+                    client_order_id: None,
+                    role: None,
+                })
+                .collect(),
+        );
+        for index in 0..2 {
+            released(&mut writes, index as u64 + 1);
+            plan.record(index, waiting()).unwrap();
+        }
+        let reply = |writes: &mut CommandWrites, plan: &mut WritePlan| {
+            writes
+                .unproven_result(RequestId(1), 429, |evidence| {
+                    evidence.write_plan(plan);
+                    evidence.common_body(body);
+                })
+                .unwrap();
+            let mut own = writes.failed_attempt_error(RequestId(1)).unwrap();
+            own.elements = None;
+            plan.record(
+                0,
+                ElementResult::Unknown {
+                    error: Box::new(own),
+                },
+            )
+            .unwrap();
+        };
+        let lose = |writes: &mut CommandWrites, plan: &mut WritePlan| {
+            plan.record(
+                1,
+                ElementResult::Unknown {
+                    error: Box::new(timeout()),
+                },
+            )
+            .unwrap();
+            writes
+                .result(RequestId(2), WriteResult::Failed(plan.attach(timeout())))
+                .unwrap();
+        };
+        if reply_first {
+            reply(&mut writes, &mut plan);
+            lose(&mut writes, &mut plan);
+        } else {
+            lose(&mut writes, &mut plan);
+            reply(&mut writes, &mut plan);
+        }
+        let error = presented(writes.fail(unknown()).unwrap());
         assert!(
-            leg.message.contains("Order timed out (51149)"),
-            "{}",
-            leg.message
+            leg(&error, 0).message.contains("Too many requests (50011)"),
+            "{reply_first}: {:?}",
+            leg(&error, 0)
+        );
+        assert_eq!(*leg(&error, 1), timeout(), "{reply_first}");
+    }
+}
+
+/// While another request is still out, no waiting leg may borrow this reply.
+#[test]
+fn a_reply_names_no_leg_while_another_request_is_out() {
+    use crate::RequestId;
+    use crate::request_context::CommandWrites;
+    for others in [false, true] {
+        let mut writes = CommandWrites::new(2).unwrap();
+        released(&mut writes, 1);
+        if others {
+            released(&mut writes, 2);
+        }
+        let pending = with_rows(unknown(), vec![waiting(), waiting()]);
+        let mut plan = WritePlan::new(
+            pending
+                .elements
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|row| row.element.clone())
+                .collect(),
+        );
+        for index in 0..2 {
+            plan.record(index, waiting()).unwrap();
+        }
+        writes
+            .unproven_result(RequestId(1), 503, |evidence| {
+                evidence.write_plan(&plan);
+                evidence.common_body(r#"{"code":"7","msg":"busy"}"#);
+            })
+            .unwrap();
+        let error = presented(writes.failed_attempt_error(RequestId(1)).unwrap());
+        assert!(error.message.contains("busy (7)"));
+        for index in 0..2 {
+            assert_eq!(leg(&error, index).message.contains("busy (7)"), !others);
+        }
+    }
+}
+
+/// "Refused" inside an unknown sentence is the exchange's word, never our verdict.
+#[test]
+fn a_reply_that_claims_a_result_is_quoted() {
+    assert_eq!(
+        presented(unknown().venue_code("-1103").venue_message("refused")).message,
+        "We couldn’t confirm this change: the exchange said \"refused\" (-1103). Check your open orders before trying again."
+    );
+    let uncoded = unknown()
+        .kind(ErrorKind::VenueUnavailable)
+        .venue_message("Order failed.");
+    let once = presented(uncoded);
+    assert_eq!(
+        once.message,
+        "We couldn’t confirm this change: the exchange said \"Order failed\". Check your open orders before trying again."
+    );
+    assert_eq!(presented(once.clone()), once);
+    // A 408 body, or a reply without a code, is still the exchange's.
+    for kind in [None, Some(ErrorKind::Timeout)] {
+        let mut error = unknown().venue_message("order refused");
+        error.kind = kind;
+        assert!(
+            presented(error)
+                .message
+                .contains("said \"order refused\". Check")
         );
     }
+    // Our own account of a lost connection is not the exchange's.
+    let ours = presented(
+        unknown()
+            .kind(ErrorKind::Network)
+            .venue_message("connection failed"),
+    );
+    assert!(ours.message.contains("change: connection failed. Check"));
+}
 
-    // A transport failure has no code, but its kind still reaches the leg.
-    let error = presented(with_rows(
-        unknown().kind(ErrorKind::Network),
-        vec![waiting()],
-    ));
-    assert_eq!(leg(&error, 0).kind, Some(ErrorKind::Network));
-    assert_eq!(leg(&error, 0).message, UNKNOWN_OUTCOME_TEXT);
+/// The venue wrote its events before the seal; they still name the cause (TEAL-1221).
+#[test]
+fn queued_log_events_name_their_own_commands_cause() {
+    let event = |code, message: &str, command: crate::log::Value| {
+        Action::Notice(Notice::Event(crate::LogEvent {
+            level: crate::Level::Warn,
+            code,
+            message: message.into(),
+            fields: vec![("command", command)],
+        }))
+    };
+    let own = "Phemex could not cancel late-landing orders";
+    let mut actions = [
+        event(OUTCOME_UNKNOWN, UNKNOWN_OUTCOME_TEXT, "grvt.7".into()),
+        event(
+            log_code::CHILD_LEG_FAILED,
+            UNKNOWN_OUTCOME_TEXT,
+            7u32.into(),
+        ),
+        event(OUTCOME_UNKNOWN, UNKNOWN_OUTCOME_TEXT, 8u32.into()),
+        event(log_code::ORDER_REJECTED, UNKNOWN_OUTCOME_TEXT, 7u32.into()),
+        event(log_code::CHILD_LEG_FAILED, own, 7u32.into()),
+    ];
+    for _ in 0..2 {
+        log_cause(&mut actions, 7, "busy (50026)");
+    }
+    let named = "We couldn’t confirm this change: busy (50026). Check your open orders before trying again.";
+    let expected = [
+        named,
+        named,
+        UNKNOWN_OUTCOME_TEXT,
+        UNKNOWN_OUTCOME_TEXT,
+        own,
+    ];
+    for (action, expected) in actions.iter().zip(expected) {
+        let Action::Notice(Notice::Event(event)) = action else {
+            unreachable!()
+        };
+        assert_eq!(event.message, expected);
+    }
 }
 
 #[test]
@@ -275,4 +456,19 @@ fn common_error_envelopes_give_their_code_and_text() {
             "{body}"
         );
     }
+}
+
+/// Logs name the exchange's reason, never the client order IDs a venue adds after it.
+#[test]
+fn a_venues_own_wording_gives_the_log_its_reason_alone() {
+    let mut worded = unknown().venue_message("no identity; reconcile client order ID 42");
+    worded.message =
+        "We couldn’t confirm this change: no identity. Check your open orders before trying again."
+            .into();
+    assert_eq!(present(&mut worded.clone()).as_deref(), Some("no identity"));
+    worded.venue_message = None;
+    worded.message = worded
+        .message
+        .replace("no identity", "no identity; unknown: [\"caller\"]");
+    assert_eq!(present(&mut worded).as_deref(), Some("no identity"));
 }

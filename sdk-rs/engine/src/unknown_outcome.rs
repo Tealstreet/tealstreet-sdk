@@ -5,7 +5,7 @@ use super::{CommandId, Level, LogEvent, RequestId, VenueError};
 use crate::log::Value;
 
 /// The one event code for an Unknown write, whether engine or venue authored.
-pub(super) const OUTCOME_UNKNOWN: &str = "order.outcome_unknown";
+pub(crate) const OUTCOME_UNKNOWN: &str = "order.outcome_unknown";
 
 /// Canonical venue-authored Unknown guidance; presentation only.
 pub const UNKNOWN_OUTCOME_TEXT: &str =
@@ -77,7 +77,7 @@ pub(super) fn closed_event(facts: &EngineUnknownOutcome<'_>) -> LogEvent {
 
 /// The command a venue's own Unknown event names: its numeric `command`
 /// field, or the decimal suffix of a prefixed one such as `asterdex.7`.
-pub(super) fn reported_command(fields: &[(&'static str, Value)]) -> Option<CommandId> {
+pub(crate) fn reported_command(fields: &[(&'static str, Value)]) -> Option<CommandId> {
     let (_, value) = fields.iter().find(|(name, _)| *name == "command")?;
     if let Value::Num(number) = value {
         return (number.fract() == 0. && (0.0..=f64::from(CommandId::MAX)).contains(number))

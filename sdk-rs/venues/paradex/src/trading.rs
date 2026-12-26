@@ -1647,7 +1647,8 @@ impl Trading {
                 } = &request.kind
                 {
                     let unknown = error.outcome == Some(Outcome::Unknown);
-                    if unknown && job.placement {
+                    // With nothing placed the reason stands alone; the legs carry the rest (TEAL-1221).
+                    if unknown && job.placement && !job.results.is_empty() {
                         let unknown_labels = request.kind.placement_labels();
                         let journal = serde_json::json!({
                             "placed":job.results,
