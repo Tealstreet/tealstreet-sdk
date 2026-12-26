@@ -129,6 +129,7 @@ import {
   HYROTRADER_SIMULATOR_WS_URL,
 } from '../bybit/bybit.types';
 import {
+  bitgetClientOrderIdRule,
   bitrueClientOrderIdRule,
   decodeWorkerOrderIds,
   isRegularClientOrderShape,
@@ -223,10 +224,6 @@ const REFERRER_TRIES = 30;
 const REFERRER_GAVE_UP = 'Hyperliquid referral code not set: the account was never quiet long enough to send it';
 // ApeX and KuCoin Spot retain their existing getAccount command aliases below.
 const orderlyClientOrderIdRule = patternClientOrderIdRule('Orderly', /^(?!-)[\x00-\x09\x0b\x0c\x0e-\x7f]{1,36}$/);
-const bitgetClientOrderIdRule = patternClientOrderIdRule('Bitget', /^[.A-Z:/a-z0-9_-]{1,32}$/, {
-  mint: () => mintTsClientOrderId(32),
-  isHonorableShape: isStandaloneStopClientOrderShape,
-});
 // Coinbase stores no reduce-only flag, so the engine reads it back from this prefix (TEAL-955).
 // The engine refuses a caller ID on a close and mints its own.
 const coinbaseClientOrderIdRule = patternClientOrderIdRule('Coinbase', /^\S{1,128}$/u, {

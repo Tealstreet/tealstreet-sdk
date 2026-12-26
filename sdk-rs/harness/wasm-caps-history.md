@@ -7,6 +7,16 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-24 — #4652 raises the combined ceiling
+
+Bitget's whole-position stops (TEAL-1189), merged with master `256f56b292`, put the combined module over its cap.
+CI measured `436880d7ed` at the size below. The cap is rule 17 on that: plus the 10240 B reserve, rounded up to a
+KiB. Bitget's own cap is unchanged.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [20086842](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51669531673/job/159719250064) | 20078592 | 20098048 |
+
 ## 2026-12-24 — #4567 raises the Bitunix ceiling
 
 Telling a whole-position TP/SL from a sized one after a reload (TEAL-972) adds a fills read and its
@@ -5874,6 +5884,17 @@ This raise includes, from master `e0567c26253` at 3,178,415 B:
 | --- | ---: | ---: | ---: | ---: | --- |
 | bitget | 3203357 | 3200000 | 3214336 | 10979 | `83f1f85455fbbb67b896a01903d353f1a32d4e8330e475d23607412f7e43029c` |
 
+## 2026-12-24 — Bitget whole-position stops (#4652)
+
+A full stop on a unified account is sent as Bitget's whole-position type and keeps the other leg (TEAL-1189).
+With #4628 merged in it is 2,092 B over its cap. Measured by CI at `9528021a88d`: Rust SDK run 51655665386,
+job 159673094164 (`Rust / wasm family (bitget)`); the replay outputs are identical. Rule 17 adds the 10,240 B
+reserve and rounds up to a KiB. #4620 is not included. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3216428 | 3214336 | 3227648 | 11220 | `f2da58da65c2de3a2f9da4eaf94427c3ddc02b4a03afc8cc10bd80452b8fe2fe` |
+
 ## 2026-12-24 — Exchange cancel events (#4659)
 
 The engine describes an order the exchange ended by itself, and Bitget raises it (TEAL-1190). The shared
@@ -5902,6 +5923,27 @@ Other families and the combined cap are unchanged.
 | bitget | 3214381 | 3214336 | 3225600 | 11219 | `77b022a3c74e59ddf3aa159bc1ec01b709f86f8edd4b829708a8ba20c55fb274` |
 | bitunix | 2362332 | 2360320 | 2372608 | 10276 | `1fa836f9388eca632d07e86daa3473d5bfeb5b3eba5f7be5a3bad4c8939219bb` |
 | coinbase | 2634971 | 2634752 | 2646016 | 11045 | `e78a32e571cc9612b6ca0574b85eb1df67c4e1ab665423779abdc505459e9f8e` |
+
+## 2026-12-24 — Bitget whole-position stops merged with master (#4652)
+
+With #4659's exchange cancel events merged in, Bitget is 2,681 B over the cap this PR set. Measured by CI at
+`ff898741a0`: Rust SDK run 51672983290, job 159730823996 (`Rust / wasm family (bitget)`); the replay outputs are
+identical. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. #4620 is not included.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3230329 | 3227648 | 3240960 | 10631 | `94b0481c22050112cb0cf3fd6151f3f524d15985080c6c1c38fb1146830d3798` |
+
+## 2026-12-24 — Combined cap with whole-position stops and newer master (#4652)
+
+With the master commits that landed after the last measurement, the combined build is 257 B over the cap this PR
+set. Measured by CI at `c2ebd4cc23`: Rust SDK run 51675338264, jobs 159738659256 (`Rust / combined consumers`) and
+159738659261 (`Rust / replay combined consumers`); all outputs are identical. Rule 17 adds the 10,240 B reserve and
+rounds up to a KiB. #4620 is not included.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | 20098305 | 20098048 | 20109312 | 11007 | `78be08d27867d576dad87121dd63c7ef4a2ea07bd92437bcd028f917ed82b8aa` |
 
 ## 2026-12-24 — hosted break-even keeps the old stop (#4651)
 
