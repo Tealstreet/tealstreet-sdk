@@ -82,6 +82,8 @@ export function commandTimeoutEvidenceOf(value: unknown): CommandTimeoutEvidence
 export function commandTimeoutEvidenceFromError(value: unknown): CommandTimeoutEvidence | undefined;
 
 export const DEFAULT_COMMAND_TIMEOUT_MS: 120000;
+/** The wait for a command placing `orders` orders: `baseMs`, plus 2 s for each order past 32. */
+export function commandWaitMs(baseMs: number, orders?: number): number;
 /** Closed caller write names only; never a payload, URL or native endpoint inference. */
 export function writeCommandOf(value: unknown): string | undefined;
 
@@ -488,6 +490,7 @@ export interface EngineHostOptions {
    * Deterministic signing requires this explicit override, intended for fixtures. */
   signingEntropy?: EntropyProvider;
   /** Whole-command waiting deadline, including pagination; default 120000 ms.
+   * A placement of more than 32 orders waits longer (`commandWaitMs`).
    * Positive safe integer <= 2147483647. Long history queries may need a larger value.
    * Expiry does not cancel venue work or retry it. */
   commandTimeoutMs?: number;
@@ -561,6 +564,7 @@ export interface EngineHealth {
 export interface EngineHelperCapabilities {
   resolveLeverageContext?: boolean;
   fetchAlgoOrders?: boolean;
+  tickerInterest?: boolean;
 }
 
 /** The subset of the wasm-bindgen engine the host drives. */

@@ -27,7 +27,7 @@ mod settings;
 use bounds::EARLY_TOPICS;
 use bounds::{SESSION_LABELS, SESSION_NAME_BYTES};
 use history_completeness::HistoryCompleteness;
-pub(crate) use order_frames::strip_roles;
+pub(crate) use order_frames::{delegated_intent_receipt, strip_roles};
 
 #[cfg(test)]
 mod history_completeness_tests;
@@ -138,10 +138,16 @@ pub struct Session {
     pub socket: u64,
     sign_responses: crate::signing_diagnostics::ReplyMisses,
     pub resume_id: String,
-    /// In-band companion to `resume_id` for DELEGATED claims (AGT-54).
+    /// In-band companion to `resume_id` for DELEGATED claims (AGT-54) and every resume (TEAL-376).
     resume_proof: String,
+    /// A presented resume waits for the socket's first frame, which must carry the parking proof.
+    resume_pending: bool,
+    /// The session the URL named, once its in-band proof has matched.
+    proven_resume: Option<String>,
     out: Out,
     joined: HashMap<String, Joined>,
+    /// Links of accounts this page removed, open only for their algos' stop cancels.
+    stopping: Vec<Arc<safe_cex_remote_signer::SignerLink>>,
     /// Current fallback reply registration, independent of live account authority.
     registration_outputs: HashMap<String, Out>,
     /// A held client's account has loaded: `(account name, client id)`.
@@ -327,8 +333,11 @@ impl Session {
             sign_responses: crate::signing_diagnostics::ReplyMisses::new(socket),
             resume_id: crate::accounts::resume_id(),
             resume_proof: crate::accounts::resume_id(),
+            resume_pending: false,
+            proven_resume: None,
             out,
             joined: HashMap::new(),
+            stopping: Vec::new(),
             registration_outputs: HashMap::new(),
             loaded,
             loaded_rx: Some(loaded_rx),
@@ -355,6 +364,13 @@ impl Session {
         }
     }
 
+    /// The user is being moved off this box: nothing resumes onto this socket.
+    fn draining_closed(&self) -> bool {
+        self.user_socket
+            .as_ref()
+            .is_some_and(crate::user_drain::Socket::should_close)
+    }
+
     fn router_fenced(&self) -> bool {
         self.identity
             .user
@@ -378,11 +394,7 @@ impl Session {
     /// Whether a drain moves this socket now: break-glass moves every socket,
     /// a waiting drain only one whose accounts run no chase or TWAP.
     pub fn drain_close(&mut self) -> Option<Close> {
-        let user_moves = self.router_fenced()
-            || self
-                .user_socket
-                .as_ref()
-                .is_some_and(crate::user_drain::Socket::should_close);
+        let user_moves = self.router_fenced() || self.draining_closed();
         let moves = user_moves
             || match self.registry.drain_state() {
                 crate::accounts::Drain::Off => false,
@@ -401,11 +413,7 @@ impl Session {
         if self.router_fenced() {
             return true;
         }
-        if self
-            .user_socket
-            .as_ref()
-            .is_some_and(crate::user_drain::Socket::should_close)
-        {
+        if self.draining_closed() {
             return true;
         }
         match self.registry.drain_state() {
@@ -1130,6 +1138,7 @@ impl Session {
     /// Exercise the trusted construction entry point from this authenticated
     /// socket without enabling a new socket operation.
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn delegated_test_build(
         &self,
         init: InitPayload,
@@ -1156,20 +1165,52 @@ impl Session {
             self.send(envelope::session(&self.resume_id, false));
             return;
         }
-        if self
-            .user_socket
-            .as_ref()
-            .is_some_and(crate::user_drain::Socket::should_close)
-        {
+        if self.draining_closed() {
             self.send(envelope::session(&self.resume_id, false));
             return;
         }
+        if let Some(user) = &self.identity.user {
+            self.taken_over =
+                self.registry
+                    .open_session(&self.resume_id, user, &self.resume_proof, self.socket);
+        }
+        if self.identity.user.is_some() && self.identity.resume_from.is_some() {
+            // The resume id rides the URL; resuming waits for the first frame's in-band proof.
+            self.resume_pending = true;
+            return;
+        }
+        self.send(envelope::session_with_delegated(
+            &self.resume_id,
+            false,
+            &self.resume_proof,
+            &[],
+        ));
+    }
+
+    /// A presented resume's first frame, as the client sends it: the parking session's proof.
+    #[cfg(test)]
+    pub(crate) async fn present_resume_proof(&mut self, proof: &str) {
+        let frame = serde_json::json!({"t": "resume", "d": {"resumeProof": proof}});
+        self.handle(&frame.to_string()).await.unwrap();
+    }
+
+    /// The first frame after a presented resume. Only the parking session's in-band proof
+    /// resumes it or takes it over; anything else leaves it alone (TEAL-376).
+    async fn finish_resume(&mut self, proof: Option<&str>) {
         let mut resumed = false;
+        self.proven_resume = self
+            .identity
+            .resume_from
+            .clone()
+            .filter(|from| self.registry.resume_proven(from, self.user(), proof));
         if let (Some(from), Some(user), Some(token)) = (
-            self.identity.resume_from.clone(),
+            self.proven_resume.clone(),
             self.identity.user.clone(),
             self.identity.token.clone(),
-        ) {
+        ) && self.admission_token_valid()
+            && !self.router_fenced()
+            && !self.draining_closed()
+        {
             self._resumed_from = Some(crate::accounts::ResumedFromSocket::mark(
                 &self.registry,
                 self.socket,
@@ -1191,10 +1232,12 @@ impl Session {
             // Not parked yet: the old socket dropped without a close frame. Close it now.
             if accounts.is_empty()
                 && !self.token_expired()
-                && let Some(parked) = self.registry.take_over(&from, &user)
+                && let Some(parked) = self.registry.take_over(&from, &user, proof)
             {
                 let _ = tokio::time::timeout(TAKEOVER_WAIT, parked).await;
-                if self.admission_token_valid() {
+                // A fence or user drain may have landed during the wait.
+                if self.admission_token_valid() && !self.router_fenced() && !self.draining_closed()
+                {
                     accounts = self
                         .registry
                         .resume(&from, &user, self.socket, token, &outbox);
@@ -1243,11 +1286,6 @@ impl Session {
             }
             _ => Vec::new(),
         };
-        if let Some(user) = &self.identity.user {
-            self.taken_over = self
-                .registry
-                .open_session(&self.resume_id, user, self.socket);
-        }
         self.send(envelope::session_with_delegated(
             &self.resume_id,
             resumed,
@@ -1341,6 +1379,15 @@ impl Session {
 
     pub async fn handle(&mut self, text: &str) -> Result<(), Close> {
         self.frame_received = Some(std::time::Instant::now());
+        if std::mem::take(&mut self.resume_pending) {
+            let resume = envelope::resume_frame(text);
+            self.finish_resume(resume.as_ref().and_then(Option::as_deref))
+                .await;
+            if resume.is_some() {
+                self.frame_received = None;
+                return Ok(());
+            }
+        }
         let handled = self.handle_frame(text).await;
         self.frame_received = None;
         handled
@@ -1609,9 +1656,20 @@ impl Session {
                         return Ok(());
                     }
                 }
+                self.stopping.retain(|link| link.stop_open());
+                if self
+                    .stopping
+                    .iter()
+                    .any(|link| link.resolve(self.socket, response.clone()))
+                {
+                    return Ok(());
+                }
                 self.sign_responses.unmatched(&response);
             }
-            Inbound::Dispose { account_name } => {
+            Inbound::Dispose {
+                account_name,
+                sign_stop,
+            } => {
                 if account_name.len() > SESSION_NAME_BYTES {
                     self.refuse_session(&account_name, envelope::SessionRefusal::NameTooLong);
                     return Ok(());
@@ -1633,7 +1691,11 @@ impl Session {
                         self.socket
                     ));
                     self.metrics.note_dispose();
-                    self.leave(joined, Disposal::PageDisposed);
+                    if sign_stop && joined.account.delegated().is_none() {
+                        self.leave_signing_stop(joined);
+                    } else {
+                        self.leave(joined, Disposal::PageDisposed);
+                    }
                 }
             }
             Inbound::EchoRes(response) => {
@@ -1674,10 +1736,10 @@ impl Session {
         Ok(())
     }
 
-    /// A `dispose` for a label the session this socket named still holds, because the
+    /// A `dispose` for a label the session this socket proved still holds, because the
     /// resume found that session already resumed, or still open. False when it holds none.
     fn dispose_unresumed(&self, name: &str) -> bool {
-        let Some(from) = self.identity.resume_from.as_deref() else {
+        let Some(from) = self.proven_resume.as_deref() else {
             return false;
         };
         let released = self.identity.resumable
@@ -2273,6 +2335,28 @@ impl Session {
         self.drop_unconfirmed_join(name, account);
         out.send(refusal);
         false
+    }
+
+    /// A page removal whose page still signs the cancels of the algos it stops, if any.
+    fn leave_signing_stop(&mut self, joined: Joined) {
+        let account = joined.account.clone();
+        let label = joined.out.account_label(&account.name).to_owned();
+        let page = crate::algos::LeavingPage::new(
+            self.socket,
+            account.name.clone(),
+            joined.out.after_dispose().outbox(),
+        );
+        Self::leave_engine(joined);
+        self.registry.release_page(
+            &account,
+            self.socket,
+            &label,
+            Disposal::PageDisposed,
+            Some(page),
+        );
+        self.stopping.retain(|link| link.stop_open());
+        self.stopping
+            .extend(account.link.clone().filter(|link| link.stop_open()));
     }
 
     fn leave_engine(joined: Joined) {
@@ -4099,6 +4183,7 @@ fn notice_to_msg(
     notice: &Value,
     pending: &Arc<Mutex<HashMap<u32, Pending>>>,
 ) {
+    use safe_cex_engine::exchange_cancel::EXCHANGE_CANCEL;
     let kind = notice["type"].as_str().unwrap_or("");
     // As the SDK bridge: a partial history read is answered with its rows and a
     // positive `completeness` marker, never as complete.
@@ -4177,7 +4262,15 @@ fn notice_to_msg(
             }
             let _ = out.send(envelope::msg(name, "engine-event", notice.clone()));
             if notice["code"] == "order.rejected" && notice["level"] == "error" {
-                let _ = out.send(envelope::msg(name, "error", json!([notice["message"]])));
+                // An exchange cancel is on the event with its order (TEAL-1190). The text still goes
+                // out for apps that predate that, marked so an app that reads the event drops it.
+                let marked = notice["fields"].get(EXCHANGE_CANCEL).is_some();
+                let data = if marked {
+                    json!([notice["message"], { EXCHANGE_CANCEL: true }])
+                } else {
+                    json!([notice["message"]])
+                };
+                let _ = out.send(envelope::msg(name, "error", data));
             } else if notice["code"] == "order.partially_filled" {
                 let _ = out.send(envelope::msg(name, "warning", json!([notice["message"]])));
             }
@@ -4261,6 +4354,7 @@ mod tests {
     mod hyperliquid_local_proof;
     mod lighter_local_proof;
     mod local_proof;
+    mod paradex_local_proof;
     mod provider_handover_refusals;
     mod publish_interval;
     mod session_bounds;
@@ -5513,6 +5607,95 @@ mod tests {
         (account, session, sent)
     }
 
+    /// The one `account:stopped` a removing page hears.
+    async fn stop_report(sent: &mut crate::out::Receiver) -> Value {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let frame: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
+                if frame["d"]["op"] == "account:stopped" {
+                    return frame["d"].clone();
+                }
+            }
+        })
+        .await
+        .expect("the removal is answered")
+    }
+
+    const REMOVE: &str = r#"{"t":"dispose","d":{"accountName":"acct","signStop":true}}"#;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_last_pages_removal_stops_the_chase_and_names_the_order_left() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let (account, mut session, mut sent) = chasing_session(&registry).await;
+                // The fixture holds the account as socket 7 too.
+                registry.release(&account, 7, Disposal::PageDisposed);
+                assert_eq!(account.link.as_ref().unwrap().socket(), session.socket);
+                assert!(session.handle(REMOVE).await.is_ok());
+                assert!(!registry.holds(&account, session.socket));
+                let report = stop_report(&mut sent).await;
+                assert_eq!(report["accountName"], "acct");
+                // This venue refuses the cancel, so the page is told which order is left.
+                assert_eq!(
+                    report["data"],
+                    json!({"outcome": "stopped", "open": [
+                        {"symbol": "BTCUSDT", "side": "buy", "orderId": "o-0"}
+                    ]})
+                );
+                assert_eq!(registry.running_algos(), (0, 0));
+                assert!(!account.link.as_ref().unwrap().stop_open());
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_removal_leaves_another_tabs_chase_running_and_opens_no_window() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let (account, mut session, mut sent) = chasing_session(&registry).await;
+                let (mut other, _other_sent) = user_session(registry.clone(), "u");
+                assert!(other.init(acct_init()).await.is_ok());
+                assert!(session.handle(REMOVE).await.is_ok());
+                assert_eq!(
+                    stop_report(&mut sent).await["data"],
+                    json!({"outcome": "held", "open": []})
+                );
+                assert!(session.stopping.is_empty());
+                tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+                assert_eq!(registry.running_algos(), (1, 0), "the other tab's chase");
+                assert!(registry.holds(&account, other.socket));
+                assert!(other.handle(REMOVE).await.is_ok());
+            })
+            .await;
+    }
+
+    /// An older page: nothing new reaches it, and its account stops as before.
+    #[tokio::test(start_paused = true)]
+    async fn a_removal_without_sign_stop_gets_no_answer_and_no_window() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let (account, mut session, mut sent) = chasing_session(&registry).await;
+                registry.release(&account, 7, Disposal::PageDisposed);
+                while sent.try_recv().is_ok() {}
+                assert!(
+                    session
+                        .handle(r#"{"t":"dispose","d":{"accountName":"acct"}}"#)
+                        .await
+                        .is_ok()
+                );
+                assert!(session.stopping.is_empty());
+                tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+                assert_eq!(registry.running_algos(), (0, 0));
+                while let Ok(frame) = sent.try_recv() {
+                    assert!(!frame.contains("account:stopped"), "{frame}");
+                }
+            })
+            .await;
+    }
+
     /// A key or routing edit rebuilds the account: the old one's algos stop on purpose,
     /// with their finals to this page, never left repricing for a page told they stopped.
     #[tokio::test(start_paused = true)]
@@ -6125,6 +6308,7 @@ mod tests {
                 refuse(&account);
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 refuse(&account);
                 settle().await;
 
@@ -6141,6 +6325,7 @@ mod tests {
                 let mut session =
                     Session::new(registry, Arc::new(Metrics::default()), identity, out);
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 settle().await;
                 let mut errors = Vec::new();
                 let mut resumed = false;
@@ -6248,6 +6433,7 @@ mod tests {
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 let (out, mut sent, _) = Out::channel(64);
                 let identity = Identity {
                     user: Some("u".into()),
@@ -6261,6 +6447,7 @@ mod tests {
                 let mut session =
                     Session::new(registry.clone(), Arc::new(Metrics::default()), identity, out);
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 settle().await;
                 session.handle(r#"{"t":"ping"}"#).await.ok();
                 settle().await;
@@ -6396,8 +6583,10 @@ mod tests {
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 let (mut session, mut sent) = sign_silent_session(registry);
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 settle().await;
                 while sent.try_recv().is_ok() {}
 
@@ -6440,8 +6629,10 @@ mod tests {
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 let (mut session, mut sent) = sign_silent_session(registry);
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 settle().await;
                 while sent.try_recv().is_ok() {}
                 session.handle(NUKE_CALL).await.ok();
@@ -6499,6 +6690,7 @@ mod tests {
                 refuse();
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 let frames = Arc::new(Mutex::new(Vec::<String>::new()));
                 let record = frames.clone();
                 let outbox: Outbox = Arc::new(move |frame| {
@@ -6599,6 +6791,7 @@ mod tests {
                 );
                 // Its drop is seen: signing hands over, which attaches and marks it heard.
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 assert_eq!(crate::accounts::tests::signing(&account), Some(3));
                 // Raised with the tab parked: only the second device can be told now.
                 refuse();
@@ -6619,6 +6812,7 @@ mod tests {
                 let mut session =
                     Session::new(registry, Arc::new(Metrics::default()), identity, out);
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 settle().await;
                 let mut replayed = 0;
                 while let Ok(frame) = sent.try_recv() {
@@ -6670,6 +6864,7 @@ mod tests {
                     .unwrap();
                 settle().await;
                 registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
                 let resume = |from: &str| Identity {
                     user: Some("u".into()),
                     chat_handle: None,
@@ -6694,14 +6889,16 @@ mod tests {
                     out,
                 );
                 first.open().await;
+                first.present_resume_proof("proof-r1").await;
                 settle().await;
                 assert_eq!(errors(&mut sent), 1, "replayed to the first resume");
-                let dead = first.resume_id.clone();
+                let (dead, dead_proof) = (first.resume_id.clone(), first.resume_proof.clone());
                 first.close();
                 let (out, mut sent, _) = Out::channel(64);
                 let mut second =
                     Session::new(registry, Arc::new(Metrics::default()), resume(&dead), out);
                 second.open().await;
+                second.present_resume_proof(&dead_proof).await;
                 settle().await;
                 assert_eq!(errors(&mut sent), 1, "no frame came back: replayed again");
             })
@@ -6811,6 +7008,7 @@ mod tests {
                     out,
                 );
                 session.open().await;
+                session.present_resume_proof("proof-r1").await;
                 let wire = format!(
                     r#"{{"t":"init","d":{}}}"#,
                     serde_json::to_string(&init).unwrap()
@@ -7667,6 +7865,19 @@ mod tests {
         let error: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert_eq!(error["d"]["op"], "error");
         assert_eq!(error["d"]["data"], json!(["EC_PostOnlyWillTakeLiquidity"]));
+
+        // An exchange cancel says so beside the text, so an app shows it once (TEAL-1190).
+        notice_to_msg(
+            &out,
+            "acct",
+            &json!({"type":"event","level":"error","code":"order.rejected","message":"m",
+                "fields":{"exchangeCancel":"postOnly","orderId":"1"}}),
+            &pending,
+        );
+        let event: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(event["d"]["data"]["fields"]["orderId"], "1");
+        let error: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(error["d"]["data"], json!(["m", {"exchangeCancel": true}]));
 
         // A partial market fill is a warning the user must see (TEAL-1057).
         let partial =

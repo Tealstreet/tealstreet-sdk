@@ -29,7 +29,7 @@ import { DevHandler } from './handlers/DevHandler';
 import { OHLCVSubscriptionsHandler } from './handlers/OHLCVSubscriptionsHandler';
 import { OrderBookSubscriptionsHandler } from './handlers/OrderBookSubscriptionsHandler';
 import { TwapHandler } from './handlers/TwapHandler';
-import { UiStateHandler } from './handlers/UiStateHandler';
+import { tickerInterestOf, UiStateHandler } from './handlers/UiStateHandler';
 import { UpdatePositionsHandler } from './handlers/UpdatePositionsHandler';
 import { captureTwapOwner } from './twap/TwapOwner';
 
@@ -154,6 +154,7 @@ export class ExchangeWorker {
    * construction and once recovery ends.
    */
   private readonly _optionInterest = new Map<string, string[]>();
+  private _tickerInterest?: string[] | 'all';
   private _latestUiState: StoreWorkerPayload | null = null;
 
   private readonly _handlerClasses = [
@@ -408,7 +409,7 @@ export class ExchangeWorker {
         );
       }
       if (this._recoveryAttempted) this._exchange.setActiveTickerSymbols(this._activeTickerSymbols);
-      this._replayOptionInterest();
+      this._replayInterest();
       this._mainDecodesFrames = this.forwardFrames(generation, true);
       // A recovered exchange keeps forwarding where main asked for this account's frames.
 
@@ -612,6 +613,7 @@ export class ExchangeWorker {
     this._publicDemand.clear();
     this._latestUiState = null;
     this._optionInterest.clear();
+    this._tickerInterest = undefined;
     this._deferInterruptedRequests({
       message: 'The account closed before these actions were confirmed. Check your open orders before trying again.',
       name: 'EngineDisposedError',
@@ -657,7 +659,7 @@ export class ExchangeWorker {
     const isUiState = payload.op === 'ui:state';
     if (isUiState) {
       this._latestUiState = { ...payload, data: { ...payload.data } };
-      this._recordOptionInterest(payload.data);
+      this._recordInterest(payload.data);
     }
     if (this._recovering || (this._exchange instanceof RustEngineExchange && this._exchange.isEngineDead)) {
       // Subscription state is safe to retain; trading/query requests are never replayed.
@@ -937,17 +939,21 @@ export class ExchangeWorker {
     }, 500);
   }
 
-  /** Makes the exchange's chain views exactly the map: closes the ones it no longer has, too. */
-  private _replayOptionInterest() {
+  /** The page's ticker interest, and its chain views exactly as the map has them: closed ones close. */
+  private _replayInterest() {
     const exchange = this._exchange;
     // Both are instance fields, so an engine faked from the prototype alone lacks them.
     if (!(exchange instanceof RustEngineExchange) || typeof exchange.getOptionInterest !== 'function') return;
     for (const [viewId] of exchange.getOptionInterest())
       if (!this._optionInterest.has(viewId)) exchange.setOptionInterest(viewId, []);
     for (const [viewId, symbols] of this._optionInterest) exchange.setOptionInterest(viewId, symbols);
+    if (this._tickerInterest) exchange.setTickerInterest(this._tickerInterest);
   }
 
-  private _recordOptionInterest(data: { optionInterest?: { viewId?: unknown; symbols?: unknown } } | undefined) {
+  private _recordInterest(
+    data: { optionInterest?: { viewId?: unknown; symbols?: unknown }; tickerInterest?: unknown } | undefined,
+  ) {
+    this._tickerInterest = tickerInterestOf(data) ?? this._tickerInterest;
     const interest = data?.optionInterest;
     if (typeof interest?.viewId !== 'string' || !Array.isArray(interest.symbols)) return;
     const symbols = interest.symbols.filter((symbol): symbol is string => typeof symbol === 'string');
@@ -1033,7 +1039,7 @@ export class ExchangeWorker {
     }
     this._recovering = false;
     // Views opened while the replacement started were recorded but never dispatched.
-    this._replayOptionInterest();
+    this._replayInterest();
     if (this._latestUiState) this.handlePayload(this._latestUiState);
     for (const demand of this._publicDemand.values()) this.handlePayload(demand);
     if (this._stopped || this._exchange?.isDisposed) return;

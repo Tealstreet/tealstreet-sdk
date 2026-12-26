@@ -188,8 +188,8 @@ export type ExchangeMetadata = {
   /** Whether to automatically reduce order size if it exceeds position size */
   autoDownSizeReduceOrders: boolean;
   /**
-   * Whether resting close orders (reduce-only limits, sized TP/SL and trigger closes) lock position
-   * size, so only the free part can be closed. Position-level TP/SL (size 0) lock nothing.
+   * Whether resting reduce-only limits lock position size, so only the free part can be closed. Sized
+   * TP/SL lock it too, except on a detected unified Bitget account (`downSizeReduceOrder`).
    */
   reduceOrdersLockPositionSize: boolean;
   /** Whether the exchange supports chaser orders (orders that follow price) */
@@ -954,7 +954,8 @@ const BitgetMetadata: ExchangeMetadata = {
   tvMaxGetBarFetches: 5,
   hasIndependentHedgedLeverageInIsolatedMargin: true,
   autoDownSizeReduceOrders: true,
-  // Sized close plans and reduce-only limits hold position size: "Not enough position is available".
+  // Reduce-only limits hold position size; on Classic, sized close plans do too:
+  // "Not enough position is available".
   reduceOrdersLockPositionSize: true,
   supportsChaser: true,
   supportsPositionMargin: true,

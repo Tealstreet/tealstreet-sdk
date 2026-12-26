@@ -131,7 +131,8 @@ describe('Bybit conditional orders', () => {
           rawOrder({ symbol: name === 'bybitinverse' ? 'BTCUSD' : 'BTCUSDT', stopOrderType: 'StopLoss', ...fields }),
         );
         expect(order.type).toBe(OrderType.StopLoss);
-        expect(order.amount).toBe(amount);
+        // HyroTrader's live push has no tpslMode: `StopLoss` alone names the whole position (TEAL-972).
+        expect(order.amount).toBe(name === 'hyrotrader' && !fields.tpslMode ? 0 : amount);
         expect(order.close).toBe(name === 'hyrotrader' ? Boolean(fields.closeOnTrigger) : close);
         expect(order.reduceOnly).toBe(name !== 'hyrotrader' && Boolean(fields.closeOnTrigger));
         // Rust `map_order` parity (TEAL-528): HyroTrader ignores tpslMode, so its scope stays unknown.
@@ -169,6 +170,15 @@ describe('Bybit conditional orders', () => {
       }
     },
   );
+
+  it('keeps a HyroTrader stop sized on a live push only when its type says so (TEAL-972)', () => {
+    const exchange = new HyrotraderExchange('hyrotrader', { key: 'key', secret: 'secret' } as any, createStore());
+    const amountOf = (stopOrderType: string) =>
+      exchange.mapOrder(rawOrder({ stopOrderType, side: 'Sell', reduceOnly: true }))[0].amount;
+    expect(['StopLoss', 'TakeProfit', 'PartialStopLoss', 'PartialTakeProfit', 'Stop'].map(amountOf)).toEqual([
+      0, 0, 0.5, 0.5, 0.5,
+    ]);
+  });
 
   it('maps a mode-less native Stop as standalone (TEAL-528)', () => {
     const { exchange } = createExchange();
