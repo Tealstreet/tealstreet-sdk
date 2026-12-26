@@ -17,6 +17,10 @@ happen in later TEAL-657 rows.
 | `cli_gate.rs`, `port.rs`                                                                | `packages/cli-core/src/order/enforcedRisk/` (`gateCliAlgoStart` and its book)                            |
 | `host/`                                                                                 | the web host's `apps/web/src/order/enforcedRisk{Opening,AutoStop,AutoStopState,AutoStopExclusion}.ts`    |
 
+`host::lease_key` derives the key a venue account's automation lease is held under (TEAL-750), byte
+for byte what the web's `autoStopLeaseKey` returns, so a page, the CLI and the resident contend for
+one key. Its tests pin keys the TypeScript produced. The TypeScript copy goes when the web calls this.
+
 `stop_trigger::auto_stop_trigger` is the one choice of an Auto SL stop's trigger source (TEAL-755):
 mark wherever the venue's exchange metadata lists it, else none, keeping the venue's default
 (after safe-cex `resolveEnforcedRiskStopTrigger`). Hosts send it as `sl_trigger_type`.
