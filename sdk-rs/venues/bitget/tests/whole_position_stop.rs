@@ -437,6 +437,212 @@ fn a_leg_placed_moments_ago_survives_a_full_stop_on_another_symbol_or_side() {
     }
 }
 
+/// Rows arrive in order: from the placement's own on, a move or cancel made elsewhere counts.
+#[test]
+fn a_leg_changed_elsewhere_moments_ago_is_not_put_back() {
+    for row_first in [true, false] {
+        for moved in ["85", ""] {
+            let mut h = uta();
+            let size = held(&h);
+            place(
+                &mut h,
+                vec![
+                    order("stop_market", 80.0),
+                    order("take_profit_market", 120.0),
+                ],
+            );
+            let (request, _) = sent(&mut h, "/place-strategy-order");
+            accept(&mut h, request, "whole");
+            let (request, _) = sent(&mut h, "/place-strategy-order");
+            if row_first {
+                row(&mut h, "whole", MARK, size, "80", "120");
+                accept(&mut h, request, "whole");
+            } else {
+                accept(&mut h, request, "whole");
+                // The first placement's own row, late: it says nothing about the take profit.
+                row(&mut h, "whole", MARK, size, "80", "");
+                row(&mut h, "whole", MARK, size, "80", "120");
+            }
+            row(&mut h, "whole", MARK, size, moved, "120");
+            place(&mut h, vec![order("take_profit_market", 130.0)]);
+            let (_, body) = sent(&mut h, "/place-strategy-order");
+            assert_eq!(body["takeProfit"], "130");
+            assert_eq!(
+                body.get("stopLoss").and_then(Value::as_str).unwrap_or(""),
+                moved,
+                "row first: {row_first}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_late_row_from_before_a_placement_does_not_drop_its_leg() {
+    let mut h = uta();
+    let size = held(&h);
+    row(&mut h, "whole", MARK, size, "80", "");
+    place(&mut h, vec![order("take_profit_market", 120.0)]);
+    let (request, _) = sent(&mut h, "/place-strategy-order");
+    accept(&mut h, request, "whole");
+    row(&mut h, "whole", MARK, size, "80", "");
+    place(&mut h, vec![order("stop_market", 85.0)]);
+    let (_, body) = sent(&mut h, "/place-strategy-order");
+    assert_eq!(
+        (&body["stopLoss"], &body["takeProfit"]),
+        (&json!("85"), &json!("120"))
+    );
+}
+
+/// The stream can end a stop before the answer to its placement arrives, or just after.
+#[test]
+fn a_stop_already_cancelled_is_not_sent_again() {
+    for before_answer in [true, false] {
+        let mut h = uta();
+        let size = held(&h);
+        place(&mut h, vec![order("stop_market", 80.0)]);
+        let (request, _) = sent(&mut h, "/place-strategy-order");
+        h.now += 50.0;
+        if !before_answer {
+            accept(&mut h, request, "whole");
+        }
+        h.private_message(
+            &json!({"arg":{"topic":"strategy-order"},"data":[{
+                "category":"USDT-FUTURES","orderId":"whole","clientOid":marked(80.0),
+                "symbol":"BTCUSDT","qty":size.to_string(),"side":"sell","posSide":"long",
+                "stopLoss":"80","slTriggerBy":"mark","slOrderType":"market","status":"cancelled"
+            }]})
+            .to_string(),
+        );
+        h.now += 50.0;
+        if before_answer {
+            accept(&mut h, request, "whole");
+        }
+        place(&mut h, vec![order("take_profit_market", 120.0)]);
+        let (_, body) = sent(&mut h, "/place-strategy-order");
+        assert_eq!(body["takeProfit"], "120");
+        assert!(body.get("stopLoss").is_none(), "{body}");
+    }
+}
+
+/// The copied leg comes off after each order of one command, not only after the first.
+#[test]
+fn a_copied_leg_is_taken_off_again_for_every_order_of_a_command() {
+    let mut h = uta();
+    let size = held(&h);
+    row(&mut h, "1520", "1520", size, "", "120");
+    place(
+        &mut h,
+        vec![order("stop_market", 80.0), order("stop_market", 85.0)],
+    );
+    for stop in ["80", "85"] {
+        let (request, body) = sent(&mut h, "/place-strategy-order");
+        assert_eq!(
+            (&body["stopLoss"], &body["takeProfit"]),
+            (&json!(stop), &json!("120"))
+        );
+        accept(&mut h, request, "new");
+        let (request, body) = sent(&mut h, "/modify-strategy-order");
+        assert_eq!(
+            (&body["orderId"], &body["stopLoss"], &body["takeProfit"]),
+            (&json!("new"), &json!(stop), &json!("0"))
+        );
+        accept(&mut h, request, "new");
+    }
+    assert!(h.failures.is_empty(), "{:?}", h.failures);
+}
+
+#[test]
+fn cancelling_another_symbol_does_not_forget_a_stop_placed_moments_ago() {
+    let mut h = uta();
+    place(&mut h, vec![order("stop_market", 80.0)]);
+    let (request, _) = sent(&mut h, "/place-strategy-order");
+    accept(&mut h, request, "whole");
+    h.command(Command::CancelSymbolOrders {
+        command: 905,
+        symbol: "ETHUSDT".into(),
+    });
+    h.respond(
+        "/cancel-symbol-order",
+        200,
+        r#"{"code":"00000","data":{"list":[]}}"#,
+    );
+    place(&mut h, vec![order("take_profit_market", 120.0)]);
+    let (_, body) = sent(&mut h, "/place-strategy-order");
+    assert_eq!(
+        (&body["takeProfit"], &body["stopLoss"]),
+        (&json!("120"), &json!("80"))
+    );
+}
+
+/// Only the leg given a size stops following the position, also when Bitget refuses that size.
+#[test]
+fn sizing_one_full_leg_leaves_the_other_whole() {
+    for refused in [false, true] {
+        let mut h = uta();
+        let size = held(&h);
+        h.private_message(
+            &json!({"arg":{"topic":"strategy-order"},"data":[{
+                "category":"USDT-FUTURES","orderId":"whole","clientOid":MARK,"symbol":"BTCUSDT",
+                "qty":size.to_string(),"side":"sell","posSide":"long","stopLoss":"80",
+                "slTriggerBy":"market","slOrderType":"market","takeProfit":"120",
+                "tpTriggerBy":"market","tpOrderType":"market","status":"pending"
+            }]})
+            .to_string(),
+        );
+        h.command(Command::AmendOrder {
+            command: 906,
+            id: "whole__stop_loss".into(),
+            price: Some(85.0),
+            amount: Some(size / 2.0),
+        });
+        assert!(!h.requests.iter().any(|r| r.url.contains("cancel")));
+        let (request, body) = sent(&mut h, "/modify-strategy-order");
+        assert_eq!(
+            (&body["orderId"], &body["stopLoss"], &body["takeProfit"]),
+            (&json!("whole"), &json!("0"), &json!("120"))
+        );
+        assert!(body.get("qty").is_none(), "{body}");
+        accept(&mut h, request, "whole");
+        assert_eq!(legs(&h), [(OrderType::TakeProfit, 120.0, 0.0)]);
+        let (request, body) = sent(&mut h, "/place-strategy-order");
+        assert_eq!(
+            (&body["tpslMode"], &body["qty"], &body["stopLoss"]),
+            (
+                &json!("partial"),
+                &json!((size / 2.0).to_string()),
+                &json!("85")
+            )
+        );
+        assert!(body.get("takeProfit").is_none(), "{body}");
+        if !refused {
+            accept(&mut h, request, "sized");
+            assert!(h.failures.is_empty(), "{:?}", h.failures);
+            continue;
+        }
+        h.reply(
+            request,
+            200,
+            r#"{"code":"40762","msg":"refused","data":null}"#,
+        );
+        let (request, body) = sent(&mut h, "/place-strategy-order");
+        assert_eq!(
+            (&body["tpslMode"], &body["stopLoss"], &body["takeProfit"]),
+            (&json!("full"), &json!("80"), &json!("120"))
+        );
+        // It joins the leg that stayed, so Bitget answers with that order's own IDs.
+        h.reply(
+            request,
+            200,
+            &json!({"code":"00000","data":{"orderId":"whole","clientOid":MARK}}).to_string(),
+        );
+        let error = h.failures.last().expect("the refused size");
+        assert_eq!(
+            error.protection,
+            Some(safe_cex_engine::error::Protection::Restored)
+        );
+    }
+}
+
 #[test]
 fn cancelling_one_full_leg_keeps_the_other() {
     let mut h = uta();
