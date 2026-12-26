@@ -27,6 +27,7 @@ export const SECTION: {
   CAPABILITIES: 19;
   UNDERLYING_TOKENS: 20;
   ACCOUNT_READ: 21;
+  VENUE_STATE: 22;
   ORDERS_READ: 23;
   TICKER_OBSERVATIONS: 24;
   MESSAGE_HANDLER_STATS: 25;
@@ -291,6 +292,8 @@ export class Frame {
   first(kind: number): { kind: number; revision: number; offset: number; length: number } | undefined;
   of(kind: number): IterableIterator<{ kind: number; revision: number; offset: number; length: number }>;
   accountRead(): boolean;
+  /** VENUE_STATE in the venue's own encoding, copied out of the frame. */
+  venueState(): Uint8Array | undefined;
   /** ORDERS_READ revision 1; undefined when absent, malformed or another revision. */
   ordersRead(): OrdersRead | undefined;
   ordersReadToken(): { token: string; account: boolean; symbols: ReadonlySet<string> } | undefined;

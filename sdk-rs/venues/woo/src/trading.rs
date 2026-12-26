@@ -85,6 +85,9 @@ impl Request {
     pub(super) fn budget_write_owned(&self) -> bool {
         !matches!(self.step, Step::Leverage { expected: None, .. })
     }
+    pub(super) fn command(&self) -> CommandId {
+        self.command
+    }
 }
 struct Job {
     command: CommandId,

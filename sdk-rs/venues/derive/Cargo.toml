@@ -6,7 +6,7 @@ publish.workspace = true
 
 [dependencies]
 safe-cex-crypto.workspace = true
-safe-cex-engine = { workspace = true, features = ["managed-sockets", "address-nonce", "condition-waits"] }
+safe-cex-engine = { workspace = true, features = ["managed-sockets", "address-nonce", "condition-waits", "order-locks"] }
 serde.workspace = true
 serde_json.workspace = true
 

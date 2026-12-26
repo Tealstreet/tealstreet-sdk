@@ -49,6 +49,11 @@ pub trait AccountPort {
     fn subscribe(&self) -> mpsc::UnboundedReceiver<Change>;
     fn next_command_id(&self) -> CommandId;
     fn command(&self, command: Command) -> CommandFuture;
+    /// `command`, about to be sent, places or amends orders the algo watches itself, so the
+    /// user is not told when the exchange cancels one (TEAL-1190).
+    fn manages(&self, command: &Command) {
+        let _ = command;
+    }
     /// `command` under a host send authority (TEAL-872): nothing it owns is signed or handed to
     /// the transport once `authority` is false. A port that cannot fence it refuses it
     /// `notSent` rather than send it unfenced.
@@ -65,6 +70,14 @@ pub trait AccountPort {
                     .outcome(safe_cex_engine::error::Outcome::NotSent),
             )
         })
+    }
+    /// A stopped algo's cancel of orders it placed itself. `reduces` names the symbol whose
+    /// position they can only reduce. A port with a time limit may still send the ones that
+    /// only remove risk after it (TEAL-1034).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cancel_own_orders(&self, command: Command, reduces: Option<&str>) -> CommandFuture {
+        let _ = reduces;
+        self.command(command)
     }
     /// The venue's capability record: which cancel and amend forms it accepts.
     fn capabilities(&self) -> Capabilities;

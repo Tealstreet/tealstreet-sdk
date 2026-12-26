@@ -203,13 +203,13 @@ fn runtime_admission_requires_dispatch_and_complete_shared_policy() {
 }
 
 #[test]
-fn remote_wire_policy_rejects_unknown_codecs_labels_and_unbound_fixed_ids() {
+fn remote_wire_policy_rejects_unknown_codecs_labels_and_fixed_ids() {
     for wire in [
         r#"{"exchangeName":"bybit","extraData":"typo"}"#,
         r#"{"exchangeName":"bybit","requestId":"fixed"}"#,
         r#"{"exchangeName":"Bybit"}"#,
         r#"{"exchangeName":"bybit","typo":true}"#,
-        r#"{"exchangeName":"binancespot","extraData":"binanceSpot","requestId":""}"#,
+        r#"{"exchangeName":"binancespot","extraData":"binanceSpot","requestId":"fixed"}"#,
     ] {
         let json = format!(
             r#"{{"default":{{"canSign":[],"privateEligible":[]}},"venues":{{"v":{{"remoteSigning":{{"wire":{wire}}}}}}}}}"#
@@ -255,11 +255,12 @@ fn seconds_timestamp_wire_requires_exactly_one_declared_method_path_suffix() {
 }
 
 #[test]
-#[cfg(any(feature = "phemex", feature = "okx"))]
+#[cfg(any(feature = "phemex", feature = "okx", feature = "bybit"))]
 fn helper_capabilities_compile_as_one_typed_shared_declaration() {
     for (key, field) in [
         ("resolveLeverageContext", "resolve_leverage_context"),
         ("fetchAlgoOrders", "fetch_algo_orders"),
+        ("tickerInterest", "ticker_interest"),
     ] {
         let json = serde_json::json!({"default":{"canSign":[],"privateEligible":[]},"venues":{"v":{"bridge":{"helpers":{(key):true}}}}}).to_string();
         let output = build_support::generate_fixture(&json).unwrap();
@@ -283,7 +284,7 @@ fn helper_capability_typos_and_non_boolean_values_fail_closed() {
 }
 
 #[test]
-#[cfg(not(any(feature = "phemex", feature = "okx")))]
+#[cfg(not(any(feature = "phemex", feature = "okx", feature = "bybit")))]
 fn helper_metadata_is_omitted_without_helper_families() {
     let json = r#"{"default":{"canSign":[],"privateEligible":[]},"venues":{"v":{"bridge":{"helpers":{"resolveLeverageContext":true}}}}}"#;
     let output = build_support::generate_fixture(json).unwrap();

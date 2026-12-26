@@ -77,6 +77,7 @@ impl Run {
                             "clearinghouseState" => STATE,
                             "frontendOpenOrders" => "[]",
                             "spotClearinghouseState" => SPOT,
+                            "referral" => r#"{"referredBy":null}"#,
                             other => panic!("unexpected read {other}"),
                         };
                         self.answer(&request, 200, "", body);

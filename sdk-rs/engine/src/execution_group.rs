@@ -130,6 +130,9 @@ struct Group {
     planned: bool,
     legs: usize,
     released: bool,
+    /// Releases still standing, so withdrawing one cannot hide another.
+    #[cfg(not(target_arch = "wasm32"))]
+    releases: usize,
     terminal: bool,
     observers: Vec<Entry>,
     pending: Vec<Entry>,
@@ -342,6 +345,8 @@ impl Groups {
                 planned,
                 legs: 0,
                 released: false,
+                #[cfg(not(target_arch = "wasm32"))]
+                releases: 0,
                 terminal: false,
                 observers: founder.into_iter().collect(),
                 pending: Vec::new(),
@@ -568,7 +573,20 @@ impl Groups {
             return Err(Error::State);
         }
         group.released = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            group.releases += 1;
+        }
         Ok(())
+    }
+
+    /// One released leg provably never left the host.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn leg_withdrawn(&mut self, execution: Execution) {
+        if let Some(group) = self.groups.get_mut(&execution.0) {
+            group.releases = group.releases.saturating_sub(1);
+            group.released = group.releases > 0;
+        }
     }
 
     pub(crate) fn leg_retired(&mut self, execution: Execution) -> Result<(), Error> {

@@ -435,11 +435,17 @@ pub struct AccountHandle {
     disposal: Arc<OnceLock<DisposalCause>>,
     config: ServerConfig,
     capabilities: safe_cex_engine::Capabilities,
+    /// `Venue::fences_command_writes`: only then does `command_with_authority` take an authority.
+    fences_command_writes: bool,
     events: crate::Events,
     sockets: Arc<std::sync::Mutex<crate::SocketHealth>>,
     store_inputs: Arc<std::sync::Mutex<safe_cex_store_frames::Inputs>>,
     placements: crate::own_placements::Placements,
+    managed_orders: ManagedOrders,
 }
+
+/// Orders this account's algos watch themselves, written by the algo host before it sends.
+type ManagedOrders = Arc<std::sync::Mutex<safe_cex_engine::exchange_cancel::ManagedOrders>>;
 
 /// The first disposal request or unrequested actor termination owns this cause.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -499,6 +505,7 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
     let disposal = actor.disposal.clone();
     let store_inputs = actor.store_inputs.clone();
     let placements = actor.placements.clone();
+    let managed_orders = actor.managed_orders.clone();
     let task = tokio::task::spawn_local(async move {
         #[cfg(not(feature = "address-nonce"))]
         {
@@ -514,10 +521,12 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
         disposal,
         config,
         capabilities,
+        fences_command_writes: V::fences_command_writes(),
         events,
         sockets,
         store_inputs,
         placements,
+        managed_orders,
     };
     Ok((handle, task))
 }
@@ -600,10 +609,25 @@ pub struct InputRefused {
     pub notice: Arc<str>,
 }
 
+/// Poison-safe: it only decides whether a notice is shown.
+fn managed(
+    orders: &ManagedOrders,
+) -> std::sync::MutexGuard<'_, safe_cex_engine::exchange_cancel::ManagedOrders> {
+    orders
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl AccountHandle {
     /// The order identities this account's own clients placed (AGT-196).
     pub fn placements(&self) -> crate::own_placements::Placements {
         self.placements.clone()
+    }
+
+    /// `command`, about to be sent as `client`, places or amends orders its algo watches itself:
+    /// the user is not told when the exchange cancels one.
+    pub fn manage_orders(&self, client: u64, command: &Command) {
+        managed(&self.managed_orders).manage(client, command);
     }
 
     /// Configure account labels for the native UI sections before clients join.
@@ -631,6 +655,11 @@ impl AccountHandle {
     /// The venue's engine capabilities, fixed at construction.
     pub fn capabilities(&self) -> &safe_cex_engine::Capabilities {
         &self.capabilities
+    }
+
+    /// Whether this venue fences every command write, so a send authority is taken, not refused.
+    pub fn fences_command_writes(&self) -> bool {
+        self.fences_command_writes
     }
 
     /// Per-channel socket state the host has observed, for `store.socketHealth`.
@@ -693,6 +722,7 @@ impl AccountHandle {
                 client,
                 command,
                 authority: None,
+                fence: None,
             },
             Ok(HostInput::PollScaleChanged { scale, ceiling_ms }) => Control::PollScaleChanged {
                 client,
@@ -746,13 +776,7 @@ impl AccountHandle {
     /// A typed engine command from an in-process client (algos). `false` when
     /// the account's queue is full or it stopped: the command was not sent.
     pub fn command(&self, client: u64, command: Command) -> bool {
-        self.commands
-            .try_send(Control::Command {
-                client,
-                command,
-                authority: None,
-            })
-            .is_ok()
+        self.command_guarded(client, command, None, None)
     }
 
     /// `command` carrying a send authority (TEAL-872). It is refused `notSent` if the authority
@@ -766,11 +790,24 @@ impl AccountHandle {
         command: Command,
         authority: safe_cex_engine::CommandAuthority,
     ) -> bool {
+        self.command_guarded(client, command, Some(authority), None)
+    }
+
+    /// `command` with whichever guards it has. Unlike an authority, the fence (a caller's
+    /// deadline) works on every venue.
+    pub fn command_guarded(
+        &self,
+        client: u64,
+        command: Command,
+        authority: Option<safe_cex_engine::CommandAuthority>,
+        fence: Option<CommandFence>,
+    ) -> bool {
         self.commands
             .try_send(Control::Command {
                 client,
                 command,
-                authority: Some(authority),
+                authority,
+                fence,
             })
             .is_ok()
     }
@@ -837,6 +874,8 @@ impl Outgoing {
     }
 }
 
+pub type CommandFence = Arc<dyn Fn() -> Result<(), &'static str> + Send + Sync>;
+
 enum Control {
     FlushStore(oneshot::Sender<()>),
     Join {
@@ -851,6 +890,7 @@ enum Control {
         command: Command,
         /// TEAL-872: the host's send authority for this command, if any.
         authority: Option<safe_cex_engine::CommandAuthority>,
+        fence: Option<CommandFence>,
     },
     NetworkRestored,
     PollScaleChanged {
@@ -992,6 +1032,7 @@ struct Account<V: Venue, T: Transport> {
     store_inputs: Arc<std::sync::Mutex<safe_cex_store_frames::Inputs>>,
     store_frames: safe_cex_store_frames::Emitter,
     placements: crate::own_placements::Placements,
+    managed_orders: ManagedOrders,
     /// The store's order revision `observe_legs` last looked at.
     legs_revision: Option<u64>,
 }
@@ -1020,6 +1061,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             store_inputs: Arc::default(),
             store_frames: Default::default(),
             placements: Arc::default(),
+            managed_orders: Arc::default(),
         }
     }
 
@@ -1081,8 +1123,8 @@ impl<V: Venue, T: Transport> Account<V, T> {
             if unstarted && self.host.address_setup_settled() {
                 unstarted = false;
                 self.host.turn(|host| host.engine.start((host.clock)()));
-                for (client, command, authority) in held_commands.drain(..) {
-                    self.command_authorized(client, command, authority);
+                for (client, command, authority, fence) in held_commands.drain(..) {
+                    self.command_guarded(client, command, authority, fence);
                 }
                 self.execute();
             }
@@ -1092,11 +1134,11 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     Some(Control::Join { client, outgoing, cancel, account_auth, ready }) => {
                         let _ = ready.send(self.join(client, outgoing, cancel, account_auth));
                     }
-                    Some(Control::Command { client, command, authority }) if unstarted => {
-                        held_commands.push((client, command, authority));
+                    Some(Control::Command { client, command, authority, fence }) if unstarted => {
+                        held_commands.push((client, command, authority, fence));
                     }
-                    Some(Control::Command { client, command, authority }) => {
-                        self.command_authorized(client, command, authority);
+                    Some(Control::Command { client, command, authority, fence }) => {
+                        self.command_guarded(client, command, authority, fence);
                     }
                     Some(Control::NetworkRestored) => {
                         self.host.turn(|host| {
@@ -1217,6 +1259,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
         for notice in notices {
             match notice {
                 Notice::CommandDone { command, result } => {
+                    self.host.command_fences.remove(&command);
                     self.host.engine.clear_command_authority(command);
                     let pending = self.pending.remove(&command);
                     if let Some(pending) = &pending
@@ -1243,6 +1286,9 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     if let Some(pending) = pending
                         && let Some(client) = pending.client
                     {
+                        managed(&self.managed_orders).settled(client, pending.original, || {
+                            crate::own_placements::result_ids(&result)
+                        });
                         let text = encode_notice(ServerNotice::Done {
                             command: pending.original,
                             result: Some(&result),
@@ -1254,6 +1300,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     }
                 }
                 Notice::CommandFailed { command, error } => {
+                    self.host.command_fences.remove(&command);
                     self.host.engine.clear_command_authority(command);
                     let pending = self.pending.remove(&command);
                     if let Some(pending) = &pending
@@ -1285,6 +1332,13 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     if let Some(pending) = pending
                         && let Some(client) = pending.client
                     {
+                        managed(&self.managed_orders).settled(client, pending.original, || {
+                            error
+                                .partial
+                                .as_ref()
+                                .map(|partial| partial.order_ids.clone())
+                                .unwrap_or_default()
+                        });
                         let text = encode_notice(ServerNotice::Done {
                             command: pending.original,
                             result: None,
@@ -1315,6 +1369,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     if let Some(pending) = self.pending.get(&command)
                         && let Some(client) = pending.client
                     {
+                        managed(&self.managed_orders).progress(client, pending.original, &receipts);
                         let text = encode_notice(ServerNotice::CommandProgress {
                             command: pending.original,
                             receipts: &receipts,
@@ -1491,6 +1546,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                         }
                         None
                     };
+                    managed(&self.managed_orders).quiet(&mut event);
                     let level = event.level.as_str();
                     self.route_log(
                         owner,
@@ -1516,6 +1572,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             // A released command may have reached the venue, even when the
             // fatal callback's output was withheld. Settle every owned waiter
             // once without fabricating a NotSent result or a new engine turn.
+            self.host.command_fences.clear();
             let pending: Vec<_> = self.pending.drain().map(|(_, pending)| pending).collect();
             self.host.engine.clear_command_authorities();
             for pending in pending {
@@ -1963,14 +2020,15 @@ impl<V: Venue, T: Transport> Account<V, T> {
 
     #[cfg(test)]
     fn command(&mut self, client: u64, command: Command) {
-        self.command_authorized(client, command, None);
+        self.command_guarded(client, command, None, None);
     }
 
-    fn command_authorized(
+    fn command_guarded(
         &mut self,
         client: u64,
         mut command: Command,
         authority: Option<safe_cex_engine::CommandAuthority>,
+        fence: Option<CommandFence>,
     ) {
         // TEAL-872: taken off the queue after its authority ended: nothing was sent
         if authority
@@ -2061,6 +2119,18 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 self.tickers();
                 return;
             }
+            // One engine serves every client, and hosted clients name tickers with
+            // `SetTickerSymbols`: one client's interest must not narrow another's.
+            Command::SetTickerInterest { .. } => {
+                self.send(
+                    client,
+                    Outgoing::Text(encode_notice(ServerNotice::Error {
+                        command: None,
+                        error: "ticker interest is not supported on a shared account",
+                    })),
+                );
+                return;
+            }
             // Shared and intent-neutral: the engine warns when nothing is live.
             Command::RepairSubscription(_) => {
                 self.handle(command);
@@ -2102,6 +2172,19 @@ impl<V: Venue, T: Transport> Account<V, T> {
             );
             return;
         };
+        if let Some(check) = &fence
+            && let Err(message) = check()
+        {
+            let error = VenueError::new(message).outcome(safe_cex_engine::error::Outcome::NotSent);
+            let text = encode_notice(ServerNotice::Done {
+                command: original,
+                result: None,
+                error: Some(error.legacy_text().into()),
+                detail: Some(&error),
+            });
+            self.send(client, Outgoing::Text(self.bounded_done(original, text)));
+            return;
+        }
         self.next_command = internal;
         *id = internal;
         if let Some(authority) = authority {
@@ -2123,6 +2206,9 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 self.send(client, Outgoing::Text(self.bounded_done(original, text)));
                 return;
             }
+        }
+        if let Some(fence) = fence {
+            self.host.command_fences.insert(internal, fence);
         }
         let own = self.own_symbols(&command);
         let legs = match &command {
@@ -2368,6 +2454,7 @@ fn command_id(command: &mut Command) -> Option<&mut u32> {
         | Command::FetchCandles { command, .. }
         | Command::Venue { command, .. } => Some(command),
         Command::SetTickerSymbols { .. }
+        | Command::SetTickerInterest { .. }
         | Command::SubscribeOrderBook { .. }
         | Command::UnsubscribeOrderBook { .. }
         | Command::SubscribeCandles { .. }
@@ -2682,7 +2769,7 @@ async fn connection(
                         Ok(input) => {
                             let control = match input {
                                 HostInput::PublicFeedUpdate(_) => unreachable!("provider controls are rejected before command dispatch"),
-                                HostInput::Command { command, .. } => Control::Command { client, command, authority: None },
+                                HostInput::Command { command, .. } => Control::Command { client, command, authority: None, fence: None },
                                 HostInput::PollScaleChanged { scale, ceiling_ms } => {
                                     Control::PollScaleChanged { client, scale, ceiling_ms }
                                 }
@@ -3008,6 +3095,19 @@ mod tests {
             if let Some(command) = text.strip_prefix("error:") {
                 let command = command.parse().expect("error command");
                 cx.command_error(command, "placement rejected");
+                return;
+            }
+            if let Some(id) = text.strip_prefix("cancelled:") {
+                cx.event(
+                    Level::Error,
+                    safe_cex_engine::log::code::ORDER_REJECTED,
+                    "cancelled",
+                    vec![
+                        ("exchangeCancel", "postOnly".into()),
+                        ("orderType", "limit".into()),
+                        ("clientOrderId", id.into()),
+                    ],
+                );
                 return;
             }
             if let Some(command) = text.strip_prefix("placed:") {
@@ -3366,6 +3466,44 @@ mod tests {
         assert_eq!(*sent.borrow(), [safe_cex_engine::Method::Post]);
     }
 
+    // TEAL-1190: a chase re-prices after its own post-only bounce, so clients hear of it as
+    // info; the same cancel of an order a user placed stays an error.
+    #[test]
+    fn an_exchange_cancel_of_an_algos_order_is_info() {
+        let (mut actor, mut receivers) = event_actor(4096);
+        while receivers[0].try_recv().is_ok() {}
+        let mut place = |command, managed: bool| {
+            let placed = Command::PlaceOrders {
+                command,
+                orders: Vec::new(),
+            };
+            if managed {
+                super::managed(&actor.managed_orders).manage(1, &placed);
+            }
+            actor.command(1, placed);
+            let internal = actor.next_command;
+            let mut heard = Vec::new();
+            for text in [internal.to_string(), format!("cancelled:native-{internal}")] {
+                let now = (actor.host.clock)();
+                actor.host.engine.handle(
+                    now,
+                    Event::WsMessage {
+                        socket: SocketId(1),
+                        text: &text,
+                    },
+                );
+                actor.execute();
+            }
+            while let Ok(Outgoing::Text(text)) = receivers[0].try_recv() {
+                heard.push(serde_json::from_str::<serde_json::Value>(&text).unwrap());
+            }
+            let event = heard.iter().find(|notice| notice["type"] == "event");
+            event.expect("the event is still sent")["level"].clone()
+        };
+        assert_eq!(place(71, true), "info");
+        assert_eq!(place(72, false), "error");
+    }
+
     // TEAL-872: a command taken off the account's queue after its authority ended is answered
     // notSent under its own id and never reaches the engine; one whose authority holds is
     // handled, its authority registered for the requests it owns.
@@ -3376,7 +3514,7 @@ mod tests {
         let handled =
             |actor: &Account<Stub, NoTransport>| actor.host.engine.venue().0.borrow().len();
         let (before, waiting) = (handled(&actor), actor.pending.len());
-        actor.command_authorized(
+        actor.command_guarded(
             1,
             Command::FetchLeverage {
                 command: 81,
@@ -3387,6 +3525,7 @@ mod tests {
                 assert!(revoked.revoke());
                 revoked.authority()
             }),
+            None,
         );
         let done = receive_notice(&mut receivers[0]);
         assert_eq!(done["type"], "done");
@@ -3395,13 +3534,14 @@ mod tests {
         assert_eq!(handled(&actor), before, "never handled");
         assert_eq!(actor.pending.len(), waiting, "nothing waits on it");
 
-        actor.command_authorized(
+        actor.command_guarded(
             1,
             Command::FetchLeverage {
                 command: 82,
                 symbol: "BTC-USD".into(),
             },
             Some(safe_cex_engine::test_support::Revocable::default().authority()),
+            None,
         );
         assert_eq!(handled(&actor), before + 1, "control: handled");
         let internal = *actor
@@ -3423,13 +3563,14 @@ mod tests {
         for end in ["done", "failed", "fatal"] {
             let (mut actor, mut receivers) = event_actor(4096);
             while receivers[0].try_recv().is_ok() {}
-            actor.command_authorized(
+            actor.command_guarded(
                 1,
                 Command::FetchLeverage {
                     command: 84,
                     symbol: "BTC-USD".into(),
                 },
                 Some(safe_cex_engine::test_support::Revocable::default().authority()),
+                None,
             );
             let internal = *actor
                 .pending

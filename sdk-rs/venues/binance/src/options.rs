@@ -765,8 +765,11 @@ impl BinanceFutures {
             Kind::Orders => {
                 let rows: Vec<OrderRow> =
                     serde_json::from_str(body).map_err(|_| error("Malformed option orders"))?;
+                // The cover never speaks for a contract this client does not carry; a row
+                // naming none might be on a carried one, so it still fails the read.
                 let orders = rows
                     .into_iter()
+                    .filter(|r| r.symbol.is_empty() || cx.store.market(&r.symbol).is_some())
                     .map(|r| r.order(cx.now))
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut seen = HashSet::new();
@@ -798,14 +801,20 @@ impl BinanceFutures {
                     .token
                     .take()
                     .ok_or_else(|| error("Missing order snapshot token"))?;
+                // Every row above mapped, so a read no row changed under covers the account.
+                let scope = safe_cex_engine::order_read_cover::OrderReadScope::Account {
+                    key: "options",
+                    account: &["options"],
+                };
                 // The token spans the entire response; no older read can clear a new mark.
                 if cx.store.orders_snapshot_current(&token)
                     && !self.option_state.orders_owed
-                    && cx.store.commit_orders_snapshot([token], |_| {
-                        self.account.observe_snapshot_orders(&orders);
-                        orders
-                    })
+                    && cx
+                        .orders_read_refusals(scope, |_| true, &orders)
+                        .is_some_and(|refused| refused.is_empty())
                 {
+                    self.account.observe_snapshot_orders(&orders);
+                    let _ = cx.commit_orders_read(scope, |_| true, orders, &[]);
                     cx.orders_reconciled_since(None, request.read_epoch);
                 }
             }

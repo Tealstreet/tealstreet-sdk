@@ -11,7 +11,7 @@ fn refuse(message: &str) -> SendResult {
     SendResult::Failed {
         message: message.into(),
         may_have_taken_effect: false,
-        venue_code: None,
+        fields: FailureFields::default(),
     }
 }
 
@@ -79,21 +79,18 @@ fn reprices_inside_the_band_a_refusal_teaches_in_the_same_pass() {
     assert_eq!(sent_prices(&world), vec![15_000.0, 37_500.0, 45_000.0]);
     assert_eq!(band(&world), Some(2_500.0));
     assert!(world.warnings().is_empty());
-    let repriced: Vec<(Option<f64>, f64)> = world
-        .events
-        .iter()
-        .filter_map(|event| match event {
-            Event::RepricedToBand {
-                from,
-                max_adverse_move_bps,
-                ..
-            } => Some((*from, *max_adverse_move_bps)),
-            _ => None,
-        })
+    let repriced: Vec<_> = world
+        .records()
+        .into_iter()
+        .filter(|record| record["event"] == "repricedToBand")
+        .map(|record| (record["from"].clone(), record["maxAdverseMoveBps"].clone()))
         .collect();
     assert_eq!(
         repriced,
-        vec![(Some(15_000.0), 3_750.0), (Some(37_500.0), 2_500.0)]
+        [
+            (15_000.0.into(), 3_750.0.into()),
+            (37_500.0.into(), 2_500.0.into())
+        ]
     );
 }
 

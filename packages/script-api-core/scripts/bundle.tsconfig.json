@@ -11,7 +11,7 @@
     "noEmit": true,
     "resolveJsonModule": true,
     "isolatedModules": true,
-    "types": ["node"],
+    "types": [],
     "paths": {
       "@tealstreet/safe-cex": ["../../../packages/safe-cex/src/index.ts"],
       "@tealstreet/safe-cex/*": ["../../../packages/safe-cex/*"],

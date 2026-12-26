@@ -739,6 +739,13 @@ impl Venue for Orderly {
     }
 
     type Pending = Pending;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
+        match pending {
+            Pending::Trade(request) => Some(request.command),
+            _ => None,
+        }
+    }
     fn startup_reads(pending: &Pending) -> safe_cex_engine::startup::Sections {
         use safe_cex_engine::startup::Sections as S;
         match pending {
@@ -1163,6 +1170,9 @@ impl Venue for Orderly {
     fn on_sign_error(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: VenueError) {
         cx.with_startup_request_failure(pending, error, |cx, pending, error| match pending {
             Pending::History(request) => self.history_refused(cx, request, error),
+            Pending::Trade(request) if error.outcome == Some(safe_cex_engine::Outcome::NotSent) => {
+                self.trade_failed(cx, request, error)
+            }
             pending => self.on_sign_failed(cx, pending, &error.message),
         });
     }

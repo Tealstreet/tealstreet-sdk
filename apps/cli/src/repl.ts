@@ -19,6 +19,7 @@ import chalk from 'chalk';
 import type { CLISession, PromptConfig } from '../../../packages/cli-core/src/index';
 import { accountsToStart } from './accountsToStart';
 import { watchOneShotChases } from './chaseAbandoned';
+import { createPriceWait, type PriceWait } from './oneShotPrices';
 import type { CommandContext } from '../../../packages/cli-core/src/commands/Command';
 import {
   executeCommand as cliExecuteCommand,
@@ -125,9 +126,7 @@ import {
 } from './footer-segments';
 import { enableStatusLine, redrawStatusLine } from './status-line';
 import { startListener, stopListener } from './listener';
-import { webhookBodyRefusal, webhookChainRefusal, webhookRefusal } from '@tealstreet/cli-core';
-import { restartWebhookRelay, startWebhookRelay, stopWebhookRelay } from './listener/webhook-relay';
-import { startAliasSync, stopAliasSync, syncAliasesIfStale } from './alias-sync';
+import { startAliasSync, stopAliasSync } from './alias-sync';
 import {
   readEnforcedRiskSettings,
   refreshEnforcedRiskSettings,
@@ -135,7 +134,6 @@ import {
   startEnforcedRiskRefresh,
   stopEnforcedRiskRefresh,
 } from './enforced-risk-settings';
-import { cmdWebhookClaim, cmdWebhookRelease, cmdWebhookStatus } from './listener/webhook-repl';
 import { cmdClientsList, cmdClientsRevoke } from './listener/clients';
 import { cmdHookList, cmdHookCreate, cmdHookRevoke, cmdHookRotate, cmdHookShow } from './listener/hook-repl';
 import { getAdapterContext, runWithAdapterContext } from './listener/adapter-context';
@@ -147,11 +145,13 @@ import { awaitScriptsLoaded, loadScripts, lookupScript, getScriptsDir } from './
 import { getCliTranspile } from './bun-transpile';
 import { parseScriptInvocation } from './script-dispatcher';
 import { BRAND } from './brand';
+import { onTerminalGone, stopOnce } from './broken-pipe';
+import { endReplSession, endReplSessionOnClose, isReplExitCommand, setReplSessionStop } from './repl-session-end';
 
 const adapter = createStandalonePlatformAdapter();
 /**
  * Errors a running chain step printed, wherever they came from (helpers such as the
- * webhook, hook and clients commands print and return). A step that printed one has
+ * hook and clients commands print and return). A step that printed one has
  * failed, so `retry`, `set ec` and the chain's stop rule see it like a throw.
  */
 const stepErrors = new AsyncLocalStorage<{ printed: number }>();
@@ -412,7 +412,7 @@ export function recreateReadline(): void {
       appendToHistory(trimmedLine);
       commandQueue = enqueueSessionWork(
         commandQueue,
-        () => processCommand(trimmedLine),
+        () => (isReplExitCommand(trimmedLine) ? sayGoodbyeAndEnd() : processCommand(trimmedLine)),
         (message) => adapter.printInfo(message),
       ).catch((error) => {
         if (!(error instanceof StorageSessionCancelledError)) console.error(error);
@@ -424,19 +424,22 @@ export function recreateReadline(): void {
     });
   });
 
-  newRl.on('close', () => {
-    // Skip if we're recreating readline (not a real close)
-    if (isRecreatingReadline) return;
-
-    if (stopMonitorFn) {
-      stopMonitorFn();
-    }
-    originalConsoleLog('\nGoodbye!');
-    process.exit(0);
-  });
+  endReplSessionOnClose(
+    newRl,
+    () => isRecreatingReadline,
+    () => {
+      if (stopMonitorFn) stopMonitorFn();
+      originalConsoleLog('\nGoodbye!');
+    },
+  );
 
   newRl.prompt();
 }
+
+const sayGoodbyeAndEnd = (): Promise<void> => {
+  adapter.printInfo('Goodbye!');
+  return endReplSession();
+};
 
 /**
  * Start watch account mode - continuously display positions and orders
@@ -1168,17 +1171,12 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
   // Handle login command
   if (command === 'login') {
     await login();
-    // The relay authenticated with the token that was current when it
-    // connected; reconnect it as whoever is signed in now.
-    restartWebhookRelay();
     return;
   }
 
   // Handle logout command
   if (command === 'logout') {
     logout();
-    // Alerts must stop with the session, not with the socket.
-    restartWebhookRelay();
     return;
   }
 
@@ -1196,20 +1194,6 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
   if (command.startsWith('clients revoke')) {
     const target = command.slice('clients revoke'.length).trim();
     cmdClientsRevoke(adapter, target || undefined);
-    return;
-  }
-
-  // Hosted webhook relay
-  if (command === 'webhook' || command === 'webhook status') {
-    await cmdWebhookStatus(adapter);
-    return;
-  }
-  if (command === 'webhook claim') {
-    await cmdWebhookClaim(adapter);
-    return;
-  }
-  if (command === 'webhook release') {
-    await cmdWebhookRelease(adapter);
     return;
   }
 
@@ -1978,14 +1962,6 @@ async function processCommandInSession(
       ? (exchangeManager.getExchange(ctx.accountOverride) ?? null)
       : session.currentExchange;
 
-  if (ctx?.untrustedBody) {
-    const bodyRefusal = webhookBodyRefusal(commandString);
-    if (bodyRefusal) {
-      adapter.printError(bodyRefusal);
-      return false;
-    }
-  }
-
   let result;
   try {
     result = preprocessCommand(commandString, {
@@ -2001,14 +1977,6 @@ async function processCommandInSession(
 
   for (const w of result.warnings) {
     adapter.printWarning(w.message);
-  }
-
-  if (ctx?.untrustedBody) {
-    const chainRefusal = webhookChainRefusal(result.steps);
-    if (chainRefusal) {
-      adapter.printError(chainRefusal);
-      return false;
-    }
   }
 
   // Chain execution with `;` / `&` semantics. Fire-and-forget steps
@@ -2078,18 +2046,6 @@ async function runStep(step: import('@tealstreet/cli-core').PreprocessedStep): P
     resolvedCommand = command;
   }
 
-  // A hosted webhook body is someone else's text; it may trade, not reconfigure the CLI.
-  if (getAdapterContext()?.untrustedBody) {
-    // A capture writes ~/.tealstreet/vars.json, which a later typed command reads.
-    const refusal =
-      webhookRefusal(resolvedCommand) ??
-      (step.captureTo !== undefined ? `"@${step.captureTo} = …" captures cannot be used in a webhook.` : null);
-    if (refusal) {
-      reportStepError(step, new Error(refusal));
-      return;
-    }
-  }
-
   // Phase 5 — `script:<name>` prefix dispatch. See SPEC §6.1.
   // Routes loaded scripts via `runScriptFromHost`, honoring the same
   // retry / capture / error-mode semantics as regular commands. The
@@ -2100,6 +2056,15 @@ async function runStep(step: import('@tealstreet/cli-core').PreprocessedStep): P
   if (resolvedCommand.startsWith('script:')) {
     await runScriptStep(resolvedCommand, step);
     return;
+  }
+
+  if (oneShotPriceWait) {
+    try {
+      await oneShotPriceWait.beforeStep(resolvedCommand);
+    } catch (e) {
+      reportStepError(step, e as Error);
+      return;
+    }
   }
 
   const fire = () => {
@@ -2573,39 +2538,30 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
   startAliasSync(preprocessStore, (message) => adapter.printWarning(message));
   startEnforcedRiskRefresh();
 
-  // Hosted webhooks (docs/plans/WEBHOOK_RELAY_v1.md). Each delivered body goes
-  // onto the SAME queue typed input uses, so an alert never interleaves with a
-  // chain the user is midway through.
-  startWebhookRelay({
-    runBody: (body, ctx) => {
-      // Drain the chain's last fire-and-forget step, or a one-step `buy` would
-      // ack `done` before the order is even placed.
-      // An alias in the body may have been defined on another listener moments ago.
-      const queued = enqueueSessionWork(
-        commandQueue,
-        async () => {
-          // It waited behind typed input; an alert past its expiry is stale.
-          if (ctx.expiresAt !== undefined && Date.now() > ctx.expiresAt) {
-            throw new Error('Not run: it waited behind your own commands past its expiry.');
-          }
-          await syncAliasesIfStale();
-          return runWithAdapterContext({ ...ctx, untrustedBody: true }, () =>
-            processCommand(body, { drainFinalInFlight: true }),
-          );
-        },
-        (message) => adapter.printInfo(message),
-      );
-      commandQueue = queued.then(
-        () => undefined,
-        () => undefined,
-      );
-      return queued;
-    },
-    notice: {
-      info: (message) => adapter.printInfo(message),
-      warn: (message) => adapter.printWarning(message),
-    },
+  // What the session stops when it ends, also when its terminal goes away under it (TEALSTREET-CLI-A/B).
+  // A hung-up pty ends readline and the terminal together: both callers await this one run.
+  const stopSession = stopOnce(async () => {
+    // Stop connection monitor
+    if (connectionMonitor) {
+      connectionMonitor.stop();
+      connectionMonitor = null;
+    }
+
+    // Stop network monitor
+    if (networkMonitor) {
+      networkMonitor.stop();
+      networkMonitor = null;
+    }
+
+    stopListener();
+    stopAliasSync();
+    stopEnforcedRiskRefresh();
+
+    // Stop all exchanges (primary and enabled)
+    await exchangeManager.stopAll();
   });
+  onTerminalGone(stopSession);
+  setReplSessionStop(stopSession);
 
   rl.on('line', (line) => {
     const command = line.trim();
@@ -2622,24 +2578,7 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
     commandQueue = enqueueSessionWork(
       commandQueue,
       async () => {
-        if (command === 'exit' || command === 'quit') {
-          adapter.printInfo('Goodbye!');
-          if (connectionMonitor) {
-            connectionMonitor.stop();
-            connectionMonitor = null;
-          }
-          if (networkMonitor) {
-            networkMonitor.stop();
-            networkMonitor = null;
-          }
-          stopListener();
-          stopWebhookRelay();
-          stopAliasSync();
-          stopEnforcedRiskRefresh();
-          // Stop all exchanges (primary and enabled)
-          await exchangeManager.stopAll();
-          process.exit(0);
-        }
+        if (isReplExitCommand(command)) return sayGoodbyeAndEnd();
 
         // Process command
         await processCommand(command);
@@ -2654,7 +2593,7 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
       (message) => adapter.printInfo(message),
     );
     // A command that throws must not leave the queue rejected: every later
-    // typed command and webhook would then fail without running.
+    // typed command and trigger would then fail without running.
     commandQueue = commandQueue.catch((err) => {
       if (!(err instanceof StorageSessionCancelledError)) {
         adapter.printError(`Error: ${err instanceof Error ? err.message : String(err)}`);
@@ -2662,31 +2601,7 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
     });
   });
 
-  rl.on('close', async () => {
-    // Skip if we're recreating readline (not a real close)
-    if (isRecreatingReadline) return;
-
-    // Stop connection monitor
-    if (connectionMonitor) {
-      connectionMonitor.stop();
-      connectionMonitor = null;
-    }
-
-    // Stop network monitor
-    if (networkMonitor) {
-      networkMonitor.stop();
-      networkMonitor = null;
-    }
-
-    stopListener();
-    stopWebhookRelay();
-    stopAliasSync();
-    stopEnforcedRiskRefresh();
-
-    // Stop all exchanges (primary and enabled)
-    await exchangeManager.stopAll();
-    process.exit(0);
-  });
+  endReplSessionOnClose(rl, () => isRecreatingReadline);
 }
 
 // Execute a single command and exit
@@ -2748,6 +2663,21 @@ export function getSessionInfo(): {
   };
 }
 
+/** Set only for a one-shot run, so the REPL never waits; `runStep` uses it for later steps. */
+let oneShotPriceWait: PriceWait | null = null;
+
+async function waitForOneShotPrices(
+  exchange: NonNullable<typeof session.currentExchange>,
+  commandString: string,
+): Promise<void> {
+  oneShotPriceWait = createPriceWait(exchange, {
+    symbol: () => session.currentSymbol,
+    store: preprocessStore,
+    warn: (message) => adapter.printWarning(message),
+  });
+  await oneShotPriceWait.beforeChain(commandString);
+}
+
 export async function runSingleCommand(
   commandString: string,
   accountName?: string,
@@ -2803,6 +2733,8 @@ export async function runSingleCommand(
 
   // Setup event listeners
   setupExchangeListeners(session.currentExchange, exchangeListenerContext, session.currentAccountName);
+  // Before the key check, so a key rejected during the wait is still caught by it.
+  await waitForOneShotPrices(session.currentExchange, commandString);
 
   // A rejected key is terminal for anything that needs the venue — running it
   // anyway is what printed a zeroed balance table that read as an empty
@@ -2881,6 +2813,7 @@ async function runSingleCommandJson(commandString: string, accountName?: string,
         }
 
         setupExchangeListeners(session.currentExchange, exchangeListenerContext, session.currentAccountName);
+        await waitForOneShotPrices(session.currentExchange, commandString);
         ensureCommandsRegistered();
         const requestedCommand = commandRegistry.find(commandString.trim().split(/\s+/)[0]?.toLowerCase() ?? '');
         const needsKey = requestedCommand?.requiresConnection !== false;

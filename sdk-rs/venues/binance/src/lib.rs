@@ -1454,12 +1454,21 @@ impl Venue for BinanceFutures {
     }
     // Futures `limits.amount.min` is max(LOT_SIZE, MARKET_LOT_SIZE) minQty; MARKET_LOT_SIZE
     // binds market orders only, so other kinds take LOT_SIZE, or the step where it is unknown.
+    // Spot's NOTIONAL has `applyMinToMarket` true on every symbol (live, 2026-12-22): not read.
     fn order_minimum(
         &self,
         market: &safe_cex_engine::model::Market,
         kind: safe_cex_engine::model::OrderType,
     ) -> safe_cex_engine::order_minimum::OrderMinimum {
-        let minimum = safe_cex_engine::order_minimum::OrderMinimum::of_market(market);
+        let minimum = safe_cex_engine::order_minimum::OrderMinimum {
+            value: self
+                .trading
+                .min_notional
+                .get(&market.symbol)
+                .copied()
+                .unwrap_or(0.0),
+            ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        };
         if !matches!(
             self.options.variant,
             Variant::UsdM | Variant::PortfolioMargin | Variant::CoinM
@@ -1540,10 +1549,9 @@ impl Venue for BinanceFutures {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
-    // Every open-orders census commits its cover (`settle_orders`); options
-    // reads commit none yet.
+    // Every open-orders census commits its cover (`settle_orders`; options in `publish_options`).
     fn refreshes_orders(&self) -> bool {
-        !self.is_options()
+        true
     }
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
         if self.is_options() {
@@ -1977,7 +1985,7 @@ impl Venue for BinanceFutures {
                     if let Some(notional) = m
                         .filters
                         .iter()
-                        .find(|f| f.filter_type == "MIN_NOTIONAL")
+                        .find(|f| matches!(&*f.filter_type, "MIN_NOTIONAL" | "NOTIONAL"))
                         .and_then(|f| f.notional.as_deref())
                     {
                         self.trading

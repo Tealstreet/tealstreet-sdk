@@ -1062,7 +1062,13 @@ impl Venue for Lighter {
                 ..minimum
             }
         } else {
-            minimum
+            safe_cex_engine::order_minimum::OrderMinimum {
+                value: self
+                    .metadata
+                    .get(&market.symbol)
+                    .map_or(0.0, |meta| meta.min_quote),
+                ..minimum
+            }
         }
     }
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {

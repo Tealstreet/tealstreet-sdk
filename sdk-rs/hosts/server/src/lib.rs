@@ -7,6 +7,8 @@ mod algo_notify;
 pub mod algos;
 pub mod audit;
 pub mod auth;
+pub mod automation;
+mod automation_lanes;
 pub mod config;
 pub mod delegated;
 #[cfg(test)]
@@ -14,6 +16,7 @@ mod delegated_e2e_io;
 pub mod delegated_memory;
 pub mod envelope;
 pub mod event_link;
+pub mod farthest_brackets;
 mod full_writes;
 pub mod host_notify;
 pub mod http;

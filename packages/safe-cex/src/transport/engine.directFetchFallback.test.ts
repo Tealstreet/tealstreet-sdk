@@ -193,4 +193,67 @@ describe('REST when the browser cannot reach the venue directly', () => {
       route.dispose!();
     }
   });
+
+  // Binance public reads skip account routing (browser-direct for every account), so only the
+  // public proxy can carry them: TEALSTREET-NEXT-EM9/EPW, a LOCAL account with no proxy or tunnel.
+  describe('Binance LOCAL, no proxy or tunnel', () => {
+    const FAPI = 'https://fapi.binance.com/fapi/v1/ticker/24hr';
+    const binanceDirect = (raw: Transport, failures: string[] = []) =>
+      createEngineTransport(
+        'binance',
+        { key: 'fixture-key', secret: 'fixture-secret', transport: tealstreetTransport },
+        raw,
+        undefined,
+        (message) => failures.push(message),
+      );
+
+    it('moves a public /fapi read to the public proxy after a direct network failure', async () => {
+      const { raw, dispatched } = browser();
+      const failures: string[] = [];
+      const route = binanceDirect(raw, failures);
+      try {
+        await expect(read(route, 1, FAPI)).rejects.toThrow(TypeError);
+        expect((await read(route, 2, FAPI)).status).toBe(200);
+        expect(dispatched).toEqual([FAPI, `${PUBLIC_PROXY}${FAPI}`]);
+        expect(failures).toEqual([]);
+      } finally {
+        route.dispose!();
+      }
+    });
+
+    it('keeps a keyed /fapi read on the direct route', async () => {
+      const { raw, dispatched } = browser();
+      const route = binanceDirect(raw);
+      const account = 'https://fapi.binance.com/fapi/v2/account?timestamp=1&signature=fixture';
+      try {
+        await expect(read(route, 1, FAPI)).rejects.toThrow(TypeError);
+        const packet = {
+          request: 2,
+          method: 'GET',
+          url: account,
+          headers: { 'X-MBX-APIKEY': 'fixture-key' },
+          intent: 'primary' as const,
+        };
+        await expect((await route.prepareHttp!(packet)).bind(packet).dispatch()).rejects.toThrow(TypeError);
+        expect(dispatched).toEqual([FAPI, account]);
+      } finally {
+        route.dispose!();
+      }
+    });
+
+    it('says visibly when the public proxy fails as well', async () => {
+      const { raw } = browser(undefined, () => new TypeError('Failed to fetch'));
+      const failures: string[] = [];
+      const route = binanceDirect(raw, failures);
+      try {
+        await expect(read(route, 1, FAPI)).rejects.toThrow(TypeError);
+        await expect(read(route, 2, FAPI)).rejects.toThrow(TypeError);
+        expect(failures).toEqual([
+          '[binance] The venue could not be reached directly or through the Tealstreet proxy (network error on both routes); public data keeps retrying with backoff',
+        ]);
+      } finally {
+        route.dispose!();
+      }
+    });
+  });
 });
