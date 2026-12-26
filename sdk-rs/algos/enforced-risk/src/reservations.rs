@@ -386,7 +386,7 @@ pub(crate) struct UnheardRange {
     pub(crate) max: f64,
 }
 
-/// Beyond this many fills in one journal, subsets are not enumerated: nothing absorbs until a resync.
+/// Beyond this many fills in one journal, subsets are not enumerated: only a whole side's fills are proven.
 pub(crate) const MAX_JOURNAL_FILLS: usize = 14;
 
 /// Statuses a venue read shows an order live in.
@@ -1501,6 +1501,40 @@ pub fn record_fill(
     out
 }
 
+/// TS: certainlyAbsorbedInFull. For a journal too long to enumerate: if every fill one way explains the move,
+/// one is certain when all the others and every unheard fill together fall short.
+fn certainly_absorbed_in_full(
+    fills: &[ReservationFill],
+    moved: f64,
+    unheard: UnheardRange,
+    tolerance: f64,
+) -> Vec<usize> {
+    let mut absorbed = Vec::new();
+    for way in [1.0, -1.0] {
+        let total = fills.iter().fold(0.0, |sum, fill| {
+            sum + math_max(0.0, way * fill.signed_native)
+        });
+        let (least, most) = if way > 0.0 {
+            (unheard.min, unheard.max)
+        } else {
+            (-unheard.max, -unheard.min)
+        };
+        let rest = way * moved - total;
+        if rest < least - tolerance || rest > most + tolerance {
+            continue;
+        }
+        for (i, fill) in fills.iter().enumerate() {
+            let size = way * fill.signed_native;
+            if size > 0.0 && total - size + most < way * moved - tolerance {
+                absorbed.push(i);
+            }
+        }
+    }
+    // TS adds to a `Set` and reads it in fill order
+    absorbed.sort_unstable();
+    absorbed
+}
+
 /// TS: certainlyAbsorbed. Indices of fills in every explanation of the move (TS `Set<number>`,
 /// ascending).
 pub(crate) fn certainly_absorbed(
@@ -1510,10 +1544,13 @@ pub(crate) fn certainly_absorbed(
     scale: f64,
 ) -> Vec<usize> {
     let n = fills.len();
-    if n == 0 || n > MAX_JOURNAL_FILLS {
+    if n == 0 {
         return Vec::new();
     }
     let tolerance = noise(scale);
+    if n > MAX_JOURNAL_FILLS {
+        return certainly_absorbed_in_full(fills, moved, unheard, tolerance);
+    }
     let mut must: u32 = (1 << n) - 1;
     let mut any = false;
     for mask in 0u32..(1 << n) {
