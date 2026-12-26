@@ -291,7 +291,10 @@ fn repair_unknown_halts_before_next_candidate() -> Result {
                 _ => None,
             })
             .ok_or("missing settled repair journal telemetry")?;
-        assert!(event.message.contains(ENGINE_UNKNOWN_TEXT));
+        assert!(safe_cex_engine::error::carries_guidance(
+            &event.message,
+            ENGINE_UNKNOWN_TEXT
+        ));
         let prefix_event = transport
             .events
             .iter()

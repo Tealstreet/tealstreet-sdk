@@ -1834,8 +1834,12 @@ impl Grvt {
                                 error: Some(Box::new(error.clone())),
                             }
                         } else {
-                            error.venue_message = Some(error.message.clone().into());
-                            error.message = UNKNOWN_TEXT.into();
+                            // The identities to reconcile stay in the diagnostic, not the user's text.
+                            let said = std::mem::take(&mut error.message);
+                            let reason = said.split("; ").next().unwrap_or_default();
+                            error.message =
+                                safe_cex_engine::error::with_detail(UNKNOWN_TEXT, reason);
+                            error.venue_message = Some(said.into());
                             error.outcome = Some(Outcome::Unknown);
                             // The terminal Unknown reports once through the closed projection.
                             ElementResult::Unknown {

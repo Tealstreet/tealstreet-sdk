@@ -1054,7 +1054,8 @@ fn a_native_batch_item_rate_limit_stops_lots_while_definite_refusals_continue() 
             "{error:?}"
         );
         if rate_limited {
-            assert!(error.message.contains(
+            assert!(safe_cex_engine::error::carries_guidance(
+                &error.message,
                 "We couldn’t confirm this change. Check your open orders before trying again."
             ));
             let rows = error.elements.as_ref().unwrap();

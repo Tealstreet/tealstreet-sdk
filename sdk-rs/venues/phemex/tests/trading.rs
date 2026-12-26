@@ -723,10 +723,10 @@ fn split_definite_refusal_then_unknown_still_stops_suffix() {
     assert!(writes(&actions).is_empty());
     let error = failure(&actions);
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
-    assert_eq!(
-        error.message,
+    assert!(safe_cex_engine::error::carries_guidance(
+        &error.message,
         "We couldn’t confirm this change. Check your open orders before trying again."
-    );
+    ));
     let rows = error.elements.as_ref().unwrap();
     assert!(matches!(
         rows[0].result,
@@ -781,7 +781,10 @@ fn assert_split_unknown(unknown: usize, body: Value) {
     assert!(writes(&actions).is_empty(), "no suffix after Unknown");
     let error = failure(&actions);
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
-    assert_eq!(error.message, GUIDANCE);
+    assert!(safe_cex_engine::error::carries_guidance(
+        &error.message,
+        GUIDANCE
+    ));
     assert_eq!(
         error
             .partial
@@ -812,7 +815,7 @@ fn assert_split_unknown(unknown: usize, body: Value) {
             );
         } else if index == unknown {
             assert!(
-                matches!(&row.result, ElementResult::Unknown { error } if error.message == GUIDANCE && error.outcome == Some(safe_cex_engine::Outcome::Unknown))
+                matches!(&row.result, ElementResult::Unknown { error } if safe_cex_engine::error::carries_guidance(&error.message, GUIDANCE) && error.outcome == Some(safe_cex_engine::Outcome::Unknown))
             );
         } else {
             assert_eq!(row.result, ElementResult::NotSent { error: None });

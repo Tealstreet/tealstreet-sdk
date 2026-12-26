@@ -364,7 +364,10 @@ fn second_review_native_unknown_emits_telemetry_and_journal() {
                 "HTTP-200 native Unknown must emit telemetry"
             );
             assert_eq!(events[0].level, safe_cex_engine::log::Level::Warn);
-            assert!(events[0].message.contains(support::ENGINE_UNKNOWN_TEXT));
+            assert!(safe_cex_engine::error::carries_guidance(
+                &events[0].message,
+                support::ENGINE_UNKNOWN_TEXT
+            ));
             assert!(events[0].fields.iter().any(|(key, value)| *key == "command"
                 && *value == safe_cex_engine::log::Value::Num(902.)));
             let error = applied_failure(&h, 902);
@@ -373,7 +376,10 @@ fn second_review_native_unknown_emits_telemetry_and_journal() {
             else {
                 panic!("native Unknown journal row")
             };
-            assert!(error.message.contains(support::ENGINE_UNKNOWN_TEXT));
+            assert!(safe_cex_engine::error::carries_guidance(
+                &error.message,
+                support::ENGINE_UNKNOWN_TEXT
+            ));
         } else {
             assert!(!h.notices.iter().any(|notice| matches!(notice, safe_cex_engine::Notice::Event(event) if event.code == "order.outcome_unknown")));
             assert!(!h.unknown.contains(&902));
@@ -1762,11 +1768,10 @@ fn cancel_all_failed_read_retains_unknown_scope_and_warning() {
     h.advance(0.0);
     let error = applied_failure(&h, 998);
     assert_eq!(error.outcome, Some(Outcome::Unknown));
-    assert!(
-        error.message.contains(
-            "We couldn’t confirm this change. Check your open orders before trying again."
-        )
-    );
+    assert!(safe_cex_engine::error::carries_guidance(
+        &error.message,
+        "We couldn’t confirm this change. Check your open orders before trying again."
+    ));
     let rows = error.elements.as_ref().expect("cancel-all scope journal");
     assert_eq!(rows.len(), 1);
     assert!(
@@ -5025,10 +5030,10 @@ fn cancel_unknown_pair() -> Harness {
 fn applied_cancel_unknown_has_actionable_guidance_and_native_diagnostics() {
     let h = cancel_unknown_pair();
     let error = spot_parity_error(&h, 120);
-    assert_eq!(
-        error.message,
+    assert!(safe_cex_engine::error::carries_guidance(
+        &error.message,
         "We couldn’t confirm this change. Check your open orders before trying again."
-    );
+    ));
     assert_eq!(error.venue_code.as_deref(), Some("10016"));
     assert_eq!(
         error.venue_message.as_deref(),
@@ -5313,9 +5318,7 @@ fn cancel_journal_terminal_case(failure: &str) {
         let error = spot_parity_error(&h, 124);
         assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Timeout));
         assert_eq!(
-            error.message.starts_with(
-                "We couldn’t confirm this change. Check your open orders before trying again."
-            ),
+            error.message.starts_with("We couldn’t confirm this change"),
             failure == "timeout",
             "whole-Plan expiry must own the seal; call timeout remains venue-presented"
         );
@@ -7756,13 +7759,14 @@ fn spot_ts_parity_unknown_stops_lots_and_batch_with_canonical_evidence() {
         let error = spot_parity_error(&h, 195);
         assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
         assert!(
-            error
-                .message
-                .contains(if status.is_some_and(|status| status >= 500) {
+            safe_cex_engine::error::carries_guidance(
+                &error.message,
+                if status.is_some_and(|status| status >= 500) {
                     ENGINE_UNKNOWN_TEXT
                 } else {
                     support::ENGINE_UNKNOWN_TEXT
-                }),
+                }
+            ),
             "{error:?}"
         );
         assert_eq!(error.partial.as_ref().unwrap().order_ids, ["placed-prefix"]);
@@ -8043,11 +8047,10 @@ fn write_pacing_prevents_a_spot_burst_and_keeps_rate_limit_unknown() {
     assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
     assert_eq!(error.venue_code.as_deref(), Some("10018"));
-    assert!(
-        error.message.contains(
-            "We couldn’t confirm this change. Check your open orders before trying again."
-        )
-    );
+    assert!(safe_cex_engine::error::carries_guidance(
+        &error.message,
+        "We couldn’t confirm this change. Check your open orders before trying again."
+    ));
     h.advance(2000.0);
     assert!(
         !h.has_request("/v5/order/create"),

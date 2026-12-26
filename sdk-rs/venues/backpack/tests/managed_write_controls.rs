@@ -129,7 +129,8 @@ fn hosted_unknown_child_halts_and_keeps_native_metadata_and_ids()
         );
         let out = actions(&mut e);
         let error = failure(&out, 722);
-        assert!(error.message.contains(
+        assert!(safe_cex_engine::error::carries_guidance(
+            &error.message,
             "We couldn’t confirm this change. Check your open orders before trying again."
         ));
         assert_eq!(error.outcome, Some(Outcome::Unknown));

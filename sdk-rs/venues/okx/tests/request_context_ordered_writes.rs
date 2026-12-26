@@ -1488,7 +1488,10 @@ fn unknown_after_a_signature_refusal_keeps_the_engine_http_sealing_text() {
     assert_eq!(elements.len(), 1);
     assert!(matches!(&elements[0].result,
         safe_cex_engine::write_plan::ElementResult::Unknown { error }
-            if error.message.contains(support::ENGINE_HTTP_UNKNOWN_TEXT)
+            if safe_cex_engine::error::carries_guidance(
+                &error.message,
+                support::ENGINE_HTTP_UNKNOWN_TEXT
+            )
     ));
 }
 

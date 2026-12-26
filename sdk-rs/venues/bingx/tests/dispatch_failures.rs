@@ -456,7 +456,10 @@ fn unclassified_native_response_after_or_before_unsent_cancel_is_unknown() {
             );
             const ENGINE_UNKNOWN_TEXT: &str =
                 "We couldn’t confirm this change. Check your open orders before trying again.";
-            assert!(h.error().message.contains(ENGINE_UNKNOWN_TEXT));
+            assert!(safe_cex_engine::error::carries_guidance(
+                &h.error().message,
+                ENGINE_UNKNOWN_TEXT
+            ));
         }
     }
 }

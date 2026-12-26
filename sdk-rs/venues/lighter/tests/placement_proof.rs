@@ -203,7 +203,10 @@ fn an_unproven_placement_polls_then_reports_unknown_never_ok() {
                 panic!("an unproven placement is never ok: {result:?}");
             };
             assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
-            assert!(error.message.contains(ENGINE_UNKNOWN_TEXT), "{error:?}");
+            assert!(
+                error.message.contains("We couldn’t confirm this change"),
+                "{error:?}"
+            );
             assert!(error.message.contains(&id), "{error:?}");
             assert!(
                 (NOW + 9_999.0..NOW + 10_500.0).contains(&at),

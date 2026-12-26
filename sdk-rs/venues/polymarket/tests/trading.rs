@@ -422,7 +422,10 @@ fn oversized_native_unknown_has_one_report_and_indexed_outcomes_without_resend()
             h.respond(request.clone(), 200, body);
             let error = h.failures.last().unwrap();
             assert_eq!(error.outcome, Some(Outcome::Unknown));
-            assert_eq!(error.message, UNKNOWN_OUTCOME_TEXT);
+            assert!(safe_cex_engine::error::carries_guidance(
+                &error.message,
+                UNKNOWN_OUTCOME_TEXT
+            ));
             assert!(
                 error
                     .venue_message
@@ -451,7 +454,7 @@ fn oversized_native_unknown_has_one_report_and_indexed_outcomes_without_resend()
             }
             assert!(
                 matches!(&elements[index].result, ElementResult::Unknown { error }
-                if error.message == UNKNOWN_OUTCOME_TEXT && error.outcome == Some(Outcome::Unknown))
+                if safe_cex_engine::error::carries_guidance(&error.message, UNKNOWN_OUTCOME_TEXT) && error.outcome == Some(Outcome::Unknown))
             );
             assert!(
                 elements[index + 1..]
@@ -618,7 +621,9 @@ fn dispatched_ambiguous_writes_are_unknown_without_resend_or_replacement() {
             let elements = error.elements.as_ref().expect("mutation journal");
             assert!(
                 matches!(&elements[index].result, ElementResult::Unknown { error }
-                if error.message.contains(safe_cex_engine::UNKNOWN_OUTCOME_TEXT))
+                if error.message.contains("We couldn’t confirm this change")),
+                "{operation} {status} {body}: {}",
+                serde_json::to_string(&elements[index].result).unwrap()
             );
             if operation == "replacement" {
                 assert!(matches!(&elements[0].result, ElementResult::Applied {
@@ -1141,7 +1146,7 @@ fn partial_batch_errors_return_every_acknowledged_id_for_network_and_venue_failu
         assert_eq!(result["totalOrderCount"], 2);
         assert_eq!(result["failedOrderIndex"], 1);
         assert!(result["message"].as_str().unwrap().contains(if network {
-            "We couldn’t confirm this change. Check your open orders before trying again."
+            "We couldn’t confirm this change: lost second response. Check"
         } else {
             "insufficient"
         }));
@@ -1804,9 +1809,15 @@ fn write_failures_preserve_definitive_text_and_separate_ambiguous_diagnostics() 
         );
         let text = text.map_or_else(|| format!("Polymarket HTTP {status}: {body}"), Into::into);
         if matches!(status, 408 | 429 | 500..) {
-            assert_eq!(
-                h.done,
-                [(9, Err("We couldn’t confirm this change. Check your open orders before trying again.".into()))]
+            let [(9, Err(message))] = h.done.as_slice() else {
+                panic!("{:?}", h.done)
+            };
+            assert!(
+                safe_cex_engine::error::carries_guidance(
+                    message,
+                    safe_cex_engine::UNKNOWN_OUTCOME_TEXT
+                ),
+                "{message}"
             );
             assert_eq!(error.venue_message.as_deref(), Some(text.as_str()));
         } else if status != 200 || text.starts_with("Polymarket placement") {
@@ -1829,7 +1840,7 @@ fn write_failures_preserve_definitive_text_and_separate_ambiguous_diagnostics() 
     );
     assert_eq!(
         h.failures[0].message,
-        "We couldn’t confirm this change. Check your open orders before trying again."
+        "We couldn’t confirm this change: connection reset. Check your open orders before trying again."
     );
     assert_eq!(
         h.failures[0].venue_message.as_deref(),
@@ -1906,7 +1917,7 @@ fn aggregation_normalizes_transport_unknown_warning() {
                 .contains("check open orders"),
         "{error:?}"
     );
-    assert!(!text.contains("connection reset"), "{text}");
+    assert!(text.contains("change: fixture connection reset"), "{text}");
     assert_eq!(h.writes(), 0, "no resend or third placement");
 }
 
@@ -1952,7 +1963,11 @@ fn aggregation_keeps_unknown_warning_and_stops_after_a_refusal() {
                     .contains("check open orders"),
             "{error:?}"
         );
-        assert!(!text.contains("refused"), "{text}");
+        // After the colon it is Polymarket's own text, named as such (TEAL-1221).
+        assert!(
+            !text.split(": ").next().unwrap().contains("refused"),
+            "{text}"
+        );
         assert_eq!(h.writes(), 0, "no resend or third placement");
     }
 }

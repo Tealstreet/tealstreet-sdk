@@ -294,7 +294,7 @@ fn unknown_outcome(mut error: VenueError) -> VenueError {
         if !error.message.contains("Check your open orders")
             && !error.message.contains("Check Open Orders")
         {
-            error.message = format!("{canonical} {}", error.message);
+            error.message = safe_cex_engine::error::with_detail(canonical, &error.message);
         }
         error.presents = true;
     }

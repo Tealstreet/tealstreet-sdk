@@ -63,7 +63,7 @@ fn assert_journal(actions: &[Action], client: &str, unknown: bool) {
             matches!(&elements[0].result, ElementResult::Unknown { error }
             if error.outcome == Some(Outcome::Unknown)
                 && error.kind == Some(ErrorKind::RateLimited)
-                && error.message.contains(UNKNOWN_OUTCOME_TEXT)
+                && safe_cex_engine::error::carries_guidance(&error.message, UNKNOWN_OUTCOME_TEXT)
                 && error.venue_code.as_deref() == Some("429"))
         );
     } else {
@@ -83,7 +83,10 @@ fn assert_journal(actions: &[Action], client: &str, unknown: bool) {
 fn oversized_native_unknown_uses_required_literal() {
     let (actions, _) = native_failure(5.0, "429");
     assert_eq!(failure(&actions).outcome, Some(Outcome::Unknown));
-    assert!(failure(&actions).message.contains(UNKNOWN_OUTCOME_TEXT));
+    assert!(safe_cex_engine::error::carries_guidance(
+        &failure(&actions).message,
+        UNKNOWN_OUTCOME_TEXT
+    ));
     assert_eq!(failure(&actions).kind, Some(ErrorKind::RateLimited));
     assert_eq!(failure(&actions).venue_code.as_deref(), Some("429"));
     assert_eq!(
@@ -96,7 +99,10 @@ fn oversized_native_unknown_uses_required_literal() {
 fn within_max_native_unknown_uses_required_literal() {
     let (actions, _) = native_failure(100.0, "429");
     assert_eq!(failure(&actions).outcome, Some(Outcome::Unknown));
-    assert!(failure(&actions).message.contains(UNKNOWN_OUTCOME_TEXT));
+    assert!(safe_cex_engine::error::carries_guidance(
+        &failure(&actions).message,
+        UNKNOWN_OUTCOME_TEXT
+    ));
 }
 
 #[test]
@@ -155,7 +161,10 @@ fn native_unknown_emits_one_outcome_event() {
 fn definite_oversized_refusal_keeps_native_outcome_without_unknown_reporting() {
     let (actions, client) = native_failure(5.0, "42002");
     assert_eq!(failure(&actions).outcome, Some(Outcome::Rejected));
-    assert!(!failure(&actions).message.contains(UNKNOWN_OUTCOME_TEXT));
+    assert!(!safe_cex_engine::error::carries_guidance(
+        &failure(&actions).message,
+        UNKNOWN_OUTCOME_TEXT
+    ));
     assert!(
         command_errors(&actions)
             .iter()
@@ -202,7 +211,10 @@ fn mixed_batch_journal_correlates_native_rows_and_retains_accepted_ids() {
     );
     assert!(writes(&actions).is_empty());
     let error = failure(&actions);
-    assert!(error.message.contains(UNKNOWN_OUTCOME_TEXT));
+    assert!(safe_cex_engine::error::carries_guidance(
+        &error.message,
+        UNKNOWN_OUTCOME_TEXT
+    ));
     assert_eq!(error.partial.as_ref().unwrap().order_ids, ["100"]);
     let elements = error.elements.as_ref().unwrap();
     assert_eq!(elements.len(), 3);
@@ -270,7 +282,10 @@ fn unbatched_oversized_unknowns_stop_without_dispatching_the_next_order() {
         );
         assert!(writes(&actions).is_empty(), "{kind:?}");
         assert!(
-            failure(&actions).message.contains(UNKNOWN_OUTCOME_TEXT),
+            safe_cex_engine::error::carries_guidance(
+                &failure(&actions).message,
+                UNKNOWN_OUTCOME_TEXT
+            ),
             "{kind:?}"
         );
         assert_eq!(command_errors(&actions), [UNKNOWN_OUTCOME_TEXT]);
@@ -318,7 +333,10 @@ fn earlier_accepted_step_survives_in_unknown_journal() {
     );
     assert!(writes(&actions).is_empty());
     let error = failure(&actions);
-    assert!(error.message.contains(UNKNOWN_OUTCOME_TEXT));
+    assert!(safe_cex_engine::error::carries_guidance(
+        &error.message,
+        UNKNOWN_OUTCOME_TEXT
+    ));
     assert_eq!(error.partial.as_ref().unwrap().order_ids, ["100"]);
     let elements = error.elements.as_ref().unwrap();
     assert_eq!(elements.len(), 3);

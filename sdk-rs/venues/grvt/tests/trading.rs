@@ -484,10 +484,10 @@ fn above_max_failure(actions: &[Action]) -> &safe_cex_engine::VenueError {
 fn above_max_unknown_create_uses_canonical_guidance_and_retains_diagnostic() {
     let (actions, client, _) = above_max_unknown_trace(false);
     let error = above_max_failure(&actions);
-    assert_eq!(
-        error.message,
+    assert!(safe_cex_engine::error::carries_guidance(
+        &error.message,
         "We couldn’t confirm this change. Check your open orders before trying again."
-    );
+    ));
     let diagnostic = error.venue_message.as_deref().expect("native diagnostic");
     assert!(diagnostic.contains("GRVT create response has no identity"));
     assert!(diagnostic.contains(&format!(
@@ -504,10 +504,10 @@ fn above_max_unknown_create_has_indexed_unknown_and_unissued_outcomes() {
     assert_eq!(rows[0]["index"], 0);
     assert_eq!(rows[0]["clientOrderId"], client);
     assert_eq!(rows[0]["status"], "unknown");
-    assert_eq!(
-        rows[0]["error"]["message"],
+    assert!(safe_cex_engine::error::carries_guidance(
+        rows[0]["error"]["message"].as_str().unwrap(),
         "We couldn’t confirm this change. Check your open orders before trying again."
-    );
+    ));
     assert_eq!(rows[1]["index"], 1);
     assert_eq!(rows[1]["status"], "notSent");
     assert!(rows[1].get("error").is_none());
@@ -551,10 +551,10 @@ fn above_max_unknown_create_preserves_acknowledged_prefix() {
     let (actions, _, accepted) = above_max_unknown_trace(true);
     let accepted = accepted.unwrap();
     let error = above_max_failure(&actions);
-    assert_eq!(
-        error.message,
+    assert!(safe_cex_engine::error::carries_guidance(
+        &error.message,
         "We couldn’t confirm this change. Check your open orders before trying again."
-    );
+    ));
     let partial = error.partial.as_ref().expect("accepted prefix IDs");
     assert_eq!(partial.order_ids, std::slice::from_ref(&accepted));
     assert_eq!(partial.total, Some(3));
@@ -1272,10 +1272,10 @@ fn uncertain_write_is_not_retried_and_exposes_reconciliation_identity() {
         },
     );
     let actions: Vec<_> = drain(&mut e).collect();
-    assert_eq!(
-        failure(&actions).message,
+    assert!(safe_cex_engine::error::carries_guidance(
+        &failure(&actions).message,
         "We couldn’t confirm this change. Check your open orders before trying again."
-    );
+    ));
     assert!(
         failure(&actions)
             .venue_message
@@ -2495,10 +2495,10 @@ fn gateway_failure_on_create_keeps_reconcile_advice() {
         "create_order",
     );
     let actions = reply(&mut e, &r, 502, "<html>bad gateway</html>");
-    assert_eq!(
-        failure(&actions).message,
+    assert!(safe_cex_engine::error::carries_guidance(
+        &failure(&actions).message,
         "We couldn’t confirm this change. Check your open orders before trying again."
-    );
+    ));
     let error = failure(&actions)
         .venue_message
         .as_deref()

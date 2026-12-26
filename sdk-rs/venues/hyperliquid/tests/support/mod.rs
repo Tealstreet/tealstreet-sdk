@@ -652,10 +652,10 @@ pub fn assert_unknown_publication(
     };
     assert_eq!(error["outcome"], "unknown");
     assert!(
-        error["message"]
-            .as_str()
-            .expect("terminal message")
-            .contains(standard),
+        safe_cex_engine::error::carries_guidance(
+            error["message"].as_str().expect("terminal message"),
+            standard
+        ),
         "{error}"
     );
     let elements = error["elements"].as_array().expect("published journal");
@@ -668,7 +668,8 @@ pub fn assert_unknown_publication(
         let message = row["error"]["message"].as_str().expect("element message");
         // Engine-sealed HTTP rows keep the engine's unproven-envelope guidance.
         assert!(
-            message.contains(standard) || message.contains(http),
+            safe_cex_engine::error::carries_guidance(message, standard)
+                || safe_cex_engine::error::carries_guidance(message, http),
             "{row}"
         );
     }

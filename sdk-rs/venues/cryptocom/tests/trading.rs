@@ -20,7 +20,7 @@ fn assert_unknown(h: &Harness, command: u32, placed: &[&str]) {
     assert_eq!(errors.len(), 1, "one journal terminal");
     assert_eq!(errors[0].outcome, Some(safe_cex_engine::Outcome::Unknown));
     assert!(
-        errors[0].message.contains(ENGINE_UNKNOWN_TEXT),
+        safe_cex_engine::error::carries_guidance(&errors[0].message, ENGINE_UNKNOWN_TEXT),
         "{}",
         errors[0].message
     );

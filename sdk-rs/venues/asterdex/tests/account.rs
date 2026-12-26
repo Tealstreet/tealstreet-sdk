@@ -1928,7 +1928,7 @@ fn assert_unknown_stop(h: &H) {
     // Native detail sits between what happened and the single action (#3726).
     assert!(
         (error.contains("wasn’t confirmed")
-            || error.contains("The exchange reply didn’t confirm this change."))
+            || error.contains("The exchange reply didn’t confirm this change"))
             && error.matches("Check your open orders").count() == 1,
         "{error}"
     );

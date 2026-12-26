@@ -269,7 +269,7 @@ fn assert_unknown_stop(h: &Harness) {
         safe_cex_engine::write_plan::ElementResult::NotSent { error: None }
     )));
     assert!(
-        error.message.contains(ENGINE_UNKNOWN_TEXT),
+        safe_cex_engine::error::carries_guidance(&error.message, ENGINE_UNKNOWN_TEXT),
         "{}",
         error.message
     );

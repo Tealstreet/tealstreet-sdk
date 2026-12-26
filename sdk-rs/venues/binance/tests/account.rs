@@ -549,7 +549,7 @@ fn cancel_all_reports_a_partial_failure_and_only_marks_what_succeeded() {
     assert_eq!(
         h.result(11),
         Some(&Err(
-            "The exchange reply didn’t confirm this change. Check your open orders before trying again."
+            "The exchange reply didn’t confirm this change: Internal error; unable to process your request. Please try again (-1001). Check your open orders before trying again."
                 .into()
         ))
     );
@@ -1457,11 +1457,18 @@ fn trading_failures_carry_the_binance_code_kind_and_outcome() {
             error.message
         );
         if status >= 500 {
-            assert_eq!(
-                error.message,
-                "The exchange reply didn’t confirm this change. Check your open orders before trying again."
-            );
             let native: Option<serde_json::Value> = serde_json::from_str(body).ok();
+            assert!(safe_cex_engine::error::carries_guidance(
+                &error.message,
+                "The exchange reply didn’t confirm this change. Check your open orders before trying again."
+            ));
+            // Binance's own code is named whenever its body gave one (TEAL-1221).
+            assert_eq!(
+                error.message.contains(": "),
+                native.is_some(),
+                "{}",
+                error.message
+            );
             assert_eq!(
                 error.venue_message.as_deref(),
                 native

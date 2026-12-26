@@ -179,14 +179,14 @@ fn unknown_stop(path: &str) -> Result {
         let error = failure(&out)?;
         assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
         assert!(
-            error.message.contains(ENGINE_UNKNOWN_TEXT),
+            safe_cex_engine::error::carries_guidance(&error.message, ENGINE_UNKNOWN_TEXT),
             "{}",
             error.message
         );
         let elements = error.elements.as_ref().ok_or("missing journal")?;
         assert_eq!(elements.len(), count);
         assert!(
-            matches!(&elements[unknown].result,ElementResult::Unknown { error } if error.message.contains(ENGINE_UNKNOWN_TEXT))
+            matches!(&elements[unknown].result,ElementResult::Unknown { error } if safe_cex_engine::error::carries_guidance(&error.message, ENGINE_UNKNOWN_TEXT))
         );
         assert!(
             elements[unknown + 1..]
@@ -207,7 +207,7 @@ fn unknown_stop(path: &str) -> Result {
                 }
             ));
         }
-        assert!(out.iter().any(|action| matches!(action,Action::Notice(Notice::Event(event)) if event.code=="order.outcome_unknown" && event.message.contains(ENGINE_UNKNOWN_TEXT))));
+        assert!(out.iter().any(|action| matches!(action,Action::Notice(Notice::Event(event)) if event.code=="order.outcome_unknown" && safe_cex_engine::error::carries_guidance(&event.message, ENGINE_UNKNOWN_TEXT))));
         reply(&mut engine, &request, 200, r#"{"id":"late"}"#);
         assert!(!actions(&mut engine).iter().any(|action| matches!(
             action,

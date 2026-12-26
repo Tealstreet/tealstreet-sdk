@@ -1458,9 +1458,13 @@ fn a_refused_cancel_all_sweep_fails_the_command_even_after_row_cancels() {
                 }
                 if error.outcome == Some(safe_cex_engine::Outcome::Unknown) {
                     assert!(
-                        error
-                            .message
-                            .contains("The exchange reply didn’t confirm this change. Check your open orders before trying again.") || error.message.contains("We couldn’t confirm this change. Check your open orders before trying again.")
+                        safe_cex_engine::error::carries_guidance(
+                            &error.message,
+                            "The exchange reply didn’t confirm this change. Check your open orders before trying again."
+                        ) || safe_cex_engine::error::carries_guidance(
+                            &error.message,
+                            "We couldn’t confirm this change. Check your open orders before trying again."
+                        )
                     );
                 } else {
                     assert!(message.contains(told), "{v3} {status} {body}: {message}");

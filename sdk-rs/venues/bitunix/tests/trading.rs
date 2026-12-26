@@ -22,7 +22,10 @@ fn assert_unknown_notice(actions: &[Action], command: u32, placed: &[&str]) {
     let error = failures[0];
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
     assert!(
-        error.message.contains("The exchange reply didn’t confirm this change. Check your open orders before trying again.") || error.message.contains(ENGINE_UNKNOWN_TEXT),
+        safe_cex_engine::error::carries_guidance(
+            &error.message,
+            "The exchange reply didn’t confirm this change. Check your open orders before trying again."
+        ) || safe_cex_engine::error::carries_guidance(&error.message, ENGINE_UNKNOWN_TEXT),
         "{}",
         error.message
     );
@@ -48,7 +51,10 @@ fn assert_unknown_inventory(actions: &[Action], command: u32, expected: &[(&str,
                 return None;
             }
             assert_eq!(event.level, safe_cex_engine::Level::Warn);
-            assert!(event.message.contains(ENGINE_UNKNOWN_TEXT));
+            assert!(safe_cex_engine::error::carries_guidance(
+                &event.message,
+                ENGINE_UNKNOWN_TEXT
+            ));
             assert!(event.fields.iter().any(|(key, value)| *key == "commandId"
                 && *value == safe_cex_engine::Value::from(command)));
             let field = |name| {

@@ -578,7 +578,7 @@ impl BingxSpot {
         report_unknown: bool,
     ) {
         if !matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected)) {
-            error.message = UNKNOWN_TEXT.into();
+            error = error.unconfirmed(UNKNOWN_TEXT);
             if report_unknown {
                 // Venue decoding owns this diagnostic; engine-sealed failures use its hook.
                 let operation = match r.step.kind {

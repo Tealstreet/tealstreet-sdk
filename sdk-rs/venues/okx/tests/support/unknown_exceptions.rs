@@ -246,7 +246,7 @@ fn placement(case: &str) {
     let mut out = prepared(&mut e, 7.);
     let error = pin(&out, 1, &placed, &identity, true, placed.len());
     let elements = error.elements.as_ref().expect("placement journal");
-    assert!(elements.iter().any(|e|matches!(&e.result,ElementResult::Unknown {error} if error.message.contains(ENGINE_UNKNOWN_TEXT))));
+    assert!(elements.iter().any(|e|matches!(&e.result,ElementResult::Unknown {error} if safe_cex_engine::error::carries_guidance(&error.message, ENGINE_UNKNOWN_TEXT))));
     assert!(
         elements
             .iter()
@@ -343,17 +343,23 @@ fn native_50004_emits_one_diagnostic_and_companion_without_changing_its_journal(
         let payload: Vec<Value> = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
         let identity = payload[0]["clOrdId"].as_str().unwrap();
         let error = pin(&out, 1, &[], identity, true, 0);
-        // The request stays out of the user's text (TEAL-481).
-        assert_eq!(
-            error.message,
-            "We couldn’t confirm this change. Check your open orders before trying again."
+        // The request stays out of the user's text (TEAL-481); OKX's answer is in it (TEAL-1221).
+        assert!(
+            error
+                .message
+                .starts_with("We couldn’t confirm this change: ")
+                && error.message.contains("timeout")
+                && error.message.contains("50004"),
+            "{}",
+            error.message
         );
         let elements = error.elements.as_ref().expect("placement journal");
         assert_eq!(elements.len(), 2);
-        assert!(
-            matches!(&elements[0].result, ElementResult::Unknown { error }
-            if error.message == ENGINE_UNKNOWN_TEXT)
-        );
+        let ElementResult::Unknown { error: leg } = &elements[0].result else {
+            panic!("{elements:?}")
+        };
+        assert_eq!(leg.message, error.message);
+        assert_eq!(leg.venue_code.as_deref(), Some("50004"));
         assert_eq!(elements[1].result, ElementResult::NotSent { error: None });
         assert_eq!((diagnostics, telemetry), (1, 1), "{out:?}");
         reply(
@@ -565,5 +571,53 @@ fn unknown_exception_signature_retry() {
         assert_eq!(elements[1].result, ElementResult::NotSent { error: None });
         out.extend(fire_armed(&mut e, &out.clone(), 30_000.));
         pin(&out, 1, &[], identity, status == 200, 0);
+    }
+}
+
+/// 408, 429 and 5xx are sealed before OKX's codec runs: the body's own code and text
+/// still reach the user, the terminal's fields and the leg that was waiting (TEAL-1221).
+#[test]
+fn a_sealed_http_failure_names_okxs_answer_on_the_command_and_its_waiting_leg() {
+    let mut e = trading_engine();
+    let out = place(
+        &mut e,
+        serde_json::from_value(json!([normal(1.), normal(1.)])).unwrap(),
+    );
+    let request = mutation(&out);
+    e.handle(
+        6.,
+        Event::HttpResponse {
+            request: request.id,
+            response: Response {
+                status: 503,
+                headers: "",
+                body: r#"{"code":"50001","msg":"Service temporarily unavailable","data":[]}"#,
+            },
+        },
+    );
+    let mut out = prepared(&mut e, 6.);
+    out.extend(fire_armed(&mut e, &out.clone(), 30_000.));
+    assert!(
+        !out.iter()
+            .any(|a| matches!(a, Action::Http(r) if r.method != Method::Get)),
+        "never sent again"
+    );
+    let terminals = terminals(&out, 1);
+    let [Err(error)] = terminals.as_slice() else {
+        panic!("one terminal: {out:?}")
+    };
+    let elements = error.elements.as_ref().expect("placement journal");
+    assert_eq!(elements.len(), 2);
+    let legs = elements.iter().map(|row| match &row.result {
+        ElementResult::Unknown { error } => &**error,
+        row => panic!("{row:?}"),
+    });
+    for error in legs.chain([error]) {
+        assert_eq!(error.outcome, Some(Outcome::Unknown));
+        assert_eq!(error.venue_code.as_deref(), Some("50001"));
+        assert_eq!(
+            error.message,
+            "The exchange reply didn’t confirm this change: Service temporarily unavailable (50001). Check your open orders before trying again."
+        );
     }
 }

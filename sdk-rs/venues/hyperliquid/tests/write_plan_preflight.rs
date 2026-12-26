@@ -327,10 +327,10 @@ fn runtime_failure_suffix(
     } else {
         assert_eq!(error["outcome"], "unknown", "{error}");
         assert!(
-            error["message"]
-                .as_str()
-                .expect("terminal message")
-                .contains(support::ENGINE_UNKNOWN_TEXT),
+            safe_cex_engine::error::carries_guidance(
+                error["message"].as_str().expect("terminal message"),
+                support::ENGINE_UNKNOWN_TEXT
+            ),
             "{error}"
         );
     }
@@ -346,10 +346,16 @@ fn runtime_failure_suffix(
         assert_eq!(element["status"], expected);
         if expected == "unknown" {
             assert!(
-                element["error"]["message"]
-                    .as_str()
-                    .expect("element message")
-                    .contains(if status >= 500 { "The exchange reply didn’t confirm this change. Check your open orders before trying again." } else { support::ENGINE_UNKNOWN_TEXT }),
+                safe_cex_engine::error::carries_guidance(
+                    element["error"]["message"]
+                        .as_str()
+                        .expect("element message"),
+                    if status >= 500 {
+                        "The exchange reply didn’t confirm this change. Check your open orders before trying again."
+                    } else {
+                        support::ENGINE_UNKNOWN_TEXT
+                    }
+                ),
                 "{element}"
             );
         }

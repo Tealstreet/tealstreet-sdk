@@ -31,6 +31,8 @@ const CALL_MS: u32 = 20_000;
 /// codes in a 200 body; only 403 (firewall) and 429 are documented HTTP statuses.
 const UNKNOWN_WRITE: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
+const INCOMPLETE_CANCEL: &str = "BloFin’s cancel reply was incomplete";
+const UNMATCHED_PLACEMENT: &str = "BloFin’s reply didn’t match the orders sent";
 /// 152405 refuses only the copy that arrived late; a host resend after sleep
 /// can follow an earlier delivery that executed, so the write stays Unknown.
 const STALE_WRITE_DETAIL: &str =
@@ -3640,7 +3642,7 @@ impl Blofin {
                     let recorded = writes.record(
                         index + offset,
                         ElementResult::Unknown {
-                            error: Box::new(unknown("Write dispatched; awaiting outcome")),
+                            error: Box::new(unknown(UNKNOWN_WRITE)),
                         },
                     );
                     debug_assert!(recorded.is_ok(), "BloFin reporting index missing");
@@ -4523,8 +4525,9 @@ impl Blofin {
         let reply = match parsed {
             Ok(reply) => reply,
             Err(_) => {
-                let _ = cx.http_write_unproven(context, UNKNOWN_WRITE.to_owned());
-                return Err(unknown(UNKNOWN_WRITE));
+                let error = unknown("BloFin’s reply couldn’t be read");
+                let _ = cx.http_write_unproven(context, error.message.clone());
+                return Err(error);
             }
         };
         let rows = reply.data.map(ResultRows::rows).unwrap_or_default();
@@ -4558,7 +4561,9 @@ impl Blofin {
                 };
             if !proven {
                 let _ = cx.http_write_unproven(context, UNKNOWN_WRITE.to_owned());
-                return Err(unknown(UNKNOWN_WRITE));
+                return Err(unknown(UNKNOWN_WRITE)
+                    .venue_code("102114")
+                    .venue_message(venue_reason(&reply.msg, &reply.code)));
             }
             &TPSL_PLACEMENT_CODES
         } else {
@@ -4624,8 +4629,9 @@ impl Blofin {
                     return Err(error);
                 }
                 if *family != 0 && rows.len() != *count {
-                    let _ = cx.http_write_unproven(context, UNKNOWN_WRITE.to_owned());
-                    return Err(unknown(UNKNOWN_WRITE));
+                    let error = unknown(UNMATCHED_PLACEMENT);
+                    let _ = cx.http_write_unproven(context, error.message.clone());
+                    return Err(error);
                 }
                 let mut maybe_live = false;
                 let mut items = Vec::with_capacity(rows.len());
@@ -4722,11 +4728,10 @@ impl Blofin {
                 if multi_position {
                     error = Some(MULTI_POSITION_MESSAGE.to_owned());
                 }
-                if unproven || maybe_live {
+                if unproven {
+                    error = Some(unknown(UNMATCHED_PLACEMENT).message);
+                } else if maybe_live {
                     error = Some(UNKNOWN_WRITE.to_owned());
-                }
-                if unproven || maybe_live {
-                    error = Some(unknown(error.clone().unwrap_or_else(|| message.clone())).message);
                 }
                 if unproven {
                     let message = error.clone().unwrap_or_else(|| message.clone());
@@ -4853,7 +4858,10 @@ impl Blofin {
                 for (index, (target, row)) in targets.iter().zip(&matched).enumerate() {
                     let Some(row) = row else {
                         results.push(ElementResult::Unknown {
-                            error: Box::new(unknown("Missing BloFin cancel acknowledgement")),
+                            error: Box::new(
+                                unknown("BloFin didn’t answer for this order")
+                                    .kind(ErrorKind::Internal),
+                            ),
                         });
                         continue;
                     };
@@ -4946,7 +4954,9 @@ impl Blofin {
                         }
                     }
                 }
-                if unproven || maybe_live {
+                if unproven {
+                    error = Some(unknown(INCOMPLETE_CANCEL).message);
+                } else if maybe_live {
                     error = Some(UNKNOWN_WRITE.to_owned());
                 }
                 if results
@@ -4958,9 +4968,15 @@ impl Blofin {
                 // A reply that misses, repeats or misnames a row proves no refusal in it either (TEAL-994).
                 if unproven {
                     for result in &mut results {
-                        if matches!(result, ElementResult::NotSent { .. }) {
+                        if let ElementResult::NotSent { error } = result {
+                            // What BloFin said about the row stays; only its proof is gone.
+                            let mut row = unknown(INCOMPLETE_CANCEL).kind(ErrorKind::Internal);
+                            if let Some(said) = error.take() {
+                                row.venue_code = said.venue_code;
+                                row.venue_message = said.venue_message;
+                            }
                             *result = ElementResult::Unknown {
-                                error: Box::new(unknown("BloFin's cancel reply was incomplete")),
+                                error: Box::new(row),
                             };
                         }
                     }
@@ -5421,23 +5437,22 @@ fn unknown_guidance(mut error: VenueError) -> VenueError {
         && !error.message.contains("Check your open orders")
         && !error.message.contains("Check Open Orders")
     {
-        error.message = if error.presents
-            || matches!(error.kind, Some(ErrorKind::Network | ErrorKind::Timeout))
-        {
-            format!(
-                "We couldn’t confirm this change: {}. Check your open orders before trying again.",
-                error.message.trim_end_matches('.')
-            )
+        if error.presents || matches!(error.kind, Some(ErrorKind::Network | ErrorKind::Timeout)) {
+            error.message = safe_cex_engine::error::with_detail(UNKNOWN_WRITE, &error.message);
         } else {
-            UNKNOWN_WRITE.into()
-        };
+            error = error.unconfirmed(UNKNOWN_WRITE);
+        }
     }
     error
 }
 
-/// The write may have executed; reconcile before resending.
+/// The write may have executed; reconcile before resending. `message` is why it is unknown.
 fn unknown(message: impl Into<String>) -> VenueError {
-    unknown_guidance(VenueError::new(message).outcome(Outcome::Unknown))
+    let mut message = message.into();
+    if !message.contains("Check your open orders") && !message.contains("Check Open Orders") {
+        message = safe_cex_engine::error::with_detail(UNKNOWN_WRITE, &message);
+    }
+    VenueError::new(message).outcome(Outcome::Unknown)
 }
 
 const PROTECTION_CHANGED: &str = "BloFin protection changed before cancel; check Open Orders";
@@ -5478,8 +5493,15 @@ fn failed_element(
 ) -> ElementResult {
     let error = cx
         .classify_write(context, codes, Some(native), message.to_owned())
-        .map(|fact| unknown_guidance(fact.error().clone()))
-        .unwrap_or_else(|_| unknown(message));
+        .map(|fact| {
+            let mut error = fact.error().clone();
+            if error.outcome == Some(Outcome::Unknown) {
+                // `message` words a refusal; the row's code and text are in the fact.
+                error.message = unknown_write_text(Some(native));
+            }
+            error
+        })
+        .unwrap_or_else(|_| unknown(UNKNOWN_WRITE));
     if matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected)) {
         ElementResult::NotSent {
             error: Some(Box::new(error)),

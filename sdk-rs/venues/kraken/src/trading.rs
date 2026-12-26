@@ -1441,8 +1441,9 @@ fn classified_failure(
         && (matches!(response.status, 408 | 429 | 500..)
             || error.kind == Some(ErrorKind::RateLimited))
     {
-        error.message =
-            "Kraken didn’t confirm this change. Check your open orders before trying again.".into();
+        error = error.unconfirmed(
+            "Kraken didn’t confirm this change. Check your open orders before trying again.",
+        );
     }
     error
 }

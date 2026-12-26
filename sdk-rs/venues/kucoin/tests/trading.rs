@@ -1654,10 +1654,14 @@ fn write_failures_preserve_definitive_refusals_and_explain_ambiguity() {
         h.response(&request, status, body);
         h.pace();
         let [error] = std::mem::take(&mut h.failures).try_into().unwrap();
-        assert_eq!(
-            ((error.kind, error.outcome), error.legacy_text().as_str()),
-            (classified, text),
-            "{status} {body}"
+        assert_eq!((error.kind, error.outcome), classified, "{status} {body}");
+        let shown = error.legacy_text();
+        // An uncertain answer names its cause inside the sentence (TEAL-1221).
+        assert!(
+            shown == text
+                || error.outcome == Some(Outcome::Unknown)
+                    && safe_cex_engine::error::carries_guidance(&shown, text),
+            "{status} {body}: {shown}"
         );
         if status == 200 && body.contains("300003") {
             assert_eq!(error.venue_code.as_deref(), Some("300003"));
@@ -1873,7 +1877,7 @@ fn cancel_legs_combine_outcomes_without_overclaiming() {
         assert_eq!(
             h.done(1).as_ref().unwrap_err(),
             if outcome.1 == Some(Outcome::Unknown) {
-                "KuCoin didn’t confirm this change. Check your open orders before trying again."
+                "KuCoin didn’t confirm this change: Invalid KuCoin response (HTTP 0). Check your open orders before trying again."
             } else {
                 "KuCoin API Error 100001: Unknown order (HTTP 400)"
             }
@@ -3655,8 +3659,9 @@ fn dispatched_write_ambiguity_matrix() {
                     .contains("check open orders")
             };
             assert!(text.contains("confirm") && guidance, "{case}");
+            // After the colon it is the exchange's own text, named as such (TEAL-1221).
             assert!(
-                !text.contains("refused") && !text.contains("no stop"),
+                !text.split(": ").next().unwrap().contains("refused") && !text.contains("no stop"),
                 "{case}"
             );
             assert_eq!(error.protection, None, "{case}");
@@ -3829,7 +3834,11 @@ fn review_3259_futures_warning_is_normalized_before_the_terminal() {
             .position(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 1, .. })))
             .unwrap();
         assert!(warning_at < terminal_at);
-        assert_eq!(message, &failure(&h).message);
+        let terminal = &failure(&h).message;
+        assert!(
+            safe_cex_engine::error::carries_guidance(terminal, message),
+            "{terminal}"
+        );
         assert!(writes(&h).is_empty());
     }
 }

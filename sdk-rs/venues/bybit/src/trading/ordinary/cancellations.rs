@@ -20,13 +20,11 @@ pub(super) struct Cancellations {
 
 fn unknown_text(mut error: VenueError) -> VenueError {
     if error.outcome == Some(Outcome::Unknown) {
-        error.message = if error.message == CANCEL_MESSAGE {
-            UNKNOWN_TEXT.into()
-        } else if error.message.starts_with(UNKNOWN_TEXT) {
-            error.message
-        } else {
-            format!("{UNKNOWN_TEXT}. {}", error.message)
-        };
+        if error.message == CANCEL_MESSAGE {
+            error.message = UNKNOWN_TEXT.into();
+        } else if !error.message.starts_with(UNKNOWN_TEXT) {
+            error.message = safe_cex_engine::error::with_detail(UNKNOWN_TEXT, &error.message);
+        }
         error.presents = true;
     }
     error

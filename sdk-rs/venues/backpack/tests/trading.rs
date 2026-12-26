@@ -210,11 +210,10 @@ fn limit_bracket_waits_for_entry_and_halts_after_unknown_child()
     let out = actions(&mut e);
     assert!(!out.iter().any(|action| matches!(action, Action::Http(_))));
     let error = failure(&out);
-    assert!(
-        error.message.contains(
-            "We couldn’t confirm this change. Check your open orders before trying again."
-        )
-    );
+    assert!(safe_cex_engine::error::carries_guidance(
+        &error.message,
+        "We couldn’t confirm this change. Check your open orders before trying again."
+    ));
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
     assert_eq!(
         error
@@ -1593,9 +1592,13 @@ fn write_failures_keep_classification_and_unknown_guidance() {
             "{status} {body}: {}",
             error.message
         );
-        assert_eq!(
-            error.message,
-            "We couldn’t confirm this change. Check your open orders before trying again."
+        assert!(
+            safe_cex_engine::error::carries_guidance(
+                &error.message,
+                "We couldn’t confirm this change. Check your open orders before trying again."
+            ),
+            "{}",
+            error.message
         );
     }
 }
@@ -1699,7 +1702,8 @@ fn snapshot_pair_ack_fence(accepted: bool, stored: bool) {
         };
         assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
         assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Internal));
-        assert!(error.message.contains(
+        assert!(safe_cex_engine::error::carries_guidance(
+            &error.message,
             "We couldn’t confirm this change. Check your open orders before trying again."
         ));
     }

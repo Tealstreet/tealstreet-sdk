@@ -86,7 +86,7 @@ fn write_failures_classify_http_before_body_and_keep_native_diagnostics() {
         if unproven {
             assert_eq!(
                 error.message,
-                "Bitunix couldn’t confirm this change.\nContext: The exchange reply didn’t confirm this change. Check your open orders before trying again."
+                "Bitunix couldn’t confirm this change.\nContext: The exchange reply didn’t confirm this change: Sign signature error (10007). Check your open orders before trying again."
             );
         } else {
             assert_eq!(error.message, "Sign signature error");
@@ -243,11 +243,10 @@ fn an_unknown_batch_leg_ends_the_job_before_later_chunks() {
     // Native sent the next chunk; an uncertain leg now stops the job's writes.
     let error = classified_failure(&mut e, 1005);
     assert_eq!(error.outcome, Some(Outcome::Unknown));
-    assert!(
-        error.message.contains(
-            "We couldn’t confirm this change. Check your open orders before trying again."
-        )
-    );
+    assert!(safe_cex_engine::error::carries_guidance(
+        &error.message,
+        "We couldn’t confirm this change. Check your open orders before trying again."
+    ));
     assert_eq!(
         error.partial.unwrap().order_ids,
         vec!["accepted", "accepted-2", "accepted-3", "accepted-4"]
@@ -385,7 +384,8 @@ fn mixed_cancel_unknown_has_guidance_and_one_independent_diagnostic() {
         .collect();
     assert_eq!(
         (
-            error.message.contains(
+            safe_cex_engine::error::carries_guidance(
+                &error.message,
                 "We couldn’t confirm this change. Check your open orders before trying again."
             ),
             diagnostics.len()
@@ -645,7 +645,8 @@ fn malformed_cancel_peer_preserves_confirmed_cancellation_and_blocks_replacement
         );
         let error = classified_failure(&mut e, 1011);
         assert_eq!(error.outcome, Some(Outcome::Unknown));
-        assert!(error.message.contains(
+        assert!(safe_cex_engine::error::carries_guidance(
+            &error.message,
             "We couldn’t confirm this change. Check your open orders before trying again."
         ));
         assert_eq!(
@@ -677,7 +678,7 @@ fn undocumented_native_code_is_uncertain_even_with_an_empty_message() {
     assert_eq!(error.outcome, Some(Outcome::Unknown));
     assert_eq!(
         error.message,
-        "Bitunix couldn’t confirm this change.\nContext: We couldn’t confirm this change. Check your open orders before trying again."
+        "Bitunix couldn’t confirm this change.\nContext: We couldn’t confirm this change: exchange code 99999. Check your open orders before trying again."
     );
     assert_eq!(error.venue_code.as_deref(), Some("99999"));
 }

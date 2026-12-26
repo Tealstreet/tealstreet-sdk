@@ -2173,10 +2173,10 @@ fn write_failures_preserve_native_text_with_unknown_guidance() {
         let actions = e.drain_actions().collect::<Vec<_>>();
         let error = failure(&actions);
         if matches!(status, 429 | 502) {
-            assert_eq!(
-                error.message,
+            assert!(safe_cex_engine::error::carries_guidance(
+                &error.message,
                 "The exchange reply didn’t confirm this change. Check your open orders before trying again."
-            );
+            ));
         } else {
             assert_eq!(
                 error.message,

@@ -524,6 +524,18 @@ fn ordinary_amend_refusal_wire_and_outcome_match_master() {
                 "The exchange reply didn’t confirm this change. Check your open orders before trying again."
             );
         }
+        // TEAL-1221: an answer the engine seals itself keeps Bitrue's own code and text.
+        if case["status"]
+            .as_u64()
+            .is_some_and(|status| matches!(status, 408 | 429 | 500..))
+        {
+            let code = case["code"].to_string();
+            case["error"]["message"] = serde_json::json!(format!(
+                "The exchange reply didn’t confirm this change: ordinary pin ({code}). Check your open orders before trying again."
+            ));
+            case["error"]["venueCode"] = serde_json::json!(code);
+            case["error"]["venueMessage"] = serde_json::json!("ordinary pin");
+        }
         // TEAL-240: the wire is unchanged. A documented refusal of the
         // replacement is now a proven decline; an unclear answer stays Unknown
         // and no longer claims the replacement was declined.

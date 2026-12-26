@@ -1867,7 +1867,8 @@ fn aggregation_normalizes_transport_and_native_unknown_warnings() {
             "{error:?}"
         );
         assert!(
-            !text.contains("refused") && !text.contains("connection reset"),
+            // After the colon it is the exchange's own text, named as such (TEAL-1221).
+            !text.split(": ").next().unwrap().contains("refused"),
             "{text}"
         );
         if first_reply.is_none() || first_reply == refused {
@@ -1973,7 +1974,11 @@ fn aggregation_keeps_unknown_warning_for_mixed_family_cancellation() {
                         .contains("check open orders"),
                 "first ambiguous={ambiguous_first}, response={status}: {error:?}"
             );
-            assert!(!text.contains("refused"), "{text}");
+            // After the colon it is the exchange's own text, named as such (TEAL-1221).
+            assert!(
+                !text.split(": ").next().unwrap().contains("refused"),
+                "{text}"
+            );
             if matches!(status, 200 | 400) {
                 assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
                 assert_eq!(error.venue_code.as_deref(), Some("-1003"));
@@ -2052,7 +2057,8 @@ fn assert_dispatched_unknown(
     };
     assert!(text.contains("confirm") && guidance, "{text}");
     assert!(
-        !text.contains("refused") && !text.contains("no stop"),
+        // After the colon it is Orderly's own text, named as such (TEAL-1221).
+        !text.split(": ").next().unwrap().contains("refused") && !text.contains("no stop"),
         "{text}"
     );
 }

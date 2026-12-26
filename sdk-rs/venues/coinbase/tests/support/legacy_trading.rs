@@ -1047,10 +1047,10 @@ fn above_max_partial_batch(status: u16, body: &str, unknown: bool) {
         .collect();
     if unknown {
         assert_eq!(failure.outcome, Some(Outcome::Unknown));
-        assert_eq!(
-            message,
+        assert!(safe_cex_engine::error::carries_guidance(
+            &message,
             "We couldn’t confirm this change. Check your open orders before trying again."
-        );
+        ));
         let ElementResult::Unknown { error } = &rows[1].result else {
             panic!("uncertain row must remain Unknown")
         };
@@ -1058,7 +1058,7 @@ fn above_max_partial_batch(status: u16, body: &str, unknown: bool) {
         assert_eq!(error.outcome, Some(Outcome::Unknown));
         assert_eq!(error.venue_code.as_deref(), Some("RESOURCE_EXHAUSTED"));
         assert_eq!(telemetry.len(), 1);
-        assert_eq!(telemetry[0].message, message);
+        assert_eq!(telemetry[0].message, safe_cex_engine::UNKNOWN_OUTCOME_TEXT);
         assert_eq!(telemetry[0].level, safe_cex_engine::Level::Warn);
         unknown_fields::assert_field_rules(telemetry[0]);
         assert!(
@@ -1420,10 +1420,10 @@ fn missing_create_id_is_ambiguous_and_never_retried_or_followed_by_second_order(
     });
     let r = s.write();
     s.reply(r, 200, r#"{"success":true}"#);
-    assert_eq!(
-        s.done(4).unwrap_err(),
+    assert!(safe_cex_engine::error::carries_guidance(
+        &s.done(4).unwrap_err(),
         "We couldn’t confirm this change. Check your open orders before trying again."
-    );
+    ));
     assert!(
         s.failures[&4]
             .venue_message
@@ -1450,10 +1450,10 @@ fn transport_failure_never_resends_a_write() {
         },
     );
     let error = s.done(5).unwrap_err();
-    assert_eq!(
-        error,
+    assert!(safe_cex_engine::error::carries_guidance(
+        &error,
         "We couldn’t confirm this change. Check your open orders before trying again."
-    );
+    ));
     assert!(
         s.failures[&5]
             .venue_message
@@ -2580,10 +2580,10 @@ fn ambiguous_placement_blocks_cancel_symbol_until_bounded_reconciliation() {
     let r = s.place(303, opts("BTC-USD", OrderType::Limit, OrderSide::Buy, 1.0));
     s.reply(r, 503, r#"{"error":"UNAVAILABLE","message":"try again"}"#);
     let error = s.done(303).unwrap_err();
-    assert_eq!(
-        error,
+    assert!(safe_cex_engine::error::carries_guidance(
+        &error,
         "We couldn’t confirm this change. Check your open orders before trying again."
-    );
+    ));
     let diagnostic = s.failures[&303].venue_message.as_deref().unwrap();
     assert!(
         diagnostic.contains("didn’t confirm this change"),

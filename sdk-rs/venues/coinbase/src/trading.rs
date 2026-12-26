@@ -1373,8 +1373,7 @@ impl Coinbase {
                 let uncertain =
                     !matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent));
                 let result = if uncertain {
-                    error.venue_message = Some(error.message.clone().into());
-                    error.message = UNKNOWN_TEXT.into();
+                    error = error.unconfirmed(UNKNOWN_TEXT);
                     error.outcome = Some(Outcome::Unknown);
                     ElementResult::Unknown {
                         error: Box::new(error.clone()),

@@ -237,9 +237,9 @@ impl KucoinSpot {
         mut error: VenueError,
     ) {
         if error.outcome == Some(Outcome::Unknown) {
-            error.message =
-                "We couldn’t confirm this change. Check your open orders before trying again."
-                    .into();
+            error = error.unconfirmed(
+                "We couldn’t confirm this change. Check your open orders before trying again.",
+            );
             error.presents = true;
         }
         if (job.effective || !job.ids.is_empty())

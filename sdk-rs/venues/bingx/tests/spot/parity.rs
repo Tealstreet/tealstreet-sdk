@@ -50,7 +50,7 @@ fn unknown_outcome_and_journal(actions: &[Action], accepted: &[&str]) {
     let error = failure(actions);
     assert_eq!(error.outcome, Some(Outcome::Unknown));
     assert!(
-        error.message.contains(ENGINE_UNKNOWN_TEXT),
+        safe_cex_engine::error::carries_guidance(&error.message, ENGINE_UNKNOWN_TEXT),
         "{}",
         error.message
     );
@@ -611,7 +611,7 @@ fn assert_indexed_spot_unknown(body: Value) {
     assert!(matches!(&elements[1].result,
             safe_cex_engine::write_plan::ElementResult::Unknown { error }
                 if error.outcome == Some(Outcome::Unknown)
-                    && error.message == ENGINE_UNKNOWN_TEXT));
+                    && safe_cex_engine::error::carries_guidance(&error.message, ENGINE_UNKNOWN_TEXT)));
     assert!(matches!(
         &elements[2].result,
         safe_cex_engine::write_plan::ElementResult::NotSent { error: None }

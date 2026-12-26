@@ -26,11 +26,12 @@ mod cascade;
 pub(crate) const UNKNOWN_TEXT: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
 
-fn with_unknown_guidance(mut error: VenueError) -> VenueError {
+fn with_unknown_guidance(error: VenueError) -> VenueError {
     if error.outcome == Some(Outcome::Unknown) {
-        error.message = UNKNOWN_TEXT.into();
+        error.unconfirmed(UNKNOWN_TEXT)
+    } else {
+        error
     }
-    error
 }
 
 enum UnknownReporter {
@@ -447,10 +448,9 @@ fn record_failure(plan: &mut WritePlan, indices: &[usize], error: &VenueError) {
             }
         } else {
             ElementResult::Unknown {
-                error: Box::new(VenueError {
-                    message: UNKNOWN_TEXT.into(),
-                    ..error.clone().outcome(Outcome::Unknown)
-                }),
+                error: Box::new(with_unknown_guidance(
+                    error.clone().outcome(Outcome::Unknown),
+                )),
             }
         };
         let _ = plan.record(*index, result);
@@ -2303,7 +2303,7 @@ impl Backpack {
         };
         for (index, mut result) in indices.iter().zip(results) {
             if let ElementResult::Unknown { error } = &mut result {
-                error.message = UNKNOWN_TEXT.into();
+                **error = std::mem::take(&mut **error).unconfirmed(UNKNOWN_TEXT);
             }
             let _ = job.write_plan.record(*index, result);
         }

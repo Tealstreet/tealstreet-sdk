@@ -2067,9 +2067,10 @@ fn trading_failures_are_classified_without_changing_their_text() {
         (
             r#"{"code":"0","msg":"","data":[{"ordId":"","sCode":"50004","sMsg":"timeout"}]}"#,
             // An unproven acknowledgement is the engine's fixed Internal/Unknown.
+            // Its row's own code is still reported (TEAL-1221).
             Some(ErrorKind::Internal),
             Some(Outcome::Unknown),
-            None,
+            Some("50004"),
         ),
         (
             r#"{"code":"1","msg":"","data":[{"ordId":"","sCode":"50026","sMsg":"System error"}]}"#,

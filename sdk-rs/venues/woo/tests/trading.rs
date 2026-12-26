@@ -2103,7 +2103,13 @@ fn assert_split_unknown_contract(sized_stop: bool) {
                     .unwrap_or_default(),
                 placed_ids
             );
-            assert!(error.message.contains(UNKNOWN_OUTCOME_TEXT), "{error:?}");
+            assert!(
+                error
+                    .message
+                    .contains("We couldn’t confirm this change: exchange code -1000. Check"),
+                "{}",
+                error.message
+            );
             let rows = error.elements.as_ref().expect("indexed split journal");
             assert_eq!(rows.len(), 4);
             for (index, row) in rows.iter().enumerate() {

@@ -1209,7 +1209,10 @@ fn independent_cancel_unknown_halts_the_sibling_without_retry() {
     assert_eq!(error.outcome, Some(Outcome::Unknown));
     const ENGINE_UNKNOWN_TEXT: &str =
         "We couldn’t confirm this change. Check your open orders before trying again.";
-    assert!(error.message.contains(ENGINE_UNKNOWN_TEXT));
+    assert!(safe_cex_engine::error::carries_guidance(
+        &error.message,
+        ENGINE_UNKNOWN_TEXT
+    ));
     let rows = error.elements.as_ref().expect("complete cancel report");
     assert_eq!(rows.len(), 2);
     assert!(matches!(

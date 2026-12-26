@@ -3306,9 +3306,9 @@ impl PhemexPerpetuals {
         {
             let unknown = error.outcome == Some(safe_cex_engine::Outcome::Unknown);
             if unknown {
-                error.message =
-                    "We couldn’t confirm this change. Check your open orders before trying again."
-                        .into();
+                error = error.unconfirmed(
+                    "We couldn’t confirm this change. Check your open orders before trying again.",
+                );
                 error.presents = true;
                 // The response decoder reports this once with the closed projection.
             }

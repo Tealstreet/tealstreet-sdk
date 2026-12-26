@@ -1115,9 +1115,15 @@ fn parse_reply(response: Response<'_>, expected: &str) -> Result<(), VenueError>
     }
     if reply.status != "ok" || reply.code != Some(0) || reply.confirm.as_deref() != Some("executed")
     {
-        return Err(unknown(
+        let mut error = unknown(
             "TxFlow didn’t confirm this change. Check your open orders before trying again.",
-        ));
+        );
+        error.venue_code = reply
+            .code
+            .filter(|code| *code != 0)
+            .map(|code| code.to_string());
+        error.venue_message = reply.message.or(reply.response).map(Into::into);
+        return Err(error);
     }
     let data = reply
         .data

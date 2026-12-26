@@ -171,7 +171,7 @@ impl Journal {
             .map(|(index, mut row)| {
                 row.element.index = index;
                 if let ElementResult::Unknown { error } = &mut row.result {
-                    error.message = ENGINE_UNKNOWN_TEXT.into();
+                    **error = std::mem::take(&mut **error).unconfirmed(ENGINE_UNKNOWN_TEXT);
                 }
                 row
             })

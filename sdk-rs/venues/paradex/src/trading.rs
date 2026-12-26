@@ -2600,12 +2600,8 @@ fn write_failure(status: u16, message: String) -> VenueError {
     }
 }
 
-fn ambiguous_write(mut error: VenueError) -> VenueError {
-    error
-        .venue_message
-        .get_or_insert_with(|| error.message.into());
-    error.message = UNKNOWN_TEXT.into();
-    error.outcome(Outcome::Unknown)
+fn ambiguous_write(error: VenueError) -> VenueError {
+    error.unconfirmed(UNKNOWN_TEXT).outcome(Outcome::Unknown)
 }
 
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.

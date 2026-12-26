@@ -72,7 +72,8 @@ fn assert_dispatched_unknown(h: &Harness, setting: bool) {
     };
     assert!(text.contains("confirm") && guidance, "{text}");
     assert!(
-        !text.contains("refused")
+        // After the colon it is Paradex's own text, named as such (TEAL-1221).
+        !text.split(": ").next().unwrap().contains("refused")
             && !text
                 .replace(
                     "stop was cancelled, but its replacement wasn’t confirmed",

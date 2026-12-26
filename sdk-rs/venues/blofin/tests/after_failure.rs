@@ -711,16 +711,18 @@ fn assert_unknown_halt(h: &mut Harness, expected_writes: &[&str], index: usize, 
         && !error.message.contains(".;")
         && !error.message.to_ascii_lowercase().contains("reject")
         && !error.message.to_ascii_lowercase().contains("refused")
-        && unknown.message.contains(guidance);
+        && safe_cex_engine::error::carries_guidance(&unknown.message, guidance);
     let telemetry = h.actions.iter().filter(|action| matches!(action,
         Action::Notice(safe_cex_engine::Notice::Event(event))
         if event.code == safe_cex_engine::log::code::CHILD_LEG_FAILED
-            && event.message.contains(guidance)
+            && safe_cex_engine::error::carries_guidance(&event.message, guidance)
             && event.fields.iter().any(|(key, value)| *key == "outcome" && value.as_str() == Some("unknown"))
     )).count();
     assert!(
         message_ok && telemetry == 1,
-        "standard message={message_ok}, telemetry={telemetry}, error={error:?}"
+        "standard message={message_ok}, telemetry={telemetry}, {} / {}",
+        error.message,
+        unknown.message
     );
     // Codex #3870: every journal-derived Unknown terminal reports exactly one outcome event.
     let outcome_events = h.actions.iter().filter(|action| matches!(action,

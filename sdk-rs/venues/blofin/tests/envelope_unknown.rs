@@ -38,10 +38,18 @@ fn unknown_envelopes_keep_the_journal_and_emit_outcome_unknown_once() {
         let h = answer(envelope);
         let error = h.failures.last().expect("uncertain batch failed");
         assert_eq!(error.outcome, Some(Outcome::Unknown));
-        assert_eq!(
-            error.message,
-            "We couldn’t confirm this change. Check your open orders before trying again."
+        // BloFin's own text and code are in the message and its fields (TEAL-1221).
+        let cause = if envelope.is_empty() {
+            "envelope diagnostic".to_owned()
+        } else {
+            format!("envelope diagnostic ({envelope})")
+        };
+        let text = format!(
+            "We couldn’t confirm this change: {cause}. Check your open orders before trying again."
         );
+        assert_eq!(error.message, text);
+        assert_eq!(error.venue_code.as_deref().unwrap_or_default(), envelope);
+        assert_eq!(error.venue_message.as_deref(), Some("envelope diagnostic"));
         assert!(
             error
                 .partial
@@ -50,12 +58,12 @@ fn unknown_envelopes_keep_the_journal_and_emit_outcome_unknown_once() {
         );
         let rows = error.elements.as_ref().expect("full logical journal");
         assert_eq!(rows.len(), 21);
-        assert!(
-            rows[..20]
-                .iter()
-                .all(|row| matches!(&row.result, ElementResult::Unknown { error }
-            if error.message == "We couldn’t confirm this change. Check your open orders before trying again."))
-        );
+        assert!(rows[..20].iter().all(
+            |row| matches!(&row.result, ElementResult::Unknown { error }
+            if error.message == text
+                && error.venue_code.as_deref().unwrap_or_default() == envelope
+                && error.venue_message.as_deref() == Some("envelope diagnostic"))
+        ));
         assert!(matches!(
             rows[20].result,
             ElementResult::NotSent { error: None }

@@ -331,7 +331,7 @@ fn after_failure_middle_spot_row_refusal_or_loss_stops_last_row() {
                 "one journal terminal reaches host telemetry"
             );
             assert!(
-                errors[0].message.contains(ENGINE_UNKNOWN_TEXT),
+                safe_cex_engine::error::carries_guidance(&errors[0].message, ENGINE_UNKNOWN_TEXT),
                 "{}",
                 errors[0].message
             );
@@ -1757,7 +1757,7 @@ fn failed_write_diagnostic_precedes_done_without_a_second_uncorrelated_log() {
         error: "failed write transport",
     });
     let error=h.actions.iter().position(|a| matches!(a,Action::Notice(Notice::CommandError{command:91,message}) if message=="We couldn’t confirm this change. Check your open orders before trying again.")).unwrap();
-    let done=h.actions.iter().position(|a| matches!(a,Action::Notice(Notice::CommandFailed { command: 91, error: message }) if message.legacy_text()=="We couldn’t confirm this change. Check your open orders before trying again.")).unwrap();
+    let done=h.actions.iter().position(|a| matches!(a,Action::Notice(Notice::CommandFailed { command: 91, error: message }) if safe_cex_engine::error::carries_guidance(&message.legacy_text(), "We couldn’t confirm this change. Check your open orders before trying again."))).unwrap();
     assert!(
         error < done,
         "owner mapping must still exist when diagnostic arrives"
@@ -2770,8 +2770,9 @@ fn dispatched_write_ambiguity_matrix() {
                         .contains("check open orders"),
                 "{case}"
             );
+            // After the colon it is the exchange's own text, named as such (TEAL-1221).
             assert!(
-                !text.contains("refused") && !text.contains("no stop"),
+                !text.split(": ").next().unwrap().contains("refused") && !text.contains("no stop"),
                 "{case}"
             );
             assert_eq!(h.requests.len(), sent, "no resend/put-back: {case}");
@@ -2845,7 +2846,11 @@ fn review_3259_spot_warning_is_normalized_before_the_terminal() {
             .position(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 1, .. })))
             .unwrap();
         assert!(warning_at < terminal_at);
-        assert_eq!(message, &h.failures.last().unwrap().message);
+        let terminal = &h.failures.last().unwrap().message;
+        assert!(
+            safe_cex_engine::error::carries_guidance(terminal, message),
+            "{terminal}"
+        );
         assert_eq!(h.requests.len(), sent, "no resend");
     }
 }

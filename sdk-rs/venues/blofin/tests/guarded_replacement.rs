@@ -189,8 +189,10 @@ fn assert_unknown_stop(h: &Harness) {
         error
             .message
             .contains("wasn’t confirmed. Check your open orders")
-            || error.message
-                == "The exchange reply didn’t confirm this change. Check your open orders before trying again.",
+            || safe_cex_engine::error::carries_guidance(
+                &error.message,
+                "The exchange reply didn’t confirm this change. Check your open orders before trying again."
+            ),
         "{}",
         error.message
     );

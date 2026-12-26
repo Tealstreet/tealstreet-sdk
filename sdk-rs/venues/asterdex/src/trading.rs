@@ -116,7 +116,8 @@ fn failed_element(mut error: VenueError) -> ElementResult {
         },
         _ => {
             error.outcome = Some(Outcome::Unknown);
-            error.message = write_failure_text(&error);
+            let text = write_failure_text(&error);
+            error = error.unconfirmed(text);
             ElementResult::Unknown {
                 error: Box::new(error),
             }

@@ -151,11 +151,10 @@ fn p0_write_unknown_child_halts_and_reports_once() -> Result<(), Box<dyn std::er
         .collect();
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].outcome, Some(Outcome::Unknown));
-    assert!(
-        failures[0].message.contains(
-            "We couldn’t confirm this change. Check your open orders before trying again."
-        )
-    );
+    assert!(safe_cex_engine::error::carries_guidance(
+        &failures[0].message,
+        "We couldn’t confirm this change. Check your open orders before trying again."
+    ));
     assert_eq!(
         failures[0]
             .partial

@@ -488,7 +488,7 @@ fn a_grouped_placement_settles_unknown_at_once_without_a_stream() {
     let out = ack(&mut e, &mut timers, &sent[0]);
     assert!(
         matches!(terminal(&out, 5), Some(Notice::CommandFailed { error, .. })
-            if error.outcome == Some(Outcome::Unknown) && error.message.contains(ENGINE_UNKNOWN_TEXT) && !error.message.contains("previously placed") && error.venue_message.as_deref().is_some_and(|text| text.contains("cannot confirm its legs"))),
+            if error.outcome == Some(Outcome::Unknown) && error.message.contains("We couldn’t confirm this change") && !error.message.contains("previously placed") && error.venue_message.as_deref().is_some_and(|text| text.contains("cannot confirm its legs"))),
         "{out:?}"
     );
     let placed = out

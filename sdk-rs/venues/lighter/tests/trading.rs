@@ -102,7 +102,7 @@ fn failure(e: &mut Engine<Lighter>) -> String {
         .find_map(|a| match a {
             Action::Notice(Notice::CommandFailed { error, .. }) => {
                 if error.outcome == Some(Outcome::Unknown) {
-                    assert!(error.message.contains(ENGINE_UNKNOWN_TEXT) || error.message.contains("The exchange reply didn’t confirm this change. Check your open orders before trying again."), "{error:?}");
+                    assert!(error.message.contains("We couldn’t confirm this change") || safe_cex_engine::error::carries_guidance(&error.message, "The exchange reply didn’t confirm this change. Check your open orders before trying again."), "{error:?}");
                 }
                 Some(error.message)
             }
@@ -943,7 +943,7 @@ fn completion(e: &mut Engine<Lighter>) -> (String, Option<Outcome>) {
         .find_map(|a| match a {
             Action::Notice(Notice::CommandFailed { error, .. }) => {
                 if error.outcome == Some(Outcome::Unknown) {
-                    assert!(error.message.contains(ENGINE_UNKNOWN_TEXT) || error.message.contains("The exchange reply didn’t confirm this change. Check your open orders before trying again."), "{error:?}");
+                    assert!(error.message.contains("We couldn’t confirm this change") || safe_cex_engine::error::carries_guidance(&error.message, "The exchange reply didn’t confirm this change. Check your open orders before trying again."), "{error:?}");
                 }
                 Some((error.message, error.outcome))
             }
@@ -1266,7 +1266,7 @@ fn released_http_throttles_are_unknown_and_never_replay() {
         } else {
             assert_eq!(error.kind, Some(ErrorKind::Internal));
             assert_eq!(error.outcome, Some(Outcome::Unknown));
-            assert!(error.message.contains(ENGINE_UNKNOWN_TEXT));
+            assert!(error.message.contains("We couldn’t confirm this change"));
             assert!(
                 error
                     .venue_message
@@ -1709,7 +1709,8 @@ fn a_maker_only_key_refusal_says_what_the_key_allows() {
         if error.outcome == Some(Outcome::Unknown) {
             // A leverage change is a setting, so its guidance names the setting (TEALSTREET-NEXT-ESS).
             assert!(
-                error.message.contains(
+                safe_cex_engine::error::carries_guidance(
+                    &error.message,
                     "We couldn’t confirm this change. Check the setting before trying again."
                 ),
                 "{body}"
@@ -2090,7 +2091,14 @@ fn unknown_exception_empty_hash(mut e: Engine<Lighter>, orders: Vec<PlaceOrderOp
         error.legacy_text().contains(&accepted),
         "accepted prefix missing: {error:?}"
     );
-    assert!(error.message.contains(ENGINE_UNKNOWN_TEXT) || error.message.contains("The exchange reply didn’t confirm this change. Check your open orders before trying again."), "{error:?}");
+    assert!(
+        error.message.contains("We couldn’t confirm this change")
+            || safe_cex_engine::error::carries_guidance(
+                &error.message,
+                "The exchange reply didn’t confirm this change. Check your open orders before trying again."
+            ),
+        "{error:?}"
+    );
     assert_eq!(
         error.partial.as_ref().unwrap().order_ids.as_slice(),
         std::slice::from_ref(&accepted)
@@ -2273,7 +2281,7 @@ fn unknown_exception_prior_group(observed: usize) {
         })
         .expect("terminal Unknown");
     assert_eq!(error.outcome, Some(Outcome::Unknown));
-    assert!(error.message.contains(ENGINE_UNKNOWN_TEXT));
+    assert!(error.message.contains("We couldn’t confirm this change"));
     let placed = actions
         .iter()
         .find_map(|a| match a {

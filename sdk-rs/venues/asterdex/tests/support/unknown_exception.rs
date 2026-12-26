@@ -193,7 +193,7 @@ fn check(path: Path, cases: &[Uncertain]) {
             ENGINE_UNKNOWN_TEXT
         };
         assert!(
-            error.message.contains(terminal_text),
+            safe_cex_engine::error::carries_guidance(&error.message, terminal_text),
             "{label}: {}",
             error.message
         );
@@ -204,7 +204,7 @@ fn check(path: Path, cases: &[Uncertain]) {
                 ENGINE_UNKNOWN_TEXT
             };
             assert!(
-                error.message.contains(row_text),
+                safe_cex_engine::error::carries_guidance(&error.message, row_text),
                 "{label}: {}",
                 error.message
             );
@@ -217,7 +217,10 @@ fn check(path: Path, cases: &[Uncertain]) {
                 .filter(|event| event.code == "order.outcome_unknown")
                 .collect();
             assert_eq!(events.len(), 1, "{label}: {:?}", h.events);
-            assert!(events[0].message.contains(ENGINE_UNKNOWN_TEXT), "{label}");
+            assert!(
+                safe_cex_engine::error::carries_guidance(&events[0].message, ENGINE_UNKNOWN_TEXT),
+                "{label}"
+            );
             assert!(
                 events[0]
                     .fields

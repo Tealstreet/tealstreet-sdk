@@ -329,7 +329,7 @@ pub(crate) fn dispatched_write_failure(
         error.outcome = Some(Outcome::Unknown);
     }
     if error.outcome == Some(Outcome::Unknown) {
-        error.message = UNCONFIRMED_WRITE.into();
+        error = error.unconfirmed(UNCONFIRMED_WRITE);
     }
     error
 }

@@ -2955,8 +2955,13 @@ impl Okx {
             || (500..600).contains(&response.status)
             || parsed.as_ref().is_ok_and(|reply| reply.code == "50004")
         {
-            let message = format!("OKX HTTP {}: {}", response.status, response.body);
-            return self.unproven(cx, request, &message);
+            let error = match &parsed {
+                Ok(reply) => VenueError::new(write_failure_message(reply))
+                    .venue_code(reply.code)
+                    .venue_message(reply.msg),
+                Err(_) => VenueError::new(format!("OKX HTTP {}", response.status)),
+            };
+            return self.unproven_with(cx, request, error);
         }
         // A placement row naming an order contradicts any failure around it.
         let placing = self
@@ -3513,8 +3518,12 @@ impl Okx {
     /// A delivered answer that cannot prove the write: recorded unproven, then
     /// Unknown. Optimistic status stays for the engine's reconcile snapshot.
     fn unproven(&mut self, cx: &mut Cx<'_, Pending>, request: Request, message: &str) {
-        let _ = cx.http_write_unproven(&request.context, message);
-        let error = VenueError::new(message).outcome(Outcome::Unknown);
+        self.unproven_with(cx, request, VenueError::new(message));
+    }
+
+    fn unproven_with(&mut self, cx: &mut Cx<'_, Pending>, request: Request, error: VenueError) {
+        let _ = cx.http_write_unproven(&request.context, error.message.clone());
+        let error = error.outcome(Outcome::Unknown);
         self.end(cx, request.command, Some(&request), error, true);
     }
 
@@ -4087,10 +4096,7 @@ fn rejection(message: String, code: Option<&str>, status: u16) -> VenueError {
 }
 
 fn unknown_outcome(mut error: VenueError) -> VenueError {
-    if error.venue_message.is_none() {
-        error.venue_message = Some(error.message.clone().into());
-    }
-    error.message = UNKNOWN_OUTCOME_TEXT.into();
+    error = error.unconfirmed(UNKNOWN_OUTCOME_TEXT);
     error.outcome = Some(Outcome::Unknown);
     // Presentation only; the engine still classifies the retained write facts.
     error.presents = true;
