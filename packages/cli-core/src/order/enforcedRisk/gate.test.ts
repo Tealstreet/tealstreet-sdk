@@ -1,5 +1,5 @@
 import type { ExchangeLike } from '../../types';
-import type { Market, Order, PlaceOrderOpts, Position } from '@tealstreet/safe-cex/src/types';
+import type { Market, Order, OrderFillEvent, PlaceOrderOpts, Position } from '@tealstreet/safe-cex/src/types';
 import type { EnforcedRiskModeSettings } from '@tealstreet/script-api-core/src/order/enforcedRiskSettings';
 import type { CliEnforcedRiskSettingsRead } from './host';
 
@@ -23,10 +23,11 @@ import {
   EnforcedRiskRefusalError,
   gateCliAlgoStart,
   installCliEnforcedRiskSettlement,
+  noteCliEnforcedRiskFill,
   resetCliEnforcedRiskLedgers,
 } from './gate';
 import { setCliEnforcedRiskHost } from './host';
-import { cliLedgerOf } from './ledger';
+import { cliLedgerOf, noteCliPositions } from './ledger';
 
 /**
  * TEAL-471: the CLI gates openings through the shared core, in cap mode, exactly as web does. These pin the
@@ -374,6 +375,54 @@ describe('reservations price the next order beside the last', () => {
     const sent = prepareCliOrder(exchange, marketBuy(0.05));
     await exchange.placeOrder!(sent);
     expect(cliLedgerOf(ACCOUNT).sends[0]?.venueOrderIds).toEqual(['venue-1']);
+  });
+
+  it.each([
+    { positionsComplete: true, held: [], left: 0 },
+    { positionsComplete: true, held: [openPosition(PositionSide.Long, 0.01, 60_000)], left: 0 },
+    // a missing row on an incomplete list is no proof of flat: the order stays counted beside the position
+    { positionsComplete: false, held: [], left: 1 },
+  ])(
+    'counts an order once when its position and fill beat its answer: complete $positionsComplete, $held.length held',
+    async ({ positionsComplete, held, left }) => {
+      const size = 0.05;
+      const orders = held.length > 0 ? [stopOrder(PositionSide.Long, 59_000, 0, { id: 'stop' })] : [];
+      const exchange = exchangeWith({ positions: held, orders });
+      Object.assign(exchange.store!.loaded!, { positionsComplete });
+      const sent = prepareCliOrder(exchange, marketBuy(size));
+      const before = held[0]?.contracts ?? 0;
+      exchange.store!.positions = [openPosition(PositionSide.Long, before + sent.amount, 60_000)];
+      noteCliEnforcedRiskFill(exchange, {
+        symbol: MARKET.symbol,
+        side: OrderSide.Buy,
+        price: 60_000,
+        amount: sent.amount,
+        orderId: 'venue-1',
+      } as OrderFillEvent);
+      await exchange.placeOrder!(sent);
+      noteCliPositions(ACCOUNT, exchange, MARKET.symbol);
+      expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(left);
+    },
+  );
+
+  it('never takes a position missing from an incomplete list for one that opened when it shows', async () => {
+    const exchange = exchangeWith();
+    Object.assign(exchange.store!.loaded!, { positionsComplete: false });
+    const sent = prepareCliOrder(exchange, marketBuy(0.05));
+    await exchange.placeOrder!(sent);
+    noteCliEnforcedRiskFill(exchange, {
+      symbol: MARKET.symbol,
+      side: OrderSide.Buy,
+      price: 60_000,
+      amount: sent.amount,
+      orderId: 'venue-1',
+    } as OrderFillEvent);
+    noteCliPositions(ACCOUNT, exchange, MARKET.symbol);
+    // the row was there all along and shows now, without our fill: the order is still to land
+    exchange.store!.positions = [openPosition(PositionSide.Long, sent.amount, 60_000)];
+    Object.assign(exchange.store!.loaded!, { positionsComplete: true });
+    noteCliPositions(ACCOUNT, exchange, MARKET.symbol);
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(1);
   });
 
   const timingOut = () =>

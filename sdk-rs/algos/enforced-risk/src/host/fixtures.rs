@@ -2,6 +2,7 @@
 //! account `main`, BTCUSDT at a 0.1 tick, a long of 1, and the core's price mocked where TS mocks it.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use serde_json::{Value, json};
@@ -98,6 +99,7 @@ pub fn partial(id: &str, size: f64, price: f64) -> Order {
         extra: Some(OrderExtra {
             stop_scope: Some(OrderStopScope::Position),
             conditional_order_price: None,
+            filled_in_placement_units: None,
         }),
         ..stop(id, price)
     }
@@ -110,6 +112,7 @@ pub fn full(id: &str, price: f64) -> Order {
         extra: Some(OrderExtra {
             stop_scope: Some(OrderStopScope::Position),
             conditional_order_price: None,
+            filled_in_placement_units: None,
         }),
         ..untagged(stop(id, price))
     }
@@ -276,9 +279,12 @@ pub struct World {
     pub maintainer: MaintainerState,
     pub exchange: String,
     pub orders: Vec<Rc<Order>>,
+    /// Venue-native leaves by order id, as the resident's snapshot keeps them.
+    pub native: BTreeMap<String, f64>,
     pub positions: Vec<HostPosition>,
     pub positions_complete: bool,
     pub balance_loaded: bool,
+    pub adjusted_balance: f64,
     pub market: Market,
     pub amount_limits: AmountLimits,
     pub pricing: FixedPrice,
@@ -310,9 +316,11 @@ impl World {
             maintainer: MaintainerState::default(),
             exchange: "bybit".into(),
             orders: vec![Rc::new(stop("a", 57_000.0)), Rc::new(stop("b", 57_000.0))],
+            native: BTreeMap::new(),
             positions: vec![long(1.0)],
             positions_complete: true,
             balance_loaded: true,
+            adjusted_balance: 10_000.0,
             market: market(),
             amount_limits: AmountLimits::default(),
             pricing: FixedPrice {
@@ -356,8 +364,9 @@ impl World {
         run: impl FnOnce(&mut SidePass, &mut PassContext<'_, '_>) -> PassStep,
         pass: &mut SidePass,
     ) -> PassStep {
-        let book = book(&self.orders, MaxLoss::Amount { value: 100.0 });
-        let remaining_native = |_: &Order| None;
+        let mut book = book(&self.orders, MaxLoss::Amount { value: 100.0 });
+        book.adjusted_balance = self.adjusted_balance;
+        let remaining_native = |order: &Order| self.native.get(&order.id).copied();
         let view = StoreView {
             exchange_name: &self.exchange,
             orders: &self.orders,

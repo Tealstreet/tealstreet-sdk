@@ -55,5 +55,8 @@
  *         stop is refused; adding one is not supported.
  * 2.3.1 — `api.constants.ExchangeName` gains `paper`, matching the safe-cex
  *         ExchangeName union for the Tealstreet Demo account (TEAL-553).
+ * 2.4.0 — `placeOrder` results may carry `cut` and `placeOrders` results `cuts`
+ *         (`ReducedOrderCut`): resting orders made a reduce-only order go out
+ *         smaller than asked, which used to be silent (TEAL-1174).
  */
-export const CORE_API_VERSION = '2.3.1';
+export const CORE_API_VERSION = '2.4.0';
