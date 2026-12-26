@@ -246,7 +246,9 @@ nonpositive runner IDs still refuse, and replay/signing deadlines stay unchanged
 
 **Re-running failed jobs never recovers "Seal approved CPU measurement inputs"
 (TEAL-47).** A re-run is attempt 2, and `cpu-ci.mjs` measures only attempt 1, so
-the step says so and names the recovery: push a fresh commit. A runner_id still
+the step says so and names the recovery: push a fresh commit. One exception (TEAL-1206):
+approving a waiting run, as `wasm-caps.yml` does for the bot PR, also starts attempt 2.
+`measurableAttempt` accepts it only when attempt 1's job list reads back empty. A runner_id still
 0 after the window fails the same way, with "GitHub runner metadata lagged". Run
 46501060693 had 9 of 35 jobs at runner_id=0 for 6.5 minutes. A sample of 1,451
 passing seals from runs since 2026-11-20 all finished within 59s, so no seal has

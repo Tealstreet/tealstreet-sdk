@@ -1136,6 +1136,29 @@ fn spot_is_judged_as_a_hand_placed_order_and_held_coins_can_be_sold() {
 }
 
 #[test]
+fn a_spot_buy_needs_a_cap_even_when_it_is_reduce_only() {
+    for enforced in [false, true] {
+        let mut book = Book {
+            enforced,
+            ..Book::new()
+        };
+        for market in &mut book.markets {
+            market.is_spot = Some(true);
+        }
+        let view = book.view("bybitspot");
+        let mut buy = market_buy();
+        buy["symbol"] = "BTCUSDT".into();
+        buy["reduceOnly"] = true.into();
+        for buy in [action(buy), chase("buy", true)] {
+            let uncapped = plan(&buy, &Limits::default(), &view).unwrap_err();
+            assert_eq!(uncapped.reason, Reason::OverSizeCap);
+            // With one it runs, outside enforced risk like every spot order.
+            assert!(!plan(&buy, &roomy(), &view).unwrap().opening);
+        }
+    }
+}
+
+#[test]
 fn an_opening_without_a_cap_is_refused_and_a_reduction_is_not() {
     let mut book = Book::new();
     book.positions = vec![position("BTCUSDT", PositionSide::Long, 0.01, 50_000.)];

@@ -427,12 +427,20 @@ export function createCosignedClient({
             console.error(`[cosigned] onRemovedAlgos failed for ${accountName}`, algos, error);
           }
         };
+        const shutDown = () => {
+          try {
+            exchange.dispose();
+          } catch (error) {
+            // The signer is already dropped; the report and the close must still happen.
+            console.error(`[cosigned] ${accountName} did not shut down cleanly`, error);
+          }
+        };
         if (stopping) {
           const account = { ...entry, stopNoticesRetired: false };
           keepSignerForStop(accountName, instanceId);
           const wipe = () => {
             forgetSigningAccount(instanceId);
-            exchange.dispose();
+            shutDown();
           };
           stops.begin({ account, instanceId, running }, wipe, report);
         } else {
@@ -443,7 +451,7 @@ export function createCosignedClient({
         exchange.off('frameFed:needsSnapshot', onNeedsSnapshot);
         refuse(new Error(`${accountName} was closed`));
         if (stopping) return;
-        exchange.dispose();
+        shutDown();
         // Offline: the server stops them once it hears of the removal, but nobody signs their cancels.
         if (running.length > 0) report({ outcome: 'unknown', open: running });
       },

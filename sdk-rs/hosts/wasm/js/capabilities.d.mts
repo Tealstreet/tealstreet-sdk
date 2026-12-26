@@ -82,4 +82,9 @@ export interface EngineCapabilities {
    * the venue cannot tie one to the entry (TEAL-1181). Market, IOC and FOK entries still carry legs.
    */
   refusesRestingEntryLegs: boolean;
+  /**
+   * The `ensureReferrer` op (Hyperliquid perps): sets Tealstreet's referral code on an account
+   * with none. Only the engine that reads and signs for the account asks, again while it answers `pending`.
+   */
+  referrer: boolean;
 }
