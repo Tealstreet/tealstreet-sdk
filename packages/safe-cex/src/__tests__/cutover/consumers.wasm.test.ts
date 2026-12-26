@@ -562,6 +562,8 @@ describe.each(venues)('%s consumer conformance', (name) => {
           filled: 1,
           remaining: 0,
           ...(native.includes(name) ? { filled: 0.1, extra: { remainingNative: 0, filledInPlacementUnits: 1 } } : {}),
+          // Phemex counts a chase fill only from the terminal cumulative its native rows carry.
+          ...(name === 'phemex' ? { extra: { filledInPlacementUnits: 1 } } : {}),
         },
       ],
     });

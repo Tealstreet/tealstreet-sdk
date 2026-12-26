@@ -381,6 +381,17 @@ impl OrderRow<'_> {
         } else {
             self.price_rp
         };
+        let mut extra = OrderExtra::default();
+        if matches!(self.kind.as_ref(), "StopLimit" | "LimitIfTouched") {
+            extra.conditional_order_price = Some(self.price_rp);
+        }
+        // A terminal limit's cumulative fill is usable for sizing another order.
+        // Leaves and individual execution quantities cannot prove that total.
+        if kind == OrderType::Limit && self.terminal() {
+            extra.filled_in_placement_units = self
+                .cumulative()
+                .filter(|qty| *qty <= amount && (status != OrderStatus::Closed || *qty == amount));
+        }
         let primary = Order {
             id: self.order_id.to_string(),
             parent_id: None,
@@ -418,12 +429,7 @@ impl OrderRow<'_> {
             },
             take_profit: (self.take_profit_rp > 0.).then_some(self.take_profit_rp),
             stop_loss: (self.stop_loss_rp > 0.).then_some(self.stop_loss_rp),
-            extra: matches!(self.kind.as_ref(), "StopLimit" | "LimitIfTouched").then_some(
-                OrderExtra {
-                    conditional_order_price: Some(self.price_rp),
-                    ..OrderExtra::default()
-                },
-            ),
+            extra: (extra != OrderExtra::default()).then_some(extra),
         };
         let mut orders = vec![primary];
         for (suffix, kind, price, source) in [
@@ -449,10 +455,32 @@ impl OrderRow<'_> {
                 child.price = price;
                 child.amount = 0.;
                 child.filled = 0.;
+                if let Some(extra) = &mut child.extra {
+                    extra.filled_in_placement_units = None;
+                }
+                child.extra = child.extra.filter(|extra| *extra != OrderExtra::default());
                 child.trigger_type = trigger(source);
                 orders.push(child);
             }
         }
         Some(orders)
     }
+}
+
+pub(crate) fn record_final_limit_fill(order: &mut Order, status: OrderStatus, qty: f64) -> bool {
+    if order.kind != OrderType::Limit
+        || !(order.filled..=order.amount).contains(&qty)
+        || status == OrderStatus::Closed && qty != order.amount
+        || order.status == OrderStatus::Closed && status != OrderStatus::Closed
+    {
+        return false;
+    }
+    order.status = status;
+    order.filled = qty;
+    order.remaining = order.amount - qty;
+    order
+        .extra
+        .get_or_insert_with(Default::default)
+        .filled_in_placement_units = Some(qty);
+    true
 }

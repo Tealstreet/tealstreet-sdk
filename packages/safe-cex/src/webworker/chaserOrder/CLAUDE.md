@@ -35,7 +35,17 @@ It stops the account's TWAP timers and closes order admission before it waits.
 This includes detached chasers finishing STOP and placements that have yet to answer.
 Cleanup cancels any acknowledged late IDs, reports unconfirmed orders, and skips
 capacity-refused cancels even if it copied the order list before the refusal.
-An order the store already shows Closed or Canceled is neither cancelled again nor reported.
+An order the store already shows Closed or Canceled is neither cancelled again nor reported
+as possibly open.
+
+`PhemexChaseSettlement` owns each Phemex chase's cancels. Repricing, STOP and a TWAP
+deadline share one request per order; a refused or unsent cancel is retried once by
+cleanup, a capacity refusal or a cancel whose outcome is unknown never is (its order is named as
+possibly open). A replacement or market remainder is sized only after the order
+ended with `extra.filledInPlacementUnits`, from the store or its client-ID lookup, and that
+total is not below a fill already seen. Otherwise `settlePhemexSlice` returns `undefined` and
+the TWAP sends nothing. It also sends nothing after a capacity-refused placement, as in the
+Rust TWAP. STOP, nuke and disconnect size nothing, so they wait for cancels but not for fills.
 The web app keeps "may still be open" warnings visible until dismissal.
 Each chase keeps its original exchange as an immutable session generation;
 late placement, lookup and completion continuations drop results once it is disposed.

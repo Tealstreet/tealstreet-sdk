@@ -26,6 +26,8 @@ export class TwapInstance {
   /** Per-slice timeout timers used by `twap chase` policy enforcement.
    *  Stored so terminate() can cancel them. */
   private sliceTimers: ReturnType<typeof setTimeout>[] = [];
+  private settlingPhemexSlices = 0;
+  private terminated = false;
 
   constructor(
     exchange: Exchange,
@@ -142,7 +144,7 @@ export class TwapInstance {
       // 'market' fires a market for the unfilled portion; 'next'
       // forfeits the unfilled size and lets the next slice continue.
       if (this.options.timeoutPct !== undefined) {
-        this.scheduleSliceTimeout(chaserInstance.id, orderSize);
+        this.scheduleSliceTimeout(chaserInstance);
       }
     } else if (order) {
       const orderIds = await this.exchange.placeOrder(order);
@@ -186,7 +188,7 @@ export class TwapInstance {
     );
   }
 
-  private scheduleSliceTimeout(chaserId: string, _orderSize: number): void {
+  private scheduleSliceTimeout(chaser: ChaserOrderInstance): void {
     const sliceMs = this.sliceIntervalMs();
     const pct = this.options.timeoutPct ?? 50;
     const timeoutAction: TwapTimeoutAction = this.options.timeoutAction ?? 'market';
@@ -197,7 +199,14 @@ export class TwapInstance {
       const idx = this.sliceTimers.indexOf(timer);
       if (idx >= 0) this.sliceTimers.splice(idx, 1);
 
-      const inst = chaserOrderManagerInstance.instances.find((i) => i.id === chaserId);
+      if (chaser.exchange.name === 'phemex') {
+        const action = chaser.isStopped ? failAction : timeoutAction;
+        this.settlingPhemexSlices++;
+        void this.settlePhemexSlice(chaser, action);
+        return;
+      }
+
+      const inst = chaserOrderManagerInstance.instances.find((i) => i.id === chaser.id);
       if (!inst) return; // chaser already cleaned up
       const remaining = inst.remainingSize;
       if (remaining <= 0) return; // already filled
@@ -213,6 +222,40 @@ export class TwapInstance {
     }, timeoutMs);
 
     this.sliceTimers.push(timer);
+  }
+
+  private async settlePhemexSlice(chaser: ChaserOrderInstance, action: TwapTimeoutAction | TwapFailAction) {
+    try {
+      const remaining = await chaserOrderManagerInstance.settlePhemexSlice(chaser);
+      if (this.terminated || this.exchange.isDisposed || action !== 'market' || remaining === undefined) return;
+      if (remaining > 0) {
+        await this.fireMarketRemainder(remaining);
+      } else if (chaser.remainingSize > 0) {
+        this.exchange.emitter.emit(
+          'warning',
+          `The TWAP remainder on ${chaser.options.symbol} is outside the supported order size and was skipped.`,
+        );
+      }
+    } catch (error) {
+      if (!this.exchange.isDisposed) {
+        this.exchange.emitter.emit(
+          'log',
+          `TWAP ${chaser.options.symbol} could not confirm its remainder: ${error}`,
+          LogSeverity.Error,
+        );
+      }
+    } finally {
+      this.settlingPhemexSlices--;
+      this.removeCompletedTwap();
+    }
+  }
+
+  private removeCompletedTwap() {
+    if (this.state.status !== TwapStatus.Completed) return;
+    // A final Phemex slice can still place its remainder. Keep it visible to
+    // explicit TWAP stops and account-wide algo shutdown until settlement.
+    if (this.exchange.name === 'phemex' && (this.sliceTimers.length || this.settlingPhemexSlices)) return;
+    twapManager.remove(this.id);
   }
 
   start = async () => {
@@ -259,7 +302,7 @@ export class TwapInstance {
 
     if (this.state.ordersSizes.length === 0) {
       this.updateState({ status: TwapStatus.Completed, ordersExecuted });
-      twapManager.remove(this.id);
+      this.removeCompletedTwap();
       return false;
     }
 
@@ -297,14 +340,14 @@ export class TwapInstance {
   };
 
   terminate = async () => {
+    this.terminated = true;
+    for (const timer of this.sliceTimers) clearTimeout(timer);
+    this.sliceTimers = [];
     if (this.state.status !== TwapStatus.Completed) {
       this.updateState({ status: TwapStatus.Completed });
       if (this.timerId) {
         clearTimeout(this.timerId);
       }
-      // Cancel any pending per-slice timeout fires
-      for (const t of this.sliceTimers) clearTimeout(t);
-      this.sliceTimers = [];
     }
     twapManager.remove(this.id);
   };

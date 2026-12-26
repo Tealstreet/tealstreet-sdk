@@ -427,6 +427,42 @@ fn rpi_post_only_survives_client_id_lookup_without_mutating_store() {
 }
 
 #[test]
+fn client_id_lookup_distinguishes_explicit_cumulative_fill_from_inferred_fill() {
+    for cumulative in [None, Some("0.05")] {
+        let mut e = engine();
+        let actions = command(
+            &mut e,
+            Command::Query {
+                command: 1,
+                query: safe_cex_engine::Query::OrderByClientId {
+                    symbol: "BTCUSDT".into(),
+                    client_order_id: "caller".into(),
+                },
+            },
+        );
+        let read = requests(&actions).remove(0);
+        let mut row = live_row("maker");
+        row["clOrdID"] = json!("caller");
+        row["transactTimeNs"] = json!(2_000_000_000_u64);
+        row["ordStatus"] = json!("Canceled");
+        row["leavesQty"] = json!("0.05");
+        if let Some(cumulative) = cumulative {
+            row["cumQty"] = json!(cumulative);
+        } else {
+            row.as_object_mut().unwrap().remove("cumQty");
+        }
+        let actions = respond(&mut e, &read, json!([row]));
+        let result: Value = serde_json::from_str(&done(&actions).unwrap()).unwrap();
+        assert_eq!(result["found"], true);
+        assert_eq!(result["order"]["filled"], 0.05);
+        assert_eq!(
+            result["order"]["extra"]["filledInPlacementUnits"].as_f64(),
+            cumulative.map(|_| 0.05)
+        );
+    }
+}
+
+#[test]
 fn deactivated_stop_history_is_terminal_cancelled() {
     for streamed in [false, true] {
         let mut row = history_row();
