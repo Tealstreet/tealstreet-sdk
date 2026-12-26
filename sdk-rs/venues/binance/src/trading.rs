@@ -5356,6 +5356,7 @@ impl BinanceFutures {
             close: Some(order.close.unwrap_or(false)),
             stp_mode: None,
             attached_stop_scope: None,
+            replaces_order_id: None,
         };
         // A replacement below the value minimum would be refused after the old order is gone.
         let left = (replacement.amount - order.filled).max(0.0);
@@ -6930,6 +6931,7 @@ mod audit_tests {
             close: None,
             stp_mode: None,
             attached_stop_scope: None,
+            replaces_order_id: None,
         }
     }
 

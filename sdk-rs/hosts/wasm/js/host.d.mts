@@ -561,6 +561,7 @@ export interface EngineHealth {
 export interface EngineHelperCapabilities {
   resolveLeverageContext?: boolean;
   fetchAlgoOrders?: boolean;
+  tickerInterest?: boolean;
 }
 
 /** The subset of the wasm-bindgen engine the host drives. */

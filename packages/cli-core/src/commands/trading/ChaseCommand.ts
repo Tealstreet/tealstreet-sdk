@@ -337,7 +337,7 @@ export class ChaseCommand extends TradingBaseCommand {
       true,
       // For reduce-only chases, % defaults to position. For entry
       // chases, % defaults to balance per Phase 0 decision 1.
-      reduceOnly ? (side === OrderSide.Buy ? PositionSide.Short : PositionSide.Long) : undefined,
+      this.sizingSide(exchange, symbol, side, reduceOnly),
       reduceOnly ? 'position' : 'balance',
     );
     if (!reduceOnly) this.enforceFatfinger(ctx, symbol, size);

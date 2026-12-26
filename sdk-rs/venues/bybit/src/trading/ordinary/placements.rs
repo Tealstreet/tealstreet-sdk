@@ -123,6 +123,7 @@ impl BybitLinear {
                 command,
                 stage: Stage::Idle,
                 protection: None,
+                priced: Vec::new(),
                 hyro: Some(HyroCall {
                     key: key.clone(),
                     proven,

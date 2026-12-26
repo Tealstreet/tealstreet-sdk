@@ -462,11 +462,16 @@ fn repeated_serial_identity_reads_compact_each_resolved_write() {
         writes.pending_placement(request).unwrap();
         assert!(writes.can_read_pending_identity(id));
         assert!(writes.validate_serial_continuation(Some(id)).is_err());
+        assert!(!writes.can_reread_pending_identity());
         writes.retain_serial_identity_for_read(id);
+        // A read that proved nothing may be read again; nothing may be written.
+        assert!(writes.can_reread_pending_identity());
+        assert!(writes.validate_serial_continuation(None).is_err());
         writes
             .resolve_placement(request, vec![format!("native-{id}")])
             .unwrap();
         assert!(writes.attempts.is_empty());
+        assert!(!writes.can_reread_pending_identity());
     }
     assert_eq!(
         writes.streamed().unwrap().ids,
