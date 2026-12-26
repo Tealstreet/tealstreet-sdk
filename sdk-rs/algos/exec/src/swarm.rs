@@ -1,5 +1,5 @@
 //! Concurrent one-shot market slices; account credits are checked before release.
-use crate::placement::{Placement, n, prepare_order};
+use crate::placement::{Placement, amount_step, n, prepare_order};
 use crate::{Host, call_outcome, message_of, priced, resolve, rows};
 use safe_cex_engine::error::UNCONFIRMED_ORDER;
 use serde_json::{Map, Value, json};
@@ -60,16 +60,8 @@ pub(crate) fn prepare(
         return Err(safe_cex_algos::option_refusal("Swarm", &target));
     }
     let last = n(priced(store, &target), "last");
-    let lot = market["precision"]["amount"]
-        .as_f64()
-        .filter(|n| *n != 0.)
-        .unwrap_or(1e-8);
-    let sized = if reduce && size.ends_with('%') {
-        format!("{size}pos")
-    } else {
-        size.clone()
-    };
-    let total = Placement::sized(&target, side, &sized, false).size(store, market, last, lot)?;
+    let step = amount_step(market);
+    let total = Placement::sized(&target, side, size, reduce).size(store, market, last)?;
     if total <= 0. || !total.is_finite() {
         return Err("swarm: total size resolved to zero contracts".into());
     }
@@ -88,15 +80,15 @@ pub(crate) fn prepare(
     let sum = weights.iter().sum::<f64>();
     let mut slices: Vec<_> = weights
         .iter()
-        .map(|w| crate::placement::adjust(w / sum * total, lot))
+        .map(|w| crate::placement::adjust(w / sum * total, step))
         .collect();
     let sum = slices.iter().sum::<f64>();
-    let delta = crate::placement::adjust(total - sum, lot);
+    let delta = crate::placement::adjust(total - sum, step);
     let last = slices.len() - 1;
-    slices[last] = crate::placement::adjust(slices[last] + delta, lot);
+    slices[last] = crate::placement::adjust(slices[last] + delta, step);
     if slices.iter().any(|n| *n <= 0.) {
         return Err(format!(
-            "swarm: total size too small to split into {count} (precision {lot})"
+            "swarm: total size too small to split into {count} (precision {step})"
         ));
     }
     let orders=slices.into_iter().map(|amount|prepare_order(json!({"symbol":target,"side":side,"type":"market","amount":amount,"reduceOnly":reduce,"timeInForce":"GoodTillCancel"}),store)).collect::<Result<Vec<_>,_>>()?;

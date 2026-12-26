@@ -1011,16 +1011,25 @@ impl<'a> Sizing<'a> {
         price: Option<f64>,
     ) -> Result<f64, Reason> {
         let inverse = self.market.is_inverse == Some(true);
+        // MEXC's dollar-sized closes send whole contracts, rounded down as in the CLI (TEAL-1210).
+        let floors = self.base_rails() && default_scope == Scope::Position;
+        let round = |raw: f64| {
+            if floors {
+                round_to_nearest_multiple_down(raw, self.step())
+            } else {
+                self.round(raw)
+            }
+        };
         let amount = match *size {
             OrderSize::Usd { usd } => {
                 if !(usd.is_finite() && usd > 0.0) {
                     return Err(Reason::InvalidSize);
                 }
                 if inverse {
-                    self.round(usd / self.contract_size())
+                    round(usd / self.contract_size())
                 } else {
                     let base = usd / self.conversion_price(price)?;
-                    self.round(base / self.contract_size())
+                    round(base / self.contract_size())
                 }
             }
             OrderSize::Percent { percent, scope, .. } => {
@@ -1066,10 +1075,10 @@ impl<'a> Sizing<'a> {
                             .map_or(1.0, |p| p.leverage);
                         let notional = balance.free * leverage * percent / 100.0;
                         if inverse {
-                            self.round(notional / self.contract_size())
+                            round(notional / self.contract_size())
                         } else {
                             let base = notional / self.conversion_price(price)?;
-                            self.round(base / self.contract_size())
+                            round(base / self.contract_size())
                         }
                     }
                 }

@@ -160,16 +160,7 @@ pub(crate) fn prepare_close(
     };
     let amount = if let Some(size) = size {
         Placement::sized(symbol, side, size, true)
-            .size(
-                store,
-                market,
-                n(priced(store, symbol), "last"),
-                market["precision"]["amount"]
-                    .as_f64()
-                    .filter(|n| *n != 0.)
-                    .unwrap_or(1e-8),
-            )?
-            .abs()
+            .placeable_size(store, market, n(priced(store, symbol), "last"))?
             .min(full)
     } else {
         full
@@ -262,15 +253,15 @@ fn stop(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Evalu
             .iter()
             .find(|m| m["symbol"] == target)
             .unwrap_or(&Value::Null);
-        Placement::sized(&target, side, &args[i], false).size(
-            store,
-            market,
-            last,
-            market["precision"]["amount"]
-                .as_f64()
-                .filter(|n| *n != 0.)
-                .unwrap_or(1e-8),
-        )?
+        let amount = Placement::sized(&target, side, &args[i], true).size(store, market, last)?;
+        // 0 means the whole position to the venue, never a small stop.
+        if amount <= 0. || !amount.is_finite() {
+            return Err(format!(
+                "Size \"{}\" is below the lot step or invalid for {target} — stop not placed.",
+                args[i]
+            ));
+        }
+        amount
     } else {
         0.
     };

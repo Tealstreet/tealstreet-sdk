@@ -90,11 +90,7 @@ fn size(
         .ok_or_else(|| format!("Market not found for {symbol}"))?;
     tradfi_preflight(store, market)?;
     let last = n(priced(store, symbol), "last");
-    let lot = market["precision"]["amount"]
-        .as_f64()
-        .filter(|n| *n != 0.)
-        .unwrap_or(1e-8);
-    let amount = Placement::sized(symbol, side, text, reduce).size(store, market, last, lot)?;
+    let amount = Placement::sized(symbol, side, text, reduce).size(store, market, last)?;
     if amount <= 0. || !amount.is_finite() {
         return Err("Size resolved to zero — algorithm not started".into());
     }
@@ -309,7 +305,7 @@ fn twap(symbol: &str, args: &[String], store: &Value) -> Result<AlgoRequest, Str
     let text = size_text
         .ok_or("Size must be in USD format (e.g., $100). Usage: twap buy $100 duration=1h")?;
     health(store, reduce)?;
-    let amount = size(store, &target, side, &text, false)?;
+    let amount = size(store, &target, side, &text, reduce)?;
     let market = rows(store, "markets")
         .iter()
         .find(|m| m["symbol"] == target)

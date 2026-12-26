@@ -13,6 +13,8 @@ pub(crate) struct Placement {
     stop: Option<String>,
     reduce: bool,
     post_only: bool,
+    /// Equal orders the size is divided into, each rounded down.
+    split: usize,
 }
 pub(crate) fn number(text: &str) -> Option<f64> {
     let mut dots = 0;
@@ -120,6 +122,7 @@ pub(crate) fn parse(
             stop: stop.clone(),
             reduce,
             post_only: args.iter().any(|a| a == "po"),
+            split: 1,
         })
         .collect())
 }
@@ -138,6 +141,25 @@ fn js_round(value: f64) -> f64 {
 }
 fn clean(value: f64) -> f64 {
     format!("{value:.10}").parse().unwrap_or(0.)
+}
+/// The step order amounts count in. MEXC's `precision.amount` is in coins; the venue's own
+/// step (`amountStep`, `Venue::order_minimum`) is in the contracts its orders carry.
+pub(crate) fn amount_step(market: &Value) -> f64 {
+    positive(
+        n(market, "amountStep"),
+        positive(n(&market["precision"], "amount"), 1e-8),
+    )
+}
+/// TS `roundToNearestMultipleDown`: float noise below a whole step still counts as that step.
+fn down(value: f64, step: f64) -> f64 {
+    let quotient = value / step;
+    let closest = js_round(quotient);
+    let whole = if (quotient - closest).abs() <= quotient.abs().max(1.) * 1e-12 {
+        closest
+    } else {
+        quotient.floor()
+    };
+    clean(whole * step)
 }
 pub(crate) fn nearest(value: f64, step: f64) -> f64 {
     clean(js_round(value / step) * step)
@@ -197,7 +219,12 @@ impl Placement {
             stop: None,
             reduce,
             post_only: false,
+            split: 1,
         }
+    }
+    pub(crate) fn split(mut self, count: usize) -> Self {
+        self.split = count;
+        self
     }
     pub(crate) fn prepare(&self, store: &Value) -> Result<Value, String> {
         let symbol = &self.symbol;
@@ -238,14 +265,7 @@ impl Placement {
         {
             return Err("Account connection is degraded (private data stream is stale) — refusing to open or increase exposure. Wait for reconnect (run `health`); close / cancel / reduce-only orders stay allowed.".into());
         }
-        let lot = positive(n(&market["precision"], "amount"), 1e-8);
-        let amount = self.size(store, market, last, lot)?;
-        if amount <= 0. || !amount.is_finite() {
-            return Err(format!(
-                "Size \"{}\" rounds to 0 {symbol} at this market's precision — order not placed.",
-                self.size
-            ));
-        }
+        let amount = self.placeable_size(store, market, last)?;
         let mut order = json!({"symbol":symbol,"side":self.side,"type":if limit_price.is_some(){"limit"}else{"market"},"amount":amount,"reduceOnly":self.reduce,"timeInForce":if limit_price.is_some()&&self.post_only{"PostOnly"}else{"GoodTillCancel"}});
         if let Some(price) = limit_price {
             order["price"] = json!(price);
@@ -256,21 +276,46 @@ impl Placement {
         prepare_order(order, store)
     }
 
-    pub(crate) fn size(
+    /// [`Self::size`], refused when nothing is left to send.
+    pub(crate) fn placeable_size(
         &self,
         store: &Value,
         market: &Value,
         last: f64,
-        lot: f64,
     ) -> Result<f64, String> {
+        let amount = self.size(store, market, last)?;
+        if amount <= 0. || !amount.is_finite() {
+            return Err(format!(
+                "Size \"{}\" rounds to 0 {} at this market's precision — order not placed.",
+                self.size, self.symbol
+            ));
+        }
+        Ok(amount)
+    }
+
+    /// The size in the unit orders are sent in. A percentage of a position being closed
+    /// rounds down and all of it stays exact; openings round to the nearest step.
+    pub(crate) fn size(&self, store: &Value, market: &Value, last: f64) -> Result<f64, String> {
+        let step = amount_step(market);
+        let share = 1. / self.split as f64;
+        let floors = self.split > 1
+            || self.reduce
+                && crate::capabilities::floors_dollar_closes(store["venue"].as_str().unwrap_or(""));
+        let round = |raw: f64| {
+            if floors {
+                down(raw, step)
+            } else {
+                adjust(raw, step)
+            }
+        };
         let size = self.size.trim();
         let inverse = market["isInverse"] == true;
         let contract = positive(n(market, "contractSize"), 1.);
         let from_notional = |notional: f64| -> Result<f64, String> {
             if inverse {
-                Ok(adjust(notional / contract, lot))
+                Ok(round(notional * share / contract))
             } else if last != 0. {
-                Ok(adjust(notional / last / contract, lot))
+                Ok(round(notional * share / last / contract))
             } else {
                 Err("Price data is not available yet for a symbol".into())
             }
@@ -312,7 +357,16 @@ impl Placement {
                         self.symbol
                     )
                 })?;
-            Ok(adjust(native_position(p, market)? * pct / 100., lot))
+            let full = native_position(p, market)?;
+            if !self.reduce {
+                return Ok(round(full * pct * share / 100.));
+            }
+            let part = pct.min(100.) * share;
+            Ok(if part == 100. {
+                full
+            } else {
+                down(full * (part / 100.), step)
+            })
         } else {
             let balance = store
                 .get("balance")
@@ -352,10 +406,11 @@ fn clamp(order: &mut Value, store: &Value, market: &Value, ticker: &Value) {
         return;
     };
     let contract = positive(n(market, "contractSize"), 1.);
-    let conversion = if market["isInverse"] != true && contract < 1. {
-        contract
-    } else {
+    // Positions and resting orders are in coins, order amounts in contracts.
+    let conversion = if market["isInverse"] == true {
         1.
+    } else {
+        contract
     };
     let mut reduced = (n(order, "amount") * conversion).min(n(position, "contracts"));
     for o in rows(store, "orders").iter().filter(|o| {
@@ -372,9 +427,10 @@ fn clamp(order: &mut Value, store: &Value, market: &Value, ticker: &Value) {
     }) {
         reduced -= n(o, "amount");
     }
-    if reduced > 0. {
-        order["amount"] =
-            json!(nearest(reduced, positive(n(&market["precision"], "amount"), 1e-8)) / conversion);
+    // Less than a step keeps the order as asked: 0 is never an order.
+    let amount = nearest(reduced / conversion, amount_step(market));
+    if amount > 0. {
+        order["amount"] = json!(amount);
     }
 }
 pub(crate) fn tradfi_preflight(store: &Value, market: &Value) -> Result<(), String> {
@@ -420,7 +476,7 @@ pub(crate) fn prepare_order(mut order: Value, store: &Value) -> Result<Value, St
         .ok_or_else(|| format!("Market not found for {symbol}"))?;
     let ticker = priced(store, &symbol);
     tradfi_preflight(store, market)?;
-    let lot = positive(n(&market["precision"], "amount"), 1e-8);
+    let lot = amount_step(market);
     let tick = positive(n(&market["precision"], "price"), 0.01);
     let amount = n(&order, "amount");
     let infinity = amount == 0.
@@ -435,22 +491,14 @@ pub(crate) fn prepare_order(mut order: Value, store: &Value) -> Result<Value, St
         ));
     }
     let reduce_market = order["reduceOnly"] == true && order["type"] == "market";
-    let down = market["isSpot"] == true
+    let floors = market["isSpot"] == true
         && matches!(
             store["venue"].as_str(),
             Some("hyperliquid" | "hyperliquidspot")
         )
         && !reduce_market;
-    let quotient = amount / lot;
-    let closest = js_round(quotient);
-    let mut rounded = if down {
-        clean(
-            (if (quotient - closest).abs() <= quotient.abs().max(1.) * 1e-12 {
-                closest
-            } else {
-                quotient.floor()
-            }) * lot,
-        )
+    let mut rounded = if floors {
+        down(amount, lot)
     } else {
         nearest(amount, lot)
     };

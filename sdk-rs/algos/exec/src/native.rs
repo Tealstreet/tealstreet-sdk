@@ -6,7 +6,7 @@ use safe_cex_algos::{AccountPort, AlgoCx, AlgoFactory};
 use safe_cex_engine::command::decode_command;
 use safe_cex_engine::engine::{Command, CommandId};
 use safe_cex_engine::error::{ErrorCause, Outcome, VenueError};
-use safe_cex_engine::model::OrderStatus;
+use safe_cex_engine::model::{OrderStatus, OrderType};
 use serde_json::{Value, json};
 
 use crate::{AlgoReply, AlgoRequest, Exec, Host};
@@ -307,6 +307,7 @@ impl Host for Adapter {
         let store = self.cx.port.store();
         let markets: Vec<Value> = store.markets.values().map(|market| {
             let mut value = serde_json::to_value(market).expect("finite market");
+            value["amountStep"] = json!(store.order_minimum(market, OrderType::Limit).step);
             if let Some(labels) = store.instrument_classifications.as_ref().and_then(|map|map.get(&market.symbol)) {
                 value["instrumentClassification"] = json!({"symbolType":labels.symbol_type,"underlyingTicker":labels.underlying_ticker});
             }

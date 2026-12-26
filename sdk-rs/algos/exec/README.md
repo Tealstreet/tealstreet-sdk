@@ -42,6 +42,18 @@ store; failures stop that symbol fan-out without retry. An explicit semicolon
 chain continues after failures as in TS, except a failed sleep/wait stops its
 remaining steps so a false condition cannot release a trade.
 Successful capture data contains only the native returned IDs, including [].
+
+Sizes round to the market's `amountStep`, which the native snapshot takes from
+`Venue::order_minimum`: MEXC publishes `precision.amount` in coins but counts
+contracts (TEAL-1210). Openings round to the nearest step. A percentage of a
+position being closed and every `scale` rung round down, and all of a position
+stays exact. Dollar-sized closes round down on MEXC and to the nearest step
+elsewhere, as in TS. A sized stop that rounds to 0 is refused, because 0 means
+the whole position. `tests/data/contract-sizes.json` holds the contracts each
+command sends; cli-core's `contractSizes.parity.test.ts` reads the same table.
+Its `closingCases` are what the TS sends once #4669 and #4580 merge; move them
+to `cases` then.
+
 The account budget now counts every dispatched call, not just @ slices.
 
 Inject `ExecFactory::with_algos(account_name, chasers, twap)` with the same
