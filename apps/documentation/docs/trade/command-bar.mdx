@@ -71,6 +71,27 @@ Arguments are checked as you type:
 If rounding changes your number, the slot says so. A value that is not valid is
 underlined in red with the reason — it is never changed for you.
 
+### Choosing a market
+
+Type a symbol the way you know it: `btc`, `BTCUSDT` and `BTC-USDT` all work,
+whatever your exchange calls the market. TradingView symbols like
+`BYBIT:BTCUSDT.P` work on an account at that exchange. Type a coin's name, like
+`zcash`, to see its markets and pick one.
+
+- `btc` on its own means the USDT market when there is one. The slot lists the
+  other markets it could have been.
+- If you type a quote your account does not list, like `BTCUSDT` on an exchange
+  with only USDC markets, the bar shows what it does list and waits for you to
+  pick. It never swaps in a different market.
+- An exchange, a perp or a Hyperliquid builder DEX that you name is always
+  respected. `BTC-PERP` is never a spot order, and `BINANCE:BTCUSDT.P` is never
+  sent to another exchange. If the account has no such market, the bar says so.
+- Markets on your other accounts show the account's name. Picking one also
+  changes the order's account.
+- If you name another account and leave the symbol out, your focused market is used
+  only when that account lists exactly the same one, spot or perp included. Otherwise the bar asks you to
+  type a symbol.
+
 ### Orders always ask first
 
 Commands that place, cancel or close orders show a confirmation card listing
