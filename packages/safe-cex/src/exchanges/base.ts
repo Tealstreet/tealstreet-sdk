@@ -328,6 +328,13 @@ export type ExchangeCapabilities = Record<keyof typeof CAPABILITY_METHODS, boole
 export const enforcesReduceOnly = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
   capabilities?.enforcesReduceOnly === true;
 
+/**
+ * Whether a limit order that may rest is refused, unsent, when it carries a stop-loss or take-profit
+ * (TEAL-1181). Send it without one and place the stop after the fill. Unknown and older engines read false.
+ */
+export const refusesRestingEntryLegs = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
+  capabilities?.refusesRestingEntryLegs === true;
+
 /** Unknown and older market metadata never grants closing credit. */
 export const reduceOnlyMarket = (market: Partial<Market> | undefined): boolean => market?.reduceOnlyMarket === true;
 
@@ -2117,7 +2124,7 @@ export class BaseExchange implements Exchange {
     });
   };
 
-  protected workerCommandTimeoutMs = (_method: CallableMethodsInWorker) => 5000;
+  protected workerCommandTimeoutMs = (_method: CallableMethodsInWorker, _args: unknown[]) => 5000;
 
   protected workerCommandTimeoutError = (_method: CallableMethodsInWorker, _args: unknown[]): Error =>
     new Error('Timeout callMethodInWorker');
@@ -2158,7 +2165,7 @@ export class BaseExchange implements Exchange {
         this.emitter.off('callMethod:done', handleDone);
         if (timing) emitWriteTiming(this, timing, 'error');
         reject(this.workerCommandTimeoutError(method, args));
-      }, this.workerCommandTimeoutMs(method));
+      }, this.workerCommandTimeoutMs(method, args));
       const handleDone = (event: any) => {
         if (event.requestId === requestId) {
           clearTimeout(timeout);

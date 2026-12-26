@@ -120,13 +120,14 @@ fn legacy_split_preserves_attachments_and_distinct_ids() {
         let mut ids = std::collections::HashSet::new();
         for (row, size) in rows.into_iter().zip(["3", "3", "3", "2"]) {
             assert_eq!(row["size"], size);
+            assert!(row.get("attachAlgoOrders").is_none(), "{row}");
             if reduce {
                 assert_eq!(row["reduceOnly"], true);
-                assert!(row.get("attachAlgoOrders").is_none(), "{row}");
+                assert!(row.get("slTriggerPrice").is_none(), "{row}");
             } else {
                 assert_ne!(row["reduceOnly"], true);
-                assert_eq!(row["attachAlgoOrders"][0]["tpTriggerPrice"], "65000");
-                assert_eq!(row["attachAlgoOrders"][0]["slTriggerPrice"], "55000");
+                assert_eq!(row["tpTriggerPrice"], "65000");
+                assert_eq!(row["slTriggerPrice"], "55000");
             }
             assert!(ids.insert(row["clientOrderId"].clone().to_string()));
         }

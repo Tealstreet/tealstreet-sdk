@@ -102,7 +102,13 @@ describe('Paradex native regular-order batching', () => {
       regularOrder(2),
       regularOrder(3, { type: OrderType.Conditional, triggerPrice: 49_000 }),
       regularOrder(4),
-      regularOrder(5, { type: OrderType.Limit, side: OrderSide.Buy, price: 50_000, takeProfit: 52_000 }),
+      regularOrder(5, {
+        type: OrderType.Limit,
+        side: OrderSide.Buy,
+        price: 50_000,
+        takeProfit: 52_000,
+        timeInForce: OrderTimeInForce.ImmediateOrCancel,
+      }),
       regularOrder(6, { reduceOnly: true, timeInForce: OrderTimeInForce.PostOnly }),
     ]);
 
@@ -133,6 +139,23 @@ describe('Paradex native regular-order batching', () => {
     expect(batchRows[3]).toMatchObject({ flags: ['REDUCE_ONLY'], instruction: 'POST_ONLY' });
     expect(batchRows.every((row) => row.trigger_price === undefined)).toBe(true);
   });
+
+  it.each([undefined, OrderTimeInForce.GoodTillCancel, OrderTimeInForce.PostOnly])(
+    'refuses the whole batch unsent when an entry that may rest (%s) carries a leg',
+    async (timeInForce) => {
+      const { exchange, signOrder } = createExchange();
+      const post = vi.fn();
+      exchange.xhr = { post } as unknown as Axios;
+
+      for (const leg of [{ stopLoss: 48_000 }, { takeProfit: 52_000 }]) {
+        const entry = regularOrder(1, { side: OrderSide.Buy, price: 50_000, timeInForce, ...leg });
+        await expect(exchange.placeOrders([regularOrder(0), entry])).rejects.toThrow('limit order that may rest');
+        await expect(exchange.placeOrder(entry)).rejects.toThrow('limit order that may rest');
+      }
+      expect(signOrder).not.toHaveBeenCalled();
+      expect(post).not.toHaveBeenCalled();
+    },
+  );
 
   it('preflights and signs the whole local chunk before any network write', async () => {
     const { exchange, signOrder } = createExchange();

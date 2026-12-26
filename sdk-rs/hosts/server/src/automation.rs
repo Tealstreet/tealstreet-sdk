@@ -1275,6 +1275,8 @@ pub struct Run {
     pub may_start: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
     /// Each command's send authority, on a venue that fences its writes.
     pub authority: Option<safe_cex_engine::CommandAuthority>,
+    /// Set just before the first order or chase is handed off, never unset.
+    pub started: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Fields every order audit line of this dispatch carries (`Receipt::audit_fields`).
     pub audit: serde_json::Map<String, Value>,
     /// The account's owner binding at the hand-off; a chase starts only while it still holds.
@@ -1462,12 +1464,24 @@ async fn run_in_turn(
     }
     let (reply, answer) = tokio::sync::oneshot::channel();
     let (may_start, authority) = account.automation_gates(deadline_ms(&dispatch));
+    let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The host ended before it started anything: proof that nothing was sent.
+    let never_started = || {
+        let user = registry.user_drains.get(&account.user);
+        let draining = user.admit().is_err();
+        if draining {
+            Reason::Draining
+        } else {
+            Reason::NoSession
+        }
+    };
     let run = Run {
         work: planned.work.clone(),
         intent_id: dispatch.intent_id.clone(),
         deadline_ms: deadline_ms(&dispatch),
         may_start,
         authority,
+        started: started.clone(),
         audit: receipt.audit_fields(),
         owner: account.twap_owner.snapshot(),
         turn: turn.clone(),
@@ -1482,7 +1496,7 @@ async fn run_in_turn(
         .send(crate::algos::AlgoInput::Automation(Box::new(run)))
         .is_err()
     {
-        return refuse(&who, &receipt, Reason::NoSession);
+        return refuse(&who, &receipt, never_started());
     }
     let unknown = |message: &str| {
         let mut data = receipt.closes(Vec::new());
@@ -1510,6 +1524,9 @@ async fn run_in_turn(
             receipt.placement(legs.remove(0))
         }
         Ok(RunResult::Orders(legs)) => receipt.closes(legs),
+        Err(_) if !started.load(std::sync::atomic::Ordering::Acquire) => {
+            return refuse(&who, &receipt, never_started());
+        }
         // The host stopped mid-run: whatever was handed off may have reached the venue.
         Err(_) => unknown(
             "The account stopped before the order was confirmed. It may still be open. Check your open orders.",

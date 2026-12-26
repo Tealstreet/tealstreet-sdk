@@ -40,6 +40,18 @@ regressions cover admissions and the stranding refusals that must remain.
 The maintenance pass keeps a standing stop up to 5 bps closer to the market
 than the target. Clamped targets and pre-entry tightening use tick equality.
 
+## Known gap: an order counted twice (TEAL-1150)
+
+`tests/order_counted_twice.rs` pins two over-counts, each putting the stop too near. `read_store_book` reserves
+resting rows on a new ledger every pass, so a part-filled entry's filled lots count beside the position until it is
+done. `reservations.rs` counts high where the TypeScript ledger settles, and `parity/reservationFamilies.ts` drops the
+fields it lacks (no Rust host runs these operations yet). Three things are not ported, and no parity draw reaches them:
+
+- **The late claim by order id** (`learnVenueIds`): a fill heard before the answer names its order is never matched to it.
+- **`openFillJournal`**, with the rule that an order resting unfilled leaves the early journal (`restsUnfilled`,
+  `firstFillAt`): Rust starts every journal at the first fill, so a position frame that beats the fill counts twice.
+- **`landedFills`**: a venue read while an answer is pending drops the fills that answer would have claimed.
+
 ## Parity: the TypeScript is the oracle
 
 Until the TypeScript is deleted, every output must match it exactly: floats bit
@@ -93,7 +105,8 @@ and run without `ENFORCED_RISK_NX_ROOT` they fail rather than pass. There is one
 maintainer family runs as four shards (`ENFORCED_RISK_PARITY_SHARD=k/n` in the oracle) so each stays under the
 120 s per-test cap. `web.restingEntryStop` is the same maintainer drawn around resting entries. `web.coinbase` is the maintainer on Coinbase alone, whose venue refuses half the cancels; each of its shards must still move, shrink, clear and take back a stop. `web_families_match` holds the oracle's family list to `FAMILIES` in both directions. The
 oracle's stderr and the full divergent cases go to files under `target/tmp/enforced-risk-web-parity/`, never to
-the log, because CI runs in a public mirror's job and the oracle is private NX code. The shared core resolves
+the log, because CI runs in a public mirror's job and the oracle is private NX code. The log
+lists every divergent case with where and how it first differs, never the values, so two runs can be compared. The shared core resolves
 from the checkout that holds this crate, so that checkout needs its own `yarn install` as well as the NX one:
 
 ```
@@ -128,6 +141,16 @@ stop). Once a move lands its warning goes, and a stop still refused is warned ab
 kept on its backoff. A replacement with
 no answer warns `auto_move_unanswered` and keeps the warning until the stop rests or the side is flat.
 
+**A side has one recheck, and its earliest wait wins** (`Event::RecheckAfter`, TEAL-1086). A host never lets a later one put off a
+nearer one, and nothing cancels it, since another wait may rest on it. In turn every pass, as it ends, asks again for the waits it may
+have returned on without asking (`rearm_waits`: the hold for a sent stop's row and the refusal backoffs), because a nearer wait may have
+used the recheck up. A new kind of wait asks on every pass or joins that list.
+
+Bybit refuses every move of a part-filled entry's stop until the entry fills further, completes or is cancelled (TEAL-1086).
+After that refusal the move is not sent again until the entry's filled size or status changes; the warning stays, and the side's own
+stop is still placed, moved and retried. The other half of the web's TEAL-1086, `settlesAll`, has no twin: it clears the web's records of
+stop moves in flight, and no host of this crate keeps any.
+
 An add that needs a resting entry's attached stop moved is refused where no pass can move it (TEAL-1004), since the
 order would be out before its stop could follow. `venues::attached_stop_held_by` is script-api-core's `attachedStopHeldBy`, which
 carries each venue's reason; the `venues` and `web.attachedStopVenues` parity families fail if a copy differs.
@@ -143,12 +166,23 @@ Untested on a live account.
 
 **Where a stop is moved by placing a new one (Hyperliquid, Bitrue), an accepted answer never proves the new one rests**
 (TEAL-1087): Hyperliquid answers the same for a stop that fires at once and is never listed. The old stop is cancelled only once
-the order list shows the new one, by its id, its client id, or its price and size. Not shown 10 s after the send on a current
+the order list shows the new one, by its id, its client id, or its price and size (id match and wait shared with Hyperliquid's own
+stop amend in `safe_cex_engine::stop_move`). Not shown 10 s after the send on a current
 list, the old stop stays, one warning is shown, and nothing more is sent for that price and size; a changed target may send again,
 at most `MAX_UNSEEN_REPLACEMENTS` per old stop. A late one still settles it. A new stop farther than both the old one and the auto
-price, or covering less than the smaller of the old stop and the position, never takes its place, and a cancel still owed is
-dropped if the new stop is gone. A host with `arriving_by_id` follows the same path on Coinbase too, takes a row by its price only
-when it already knows it as its own, and cancels only on a current order list (`replacement_covers`).
+price, or covering less than the smaller of the old stop and the position, never takes its place. Shown late and farther it is
+`unneeded`: never moved, counted or kept as the side's stop, and cancelled only while other listed stops, at least as near, cover
+the whole position. One right by price that rests too small counts as missed and keeps its record, or it would be sent again without
+end. No such cancel goes out on an out-of-date list; a refused one waits 2 s, doubling to 60 s, says so and
+holds up nothing else; the wait ends when the position or the side's own stops change (`side_now`, never a status). The old stop's
+own refused cancel follows the same rule (`cancel_not_taken`). One the venue answers with "no such order" warns nobody; that one, and
+one of unknown outcome, is not sent again before an account order list asked for later shows the stop (`awaits_order_list`). The
+resident's engine proves no orders read, so there only the next such list ends that wait. A cancel still owed is dropped if the new stop is gone: an open position keeps its old stop as any other, and
+a closed trade's goes through `clear_leftovers` with its guards (`owed_cancel`). Over the max lot Bitrue's engine makes several stops
+of one: all must show, their sum is compared, and they count as one when the side is sized (`engine_splits_stop`). A host with
+`arriving_by_id` follows the same path on Coinbase too, takes a row by its price only when it already knows it as its own, and
+cancels only on a current order list (`replacement_covers`). `web.lateReplacement` draws all of this: rows that land late, in parts,
+too small or never, and cancels often refused.
 
 A move the venue accepted and that never shows is told as well (TEAL-1080): 15 s after the side's stop is first seen past the auto
 price with nothing left to send (`Event::CheckPastLossAfter`), it warns `auto_stop_past` and retries like a failed move.
@@ -328,13 +362,14 @@ read, so it counts from its arrival.
 
 ### Auto SL resize amounts
 
-`host::maintainer::placement_amount_of` converts a sized stop's native target back to the amount
-its amend sends. On KuCoin Futures that amount is the replacement's total contracts, so the
-order's filled contracts (`filled / contract_size`, as the venue's replacement subtracts them) are
-added back. A stop with fills and no known multiplier refuses the resize (TEAL-866). The web's
-`placementAmountOf` can still convert there from `filledInPlacementUnits`, which the crate's
-`Order` does not carry. Every other venue scales by the row's own native ratio.
+`host::maintainer::placement_amount_of` turns the native size a stop should have into the amount
+its amend sends. On every venue that amount is the order's new native total, fills included, so the
+native fills are added to the size wanted. It is never scaled by the row's `remaining`, which is
+base on contract-sized venues: that sent Coinbase a base amount where it reads contracts (TEAL-866).
 
-KuCoin auto stops are Whole today, so the maintainer never computes this amount for KuCoin. If
-they become Sized, the venue's protective preflight still refuses to replace a partly filled stop
-before cancelling it; this keeps the amount right for the stops it does replace.
+Fills come from the venue's native count (`filled_in_placement_units`), else from `filled`. Beside
+native leaves, `filled` counts only where the two add up to `amount`: otherwise the row is in coins,
+and its fills are unknown (TEAL-1161). A stop whose fills cannot be read refuses the resize. The web's `placementAmountOf` follows the same rule.
+
+`every_sized_venue_resizes_by_native_total` runs every venue with sized auto stops through a pass,
+each with rows in the form its engine writes; a new sized venue must be added to its table.

@@ -738,7 +738,7 @@ All application messages are JSON text frames of the form `{"t": <type>, "d": <d
 | `sign-res`       | `{id, config?, wsAuthSignature?, error?}`, with `ts` as a sidecar | Goes to the signer (4yjlw0)                                                                                                                                                                                                                                                                                                |
 | `echo-res`       | `{id}`                                                            | Echo RTT sample                                                                                                                                                                                                                                                                                                            |
 | `ping`           | `{accounts?: string[], link?}`                                    | Replies with `pong`. Then reconciles: when `accounts` is nonempty, any server account not in that list is released like a `dispose`                                                                                                                                                                                        |
-| `dispose`        | `{accountName}`                                                   | Requires this socket's admitted label and releases its hold. A DELEGATED account keeps running only for a live DELEGATED holder of another client registration (AGT-79, `DELEGATED_RETENTION.md`). An unadmitted label receives a typed refusal; pending verification and early topics for that label are canceled locally |
+| `dispose`        | `{accountName, signStop?}`                                        | Requires this socket's admitted label and releases its hold. A DELEGATED account keeps running only for a live DELEGATED holder of another client registration (AGT-79, `DELEGATED_RETENTION.md`). An unadmitted label receives a typed refusal; pending verification and early topics for that label are canceled locally |
 | `perf`           | `{level}`                                                         | Legacy compatibility message; use `publishIntervalMs` for connection-local output pacing                                                                                                                                                                                                                                   |
 | `verbose`        | `{enabled}`                                                       | Authenticated sockets only. Diagnostics                                                                                                                                                                                                                                                                                    |
 
@@ -807,6 +807,27 @@ needs the named session's proof in the `resume` frame, as resuming it does. It
 never reaches another user's session or a DELEGATED label. Late replaced-facade disposal is
 already withheld by the worker. The other-registration DELEGATED holder rules
 remain in force.
+
+A COSIGNED page that removes an account may keep its signer for the stop: `dispose`
+with `signStop: true` (TEAL-1102). It gets exactly one answer,
+`msg {op: 'account:stopped', accountName, instanceId, data: {outcome, open}}`:
+
+- `held`: another holder keeps the account, and its algos keep running.
+- `stopped`: the last holder left and the algos have stopped. `open` lists their orders
+  with no confirmed cancel as `{symbol, side, orderId?}`; without `orderId` the
+  placement itself was never confirmed (its answer was lost, and neither its own row nor a complete order read 60 s later has shown what became of it). A
+  cancel is confirmed when the venue accepts it; the server does not wait for the
+  order's own end, so a fill that beats an accepted cancel is not listed.
+- `unknown`: the stop ended without a result, or the algo host was already gone.
+
+Between the two, for at most the algo shutdown deadline (10 s), `SignerLink::begin_stop`
+signs only over that socket and only a cancel a chase or TWAP sends for its own order;
+EXEC, whose cancels can name the user's orders, gets none. `OwnOrdersPort` marks such a command with a `StopCancel` authority, which `sign_under` reads from
+the engine's signing lease; its `sign-req` carries `stopCancel: true`. Everything else
+the account asks for fails as suspended and is never sent. A venue that does not fence
+command writes, or a write signed outside the lease, therefore gets no signature and is
+reported in `open`. Orders the user placed are never cancelled. Without `signStop`
+nothing is answered or signed, as before.
 
 ### Connection-local publication interval
 
@@ -1774,8 +1795,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   admission, makes admission refuse it (the count rose past the one it carries), and the settle
   starts again from the refusal, with a recheck when it ends (#4464 review J2).
 - **Risk events (TEAL-984).** A stop placement that fails sends `risk.autoStop.failed`
-  `{symbol, side, reason}` (T1 the stop price) through the account's host-notify lane
-  (`AlgoNotify::push_event`, v1 ingest; `DELEGATED_RETENTION.md` "Host notification lane"). Reasons
+  `{symbol, side, reason}` (T1 the stop price) over the event link
+  (`AlgoNotify::push_risk`; `DELEGATED_RETENTION.md` "Host notification lane"). Reasons
   are closed: `notSent` (the engine proved it unsent), `venueRejected` (refused, no order kept) and
   `unconfirmed` (no answer, an unreadable one, one that may have rested, or a stop taken and not listed
   15 s later: its side is held); the
@@ -1833,9 +1854,11 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   One refused with the private connection down is tried again once on the reconnect, refuted or not, and
   a refusal then backs off from 10 s again, as on the web (TEAL-1060). Keeping an own whole stop ends the hold.
   A trade closed and reopened between two views is never seen flat, so its position tells the two apart: an entry
-  that moved on a position that did not grow starts the slot clean, and a position that grew, which may be an add,
-  waits until 10 s after the last refusal at most. One reopened at the same entry and no larger still waits the
-  backoff out (TEAL-1063).
+  that moved on a position that did not grow forgets the slot 10 s after the last refusal, and a position that grew,
+  which may be an add, ends its backoff then and still needs a relist, so 10 to 20 s. Neither is sooner, since an
+  entry can move on every update. Forgetting the slot forgets it was refuted too, so an entry that keeps moving beside
+  a view that keeps dropping the order draws up to about two refused stops per 10 s, as on the web. One reopened at
+  the same entry and no larger still waits the backoff out (TEAL-1063).
   Each refusal keeps its warning, with BloFin's reason, up while the side is held. A new read cover
   wakes a held side even if the order rows are unchanged (TEAL-969).
   A placement that is or may be resting holds its side (`Unresolved`), reserved inside the admission step before
@@ -1952,8 +1975,10 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   keep that a stop was told, so a restart can tell one again. The hold ends
   once an orders read asked for 10 s or more after the answer shows no row of it, so a changed target
   can be tried: at most `MAX_UNSEEN_REPLACEMENTS` in a row, the last staying held until the side is
-  flat. A placement with no id or tag proves nothing by being absent and stays held. A refused cancel keeps
-  both stops and is retried; an unknown one holds the side as above. An untagged placement cut short before
+  flat. A placement with no id or tag proves nothing by being absent and stays held. One that shows
+  late and farther is cancelled only while a current list shows others covering the whole position; a
+  closed side's replaced stop only once the side is proven flat. A refused cancel keeps
+  both stops and is retried after 2 s, doubling to 60 s; an unknown one holds the side as above. An untagged placement cut short before
   its answer (its task ended mid-write) is reported as unresolved too; a tagged one is not, since
   its tag still finds it. **Coinbase is the exception (TEAL-1103), once the resident may write there:** its engine refuses every
   stop amend, so a stop is resized that way too. Its US futures do not enforce reduce-only, so a price
@@ -2014,7 +2039,7 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   replans at once, on the newer revision when one was delivered (#4464 second review).
   A failed move is tried again without a frame, 2 s after the first failure and doubling to 60 s
   (`Event::RetryAfter`, TEAL-1049), whatever other recheck the side has due. A trade that closes ends
-  the wait.
+  the wait. That other recheck is one a side, kept at the earliest time asked for (TEAL-1086).
   A request already claimed may still reach the wire. On a venue whose command writes the engine
   cannot fence (`Venue::fences_command_writes` false: coinbase, grvt, kraken, kucoin, mexc,
   orderly, paradex, phemex, polymarket, woo) every resident write is refused `notSent`, so the
@@ -2120,8 +2145,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   keeps the marks it saw flat and drops them again from each delivery that still carries them, until one does
   not or Auto SL is off. That memory goes with a box roll or an account rebuild. The new resident then forgets a mark
   again if it sees the side flat; a trade already open on it by then reads as the marked one and is left alone
-  until a page judges it or it closes. A loaded balance of no positive, finite amount does not wait: as in NX, it is
-  a max loss of 0.
+  until a page judges it or it closes. A loaded balance of 0 or below is a reading: as in NX, a max loss of 0.
+  **NaN or infinity is none (TEAL-1058):** it waits as an unread one does and is reported once per spell as
+  `resident_auto_stop.balance_not_finite`, an error line and a Sentry event with the venue only.
 - **A closed trade's max loss (TEAL-1071).** The resident follows each open trade's frozen max loss from the delivery that
   brings it, then on every positions read and every change of rows, of what is loaded or of the private connection, writer
   or not, and while a write of its own is out. Only proof that the trade closed ends it, never time (`closed_trade.rs`;
@@ -2133,7 +2159,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   it is. `Store::positions_undated` counts the lists proven over a stream, which have no date. A page may still hold the
   ended record in its settings, so the resident drops it from each delivery that carries it unchanged. The resident of an
   account rebuilt on this box takes that over beside the holds (`HeldSides::keep_trades`), with which trades are in
-  doubt. Neither outlives the process.
+  doubt. Neither outlives the process. A loaded balance that is no finite number still proves the list was read, as in
+  NX, so a trade that closes meanwhile is over.
 - **Not yet.** `risk.*` events (warnings go to the journal), sizing automated openings, running
   chases/TWAPs in the book, and the store extras the CLI reads (`currency_balances`,
   `balance_info`, `contracts_native`): a percent max loss on a coin-margined or unified account can

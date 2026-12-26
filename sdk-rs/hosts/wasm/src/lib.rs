@@ -2939,6 +2939,7 @@ mod tests {
                     ],
                     venue,
                 ) || any(&OKX, venue),
+                refuses_resting_entry_legs: venue == "paradex",
                 reduce_only_market: any(
                     &[
                         "bingx",
@@ -2996,6 +2997,7 @@ mod tests {
                     ],
                     venue,
                 ),
+                referrer: any(&["hyperliquid"], venue),
             };
             let Ok(engine) = super::WasmEngine::new(venue, &engine_options(venue, ""), None) else {
                 panic!("{venue} engine constructs");
