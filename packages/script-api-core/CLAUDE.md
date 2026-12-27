@@ -2123,6 +2123,10 @@ notional, or exposure overflows. Its numeric summary never substitutes zero
 or publishes a partial sum. Position reads preserve unknown valuation; native
 close sizing continues through the SDK sizing helper.
 
+Demo money never adds to real money: the sum leaves out `demoNamesOutsideTotal`
+(`safe-cex/src/accounts/demoTotals.ts`), judged on the accounts named, or on the saved
+active ones when none are. A demo account alone, or named alone, still sums to itself.
+
 ## Caller action identity
 
 A close captures the optional host placement identity before its first await and

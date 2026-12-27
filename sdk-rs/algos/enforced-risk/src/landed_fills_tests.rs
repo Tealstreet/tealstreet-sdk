@@ -96,6 +96,7 @@ impl Host {
             positions: true,
             positions_complete: true,
             orders_stale: false,
+            positions_stale: false,
         });
         let mut host = Host {
             direction,
