@@ -6040,3 +6040,14 @@ no hash.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | paradex | [2660490](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52001036129/job/160781809385) | 2660352 | 2671616 | 11126 | n/a |
+
+## 2026-12-27 — TEAL-756 OKX Spot after merging master (#4361)
+
+Merge commit `0cefe58f59`, built locally with the pinned toolchain, wasm-bindgen 0.2.129 and Binaryen 132
+(`build.sh --venue okx`). Master `fce64a645a` measured 2,437,090 B in its own CI, so OKX Spot adds about 19 KB:
+the cash catalogue, balances, orders and history both new venues share. Rule 17 adds the 10,240 B reserve and
+rounds up to a KiB. Other families keep master's caps.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| okx | 2456029 | 2441216 | 2466816 | 10787 | `7b2a38590cdcb72dae33fedaeeb72689f3f63f8e61633d83f11d69c558cdd6bf` |
