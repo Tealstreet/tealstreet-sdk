@@ -883,6 +883,8 @@ read committed; the read runs even with no rows in the store, and at least
 `NUKE_READ_SETTLE_MS` after a close round. A nonempty `open` closes again, within the
 rounds, then reports did not leave flat. A failed, timed-out, malformed or old array
 read sends no close and reports not confirmed flat, as do skipped symbols.
+Elsewhere flat needs `loaded.positionsComplete` without `positionsStale`: the engine keeps the first through a
+private-stream gap. The nuke still closes what an out-of-date list shows, then reports not confirmed (TEAL-1180).
 `nuke` and `nukeOrders` first cancel every traded symbol (known orders, open
 positions, attempted placements on either engine), or the venue-wide cancel on a
 `native` venue; a failed cancel is reported and does not block the close. Where a

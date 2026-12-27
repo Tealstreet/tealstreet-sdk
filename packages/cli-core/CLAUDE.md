@@ -307,6 +307,8 @@ registers one, so the web worker and `exchange-mcp` never gate here (web refuses
   admitting those, wait for an orders read issued after the read starts. `fetchPositions` is never evidence. A
   timed-out send needs a read issued 10 s past its timeout. Without fresh positions the loop does not run, and a
   venue that also lacks `fillEventUnits` refuses openings (`cannotConfirmFills`): nothing could release them.
+  An out-of-date position list (`loaded.positionsStale`) proves no size, zero or not (`provenLegs`, TEAL-1180): an
+  order first counted from one stays counted until a fresh read, or a restart where the venue has none.
   The CLI has no Clear: a restart drops the ledger.
 - Known gaps: a TWAP slice between leaving `ordersSizes` and its fill, and a chase's last fill before
   the position frame (where fill events are not verified), are counted nowhere for that moment. Each TWAP start
