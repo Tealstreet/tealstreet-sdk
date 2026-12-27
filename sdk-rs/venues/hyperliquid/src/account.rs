@@ -362,6 +362,8 @@ pub struct Account {
     pub cut: Vec<Cut>,
     /// The entries among `native_linked_orders`, each seen with its own `children`.
     pub native_linked_parents: HashSet<String>,
+    /// A dormant attached leg's entry, by the leg's ID, as the entry's `children` say.
+    pub entry_of_leg: HashMap<String, String>,
     inflight: HashSet<String>,
     orders_refresh_due: HashSet<String>,
     pub suppressed: HashMap<String, f64>,
@@ -2159,6 +2161,7 @@ impl Hyperliquid {
                         merged.push(order);
                     }
                 }
+                self.tie_legs(&mut merged);
                 // This dex's rows and the cover its read proves, together. The
                 // account is every dex, and no account cover is proved before
                 // discovery has named them all.
@@ -3568,7 +3571,36 @@ impl Hyperliquid {
                     self.account
                         .native_linked_orders
                         .insert(child.oid.to_string());
+                    self.account
+                        .entry_of_leg
+                        .insert(child.oid.to_string(), row.oid.to_string());
                 }
+            }
+        }
+    }
+    /// A listed leg waits for its entry only while that entry is listed too (TEAL-1292).
+    fn tie_legs(&mut self, rows: &mut [Order]) {
+        let listed: HashSet<String> = rows.iter().map(|row| row.id.clone()).collect();
+        self.account
+            .entry_of_leg
+            .retain(|_, entry| listed.contains(entry));
+        for row in rows {
+            row.parent_id = self.account.entry_of_leg.get(&row.id).cloned();
+        }
+    }
+    /// An entry's legs follow its replacement, or stand alone once it has filled whole.
+    pub(crate) fn move_legs(&mut self, cx: &mut Cx<'_, Pending>, from: &str, to: Option<&str>) {
+        let legs: Vec<String> = self
+            .account
+            .entry_of_leg
+            .extract_if(|_, entry| entry.as_str() == from)
+            .map(|(leg, _)| leg)
+            .collect();
+        for leg in legs {
+            cx.store
+                .update_order(&leg, |row| row.parent_id = to.map(str::to_owned));
+            if let Some(to) = to {
+                self.account.entry_of_leg.insert(leg, to.to_owned());
             }
         }
     }
@@ -3581,9 +3613,10 @@ impl Hyperliquid {
         let (kind, price) = infer(row);
         self.observe_order_links(row);
         self.present_linked_amend(cx);
+        let id = row.oid.to_string();
         Some(Order {
-            id: row.oid.to_string(),
-            parent_id: None,
+            parent_id: self.account.entry_of_leg.get(&id).cloned(),
+            id,
             status: OrderStatus::Open,
             symbol,
             kind,
@@ -3930,6 +3963,7 @@ impl Hyperliquid {
             }
             if update.status == "filled" {
                 self.amend_source_filled(&id);
+                self.move_legs(cx, &id, None);
             }
             self.note_cut_entry(
                 cx,

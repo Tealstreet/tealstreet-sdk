@@ -90,6 +90,24 @@ const TAKEOVER_RECHECK: &str = "";
 const STALE_ORDERS_RECHECK: &str = "stale-orders";
 /// The `rechecks` key that wakes the resident to plan again a side whose hold ended mid-round.
 const REPLAN_RECHECK: &str = "\u{1}";
+/// The `rechecks` key of the next look for filled parts without a stop (TEAL-1292).
+const COVER_RECHECK: &str = "\u{2}";
+/// How long until that look when the last one could not be answered or acted on.
+const COVER_RETRY_MS: f64 = 5_000.0;
+const COVER_UNCONFIRMED: &str = "A separate stop for the filled part of an order wasn’t confirmed, so it may still be open. Check your open orders.";
+
+/// `VenueAction::FilledPartsDue`'s answer.
+#[derive(serde::Deserialize)]
+struct FilledParts {
+    due: Vec<FilledPart>,
+    next: Option<f64>,
+}
+#[derive(serde::Deserialize)]
+struct FilledPart {
+    id: String,
+    /// It failed before, and the trader was told.
+    again: bool,
+}
 
 /// The `rechecks` key of a failed move's retry on venue key `k`, apart from the side's other recheck
 /// so that neither delays nor drops the other.
@@ -2206,6 +2224,7 @@ impl Resident {
         };
         self.round_revision = policy.revision;
         self.maintain(&mut policy).await;
+        self.cover_filled_parts(&mut policy.state).await;
         self.keep_confirmed(&policy.state);
         // a client took over mid-round: a pass that finished after it opened no window of ours
         if self.writer_now() != Writer::Resident {
@@ -3074,6 +3093,127 @@ impl Resident {
         }
     }
 
+    /// Whether the round may still write, read again right before each write: the count of
+    /// maintaining holds its admission compares against, or None once anything has changed.
+    fn may_send(&mut self) -> Option<u64> {
+        // a newer delivery or a stop that arrived during this round ends it before it writes
+        if self.take_inputs()
+            || (self.gate.delivered)() > self.round_revision
+            || self.writer_now() != Writer::Resident
+        {
+            return None;
+        }
+        if self.coverage == OrderCoverage::Current && !self.coverage.covers(&self.port.store()) {
+            self.wait_for_orders();
+            return None;
+        }
+        // told `client` during this round (a joiner taken just now, a settled write): the next
+        // round takes over, and settles
+        self.note_maintainers();
+        // #4464 review J2: admission and the engine's claim compare against this count, the one
+        // the settle below passed on, so a maintaining page held after it refuses the write
+        let maintaining = self.maintaining_seen.unwrap_or_default();
+        if self.acting != Writer::Resident || self.writer != Writer::Resident {
+            return None;
+        }
+        if std::mem::take(&mut self.client_may_write) {
+            self.settle_until = executor::now_ms() + TAKEOVER_SETTLE.as_millis() as f64;
+        }
+        // a settle started mid-round (a client came and went) holds this round too
+        if executor::now_ms() < self.settle_until {
+            self.rechecks
+                .insert(TAKEOVER_RECHECK.to_owned(), self.settle_until);
+            return None;
+        }
+        Some(maintaining)
+    }
+
+    /// Gives each entry's filled part its own stop where the venue starts the attached one only
+    /// once the entry has filled whole (TEAL-1292), Auto SL on or off. The engine says which
+    /// entries are due; its command reads the venue again and decides what is placed.
+    async fn cover_filled_parts(&mut self, state: &mut AutoStopState) {
+        self.rechecks.remove(COVER_RECHECK);
+        if !self.port.capabilities().attached_stop_starts_when_whole {
+            return;
+        }
+        loop {
+            let asked = self.port.command(Command::Venue {
+                command: self.port.next_command_id(),
+                action: VenueAction::FilledPartsDue,
+            });
+            let parts = match tokio::time::timeout(READ_ANSWER, asked).await {
+                Ok(Ok(reply)) => serde_json::from_str::<FilledParts>(&reply).ok(),
+                _ => None,
+            };
+            let next = match &parts {
+                Some(parts) if parts.due.is_empty() => parts.next,
+                Some(_) => None,
+                None => Some(executor::now_ms() + COVER_RETRY_MS),
+            };
+            let Some(part) = parts.and_then(|parts| parts.due.into_iter().next()) else {
+                if let Some(at) = next {
+                    self.rechecks.insert(COVER_RECHECK.to_owned(), at);
+                }
+                return;
+            };
+            if !self.cover_filled_part(state, part).await {
+                let at = executor::now_ms() + COVER_RETRY_MS;
+                self.rechecks.insert(COVER_RECHECK.to_owned(), at);
+                return;
+            }
+        }
+    }
+
+    /// Sends one cover under the round's authority. False when nothing was sent.
+    async fn cover_filled_part(&mut self, state: &mut AutoStopState, part: FilledPart) -> bool {
+        let Some(maintaining) = self.may_send() else {
+            return false;
+        };
+        let Some(authority) = (self.gate.authority)(self.round_revision, maintaining) else {
+            self.settle_again_if_maintained();
+            return false;
+        };
+        let id = self.port.next_command_id();
+        let (admit, port) = (self.gate.admit.clone(), self.port.clone());
+        let mut command = Some(Command::CoverFilledPart {
+            command: id,
+            id: part.id,
+        });
+        let (mark, account) = (&self.mark, &self.account);
+        let (mut marked, mut queued) = (None, None);
+        let hold = admit(self.round_revision, maintaining, &mut || {
+            crate::state::Log::info(&format!("{account}: resident stop for a filled part"));
+            marked = Some(mark(id));
+            queued = command
+                .take()
+                .map(|command| port.command_with_authority(command, authority.clone()));
+        });
+        let (Some(_hold), Some(queued)) = (hold, queued) else {
+            self.settle_again_if_maintained();
+            return false;
+        };
+        let _marked = marked;
+        let failure = match self.await_answer(state, queued).await {
+            Ok(Ok(_)) => None,
+            Ok(Err(error)) => Some(error),
+            Err(_) => Some(VenueError::new(COVER_UNCONFIRMED).outcome(Outcome::Unknown)),
+        };
+        self.after_write();
+        let Some(error) = failure else {
+            return true;
+        };
+        crate::state::Log::warn(&format!(
+            "{}: resident stop for a filled part failed: {}",
+            self.account, error.message
+        ));
+        let sent = error.outcome != Some(Outcome::NotSent);
+        // A retry that fails again says nothing new; an unknown one is never retried.
+        if sent && !(part.again && error.outcome == Some(Outcome::Rejected)) {
+            self.port.emit("warning", json!(error.message).to_string());
+        }
+        sent
+    }
+
     async fn send(&mut self, state: &mut AutoStopState, action: Action) -> SendResult {
         match &action {
             Action::Pause { delay_ms } => {
@@ -3094,35 +3234,9 @@ impl Resident {
             }
             Action::Amend { .. } | Action::PlaceStop { .. } | Action::Cancel { .. } => {}
         }
-        // a newer delivery or a stop that arrived during this round ends it before it writes
-        if self.take_inputs()
-            || (self.gate.delivered)() > self.round_revision
-            || self.writer_now() != Writer::Resident
-        {
+        let Some(maintaining) = self.may_send() else {
             return SendResult::AccountChanged;
-        }
-        if self.coverage == OrderCoverage::Current && !self.coverage.covers(&self.port.store()) {
-            self.wait_for_orders();
-            return SendResult::AccountChanged;
-        }
-        // told `client` during this round (a joiner taken just now, a settled write): the next
-        // round takes over, and settles
-        self.note_maintainers();
-        // #4464 review J2: admission and the engine's claim compare against this count, the one
-        // the settle below passed on, so a maintaining page held after it refuses the write
-        let maintaining = self.maintaining_seen.unwrap_or_default();
-        if self.acting != Writer::Resident || self.writer != Writer::Resident {
-            return SendResult::AccountChanged;
-        }
-        if std::mem::take(&mut self.client_may_write) {
-            self.settle_until = executor::now_ms() + TAKEOVER_SETTLE.as_millis() as f64;
-        }
-        // a settle started mid-round (a client came and went) holds this round too
-        if executor::now_ms() < self.settle_until {
-            self.rechecks
-                .insert(TAKEOVER_RECHECK.to_owned(), self.settle_until);
-            return SendResult::AccountChanged;
-        }
+        };
         let sides: Vec<String> = match &action {
             Action::Amend { order, .. } => vec![side_key(&order.symbol, engine_side(order.side))],
             Action::Cancel { orders } => orders

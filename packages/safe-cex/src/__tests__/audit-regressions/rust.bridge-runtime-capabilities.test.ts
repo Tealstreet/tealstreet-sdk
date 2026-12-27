@@ -243,3 +243,18 @@ it('asks for no stop only when the trader cancels anyway (TEAL-1267)', async () 
   await exchange.cancelOrders([resting], null, { withoutStop: true });
   expect(command.mock.calls[1]?.[0]).toMatchObject({ op: 'cancelOrders', ids: ['9'], withoutStop: true });
 });
+
+it('asks the engine which filled parts are due and sends one cover, reporting neither failure itself (TEAL-1292)', async () => {
+  const { exchange, command } = make('hyperliquid', {});
+  const errors = vi.fn();
+  exchange.on('error', errors);
+  const answer = { due: [{ id: '9', again: false }], next: null };
+  command.mockResolvedValueOnce(answer);
+  await expect(exchange.filledPartsDue()).resolves.toEqual(answer);
+  expect(command.mock.calls[0]?.[0]).toEqual({ op: 'filledPartsDue' });
+  await exchange.coverFilledPart('9');
+  expect(command.mock.calls[1]?.[0]).toEqual({ op: 'coverFilledPart', id: '9' });
+  command.mockRejectedValueOnce(new Error('unknown'));
+  await expect(exchange.coverFilledPart('9')).rejects.toThrow('unknown');
+  expect(errors).not.toHaveBeenCalled();
+});

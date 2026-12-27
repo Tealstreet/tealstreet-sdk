@@ -57,7 +57,7 @@ impl Rules {
     }
 }
 /// `f9` and the entry ID's FNV-1a hash.
-fn mark(entry: &str) -> String {
+pub(crate) fn mark(entry: &str) -> String {
     let hash = entry.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
         (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
     });

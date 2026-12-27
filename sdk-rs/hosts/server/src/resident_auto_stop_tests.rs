@@ -29,6 +29,8 @@ struct Venue {
     reads: Cell<usize>,
     /// The venue has a `readPositions` command.
     fresh_positions: Cell<bool>,
+    /// An attached stop starts only once its entry has filled whole (TEAL-1292).
+    late_stops: Cell<bool>,
     subscribers: RefCell<Vec<mpsc::UnboundedSender<Change>>>,
     /// How the venue answers an orders read, and the tokens asked for (TEAL-1002).
     orders_read: Cell<ReadAnswer>,
@@ -162,6 +164,7 @@ impl AccountPort for Venue {
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
             fresh_positions: self.fresh_positions.get(),
+            attached_stop_starts_when_whole: self.late_stops.get(),
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -220,6 +223,7 @@ fn venue() -> Rc<Venue> {
         silent: Cell::new(false),
         reads: Cell::new(0),
         fresh_positions: Cell::new(false),
+        late_stops: Cell::new(false),
         subscribers: RefCell::default(),
         orders_read: Cell::new(ReadAnswer::Covers),
         asked: RefCell::default(),
@@ -9229,4 +9233,129 @@ async fn a_pause_never_dates_a_hold_after_the_trader_took_its_stop() {
             "cleared {cleared}, disowned at {disowned:?}: {sent:?}"
         );
     }
+}
+
+/// TEAL-1292: a venue whose engine names one filled part due, until its cover is sent, and answers
+/// that cover with `outcome`.
+fn part_due(world: &World, again: bool, outcome: Option<Outcome>) {
+    let asked = Cell::new(false);
+    world.venue.late_stops.set(true);
+    *world.venue.answer.borrow_mut() = Some(Box::new(move |command| match command {
+        Command::Venue {
+            action: VenueAction::FilledPartsDue,
+            ..
+        } if asked.get() => Ok(r#"{"due":[],"next":null}"#.into()),
+        Command::Venue {
+            action: VenueAction::FilledPartsDue,
+            ..
+        } => Ok(format!(
+            r#"{{"due":[{{"id":"e1","again":{again}}}],"next":null}}"#
+        )),
+        Command::CoverFilledPart { .. } => {
+            asked.set(outcome != Some(Outcome::NotSent));
+            match outcome {
+                Some(outcome) => Err(refusal(Some(outcome), &[])),
+                None => Ok("[]".into()),
+            }
+        }
+        _ => Ok("null".into()),
+    }));
+}
+fn covers(world: &World) -> usize {
+    let sent = world.venue.sent.borrow();
+    let cover =
+        |command: &&Command| matches!(command, Command::CoverFilledPart { id, .. } if id == "e1");
+    sent.iter().filter(cover).count()
+}
+
+#[tokio::test]
+async fn the_resident_covers_a_filled_part_with_auto_stop_off() {
+    let mut world = world();
+    part_due(&world, false, None);
+    world.round(true).await;
+    assert!(
+        world.venue.sent.borrow().is_empty(),
+        "nothing before a policy arrives"
+    );
+    world.resident.deliver(&delivery(1, false));
+    world.round(true).await;
+    assert_eq!(covers(&world), 1);
+    assert!(world.placed().is_empty() && world.venue.warned.borrow().is_empty());
+    assert_eq!(
+        world.marked.borrow().len(),
+        1,
+        "settled as the resident's own"
+    );
+    world.round(true).await;
+    assert_eq!(covers(&world), 1);
+}
+
+#[tokio::test]
+async fn only_the_writer_covers_a_filled_part() {
+    let mut held = world();
+    part_due(&held, false, None);
+    held.held.set(true);
+    held.resident.deliver(&delivery(1, false));
+    held.round(true).await;
+    assert!(held.venue.sent.borrow().is_empty(), "a client writes");
+
+    // It attaches while the resident asks which parts are due.
+    let mut joined = world();
+    part_due(&joined, false, None);
+    let holder = joined.held.clone();
+    *joined.venue.after_send.borrow_mut() = Some(Box::new(move || holder.set(true)));
+    joined.resident.deliver(&delivery(1, false));
+    joined.round(true).await;
+    assert_eq!(joined.venue.sent.borrow().len(), 1);
+    assert_eq!(covers(&joined), 0);
+
+    let mut elsewhere = world();
+    part_due(&elsewhere, false, None);
+    elsewhere.venue.late_stops.set(false);
+    elsewhere.resident.deliver(&delivery(1, false));
+    elsewhere.round(true).await;
+    assert!(elsewhere.venue.sent.borrow().is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_cover_is_told_once_and_one_not_sent_waits() {
+    for (outcome, again, told, recheck) in [
+        (Outcome::Unknown, false, 1, false),
+        (Outcome::Unknown, true, 1, false),
+        (Outcome::Rejected, false, 1, false),
+        (Outcome::Rejected, true, 0, false),
+        (Outcome::NotSent, false, 0, true),
+    ] {
+        let mut world = world();
+        part_due(&world, again, Some(outcome));
+        world.resident.deliver(&delivery(1, false));
+        world.round(true).await;
+        assert_eq!(covers(&world), 1, "{outcome:?}");
+        assert_eq!(
+            world.venue.warned.borrow().len(),
+            told,
+            "{outcome:?} {again}"
+        );
+        assert_eq!(
+            world.resident.rechecks.contains_key(COVER_RECHECK),
+            recheck,
+            "{outcome:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_cover_is_told_and_not_sent_again() {
+    let mut world = world();
+    part_due(&world, false, None);
+    let venue = world.venue.clone();
+    *world.venue.after_send.borrow_mut() = Some(Box::new(move || {
+        let sent = venue.sent.borrow();
+        let last = matches!(sent.last(), Some(Command::CoverFilledPart { .. }));
+        venue.silent.set(last);
+    }));
+    world.resident.deliver(&delivery(1, false));
+    world.round(true).await;
+    assert_eq!(covers(&world), 1);
+    assert_eq!(*world.venue.warned.borrow(), [COVER_UNCONFIRMED]);
 }

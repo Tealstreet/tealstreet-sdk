@@ -60,6 +60,7 @@ import type {
   CallableMethodsInWorker,
   EngineSnapshot,
   ExchangeCapabilities,
+  FilledPartsDue,
   OHLCVFrameRejection,
   OrderBookFrameRejection,
 } from '../base';
@@ -567,7 +568,14 @@ const sameSymbols = (a: readonly string[] | undefined, b: readonly string[]) =>
   a !== undefined && a.length === b.length && a.every((symbol, index) => symbol === b[index]);
 
 /** Rust-only engine methods (not on BaseExchange) a mirror forwards whole. */
-const RUST_FORWARDED_METHODS = ['fetchStpMode', 'changeStpMode', 'fetchOrderBook', 'readPositions'] as const;
+const RUST_FORWARDED_METHODS = [
+  'fetchStpMode',
+  'changeStpMode',
+  'fetchOrderBook',
+  'readPositions',
+  'filledPartsDue',
+  'coverFilledPart',
+] as const;
 
 /** A frame-fed mirror signs and sends these itself; everything else still goes to the account's data source. */
 const FRAME_FED_WRITES: ReadonlySet<string> = new Set([
@@ -588,6 +596,9 @@ const FRAME_FED_WRITES: ReadonlySet<string> = new Set([
   'changeStpMode',
   'changeAccountTier',
   'scheduleCancel',
+  // A read, but only the engine that sends the covers knows which are due.
+  'filledPartsDue',
+  'coverFilledPart',
 ]);
 
 /**
@@ -4079,6 +4090,21 @@ export class RustEngineExchange extends BaseExchange {
         undefined,
         cancelRequestId,
       );
+  };
+
+  /**
+   * The partly filled entries due a stop of their own, where the attached one starts only once the entry
+   * has filled whole (`attachedStopStartsWhenWhole`, TEAL-1292). Only the holder of the account's Auto SL lease asks.
+   */
+  filledPartsDue = (): Promise<FilledPartsDue> => this.command<FilledPartsDue>({ op: 'filledPartsDue' }, { report: false });
+
+  /**
+   * Gives one entry's filled part that stop. The engine reads the venue again first and may place nothing.
+   * The caller reports a failure, and never sends an unknown one again (`filledPartsDue` leaves it out).
+   */
+  coverFilledPart = async (id: string): Promise<void> => {
+    const assertCurrent = this.capturePageWriteAdmission('coverFilledPart', [id]);
+    await this.command({ op: 'coverFilledPart', id }, { report: false, assertCurrent });
   };
 
   cancelSymbolOrders = async (symbol: string) => {

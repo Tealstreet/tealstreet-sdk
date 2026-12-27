@@ -369,8 +369,9 @@ elsewhere raises one warning when its filled part is held with no stop. Pins: `t
 
 `CoverFilledPart { id }` (`coverFilledPart`) places the same stop without cancelling the entry. It is safe to
 repeat: each call reads the entry, its stops, their history and the position, and places at most one stop for what
-is not covered yet. The engine never sends it by itself: a host decides when. **No host does yet**, so until one
-does a resting entry's filled part still has no stop.
+is not covered yet. The engine never sends it by itself: the holder of the account's Auto SL lease asks
+`filledPartsDue` when one is due (rules in the Hyperliquid README's section of this name) and sends it. The hosted
+resident does; **the web page does not yet**.
 
 - Its `clientOrderId` is the 16-character default BrokerID, `f9`, a hash of the entry's ID and a random rest. Any
   client can tell from BloFin's own rows what the filled part was given.
