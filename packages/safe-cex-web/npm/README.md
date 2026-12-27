@@ -104,7 +104,9 @@ cases, at most 10 seconds apart:
 ## After a phone sleeps
 
 A phone that wakes can hold a connection that looks open and is dead, with prices from before. When the
-page hasn't run for more than 10 seconds, the client drops its connections and opens new ones at once.
+page hasn't run for more than 10 seconds, the client drops its server connection and opens a new one at
+once. A Flowstack session's order connection is replaced too. Other sessions send orders straight to the
+exchange, with no connection to replace.
 `current` turns `false`, and `onConnection` reports a drop and then the new connection.
 
 Until the server has sent the account's prices, positions and orders again:
@@ -120,8 +122,9 @@ Until the server has sent the account's prices, positions and orders again:
 - **The client can't see how you worked out an `amount`.** If a limit order's size comes from the balance or
   the position, check `current` first.
 - An order that was about to go out when the page slept is refused too, even if the data is fresh again.
-- An order already sent is never sent again. If its answer was lost it fails with `outcome: 'unknown'`:
-  check the open orders.
+- An order already sent is never sent again. An answer that comes back after the sleep still counts, and
+  the order ends as the exchange said. With no answer within the order's time limit it fails with
+  `outcome: 'unknown'`: check the open orders. Some devices count the sleep toward that limit.
 - A clock set forward by more than 10 seconds looks the same and costs one reconnect.
 
 ## When the data is current
