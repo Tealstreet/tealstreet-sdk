@@ -848,6 +848,7 @@ impl Replay {
             self.loads.positions_complete,
             true,
             self.loads.orders_stale,
+            self.loads.positions_stale,
             &|symbol, side| opening_on_its_way(&live, symbol, side),
             T0 + self.now,
         );

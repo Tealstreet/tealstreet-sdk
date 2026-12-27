@@ -404,10 +404,20 @@ move never amends them (TEAL-633). The rule and its cases are the web's (NX `app
 a side not proven flat freezes too without touching an open trade's record, a percentage max loss is read
 without the walk when the walk cannot price the entries, and an opening the live book holds, in its
 `extra_entries` or its own rows, counts as an entry until the venue's list shows it.
+The record is dropped only once the order list and the positions list are both loaded and up to date and show
+neither the entry nor a position: never while either is out of date, and never because time passed (TEAL-1099). An
+entry such a list missed is then still at its own stop when it shows again. A list can come up to date
+with no row changed, so a host that wakes only on rows runs a round then too (`both_lists_current`). The web does the same.
 `host/flat_side_tests.rs` holds the cases, and `web.restingMaxLoss` replays them against the web: the balance
 moves, the entry is resized and repriced, positions go incomplete and the order list goes out of date (TEAL-1011).
 
-The wait on an out-of-date order list is the web's (`staleOrdersWaited`): 15 s, counted apart while the
+**An out-of-date positions list proves no side flat** (`side_open` answers `None`, TEAL-1099), whether the side has no row
+there or one at zero, and however long it lasts. Until the next current list an exclusion or a pending one stays, a stop
+the exchange may put back is still waited for, the side's own legs stay ours, its unprotected window stays open, no
+leftover stop is cancelled, and the resident keeps a held write and a side's "already told" mark (`proven_flat`). A
+position such a list does show still counts as open.
+
+The wait on an out-of-date order list, for everything but that record, is the web's (`staleOrdersWaited`): 15 s, counted apart while the
 private connection is up and down, and started over once by an outage that long or by a drop after a
 steady minute. The host tells the connection with `note_connection`; without it the wait runs on the
 clock alone. A host that runs no round on every frame runs one when the wait ends
