@@ -6,9 +6,11 @@ import { twapSliceMinimumError } from '@tealstreet/safe-cex/src/webworker/twap/t
 import { TwapStatus } from '@tealstreet/safe-cex/src/webworker/twap/TwapStatus';
 import { GREEN, RED, YELLOW, CYAN, RESET, DIM, BOLD } from './colors';
 import { formatPrice } from '@tealstreet/utils/src/formatting/formatPrice';
+import { formatValue } from '@tealstreet/utils/src/formatting/formatValue';
 import type { TwapTaskParams } from '../../types';
 import { isOptionMarket, optionRefusal } from '../../order/optionMarket';
 import { gateCliAlgoStart } from '../../order/enforcedRisk/gate';
+import { missingMarketMessage } from '../../order/requireCliMarket';
 
 type TwapChasePolicy = Pick<TwapTaskParams, 'useChaserOrders' | 'timeoutPct' | 'timeoutAction' | 'failAction'>;
 
@@ -168,10 +170,10 @@ export class TwapCommand extends TradingBaseCommand {
     if (timeoutIdx !== -1) {
       const pctArg = args[timeoutIdx + 1];
       const actionArg = args[timeoutIdx + 2];
-      if (!pctArg || !/^\d+(?:\.\d+)?%$/.test(pctArg)) {
+      if (!pctArg?.endsWith('%') || !this.tokenLooksLikeNonSymbol(pctArg) || !/^\d/.test(pctArg)) {
         return this.error(`twap chase timeout: expected '<pct%>' got '${pctArg}'`);
       }
-      timeoutPct = Number(pctArg.slice(0, -1));
+      timeoutPct = this.parseOrderNumber(pctArg.slice(0, -1));
       if (timeoutPct <= 0 || timeoutPct > 100) {
         return this.error(`twap chase timeout: ${timeoutPct}% must be in (0, 100]`);
       }
@@ -336,7 +338,8 @@ export class TwapCommand extends TradingBaseCommand {
 
     const args = this.getRawArgs(ctx);
 
-    if (args[2]?.includes(',')) return this.error('twap supports only one symbol per command');
+    if (args[2]?.includes(',') && !this.tokenLooksLikeNonSymbol(args[2]))
+      return this.error('twap supports only one symbol per command');
     const leadingSymbols = this.validateSymbols(exchange, args[2] ? [args[2]] : []);
     const leadingSymbol = leadingSymbols.length > 0;
     const consumed = leadingSymbol ? [1, 2, 3] : [1, 2];
@@ -417,7 +420,7 @@ export class TwapCommand extends TradingBaseCommand {
     // Get market for the symbol
     const market = exchange.store?.markets?.find((m) => m.symbol === symbol);
     if (!market) {
-      return this.error(`Market not found for symbol ${symbol}`);
+      return this.error(missingMarketMessage(exchange, symbol));
     }
     if (isOptionMarket(market)) {
       return this.error(optionRefusal('TWAP', symbol));
@@ -478,7 +481,7 @@ export class TwapCommand extends TradingBaseCommand {
 
     this.printInfo(
       ctx,
-      `Starting TWAP ${side} ${formatPrice(totalSizeNum, market.precision.amount)} ${symbol} over ${formatDuration(durationMs)} in ${slices} slices${useChaserOrders ? ' (using chaser orders)' : ''}`,
+      `Starting TWAP ${side} ${formatValue(this.sizeToNotional(exchange, symbol, totalSizeNum))} of ${symbol} over ${formatDuration(durationMs)} in ${slices} slices${useChaserOrders ? ' (using chaser orders)' : ''}`,
     );
 
     return {

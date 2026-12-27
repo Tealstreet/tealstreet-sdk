@@ -7,7 +7,8 @@ import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
  * keeps any: its bracket entry→TP/SL leg order IDs, so cancelling an entry
  * placed before the restart still cancels its legs by their exact IDs.
  *
- * Per tab, so another tab's engine never overwrites this tab's links. The
+ * Per tab, so another tab's engine never overwrites this tab's links. Within a
+ * tab one engine keeps each scope's record and others give it theirs. The
  * scope binds the record to one venue account (a hash of its API key, never
  * the key); the engine refuses a record sealed for any other scope.
  */
@@ -17,7 +18,13 @@ const STORAGE_PREFIX = 'tealstreet.restartState\n';
 type RestartStateHost = {
   exportRestartState(scope: string): Uint8Array | undefined;
   restoreRestartState(scope: string, record: Uint8Array): boolean;
+  /** Absent on an engine build that reports neither. */
+  restartLinks?(): { held: number; refusal?: string } | undefined;
 };
+
+/** The engine that keeps each scope's record: the newest one still live. Two can overlap, as
+ * when a reload's old engine lives on to sign its stops. */
+const keepers = new Map<string, RestartStateHost>();
 
 const storage = (): Storage | undefined => {
   try {
@@ -46,61 +53,84 @@ export const restartStateScope = (venue: string, key: unknown, testnet = false):
 
 /**
  * What a new engine got from this tab (TEALSTREET-NEXT-F5X): `restored` a record, `none`
- * stored (brackets placed in another tab, device or a build before TEAL-501 have none),
- * a record it `refused` (dropped), or `unavailable` storage.
+ * stored (as for brackets placed in another tab), one it `refused` (dropped), or `unavailable`
+ * storage. `restored` counts legs with a known order ID; `refusal` is the engine's reason, if any.
  */
-export type RestartRestore = 'restored' | 'none' | 'refused' | 'unavailable';
+export type RestartRestore = {
+  outcome: 'restored' | 'none' | 'refused' | 'unavailable';
+  restored: number;
+  refusal?: string;
+};
+
+/** The restore, and what the engine holds now, for a failed cancel's report. No IDs. */
+export type BracketLinkFacts = RestartRestore & { held?: number; engineAgeSeconds?: number };
 
 /** Give a new engine what this tab's earlier engine for the same account kept.
  * A record the engine refuses (another account, unreadable, older format) is dropped. */
 export const restoreRestartState = (host: RestartStateHost, scope: string): RestartRestore => {
+  keepers.set(scope, host);
   const store = storage();
-  if (!store) return 'unavailable';
+  if (!store) return { outcome: 'unavailable', restored: 0 };
   const key = STORAGE_PREFIX + scope;
   let stored: string | null | undefined;
   try {
     stored = store.getItem(key);
   } catch {
-    return 'unavailable';
+    return { outcome: 'unavailable', restored: 0 };
   }
-  if (!stored) return 'none';
+  if (!stored) return { outcome: 'none', restored: 0 };
   let restored = false;
+  let refusal: string | undefined = 'malformed';
   try {
-    restored = host.restoreRestartState(scope, fromBase64(stored));
+    const record = fromBase64(stored);
+    restored = host.restoreRestartState(scope, record);
+    refusal = host.restartLinks?.()?.refusal;
   } catch {
     restored = false;
   }
-  if (!restored) {
-    try {
-      store.removeItem(key);
-    } catch {
-      /* Storage refused; the engine already applied nothing. */
-    }
+  if (restored) return { outcome: 'restored', restored: host.restartLinks?.()?.held ?? 0 };
+  try {
+    store.removeItem(key);
+  } catch {
+    /* Storage refused; the engine already applied nothing. */
   }
-  return restored ? 'restored' : 'refused';
+  return { outcome: 'refused', restored: 0, ...(refusal ? { refusal } : {}) };
 };
 
-/** Keep the engine's current restart state; returns the stored text, so an
- * unchanged export is not rewritten. An engine that exports nothing (failed,
- * disposed) or a failed write leaves no older record behind. Throws when storage fails. */
+/**
+ * Keep the engine's restart state; returns the exported text, so an unchanged export is not
+ * rewritten. A dead engine leaves the last record, as a reload does: its links still cancel only
+ * by exact ID. A failed write leaves no older record behind. Throws when storage fails.
+ */
 export const saveRestartState = (host: RestartStateHost, scope: string, previous?: string): string | undefined => {
   const store = storage();
   if (!store) return previous;
-  let record: Uint8Array | undefined;
-  try {
-    record = host.exportRestartState(scope);
-  } finally {
-    if (!record) store.removeItem(STORAGE_PREFIX + scope);
-  }
-  if (!record) return undefined;
+  let record = host.exportRestartState(scope);
+  if (!record) return previous;
   const text = toBase64(record);
   if (text === previous) return text;
+  const keeper = keepers.get(scope);
+  if (keeper !== host) {
+    // Written over, the other engine's own links would be lost: the keeper takes these in and keeps both.
+    if (keeper?.restoreRestartState(scope, record)) record = keeper.exportRestartState(scope) ?? record;
+    else {
+      const stored = store.getItem(STORAGE_PREFIX + scope);
+      if (stored && host.restoreRestartState(scope, fromBase64(stored)))
+        record = host.exportRestartState(scope) ?? record;
+      keepers.set(scope, host);
+    }
+  }
   try {
-    store.setItem(STORAGE_PREFIX + scope, text);
+    store.setItem(STORAGE_PREFIX + scope, toBase64(record));
   } catch (error) {
     // A full store must not leave an older record that lacks a newer fence.
     store.removeItem(STORAGE_PREFIX + scope);
     throw error;
   }
   return text;
+};
+
+/** The engine is going; a later save by another engine for the scope takes over. */
+export const releaseRestartState = (host: RestartStateHost, scope: string): void => {
+  if (keepers.get(scope) === host) keepers.delete(scope);
 };

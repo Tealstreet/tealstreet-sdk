@@ -2,6 +2,7 @@
 mod account;
 mod auth;
 mod history;
+mod option_markets;
 mod order_sign;
 pub mod public_data;
 mod trading;

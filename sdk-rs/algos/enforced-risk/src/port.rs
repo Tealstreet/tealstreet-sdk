@@ -6,9 +6,10 @@ use std::rc::Rc;
 
 use safe_cex_algos::AlgoStore;
 use safe_cex_engine::model as engine;
-use safe_cex_num::sizing::get_margin_currency;
+pub use safe_cex_num::sizing::get_margin_currency;
 use serde_json::Value;
 
+use crate::currency::is_dollar_currency;
 use crate::types::{
     Market, Order, OrderExtra, OrderHook, OrderSide, OrderStatus, OrderStopScope, OrderType,
     Position, PositionExtra, PositionMode, PositionSide, Precision,
@@ -17,8 +18,8 @@ use crate::types::{
 /// safe-cex `DEFAULT_AMOUNT_PRECISION`: the lot step of a market that publishes none.
 const DEFAULT_AMOUNT_PRECISION: f64 = 0.000_000_01;
 
-/// What a book reads that the [`AlgoStore`] does not project yet; the host reads it from the engine
-/// store (the TS frame store carries all four).
+/// What a book reads beside the [`AlgoStore`]'s own rows, given by the host (the TS frame store
+/// carries all four). A native [`AlgoStore`] projects the currency balances and option symbols.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StoreExtras {
     /// `Store::currency_balances` (TS `balance.currencies`); `None` until a frame carries them.
@@ -40,10 +41,13 @@ pub struct TradeRead {
     /// TS `reduceOnlyMarket(market)`.
     pub reduce_only_market: bool,
     pub balance_in_quote: bool,
-    /// The margin-currency slice plus its unrealized PnL; NaN while no balance is loaded.
+    /// The margin-currency slice plus its unrealized PnL; NaN while no balance is
+    /// loaded, or the margin coin has no row yet (`lacks_margin_row`).
     pub adjusted_balance: f64,
     pub positions: Vec<Position>,
     pub positions_loaded: bool,
+    /// The list is known to hold every open position (TS `loaded.positionsComplete`).
+    pub positions_complete: bool,
     /// The symbol's rows in store order, attached legs not folded.
     pub orders: Vec<Rc<Order>>,
     pub native_remaining: OrderHook<f64>,
@@ -53,6 +57,8 @@ pub struct TradeRead {
     /// The ticker's raw bid and ask, `None` without a ticker.
     pub bid: Option<f64>,
     pub ask: Option<f64>,
+    /// A quanto market's BTC price (TS `btcPriceOf`); the engine lists no quanto market.
+    pub btc_price: Option<f64>,
 }
 
 fn positive(value: f64) -> bool {
@@ -133,6 +139,7 @@ pub fn order_of(order: &engine::Order) -> Order {
                 engine::StopScope::Standalone => OrderStopScope::Standalone,
             }),
             conditional_order_price: extra.conditional_order_price,
+            filled_in_placement_units: extra.filled_in_placement_units,
         }),
     }
 }
@@ -211,7 +218,7 @@ pub fn balance_slice(
 pub fn lacks_margin_row(extras: &StoreExtras, market: &Market) -> bool {
     let currency = get_margin_currency(Some(market), "");
     !currency.is_empty()
-        && !currency.contains("USD")
+        && !is_dollar_currency(currency)
         && extras
             .currency_balances
             .as_ref()
@@ -296,8 +303,11 @@ pub fn read_trade(store: &AlgoStore, extras: &StoreExtras, symbol: &str) -> Opti
     let option = extras.option_symbols.iter().any(|s| s == symbol);
     let market = market_of(listed, option);
     let balance = store.balance.as_ref();
-    let adjusted_balance =
-        balance_slice(balance, extras, &market).map_or(f64::NAN, |slice| slice.total + slice.upnl);
+    let adjusted_balance = if lacks_margin_row(extras, &market) {
+        f64::NAN // no reading, so what is priced from it waits
+    } else {
+        balance_slice(balance, extras, &market).map_or(f64::NAN, |slice| slice.total + slice.upnl)
+    };
     let positions = store
         .positions
         .iter()
@@ -320,21 +330,23 @@ pub fn read_trade(store: &AlgoStore, extras: &StoreExtras, symbol: &str) -> Opti
         adjusted_balance,
         positions,
         positions_loaded: store.loaded.is_some_and(|loaded| loaded.positions),
+        positions_complete: store.loaded.is_some_and(|loaded| loaded.positions_complete),
         orders: rows.iter().map(|row| Rc::new(order_of(row))).collect(),
         native_remaining: native_remaining_of(&rows),
         reference_price: ticker_last(store, symbol),
         lot_step: native_lot_step(&market, &store.venue),
         bid: ticker.map(|t| t.bid),
         ask: ticker.map(|t| t.ask),
+        btc_price: None,
         market,
     })
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn engine_market(symbol: &str) -> engine::Market {
+    pub(crate) fn engine_market(symbol: &str) -> engine::Market {
         engine::Market {
             id: symbol.into(),
             symbol: symbol.into(),
@@ -370,7 +382,7 @@ mod tests {
         }
     }
 
-    fn engine_order(id: &str, symbol: &str) -> engine::Order {
+    pub(crate) fn engine_order(id: &str, symbol: &str) -> engine::Order {
         let mut order = engine::CancelOrderRef {
             id: id.into(),
             symbol: symbol.into(),
@@ -382,7 +394,7 @@ mod tests {
         order
     }
 
-    fn engine_position(symbol: &str, notional: f64) -> engine::Position {
+    pub(crate) fn engine_position(symbol: &str, notional: f64) -> engine::Position {
         engine::Position {
             id: format!("{symbol}:long"),
             symbol: symbol.into(),
@@ -445,6 +457,7 @@ mod tests {
             stop_scope: Some(engine::StopScope::Position),
             conditional_order_price: Some(58_900.0),
             remaining_native: Some(0.25),
+            filled_in_placement_units: Some(0.75),
             ..Default::default()
         });
         let order = order_of(&row);
@@ -457,6 +470,7 @@ mod tests {
             Some(OrderExtra {
                 stop_scope: Some(OrderStopScope::Position),
                 conditional_order_price: Some(58_900.0),
+                filled_in_placement_units: Some(0.75),
             })
         );
         assert!(order_of(&engine_order("o2", "BTCUSDT")).extra.is_none());
@@ -632,6 +646,24 @@ mod tests {
         assert_eq!(trade.lot_step, Some(0.001));
         assert_eq!(trade.minimum_amount, 0.002);
         assert!(trade.positions_loaded && trade.reduce_only_market && !trade.balance_in_quote);
+        // currencies listed, but not the coin an inverse market is margined in: no reading
+        let mut inverse = engine_market("BTCUSD");
+        inverse.is_inverse = Some(true);
+        store.markets.insert("BTCUSD".into(), inverse);
+        let listed = |currency: &str| StoreExtras {
+            currency_balances: Some(vec![engine::CurrencyBalance {
+                currency: currency.into(),
+                balance: balance(0.5, 0.0),
+            }]),
+            ..Default::default()
+        };
+        let adjusted = |extras: &StoreExtras, symbol: &str| {
+            read_trade(&store, extras, symbol).unwrap().adjusted_balance
+        };
+        assert!(adjusted(&listed("USDT"), "BTCUSD").is_nan());
+        assert_eq!(adjusted(&listed("BTC"), "BTCUSD"), 0.5);
+        assert_eq!(adjusted(&StoreExtras::default(), "BTCUSD"), 10_025.0);
+        assert_eq!(adjusted(&listed("USDC"), "BTCUSDT"), 10_025.0);
         store.balance = None;
         assert!(
             read_trade(&store, &extras, "BTCUSDT")

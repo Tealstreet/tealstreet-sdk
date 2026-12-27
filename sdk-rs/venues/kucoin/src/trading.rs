@@ -632,8 +632,13 @@ impl Kucoin {
             kind: OrderIdentityKind::ClientOrderId,
             identity: payload.client_oid.clone(),
         };
-        if reduce && !limit && !is_stop {
-            self.account_market_close_sent(&payload.client_oid);
+        if !is_stop {
+            self.account_placement_sent(crate::account::Undecided {
+                client_order_id: payload.client_oid.clone(),
+                market: !limit,
+                reduce_only: reduce,
+                post_only: payload.post_only == Some(true),
+            });
         }
         let mut step = post(
             if has_attached {
@@ -759,6 +764,7 @@ impl Kucoin {
             client_order_id: None,
             close: parent.close,
             attached_stop_scope: None,
+            replaces_order_id: None,
         };
         preflight_native(std::slice::from_ref(&opts), stop_limit)?;
         Ok((parent.clone(), opts))

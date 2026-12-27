@@ -196,7 +196,7 @@ impl Registry {
         // COSIGNED only: DELEGATED Paradex keeps its private-startup join.
         if init.exchange_name == "paradex"
             && init.signing_mode.as_deref() != Some("delegated")
-            && self.paradex_proof_ready(init)
+            && crate::delegated::probe::cosigned_ready(init)
         {
             let projection =
                 identity::paradex_projection(user, init).map_err(|_| ProbeRefusal::INVALID)?;
@@ -208,15 +208,6 @@ impl Registry {
             return Ok(ProofStrategy::RegisteredSchnorr);
         }
         Ok(ProofStrategy::PrivateStartup)
-    }
-
-    /// Tests exercise the resolver while Paradex's catalog record stays excluded.
-    fn paradex_proof_ready(&self, init: &InitPayload) -> bool {
-        #[cfg(test)]
-        if self.paradex_proof_fixture {
-            return true;
-        }
-        crate::delegated::probe::cosigned_ready(init)
     }
 
     pub(crate) fn cosigned_proof_ready(&self, user: &str, init: &InitPayload) -> bool {

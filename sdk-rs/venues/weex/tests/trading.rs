@@ -112,6 +112,7 @@ fn opts(id: &str) -> PlaceOrderOpts {
         bybit_slippage_tolerance_ticks: None,
         implied_volatility: None,
         attached_stop_scope: None,
+        replaces_order_id: None,
     }
 }
 
@@ -1603,7 +1604,7 @@ fn a_fill_while_canceling_blocks_stale_replacement_quantity() {
         assert!(
             done(&actions)
                 .unwrap_err()
-                .contains("changed while canceling")
+                .contains("Your BTCUSDT order changed while it was being cancelled for this edit, so its replacement was not placed")
         );
         assert_eq!(e.store().order("1").unwrap().filled, filled);
     }
@@ -1717,7 +1718,7 @@ fn fill_only_socket_event_during_cancel_blocks_replacement_before_order_update()
     assert!(
         done(&actions)
             .unwrap_err()
-            .contains("changed while canceling")
+            .contains("Your BTCUSDT order changed while it was being cancelled for this edit, so its replacement was not placed")
     );
 }
 #[test]
@@ -2652,4 +2653,63 @@ fn a_stop_entry_with_attached_legs_is_refused_before_any_write() {
         },
     );
     assert_eq!(body(&writes(&actions)[0])["presetStopLossPrice"], "60000");
+}
+
+#[test]
+fn a_stop_entry_whose_replacement_fails_says_the_order_is_gone() {
+    for answer in [Some(400), Some(503), None] {
+        let mut e = engine();
+        let mut old = order("1", OrderType::Conditional);
+        old.price = 68900.0;
+        old.extra = Some(OrderExtra {
+            take_profit_known: true,
+            stop_loss_known: true,
+            conditional_order_price: Some(68800.0),
+            ..OrderExtra::default()
+        });
+        e.store_mut().upsert_order(old);
+        let actions = command(
+            &mut e,
+            Command::AmendOrder {
+                command: 1,
+                id: "1".into(),
+                price: Some(69000.0),
+                amount: None,
+            },
+        );
+        let cancel = writes(&actions).pop().unwrap();
+        let actions = response(&mut e, &cancel, json!({"orderId":"1","success":true}));
+        let replacement = writes(&actions).pop().unwrap();
+        let body = r#"{"code":"40006","msg":"invalid signature"}"#;
+        e.handle(
+            1002.0,
+            match answer {
+                Some(status) => Event::HttpResponse {
+                    request: replacement.id,
+                    response: safe_cex_engine::Response {
+                        status,
+                        headers: "",
+                        body: if status == 400 { body } else { "" },
+                    },
+                },
+                None => Event::HttpFailed {
+                    request: replacement.id,
+                    error: "timeout",
+                },
+            },
+        );
+        let actions = e.drain_actions().collect::<Vec<_>>();
+        let expected = if answer == Some(400) {
+            "Your BTCUSDT order was cancelled and its replacement was declined"
+        } else {
+            "Your BTCUSDT order was cancelled, but its replacement wasn’t confirmed"
+        };
+        let error = done(&actions).unwrap_err();
+        assert!(error.contains(expected), "{answer:?}: {error}");
+        assert_eq!(
+            error.matches("Check your open orders").count(),
+            usize::from(answer != Some(400)),
+            "{error}"
+        );
+    }
 }

@@ -62,6 +62,11 @@ pub struct ChaserProgress {
 /// Read-only views of the engine store and the chaser runtime.
 pub trait TwapMarketView {
     fn ticker(&self, symbol: &str) -> Option<TickerQuote>;
+    /// The stored ticker is too old to quote from (`AlgoStore::is_stale`).
+    #[cfg(feature = "ticker-interest")]
+    fn is_stale(&self, _symbol: &str) -> bool {
+        false
+    }
     /// `None` once the chaser runtime has dropped the chaser.
     fn chaser(&self, chaser_id: &str) -> Option<ChaserProgress>;
     /// Start a slice's chaser. Asked, not an effect: the slice's count and the
@@ -230,6 +235,14 @@ pub enum TwapEffect {
         settle_token: Option<u64>,
         element_index: usize,
         request: TwapOrderRequest,
+    },
+    /// A limit slice is due and its stored price is old: read it, then report to
+    /// `TwapBook::price_read`. The slice stays scheduled until then.
+    #[cfg(feature = "ticker-interest")]
+    ReadPrice {
+        twap_id: String,
+        read: u64,
+        symbol: String,
     },
     /// Stop the chaser and cancel its open order.
     RemoveChaser { twap_id: String, chaser_id: String },
@@ -527,6 +540,26 @@ impl TwapBook {
             if entry.instance.wake_at().is_some_and(|due_at| due_at <= now) {
                 entry.instance.wake(env, view, &mut effects);
             }
+        }
+        self.settle(&mut effects);
+        effects
+    }
+
+    #[cfg(feature = "ticker-interest")]
+    pub(crate) fn price_read(
+        &mut self,
+        twap_id: &str,
+        read: u64,
+        outcome: Result<(), String>,
+        env: &mut dyn TwapEnv,
+        view: &dyn TwapMarketView,
+    ) -> Vec<TwapEffect> {
+        let mut effects = Vec::new();
+        let mut entries = self.entries.iter_mut();
+        if let Some(entry) = entries.find(|entry| entry.instance.id == twap_id) {
+            entry
+                .instance
+                .price_read(read, outcome, env, view, &mut effects);
         }
         self.settle(&mut effects);
         effects
