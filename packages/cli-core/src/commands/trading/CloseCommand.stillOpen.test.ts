@@ -75,10 +75,11 @@ const fixture = ({
     }, 50);
     return [`${order.symbol}-id`];
   });
-  // As the engine: what a read left open is in the store when it resolves.
+  // As the engine: what a read left open is in the store when it resolves, and a skipped symbol keeps its old rows.
   const readPositions = vi.fn(async () => {
-    const answer = (await read?.(open)) as { open?: typeof open } | undefined;
-    if (answer?.open) store.positions = answer.open;
+    const answer = (await read?.(open)) as { open?: typeof open; skipped?: string[] } | undefined;
+    if (answer?.open)
+      store.positions = [...answer.open, ...store.positions.filter((p) => answer.skipped?.includes(p.symbol))];
     reread = true;
     return answer;
   });
@@ -394,14 +395,22 @@ describe('close claims success only when the position is gone', () => {
           [command, 'fails', () => Promise.reject(new Error('down')), 'down.'] as const,
           [command, 'hangs', () => new Promise(() => undefined), 'the exchange didn’t answer in time.'] as const,
           [command, 'has another shape', () => ({}), 'Invalid positions read result.'] as const,
+          [
+            command,
+            'leaves it out',
+            () => ({ skipped: ['XLMUSDT'], open: [] }),
+            'the exchange’s answer left it out.',
+          ] as const,
         ]),
       )('%s is not sent, and says why, when the read %s', async (command, _, read, cause) => {
         const { run, placeOrder } = fixture({ ...stale, read });
-        expect((await run(command)).result).toMatchObject({
-          success: false,
-          error: expect.stringContaining(`Couldn’t read your XLMUSDT position, so the close wasn’t sent: ${cause}`),
-          errorDetails: { outcome: 'notSent' },
-        });
+        const { result, printed } = await run(command);
+        expect(`${result.error}${printed}`).toContain(
+          `Couldn’t read your XLMUSDT position, so the close wasn’t sent: ${cause}`,
+        );
+        // A sweep whose list left a symbol out can't say nothing else is open.
+        const others = cause.includes('left it out') && command.includes('all');
+        expect(result).toMatchObject({ success: false, errorDetails: { outcome: others ? 'unknown' : 'notSent' } });
         expect(placeOrder).not.toHaveBeenCalled();
       });
 
@@ -415,6 +424,45 @@ describe('close claims success only when the position is gone', () => {
         }
       });
     });
+  });
+
+  // A part of an old size is wrong, and can be the whole position.
+  describe('a part of a position on a list that is out of date', () => {
+    const loaded = { positions: true, positionsComplete: true, positionsStale: true };
+    const oneway = { ...long('XLMUSDT'), positionMode: PositionMode.Oneway };
+    const unread = [
+      ['failed', () => Promise.reject(new Error('down')), 'down.'],
+      ['hanging', () => new Promise(() => undefined), 'the exchange didn’t answer in time.'],
+      ['partial', () => ({ skipped: ['XLMUSDT'], open: [] }), 'the exchange’s answer left it out.'],
+      ['missing', undefined, 'the position list is out of date.'],
+    ] as const;
+    const parts = ['close 50%', 'close long 50%', 'close $5', 'close all 50%', 'close longs 50%'];
+
+    it.each(unread.flatMap(([kind, read, cause]) => parts.map((command) => [command, kind, read, cause] as const)))(
+      '%s is not sent after a %s read',
+      async (command, kind, read, cause) => {
+        const { run, placeOrder } = fixture({ positions: [oneway], loaded, read });
+        const { result, printed } = await run(command);
+        expect(placeOrder).not.toHaveBeenCalled();
+        expect(result.success).toBe(false);
+        expect(`${result.error}${printed}`).toContain(
+          `Couldn’t read your XLMUSDT position, so the close wasn’t sent: ${cause}`,
+        );
+        // A sweep whose list left a symbol out can't say nothing else is open.
+        const others = kind === 'partial' && /all|longs/.test(command);
+        expect(result.errorDetails).toMatchObject({ outcome: others ? 'unknown' : 'notSent' });
+      },
+    );
+
+    it.each(unread.flatMap(([kind, read]) => ['close 100%', 'close all 100%'].map((c) => [c, kind, read] as const)))(
+      '%s is still sent after a %s read',
+      async (command, _, read) => {
+        const { run, placeOrder } = fixture({ positions: [oneway], loaded, read });
+        const { result } = await run(command);
+        expect(placeOrder).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ amount: 100 }));
+        expect(result.success).toBe(false);
+      },
+    );
   });
 
   it.each(['close', 'close all'])('%s takes a later read as proof when the first one failed', async (command) => {

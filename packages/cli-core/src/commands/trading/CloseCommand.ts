@@ -12,7 +12,7 @@ import {
 } from '@tealstreet/safe-cex/src/types';
 import { assertCloseLikeOrderAmount } from '@tealstreet/script-api-core/src/order/orderPricing';
 import { serializeCommandError, type SerializedCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
-import { closeSelectorOf, isSizeToken } from '../../order/orderTokens';
+import { closeSelectorOf, isSizeToken, parseOrderSize } from '../../order/orderTokens';
 import { closeNeedsRead, positionsStale, provePositions, readPositionsNow } from '../../order/positionProof';
 import type { PositionList } from '../../types';
 
@@ -28,6 +28,18 @@ interface Closes {
 }
 
 const newCloses = (): Closes => ({ attempted: new Set(), full: [], refused: [], placed: 0 });
+
+/** A size other than the whole position (`100%` or more), which needs no size of its own. */
+const isPart = (sizeArg: string | null): boolean => {
+  if (!sizeArg) return false;
+  const parsed = parseOrderSize(sizeArg, { allowPercent: true, defaultPercentScope: 'position' });
+  return !(
+    parsed.ok &&
+    parsed.size.kind === 'percent' &&
+    parsed.size.scope === 'position' &&
+    parsed.size.percent >= 100
+  );
+};
 
 const legOf = ({ symbol, side }: Pick<Position, 'symbol' | 'side'>): string => `${symbol}:${side}`;
 
@@ -170,9 +182,10 @@ export class CloseCommand extends TradingBaseCommand {
     // A second leg makes a partial close ambiguous, and an old size makes it wrong, so those look first. A full close
     // sends what it sees at once, unless it is a plain order.
     let leftOut: readonly string[] | undefined;
-    if (waiting.length > 0) {
-      leftOut = await this.readFirst(exchange, waiting, closes, side);
-      if (closes.refused.length > 0) return this.failed(closes.refused[0], '');
+    const part = stale && isPart(sizeArg);
+    if (part || waiting.length > 0) {
+      leftOut = await this.readFirst(exchange, () => possibleSymbols.flatMap(openOn), waiting, part, closes);
+      if (closes.refused.length > 0) return this.nothingSent(closes);
     } else if (sizeArg && unsure.length > 0) leftOut = await prove();
     const ambiguous = sizeArg && possibleSymbols.find((symbol) => openOn(symbol).length > 1);
     if (ambiguous) {
@@ -246,36 +259,45 @@ export class CloseCommand extends TradingBaseCommand {
   }
 
   /**
-   * Asks the exchange before closes that an old size could turn into an opening order. Refuses each leg the answer
-   * doesn't give, or shows on the other side by now. Resolves with the symbols the list leaves out.
+   * Asks the exchange before a close an old size makes wrong: a `part` of one can be the whole position, and one of the
+   * `plain` orders could open the other side. Refuses each such leg it gave no size for, and a plain one now on the
+   * other side. Resolves with the symbols its list leaves out, if it answered.
    */
   private async readFirst(
     exchange: Exchange,
-    waiting: readonly Position[],
+    listed: () => Position[],
+    plain: readonly Position[],
+    part: boolean,
     closes: Closes,
-    side?: PositionSide,
   ): Promise<readonly string[] | undefined> {
-    const refuse = (leg: Position, message: string) => {
-      if (closes.attempted.has(legOf(leg))) return;
-      closes.attempted.add(legOf(leg));
-      closes.refused.push({ message, outcome: 'notSent' });
-    };
+    let skipped: readonly string[] | undefined;
+    let cause = 'the exchange’s answer left it out';
     try {
-      const { skipped } = await readPositionsNow(exchange);
-      const known = new Set(waiting.map(legOf));
-      for (const { symbol, side: was } of waiting) {
-        const now = this.openPositions(exchange, side).filter((p) => p.symbol === symbol);
-        const flipped = now.find((p) => !known.has(legOf(p)));
-        if (flipped && now.every((p) => p.side !== was))
-          refuse(flipped, `Your ${symbol} position is now ${flipped.side}, so the close wasn’t sent.`);
-      }
-      return skipped;
+      ({ skipped } = await readPositionsNow(exchange));
     } catch (e) {
-      const cause = serializeCommandError(e).message.replace(/\.$/, '');
-      for (const leg of waiting)
-        refuse(leg, `Couldn’t read your ${leg.symbol} position, so the close wasn’t sent: ${cause}.`);
-      return undefined;
+      cause = serializeCommandError(e).message.replace(/\.$/, '');
     }
+    const was = (symbol: string) => plain.filter((p) => p.symbol === symbol).map(legOf);
+    const asked = listed().filter((p) => part || was(p.symbol).length > 0 || closeNeedsRead(exchange, p.symbol));
+    const now = new Set(asked.map(legOf));
+    for (const leg of asked) {
+      const { symbol, side } = leg;
+      const unread = !skipped || skipped.includes(symbol);
+      const flipped = was(symbol).length > 0 && !was(symbol).some((old) => now.has(old));
+      if (closes.attempted.has(legOf(leg)) || (!unread && !flipped)) continue;
+      closes.attempted.add(legOf(leg));
+      const message = unread
+        ? `Couldn’t read your ${symbol} position, so the close wasn’t sent: ${cause}.`
+        : `Your ${symbol} position is now ${side}, so the close wasn’t sent.`;
+      closes.refused.push({ message, outcome: 'notSent' });
+    }
+    return skipped;
+  }
+
+  /** The answer when every leg was refused and nothing sent. */
+  private nothingSent(closes: Closes): CommandResult {
+    const said = new Set(closes.refused.map(({ message }) => message));
+    return this.failed({ message: [...said].join(' '), outcome: 'notSent' }, '');
   }
 
   private skipClose(position: Position, closes: Closes): Error {
@@ -402,19 +424,17 @@ export class CloseCommand extends TradingBaseCommand {
 
     const prove = provePositions(exchange);
     let leftOut: readonly string[] | undefined;
-    const waiting = this.openPositions(exchange, side).filter(
-      (p) => !whitelisted(p.symbol) && closeNeedsRead(exchange, p.symbol),
-    );
-    if (waiting.length > 0) {
-      leftOut = await this.readFirst(exchange, waiting, closes, side);
+    const listed = () => this.openPositions(exchange, side).filter((p) => !whitelisted(p.symbol));
+    const waiting = listed().filter((p) => closeNeedsRead(exchange, p.symbol));
+    const part = isPart(sizeArg) && positionsStale(exchange);
+    if (part || waiting.length > 0) {
+      leftOut = await this.readFirst(exchange, listed, waiting, part, closes);
       const refusals = closes.refused.map(({ message }) => message);
       await closeListed();
       const nothingSent = closes.placed === 0 && closes.refused.every(({ outcome }) => outcome === 'notSent');
-      if (refusals.length > 0 && nothingSent && !leftOut?.length)
-        return this.failed({ message: closes.refused.map(({ message }) => message).join(' '), outcome: 'notSent' }, '');
+      if (refusals.length > 0 && nothingSent && !leftOut?.length) return this.nothingSent(closes);
       refusals.forEach((message) => this.printError(ctx, message));
     } else if (sizeArg && positionsStale(exchange)) {
-      // An out-of-date size makes a partial close wrong, so it looks first.
       leftOut = await prove();
       await closeListed();
     } else {

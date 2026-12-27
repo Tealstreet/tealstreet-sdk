@@ -41,6 +41,7 @@ struct Session {
     privates: Vec<SocketId>,
     /// Requests seen while looking for an answer.
     held: Vec<HttpRequest>,
+    answers: Vec<(u32, Result<String, safe_cex_engine::VenueError>)>,
 }
 impl Session {
     fn new(kind: &'static str, spot: bool) -> Self {
@@ -71,6 +72,7 @@ impl Session {
             closes: vec![],
             privates: vec![],
             held: vec![],
+            answers: vec![],
         }
     }
     fn reply(&mut self, r: HttpRequest, status: u16, body: &str) {
@@ -108,6 +110,12 @@ impl Session {
                         self.errors.push(event.message.clone());
                     }
                     self.logs.push(event.message)
+                }
+                Action::Notice(Notice::CommandDone { command, result }) => {
+                    self.answers.push((command, Ok(result)))
+                }
+                Action::Notice(Notice::CommandFailed { command, error }) => {
+                    self.answers.push((command, Err(error)))
                 }
                 Action::WsSend { socket, text } => self.sends.push((socket, text)),
                 Action::WsClose { socket } if self.privates.contains(&socket) => {
@@ -2483,21 +2491,12 @@ impl Session {
         panic!("no positions request");
     }
     fn settled(&mut self, id: u32) -> Option<Result<String, safe_cex_engine::VenueError>> {
-        let actions: Vec<_> = self.e.drain_actions().collect();
-        let mut answer = None;
-        for a in actions {
-            match a {
-                Action::Http(r) => self.held.push(r),
-                Action::Notice(Notice::CommandDone { command, result }) if command == id => {
-                    answer = Some(Ok(result))
-                }
-                Action::Notice(Notice::CommandFailed { command, error }) if command == id => {
-                    answer = Some(Err(error))
-                }
-                _ => {}
-            }
-        }
-        answer
+        self.held = self.collect();
+        let at = self
+            .answers
+            .iter()
+            .position(|(command, _)| *command == id)?;
+        Some(self.answers.remove(at).1)
     }
     fn refused(&mut self, id: u32, text: &str) {
         let error = self.settled(id).expect("answered").unwrap_err();

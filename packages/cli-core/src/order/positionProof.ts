@@ -20,6 +20,16 @@ export const positionsStale = (exchange: ExchangeLike): boolean => exchange.stor
 export const positionsComplete = (exchange: ExchangeLike): boolean =>
   exchange.store?.loaded?.positionsComplete === true && !positionsStale(exchange);
 
+/** A read issued now, its rows in the store. It throws why there is none. */
+export const readPositionsNow = async (exchange: ExchangeLike, waitMs = READ_LIMIT_MS): Promise<PositionList> => {
+  if (!hasFreshPositionsRead(exchange)) throw new Error('the position list is out of date');
+  const read = await answered(exchange.readPositions!(), waitMs);
+  if (!read) throw new Error('the exchange didn’t answer in time');
+  if (!Array.isArray(read.open) || !Array.isArray(read.skipped)) throw new Error('Invalid positions read result');
+  exchange.syncAccountState?.();
+  return read;
+};
+
 /**
  * A close on `symbol` must not be sized from this list: it is out of date, and the market takes no reduce-only order,
  * so the close is a plain one. Past the position's size it opens the other side.
@@ -28,15 +38,6 @@ export const closeNeedsRead = (exchange: ExchangeLike, symbol: string): boolean 
   positionsStale(exchange) &&
   hasFreshPositionsRead(exchange) &&
   !reduceOnlyMarket(exchange.store?.markets?.find((market) => market.symbol === symbol));
-
-/** A read issued now, its rows in the store. It throws why there is none. */
-export const readPositionsNow = async (exchange: ExchangeLike, waitMs = READ_LIMIT_MS): Promise<PositionList> => {
-  const read = await answered(exchange.readPositions!(), waitMs);
-  if (!read) throw new Error('the exchange didn’t answer in time');
-  if (!Array.isArray(read.open) || !Array.isArray(read.skipped)) throw new Error('Invalid positions read result');
-  exchange.syncAccountState?.();
-  return read;
-};
 
 /**
  * The positions the exchange has now, or undefined when nothing proves them: a store row can be missing for a moment,

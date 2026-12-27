@@ -94,42 +94,55 @@ impl Closes {
         let legs = ["long", "short"].into_iter();
         legs.filter(|side| self.tried(symbol, side)).count()
     }
+    /// Of the legs that needed the exchange's answer, refuses each one it gave no size for, and each
+    /// of the `plain` ones now on the other side.
+    fn hold_back(
+        &mut self,
+        answer: &Result<FreshRead, Value>,
+        listed: &[&Value],
+        plain: &[&Value],
+    ) {
+        for (symbol, side) in listed.iter().map(|position| leg_of(position)) {
+            let cause = match answer {
+                Err(error) => message_of(error).trim_end_matches('.'),
+                Ok(read) if read.skipped.iter().any(|skipped| skipped == symbol) => {
+                    "the exchange’s answer left it out"
+                }
+                Ok(_) => {
+                    let was = || {
+                        plain
+                            .iter()
+                            .map(|p| leg_of(p))
+                            .filter(|leg| leg.0 == symbol)
+                    };
+                    let kept = was().any(|leg| listed.iter().any(|p| leg_of(p) == leg));
+                    if was().next().is_some() && !kept {
+                        let now = format!(
+                            "Your {symbol} position is now {side}, so the close wasn’t sent."
+                        );
+                        self.refuse(symbol, side, now);
+                    }
+                    continue;
+                }
+            };
+            let message =
+                format!("Couldn’t read your {symbol} position, so the close wasn’t sent: {cause}.");
+            self.refuse(symbol, side, message);
+        }
+    }
     fn refuse(&mut self, symbol: &str, side: &str, message: String) {
+        if self.tried(symbol, side) {
+            return;
+        }
         let error = json!({"message":message,"outcome":"notSent"});
         self.attempted.push((symbol.into(), side.into()));
         self.failures.push((symbol.into(), error));
     }
-    /// Of the legs that waited for the exchange's list, refuses each one it `failed` to show, or shows
-    /// on the other side by now.
-    fn hold_back(&mut self, waiting: &[&Value], failed: Option<&Value>, listed: &[Value]) {
-        for (symbol, side) in waiting.iter().map(|position| leg_of(position)) {
-            if self.tried(symbol, side) {
-                continue;
-            }
-            if let Some(error) = failed {
-                let cause = message_of(error).trim_end_matches('.');
-                self.refuse(
-                    symbol,
-                    side,
-                    format!(
-                        "Couldn’t read your {symbol} position, so the close wasn’t sent: {cause}."
-                    ),
-                );
-                continue;
-            }
-            let was = |leg| waiting.iter().any(|position| leg_of(position) == leg);
-            let mut now = listed.iter().map(leg_of).filter(|leg| leg.0 == symbol);
-            if let Some((_, other)) = now.clone().find(|leg| !was(*leg))
-                && now.all(|leg| leg.1 != side)
-                && !self.tried(symbol, other)
-            {
-                self.refuse(
-                    symbol,
-                    other,
-                    format!("Your {symbol} position is now {other}, so the close wasn’t sent."),
-                );
-            }
-        }
+    /// The answer when every leg was refused and nothing sent.
+    fn nothing_sent(&self) -> Value {
+        let mut said: Vec<_> = self.failures.iter().map(|f| message_of(&f.1)).collect();
+        said.dedup();
+        json!({"message":said.join(" "),"outcome":"notSent"})
     }
     /// One leg can be two rows, such as cross and isolated: they close as one.
     fn accepted_full(&mut self, symbol: &str, side: &str, before: f64) {
@@ -192,21 +205,33 @@ impl Adapter {
             .collect();
         let look = named.is_none() || !unsure.is_empty();
         let waiting: Vec<_> = listed.iter().filter(|p| self.needs_list(p)).collect();
+        let part = scope["size"]
+            .as_str()
+            .is_some_and(|size| !protection::whole_position(size));
         let mut read = None;
         if !waiting.is_empty() || look && sized && (named.is_some() || stale) {
             // A second leg makes a partial close ambiguous, and an old size makes it wrong, so those look first.
             let answer = self.current_list(complete).await;
             let listed = protection::close_targets(scope, &self.snapshot());
+            let plain = |p: &Value| waiting.iter().any(|w| w["symbol"] == p["symbol"]);
+            let asked = listed
+                .iter()
+                .filter(|p| part && stale || plain(p) || self.needs_list(p));
+            closes.hold_back(&answer, &asked.collect::<Vec<_>>(), &waiting);
+            let held = !closes.failures.is_empty();
+            if held && named.is_some() {
+                return Err(closes.nothing_sent());
+            }
             if let Some(message) = protection::ambiguous_close(scope, &listed) {
                 return Err(json!({"message":message,"outcome":"notSent"}));
             }
-            closes.hold_back(&waiting, answer.as_ref().err(), &listed);
-            let unread = answer.is_err() && !waiting.is_empty();
+            // Without an answer that leaves a symbol out, the refusals say all there is to say.
+            let told = !answer.as_ref().is_ok_and(|read| !read.skipped.is_empty());
             read = answer.ok();
             self.close_listed(listed, scope, &mut closes).await;
-            if unread && closes.placed == 0 && closes.failures.iter().all(|f| not_sent(&f.1)) {
-                let said: Vec<_> = closes.failures.iter().map(|f| message_of(&f.1)).collect();
-                return Err(json!({"message":said.join(" "),"outcome":"notSent"}));
+            if held && told && closes.placed == 0 && closes.failures.iter().all(|f| not_sent(&f.1))
+            {
+                return Err(closes.nothing_sent());
             }
         } else {
             // The listed ones never wait for the read, which may show positions the store didn't have.
@@ -509,7 +534,7 @@ impl Adapter {
                 skipped: Vec::new(),
                 open: Vec::new(),
             });
-            return list.ok_or(Value::Null);
+            return list.ok_or_else(|| json!({"message":"the position list is out of date"}));
         }
         self.fresh_read(READ_LIMIT_MS).await
     }
