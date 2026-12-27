@@ -7,6 +7,16 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — #4729 merged with master `7a11a9ab5a`: combined ceiling
+
+Base `1df925b677` combined cap 20242432; #4729 20286464 (+44032); master 23003136 (+2760704). Both sides grew it, so
+combined = master + this PR's growth = 23047168. Each family keeps the higher cap. This is an estimate, not a
+measurement: CI's combined measurement on the merged head replaces it.
+
+| module | cap base | cap PR | cap master | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| combined | 20242432 | 20286464 | 23003136 | 23047168 |
+
 ## 2026-12-27 — #4729 raises the combined ceiling
 
 #4729 CI measured `7c11addda3` at the size below. Each cap is rule 17 on that: plus the
