@@ -103,6 +103,17 @@ export const bitrueClientOrderIdRule = patternClientOrderIdRule('Bitrue', /^.{1,
   mint: () => `ts${uuid()}${uuid()}`.slice(0, 31),
 });
 
+/** Shared with NX's hosted accounts, which have no adapter to ask. */
+export const bitgetClientOrderIdRule = patternClientOrderIdRule('Bitget', /^[.A-Z:/a-z0-9_-]{1,32}$/, {
+  // Bitget never says a resting stop covers the whole position: the engine sends and reads one by this
+  // prefix (TEAL-1189). Auto SL's own tag overwrites it, so its stops keep a size.
+  mint: (opts) =>
+    (opts.type === OrderType.StopLoss || opts.type === OrderType.TakeProfit) && opts.amount === 0
+      ? `tsfullpos${mintTsClientOrderId(25).slice(2)}`
+      : mintTsClientOrderId(32),
+  isHonorableShape: isStandaloneStopClientOrderShape,
+});
+
 export type PlacedOrderRef = {
   /** Venue order IDs exactly as `placeOrder` resolved them. */
   readonly orderIds: string[];
