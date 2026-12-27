@@ -154,6 +154,7 @@ fn queued_time_preserves_the_read_budget_but_cannot_extend_the_caller_deadline()
                 },
             },
         );
+        support::answer_listing(&mut e, "9", 1., 1.);
         let actions = prepared_now(&mut e);
         assert_eq!(
             writes(&actions).len(),

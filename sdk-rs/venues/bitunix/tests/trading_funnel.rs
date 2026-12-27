@@ -455,10 +455,14 @@ fn the_order_lock_holds_across_the_amend_fallback() {
         &cancel,
         r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[]}}"#,
     );
-    assert!(
-        post(&http(&actions), "place_order").is_some(),
-        "TS places directly after cancellation"
+    let read = http(&actions).remove(0);
+    let actions = answer(
+        &mut e,
+        4.0,
+        &read,
+        r#"{"code":0,"data":{"symbol":"BTCUSDT","orderId":"one","qty":"3","tradeQty":"1","status":"CANCELED"}}"#,
     );
+    assert!(post(&http(&actions), "place_order").is_some());
     e.handle(
         5.0,
         Event::Command(Command::AmendOrder {
@@ -588,6 +592,13 @@ fn a_lost_fallback_replacement_fences_cancel_all() {
         3.0,
         &cancel,
         r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[]}}"#,
+    );
+    let read = http(&actions).remove(0);
+    let actions = answer(
+        &mut e,
+        4.0,
+        &read,
+        r#"{"code":0,"data":{"symbol":"BTCUSDT","orderId":"one","qty":"3","tradeQty":"1","status":"CANCELED"}}"#,
     );
     let replacement = post(&http(&actions), "place_order").expect("the replacement");
     e.handle(

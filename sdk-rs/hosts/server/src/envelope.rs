@@ -257,6 +257,9 @@ pub enum Inbound {
     Dispose {
         #[serde(rename = "accountName")]
         account_name: String,
+        /// The page keeps its signer for the algos' stop cancels until `account:stopped`.
+        #[serde(default, rename = "signStop")]
+        sign_stop: bool,
     },
     EchoRes(Value),
     Ping(Option<PingData>),
@@ -281,6 +284,28 @@ pub struct PingData {
 /// keys sorted, which put `d` ahead.
 fn envelope(t: &str, d: Value) -> String {
     format!(r#"{{"t":"{t}","d":{d}}}"#)
+}
+
+/// A dropped frame's `t`, for the log only: a short `[A-Za-z.-]` name, or a fixed label.
+/// Nothing else from the frame is ever read for it (TEAL-1264).
+pub(crate) fn frame_kind(text: &str) -> String {
+    let Ok(frame) = serde_json::from_str::<Value>(text) else {
+        return "unparsable".into();
+    };
+    let Some(kind) = frame.get("t") else {
+        return "untyped".into();
+    };
+    match kind.as_str() {
+        Some(kind)
+            if (1..=32).contains(&kind.len())
+                && kind
+                    .bytes()
+                    .all(|b| b.is_ascii_alphabetic() || b == b'.' || b == b'-') =>
+        {
+            kind.into()
+        }
+        _ => "unnamed".into(),
+    }
 }
 
 pub(crate) fn account_name(text: &str) -> Option<String> {
@@ -1057,6 +1082,12 @@ pub fn session_with_delegated(
     envelope("session", data)
 }
 
+/// A `{"t":"resume","d":{"resumeProof":..}}` frame: `Some` with its proof, if any.
+pub fn resume_frame(text: &str) -> Option<Option<String>> {
+    let frame = serde_json::from_str::<Value>(text).ok()?;
+    (frame["t"] == "resume").then(|| frame["d"]["resumeProof"].as_str().map(str::to_owned))
+}
+
 /// The `resume` init found nothing to claim; the client falls back to a handover.
 pub fn init_resume_unavailable(account_name: &str) -> String {
     msg(
@@ -1077,6 +1108,27 @@ pub fn pong(accounts: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dropped-frame warning names only a short, plain `t` (TEAL-1264).
+    #[test]
+    fn frame_kind_names_only_a_plain_short_type() {
+        let long = format!(r#"{{"t":"{}"}}"#, "a".repeat(33));
+        for (text, kind) in [
+            (
+                r#"{"t":"risk.policy","d":{"accountName":"secret-label"}}"#,
+                "risk.policy",
+            ),
+            (r#"{"t":"sign-res","d":{}}"#, "sign-res"),
+            (r#"{"t":"a b","d":{}}"#, "unnamed"),
+            (r#"{"t":"x/\"secret\"","d":{}}"#, "unnamed"),
+            (long.as_str(), "unnamed"),
+            (r#"{"t":7}"#, "unnamed"),
+            (r#"{"d":{}}"#, "untyped"),
+            ("not json", "unparsable"),
+        ] {
+            assert_eq!(frame_kind(text), kind, "{text}");
+        }
+    }
 
     #[test]
     fn refusal_reason_class_is_a_closed_wire_enum() {

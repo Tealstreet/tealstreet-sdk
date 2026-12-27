@@ -31,6 +31,8 @@ pub struct Instrument<'a> {
     #[serde(borrow)]
     pub base_asset_sub_id: Cow<'a, str>,
     pub perp_details: Option<PerpDetails>,
+    pub option_details: Option<crate::option_markets::OptionDetails>,
+    pub risk_universe_id: Option<u32>,
 }
 #[derive(Debug, Deserialize)]
 pub struct PerpDetails {
@@ -72,7 +74,20 @@ impl Instrument<'_> {
                     .or_else(|| m.im_perp_req.filter(|n| n.0 > 0.).map(|n| 1. / n.0))
             })
             .unwrap_or(1.);
-        let market = Market {
+        let mut market = self.common_market();
+        market.limits.leverage.max = leverage;
+        let identity = SigningIdentity {
+            base_asset_address: self.base_asset_address.to_string(),
+            base_asset_sub_id: self.base_asset_sub_id.to_string(),
+            base_fee: self.base_fee.map(|n| n.0),
+            maker_fee_rate: self.maker_fee_rate.map(|n| n.0),
+            taker_fee_rate: self.taker_fee_rate.map(|n| n.0),
+        };
+        Some((market, identity))
+    }
+
+    pub(crate) fn common_market(&self) -> Market {
+        Market {
             id: self.instrument_name.to_string(),
             symbol: format!("{}{}", self.base_currency, self.quote_currency),
             pretty_symbol: None,
@@ -88,10 +103,7 @@ impl Instrument<'_> {
                     min: self.minimum_amount.0,
                     max: self.maximum_amount.map_or(9_007_199_254_740_991., |n| n.0),
                 },
-                leverage: MinMax {
-                    min: 1.,
-                    max: leverage,
-                },
+                leverage: MinMax { min: 1., max: 1. },
                 price: None,
             },
             contract_size: Some(1.),
@@ -104,15 +116,7 @@ impl Instrument<'_> {
             reduce_only_market: true,
             taker_fee: self.taker_fee_rate.map(|n| n.0),
             maker_fee: self.maker_fee_rate.map(|n| n.0),
-        };
-        let identity = SigningIdentity {
-            base_asset_address: self.base_asset_address.to_string(),
-            base_asset_sub_id: self.base_asset_sub_id.to_string(),
-            base_fee: self.base_fee.map(|n| n.0),
-            maker_fee_rate: self.maker_fee_rate.map(|n| n.0),
-            taker_fee_rate: self.taker_fee_rate.map(|n| n.0),
-        };
-        Some((market, identity))
+        }
     }
 }
 #[derive(Debug, Default, Deserialize)]
@@ -123,6 +127,11 @@ pub struct SlimTicker {
     pub b: Option<Number>,
     #[serde(default)]
     pub a: Option<Number>,
+    #[serde(rename = "B")]
+    pub bid_size: Option<Number>,
+    #[serde(rename = "A")]
+    pub ask_size: Option<Number>,
+    pub option_pricing: Option<crate::option_markets::OptionPricing>,
     #[serde(rename = "M", default)]
     pub mark: Option<Number>,
     #[serde(rename = "I", default)]
@@ -164,6 +173,16 @@ impl SlimTicker {
         }
     }
     pub fn apply(&self, ticker: &mut Ticker) {
+        self.apply_prices(ticker);
+        if let Some(n) = self.f {
+            ticker.funding_rate = n.map_or(0., |value| value.0);
+        }
+        if let Some(n) = self.t {
+            ticker.funding_time = (n.0 / 3_600_000.).floor() * 3_600_000. + 3_600_000.;
+        }
+    }
+
+    pub(crate) fn apply_prices(&self, ticker: &mut Ticker) {
         if let Some(n) = self.b {
             ticker.bid = n.0;
         }
@@ -176,12 +195,6 @@ impl SlimTicker {
         }
         if let Some(n) = self.index {
             ticker.index = n.0;
-        }
-        if let Some(n) = self.f {
-            ticker.funding_rate = n.map_or(0., |value| value.0);
-        }
-        if let Some(n) = self.t {
-            ticker.funding_time = (n.0 / 3_600_000.).floor() * 3_600_000. + 3_600_000.;
         }
         if let Some(stats) = &self.stats {
             if let Some(n) = stats.p {

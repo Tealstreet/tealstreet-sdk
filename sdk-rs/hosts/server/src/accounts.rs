@@ -26,6 +26,7 @@ mod signing;
 pub(crate) use settings::SettingsConflict;
 use signing::AccountSigner;
 mod flowstack_cap;
+pub mod partner_accounts;
 mod proof_queue;
 mod resident_budget;
 mod retention;
@@ -680,6 +681,35 @@ impl Account {
         self.signing.resident()
     }
 
+    /// An automation dispatch's send gates (TEAL-656): whether a leg may still start (its
+    /// deadline not reached, the resident key still signing), and, on a venue that fences its
+    /// writes, the same as each command's send authority, so a leg queued past either is not sent.
+    pub(crate) fn automation_gates(
+        &self,
+        deadline_ms: u64,
+    ) -> (
+        Arc<dyn Fn() -> bool + Send + Sync>,
+        Option<safe_cex_engine::CommandAuthority>,
+    ) {
+        let signing = Arc::downgrade(&self.signing);
+        let may_start: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            now_ms() < deadline_ms
+                && signing
+                    .upgrade()
+                    .is_some_and(|signing| signing.resident_available())
+        });
+        let authority = self.handle.fences_command_writes().then(|| {
+            let lease = self.signing.resident_authority();
+            Arc::new(move || {
+                if now_ms() >= deadline_ms {
+                    return None;
+                }
+                lease.as_ref()?()
+            }) as safe_cex_engine::CommandAuthority
+        });
+        (may_start, authority)
+    }
+
     pub(crate) fn actual_signing_mode(&self) -> crate::envelope::AccountSigningMode {
         if self.delegated().is_some() {
             crate::envelope::AccountSigningMode::Delegated
@@ -965,6 +995,25 @@ impl Account {
         }
         let holders = self.holders.lock().unwrap();
         holders.has_label(name)
+    }
+
+    /// Every label the box knows for this account, the set `has_label` tests: its name, its
+    /// holders' labels and those kept after they left and through retention. The resident folds
+    /// its farthest-bracket record under each (REALTIME_EVENTS_v1 §14).
+    pub(crate) fn known_labels(&self) -> std::collections::BTreeSet<String> {
+        let holders = self.holders.lock().unwrap();
+        let mut labels = std::collections::BTreeSet::from([self.name.clone()]);
+        labels.extend(holders.departed_labels.iter().cloned());
+        labels.extend(
+            holders
+                .labels
+                .values()
+                .flat_map(|held| held.keys().cloned()),
+        );
+        if let Some(retention) = &holders.retention {
+            labels.extend(retention.labels.iter().cloned());
+        }
+        labels
     }
 
     /// Labels a park holder keeps; an unlabeled park holder holds the account name.
@@ -1286,6 +1335,18 @@ fn resident_auto_stop_gate_when(
     })
 }
 
+/// `AccountSigner::hold_resident` for the algo host's background writes, held weakly.
+fn resident_holder(signing: &Arc<AccountSigner>) -> crate::algos::ResidentSigner {
+    let signing = Arc::downgrade(signing);
+    Arc::new(move || signing.upgrade()?.hold_resident())
+}
+
+/// `AccountSigner::resident_authority` for those writes, held weakly.
+fn resident_authority(signing: &Arc<AccountSigner>) -> crate::algos::ResidentAuthority {
+    let signing = Arc::downgrade(signing);
+    Arc::new(move || signing.upgrade()?.resident_authority())
+}
+
 /// Runs `take` while the resident may send on `revision`: the account is still the registry's
 /// current entry, its holders not disposed, no live client writes Auto SL (TEAL-838: one standing
 /// down does not), no maintaining client held it since `maintaining` (the count the resident's
@@ -1352,6 +1413,8 @@ struct Parked {
     /// The socket that parked these accounts.
     socket: u64,
     accounts: Vec<(Arc<Account>, u64)>,
+    /// The grace window's end. Checked by every claim, so a late expiry timer never extends it.
+    expires_at: tokio::time::Instant,
     alias_until: Option<u64>,
     /// The one socket whose resume consumed this id; only it may claim DELEGATED labels.
     resumed_by: Option<u64>,
@@ -1537,6 +1600,8 @@ pub struct Registry {
     proof_queues: proof_queue::ProofQueues,
     resident_budget: resident_budget::Budget,
     flowstack_cap: flowstack_cap::FlowstackCap,
+    /// Told of each account after it is published; the router's heartbeat reads it.
+    pub partner_accounts: partner_accounts::PartnerAccounts,
     parked: Mutex<HashMap<String, Parked>>,
     /// Only an init carrying an explicit Delegated choice (`claimDelegated`) lifts one.
     /// Lock order: `accounts` before this.
@@ -1545,6 +1610,8 @@ pub struct Registry {
     /// TEAL-835: each account's resident Auto SL held placements, by `(user, registry_name)`,
     /// so a rebuilt account's resident inherits them; memory only, never past this box.
     resident_holds: Mutex<HashMap<(String, String), crate::resident_auto_stop::Holds>>,
+    /// TEAL-656: one automation dispatch at a time per account, across account rebuilds.
+    pub(crate) automation_lanes: Arc<crate::automation_lanes::Lanes>,
     /// Resumable sessions still open, by resume id: a resume of one whose drop
     /// the server has not seen yet (no close frame) takes it over.
     open: Mutex<HashMap<String, OpenSession>>,
@@ -1576,7 +1643,8 @@ pub struct Registry {
     /// The last forced-reset repair of each (user, account, topic) in this process.
     repairs: Mutex<HashMap<(String, String, String), std::time::Instant>>,
     /// AGT-37 box -> gateway lane; `None` emits nothing and arms no timer.
-    host_notify: Option<crate::host_notify::HostNotifier>,
+    /// The event link's outbox; `None` turns transitions off.
+    pub(crate) events: Option<Arc<crate::event_link::Outbox>>,
     /// Seeded test accounts can retain their pre-admission fixture setup.
     #[cfg(any(test, feature = "test-support"))]
     join_admission_override: Option<bool>,
@@ -1652,6 +1720,8 @@ pub enum Drain {
 /// A still-open resumable session, as a resume of its id reaches it.
 struct OpenSession {
     user: String,
+    /// The in-band proof issued to this session; a takeover must present it.
+    proof: String,
     socket: u64,
     /// Tells its socket loop to close now, as though the drop had been seen.
     close: Arc<tokio::sync::Notify>,
@@ -1900,7 +1970,7 @@ pub fn engine_options(init: &InitPayload, public_only: bool) -> Value {
             options.insert(field.into(), true.into());
         }
     }
-    // As `isUsableBuilder`: an unusable builder falls back to the default.
+    // An unusable builder falls back to the default; an explicit 0 fee is usable.
     // The registry parses `feeTenthsBps` as u32, so it must go out as an integer.
     if let Some(builder) = init
         .hyperliquid_builder
@@ -2004,6 +2074,18 @@ pub fn build_fingerprint(init: &InitPayload) -> String {
         _ => Map::new(),
     };
     settings::canonicalize_tuning(&mut fields, init);
+    // naming the engine's own default builder changes nothing it is built from (TEAL-965)
+    if fields.get("hyperliquidBuilder").is_some_and(|builder| {
+        builder["address"]
+            .as_str()
+            .zip(builder["feeTenthsBps"].as_u64())
+            .is_some_and(|(address, fee)| {
+                let testnet = init.testnet == Some(true);
+                safe_cex_venues::is_default_hyperliquid_builder(testnet, address, fee)
+            })
+    }) {
+        fields.remove("hyperliquidBuilder");
+    }
     fields.insert("venue".into(), init.exchange_name.clone().into());
     if matches!(
         init.exchange_name.as_str(),
@@ -2116,7 +2198,7 @@ fn usable_builder(builder: &crate::envelope::HyperliquidBuilder) -> bool {
         && address.starts_with(b"0x")
         && address[2..].iter().all(u8::is_ascii_hexdigit)
         && builder.fee_tenths_bps.fract() == 0.0
-        && builder.fee_tenths_bps > 0.0
+        && builder.fee_tenths_bps >= 0.0
         && builder.fee_tenths_bps <= f64::from(u32::MAX)
 }
 
@@ -2132,10 +2214,12 @@ impl Registry {
             proof_queues: Default::default(),
             resident_budget: Default::default(),
             flowstack_cap: Default::default(),
+            partner_accounts: Default::default(),
             parked: Mutex::default(),
             delegated_bars: Mutex::default(),
             released_twaps: ReleasedTwaps::default(),
             resident_holds: Mutex::default(),
+            automation_lanes: Arc::default(),
             open: Mutex::default(),
             threads,
             ids: AtomicU64::new(1),
@@ -2156,7 +2240,7 @@ impl Registry {
             builder_fee_exempt_sockets: Mutex::default(),
             blofin_broker_sockets: Mutex::default(),
             repairs: Mutex::default(),
-            host_notify: None,
+            events: None,
             #[cfg(any(test, feature = "test-support"))]
             join_admission_override: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -2175,6 +2259,15 @@ impl Registry {
 
     pub fn with_flowstack_limits(mut self, limits: crate::config::FlowstackLimits) -> Self {
         self.flowstack_cap = flowstack_cap::FlowstackCap::new(limits);
+        self
+    }
+
+    /// See `DESIGN.md` "Open addresses of partner sessions".
+    pub fn with_partner_accounts(
+        mut self,
+        partner_accounts: partner_accounts::PartnerAccounts,
+    ) -> Self {
+        self.partner_accounts = partner_accounts;
         self
     }
 
@@ -2201,20 +2294,40 @@ impl Registry {
         self
     }
 
-    pub fn with_host_notify(mut self, notifier: Option<crate::host_notify::HostNotifier>) -> Self {
-        self.host_notify = notifier;
+    pub fn with_events(mut self, outbox: Option<Arc<crate::event_link::Outbox>>) -> Self {
+        self.events = outbox;
         self
     }
 
-    /// Queues one notification scoped to `account`; callers decide DELEGATED.
-    pub(crate) fn host_notify(&self, account: &Account, draft: crate::host_notify::Draft) {
-        if let Some(notifier) = &self.host_notify {
-            notifier.push(crate::host_notify::HostNotification::build(
-                &account.notify_scope(),
-                draft,
-                account.held.load(Ordering::Relaxed),
-                now_ms(),
-            ));
+    /// Queues one transition scoped to `account`, under its resident's epoch;
+    /// callers decide DELEGATED.
+    pub(crate) fn emit_event(&self, account: &Arc<Account>, draft: crate::host_notify::Draft) {
+        if let Some(outbox) = &self.events {
+            let epoch = crate::event_link::resident_epoch(
+                outbox,
+                &self.router_leases,
+                account,
+                Some(Vec::new()),
+            );
+            outbox.push(
+                draft.build(
+                    &account.notify_scope(),
+                    account.held.load(Ordering::Relaxed),
+                    now_ms(),
+                ),
+                epoch.as_deref(),
+            );
+        }
+    }
+
+    /// A stop site's epoch end, sent only when the account has no algo host to
+    /// send it after its final flush (§7): an empty list.
+    fn end_epoch(&self, account: &Arc<Account>, end: tealstreet_events::v1::EpochEnd) {
+        if let Some(outbox) = &self.events
+            && let Some(epoch) =
+                crate::event_link::resident_epoch(outbox, &self.router_leases, account, None)
+        {
+            outbox.end(&epoch, end, Vec::new(), now_ms());
         }
     }
 
@@ -2266,6 +2379,7 @@ impl Registry {
                     .send(crate::algos::AlgoInput::RouterFence { stopped })
                     .is_ok()
             }) {
+                self.end_epoch(&account, tealstreet_events::v1::EpochEnd::Fence);
                 account.handle.dispose();
                 if let Some(link) = &account.link {
                     link.mark_unavailable();
@@ -3003,6 +3117,7 @@ impl Registry {
                 return Err(error.into());
             }
         };
+        self.partner_accounts.watch(&account, init);
         if let Some(retired) = attempt.retired_resident.take() {
             self.dispose_for(
                 &retired,
@@ -3228,6 +3343,7 @@ impl Registry {
         let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let algo_held = held.clone();
         let running = Arc::new(crate::algos::Running::new(self.algos_ended.clone()));
+        running.set_resident_signer(resident_holder(&signing), resident_authority(&signing));
         let identity = if public_only {
             None
         } else {
@@ -3245,24 +3361,33 @@ impl Registry {
         let algo_running = running.clone();
         let algo_identity = identity.clone();
         // A weak signer: the algo host must never extend the key owner's life.
-        let algo_notify = self
-            .host_notify
-            .clone()
-            .filter(|_| !public_only)
-            .map(|notifier| {
-                let signing = Arc::downgrade(&signing);
-                crate::algo_notify::AlgoNotify::new(
-                    notifier,
-                    crate::host_notify::Scope::new(user, &venue, registry_name, &venue_account)
-                        .with_push_account(&init.exchange_name, &init.account_name),
-                    Arc::new(move || {
-                        signing
-                            .upgrade()
-                            .is_some_and(|signing| signing.resident().is_some())
-                    }),
-                    held.clone(),
-                )
-            });
+        let algo_notify = self.events.clone().filter(|_| !public_only).map(|outbox| {
+            let signing = Arc::downgrade(&signing);
+            // The account object, once published, names the resident's epoch.
+            let epochs: crate::algo_notify::Epochs = {
+                let (outbox, leases, owner) = (
+                    outbox.clone(),
+                    self.router_leases.clone(),
+                    algo_owner.clone(),
+                );
+                Arc::new(move |start| {
+                    let account = owner.lock().unwrap().as_ref()?.upgrade()?;
+                    crate::event_link::resident_epoch(&outbox, &leases, &account, start)
+                })
+            };
+            crate::algo_notify::AlgoNotify::new(
+                outbox,
+                crate::host_notify::Scope::new(user, &venue, registry_name, &venue_account)
+                    .with_push_account(&init.exchange_name, &init.account_name),
+                Arc::new(move || {
+                    signing
+                        .upgrade()
+                        .is_some_and(|signing| signing.resident().is_some())
+                }),
+                held.clone(),
+            )
+            .with_epochs(epochs)
+        });
         let algo_auto_stop = resident_auto_stop_gate(
             public_only,
             &signing,
@@ -3416,7 +3541,7 @@ impl Registry {
 
     /// Releases a holder; DELEGATED disconnects start their separate retention clock.
     pub fn release(self: &Arc<Self>, account: &Arc<Account>, holder: u64, disposal: Disposal) {
-        self.release_with_labels(account, holder, disposal, Vec::new(), Vec::new());
+        self.release_with_labels(account, holder, disposal, Vec::new(), Vec::new(), None);
     }
 
     fn release_with_labels(
@@ -3426,6 +3551,7 @@ impl Registry {
         disposal: Disposal,
         mut labels: Vec<String>,
         mut leaving: Vec<Arc<str>>,
+        page: Option<crate::algos::LeavingPage>,
     ) {
         let page_dispose = matches!(disposal, Disposal::PageDisposed | Disposal::Orphaned);
         let (last, stopped, delegated_live, delegated) = {
@@ -3481,7 +3607,12 @@ impl Registry {
         if last && delegated {
             self.dispose_departed_delegated(account, disposal);
         } else if last {
+            if let Some(page) = page {
+                account.running.page_leaves(page);
+            }
             self.dispose_for(account, disposal, "account disposed", None);
+        } else if let Some(page) = page {
+            page.still_held();
         }
     }
 
@@ -3491,6 +3622,18 @@ impl Registry {
         holder: u64,
         label: &str,
         disposal: Disposal,
+    ) {
+        self.release_page(account, holder, label, disposal, None);
+    }
+
+    /// `release_label` for a page that stays to sign its algos' stop cancels.
+    pub(crate) fn release_page(
+        self: &Arc<Self>,
+        account: &Arc<Account>,
+        holder: u64,
+        label: &str,
+        disposal: Disposal,
+        page: Option<crate::algos::LeavingPage>,
     ) {
         let page_dispose = matches!(disposal, Disposal::PageDisposed | Disposal::Orphaned)
             && account.delegated().is_some();
@@ -3532,7 +3675,16 @@ impl Registry {
         if stop {
             self.dispose_departed_delegated(account, disposal);
         } else if !still_held {
-            self.release_with_labels(account, holder, disposal, vec![label.to_owned()], leaving);
+            self.release_with_labels(
+                account,
+                holder,
+                disposal,
+                vec![label.to_owned()],
+                leaving,
+                page,
+            );
+        } else if let Some(page) = page {
+            page.still_held();
         }
     }
 
@@ -3697,6 +3849,7 @@ impl Registry {
                     .send(crate::algos::AlgoInput::RouterFence { stopped })
                     .is_ok()
             }) {
+                self.end_epoch(account, tealstreet_events::v1::EpochEnd::Fence);
                 account.handle.dispose();
                 if let Some(link) = &account.link {
                     link.mark_unavailable();
@@ -3704,20 +3857,41 @@ impl Registry {
             }
             return;
         }
+        let server_stopped_sent = server_stopped.is_some();
+        if let Some(link) = &account.link {
+            account.running.sign_stop_through(link);
+        }
         let handed = account.algos.as_ref().is_some_and(|algos| {
             algos
                 .send(crate::algos::AlgoInput::Dispose {
                     reason: reason.to_owned(),
                     stopped,
                     server_stopped,
+                    signer_failed: cause == DisposalCause::Crashed,
                 })
                 .is_ok()
         });
         if !handed {
+            self.end_epoch(
+                account,
+                if server_stopped_sent {
+                    tealstreet_events::v1::EpochEnd::ServerStop
+                } else if cause == DisposalCause::Crashed {
+                    tealstreet_events::v1::EpochEnd::SignerFailure
+                } else {
+                    tealstreet_events::v1::EpochEnd::Stop
+                },
+            );
             if let Some(link) = &account.link {
                 link.mark_unavailable();
             }
             account.handle.dispose();
+            // Dropped instead when an algo host died: its orders are unknown.
+            if let Some(page) = account.running.take_leaving()
+                && account.algos.is_none()
+            {
+                page.stopped(Vec::new());
+            }
         }
     }
 
@@ -3925,6 +4099,10 @@ impl Registry {
         label: &str,
     ) -> Result<bool, String> {
         let key = (account.user.clone(), account.registry_name().to_owned());
+        // The DELEGATED resident's epoch, before the return changes its signer.
+        let epoch = self.events.as_ref().and_then(|outbox| {
+            crate::event_link::resident_epoch(outbox, &self.router_leases, account, None)
+        });
         let told = {
             let accounts = self.accounts.lock().unwrap();
             if !accounts
@@ -3962,6 +4140,16 @@ impl Registry {
             );
             told
         };
+        // Its own end: the algo host is never told and its jobs run on under
+        // COSIGNED, so the hub drops them without a notice (§7's table).
+        if let (Some(outbox), Some(epoch)) = (&self.events, epoch) {
+            outbox.end(
+                &epoch,
+                tealstreet_events::v1::EpochEnd::Returned,
+                Vec::new(),
+                now_ms(),
+            );
+        }
         Log::info(&format!(
             "return {}: Cosigned was selected; the resident key is erased and {} DELEGATED registration(s) detached",
             account.name,
@@ -3996,6 +4184,7 @@ impl Registry {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn release_twaps_for_test(&self, user: &str, init: &InitPayload, twaps: &[&str]) {
         let name = identity::registry_name(user, init).unwrap();
         let until = tokio::time::Instant::now() + retention::DELEGATED_RETENTION;
@@ -4169,8 +4358,8 @@ impl Registry {
         let mut queued = Vec::new();
         for account in &accounts {
             let server_stopped = if account.delegated().is_some() {
-                self.host_notify(account, crate::host_notify::restart_shutdown());
-                self.host_notify.as_ref().map(|_| {
+                self.emit_event(account, crate::host_notify::restart_shutdown());
+                self.events.as_ref().map(|_| {
                     let (sender, receiver) = tokio::sync::oneshot::channel();
                     queued.push(receiver);
                     sender
@@ -4200,7 +4389,7 @@ impl Registry {
         // Each algo host queues its `algoStopped` notices first; a host that is
         // gone drops its sender, which ends that wait too.
         let flushed = async {
-            if let Some(notifier) = &self.host_notify {
+            if let Some(outbox) = &self.events {
                 let until = tokio::time::Instant::now() + crate::host_notify::RESTART_FLUSH;
                 let _ = tokio::time::timeout_at(until, async {
                     for receiver in queued {
@@ -4208,7 +4397,7 @@ impl Registry {
                     }
                 })
                 .await;
-                notifier
+                outbox
                     .flush(until.saturating_duration_since(tokio::time::Instant::now()))
                     .await;
             }
@@ -4650,6 +4839,7 @@ impl Registry {
                 user: user.to_owned(),
                 socket,
                 accounts: parked,
+                expires_at: tokio::time::Instant::now() + self.resume_grace,
                 alias_until: None,
                 resumed_by: None,
                 proof: None,
@@ -4705,6 +4895,7 @@ impl Registry {
         &self,
         resume_id: &str,
         user: &str,
+        proof: &str,
         socket: u64,
     ) -> Arc<tokio::sync::Notify> {
         let close = Arc::new(tokio::sync::Notify::new());
@@ -4712,6 +4903,7 @@ impl Registry {
             resume_id.to_owned(),
             OpenSession {
                 user: user.to_owned(),
+                proof: proof.to_owned(),
                 socket,
                 close: close.clone(),
                 parked: Vec::new(),
@@ -4731,15 +4923,17 @@ impl Registry {
 
     /// A resume naming a session still open for the same user: the old socket
     /// dropped without a close frame. Tells it to close; resolves once parked.
+    /// Only that session's in-band proof closes it, never the URL id alone (TEAL-376).
     pub fn take_over(
         &self,
         resume_id: &str,
         user: &str,
+        proof: Option<&str>,
     ) -> Option<tokio::sync::oneshot::Receiver<()>> {
         let mut open = self.open.lock().unwrap();
         let session = open
             .get_mut(resume_id)
-            .filter(|session| session.user == user)?;
+            .filter(|session| session.user == user && proof_matches(Some(&session.proof), proof))?;
         let (parked, wait) = tokio::sync::oneshot::channel();
         session.parked.push(parked);
         session.close.notify_one();
@@ -4751,6 +4945,7 @@ impl Registry {
     /// socket already resumed it and dropped before the page learned its new id (TEAL-1098).
     /// Only that session's hold goes; any other holder keeps the account. The release is
     /// immediate, since the page's `init` for a re-added account may follow at once.
+    /// The caller has checked that session's in-band proof with `resume_proven`.
     pub(crate) fn release_unresumed_label(
         self: &Arc<Self>,
         resume_id: &str,
@@ -4867,6 +5062,7 @@ impl Registry {
         };
         if entry.user != user
             || entry.alias_until.is_some()
+            || tokio::time::Instant::now() >= entry.expires_at
             || crate::auth::Verifier::check_expiry(Some(token.1), now_ms()).is_err()
         {
             return Vec::new();
@@ -4922,6 +5118,27 @@ impl Registry {
 }
 
 impl Registry {
+    /// Whether `proof` is the in-band proof issued to the session `resume_id` names, parked or
+    /// still open. The URL's resume id alone never authorizes a resume or a takeover (TEAL-376).
+    pub fn resume_proven(&self, resume_id: &str, user: &str, proof: Option<&str>) -> bool {
+        // The open entry first: `close` binds the parked proof before it drops the open entry, so
+        // once the open entry is gone the parked proof is already bound. No window refuses it.
+        if let Some(open) = self
+            .open
+            .lock()
+            .unwrap()
+            .get(resume_id)
+            .map(|session| (session.user.clone(), session.proof.clone()))
+        {
+            return open.0 == user && proof_matches(Some(&open.1), proof);
+        }
+        self.parked
+            .lock()
+            .unwrap()
+            .get(resume_id)
+            .is_some_and(|entry| entry.user == user && proof_matches(entry.proof.as_deref(), proof))
+    }
+
     /// Binds the parking socket's in-band proof; called before `session_closed`.
     pub fn bind_resume_proof(&self, resume_id: &str, proof: &str) {
         if let Some(entry) = self.parked.lock().unwrap().get_mut(resume_id) {
@@ -4932,10 +5149,11 @@ impl Registry {
     /// DELEGATED labels still parked under `resume_id` that `socket` may claim.
     pub fn delegated_resumable(&self, resume_id: &str, user: &str, socket: u64) -> Vec<String> {
         let parked = self.parked.lock().unwrap();
-        let Some(entry) = parked
-            .get(resume_id)
-            .filter(|entry| entry.user == user && entry.resumed_by == Some(socket))
-        else {
+        let Some(entry) = parked.get(resume_id).filter(|entry| {
+            entry.user == user
+                && entry.resumed_by == Some(socket)
+                && tokio::time::Instant::now() < entry.expires_at
+        }) else {
             return Vec::new();
         };
         let mut labels: Vec<String> = entry
@@ -4971,6 +5189,7 @@ impl Registry {
             let entry = parked.get_mut(resume_id).filter(|entry| {
                 entry.user == user
                     && entry.resumed_by == Some(socket)
+                    && tokio::time::Instant::now() < entry.expires_at
                     && proof_matches(entry.proof.as_deref(), init.resume_proof.as_deref())
             })?;
             let index = entry.accounts.iter().position(|(account, park_holder)| {
@@ -5668,6 +5887,7 @@ pub mod testing {
     /// Whether a signature or resident write in flight holds the account's signer, which refuses
     /// a return to the browser `Busy`.
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn signer_busy(account: &Account) -> bool {
         matches!(
             account.signing.return_to_browser(0, Arc::new(|_| true)),
@@ -5677,6 +5897,7 @@ pub mod testing {
 
     /// The resident Auto SL gate the flag on gives `account`, published in `registry` (TEAL-835).
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn resident_auto_stop_gate_on(
         registry: &Registry,
         account: &Arc<Account>,
@@ -6693,6 +6914,7 @@ pub(crate) mod tests {
             reason: "no browser".into(),
             stopped: None,
             server_stopped: None,
+            signer_failed: false,
         };
         let fence = || crate::algos::AlgoInput::RouterFence {
             stopped: Box::new(|_| {}),
@@ -6749,6 +6971,7 @@ pub(crate) mod tests {
                     reason: "no browser".into(),
                     stopped,
                     server_stopped: None,
+                    signer_failed: false,
                 };
                 // A live browser: nothing is kept past the dispose.
                 let (kept, notice) = ends_with_an_unheard_error(|_| dispose(None)).await;
@@ -6906,7 +7129,7 @@ pub(crate) mod tests {
                 };
                 let (account, inbox) =
                     held_account_on(venue, Some(link.clone()), String::new(), running.clone());
-                let notifier = crate::host_notify::HostNotifier::unstarted();
+                let notifier = crate::event_link::Outbox::new("exchange-01");
                 let notify = crate::algo_notify::AlgoNotify::new(
                     notifier.clone(),
                     account.notify_scope(),
@@ -6932,6 +7155,7 @@ pub(crate) mod tests {
                             reason: "the server is restarting".into(),
                             stopped: None,
                             server_stopped: Some(queued),
+                            signer_failed: false,
                         })
                         .is_ok()
                 );
@@ -6941,18 +7165,92 @@ pub(crate) mod tests {
                         .queued()
                         .iter()
                         .map(|notification| serde_json::to_value(notification).unwrap())
-                        .filter(|notification| notification["kind"] == "algoStopped")
+                        .filter(|notification| notification["kind"] == "algo.stopped")
                         .collect()
                 };
                 let first = stops();
                 assert_eq!(first.len(), 1, "{first:?}");
                 assert_eq!(
-                    first[0]["fields"],
-                    json!({"symbol":"BTCUSDT","side":"buy","verb":"stopped","algo":"chase","cause":"serverRestart"})
+                    first[0]["t0"],
+                    json!({"algo":"chase","cause":"serverRestart","symbol":"BTCUSDT","side":"buy"})
                 );
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 assert_eq!(running.counts(), (0, 0), "the host settled");
                 assert_eq!(stops(), first, "the settled chase's own end is not reported");
+            })
+            .await;
+    }
+
+    /// §7: a fence's end lists the jobs the algo host found before it paused
+    /// or disposed anything, after the start that listed them.
+    #[tokio::test(start_paused = true)]
+    async fn a_fence_ends_the_epoch_listing_the_chase_it_found_before_acting() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let link = SignerLink::new(7, Arc::new(|_| true));
+                let running = Arc::new(crate::algos::Running::default());
+                let venue = HeldLoad {
+                    placed: Arc::default(),
+                    load_after_ms: Some(0.),
+                    ticker: true,
+                };
+                let (account, inbox) =
+                    held_account_on(venue, Some(link.clone()), String::new(), running.clone());
+                let outbox = crate::event_link::Outbox::new("exchange-01");
+                let scope = account.notify_scope();
+                let who: Arc<dyn std::any::Any + Send + Sync> = Arc::new(());
+                let epochs: crate::algo_notify::Epochs = {
+                    let (outbox, scope) = (outbox.clone(), scope.clone());
+                    Arc::new(move |start| {
+                        let account = tealstreet_events::v1::AccountRef {
+                            digest: scope.account_digest.clone(),
+                            venue: scope.venue.clone(),
+                        };
+                        match start {
+                            Some(jobs) => {
+                                outbox.resident(&scope.user, account, &who, 2, Some(1), || jobs)
+                            }
+                            None => outbox.lookup(&scope.user, &account.digest, &who, 2),
+                        }
+                    })
+                };
+                let notify = crate::algo_notify::AlgoNotify::new(
+                    outbox.clone(),
+                    scope,
+                    Arc::new(|| true),
+                    account.held.clone(),
+                )
+                .with_epochs(epochs);
+                let account = testing::run_algos_notifying(account, link, inbox, Some(notify));
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                testing::algo_op(
+                    &account,
+                    "chaser:start",
+                    r#"{"symbol":"BTCUSDT","size":0.01,"side":"buy","maxAttempts":1000,"reduceOnly":false,"delay":500,"origin":"web"}"#,
+                );
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                assert_eq!(running.counts(), (1, 0), "the chase runs");
+                assert!(
+                    account
+                        .algos
+                        .as_ref()
+                        .unwrap()
+                        .send(crate::algos::AlgoInput::RouterFence {
+                            stopped: Box::new(|_| {}),
+                        })
+                        .is_ok()
+                );
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let frames = outbox.pending_epochs();
+                let end = frames.last().expect("an end");
+                assert_eq!(end.end, Some(tealstreet_events::v1::EpochEnd::Fence));
+                assert_eq!(end.clean, Some(false));
+                assert_eq!(end.jobs.len(), 1, "{frames:?}");
+                assert_eq!(end.jobs[0].symbol.as_deref(), Some("BTCUSDT"));
+                assert!(
+                    frames.iter().any(|frame| frame.end.is_none() && frame.job_count == 1),
+                    "the running chase was listed before the fence: {frames:?}"
+                );
             })
             .await;
     }
@@ -7299,13 +7597,61 @@ pub(crate) mod tests {
             .await;
     }
 
+    #[tokio::test]
+    async fn a_claim_after_the_window_is_refused_before_its_expiry_timer_runs() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mut registry = registry();
+                Arc::get_mut(&mut registry).unwrap().resume_grace = Duration::from_millis(5);
+                let (account, _algos) = held_account();
+                registry.park("r1".into(), "u", vec![(account, 7)]);
+                registry.bind_resume_proof("r1", "proof-r1");
+                // Blocks the runtime, so the window's expiry task cannot run first (TEAL-376).
+                std::thread::sleep(Duration::from_millis(30));
+                let outbox: Outbox = Arc::new(|_| true);
+                assert!(
+                    registry
+                        .resume("r1", "u", 8, ("t".into(), u64::MAX), &|_| outbox.clone())
+                        .is_empty(),
+                    "the 60 s window is a deadline, not only a timer"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn only_the_sessions_in_band_proof_authorizes_its_resume_or_takeover() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = registry();
+                let _close = registry.open_session("r1", "u", "proof-r1", 7);
+                assert!(!registry.resume_proven("r1", "u", None), "the URL id alone");
+                assert!(!registry.resume_proven("r1", "u", Some("proof-r2")));
+                assert!(!registry.resume_proven("r1", "other", Some("proof-r1")));
+                assert!(!registry.resume_proven("r2", "u", Some("proof-r1")));
+                assert!(registry.resume_proven("r1", "u", Some("proof-r1")));
+                let (account, _algos) = held_account();
+                registry.park("r1".into(), "u", vec![(account, 7)]);
+                assert!(
+                    registry.resume_proven("r1", "u", Some("proof-r1")),
+                    "parked before its proof is bound: the open session still answers"
+                );
+                registry.bind_resume_proof("r1", "proof-r1");
+                registry.session_closed("r1");
+                assert!(registry.resume_proven("r1", "u", Some("proof-r1")));
+                assert!(!registry.resume_proven("r1", "u", Some("proof-r2")));
+                assert!(!registry.resume_proven("r1", "u", None));
+            })
+            .await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn an_abrupt_drop_resumed_at_8s_takes_over_the_open_session() {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let registry = registry();
                 let (account, mut algos) = held_account();
-                let taken_over = registry.open_session("r1", "u", 7);
+                let taken_over = registry.open_session("r1", "u", "proof-r1", 7);
                 // The old socket loop as http.rs runs it: it never saw the drop,
                 // and closes and parks only when the resume tells it to.
                 let old = {
@@ -7326,11 +7672,19 @@ pub(crate) mod tests {
                     "nothing is parked while the old socket looks open"
                 );
                 assert!(
-                    registry.take_over("r1", "other").is_none(),
+                    registry
+                        .take_over("r1", "other", Some("proof-r1"))
+                        .is_none(),
                     "never another user's"
                 );
+                for presented in [None, Some("proof-r2")] {
+                    assert!(
+                        registry.take_over("r1", "u", presented).is_none(),
+                        "never the URL id alone (TEAL-376)"
+                    );
+                }
                 registry
-                    .take_over("r1", "u")
+                    .take_over("r1", "u", Some("proof-r1"))
                     .expect("the open session")
                     .await
                     .unwrap();
@@ -7595,8 +7949,11 @@ pub(crate) mod tests {
             options.contains(r#""feeTenthsBps":10}"#),
             "the fee must serialize as an integer: {options}"
         );
+        // An explicit 0 is a rate, not a missing one (TEAL-927).
+        let options = engine_options(&init(&good, 0.0), false).to_string();
+        assert!(options.contains(r#""feeTenthsBps":0}"#), "{options}");
         for (address, fee) in [
-            (good.as_str(), 0.0),
+            (good.as_str(), -10.0),
             (good.as_str(), f64::NAN),
             (good.as_str(), f64::INFINITY),
             (good.as_str(), 10.5),
@@ -7608,6 +7965,34 @@ pub(crate) mod tests {
                     .get("hyperliquidBuilder")
                     .is_none()
             );
+        }
+    }
+
+    /// Missing is not 0: only a fee the client sent may set one (TEAL-927).
+    #[test]
+    fn a_missing_builder_or_fee_never_becomes_a_zero_fee() {
+        let init = |builder: Option<serde_json::Value>| {
+            let mut init = json!({"accountName": "a", "exchangeName": "hyperliquid"});
+            if let Some(builder) = builder {
+                init["hyperliquidBuilder"] = builder;
+            }
+            serde_json::from_value::<InitPayload>(init)
+        };
+        for absent in [None, Some(serde_json::Value::Null)] {
+            let options = engine_options(&init(absent).unwrap(), false);
+            assert!(options.get("hyperliquidBuilder").is_none(), "{options}");
+        }
+        let address = format!("0x{}", "a".repeat(40));
+        let sent = init(Some(json!({"address": address, "feeTenthsBps": 0}))).unwrap();
+        assert_eq!(
+            engine_options(&sent, false)["hyperliquidBuilder"]["feeTenthsBps"],
+            0
+        );
+        for unset in [
+            json!({"address": address}),
+            json!({"address": address, "feeTenthsBps": null}),
+        ] {
+            assert!(init(Some(unset.clone())).is_err(), "{unset}");
         }
     }
 
@@ -8078,6 +8463,105 @@ pub(crate) mod tests {
                     Arc::ptr_eq(&same, &account),
                     "unchanged settings still share the live account"
                 );
+            })
+            .await;
+    }
+
+    const DEFAULT_BUILDER: &str = "0xea629e1e8534B82f704A818643F2DAF38cB7Fd4d";
+    const TESTNET_BUILDER: &str = "0x76676949EA8f83A3a461AdfefD9a8C35d8e41fba";
+
+    fn hyperliquid_init(venue: &str, builder: Option<(&str, f64)>) -> InitPayload {
+        InitPayload {
+            account_name: "acct".into(),
+            exchange_name: venue.into(),
+            key: format!("0x{}", "1".repeat(40)),
+            hyperliquid_signer_address: Some(format!("0x{}", "2".repeat(40))),
+            hyperliquid_builder: builder.map(|(address, fee_tenths_bps)| {
+                crate::envelope::HyperliquidBuilder {
+                    address: address.into(),
+                    fee_tenths_bps,
+                }
+            }),
+            ..InitPayload::default()
+        }
+    }
+
+    // TEAL-965: naming the engine's own default builder is the same setting as naming none. An explicit
+    // 0 is a rate of its own (TEAL-927), and any other rate or wallet differs.
+    #[test]
+    fn naming_the_default_builder_is_the_same_as_naming_none() {
+        let other = format!("0x{}", "4".repeat(40));
+        for venue in HYPERLIQUID_VENUES {
+            for (testnet, default, elsewhere) in [
+                (false, DEFAULT_BUILDER, TESTNET_BUILDER),
+                (true, TESTNET_BUILDER, DEFAULT_BUILDER),
+            ] {
+                for mode in ["cosigned", "delegated"] {
+                    let fingerprint = |builder: Option<(&str, f64)>| {
+                        admission::admission_fingerprint(&InitPayload {
+                            testnet: Some(testnet),
+                            signing_mode: Some(mode.into()),
+                            ..hyperliquid_init(venue, builder)
+                        })
+                    };
+                    let missing = fingerprint(None);
+                    let lowercase = default.to_ascii_lowercase();
+                    for same in [default, lowercase.as_str()] {
+                        let named = fingerprint(Some((same, 10.0)));
+                        assert!(
+                            same_handover_settings(&missing, &named),
+                            "{venue} {testnet} {mode} {same}"
+                        );
+                    }
+                    for differs in [
+                        (default, 0.0),
+                        (default, 5.0),
+                        (default, 11.0),
+                        (other.as_str(), 10.0),
+                        (elsewhere, 10.0),
+                    ] {
+                        let named = fingerprint(Some(differs));
+                        assert!(
+                            !same_handover_settings(&missing, &named),
+                            "{venue} {testnet} {mode} {differs:?}"
+                        );
+                        assert_eq!(differing_fields(&missing, &named), ["hyperliquidBuilder"]);
+                    }
+                }
+            }
+        }
+    }
+
+    // TEAL-965: an init that names the default builder joins the parked resident built without one, and
+    // the other way round. The controls are still refused, and nothing is disposed.
+    #[tokio::test(start_paused = true)]
+    async fn a_parked_resident_takes_an_init_that_only_spells_out_the_default_builder() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let named = Some((DEFAULT_BUILDER, 10.0));
+                for venue in HYPERLIQUID_VENUES {
+                    for (built, joins) in [(None, named), (named, None)] {
+                        let registry = registry();
+                        let link = SignerLink::new(7, Arc::new(|_| true));
+                        let init = hyperliquid_init(venue, built);
+                        let (account, mut algos) = held_account_for_init(Some(link), &init);
+                        register(&registry, &account);
+                        registry.park("r1".into(), "u", vec![(account.clone(), 7)]);
+                        assert!(account.live_holders_besides(0).is_empty(), "parked");
+                        for differs in [(DEFAULT_BUILDER, 0.0), (DEFAULT_BUILDER, 5.0)] {
+                            let init = hyperliquid_init(venue, Some(differs));
+                            assert!(registry.rebuild_refusal("u", &init, false, 8).is_some());
+                        }
+                        let init = hyperliquid_init(venue, joins);
+                        assert_eq!(registry.rebuild_refusal("u", &init, false, 8), None);
+                        let joined = registry
+                            .obtain("u", &init, false, 8, None, Arc::new(|_| true))
+                            .await
+                            .unwrap();
+                        assert!(Arc::ptr_eq(&joined, &account), "{venue} {built:?}");
+                        assert!(algos.try_recv().is_err(), "never disposed");
+                    }
+                }
             })
             .await;
     }

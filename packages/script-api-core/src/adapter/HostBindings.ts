@@ -60,6 +60,8 @@ import type { MaybePromise } from './AdapterContext';
  */
 export interface HostExchange {
   readonly name?: ExchangeName;
+  /** Bitget's detected account mode; absent before detection and on every other venue. */
+  readonly bitgetAccountMode?: 'classic' | 'uta';
   /** Native proof used when an existing batch acknowledgement must split a one-way market flip. */
   readonly capabilities?: { readonly enforcesReduceOnly?: boolean };
   readonly store?: StoreData;
@@ -85,6 +87,8 @@ export interface HostExchange {
 export interface HostAccount {
   readonly name: string;
   readonly exchange?: ExchangeName;
+  /** False for a saved account that is switched off; absent means on. */
+  readonly active?: boolean;
 }
 
 /** What the write observer is told. One shape for every verb, so a host that

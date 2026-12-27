@@ -4,6 +4,7 @@
 //! BingX keeps `clientOrderId` on LIMIT and MARKET orders only (ET2), so a leg is
 //! found by the order ID it was placed with, or else by the symbol's open orders.
 use super::*;
+use safe_cex_engine::restart_state::Refusal;
 
 /// Every link starts here. Generated plain IDs are 24 characters and caller IDs
 /// starting with it are refused, so only bracket links carry its full shape.
@@ -130,11 +131,14 @@ impl LinkState {
         self.scopes.clear();
         self.superseded.clear();
     }
-    pub(super) fn valid(&self) -> bool {
+    pub(super) fn bounded(&self) -> bool {
         self.placed.len() <= Links::CAP
             && self.pending.len() <= Links::CAP
             && self.scopes.len() <= Links::CAP
             && self.superseded.len() <= Links::CAP
+    }
+    pub(super) fn valid(&self) -> bool {
+        self.bounded()
             && self.scopes.iter().all(|(client, market)| {
                 leg_link(client)
                     && market.as_deref().is_none_or(|market| {
@@ -629,13 +633,19 @@ impl Links {
     /// A restarted engine restores the links its predecessor for this same
     /// account exported, through the same merge a handoff uses. A record
     /// claiming lost pending evidence is never exported, so it is refused.
-    pub(super) fn restore(&mut self, mut state: LinkState) -> bool {
+    pub(super) fn restore(&mut self, mut state: LinkState) -> Result<(), Refusal> {
         if state.pending_incomplete {
-            return false;
+            return Err(Refusal::LostEvidence);
         }
         state.incomplete = false;
         self.import(state);
-        true
+        Ok(())
+    }
+    pub(super) fn leg_count(&self) -> u32 {
+        self.placed
+            .iter()
+            .filter(|(_, client)| client.as_deref().is_some_and(leg_link))
+            .count() as u32
     }
     pub(super) fn import(&mut self, state: LinkState) {
         self.incomplete |= state.incomplete;

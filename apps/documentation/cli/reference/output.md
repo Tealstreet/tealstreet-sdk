@@ -124,8 +124,8 @@ code, goes to stderr instead, and the background update notice is skipped. See
 ## Status bar + footer {#status-bar--footer}
 
 Changing login clears the old status and watch messages, stops its redraws and
-loads the new user's footer settings. Late exchange events, command output and
-webhook replies from the previous session are discarded.
+loads the new user's footer settings. Late exchange events and command output
+from the previous session are discarded.
 
 Two pinned single-line surfaces sit at the bottom of the screen, under the
 scrolling output, both reserved via one shared ANSI scroll region (so they
@@ -161,7 +161,13 @@ screen or the scrollback; only the `clear` command clears the screen, when you
 run it. Besides colours, the REPL only moves the cursor, erases within a line
 or below the prompt, and sets or resets a scroll region that starts at row 1.
 Only [watch views](#scrolling-a-tall-view) use the alternate screen, and they
-scroll on their own.
+scroll on their own. Closing one brings back the screen you left, with the
+prompt below your earlier output, also after resizing the window.
+
+A Linux text console without an alternate screen (older kernels) scrolls your
+output up before showing the view instead. Consoles that keep no scrollback
+at all (Linux 5.9 and later) cannot scroll back to it; run the CLI inside tmux
+there.
 
 **Inside tmux or GNU screen the alert bar and footer are hidden.** Those
 multiplexers keep history only for a full-screen region, so pinning anything
@@ -276,7 +282,7 @@ terminal width; a one-row terminal uses the whole row for content and keeps
 the same scroll keys without a hint.
 
 Messages received during a watch stay in its scrollable view until you exit.
-That includes anything else the CLI prints meanwhile, such as a webhook
+That includes anything else the CLI prints meanwhile, such as a hook
 command's result or an order warning; it no longer flashes onto the watch
 screen and vanishes. Charts also show these messages while waiting for their
 first candle.
@@ -288,7 +294,7 @@ messages.
 ### Terminal recovery
 
 Watch modes use the alt screen + raw mode. If the CLI exits during a watch,
-even on a crash or a `SIGTERM`, it switches your terminal back to the main screen and its
+even on a crash, a `SIGTERM` or a `SIGINT`, it switches your terminal back to the main screen and its
 scrollback, then prints the watch's messages, including the error. On exit the CLI runs
 `recreateReadline()` because readline state can corrupt across raw-mode
 toggles. There's a 200 ms cooldown (`MONITOR_EXIT_COOLDOWN_MS`) where prompt

@@ -109,6 +109,7 @@ import { createStandalonePlatformAdapter } from './platform-adapter';
 import { logger, originalConsoleLog, setConsoleTap, setPromptController } from './logger';
 import type { ExchangeLike, TwapTaskParams } from '../../../packages/cli-core/src/types';
 import { formatBaseSize } from '../../../packages/cli-core/src/utils/formatBaseSize';
+import { parseOrderNumber } from '../../../packages/cli-core/src/order/orderNumber';
 import { login, logout, showAuthStatus, isLoggedIn, tokenNeedsRefresh, getTokenExpiryDays } from './auth';
 import { getCurrentVersion, performUpdate, forceCheckForUpdates } from './updater';
 import { ExchangeManager } from './exchange-manager';
@@ -126,9 +127,7 @@ import {
 } from './footer-segments';
 import { enableStatusLine, redrawStatusLine } from './status-line';
 import { startListener, stopListener } from './listener';
-import { webhookBodyRefusal, webhookChainRefusal, webhookRefusal } from '@tealstreet/cli-core';
-import { restartWebhookRelay, startWebhookRelay, stopWebhookRelay } from './listener/webhook-relay';
-import { startAliasSync, stopAliasSync, syncAliasesIfStale } from './alias-sync';
+import { startAliasSync, stopAliasSync } from './alias-sync';
 import {
   readEnforcedRiskSettings,
   refreshEnforcedRiskSettings,
@@ -136,7 +135,6 @@ import {
   startEnforcedRiskRefresh,
   stopEnforcedRiskRefresh,
 } from './enforced-risk-settings';
-import { cmdWebhookClaim, cmdWebhookRelease, cmdWebhookStatus } from './listener/webhook-repl';
 import { cmdClientsList, cmdClientsRevoke } from './listener/clients';
 import { cmdHookList, cmdHookCreate, cmdHookRevoke, cmdHookRotate, cmdHookShow } from './listener/hook-repl';
 import { getAdapterContext, runWithAdapterContext } from './listener/adapter-context';
@@ -154,7 +152,7 @@ import { endReplSession, endReplSessionOnClose, isReplExitCommand, setReplSessio
 const adapter = createStandalonePlatformAdapter();
 /**
  * Errors a running chain step printed, wherever they came from (helpers such as the
- * webhook, hook and clients commands print and return). A step that printed one has
+ * hook and clients commands print and return). A step that printed one has
  * failed, so `retry`, `set ec` and the chain's stop rule see it like a throw.
  */
 const stepErrors = new AsyncLocalStorage<{ printed: number }>();
@@ -485,8 +483,7 @@ function startWatchAccount(exchange: Exchange, rl: readline.Interface): void {
   };
 
   // Enter watch mode and start rendering
-  watch.enter();
-  renderMonitor();
+  watch.enter(renderMonitor);
   monitorInterval = setInterval(renderMonitor, 1000);
 
   // Store exit function for external cleanup
@@ -612,8 +609,7 @@ async function startWatchChart(
   };
 
   // Enter watch mode and start rendering
-  watch.enter();
-  renderChart();
+  watch.enter(renderChart);
   chartRenderInterval = setInterval(renderChart, 1000);
 
   // Subscribe to live updates
@@ -718,15 +714,14 @@ function startWatchChase(rl: readline.Interface): void {
   };
 
   // Enter watch mode and start rendering
-  watch.enter();
-  renderChasers();
+  watch.enter(renderChasers);
 
   chaseInterval = setInterval(() => {
     renderChasers();
     // Auto-stop when all chasers are done
     if (getActiveChasers().length === 0) {
+      addWatchMessage('info', 'All chasers completed.');
       watch.exit();
-      originalConsoleLog('\nAll chasers completed.\n');
     }
   }, 500);
 
@@ -829,8 +824,7 @@ function startWatchTableMultiAccount(
   };
 
   // Enter watch mode and start rendering
-  watch.enter();
-  renderTable();
+  watch.enter(renderTable);
   watchInterval = setInterval(renderTable, 1000);
 
   // Store exit function for external cleanup
@@ -875,8 +869,7 @@ function startWatchAccountMultiAccount(accounts: AccountExchange[], rl: readline
   };
 
   // Enter watch mode and start rendering
-  watch.enter();
-  renderMonitor();
+  watch.enter(renderMonitor);
   watchInterval = setInterval(renderMonitor, 1000);
 
   // Store exit function for external cleanup
@@ -943,8 +936,7 @@ function startWatchTable(exchange: Exchange, rl: readline.Interface, tableType: 
   };
 
   // Enter watch mode and start rendering
-  watch.enter();
-  renderTable();
+  watch.enter(renderTable);
   watchInterval = setInterval(renderTable, 1000);
 
   // Store exit function for external cleanup
@@ -1174,17 +1166,12 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
   // Handle login command
   if (command === 'login') {
     await login();
-    // The relay authenticated with the token that was current when it
-    // connected; reconnect it as whoever is signed in now.
-    restartWebhookRelay();
     return;
   }
 
   // Handle logout command
   if (command === 'logout') {
     logout();
-    // Alerts must stop with the session, not with the socket.
-    restartWebhookRelay();
     return;
   }
 
@@ -1202,20 +1189,6 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
   if (command.startsWith('clients revoke')) {
     const target = command.slice('clients revoke'.length).trim();
     cmdClientsRevoke(adapter, target || undefined);
-    return;
-  }
-
-  // Hosted webhook relay
-  if (command === 'webhook' || command === 'webhook status') {
-    await cmdWebhookStatus(adapter);
-    return;
-  }
-  if (command === 'webhook claim') {
-    await cmdWebhookClaim(adapter);
-    return;
-  }
-  if (command === 'webhook release') {
-    await cmdWebhookRelease(adapter);
     return;
   }
 
@@ -1280,8 +1253,10 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     } else if (sub === '' || sub === 'status') {
       adapter.printInfo(`Audit log: ${isAuditEnabled() ? 'ON' : 'OFF'} (${getAuditLogPath()})`);
     } else if (sub === 'tail' || sub.startsWith('tail ')) {
-      const n = parseInt(sub.slice('tail'.length).trim(), 10);
-      const entries = readAuditTail(Number.isFinite(n) && n > 0 ? n : 20);
+      const typed = sub.slice('tail'.length).trim();
+      const n = typed ? parseOrderNumber(typed) : 20;
+      if (!Number.isSafeInteger(n)) throw stepFailure(`audit tail: "${typed}" is not a whole number`);
+      const entries = readAuditTail(n > 0 ? n : 20);
       if (entries.length === 0) {
         adapter.printInfo('Audit log is empty');
       } else {
@@ -1385,7 +1360,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
       const labelStr = name ? ` ${name}` : text ? ` "${text}"` : '';
       adapter.printSuccess(`Added '${type}${labelStr}'${group ? ' [right]' : ''}`);
     } else if (subLower.startsWith('remove ')) {
-      const idx = parseInt(sub.slice('remove '.length).trim(), 10);
+      const idx = parseOrderNumber(sub.slice('remove '.length).trim());
       const segs = segsOrDefault();
       if (!Number.isInteger(idx) || idx < 0 || idx >= segs.length) {
         throw stepFailure(`Invalid index. Use 'footer list' to see indices (0..${segs.length - 1}).`);
@@ -1984,14 +1959,6 @@ async function processCommandInSession(
       ? (exchangeManager.getExchange(ctx.accountOverride) ?? null)
       : session.currentExchange;
 
-  if (ctx?.untrustedBody) {
-    const bodyRefusal = webhookBodyRefusal(commandString);
-    if (bodyRefusal) {
-      adapter.printError(bodyRefusal);
-      return false;
-    }
-  }
-
   let result;
   try {
     result = preprocessCommand(commandString, {
@@ -2007,14 +1974,6 @@ async function processCommandInSession(
 
   for (const w of result.warnings) {
     adapter.printWarning(w.message);
-  }
-
-  if (ctx?.untrustedBody) {
-    const chainRefusal = webhookChainRefusal(result.steps);
-    if (chainRefusal) {
-      adapter.printError(chainRefusal);
-      return false;
-    }
   }
 
   // Chain execution with `;` / `&` semantics. Fire-and-forget steps
@@ -2082,18 +2041,6 @@ async function runStep(step: import('@tealstreet/cli-core').PreprocessedStep): P
       return;
     }
     resolvedCommand = command;
-  }
-
-  // A hosted webhook body is someone else's text; it may trade, not reconfigure the CLI.
-  if (getAdapterContext()?.untrustedBody) {
-    // A capture writes ~/.tealstreet/vars.json, which a later typed command reads.
-    const refusal =
-      webhookRefusal(resolvedCommand) ??
-      (step.captureTo !== undefined ? `"@${step.captureTo} = …" captures cannot be used in a webhook.` : null);
-    if (refusal) {
-      reportStepError(step, new Error(refusal));
-      return;
-    }
   }
 
   // Phase 5 — `script:<name>` prefix dispatch. See SPEC §6.1.
@@ -2588,40 +2535,6 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
   startAliasSync(preprocessStore, (message) => adapter.printWarning(message));
   startEnforcedRiskRefresh();
 
-  // Hosted webhooks (docs/plans/WEBHOOK_RELAY_v1.md). Each delivered body goes
-  // onto the SAME queue typed input uses, so an alert never interleaves with a
-  // chain the user is midway through.
-  startWebhookRelay({
-    runBody: (body, ctx) => {
-      // Drain the chain's last fire-and-forget step, or a one-step `buy` would
-      // ack `done` before the order is even placed.
-      // An alias in the body may have been defined on another listener moments ago.
-      const queued = enqueueSessionWork(
-        commandQueue,
-        async () => {
-          // It waited behind typed input; an alert past its expiry is stale.
-          if (ctx.expiresAt !== undefined && Date.now() > ctx.expiresAt) {
-            throw new Error('Not run: it waited behind your own commands past its expiry.');
-          }
-          await syncAliasesIfStale();
-          return runWithAdapterContext({ ...ctx, untrustedBody: true }, () =>
-            processCommand(body, { drainFinalInFlight: true }),
-          );
-        },
-        (message) => adapter.printInfo(message),
-      );
-      commandQueue = queued.then(
-        () => undefined,
-        () => undefined,
-      );
-      return queued;
-    },
-    notice: {
-      info: (message) => adapter.printInfo(message),
-      warn: (message) => adapter.printWarning(message),
-    },
-  });
-
   // What the session stops when it ends, also when its terminal goes away under it (TEALSTREET-CLI-A/B).
   // A hung-up pty ends readline and the terminal together: both callers await this one run.
   const stopSession = stopOnce(async () => {
@@ -2638,7 +2551,6 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
     }
 
     stopListener();
-    stopWebhookRelay();
     stopAliasSync();
     stopEnforcedRiskRefresh();
 
@@ -2678,7 +2590,7 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
       (message) => adapter.printInfo(message),
     );
     // A command that throws must not leave the queue rejected: every later
-    // typed command and webhook would then fail without running.
+    // typed command and trigger would then fail without running.
     commandQueue = commandQueue.catch((err) => {
       if (!(err instanceof StorageSessionCancelledError)) {
         adapter.printError(`Error: ${err instanceof Error ? err.message : String(err)}`);
