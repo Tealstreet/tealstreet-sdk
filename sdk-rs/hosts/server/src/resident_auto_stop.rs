@@ -928,6 +928,8 @@ pub(crate) struct Resident {
     margin_rows: BTreeMap<String, bool>,
     /// The last round ran without `both_lists_current`, so what waits for them needs another.
     awaits_lists: bool,
+    /// The same for the positions alone: what waits on them does not also wait for the orders (TEAL-1099).
+    awaits_positions: bool,
     writer: Writer,
     /// Who the last round acted as: `writer` can change between rounds, when a joiner is answered.
     acting: Writer,
@@ -1386,6 +1388,12 @@ fn store_lists_current(store: &AlgoStore) -> bool {
     })
 }
 
+fn store_positions_current(store: &AlgoStore) -> bool {
+    store
+        .loaded
+        .is_some_and(|loaded| loaded.positions && !loaded.positions_stale)
+}
+
 /// A positions read proves `side` of `symbol` flat, by the risk crate's `side_open`: an unloaded
 /// read, an out-of-date one, an incomplete one with no row of it, or a row of zero contracts with
 /// notional left, proves nothing.
@@ -1668,6 +1676,7 @@ impl Resident {
             },
             margin_rows: BTreeMap::new(),
             awaits_lists: false,
+            awaits_positions: false,
             writer: Writer::Client,
             acting: Writer::Client,
             client_may_write: false,
@@ -2213,6 +2222,7 @@ impl Resident {
         }
         // a list coming back up to date may change no row
         if (self.awaits_lists && store_lists_current(&self.port.store()))
+            || (self.awaits_positions && store_positions_current(&self.port.store()))
             || (self.waiting_for_orders.is_some() && self.coverage.covers(&self.port.store()))
         {
             return true;
@@ -2240,6 +2250,7 @@ impl Resident {
     async fn round(&mut self, woken: bool) {
         // also when not the writer: a side can be proven flat with no row changed (TEAL-1099)
         self.awaits_lists = !store_lists_current(&self.port.store());
+        self.awaits_positions = !store_positions_current(&self.port.store());
         if self.waiting_for_orders.is_some() && self.coverage.covers(&self.port.store()) {
             self.orders_current();
         }
@@ -2260,6 +2271,7 @@ impl Resident {
             }
             // a list may have gone out of date while the native account was asked
             self.awaits_lists |= !store_lists_current(&self.port.store());
+            self.awaits_positions |= !store_positions_current(&self.port.store());
             // also when not the writer: a predecessor not yet disposed may end a shared hold
             self.take_on_confirmed(&mut policy.state);
             self.note_whole_orders(&mut policy.state);
