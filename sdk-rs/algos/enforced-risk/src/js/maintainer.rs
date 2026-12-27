@@ -18,8 +18,8 @@ use crate::cli_gate::{
 };
 use crate::host::closed_trade::{SideAsk, SidePosition, TradesView};
 use crate::host::maintainer::{
-    Action, AmountLimits, Connection, CorePricing, Event, MaintainerState, PassContext, PassStep,
-    SendResult, SentSideStop, SidePass, SidePlan, SideStopAnswer, StoreView, TightenResult,
+    Action, AmountLimits, Connection, CorePricing, Event, MaintainerState, OrdersRead, PassContext,
+    PassStep, SendResult, SentSideStop, SidePass, SidePlan, SideStopAnswer, StoreView, TightenResult,
     has_whole_position_tpsl, opening_on_its_way, places_before_cancel, plan_side,
     side_ownership_pending, tighten_lacks_full, tighten_settled, tighten_targets,
 };
@@ -216,6 +216,8 @@ impl ViewData {
             orders_loaded: self.orders_loaded,
             orders_stale: self.orders_stale,
             account_orders_read_at: self.account_orders_read_at,
+            // the CLI never waits on a causal read before a first stop (`reads_first` is the resident's)
+            orders_read: &|_| OrdersRead::Unprovable,
             amount_limits: self.amount_limits.get(symbol).copied().unwrap_or_default(),
             market: self.markets.get(symbol),
             live_book: self.books.get(symbol),
@@ -498,7 +500,11 @@ fn event_wire(event: Event) -> Option<Wire> {
         }
         Event::CancelPastLossCheck { k } => timer("cancelPastLossCheck", k, None),
         Event::PassAgain { k } => timer("passAgain", k, None),
-        Event::Record(_) => return None,
+        // telemetry, and the resident's causal-read and turn-on events, which this host never enables
+        Event::Record(_)
+        | Event::ReadOrders { .. }
+        | Event::FirstStopUnproven { .. }
+        | Event::JudgedPending { .. } => return None,
     };
     let k = match &event {
         Event::Warn { m, .. } | Event::ClearWarning { m } | Event::NearLiquidation { m, .. } => {
@@ -510,7 +516,10 @@ fn event_wire(event: Event) -> Option<Wire> {
         | Event::CheckPastLossAfter { k, .. }
         | Event::CancelPastLossCheck { k }
         | Event::PassAgain { k } => k.clone(),
-        Event::Record(_) => return None,
+        Event::Record(_)
+        | Event::ReadOrders { .. }
+        | Event::FirstStopUnproven { .. }
+        | Event::JudgedPending { .. } => return None,
     };
     if let Wire::Obj(members) = &mut out {
         for (key, value) in key_parts(&k) {

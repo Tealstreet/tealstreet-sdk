@@ -794,7 +794,15 @@ yarn logs          # Tail ~/.tealstreet/cli.log
   Surfaces keep drawing their own CONTENT and register an
   `addResizeListener` callback (fired after the region is re-applied).
   Watch-mode alt-screen calls `suspend*`/`resume*` on BOTH surfaces; the
-  coordinator's suspend is a shared flag, so order doesn't matter. The
+  coordinator's suspend is a shared flag, so order doesn't matter. **Every region
+  reset is wrapped in cursor save/restore** (TEAL-1241): `ESC[r` homes the
+  cursor, and a bare one before `ESC[?1049h` made the terminal save row 1, so
+  closing a view overwrote the last screen of output. `releaseRegion` also erases
+  the pinned rows, so none are stranded in the output by a resize or an exit.
+  Terminals that may ignore `?1049` (`mayLackAltScreen`: Linux console,
+  screen, tmux) get the screen scrolled up by its height before the first frame. Draw a
+  view's first frame through `watch.enter(render)`, which closes the view if it
+  throws. `utils/watch-mode.bytes.test.ts` pins the bytes. The
   footer is **on by default** — it runs unless `config.footer.enabled` is
   explicitly `false` (the gate is `enabled !== false`, set via `footer
 off`). `footer-segments.ts` is pure and unit-tested,

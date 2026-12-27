@@ -118,7 +118,7 @@ Other terminal output while a watch shows the alternate screen
 (`writeAbovePrompt` with its `watchMessage`, gated on `altScreenWatchShowing`)
 becomes a watch message too, never a raw alt-screen write; without the alternate
 screen it prints directly. An
-exit mid-watch (a `SIGTERM` exits too) leaves the alternate screen through a
+exit mid-watch (a `SIGTERM` or `SIGINT` exits too) leaves the alternate screen through a
 `process 'exit'` handler,
 which then prints the REPL's `exitTranscript` (the drained watch messages).
 Empty chart views also render their messages. Wrapping preserves grapheme

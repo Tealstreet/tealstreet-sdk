@@ -91,6 +91,8 @@ export interface HostExchange {
 export interface HostAccount {
   readonly name: string;
   readonly exchange?: ExchangeName;
+  /** False for a saved account that is switched off; absent means on. */
+  readonly active?: boolean;
 }
 
 /** What the write observer is told. One shape for every verb, so a host that

@@ -109,6 +109,7 @@ import { createStandalonePlatformAdapter } from './platform-adapter';
 import { logger, originalConsoleLog, setConsoleTap, setPromptController } from './logger';
 import type { ExchangeLike, TwapTaskParams } from '../../../packages/cli-core/src/types';
 import { formatBaseSize } from '../../../packages/cli-core/src/utils/formatBaseSize';
+import { parseOrderNumber } from '../../../packages/cli-core/src/order/orderNumber';
 import { login, logout, showAuthStatus, isLoggedIn, tokenNeedsRefresh, getTokenExpiryDays } from './auth';
 import { getCurrentVersion, performUpdate, forceCheckForUpdates } from './updater';
 import { ExchangeManager } from './exchange-manager';
@@ -486,8 +487,7 @@ function startWatchAccount(exchange: Exchange, rl: readline.Interface): void {
   };
 
   // Enter watch mode and start rendering
-  watch.enter();
-  renderMonitor();
+  watch.enter(renderMonitor);
   monitorInterval = setInterval(renderMonitor, 1000);
 
   // Store exit function for external cleanup
@@ -613,8 +613,7 @@ async function startWatchChart(
   };
 
   // Enter watch mode and start rendering
-  watch.enter();
-  renderChart();
+  watch.enter(renderChart);
   chartRenderInterval = setInterval(renderChart, 1000);
 
   // Subscribe to live updates
@@ -719,15 +718,14 @@ function startWatchChase(rl: readline.Interface): void {
   };
 
   // Enter watch mode and start rendering
-  watch.enter();
-  renderChasers();
+  watch.enter(renderChasers);
 
   chaseInterval = setInterval(() => {
     renderChasers();
     // Auto-stop when all chasers are done
     if (getActiveChasers().length === 0) {
+      addWatchMessage('info', 'All chasers completed.');
       watch.exit();
-      originalConsoleLog('\nAll chasers completed.\n');
     }
   }, 500);
 
@@ -830,8 +828,7 @@ function startWatchTableMultiAccount(
   };
 
   // Enter watch mode and start rendering
-  watch.enter();
-  renderTable();
+  watch.enter(renderTable);
   watchInterval = setInterval(renderTable, 1000);
 
   // Store exit function for external cleanup
@@ -876,8 +873,7 @@ function startWatchAccountMultiAccount(accounts: AccountExchange[], rl: readline
   };
 
   // Enter watch mode and start rendering
-  watch.enter();
-  renderMonitor();
+  watch.enter(renderMonitor);
   watchInterval = setInterval(renderMonitor, 1000);
 
   // Store exit function for external cleanup
@@ -944,8 +940,7 @@ function startWatchTable(exchange: Exchange, rl: readline.Interface, tableType: 
   };
 
   // Enter watch mode and start rendering
-  watch.enter();
-  renderTable();
+  watch.enter(renderTable);
   watchInterval = setInterval(renderTable, 1000);
 
   // Store exit function for external cleanup
@@ -1262,8 +1257,10 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     } else if (sub === '' || sub === 'status') {
       adapter.printInfo(`Audit log: ${isAuditEnabled() ? 'ON' : 'OFF'} (${getAuditLogPath()})`);
     } else if (sub === 'tail' || sub.startsWith('tail ')) {
-      const n = parseInt(sub.slice('tail'.length).trim(), 10);
-      const entries = readAuditTail(Number.isFinite(n) && n > 0 ? n : 20);
+      const typed = sub.slice('tail'.length).trim();
+      const n = typed ? parseOrderNumber(typed) : 20;
+      if (!Number.isSafeInteger(n)) throw stepFailure(`audit tail: "${typed}" is not a whole number`);
+      const entries = readAuditTail(n > 0 ? n : 20);
       if (entries.length === 0) {
         adapter.printInfo('Audit log is empty');
       } else {
@@ -1385,7 +1382,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
       const labelStr = name ? ` ${name}` : text ? ` "${text}"` : '';
       adapter.printSuccess(`Added '${type}${labelStr}'${group ? ' [right]' : ''}`);
     } else if (subLower.startsWith('remove ')) {
-      const idx = parseInt(sub.slice('remove '.length).trim(), 10);
+      const idx = parseOrderNumber(sub.slice('remove '.length).trim());
       const segs = segsOrDefault();
       if (!Number.isInteger(idx) || idx < 0 || idx >= segs.length) {
         throw stepFailure(`Invalid index. Use 'footer list' to see indices (0..${segs.length - 1}).`);
