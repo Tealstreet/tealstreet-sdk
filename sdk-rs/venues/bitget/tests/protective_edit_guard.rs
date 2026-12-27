@@ -59,6 +59,7 @@ fn parsed(h: &mut Harness, path: &str) -> (safe_cex_engine::RequestId, Value) {
         serde_json::from_str(r.body.as_deref().unwrap()).unwrap(),
     )
 }
+/// A whole-position stop. Its move alone edits in place; giving it a size cancels first.
 fn full_stop(h: &mut Harness) {
     h.private_message(r#"{"arg":{"topic":"strategy-order"},"data":[{"category":"USDT-FUTURES","orderId":"full","symbol":"BTCUSDT","tpslMode":"full","qty":"0","side":"sell","posSide":"long","stopLoss":"80","slTriggerBy":"market","slOrderType":"market","status":"pending"}]}"#);
 }
@@ -242,6 +243,11 @@ fn uta_partial_pair_uses_native_modify_preserving_both_execution_types_and_sourc
     assert_eq!(p["tpOrderType"], "limit");
     assert_eq!(p["tpLimitPrice"], "121");
     h.reply(id, 200, r#"{"code":"00000","data":{"orderId":"pair"}}"#);
+    h.respond(
+        "/unfilled-strategy-orders",
+        200,
+        r#"{"code":"00000","data":[{"orderId":"pair","qty":"0.6","stopLoss":"85","takeProfit":"120"}]}"#,
+    );
     assert!(h.done.last().unwrap().1.is_ok());
     assert_eq!(
         h.engine.store().order("pair__stop_loss").unwrap().price,
@@ -252,6 +258,236 @@ fn uta_partial_pair_uses_native_modify_preserving_both_execution_types_and_sourc
         120.0
     );
     assert!(!h.requests.iter().any(|r| r.url.contains("cancel")));
+}
+
+/// Live 2026-12-24: Bitget lists a whole-position stop with the position's current
+/// size and no full/partial mark, on REST and the stream alike.
+const LISTED_STOP: &str = r#"{"arg":{"topic":"strategy-order"},"data":[{"category":"USDT-FUTURES","orderId":"stop","symbol":"BTCUSDT","qty":"0.5","side":"sell","posSide":"long","stopLoss":"80","slTriggerBy":"market","slOrderType":"market","status":"pending"}]}"#;
+const SIZE_UNCONFIRMED: &str = "Bitget accepted your BTCUSDT stop or take profit change, but its size couldn’t be confirmed. Check your open orders before trying again.";
+const EDITED: &str = r#"{"code":"00000","data":{"orderId":"stop"}}"#;
+
+#[test]
+fn a_size_bitget_kept_on_a_moved_stop_is_reported_not_claimed() {
+    let mut h = uta();
+    h.private_message(LISTED_STOP);
+    h.command(edit("stop", Some(85.0), Some(0.3)));
+    h.respond("/modify-strategy-order", 200, EDITED);
+    assert!(h.done.is_empty(), "the size is not proven yet");
+    h.respond(
+        "/unfilled-strategy-orders",
+        200,
+        r#"{"code":"00000","data":[{"orderId":"stop","qty":"0.5","stopLoss":"85","takeProfit":""}]}"#,
+    );
+    let error = h.failures.last().expect("the kept size is reported");
+    assert_eq!(
+        error.message,
+        "Bitget moved your BTCUSDT stop or take profit but kept its size at 0.5. One that covers the whole position can’t be given a size. Cancel it and place a new one with the size you want"
+    );
+    assert_eq!(error.outcome, None, "the price did move");
+    let row = h.engine.store().order("stop").unwrap();
+    assert_eq!((row.price, row.amount), (85.0, 0.5));
+    assert!(!h.requests.iter().any(|r| r.method == Method::Post));
+}
+
+#[test]
+fn a_size_only_edit_bitget_ignores_says_why() {
+    let mut h = uta();
+    h.private_message(LISTED_STOP);
+    h.command(edit("stop", None, Some(0.3)));
+    h.respond(
+        "/modify-strategy-order",
+        400,
+        r#"{"code":"25600","msg":"No changes made to the TP/SL order; please modify before submitting","data":null}"#,
+    );
+    let error = h.failures.last().unwrap();
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(
+        error.message,
+        "Bitget left your BTCUSDT stop or take profit unchanged. One that covers the whole position can’t be given a size. Cancel it and place a new one with the size you want"
+    );
+    let row = h.engine.store().order("stop").unwrap();
+    assert_eq!((row.price, row.amount), (80.0, 0.5));
+}
+
+#[test]
+fn only_a_row_at_the_new_price_with_the_requested_size_confirms_it() {
+    let listed = |rows: &str| format!(r#"{{"code":"00000","data":{rows}}}"#);
+    let applied = r#"{"orderId":"stop","qty":"0.3","stopLoss":"85"}"#;
+    for (case, status, body, confirmed) in [
+        ("applied", 200, listed(&format!("[{applied}]")), true),
+        (
+            "wrapped in entrustedList",
+            200,
+            listed(&format!(r#"{{"entrustedList":[{applied}]}}"#)),
+            true,
+        ),
+        (
+            "wrapped in list",
+            200,
+            listed(&format!(r#"{{"list":[{applied}]}}"#)),
+            true,
+        ),
+        ("null list", 200, listed(r#"{"list":null}"#), false),
+        ("server error", 500, listed(&format!("[{applied}]")), false),
+        (
+            "error code",
+            200,
+            r#"{"code":"40010","msg":"Request timed out","data":null}"#.into(),
+            false,
+        ),
+        ("null data", 200, listed("null"), false),
+        ("unreadable", 200, "<html>".into(), false),
+        ("missing row", 200, listed("[]"), false),
+        (
+            "another order's row",
+            200,
+            listed(r#"[{"orderId":"other","qty":"0.3","stopLoss":"85"}]"#),
+            false,
+        ),
+        (
+            "duplicate row",
+            200,
+            listed(&format!("[{applied},{applied}]")),
+            false,
+        ),
+        (
+            "old price, old size",
+            200,
+            listed(r#"[{"orderId":"stop","qty":"0.5","stopLoss":"80"}]"#),
+            false,
+        ),
+        (
+            "old price, requested size",
+            200,
+            listed(r#"[{"orderId":"stop","qty":"0.3","stopLoss":"80"}]"#),
+            false,
+        ),
+        (
+            "no size",
+            200,
+            listed(r#"[{"orderId":"stop","qty":"","stopLoss":"85"}]"#),
+            false,
+        ),
+    ] {
+        let mut h = uta();
+        h.private_message(LISTED_STOP);
+        h.command(edit("stop", Some(85.0), Some(0.3)));
+        h.respond("/modify-strategy-order", 200, EDITED);
+        assert_eq!(
+            h.engine.store().order("stop").unwrap().amount,
+            0.5,
+            "{case}"
+        );
+        h.respond("/unfilled-strategy-orders", status, &body);
+        let row = h.engine.store().order("stop").unwrap();
+        assert!(
+            !h.requests.iter().any(|r| r.method == Method::Post),
+            "{case}"
+        );
+        if confirmed {
+            assert!(h.done.last().unwrap().1.is_ok(), "{case}");
+            assert_eq!((row.price, row.amount), (85.0, 0.3), "{case}");
+            continue;
+        }
+        let error = h.failures.last().expect(case);
+        assert_eq!(error.outcome, Some(Outcome::Unknown), "{case}");
+        assert_eq!(error.message, SIZE_UNCONFIRMED, "{case}");
+        assert_eq!(row.amount, 0.5, "{case}: the requested size is not a fact");
+        assert!(
+            h.requests
+                .iter()
+                .any(|r| r.url.contains("/unfilled-orders")),
+            "{case}: the orders are read again"
+        );
+    }
+}
+
+#[test]
+fn a_whole_position_pair_reports_its_kept_size_only_when_both_legs_match() {
+    for (stop, profit, qty, outcome, amount) in [
+        ("85", "120", "0.5", None, 0.5),
+        ("80", "120", "0.5", Some(Outcome::Unknown), 0.5),
+        ("85", "125", "0.3", Some(Outcome::Unknown), 0.5),
+    ] {
+        let case = format!("{stop} {profit} {qty}");
+        let mut h = uta();
+        h.private_message(r#"{"arg":{"topic":"strategy-order"},"data":[{"category":"USDT-FUTURES","orderId":"pair","symbol":"BTCUSDT","qty":"0.5","side":"sell","posSide":"long","stopLoss":"80","slTriggerBy":"market","slOrderType":"market","takeProfit":"120","tpTriggerBy":"market","tpOrderType":"market","status":"pending"}]}"#);
+        h.command(edit("pair__stop_loss", Some(85.0), Some(0.3)));
+        h.respond(
+            "/modify-strategy-order",
+            200,
+            r#"{"code":"00000","data":{"orderId":"pair"}}"#,
+        );
+        h.respond(
+            "/unfilled-strategy-orders",
+            200,
+            &format!(
+                r#"{{"code":"00000","data":[{{"orderId":"pair","qty":"{qty}","stopLoss":"{stop}","takeProfit":"{profit}"}}]}}"#
+            ),
+        );
+        let error = h.failures.last().expect(&case);
+        assert_eq!(error.outcome, outcome, "{case}");
+        for leg in ["pair__stop_loss", "pair__take_profit"] {
+            assert_eq!(
+                h.engine.store().order(leg).unwrap().amount,
+                amount,
+                "{case}"
+            );
+        }
+        assert!(!h.requests.iter().any(|r| r.method == Method::Post));
+    }
+}
+
+#[test]
+fn a_no_change_refusal_without_a_size_edit_keeps_the_generic_text() {
+    let mut h = uta();
+    h.private_message(LISTED_STOP);
+    h.command(edit("stop", Some(85.0), None));
+    h.respond(
+        "/modify-strategy-order",
+        400,
+        r#"{"code":"25600","msg":"No changes made to the TP/SL order; please modify before submitting","data":null}"#,
+    );
+    let error = h.failures.last().unwrap();
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert!(
+        error.message.ends_with("; your stop is unchanged"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn a_size_check_that_never_answers_asks_to_check_and_sends_nothing_more() {
+    let mut h = uta();
+    h.private_message(LISTED_STOP);
+    h.command(edit("stop", Some(85.0), Some(0.3)));
+    h.respond("/modify-strategy-order", 200, EDITED);
+    for delay in [250.0, 500.0, 750.0, 0.0] {
+        let request = h.take("/unfilled-strategy-orders");
+        h.event(Event::HttpFailed {
+            request: request.id,
+            error: "reset",
+        });
+        if delay > 0.0 {
+            h.timer_after(delay);
+        }
+    }
+    let error = h.failures.last().unwrap();
+    assert_eq!(error.message, SIZE_UNCONFIRMED);
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    let row = h.engine.store().order("stop").unwrap();
+    assert_eq!((row.price, row.amount), (85.0, 0.5));
+    assert!(!h.requests.iter().any(|r| r.method == Method::Post));
+}
+
+#[test]
+fn a_price_only_move_needs_no_size_check() {
+    let mut h = uta();
+    h.private_message(LISTED_STOP);
+    h.command(edit("stop", Some(85.0), None));
+    h.respond("/modify-strategy-order", 200, EDITED);
+    assert!(h.done.last().unwrap().1.is_ok());
 }
 
 #[test]
@@ -281,7 +517,7 @@ fn final_cancel_veto_checks_source_freshness_and_new_trigger_at_the_claim() {
         let mut h = uta();
         full_stop(&mut h);
         h.engine
-            .handle(h.now, Event::Command(edit("full", Some(85.0), None)));
+            .handle(h.now, Event::Command(edit("full", Some(85.0), Some(0.5))));
         h.now += if case == "stale" { 5001.0 } else { 5000.0 };
         let permit = held(&mut h);
         let now = h.now;
@@ -319,7 +555,7 @@ fn final_cancel_veto_checks_source_freshness_and_new_trigger_at_the_claim() {
 fn signature_resend_cannot_bypass_the_final_cancel_veto() {
     let mut h = uta();
     full_stop(&mut h);
-    h.command(edit("full", Some(85.0), None));
+    h.command(edit("full", Some(85.0), Some(0.5)));
     let cancel = h.take("/cancel-strategy-order");
     h.engine.handle(
         h.now,
@@ -578,7 +814,7 @@ fn frame_fed_cancel_needs_a_genuine_symbol_quote_not_a_cached_frame_stamp() {
         h.now += 60_000.0;
         h.engine.apply_frame(h.now, &frame, true).unwrap();
         h.collect();
-        h.command(edit("full", Some(85.0), None));
+        h.command(edit("full", Some(85.0), Some(0.5)));
         assert!(!h.requests.iter().any(|r| r.method == Method::Post));
         let body = match case {
             "wrong-symbol" => TICKERS.replace("BTCUSDT", "ETHUSDT"),
@@ -624,7 +860,7 @@ fn a_store_only_refresh_cannot_lend_its_clock_to_an_old_price() {
     let mut h = uta();
     full_stop(&mut h);
     h.engine
-        .handle(h.now, Event::Command(edit("full", Some(85.0), None)));
+        .handle(h.now, Event::Command(edit("full", Some(85.0), Some(0.5))));
     h.now += 6000.0;
     h.engine.handle(
         h.now,
@@ -669,7 +905,7 @@ fn a_last_or_bid_receipt_cannot_refresh_a_mark_referenced_cancel() {
         h.private_message(r#"{"arg":{"topic":"strategy-order"},"data":[{"category":"USDT-FUTURES","orderId":"full","symbol":"BTCUSDT","tpslMode":"full","qty":"0","side":"sell","posSide":"long","stopLoss":"80","slTriggerBy":"mark","slOrderType":"market","status":"pending"}]}"#);
         h.message(r#"{"arg":{"channel":"ticker","instId":"BTCUSDT"},"data":[{"instId":"BTCUSDT","markPrice":"100"}]}"#);
         h.engine
-            .handle(h.now, Event::Command(edit("full", Some(85.0), None)));
+            .handle(h.now, Event::Command(edit("full", Some(85.0), Some(0.5))));
         h.now += 6000.0;
         h.engine.handle(h.now, Event::WsMessage {socket:h.sockets[0].0, text:&format!(r#"{{"arg":{{"channel":"ticker","instId":"BTCUSDT"}},"data":[{{"instId":"BTCUSDT","{field}":"100"}}]}}"#)});
         let permit = held(&mut h);
@@ -749,7 +985,7 @@ fn an_unknown_guarded_cancel_never_sends_a_replacement_or_claims_lost_protection
     for (status, code) in [(429, 429), (200, 429), (200, 25000), (200, 25001)] {
         let mut h = uta();
         full_stop(&mut h);
-        h.command(edit("full", Some(85.0), None));
+        h.command(edit("full", Some(85.0), Some(0.5)));
         h.respond(
             "/cancel-strategy-order",
             status,
@@ -784,7 +1020,7 @@ fn a_client_only_or_conflicting_put_back_ack_cannot_claim_protection_restored() 
         h.command(edit(
             if full { "full" } else { "trail" },
             Some(if full { 85.0 } else { 96.0 }),
-            None,
+            full.then_some(0.5),
         ));
         h.respond(
             "/cancel-strategy-order",
@@ -832,7 +1068,7 @@ fn ambiguous_replies_never_retry_any_protective_edit_leg_or_claim_protection() {
             h.command(edit(
                 if native { "partial" } else { "full" },
                 Some(85.0),
-                None,
+                (!native).then_some(0.5),
             ));
             if matches!(
                 leg,
@@ -894,7 +1130,7 @@ fn protective_quote_age_stays_monotonic_across_protocol_utc_jumps() {
             full_stop(&mut h);
             assert!(h.engine.sync_host_time(h.now, UTC));
             h.engine
-                .handle(h.now, Event::Command(edit("full", Some(85.0), None)));
+                .handle(h.now, Event::Command(edit("full", Some(85.0), Some(0.5))));
             h.now += elapsed;
             assert!(h.engine.sync_host_time(h.now, UTC + elapsed + correction));
             let permit = held(&mut h);
@@ -909,6 +1145,185 @@ fn protective_quote_age_stays_monotonic_across_protocol_utc_jumps() {
                 assert_eq!(h.failures.last().unwrap().outcome, Some(Outcome::NotSent));
                 assert!(!h.requests.iter().any(|r| r.method == Method::Post));
             }
+        }
+    }
+}
+
+/// Cancelling a whole-position stop to move it left the position bare (TEAL-1158).
+#[test]
+fn a_whole_position_stop_moves_in_place_without_a_size() {
+    for amount in [None, Some(0.0)] {
+        let mut h = uta();
+        full_stop(&mut h);
+        h.command(edit("full", Some(85.0), amount));
+        assert!(!h.requests.iter().any(|r| r.url.contains("cancel")));
+        let (id, p) = parsed(&mut h, "/modify-strategy-order");
+        assert_eq!(p["orderId"], "full");
+        assert_eq!(p["stopLoss"], "85");
+        assert_eq!(p["slTriggerBy"], "market");
+        assert_eq!(p["slOrderType"], "market");
+        assert!(p.get("qty").is_none(), "a whole-position stop has no size");
+        h.reply(
+            id,
+            200,
+            r#"{"code":"00000","msg":"success","data":{"orderId":"full"}}"#,
+        );
+        assert!(h.failures.is_empty(), "{:?}", h.failures);
+        let row = h.engine.store().order("full").unwrap();
+        assert_eq!(
+            (row.price, row.amount, row.status),
+            (85.0, 0.0, OrderStatus::Open)
+        );
+        assert!(!h.requests.iter().any(|r| r.method == Method::Post));
+    }
+}
+
+/// Live 2026-12-24: a trigger past the market answers HTTP 400 and moves nothing.
+#[test]
+fn a_refused_whole_position_move_leaves_the_stop_resting() {
+    let mut h = uta();
+    full_stop(&mut h);
+    h.command(edit("full", Some(85.0), None));
+    h.respond(
+        "/modify-strategy-order",
+        400,
+        r#"{"code":"25590","msg":"For long position TP/SL (close long), the stop-loss trigger price must be less than the mark price","data":null}"#,
+    );
+    let error = h.failures.last().unwrap();
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(error.protection, None);
+    assert!(
+        error.message.contains("your stop is unchanged"),
+        "{error:?}"
+    );
+    let row = h.engine.store().order("full").unwrap();
+    assert_eq!((row.price, row.status), (80.0, OrderStatus::Open));
+    assert!(!h.requests.iter().any(|r| r.method == Method::Post));
+}
+
+/// One whole-position order can hold both legs; moving one resends the other as it was.
+#[test]
+fn moving_one_leg_of_a_whole_position_pair_keeps_the_other() {
+    let mut h = uta();
+    h.private_message(r#"{"arg":{"topic":"strategy-order"},"data":[{"category":"USDT-FUTURES","orderId":"pair","symbol":"BTCUSDT","tpslMode":"full","qty":"0","side":"sell","posSide":"long","stopLoss":"80","slTriggerBy":"mark","slOrderType":"market","takeProfit":"120","tpTriggerBy":"market","tpOrderType":"market","status":"pending"}]}"#);
+    h.command(edit("pair__stop_loss", Some(85.0), None));
+    let (_, p) = parsed(&mut h, "/modify-strategy-order");
+    assert_eq!(p["stopLoss"], "85");
+    assert_eq!(p["slTriggerBy"], "mark");
+    assert_eq!(p["takeProfit"], "120");
+    assert_eq!(p["tpTriggerBy"], "market");
+    assert!(p.get("qty").is_none());
+}
+
+/// A new full leg resends the other one, so a change to that one stops the request leaving.
+#[test]
+fn a_full_leg_placement_rechecks_the_other_leg_at_final_claim() {
+    let row = r#"{"arg":{"topic":"strategy-order"},"data":[{"category":"USDT-FUTURES","orderId":"whole","clientOid":"tsfullpos608e4c9d6e5b47dda2c3e5a","symbol":"BTCUSDT","qty":"0.5","side":"sell","posSide":"long","stopLoss":"80","slTriggerBy":"market","slOrderType":"market","status":"pending"}]}"#;
+    let moved = row.replace("\"80\"", "\"85\"");
+    let cancelled = row.replace("pending", "cancelled");
+    for (update, sent) in [
+        (row, true),
+        (moved.as_str(), false),
+        (cancelled.as_str(), false),
+    ] {
+        let mut h = uta();
+        h.private_message(row);
+        let order = serde_json::from_value(serde_json::json!({
+            "symbol":"BTCUSDT","type":"take_profit_market","side":"sell","amount":0,"price":120,
+            "clientOrderId":"tsfullpos608e4c9d6e5b47dda2c3e5b"
+        }))
+        .unwrap();
+        h.engine.handle(
+            h.now,
+            Event::Command(Command::PlaceOrders {
+                command: 802,
+                orders: vec![order],
+            }),
+        );
+        let (permit, request) = held_call(&mut h, "/place-strategy-order");
+        let payload: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["stopLoss"], "80");
+        h.now += 1.0;
+        let socket = h
+            .sockets
+            .iter()
+            .find(|(_, url)| url.ends_with("/private"))
+            .unwrap()
+            .0;
+        h.engine.handle(
+            h.now,
+            Event::WsMessage {
+                socket,
+                text: update,
+            },
+        );
+        let claim = h.engine.claim_http(h.now, permit);
+        assert_eq!(matches!(claim, Ok(Claim::Released(_))), sent, "{claim:?}");
+        if !sent {
+            h.collect();
+            let error = h.failures.last().expect("the order is refused");
+            assert_eq!(error.outcome, Some(Outcome::NotSent));
+            assert!(error.legacy_text().contains("was not placed"));
+            assert!(!h.requests.iter().any(|r| r.method == Method::Post));
+        }
+    }
+}
+
+#[test]
+fn a_put_back_rechecks_the_leg_that_stayed_at_final_claim() {
+    let row = r#"{"arg":{"topic":"strategy-order"},"data":[{"category":"USDT-FUTURES","orderId":"whole","clientOid":"tsfullpos608e4c9d6e5b47dda2c3e5a","symbol":"BTCUSDT","qty":"0.5","side":"sell","posSide":"long","stopLoss":"80","slTriggerBy":"market","slOrderType":"market","takeProfit":"120","tpTriggerBy":"market","tpOrderType":"market","status":"pending"}]}"#;
+    let kept = row.replace("\"stopLoss\":\"80\"", "\"stopLoss\":\"\"");
+    let moved = kept.replace("\"120\"", "\"130\"");
+    for (update, sent) in [(&kept, true), (&moved, false)] {
+        let mut h = uta();
+        h.private_message(row);
+        h.command(edit("whole__stop_loss", Some(85.0), Some(0.5)));
+        h.respond(
+            "/modify-strategy-order",
+            200,
+            r#"{"code":"00000","data":{"orderId":"whole"}}"#,
+        );
+        let sized = h.take("/place-strategy-order").id;
+        h.engine.handle(
+            h.now,
+            Event::HttpResponse {
+                request: sized,
+                response: safe_cex_engine::Response {
+                    status: 200,
+                    headers: "",
+                    body: r#"{"code":"40762","msg":"refused","data":null}"#,
+                },
+            },
+        );
+        let (permit, request) = held_call(&mut h, "/place-strategy-order");
+        let payload: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            (&payload["stopLoss"], &payload["takeProfit"]),
+            (&"80".into(), &"120".into())
+        );
+        let socket = h
+            .sockets
+            .iter()
+            .find(|(_, url)| url.ends_with("/private"))
+            .unwrap()
+            .0;
+        h.engine.handle(
+            h.now,
+            Event::WsMessage {
+                socket,
+                text: update,
+            },
+        );
+        let claim = h.engine.claim_http(h.now, permit);
+        assert_eq!(matches!(claim, Ok(Claim::Released(_))), sent, "{claim:?}");
+        if !sent {
+            h.collect();
+            let error = h.failures.last().expect("the put-back is refused");
+            assert_eq!(
+                error.protection,
+                Some(safe_cex_engine::error::Protection::Unprotected)
+            );
+            assert!(!h.requests.iter().any(|r| r.method == Method::Post));
         }
     }
 }

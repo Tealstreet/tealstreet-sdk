@@ -16,7 +16,7 @@ Merging to `master` only builds a **Preview** deployment on Vercel. Production i
 - Project: **`tealstreet-docs-monorepo`** (under team `tealstreet-b565b19f`)
 - Root directory: `apps/documentation`
 - Production branch: **`prod-docs`** — an intentionally parked branch. It does not move; the Vercel project tracks it so master pushes can't auto-deploy prod.
-- Ignored Build Step: `bash ./scripts/vercel-ignore.sh` (gates preview builds to only fire when `apps/documentation/**` changed; blocks production by default).
+- Build rule: **`ignoreCommand` in `vercel.json`**, which runs `scripts/vercel-ignore.sh` in `apps/documentation` (previews build only on `master` and only when `apps/documentation/**` changed; production is blocked by default). It overrides the project's **Ignored Build Step** setting. Never rely on that setting or put the rule there: it was replaced unnoticed in December 2026 with a check of the wrong folder, so no merged docs change built, and the production block was gone (TEAL-1209).
 
 The ignore step fetches only a missing previous deployment snapshot with
 `--depth=1 --filter=blob:none`, then compares the two trees with `--no-renames`.
@@ -71,7 +71,7 @@ Not in `vercel.json`. Set in Vercel **Project Settings → Functions**:
 
 ### Troubleshooting
 
-- **No Preview build appeared**: changed files must be under `apps/documentation/**` (the ignore script skips otherwise). Check the build log for `VERCEL_ENV` and ignore script output.
+- **No Preview build appeared**: check that `vercel.json` still has the `ignoreCommand` above. Changed files must be under `apps/documentation/**` (the ignore script skips otherwise). Check the build log for `VERCEL_ENV` and ignore script output.
 - **Preview build skipped unexpectedly**: confirm `VERCEL_DOCS_FREEZE` is not set on the project.
 - **A push to master triggered a production deploy**: production branch is wrong. It must be `prod-docs` (parked), not `master`.
 
