@@ -4,7 +4,12 @@ import { describe, expect, it } from 'vitest';
 
 import { exchangeMetadata } from '@tealstreet/safe-cex/src/exchangeMetadata';
 import { autoStopPlacesBeforeCancel } from './enforcedRiskAutoStopVenues';
-import { attachedStopHeldBy, attachesStopOnResting, placesRealStopWhileFlat } from './enforcedRiskPlannedStopVenues';
+import {
+  attachedStopHeldBy,
+  attachesStopOnResting,
+  movesUnfilledEntryStop,
+  placesRealStopWhileFlat,
+} from './enforcedRiskPlannedStopVenues';
 
 const VENUES = Object.keys(exchangeMetadata) as ExchangeName[];
 
@@ -57,6 +62,12 @@ describe("auto stop loss moves a resting entry's attached stop only where that i
       blofin: 'attachedStopUnread',
       kucoin: 'attachedStopUnread',
     });
+  });
+
+  it('lets only BloFin move the stop of an entry nothing has filled, and still lists it as held (TEAL-1075)', () => {
+    expect(VENUES.filter(movesUnfilledEntryStop)).toEqual(['blofin']);
+    expect(attachedStopHeldBy('blofin')).toBe('attachedStopUnread');
+    for (const name of [undefined, '', 'constructor']) expect(movesUnfilledEntryStop(name)).toBe(false);
   });
 
   it('holds every venue that places a new stop before cancelling the old', () => {

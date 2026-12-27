@@ -26,10 +26,19 @@ fn is_child_row(order: &Order) -> bool {
         .is_some_and(|parent| *parent != order.id)
 }
 
+/// Whether `order`'s own id names its entry too, as BloFin lists a leg, reduce-only (TEAL-1075).
+fn names_its_entry(order: &Order) -> bool {
+    order
+        .parent_id
+        .as_deref()
+        .and_then(|parent| order.id.strip_prefix(parent))
+        .is_some_and(|rest| matches!(rest, "__stop_loss" | "__take_profit"))
+}
+
 /// TS: attachedLegEntry. The entry `order` is attached to in `orders`, if it is an attached leg there.
 pub fn attached_leg_entry(order: &Order, orders: &[Rc<Order>]) -> Option<Rc<Order>> {
     if !is_child_row(order)
-        || order.reduce_only
+        || (order.reduce_only && !names_its_entry(order))
         || order.close == Some(true)
         || !LEG_TYPES.contains(&order.order_type)
     {

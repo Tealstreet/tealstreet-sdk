@@ -662,8 +662,12 @@ fn listed_now(stops: &[Row]) -> String {
 #[doc(hidden)]
 pub fn is_leg_of(leg: &Order, entry: &Order) -> bool {
     let child = |o: &Order| o.parent_id.as_ref().is_some_and(|parent| *parent != o.id);
+    let named = matches!(
+        leg.id.strip_prefix(entry.id.as_str()),
+        Some("__stop_loss" | "__take_profit")
+    );
     child(leg)
-        && !leg.reduce_only
+        && (!leg.reduce_only || named)
         && leg.close != Some(true)
         && matches!(leg.kind, OrderType::StopLoss | OrderType::TakeProfit)
         && leg.parent_id.as_ref() == Some(&entry.id)

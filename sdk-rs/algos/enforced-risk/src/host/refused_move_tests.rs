@@ -372,3 +372,94 @@ fn an_entrys_refusals_never_stretch_the_wait_of_the_sides_own_stop() {
         assert_eq!(own(&world), 2, "{message}: its own wait is over");
     }
 }
+
+/// A BloFin long under its own whole stop, beside an own unfilled entry whose stop's move `answer`s.
+fn blofin_entry(answer: SendResult) -> World {
+    let mut world = World::new();
+    world.exchange = "blofin".into();
+    let attached = Order {
+        reduce_only: true,
+        ..leg("55__stop_loss", "55", 57_000.0)
+    };
+    world.set_orders(vec![
+        entry("55", Some("tsaslentryaaaaaaaaaaaa")),
+        attached,
+        stop("own", 58_000.0),
+    ]);
+    world.venue = Box::new(move |action, orders| match action {
+        Action::Amend { order, .. } if order.id == "55__stop_loss" => answer.clone(),
+        other => ok_venue(other, orders),
+    });
+    world
+}
+
+fn unanswered() -> SendResult {
+    SendResult::Failed {
+        message: "no answer".into(),
+        may_have_taken_effect: true,
+        fields: Default::default(),
+    }
+}
+
+// TEAL-1075: the answer is unknown, so only an order list asked for after it says where the stop is
+#[test]
+fn an_unknown_move_of_a_blofin_entrys_stop_waits_for_a_later_order_list() {
+    let mut world = blofin_entry(unanswered());
+    world.orders_read_at = Some(world.now - 1_000.0);
+    assert_eq!(sent_at(&mut world), [0.0]);
+    assert!(!world.warnings().is_empty(), "the unknown move is said");
+
+    // neither a bigger position nor one closed and opened again proves anything
+    world.positions = vec![long(2.0)];
+    world.pass();
+    world.positions = Vec::new();
+    world.pass();
+    world.positions = vec![long(3.0)];
+    world.pass();
+    assert_eq!(world.amends().len(), 1);
+
+    // a list asked for before the answer, then one asked for after it
+    world.orders_read_at = Some(super::fixtures::T0);
+    world.pass();
+    assert_eq!(world.amends().len(), 1);
+    world.orders_read_at = Some(world.now);
+    world.advance(MOVE_RETRY_MAX_MS);
+    world.pass();
+    assert_eq!(world.amends().len(), 2);
+}
+
+// a refused move goes again at once here (TEAL-1176); an unknown one may still land over the new price
+#[test]
+fn a_bigger_position_never_resends_a_blofin_move_whose_answer_never_came() {
+    for (answer, sent) in [(unanswered(), 1), (refused("not now"), 2)] {
+        let mut world = blofin_entry(answer);
+        world.pass();
+        world.positions = vec![long(2.0)];
+        world.pricing.price.set(58_500.0);
+        world.pass();
+        let amends = world.amends();
+        let of_entry = amends.iter().filter(|(id, ..)| id == "55__stop_loss");
+        assert_eq!(of_entry.count(), sent, "{amends:?}");
+    }
+}
+
+#[test]
+fn a_blofin_entrys_stop_that_landed_unanswered_is_not_moved_again() {
+    let mut world = blofin_entry(unanswered());
+    world.pass();
+    let mut orders: Vec<Order> = world.orders.iter().map(|o| (**o).clone()).collect();
+    orders[1].price = 58_000.0;
+    world.set_orders(orders);
+    world.orders_read_at = Some(world.now + 1.0);
+    world.advance(MOVE_RETRY_MAX_MS);
+    world.pass();
+    assert_eq!(world.amends().len(), 1);
+}
+
+#[test]
+fn a_refused_move_of_a_blofin_entrys_stop_waits_longer_each_time() {
+    let mut world = blofin_entry(refused("not now"));
+    let at = sent_at(&mut world);
+    assert!(at.len() > 1 && waits_grow(&at), "{at:?}");
+    assert!(!world.warnings().is_empty());
+}

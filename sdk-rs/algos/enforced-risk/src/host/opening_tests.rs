@@ -145,6 +145,7 @@ fn options() -> OpeningOptions<'static> {
     OpeningOptions {
         account: ACCOUNT,
         exchange_name: Some("bybit"),
+        lists_current: true,
     }
 }
 
@@ -881,6 +882,8 @@ fn decide_on(book: &Book, venue: &'static str) -> OpeningDecision {
         true,
         OpeningOptions {
             exchange_name: Some(venue),
+            // on current lists BloFin's unfilled entries hold nothing (TEAL-1075), tested apart below
+            lists_current: venue != "blofin",
             ..options()
         },
         &[],
@@ -929,6 +932,138 @@ fn an_add_is_refused_where_an_entrys_attached_stop_cannot_follow() {
     // the control: a venue that moves it admits the same add
     let movable = decide_on(&attached_book(AttachedShape::EntryOnly), "bybit");
     assert!(sent_size(&movable).is_some());
+}
+
+/// [`attached_book`] as BloFin's engine lists it: each entry's stop only on a reduce-only
+/// `<entry>__stop_loss` row, folded into its entry as a host does; the side's own whole stop has size 0.
+fn blofin_book(change: impl Fn(&mut Order)) -> Book {
+    let mut book = attached_book(AttachedShape::Separate);
+    let rows: Vec<Rc<Order>> = book
+        .orders
+        .iter()
+        .map(|order| {
+            let mut row = (**order).clone();
+            if let Some(entry) = OWN_ENTRIES
+                .iter()
+                .find(|entry| row.id == format!("{entry}-stop"))
+            {
+                row.id = format!("{entry}__stop_loss");
+                row.parent_id = Some((*entry).into());
+                row.client_order_id = None;
+            }
+            if row.id == "whole" {
+                row.close = None;
+            }
+            change(&mut row);
+            Rc::new(row)
+        })
+        .collect();
+    book.orders = crate::attached_legs::fold_attached_legs(&rows);
+    book
+}
+
+fn decide_on_blofin(book: &Book, lists_current: bool) -> OpeningDecision {
+    decide_enforced_risk_opening(
+        &mut state(),
+        book,
+        &market_buy(44_535.0, 0.136),
+        GateMode::Cap,
+        true,
+        OpeningOptions {
+            exchange_name: Some("blofin"),
+            lists_current,
+            ..options()
+        },
+        &[],
+        T0,
+    )
+}
+
+fn held_unread(decision: &OpeningDecision) -> bool {
+    matches!(
+        decision,
+        OpeningDecision::Refuse {
+            reason: AutoStopRefusalReason::AttachedStopUnread,
+            ..
+        }
+    )
+}
+
+// TEAL-1075: BloFin edits the stop of an entry nothing has filled in place, so it follows the add as on Bybit
+#[test]
+fn an_add_beside_an_unfilled_blofin_entry_is_sent() {
+    let decided = decide_on_blofin(&blofin_book(|_| {}), true);
+    let sent = sent_size(&decided).unwrap_or_else(|| panic!("{decided:?}"));
+    assert!((sent - 0.136).abs() < 1e-9);
+}
+
+#[test]
+fn an_add_on_blofin_is_refused_where_a_stop_may_not_follow() {
+    let unfilled = blofin_book(|_| {});
+    assert!(held_unread(&decide_on_blofin(&unfilled, false)), "lists");
+
+    // BloFin moves a part-filled entry's stop only by cancelling the entry
+    let part_filled = blofin_book(|row| {
+        if row.id == "e1" {
+            (row.filled, row.remaining) = (0.1, 0.4);
+        }
+    });
+    let decided = decide_on_blofin(&part_filled, true);
+    assert_eq!(sent_size(&decided), None, "{decided:?}");
+    assert!(held_unread(&decided), "{decided:?}");
+
+    for status in [
+        OrderStatus::Creating,
+        OrderStatus::Updating,
+        OrderStatus::Canceling,
+    ] {
+        let unsettled = blofin_book(|row| {
+            if row.id == "e1" {
+                row.status = status;
+            }
+        });
+        let decided = decide_on_blofin(&unsettled, true);
+        assert_eq!(sent_size(&decided), None, "{status:?}: {decided:?}");
+    }
+
+    // the engine lists no stop row for the entry: only the reservation names it
+    let mut unlisted = blofin_book(|_| {});
+    for order in &mut unlisted.orders {
+        if order.id == "e1" {
+            *order = Rc::new(Order {
+                stop_loss: None,
+                ..(**order).clone()
+            });
+        }
+    }
+    let decided = decide_on_blofin(&unlisted, true);
+    assert!(held_unread(&decided), "{decided:?}");
+}
+
+// a part fill has no working stop of its own there, so only the side's whole stop covers it
+#[test]
+fn an_add_on_blofin_needs_the_sides_own_whole_stop() {
+    let sized = blofin_book(|row| {
+        if row.id == "whole" {
+            (row.amount, row.remaining) = (0.919, 0.919);
+        }
+    });
+    let decided = decide_on_blofin(&sized, true);
+    assert!(held_unread(&decided), "a sized stop: {decided:?}");
+
+    let mut none = blofin_book(|_| {});
+    none.orders.retain(|order| order.id != "whole");
+    let decided = decide_on_blofin(&none, true);
+    assert!(held_unread(&decided), "none yet: {decided:?}");
+
+    let mut flat = blofin_book(|_| {});
+    flat.positions = Vec::new();
+    let AccountPolicy::Enforced(policy) = &mut flat.policy else {
+        panic!("expected an enforced policy");
+    };
+    policy.max_loss = MaxLoss::Amount { value: 700.0 };
+    let decided = decide_on_blofin(&flat, true);
+    assert!(held_unread(&decided), "no position: {decided:?}");
 }
 
 // TS (NX): "sends a second market add" / "still refuses it once a limit entry rests beside that row".

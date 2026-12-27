@@ -31,6 +31,7 @@ import {
 import {
   attachedStopHeldBy,
   attachesStopOnResting,
+  movesUnfilledEntryStop,
   placesRealStopWhileFlat,
 } from '../../../../packages/script-api-core/src/order/enforcedRiskPlannedStopVenues';
 import {
@@ -334,6 +335,7 @@ export const LEAF_FAMILIES: Record<string, Family> = {
         messageInfo: autoStopUnavailableMessageInfo(label, support) ?? null,
         attachesStopOnResting: attachesStopOnResting(venue, conditional),
         attachedStopHeldBy: attachedStopHeldBy(venue) ?? null,
+        movesUnfilledEntryStop: movesUnfilledEntryStop(venue),
         realStopWhileFlat: placesRealStopWhileFlat(venue),
       };
     },

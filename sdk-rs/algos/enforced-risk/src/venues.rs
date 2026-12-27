@@ -251,6 +251,12 @@ pub fn attached_stop_held_by(exchange_name: &str) -> Option<AttachedStopHeld> {
     }
 }
 
+/// TS: movesUnfilledEntryStop. A held venue that still moves the stop of its own resting entry in
+/// place while nothing has filled that entry (TEAL-1075).
+pub fn moves_unfilled_entry_stop(exchange_name: &str) -> bool {
+    exchange_name == "blofin"
+}
+
 /// TS: leavesEntryStops. No pass moves a resting entry's stop here: the venue refuses it, or on KuCoin
 /// the engine's amend cancels the entry and places it again untagged (TEAL-1076).
 pub fn leaves_entry_stops(exchange_name: &str) -> bool {

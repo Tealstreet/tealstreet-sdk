@@ -34,6 +34,15 @@ describe('foldAttachedLegs', () => {
 
   it('does not treat a reduce-only stop with a parent id as a leg', () => {
     const reduceOnly = { ...leg, reduceOnly: true, type: OrderType.StopLoss };
-    expect(foldAttachedLegs([entry, reduceOnly])).toHaveLength(2);
+    expect(foldAttachedLegs([entry, { ...reduceOnly, id: 'other__stop_loss' }])).toHaveLength(2);
+    expect(foldAttachedLegs([entry, { ...reduceOnly, id: 'entry__sl' }])).toHaveLength(2);
+  });
+
+  it("folds BloFin's reduce-only leg, whose own id names its entry too (TEAL-1075)", () => {
+    const folded = foldAttachedLegs([entry, { ...leg, reduceOnly: true }]);
+    expect(folded).toHaveLength(1);
+    expect(folded[0]).toMatchObject({ id: 'entry', stopLoss: 59_000 });
+    // a part fill leaves the leg smaller than the entry: not read as its bracket
+    expect(foldAttachedLegs([entry, { ...leg, reduceOnly: true, amount: 0.004 }])).toHaveLength(2);
   });
 });

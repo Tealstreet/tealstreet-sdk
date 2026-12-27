@@ -41,8 +41,13 @@ describe.each([
 
   it('has none when only a take profit, a reduce-only stop or a differently sized stop is attached', () => {
     expect(attachedStopLegOf(entry, [entry, takeProfit])).toBeUndefined();
-    expect(attachedStopLegOf(entry, [entry, { ...leg, reduceOnly: true }])).toBeUndefined();
+    expect(attachedStopLegOf(entry, [entry, { ...leg, id: 'stop', reduceOnly: true }])).toBeUndefined();
     expect(attachedStopLegOf(entry, [entry, { ...leg, amount: 0.0005 }])).toBeUndefined();
+  });
+
+  it('finds a reduce-only stop whose own id names the entry too, as BloFin lists it (TEAL-1075)', () => {
+    const reduceOnly = { ...leg, reduceOnly: true };
+    expect(attachedStopLegOf(entry, [entry, reduceOnly])).toBe(reduceOnly);
   });
 
   it('ignores a parentId that only names a client id or the row itself', () => {

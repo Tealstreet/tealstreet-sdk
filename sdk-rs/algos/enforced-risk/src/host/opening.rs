@@ -21,7 +21,7 @@ use crate::types::{
     CandidateHead, Decision, GateMode, HostFn, Leg, Literal, NotSentOutcome, Order, OrderHook,
     OrderSide, OrderStatus, OrderType, Outcome, OwnsEntryBracket, OwnsStop, PositionSide, Refusal,
 };
-use crate::venues::{AttachedStopHeld, attached_stop_held_by};
+use crate::venues::{AttachedStopHeld, attached_stop_held_by, moves_unfilled_entry_stop};
 use crate::{auto_stop_book, auto_stop_opening, enforce_opening_risk};
 
 /// TS: AutoStopRefusalReason. The core's `none` reasons, and the host's own.
@@ -346,6 +346,8 @@ pub fn tightened_book(
 pub struct OpeningOptions<'a> {
     pub account: &'a str,
     pub exchange_name: Option<&'a str>,
+    /// Whether the account's order and position lists are loaded, whole and up to date (TEAL-1075).
+    pub lists_current: bool,
 }
 
 /// What `decideEnforcedRiskOpening` answers.
@@ -416,6 +418,49 @@ fn own_attached_stops(
         .flatten()
         .filter(|at| valid_price(Some(*at)))
         .collect()
+}
+
+/// Whether every stop attached to auto stop loss's own resting entries that `stays_behind` can be moved
+/// where the venue moves only an unfilled entry's (TEAL-1075). The side's own whole stop must rest too:
+/// BloFin's attached stop does nothing during a part fill.
+fn unfilled_entry_stops_follow(
+    state: &AutoStopState,
+    book: &Book,
+    account: &str,
+    side: PositionSide,
+    now: f64,
+    stays_behind: &dyn Fn(f64) -> bool,
+) -> bool {
+    let symbol = book.ctx.market.symbol.as_str();
+    let open = book
+        .positions
+        .iter()
+        .any(|p| p.symbol == symbol && p.side == side && p.contracts != 0.0);
+    let own_whole_stop = book.orders.iter().any(|order| {
+        order.status == OrderStatus::Open
+            && is_loss_stop_for(order, symbol, side)
+            && is_full_stop(order)
+            && !state.is_resting_entry_stop(order, &book.orders, account)
+            && state.owns_auto_stop(order, &book.orders, account, now)
+    });
+    if !open || !own_whole_stop {
+        return false;
+    }
+    // each row judged alone, so an entry whose stop need not move holds nothing up
+    book.orders.iter().all(|order| {
+        let alone = Book {
+            orders: vec![Rc::clone(order)],
+            ..book.clone()
+        };
+        let behind = own_attached_stops(state, &alone, account, side, now)
+            .into_iter()
+            .any(stays_behind);
+        !behind
+            || (order.order_type == OrderType::Limit
+                && order.status == OrderStatus::Open
+                && order.filled == 0.0
+                && valid_price(order.stop_loss))
+    })
 }
 
 /// The bracket `order`'s reservation holds.
@@ -496,6 +541,7 @@ fn with_reserved_stops_shown(state: &AutoStopState, book: &Book, account: &str) 
 /// Refuses an order that counts on a move no pass can make (TEAL-1004): it goes out before the stop
 /// follows it, so a resting entry's stop would stay behind for good. That is the reason given only
 /// where the same order goes through once those stops could move; otherwise what refuses it there is.
+/// BloFin's follow only an unfilled entry, on current lists, beside the side's own whole stop (TEAL-1075).
 #[allow(clippy::too_many_arguments)]
 pub fn decide_enforced_risk_opening(
     state: &mut AutoStopState,
@@ -566,6 +612,12 @@ pub fn decide_enforced_risk_opening(
     if !attached.into_iter().any(stays_behind) {
         return decided;
     }
+    if options.exchange_name.is_some_and(moves_unfilled_entry_stop)
+        && options.lists_current
+        && unfilled_entry_stops_follow(state, as_read, options.account, side, now, &stays_behind)
+    {
+        return decided;
+    }
     let reason = AutoStopRefusalReason::from(held_by);
     OpeningDecision::Refuse {
         reason,
@@ -588,6 +640,7 @@ fn decide_opening(
     let OpeningOptions {
         account,
         exchange_name,
+        ..
     } = options;
     let side = position_side_of(candidate.side);
     let symbol = as_read.ctx.market.symbol.as_str();

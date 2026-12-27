@@ -11,8 +11,9 @@ import { isWorkingOpeningOrder } from './enforcedRisk';
  * host (TEAL-471) reads books the same way; web still carries its own copy until it imports this one.
  *
  * `parentId` alone does not make a leg: Coinbase sets it to the client id on every order, Orderly to the group's
- * id on every algo order, and WOO set a lone stop's own id until TEAL-936. A leg is a stop or take profit, neither reduce-only nor close, the same size as its
- * entry, whose entry is in the same book on the same symbol and the other side. Anything else keeps counting as the core reads it.
+ * id on every algo order, and WOO set a lone stop's own id until TEAL-936. A leg is a stop or take profit, not close, the same size as its
+ * entry, whose entry is in the same book on the same symbol and the other side. It is not reduce-only, unless its own
+ * id names the entry too, as BloFin lists one (TEAL-1075). Anything else keeps counting as the core reads it.
  */
 const LEG_TYPES = new Set<string>([OrderType.StopLoss, OrderType.TakeProfit]);
 // the core's WORKING_STOP: a leg being cancelled protects nothing, so it gives its entry no level
@@ -20,9 +21,12 @@ const WORKING_LEG = new Set<string>([OrderStatus.Open, OrderStatus.Creating, Ord
 
 const isChildRow = (order: Order) => order.parentId !== undefined && order.parentId !== order.id;
 
+const namesItsEntry = ({ id, parentId }: Order) => id === `${parentId}__stop_loss` || id === `${parentId}__take_profit`;
+
 /** The entry `order` is attached to in `orders`, or undefined when it is not an attached leg there. */
 export const attachedLegEntry = <T extends Order>(order: Order, orders: readonly T[]): T | undefined => {
-  if (!isChildRow(order) || order.reduceOnly || order.close === true || !LEG_TYPES.has(order.type)) return undefined;
+  if (!isChildRow(order) || order.close === true || !LEG_TYPES.has(order.type)) return undefined;
+  if (order.reduceOnly && !namesItsEntry(order)) return undefined;
   const entry = orders.find((row) => row.id === order.parentId);
   if (!entry || isChildRow(entry) || entry.symbol !== order.symbol || entry.side === order.side) return undefined;
   return Math.abs(order.amount - entry.amount) <= Math.max(order.amount, entry.amount) * 1e-9 ? entry : undefined;
