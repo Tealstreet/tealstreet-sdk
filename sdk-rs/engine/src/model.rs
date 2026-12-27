@@ -1100,8 +1100,24 @@ mod tests {
                 expected,
                 "{kind}{extra}"
             );
+            assert_eq!(
+                order.limit_with_untied_legs(true),
+                expected,
+                "{kind}{extra}"
+            );
+            // Without reduce-only enforcement an unfilled IOC or FOK leaves its legs too (TEAL-1285).
+            assert_eq!(
+                order.limit_with_untied_legs(false),
+                kind == "limit" && order.has_attached_legs(),
+                "{kind}{extra}"
+            );
         }
-        assert!(resting_entry_legs_refusal(None).starts_with("This exchange can't attach"));
+        for enforces_reduce_only in [true, false] {
+            assert!(
+                resting_entry_legs_refusal(None, enforces_reduce_only)
+                    .starts_with("This exchange can't attach")
+            );
+        }
     }
 
     #[test]
