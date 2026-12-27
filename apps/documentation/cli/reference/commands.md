@@ -296,6 +296,10 @@ can't be confirmed, `close` says a position may still be open and exits 1, even 
 others. On Derive the list never counts as complete, so every full close there, and any close with
 nothing listed, ends this way.
 
+On exchanges with no reduce-only close, such as Coinbase US futures, every `close` and `nuke`
+checks the position first while the list is out of date. If it can't be read, or is now on the
+other side, `close` isn't sent and says why.
+
 Plain `close` closes both legs in hedge mode.
 
 Global variants (`longs`, `shorts`, `all`, `allpos`) honor the

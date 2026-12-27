@@ -88,7 +88,10 @@ leg outside one-way mode. Listed positions are sent first (a partial close with 
 reads first, as a second leg makes it ambiguous), and a position the read adds is closed too.
 An out-of-date list makes every named symbol uncertain, and any partial close read first. A partial close the
 read gives no size for (it failed, timed out, left the symbol out, or the venue has none) is `notSent` with
-the reason; `close 100%` still goes. While it
+the reason; `close 100%` still goes. Where the market takes no reduce-only market order (`reduceOnlyMarket`
+false) and the venue has a fresh read, a full close is a plain order an old size could turn into an opening
+one: with an out-of-date list `close`, `close all` and `nuke` read first, and that leg is `notSent` when the read
+fails. A `close` whose side has flipped is `notSent` too; `nuke` closes the new side, as its job is flat. While it
 confirms, a later answer from the exchange replaces a first one that failed. `close 100%` is a full close.
 A failed or unconfirmed `close` stops the steps after it, as the CLI runner does: the result keeps
 the close's error and adds "Chain stopped after a failed step. Not run: …".

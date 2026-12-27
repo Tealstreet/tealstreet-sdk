@@ -885,6 +885,8 @@ rounds, then reports did not leave flat. A failed, timed-out, malformed or old a
 read sends no close and reports not confirmed flat, as do skipped symbols.
 Elsewhere flat needs `loaded.positionsComplete` without `positionsStale`: the engine keeps the first through a
 private-stream gap. The nuke still closes what an out-of-date list shows, then reports not confirmed (TEAL-1180).
+Where the market takes no reduce-only market order (`reduceOnlyMarket` false, such as Coinbase US futures) that close is a
+plain order an old size could turn into an opening one, so it waits for the read (10 s at most) and is not sent when it fails.
 `nuke` and `nukeOrders` first cancel every traded symbol (known orders, open
 positions, attempted placements on either engine), or the venue-wide cancel on a
 `native` venue; a failed cancel is reported and does not block the close. Where a
