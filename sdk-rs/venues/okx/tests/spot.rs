@@ -465,11 +465,9 @@ fn a_refused_pair_puts_the_old_order_back_once() {
         let done = answer(&mut engine, &back, 200, ACCEPTED);
         assert!(writes(&done).is_empty(), "{done:?}");
         let error = failed(done);
-        assert!(
-            error
-                .message
-                .ends_with("; your original order was put back"),
-            "{error:?}"
+        assert_eq!(
+            error.message,
+            "Order failed. Your available BTC balance is insufficient, and your available margin (in USD) is too low for borrowing.  (code 51008); your original order was put back"
         );
         assert_eq!(
             error.protection,
@@ -490,11 +488,9 @@ fn an_order_that_cannot_be_put_back_is_said_plainly() {
     let done = answer(&mut engine, &back, 200, &live("pairBesideStopRefused"));
     assert!(writes(&done).is_empty(), "{done:?}");
     let error = failed(done);
-    assert!(
-        error.message.contains(
-            "but its replacement and the put-back were both refused, so these coins have no"
-        ),
-        "{error:?}"
+    assert_eq!(
+        error.message,
+        "Order failed. Your available BTC balance is insufficient, and your available margin (in USD) is too low for borrowing.  (code 51008); Your open order was cancelled, but its replacement and the put-back were both refused, so these coins have no take profit or stop loss"
     );
     assert_eq!(
         error.protection,
@@ -503,7 +499,7 @@ fn an_order_that_cannot_be_put_back_is_said_plainly() {
 }
 
 /// Every timer an answer armed, read-backs included, fired twice over.
-fn settle(engine: &mut Engine<Okx>, mut seen: Vec<Action>) -> Vec<Action> {
+fn fire_timers(engine: &mut Engine<Okx>, mut seen: Vec<Action>) -> Vec<Action> {
     for _ in 0..2 {
         let due: Vec<_> = seen
             .iter()
@@ -520,38 +516,59 @@ fn settle(engine: &mut Engine<Okx>, mut seen: Vec<Action>) -> Vec<Action> {
     seen
 }
 
+/// The swap up to the step under test: 0 the cancel, 1 the pair, 2 the put-back.
+fn swap_until(step: usize) -> (Engine<Okx>, Action) {
+    let mut engine = account_with_pairs(false, "", STOP);
+    let sent = send(&mut engine, &[joining("777_sl")]);
+    let mut current = only_write(&sent, "/trade/cancel-algos", &cancel_body());
+    let steps = [
+        (ACCEPTED.to_owned(), pair_body()),
+        (live("pairBesideStopRefused"), stop_body()),
+    ];
+    for (reply, next) in steps.iter().take(step) {
+        let sent = answer(&mut engine, &current, 200, reply);
+        current = only_write(&sent, "/trade/order-algo", next);
+    }
+    (engine, current)
+}
+
 #[test]
 fn an_unconfirmed_step_sends_nothing_more() {
-    let mut engine = account_with_pairs(false, "", STOP);
-    let sent = send(&mut engine, &[joining("777_sl")]);
-    let cancel = only_write(&sent, "/trade/cancel-algos", &cancel_body());
-    let after = answer(&mut engine, &cancel, 502, "bad gateway");
-    let after = settle(&mut engine, after);
-    assert!(
-        writes(&after).is_empty(),
-        "the cancel is unknown: {after:?}"
-    );
-    assert_eq!(
-        failed(after).outcome,
-        Some(safe_cex_engine::Outcome::Unknown)
-    );
-
-    let mut engine = account_with_pairs(false, "", STOP);
-    let sent = send(&mut engine, &[joining("777_sl")]);
-    let cancel = only_write(&sent, "/trade/cancel-algos", &cancel_body());
-    let sent = answer(&mut engine, &cancel, 200, ACCEPTED);
-    let pair = only_write(&sent, "/trade/order-algo", &pair_body());
-    let after = answer(&mut engine, &pair, 502, "bad gateway");
-    let after = settle(&mut engine, after);
-    assert!(writes(&after).is_empty(), "the pair is unknown: {after:?}");
-    let error = failed(after);
-    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
-    assert!(
-        error
-            .message
-            .contains("both your take profit and stop loss may be gone. Check your open orders"),
-        "{error:?}"
-    );
+    for step in 0..3 {
+        for lost in [false, true] {
+            let (mut engine, current) = swap_until(step);
+            let after = if lost {
+                engine.handle(
+                    4.0,
+                    Event::HttpFailed {
+                        request: request(&current).id,
+                        error: "connection closed",
+                    },
+                );
+                prepared(&mut engine, 4.0)
+            } else {
+                answer(&mut engine, &current, 502, "bad gateway")
+            };
+            let after = fire_timers(&mut engine, after);
+            assert!(writes(&after).is_empty(), "{step} {lost}: {after:?}");
+            let error = failed(after);
+            assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+            if step == 0 {
+                // Until the cancel lands, nothing says the stop is gone.
+                assert!(
+                    error
+                        .message
+                        .contains("Check your open orders before trying again.")
+                );
+                assert!(!error.message.contains("gone"), "{}", error.message);
+            } else {
+                assert_eq!(
+                    error.message,
+                    "Your open order was cancelled, but its replacement wasn’t confirmed, so both your take profit and stop loss may be gone. Check your open orders before adding another."
+                );
+            }
+        }
+    }
 }
 
 /// 51400 may mean the order just fired and sold the coins.
@@ -565,9 +582,31 @@ fn an_order_already_gone_gets_no_pair() {
             r#"{{"code":"{code}","msg":"","data":[{{"algoId":"777","sCode":"51400","sMsg":"Cancellation failed as the order has been filled, canceled or does not exist."}}]}}"#
         );
         let after = answer(&mut engine, &cancel, 200, &reply);
+        let after = fire_timers(&mut engine, after);
         assert!(writes(&after).is_empty(), "{after:?}");
-        failed(after);
+        let error = failed(after);
+        assert_ne!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "OKX answered: {error:?}"
+        );
+        assert!(error.message.contains("51400"), "{}", error.message);
     }
+}
+
+/// The pair sells at market, so a stop with its own limit price is never cancelled for it.
+#[test]
+fn a_resting_order_with_a_limit_price_is_left_alone() {
+    let limit = STOP.replace(r#""slOrdPx":"-1""#, r#""slOrdPx":"34900""#);
+    assert_ne!(limit, STOP);
+    let mut engine = account_with_pairs(false, "", &limit);
+    assert!(engine.store().order("777_sl").is_some());
+    let sent = send(&mut engine, &[joining("777_sl")]);
+    assert!(writes(&sent).is_empty(), "{sent:?}");
+    assert_eq!(
+        failed(sent).outcome,
+        Some(safe_cex_engine::Outcome::NotSent)
+    );
 }
 
 #[test]

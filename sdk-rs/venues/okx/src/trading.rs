@@ -2585,7 +2585,22 @@ impl Okx {
             return;
         };
         let plan = job.plan.clone().expect("admitted Plan");
-        let context = match cx.plan_leg_context(&plan, &slot) {
+        let pair = job
+            .swap
+            .as_ref()
+            .filter(|swap| matches!(swap.source, SwapSource::Pair(_)));
+        // The command places orders, but this step cancels one: its answer is judged as a cancel.
+        let cancels = pair.is_some_and(|swap| swap.phase == SwapPhase::Cancel);
+        // The engine ends a 5xx itself, so what it may have cost is said before the send.
+        if let Some(swap) = pair.filter(|_| !cancels) {
+            let _ = cx.present_plan_failure(&plan, swap.source.left_behind(true));
+        }
+        let context = if cancels {
+            cx.plan_leg_context_with_intent(&plan, &slot, Intent::Cancel)
+        } else {
+            cx.plan_leg_context(&plan, &slot)
+        };
+        let context = match context {
             Ok(context) => context,
             Err(reason) => {
                 let error = VenueError::new(reason.venue_error().message);
@@ -4284,6 +4299,11 @@ impl Okx {
             error.message = format!("{}; your stop is unchanged by this edit", error.message);
             error.presents = true;
         }
+        // Its own words say all of it, so nothing generic is joined to them.
+        let pair_unknown = uncertain
+            && job.swap.as_ref().is_some_and(|swap| {
+                swap.phase != SwapPhase::Cancel && matches!(swap.source, SwapSource::Pair(_))
+            });
         let left_behind = job
             .swap
             .as_ref()
@@ -4296,7 +4316,11 @@ impl Okx {
                 error.protection = Some(safe_cex_engine::error::Protection::Unprotected);
             }
             error.presents = true;
-            error.message = format!("{}; {left_behind}", error.message);
+            error.message = if pair_unknown {
+                left_behind.into()
+            } else {
+                format!("{}; {left_behind}", error.message)
+            };
         }
         if job.effective && !uncertain {
             error.outcome = None;
@@ -4310,15 +4334,6 @@ impl Okx {
                 safe_cex_engine::error::stop_gone_text(symbol, *side, *kind, uncertain)
             });
         let stop_gone = note.is_some();
-        // A 5xx is sealed with the engine's own words, which a note still joins.
-        if uncertain
-            && let Some(StopSwap {
-                source: SwapSource::Pair(_),
-                ..
-            }) = &job.swap
-        {
-            note = left_behind.map(str::to_owned);
-        }
         if let Some(left) = job.cancel_report.note.take() {
             note = Some(match note {
                 Some(note) => format!("{note}; {left}"),
@@ -4328,10 +4343,12 @@ impl Okx {
         if uncertain && let Some(step) = job.steps.front().filter(|step| step.query.is_none()) {
             cx.command_error(command, unknown_text);
             // The request itself is in the Requests Log, never the user's text.
-            note = Some(match note {
-                Some(note) => format!("{note}; {unknown_text}"),
-                None => unknown_text.to_owned(),
-            });
+            if !pair_unknown {
+                note = Some(match note {
+                    Some(note) => format!("{note}; {unknown_text}"),
+                    None => unknown_text.to_owned(),
+                });
+            }
             // Replyless failures are reported once by the engine's #3359 hook.
             // Native decoded replies keep their existing companion event.
             if current.is_some() {
