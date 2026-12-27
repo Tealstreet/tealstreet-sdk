@@ -5007,9 +5007,21 @@ export class RustEngineExchange extends BaseExchange {
       resolveLeg: (orderId: string) => evidence.legs.get(orderId),
       unsettledLegs: evidence.unsettledLegs,
       isInverse: (symbol: string) => this.store.marketsBySymbol[symbol]?.isInverse === true,
+      onOverfullOrder: this.reportOverfullBybitOrder,
     });
     // Closes Bybit itself left out of the window's read cannot be represented.
     return copyHistoryCompleteness(window.rows, records);
+  };
+
+  private overfullBybitOrderReported = false;
+  /** Once per engine: replays and overlapping windows meet the same rows again. */
+  private reportOverfullBybitOrder = () => {
+    if (this.overfullBybitOrderReported) return;
+    this.overfullBybitOrderReported = true;
+    this.log(
+      'Bybit listed several closed-PnL rows for one order that together exceed its size; only the newest was kept',
+      LogSeverity.Info,
+    );
   };
 
   /** Closed-PnL rows carry no hedge leg; the order axis does (see bybit.exchange.ts). */

@@ -1324,9 +1324,14 @@ selects this path; variants and older engines report `'bybit'` and keep the clos
   spans are cached per session (32).
 - **Every reported close is represented.** A proven position is one record, keyed
   `bybit-lifecycle-v2` plus account, symbol, leg and native opening/closing execution ids. Any other
-  close is one record per closing order, keyed `bybit-closing-order` plus account, symbol and order id;
-  the leg stays out of that key so finding it later updates the row. Both carry `closingOrderIds`, by
+  closed-PnL row is its own record, keyed `bybit-closing-order` plus account, symbol, order id and
+  `createdTime`; the leg stays out of that key so finding it later updates the row. Both carry `closingOrderIds`, by
   which a store retires the per-order rows once the position is proven.
+- **Bybit is not proven to write one closed-PnL row per order or one per partial close; both work.**
+  Rows with one order id and one `createdTime` are versions of one close: the newest stays. Different
+  `createdTime`s are separate closes and all stay, unless together they exceed the row's own `qty`
+  (the order's size); then only the newest stays and it is logged once per engine. That check sees only
+  the rows read together, so two such rows in separate windows are not caught.
 - A leg not found after a complete search is published as `positionSide: 'both'`; `side` is Bybit's.
 - One closing order may close two positions: each is valued from its own fills (`provenance: 'derived'`).
 - **A window is incomplete only for something a retry can change**: a failed read, a leg search cut
@@ -2607,7 +2612,7 @@ Is requiresCors true?
   satisfy the recent-fetch throttle, an arrival race, or a failed-refresh fallback.
   A custom callback's result that reads expired locally triggers one shared,
   rate-limited server-time measurement (`syncClientServerTime({ afterClockStep:
-  true })`, never the local clock) and is handed on only if the measured offset
+true })`, never the local clock) and is handed on only if the measured offset
   makes it fresh (TEAL-558); skew is never tolerated beyond what was measured, and
   a Node/Bun host measures none. Empty/throwing callbacks still cannot reuse a
   cache in the refresh window.
@@ -3153,7 +3158,6 @@ without transport/runtime jargon; unconfirmed orders still say to check open
 orders before trying again. Locale summary fragments retain check-before-retry guidance for consumers
 that show them directly. Presenters with a shared footer avoid repeating it. Cross Trade holds recognize both the previous and current wording
 while server, WASM and retained notices move through the rollout.
-
 
 Expected native order refusals retain `causeCode` through worker serialization
 and public error-event classification: `REDUCE_ONLY_NO_POSITION` or

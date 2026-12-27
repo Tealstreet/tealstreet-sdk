@@ -420,6 +420,22 @@ describe('Rust journal paths follow the TS venue declarations', () => {
       await expect(passing.exchange.fetchHistoricalPositions(passing.window)).rejects.toThrow('no');
     });
 
+    it('reports rows that exceed their order once, without naming the order', async () => {
+      const row = { ...close('tp-private', from + 1000), qty: '1' };
+      const { exchange, window } = bybit([], (c) =>
+        c.op === 'fetchClosedPositions'
+          ? [row, { ...row, createdTime: String(from + 2000), updatedTime: String(from + 2000) }]
+          : undefined,
+      );
+      const log = vi.spyOn(exchange as unknown as { log: (...args: unknown[]) => void }, 'log');
+      const records = await exchange.fetchHistoricalPositions(window);
+      expect(records).toMatchObject([{ closedAt: from + 2000, closedSize: 1 }]);
+      expect(await exchange.fetchHistoricalPositions(window)).toEqual(records);
+      const reports = log.mock.calls.filter(([message]) => String(message).includes('exceed its size'));
+      expect(reports).toHaveLength(1);
+      expect(JSON.stringify(reports)).not.toMatch(/tp-private|acct|BTCUSDT/);
+    });
+
     it('finds the earlier position a resting order also closed', async () => {
       const { exchange, window } = bybit(
         [

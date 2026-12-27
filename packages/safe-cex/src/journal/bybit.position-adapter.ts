@@ -174,27 +174,49 @@ export type BybitLifecycleAdapterDeps = Omit<BybitPositionAdapterDeps, 'resolveC
     /** Symbols whose missing order may still be found; their unjoined closes wait for a retry. */
     readonly unsettledLegs?: ReadonlySet<string>;
     readonly isInverse?: (symbol: string) => boolean;
+    /** Told when an order's separate rows close more than the order's own size. */
+    readonly onOverfullOrder?: () => void;
   };
 
 const rowSize = (row: BybitClosedRow) => new BigNumber(String(row.closedSize)).abs();
 
-/** The key names only the order, so finding its leg later updates the row instead of adding one. */
+const totalSize = (rows: readonly BybitClosedRow[]) =>
+  rows.reduce((sum, row) => sum.plus(rowSize(row)), new BigNumber(0));
+const createdTime = (row: BybitClosedRow) => Number(row.createdTime) || 0;
+
+/** Names one close of one order. The leg stays out, so finding it later updates the row instead of adding one. */
 const closingOrderKey = (account: string, row: BybitClosedRow) =>
   JSON.stringify([
     'bybit-closing-order',
     account,
     row.symbol,
-    row.orderId ? String(row.orderId) : [row.side, bybitRowTime(row), row.closedSize],
+    ...(row.orderId ? [String(row.orderId), createdTime(row)] : [[row.side, bybitRowTime(row), row.closedSize]]),
   ]);
 
-/** One closed-PnL row per closing order; a later version of a row replaces the earlier one. */
-const latestRowByOrder = (rows: readonly BybitClosedRow[]) => {
-  const byOrder = new Map<string, BybitClosedRow>();
+/**
+ * Every separate close of each order. Rows with one `createdTime` are versions of one close, so the
+ * newest stays; rows with different ones are separate closes, unless together they close more than
+ * the order's own `qty`. Then they can only be versions too, and `onOverfullOrder` hears of it.
+ */
+const closesByOrder = (rows: readonly BybitClosedRow[], onOverfullOrder?: () => void) => {
+  const versions = new Map<string, Map<number, BybitClosedRow>>();
+  const newest = (a: BybitClosedRow, b: BybitClosedRow) =>
+    (bybitRowTime(b) - bybitRowTime(a) || rowSize(b).comparedTo(rowSize(a)) || 0) > 0 ? b : a;
   for (const row of rows) {
     const id = String(row.orderId ?? '') || JSON.stringify(row);
-    const prior = byOrder.get(id);
-    const newer = prior && (bybitRowTime(row) - bybitRowTime(prior) || rowSize(row).comparedTo(rowSize(prior)) || 0);
-    if (newer === undefined || newer > 0) byOrder.set(id, row);
+    const closes = versions.get(id) ?? new Map<number, BybitClosedRow>();
+    const prior = closes.get(createdTime(row));
+    closes.set(createdTime(row), prior ? newest(prior, row) : row);
+    versions.set(id, closes);
+  }
+  const byOrder = new Map<string, readonly BybitClosedRow[]>();
+  for (const [id, closes] of versions) {
+    const separate = [...closes.values()];
+    // A missing or zero `qty` says nothing about the order's size, so both rows stay.
+    const orderSize = Math.max(...separate.map((row) => Math.abs(num(row.qty))));
+    const overfull = separate.length > 1 && orderSize > 0 && totalSize(separate).gt(orderSize);
+    if (overfull) onOverfullOrder?.();
+    byOrder.set(id, overfull ? [separate.reduce(newest)] : separate);
   }
   return byOrder;
 };
@@ -237,14 +259,14 @@ const recordFromFills = (
 };
 
 /**
- * Publish each proven position once, and one row per closing order for every other close in the
- * window, so no reported close disappears. `closingOrderIds` lets a store retire the latter.
+ * Publish each proven position once, and every other close in the window as its own row, so no
+ * reported close disappears. `closingOrderIds` lets a store retire the latter.
  */
 export const aggregateBybitClosedLifecycles = (
   rows: readonly BybitClosedRow[],
   deps: BybitLifecycleAdapterDeps,
 ): PositionRecord[] => {
-  const byOrder = latestRowByOrder(rows);
+  const byOrder = closesByOrder(rows, deps.onOverfullOrder);
   const inWindow = (at: number) => at >= (deps.from ?? -Infinity) && at <= (deps.to ?? Infinity);
   const settling = (at: number) => at > deps.now - BYBIT_SETTLE_MS;
   let unresolved = false;
@@ -253,6 +275,9 @@ export const aggregateBybitClosedLifecycles = (
   for (const lifecycle of deps.lifecycles)
     for (const id of lifecycle.closingOrderIds) closers.set(id, [...(closers.get(id) ?? []), lifecycle]);
   const closersOf = (id: string) => closers.get(id) ?? [];
+  /** What an order's fills closed, across every position it closed. */
+  const closedBy = (id: string) =>
+    closersOf(id).reduce((sum, each) => sum.plus(each.closingOrderSizes.get(id) ?? NaN), new BigNumber(0));
   const partners = (lifecycle: BybitLifecycle) => lifecycle.closingOrderIds.flatMap(closersOf);
 
   const candidates = new Map<BybitLifecycle, PositionRecord>();
@@ -261,28 +286,22 @@ export const aggregateBybitClosedLifecycles = (
     const leg = interval.positionSide;
     if (!interval.complete || interval.closedAt === undefined || !lifecycle.closingId) continue;
     const run = lifecycle.closingOrderIds
-      .flatMap((id) => {
-        const row = byOrder.get(id);
-        return row ? [row] : [];
-      })
+      .flatMap((id) => byOrder.get(id) ?? [])
       .sort((a, b) => bybitRowTime(a) - bybitRowTime(b));
-    const missing = run.length !== lifecycle.closingOrderIds.length;
-    if (missing && settling(interval.closedAt)) {
+    const missing = lifecycle.closingOrderIds.some((id) => !byOrder.has(id));
+    const rowsToCome = lifecycle.closingOrderIds.some((id) => totalSize(byOrder.get(id) ?? []).lt(closedBy(id)));
+    if (rowsToCome && settling(interval.closedAt)) {
       if (inWindow(interval.closedAt)) unresolved = true;
       continue;
     }
     const agrees = run.every((row) => {
       const id = String(row.orderId);
-      const closed = closersOf(id).reduce(
-        (sum, each) => sum.plus(each.closingOrderSizes.get(id) ?? NaN),
-        new BigNumber(0),
-      );
       return (
         row.symbol === interval.symbol &&
         row.side === (interval.side === PositionSide.Long ? 'Sell' : 'Buy') &&
         bybitRowTime(row) > 0 &&
         deps.resolveLeg?.(id) === leg &&
-        rowSize(row).eq(closed)
+        totalSize(byOrder.get(id) ?? []).eq(closedBy(id))
       );
     });
     if (!agrees) continue;
@@ -322,12 +341,12 @@ export const aggregateBybitClosedLifecycles = (
   const records = [...published].flatMap((lifecycle) => candidates.get(lifecycle) ?? []);
   const represented = new Set([...published].flatMap((lifecycle) => lifecycle.closingOrderIds));
 
-  for (const [id, row] of byOrder) {
+  for (const [id, row] of [...byOrder].flatMap(([order, closes]) => closes.map((close) => [order, close] as const))) {
     const at = bybitRowTime(row);
     if ((at > 0 && !inWindow(at)) || represented.has(id) || rowSize(row).isZero()) continue;
     const leg = deps.resolveLeg?.(id);
     const awaitsLeg = leg === undefined && deps.unsettledLegs?.has(String(row.symbol));
-    const awaitsFills = settling(at) && !deps.executed.get(id)?.gte(rowSize(row));
+    const awaitsFills = settling(at) && !deps.executed.get(id)?.gte(totalSize(byOrder.get(id) ?? []));
     // With every order read done and no leg found, 'both' claims no hedge leg; `side` is still Bybit's.
     const record = at > 0 && !awaitsLeg && !awaitsFills ? foldRun([row], deps, leg ?? 'both') : null;
     if (record)
