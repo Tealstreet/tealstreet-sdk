@@ -1245,3 +1245,48 @@ fn refresh_orders_keeps_positional_symbols_and_accepts_a_named_read_token() {
             if symbols == ["BTCUSDT"] && token == "page-token"
     ));
 }
+
+/// TEALSTREET-NEXT-FGD: the host waited two minutes for an answer to `setTickerInterest`,
+/// which carries no id to answer. Its list must name every such command.
+#[test]
+fn the_host_waits_only_for_commands_the_engine_can_answer() {
+    let host = include_str!("../../hosts/wasm/js/host.mjs");
+    let list = host
+        .split_once("const UNANSWERED_OPS = new Set([")
+        .and_then(|(_, rest)| rest.split_once("]);"))
+        .expect("host.mjs names its unanswered commands")
+        .0;
+    let listed: Vec<&str> = list.split('\'').skip(1).step_by(2).collect();
+
+    // The decoder's own refusal names every command this build knows.
+    let known = decode_command(r#"{"op":"?"}"#).unwrap_err().to_string();
+    let known = known.split_once("expected one of ").unwrap().1;
+    let (answered, mut unanswered): (Vec<&str>, Vec<&str>) =
+        known.split('`').skip(1).step_by(2).partition(|op| {
+            let bare = decode_command(&format!(r#"{{"op":"{op}"}}"#));
+            bare.is_err_and(|error| error.to_string().contains("missing field `command`"))
+        });
+    assert!(answered.contains(&"placeOrders") && unanswered.contains(&"setTickerSymbols"));
+    // A new kind of host input fails to compile here until it is named.
+    let control = |input: &HostInput| match input {
+        HostInput::Command { .. } => unreachable!(),
+        HostInput::PublicFeedUpdate(_) => "publicFeedUpdate",
+        HostInput::PollScaleChanged { .. } => "setPollScale",
+        HostInput::NetworkRestored => "networkRestored",
+    };
+    unanswered.extend([
+        control(&HostInput::PublicFeedUpdate(Default::default())),
+        control(&HostInput::PollScaleChanged {
+            scale: 1.0,
+            ceiling_ms: None,
+        }),
+        control(&HostInput::NetworkRestored),
+    ]);
+
+    for op in unanswered {
+        assert!(listed.contains(&op), "host.mjs waits for {op} forever");
+    }
+    for op in listed {
+        assert!(!answered.contains(&op), "host.mjs drops the answer to {op}");
+    }
+}

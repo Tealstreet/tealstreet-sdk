@@ -372,10 +372,77 @@ fn after_failure_fallback_replacement_refusal_ends_without_another_write() {
     );
     let actions = after_failure_actions(&mut e);
     assert!(after_failure_writes(&actions).is_empty());
-    assert!(actions.iter().any(|a| matches!(
-        a,
-        Action::Notice(Notice::CommandFailed { command: 999, .. })
-    )));
+    let error = failed_text(&actions, 999);
+    assert!(
+        error.contains("Your BTCUSDT order was cancelled and its replacement was declined"),
+        "{error}"
+    );
+    assert!(error.contains("replacement refused"), "{error}");
+}
+
+fn failed_text(actions: &[Action], failed: u32) -> String {
+    actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command, error }) if *command == failed => {
+                Some(error.legacy_text().to_string())
+            }
+            _ => None,
+        })
+        .expect("command failure")
+}
+
+#[test]
+fn an_unconfirmed_replacement_names_the_cancelled_entry() {
+    for lost in [true, false] {
+        let (mut e, _) = startup();
+        let request = fallback_to_replacement(&mut e, 1140).id;
+        e.handle(
+            0.0,
+            if lost {
+                Event::HttpFailed {
+                    request,
+                    error: "connection reset",
+                }
+            } else {
+                Event::HttpResponse {
+                    request,
+                    response: safe_cex_engine::Response {
+                        status: 503,
+                        headers: "",
+                        body: "",
+                    },
+                }
+            },
+        );
+        let error = failed_text(&after_failure_actions(&mut e), 1140);
+        assert!(
+            error
+                .contains("Your BTCUSDT order was cancelled, but its replacement wasn’t confirmed"),
+            "{error}"
+        );
+        let checks = error.matches("Check your open orders").count();
+        assert_eq!(checks, 1, "{error}");
+    }
+}
+
+#[test]
+fn a_leg_cancel_whose_replacement_is_refused_names_the_cancelled_entry() {
+    let (mut e, _) = startup();
+    let read = leg_cancel_to_fill_read(&mut e, 1141, "one__tp");
+    reply(&mut e, read.id, &final_detail("PART_FILLED_CANCELED", "1"));
+    let replacement = requests(&mut e).remove(0);
+    assert!(replacement.url.ends_with("/place_order"));
+    reply(
+        &mut e,
+        replacement.id,
+        r#"{"code":20003,"msg":"Insufficient balance"}"#,
+    );
+    let error = failed_text(&after_failure_actions(&mut e), 1141);
+    assert!(
+        error.contains("Your BTCUSDT order was cancelled and its replacement was declined"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -2642,7 +2709,7 @@ fn parity_amend_fallback_sends_the_rounded_payload() {
 
 #[test]
 // The engine seals a replacement's 503 after the earlier definite amendment refusal.
-fn unknown_fallback_replacement_http503_keeps_engine_sealed_wording() {
+fn unknown_fallback_replacement_http503_names_the_cancelled_entry() {
     let (mut e, _) = startup();
     let replacement = fallback_to_replacement(&mut e, 1107);
     e.handle(
@@ -2672,7 +2739,7 @@ fn unknown_fallback_replacement_http503_keeps_engine_sealed_wording() {
     assert_eq!(failures[0].outcome, Some(safe_cex_engine::Outcome::Unknown));
     assert_eq!(
         failures[0].message,
-        "Bitunix couldn’t confirm this change.\nContext: This order change wasn’t confirmed because a later request didn’t complete. Check your open orders before trying again."
+        "Bitunix couldn’t confirm this change.\nContext: Your BTCUSDT order was cancelled, but its replacement wasn’t confirmed. Check your open orders before trying again."
     );
 }
 
