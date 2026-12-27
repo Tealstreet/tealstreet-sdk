@@ -101,7 +101,9 @@ because a macro button reads no reply.
 
 Break-even never leaves the position without a stop it had (TEAL-1179; `protection::move_stop`,
 the rules of cli-core's `moveStop`). It replaces only this position's own stop losses, never
-take-profits, another side's or market's stops, or one attached to an entry still open.
+take-profits, another side's or market's stops, or one attached to an entry still open. That
+last one is known by its parent, or on Bitunix and KuCoin only by its id (`<entry>__…`): on
+Bitunix cancelling it cancels the entry (TEAL-1183).
 A stop that covers the position is moved with the engine's order edit, because many venues
 hold one such stop; the engine edits in place or puts the old stop back. Otherwise, and always
 on BingX (its edit never puts a stop back, #3828), the new stop goes first and the old ones are
@@ -150,7 +152,6 @@ otherwise the whole swarm refuses. Irregular weights use the host random
 source; native uses OS randomness and refuses before dispatch if unavailable.
 Browser preprocessing budget/fat-finger state remains absent on this hosted
 worker path, as in TS; no synthetic account state is introduced.
-
 
 CLI chase and TWAP use the same injected account ChaserBook/TwapFactory as direct
 ops. The constructor takes the server's trusted account name; no payload account

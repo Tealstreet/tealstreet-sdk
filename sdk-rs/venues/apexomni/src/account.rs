@@ -4,6 +4,7 @@ use safe_cex_engine::ControlFrame;
 use safe_cex_engine::Level;
 use safe_cex_engine::coverage::SnapshotBuilder;
 use safe_cex_engine::credential_selection::CredentialUnavailable;
+use safe_cex_engine::error::{ErrorKind, Outcome};
 use safe_cex_engine::fresh_positions::FreshPositions;
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
@@ -1618,6 +1619,9 @@ impl ApexOmni {
             return true;
         }
         let snapshot = message.kind == "snapshot";
+        if snapshot {
+            cx.order_stream_live();
+        }
         for (kind, skipped) in [
             ("fill", contents.fills.as_ref().map(|rows| &rows.skipped)),
             ("order", contents.orders.as_ref().map(|rows| &rows.skipped)),
@@ -1926,6 +1930,10 @@ impl ApexOmni {
         if self.account.terminal.contains_key(&raw.id) {
             return;
         }
+        // `PENDING` is the answer again; the next status is the decision.
+        if order.filled > 0.0 || order.status != OrderStatus::Canceled && raw.status != "PENDING" {
+            cx.order_accepted(&raw.id);
+        }
         self.account.record_order(
             &raw.id,
             matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
@@ -1989,19 +1997,29 @@ impl ApexOmni {
                 ];
                 cx.store
                     .remove_orders(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+                // A socket that just opened may replay earlier orders; one created since is new.
+                let created = raw.created_at.map_or(0.0, execution_milliseconds);
                 if !snapshot
-                    && cx.now - self.account.opened_at > 5000.0
+                    && (cx.now - self.account.opened_at > 5000.0
+                        || created + 1000.0 >= self.account.opened_at)
                     && raw.updated_at.is_some_and(|at| cx.now - at <= 5000.0)
                     && !matches!(
                         raw.cancel_reason.as_ref(),
                         "" | "UNKNOWN_ORDER_CANCEL_REASON" | "INTERNAL_FAILED" | "USER_CANCELED"
                     )
                 {
-                    cx.notice(
-                        Level::Error,
-                        code::ORDER_REJECTED,
-                        raw.cancel_reason.as_ref(),
-                    );
+                    let reason = raw.cancel_reason.as_ref();
+                    // ApeX gives a post-only order that would trade the reason of any unfillable one.
+                    let error = if reason == "COULD_NOT_FILL"
+                        && order.time_in_force == Some(TimeInForce::PostOnly)
+                    {
+                        VenueError::post_only_refused(reason, reason)
+                    } else {
+                        VenueError::new(reason)
+                            .kind(ErrorKind::Rejected)
+                            .outcome(Outcome::Rejected)
+                    };
+                    cx.order_rejected(order, &error);
                 }
             }
             OrderStatus::Closed => {

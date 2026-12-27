@@ -113,7 +113,8 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
     marketRefresh: is('bybit', 'bybitdemo', 'bybitinverse', 'bybitspot', 'hyrotrader'),
     positionHistory: is('kraken', 'bitget', 'bitgetusdc', 'bitgetinverse') ? 'fillsAccount'
       : is('binance', 'hyperliquid', 'paradex') ? 'fillsSymbol'
-      : is('bybit', 'bybitdemo', 'hyrotrader') ? 'bybit'
+      : is('bybit') ? 'bybitLifecycles'
+      : is('bybitdemo', 'hyrotrader') ? 'bybit'
       : is(...OKX) ? 'okx' : is('blofin') ? 'blofin' : is('woo') ? 'wooOrders' : is('bitunix') ? 'bitunix' : 'unsupported',
     closedPositionFormat: is('bybit', 'bybitdemo', 'hyrotrader', 'bybitinverse') ? 'bybit'
       : is(...OKX) ? 'okx' : is('blofin') ? 'blofin' : is('bitunix') ? 'bitunix' : 'unsupported',

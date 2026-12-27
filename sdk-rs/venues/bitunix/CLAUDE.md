@@ -12,6 +12,7 @@ prices after a refused edit; the rest placed again brings its own pair when it f
 So a rest placed after a partial fill comes with an `order.partially_filled` warning naming the filled size and its
 old prices, for an edit and for a leg cancel alike. A leg cancel is refused before anything is sent once the
 listed entry has filled in part. A rest under `minTradeVolume` (above the size step on most markets) is not placed.
+A rest Bitunix refuses, or never confirms, ends with a message saying that symbol's order was cancelled.
 
 Bitunix keeps one position TP/SL order per position, both legs under one id, and
 a placement without a leg replaces it. The REST pending list has no `type`, so

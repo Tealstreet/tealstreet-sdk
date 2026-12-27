@@ -56,6 +56,7 @@ import {
 } from '../order/orderPricing';
 import { nativePositionSize } from '../order/positionSizing';
 import { attachedStopLegOf } from '../order/attachedLegs';
+import { marketsNotLoadedMessage } from '../order/marketsNotLoaded';
 import { ScriptValidationError } from '../order/ScriptValidationError';
 import { bySymbol } from './HostBindings';
 import { ScriptBatchOrderError } from './ScriptBatchOrderError';
@@ -116,7 +117,12 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
     const cached = cache?.get(symbol);
     if (cached) return cached;
     const market = findMarket(symbol, account);
-    if (!market) throw new ScriptValidationError(`unknown market '${symbol}' on account '${account}'`);
+    if (!market) {
+      const listed = host.readMarkets?.(account) ?? host.getStore(account)?.markets;
+      throw new ScriptValidationError(
+        marketsNotLoadedMessage(symbol, listed) ?? `unknown market '${symbol}' on account '${account}'`,
+      );
+    }
     cache?.set(symbol, market);
     return market;
   };
@@ -210,6 +216,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         },
       },
       ...(batchAdmission ? { batchAdmission } : {}),
+      ...(host.classifyExposure ? { classify: host.classifyExposure } : {}),
       market: (symbol) => requireMarket(symbol, account),
       positions: (symbol) =>
         (host.getStore(account)?.positions ?? exchange.store?.positions ?? EMPTY).filter(

@@ -2474,6 +2474,8 @@ struct IoCore {
     delivered_slot: Option<CredentialSlot>,
     /// Each retried read's latest Error time and digit-normalised text, by call site.
     retried_failures: HashMap<&'static str, (f64, String)>,
+    /// Orders last reported by `Cx::order_accepted`, newest last.
+    accepted_orders: std::collections::VecDeque<String>,
     /// Working orders reported `orders.unreadable` and not yet cleared: (id, symbol).
     unreadable_orders: Vec<(String, String)>,
     exchange_cancels: crate::exchange_cancel::Reported,
@@ -2765,6 +2767,7 @@ impl Default for IoCore {
             socket_backoffs: Vec::new(),
             delivered_slot: None,
             retried_failures: HashMap::new(),
+            accepted_orders: Default::default(),
             unreadable_orders: Vec::new(),
             exchange_cancels: Default::default(),
             #[cfg(feature = "managed-sockets")]
@@ -3640,6 +3643,52 @@ impl<P> Cx<'_, P> {
     #[inline]
     pub fn notice_error(&mut self, level: Level, code: &'static str, error: &VenueError) {
         self.core().notice_error(level, code, error)
+    }
+
+    /// The venue took this acknowledged order. A venue that decides after its placement
+    /// answer reports each order's decision here or through [`Self::order_rejected`], so a
+    /// host can wait for it; an undecided row is reported through neither. Call it for every
+    /// decided row: only an order's first one is reported.
+    pub fn order_accepted(&mut self, id: &str) {
+        const KEPT: usize = 64;
+        let accepted = &mut self.io.core.accepted_orders;
+        if accepted.iter().any(|known| known == id) {
+            return;
+        }
+        accepted.push_back(id.into());
+        if accepted.len() > KEPT {
+            accepted.pop_front();
+        }
+        self.event(
+            Level::Info,
+            log_code::ORDER_ACCEPTED,
+            "Order accepted",
+            vec![("orderId", id.into())],
+        );
+    }
+
+    /// The account's order stream is subscribed: decisions on orders sent from here on arrive.
+    pub fn order_stream_live(&mut self) {
+        self.event(
+            Level::Info,
+            log_code::ORDER_STREAM_LIVE,
+            "Order updates connected",
+            Vec::new(),
+        );
+    }
+
+    /// The venue refused this acknowledged order after its placement answer. `filled` tells a
+    /// host that part of it had already executed.
+    pub fn order_rejected(&mut self, order: &crate::model::Order, error: &VenueError) {
+        let mut fields = vec![
+            ("orderId", order.id.as_str().into()),
+            ("orderType", order.kind.as_str().into()),
+        ];
+        if order.filled > 0.0 {
+            fields.push(("filled", order.filled.into()));
+        }
+        self.core()
+            .notice_error_with(Level::Error, log_code::ORDER_REJECTED, error, fields)
     }
 
     #[inline]
@@ -7894,6 +7943,34 @@ impl<V: Venue> Engine<V> {
                     cx.refuse_before_entry(
                         *command,
                         VenueError::new(crate::model::REDUCE_ONLY_LEGS_REFUSAL)
+                            .outcome(crate::Outcome::NotSent),
+                    );
+                    return;
+                }
+                // TEAL-1255: Spot has no short, so such a buy would spend cash; nothing is sent.
+                if let Command::PlaceOrders { command, orders } = &command
+                    && let Some((index, order, reason)) =
+                        orders.iter().enumerate().find_map(|(index, order)| {
+                            let spot = cx.store.market(&order.symbol)?.is_spot == Some(true);
+                            let reason = order.position_only_buy().filter(|_| spot)?;
+                            Some((index, order, reason))
+                        })
+                {
+                    // The whole batch is refused, so say which order caused it.
+                    let message = if orders.len() == 1 {
+                        reason.to_owned()
+                    } else {
+                        format!(
+                            "Order {} of {} ({} buy): {reason}",
+                            index + 1,
+                            orders.len(),
+                            order.symbol
+                        )
+                    };
+                    cx.refuse_before_entry(
+                        *command,
+                        VenueError::new(message)
+                            .kind(ErrorKind::InvalidInput)
                             .outcome(crate::Outcome::NotSent),
                     );
                     return;
