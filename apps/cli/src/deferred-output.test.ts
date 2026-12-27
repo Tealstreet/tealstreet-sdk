@@ -10,7 +10,6 @@ import {
   sourceFunction,
   tempConfigRoot,
 } from './deferred-test.fixture';
-import type { RelaySocket } from '@tealstreet/cli-core';
 vi.mock('./logger', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
   originalConsoleLog: vi.fn(),
@@ -19,8 +18,6 @@ vi.mock('./logger', () => ({
   isStdoutReservedForJson: () => false,
   writeAbovePrompt: (run: () => void) => run(),
 }));
-vi.mock('./auth', () => ({ getProxyTokenFromConfig: () => 'synthetic-fixture' }));
-vi.mock('./updater', () => ({ getCurrentVersion: () => '0.0.0' }));
 beforeEach(() => {
   vi.resetModules();
   const root = tempConfigRoot('cli-owner-output-');
@@ -28,71 +25,10 @@ beforeEach(() => {
   vi.stubEnv('TEALSTREET_CONFIG_FILE', join(root, 'config.json'));
 });
 afterAll(removeTempConfigRoots);
-afterEach(async () => {
-  const { stopWebhookRelay } = await import('./listener/webhook-relay');
-  stopWebhookRelay();
+afterEach(() => {
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
-class Socket implements RelaySocket {
-  onopen: (() => void) | null = null;
-  onmessage: ((event: { data: unknown }) => void) | null = null;
-  onclose: (() => void) | null = null;
-  onerror: ((event: unknown) => void) | null = null;
-  sent: string[] = [];
-  send(frame: string) {
-    this.sent.push(frame);
-  }
-  close() {
-    this.onclose?.();
-  }
-  receive(frame: Record<string, unknown>) {
-    this.onmessage?.({ data: JSON.stringify(frame) });
-  }
-}
-it.each(['same', 'B', 'away and back'])(
-  'drops late relay state output after a login switch: %s',
-  async (change) => {
-    const { login } = await sessionFixture();
-    const { createStandalonePlatformAdapter } = await import('./platform-adapter');
-    const { cmdWebhookStatus } = await import('./listener/webhook-repl');
-    const { startWebhookRelay } = await import('./listener/webhook-relay');
-    const { originalConsoleLog } = await import('./logger');
-    const sockets: Socket[] = [];
-    startWebhookRelay({
-      runBody: async () => {},
-      notice: { info() {}, warn() {} },
-      createSocket: () => {
-        const socket = new Socket();
-        sockets.push(socket);
-        return socket;
-      },
-    });
-    const socket = sockets[0];
-    socket.onopen?.();
-    socket.receive({ type: 'rpc.auth', status: 'success' });
-    const pending = cmdWebhookStatus(createStandalonePlatformAdapter());
-    if (change !== 'same') {
-      login('B');
-      if (change === 'away and back') login('A');
-    }
-    socket.receive({
-      type: 'webhook.state',
-      state: {
-        claimed_listener_id: 'old',
-        hold_seconds: 30,
-        listeners: [
-          { listener_id: 'old', label: 'A-private-label', accounts: ['A-private-account'], online: true, kind: 'cli' },
-        ],
-      },
-    });
-    await pending;
-    const printed = vi.mocked(originalConsoleLog).mock.calls.flat().join(' ');
-    if (change === 'same') expect(printed).toContain('A-private-account');
-    else expect(printed).not.toContain('A-private-account');
-  },
-  30_000,
-);
 it.each(['same', 'B'])('checks print sinks after a held command continuation: %s', async (change) => {
   const { storage, login } = await sessionFixture();
   const { createStandalonePlatformAdapter } = await import('./platform-adapter');

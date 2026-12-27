@@ -260,7 +260,10 @@ fn trigger_shape(order: &serde_json::Map<String, Value>) -> bool {
 
 // 116aeae12: protected Session controls pin Bybit's no-caller-ID protection path.
 pub(crate) fn bybit_protection(venue: &str, order: &serde_json::Map<String, Value>) -> bool {
-    matches!(venue, "bybit" | "bybitdemo" | "bybitinverse" | "bybitspot") && trigger_shape(order)
+    matches!(
+        venue,
+        "bybit" | "bybitdemo" | "bybitinverse" | "bybitspot" | "paper"
+    ) && trigger_shape(order)
 }
 
 /// Venues whose native adapter refuses a caller ID by order shape, so those submits
@@ -389,7 +392,11 @@ pub(crate) fn action_wire_fingerprint(
         .collect())
 }
 
-fn canonical_value(value: &Value, out: &mut String, depth: usize) -> Result<(), &'static str> {
+pub(crate) fn canonical_value(
+    value: &Value,
+    out: &mut String,
+    depth: usize,
+) -> Result<(), &'static str> {
     if depth > 32 || out.len() > SUBMIT_MAX {
         return Err("not sent: parameters too large");
     }
@@ -454,7 +461,7 @@ mod activation_tests {
     #[test]
     fn bybit_protection_omission_is_exact_and_keeps_plain_and_other_venues() {
         let plain = json!({"type":"limit","amount":0.01,"price":55000});
-        for venue in ["bybit", "bybitdemo", "bybitinverse", "bybitspot"] {
+        for venue in ["bybit", "bybitdemo", "bybitinverse", "bybitspot", "paper"] {
             assert!(!super::bybit_protection(venue, plain.as_object().unwrap()));
             for field in ["triggerPrice", "stopLoss", "takeProfit"] {
                 let mut order = plain.clone();

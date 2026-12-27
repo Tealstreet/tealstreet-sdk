@@ -11,7 +11,7 @@ afterEach(() => rmSync(root, { recursive: true, force: true }));
 
 function pack(changed: Record<string, string>): string {
   const files: Record<string, string> = {
-    'package.json': '{"private":true}',
+    'package.json': '{"private":true,"license":"MIT"}',
     'README.md': "import x from '@tealstreet/cosigned-client';",
     ...{ LICENSE: '', 'THIRD_PARTY_LICENSES.md': '', 'index.js': '', 'index.d.ts': '', 'a.js': '', 'a.d.ts': '' },
     ...{ 'wasm/a/safe_cex_wasm.js': '', 'wasm/a/safe_cex_wasm_bg.wasm': '' },
@@ -33,8 +33,9 @@ it('passes a private package with only the expected files', () => {
 });
 
 it.each([
-  ['a package npm would publish', { 'package.json': '{}' }, 'package.json is not private'],
+  ['a package npm would publish', { 'package.json': '{"license":"MIT"}' }, 'package.json is not private'],
   ['a dependency', { 'package.json': '{"private":true,"dependencies":{}}' }, 'has dependencies'],
+  ['another licence', { 'package.json': '{"private":true}' }, 'package.json is not MIT'],
   ['an unexpected file', { 'notes.txt': '' }, 'unexpected file notes.txt'],
   ['an internal import', { 'index.js': 'import "@tealstreet/utils"' }, 'an internal package import'],
   ['a tailnet address', { 'index.js': '"100.64.0.1"' }, 'a private network address'],
@@ -43,4 +44,12 @@ it.each([
 ])('refuses %s', (_, changed: Record<string, string>, problem) => {
   vi.spyOn(console, 'log').mockImplementation(() => undefined);
   expect(() => checkPack(pack(changed), ['a'])).toThrow(problem);
+});
+
+it('passes a release only at its own version and without the private guard', () => {
+  vi.spyOn(console, 'log').mockImplementation(() => undefined);
+  const release = pack({ 'package.json': '{"version":"1.2.3","license":"MIT"}' });
+  expect(() => checkPack(release, ['a'], '1.2.3')).not.toThrow();
+  expect(() => checkPack(release, ['a'], '1.2.4')).toThrow('package.json is 1.2.3, not 1.2.4');
+  expect(() => checkPack(pack({}), ['a'], '1.2.3')).toThrow('package.json is private');
 });
