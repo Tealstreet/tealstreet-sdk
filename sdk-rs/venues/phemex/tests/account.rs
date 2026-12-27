@@ -2061,6 +2061,42 @@ fn the_periodic_read_proves_nothing_from_a_possibly_cut_list() {
     assert!(e.store().order("one").is_some());
 }
 
+// Phemex sends `leavesQtyRq: 0` for a trigger order that has not fired (live, TEAL-1175).
+#[test]
+fn an_untriggered_stop_still_has_its_whole_size_to_go() {
+    for cumulative in [r#""cumQtyRq":"0","#, ""] {
+        let (mut e, a, s) = started();
+        seed(&mut e, &a);
+        authenticate(&mut e, s);
+        let row = format!(
+            r#"{{"orderID":"one","symbol":"BTCUSDT","side":"Sell","posSide":"Merged","orderType":"Stop","ordStatus":"Untriggered","orderQtyRq":"204",{cumulative}"leavesQtyRq":"0","stopPxRp":"68000","reduceOnly":true,"transactTimeNs":1700000000000000001}}"#
+        );
+        push_orders(&mut e, s, "snapshot", 1, &row);
+        let order = e.store().order("one").unwrap();
+        assert_eq!(
+            (order.amount, order.filled, order.remaining),
+            (204., 0., 204.)
+        );
+    }
+}
+
+// A whole-position stop has no size of its own: Auto SL knows its stop by that zero (`is_full_stop`).
+#[test]
+fn an_untriggered_whole_position_stop_keeps_no_size() {
+    let (mut e, a, s) = started();
+    seed(&mut e, &a);
+    authenticate(&mut e, s);
+    let row = r#"{"orderID":"one","symbol":"BTCUSDT","side":"Sell","posSide":"Merged","orderType":"Stop","ordStatus":"Untriggered","orderQtyRq":"0","cumQtyRq":"0","leavesQtyRq":"0","stopPxRp":"58000","reduceOnly":true,"closeOnTrigger":true,"transactTimeNs":1700000000000000001}"#;
+    push_orders(&mut e, s, "snapshot", 1, row);
+    let order = e.store().order("one").unwrap();
+    assert_eq!(
+        (order.amount, order.filled, order.remaining, order.price),
+        (0., 0., 0., 58_000.)
+    );
+    assert_eq!(order.kind, safe_cex_engine::model::OrderType::StopLoss);
+    assert!(order.reduce_only);
+}
+
 #[test]
 fn the_periodic_read_never_touches_a_stop() {
     let stop = order("Untriggered", 1_700_000_000_000_000_001)
@@ -2676,6 +2712,26 @@ fn review_b_c_a_lost_row_an_unapplied_incremental_row_reports_filled_is_forgotte
     assert!(
         sent.is_empty(),
         "a filled order's stale copy reached the wire: {sent:?}"
+    );
+}
+
+/// CodeRabbit (#4482): an unreadable finished row older than the order's native version
+/// keeps its lost copy, which may be the only evidence a cancel by id can route on.
+#[test]
+fn an_older_unreadable_cancel_keeps_the_lost_copy_a_cancel_needs() {
+    let (mut e, a, s) = started();
+    seed(&mut e, &a);
+    authenticate(&mut e, s);
+    push_orders(&mut e, s, "snapshot", 1, &order("New", 5));
+    e.store_mut().set_orders(vec![]);
+    let older = order("Canceled", 2).replace("Limit", "FutureKind");
+    push_orders(&mut e, s, "incremental", 2, &older);
+    assert!(e.store().lost_order("one").is_some());
+    let sent = review_b_c_cancel_requests(&mut e, "one");
+    assert_eq!(
+        sent.len(),
+        1,
+        "the live order's cancel never reached the wire"
     );
 }
 

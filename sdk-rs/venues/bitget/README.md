@@ -161,7 +161,10 @@ copy unsent rather than guessing a plan type or endpoint. A UTA entry preset can
 also prove its regular cancel route from its listed or kept limit parent on the
 same symbol, when neither has strategy metadata. Naming the entry with its
 dropped presets then sends one regular cancel for their shared native identity;
-a preset named alone still refuses rather than cancelling its entry. 25204 ends it as done,
+a preset named alone still refuses rather than cancelling its entry. In a cancel of several
+orders, a preset that cannot go alone stays and the rest are cancelled; an order Bitget refuses
+does not stop the ones after it, and the command fails naming each that stayed (TEAL-1169).
+An unclear answer still stops the rest. 25204 ends it as done,
 like a listed row; an Unknown or refused answer keeps the copy and is never
 resent. An entry's presets share its native id, so its accepted or 25204 cancel
 also ends the kept copies of `<id>__stop_loss` / `<id>__take_profit` that name
@@ -217,11 +220,65 @@ placement selections remain `invalidInput` / `notSent` (the caller's order-rejec
 warning category) with a short action rather than internal account-mode wording.
 See [Classic modify contract](https://www.bitget.com/docs/catalog/classic-contract-trade/classic-contract-trade#modify-order).
 
-A whole-position TP/SL (`pos_loss`/`pos_profit`, or UTA `tpslMode: full`) is
+A whole-position TP/SL (`pos_loss`/`pos_profit`, or a row marked `tpslMode: full`) is
 stored with amount 0 even when its row reports the current position size: it
 closes whatever is open when it triggers and holds no size. The close
 reservation (`reduceOrdersLockPositionSize`) therefore never counts it against a
 manual partial close (AGT-70); sized `loss_plan`/`profit_plan` rows keep their size.
+
+A unified account never says which kind a resting TP/SL is. Checked live 2026-12-24 in hedge
+mode: `unfilled-strategy-orders` and the `strategy-order` topic both leave `tpslMode` out, and a
+whole-position row carries the position's current size, updated as the position changes. Only
+`history-strategy-orders` names the mode, once the order has ended. So on UTA such a stop is
+stored with a size, unless its `clientOid` carries our mark (below). What follows, all checked live:
+
+- A price move is safe. `modify-strategy-order` keeps a whole-position stop whole, whatever `qty` is sent.
+- A size cannot be set on it. With a new price Bitget answers success and keeps its own size, so an
+  edit of both re-reads the row before it reports success. Only a row at the new price with the
+  requested size confirms it; the new price with another size reports the kept size. Every other
+  answer ends Unknown, sends nothing again and never stores the requested size. A size alone answers `25600`.
+- TP/SL orders of either kind hold no position size on UTA (`available` stays full and a partial
+  close is accepted). `reduceOrdersLockPositionSize` was established on Classic; hosts that apply it to a
+  UTA account refuse closes Bitget would accept.
+
+Not checked: whether Bitget ever lists a fixed-size stop with a `qty` other than its own, for
+example capped to a smaller position. Such an edit would be reported as a kept size.
+
+### Full stops on unified accounts (TEAL-1189)
+
+A stop or take profit with amount 0 whose caller ID starts `tsfullpos` is sent as `tpslMode: full` with no
+`qty`. Checked live 2026-12-24
+on XRPUSDT in hedge mode, long and short: it follows the position both ways, closes go through while it
+rests, and it ends with the position. In one-way mode a long's stop was placed, moved and ended with
+its position; following a size change was not checked there. A one-way row for a long reads
+`posSide: short`, `side: sell`, so one-way goes by `side`.
+
+- **Telling it apart.** Bitget's REST and stream rows leave `tpslMode` out and show the position's
+  current size. So its `clientOid` starts `tsfullpos`, minted by `mintClientOrderId`, and a row with that
+  prefix is stored with amount 0. The engine never adds the mark, except to put back an order that had it,
+  and never sends it on a stop with a size. Any other row keeps the size Bitget shows, including a
+  whole-position stop placed in Bitget's own app, and a full stop that joined one (Bitget keeps its ID).
+- **One per side.** Bitget keeps a single whole-position order per side for both legs. Placing another
+  answers success with the first one's `orderId` and `clientOid`, and removes any leg it leaves out. So
+  the other leg is always sent again: one accepted in the last 10 s, or its row, read when the order is sent.
+  If it changes before the request leaves, the order is refused `NotSent`.
+  The accepted one is a stand-in until its own row streams, or one whose `updatedTime` is after the
+  answer's `requestTime`; after that, newer rows replace it.
+- **A leg that may be whole-position.** A row Bitget named itself (`clientOid` equal to `orderId`) at the
+  position's size could be either kind. Its price goes along; if the answer names another order, one edit
+  takes the copy off again. With two or more such rows the stop is sent with the size held now, under an
+  unmarked ID. Limit: only a size exactly equal to the position's counts, so if the position changes
+  before the row does, a whole-position leg is missed and Bitget drops it.
+- **Cancelling one leg** edits it to `"0"` and resends the other; an empty value is ignored.
+- **Sizing one leg** takes it off the same way and places it as a sized stop; the other stays whole. If
+  Bitget refuses the size, the leg goes back as whole-position beside the other one as it is by then.
+  When two unmarked orders make that unsafe, it goes back sized and the message says so.
+  Not yet run live.
+- **Without the mark it is sized.** Amount 0 with any other caller ID, or none, keeps the size held now
+  (`partial`), as before. Auto SL's tag overwrites the mark, and a caller that sends no ID cannot say
+  whose stop it is, so neither ever shares the slot. An edit to amount 0 is sized too.
+
+TP/SL attached to an entry are separate orders with the entry's size, and a full stop leaves them alone.
 
 Inverse sizing and UTA bills/trailing remain outside the verified scope.
 Phase verification and review results live in `docs/plans/RUST_BITGET.md`.

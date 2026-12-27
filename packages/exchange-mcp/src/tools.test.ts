@@ -221,6 +221,51 @@ describe('order tools', () => {
     expect(placeOrder).toHaveBeenCalledWith(expect.objectContaining({ price: 79530.9, amount: 0.001 }));
   });
 
+  // The engine's exchange has the mode as a getter on its class.
+  it.each([
+    ['uta', 1, ['id']],
+    ['classic', 0.5, { orderIds: ['id'], notice: expect.stringContaining('Reduced from 1 to 0.5') }],
+  ])('sizes a full close by the detected Bitget mode: %s', async (mode, amount, result) => {
+    class Bitget {
+      name = 'bitget';
+      store = {
+        markets: [
+          {
+            reduceOnlyMarket: false,
+            symbol: 'BTCUSDT',
+            base: 'BTC',
+            quote: 'USDT',
+            precision: { amount: 0.001, price: 0.1 },
+            limits: { amount: { min: 0.001, max: 100 }, leverage: { min: 1, max: 100 } },
+          },
+        ],
+      };
+      placeOrder = vi.fn(async () => ['id']);
+      fetchPositions = async () => [{ symbol: 'BTCUSDT', side: 'long', contracts: 1, positionMode: 'hedged' }];
+      fetchOrders = async () => [
+        {
+          id: 'limit',
+          symbol: 'BTCUSDT',
+          type: 'limit',
+          side: 'sell',
+          price: 90000,
+          amount: 0.5,
+          filled: 0,
+          status: 'open',
+          reduceOnly: true,
+        },
+      ];
+      fetchTickers = async () => [{ symbol: 'BTCUSDT', last: 80000, mark: 80000 }];
+      get bitgetAccountMode() {
+        return mode;
+      }
+    }
+    const exchange = new Bitget();
+    const close = { symbol: 'BTCUSDT', side: 'sell', type: 'market', amount: 1, reduceOnly: true };
+    expect(await run('place_order', exchange, close)).toEqual(result);
+    expect(exchange.placeOrder).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ amount }));
+  });
+
   it('rounds an amended size to the lot step and refuses one that rounds to zero', async () => {
     const updateOrder = vi.fn(async () => ['id']);
     const market = { symbol: 'BTCUSDT', precision: { amount: 0.001, price: 0.1 } };

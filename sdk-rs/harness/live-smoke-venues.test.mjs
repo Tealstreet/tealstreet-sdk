@@ -69,7 +69,7 @@ test('OKX smoke profiles use default TLS on the exact live/demo entity host', ()
 test('every registry name has an explicitly reviewed environment or fails closed', () => {
   for (const venue of LIVE_SMOKE_VENUES) {
     // Spot replay qualification does not admit an unreviewed live profile.
-    if (['hyrotrader', 'derive', 'grvt', 'binancepm', 'binanceoptions', 'bingxspot', 'kucoinspot', 'txflow', 'lighter-robinhood'].includes(venue)) {
+    if (['hyrotrader', 'derive', 'grvt', 'binancepm', 'binanceoptions', 'bingxspot', 'kucoinspot', 'okxspot', 'okxdemospot', 'txflow', 'lighter-robinhood'].includes(venue)) {
       assert.throws(() => liveSmokeProfile(venue, 'mainnet', env), /no reviewed/);
       continue;
     }
@@ -87,7 +87,7 @@ test('every registry name has an explicitly reviewed environment or fails closed
 
 test('unreviewed profiles refuse all modes before credential access', () => {
   const env = new Proxy({}, { get: () => { throw new Error('credentials accessed'); } });
-  for (const venue of ['hyrotrader', 'grvt', 'binancepm', 'binanceoptions', 'bingxspot', 'kucoinspot', 'txflow', 'lighter-robinhood'])
+  for (const venue of ['hyrotrader', 'grvt', 'binancepm', 'binanceoptions', 'bingxspot', 'kucoinspot', 'okxspot', 'okxdemospot', 'txflow', 'lighter-robinhood'])
     for (const mode of [undefined, 'testnet', 'demo', 'mainnet'])
       assert.throws(() => liveSmokeProfile(venue, mode, env), /no reviewed/);
 });

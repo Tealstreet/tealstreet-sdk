@@ -1017,6 +1017,7 @@ impl MexcFutures {
                         bybit_slippage_tolerance_ticks: None,
                         implied_volatility: None,
                         attached_stop_scope: None,
+                        replaces_order_id: None,
                     };
                     // Checked before the cancel: a replacement below the minimum would lose the order.
                     let contract = cx

@@ -26,6 +26,9 @@ requests reject. Failed or ambiguous writes are never automatically replayed.
 HTTP 429, 408, and 5xx after dispatch explicitly report an unknown outcome and
 ask the caller to Check Open Orders. Native refusal text on these responses is
 diagnostic evidence only and cannot authorize a protective put-back.
+A stop cancelled while the order replacing it, or putting it back, is still
+unanswered is followed: that order is cancelled as soon as its id is known, and
+the amend fails saying so (TEAL-866).
 Transport loss and unusable write acknowledgements carry the same warning before
 aggregation, while preserving the original diagnostic separately.
 Joined failures retain the first uncertain leg's structured diagnostics and
@@ -35,9 +38,22 @@ IDs and reporting failed client identities at Error level. A failed native batch
 stops remaining placement dispatch and fails the command, retaining accepted IDs
 in the failure's partial outcome. Refused entries skip their attached children;
 a refused TP skips its SL, while the next independent entry can still be sent.
+
+Paradex has no bracket, parent or OCO field: attached legs are separate reduce-only
+orders, and an account with no position refuses them with
+`REDUCE_ONLY_WILL_INCREASE`. A limit that may rest (GTC, unset or post-only) with a
+stop-loss or take-profit is therefore refused whole, unsent, by the engine through
+`refusesRestingEntryLegs` (TEAL-1181). Market, IOC and FOK entries still carry legs.
+
 An Unknown placement halts all remaining writes for that action, the approved
 stop-after-UNKNOWN parity exception. Its failure includes
 "We couldn’t confirm this change. Check your open orders before trying again.", accepted IDs and uncertain placements.
+A placement answer (`NEW`) only says the request arrived. The account stream then
+sends one decision per order, usually within 0.2 s: `OPEN`, `UNTRIGGERED`, a fill, or
+`CLOSED` with a reason such as `NOT_ENOUGH_MARGIN` or `INVALID_TPSL_TRIGGER_PRICE`.
+Those become `order.accepted` and `order.rejected`, each naming its order; a `NEW`
+row reports neither. Stops attached to an entry are decided the same way, and a stop
+on a resting limit entry is refused (`REDUCE_ONLY_WILL_INCREASE`) while no position exists.
 The `order.outcome_unknown` event uses the static engine seal hook and the same
 closed projection for native-decoded failures. Its only fields are a bounded
 `paradex.<command>` label, literal `unknown` outcome, decimal request ID, placed
@@ -54,6 +70,25 @@ when no proof read was sent; transport failures omit status.
 Leverage requests carry a JSON integer.
 After an amendment, another amendment requires coherent native order evidence;
 an old replica response cannot restore the previous signed price, size or trigger.
+A stop cancelled and placed anew (see below) is a new order, so it carries the amended total
+less the fills, and a refused replacement puts the old stop back for what was unfilled
+(TEAL-866). A fill that lands during the cancel leaves its proof unconfirmed: nothing is
+placed and the error says to check open orders.
+
+`STOP_LOSS_MARKET` (bracket stops) and `TAKE_PROFIT_MARKET` orders are edited in place with
+`PUT /orders/{id}`. Paradex refuses that for `STOP_MARKET` and `STOP_LIMIT`
+(`ORDER_IS_NOT_OPEN`), so those are cancelled and placed anew. An accepted edit is not
+proof: Paradex answers 200 with the new trigger even when it then drops the edit, for a
+trigger past the market or a size above the position, and it reports no reason. The order
+is therefore re-read, up to three times. A row still at its old version is a refusal with
+the old stop open, and anything unproven is Unknown and never resent. That refusal is a
+read-back verdict, not an answer from Paradex.
+
+Checked live 2026-12-24: for a dropped edit `orders.ALL` sends the old row again within about
+30 ms, and that row and every read keep the old `last_updated_at`. The dropped trigger never
+showed on the stream. An applied edit sends one row with the new trigger and a newer
+`last_updated_at`. If the stream did show the edit but the reads keep the old version, the
+outcome is Unknown and the row goes back to what the reads show.
 
 `docs/plans/RUST_PARADEX.md` records phase reviews and replay gates. The harness
 verifies emitted authentication/order signatures independently and replays
