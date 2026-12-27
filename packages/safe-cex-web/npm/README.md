@@ -34,11 +34,13 @@ export async function connect(server: {
     onConnection: (connected, problem) => console.log(connected ? 'connected' : (problem?.message ?? 'reconnecting')),
     onSignIssue: ({ reason }) => console.warn('signing problem:', reason),
   });
-  const { exchange, ready } = await client.addAccount({
+  const { exchange, ready, keyUnchecked } = await client.addAccount({
     accountName: 'Main',
     exchangeName: 'hyperliquid',
     options: { applicationId: server.wallet, key: server.apiWallet, secret: server.apiWalletKey },
+    onCurrent: (current) => console.log(current ? 'up to date' : 'positions and orders may be old'),
   });
+  if (keyUnchecked) console.warn(keyUnchecked);
   exchange.on('error', (message: string) => console.error(message));
   await ready; // the server's first snapshot is in exchange.store
   return { client, exchange };
@@ -96,7 +98,23 @@ cases, at most 10 seconds apart:
   out. Any other error counts as `unavailable`.
 - A browser can't see why a server turned a connection away. If the server only answers it with HTTP
   401, a token that hasn't run out yet is reported as `unavailable`, and the message names both causes.
-- An account that was ready keeps its data while disconnected, and its `ready` stays resolved.
+- An account that was ready keeps its data while disconnected, and its `ready` stays resolved. Its
+  `current` says that the data may be old.
+
+## When the data is current
+
+`addAccount` returns `current`, and calls the account's `onCurrent(current)` each time it changes.
+While it is `true`, `exchange.store` holds the positions and orders as read on this connection.
+
+- It turns `false` as soon as the connection drops, before `onConnection(false)`. The old rows stay in
+  the store.
+- It turns `true` only when the server has sent both the positions and the orders again, complete.
+  `onConnection(true)` alone doesn't mean that, and neither does a change in the store.
+- It can also be `false` while connected: when the server is still reading the account, has itself
+  lost part of the exchange's data, or a message to the page was missed. Right after `ready` it may
+  therefore still be `false` for a moment.
+- A connection that dies silently is noticed only after up to about 30 seconds; `current` can't
+  change before that.
 
 ## Hyperliquid keys
 
@@ -110,12 +128,23 @@ Use an API wallet, not the wallet's own key: an API wallet cannot withdraw. `add
 Hyperliquid account without `applicationId`, because its balance, orders and positions would stay
 empty while its orders still went out.
 
+`addAccount` asks Hyperliquid whose key `secret` is, before anything is sent to the server or signed:
+
+| Hyperliquid's answer                                  | `addAccount`                                                            |
+| ----------------------------------------------------- | ----------------------------------------------------------------------- |
+| an API wallet approved for the account                | adds the account                                                        |
+| not an API wallet, or one approved for another wallet | fails; the message names the address the key belongs to                 |
+| none within 6 seconds, or one that settles nothing    | adds the account, with a message to show in the result's `keyUnchecked` |
+
+The wallet's own key is refused too. After `keyUnchecked` the key may be fine: don't call it wrong.
+
 The server also requires `hyperliquidSignerAddress`, the public address of the key that signs. The
 client works it out from `secret` and sends it, so **you don't set it**, and any value you pass is
 replaced. If `secret` isn't a 32-byte hex key there is no address to send, and the server refuses the
 account. The key itself never leaves the page.
 
-To trade a vault or sub-account through the same API wallet, add its address as `vault`.
+To trade a vault or sub-account through the same API wallet, add its address as `vault` and keep its
+master's or leader's wallet in `applicationId`.
 
 ## Venues
 

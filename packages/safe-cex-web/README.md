@@ -36,6 +36,11 @@ await exchange.placeOrder(order);
   route signs in or renews, so always return a current token.
 - `onConnection(false, problem)` says why the client can't connect: `unavailable` (it retries) or
   `tokenRefused` (only another token helps, and a pending `ready` rejects with `TokenRefusedError`).
+- `current` on the added account, and the `onCurrent` option of `addAccount`, say whether the store holds
+  the positions and orders as read on this connection. It is false from the drop until both have come
+  again complete.
+- `addAccount` refuses a Hyperliquid key that Hyperliquid says is not an API wallet approved for the
+  account. If it can't find out, it adds the account and says so in `keyUnchecked`.
 - One client per page. Add every account to it; `close()` ends their sessions on the server.
 - A dropped connection resumes the same session if it returns within 60 seconds of the server
   noticing the drop, which can itself take about 30 seconds. After that the server disposes of the

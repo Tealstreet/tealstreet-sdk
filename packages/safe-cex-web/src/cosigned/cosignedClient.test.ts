@@ -7,9 +7,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { TokenRefusedError } from './accessTokens';
 import { createCosignedClient, type CosignedClient } from './cosignedClient';
+import { checkHyperliquidKey } from './hyperliquidKeyCheck';
 import { createMockMarket } from './testMarket.fixture';
 
 vi.mock('@tealstreet/safe-cex/src', () => ({ createExchange: vi.fn() }));
+vi.mock('./hyperliquidKeyCheck', () => ({ checkHyperliquidKey: vi.fn() }));
 
 const SECRET = 'SECRET-CANARY';
 
@@ -52,7 +54,7 @@ function fakeEngine() {
     emitter,
     on: emitter.on.bind(emitter),
     off: emitter.off.bind(emitter),
-    store: { invalidateOrdersReadProof: vi.fn() } as Record<string, unknown>,
+    store: { invalidateOrdersReadProof: vi.fn(), loaded: {} } as Record<string, unknown>,
     isFrameFed: true,
     frameFedReady: Promise.resolve(true),
     ingestSourceFrame: vi.fn(() => true),
@@ -119,6 +121,7 @@ beforeEach(async () => {
   vi.mocked(createExchange)
     .mockReset()
     .mockResolvedValue(engine as never);
+  vi.mocked(checkHyperliquidKey).mockReset().mockResolvedValue(undefined);
   client = createCosignedClient({
     url: 'wss://host/account',
     getToken: async () => 'token',
@@ -183,6 +186,18 @@ describe('attaching an account', () => {
     await expect(add(over)).rejects.toThrow();
     expect(createExchange).not.toHaveBeenCalled();
     expect(latest().sent).toEqual([]);
+  });
+
+  it('builds and sends nothing for a key Hyperliquid refuses, and lets the account be added again', async () => {
+    await flush();
+    latest().open();
+    vi.mocked(checkHyperliquidKey).mockRejectedValueOnce(new Error('not approved'));
+    await expect(add()).rejects.toThrow('not approved');
+    expect(createExchange).not.toHaveBeenCalled();
+    expect(latest().sent).toEqual([]);
+    vi.mocked(checkHyperliquidKey).mockResolvedValueOnce('could not check');
+    expect((await add()).keyUnchecked).toBe('could not check');
+    expect((await flush(), latest().of('init'))).toHaveLength(1);
   });
 
   it('never asks the server to run an account this page cannot sign for', async () => {
@@ -734,6 +749,88 @@ describe('reconnecting', () => {
     }
     expect(latest()).toBe(busy);
     expect(busy.of('echo-res')).toHaveLength(12);
+  });
+});
+
+describe('whether the account data is current', () => {
+  const COMPLETE = { orders: true, positions: true, positionsComplete: true };
+  const onCurrent = vi.fn();
+  /** A frame, after which the store says this of itself. */
+  const frame = (loaded: object, over: object = {}) => {
+    engine.ingestSourceFrame.mockImplementationOnce(() => {
+      engine.store.loaded = loaded;
+      return true;
+    });
+    snapshot(over);
+  };
+  async function current() {
+    await flush();
+    latest().open();
+    const account = await add({ onCurrent });
+    frame(COMPLETE);
+    expect(account.current).toBe(true);
+    return account;
+  }
+  beforeEach(() => {
+    onCurrent.mockReset();
+  });
+
+  it('turns stale at the drop, before the page hears of it, and stays so until the new snapshot', async () => {
+    const account = await current();
+    latest().close(1006);
+    expect(account.current).toBe(false);
+    await redial();
+    await vi.advanceTimersByTimeAsync(5000);
+    // The store still says its old rows are complete.
+    expect(engine.store.loaded).toBe(COMPLETE);
+    expect(account.current).toBe(false);
+    frame(COMPLETE);
+    expect(account.current).toBe(true);
+    expect(onCurrent.mock.calls).toEqual([[true], [false], [true]]);
+  });
+
+  it.each([
+    ['orders', { ...COMPLETE, orders: false }],
+    ['positions', { orders: true, positions: false }],
+    ['a complete list of positions', { orders: true, positions: true }],
+    ['orders newer than a gap', { ...COMPLETE, ordersStale: true }],
+  ])('waits for %s', async (_, loaded) => {
+    const account = await current();
+    latest().close(1006);
+    await redial();
+    frame(loaded);
+    expect(account.current).toBe(false);
+    frame(COMPLETE, { seq: 2, snapshot: false });
+    expect(account.current).toBe(true);
+  });
+
+  it('turns stale when a frame is missed or refused, until the next snapshot', async () => {
+    const account = await current();
+    frame(COMPLETE, { seq: 3, snapshot: false });
+    expect(account.current).toBe(false);
+    engine.ingestSourceFrame.mockReset().mockReturnValue(true);
+    frame(COMPLETE);
+    expect(account.current).toBe(true);
+    engine.ingestSourceFrame.mockReturnValueOnce(false);
+    snapshot({ seq: 2, snapshot: false });
+    expect(account.current).toBe(false);
+    frame(COMPLETE, { seq: 3, snapshot: false });
+    expect(account.current).toBe(false);
+  });
+
+  it('can be acted on at once, and survives a handler that throws', async () => {
+    const problem = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    onCurrent.mockImplementation((now) => {
+      if (now) engine.emitter.emit('callMethod', { requestId: 'q1' });
+      else throw new Error('host');
+    });
+    const account = await current();
+    expect(latest().of('msg')).toMatchObject([{ op: 'callMethod' }]);
+    latest().close(1006);
+    expect(problem).toHaveBeenCalledOnce();
+    account.dispose();
+    expect(account.current).toBe(false);
+    expect(onCurrent).toHaveBeenCalledTimes(2);
   });
 });
 
