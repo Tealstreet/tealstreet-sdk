@@ -2,6 +2,7 @@
 //! A host names it at construction (`builderFeeBps`) and again with `SetBuilderFee`, so a
 //! rate read late reaches a running engine. Hosts that never name one keep the venue's
 //! standard fee.
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
 /// One hundredth of a basis point: the finest step a rate has.
@@ -22,7 +23,7 @@ pub enum BuilderFee {
 }
 
 impl BuilderFee {
-    /// A rate that is missing, malformed or above the cap is unknown, never the standard fee.
+    /// A rate that is missing, too fine or above the cap is unknown, never the standard fee.
     pub fn from_bps(bps: Option<f64>) -> Self {
         let Some(units) = bps.map(|bps| bps * 100.0) else {
             return Self::Unknown;
@@ -52,12 +53,47 @@ impl BuilderFee {
     }
 }
 
-/// `null` is unknown; an absent field takes the default through `#[serde(default)]`.
+/// Anything but a number is unknown, so a malformed rate never becomes the standard fee;
+/// an absent field takes the default through `#[serde(default)]`.
 impl<'de> Deserialize<'de> for BuilderFee {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(Self::from_bps(
-            serde_json::Value::deserialize(deserializer)?.as_f64(),
-        ))
+        deserializer.deserialize_any(RateVisitor)
+    }
+}
+
+struct RateVisitor;
+
+impl<'de> Visitor<'de> for RateVisitor {
+    type Value = BuilderFee;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a builder rate in basis points")
+    }
+    fn visit_f64<E: serde::de::Error>(self, bps: f64) -> Result<BuilderFee, E> {
+        Ok(BuilderFee::from_bps(Some(bps)))
+    }
+    fn visit_u64<E: serde::de::Error>(self, bps: u64) -> Result<BuilderFee, E> {
+        self.visit_f64(bps as f64)
+    }
+    fn visit_i64<E: serde::de::Error>(self, bps: i64) -> Result<BuilderFee, E> {
+        self.visit_f64(bps as f64)
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<BuilderFee, E> {
+        Ok(BuilderFee::Unknown)
+    }
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<BuilderFee, E> {
+        self.visit_unit()
+    }
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<BuilderFee, E> {
+        self.visit_unit()
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<BuilderFee, A::Error> {
+        IgnoredAny.visit_seq(seq)?;
+        self.visit_unit()
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<BuilderFee, A::Error> {
+        IgnoredAny.visit_map(map)?;
+        self.visit_unit()
     }
 }
 
@@ -85,12 +121,21 @@ mod tests {
                 "{bps}"
             );
         }
-        for json in ["null", r#""2""#, "true", "{}"] {
-            assert_eq!(
-                serde_json::from_str::<BuilderFee>(json).unwrap(),
-                BuilderFee::Unknown,
-                "{json}"
-            );
+        let parse = serde_json::from_str::<BuilderFee>;
+        assert_eq!(parse("1").unwrap(), BuilderFee::Rate(100));
+        assert_eq!(parse("2.5").unwrap(), BuilderFee::Rate(250));
+        for json in [
+            "null",
+            "-1",
+            r#""2""#,
+            r#""\n2""#,
+            "true",
+            "[]",
+            "[1]",
+            "{}",
+            r#"{"a":[1]}"#,
+        ] {
+            assert_eq!(parse(json).unwrap(), BuilderFee::Unknown, "{json}");
         }
     }
 
