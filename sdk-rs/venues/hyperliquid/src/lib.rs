@@ -49,6 +49,21 @@ pub struct Builder {
     pub f: u32,
 }
 
+impl Builder {
+    /// The builder orders carry when the host names none.
+    pub fn default_for(testnet: bool) -> Self {
+        let wallet = if testnet {
+            "0x76676949EA8f83A3a461AdfefD9a8C35d8e41fba"
+        } else {
+            "0xea629e1e8534B82f704A818643F2DAF38cB7Fd4d"
+        };
+        Self {
+            b: wallet.into(),
+            f: 10,
+        }
+    }
+}
+
 /// Discovery retry key for the merged spot catalogue; no dex is named `@`.
 const SPOT_SCOPE: &str = "@spot";
 /// Discovery retry key for the HIP-3 dex list (`perpDexs`).

@@ -7,6 +7,24 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — #4717 merged with master: ceilings
+
+Merging master `1df925b677` into #4717 (base `8884c92fd9`). Each cap is max(master, PR, master + PR - base). Families not
+listed are master's. CI's measurement on the merged head supersedes these if it differs.
+
+| module | cap base | cap PR | cap master | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| bingx | 2653184 | 2664448 | 2656256 | 2667520 |
+| bitget | 3306496 | 3324928 | 3308544 | 3326976 |
+| bybit | 3059712 | 3078144 | 3061760 | 3080192 |
+| hyperliquid | 2725888 | 2738176 | 2727936 | 2740224 |
+| kraken | 2593792 | 2605056 | 2595840 | 2607104 |
+| kucoinspot | 2924544 | 2940928 | 2926592 | 2942976 |
+| orderly | 2071552 | 2082816 | 2073600 | 2084864 |
+| phemex | 2469888 | 2481152 | 2471936 | 2483200 |
+| woo | 3193856 | 3208192 | 3195904 | 3210240 |
+| combined | 20234240 | 20265984 | 20242432 | 20274176 |
+
 ## 2026-12-27 — #4717 raises the Woo and Orderly and Phemex and Hyperliquid and Bingx and Kraken and Bybit and Kucoinspot and Bitget and combined ceilings
 
 feat(engine): report every delivery of a watched ticker and whether its last is a trade (TEAL-750) CI measured `a85d8192` at the sizes below. Each cap is rule 17 on that: plus the
