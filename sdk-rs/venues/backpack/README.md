@@ -45,6 +45,15 @@ open for editing on Backpack. Later REST or stream omissions do not clear that
 fence during the session. SDK-created standalone limit brackets keep their
 existing client-ID linkage and amend behavior.
 
+## Moved stops keep their trigger source (TEAL-1158)
+
+Moving a stop-loss or take-profit (price, size or both) re-places it with the
+`triggerBy` it rested on, read from REST `triggerBy` or stream `B`. Backpack's
+[order API](https://docs.backpack.exchange/#tag/Order) lists `MarkPrice`,
+`LastPrice` and `IndexPrice`. An order with no known source is placed on mark, the
+SDK default. PARITY-EXCEPTION: legacy TS never read the source back, so it
+re-placed every moved stop on mark.
+
 ## Limit amends (TEAL-239)
 
 Backpack's [order API](https://docs.backpack.exchange/#tag/Order) documents execute,
@@ -74,6 +83,32 @@ older limits alongside markets retained by a partial refresh. Prices can move
 after this check, so a later ambiguous replacement reply remains Unknown and is
 never retried. This is a deliberate parity exception: legacy TS cancels without
 checking the published limit band.
+
+## Amend size and put-back (TEAL-1160, TEAL-866)
+
+Backpack has no order modify, so an amend cancels and places again. The amended size is
+the order's new total, so the replacement is that total less every fill. Fills come from
+the cancel reply's `executedQuantity` (documented as required, with `id` and `status`) or
+the order stream, whichever is higher, so one that lands during the cancel counts.
+
+- Nothing left: refused before the cancel when the known fills show it, otherwise nothing
+  is placed and the error says the order had already filled.
+- Below the market minimum: refused before the cancel when the known fills show it,
+  otherwise the error says the rest was not placed.
+- A reply without this order's ID, a terminal status and its fills: nothing is placed and
+  the outcome is Unknown. A stop or take profit is still replaced for its planned size,
+  because it is reduce-only and withholding it would leave the position unprotected.
+
+A trigger-limit order stays one: the edited price moves its trigger, and its own limit
+price and trigger source are kept. Both rules are deliberate parity exceptions: legacy TS
+places the whole total again, and a trigger-limit as a plain limit at the trigger price.
+Neither has been run live.
+
+A stop, take profit or trigger order whose replacement is refused is put back for what the
+cancel's `executedQuantity` leaves unfilled, once an open-orders read shows no replacement
+resting. The new stop is not placed first: that Backpack accepts a second reduce-only stop
+beside the old one is unproven. With no cancel proof, a lost read or a refused put-back, the
+error says the stop was removed and must be placed again.
 
 ## Entry-cancel TP/SL cascade (TEAL-180)
 
@@ -223,7 +258,10 @@ Unknown replies stop without another write. Background missing-trigger-source
 repair continues its separate legacy cancel/re-place behavior.
 
 Account leverage is global. Position mode is fixed hedged, and margin mode is
-fixed cross; requests for another mode return an error. Private reconciliation
+fixed cross; requests for another mode return an error. A streamed position has no
+leverage field, so its leverage is `1 / f` (initial margin fraction) to two
+decimals: 0.4 is 2.5x. PARITY-EXCEPTION (TEAL-1251): legacy TS rounds it to a whole
+number, so 2.5x read as 3x until the next account read. Private reconciliation
 runs every ten seconds. Failed reads preserve prior state; stream revisions
 protect newer data from delayed snapshots. Execution IDs suppress duplicate
 fills. Missing trigger sources on existing protection orders are repaired by
@@ -249,3 +287,19 @@ Tests use documented payloads and public deterministic signing keys. Generate
 the private replay tape with `corepack yarn -s rust:private-tape-backpack`; the
 public fixture comes from a read-only live recording. Gate corrections for TS
 mapping and throttling defects are declared in `../../harness/gate.mjs`.
+
+## Causal open-orders read (TEAL-1006)
+
+`refreshes_orders` is true: an accepted [`GET /api/v1/orders`](https://docs.backpack.exchange/)
+commits an account cover. Without a symbol it returns every open order in one unpaged answer, and
+its rows carry the trigger fields. The cover speaks only for markets the client carries: an order
+on any other market (spot, hidden, delisted) is skipped, does not block the cover and is never
+claimed as absent. A failed read, a carried row that does not map, a row naming no market, a
+working order on a market whose catalogue row was malformed, or an order change or placement
+answer while the read was out leaves it without a cover; an overtaken refresh reads again after
+one second.
+
+A read that proposes or settles a trigger repair commits its cover first, so uncertain-order holds
+lift meanwhile. Only a read that starts a repair, or retires one whose order has gone, then withdraws
+its causal token, and the next read answers the ask. A repair that just waits for its order withdraws
+nothing. An uncertain write starts no extra read, as before.

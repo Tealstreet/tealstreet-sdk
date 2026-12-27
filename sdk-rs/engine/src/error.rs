@@ -20,6 +20,11 @@ pub const REDUCE_ONLY_REFUSED: &str = "the reduce-only order would not reduce a 
 /// it, because it would have taken liquidity. Consumers test `message.ends_with` it (TEAL-209).
 pub const POST_ONLY_REFUSED: &str = "the post-only order would have taken liquidity";
 
+/// What an order with no confirmed outcome tells the user, bracket-cancel notes included. NX
+/// keeps this exact text on screen (`UNKNOWN_ORDER_OUTCOME_MESSAGE`), as it does "may still be open".
+pub const UNCONFIRMED_ORDER: &str =
+    "We couldn’t confirm this order. Check Open Orders and Positions before trying again.";
+
 /// `message` with its closing full stop dropped and [`POST_ONLY_REFUSED`] appended, for a site
 /// whose kind and outcome are not a plain refusal (a venue that cancelled the resting order).
 pub fn post_only_refused_text(message: &str) -> String {

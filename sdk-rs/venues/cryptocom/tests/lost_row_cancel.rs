@@ -31,8 +31,8 @@ fn listed() -> Harness {
     let mut h = Harness::new();
     h.reply("get-positions", EMPTY);
     h.reply("user-balance", BALANCE);
-    h.reply("private/get-open-orders", &list(&[ORDER]));
     h.reply("advanced/get-open-orders", &list(&[&stop()]));
+    h.reply("private/get-open-orders", &list(&[ORDER]));
     assert!(h.engine.store().order(LIMIT_ID).is_some());
     assert!(h.engine.store().order(STOP_ID).is_some());
     h.actions.clear();

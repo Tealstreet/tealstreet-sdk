@@ -18,6 +18,9 @@ host-executor = []
 # Native instrument labels (Binance, Bybit builds), projected for the TradFi
 # guard; without it the projection reports none.
 product-semantics = ["safe-cex-engine/product-semantics"]
+# Venues that stream tickers by interest (Bybit): an algo reads a price nothing streams
+# before it trades on it (`AlgoCx::fresh_price`).
+ticker-interest = ["safe-cex-engine/command-ticker-interest"]
 
 [dependencies]
 safe-cex-engine.workspace = true

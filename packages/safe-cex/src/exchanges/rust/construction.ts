@@ -30,7 +30,7 @@ export type RemoteSigningPolicy = Readonly<{
   signatureEncoding?: 'hex' | 'base64' | 'hex-base64';
   passphraseHeader?: string;
   wire?: Readonly<{
-    exchangeName: ExchangeName; extraData?: 'bybitExpiry' | 'binanceSpot' | 'secondsTimestamp'; requestId?: string;
+    exchangeName: ExchangeName; extraData?: 'bybitExpiry' | 'binanceSpot' | 'secondsTimestamp';
     /** Signed literal after a seconds login stamp; required by `secondsTimestamp`. */
     secondsSuffix?: Readonly<{ method: string; path: string }>;
   }>;

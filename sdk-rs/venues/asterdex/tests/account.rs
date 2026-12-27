@@ -68,6 +68,22 @@ impl H {
         h.reply("/positionRisk", POSITION);
         h
     }
+    /// Streaming, with the first `/account` read still out.
+    fn unread_balance() -> Self {
+        let mut h = Self::bare(Options {
+            key: Some("documented-key".into()),
+            secret: Some("synthetic-secret".into()),
+            ..Default::default()
+        });
+        h.engine.start(h.now);
+        h.collect();
+        h.reply("/time", r#"{"serverTime":1700000000000}"#);
+        h.reply("/exchangeInfo", MARKETS);
+        h.reply("/listenKey", r#"{"listenKey":"private-contract"}"#);
+        let socket = h.socket();
+        h.event(Event::WsOpened { socket });
+        h
+    }
     /// Startup answered by path in whatever order it asks: V3 startup's request
     /// order is not fixed, so a scripted sequence can find a read not yet issued.
     fn settled(options: Options, open_orders: &str) -> Self {
@@ -319,6 +335,28 @@ fn stale_rest_cannot_overwrite_newer_positions_or_balance() {
     assert_eq!(h.engine.store().balance().total, 1010.0);
     assert_eq!(h.engine.store().positions()[0].side, PositionSide::Short);
     assert_eq!(h.engine.store().positions()[0].contracts, 2.0);
+}
+/// TEAL-1133: a push carries only what changed, so the first full read loads the balance.
+#[test]
+fn a_push_before_the_first_read_loads_no_balance() {
+    let mut position_only = account(json!(10), "1", "BOTH");
+    position_only["a"]["B"] = json!([]);
+    let legacy =
+        json!({"e":"outboundAccountPosition","E":10,"B":[{"a":"USDT","f":"900","l":"110"}]});
+    for push in [position_only, account(json!(10), "1", "BOTH"), legacy] {
+        let mut h = H::unread_balance();
+        let read = h.take("/account");
+        h.ws(push.clone());
+        assert!(!h.engine.store().loaded().balance, "{push}");
+        // The read predates the push, so it is asked again.
+        h.respond(read, BALANCE);
+        assert!(!h.engine.store().loaded().balance, "{push}");
+        h.fire_after(1_000.0);
+        h.reply("/account", BALANCE);
+        assert!(h.engine.store().loaded().balance);
+        assert_eq!(h.engine.store().balance().total, 1000.0);
+        assert_eq!(h.engine.store().balance().upnl, 5.0);
+    }
 }
 #[test]
 fn authoritative_balance_between_events_does_not_double_count_usdt() {
@@ -2992,4 +3030,17 @@ fn a_list_that_still_holds_an_ended_order_never_covers() {
         r#"[{"symbol":"BTCUSDT","orderId":123,"price":"100","origQty":"2","executedQty":"0","status":"NEW","side":"BUY","type":"LIMIT","time":10}]"#,
     );
     assert!(!covered(&mut h));
+}
+/// The cover speaks only for carried markets; an unreadable row naming none might be on one.
+#[test]
+fn an_uncarried_market_leaves_the_carried_ones_covered_and_an_unnamed_one_does_not() {
+    let unreadable = COVER_STOP.replace(r#""origQty":"1""#, r#""origQty":"bad""#);
+    for (symbol, proves) in [("GONEUSDT", true), ("", false)] {
+        let mut h = H::new();
+        ask_for_cover(&mut h);
+        let other = unreadable.replace("BTCUSDT", symbol);
+        h.reply("/openOrders", &format!("[{COVER_LIMIT},{other}]"));
+        assert_eq!(covered(&mut h), proves, "{symbol}");
+        assert!(h.engine.store().order("200").is_some());
+    }
 }

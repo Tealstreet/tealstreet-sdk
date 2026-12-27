@@ -79,6 +79,7 @@ impl From<AutoStopNoneReason> for DecisionResult {
             AutoStopNoneReason::PastMaxLoss => DecisionResult::PastMaxLoss,
             AutoStopNoneReason::NoFit => DecisionResult::NoFit,
             AutoStopNoneReason::Liquidation => DecisionResult::Liquidation,
+            AutoStopNoneReason::StopLimit => DecisionResult::StopLimit,
         }
     }
 }
@@ -311,6 +312,9 @@ pub enum LifecycleEvent {
     Resized,
     StopGone,
     Warning,
+    /// The venue refused a stop (`from`) for its distance, and the side now prices within
+    /// `max_adverse_move_bps` (TEAL-643).
+    RepricedToBand,
 }
 
 /// Why an open side has no live stop.
@@ -434,6 +438,8 @@ pub enum RecordBody {
         from: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         to: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_adverse_move_bps: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         message: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -772,8 +778,33 @@ impl AutoStopTelemetry {
             order_id,
             from: finite(from),
             to: finite(to),
+            max_adverse_move_bps: None,
             message: message.map(scrubbed).filter(|text| !text.is_empty()),
             position_open,
+        };
+        self.emit(k, side, now, body, out);
+    }
+
+    /// TS: recordAutoStopLifecycle `repricedToBand`.
+    #[allow(clippy::too_many_arguments)] // the record's own fields
+    pub fn repriced_to_band(
+        &mut self,
+        k: &str,
+        side: &AutoStopWhere,
+        from: Option<f64>,
+        max_adverse_move_bps: f64,
+        message: &str,
+        now: f64,
+        out: &mut Vec<Event>,
+    ) {
+        let body = RecordBody::Lifecycle {
+            event: LifecycleEvent::RepricedToBand,
+            order_id: None,
+            from: finite(from),
+            to: None,
+            max_adverse_move_bps: finite(Some(max_adverse_move_bps)),
+            message: Some(scrubbed(message)).filter(|text| !text.is_empty()),
+            position_open: None,
         };
         self.emit(k, side, now, body, out);
     }

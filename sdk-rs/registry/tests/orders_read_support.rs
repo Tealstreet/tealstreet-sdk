@@ -8,6 +8,7 @@ use safe_cex_venues::{EngineOptions, Visit, build, supported};
 const COVERS: &[&str] = &[
     "apexomni",
     "asterdex",
+    "backpack",
     "binance",
     "binanceinverse",
     "binancepm",
@@ -17,20 +18,25 @@ const COVERS: &[&str] = &[
     "bitget",
     "bitgetinverse",
     "bitgetusdc",
+    "bitrue",
     "blofin",
     "bybit",
     "bybitdemo",
     "bybitinverse",
     "bybitspot",
     "paper",
+    "cryptocom",
+    "derive",
     "hyperliquid",
     "hyperliquidspot",
     "lighter",
     "lighter-robinhood",
     "okx",
     "okxdemo",
+    "okxdemospot",
     "okxeu",
     "okxeudemo",
+    "okxspot",
     "paradex",
     "phemex",
 ];
@@ -38,14 +44,10 @@ const COVERS: &[&str] = &[
 const ASK_ONLY: &[&str] = &["txflow"];
 /// Refuse the ask `Unsupported`.
 const UNSUPPORTED: &[&str] = &[
-    "backpack",
-    "bitrue",
     "bitunix",
     "hyrotrader",
     "coinbase",
     "coinbasespot",
-    "cryptocom",
-    "derive",
     "grvt",
     "kraken",
     "krakenspot",
@@ -90,7 +92,9 @@ fn every_venue_declares_its_orders_read_support_here() {
     let mut wrong = Vec::new();
     let mut checked = 0;
     for name in aliases().into_iter().filter(|name| supported(name)) {
-        let mut options = serde_json::json!({ "publicDataOnly": true, "testnet": true });
+        // OKX Spot refuses the flag: its demo is the separate okxdemospot venue.
+        let mut options =
+            serde_json::json!({ "publicDataOnly": true, "testnet": name != "okxspot" });
         if name == "hyrotrader" {
             options["endpoints"] = serde_json::json!({
                 "rest": "https://hyro.test", "publicWs": "wss://hyro.test/public", "privateWs": "wss://hyro.test/private",

@@ -81,7 +81,14 @@ One whole-plan admission gate exists (AGT-286, Sam): a new start whose smallest
 slice (the worst draw randomness allows, floored to the step as `whole_steps` sends
 it, as the web preflight checks) is below the
 larger of the amount step and the venue's minimum is refused with `TWAP <symbol>
-rejected: a slice is below the market minimum; use fewer slices or a larger size`.
+rejected: ` and, on a native host, the web preflight's sentence with its numbers
+(`src/refusal.rs`): mobile and other DELEGATED clients see only this text (TEAL-121).
+In wasm it stays `a slice is below the market minimum; use fewer slices or a larger size`.
+`packages/safe-cex/src/__tests__/fixtures/twap-slice-refusals.json` runs through both
+sentence builders, so change them together.
+Amounts are scaled by `contract_size` only where `OrderMinimum::contracts` says slices
+count contracts (`sliceMinimum` returns the same flag): Bitrue, WEEX and Coinbase's INTX
+and DRB perps publish a multiplier although their amounts are already in coin.
 The step and minimum are the venue's own for the slice kind
 (`AlgoStore::order_minimums`), in order units. OKX and BloFin keep
 `limits.amount.min` as `minSz * ctVal` in base, and MEXC scales its step to base,
@@ -96,7 +103,7 @@ A limit plan can still send a market order (no ticker, or a timeout/fail
 MARKET_LOT_SIZE is refused by the engine and recorded as a definite refusal.
 PARITY-EXCEPTION: legacy TS `TwapInstance` has no start gate, and a caller
 preflight that compares slices with raw `limits.amount.min` disagrees on these markets.
-The text is static and the step and minimum share one `amount_rules` market read
+The wasm text is static and the step and minimum share one `amount_rules` market read
 because every venue's wasm carries this code; the web preflight names the numbers.
 A 1000-slice plan of sub-step slices used to start and refuse, and toast, every
 slice. The minimum also covers the venue's minimum order value (TEAL-121):
@@ -242,7 +249,10 @@ order a failed cancel left uncancelled and not seen ending is toasted, naming it
 per element: refused, or with the standard check-your-orders wording when
 unconfirmed. A lost row's refusal is always unconfirmed. Never resent.
 
-An Unknown halt still issues no write (#3355 above). Instead it names each
+An Unknown halt still issues no write (#3355 above). A chase slice it halts with an order on
+its way stays in the chaser book until that placement answers, and the order is then named; a
+nuke or disposal settling that chase cancels it instead, disposal only until its deadline (TEAL-1066).
+A nuke that comes after the order landed cancels it too, even once the chase has finished; disposal then leaves it. For direct slices, the halt names each
 resting slice by side, size, price and order id, as do a refused restore and an
 owner change, which may not write for another owner.
 A limit slice whose placement answers after an owner change is named the same

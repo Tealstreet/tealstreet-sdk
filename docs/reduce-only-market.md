@@ -80,18 +80,43 @@ market closes through the existing SDK reference path (not a test-order endpoint
 These are acceptance checks, not evidence that every order shape is enforced.
 They do not change `enforcesReduceOnly`.
 
-The remaining checks did not establish live acceptance:
+### Production engine checks, 2026-12-23
 
-- Binance returned a key/IP/permission refusal. Bybit, OKX/EU, BloFin, KuCoin,
-  Phemex and MEXC refused the current source IP; Backpack returned Forbidden.
-- The available GRVT, Lighter/Robinhood, Paradex, AsterDEX and ApeX entries did
-  not supply all ancillary account/signer parameters to the probe. HyroTrader's
-  endpoint configuration was unavailable. These values rely on API evidence;
-  HyroTrader remains false.
-- No complete usable key was available to this probe for BingX or WOO. No
-  corresponding configured account was found for Crypto.com, Derive, Orderly,
-  or WEEX. Their true values rely on the API evidence above.
-- Spot, options and demo variants were not separately traded. Venue and alias
+These ran through the production Rust engine build (`145407dcb3`). Each venue
+opened a small long with a market order and closed it with a reduce-only MARKET
+order of the exact size. A second long was then closed with a reduce-only MARKET
+order three times its size. The captured requests carried that full size, so the
+result is the venue's own handling; Lighter's request body was not readable. No
+venue flipped the position.
+
+| Venue / market                    | Exact-size close | Close larger than the position                                     |
+| --------------------------------- | ---------------- | ------------------------------------------------------------------ |
+| Bybit linear, inverse and options | filled, flat     | accepted, filled only the position, flat                           |
+| OKX swaps                         | filled, flat     | accepted, filled only the position, flat                           |
+| Phemex perpetuals                 | filled, flat     | accepted, filled only the position, flat                           |
+| BloFin perpetuals (hedge mode)    | filled, flat     | accepted, filled only the position, flat                           |
+| WOO X perpetuals                  | filled, flat     | accepted, filled only the position, flat                           |
+| ApeX Omni perpetuals              | filled, flat     | accepted, filled only the position, flat                           |
+| AsterDEX perpetuals               | filled, flat     | accepted, filled only the position, flat                           |
+| Lighter (Robinhood) perpetuals    | filled, flat     | accepted, filled only the position, flat                           |
+| KuCoin futures                    | filled, flat     | order ID returned, then canceled with no fill; position stays open |
+| Paradex perpetuals                | filled, flat     | rejected with `REDUCE_ONLY_WILL_INCREASE`; position stays open     |
+
+On KuCoin and Paradex a close must not be larger than the position: the venue
+closes nothing instead of the part that fits.
+
+These venues still rest on the API evidence above:
+
+- Binance refused the available key (key, IP or permissions).
+- GRVT loaded, but the account's builder fee authorization is too low for the
+  engine to place an order.
+- Backpack loaded with no balance. Lighter itself was not traded, only its
+  Robinhood deployment.
+- BingX, Derive, Orderly and its aliases, WEEX and Coinbase international had no
+  complete key. MEXC, OKX EU and Crypto.com were not tested.
+- HyroTrader remains false.
+- Apart from Bybit options, spot, options and demo variants were not separately
+  traded. Venue and alias
   values are pinned by the manifest tests. Per-market values are pinned by the
   venues' catalogue tests: Hyperliquid spot rows beside its perps, Binance
   spot, options, USD-M and COIN-M, Bybit spot, HyroTrader, linear, inverse and

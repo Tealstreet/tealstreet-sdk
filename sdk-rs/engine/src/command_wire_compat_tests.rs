@@ -40,6 +40,12 @@ mod legacy {
         SetTickerSymbols {
             symbols: Vec<String>,
         },
+        #[cfg(feature = "command-ticker-interest")]
+        SetTickerInterest {
+            symbols: Option<Vec<String>>,
+            #[serde(default)]
+            all: bool,
+        },
         SubscribeOrderBook {
             symbol: String,
         },
@@ -149,6 +155,10 @@ mod legacy {
             tier: String,
         },
         FetchBalanceInfo {
+            command: u32,
+        },
+        #[cfg(feature = "command-referrer")]
+        EnsureReferrer {
             command: u32,
         },
         RefreshSettings {
@@ -288,6 +298,17 @@ mod legacy {
                     },
                 },
                 CommandIn::SetTickerSymbols { symbols } => Self::SetTickerSymbols { symbols },
+                #[cfg(feature = "command-ticker-interest")]
+                CommandIn::SetTickerInterest { symbols, all } => Self::SetTickerInterest {
+                    interest: match symbols {
+                        Some(symbols) if !all => {
+                            crate::ticker_interest::TickerInterest::Symbols(symbols)
+                        }
+                        symbols => {
+                            crate::ticker_interest::TickerInterest::All(symbols.unwrap_or_default())
+                        }
+                    },
+                },
                 CommandIn::SubscribeOrderBook { symbol } => Self::SubscribeOrderBook { symbol },
                 CommandIn::UnsubscribeOrderBook { symbol } => Self::UnsubscribeOrderBook { symbol },
                 CommandIn::SubscribeCandles { symbol, interval } => {
@@ -388,6 +409,11 @@ mod legacy {
                 CommandIn::FetchBalanceInfo { command } => Self::Venue {
                     command,
                     action: crate::VenueAction::FetchBalanceInfo,
+                },
+                #[cfg(feature = "command-referrer")]
+                CommandIn::EnsureReferrer { command } => Self::Venue {
+                    command,
+                    action: crate::VenueAction::EnsureReferrer,
                 },
                 CommandIn::RefreshSettings { command, symbol } => Self::Venue {
                     command,
@@ -718,6 +744,19 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
             ("to", "2"),
         ],
     ];
+    #[cfg(feature = "command-ticker-interest")]
+    all.extend([
+        vec![("op", r#""setTickerInterest""#), ("symbols", "null")],
+        vec![
+            ("op", r#""setTickerInterest""#),
+            ("symbols", r#"["BTCUSDT"]"#),
+        ],
+        vec![
+            ("op", r#""setTickerInterest""#),
+            ("symbols", r#"["BTCUSDT"]"#),
+            ("all", "true"),
+        ],
+    ]);
     #[cfg(feature = "command-options")]
     all.extend([
         vec![("op", r#""fetchOptionChain""#), ("command", "22"), ("query", r#"{"underlying":"BTC","chain":"BTCUSDT","expiry":1800000000000,"right":"put","strikeMin":90000,"strikeMax":110000}"#)],
@@ -755,6 +794,8 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
         ("symbol", r#""BTCUSDT""#),
         ("limit", "50"),
     ]);
+    #[cfg(feature = "command-referrer")]
+    all.push(vec![("op", r#""ensureReferrer""#), ("command", "12")]);
     #[cfg(feature = "command-schedule-cancel")]
     all.push(vec![
         ("op", r#""scheduleCancel""#),
@@ -1017,6 +1058,7 @@ fn nested_corpus(values: &[&str]) -> Vec<String> {
         ("bybitSlippageToleranceTicks", "2"),
         ("impliedVolatility", "0.5"),
         ("attachedStopScope", r#""position""#),
+        ("replacesOrderId", r#""old-stop""#),
     ];
     #[allow(unused_mut)]
     let mut nests: Vec<Nest> = vec![(
@@ -1193,4 +1235,49 @@ fn refresh_orders_keeps_positional_symbols_and_accepts_a_named_read_token() {
         Command::Venue { command: 12, action: crate::VenueAction::RefreshOrdersWithToken { symbols: Some(symbols), token } }
             if symbols == ["BTCUSDT"] && token == "page-token"
     ));
+}
+
+/// TEALSTREET-NEXT-FGD: the host waited two minutes for an answer to `setTickerInterest`,
+/// which carries no id to answer. Its list must name every such command.
+#[test]
+fn the_host_waits_only_for_commands_the_engine_can_answer() {
+    let host = include_str!("../../hosts/wasm/js/host.mjs");
+    let list = host
+        .split_once("const UNANSWERED_OPS = new Set([")
+        .and_then(|(_, rest)| rest.split_once("]);"))
+        .expect("host.mjs names its unanswered commands")
+        .0;
+    let listed: Vec<&str> = list.split('\'').skip(1).step_by(2).collect();
+
+    // The decoder's own refusal names every command this build knows.
+    let known = decode_command(r#"{"op":"?"}"#).unwrap_err().to_string();
+    let known = known.split_once("expected one of ").unwrap().1;
+    let (answered, mut unanswered): (Vec<&str>, Vec<&str>) =
+        known.split('`').skip(1).step_by(2).partition(|op| {
+            let bare = decode_command(&format!(r#"{{"op":"{op}"}}"#));
+            bare.is_err_and(|error| error.to_string().contains("missing field `command`"))
+        });
+    assert!(answered.contains(&"placeOrders") && unanswered.contains(&"setTickerSymbols"));
+    // A new kind of host input fails to compile here until it is named.
+    let control = |input: &HostInput| match input {
+        HostInput::Command { .. } => unreachable!(),
+        HostInput::PublicFeedUpdate(_) => "publicFeedUpdate",
+        HostInput::PollScaleChanged { .. } => "setPollScale",
+        HostInput::NetworkRestored => "networkRestored",
+    };
+    unanswered.extend([
+        control(&HostInput::PublicFeedUpdate(Default::default())),
+        control(&HostInput::PollScaleChanged {
+            scale: 1.0,
+            ceiling_ms: None,
+        }),
+        control(&HostInput::NetworkRestored),
+    ]);
+
+    for op in unanswered {
+        assert!(listed.contains(&op), "host.mjs waits for {op} forever");
+    }
+    for op in listed {
+        assert!(!answered.contains(&op), "host.mjs drops the answer to {op}");
+    }
 }

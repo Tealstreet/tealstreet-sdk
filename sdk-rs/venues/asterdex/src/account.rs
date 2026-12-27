@@ -1248,6 +1248,10 @@ impl AsterDex {
                         // Aster still lists an order this client holds as ended, so the list and
                         // the store disagree about that market and neither proves its absences.
                         let mut cover_unproven = unproven.clone();
+                        // The cover never speaks for a market this client does not carry.
+                        cover_unproven.retain(|symbol| {
+                            symbol.is_empty() || cx.store.market(symbol).is_some()
+                        });
                         cover_unproven.extend(
                             rows.rows()
                                 .iter()
@@ -1895,12 +1899,14 @@ impl AsterDex {
                 root.used = total - free;
             }
         }
-        if !multi {
+        // Only what changed: the first balance is the full read's, asked again below (TEAL-1133).
+        let unread = !cx.store.loaded().balance;
+        if !multi && !unread {
             root.upnl += delta;
             cx.store.set_balance(root);
         }
         self.commit_currencies(cx);
-        if multi && self.account.balance_timer.is_none() {
+        if (multi || unread) && self.account.balance_timer.is_none() {
             self.account.balance_timer = Some(cx.set_timer(1_000.0));
         }
         if self.account.positions_timer.is_none() {
@@ -1950,14 +1956,18 @@ impl AsterDex {
             .keys()
             .chain(self.account.known_assets.iter())
             .any(|a| a != "USDT");
-        if !multi && let Some((total, free)) = self.account.balances.get("USDT") {
+        let unread = !cx.store.loaded().balance;
+        if !multi
+            && !unread
+            && let Some((total, free)) = self.account.balances.get("USDT")
+        {
             let mut balance = cx.store.balance().clone();
             balance.total = *total;
             balance.free = *free;
             balance.used = total - free;
             cx.store.set_balance(balance);
         }
-        if multi && self.account.balance_timer.is_none() {
+        if (multi || unread) && self.account.balance_timer.is_none() {
             self.account.balance_timer = Some(cx.set_timer(1000.0));
         }
     }

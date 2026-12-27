@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::auto_stop_entry_bracket_movable;
+use crate::auto_stop_price;
 use crate::core::auto_stop::TRADE_ROOM_REFUSALS;
 use crate::currency::RiskCurrencyContext;
 use crate::host::fixtures::{ACCOUNT, T0, state};
@@ -209,6 +210,7 @@ fn a_stop_limit_does_not_hide_a_position_past_its_max_loss() {
         extra: Some(OrderExtra {
             stop_scope: None,
             conditional_order_price: Some(58_900.0),
+            filled_in_placement_units: None,
         }),
         ..stop_order("sl", PositionSide::Long, 59_000.0, 0.0)
     };
@@ -219,11 +221,62 @@ fn a_stop_limit_does_not_hide_a_position_past_its_max_loss() {
     assert!(matches!(
         auto_stop_price(&book, PositionSide::Long, &AutoStopOptions::default()),
         AutoStopOrRefused::None(AutoStopNone {
-            reason: AutoStopNoneReason::Unknown | AutoStopNoneReason::PastMaxLoss,
+            reason: AutoStopNoneReason::PastMaxLoss,
             ..
         })
     ));
     assert!(past_max_loss_alone(&book, PositionSide::Long));
+}
+
+// TS (enforcedRiskAutoStop): "reports a stop-limit on the side as its own reason, ..." and "names the
+// stop-limit for an order too big whole when a smaller one fits once it is cancelled"
+#[test]
+fn a_stop_limit_a_market_stop_would_replace_is_its_own_reason() {
+    for (side, trigger, limit) in [
+        (PositionSide::Long, 59_500.0, 59_400.0),
+        (PositionSide::Short, 60_500.0, 60_600.0),
+    ] {
+        let resting = |limit| {
+            let stop = Order {
+                extra: Some(OrderExtra {
+                    stop_scope: None,
+                    conditional_order_price: limit,
+                    filled_in_placement_units: None,
+                }),
+                ..stop_order("sl", side, trigger, 0.0)
+            };
+            core_book(vec![open_position(side, 0.1, 60_000.0)], vec![stop])
+        };
+        let (book, market) = (resting(Some(limit)), resting(None));
+        let options = AutoStopOptions::default();
+        assert!(matches!(
+            auto_stop_price(&market, side, &options),
+            AutoStopOrRefused::Price(_)
+        ));
+        let stop_limit = AutoStopNone {
+            reason: AutoStopNoneReason::StopLimit,
+            blocked_by: None,
+            min_stop_distance_percent: None,
+        };
+        assert_eq!(
+            auto_stop_price(&book, side, &options),
+            AutoStopOrRefused::None(stop_limit.clone()),
+            "{side:?}"
+        );
+        for native_size in [0.01, 10.0] {
+            let legs = [Leg {
+                price: 60_000.0,
+                native_size,
+                market_filled: true,
+                trigger: None,
+            }];
+            assert_eq!(
+                auto_stop_opening(&book, side, &legs, &AutoStopOpeningOptions::default()),
+                AutoStopOpening::None(stop_limit.clone()),
+                "{side:?} {native_size}"
+            );
+        }
+    }
 }
 
 // TS: "an unreadable book is not past: auto stop loss takes the position over as before"
@@ -1685,5 +1738,34 @@ fn the_floor_probe_walks_past_resting_entries() {
             Some(&messages::auto_no_fit_distance(10.0)),
             "{name}: {decision:?}"
         );
+    }
+}
+
+// TEAL-1043: TS answers "not past" for a book that cannot say; the verdict keeps the two apart
+#[test]
+fn a_book_that_cannot_say_gives_no_verdict() {
+    let mut known = crate::host::fixtures::book(&[], MaxLoss::Amount { value: 100.0 });
+    known.ctx.market.taker_fee = Some(0.0005);
+    let positioned = |change: fn(&mut Book)| {
+        let mut book = known.clone();
+        book.positions = vec![crate::host::fixtures::long(0.1).position];
+        change(&mut book);
+        book
+    };
+    let judge = |book: &Book| judge_max_loss_alone(&CorePricing, book, PositionSide::Long);
+    assert_eq!(judge(&positioned(|_| {})), Some(false));
+    assert_eq!(
+        judge(&positioned(|book| book.reference_price = Some(55_000.0))),
+        Some(true)
+    );
+    let unknowns: [fn(&mut Book); 3] = [
+        |book| book.reference_price = None,
+        |book| book.positions_loaded = false,
+        |book| book.positions = Vec::new(),
+    ];
+    for unknown in unknowns {
+        let book = positioned(unknown);
+        assert_eq!(judge(&book), None);
+        assert!(!past_max_loss_alone(&book, PositionSide::Long), "as TS");
     }
 }

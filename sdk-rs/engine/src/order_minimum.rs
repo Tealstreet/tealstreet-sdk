@@ -39,6 +39,8 @@ impl OrderMinimum {
     /// of the step, the amount minimum and the value minimum. A `reduce_only` order is
     /// held to the value only where [`Self::value_binds_reduces`], and then only as one of
     /// several `slices`: a single one may close the whole position.
+    /// An old `price` moves the value minimum by as much as the market moved: one too high
+    /// passes a slice the venue then refuses, one too low refuses a plan just above it.
     pub fn required(&self, market: &Market, price: f64, reduce_only: bool, slices: u32) -> f64 {
         let worth = if reduce_only && !(self.value_binds_reduces && slices > 1) {
             0.0

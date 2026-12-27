@@ -1064,11 +1064,13 @@ Two things that must not be re-simplified:
   income is `-fee`; a negative `fee` is a rebate.
 - **`tranId` is suffixed** (`:flow` / `:funding` / `:fee`). Splitting a row without
   distinct ids lets downstream dedupe collapse the terms back into one.
+  The native engine adds `:position`, an `other` row with income 0, when all three terms are
+  zero: it carries only the fill's `positionAfter` evidence. Skip it in sums and counts.
 
 `change` is bybit's own net for the row. It is deliberately NOT used to derive the fee —
 its exact composition is undocumented here — so the emitted incomes sum to
 `cashFlow + funding - fee` rather than to `change`. Category comes from the row `type`
-(`TRADE`/`DELIVERY` → realized PnL, `SETTLEMENT` → funding, `TRANSFER_*` → transfer,
+(`TRADE`/`DELIVERY`/`SETTLEMENT` → realized PnL, `TRANSFER_*` → transfer,
 `LIQUIDATION` → liquidation, `FEE_REFUND` → rebate); `incomeType` keeps the binance-style
 uppercase spellings the journal aggregator recognises.
 
@@ -1924,7 +1926,7 @@ yarn test-ci
 6. **WebSocket auth failure**: Retries up to 3 times with time re-sync between attempts.
 7. **TP/SL not updating**: Check if the order is virtual (bracket on parent), position-bound, or free-floating conditional -- each uses a different update path.
 8. **Order "not modified" response**: Treated as success (no-op), not an error.
-9. **Partial position mode switch**: Returns "Partial symbols switched successfully, excluding symbols with open orders or positions." -- logged as error but does not throw.
+9. **Partial position mode switch**: Returns "Partial symbols switched successfully, excluding symbols with open orders or positions." -- logged as error but does not throw. The Rust engine's command error instead names the kept symbols, and it keeps their old mode (see `sdk-rs/venues/bybit/README.md`, "Partial position-mode switch").
 10. **False PartiallyFilled on replace**: When replacing an order, Bybit emits a PartiallyFilled event with 0 price and 0 amount. This is filtered out in `handleOrderTopic`.
 11. **Position pagination**: Position fetches follow `nextPageCursor`; do not collapse them back to a single 200-row request.
 

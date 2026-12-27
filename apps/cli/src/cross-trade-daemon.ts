@@ -37,6 +37,7 @@ import { recordCrossTradeEvent } from './audit-log';
 import { logger } from './logger';
 import { BRAND } from './brand';
 import { G } from './console-glyphs';
+import { onTerminalGone } from './broken-pipe';
 
 const STATUS_INTERVAL_MS = 30_000;
 
@@ -155,6 +156,21 @@ export function dropChaseConfigs(configs: CrossTradeConfig[]): { kept: CrossTrad
   return { kept, dropped };
 }
 
+/**
+ * Copies never pass the enforced-risk gate (design Q7: a smaller copy would desync it from its leader), so with the
+ * mode on the trader is told once at start. A settings or engine failure never stops the engine.
+ */
+export async function copiedTradesRiskNotice(): Promise<string | undefined> {
+  try {
+    const { freshEnforcedRiskSnapshot } = await import('./auto-stop/commands');
+    if (!(await freshEnforcedRiskSnapshot())?.settings.enabled) return undefined;
+    return 'Enforced risk mode is on, but copied trades are not limited by your max loss.';
+  } catch (err) {
+    logger.warn(`cross-trade: enforced risk setting not read: ${err instanceof Error ? err.message : String(err)}`);
+    return undefined;
+  }
+}
+
 export interface RunCrossTradeDaemonOpts {
   /**
    * Override the boot list. When omitted, reads getRunnableCrossTradeConfigs().
@@ -212,6 +228,10 @@ export async function runCrossTradeDaemon(opts: RunCrossTradeDaemonOpts = {}): P
       ),
     );
   }
+
+  const riskNotice = await copiedTradesRiskNotice();
+  ownerSession.assertCurrent();
+  if (riskNotice) console.log(chalk.yellow(`  ${riskNotice}`));
 
   for (const accountName of accountsToBoot) {
     ownerSession.assertCurrent();
@@ -281,8 +301,10 @@ export async function runCrossTradeDaemon(opts: RunCrossTradeDaemonOpts = {}): P
   }, STATUS_INTERVAL_MS);
 
   await new Promise<void>((resolve) => {
-    const shutdown = async (signal: string) => {
-      if (ctx.stopped) return;
+    // Every later signal awaits the first stop rather than returning while it still runs.
+    let stopping: Promise<void> | undefined;
+    const shutdown = (signal: string) => (stopping ??= stopEngine(signal));
+    const stopEngine = async (signal: string) => {
       ctx.stopped = true;
       console.log(chalk.yellow(`\n${signal} received — stopping cross-trade engine…`));
       if (ownerSession.isCurrent()) recordCrossTradeEvent('stop', { ok: true });
@@ -313,5 +335,6 @@ export async function runCrossTradeDaemon(opts: RunCrossTradeDaemonOpts = {}): P
     });
     process.once('SIGINT', () => void shutdown('SIGINT'));
     process.once('SIGTERM', () => void shutdown('SIGTERM'));
+    onTerminalGone(() => shutdown('Terminal hangup'));
   });
 }

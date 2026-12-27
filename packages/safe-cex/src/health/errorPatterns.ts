@@ -304,6 +304,16 @@ export const EXCHANGE_SPECIFIC_PATTERNS: Record<string, ErrorPattern[]> = {
       patterns: BYBIT_TRADING_AGREEMENT_PATTERNS,
     },
   ],
+  kucoin: [
+    {
+      // sdk-rs kucoin `account_order_decided`: an order cancelled unfilled instead of refused.
+      category: 'order_warning',
+      severity: 'warning',
+      patterns: [
+        /KuCoin cancelled your \S+ (?:reduce-only )?(?:market|limit) (?:buy|sell) without filling it/,
+      ],
+    },
+  ],
   binance: [
     {
       category: 'auth_invalid',
