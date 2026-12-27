@@ -1049,6 +1049,7 @@ mod tests {
             positions: &[],
             positions_loaded: true,
             positions_complete: false,
+            positions_stale: false,
             balance_loaded: true,
             live: true,
             positions_requested_at: None,
