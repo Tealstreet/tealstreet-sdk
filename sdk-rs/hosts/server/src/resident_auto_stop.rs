@@ -271,7 +271,7 @@ struct WholeOrdersInFlight {
     /// Those a take profit will have placed again.
     paired: Vec<Rc<Order>>,
     /// Those a trader's stop took the slot from, handed back if it is refused.
-    taken: Vec<(String, String, PositionSide)>,
+    taken: Vec<(String, String, PositionSide, f64)>,
 }
 
 /// What the account lends its maintainer.
@@ -402,7 +402,7 @@ fn position_side(stop: engine::OrderSide) -> EventPositionSide {
     }
 }
 
-/// The policy copy the resident keeps: the highest revision delivered.
+/// The policy copy the resident keeps: the highest revision delivered, with every delivery's ownership.
 struct Policy {
     revision: u64,
     state: AutoStopState,
@@ -410,36 +410,34 @@ struct Policy {
 }
 
 impl Policy {
-    fn of(delivery: &Delivery) -> Self {
+    fn of(delivery: &Delivery, account: &str) -> Self {
+        let mut state = AutoStopState::new(
+            with_enforced_risk_defaults(&delivery.mode),
+            &Value::Null,
+            &delivery.frozen,
+            &delivery.excluded,
+        )
+        .resident();
+        state.merge_stored_owned(&delivery.owned, account);
         Policy {
             revision: delivery.revision,
-            state: AutoStopState::new(
-                with_enforced_risk_defaults(&delivery.mode),
-                &delivery.owned,
-                &delivery.frozen,
-                &delivery.excluded,
-            )
-            .resident(),
-
+            state,
             planned: delivery.planned_stops.clone(),
         }
     }
 
-    /// A newer delivery replaces the policy, the planned stops, the trader's exclusions and the
-    /// frozen max loss, and its ownership record merges under the resident's own. Only a client
-    /// that holds the account delivers, and while one does it is the writer: its freeze is the
-    /// one for the trade now open, which the resident may not have seen start.
-    fn take(&mut self, delivery: &Delivery) -> bool {
+    /// Ownership copies merge independently of policy revisions. A newer revision also
+    /// replaces the policy, planned stops, exclusions and frozen max loss.
+    fn take(&mut self, delivery: &Delivery, account: &str) {
+        self.state.merge_stored_owned(&delivery.owned, account);
         if delivery.revision <= self.revision {
-            return false;
+            return;
         }
         self.revision = delivery.revision;
         self.state.mode = with_enforced_risk_defaults(&delivery.mode);
         self.state.set_frozen_max_loss(&delivery.frozen);
         self.state.set_auto_stop_excluded(&delivery.excluded);
-        self.state.set_stored_owned(&delivery.owned);
         self.planned = delivery.planned_stops.clone();
-        true
     }
 }
 
@@ -950,7 +948,7 @@ pub struct Unresolved {
     /// Restored from the ownership record, or released in it by another box (TEAL-875): when it
     /// was recorded held.
     restored: Option<f64>,
-    /// When this box held it: a trader's disown after it wins over the stop showing (#4464 review).
+    /// When this box held it: a read asked long enough after it can prove it did not land.
     since: f64,
     /// Names the write that took it: a write's answer settles only its own holds (#4464 review J1).
     token: u64,
@@ -1381,10 +1379,8 @@ fn settle_shown(
             Some(Reconciled::Resting(shown)) => {
                 shown_sides.push(side_key(&placement.symbol, placement.side));
                 let scope = (placement.symbol.as_str(), guarded(placement.side));
-                // the trader may have taken the slot while it was held
-                let held_at = placement.restored.unwrap_or(placement.since);
                 for id in placement.ids.iter().chain(&shown) {
-                    state.remember_restored_auto_stop(id, account, scope, held_at, now);
+                    state.reconcile_held_auto_stop(id, account, scope, now);
                 }
                 // TEAL-984: the side holds its stop again, so a later failure is news
                 alerted.remove(&(placement.symbol.clone(), scope.1 == PositionSide::Long));
@@ -1587,10 +1583,10 @@ impl Resident {
         }
         match &mut self.policy {
             Some(policy) => {
-                policy.take(delivery);
+                policy.take(delivery, &self.account);
             }
             None => {
-                let mut policy = Policy::of(delivery);
+                let mut policy = Policy::of(delivery, &self.account);
                 self.take_on_confirmed(&mut policy.state);
                 policy.state.take_on_trades(self.held().trades());
                 self.policy = Some(policy);
@@ -1956,7 +1952,7 @@ impl Resident {
                         }
                         found
                             .taken
-                            .extend(taken.into_iter().map(|id| (id, symbol.clone(), side)));
+                            .extend(taken.into_iter().map(|id| (id, symbol.clone(), side, at)));
                     }
                     self.whole_orders.insert(key, found);
                 }
@@ -1971,8 +1967,9 @@ impl Resident {
                             }
                         }
                         WholeOrdersAnswer::NoEffect => {
-                            for (id, symbol, side) in &found.taken {
-                                state.remember_own_auto_stop_on(id, account, symbol, *side, at);
+                            for (id, symbol, side, taken_at) in &found.taken {
+                                let scope = (symbol.as_str(), *side);
+                                state.reown_after_refused_take(id, account, scope, *taken_at, at);
                             }
                         }
                         WholeOrdersAnswer::Unknown => {}
@@ -2109,7 +2106,7 @@ impl Resident {
     }
 
     /// TEAL-871: an account rebuilt on this box keeps its predecessor's confirmed stops, each once
-    /// and at the time it was confirmed, so a trader's later disown still wins (review A1). A
+    /// and at the time it was confirmed; a trader's disown of one wins whenever it comes (TEAL-931). A
     /// predecessor not yet disposed can confirm one after this resident's first delivery.
     fn take_on_confirmed(&mut self, state: &mut AutoStopState) {
         let confirmed = self.held().confirmed();
@@ -2125,7 +2122,7 @@ impl Resident {
             let fresh = !scoped.contains(&key);
             if self.taken_on.insert(key) && fresh {
                 let scope = (stop.symbol.as_str(), stop.side);
-                state.remember_restored_auto_stop(&stop.id, &self.account, scope, stop.at, stop.at);
+                state.reconcile_held_auto_stop(&stop.id, &self.account, scope, stop.at);
             }
         }
     }
