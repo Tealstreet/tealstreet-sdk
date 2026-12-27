@@ -120,6 +120,7 @@ struct Pending {
     current_place: bool,
     native_summary: bool,
     /// The method's own error speaks for every call it made.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // read only by deadline.rs
     whole_outcome: bool,
     /// A failure is also an `error` event: a macro button reads no reply.
     notify_failure: bool,
