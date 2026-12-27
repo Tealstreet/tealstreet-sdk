@@ -6474,3 +6474,15 @@ Combined is master's 20,278,272 B plus this PR's own raise of 22,528 B. The expe
 | --- | ---: | ---: | ---: | ---: |
 | okx | 2476133 | 2465792 | 2487296 | 11163 |
 | combined | 20274242 | 20278272 | 20300800 | 26558 |
+
+## 2026-12-27 — #4759 Bitunix after its master merge
+
+The filled-part stop grows the bitunix family. CI measured it at
+[2382141](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52134284279/job/161208761672) B on merge commit
+`2a03822d8e`, which is 317 B over the old cap. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. The combined
+module measured [22979584](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52134284279/job/161208761232) B in the
+same run, inside its cap, so the combined cap is unchanged.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| bitunix | 2382141 | 2381824 | 2393088 | 10947 |
