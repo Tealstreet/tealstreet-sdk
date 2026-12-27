@@ -230,8 +230,12 @@ fn cancel_retryable(error: &VenueError) -> bool {
 
 /// The venue itself answered. An engine refusing an id before sending, as it does
 /// for a row a snapshot dropped, says nothing about whether the order is open.
+/// `OrderGone` is the venue's own proof the order ended, even on a NotSent row (TEAL-1262).
 fn venue_answered(error: &VenueError) -> bool {
     use safe_cex_engine::write_plan::ElementResult;
+    if error.cause_code == Some(ErrorCause::OrderGone) {
+        return true;
+    }
     error.outcome != Some(Outcome::NotSent)
         && !error.elements.as_ref().is_some_and(|rows| {
             rows.iter()

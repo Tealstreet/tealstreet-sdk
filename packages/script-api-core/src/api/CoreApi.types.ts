@@ -418,7 +418,11 @@ export interface CoreStorage {
 export interface CoreExchange {
   placeOrder(opts: PlaceOrderOptions): Promise<PlaceOrderResult>;
   placeOrders(opts: readonly PlaceOrderOptions[]): Promise<PlaceOrdersResult>;
+  /** Resolves only once the order is proven cancelled. An order that filled just before the cancel rejects
+   *  (`causeCode: 'ORDER_GONE'`), and one whose end the venue cannot confirm rejects with an unknown outcome
+   *  (TEAL-1262): read the fills before placing it again. */
   cancelOrder(orderId: string, opts?: { account?: string; symbol?: string }): Promise<void>;
+  /** As `cancelOrder`: any order that filled first, or whose end is unconfirmed, rejects the whole call. */
   cancelOrders(filter: CancelFilter, opts?: { account?: string }): Promise<{ canceled: number }>;
   updateOrder(orderId: string, patch: UpdateOrderPatch, opts?: { account?: string }): Promise<void>;
   /** Move the stop loss attached to a resting entry (TEAL-541). It is an `updateOrder` of the attached stop's own

@@ -2615,6 +2615,85 @@ async fn a_batch_cancel_names_only_the_orders_its_elements_did_not_cancel() {
 }
 
 #[tokio::test(start_paused = true)]
+/// A slice the venue proved filled just before the finish cancel (`OrderGone`) is not
+/// told as left open; only the order the cancel truly missed is (TEAL-1262).
+async fn a_slice_that_filled_before_its_cancel_is_not_told_left_open() {
+    use safe_cex_engine::write_plan::{AppliedEffect, Element, ElementOutcome, ElementResult};
+    LocalSet::new()
+        .run_until(async {
+            let port = Rc::new(Port::default());
+            port.store.borrow_mut().tickers.insert(
+                "BTCUSDT".into(),
+                Ticker {
+                    id: "BTCUSDT".into(),
+                    symbol: "BTCUSDT".into(),
+                    bid: 100.0,
+                    ask: 100.5,
+                    last: 100.25,
+                    ..Ticker::default()
+                },
+            );
+            port.ok_ids
+                .borrow_mut()
+                .extend(["order-a".to_owned(), "order-b".to_owned()]);
+            let cx = AlgoCx::new(port.clone(), Scope::new());
+            let factory = TwapFactory::new("a", cx.clone(), Rc::new(Chasers::default()));
+            factory
+                .handle("twap:start", &twap_options(json!({ "useLimitOrders": true })), &cx)
+                .unwrap();
+            settle().await;
+            tokio::time::advance(Duration::from_secs(30)).await;
+            settle().await;
+            for id in ["order-a", "order-b"] {
+                port.store.borrow_mut().orders.push(open_order(id));
+            }
+            assert_eq!(
+                factory.active_twaps("a")[0]["currentOrderIds"],
+                json!(["order-a", "order-b"])
+            );
+            // A applied; B never sent once the batch stopped at an earlier failure.
+            let element = |index| Element {
+                index,
+                client_order_id: None,
+                role: None,
+            };
+            let mut filled = VenueError::new(
+                "Your BTCUSDT order had already filled (0.5 of 0.5) before the cancel, so nothing was cancelled.",
+            )
+            .outcome(safe_cex_engine::error::Outcome::Rejected);
+            filled.cause_code = Some(safe_cex_engine::error::ErrorCause::OrderGone);
+            port.fail.set(true);
+            port.fail_outcome
+                .set(Some(safe_cex_engine::error::Outcome::Rejected));
+            *port.fail_elements.borrow_mut() = Some(vec![
+                ElementOutcome {
+                    element: element(0),
+                    result: ElementResult::Applied {
+                        effect: AppliedEffect::Cancel,
+                        target_order_id: Some("order-a".into()),
+                        position_key: None,
+                    },
+                },
+                ElementOutcome {
+                    element: element(1),
+                    result: ElementResult::NotSent {
+                        error: Some(Box::new(filled)),
+                    },
+                },
+            ]);
+            let id = factory.active_twaps("a")[0]["id"].clone();
+            factory.handle("twap:stop", &id.to_string(), &cx).unwrap();
+            settle().await;
+            assert_eq!(
+                cancelled_ids(&port),
+                [(true, vec!["order-a".to_owned(), "order-b".to_owned()])]
+            );
+            assert!(errors(&port).is_empty(), "{:?}", errors(&port));
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_unanswered_slice_cancel_is_bounded_and_told() {
     LocalSet::new()
         .run_until(async {

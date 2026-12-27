@@ -28,9 +28,22 @@ its cancel are one of those documented place refusals (TEALSTREET-NEXT-F23).
 A cancel answered "Order was never placed, already canceled, or filled" still
 continues to the replacement unfenced (TEAL-58), but HL cannot say whether the
 order filled. The amend's cancel row is `notSent` (rejected, HL's text), never an
-applied cancel; a plain cancel's row stays `applied`, which TWAP and the chaser read
-as gone. A failed replacement says the original "was already closed (filled or
+applied cancel. A failed replacement says the original "was already closed (filled or
 cancelled)", not "was cancelled" (or, for a sized stop, "was removed").
+
+**A plain cancel never reports "cancelled" for an order that filled** (`trading/cancel_check.rs`,
+TEAL-1262). For the same answer it reads each such order's final `orderStatus` (a fence read,
+bounded by `AMEND_READ_MS`, asked again while it still says open) before the command ends:
+- ended without a fill (`canceled` and the like, e.g. a repeated cancel): the cancel resolves,
+  quietly, as any cancel does;
+- `filled` or `triggered`: the cancel rejects `ORDER_GONE` (Rejected), its row `notSent`, saying it
+  had already filled, with "N of M" when the status gives the sizes;
+- no answer in the bound: Unknown, keeping HL's words and asking to check fills first.
+
+A caller that cancels and places again therefore places only after a proven cancel. The store
+row goes either way, since HL proved the order is not open. Amends, stop moves and protection
+jobs read their own orders and are unchanged. TWAP and the chaser treat an `ORDER_GONE` row as
+ended, not as left open.
 
 **A whole-position stop moves by placing the new one first** (`trading/stop_move.rs`, TEAL-1158).
 Whole stops rest side by side on HL (live, TEAL-1182), so the old one is cancelled only

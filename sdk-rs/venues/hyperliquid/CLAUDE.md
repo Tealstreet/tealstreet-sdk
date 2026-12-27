@@ -69,6 +69,11 @@ modify or cancel and cuts the new order for any fill in between. README "Native 
 In tests `support::reply` answers both reads; opt out with `answer_listing_by_hand` and
 `answer_final_by_hand`.
 
+A plain cancel answered "never placed, already canceled, or filled" reads the order's final
+`orderStatus` before it ends (TEAL-1262): cancelled resolves, filled/triggered rejects `ORDER_GONE`
+with a `notSent` row, unread is Unknown. Never turn that answer back into success. README
+"A plain cancel never reports". In tests answer it with `support::answer_final`.
+
 A perp position TP/SL (`amount: 0`, `positionTpsl`) always sends `r: true`, even when
 reduce-only is not requested (TEAL-486). See `sdk-rs/venues/hyperliquid/README.md`.
 
