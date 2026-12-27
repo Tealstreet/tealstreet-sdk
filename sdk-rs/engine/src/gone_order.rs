@@ -8,6 +8,7 @@
 use crate::engine::CoreCx;
 use crate::error::{GONE_ORDER_TEXT, Outcome, VenueError, already_filled, closed_unconfirmed};
 use crate::model::Order;
+use crate::store::Store;
 use crate::write_plan::{AppliedEffect, Element, ElementOutcome, ElementOutcomes, ElementResult};
 use crate::{CommandId, Cx};
 
@@ -41,12 +42,39 @@ pub struct GoneRead {
     pub token: u64,
     pub id: String,
     pub symbol: String,
-    /// The order's row when the cancel found it gone, if the store held one.
+    /// The order's row when the cancel found it gone, else as it was when the cancel was sent.
     pub order: Option<Box<Order>>,
 }
 
-/// An order's id, and its symbol when the caller gave one.
-type Named = (String, String);
+/// An order a cancel names. A fill can take its row before the cancel is answered, so what
+/// the store held is kept from when the cancel was sent.
+struct Named {
+    id: String,
+    symbol: String,
+    order: Option<Box<Order>>,
+}
+
+impl Named {
+    /// `symbol` is the caller's, for an order the store holds no row of.
+    fn new(store: &Store, id: String, symbol: String) -> Self {
+        let order = store.order(&id).or_else(|| store.lost_order(&id)).cloned();
+        Self {
+            symbol: order.as_ref().map_or(symbol, |order| order.symbol.clone()),
+            order: order.map(Box::new),
+            id,
+        }
+    }
+}
+
+/// A plain cancel in progress.
+struct Cancel {
+    command: CommandId,
+    /// A symbol's cancel-all: that symbol, for an order nothing else names one for.
+    symbol: String,
+    /// The orders it names, in its caller's order; none for a cancel-all, until its venue
+    /// lists them.
+    ids: Option<Vec<Named>>,
+}
 
 struct Row {
     id: String,
@@ -68,9 +96,7 @@ struct Hold {
 /// Gone orders by command, and the one read in flight.
 #[derive(Default)]
 pub(crate) struct GoneOrders {
-    /// Every plain cancel in progress, with the orders it names in its caller's order; none
-    /// for a cancel-all, until its venue lists them.
-    targets: Vec<(CommandId, Option<Vec<Named>>)>,
+    targets: Vec<Cancel>,
     holds: Vec<Hold>,
     /// The read in flight: its token, command and row.
     reading: Option<(u64, CommandId, usize)>,
@@ -86,20 +112,20 @@ pub(crate) enum Step {
 
 impl GoneOrders {
     /// Only a command registered here is a plain cancel, whose success the engine may hold.
-    pub(crate) fn targets(&mut self, command: CommandId, ids: Option<Vec<Named>>) {
-        self.targets.retain(|(held, _)| *held != command);
-        self.targets.push((command, ids));
+    fn targets(&mut self, cancel: Cancel) {
+        self.targets.retain(|held| held.command != cancel.command);
+        self.targets.push(cancel);
     }
 
-    fn list(&mut self, command: CommandId, ids: Vec<String>) {
-        if let Some((_, listed)) = self.targets.iter_mut().find(|(held, _)| *held == command) {
-            *listed = Some(ids.into_iter().map(|id| (id, String::new())).collect());
+    fn list(&mut self, command: CommandId, ids: Vec<Named>) {
+        if let Some(cancel) = self.targets.iter_mut().find(|held| held.command == command) {
+            cancel.ids = Some(ids);
         }
     }
 
     /// The command ended without a hold: drop what it named.
     pub(crate) fn forget(&mut self, command: CommandId) {
-        self.targets.retain(|(held, _)| *held != command);
+        self.targets.retain(|held| held.command != command);
         self.holds
             .retain(|hold| hold.command != command || hold.result.is_some());
     }
@@ -174,8 +200,8 @@ impl GoneOrders {
             {
                 self.reading = None;
             }
-            let at = self.targets.iter().position(|(id, _)| *id == hold.command);
-            settled.push((hold, at.and_then(|at| self.targets.swap_remove(at).1)));
+            let at = (self.targets.iter()).position(|held| held.command == hold.command);
+            settled.push((hold, at.and_then(|at| self.targets.swap_remove(at).ids)));
         }
         settled
     }
@@ -212,35 +238,38 @@ fn verdict(hold: Hold, targets: Option<Vec<Named>>) -> Result<String, VenueError
     // (a cancel-all) nothing says the rest were not cancelled.
     let all_filled = targets.as_ref().is_some_and(|ids| {
         ids.iter()
-            .all(|(id, _)| failures.iter().any(|(failed, _)| failed == id))
+            .all(|named| failures.iter().any(|(failed, _)| *failed == named.id))
     });
     if !all_filled {
         whole.outcome = Some(Outcome::Unknown);
         whole.cause_code = None;
     }
     if let Some(ids) = targets {
-        let rows = ids.into_iter().enumerate().map(|(index, (id, _))| {
-            let failed = failures.iter().find(|(failed, _)| *failed == id);
-            let result = match failed.map(|(_, error)| Box::new(error.clone())) {
-                Some(error) if error.outcome == Some(Outcome::Unknown) => {
-                    ElementResult::Unknown { error }
+        let rows = ids
+            .into_iter()
+            .enumerate()
+            .map(|(index, Named { id, .. })| {
+                let failed = failures.iter().find(|(failed, _)| *failed == id);
+                let result = match failed.map(|(_, error)| Box::new(error.clone())) {
+                    Some(error) if error.outcome == Some(Outcome::Unknown) => {
+                        ElementResult::Unknown { error }
+                    }
+                    Some(error) => ElementResult::NotSent { error: Some(error) },
+                    None => ElementResult::Applied {
+                        effect: AppliedEffect::Cancel,
+                        target_order_id: Some(id),
+                        position_key: None,
+                    },
+                };
+                ElementOutcome {
+                    element: Element {
+                        index,
+                        client_order_id: None,
+                        role: None,
+                    },
+                    result,
                 }
-                Some(error) => ElementResult::NotSent { error: Some(error) },
-                None => ElementResult::Applied {
-                    effect: AppliedEffect::Cancel,
-                    target_order_id: Some(id),
-                    position_key: None,
-                },
-            };
-            ElementOutcome {
-                element: Element {
-                    index,
-                    client_order_id: None,
-                    role: None,
-                },
-                result,
-            }
-        });
+            });
         whole.elements = Some(Box::new(ElementOutcomes(rows.collect())));
     }
     Err(whole)
@@ -267,7 +296,29 @@ impl<P> Cx<'_, P> {
     /// A cancel naming its ids needs no call.
     #[inline]
     pub fn cancel_targets(&mut self, command: CommandId, ids: Vec<String>) {
+        let ids = ids
+            .into_iter()
+            .map(|id| Named::new(self.store, id, String::new()))
+            .collect();
         self.gone_orders().list(command, ids);
+    }
+
+    /// Notes a plain cancel as it is dispatched: its orders and the symbols its caller gave,
+    /// or none for a cancel-all, with that one's `symbol` if it has one.
+    #[inline]
+    pub(crate) fn plain_cancel(
+        &mut self,
+        command: CommandId,
+        symbol: String,
+        ids: Option<Vec<(String, String)>>,
+    ) {
+        let named = |(id, symbol)| Named::new(self.store, id, symbol);
+        let ids = ids.map(|ids| ids.into_iter().map(named).collect());
+        self.gone_orders().targets(Cancel {
+            command,
+            symbol,
+            ids,
+        });
     }
 
     /// The answer to [`crate::Venue::read_gone_order`]: how the order ended, or `None` when
@@ -288,18 +339,18 @@ impl CoreCx<'_> {
         order: Option<Order>,
     ) {
         let gone = self.gone_orders();
-        let Some((_, named)) = gone.targets.iter().find(|(held, _)| *held == command) else {
+        let Some(cancel) = gone.targets.iter().find(|held| held.command == command) else {
             return;
         };
-        let named = named.iter().flatten().find(|(named, _)| named == id);
+        let named = cancel.ids.iter().flatten().find(|named| named.id == id);
         let row = Row {
             id: id.to_owned(),
             symbol: match (&order, named) {
                 (Some(order), _) => order.symbol.clone(),
-                (None, Some((_, symbol))) => symbol.clone(),
-                (None, None) => String::new(),
+                (None, Some(named)) if !named.symbol.is_empty() => named.symbol.clone(),
+                _ => cancel.symbol.clone(),
             },
-            order: order.map(Box::new),
+            order: (order.map(Box::new)).or_else(|| named.and_then(|named| named.order.clone())),
             end,
             not_before: 0.,
         };

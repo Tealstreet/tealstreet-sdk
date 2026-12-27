@@ -4,6 +4,7 @@ use super::{GONE_BOUND_MS, GoneRead, OrderEnd};
 use crate::book::Book;
 use crate::engine::{Action, Command, Cx, Engine, Event, Notice, Venue, VenueAction};
 use crate::error::{ErrorCause, GONE_ORDER_TEXT};
+use crate::model::{Order, OrderSide, OrderStatus, OrderType};
 use crate::write_plan::ElementResult;
 use crate::{Outcome, Response, SocketId, TimerId, VenueError};
 use std::cell::RefCell;
@@ -19,6 +20,8 @@ struct Probe {
     /// What a cancel-all sent cancels for.
     listed: Option<Vec<&'static str>>,
     fails: bool,
+    /// The orders' rows leave the store, no copy kept, before the cancel is answered.
+    drops_rows: bool,
     reads: Vec<GoneRead>,
     answers: Answers,
 }
@@ -29,6 +32,9 @@ impl Probe {
             cx.cancel_targets(command, listed.iter().map(|id| (*id).into()).collect());
         }
         for (id, end) in &self.gone {
+            if self.drops_rows {
+                cx.store.remove_orders(&[id]);
+            }
             cx.cancel_found_gone(command, id, *end);
         }
         if self.fails {
@@ -160,6 +166,65 @@ fn gone(ids: &[&'static str]) -> Probe {
     Probe {
         gone: ids.iter().map(|id| (*id, None)).collect(),
         ..Probe::default()
+    }
+}
+
+fn row(id: &str) -> Order {
+    Order {
+        id: id.into(),
+        parent_id: None,
+        status: OrderStatus::Open,
+        symbol: "ETHUSDT".into(),
+        kind: OrderType::StopLoss,
+        side: OrderSide::Buy,
+        price: 1.,
+        amount: 1.,
+        filled: 0.,
+        remaining: 1.,
+        reduce_only: false,
+        close: None,
+        client_order_id: None,
+        time_in_force: None,
+        last_update: 0.,
+        trigger_type: None,
+        take_profit: None,
+        stop_loss: None,
+        extra: None,
+    }
+}
+
+/// A fill often takes the row before the cancel is answered; the read still has the symbol
+/// and the row from when the cancel was sent.
+#[test]
+fn a_row_gone_before_the_answer_is_still_read_by_its_symbol() {
+    let by_id = |command| Command::CancelOrders {
+        command,
+        ids: vec!["a".into()],
+    };
+    let by_symbol = |command| Command::CancelSymbolOrders {
+        command,
+        symbol: "ETHUSDT".into(),
+    };
+    for (listed, command, has_row) in [
+        (None, by_id(1), true),
+        (Some(vec!["a"]), by_symbol(1), true),
+        (None, by_symbol(1), false),
+    ] {
+        let mut rig = Rig::new(Probe {
+            listed,
+            drops_rows: true,
+            ..gone(&["a"])
+        });
+        rig.engine.store_mut().set_orders(vec![row("a")]);
+        rig.event(Event::Command(command));
+        let [read] = rig.reads() else {
+            panic!("{:?}", rig.reads());
+        };
+        assert_eq!(read.symbol, "ETHUSDT");
+        let kept = read.order.as_ref().map(|order| order.kind);
+        assert_eq!(kept, has_row.then_some(OrderType::StopLoss));
+        rig.answer(FILLED);
+        assert!(rig.error().message.contains("already filled"));
     }
 }
 

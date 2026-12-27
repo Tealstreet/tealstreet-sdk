@@ -7760,7 +7760,7 @@ impl<V: Venue> Engine<V> {
                 .write_intent();
                 #[cfg(feature = "gone-orders")]
                 if action == VenueAction::CancelAccountOrders {
-                    cx.gone_orders().targets(command, None);
+                    cx.plain_cancel(command, String::new(), None);
                 }
                 cx.io.core.request_contexts.dispatch = Some((command, intent));
                 cx.io.core.request_contexts.dispatch_class =
@@ -7873,7 +7873,7 @@ impl<V: Venue> Engine<V> {
                 match &command {
                     Command::CancelOrders { command, ids } => {
                         let ids = ids.iter().map(|id| (id.clone(), String::new())).collect();
-                        cx.gone_orders().targets(*command, Some(ids));
+                        cx.plain_cancel(*command, String::new(), Some(ids));
                     }
                     Command::CancelOrdersWithSymbols {
                         command, orders, ..
@@ -7882,10 +7882,10 @@ impl<V: Venue> Engine<V> {
                             .iter()
                             .map(|order| (order.id.clone(), order.symbol.clone()))
                             .collect();
-                        cx.gone_orders().targets(*command, Some(ids));
+                        cx.plain_cancel(*command, String::new(), Some(ids));
                     }
-                    Command::CancelSymbolOrders { command, .. } => {
-                        cx.gone_orders().targets(*command, None);
+                    Command::CancelSymbolOrders { command, symbol } => {
+                        cx.plain_cancel(*command, symbol.clone(), None);
                     }
                     _ => {}
                 }

@@ -615,6 +615,10 @@ own status of the order says how it ended:
   command did cancel, the whole is Unknown and `elements` says which was which;
 - triggered, unreadable or not shown in time: Unknown, "check your fills". Nothing is guessed.
 
+The engine keeps each named order's row, or a symbol cancel-all's symbol, from when the cancel was
+sent, because a fill often takes the row before the cancel is answered; `GoneRead` carries them.
+Without the symbol its read needs, a venue answers `None` at once and sends nothing.
+
 An answer that already proves the end is passed as `end` and costs no read. Otherwise the venue
 answers `Venue::read_gone_order` with `Cx::gone_order_read`: one read at a time per engine, asked
 again after 400 ms, all inside 5 s per command or the caller's own deadline if sooner. A cancel-all

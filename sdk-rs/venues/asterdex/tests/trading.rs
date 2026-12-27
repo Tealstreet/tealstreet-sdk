@@ -405,6 +405,29 @@ fn a_refused_order_returns_the_accepted_ids_like_legacy_ts() {
     h.reply(second, r#"{"orderId":22542179}"#);
     assert_eq!(h.result(1).as_ref().unwrap(), "[\"22542179\"]");
 }
+/// The fill's own frame took the row before Aster's "unknown order": its symbol, kept from
+/// when the cancel was sent, still lets the status prove the fill.
+#[test]
+fn a_gone_order_whose_row_already_left_is_still_read() {
+    let mut h = Harness::new();
+    h.engine
+        .store_mut()
+        .set_orders(vec![order("283194212", OrderType::Limit)]);
+    h.command(Command::CancelOrders {
+        command: 1,
+        ids: vec!["283194212".into()],
+    });
+    let cancel = h.take(Method::Delete);
+    h.engine.store_mut().remove_orders(&["283194212"]);
+    h.reply(cancel, r#"{"code":-2011,"msg":"Unknown order sent."}"#);
+    let read = h.take(Method::Get);
+    assert!(read.url.contains("symbol=BTCUSDT&orderId=283194212"));
+    h.reply(read, &gone_row("283194212", "FILLED", "1"));
+    assert_eq!(
+        h.failures[0].1.cause_code,
+        Some(safe_cex_engine::ErrorCause::OrderGone)
+    );
+}
 #[test]
 fn cancel_unknown_does_not_replace_filled_status() {
     let mut h = Harness::new();

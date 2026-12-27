@@ -1389,6 +1389,10 @@ impl Venue for AsterDex {
         cx: &mut Cx<'_, Pending>,
         read: safe_cex_engine::gone_order::GoneRead,
     ) {
+        // Aster refuses an order query without its symbol.
+        if read.symbol.is_empty() {
+            return cx.gone_order_read(read.token, None);
+        }
         let query = sign::Query::new()
             .str("symbol", &read.symbol)
             .str("orderId", &read.id);
