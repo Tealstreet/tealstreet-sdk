@@ -81,6 +81,11 @@ fn source_frame() -> Vec<u8> {
 
 /// The same snapshot with ETH at `leverage` (cross).
 fn source_frame_with(leverage: Option<f64>) -> Vec<u8> {
+    source_frame_of(leverage, Vec::new())
+}
+
+/// The same snapshot with `more` orders resting beside order 42.
+fn source_frame_of(leverage: Option<f64>, more: Vec<Order>) -> Vec<u8> {
     let mut source = safe_cex_engine::Store::default();
     if let Some(leverage) = leverage {
         source.update_setting("ETH", |s| {
@@ -88,7 +93,7 @@ fn source_frame_with(leverage: Option<f64>) -> Vec<u8> {
             s.margin_type = Some(MarginType::Cross);
         });
     }
-    source.set_orders(vec![Order {
+    let mut orders = vec![Order {
         id: "42".into(),
         parent_id: None,
         status: OrderStatus::Open,
@@ -108,7 +113,9 @@ fn source_frame_with(leverage: Option<f64>) -> Vec<u8> {
         take_profit: None,
         stop_loss: None,
         extra: None,
-    }]);
+    }];
+    orders.extend(more);
+    source.set_orders(orders);
     let mut state = vec![1u8, 1];
     state.extend_from_slice(&ACCOUNT_INDEX.to_le_bytes());
     state.push(3);
@@ -474,37 +481,311 @@ fn an_unknown_placement_is_never_re_sent_or_read_back() {
     assert!(http(&out).is_empty(), "no re-send or read: {out:?}");
 }
 
-#[test]
-fn a_grouped_placement_settles_unknown_at_once_without_a_stream() {
-    let (mut e, mut timers) = fed();
-    let grouped: PlaceOrderOpts = serde_json::from_value(serde_json::json!(
-        {"symbol":"ETH","type":"limit","side":"buy","amount":0.2,"price":90,"stopLoss":80,"takeProfit":100}
+fn grouped(price: u32) -> PlaceOrderOpts {
+    serde_json::from_value(serde_json::json!(
+        {"symbol":"ETH","type":"limit","side":"buy","amount":0.2,"price":price,"stopLoss":80,"takeProfit":100}
     ))
-    .unwrap();
-    place(&mut e, 5, vec![grouped]);
-    let sent = http(&seed_nonce(&mut e, &mut timers));
+    .unwrap()
+}
+
+/// The client order indexes of a grouped transaction: entry, stop loss, take profit.
+fn legs(sent: &HttpRequest) -> Vec<String> {
+    assert!(sent.body.as_deref().unwrap().contains("tx_type=28"));
+    tx_info(sent)["Orders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["ClientOrderIndex"].to_string())
+        .collect()
+}
+
+/// Places `orders` as command 5; returns the first grouped transaction, not yet answered.
+fn send_grouped(
+    e: &mut Engine<Lighter>,
+    timers: &mut Timers,
+    orders: Vec<PlaceOrderOpts>,
+) -> HttpRequest {
+    place(e, 5, orders);
+    let sent = http(&seed_nonce(e, timers));
     assert_eq!(sent.len(), 1, "one grouped transaction: {sent:?}");
-    assert!(sent[0].body.as_deref().unwrap().contains("tx_type=28"));
-    let out = ack(&mut e, &mut timers, &sent[0]);
+    sent[0].clone()
+}
+
+/// Accepts `sent`, then answers each row read with the asked-for `rows` (client index,
+/// status) and each transaction read with `tx`, until the command ends or the time is up.
+/// Returns every other action, and the time.
+fn settle(
+    e: &mut Engine<Lighter>,
+    timers: &mut Timers,
+    sent: &HttpRequest,
+    rows: &[(String, &str)],
+    tx: &str,
+) -> (Vec<Action>, f64) {
+    reply(e, sent, 200, r#"{"code":200,"tx_hash":"transaction-hash"}"#);
+    let (mut out, mut now) = (Vec::new(), NOW);
+    while now <= NOW + 15_000.0 {
+        let actions = run(e, timers, now);
+        // Answers may settle more at this same instant; time moves only once it is quiet.
+        let quiet = actions.is_empty();
+        for action in actions {
+            match &action {
+                Action::Http(r) if r.url.contains("/api/v1/accountOrders?") => {
+                    let asked = proof_ids(r);
+                    let rows: Vec<_> = rows
+                        .iter()
+                        .filter(|(id, _)| asked.contains(id))
+                        .map(|(id, status)| {
+                            serde_json::json!({"client_order_index": id.parse::<u64>().unwrap(),
+                                "order_index": 1, "status": status, "filled_base_amount": "0"})
+                        })
+                        .collect();
+                    let body = serde_json::json!({"code":200,"orders":rows}).to_string();
+                    reply_at(e, now, r, 200, &body);
+                }
+                Action::Http(r) if r.url.contains("/api/v1/tx?by=hash") => {
+                    reply_at(e, now, r, 200, tx);
+                }
+                _ => out.push(action),
+            }
+        }
+        if terminal(&out, 5).is_some() || !http(&out).is_empty() {
+            break;
+        }
+        if quiet {
+            now += 50.0;
+        }
+    }
+    (out, now)
+}
+const TX_QUEUED: &str = r#"{"code":200,"status":1}"#;
+
+fn failed(actions: &[Action]) -> safe_cex_engine::VenueError {
+    match terminal(actions, 5) {
+        Some(Notice::CommandFailed { error, .. }) => error,
+        other => panic!("{other:?}: {actions:?}"),
+    }
+}
+
+/// Each leg's role and result, as the page reads them.
+fn journal(error: &safe_cex_engine::VenueError) -> Vec<(String, String)> {
+    let rows = serde_json::to_value(error).unwrap()["elements"].clone();
+    rows.as_array()
+        .unwrap_or(&Vec::new())
+        .iter()
+        .map(|row| {
+            let text = |key: &str| row[key].as_str().unwrap().to_owned();
+            (text("role"), text("status"))
+        })
+        .collect()
+}
+fn roles(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+    rows.iter()
+        .map(|(role, status)| (role.to_string(), status.to_string()))
+        .collect()
+}
+
+// This test once pinned an immediate Unknown: a frame-fed engine has no private stream, so
+// nothing proved the legs, and a trader told "not confirmed" placed a live order again
+// (TEAL-1278). It now reads the legs by their own client order indexes, as for one order.
+#[test]
+fn a_grouped_placement_is_proven_by_its_own_read_without_a_stream() {
+    let (mut e, mut timers) = fed();
+    let sent = send_grouped(&mut e, &mut timers, vec![grouped(90)]);
+    let ids = legs(&sent);
+    let rows = [
+        (ids[0].clone(), "open"),
+        (ids[1].clone(), "pending"),
+        (ids[2].clone(), "pending"),
+    ];
+    let (out, now) = settle(&mut e, &mut timers, &sent, &rows, TX_QUEUED);
+    let Some(Notice::CommandDone { result, .. }) = terminal(&out, 5) else {
+        panic!("{out:?}");
+    };
+    assert_eq!(serde_json::from_str::<Vec<String>>(&result).unwrap(), ids);
+    assert_eq!(now, NOW, "the first read settles it");
+    assert!(http(&out).is_empty(), "sent once: {out:?}");
+}
+
+#[test]
+fn a_group_whose_stop_is_refused_names_the_stop_and_keeps_the_entry() {
+    let (mut e, mut timers) = fed();
+    let sent = send_grouped(&mut e, &mut timers, vec![grouped(90)]);
+    let ids = legs(&sent);
+    let rows = [
+        (ids[0].clone(), "open"),
+        (ids[1].clone(), "canceled-position-not-allowed"),
+        (ids[2].clone(), "pending"),
+    ];
+    let (out, _) = settle(&mut e, &mut timers, &sent, &rows, TX_QUEUED);
+    let error = failed(&out);
     assert!(
-        matches!(terminal(&out, 5), Some(Notice::CommandFailed { error, .. })
-            if error.outcome == Some(Outcome::Unknown) && error.message.contains(ENGINE_UNKNOWN_TEXT) && !error.message.contains("previously placed") && error.venue_message.as_deref().is_some_and(|text| text.contains("cannot confirm its legs"))),
+        error.message.starts_with(
+            "Lighter placed the entry and take profit but not the stop loss: the position is not allowed"
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.outcome, None, "known, partly placed: {error:?}");
+    assert_eq!(
+        error.partial.as_ref().unwrap().order_ids,
+        [ids[0].clone(), ids[2].clone()]
+    );
+    assert_eq!(
+        journal(&error),
+        roles(&[
+            ("entry", "placed"),
+            ("stopLoss", "notSent"),
+            ("takeProfit", "placed")
+        ])
+    );
+    assert!(e.store().order(&ids[0]).is_some() && e.store().order(&ids[2]).is_some());
+    assert!(e.store().order(&ids[1]).is_none(), "the refused row goes");
+    assert!(http(&out).is_empty(), "sent once: {out:?}");
+}
+
+#[test]
+fn a_group_refused_whole_gives_the_entrys_reason() {
+    let failed_tx = r#"{"code":200,"status":0,"event_info":"{\"ae\":\"not enough margin\"}"}"#;
+    for by_rows in [true, false] {
+        let (mut e, mut timers) = fed();
+        let sent = send_grouped(&mut e, &mut timers, vec![grouped(90)]);
+        let ids = legs(&sent);
+        let rows = [
+            (ids[0].clone(), "canceled-margin-not-allowed"),
+            (ids[1].clone(), "canceled-child"),
+            (ids[2].clone(), "canceled-child"),
+        ];
+        let rows = if by_rows { &rows[..] } else { &[] };
+        let (out, now) = settle(&mut e, &mut timers, &sent, rows, failed_tx);
+        let error = failed(&out);
+        assert_eq!(
+            (error.message.as_str(), error.outcome),
+            (
+                "Lighter did not place the order: not enough margin",
+                Some(Outcome::Rejected)
+            ),
+            "{error:?}"
+        );
+        assert_eq!(now, NOW);
+        assert!(ids.iter().all(|id| e.store().order(id).is_none()));
+        assert!(http(&out).is_empty(), "sent once: {out:?}");
+    }
+}
+
+/// Someone cancelled the accepted entry before the read: its children end with it.
+#[test]
+fn a_group_cancelled_after_its_entry_rested_was_placed() {
+    let (mut e, mut timers) = fed();
+    let sent = send_grouped(&mut e, &mut timers, vec![grouped(90)]);
+    let ids = legs(&sent);
+    let rows = [
+        (ids[0].clone(), "canceled"),
+        (ids[1].clone(), "canceled-child"),
+        (ids[2].clone(), "canceled-child"),
+    ];
+    let (out, _) = settle(&mut e, &mut timers, &sent, &rows, TX_QUEUED);
+    assert!(
+        matches!(terminal(&out, 5), Some(Notice::CommandDone { .. })),
         "{out:?}"
     );
-    let placed = out
-        .iter()
-        .find_map(|a| match a {
-            Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown" => {
-                event.fields.iter().find_map(|(key, value)| {
-                    (*key == "placedOrderIds").then(|| value.as_str()).flatten()
-                })
-            }
-            _ => None,
-        })
-        .expect("group Unknown telemetry");
-    assert!(placed.is_empty());
+}
+
+#[test]
+fn a_group_leg_that_never_shows_up_is_unknown_at_the_bound_and_never_resent() {
+    let (mut e, mut timers) = fed();
+    let sent = send_grouped(&mut e, &mut timers, vec![grouped(90)]);
+    let ids = legs(&sent);
+    let rows = [(ids[0].clone(), "open"), (ids[2].clone(), "pending")];
+    let (out, now) = settle(&mut e, &mut timers, &sent, &rows, TX_QUEUED);
+    let error = failed(&out);
+    assert_eq!(now, NOW + 10_000.0);
+    assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+    assert!(error.message.contains(ENGINE_UNKNOWN_TEXT), "{error:?}");
+    assert!(
+        error
+            .message
+            .contains(&format!("unknown order indexes: [\"{}\"]", ids[1])),
+        "{error:?}"
+    );
+    assert!(error.elements.is_none(), "{error:?}");
     let later = run(&mut e, &mut timers, NOW + 300_000.0);
-    assert!(http(&later).is_empty(), "no re-send or read: {later:?}");
+    assert!(
+        http(&out).is_empty() && http(&later).is_empty(),
+        "no re-send or read: {out:?} {later:?}"
+    );
+}
+
+/// The proof is this engine's own read, so the data source's release cannot change it: a source
+/// that names client order indexes in its rows, one that never did, or no frame at all.
+#[test]
+fn a_group_settles_the_same_whichever_version_its_source_runs() {
+    for client_order_id in [None, Some(true), Some(false)] {
+        let (mut e, mut timers) = fed();
+        let sent = send_grouped(&mut e, &mut timers, vec![grouped(90)]);
+        let ids = legs(&sent);
+        if let Some(named) = client_order_id {
+            let mut entry = e.store().order(&ids[0]).cloned().unwrap_or_else(|| {
+                let mut row = e.store().order("42").cloned().unwrap();
+                row.amount = 0.2;
+                row.remaining = 0.2;
+                row
+            });
+            entry.id = "900001".into();
+            entry.client_order_id = named.then(|| ids[0].clone());
+            ingest(&mut e, &mut timers, &source_frame_of(None, vec![entry]));
+            assert!(e.store().order("900001").is_some());
+        }
+        let rows = [
+            (ids[0].clone(), "open"),
+            (ids[1].clone(), "pending"),
+            (ids[2].clone(), "pending"),
+        ];
+        let (out, now) = settle(&mut e, &mut timers, &sent, &rows, TX_QUEUED);
+        assert!(
+            matches!(terminal(&out, 5), Some(Notice::CommandDone { .. })) && now == NOW,
+            "{client_order_id:?}: {out:?}"
+        );
+    }
+}
+
+/// A scaled order with stops: each rung is its own group, sent once the last is proven, and a
+/// refused stop ends the ladder with every leg accounted for.
+#[test]
+fn a_ladder_with_stops_proves_each_rung_and_stops_at_a_refused_leg() {
+    let (mut e, mut timers) = fed();
+    let ladder = vec![grouped(90), grouped(89), grouped(88)];
+    let first = send_grouped(&mut e, &mut timers, ladder);
+    let one = legs(&first);
+    let rows: Vec<_> = one.iter().map(|id| (id.clone(), "pending")).collect();
+    let rows = [vec![(one[0].clone(), "open")], rows[1..].to_vec()].concat();
+    let (out, _) = settle(&mut e, &mut timers, &first, &rows, TX_QUEUED);
+    assert!(terminal(&out, 5).is_none(), "{out:?}");
+    let second = http(&out);
+    assert_eq!(second.len(), 1, "one next rung: {second:?}");
+    let two = legs(&second[0]);
+    assert!(two.iter().all(|id| !one.contains(id)));
+    let rows = [
+        (two[0].clone(), "open"),
+        (two[1].clone(), "pending"),
+        (two[2].clone(), "canceled-reduce-only"),
+    ];
+    let (out, _) = settle(&mut e, &mut timers, &second[0], &rows, TX_QUEUED);
+    let error = failed(&out);
+    assert_eq!(
+        journal(&error),
+        roles(&[
+            ("entry", "placed"),
+            ("stopLoss", "placed"),
+            ("takeProfit", "placed"),
+            ("entry", "placed"),
+            ("stopLoss", "placed"),
+            ("takeProfit", "notSent"),
+            ("entry", "notSent"),
+            ("stopLoss", "notSent"),
+            ("takeProfit", "notSent"),
+        ])
+    );
+    assert_eq!(error.outcome, None);
+    assert!(http(&out).is_empty(), "the third rung is not sent: {out:?}");
 }
 
 #[test]

@@ -37,3 +37,7 @@ Each order of a group, entry included, is decided from its own row's status by i
 IOC entry that ends unfilled is refused (`leg_decision`): a refused leg settles the group but
 reports `order.rejected` under the client order index the placement returned, and `in-progress`
 proves nothing (TEAL-1184).
+
+A frame-fed engine has no stream, so a group is proven by the ordinary placement `Proof`
+(`accountOrders` by client index), never by ingested frames: those depend on the data source's
+release and drop a leg that ended first (TEAL-1278). An engine with a stream never makes that read.

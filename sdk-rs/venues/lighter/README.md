@@ -109,6 +109,17 @@ Reads back off 250 ms to 2 s. A proven placement keeps the legacy 100 ms pace
 before the command's next write, which continues from the settled call. Grouped
 TP/SL keep their stream proof and a guarded put-back keeps its `RestoreProof`.
 
+A frame-fed engine (the page engine that signs LOCAL and COSIGNED writes) has no
+stream, so it proves a grouped entry with its TP/SL by the same reads, under the same
+10 seconds (TEAL-1278). It asks for every leg by the client order index it minted, so
+its data source's release does not matter. All legs live: done, with every ID. All
+refused, or the one transaction failed: `Rejected` with the entry's reason. Some
+refused: a known partial result that names the refused leg and its reason, keeps the
+live IDs, and carries each leg's role and result in `elements`. A leg cancelled with an
+entry that had rested (`canceled-child`) was placed. A leg with no decision by the
+bound is Unknown, and nothing is resent. Each group in a ladder is proven before the
+next is sent; a refused leg ends the ladder.
+
 ## Plain limit amends
 
 An unguarded limit edit is one native `ModifyOrder` (tx 17) of the resting order,
