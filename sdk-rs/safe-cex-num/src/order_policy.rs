@@ -1,5 +1,8 @@
 //! Market-shaped order policy; arithmetic stays in `order`.
-use crate::{handle_rounding_error, js_number_string, math_min, math_round, order};
+use crate::{
+    NativeSizeInputs, NativeSizeMarket, handle_rounding_error, js_number_string, math_min,
+    math_round, native_position_size, order,
+};
 use safe_cex_types::{
     Market, Order, OrderSide, OrderStatus, OrderType, PlaceOrderOpts, Position, PositionMode,
     PositionSide, Ticker,
@@ -73,6 +76,59 @@ pub fn round_market_close_size(raw: f64, market: &Market) -> f64 {
 }
 pub fn round_market_order_size(raw: f64, market: &Market, reduce_only: bool) -> f64 {
     order::round_market_order_size(raw, amount_step(market), reduce_only)
+}
+
+/// A store's positions, with whether the list is out of date.
+#[derive(Debug, Clone, Copy)]
+pub struct ListedPositions<'a> {
+    pub positions: &'a [Position],
+    pub stale: bool,
+}
+
+/// Whether a reduce-only amount covers all of a position `side` closes. An unknown size proves nothing,
+/// and neither does an out-of-date list.
+pub fn covers_whole_position(
+    amount: f64,
+    symbol: &str,
+    side: OrderSide,
+    market: &Market,
+    list: ListedPositions<'_>,
+) -> bool {
+    let closes = if side == OrderSide::Sell {
+        PositionSide::Long
+    } else {
+        PositionSide::Short
+    };
+    let units = NativeSizeMarket {
+        contract_size: market.contract_size,
+        is_inverse: market.is_inverse,
+    };
+    let covered = |p: &Position| {
+        let size = NativeSizeInputs {
+            contracts: Some(p.contracts),
+            notional: p.notional,
+            contracts_native: p.extra.value().and_then(|e| e.contracts_native),
+        };
+        native_position_size(&size, &units)
+            .is_some_and(|full| full > 0.0 && amount >= full * (1.0 - 1e-9))
+    };
+    !list.stale
+        && list
+            .positions
+            .iter()
+            .any(|p| p.symbol == symbol && p.side == closes && covered(p))
+}
+
+/// A reduce-only amount that rounds to no lots and would leave part of the position open.
+pub fn is_partial_sub_lot_close(
+    amount: f64,
+    symbol: &str,
+    side: OrderSide,
+    market: &Market,
+    list: ListedPositions<'_>,
+) -> bool {
+    nearest(amount, amount_step(market)) <= 0.0
+        && !covers_whole_position(amount, symbol, side, market, list)
 }
 pub fn is_stop_like_order_type(kind: OrderType) -> bool {
     matches!(
@@ -196,8 +252,18 @@ pub struct OrderPolicyContext<'a> {
 pub struct ReduceOnlyClampContext<'a> {
     pub policy: OrderPolicyContext<'a>,
     pub positions: &'a [Position],
+    /// `positions` is out of date, so it can't prove a whole close.
+    pub positions_stale: bool,
     pub resting_orders: &'a [Order],
     pub ticker: Option<&'a Ticker>,
+}
+
+fn below_lot_step(requested: f64, rounded: f64, symbol: &str) -> ScriptValidationError {
+    ScriptValidationError::new(format!(
+        "order size {} rounds to {} for '{symbol}' — below the venue lot step",
+        js_number_string(requested),
+        js_number_string(rounded),
+    ))
 }
 
 pub fn prepare_order<T: Borrow<PlaceOrderOpts> + BorrowMut<PlaceOrderOpts> + Clone>(
@@ -223,12 +289,7 @@ pub fn prepare_order<T: Borrow<PlaceOrderOpts> + BorrowMut<PlaceOrderOpts> + Clo
             )));
         }
     } else if !amount.is_finite() || amount <= 0.0 {
-        return Err(ScriptValidationError::new(format!(
-            "order size {} rounds to {} for '{}' — below the venue lot step",
-            js_number_string(opts.amount),
-            js_number_string(amount),
-            opts.symbol
-        )));
+        return Err(below_lot_step(opts.amount, amount, &opts.symbol));
     }
     let symbol = opts.symbol.clone();
     let mut result = input.clone();
@@ -259,13 +320,36 @@ pub fn clamp_reduce_only_order<T: Borrow<PlaceOrderOpts> + BorrowMut<PlaceOrderO
     input: T,
     context: ReduceOnlyClampContext<'_>,
     log: &mut dyn FnMut(&str),
-) -> T {
+) -> Result<T, ScriptValidationError> {
     let order = input.borrow();
+    if order.reduce_only != Some(true) {
+        return Ok(input);
+    }
+    if order.r#type == OrderType::Market
+        && is_partial_sub_lot_close(
+            order.amount,
+            &order.symbol,
+            order.side,
+            context.policy.market,
+            ListedPositions {
+                positions: context.positions,
+                stale: context.positions_stale,
+            },
+        )
+    {
+        if order.amount > 0.0 && context.positions_stale {
+            return Err(ScriptValidationError::new(format!(
+                "Your {} position is out of date, so this close under one lot wasn’t sent. Try again in a moment.",
+                order.symbol
+            )));
+        }
+        return Err(below_lot_step(order.amount, 0.0, &order.symbol));
+    }
     let Some(name) = context.policy.exchange_name.filter(|n| !n.is_empty()) else {
-        return input;
+        return Ok(input);
     };
-    if order.reduce_only != Some(true) || !venue_auto_downsizes_reduce_orders(name) {
-        return input;
+    if !venue_auto_downsizes_reduce_orders(name) {
+        return Ok(input);
     }
     let price = order
         .price
@@ -274,14 +358,14 @@ pub fn clamp_reduce_only_order<T: Borrow<PlaceOrderOpts> + BorrowMut<PlaceOrderO
         .or_else(|| context.ticker.map(|t| t.last).filter(|n| truthy(*n)))
         .unwrap_or(0.0);
     if !truthy(price) {
-        return input;
+        return Ok(input);
     }
-    down_size_reduce_order(
+    Ok(down_size_reduce_order(
         context.policy.market,
         input,
         context.positions,
         context.resting_orders,
         price,
         log,
-    )
+    ))
 }

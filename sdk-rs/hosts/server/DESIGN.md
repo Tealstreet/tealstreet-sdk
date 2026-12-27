@@ -1777,6 +1777,43 @@ the policy the web page runs) on a DELEGATED account's algo thread, over the sam
 Its book is the CLI gate's (`cli_gate::read_store_book`): the store alone, every resting opening
 reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in the monorepo.
 
+- **Order coverage (TEAL-935).** On a venue declaring `Venue::reports_unreadable_orders` (OKX,
+  Phemex: every order keeping its list stale reaches the user as `orders.unreadable`), the resident
+  plans, writes and releases holds only on a current list (`OrderCoverage::Current`): a hold is
+  released after a native read confirms the projected `OrderView` (order revision plus freshness
+  generation), a write is admitted only on that view (`command_from_order_view`, refused `notSent`
+  with `RESIDENT_ORDER_VIEW_CHANGED`), and a frame restoring freshness wakes the waiting resident.
+  Every other venue keeps the loaded-list gate it had before (`OrderCoverage::Loaded`), since its
+  list can stay stale with nobody told, until per-symbol coverage (TEAL-992). Each wait's start
+  (at most one a minute, or once that minute ends) and its end with the duration are journal lines.
+  A wait that lasts `ORDER_WAIT_NOTICE_MS` (a minute) while the resident is the writer sends
+  `risk.autoStop.paused` (`ordersUnconfirmed`) once for each open side it maintains (excluded sides
+  are not), through `AlgoNotify::push_risk` like `risk.autoStop.failed`. A shorter wait sends
+  nothing. A told side is marked `paused: true` on its entry in the holds record (`HeldSides`), so
+  the mark crosses a same-box rebuild in memory and a move with the client's saved copy, and no
+  second pause is told for it. The mark has its own time, `pausedAt`, and merges by it alone:
+  marking or clearing it never moves the entry's `at`, which a successor reads as when the stop was
+  held, so it can never claim a stop the trader took after that. An entry holding only a mark is
+  not idle, so a same-box rebuild keeps it. `risk.autoStop.resumed` goes once per marked side, and clears the
+  mark, from whichever resident first writes on a current list: the one that told the pause or any
+  successor (rebuild, reconnect, handover, a router fence's new owner). An abort or crash with no
+  successor sends nothing; the next owner clears the mark if the record survived. The record
+  reaches another box only through a client's saved copy, and the box sends it only to live holders,
+  so two gaps remain (as for holds): a pause told while no page is connected, then a box restart or
+  move, ends with no `resumed` (the client has the stored `paused`, the next box no mark); and an
+  all-clear sent and cleared while no page is connected, then a move, leaves the client's copy
+  marked, so the next box sends a second `resumed`. An exit that
+  stops the server updating the stop never sends `resumed`, which would be untrue; it ends the
+  pause without a notice, and the client learns of it otherwise:
+  - Auto SL turned off (a delivered policy with it off, or the side excluded): the client's own
+    setting; the resident clears the mark without a notice.
+  - Account no longer server-run: `account-signing-mode` (`actualMode: cosigned`) to the joiner,
+    `mode_released` to other DELEGATED devices.
+  - Account removed: the client's own dispose.
+  - Key gone: `delegated.shutdown` at the retention deadline, `account.keyRefused` when the venue
+    refuses it.
+  Both kinds rank with `risk.autoStop.failed` in the event link's outbox. Copy keys:
+  `trade.enforced-risk-auto-stop-paused-ordersUnconfirmed` and `trade.enforced-risk-auto-stop-resumed`.
 - **Writer.** It sends only while all hold: `TEALSTREET_RESIDENT_AUTO_STOP` on (the default; read
   once per process), a client delivered the account's policy (`AlgoInput::RiskPolicy`, highest revision
   kept; a newer one also replaces the trader's exclusions and merges its ownership record), the
