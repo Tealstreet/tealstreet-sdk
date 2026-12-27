@@ -127,6 +127,7 @@ async fn capability_discovery_is_scoped_to_the_requested_account_venue() {
         for (venue, supported) in [
             ("binance", true),
             ("hyrotrader", true),
+            ("paper", true),
             ("bitrue", true),
             ("weex", false),
             ("unknown", false),
