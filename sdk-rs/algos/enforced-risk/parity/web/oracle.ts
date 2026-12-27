@@ -14,6 +14,7 @@ import { i18nController } from '@tealstreet/i18n-controller/src/i18nController';
 import { exchangeMetadata } from '@tealstreet/safe-cex/src/exchangeMetadata';
 import { OrderSide, OrderStatus, OrderType, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { autoStopPrice, enforceOpeningRisk } from '../../../../../packages/script-api-core/src/order/enforcedRisk';
+import { foldAttachedLegs } from '../../../../../packages/script-api-core/src/order/enforcedRiskAttachedLegs';
 import {
   resolveEnforcedRiskAccount,
   withEnforcedRiskDefaults,
@@ -345,7 +346,7 @@ const decidedOf = (input: {
     input.candidate,
     input.gateMode,
     input.autoStopLoss,
-    { account: ACCOUNT, exchangeName: input.withExchange ? input.exchangeName : undefined },
+    { account: ACCOUNT, exchangeName: input.withExchange ? input.exchangeName : undefined, listsCurrent: true },
   );
   // the book it decided on is the sender's to reuse; the crate does not return it, and `outcome` rests on it
   const { decisionBook: _decisionBook, ...result } = decided;
@@ -362,8 +363,7 @@ const decidedOf = (input: {
  */
 const attachedCase = (rng: Rng) => {
   const scene = genScene(rng);
-  // BloFin is out until the web lets an add through beside an unfilled entry too (TEAL-1075)
-  const exchangeName = rng.pick(['hyperliquid', 'bitrue', 'lighter', 'mexc', 'bitunix', 'kucoin', 'bybit']);
+  const exchangeName = rng.pick(['hyperliquid', 'bitrue', 'lighter', 'mexc', 'bitunix', 'blofin', 'kucoin', 'bybit']);
   const market = { ...scene.market, isSpot: undefined, isInverse: false, info: undefined, takerFee: 0.0005 } as Market;
   const side = rng.pick([PositionSide.Long, PositionSide.Short]);
   const tick = market.precision.price;
@@ -404,7 +404,10 @@ const attachedCase = (rng: Rng) => {
   const shown = shape === 'row' || shape === 'entryOnly' || shape === 'openLeg';
   const partly = rng.chance(0.1);
   const listsMarketAdd = rng.chance(0.2);
-  const orders = [
+  /** BloFin's leg names its entry in its own id and has the size still open; a host folds it before it decides. */
+  const blofin = exchangeName === 'blofin';
+  const leg = blofin ? { id: 'e1__stop_loss', ...(partly ? { amount: resting - lot } : {}) } : {};
+  const rows = [
     row('whole', true, { amount: rng.chance(0.5) ? 0 : held }),
     ...(shape === 'none'
       ? []
@@ -415,8 +418,8 @@ const attachedCase = (rng: Rng) => {
             ...(partly ? { filled: lot, remaining: resting - lot } : {}),
           }),
         ]),
-    ...(shape === 'row' ? [row('c1', false, { parentId: 'e1', price: nearer })] : []),
-    ...(shape === 'openLeg' ? [row('c1', false, { parentId: 'e1', price: nearer, reduceOnly: false })] : []),
+    ...(shape === 'row' ? [row('c1', false, { parentId: 'e1', price: nearer, ...leg })] : []),
+    ...(shape === 'openLeg' ? [row('c1', false, { parentId: 'e1', price: nearer, reduceOnly: false, ...leg })] : []),
     ...(shape === 'separate' ? [unparented('e1', 'c1', { price: nearer })] : []),
     ...(listsMarketAdd
       ? [
@@ -429,6 +432,7 @@ const attachedCase = (rng: Rng) => {
     ...(rng.chance(0.15) ? [row('theirStop', false, { price: away(distance * 2), amount: held })] : []),
     ...(rng.chance(0.15) ? [entry('theirs', false, { stopLoss: away(distance * 2), amount: lot })] : []),
   ];
+  const orders = blofin ? foldAttachedLegs(rows) : rows;
   const maxLoss = { kind: 'amount', value: loss * rng.range(1.01, 1.3) };
   const size = rng.int(1, 20) * lot;
   return drawn({
@@ -980,9 +984,6 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
     const entry = orders.find((o) => o.id === orders.find((stop) => stop.id === id)?.parentId);
     return venue === 'bybit' && entry !== undefined && entry.filled > 0;
   };
-  /** Until the web waits for a later order list too, no unknown move of a BloFin entry's stop (TEAL-1075). */
-  const ofBlofinEntry = (id: string) =>
-    venue === 'blofin' && engine.store.orders.some((stop) => stop.id === id && stop.parentId !== undefined);
   world.answer = (kind: Send['kind']) => {
     if (oneSlot && filler && kind === 'place' && world.sends[world.sends.length - 1].amount === 0) {
       const refused = { error: 'the slot is taken', outcome: 'rejected', venueCode: '102114' };
@@ -1008,11 +1009,7 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
         : roll < 0.08
           ? { error: `${kind} refused`, outcome: 'notSent' }
           : roll < 0.12
-            ? {
-                error: `${kind} timed out`,
-                outcome:
-                  kind === 'amend' && ofBlofinEntry(world.sends[world.sends.length - 1].ids[0]) ? 'notSent' : 'unknown',
-              }
+            ? { error: `${kind} timed out`, outcome: 'unknown' }
             : { ids: kind === 'place' ? (rng.chance(0.7) ? [`p${++seq}`] : []) : [] };
     answers.push(answer);
     if (echo && !('error' in answer)) echoed(kind, answer);
