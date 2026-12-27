@@ -66,6 +66,7 @@ function fakeEngine() {
     })),
     start: vi.fn(),
     dispose: vi.fn(),
+    setAccountDataSource: vi.fn<(source: () => number | undefined) => void>(),
   };
 }
 
@@ -875,6 +876,161 @@ describe('whether the account data is current', () => {
     snapshot();
     expect(account.current).toBe(false);
     expect(onCurrent).not.toHaveBeenCalled();
+  });
+});
+
+describe('a page that did not run for a while', () => {
+  const FRESH = { tickers: true, orders: true, positions: true };
+  const fresh = (loaded: object = FRESH) => {
+    engine.ingestSourceFrame.mockImplementationOnce(() => {
+      engine.store.loaded = loaded;
+      return true;
+    });
+    snapshot();
+  };
+  /** What the exchange is told of its data: undefined while it is too old to price or size an order. */
+  const data = () => engine.setAccountDataSource.mock.calls[0][0]();
+  /** The wall clock moves on while no timer runs, as in a phone's sleep. */
+  const sleep = (ms: number) => vi.setSystemTime(Date.now() + ms);
+  const chase = () => engine.emitter.emit('chaser:start', { symbol: 'BTC-PERP' });
+  async function running() {
+    const account = await connected();
+    fresh();
+    return account;
+  }
+
+  it('replaces the silent connection at once, and trusts nothing old until the new snapshot', async () => {
+    await running();
+    const before = data();
+    expect(before).toBeDefined();
+    const old = latest();
+    sleep(60_000);
+    // An order can be the first thing to run, ahead of every timer.
+    expect(data()).toBeUndefined();
+    await flush();
+    expect(old.readyState).toBe(FakeSocket.CLOSED);
+    expect(latest()).not.toBe(old);
+    latest().open();
+    await flush();
+    expect(data()).toBeUndefined();
+    fresh({ ...FRESH, positions: false });
+    expect(data()).toBeUndefined();
+    fresh();
+    expect(data()).toBeDefined();
+    // An order sized before the gap must not go out on the new data.
+    expect(data()).not.toBe(before);
+  });
+
+  it('notices on its own timer, and refuses a chase as not sent', async () => {
+    const account = await running();
+    const onError = vi.fn();
+    account.exchange.on('error', onError);
+    const old = latest();
+    sleep(60_000);
+    chase();
+    await flush();
+    expect(old.of('msg')).toEqual([]);
+    expect(onError).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining('nothing was sent'),
+      expect.objectContaining({ outcome: 'notSent' }),
+    );
+    latest().open();
+    fresh();
+    const second = latest();
+    sleep(60_000);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(latest()).not.toBe(second);
+  });
+
+  it('drops what the old connection still delivers after the wake', async () => {
+    await running();
+    const old = latest();
+    engine.ingestSourceFrame.mockClear();
+    sleep(60_000);
+    old.receive('msg', { op: 'frame', accountName: 'Main', seq: 2, snapshot: false, data: frameData });
+    expect(engine.ingestSourceFrame).not.toHaveBeenCalled();
+    expect(old.readyState).toBe(FakeSocket.CLOSED);
+  });
+
+  it('reacts to the page becoming visible, and stops listening once closed', async () => {
+    const page = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+    vi.stubGlobal('document', page);
+    client.close();
+    client = createCosignedClient({ url: 'wss://host/account', getToken: async () => 'token' });
+    await running();
+    const old = latest();
+    page.dispatchEvent(new Event('visibilitychange'));
+    expect(old.readyState).toBe(FakeSocket.OPEN);
+    sleep(60_000);
+    page.dispatchEvent(new Event('visibilitychange'));
+    expect(old.readyState).toBe(FakeSocket.CLOSED);
+    client.close();
+    await flush();
+    const dialed = FakeSocket.all.length;
+    sleep(60_000);
+    page.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(FakeSocket.all).toHaveLength(dialed);
+  });
+
+  it('does nothing after a pause under 10 s', async () => {
+    await running();
+    const socket = latest();
+    const before = data();
+    sleep(9_000);
+    expect(data()).toBe(before);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(latest()).toBe(socket);
+    expect(socket.readyState).toBe(FakeSocket.OPEN);
+  });
+
+  it('is not fooled by late timers while the server is heard', async () => {
+    await running();
+    const socket = latest();
+    // A browser may run a hidden page's timers once a minute, and still deliver its messages.
+    for (let n = 0; n < 10; n++) {
+      sleep(6_000);
+      socket.receive('echo', { id: n });
+    }
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(latest()).toBe(socket);
+  });
+
+  it('does no harm when the clock is set', async () => {
+    await running();
+    const socket = latest();
+    sleep(-3_600_000);
+    expect(data()).toBeDefined();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(latest()).toBe(socket);
+    // The clock no longer hides the silence either.
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(latest()).not.toBe(socket);
+    latest().open();
+    fresh();
+    const dialed = FakeSocket.all.length;
+    sleep(3_600_000);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(FakeSocket.all).toHaveLength(dialed + 1);
+    latest().open();
+    fresh();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(FakeSocket.all).toHaveLength(dialed + 1);
+    expect(data()).toBeDefined();
+  });
+
+  it('dials again without a false alarm when it slept while connecting', async () => {
+    client.close();
+    const onConnection = vi.fn();
+    client = createCosignedClient({ url: 'wss://host/account', getToken: async () => 'token', onConnection });
+    await flush();
+    const dialing = latest();
+    sleep(60_000);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(latest()).not.toBe(dialing);
+    expect(onConnection).not.toHaveBeenCalled();
+    latest().open();
+    expect(onConnection.mock.calls).toEqual([[true]]);
   });
 });
 
