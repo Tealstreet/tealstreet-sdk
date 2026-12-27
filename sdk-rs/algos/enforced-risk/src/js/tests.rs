@@ -560,6 +560,38 @@ fn admit_typed(auto: bool, side: &str, limit: Option<f64>, stop: f64) -> Value {
     ok("cliAdmitOrder", input)
 }
 
+const WRONG_SIDE_STOP: &str = "Not sent. Your stop loss is on the wrong side of the entry price, so it doesn't protect this trade.";
+
+/// Auto SL reads a typed stop as the order's own; with it off the stop is a plan the trade does not have yet.
+fn wrong_side_text(auto: bool) -> &'static str {
+    if auto {
+        WRONG_SIDE_STOP
+    } else {
+        "Not sent. The trade has no stop loss."
+    }
+}
+
+#[test]
+fn a_typed_stop_beside_a_position_auto_stop_loss_has_not_stopped_yet_keeps_its_own_words() {
+    let admit = |stops: Vec<Value>, stop: f64| -> Value {
+        let mut input = admit_input(
+            json!({ "symbol": "BTCUSDT", "side": "buy", "type": "market", "amount": 0.01, "stopLoss": stop }),
+            stops,
+        );
+        input["trade"]["positions"] = json!([position(0.01)]);
+        serde_json::from_str(&maintainer().admit_order(&input.to_string()).unwrap()).unwrap()
+    };
+    let waiting = admit(vec![], 59_000.0);
+    assert_eq!(waiting["kind"], "refused", "{waiting}");
+    assert_eq!(
+        waiting["message"],
+        "Not sent. Auto stop loss hasn’t placed this trade’s stop yet. Try again once it’s placed."
+    );
+    let wrong = admit(vec![own_stop("own", 59_800.0, 0.0)], 61_000.0);
+    assert_eq!(wrong["kind"], "refused", "{wrong}");
+    assert_eq!(wrong["message"], WRONG_SIDE_STOP);
+}
+
 #[test]
 fn a_typed_stop_on_the_wrong_side_of_the_market_is_refused_alike_with_auto_stop_loss_on_and_off() {
     for auto in [true, false] {
@@ -574,7 +606,8 @@ fn a_typed_stop_on_the_wrong_side_of_the_market_is_refused_alike_with_auto_stop_
                     "{auto} {side} {stop}: {refused}"
                 );
                 assert_eq!(
-                    refused["message"], "Not sent. The trade has no stop loss.",
+                    refused["message"],
+                    wrong_side_text(auto),
                     "{auto} {side} {stop}"
                 );
                 assert_ne!(refused["reserved"], true, "{refused}");
@@ -584,10 +617,7 @@ fn a_typed_stop_on_the_wrong_side_of_the_market_is_refused_alike_with_auto_stop_
         for (side, limit, stop) in [("buy", 62_000.0, 61_000.0), ("sell", 58_000.0, 59_000.0)] {
             let refused = admit_typed(auto, side, Some(limit), stop);
             assert_eq!(refused["kind"], "refused", "{auto} {side}: {refused}");
-            assert_eq!(
-                refused["message"], "Not sent. The trade has no stop loss.",
-                "{auto} {side}"
-            );
+            assert_eq!(refused["message"], wrong_side_text(auto), "{auto} {side}");
         }
         for (side, stop) in [("buy", 59_000.0), ("sell", 61_000.0)] {
             let sized = admit_typed(auto, side, None, stop);
@@ -644,7 +674,12 @@ fn a_stop_entrys_planned_stop_is_judged_where_it_fills() {
             let on = decide(true, side, at(trigger), limit.map(at), at(stop));
             assert_eq!(on["send"], sent, "{side} {trigger} {stop}: {on}");
             let off = decide(false, side, at(trigger), limit.map(at), at(stop));
-            assert_eq!(off, on, "{side} {trigger} {stop}");
+            if sent {
+                assert_eq!(off, on, "{side} {trigger} {stop}");
+            } else {
+                assert_eq!(off["send"], false, "{side} {trigger} {stop}: {off}");
+                assert_eq!(on["decision"]["reason"], "ownStopWrongSide", "{on}");
+            }
         }
     }
 }
@@ -686,6 +721,9 @@ fn an_order_that_fills_past_its_own_stop_is_refused_beside_an_open_position_too(
                     refused["kind"], "refused",
                     "{open} {auto} {stop}: {refused}"
                 );
+                if auto {
+                    assert_eq!(refused["message"], WRONG_SIDE_STOP, "{open} {stop}");
+                }
             }
         }
         let sent = admit(true, open, 58_000.0, Some(57_000.0));

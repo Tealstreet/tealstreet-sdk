@@ -128,6 +128,9 @@ pub(crate) fn refusal_base_text(reason: Refusal) -> &'static str {
         Refusal::PastMarket => {
             "A stop loss on this side is past the market and fires at once. Retry when the position updates."
         }
+        Refusal::OwnStopWrongSide => {
+            "Your stop loss is on the wrong side of the entry price, so it doesn't protect this trade."
+        }
     }
 }
 
@@ -830,7 +833,7 @@ pub(crate) fn decide_opening(
         (has_attached, candidate.attached_stop, book.reference_price)
         && !is_on_loss_side(stop, reference, &candidate.legs, side == PositionSide::Long)
     {
-        return refused(Refusal::NoStop, sizes, None, None);
+        return refused(Refusal::OwnStopWrongSide, sizes, None, None);
     }
     if before.stop_state == StopState::Partially {
         return refused(Refusal::NotFullyStopped, sizes, None, None);
@@ -873,14 +876,14 @@ pub(crate) fn decide_opening(
             after.unknown_bracket_entries.as_deref(),
         );
     }
+    if let (true, Some(stop), Some(reference)) =
+        (has_attached, candidate.attached_stop, book.reference_price)
+        && fills_past_own_stop(stop, reference, &candidate.legs, side == PositionSide::Long)
+    {
+        return refused(Refusal::OwnStopWrongSide, sizes, Some(before_read), None);
+    }
     // the candidate's own bracket may also leave a resting entry with nothing to close it
-    let past_own_stop = match (candidate.attached_stop, book.reference_price) {
-        (Some(stop), Some(reference)) if has_attached => {
-            fills_past_own_stop(stop, reference, &candidate.legs, side == PositionSide::Long)
-        }
-        _ => false,
-    };
-    if past_own_stop || after.candidate_beyond_last_stop || after.entries_beyond_last_stop > 0 {
+    if after.candidate_beyond_last_stop || after.entries_beyond_last_stop > 0 {
         return refused(
             Refusal::BeyondLastStop,
             sizes,

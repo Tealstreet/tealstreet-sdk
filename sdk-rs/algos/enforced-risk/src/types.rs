@@ -504,6 +504,8 @@ pub enum Refusal {
     UnknownBracket,
     PastMarket,
     RestingNeedsStop,
+    /// The order's own stop is at or past the price it fills at, so it closes nothing (TEAL-1281).
+    OwnStopWrongSide,
 }
 
 /// TS: EnforcedRiskWarning.

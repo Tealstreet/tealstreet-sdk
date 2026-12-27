@@ -140,7 +140,7 @@ export interface EnforcedRiskCandidate {
    * the host passes none, and a flat order with no planned stop
    * then refuses `noStop`. Pricing does not rely on that premise; see `attachedStopOnResting` for the one place an
    * entry's own stop still matters. A plan or another entry's bracket never proves that an unread resting entry
-   * has its own stop (TEAL-540). One at or past the market on the wrong side refuses `noStop` (TEAL-1281).
+   * has its own stop (TEAL-540). One at or past the market on the wrong side refuses `ownStopWrongSide` (TEAL-1281).
    */
   readonly attachedStop?: number;
 }
@@ -268,7 +268,9 @@ export type EnforcedRiskRefusal =
    * A resting order with no `attachedStop` on a market where the host cannot attach a stop to a resting order
    * (`attachedStopOnResting` false): it could fill after the position closes, with no stop of its own.
    */
-  | 'restingNeedsStop';
+  | 'restingNeedsStop'
+  /** The order's own `attachedStop` is at or past the price it fills at, so it closes nothing (TEAL-1281). */
+  | 'ownStopWrongSide';
 
 /** Shared entry-level context for an unbounded budget or stop-edit warning. */
 export interface EnforcedRiskWarning {
@@ -2604,7 +2606,7 @@ const decideOpening = (
   }
   const isLong = exposure.openingSide === PositionSide.Long;
   if (hasAttached && !isOnLossSide(candidate.attachedStop!, book.referencePrice!, candidate.legs, isLong)) {
-    return refusal('noStop', exposure);
+    return refusal('ownStopWrongSide', exposure);
   }
   if (before.stopState === 'partially') return refusal('notFullyStopped', exposure);
   if (beforeRead.committedLoss > before.maxLoss + LOSS_EPSILON) return refusal('overRisked', exposure, beforeRead);
@@ -2623,10 +2625,11 @@ const decideOpening = (
   const after = withCandidate(openingLegs);
   // an entry the walk cannot place is never priced as anything, whatever the candidate's close leaves open
   if (after.unknown) return refusal(after.unknown, exposure, beforeRead, after.unknownBracketEntries);
+  if (hasAttached && fillsPastOwnStop(candidate.attachedStop!, book.referencePrice!, candidate.legs, isLong)) {
+    return refusal('ownStopWrongSide', exposure, beforeRead);
+  }
   // the candidate's own bracket may also leave a resting entry with nothing to close it
-  const pastOwnStop =
-    hasAttached && fillsPastOwnStop(candidate.attachedStop!, book.referencePrice!, candidate.legs, isLong);
-  if (pastOwnStop || after.candidateBeyondLastStop || after.entriesBeyondLastStop > 0) {
+  if (after.candidateBeyondLastStop || after.entriesBeyondLastStop > 0) {
     return refusal('beyondLastStop', exposure, beforeRead, after.beyondUnknownEntries);
   }
   if (!Number.isFinite(after.committedLoss)) {
@@ -2871,6 +2874,7 @@ const REFUSAL_TEXT: Record<EnforcedRiskRefusal, string> = {
     "The market's taker fee or the safety buffer is invalid. Check the safety buffer in Trading settings.",
   unknownBracket: "A resting entry's stop loss cannot be read, so its risk cannot be measured. Cancel that entry.",
   pastMarket: 'A stop loss on this side is past the market and fires at once. Retry when the position updates.',
+  ownStopWrongSide: "Your stop loss is on the wrong side of the entry price, so it doesn't protect this trade.",
 };
 
 /** What replaces `REFUSAL_TEXT` where auto stop loss places the stops, for each reason that reads as asking for one. */
