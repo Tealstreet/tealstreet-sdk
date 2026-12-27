@@ -7,6 +7,17 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — #4687 raises the Bitget and Derive and combined ceilings
+
+TEAL-1221 on master. CI measured `8153f50eca` at the sizes below. Each cap is rule 17 on that: plus the
+10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitget | [3328642](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52080355656/job/161036041950) | 3306496 | 3339264 |
+| derive | [2385259](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52080355656/job/161036041943) | 2379776 | 2396160 |
+| combined | [20252908](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52080355656/job/161036041140) | 20234240 | 20263936 |
+
 ## 2026-12-27 — #4687 raises the Bitget and combined ceilings
 
 Showing the exchange's own reason when an order's outcome is unknown (TEAL-1221), merged with master. CI measured `8704b679` at the sizes below. Each cap is rule 17 on that: plus the
