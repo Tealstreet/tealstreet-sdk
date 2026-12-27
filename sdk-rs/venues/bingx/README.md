@@ -137,7 +137,10 @@ on any re-sign. It uses the release time and current receipts, with no I/O, so a
 reference that moved or aged after admission still refuses `notSent`.
 
 A reply with a successful `cancelResult` and no accepted replacement says the
-order was cancelled, and is Unknown. Every other non-gateway refusal of the whole
+order was cancelled, and is Unknown. That statement stays when the order's TP/SL also
+became unconfirmed, as when the stream drops its row before the reply; the TP/SL warning
+is added to it (FG0/FFZ). `cancelMsg`/`replaceMsg` are kept as the venue's reason. BingX's
+limit on open orders is not checked first, so it can still cost the original. Every other non-gateway refusal of the whole
 request says the order may have been cancelled. It is also Unknown, so the orders
 are re-read, even when the code table lists the code as a definite refusal.
 Gateway codes (100xxx), stale timestamps and missing-order replies precede the
