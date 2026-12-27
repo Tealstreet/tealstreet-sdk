@@ -26,3 +26,10 @@ already decides another kind (401, 403, 408, 429) keeps it and the generic wordi
 A write refused for cancel-only mode (native `cancelOnly` error, or a `marketIsCancelOnly`
 send/edit status) is a definite `Rejected` refusal reading "Kraken is in cancel-only mode;
 new orders are paused", never Unknown. Only these two documented refusals are mapped.
+
+`editStatus.orderId` is nullable in Kraken's docs. An edit answered with a documented refusal status
+and no order id is `Rejected` with that status; success, an undocumented status, a status that cancels
+the resting order (`postWouldExecute`, `iocWouldNotExecute`) or another order's id stays Unknown (TEAL-1062).
+
+Kraken names the index trigger differently by direction: `sendorder` takes `index`, order rows answer
+`spot`. Both are `IndexPrice`; `mark` and `last` are the same each way.
