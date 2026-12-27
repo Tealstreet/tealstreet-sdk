@@ -7,6 +7,24 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — #4717 raises the Woo and Orderly and Phemex and Hyperliquid and Bingx and Kraken and Bybit and Kucoinspot and Bitget and combined ceilings
+
+feat(engine): report every delivery of a watched ticker and whether its last is a trade (TEAL-750) CI measured `a85d8192` at the sizes below. Each cap is rule 17 on that: plus the
+10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| woo | [3197762](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056691005) | 3193856 | 3208192 |
+| orderly | [2071569](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690947) | 2071552 | 2082816 |
+| phemex | [2469993](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690939) | 2469888 | 2481152 |
+| hyperliquid | [2726929](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690912) | 2725888 | 2738176 |
+| bingx | [2653346](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690888) | 2653184 | 2664448 |
+| kraken | [2594675](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690816) | 2593792 | 2605056 |
+| bybit | [3067095](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690797) | 3059712 | 3078144 |
+| kucoinspot | [2930639](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690794) | 2924544 | 2940928 |
+| bitget | [3314458](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690710) | 3306496 | 3324928 |
+| combined | [20254832](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52086814415/job/161056690082) | 20234240 | 20265984 |
+
 ## 2026-12-26 — #4652 raises the Bitget and combined ceilings
 
 Keeping the other leg of a whole-position stop right when it changes around a placement, and sizing one
