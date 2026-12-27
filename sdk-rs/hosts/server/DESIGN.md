@@ -204,7 +204,7 @@ blocks or fails a trading path.
 - **WebSocket upgrade:** accepted on `/` and on `/account`.
   - Query parameters: `proxyToken` (alias `token`), `resume`, `resumable=1`.
   - Without a token, the socket is an unauthenticated public-data socket.
-  - An invalid or expired token gets a 401 before the upgrade.
+  - An invalid or expired token gets a 401 before the upgrade. If it names Flowstack as its issuer, the socket opens and closes at once with 1008 `Access token refused` instead, because a browser cannot read a 401. Nothing else is sent or read, no session or account exists, and it counts against the box's connections and Flowstack's share until it is gone. Other tokens keep the 401: Tealstreet's own page takes an open socket as signed in and sends what it held back.
 - **`POST /proof/automation/dispatch`:** the router DO's automation dispatch (TEAL-656, REALTIME_EVENTS_v1 §13.2b). Access-checked like every `/proof/*` route, and the body must also carry the router's Ed25519-signed envelope. It acts only on an existing DELEGATED resident found by owner and account digest and only on the exchange the envelope names, never constructing, reviving or renewing one. Contract: `docs/plans/callers/teal-656-automation-dispatch.md`.
 - **Any other request:** 426 if it is not a WebSocket, otherwise 404.
 
