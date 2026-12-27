@@ -1668,7 +1668,13 @@ fn blofin_duplicate_stop_ignores_a_cancellation_in_a_stale_view() {
 
 /// One look of the host at the account: its round, then the side's pass where the symbol still holds something.
 fn round_and_pass(world: &mut World) {
-    let symbols = world.maintainer.begin_account_round(
+    if begin_round(world).iter().any(|symbol| symbol == SYMBOL) {
+        world.pass();
+    }
+}
+
+fn begin_round(world: &mut World) -> Vec<String> {
+    world.maintainer.begin_account_round(
         &mut world.state,
         ACCOUNT,
         &world.exchange,
@@ -1680,10 +1686,7 @@ fn round_and_pass(world: &mut World) {
         world.orders_stale,
         &|_, _| false,
         world.now,
-    );
-    if symbols.iter().any(|symbol| symbol == SYMBOL) {
-        world.pass();
-    }
+    )
 }
 
 // TEAL-1011: BloFin's refusal says that position's slot was taken, and the slot goes with the position. An
@@ -1744,6 +1747,107 @@ fn blofin_a_position_not_proven_closed_keeps_its_refusal_on_a_stale_list() {
     world.positions = vec![long(1.0)];
     round_and_pass(&mut world);
     assert_eq!(world.placed().len(), 1);
+}
+
+// TEAL-1011: a stop sent and never listed holds its side for the trade it was sent for, not for the next one. Whatever
+// the venue answered, whatever the order list is, and only once a complete positions list shows the side closed.
+#[test]
+fn a_stop_never_listed_does_not_hold_the_next_trade() {
+    let unanswered = |_: &Action, _: &mut Vec<Rc<Order>>| SendResult::Failed {
+        message: "timeout".into(),
+        may_have_taken_effect: true,
+        fields: FailureFields::default(),
+    };
+    for exchange in ["blofin", "woo", "bybit", "okx", "hyperliquid", "coinbase"] {
+        for (answered, stale) in [(true, false), (true, true), (false, false), (false, true)] {
+            for proven in [true, false] {
+                let mut world = World::new();
+                world.exchange = exchange.into();
+                world.set_orders(Vec::new());
+                if !answered {
+                    world.venue = Box::new(unanswered);
+                }
+                round_and_pass(&mut world);
+                world.advance(1_000.0);
+                round_and_pass(&mut world);
+                assert_eq!(world.placed().len(), 1, "{exchange}: the same trade waits");
+                world.orders_stale = stale;
+                world.positions = Vec::new();
+                world.positions_complete = proven;
+                round_and_pass(&mut world);
+                world.advance(1_000.0);
+                world.positions = vec![long(1.0)];
+                round_and_pass(&mut world);
+                assert_eq!(
+                    world.placed().len(),
+                    if proven { 2 } else { 1 },
+                    "{exchange}: answered {answered}, stale {stale}, proven {proven}"
+                );
+                assert!(world.cancelled().is_empty());
+            }
+        }
+    }
+}
+
+// TEAL-1011: the other side of a hedged symbol still open keeps the symbol visited; the closed side's wait ends all the same.
+#[test]
+fn a_closed_side_ends_its_wait_beside_an_open_one() {
+    let mut world = World::new();
+    world.set_orders(Vec::new());
+    let short = || HostPosition {
+        position: crate::types::Position {
+            side: PositionSide::Short,
+            ..long(1.0).position
+        },
+        liquidation_price: None,
+    };
+    world.positions = vec![long(1.0), short()];
+    round_and_pass(&mut world);
+    world.positions = vec![short()];
+    round_and_pass(&mut world);
+    world.advance(1_000.0);
+    world.positions = vec![long(1.0), short()];
+    round_and_pass(&mut world);
+    assert_eq!(world.placed().len(), 2);
+}
+
+// TEAL-1011: BloFin's refusal ends with its side too, though no pass sees the side flat and the symbol still holds a short.
+#[test]
+fn blofin_a_closed_side_ends_its_refusal_beside_an_open_one() {
+    let mut world = blofin_refusing_duplicate_stops();
+    let short = HostPosition {
+        position: crate::types::Position {
+            side: PositionSide::Short,
+            ..long(1.0).position
+        },
+        liquidation_price: None,
+    };
+    world.orders_stale = true;
+    world.positions = vec![short.clone()];
+    begin_round(&mut world);
+    world.positions = vec![long(1.0), short];
+    round_and_pass(&mut world);
+    assert_eq!(world.placed().len(), 2);
+}
+
+// TEAL-1011: the flat side of an entry about to go is no closed trade: the stop just sent for that entry is waited for.
+#[test]
+fn a_stop_sent_for_an_entry_is_still_waited_for_on_a_flat_side() {
+    let mut world = World::new();
+    world.set_orders(Vec::new());
+    round_and_pass(&mut world);
+    assert_eq!(world.placed().len(), 1);
+    let k = world
+        .maintainer
+        .whole_pending_until
+        .keys()
+        .next()
+        .cloned()
+        .unwrap();
+    world.maintainer.note_sent_for_position(&k, false);
+    world.positions = Vec::new();
+    round_and_pass(&mut world);
+    assert!(world.maintainer.whole_pending(&k, world.now));
 }
 
 // TS: "does not loosen a stop another session has just tightened for an add it cannot see"
