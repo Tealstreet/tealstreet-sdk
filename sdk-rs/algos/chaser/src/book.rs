@@ -233,7 +233,7 @@ fn cancel_retryable(error: &VenueError) -> bool {
 /// `OrderGone` is the venue's own proof the order ended, even on a NotSent row (TEAL-1262).
 fn venue_answered(error: &VenueError) -> bool {
     use safe_cex_engine::write_plan::ElementResult;
-    if error.cause_code == Some(ErrorCause::OrderGone) {
+    if error.cause_code == Some(safe_cex_engine::error::ErrorCause::OrderGone) {
         return true;
     }
     error.outcome != Some(Outcome::NotSent)
