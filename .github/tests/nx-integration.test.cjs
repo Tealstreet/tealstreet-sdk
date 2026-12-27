@@ -768,9 +768,29 @@ test('an overlay conflict with an NX-side edit says so, and a missing import tra
   assert.match(conflictLines({ ...error.conflict, nxImport: null, missingImport: null, files: [] })[1], /no SdkMirror-RevId import trailer/);
 });
 
+test('steps are passed only the values they use, never a whole context object', () => {
+  // Bare, through toJSON, or by a wildcard: each hands over more than the step reads.
+  const passesWhole = (text) => [...text.matchAll(/\$\{\{.*?\}\}/gs)].map((match) => match[0]).filter((expression) => {
+    if (/toJSON/i.test(expression)) return true;
+    const names = expression.replace(/'[^']*'/g, '').match(/[A-Za-z_][\w-]*(?:\.[\w*-]+|\[[^\]]*\])*/g) ?? [];
+    return names.some((name) => /\.\*/.test(name) || /^(?:github|secrets|steps|needs|inputs|env|matrix|runner)$/.test(name) ||
+      /^(?:steps|needs)\.[\w-]+(?:\.outputs)?$/.test(name));
+  });
+  for (const text of [workflow, candidate]) assert.deepEqual(passesWhole(text), []);
+  for (const bad of ['toJSON(needs)', 'toJson(steps)', 'toJSON(github)', 'toJSON(needs.base.outputs)', 'needs', 'steps.nx.outputs', "join(needs.*.result, ',')"]) {
+    assert.equal(passesWhole(`X: \${{ ${bad} }}`).length, 1, bad);
+  }
+  for (const good of ['needs.base.result', "needs.base.outputs['wasm-source']", 'steps.nx.outputs.sha', 'fromJSON(needs.base.outputs.wasm-groups)[matrix.index]', "hashFiles('sdk/yarn.lock')"]) {
+    assert.deepEqual(passesWhole(`X: \${{ ${good} }}`), [], good);
+  }
+});
+
 test('each job names its failed steps and their kind, including how far the NX checkout came', (t) => {
   for (const name of NX_JOBS) {
-    assert.match(jobs[name], /name: Summarize the NX caller failure\n        if: \$\{\{ failure\(\) \}\}\n        env:\n          STEPS: \$\{\{ toJSON\(steps\) \}\}\n        run: node gate\/\.github\/scripts\/nx-failed-steps\.mjs\n/, name);
+    const summary = jobs[name].match(/name: Summarize the NX caller failure\n        if: \$\{\{ failure\(\) \}\}\n        env:\n          STEPS: \|\n((?:            .*\n)+)        run: node gate\/\.github\/scripts\/nx-failed-steps\.mjs\n/);
+    assert.ok(summary, name);
+    const ids = [...jobs[name].matchAll(/^(?:      - |        )id: ([\w-]+)$/gm)].map((match) => match[1]);
+    assert.equal(summary[1], ids.map((id) => `            ${id}=\${{ steps.${id}.outcome }}\n`).join(''), `${name} must name each step`);
     for (const step of jobs[name].split(/\n      - /).slice(1)) {
       if (!step.startsWith('name: Summarize')) assert.match(step, /(?:^|\n        )id: [\w-]+(?:\n|$)/, `${name} has a step without an id`);
     }
@@ -781,7 +801,7 @@ test('each job names its failed steps and their kind, including how far the NX c
     const summary = join(directory, `summary-${stage}.md`);
     if (stage) writeFileSync(join(directory, 'nx-stage'), `${stage}\n`);
     const out = require('node:child_process').spawnSync(process.execPath, [join(__dirname, '../scripts/nx-failed-steps.mjs')],
-      { encoding: 'utf8', env: { ...process.env, RUNNER_TEMP: directory, STEPS: JSON.stringify(steps), GITHUB_STEP_SUMMARY: summary } });
+      { encoding: 'utf8', env: { ...process.env, RUNNER_TEMP: directory, STEPS: Object.entries(steps).map(([id, { outcome }]) => `${id}=${outcome}\n`).join(''), GITHUB_STEP_SUMMARY: summary } });
     assert.equal(out.status, 0, out.stderr);
     assert.ok(readFileSync(summary, 'utf8').startsWith('- failed step `'));
     return out.stdout;

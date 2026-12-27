@@ -77,7 +77,12 @@ jobs:
       - name: Summarize the NX caller failure
         if: ${{ failure() }}
         env:
-          STEPS: ${{ toJSON(steps) }}
+          STEPS: |
+            gate=${{ steps.gate.outcome }}
+            nx=${{ steps.nx.outcome }}
+            readers=${{ steps.readers.outcome }}
+            scope=${{ steps.scope.outcome }}
+            wasm=${{ steps.wasm.outcome }}
         run: node gate/.github/scripts/nx-failed-steps.mjs
 
   # No NX checkout and no key: only public SDK commits, whose inputs must hash to the candidate's.
@@ -187,7 +192,12 @@ jobs:
       - name: Summarize the NX caller failure
         if: ${{ failure() }}
         env:
-          STEPS: ${{ toJSON(steps) }}
+          STEPS: |
+            gate=${{ steps.gate.outcome }}
+            nx=${{ steps.nx.outcome }}
+            consumers=${{ steps.consumers.outcome }}
+            typecheck=${{ steps.typecheck.outcome }}
+            lint=${{ steps.lint.outcome }}
         run: node gate/.github/scripts/nx-failed-steps.mjs
 
   # The enforced-risk crate's host/ ports the web's Auto SL modules, which only NX has: its parity
@@ -229,7 +239,10 @@ jobs:
       - name: Summarize the NX caller failure
         if: ${{ failure() }}
         env:
-          STEPS: ${{ toJSON(steps) }}
+          STEPS: |
+            gate=${{ steps.gate.outcome }}
+            nx=${{ steps.nx.outcome }}
+            enforced-risk-web=${{ steps.enforced-risk-web.outcome }}
         run: node gate/.github/scripts/nx-failed-steps.mjs
 
   # Full scope: every package but the web app, whose suite the shards run, as NX's own CI splits them.
@@ -275,7 +288,10 @@ jobs:
       - name: Summarize the NX caller failure
         if: ${{ failure() }}
         env:
-          STEPS: ${{ toJSON(steps) }}
+          STEPS: |
+            gate=${{ steps.gate.outcome }}
+            nx=${{ steps.nx.outcome }}
+            test=${{ steps.test.outcome }}
         run: node gate/.github/scripts/nx-failed-steps.mjs
 
   web-tests:
@@ -313,7 +329,10 @@ jobs:
       - name: Summarize the NX caller failure
         if: ${{ failure() }}
         env:
-          STEPS: ${{ toJSON(steps) }}
+          STEPS: |
+            gate=${{ steps.gate.outcome }}
+            nx=${{ steps.nx.outcome }}
+            test=${{ steps.test.outcome }}
         run: node gate/.github/scripts/nx-failed-steps.mjs
 
   # The only consumer of the built WASM. With no matching public commits it builds the families itself.
@@ -373,7 +392,13 @@ jobs:
       - name: Summarize the NX caller failure
         if: ${{ failure() }}
         env:
-          STEPS: ${{ toJSON(steps) }}
+          STEPS: |
+            gate=${{ steps.gate.outcome }}
+            nx=${{ steps.nx.outcome }}
+            wasm-assets=${{ steps.wasm-assets.outcome }}
+            wasm-tools=${{ steps.wasm-tools.outcome }}
+            prepared=${{ steps.prepared.outcome }}
+            build=${{ steps.build.outcome }}
         run: node gate/.github/scripts/nx-failed-steps.mjs
 
   # A reusable workflow whose job was skipped still reports success, so this job says which skips are right.
