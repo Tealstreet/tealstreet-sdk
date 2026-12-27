@@ -2019,7 +2019,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   resident asks for that list at once, `RefreshOrders`, and it takes about 3 s). **If the new stop fills first**
   the old one is cancelled before anything else on the side, whatever the side holds then
   (`note_replacement_filled`). A stop taken and never listed keeps its side held until it shows or the side is
-  flat (TEAL-1087). A refused cancel is sent once more after 1 s, then backs off with both stops resting, and the
+  flat (TEAL-1087). A second stop on that side (the old one's move, after a stop was added) waits for the same list
+  without a warning. A refused cancel is sent once more after 1 s, then backs off with both stops resting, and the
   new one is never taken back. An unknown cancel holds the side until a list asked for since still shows the stop
   open, then goes out again. The trader gets `risk.autoStop.failed` (`unconfirmed`) when both stops still rest 15 s
   after the new one was accepted, and for what the maintainer warns of there (`TOLD_WARNINGS`: stops over the

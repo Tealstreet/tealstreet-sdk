@@ -2980,6 +2980,15 @@ impl Resident {
                 ..
             } => {
                 let key = side_key(symbol, engine_side(*side));
+                // only its list is awaited: that list starts the next pass, and `tell_unseen` speaks if none comes
+                let awaits_list = {
+                    let store = self.port.store();
+                    let held = self.held();
+                    held.get(&key).is_some_and(|held| held.unproven(&store))
+                };
+                if awaits_list {
+                    return SendResult::AccountChanged;
+                }
                 if self.held().contains_key(&key) {
                     if self.warned.insert(key.clone()) {
                         crate::state::Log::warn(&format!(

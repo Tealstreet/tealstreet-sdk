@@ -38,6 +38,8 @@ struct Exchange {
     contracts: u32,
     entry: f64,
     rows: Vec<Row>,
+    /// Orders taken so far, so no id is given twice.
+    placed: usize,
     /// What reached it, in order: "place", "cancel" and "list" (a whole scan's first page).
     log: Vec<&'static str>,
     refuses_cancels: bool,
@@ -47,6 +49,9 @@ struct Exchange {
     cancelled: Vec<Row>,
     /// Answers each list as if the newest order were not there.
     hides_newest: bool,
+    /// The product whose list also shows a bracket the trader placed on Coinbase, which the engine cannot map.
+    bracket: Option<&'static str>,
+    brackets_listed: usize,
 }
 
 impl Exchange {
@@ -77,7 +82,8 @@ impl Exchange {
             self.log.push("place");
             let sent = sent();
             assert_eq!(sent["side"], "SELL", "only stops of the long");
-            let id = format!("stop-{}", self.rows.len() + self.log.len());
+            self.placed += 1;
+            let id = format!("stop-{}", self.placed);
             self.rows.push(Row {
                 id: id.clone(),
                 client: sent["client_order_id"].as_str().unwrap().into(),
@@ -112,7 +118,7 @@ impl Exchange {
             }
             let hidden = usize::from(self.hides_newest);
             let shown = self.rows.len().saturating_sub(hidden);
-            let rows: Vec<Value> = self.rows[..shown]
+            let mut rows: Vec<Value> = self.rows[..shown]
                 .iter()
                 .filter(|row| open && row.status == "OPEN")
                 .map(|row| {
@@ -121,6 +127,17 @@ impl Exchange {
                         "order_configuration": row.config })
                 })
                 .collect();
+            if let Some(kind) = self.bracket
+                && url.contains("order_status=OPEN")
+                && url.contains(&format!("product_type={kind}"))
+            {
+                let product = if kind == "FUTURE" { FUTURE } else { "BTC-USD" };
+                rows.push(json!({ "order_id": "bracket", "client_order_id": "made-on-coinbase", "product_id": product,
+                    "side": "SELL", "status": "OPEN", "filled_size": "0", "order_type": "BRACKET",
+                    "order_configuration": { "trigger_bracket_gtc": { "base_size": "1", "limit_price": "70000",
+                        "stop_trigger_price": "50000" } } }));
+                self.brackets_listed += 1;
+            }
             return json!({ "orders": rows, "has_next": false }).to_string();
         }
         if url.contains("/products") {
@@ -293,6 +310,11 @@ struct Futures {
 impl Futures {
     /// A resident on an account long 10 contracts at 60,000, its first stop placed and listed.
     async fn protected() -> Self {
+        Self::protected_beside(None).await
+    }
+
+    /// The same, with a bracket of the trader's listed under this product all along.
+    async fn protected_beside(bracket: Option<&'static str>) -> Self {
         let guard = ClockGuard::at(START);
         let venue = Coinbase::new(Options {
             key: "organizations/test/apiKeys/test".into(),
@@ -315,11 +337,14 @@ impl Futures {
             contracts: 10,
             entry: 60_000.0,
             rows: Vec::new(),
+            placed: 0,
             log: Vec::new(),
             refuses_cancels: false,
             streams_cancels: true,
             cancelled: Vec::new(),
             hides_newest: false,
+            bracket,
+            brackets_listed: 0,
         }));
         let mut world = world();
         {
@@ -558,4 +583,54 @@ async fn a_new_us_futures_stop_never_listed_keeps_the_old_one_and_is_told() {
     assert_eq!(futures.writes(), ["place"]);
     assert_eq!(futures.resting().len(), 2);
     assert_eq!(auto_stop_failures(&futures.world).len(), 1);
+}
+
+// a bracket made on Coinbase is in every list while it rests, and the engine cannot map it
+#[tokio::test(start_paused = true)]
+async fn a_traders_bracket_never_freezes_a_us_futures_side() {
+    for kind in ["FUTURE", "SPOT"] {
+        let beside = || Futures::protected_beside(Some(kind));
+
+        let futures = beside().await;
+        assert!(futures.exchange.borrow().brackets_listed > 0, "{kind}");
+        assert!(
+            futures.world.resident.held().is_empty(),
+            "{kind}: its first stop is let go"
+        );
+        assert!(auto_stop_failures(&futures.world).is_empty(), "{kind}");
+
+        let mut moved = beside().await;
+        moved.enters_at(60_500.0);
+        moved.until(40_000.0, placed).await;
+        moved.until(10_000.0, cancelled).await;
+        moved.run(20_000.0).await;
+        assert_eq!(moved.writes(), ["place", "cancel"], "{kind}");
+        moved.holds_only_the_moved_stop();
+        assert!(auto_stop_failures(&moved.world).is_empty(), "{kind}");
+
+        let mut grown = beside().await;
+        grown.exchange.borrow_mut().contracts = 15;
+        for _ in 0..600 {
+            grown.run(100.0).await;
+        }
+        let covered = |futures: &Futures| -> u32 {
+            let sizes = futures.resting().into_iter();
+            sizes.map(|(_, size)| size.parse::<u32>().unwrap()).sum()
+        };
+        assert_eq!(covered(&grown), 15, "{kind}: {:?}", grown.resting());
+        // the old stop's move waits for the added one's list, which is no failure to tell of
+        assert!(auto_stop_failures(&grown.world).is_empty(), "{kind}");
+
+        let mut closed = beside().await;
+        closed.exchange.borrow_mut().contracts = 0;
+        for _ in 0..600 {
+            closed.run(100.0).await;
+        }
+        assert_eq!(
+            closed.resting(),
+            [],
+            "{kind}: no stop outlives the position"
+        );
+        assert!(auto_stop_failures(&closed.world).is_empty(), "{kind}");
+    }
 }
