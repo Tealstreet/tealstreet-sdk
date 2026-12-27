@@ -35,3 +35,7 @@ amount it is placed with (TEAL-939); web knows a whole stop by that. `remaining_
 BloFin refuses some orders by cancelling them within seconds of `live`. An unfilled cancel the user
 did not ask for is `order.rejected`, under the ID the placement returned (`tpslId` for TP/SL, not the
 per-leg store ID). See `sdk-rs/README.md` "Orders decided after the placement answer" (TEAL-1184).
+
+**The first balance is a REST read's (TEAL-1133).** A `positions` push carries the margin in use and PnL, an
+`account` push the equity; neither alone is a balance. Until `loaded.balance`, both leave it alone and do not
+bump `balance_revision`, so the read still out is not discarded.

@@ -221,6 +221,16 @@ describe('attaching an account', () => {
     expect(onError).toHaveBeenCalledExactlyOnceWith('API key refused', { initRefused: true });
   });
 
+  it("passes on the numbers of a server-run order's partial fill beside the text", async () => {
+    const account = await connected();
+    const onWarning = vi.fn();
+    account.exchange.on('warning', onWarning);
+    const partialFill = { orderId: '1', symbol: 'BTC-PERP', side: 'sell', amount: 2, filled: 1 };
+    for (const data of [['Only 1 of 2 was filled.', partialFill], ['Another warning.']])
+      latest().receive('msg', { op: 'warning', accountName: 'Main', instanceId: instanceId(), data });
+    expect(onWarning.mock.calls).toEqual([['Only 1 of 2 was filled.', partialFill], ['Another warning.']]);
+  });
+
   it('allows one client per page, and a new one after close', () => {
     const options = { url: 'wss://host/account', getToken: () => 'token' };
     expect(() => createCosignedClient(options)).toThrow('already has a COSIGNED client');

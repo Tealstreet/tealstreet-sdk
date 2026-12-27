@@ -70,10 +70,16 @@ pub struct Product {
 
 struct Connection {
     feed: Option<safe_cex_engine::socket_lifecycle::FeedId>,
+    order_gap: bool,
+    pending_order_topics: Option<socket_codec::PendingOrderTopics>,
 }
 impl Connection {
-    fn new(_login: bool) -> Self {
-        Self { feed: None }
+    fn new(login: bool) -> Self {
+        Self {
+            feed: None,
+            order_gap: login,
+            pending_order_topics: None,
+        }
     }
 }
 
@@ -933,6 +939,11 @@ impl Okx {
 }
 
 impl Venue for Okx {
+    /// Every working order a census or stream row cannot read is told (TEAL-935).
+    fn reports_unreadable_orders() -> bool {
+        true
+    }
+
     /// Every command write is a managed request its command owns (TEAL-872).
     fn fences_command_writes() -> bool {
         true
@@ -961,10 +972,6 @@ impl Venue for Okx {
     ) -> Result<(), safe_cex_engine::VenueError> {
         self.trailing_release_veto(store, pending, release)
     }
-    /// `orders-algo` and `algo-advance`, its stop orders, are Business channels.
-    fn business_carries_orders() -> bool {
-        true
-    }
     fn managed_sockets() -> bool {
         true
     }
@@ -990,10 +997,11 @@ impl Venue for Okx {
     fn on_socket_interests_released(
         &mut self,
         cx: &mut Cx<'_, Pending>,
-        _epoch: safe_cex_engine::socket_lifecycle::Epoch,
+        epoch: safe_cex_engine::socket_lifecycle::Epoch,
         pending: Pending,
     ) -> Result<(), safe_cex_engine::socket_lifecycle::SocketError> {
         if let Pending::SocketRefresh { reopened } = pending {
+            self.await_order_subscriptions(cx, epoch);
             self.socket_account_ready(cx, reopened);
         }
         Ok(())
@@ -1218,6 +1226,14 @@ impl Venue for Okx {
         let Ok(message) = serde_json::from_str::<wire::Message<'_>>(text) else {
             return;
         };
+        if message.event == "channel-conn-count-error"
+            && self.order_channel_terminated(cx, channel, message.channel)
+        {
+            return;
+        }
+        if message.event == "subscribe" {
+            self.ack_order_subscription(cx, channel, &message.arg);
+        }
         if message.event == "error" {
             if channel == PUBLIC && self.dropped_topic_unsubscribe_refused(cx.store, &message) {
                 return;
@@ -2133,6 +2149,9 @@ impl Venue for Okx {
     }
 
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
+        if self.order_subscription_timed_out(cx, timer) {
+            return;
+        }
         if self.retired_refresh_timer == Some(timer) {
             self.retired_refresh_timer = None;
             self.retired_refresh_at = Some(cx.now);
@@ -2551,6 +2570,15 @@ mod price_parse_tests {
         }
     }
 }
+
+#[cfg(test)]
+extern crate self as safe_cex_venue_okx;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../tests/support/mod.rs"]
+mod freshness_test_support;
+#[cfg(test)]
+mod order_freshness_tests;
 
 #[cfg(test)]
 mod price_index_tests {
