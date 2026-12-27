@@ -140,7 +140,7 @@ export interface EnforcedRiskCandidate {
    * the host passes none, and a flat order with no planned stop
    * then refuses `noStop`. Pricing does not rely on that premise; see `attachedStopOnResting` for the one place an
    * entry's own stop still matters. A plan or another entry's bracket never proves that an unread resting entry
-   * has its own stop (TEAL-540).
+   * has its own stop (TEAL-540). One at or past the market on the wrong side refuses `noStop` (TEAL-1281).
    */
   readonly attachedStop?: number;
 }
@@ -2447,6 +2447,18 @@ const checkedWarning = <D extends Extract<EnforcedRiskDecision, { kind: 'refuse'
   return warning ? { ...decision, warning } : decision;
 };
 
+/**
+ * Whether `stop` sits strictly on the loss side of the market, as a planned stop must (`onLossSide`): one at or past it
+ * fires at once and protects nothing (TEAL-1281). A trigger still ahead of the market is judged where its order fills.
+ */
+const isOnLossSide = (stop: number, reference: number, legs: readonly EnforcedRiskLeg[], isLong: boolean) =>
+  legs.every(({ price, trigger, marketFilled }) => {
+    let fill = trigger ?? reference;
+    // a stop limit fills no better than its limit
+    if (trigger !== undefined && !marketFilled) fill = isLong ? Math.min(trigger, price) : Math.max(trigger, price);
+    return isLong ? stop < Math.max(reference, fill) : stop > Math.min(reference, fill);
+  });
+
 const decideOpening = (
   book: EnforcedRiskBook,
   candidate: EnforcedRiskCandidate,
@@ -2550,6 +2562,10 @@ const decideOpening = (
   if (before.stopState === 'none') {
     // flat, an order bringing its own stop is priced with every entry at the farthest bracket among them
     if (!(hasAttached && Number.isFinite(before.committedLoss))) return refusal('noStop', exposure);
+  }
+  const isLong = exposure.openingSide === PositionSide.Long;
+  if (hasAttached && !isOnLossSide(candidate.attachedStop!, book.referencePrice!, candidate.legs, isLong)) {
+    return refusal('noStop', exposure);
   }
   if (before.stopState === 'partially') return refusal('notFullyStopped', exposure);
   if (beforeRead.committedLoss > before.maxLoss + LOSS_EPSILON) return refusal('overRisked', exposure, beforeRead);

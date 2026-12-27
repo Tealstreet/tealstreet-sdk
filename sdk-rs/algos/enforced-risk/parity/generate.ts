@@ -388,7 +388,15 @@ export const genCandidate = (rng: Rng, book: BookSpec): EnforcedRiskCandidate =>
       ? { positionSide: rng.chance(0.8) ? positionSide : rng.pick([PositionSide.Long, PositionSide.Short]) }
       : {}),
     ...(rng.chance(0.3)
-      ? { attachedStop: priceAt(scene, scene.center, rng.range(0.5, 10), lossSign(positionSide)) }
+      ? {
+          // some at the market or on its wrong side (TEAL-1281)
+          attachedStop: priceAt(
+            scene,
+            scene.center,
+            rng.chance(0.15) ? rng.range(-3, 0) : rng.range(0.5, 10),
+            lossSign(positionSide),
+          ),
+        }
       : {}),
   };
 };

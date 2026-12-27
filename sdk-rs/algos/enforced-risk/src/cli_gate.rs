@@ -1530,6 +1530,17 @@ fn order_sizing(symbol: &str, sizing: Sizing) -> OrderSizing {
     }
 }
 
+/// Auto SL's wording for an order carrying the trader's own stop. `noStop` there means that stop is on the wrong side
+/// of the market (TEAL-1281), which waiting for Auto SL's stop never clears: it reads as it does with Auto SL off.
+fn own_stop_worded(outcome: Outcome) -> Outcome {
+    match &outcome {
+        Outcome::NotSent(refused) if matches!(&refused.decision, Decision::Refuse(refuse) if refuse.reason == Refusal::NoStop) => {
+            outcome
+        }
+        _ => auto_stop_worded(outcome),
+    }
+}
+
 /// Web's `planOpening` under Auto SL, as far as the CLI sends: the trader's own stop takes the auto
 /// stop's place for that order (TEAL-478); otherwise the core sizes the order against the auto stop
 /// and the maintainer, not the order, carries it.
@@ -1581,7 +1592,7 @@ fn auto_order_decision(
         } => (outcome, candidate, auto_stop, auto_sized),
     };
     let outcome = if own_stop_under_auto {
-        auto_stop_worded(outcome)
+        own_stop_worded(outcome)
     } else {
         outcome
     };
@@ -1621,7 +1632,12 @@ fn auto_order_decision(
             _ if sent > 0.0 => messages::sized_down_mode(requested, sent),
             _ => {
                 let core = enforce_opening_risk(&frozen, &admitted, GateMode::Refuse);
-                let reason = match auto_stop_worded(core) {
+                let worded = if own_stop_under_auto {
+                    own_stop_worded(core)
+                } else {
+                    auto_stop_worded(core)
+                };
+                let reason = match worded {
                     Outcome::Sent(_) => String::new(),
                     Outcome::NotSent(refused) => format!(" {}", refused.message),
                 };

@@ -564,6 +564,24 @@ pub(crate) fn checked_warning(
     }
 }
 
+/// TS: isOnLossSide. Whether `stop` sits strictly on the loss side of the market, as a planned stop must: one at or
+/// past it fires at once and protects nothing (TEAL-1281). A trigger ahead of the market is judged where it fills.
+fn is_on_loss_side(stop: f64, reference: f64, legs: &[Leg], is_long: bool) -> bool {
+    legs.iter().all(|leg| {
+        let fill = match leg.trigger {
+            None => reference,
+            Some(trigger) if leg.market_filled => trigger,
+            Some(trigger) if is_long => math_min(trigger, leg.price),
+            Some(trigger) => math_max(trigger, leg.price),
+        };
+        if is_long {
+            stop < math_max(reference, fill)
+        } else {
+            stop > math_min(reference, fill)
+        }
+    })
+}
+
 /// TS: decideOpening. TS defaults: `mode` 'cap', `verdictOnly` false.
 pub(crate) fn decide_opening(
     book: &Book,
@@ -749,6 +767,12 @@ pub(crate) fn decide_opening(
     }
     // flat, an order bringing its own stop is priced with every entry at the farthest bracket among them
     if before.stop_state == StopState::None && !(has_attached && before.committed_loss.is_finite())
+    {
+        return refused(Refusal::NoStop, sizes, None, None);
+    }
+    if let (true, Some(stop), Some(reference)) =
+        (has_attached, candidate.attached_stop, book.reference_price)
+        && !is_on_loss_side(stop, reference, &candidate.legs, side == PositionSide::Long)
     {
         return refused(Refusal::NoStop, sizes, None, None);
     }

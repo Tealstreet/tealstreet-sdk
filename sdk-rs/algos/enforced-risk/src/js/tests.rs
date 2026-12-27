@@ -541,6 +541,66 @@ fn an_order_is_admitted_through_the_op_and_under_auto_stop_loss_through_the_main
     assert_eq!(auto["ledger"]["sends"][0]["sendId"], "send-1");
 }
 
+/// Flat at a 60,000 market, an order of 5 with a typed stop, admitted with Auto SL on or off.
+fn admit_typed(auto: bool, side: &str, limit: Option<f64>, stop: f64) -> Value {
+    let mut order = json!({
+        "symbol": "BTCUSDT", "side": side, "type": "market", "amount": 5, "stopLoss": stop,
+    });
+    if let Some(price) = limit {
+        order["type"] = json!("limit");
+        order["price"] = json!(price);
+    }
+    let mut input = admit_input(order, vec![]);
+    input["trade"]["positions"] = json!([]);
+    if auto {
+        return serde_json::from_str(&maintainer().admit_order(&input.to_string()).unwrap())
+            .unwrap();
+    }
+    input["settings"]["settings"]["autoStopLoss"] = json!(false);
+    ok("cliAdmitOrder", input)
+}
+
+#[test]
+fn a_typed_stop_on_the_wrong_side_of_the_market_is_refused_alike_with_auto_stop_loss_on_and_off() {
+    for auto in [true, false] {
+        for (side, stops) in [
+            ("buy", [60_000.0, 61_000.0, 65_000.0]),
+            ("sell", [60_000.0, 59_000.0, 55_000.0]),
+        ] {
+            for stop in stops {
+                let refused = admit_typed(auto, side, None, stop);
+                assert_eq!(
+                    refused["kind"], "refused",
+                    "{auto} {side} {stop}: {refused}"
+                );
+                assert_eq!(
+                    refused["message"], "Not sent. The trade has no stop loss.",
+                    "{auto} {side} {stop}"
+                );
+                assert_ne!(refused["reserved"], true, "{refused}");
+            }
+        }
+        // the crossing limits fill at the market, so the market decides there too
+        for (side, limit, stop) in [("buy", 62_000.0, 61_000.0), ("sell", 58_000.0, 59_000.0)] {
+            let refused = admit_typed(auto, side, Some(limit), stop);
+            assert_eq!(refused["kind"], "refused", "{auto} {side}: {refused}");
+            assert_eq!(
+                refused["message"], "Not sent. The trade has no stop loss.",
+                "{auto} {side}"
+            );
+        }
+        for (side, stop) in [("buy", 59_000.0), ("sell", 61_000.0)] {
+            let sized = admit_typed(auto, side, None, stop);
+            assert_eq!(sized["kind"], "admitted", "{auto} {side}: {sized}");
+            assert_eq!(sized["stopLoss"].as_f64(), Some(stop), "{sized}");
+        }
+        assert_eq!(
+            admit_typed(auto, "buy", None, 59_000.0)["amount"].as_f64(),
+            Some(0.446)
+        );
+    }
+}
+
 #[test]
 fn an_algo_start_reserves_a_twap_under_the_hosts_send_id() {
     let mut input = admit_input(Value::Null, vec![own_stop("keep", 59_800.0, 0.0)]);
