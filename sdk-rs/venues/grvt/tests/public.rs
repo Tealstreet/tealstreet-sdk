@@ -913,3 +913,49 @@ fn a_mark_standing_in_for_last_is_never_receipted_as_a_trade() {
         "last was kept, and is still a trade"
     );
 }
+
+#[test]
+fn a_print_from_before_a_reconnect_is_receipted_as_no_trade() {
+    let (mut e, s) = boot();
+    e.handle(
+        1700000000003.,
+        Event::Command(Command::SetTickerReceipts {
+            symbols: vec!["BTC_USDT_PERP".into()],
+        }),
+    );
+    let ticker = |sequence: u32, fields: &str| {
+        format!(
+            r#"{{"s":"v1.ticker.d","s1":"BTC_USDT_Perp","sn":"{sequence}","f":{{"i":"BTC_USDT_Perp",{fields}}}}}"#
+        )
+    };
+    ws(&mut e, s, &ticker(0, r#""lp":"101""#));
+    assert_eq!(receipts(&mut e), [(0, 3)]);
+    e.drain_actions().for_each(drop);
+    e.handle(
+        1700000000003.,
+        Event::WsClosed {
+            socket: s,
+            code: 1006,
+        },
+    );
+    let (timer, at) = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((timer, at_ms)),
+            _ => None,
+        })
+        .unwrap();
+    e.handle(at, Event::TimerFired { timer });
+    let s = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::WsConnect { socket, .. } => Some(socket),
+            _ => None,
+        })
+        .unwrap();
+    e.handle(at, Event::WsOpened { socket: s });
+    ws(&mut e, s, &ticker(0, r#""mp":"102""#));
+    assert_eq!(receipts(&mut e), [(0, 0)]);
+    ws(&mut e, s, &ticker(1, r#""lp":"101""#));
+    assert_eq!(receipts(&mut e).last().map(|row| row.1 & 1), Some(1));
+}

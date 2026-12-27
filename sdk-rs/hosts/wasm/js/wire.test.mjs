@@ -1744,4 +1744,5 @@ test('ticker receipts are row and flag pairs, absent unless asked for', () => {
   assert.deepEqual([...numericFrame([tickerTable(100), receipts]).tickerReceipts()], [1, 3, 0, 0]);
   assert.equal(numericFrame([tickerTable(100)]).tickerReceipts(), undefined);
   assert.throws(() => numericFrame([{ ...receipts, length: 12, write() {} }]).tickerReceipts(), /receipt length/);
+  assert.throws(() => numericFrame([{ ...receipts, revision: 1 }]), /unsupported section 38 revision 1/);
 });

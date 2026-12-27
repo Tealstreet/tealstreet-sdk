@@ -7355,9 +7355,23 @@ impl<V: Venue> Engine<V> {
                     self.shared_books.remove(symbol);
                     return;
                 }
+                Event::Command(Command::SetTickerReceipts { symbols }) => {
+                    if !symbols.is_empty() {
+                        let mut cx = Cx {
+                            now,
+                            store: &mut self.store,
+                            io: &mut self.io,
+                        };
+                        cx.notice(
+                            Level::Warn,
+                            log_code::TICKER_RECEIPTS_UNSUPPORTED,
+                            "Ticker receipts are not supported on an account without its own price feed",
+                        );
+                    }
+                    return;
+                }
                 Event::Command(
                     Command::SetTickerSymbols { .. }
-                    | Command::SetTickerReceipts { .. }
                     | Command::SetTickerInterest { .. }
                     | Command::SubscribeOrderBook { .. }
                     | Command::SubscribeCandles { .. }

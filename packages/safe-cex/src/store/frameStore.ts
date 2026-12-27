@@ -635,6 +635,7 @@ export class FrameStore {
 
     const errors: unknown[] = [];
     let accepted = 0;
+    let rejected = 0;
     let bookRejected = false;
     const attempt = (read: () => void, section = 0) => {
       try {
@@ -642,6 +643,7 @@ export class FrameStore {
       } catch (error) {
         this.appliedSections &= ~section;
         accepted &= ~section;
+        rejected |= section;
         errors.push(error);
       }
     };
@@ -910,7 +912,8 @@ export class FrameStore {
       }
     };
     if (changed) notify(() => this.publish(update, snapshot || accountRead));
-    if (receipts.length) notify(() => this.notifyTickerReceipts(receipts));
+    // A refused ticker section leaves an older price in the row, which this frame never delivered.
+    if (receipts.length && !(rejected & LOADED_FLAG.TICKERS)) notify(() => this.notifyTickerReceipts(receipts));
     if (errors.length) {
       const error = new FrameApplyError(
         errors.map(String).join('; '),

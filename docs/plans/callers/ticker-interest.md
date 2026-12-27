@@ -87,15 +87,22 @@ nothing changes on the wire.
   without saying so; there `lastReported` waits for the next price change.
 - **No receipt is not proof the feed is dead.** Some venues send nothing while nothing
   changes, so a host also reads the public socket's health.
-- **`lastIsTrade` is false** on Derive always (its last is the mark), on Hyperliquid unless an
-  open book or candle stream has printed a trade since the last reconnect, on GRVT until the
-  first trade, and on Kraken futures while the only last known came from the REST read and equals
-  the mark. A venue says so through `Venue::last_is_trade`.
-- **Not counted:** a snapshot, a replaced ticker table, and the 30 s display read above.
+- **`lastIsTrade` is false** where the venue fills `last` with something else, said through
+  `Venue::last_is_trade`. After a reconnect the last four start over, so an older print never counts:
+  - Derive: always, its last is the mark.
+  - Hyperliquid: the mid until an open book or candle stream prints. The first message of each
+    subscription replays old prints, so it never counts; the next one does.
+  - GRVT: the mark until the first trade.
+  - Kraken futures: while the only last known came from the REST read and equals the mark.
+  - Polymarket: the midpoint until a trade event, and again if a later midpoint read replaces it.
+- **Not counted:** a snapshot, a replaced ticker table, the 30 s display read above, and the
+  one-symbol price read an algo or trigger asks for (Bybit, Bitget).
+- **A frame whose ticker sections were refused delivers no receipts**: its rows kept older prices.
 - The symbols keep streaming whatever `setTickerInterest` and `setActiveTickerSymbols` name.
 - **Hosted accounts and shared public feeds have none yet.** The shared server refuses the
-  command and an engine on a shared feed ignores it. A symbol that never gets a receipt has no
-  usable price.
+  command. An engine on a shared, disabled or frame-fed public feed (the COSIGNED page engine
+  too) answers with an `engine-event` of code `ticker_receipts.unsupported` each time symbols are
+  named: treat every rule as not running. A symbol that never gets a receipt has no usable price.
 - The wire section is `TICKER_RECEIPTS` (38), `[ticker row, flags]` u32 pairs. A page mirror
   sends the list on as `ui:state` `{ tickerReceipts }` and the worker keeps it for a recovered
   engine.

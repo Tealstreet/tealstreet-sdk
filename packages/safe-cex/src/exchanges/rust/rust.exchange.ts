@@ -1511,8 +1511,8 @@ export class RustEngineExchange extends BaseExchange {
   /**
    * Reports every delivery of these tickers, equal prices included, to
    * `store.subscribeTickerReceipts`, and keeps them streaming whatever else is named.
-   * An account on a shared public feed, or a hosted one, has no receipts yet: a symbol
-   * that never gets one must be treated as having no price.
+   * An account on a shared public feed, or a hosted one, has no receipts yet: the engine says so
+   * with an `engine-event` of code `ticker_receipts.unsupported`. No receipt means no price.
    */
   setTickerReceipts = (symbols: readonly string[]) => {
     const next = [...new Set(symbols.filter((symbol) => typeof symbol === 'string' && symbol.trim()))].sort();

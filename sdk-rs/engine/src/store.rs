@@ -884,10 +884,13 @@ impl Store {
     }
 
     /// Replace a row with a price just read, which counts as seen now even when unchanged.
+    /// One order asked for it, so it is no `TICKER_RECEIPTS` delivery.
     pub fn read_ticker(&mut self, ticker: Ticker) {
         const REFERENCES: u16 = 0b11100;
         if let Some(index) = self.ticker_index(&ticker.symbol) {
-            self.update_ticker_at_observed(index, REFERENCES, |row| *row = ticker);
+            self.without_receipt(&ticker.symbol.clone(), |store| {
+                store.update_ticker_at_observed(index, REFERENCES, |row| *row = ticker);
+            });
         }
     }
 
@@ -895,15 +898,20 @@ impl Store {
     /// counts as a fresh reference (`protective_amend::fresh_reference`).
     pub fn show_ticker(&mut self, ticker: Ticker) {
         let symbol = ticker.symbol.clone();
-        let receipt = self.ticker_receipts.get(symbol.as_str()).copied();
-        self.update_ticker(&symbol, |row| *row = ticker);
-        if let (Some(before), Some(slot)) = (receipt, self.ticker_receipts.get_mut(symbol.as_str()))
-        {
-            *slot = before;
-        }
+        self.without_receipt(&symbol, |store| {
+            store.update_ticker(&symbol, |row| *row = ticker);
+        });
         if let Some(index) = self.ticker_index(&symbol) {
             self.ticker_seen_at[index as usize] = [f64::NEG_INFINITY; 3];
             self.set_observation_times(index, [f64::NEG_INFINITY; 3]);
+        }
+    }
+
+    fn without_receipt(&mut self, symbol: &str, update: impl FnOnce(&mut Self)) {
+        let before = self.ticker_receipts.get(symbol).copied();
+        update(self);
+        if let (Some(before), Some(slot)) = (before, self.ticker_receipts.get_mut(symbol)) {
+            *slot = before;
         }
     }
 
@@ -4280,6 +4288,11 @@ mod tests {
         assert!(
             receipts(&mut store).is_empty(),
             "a display read is no delivery"
+        );
+        store.read_ticker(priced("B", 7., 9.));
+        assert!(
+            receipts(&mut store).is_empty(),
+            "nor is a price one order asked for"
         );
         store.set_tickers(vec![priced("B", 8., 9.), priced("A", 3., 1.)]);
         assert!(receipts(&mut store).is_empty(), "a replaced table is none");

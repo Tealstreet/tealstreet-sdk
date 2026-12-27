@@ -489,4 +489,36 @@ fn a_print_is_receipted_as_a_trade_and_a_last_equal_to_the_seeded_mark_is_not() 
         assert_eq!(rows.len(), 1, "an equal price is still a delivery");
         assert_eq!((rows[0].0, rows[0].1 & 1), (eth, 1));
     }
+    e.drain_actions().for_each(drop);
+    e.handle(
+        NOW,
+        Event::WsClosed {
+            socket: s,
+            code: 1006,
+        },
+    );
+    let timers: Vec<_> = e
+        .drain_actions()
+        .filter_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((timer, at_ms)),
+            _ => None,
+        })
+        .collect();
+    let mut socket = None;
+    for (timer, at) in timers {
+        e.handle(at, Event::TimerFired { timer });
+        socket = socket.or(e.drain_actions().find_map(|a| match a {
+            Action::WsConnect { socket, .. } => Some(socket),
+            _ => None,
+        }));
+    }
+    let s = socket.expect("reconnects");
+    e.handle(NOW, Event::WsOpened { socket: s });
+    receipts(&mut e);
+    message(&mut e, s, NOW, &ticker("PF_ETHUSD", r#""markPrice":53"#));
+    assert_eq!(
+        receipts(&mut e),
+        [(eth, 0)],
+        "the print is from before the reconnect"
+    );
 }

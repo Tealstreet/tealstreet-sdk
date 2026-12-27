@@ -963,6 +963,7 @@ impl Venue for Kraken {
         self.public.socket = None;
         self.public.open = false;
         self.ticker_received.clear();
+        self.traded_last.clear();
         self.invalidate_books(cx);
     }
     fn on_item(&mut self, cx: &mut Cx<'_, Pending>, pending: &mut Pending, item: &str) {

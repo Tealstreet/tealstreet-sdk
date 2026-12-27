@@ -143,7 +143,7 @@ struct TickerState {
     first_sequence: Option<u64>,
     subscriptions: u8,
     references: trading::protection::References,
-    /// `last` holds a trade print, not the mark that stands in before the first one.
+    /// `last` is a trade print of this connection, not the mark that stands in before the first.
     traded: bool,
 }
 pub struct Grvt {
@@ -600,6 +600,7 @@ impl Grvt {
             state.sequence = None;
             state.first_sequence = None;
             state.references = Default::default();
+            state.traded = false;
         }
         for depth in self.books.values_mut() {
             depth.restart();

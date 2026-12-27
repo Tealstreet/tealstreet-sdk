@@ -249,4 +249,34 @@ describe('ticker receipts', () => {
     expect(() => store.apply(receiptFrame(0, 3))).toThrow('ticker receipt subscriber failed');
     expect(heard).toHaveBeenCalledOnce();
   });
+
+  it('delivers no receipt from a frame whose ticker update was refused', () => {
+    const store = loaded();
+    const heard = vi.fn();
+    store.subscribeTickerReceipts(heard);
+    const receipts = receiptFrame(0, 3);
+    // Each section fails after the frame decoded, so the receipt beside it reads a stale row.
+    for (const broken of ['tickers', 'tickerDeltas', 'tickerObservations', 'optionTickers'] as const) {
+      const frame = receiptFrame(0, 3);
+      vi.spyOn(frame, broken).mockImplementation(() => {
+        throw new Error(`bad ${broken}`);
+      });
+      expect(() => store.apply(frame)).toThrow(`bad ${broken}`);
+    }
+    expect(heard).not.toHaveBeenCalled();
+    store.apply(receipts);
+    expect(heard).toHaveBeenCalledOnce();
+  });
+
+  it('still delivers a receipt beside a refused section that is not about tickers', () => {
+    const store = loaded();
+    const heard = vi.fn();
+    store.subscribeTickerReceipts(heard);
+    const frame = receiptFrame(0, 3);
+    vi.spyOn(frame, 'balance').mockImplementation(() => {
+      throw new Error('bad balance');
+    });
+    expect(() => store.apply(frame)).toThrow('bad balance');
+    expect(heard).toHaveBeenCalledOnce();
+  });
 });
