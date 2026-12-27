@@ -136,6 +136,13 @@ const socketStats = () => ({
   open: 0, initialized: 0, lastReceived: 0, lastCloseCode: undefined, lastCloseAt: 0, closes: 0, closeStreak: 0,
 });
 
+/** Commands the engine takes without an id, so it can never answer them: waiting for one only times out.
+ * `the_host_waits_only_for_commands_the_engine_can_answer` (engine) compares this with every command. */
+const UNANSWERED_OPS = new Set([
+  'publicFeedUpdate', 'setPollScale', 'networkRestored', 'setTickerSymbols', 'setTickerInterest', 'subscribeOrderBook',
+  'unsubscribeOrderBook', 'subscribeCandles', 'unsubscribeCandles', 'repairSubscription',
+]);
+
 const CHUNK_BYTES = 16 * 1024;
 const MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
@@ -734,8 +741,7 @@ export class EngineHost {
         }
       }
     } catch (error) { return Promise.reject(error); }
-    const reply = command.op === 'publicFeedUpdate' || command.op === 'setTickerSymbols' || command.op === 'setPollScale' || command.op === 'networkRestored' || command.op === 'subscribeOrderBook' || command.op === 'unsubscribeOrderBook'
-      || command.op === 'subscribeCandles' || command.op === 'unsubscribeCandles' || command.op === 'repairSubscription'
+    const reply = UNANSWERED_OPS.has(command.op)
       ? undefined
       : this.nextCommand++;
     const clientOrderIds = reply !== undefined && Array.isArray(command.orders)
