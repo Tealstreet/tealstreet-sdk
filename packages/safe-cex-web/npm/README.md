@@ -122,15 +122,19 @@ To trade a vault or sub-account through the same API wallet, add its address as 
 Each venue is a separate import with its own WebAssembly engine, so your build contains only the
 ones you import. This package has:
 
-| Import                                    | `exchangeName`                   |
-| ----------------------------------------- | -------------------------------- |
-| `@tealstreet/cosigned-client/hyperliquid` | `hyperliquid`, `hyperliquidspot` |
+| Import                                    | `exchangeName` |
+| ----------------------------------------- | -------------- |
+| `@tealstreet/cosigned-client/hyperliquid` | `hyperliquid`  |
+
+One `hyperliquid` account trades perpetuals and spot. To get the spot markets too, add
+`enableSpotMarkets: true` to its `options`; there is no separate spot exchange.
 
 The engine is fetched when the first account is added. A Content Security Policy needs
 `'wasm-unsafe-eval'` in `script-src`, and in `connect-src` the exchange server,
 `https://api.hyperliquid.xyz`, and for Flowstack sessions `wss://fsjnpy143pbz-tyo.tealstreet.io` and
-`wss://fsjnpy143pbz-tyo.tealstreet.io:8443`. The page contacts nothing else. Hyperliquid also supplies the time, once every 15
-minutes, because orders and edits need an exact clock and a device's own can be wrong.
+`wss://fsjnpy143pbz-tyo.tealstreet.io:8443`. The page contacts nothing else. Hyperliquid also supplies
+the time, once every 15 minutes, because orders and edits need an exact clock and a device's own can be
+wrong.
 
 ## Bundlers
 

@@ -83,16 +83,19 @@ connect({ url, getToken: async () => token, ...keys }).then(
   // Only `tsc` reads this one: nothing imports it.
   write(
     'src/types.ts',
-    `import { type BaseExchange, type ExchangeOptions, OrderSide, OrderType } from '@tealstreet/cosigned-client';
+    `import { type BaseExchange, type ExchangeName, type ExchangeOptions, OrderSide, OrderType } from '@tealstreet/cosigned-client';
 export const orders = (exchange: BaseExchange) => [
   exchange.placeOrder({ symbol: 'BTC', side: 'buy', type: 'limit', amount: 1, price: 1 }),
   exchange.placeOrders([{ symbol: 'BTC', side: OrderSide.Sell, type: OrderType.Market, amount: 1 }]),
   // @ts-expect-error: not a side
   exchange.placeOrder({ symbol: 'BTC', side: 'long', type: 'limit', amount: 1, price: 1 }),
 ];
+// @ts-expect-error: spot is part of hyperliquid
+export const spot: ExchangeName = 'hyperliquidspot';
 const keys = { key: '', secret: '' };
 export const options: ExchangeOptions[] = [
   keys,
+  { ...keys, enableSpotMarkets: true },
   // @ts-expect-error: the fee is not the app's to choose
   { ...keys, builderFeeExempt: true },
   // @ts-expect-error: nor is the builder

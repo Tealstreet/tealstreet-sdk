@@ -25,6 +25,13 @@ const takeAction = (list: any[]) => {
 
 // Any other session: straight to the venue.
 let client = openClient(() => 'token');
+for (const [exchangeName, why] of [
+  ['hyperliquidspot', /enableSpotMarkets: true/],
+  ['bybit', /does not offer bybit/],
+] as const) {
+  const refused = client.addAccount({ accountName: 'Other', exchangeName, options: { key: '', secret: '' } });
+  await assert.rejects(refused, { message: why, outcome: 'notSent' });
+}
 const choices = {
   plain: {},
   exempt: { builderFeeExempt: true },
