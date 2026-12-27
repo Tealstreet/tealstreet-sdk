@@ -937,7 +937,10 @@ impl Replay {
                 Event::PassAgain { k } => {
                     self.rerun.insert(k);
                 }
-                Event::ClearWarning { .. } | Event::NearLiquidation { .. } | Event::Record(_) => {}
+                Event::ClearWarning { .. }
+                | Event::NearLiquidation { .. }
+                | Event::Record(_)
+                | Event::JudgedPending { .. } => {}
             }
         }
     }
