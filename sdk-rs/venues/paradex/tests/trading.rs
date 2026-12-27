@@ -1251,7 +1251,7 @@ fn a_refused_stop_replacement_puts_the_exact_original_back_once() {
     h.respond(place, 400, r#"{"error":"VALIDATION","message":"refused"}"#);
     let restore = h.take("/orders");
     let payload: Payload = serde_json::from_str(restore.body.as_deref().unwrap()).unwrap();
-    assert_eq!(payload.kind, "STOP_MARKET");
+    assert_eq!(payload.kind, "STOP_LOSS_MARKET");
     assert_eq!(payload.trigger_price.as_deref(), Some("90"));
     assert_eq!(payload.size.as_deref(), Some("2"));
     assert_eq!(payload.price, None, "a market stop carries no price");
@@ -1416,7 +1416,7 @@ fn an_older_stop_is_put_back_when_paradex_closes_its_accepted_replacement() {
         }
         read_placed(&mut h, "124", reason);
         let restore = accept_stop(&mut h, "125");
-        assert_eq!(restore.kind, "STOP_MARKET");
+        assert_eq!(restore.kind, "STOP_LOSS_MARKET");
         assert_eq!(restore.trigger_price.as_deref(), Some("90"));
         placed_stop_rests(&mut h, "125");
         let error = h.result(13).unwrap_err();
@@ -1463,6 +1463,181 @@ fn a_replacement_that_rests_settles_and_one_never_read_is_unknown_and_never_doub
     }
     assert_unknown_replacement(&h, 13);
     assert_eq!(order_posts(&h), 0);
+}
+
+/// The old stop's cancel is proven only after the prices moved, or stopped updating.
+fn hazard_after_cancel(h: &mut Harness, crossed: Option<f64>) {
+    let cancel = take_method(h, Method::Delete, "/orders/123");
+    h.respond(cancel, 204, "");
+    let read = take_method(h, Method::Get, "/orders-history?");
+    match crossed {
+        Some(price) => h.e.store_mut().update_ticker("BTC-USD-PERP", |t| {
+            t.mark = price;
+            t.last = price;
+        }),
+        None => {
+            // Still inside the proof's own five seconds.
+            h.now += 4_000.;
+        }
+    }
+    h.respond(
+        read,
+        200,
+        &format!(r#"{{"results":[{}]}}"#, canceled_stop_row()),
+    );
+}
+/// The old stop at 90, being moved to 91, with prices last seen two seconds ago.
+fn withheld_replacement(crossed: Option<f64>) -> Harness {
+    let mut h = with_untriggered_stop();
+    h.e.handle(h.now, Event::WsOpened { socket: h.public });
+    h.collect();
+    h.e.store_mut().update_ticker("BTC-USD-PERP", |t| {
+        t.mark = 100.6;
+        t.last = 100.1;
+    });
+    h.now += 2_000.;
+    amend_stop(&mut h, 13);
+    hazard_after_cancel(&mut h, crossed);
+    assert_eq!(order_posts(&h), 1, "only the old stop is placed");
+    h
+}
+
+// PARITY-EXCEPTION: TEAL-1158. The old stop is gone and the new one was never sent, so the old one goes back.
+#[test]
+fn an_older_stop_is_put_back_when_its_new_price_turns_unsafe_after_the_cancel() {
+    for (crossed, cause) in [
+        (Some(90.5), "the price reached its new trigger"),
+        (None, "its live price stopped updating"),
+    ] {
+        let mut h = withheld_replacement(crossed);
+        let restore = accept_stop(&mut h, "124");
+        assert_eq!(restore.kind, "STOP_LOSS_MARKET");
+        assert_eq!(restore.trigger_price.as_deref(), Some("90"));
+        assert_eq!(restore.size.as_deref(), Some("2"));
+        placed_stop_rests(&mut h, "124");
+        let error = h.result(13).unwrap_err();
+        assert!(
+            error.contains("stop is unchanged")
+                && error.contains(cause)
+                && !error.contains("refused"),
+            "{error}"
+        );
+        assert_eq!(
+            h.failures.last().unwrap().protection,
+            Some(safe_cex_engine::error::Protection::Restored)
+        );
+        assert_eq!(order_posts(&h), 0);
+    }
+}
+
+// The price went through the old trigger too: Paradex closes the put-back, or refuses it.
+#[test]
+fn an_old_stop_that_cannot_go_back_says_there_is_no_stop() {
+    for closed in [true, false] {
+        let mut h = withheld_replacement(Some(85.));
+        if closed {
+            accept_stop(&mut h, "124");
+            read_placed(&mut h, "124", "INVALID_TPSL_TRIGGER_PRICE");
+        } else {
+            let restore = h.take("/orders");
+            h.respond(restore, 400, r#"{"error":"VALIDATION","message":"no"}"#);
+        }
+        let error = h.result(13).unwrap_err();
+        assert!(error.contains("no stop"), "{error}");
+        assert_eq!(
+            h.failures.last().unwrap().protection,
+            Some(safe_cex_engine::error::Protection::Unprotected)
+        );
+        assert_eq!(order_posts(&h), 0, "never retried");
+    }
+}
+
+#[test]
+fn a_put_back_of_unknown_outcome_is_unconfirmed_and_never_retried() {
+    for accepted in [true, false] {
+        let mut h = withheld_replacement(Some(90.5));
+        if accepted {
+            accept_stop(&mut h, "124");
+            for read in 0..3 {
+                if read > 0 {
+                    next_stop_read(&mut h);
+                }
+                let read = take_method(&mut h, Method::Get, "/orders/124");
+                h.respond(read, 503, "");
+            }
+        } else {
+            let restore = h.take("/orders");
+            h.respond(restore, 503, "");
+        }
+        assert_unknown_put_back(&h, 13);
+        assert_eq!(order_posts(&h), 0);
+    }
+}
+
+#[test]
+fn a_replacement_and_put_back_that_both_fail_before_sending_say_there_is_no_stop() {
+    let mut h = with_untriggered_stop();
+    // The login runs out between the cancel and the replacement.
+    h.now += 179_000.;
+    h.e.handle(h.now, Event::WsOpened { socket: h.public });
+    h.collect();
+    h.e.store_mut().update_ticker("BTC-USD-PERP", |t| {
+        t.mark = 100.6;
+        t.last = 100.1;
+    });
+    amend_stop(&mut h, 13);
+    let cancel = take_method(&mut h, Method::Delete, "/orders/123");
+    h.respond(cancel, 204, "");
+    let read = take_method(&mut h, Method::Get, "/orders-history?");
+    h.now += 2_000.;
+    h.respond(
+        read,
+        200,
+        &format!(r#"{{"results":[{}]}}"#, canceled_stop_row()),
+    );
+    assert_eq!(order_posts(&h), 0);
+    let auth = h.take("/auth/");
+    h.respond(auth, 401, r#"{"error":"UNAUTHORIZED","message":"no"}"#);
+    assert_eq!(order_posts(&h), 0);
+    let error = h.result(13).unwrap_err();
+    assert!(error.contains("no stop"), "{error}");
+}
+
+// Not protection, and Paradex would let a stop entry past the market rest the wrong way round.
+#[test]
+fn a_stop_entry_goes_back_only_when_its_old_trigger_is_still_safe() {
+    for (price, put_back) in [(111.5, true), (112.5, false)] {
+        // A BUY stop entry at 112 (limit 113), moved closer, to 111.
+        let mut h = with_stop_entry("BUY", "STOP_LIMIT", "112", "113");
+        h.command(Command::AmendOrder {
+            command: 13,
+            id: "321".into(),
+            price: Some(111.),
+            amount: None,
+        });
+        let cancel = take_method(&mut h, Method::Delete, "/orders/321");
+        h.respond(cancel, 204, "");
+        let read = take_method(&mut h, Method::Get, "/orders-history?");
+        h.e.store_mut().update_ticker("BTC-USD-PERP", |t| {
+            t.mark = price;
+            t.last = price;
+        });
+        h.respond(read, 200, &format!(r#"{{"results":[{}]}}"#, r#"{"id":"321","market":"BTC-USD-PERP","type":"STOP_LIMIT","status":"CLOSED","cancel_reason":"USER_CANCELED","side":"BUY","size":"1","remaining_size":"1","price":"113","trigger_price":"112","flags":[],"instruction":"GTC","created_at":1700000000000,"last_updated_at":1700000000100}"#));
+        assert_eq!(order_posts(&h), usize::from(put_back), "{price}");
+        if put_back {
+            let restore = h.take("/orders");
+            let payload: Payload = serde_json::from_str(restore.body.as_deref().unwrap()).unwrap();
+            assert_eq!(payload.kind, "STOP_LIMIT");
+            assert_eq!(payload.trigger_price.as_deref(), Some("112"));
+        } else {
+            let error = h.result(13).unwrap_err();
+            assert!(
+                error.contains("stop entry was cancelled and not placed again"),
+                "{error}"
+            );
+            assert_eq!(h.failures.last().unwrap().protection, None);
+        }
+    }
 }
 
 fn long_position(contracts: f64) -> safe_cex_engine::model::Position {
@@ -4244,7 +4419,7 @@ fn a_failed_cancel_proof_read_never_restores_or_retries_a_write() {
 
 #[test]
 fn a_terminal_proof_cannot_override_an_observed_fill_or_a_new_cancel() {
-    for observed in ["fill", "cancel", "symbol-cancel", "crossed"] {
+    for observed in ["fill", "cancel", "symbol-cancel"] {
         let mut h = with_untriggered_stop();
         amend_stop(&mut h, 13);
         let cancel = take_method(&mut h, Method::Delete, "/orders/123");
@@ -4252,41 +4427,64 @@ fn a_terminal_proof_cannot_override_an_observed_fill_or_a_new_cancel() {
         let read = take_method(&mut h, Method::Get, "/orders-history?");
         match observed {
             "fill" => {
-                let socket = h.actions.iter().find_map(|a| match a {
-                    Action::WsConnect { socket, channel: Some(safe_cex_engine::SocketChannel::Private), .. } => Some(*socket),
-                    _ => None,
-                }).unwrap();
-                amendment_update(&mut h, socket, &canceled_stop_row().replace("\"remaining_size\":\"2\"", "\"remaining_size\":\"1\""));
+                let socket = h
+                    .actions
+                    .iter()
+                    .find_map(|a| match a {
+                        Action::WsConnect {
+                            socket,
+                            channel: Some(safe_cex_engine::SocketChannel::Private),
+                            ..
+                        } => Some(*socket),
+                        _ => None,
+                    })
+                    .unwrap();
+                amendment_update(
+                    &mut h,
+                    socket,
+                    &canceled_stop_row()
+                        .replace("\"remaining_size\":\"2\"", "\"remaining_size\":\"1\""),
+                );
                 assert_eq!(h.e.store().order("123").unwrap().filled, 1.);
             }
             "cancel" => {
-                h.command(Command::CancelOrders { command: 14, ids: vec!["123".into()] });
+                h.command(Command::CancelOrders {
+                    command: 14,
+                    ids: vec!["123".into()],
+                });
                 let user_cancel = take_method(&mut h, Method::Delete, "/orders/123");
                 h.respond(user_cancel, 204, "");
                 assert_eq!(h.result(14), Ok("[]"));
             }
             "symbol-cancel" => {
-                let socket = h.actions.iter().find_map(|a| match a {
-                    Action::WsConnect { socket, channel: Some(safe_cex_engine::SocketChannel::Private), .. } => Some(*socket),
-                    _ => None,
-                }).unwrap();
+                let socket = h
+                    .actions
+                    .iter()
+                    .find_map(|a| match a {
+                        Action::WsConnect {
+                            socket,
+                            channel: Some(safe_cex_engine::SocketChannel::Private),
+                            ..
+                        } => Some(*socket),
+                        _ => None,
+                    })
+                    .unwrap();
                 amendment_update(&mut h, socket, canceled_stop_row());
-                assert_eq!(h.e.store().order("123").unwrap().status, safe_cex_engine::model::OrderStatus::Canceled);
-                h.command(Command::CancelSymbolOrders { command: 14, symbol: "BTC-USD-PERP".into() });
+                assert_eq!(
+                    h.e.store().order("123").unwrap().status,
+                    safe_cex_engine::model::OrderStatus::Canceled
+                );
+                h.command(Command::CancelSymbolOrders {
+                    command: 14,
+                    symbol: "BTC-USD-PERP".into(),
+                });
                 let stop_cancel = take_method(&mut h, Method::Delete, "/orders/123");
                 h.respond(stop_cancel, 204, "");
                 let user_cancel = take_method(&mut h, Method::Delete, "/orders?market=");
                 h.respond(user_cancel, 200, r#"{"message":"cancel requests queued"}"#);
                 assert_eq!(h.result(14), Ok("[]"));
             }
-            _ => h.ws(r#"{"jsonrpc":"2.0","method":"subscription","params":{"channel":"markets_summary","data":{"symbol":"BTC-USD-PERP","last_traded_price":"90","mark_price":"90"}}}"#),
-        }
-        if observed == "crossed" {
-            // Use the Store-facing quote receipt also used by the existing final-send controls.
-            h.e.store_mut().update_ticker("BTC-USD-PERP", |ticker| {
-                ticker.last = 90.;
-                ticker.mark = 90.;
-            });
+            _ => unreachable!(),
         }
         h.respond(
             read,

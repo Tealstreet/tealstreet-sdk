@@ -97,6 +97,13 @@ user is told there is no stop. One that cannot be read is Unknown and nothing mo
 Before the cancel, a stop larger than the known position is refused and the old one kept,
 since Paradex closes such an order (`REDUCE_ONLY_WILL_INCREASE`) and would close the put-back too.
 
+The old stop is also put back when, once its cancel is proven, the price has reached the new
+trigger or is no longer fresh, or the replacement fails before it is sent. A `STOP_MARKET` goes back
+as `STOP_LOSS_MARKET`: if the price has passed the old trigger too, Paradex refuses that kind and
+the user is told there is no stop, while the old kind would rest and fire from the other side. A
+stop entry (`STOP_LIMIT`) goes back only if fresh prices show its old trigger still ahead. A fill
+during the cancel, or a cancel that is not proven, puts nothing back: the size left is unknown.
+
 `docs/plans/RUST_PARADEX.md` records phase reviews and replay gates. The harness
 verifies emitted authentication/order signatures independently and replays
 recorded public binary frames without replacing market data.

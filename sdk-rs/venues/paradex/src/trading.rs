@@ -221,6 +221,8 @@ struct Job {
     restore: Option<Operation>,
     /// The stop being put back: symbol, side and kind.
     restoring: Option<(String, OrderSide, OrderType)>,
+    /// Why the replacement was never sent, once the old stop was gone.
+    withheld: Option<&'static str>,
     /// The stop being replaced was cancelled meanwhile, so whatever this job placed for it
     /// is cancelled too: that cancel was answered before the new id was known.
     cancelled: bool,
@@ -774,6 +776,7 @@ impl Trading {
                     effective: false,
                     restore: None,
                     restoring: None,
+                    withheld: None,
                     cancelled: false,
                 },
             );
@@ -1039,6 +1042,7 @@ impl Trading {
                         effective: false,
                         restore,
                         restoring: None,
+                        withheld: None,
                         cancelled: false,
                     },
                 );
@@ -1309,7 +1313,6 @@ impl Trading {
             return;
         }
         if cancel_proven(response.body, &proof.guard.raw)
-            && proof.guard.prices_safe(cx.store, cx.now).is_ok()
             && account.native_order(&proof.guard.raw.id).is_none_or(|row| {
                 row.size == proof.guard.raw.size
                     && row.remaining_size == proof.guard.raw.remaining_size
@@ -1325,7 +1328,11 @@ impl Trading {
                 .get(&job)
                 .is_some_and(|state| state.restore.is_some())
         {
+            let guard = proof.guard.clone();
             self.clear_cancel_proof(cx, job);
+            if let Err(hazard) = guard.trigger_safe(guard.trigger, cx.store, cx.now) {
+                self.withhold_replacement(cx, &guard, job, hazard);
+            }
             self.advance(cx, account, job);
             return;
         }
@@ -1340,6 +1347,55 @@ impl Trading {
         }
         let timer = cx.set_timer(1_000.);
         self.cancel_proofs.get_mut(&job).unwrap().retry = Some(timer);
+    }
+    /// The old stop is gone and its replacement is no longer safe to send, so the old one goes back.
+    fn withhold_replacement(
+        &mut self,
+        cx: &Cx<'_, Pending>,
+        guard: &StopGuard,
+        job: u64,
+        hazard: TriggerHazard,
+    ) {
+        let Some(state) = self.jobs.get_mut(&job) else {
+            return;
+        };
+        state.operations.clear();
+        state.leg_refused = true;
+        let cause = match hazard {
+            TriggerHazard::Crossed(_) => "the price reached its new trigger",
+            TriggerHazard::Stale(_) => "its live price stopped updating",
+        };
+        // Paradex refuses a stop loss or take profit past the market; a stop entry it would accept.
+        let old = guard.raw.trigger_price.parse().unwrap_or(f64::NAN);
+        let venue_judges = guard.kind != OrderType::Conditional;
+        if (venue_judges || guard.trigger_safe(old, cx.store, cx.now).is_ok())
+            && let Some(restore) = state.restore.take()
+        {
+            state.withheld = Some(cause);
+            state.restoring = Some((guard.symbol.clone(), guard.side, guard.kind));
+            state.operations.push_front(restore);
+            return;
+        }
+        let message = if venue_judges {
+            let gone = safe_cex_engine::error::stop_gone_text(
+                &guard.symbol,
+                guard.side,
+                guard.kind,
+                false,
+            );
+            safe_cex_engine::error::with_detail(&gone, cause)
+        } else {
+            format!(
+                "Your {} stop entry was cancelled and not placed again: {cause}",
+                guard.symbol
+            )
+        };
+        let mut error = VenueError::new(message)
+            .kind(ErrorKind::Rejected)
+            .outcome(Outcome::Rejected);
+        error.protection = venue_judges.then_some(safe_cex_engine::error::Protection::Unprotected);
+        error.presents = true;
+        state.errors.push(error);
     }
     fn poll_trigger(&mut self, cx: &mut Cx<'_, Pending>, account: &mut Account, job: u64) {
         let Some(proof) = self.trigger_proofs.get_mut(&job) else {
@@ -1793,8 +1849,9 @@ impl Trading {
                             },
                         });
                     } else {
+                        let cause = job.withheld.unwrap_or("its replacement was refused");
                         let mut error = VenueError::new(format!(
-                            "Your {symbol} stop is unchanged: its replacement was refused, so the old stop was put back as a new order"
+                            "Your {symbol} stop is unchanged: {cause}, so the old stop was put back as a new order"
                         ));
                         error.protection = Some(safe_cex_engine::error::Protection::Restored);
                         error.presents = true;
@@ -1843,8 +1900,8 @@ impl Trading {
                         replaces: Some(stop),
                         ..
                     } => {
-                        // Only a definite refusal proves no replacement exists.
-                        if error.outcome == Some(Outcome::Rejected)
+                        // Only a definite refusal, or one never sent, proves no replacement exists.
+                        if proves_absent(&error)
                             && let Some(restore) = job.restore.take()
                         {
                             job.operations.clear();
@@ -1862,8 +1919,8 @@ impl Trading {
                     _ => None,
                 };
                 if let Some((symbol, side, kind)) = gone_stop {
-                    // Only a definite refusal proves the order absent; a 429 may have placed it.
-                    let unknown = error.outcome != Some(Outcome::Rejected);
+                    // A 429 may have placed it.
+                    let unknown = !proves_absent(&error);
                     let gone = safe_cex_engine::error::stop_gone_text(&symbol, side, kind, unknown);
                     error.message = if error.message.is_empty() {
                         gone
@@ -2216,6 +2273,9 @@ fn editable_trigger(kind: &str) -> bool {
 fn unconfirmed_trigger() -> VenueError {
     unproven("Paradex accepted the change, but the order could not be read back")
 }
+fn proves_absent(error: &VenueError) -> bool {
+    matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent))
+}
 fn unread_stop() -> VenueError {
     unproven("Paradex accepted it, but it could not be read back")
 }
@@ -2343,6 +2403,8 @@ fn replace_trigger(
 }
 /// The original native stop as a new order for what is unfilled: every field from its
 /// reconciled row, with a fresh client id. None when a field has no exact native form.
+/// A `STOP_MARKET` goes back as `STOP_LOSS_MARKET`: past the market the old kind would rest
+/// and fire from the other side, while Paradex refuses the new one.
 fn restore_operation(
     cx: &Cx<'_, Pending>,
     account: &Account,
@@ -2352,9 +2414,8 @@ fn restore_operation(
     // REDUCE_ONLY, a stop limit carries no flag. Anything else is refused
     // before its cancel rather than put back as something else.
     let kind = match raw.kind.as_str() {
-        "STOP_MARKET" => "STOP_MARKET",
         "STOP_LIMIT" => "STOP_LIMIT",
-        "STOP_LOSS_MARKET" => "STOP_LOSS_MARKET",
+        "STOP_MARKET" | "STOP_LOSS_MARKET" => "STOP_LOSS_MARKET",
         "TAKE_PROFIT_MARKET" => "TAKE_PROFIT_MARKET",
         _ => return None,
     };
@@ -2542,9 +2603,29 @@ impl StopGuard {
         self.prices_safe(store, now)
     }
     fn prices_safe(&self, store: &safe_cex_engine::Store, now: f64) -> Result<(), VenueError> {
+        self.trigger_safe(self.trigger, store, now)
+            .map_err(|hazard| {
+                let why = match hazard {
+                    TriggerHazard::Stale(label) => {
+                        format!("a fresh {label} price is required before cancellation")
+                    }
+                    TriggerHazard::Crossed(label) => format!(
+                        "the replacement would trigger immediately against the {label} price"
+                    ),
+                };
+                safe_cex_engine::protective_amend::refused(Some(format!(
+                    "Your {} stop was not changed: {why}",
+                    self.symbol
+                )))
+            })
+    }
+    fn trigger_safe(
+        &self,
+        trigger: f64,
+        store: &safe_cex_engine::Store,
+        now: f64,
+    ) -> Result<(), TriggerHazard> {
         use safe_cex_engine::model::StopTriggerType;
-        use safe_cex_engine::protective_amend::{fresh_reference, refused};
-        let unchanged = || format!("Your {} stop was not changed", self.symbol);
         // A stop entry (Conditional) fires like a stop loss: a buy above the
         // market, a sell below it; a take profit fires the other way.
         let stops = matches!(self.kind, OrderType::StopLoss | OrderType::Conditional);
@@ -2553,21 +2634,29 @@ impl StopGuard {
             (StopTriggerType::MarkPrice, "mark"),
             (StopTriggerType::LastPrice, "last"),
         ] {
-            let Some(price) = fresh_reference(store, &self.symbol, reference, now) else {
-                return Err(refused(Some(format!(
-                    "{}: a fresh {label} price is required before cancellation",
-                    unchanged()
-                ))));
+            let price = safe_cex_engine::protective_amend::fresh_reference(
+                store,
+                &self.symbol,
+                reference,
+                now,
+            )
+            .ok_or(TriggerHazard::Stale(label))?;
+            let clear = if below {
+                trigger < price
+            } else {
+                trigger > price
             };
-            if (below && self.trigger >= price) || (!below && self.trigger <= price) {
-                return Err(refused(Some(format!(
-                    "{}: the replacement would trigger immediately against the {label} price",
-                    unchanged()
-                ))));
+            if !clear {
+                return Err(TriggerHazard::Crossed(label));
             }
         }
         Ok(())
     }
+}
+/// Why a trigger is not safely away from the market, and the price that says so.
+enum TriggerHazard {
+    Stale(&'static str),
+    Crossed(&'static str),
 }
 const STOP_REPLACEMENT: &str = "stop replacement";
 const STOP_RESTORE: &str = "original stop";
