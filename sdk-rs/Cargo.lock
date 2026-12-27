@@ -4105,6 +4105,7 @@ dependencies = [
  "safe-cex-types",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -4144,11 +4145,13 @@ dependencies = [
  "safe-cex-exchange-server",
  "safe-cex-exec",
  "safe-cex-native",
+ "safe-cex-position-math",
  "safe-cex-remote-signer",
  "safe-cex-store-frames",
  "safe-cex-symbols",
  "safe-cex-venue-backpack",
  "safe-cex-venue-coinbase",
+ "safe-cex-venue-phemex",
  "safe-cex-venues",
  "sentry",
  "serde",
@@ -4168,6 +4171,7 @@ dependencies = [
  "safe-cex-algo-twap",
  "safe-cex-algos",
  "safe-cex-chaser",
+ "safe-cex-enforced-risk",
  "safe-cex-engine",
  "safe-cex-position-math",
  "serde_json",
@@ -4656,6 +4660,7 @@ dependencies = [
  "safe-cex-algos",
  "safe-cex-chaser",
  "safe-cex-crypto",
+ "safe-cex-enforced-risk",
  "safe-cex-engine",
  "safe-cex-exec",
  "safe-cex-store-frames",

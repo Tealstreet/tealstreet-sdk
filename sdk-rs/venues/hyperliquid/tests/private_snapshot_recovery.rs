@@ -100,6 +100,7 @@ impl Harness {
                             }
                             "frontendOpenOrders" => "[]",
                             "maxBuilderFee" => "30",
+                            "referral" => r#"{"referredBy":null}"#,
                             kind => panic!("unexpected read {kind}"),
                         };
                         self.engine.handle(

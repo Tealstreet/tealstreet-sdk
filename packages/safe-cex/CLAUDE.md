@@ -1210,7 +1210,8 @@ HyroTrader validates its configured mode/network URLs before loading WASM and
 reports a missing configuration through the normal error event as
 `invalidInput/notSent`. No venue or simulator address is inferred.
 
-Rust command waits default to 120 seconds. `extra.rustCommandTimeoutMs` sets a
+Rust command waits default to 120 seconds, plus 2 seconds for each order past 32 in one
+`placeOrders` (`commandWaitMs`, TEAL-1219). `extra.rustCommandTimeoutMs` sets a
 positive integer deadline up to 2147482647 ms; long paginated queries may need
 a larger value. The Rust worker RPC allows one additional second for delivery;
 TS worker RPCs retain their five-second wait. Expiry does not cancel the venue
@@ -1311,6 +1312,37 @@ incomplete source still refuses the fold; a small target window cannot hide
 a saturated lookback. Other venues retain their existing read shape and limits.
 
 ## Rust incomplete history
+
+Canonical Bybit closed positions (`journal/bybit.evidence.ts`, TEAL-1127) join closed-PnL rows,
+order legs, fills and the transaction log's `positionAfter`/`executionQuantity` by native id. Entry
+price and time gaps never establish identity. The engine's `positionHistory: 'bybitLifecycles'`
+selects this path; variants and older engines report `'bybit'` and keep the closed-PnL aggregate.
+
+- **Lookback is adaptive.** Only the window is read, unless a close in it belongs to a position
+  (`positionAfter` shows it was already open) or a resting order that began earlier. Then that symbol
+  is read back one 7-day span at a time until flat, a permanent refusal, or 729 days. Settled whole
+  spans are cached per session (32).
+- **Every reported close is represented.** A proven position is one record, keyed
+  `bybit-lifecycle-v2` plus account, symbol, leg and native opening/closing execution ids. Any other
+  closed-PnL row is its own record, keyed `bybit-closing-order` plus account, symbol, order id and
+  `createdTime`; the leg stays out of that key so finding it later updates the row. Both carry `closingOrderIds`, by
+  which a store retires the per-order rows once the position is proven.
+- **Bybit is not proven to write one closed-PnL row per order or one per partial close; both work.**
+  Rows with one order id and one `createdTime` are versions of one close: the newest stays. Different
+  `createdTime`s are separate closes and all stay, unless together they exceed the row's own `qty`
+  (the order's size); then only the newest stays and it is logged once per engine. That check sees only
+  the rows read together, so two such rows in separate windows are not caught.
+- A leg not found after a complete search is published as `positionSide: 'both'`; `side` is Bybit's.
+- One closing order may close two positions: each is valued from its own fills (`provenance: 'derived'`).
+- **A window is incomplete only for something a retry can change**: a failed read, a leg search cut
+  short, or a close under an hour old whose fills have not all arrived. Permanent gaps publish
+  per-order records and complete.
+
+`historical_positions` in NX is keyed `(user_id, exchange, account, venue_id)` and `venue_id` is this
+record key, so old aggregates and new records for one close are different rows. **Ship order: the NX SQL
+(`closing_order_ids`, `superseded_by`, and `fn_historical_positions_read` with the other readers
+skipping replaced rows), the NX release, then this projection.** Nothing is deleted or replayed.
+Raw closing events stay available through `fetchClosedPositions`.
 
 A successful partial Rust history read returns the available rows with a
 command-attributed `history.incomplete` notice. The JS host marks
@@ -1607,6 +1639,18 @@ Ordinary peer orders may omit or null their irrelevant `triggerBy`; the captured
 protective target must still carry its exact known trigger source before cancel
 and in fresh terminal proof. Peer lineage and completeness checks remain required.
 
+## Confirmed placements (`confirmPlacements`)
+
+`ExchangeOptions.confirmPlacements` (the CLI sets it) makes `placeOrders` wait for the venue's
+accept or refuse of each acknowledged order, on venues whose answer comes before that decision
+(`exchanges/rust/placementConfirmation.ts`). A refusal rejects with the venue's words; a live or
+undecided order is always named in `partialOrderIds` and never leaves the outcome `rejected` or
+`notSent`; no decision within 5 s is `unknown`. Nothing is resent. Other venues ignore the option.
+The send itself first waits up to 3 s for the order stream to connect (`orders.stream_live`). MEXC
+and BloFin show a refused order as open first, so an unfilled order must stay open for the venue's
+hold time before it counts.
+Venue side: `sdk-rs/README.md`, "Orders decided after the placement answer".
+
 ## Automatic retries are for reads only
 
 **Never let `axios-retry` resend a write.** A connection reset after the venue
@@ -1853,7 +1897,10 @@ layer, and refuse rather than answer until someone measures it.
 `utils/risk.ts` (`calculateOrdersRisk`, `calculateRiskAtPrice`,
 `buildOrdersRiskMaps`) is the engine. `OrdersRiskProfilePostprocessor` writes
 its output to `store.ordersRisk`, and the chart's `OrderLineManager`,
-`RiskIndicator` and the module API read it.
+`RiskIndicator` and the module API read it. It walks an open position outward
+from Last, so `calculateRiskAtPrice` needs that `lastPrice` to know which orders
+the cursor has passed: pivoting at entry counted a short's stop trailed below
+entry as already hit anywhere below Last.
 
 Six other places compute PnL-at-price independently:
 `apps/web/src/components/riskProfiler/riskProfiler.calculations.ts` (flagged as
@@ -2105,6 +2152,10 @@ rejection are unchanged, and an Unknown outcome never carries it.
 carries `cause_code: STALE_NONCE`** (Lighter `21104`, TEALSTREET-NEXT-FC5). It was not
 accepted and its text asks the user to try again; the same Rejected-only rule applies.
 
+**A failed `findOrderByClientOrderId` is not reported** (TEAL-797): the lookup settles a send
+whose answer was lost, and its caller (NX's lost-send resolver, a TWAP restore) owns that
+unknown outcome. A raw "HTTP admission deadline expired" toast beside it read as the order failing.
+
 **A rate-limited candle read is not reported at all** (TEALSTREET-NEXT-ECD): a `fetchCandles`
 failure classified `rateLimited` rejects to its caller, is marked reported and leaves one
 `candle read rate limited` warning breadcrumb. The caller owns the pacing (the venue's local
@@ -2126,7 +2177,8 @@ open a socket (relay, or routing headers). Factories get their tunnel adapter fr
 `installTransportAdapter`; one-off calls (coinbase/woo absolute URLs, builder
 approvals, the public CORS proxy for clocks, UDF and lighter, the secondary-key and
 public-server proxies) use `proxyPrefix` / `privateProxy` / `withPublicCorsProxy` /
-`serverProxyUrl`. A method returning nothing means "go direct". Tealstreet's pools,
+`serverProxyUrl`. A method returning nothing means "go direct". An adapter with
+`carries(request)` takes only the engine requests it accepts; `rest()` routes the others. Tealstreet's pools,
 tunnel and passthroughs are `transport/tealstreet/tealstreetTransport.ts`.
 
 **Engine hosts use the same provider.** `RustEngineExchange` wraps its raw host
@@ -2227,7 +2279,7 @@ structuredClone, which throws on a function, and exchange-server's `INIT_FIELDS`
 allowlist silently drops it. Pinned by `__tests__/transport-adapter-selection.characterization.test.ts`
 plus the two routing snapshots.
 
-**Direct REST the browser cannot fetch → HTTP proxy (`engine.ts` `directProxyRoute`).** On a plain direct account (no HOW tunnel adapter, no proxy), the first unsigned public-intent GET on the account's own route (not a transport with its own `publicPrefix`: the explicit direct and public-CORS routes never fail over) whose fetch rejects with a `TypeError` (fetch's only network-failure shape: CORS, DNS, a blocked region, an extension) moves later public GETs off direct for that engine transport's lifetime: to the public CORS proxy (`/api/public_proxy`, no proxy token) for a host in the venue's `PUBLIC_PROXY_READ_HOSTS`, otherwise to `/api/exchange_proxy`. The exchange proxy needs a session proxy token, so routing the signed-out `default-demo` Bybit account there left every startup read waiting 15 s for a token `/api/proxykey` refuses with 401 (TEALSTREET-NEXT-EH5). The engine's own startup backoff (500 ms base) is the retry, so the next attempt lands on the proxy instead of re-failing direct until the worker's 120 s start timeout. The two proxies fail separately (the edge Worker serves the public proxy; the exchange proxy goes to the fleet), so a network failure on the public proxy sends the next read to the exchange proxy when the account has a fleet route and a proxy token (looked up once per public-proxy failure, bounded to 1 s and by the read's own cancellation or deadline; a lookup clears the token when it starts, so reads stay on the public proxy until a lookup answers; any answer sets it unless a newer lookup's answer already has, and the notice follows the answer set at that failure's report; a cancelled read's lookup sets nothing, and a read called off before it was sent leaves the route as it was; a signed-out visitor stays on the public proxy and recovers with it, a public-proxy answer ends the streak; a failure whose token lookup settles after a later public-proxy answer neither moves the route nor raises the notice), and any failure there, including a token lost since, sends it back. Signed requests keep the user's direct route, because the key may vouch for the user's own IP; abort and timeout errors never count; hosts the proxy fleet does not forward stay direct. No proxy route, or a proxy that fails with no other to try, raises one visible notice per streak through the proxy-authorization failure channel. For a signed-out visitor that streak is a time-based outage episode on the engine clock: it ends after `PUBLIC_PROXY_QUIET_MS` (60 s) with no public-proxy failure, whether or not a read arrives in between. Each failure's time is taken when it is caught, before its token lookup; a failure inside the window restarts it without a new notice, and one 60 s or more after the previous failure opens a new episode with one notice. A hard outage whose failing reads are more than 60 s apart therefore notifies at most once a minute. This is the REST counterpart of #3827's public WS fallback.
+**Direct REST the browser cannot fetch → HTTP proxy (`engine.ts` `directProxyRoute`).** On a plain direct account (no HOW tunnel adapter, no proxy), the first unsigned public-intent GET on the account's own route (not a transport with its own `publicPrefix`: the explicit direct and public-CORS routes never fail over) whose fetch rejects with a `TypeError` (fetch's only network-failure shape: CORS, DNS, a blocked region, an extension) moves later public GETs off direct for that engine transport's lifetime: to the public CORS proxy (`/api/public_proxy`, no proxy token) for a host in the venue's `PUBLIC_PROXY_READ_HOSTS`, or for a Binance public read (`isPublicBinanceRead`) to a `PUBLIC_CORS_HOSTS` host, otherwise to `/api/exchange_proxy`. Binance public reads bypass account routing, so the exchange proxy can never carry them: before this, a LOCAL Binance account had no fallback at all (TEALSTREET-NEXT-EM9/EPW). Binance is deliberately not in `PUBLIC_PROXY_READ_HOSTS`, which would also move keyless chart sources. The exchange proxy needs a session proxy token, so routing the signed-out `default-demo` Bybit account there left every startup read waiting 15 s for a token `/api/proxykey` refuses with 401 (TEALSTREET-NEXT-EH5). The engine's own startup backoff (500 ms base) is the retry, so the next attempt lands on the proxy instead of re-failing direct until the worker's 120 s start timeout. The two proxies fail separately (the edge Worker serves the public proxy; the exchange proxy goes to the fleet), so a network failure on the public proxy sends the next read to the exchange proxy when the account has a fleet route and a proxy token (looked up once per public-proxy failure, bounded to 1 s and by the read's own cancellation or deadline; a lookup clears the token when it starts, so reads stay on the public proxy until a lookup answers; any answer sets it unless a newer lookup's answer already has, and the notice follows the answer set at that failure's report; a cancelled read's lookup sets nothing, and a read called off before it was sent leaves the route as it was; a signed-out visitor stays on the public proxy and recovers with it, a public-proxy answer ends the streak; a failure whose token lookup settles after a later public-proxy answer neither moves the route nor raises the notice), and any failure there, including a token lost since, sends it back. Signed requests keep the user's direct route, because the key may vouch for the user's own IP; abort and timeout errors never count; hosts the proxy fleet does not forward stay direct. No proxy route, or a proxy that fails with no other to try, raises one visible notice per streak through the proxy-authorization failure channel. For a signed-out visitor that streak is a time-based outage episode on the engine clock: it ends after `PUBLIC_PROXY_QUIET_MS` (60 s) with no public-proxy failure, whether or not a read arrives in between. Each failure's time is taken when it is caught, before its token lookup; a failure inside the window restarts it without a new notice, and one 60 s or more after the previous failure opens a new episode with one notice. A hard outage whose failing reads are more than 60 s apart therefore notifies at most once a minute. This is the REST counterpart of #3827's public WS fallback.
 
 **Routing source of truth (`src/transport/tealstreet/routing/`).** Which actual _host_ a request/socket uses — the REST CORS pool (jp/asia/tiny), the HOW egress region, and each exchange's public/private/business WS host — is declared per-exchange in `transport/tealstreet/routing/routingTable.ts` and resolved by `resolveExchangeRouting(exchangeName, options)`. REST (`getProxyForAxios`) and every per-exchange `ws-*.ts` class read their host from the resolver instead of hardcoding `wss://fsjnpy143pbz.*` literals. To change where an exchange's traffic egresses, edit the table — not the ws class. The Rust direct-provider WS warning uses `console.warn` on wasm (including Workers) and stderr on native, once per exchange; host logging runs after releasing the dedup lock. A poisoned warning-cache mutex is recovered, so logging bookkeeping cannot prevent subsequent socket routing. Rust callers derive `RoutingOptions` with `From<&ExchangeOptions>` (or the owned conversion); the live routing oracle exercises this account boundary for every golden case. The conversion exhaustively destructures account fields without `..`, so adding a field requires an explicit routing decision. The Rust routing input uses the account model’s `ExchangeOptionsBybitSiteId` enum and rejects misspelled serialized site IDs before resolving a host. The site-id doctest uses plain `compile_fail`; the ignored Node/Rustc gate compiles that exact example against the actual Cargo library and requires an E0308 JSON diagnostic. An unrelated error or removed type guard fails this gate; rustdoc error-code annotations carry no authority. The routing golden matrix pins 24 flag/region/site combinations per exchange, including Brazil no-op cases, and also supplies the Rust routing generator. Behavior is locked by `src/transport/tealstreet/routing/__tests__/routing.equivalence.test.ts` + `src/transport-resolution.characterization.test.ts` (the snapshots must not move except for intentional changes). Variant exchanges that reuse a parent's ws class (bitgetinverse/usdc→bitget, coinbasespot→coinbase, bybit family) get their parent's routing because the table declares them with the same shared `WsGroup`. **Exception: okxeu shares OKX's ws classes but has its own `WsGroup`** — its private/business tunnels go to `okxeu/*` paths that terminate on the EEA entity's hosts (`wseea.okx.com`), because EEA credentials do not authenticate on the global `ws.okx.com`. A channel may also declare an optional `fallback` host (the athena Caddy passthroughs `bybit-proxy-ja` / `okx-proxy-ja`); the resolver attaches it **only to a DIRECT resolution** (a `mainnetOnly` channel, Bybit and OKX, drops its fallback and relay on testnet, whose own host differs; Bitget's shared origins and Bitunix's forced route keep theirs), and the class's `WsDirectFallback` (`utils/wsDirectFallback.ts`) dials it after two consecutive silent connects. Engine PUBLIC sockets advance after ONE connect the engine abandoned before it opened (its connect timeout); private sockets keep two strikes, because the choice is sticky for the engine's lifetime and one transient hang must not pin an account's private stream to the shared egress: with 10 s timeouts two hung dials took 20 s, exactly the engine's public-feed notice window, so the fallback always lost to `ws.public_unavailable`. Bitget's public classes still do the same job with older inline counters and `fallbackOnly`. Bybit Demo's public socket shares Bybit's linear passthrough, because Demo streams mainnet public data from `stream.bybit.com`; its `stream-demo` private socket has none (TEALSTREET-NEXT-ECF). A PRIVATE channel may additionally declare `relayUpstream`, which the resolver turns into a tunnel `rpc.relay` url (`relay` on `ResolvedWs`, `RelayWebSocket` in http-over-websocket, dialled through the PRIVATE proxy fleet so the socket egresses from a whitelisted IP). The class walks the chain direct → relay → athena, but only offers the relay while `transport/tealstreet/wsRelay` is on — pushed by the host app from the `WS_RELAY_PRIVATE` flag via `__workerConfig`, which safe-cex forwards to host handlers (`registerWorkerConfigHandler` in `store.webworker`; apps/web registers it in `StoreWorkerEntry.ts`), off by default. **Bitget is the exception**: it declares `relayWhenTunnelled`
 (the relay rides a tunnelled route too) and offers it regardless of the flag,
@@ -2434,8 +2486,8 @@ truthiness checks so unknown legacy exchange names fail closed.
 
 The certified mobile set is locked by `exchangeMetadata.test.ts`: Binance
 (`binance`, `binancepm`, `binancespot`), Bitget, BloFin, Bybit (`bybit`,
-`bybitdemo`, `bybitspot`, `bybitinverse`), Hyperliquid, Kraken, Lighter, and
-OKX. Spread variants not in that list must pin `supportedOnMobile: false` so
+`bybitdemo`, `bybitspot`, `bybitinverse`), Hyperliquid, Kraken, Lighter, OKX
+and the demo account (`paper`). Spread variants not in that list must pin `supportedOnMobile: false` so
 they do not inherit mobile availability accidentally.
 
 `supportsSpotToggle` drives `ExchangeAccountConfig.enableSpotMarkets` →
@@ -2451,7 +2503,15 @@ options account gets its own exchange name instead. Option markets carry
 `fetchOptionChains`, `fetchOptionChain` and `fetchAccountGreeks`; check them with
 `exchange.capabilities` (`optionChains`, `optionChain`, `accountGreeks`).
 
-**Option tickers stream only by interest; the perp ticker path is unchanged** (TEAL-429).
+**`setTickerInterest(symbols | 'all', visible?)` names the tickers a host reads** (TEAL-943; worker:
+`ui:state` with `tickerInterest` and `visibleTickers`, which a page mirror emits itself). Never called, every
+ticker streams. The engine adds positions, live orders and open books; the wrapper adds
+running chasers and TWAPs. Only Bybit and Bitget are narrowed (`helpers.tickerInterest`); every
+other venue keeps the set `setActiveTickerSymbols` gives it, because only those two read an old
+price again before trading on it. Bitget never streams a whole list: under `'all'` it streams
+`visible` and reads the rest every 2 s. Contract: `docs/plans/callers/ticker-interest.md`.
+
+**Option tickers stream only by interest** (TEAL-429), which `setTickerInterest` never touches.
 A chain is about 1,000 options per underlying, so an option ticker enters the store's
 ticker table only for an option the account holds or has a live order on (the engine
 adds these itself: `safe_cex_engine::option_interest`), one with an open book or candles,
@@ -2570,7 +2630,7 @@ Is requiresCors true?
   satisfy the recent-fetch throttle, an arrival race, or a failed-refresh fallback.
   A custom callback's result that reads expired locally triggers one shared,
   rate-limited server-time measurement (`syncClientServerTime({ afterClockStep:
-  true })`, never the local clock) and is handed on only if the measured offset
+true })`, never the local clock) and is handed on only if the measured offset
   makes it fresh (TEAL-558); skew is never tolerated beyond what was measured, and
   a Node/Bun host measures none. Empty/throwing callbacks still cannot reuse a
   cache in the refresh window.
@@ -2963,12 +3023,13 @@ reconciliation, then normal ancillary reads and bulk caller history/candles in b
 admission layers. Account State/Orders, reconnect snapshots and Role/Mode/Spot
 use the reconciliation class; its 1,000-weight ceiling shares the critical reserve,
 while explicit fence/amend reads retain first rank. The three-slot financial bound
-stays in place. Startup fees/builder are queued until financial reads settle; a live
-placement can release its queued builder check with its ordinary class and bound. The 1,000-weight
+stays in place. Startup fees/builder are queued until financial reads settle; a settings
+check releases a queued builder read with its ordinary class, while an opening amend's
+approval read is critical and slot-free (TEAL-797). The 1,000-weight
 bucket refills at 1,000/min; noncritical work can occupy 800, reserving 200 for
 critical reads. Native refill is continuous. Pending native metadata supplies the
-closed class through the Hyperliquid-only WASM `httpReadClass` export; a caller
-orderStatus lookup stays bulk. Classes never enter HTTP bytes or grant authority.
+closed class through the Hyperliquid-only WASM `httpReadClass` export; the client-ID
+orderStatus lookup is critical, other caller history bulk (TEAL-797). Classes never enter HTTP bytes or grant authority.
 Weight-blocked preparations keep their leased FIFO position through dispatch.
 Candles retain their original 20 s native bound, capped by a shorter caller wait;
 queued expiry cannot turn into a late send. See `docs/plans/callers/hl-critical-read-priority.md`.
@@ -3115,7 +3176,6 @@ without transport/runtime jargon; unconfirmed orders still say to check open
 orders before trying again. Locale summary fragments retain check-before-retry guidance for consumers
 that show them directly. Presenters with a shared footer avoid repeating it. Cross Trade holds recognize both the previous and current wording
 while server, WASM and retained notices move through the rollout.
-
 
 Expected native order refusals retain `causeCode` through worker serialization
 and public error-event classification: `REDUCE_ONLY_NO_POSITION` or

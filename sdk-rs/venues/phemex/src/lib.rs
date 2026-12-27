@@ -113,6 +113,8 @@ pub struct PhemexPerpetuals {
     /// The last product read skipped a malformed row, so an unknown symbol may be listed.
     catalogue_partial: bool,
     paused_until: f64,
+    /// Requests left this minute in Phemex's contract group, when the host can see the header.
+    contract_remaining: Option<u32>,
     account: account::State,
     trading: trading::State,
     history: history::State,
@@ -120,6 +122,9 @@ pub struct PhemexPerpetuals {
 }
 impl PhemexPerpetuals {
     fn observe_rate_limit(&mut self, now: f64, r: &Response<'_>) {
+        if let Some(left) = r.header("x-ratelimit-remaining-contract") {
+            self.contract_remaining = left.trim().parse().ok();
+        }
         if r.status == 429 {
             let pause = r
                 .header("x-ratelimit-retry-after-contract")
@@ -176,6 +181,7 @@ impl PhemexPerpetuals {
             discovery: Default::default(),
             catalogue_partial: false,
             paused_until: 0.,
+            contract_remaining: None,
             account: account::State::new(),
             trading: trading::State::default(),
             history: history::State::default(),
@@ -466,6 +472,10 @@ fn apply(book: &mut Book, d: Depth) {
     }
 }
 impl Venue for PhemexPerpetuals {
+    /// Every working order a snapshot or frame row cannot read is told (TEAL-935).
+    fn reports_unreadable_orders() -> bool {
+        true
+    }
     fn display_name(&self) -> Option<&str> {
         Some("Phemex")
     }
@@ -480,10 +490,15 @@ impl Venue for PhemexPerpetuals {
         &mut self,
         now: f64,
         _: f64,
-        _: &Pending,
+        pending: &Pending,
         response: Response<'_>,
     ) {
         self.observe_rate_limit(now, &response);
+        if response.status == 429
+            && let Pending::PlannedTrade(request) = pending
+        {
+            self.trade_rate_limited(request);
+        }
     }
 
     fn managed_sockets() -> bool {
@@ -1210,6 +1225,9 @@ impl Venue for PhemexPerpetuals {
         if matches!(pending, Pending::PlannedTrade(_) | Pending::Repair(_)) {
             trading::unproven_diagnostics(response, evidence);
         }
+        if let Pending::PlannedTrade(request) = pending {
+            self.trade_unproven_evidence(request, evidence);
+        }
     }
     fn capture_http_reconciliation(
         &self,
@@ -1327,3 +1345,8 @@ impl Venue for PhemexPerpetuals {
         Box::new(self.books.iter().map(|(s, b)| (s.as_str(), &b.book)))
     }
 }
+#[cfg(test)]
+extern crate self as safe_cex_venue_phemex;
+#[cfg(test)]
+#[path = "../tests/managed_private_socket.rs"]
+mod managed_private_socket_tests;

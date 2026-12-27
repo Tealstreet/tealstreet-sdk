@@ -29,3 +29,11 @@ The signed `lbx1.` token path it replaced was removed. See `README.md` "Builder-
 A candle read Lighter's edge (CloudFront/WAF) answers with a non-JSON 405 or 429 page is
 `RateLimited`, like the account and trading paths; the API itself answers a wrong method with 404
 (TEALSTREET-NEXT-E81/EX2).
+
+The exemption test covers limit and taker (IOC) orders on both mainnet profiles;
+all four omit `L2TxAttributes` and skip tier/approval reads (TEAL-571).
+
+Each order of a group, entry included, is decided from its own row's status by its own order type, so an
+IOC entry that ends unfilled is refused (`leg_decision`): a refused leg settles the group but
+reports `order.rejected` under the client order index the placement returned, and `in-progress`
+proves nothing (TEAL-1184).
