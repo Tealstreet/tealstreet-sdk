@@ -10,7 +10,7 @@ const enums = {
   leverageQuery: ['settings', 'onRead', 'onMetadata', 'onReadAndMetadata'],
   maxLeverage: ['market', 'query', 'rails', 'unsupported'],
   quantityUnits: ['base', 'nativePlacement', 'inverseNative', 'contractCount', 'inverseContractSized'],
-  positionHistory: ['unsupported', 'fillsAccount', 'fillsSymbol', 'bybit', 'okx', 'blofin', 'wooOrders', 'bitunix'],
+  positionHistory: ['unsupported', 'fillsAccount', 'fillsSymbol', 'bybit', 'okx', 'blofin', 'wooOrders', 'bitunix', 'bybitLifecycles'],
   closedPositionFormat: ['unsupported', 'bybit', 'okx', 'blofin', 'bitunix'],
   fillHistoryTime: ['asProvided', 'secondsOrMilliseconds', 'nonnegativeSecondsOrMilliseconds'],
 };
