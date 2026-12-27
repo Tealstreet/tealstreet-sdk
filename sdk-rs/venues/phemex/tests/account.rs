@@ -2208,7 +2208,10 @@ fn a_plain_text_key_refusal_keeps_its_reason_without_the_request() {
         .expect("the refusal ends the start");
     let said = "Access denied for https://example.test/accounts?[redacted]";
     assert_eq!(error.venue_message.as_deref(), Some(said));
-    assert_eq!(error.message, format!("Phemex refused the API key ({said})"));
+    assert_eq!(
+        error.message,
+        format!("Phemex refused the API key ({said})")
+    );
 }
 
 /// A started, authenticated source with an empty orders snapshot: no read is owed.
