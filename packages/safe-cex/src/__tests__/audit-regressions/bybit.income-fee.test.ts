@@ -69,12 +69,14 @@ describe('bybit transaction -> income decomposition', () => {
     expect(records[0].income).toBeCloseTo(0.002, 10);
   });
 
-  it('categorises settlement rows as funding', () => {
+  it('keeps a USDC settlement\'s 8-hour profit apart from its funding', () => {
     const records = mapBybitTransactionToIncomeRecords(
-      row({ type: 'SETTLEMENT' as BybitTransactionRecord['type'], cashFlow: '-0.09', fee: '0' }),
+      row({ type: 'SETTLEMENT' as BybitTransactionRecord['type'], cashFlow: '10', funding: '-0.5', fee: '0' }),
     );
 
-    expect(records).toHaveLength(1);
-    expect(records[0].category).toBe('funding');
+    expect(records.map(({ category, incomeType, income }) => [category, incomeType, income])).toEqual([
+      ['realized_pnl', 'REALIZED_PNL', 10],
+      ['funding', 'FUNDING_FEE', -0.5],
+    ]);
   });
 });
