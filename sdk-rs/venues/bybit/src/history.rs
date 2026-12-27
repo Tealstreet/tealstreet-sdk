@@ -371,11 +371,12 @@ fn nonzero(value: &Option<Str<'_>>) -> Option<f64> {
     Some(float_of(value)).filter(|v| v.is_finite() && *v != 0.0)
 }
 
-/// Bybit's transaction type as an income category, and its Binance-style name.
+/// The income category of a transaction's cash flow, by Bybit's transaction type.
 fn income_category(kind: &str) -> &'static str {
     match kind {
-        "TRADE" | "DELIVERY" => "realized_pnl",
-        "SETTLEMENT" => "funding",
+        // A settlement's cash flow is the USDC 8-hour session profit; its funding
+        // is a separate term (`incomes`), as Bybit's transaction log documents.
+        "TRADE" | "DELIVERY" | "SETTLEMENT" => "realized_pnl",
         "LIQUIDATION" => "liquidation",
         "TRANSFER_IN" | "TRANSFER_OUT" => "transfer",
         "FEE_REFUND" => "rebate",

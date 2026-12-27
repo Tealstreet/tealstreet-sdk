@@ -755,6 +755,30 @@ pub enum VenueAction {
 
 /// The shared rejection for a venue action the venue does not implement.
 const UNSUPPORTED_VENUE_ACTION: &str = "This action is not supported on this venue";
+/// Unreadable orders told at once; more are still held stale, just not named again.
+const UNREADABLE_ORDERS_TOLD: usize = 32;
+
+/// The `orders.unreadable` event for one working order the venue reports but the SDK can't read.
+/// Auto SL and risk checks wait on the account's order list until it ends or reads.
+fn unreadable_order_event(id: &str, symbol: &str) -> LogEvent {
+    let market = if symbol.is_empty() {
+        "an unknown market"
+    } else {
+        symbol
+    };
+    LogEvent {
+        level: Level::Warn,
+        code: log_code::ORDERS_UNREADABLE,
+        message: format!(
+            "Tealstreet can't read order {id} on {market}, so this account's open orders can't be \
+             confirmed. Check that order on the exchange."
+        ),
+        fields: vec![
+            ("orderId", Value::from(id)),
+            ("symbol", Value::from(symbol)),
+        ],
+    }
+}
 /// A repair on a feed that has carried no data this long reconnects it instead.
 /// Venue data-silence windows that a repair should agree with use this value.
 #[cfg(feature = "managed-sockets")]
@@ -2450,6 +2474,8 @@ struct IoCore {
     delivered_slot: Option<CredentialSlot>,
     /// Each retried read's latest Error time and digit-normalised text, by call site.
     retried_failures: HashMap<&'static str, (f64, String)>,
+    /// Working orders reported `orders.unreadable` and not yet cleared: (id, symbol).
+    unreadable_orders: Vec<(String, String)>,
     exchange_cancels: crate::exchange_cancel::Reported,
     #[cfg(feature = "managed-sockets")]
     socket_driver: crate::socket_driver::Driver,
@@ -2739,6 +2765,7 @@ impl Default for IoCore {
             socket_backoffs: Vec::new(),
             delivered_slot: None,
             retried_failures: HashMap::new(),
+            unreadable_orders: Vec::new(),
             exchange_cancels: Default::default(),
             #[cfg(feature = "managed-sockets")]
             socket_driver: Default::default(),
@@ -3615,6 +3642,28 @@ impl<P> Cx<'_, P> {
         self.core().notice_error(level, code, error)
     }
 
+    /// The venue took this acknowledged order. A venue that decides after its placement
+    /// answer reports each order's decision here or through [`Self::order_rejected`], so a
+    /// host can wait for it; an undecided row is reported through neither.
+    pub fn order_accepted(&mut self, id: &str) {
+        self.event(
+            Level::Info,
+            log_code::ORDER_ACCEPTED,
+            "Order accepted",
+            vec![("orderId", id.into())],
+        );
+    }
+
+    /// The venue refused this acknowledged order after its placement answer.
+    pub fn order_rejected(&mut self, order: &crate::model::Order, error: &VenueError) {
+        let fields = vec![
+            ("orderId", order.id.as_str().into()),
+            ("orderType", order.kind.as_str().into()),
+        ];
+        self.core()
+            .notice_error_with(Level::Error, log_code::ORDER_REJECTED, error, fields)
+    }
+
     #[inline]
     fn retried_failure_level(&mut self, site: &'static str, message: &str) -> Level {
         self.core().retried_failure_level(site, message)
@@ -4115,6 +4164,61 @@ impl<P> Cx<'_, P> {
     pub fn orders_stream_resumed(&mut self) {
         self.io.core.sockets.orders_stale = true;
         self.io.core.sockets.positions_stale |= self.store.loaded().positions_stale;
+    }
+
+    /// A working order the venue reported but the SDK cannot read: the account's order list
+    /// stays stale while it rests, so the user is told once, naming it (TEAL-935).
+    pub fn order_unreadable(&mut self, id: &str, symbol: &str) {
+        let known = &mut self.io.core.unreadable_orders;
+        if known.iter().any(|(known, _)| known == id) || known.len() >= UNREADABLE_ORDERS_TOLD {
+            return;
+        }
+        known.push((id.to_owned(), symbol.to_owned()));
+        let event = unreadable_order_event(id, symbol);
+        self.event(event.level, event.code, event.message, event.fields);
+    }
+
+    /// `id` ended or became readable: clears its `orders.unreadable` notice.
+    pub fn order_readable(&mut self, id: &str) {
+        let known = &mut self.io.core.unreadable_orders;
+        if let Some(index) = known.iter().position(|(known, _)| known == id) {
+            let (id, symbol) = known.remove(index);
+            self.orders_readable_notice(&id, &symbol);
+        }
+    }
+
+    /// A complete listing of the account's orders: every told order not in `still` is gone.
+    pub fn unreadable_orders_listed(&mut self, still: &[&str]) {
+        let known = std::mem::take(&mut self.io.core.unreadable_orders);
+        for (id, symbol) in known {
+            if still.contains(&id.as_str()) {
+                self.io.core.unreadable_orders.push((id, symbol));
+            } else {
+                self.orders_readable_notice(&id, &symbol);
+            }
+        }
+    }
+
+    /// Whether an `orders.unreadable` order is still outstanding.
+    pub fn has_unreadable_orders(&self) -> bool {
+        !self.io.core.unreadable_orders.is_empty()
+    }
+
+    fn orders_readable_notice(&mut self, id: &str, symbol: &str) {
+        self.event(
+            Level::Info,
+            log_code::ORDERS_READABLE,
+            format!("Tealstreet can read this account's order {id} again."),
+            vec![
+                ("orderId", Value::from(id)),
+                ("symbol", Value::from(symbol)),
+            ],
+        );
+    }
+
+    /// Retain the order freshness marker after a venue publishes an incomplete list.
+    pub fn hold_order_coverage(&mut self) {
+        self.store.mark_orders_stale(self.now);
     }
 
     /// `commit_orders_read` for rows drawn from several independent reads: the
@@ -5171,6 +5275,18 @@ pub trait Venue {
     /// A venue declaring it cannot mint command repairs or admit native independent writes.
     #[inline]
     fn fences_command_writes() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
+    /// Whether every working order this venue reports but cannot read reaches the user as
+    /// `orders.unreadable` while it keeps the order list stale (`Cx::order_unreadable`, TEAL-935).
+    /// Only such a venue's stale list holds the hosted resident Auto SL: elsewhere it would wait
+    /// silently, so it keeps reading a loaded list until per-symbol coverage lands (TEAL-992).
+    #[inline]
+    fn reports_unreadable_orders() -> bool
     where
         Self: Sized,
     {
@@ -6613,6 +6729,17 @@ impl<V: Venue> Engine<V> {
         &self.io.core.health
     }
 
+    /// The `orders.unreadable` notices still outstanding, for a host to replay to a client that
+    /// joins after they were told: the live event is told once, the state outlasts it.
+    pub fn unreadable_order_events(&self) -> Vec<LogEvent> {
+        self.io
+            .core
+            .unreadable_orders
+            .iter()
+            .map(|(id, symbol)| unreadable_order_event(id, symbol))
+            .collect()
+    }
+
     /// Native hosts surface a rejected trusted-provider update as an ordinary notice.
     pub fn report_public_feed_error(&mut self, error: &str) {
         push_event(
@@ -6714,6 +6841,11 @@ impl<V: Venue> Engine<V> {
     #[cfg(feature = "command-tracking")]
     pub fn has_received_commands(&self) -> bool {
         self.commands_received
+    }
+
+    /// `Venue::reports_unreadable_orders` (TEAL-935).
+    pub fn reports_unreadable_orders(&self) -> bool {
+        V::reports_unreadable_orders()
     }
 
     pub fn capabilities(&self) -> Capabilities {

@@ -1818,3 +1818,73 @@ fn missing_json_or_truncated_binary_position_data_revokes_completeness() {
         assert!(!h.e.store().positions_complete());
     }
 }
+
+fn order_decisions(
+    h: &Harness,
+) -> Vec<(
+    &'static str,
+    Vec<(&'static str, safe_cex_engine::log::Value)>,
+)> {
+    h.actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(safe_cex_engine::Notice::Event(event))
+                if event.code == safe_cex_engine::log::code::ORDER_ACCEPTED
+                    || event.code == safe_cex_engine::log::code::ORDER_REJECTED =>
+            {
+                Some((event.code, event.fields.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Paradex acknowledges a placement before its risk check, so each order's decision must name it.
+#[test]
+fn every_order_decision_names_its_order_and_an_undecided_row_reports_none() {
+    use safe_cex_engine::log::code::{ORDER_ACCEPTED, ORDER_REJECTED};
+    let id = ("orderId", "123".into());
+    let row = |status: &str, reason: &str, remaining: &str| {
+        ORDER
+            .replace("\"status\":\"OPEN\"", &format!("\"status\":\"{status}\""))
+            .replace(
+                "\"instruction\":\"GTC\"",
+                &format!("\"instruction\":\"GTC\",\"cancel_reason\":\"{reason}\""),
+            )
+            .replace(
+                "\"remaining_size\":\"2\"",
+                &format!("\"remaining_size\":\"{remaining}\""),
+            )
+            .replace("1700000000000", "1700000005000")
+    };
+    let accepted = vec![(ORDER_ACCEPTED, vec![id.clone()])];
+    let refused = vec![(
+        ORDER_REJECTED,
+        vec![id.clone(), ("orderType", "limit".into())],
+    )];
+    for (status, reason, remaining, expected) in [
+        ("NEW", "", "2", vec![]),
+        ("OPEN", "", "2", accepted.clone()),
+        ("UNTRIGGERED", "", "2", accepted.clone()),
+        ("CLOSED", "", "0", accepted.clone()),
+        ("CLOSED", "USER_CANCELED", "2", accepted.clone()),
+        ("CLOSED", "NOT_ENOUGH_MARGIN", "2", refused.clone()),
+        (
+            "CLOSED",
+            "NOT_ENOUGH_MARGIN",
+            "1",
+            [accepted, refused].concat(),
+        ),
+    ] {
+        let (mut h, socket) = loaded();
+        authenticate(&mut h, socket);
+        h.now += 5_000.;
+        h.actions.clear();
+        order_update(&mut h, socket, &row(status, reason, remaining));
+        assert_eq!(
+            order_decisions(&h),
+            expected,
+            "{status} {reason} {remaining}"
+        );
+    }
+}

@@ -9,7 +9,7 @@ import { decodeTradeTunnelMessage } from './tradeTunnelBinaryFrame';
 import { noteTunnelDialFailed, noteTunnelDialOpened, tunnelDialUrl } from './tunnelEndpoints';
 import { ConnectionDiagnostics, HiddenTimerLateness } from './connectionDiagnostics';
 
-import { HOWWebSocketAuthState, LatencyEntry } from './types';
+import { type HOWConnectionState, HOWWebSocketAuthState, LatencyEntry } from './types';
 
 // Import ws package for Node.js/Bun - needed because Bun's native WebSocket
 // doesn't support ALPNProtocols which is required to force HTTP/1.1
@@ -41,6 +41,8 @@ const extractDomainFromUrl = (url: string): string | null => {
 };
 
 const WAITING_REDIAL_INTERVAL_MS = 5_000;
+// The tunnel asks this long before a token ends, so a token asked about sooner lasts no longer than this.
+const RENEWAL_LEAD_MS = 30_000;
 const CONNECT_TIMEOUT_MS = 4_000;
 const CONNECT_AUDIT_MARGIN_MS = 2_000;
 const CONNECT_CHECK_TICK_MS = 1_000;
@@ -75,6 +77,11 @@ export class HOWWebSocket {
   private sentToken = '';
   /** The tunnel asked for a new token before the accepted one ends: not tried yet, or tried and failed. */
   renewal?: 'due' | 'failed';
+  /** Renews with the token lookup that signed this session in. */
+  renew?: () => void;
+  private lastPromptedRenewalAt = 0;
+  onState?: (state: HOWConnectionState) => void;
+  private reportedState: HOWConnectionState = 'closed';
 
   lastGoodPong = +new Date();
   lastMessageTimeout?: NodeJS.Timeout;
@@ -205,7 +212,7 @@ export class HOWWebSocket {
     return false;
   };
 
-  /** Whether to renew before sending. Once the accepted token ends, the ordinary Bad state renews instead. */
+  /** Whether the tunnel still waits for a new token. Once the accepted one ends, the ordinary Bad state renews instead. */
   isRenewalDue(): boolean {
     if (this.renewal && this.authState === HOWWebSocketAuthState.Good && isTokenExpired(this.acceptedToken)) {
       this.renewal = undefined;
@@ -214,16 +221,33 @@ export class HOWWebSocket {
     return this.renewal === 'due';
   }
 
+  /** A renewal leaves the session `ready` for as long as the token it replaces still works. */
+  private get state(): HOWConnectionState {
+    if (!this.isOpen) return 'closed';
+    const renewing = this.renewal === 'due' && this.acceptedToken !== '' && !isTokenExpired(this.acceptedToken);
+    if (this.authState === HOWWebSocketAuthState.Good || renewing) return this.isTimeSynced ? 'ready' : 'open';
+    return this.authState === HOWWebSocketAuthState.Bad ? 'refused' : 'open';
+  }
+
+  reportState() {
+    const { state } = this;
+    if (this.isDisposed || (state === this.reportedState && state !== 'closed')) return;
+    this.reportedState = state;
+    this.onState?.(state);
+  }
+
   private clearAcceptedToken() {
     this.acceptedToken = '';
     this.sentToken = '';
     this.renewal = undefined;
+    this.renew = undefined;
   }
 
   private reportAuthFailure(error: string) {
     this.epoch++;
     this.authState = HOWWebSocketAuthState.Bad;
     console.error(`[HOW] Tunnel auth failed: ${error}`);
+    this.reportState();
   }
 
   private reportReconnectFailures() {
@@ -401,6 +425,9 @@ export class HOWWebSocket {
 
       // Start latency checks after a short delay to let connection stabilize
       this.startLatencyChecks();
+      // A frozen page can open a new connection without having heard the old one close.
+      this.reportedState = 'closed';
+      this.reportState();
     }
   };
 
@@ -453,6 +480,11 @@ export class HOWWebSocket {
           if (json?.error === 'ExpiredSignature' && accepted && !isTokenExpired(accepted)) {
             // Unprompted on a signed-in socket: the token ends soon and still works until then.
             this.renewal = 'due';
+            // Tokens too short-lived to stop the asking are not chased: the next request renews instead.
+            if (Date.now() - this.lastPromptedRenewalAt >= RENEWAL_LEAD_MS) {
+              this.lastPromptedRenewalAt = Date.now();
+              this.renew?.();
+            }
           } else if (Boolean(json?.error)) {
             this.reportAuthFailure(String(json.error));
           } else {
@@ -492,6 +524,7 @@ export class HOWWebSocket {
         if (json?.type === 'rpc.latency') {
           this.handleLatencyResponse(json);
         }
+        this.reportState();
       } catch {}
     }
   };
@@ -534,6 +567,7 @@ export class HOWWebSocket {
     // Stop latency checks
     this.stopLatencyChecks();
     if (!this.isDisposed) this.scheduleConnectCheck();
+    this.reportState();
   };
 
   // ==================== Latency Tracking ====================
