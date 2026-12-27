@@ -11,9 +11,9 @@ use safe_cex_engine::coverage::{RowAdmission, RowRepeat, RowReports, row_skipped
 use safe_cex_engine::execution::{Arithmetic, CumulativePrice, Cursor, Rejection, Report};
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
-    Balance, CoinBalance, MarginType, OptionGreeks, Order, OrderExtra, OrderSide, OrderStatus,
-    OrderType, Position, PositionGreeks, PositionMode, PositionSide, RejectReason, StopScope,
-    StopTriggerType, TimeInForce,
+    Balance, CoinBalance, MarginType, Order, OrderExtra, OrderSide, OrderStatus, OrderType,
+    Position, PositionMode, PositionOption, PositionSide, RejectReason, StopScope, StopTriggerType,
+    TimeInForce,
 };
 use safe_cex_engine::store::MarketSetting;
 use safe_cex_engine::text::JoinWith;
@@ -224,7 +224,8 @@ pub struct MappedPosition {
     mark: Option<f64>,
     /// Valued at the store's ticker when mapped (USDC rows), not at the read's send.
     marked_on_arrival: bool,
-    greeks: Option<OptionGreeks>,
+    /// Option positions only.
+    option: Option<PositionOption>,
     /// Placeholder rows repeat a symbol; the most informative one wins.
     score: u32,
     updated: f64,
@@ -1109,6 +1110,7 @@ pub fn map_position(
     store: &Store,
     margin_type: MarginType,
     now: f64,
+    venue_now: f64,
     ticker_stale: bool,
 ) -> MappedPosition {
     let entry_price = present(&p.avg_price)
@@ -1188,23 +1190,35 @@ pub fn map_position(
     if present(&p.avg_price).is_some() {
         score += 5;
     }
+    let id = position_id(&p.symbol, side, mode);
+    // An option is valued at its own premium mark; none known is an unknown value.
+    let option_mark = valued_at.filter(|_| option);
     MappedPosition {
-        greeks: option
-            .then(|| {
-                crate::options::greeks(
-                    [&p.delta, &p.gamma, &p.vega, &p.theta],
-                    safe_cex_engine::model::GreekConvention::Unmeasured,
-                    crate::options::POSITION_UNITS,
-                )
-            })
-            .flatten(),
+        option: option.then(|| PositionOption {
+            position_id: id.clone(),
+            greeks: crate::options::greeks(
+                [&p.delta, &p.gamma, &p.vega, &p.theta],
+                safe_cex_engine::model::GreekConvention::Unmeasured,
+                crate::options::POSITION_UNITS,
+            ),
+            // `/v5/position/list` publishes no IV for a position.
+            mark_iv: None,
+            // A long option's "0" is a real zero: it carries no margin.
+            maintenance_margin: present(&p.position_mm)
+                .map(float)
+                .filter(|margin| margin.is_finite()),
+            settlement: store.option_settlement(&p.symbol, venue_now),
+            mark: option_mark,
+        }),
         position: Position {
-            id: position_id(&p.symbol, side, mode),
+            id,
             symbol: p.symbol.to_string(),
             side,
             entry_price,
             notional: if inverse {
                 native
+            } else if option {
+                option_mark.map_or(0.0, |mark| contracts.abs() * mark)
             } else {
                 or_zero(&p.position_value)
             },
@@ -1214,7 +1228,7 @@ pub fn map_position(
             unrealized_pnl: unrealized,
             realized_pnl: Some(or_zero(&p.cur_realised_pnl)),
             contracts,
-            liquidation_price: if option { 0.0 } else { or_zero(&p.liq_price) },
+            liquidation_price: or_zero(&p.liq_price),
             margin_size: (margin > 0.0).then_some(margin),
             last_update: Some(now),
         },
@@ -1661,12 +1675,14 @@ impl BybitLinear {
         row: &PositionRow<'_>,
         store: &Store,
         now: f64,
+        venue_now: f64,
     ) -> MappedPosition {
         let mut mapped = map_position(
             row,
             store,
             self.margin_type(),
             now,
+            venue_now,
             self.ticker_stale(store, &row.symbol, now),
         );
         if self.variant.is_hyro() {
@@ -3087,17 +3103,14 @@ impl BybitLinear {
                 cx.store.invalidate_positions();
                 continue;
             }
-            let mapped = self.map_account_position(row, cx.store, cx.now);
+            let mapped = self.map_account_position(row, cx.store, cx.now, cx.protocol_now());
             let position = mapped.position;
-            let mut greek_rows = cx.store.position_greeks().unwrap_or_default().to_vec();
-            greek_rows.retain(|row| row.position_id != position.id);
+            let mut option_rows = cx.store.position_options().unwrap_or_default().to_vec();
+            option_rows.retain(|row| row.position_id != position.id);
             if position.contracts != 0.0
-                && let Some(greeks) = mapped.greeks
+                && let Some(option) = mapped.option
             {
-                greek_rows.push(PositionGreeks {
-                    position_id: position.id.clone(),
-                    greeks,
-                });
+                option_rows.push(option);
             }
             if let Some(mode) = position.position_mode {
                 self.account
@@ -3120,7 +3133,7 @@ impl BybitLinear {
             self.value_at(&position.id, mapped.mark, cx.now);
             cx.store.upsert_position(position);
             if self.category == Category::Option {
-                cx.store.set_position_greeks(greek_rows);
+                cx.store.set_position_options(option_rows);
             }
             changed = true;
         }
@@ -3497,7 +3510,7 @@ impl BybitLinear {
                         self.reject_position_item(cx, rejected, item);
                     }
                 } else {
-                    rows.push(self.map_account_position(&row, cx.store, cx.now));
+                    rows.push(self.map_account_position(&row, cx.store, cx.now, cx.protocol_now()));
                 }
             }
             _ => {}
@@ -4218,9 +4231,9 @@ impl BybitLinear {
                 });
             }
         }
-        let mut greek_rows = cx
+        let mut option_rows = cx
             .store
-            .position_greeks()
+            .position_options()
             .unwrap_or_default()
             .iter()
             .filter(|row| {
@@ -4235,12 +4248,9 @@ impl BybitLinear {
             .collect::<Vec<_>>();
         for row in &best {
             if row.position.contracts != 0.0
-                && let Some(greeks) = &row.greeks
+                && let Some(option) = &row.option
             {
-                greek_rows.push(PositionGreeks {
-                    position_id: row.position.id.clone(),
-                    greeks: greeks.clone(),
-                });
+                option_rows.push(option.clone());
             }
         }
         let category = self.category;
@@ -4268,7 +4278,7 @@ impl BybitLinear {
             cx.store.upsert_position(row.position);
         }
         if self.category_enabled(Category::Option) {
-            cx.store.set_position_greeks(greek_rows);
+            cx.store.set_position_options(option_rows);
         }
         self.positions_loaded.insert(self.category);
         if !join.rejected.any() && !frame_held && join.unlisted.is_empty() {
@@ -4602,7 +4612,8 @@ mod tests {
                     ..Default::default()
                 }]);
             }
-            let mapped = map_position(&native, &store, MarginType::Cross, 1000.0, false).position;
+            let mapped =
+                map_position(&native, &store, MarginType::Cross, 1000.0, 1000.0, false).position;
             assert_eq!(mapped.contracts, 2.0);
             assert_eq!(
                 mapped.unrealized_pnl,

@@ -233,6 +233,27 @@ describe('Bybit options on the bybit connection', () => {
     });
     expect(position).toMatchObject({ symbol: OPTION, contracts: 0.01, leverage: 1, liquidationPrice: null });
     expect(position.option?.greeks).toMatchObject({ delta: 0.0051, vega: 0.84, theta: -0.64 });
+    // No mark on the row: the premium value is unknown, never zero, and so is the unpublished margin.
+    expect(position.notional).toBeNull();
+    expect(position.option).toMatchObject({ markIv: null, maintenanceMargin: null });
+  });
+
+  it('values an option position at its own premium mark and keeps a published zero margin', () => {
+    const { exchange } = create(true);
+    const position = exchange.mapPosition({
+      symbol: OPTION,
+      side: 'Buy',
+      size: '0.01',
+      avgPrice: '2900',
+      markPrice: '3100',
+      positionValue: '29',
+      positionMM: '0',
+      unrealisedPnl: '2',
+      leverage: '',
+      liqPrice: '',
+    });
+    expect(position.notional).toBeCloseTo(31, 12);
+    expect(position.option).toEqual({ markIv: null, maintenanceMargin: 0 });
   });
 
   it('sends option orders in a batch one at a time through the option path', async () => {

@@ -60,5 +60,9 @@
  *         smaller than asked, which used to be silent (TEAL-1174).
  * 2.4.1 — `getCombinedBalance` leaves the demo account out beside a real one,
  *         so a size taken from it is never based on demo money (TEAL-591).
+ * 2.5.0 — `Position.option` gains `markIv`, `maintenanceMargin` (each
+ *         `number | null`) and `settlement`; its greeks may be absent. An
+ *         option position's `notional` is its premium value, null when the
+ *         mark is unknown (TEAL-430).
  */
-export const CORE_API_VERSION = '2.4.1';
+export const CORE_API_VERSION = '2.5.0';

@@ -207,6 +207,18 @@ impl JsNumberOutput for safe_cex_types::GreekConvention {
     }
 }
 
+impl JsNumberOutput for safe_cex_types::OptionSettlement {
+    fn check_number_output(&self) {
+        crate::js_number_output!(self, struct { status, price });
+    }
+}
+
+impl JsNumberOutput for safe_cex_types::OptionSettlementStatus {
+    fn check_number_output(&self) {
+        crate::js_number_output!(self, enum { Pending, Settled });
+    }
+}
+
 impl JsNumberOutput for safe_cex_types::TickerOption {
     fn check_number_output(&self) {
         crate::js_number_output!(self, struct { mark_iv, bid_iv, ask_iv, bid_size, ask_size, underlying_price, forward_price, greeks, min_price, max_price });
@@ -239,7 +251,7 @@ impl JsNumberOutput for safe_cex_types::OptionTermsStyle {
 
 impl JsNumberOutput for safe_cex_types::PositionOption {
     fn check_number_output(&self) {
-        crate::js_number_output!(self, struct { greeks });
+        crate::js_number_output!(self, struct { greeks, mark_iv, maintenance_margin, settlement });
     }
 }
 
