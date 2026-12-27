@@ -44,6 +44,8 @@ const WAITING_REDIAL_INTERVAL_MS = 5_000;
 // The tunnel asks this long before a token ends, so a token asked about sooner lasts no longer than this.
 const RENEWAL_LEAD_MS = 30_000;
 const CONNECT_TIMEOUT_MS = 4_000;
+/** How long a slept socket is kept for the answers to requests it already took. */
+const ANSWER_GRACE_MS = 2_000;
 const CONNECT_AUDIT_MARGIN_MS = 2_000;
 const CONNECT_CHECK_TICK_MS = 1_000;
 
@@ -330,6 +332,28 @@ export class HOWWebSocket {
     this.lastWaitingRedialAt = Date.now();
     this.ws.reconnect();
     return true;
+  };
+
+  /**
+   * For a page that slept: this socket may be dead, so nothing new is sent on it. An answer that came
+   * back before the page could read it still counts, so requests already sent get a moment first.
+   */
+  replaceSocket = (): void => {
+    const socket = this.ws;
+    if (this.isDisposed || !socket || socket.loopState.phase !== 'connected') {
+      if (!this.isDisposed) socket?.reconnect();
+      return;
+    }
+    const until = Date.now() + ANSWER_GRACE_MS;
+    this.epoch++;
+    this.isOpen = false;
+    this.reportState();
+    const replace = () => {
+      if (this.isDisposed || this.ws !== socket || this.isOpen || socket.loopState.phase !== 'connected') return;
+      if (this._activeEventHandlers.size && Date.now() < until) setTimeout(replace, 25);
+      else socket.reconnect();
+    };
+    replace();
   };
 
   /** Timer delivery is not a deadline: check elapsed wall time whenever JS runs. */

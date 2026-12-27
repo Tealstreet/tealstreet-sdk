@@ -67,6 +67,11 @@ the pause ends. An unanswered leg waits for its signed expiry plus 5 s, unless i
 in view, which makes that read due at once (`Reconcile::landed`). `activeList` returned 312 rows in
 one answer, so its 20-row cut (`RESTING_LIST_MAX_ROWS`) is more careful than Phemex needs.
 
+An error code outside the documented refusals (`listed` in `trade_response_inner`, and `REFUSALS`) stays
+Unknown, but its number is kept as `venueCode`: the shown text replaces Phemex's, and without the code
+nobody could tell which answer ended a ladder (TEALSTREET-NEXT-FGQ). 11031 and 11032, the account's
+conditional and active order limits, are refusals.
+
 The 32-job trading cap refuses new writes before any position-mode read or mutation is admitted.
 It returns `rateLimited` / `notSent` with `PHEMEX_TRADING_CAPACITY`. A chaser stops on this
 placement refusal. Once a slot frees, a new explicit request can proceed.
