@@ -898,6 +898,36 @@ impl PlaceOrderOpts {
             && self.has_attached_legs()
     }
 
+    /// TEAL-1285: a stop-loss and a take-profit on one conditional order with no price or
+    /// trigger of its own: one linked pair, where the venue cancels one when the other triggers.
+    pub fn linked_exit_pair(&self) -> bool {
+        self.kind == OrderType::Conditional
+            && self.price.is_none()
+            && self.trigger_price.is_none()
+            && self.stop_loss.is_some_and(|price| price != 0.0)
+            && self.take_profit.is_some_and(|price| price != 0.0)
+    }
+
+    /// Why a linked pair can't go out, if it can't. Never answered by placing two orders.
+    pub fn linked_exit_refusal(&self, links_sells: bool, venue: Option<&str>) -> Option<String> {
+        if !self.linked_exit_pair() {
+            return None;
+        }
+        if self.side != OrderSide::Sell || !links_sells {
+            let venue = venue.unwrap_or("This exchange");
+            let side = if self.side == OrderSide::Sell {
+                "sell"
+            } else {
+                "buy"
+            };
+            return Some(format!(
+                "{venue} can't place a linked take profit and stop loss for a {side}. Place just one of them."
+            ));
+        }
+        let ordered = matches!((self.stop_loss, self.take_profit), (Some(sl), Some(tp)) if sl > 0.0 && tp > sl);
+        (!ordered).then(|| "On a sell, the take profit must be above the stop loss.".to_owned())
+    }
+
     /// A non-zero attached stop-loss or take-profit, which split-bracket venues place as
     /// their own legs (AGT-214 names them in the write plan).
     pub fn has_attached_legs(&self) -> bool {
@@ -1050,6 +1080,49 @@ mod tests {
             stop_entry_legs_refusal("OKX"),
             "Attaching a stop-loss or take-profit to a stop entry isn't supported on OKX. Place the stop-loss after the entry fills."
         );
+    }
+
+    #[test]
+    fn a_linked_pair_goes_only_where_the_venue_links_that_side() {
+        let order = |side: &str, extra: &str| -> PlaceOrderOpts {
+            serde_json::from_str(&format!(
+                r#"{{"symbol":"BTCUSDT","type":"conditional","side":"{side}","amount":1{extra}}}"#
+            ))
+            .unwrap()
+        };
+        let both = r#","stopLoss":1,"takeProfit":2"#;
+        for (extra, pair) in [
+            ("", true),
+            (r#","reduceOnly":true"#, true),
+            (r#","price":3"#, false),
+            (r#","triggerPrice":3"#, false),
+        ] {
+            let order = order("sell", &format!("{both}{extra}"));
+            assert_eq!(order.linked_exit_pair(), pair, "{extra}");
+            assert_eq!(order.linked_exit_refusal(true, None), None, "{extra}");
+        }
+        for one in [r#","stopLoss":1"#, r#","stopLoss":1,"takeProfit":0"#] {
+            assert!(!order("sell", one).linked_exit_pair(), "{one}");
+        }
+        assert_eq!(
+            order("sell", both).linked_exit_refusal(false, Some("WEEX")),
+            Some("WEEX can't place a linked take profit and stop loss for a sell. Place just one of them.".into())
+        );
+        assert_eq!(
+            order("buy", both).linked_exit_refusal(true, Some("OKX")),
+            Some("OKX can't place a linked take profit and stop loss for a buy. Place just one of them.".into())
+        );
+        for crossed in [
+            r#","stopLoss":2,"takeProfit":1"#,
+            r#","stopLoss":2,"takeProfit":2"#,
+            r#","stopLoss":-1,"takeProfit":2"#,
+        ] {
+            assert_eq!(
+                order("sell", crossed).linked_exit_refusal(true, None),
+                Some("On a sell, the take profit must be above the stop loss.".into()),
+                "{crossed}"
+            );
+        }
     }
 
     #[test]

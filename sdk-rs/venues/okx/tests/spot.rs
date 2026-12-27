@@ -47,6 +47,10 @@ fn account(demo: bool) -> Engine<Okx> {
 }
 
 fn account_with_orders(demo: bool, orders: &str) -> Engine<Okx> {
+    account_with_pairs(demo, orders, "")
+}
+
+fn account_with_pairs(demo: bool, orders: &str, pairs: &str) -> Engine<Okx> {
     let mut engine = engine_with_constructor(
         FixtureOptions {
             testnet: demo,
@@ -99,6 +103,9 @@ fn account_with_orders(demo: bool, orders: &str) -> Engine<Okx> {
                 BALANCE
             }
             "trade/orders-pending?instType=SPOT" => orders,
+            path if path.starts_with("trade/orders-algo-pending?instType=SPOT&ordType=oco") => {
+                pairs
+            }
             path if path.starts_with("trade/orders-algo-pending?instType=SPOT&ordType=") => "",
             _ => panic!("unexpected spot startup request {path}"),
         };
@@ -212,6 +219,125 @@ fn standalone_conditional_and_oco_use_the_same_cash_configuration() {
             "tpTriggerPx":"45000","tpOrdPx":"-1","tpTriggerPxType":"last"
         })
     );
+}
+
+fn pair(side: &str, stop: f64, target: f64) -> Value {
+    json!({
+        "type":"conditional","side":side,"symbol":"BTCUSDT","amount":0.001,
+        "stopLoss":stop,"takeProfit":target,"clientOrderId":"spotOco"
+    })
+}
+
+/// The pair never goes out as two orders, and never as a buy (TEAL-1285).
+#[test]
+fn a_linked_pair_is_one_cash_sell_or_nothing() {
+    assert!(account(false).capabilities().linked_sell_exits);
+    let plain = body(&place(
+        &mut account(false),
+        1,
+        pair("sell", 35000.0, 45000.0),
+    ));
+    assert_eq!(
+        (&plain["ordType"], &plain["tdMode"], &plain["side"]),
+        (&json!("oco"), &json!("cash"), &json!("sell"))
+    );
+    for flag in ["reduceOnly", "close"] {
+        let mut flagged = pair("sell", 35000.0, 45000.0);
+        flagged[flag] = true.into();
+        let sent = send(&mut account(false), std::slice::from_ref(&flagged));
+        let writes: Vec<_> = sent
+            .iter()
+            .filter(|action| matches!(action, Action::Http(_)))
+            .collect();
+        assert_eq!(writes.len(), 1, "{flag}");
+        assert_eq!(body(writes[0]), plain, "{flag}");
+    }
+    for (order, reason) in [
+        (
+            pair("buy", 45000.0, 35000.0),
+            "OKX can't place a linked take profit and stop loss for a buy. Place just one of them.",
+        ),
+        (
+            pair("sell", 45000.0, 35000.0),
+            "On a sell, the take profit must be above the stop loss.",
+        ),
+    ] {
+        let sent = send(&mut account(false), std::slice::from_ref(&order));
+        assert!(
+            !sent.iter().any(|action| matches!(action, Action::Http(_))),
+            "{order}"
+        );
+        let error = failed(sent);
+        assert_eq!(error.message, reason);
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    }
+}
+
+const PAIR: &str = r#"{"instId":"BTC-USDT","instType":"SPOT","tdMode":"cash","algoId":"777","algoClOrdId":"spotOco","ordType":"oco","state":"live","side":"sell","sz":"0.001","slTriggerPx":"35000","slOrdPx":"-1","slTriggerPxType":"last","tpTriggerPx":"45000","tpOrdPx":"-1","tpTriggerPxType":"last"}"#;
+
+#[test]
+fn both_sides_of_a_resting_pair_are_listed_and_move_without_losing_the_other() {
+    for (id, price, wanted) in [
+        (
+            "777_sl",
+            36000.0,
+            json!({"instId":"BTC-USDT","algoId":"777","cxlOnFail":false,"newSlTriggerPx":"36000","newSlOrdPx":"-1","newSlTriggerPxType":"last"}),
+        ),
+        (
+            "777_tp",
+            46000.0,
+            json!({"instId":"BTC-USDT","algoId":"777","cxlOnFail":false,"newTpTriggerPx":"46000","newTpOrdPx":"-1","newTpTriggerPxType":"last"}),
+        ),
+    ] {
+        let mut engine = account_with_pairs(false, "", PAIR);
+        let rows: Vec<_> = ["777_sl", "777_tp"]
+            .map(|id| {
+                let row = engine.store().order(id).expect("listed");
+                (row.price, row.amount)
+            })
+            .to_vec();
+        assert_eq!(rows, [(35000.0, 0.001), (45000.0, 0.001)]);
+        engine.handle(
+            3.0,
+            Event::Command(Command::AmendOrder {
+                command: 1,
+                id: id.into(),
+                price: Some(price),
+                amount: None,
+            }),
+        );
+        let amend = take_http(&mut prepared(&mut engine, 3.0));
+        assert!(request(&amend).url.ends_with("/trade/amend-algos"), "{id}");
+        assert_eq!(body(&amend), wanted);
+    }
+}
+
+#[test]
+fn cancelling_one_side_of_a_pair_keeps_the_other_and_cancelling_both_ends_it() {
+    for (ids, path, wanted) in [
+        (
+            vec!["777_tp"],
+            "/trade/amend-algos",
+            json!({"instId":"BTC-USDT","algoId":"777","cxlOnFail":false,"newTpTriggerPx":"0","newTpOrdPx":"0"}),
+        ),
+        (
+            vec!["777_sl", "777_tp"],
+            "/trade/cancel-algos",
+            json!([{"instId":"BTC-USDT","algoId":"777"}]),
+        ),
+    ] {
+        let mut engine = account_with_pairs(false, "", PAIR);
+        engine.handle(
+            3.0,
+            Event::Command(Command::CancelOrders {
+                command: 1,
+                ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+            }),
+        );
+        let cancel = take_http(&mut prepared(&mut engine, 3.0));
+        assert!(request(&cancel).url.ends_with(path), "{ids:?}");
+        assert_eq!(body(&cancel), wanted);
+    }
 }
 
 #[test]

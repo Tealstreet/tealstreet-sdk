@@ -86,6 +86,10 @@ pub struct Capabilities {
     /// the entry and refuses it while flat. The engine refuses such an order whole, unsent
     /// (TEAL-1181); market, IOC and FOK entries still carry legs. Unknown venues read `false`.
     pub refuses_resting_entry_legs: bool,
+    /// One `conditional` sell carrying a stop-loss and a take-profit, with no price or trigger of
+    /// its own, is placed as one linked pair: the venue cancels one side when the other triggers
+    /// (TEAL-1285). Elsewhere the engine refuses it unsent, never as two orders.
+    pub linked_sell_exits: bool,
     /// The `EnsureReferrer` venue action (Hyperliquid). Not in frames: only the
     /// engine that reads and signs for the account sends it, never a mirror.
     pub referrer: bool,
@@ -350,6 +354,7 @@ impl Capabilities {
         enforces_reduce_only: false,
         reduce_only_market: false,
         refuses_resting_entry_legs: false,
+        linked_sell_exits: false,
         referrer: false,
     };
 
@@ -438,8 +443,9 @@ impl Capabilities {
             | (self.fill_history_time as u32) << 28;
         let options = self.options.as_ref().map_or(0, OptionCapabilities::word);
         w.begin(section::CAPABILITIES);
-        let extra =
-            u32::from(self.reduce_only_market) | u32::from(self.refuses_resting_entry_legs) << 1;
+        let extra = u32::from(self.reduce_only_market)
+            | u32::from(self.refuses_resting_entry_legs) << 1
+            | u32::from(self.linked_sell_exits) << 2;
         w.u32s([flags, enums, options, extra]);
         w.end();
     }
@@ -722,6 +728,24 @@ mod tests {
                 enabled
             );
         }
+    }
+
+    #[test]
+    fn linked_sell_exits_defaults_false_and_takes_extension_bit_two() {
+        assert!(!Capabilities::default().linked_sell_exits);
+        let record = Capabilities {
+            linked_sell_exits: true,
+            ..Capabilities::BASE
+        };
+        let mut writer = FrameWriter::new(vec![], 0.0);
+        record.write(&mut writer);
+        let frame = writer.finish();
+        let (_, bytes) = sections(&frame).next().unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 4);
+        assert_eq!(
+            serde_json::to_value(record).unwrap()["linkedSellExits"],
+            true
+        );
     }
 
     #[test]

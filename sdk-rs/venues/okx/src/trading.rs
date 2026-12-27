@@ -1314,9 +1314,10 @@ impl Okx {
         }
         // AGT-115: legs are derived only after a limit/market entry; an algo entry
         // would be placed without them, so refuse the whole command before any write.
-        if orders.iter().any(|o| {
-            o.stop_entry_with_attached_legs() && !(self.is_spot() && crate::spot::is_oco(o))
-        }) {
+        if orders
+            .iter()
+            .any(|o| o.stop_entry_with_attached_legs() && !(self.is_spot() && o.linked_exit_pair()))
+        {
             return Err(stop_entry_legs_refusal("OKX"));
         }
         let mut seen = HashSet::new();
@@ -1730,7 +1731,7 @@ impl Okx {
                 None => generated()?,
             });
         }
-        if self.is_spot() && crate::spot::is_oco(o) {
+        if self.is_spot() && o.linked_exit_pair() {
             p.ord_type = "oco";
             p.sz = Some(num::format(size));
             p.sl_trigger_px = o
