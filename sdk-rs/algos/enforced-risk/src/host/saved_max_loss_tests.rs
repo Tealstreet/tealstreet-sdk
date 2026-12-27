@@ -88,6 +88,7 @@ impl Coin {
                 positions: view.positions,
                 positions_loaded: view.positions_loaded,
                 positions_complete: view.positions_complete,
+                positions_stale: view.positions_stale,
                 balance_loaded: view.balance_loaded,
                 live: true,
                 positions_requested_at: None,
