@@ -7,6 +7,16 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — combined ceiling for #4789 on master with #4715
+
+An estimate, to be replaced by CI's measurement of this head. #4715 measured 22975724 B, and the Spot buy refusal adds
+the 12105 B measured below: 22987829 B. Rule 17 adds the 10240 B reserve and rounds up to a KiB. That equals the
+two raises from 22976512 added together. No family cap changes.
+
+| module | estimate B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 22987829 | 22988800 | 22999040 |
+
 ## 2026-12-27 — #4789 combined ceiling from CI's measurement
 
 CI measured 22978138 B at 8eb1c254. Master `7aebf06472` was already 22966033 B, over its own cap (#4790 raises it to
