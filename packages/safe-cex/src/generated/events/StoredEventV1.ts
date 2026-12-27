@@ -16,6 +16,8 @@ import type { OrderT0 } from "./OrderT0";
 import type { PositionChangedT0 } from "./PositionChangedT0";
 import type { PositionsT0 } from "./PositionsT0";
 import type { RiskAutoStopFailedT0 } from "./RiskAutoStopFailedT0";
+import type { RiskAutoStopPausedT0 } from "./RiskAutoStopPausedT0";
+import type { RiskAutoStopResumedT0 } from "./RiskAutoStopResumedT0";
 import type { RiskGateRefusedT0 } from "./RiskGateRefusedT0";
 import type { ShutdownT0 } from "./ShutdownT0";
 import type { Source } from "./Source";
@@ -52,4 +54,4 @@ clientPresent?: boolean,
 /**
  * Salted per user before any push, as today.
  */
-collapseKey?: string, } & ({ "kind": "fill", t0: FillT0, } | { "kind": "order.accepted", t0: OrderT0, } | { "kind": "order.rejected", t0: OrderRejectedT0, } | { "kind": "order.cancelled", t0: OrderCancelledT0, } | { "kind": "position.changed", t0: PositionChangedT0, } | { "kind": "positions", t0: PositionsT0, } | { "kind": "account", t0: AccountStateT0, } | { "kind": "algos", t0: AlgosT0, } | { "kind": "algo.started", t0: AlgoStartedT0, } | { "kind": "algo.stopped", t0: AlgoStoppedT0, } | { "kind": "risk.autoStop.failed", t0: RiskAutoStopFailedT0, } | { "kind": "risk.gate.refused", t0: RiskGateRefusedT0, } | { "kind": "account.keyRefused", t0: KeyRefusedT0, } | { "kind": "delegated.shutdownWarning", t0: ShutdownT0, } | { "kind": "delegated.shutdown", t0: ShutdownT0, } | { "kind": "trigger.executed", t0: TriggerT0, } | { "kind": "trigger.refused", t0: TriggerRefusedT0, } | { "kind": "alert.fired", t0: AlertFiredT0, });
+collapseKey?: string, } & ({ "kind": "fill", t0: FillT0, } | { "kind": "order.accepted", t0: OrderT0, } | { "kind": "order.rejected", t0: OrderRejectedT0, } | { "kind": "order.cancelled", t0: OrderCancelledT0, } | { "kind": "position.changed", t0: PositionChangedT0, } | { "kind": "positions", t0: PositionsT0, } | { "kind": "account", t0: AccountStateT0, } | { "kind": "algos", t0: AlgosT0, } | { "kind": "algo.started", t0: AlgoStartedT0, } | { "kind": "algo.stopped", t0: AlgoStoppedT0, } | { "kind": "risk.autoStop.failed", t0: RiskAutoStopFailedT0, } | { "kind": "risk.autoStop.paused", t0: RiskAutoStopPausedT0, } | { "kind": "risk.autoStop.resumed", t0: RiskAutoStopResumedT0, } | { "kind": "risk.gate.refused", t0: RiskGateRefusedT0, } | { "kind": "account.keyRefused", t0: KeyRefusedT0, } | { "kind": "delegated.shutdownWarning", t0: ShutdownT0, } | { "kind": "delegated.shutdown", t0: ShutdownT0, } | { "kind": "trigger.executed", t0: TriggerT0, } | { "kind": "trigger.refused", t0: TriggerRefusedT0, } | { "kind": "alert.fired", t0: AlertFiredT0, });
