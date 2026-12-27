@@ -1493,6 +1493,10 @@ impl Venue for Hyperliquid {
         }
     }
 
+    /// `last` is the mid until a watched book or chart prints a trade.
+    fn last_is_trade(&self, _: &safe_cex_engine::Store, symbol: &str) -> bool {
+        self.trade_last.contains_key(symbol)
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         // Every cancel names an order id; there is no immediate cancel-all.
         if self.spot {

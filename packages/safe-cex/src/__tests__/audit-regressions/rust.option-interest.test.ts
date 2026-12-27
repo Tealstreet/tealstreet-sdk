@@ -52,6 +52,7 @@ async function started(
   vi.spyOn(console, 'warn').mockImplementation(() => {});
   const tickerSymbols: string[][] = [];
   const interests: Array<string[] | null> = [];
+  const receipts: string[][] = [];
   const idle = () => '[]';
   const native: WasmEngineLike = {
     capabilities: () => engineCapabilities(venue),
@@ -69,6 +70,7 @@ async function started(
       const command = JSON.parse(json);
       if (command.op === 'setTickerSymbols') tickerSymbols.push(command.symbols);
       if (command.op === 'setTickerInterest') interests.push(command.symbols);
+      if (command.op === 'setTickerReceipts') receipts.push(command.symbols);
       return command.command === undefined
         ? '[]'
         : JSON.stringify([{ op: 'done', command: command.command, result: '[]' }]);
@@ -113,7 +115,7 @@ async function started(
     await vi.advanceTimersByTimeAsync(0);
     return interests.splice(0);
   };
-  return { exchange, store, tickerSymbols, sent, named };
+  return { exchange, store, tickerSymbols, sent, named, receipts };
 }
 
 describe('setOptionInterest', () => {
@@ -243,6 +245,54 @@ describe('setTickerInterest', () => {
       { tickerInterest: [BTC, ETH] },
       { tickerInterest: 'all' },
     ]);
+  });
+});
+
+describe('setTickerReceipts', () => {
+  const BTC = 'BTCUSDT';
+  const ETH = 'ETHUSDT';
+
+  it('sends each change once and says nothing until asked', async () => {
+    const { exchange, sent, tickerSymbols, receipts } = await started();
+    expect(receipts).toEqual([]);
+    exchange.setTickerReceipts([ETH, BTC, BTC, '']);
+    exchange.setTickerReceipts([BTC, ETH]);
+    exchange.setTickerReceipts([]);
+    await sent();
+    expect(receipts).toEqual([[BTC, ETH], []]);
+    expect(tickerSymbols, 'every ticker already streams').toEqual([]);
+  });
+
+  it('names a set given before startup as the engine starts', async () => {
+    const { receipts } = await started((exchange) => exchange.setTickerReceipts([BTC]));
+    expect(receipts.at(-1)).toEqual([BTC]);
+  });
+
+  it('keeps its symbols streaming however narrowly the page names the rest', async () => {
+    const { exchange, sent, named } = await started();
+    exchange.setActiveTickerSymbols([BTC]);
+    exchange.setTickerInterest([BTC]);
+    await named();
+    exchange.setTickerReceipts([ETH]);
+    expect(await sent()).toEqual([BTC, ETH]);
+    expect(await named()).toEqual([[BTC, ETH]]);
+    exchange.setTickerReceipts([]);
+    expect(await sent()).toEqual([BTC]);
+    expect(await named()).toEqual([[BTC]]);
+  });
+
+  it('reaches the worker from its page mirror as ui:state', () => {
+    const mirror = new RustEngineExchange(
+      'bybit',
+      { key: '', secret: '', publicDataOnly: true, workerMirror: true, tuning: { consoleLogging: false } } as never,
+      new FrameStore(),
+    );
+    accounts.push(mirror);
+    const uiState = vi.fn();
+    mirror.on('ui:state', uiState);
+    mirror.setTickerReceipts([ETH, BTC]);
+    mirror.setTickerReceipts([]);
+    expect(uiState.mock.calls.map(([data]) => data)).toEqual([{ tickerReceipts: [BTC, ETH] }, { tickerReceipts: [] }]);
   });
 });
 

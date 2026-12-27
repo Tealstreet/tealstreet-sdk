@@ -143,6 +143,14 @@ describe('UiStateHandler', () => {
         expect(setTickerInterest.mock.calls).toEqual([[['BTCUSDT']], [[]], ['all']]);
       });
 
+      it('forwards the tickers whose deliveries are counted, and an empty list to stop', () => {
+        const setTickerReceipts = vi.fn();
+        (mockExchange as { setTickerReceipts?: unknown }).setTickerReceipts = setTickerReceipts;
+        for (const tickerReceipts of [['BTCUSDT', 7], [], 'all', undefined])
+          handler.handle({ op: 'ui:state', data: { tickerReceipts } });
+        expect(setTickerReceipts.mock.calls).toEqual([[['BTCUSDT']], [[]]]);
+      });
+
       it('should not fetch if fetchLeverageOnMarginSymbolChange is false', () => {
         mockMetadata.fetchLeverageOnMarginSymbolChange = false;
         handler = new UiStateHandler(

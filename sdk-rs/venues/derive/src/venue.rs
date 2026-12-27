@@ -665,6 +665,10 @@ impl Venue for Derive {
     }
     /// `get_order_history` has no order id or status filter, so the engine refuses both
     /// rather than ignore them.
+    /// The ticker carries no trade price: `last` is always the mark.
+    fn last_is_trade(&self, _: &safe_cex_engine::Store, _: &str) -> bool {
+        false
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
             reduce_only_market: true,

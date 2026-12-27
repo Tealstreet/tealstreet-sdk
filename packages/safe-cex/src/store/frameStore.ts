@@ -17,7 +17,13 @@ import { readNativeDerivedSections } from './nativeDerivedFrames';
 import { OrderFrameReader } from './orderFrames';
 import { readPositionFrame } from './positionFrames';
 import { readStoreSettings, readStoreStatus } from './storeFrames';
-import { readTickerDeltaFrame, readTickerFrame, readTickerObservationFrame } from './tickerFrames';
+import {
+  readTickerDeltaFrame,
+  readTickerFrame,
+  readTickerObservationFrame,
+  readTickerReceiptFrame,
+  type TickerReceipt,
+} from './tickerFrames';
 import { WorkerFrameRecoveryScopes } from './workerFrameRecoveryScopes';
 
 export type { FrameBook } from './bookFrames';
@@ -309,6 +315,28 @@ export class FrameStore {
     return () => {
       this.observationListeners.delete(listener);
     };
+  }
+  private readonly tickerReceiptListeners = new Set<(receipts: readonly TickerReceipt[]) => void>();
+  /**
+   * Every delivery of the tickers named by `setTickerReceipts`, equal prices included, once the
+   * frame that carried them is published. Nothing arrives for a kept row or a snapshot.
+   */
+  subscribeTickerReceipts(listener: (receipts: readonly TickerReceipt[]) => void): () => void {
+    this.tickerReceiptListeners.add(listener);
+    return () => {
+      this.tickerReceiptListeners.delete(listener);
+    };
+  }
+  private notifyTickerReceipts(receipts: readonly TickerReceipt[]): void {
+    const errors: unknown[] = [];
+    for (const listener of this.tickerReceiptListeners) {
+      try {
+        listener(receipts);
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length) throw new FrameStoreObserverError(errors, 'FrameStore ticker receipt subscriber failed');
   }
   private notifyAccountObservations(): void {
     const errors: unknown[] = [];
@@ -696,6 +724,12 @@ export class FrameStore {
       }
     }, LOADED_FLAG.TICKERS);
 
+    let receipts: readonly TickerReceipt[] = [];
+    attempt(() => {
+      if (marketsFailed || !this.tickerReceiptListeners.size) return;
+      receipts = readTickerReceiptFrame(frame, update.tickers ?? this.tickers);
+    });
+
     attempt(() => {
       // Read even when markets failed: a skipped patch would break the section's chain.
       const ownership = frame.managedOrders?.(this.nativeSections);
@@ -845,14 +879,17 @@ export class FrameStore {
     }
     // A current-state read is not another independent venue observation. Its
     // pending stream frame still owns order/position freshness when it arrives.
-    if (changed) {
+    // A failing subscriber is reported once every other one has heard; the frame itself was good.
+    const observerErrors: unknown[] = [];
+    const notify = (deliver: () => void) => {
       try {
-        this.publish(update, snapshot || accountRead);
+        deliver();
       } catch (error) {
-        if (!errors.length) throw error;
-        errors.push(error);
+        (errors.length ? errors : observerErrors).push(error);
       }
-    }
+    };
+    if (changed) notify(() => this.publish(update, snapshot || accountRead));
+    if (receipts.length) notify(() => this.notifyTickerReceipts(receipts));
     if (errors.length) {
       const error = new FrameApplyError(
         errors.map(String).join('; '),
@@ -862,6 +899,7 @@ export class FrameStore {
       if (error.otherRejected) this.recovery.reject('frame', error);
       throw error;
     }
+    if (observerErrors.length) throw observerErrors[0];
   }
 
   invalidateMarketIdentity(): void {

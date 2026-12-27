@@ -40,6 +40,9 @@ mod legacy {
         SetTickerSymbols {
             symbols: Vec<String>,
         },
+        SetTickerReceipts {
+            symbols: Vec<String>,
+        },
         #[cfg(feature = "command-ticker-interest")]
         SetTickerInterest {
             symbols: Option<Vec<String>>,
@@ -296,6 +299,7 @@ mod legacy {
                     },
                 },
                 CommandIn::SetTickerSymbols { symbols } => Self::SetTickerSymbols { symbols },
+                CommandIn::SetTickerReceipts { symbols } => Self::SetTickerReceipts { symbols },
                 #[cfg(feature = "command-ticker-interest")]
                 CommandIn::SetTickerInterest { symbols } => Self::SetTickerInterest {
                     interest: symbols.map_or(
@@ -721,6 +725,10 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
             ("command", "19"),
             ("symbol", r#""BTCUSDT""#),
             ("clientOrderId", r#""c""#),
+        ],
+        vec![
+            ("op", r#""setTickerReceipts""#),
+            ("symbols", r#"["BTCUSDT"]"#),
         ],
         vec![
             ("op", r#""fetchPublicTrades""#),

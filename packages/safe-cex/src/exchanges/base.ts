@@ -584,6 +584,8 @@ export interface Exchange {
   setOptionInterest?: (viewId: string, symbols: readonly string[]) => void;
   /** Rust engines only: the symbols the host reads, or 'all' while it lists every market (TEAL-943). */
   setTickerInterest?: (interest: readonly string[] | 'all') => void;
+  /** Rust engines only: report every delivery of these tickers to `store.subscribeTickerReceipts` (TEAL-750). */
+  setTickerReceipts?: (symbols: readonly string[]) => void;
   listenOHLCV: (
     o: OHLCVOptions,
     c: (c: Candle) => void,

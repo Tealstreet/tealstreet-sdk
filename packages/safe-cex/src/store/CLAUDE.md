@@ -35,6 +35,8 @@ for actual order/position changes. Equal and empty stream sections retain IDs,
 versions, row identities and UI subscription silence. Separate `observationIds`
 track stream receipts, including complete empty censuses; ACCOUNT_READ and
 recovery snapshots never advance those receipt counters.
+`subscribeTickerReceipts` hears each delivery of a ticker named by `setTickerReceipts`, also without UI
+notifications (`docs/plans/callers/ticker-interest.md`).
 `subscribeAccountObservations` serves equal-census receipts to account logic
 without UI subscription notifications; chaser loss confirmation uses that path.
 Observation callbacks cannot suppress accepted UI updates: snapshots queue before

@@ -1713,3 +1713,12 @@ test('VENUE_STATE reads as a copy of its bytes, and as absent when malformed or 
   assert.equal(venueStateFrame([2, 3], { revision: 1 }).venueState(), undefined);
   assert.equal(stringFrame(['x']).venueState(), undefined);
 });
+
+test('ticker receipts are row and flag pairs, absent unless asked for', () => {
+  const receipts = { kind: SECTION.TICKER_RECEIPTS, length: 16, write(view, at) {
+    [1, 3, 0, 0].forEach((value, slot) => view.setUint32(at + slot * 4, value, true));
+  } };
+  assert.deepEqual([...numericFrame([tickerTable(100), receipts]).tickerReceipts()], [1, 3, 0, 0]);
+  assert.equal(numericFrame([tickerTable(100)]).tickerReceipts(), undefined);
+  assert.throws(() => numericFrame([{ ...receipts, length: 12, write() {} }]).tickerReceipts(), /receipt length/);
+});

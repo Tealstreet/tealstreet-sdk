@@ -29,7 +29,7 @@ import { DevHandler } from './handlers/DevHandler';
 import { OHLCVSubscriptionsHandler } from './handlers/OHLCVSubscriptionsHandler';
 import { OrderBookSubscriptionsHandler } from './handlers/OrderBookSubscriptionsHandler';
 import { TwapHandler } from './handlers/TwapHandler';
-import { tickerInterestOf, UiStateHandler } from './handlers/UiStateHandler';
+import { tickerInterestOf, tickerReceiptsOf, UiStateHandler } from './handlers/UiStateHandler';
 import { UpdatePositionsHandler } from './handlers/UpdatePositionsHandler';
 import { captureTwapOwner } from './twap/TwapOwner';
 
@@ -155,6 +155,7 @@ export class ExchangeWorker {
    */
   private readonly _optionInterest = new Map<string, string[]>();
   private _tickerInterest?: string[] | 'all';
+  private _tickerReceipts?: string[];
   private _latestUiState: StoreWorkerPayload | null = null;
 
   private readonly _handlerClasses = [
@@ -614,6 +615,7 @@ export class ExchangeWorker {
     this._latestUiState = null;
     this._optionInterest.clear();
     this._tickerInterest = undefined;
+    this._tickerReceipts = undefined;
     this._deferInterruptedRequests({
       message: 'The account closed before these actions were confirmed. Check your open orders before trying again.',
       name: 'EngineDisposedError',
@@ -948,12 +950,16 @@ export class ExchangeWorker {
       if (!this._optionInterest.has(viewId)) exchange.setOptionInterest(viewId, []);
     for (const [viewId, symbols] of this._optionInterest) exchange.setOptionInterest(viewId, symbols);
     if (this._tickerInterest) exchange.setTickerInterest(this._tickerInterest);
+    if (this._tickerReceipts) exchange.setTickerReceipts(this._tickerReceipts);
   }
 
   private _recordInterest(
-    data: { optionInterest?: { viewId?: unknown; symbols?: unknown }; tickerInterest?: unknown } | undefined,
+    data:
+      | { optionInterest?: { viewId?: unknown; symbols?: unknown }; tickerInterest?: unknown; tickerReceipts?: unknown }
+      | undefined,
   ) {
     this._tickerInterest = tickerInterestOf(data) ?? this._tickerInterest;
+    this._tickerReceipts = tickerReceiptsOf(data) ?? this._tickerReceipts;
     const interest = data?.optionInterest;
     if (typeof interest?.viewId !== 'string' || !Array.isArray(interest.symbols)) return;
     const symbols = interest.symbols.filter((symbol): symbol is string => typeof symbol === 'string');

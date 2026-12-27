@@ -9,6 +9,13 @@ export function tickerInterestOf(data: { tickerInterest?: unknown } | undefined)
   return interest.filter((symbol): symbol is string => typeof symbol === 'string');
 }
 
+/** The tickers a `ui:state` payload wants every delivery of, if it says. */
+export function tickerReceiptsOf(data: { tickerReceipts?: unknown } | undefined): string[] | undefined {
+  const symbols = data?.tickerReceipts;
+  if (!Array.isArray(symbols)) return undefined;
+  return symbols.filter((symbol): symbol is string => typeof symbol === 'string');
+}
+
 export class UiStateHandler extends BaseHandler {
   handle(payload: StoreWorkerPayload): void {
     switch (payload.op) {
@@ -17,6 +24,7 @@ export class UiStateHandler extends BaseHandler {
         this.handleActiveMarginSymbolChange(payload.data);
         this.handleOptionInterest(payload.data);
         this.handleTickerInterest(payload.data);
+        this.handleTickerReceipts(payload.data);
         break;
     }
   }
@@ -36,6 +44,12 @@ export class UiStateHandler extends BaseHandler {
   private handleTickerInterest(data: { tickerInterest?: unknown }) {
     const interest = tickerInterestOf(data);
     if (interest) this._exchange.setTickerInterest?.(interest);
+  }
+
+  /** `{ tickerReceipts }`: every symbol whose deliveries the page counts. */
+  private handleTickerReceipts(data: { tickerReceipts?: unknown }) {
+    const symbols = tickerReceiptsOf(data);
+    if (symbols) this._exchange.setTickerReceipts?.(symbols);
   }
 
   /** `{ optionInterest: { viewId, symbols } }`: one chain view's rows; `symbols: []` closes it. */

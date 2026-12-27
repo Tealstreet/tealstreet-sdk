@@ -143,6 +143,8 @@ struct TickerState {
     first_sequence: Option<u64>,
     subscriptions: u8,
     references: trading::protection::References,
+    /// `last` holds a trade print, not the mark that stands in before the first one.
+    traded: bool,
 }
 pub struct Grvt {
     options: safe_cex_crypto::secrets::Sensitive<Options>,
@@ -809,6 +811,9 @@ impl Grvt {
                 if let Some(v) = feed.open_price {
                     state.open = v.0;
                 }
+                if let Some(v) = feed.last {
+                    state.traded = v.0 > 0.;
+                }
                 state.references.observe(
                     cx.now,
                     [
@@ -974,6 +979,12 @@ impl Venue for Grvt {
         topic: &SubscriptionTopic,
     ) -> Option<Result<(), String>> {
         Some(self.repair(cx, topic))
+    }
+    fn last_is_trade(&self, store: &safe_cex_engine::Store, symbol: &str) -> bool {
+        store
+            .market_index(symbol)
+            .and_then(|index| self.ticker_state.get(index as usize))
+            .is_some_and(|state| state.traded)
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
@@ -1638,6 +1649,7 @@ impl Venue for Grvt {
         match command {
             // The engine repairs subscriptions itself; it never forwards this.
             Command::SetTickerSymbols { .. }
+            | Command::SetTickerReceipts { .. }
             | Command::SetTickerInterest { .. }
             | Command::RepairSubscription(_) => {}
             Command::Venue { command, .. } => {

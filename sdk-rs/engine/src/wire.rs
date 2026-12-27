@@ -66,6 +66,16 @@ pub mod section {
     pub const REQUEST_STATS: u16 = 35;
     /// Repeatable ORDERS companion: token string ref, account flag, count, symbol refs.
     pub const ORDERS_READ_TOKEN: u16 = 36;
+    /// Opt-in [ticker row, `ticker_receipt_flag`s] u32 pairs, one per watched row the
+    /// venue delivered since the previous frame, changed or not. Never in a snapshot.
+    pub const TICKER_RECEIPTS: u16 = 37;
+}
+
+pub mod ticker_receipt_flag {
+    /// The row's last is a trade print, not a mid or mark standing in for one.
+    pub const LAST_IS_TRADE: u32 = 1;
+    /// A delivery reported last itself, so it is current rather than kept.
+    pub const LAST_REPORTED: u32 = 1 << 1;
 }
 
 pub mod status_flag {

@@ -143,6 +143,8 @@ pub struct Kraken {
     ticker_symbols: Vec<String>,
     ticker_revision: u64,
     ticker_sources: HashMap<String, u64>,
+    /// Symbols whose `last` is a trade print: the REST read fills a missing one with the mark.
+    traded_last: HashSet<String>,
     ticker_received: HashMap<String, f64>,
     ticker_in_flight: bool,
     markets_in_flight: bool,
@@ -184,6 +186,7 @@ impl Kraken {
             ticker_symbols: vec![],
             ticker_revision: 0,
             ticker_sources: HashMap::new(),
+            traded_last: HashSet::new(),
             ticker_received: HashMap::new(),
             ticker_in_flight: false,
             markets_in_flight: false,
@@ -730,6 +733,9 @@ impl Venue for Kraken {
         }
     }
 
+    fn last_is_trade(&self, _: &safe_cex_engine::Store, symbol: &str) -> bool {
+        self.traded_last.contains(symbol)
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
             reduce_only_market: true,
@@ -896,6 +902,11 @@ impl Venue for Kraken {
                 self.ticker_revision += 1;
                 self.ticker_sources
                     .insert(msg.product_id.to_string(), self.ticker_revision);
+                if row.last.is_some_and(|last| last > 0.)
+                    && !self.traded_last.contains(msg.product_id.as_ref())
+                {
+                    self.traded_last.insert(msg.product_id.to_string());
+                }
                 cx.store.update_ticker(&msg.product_id, |t| {
                     if let Some(v) = row.bid {
                         t.bid = v
@@ -1220,13 +1231,25 @@ impl Venue for Kraken {
                     return;
                 }
                 self.discovery.succeeded(cx, &true);
+                // A filled-in last equals its mark exactly; read before live fields replace either.
+                let printed: HashSet<String> = rows
+                    .iter()
+                    .filter(|row| row.last.to_bits() != row.mark.to_bits())
+                    .map(|row| row.symbol.clone())
+                    .collect();
                 self.live_tickers.finish(cx.store, &mut rows);
                 if !cx.store.loaded().tickers {
+                    self.traded_last.extend(printed);
                     cx.store.set_tickers(rows);
                 } else {
                     for row in rows {
                         if self.ticker_sources.get(&row.symbol).copied().unwrap_or(0) <= revision {
                             let symbol = row.symbol.clone();
+                            if printed.contains(&symbol) {
+                                self.traded_last.insert(symbol.clone());
+                            } else {
+                                self.traded_last.remove(&symbol);
+                            }
                             cx.store.update_ticker(&symbol, |t| *t = row);
                         }
                     }

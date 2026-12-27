@@ -2462,6 +2462,10 @@ running chasers and TWAPs. Only Bybit is narrowed (`helpers.tickerInterest`); ev
 venue keeps the set `setActiveTickerSymbols` gives it, because only Bybit reads an old price
 again before trading on it. Contract: `docs/plans/callers/ticker-interest.md`.
 
+**`setTickerReceipts(symbols)` reports every delivery of those tickers**, equal prices included, to
+`store.subscribeTickerReceipts`, saying whether `last` is a trade print (TEAL-750). LOCAL with its own
+feed only. Contract: the last section of `docs/plans/callers/ticker-interest.md`.
+
 **Option tickers stream only by interest** (TEAL-429), which `setTickerInterest` never touches.
 A chain is about 1,000 options per underlying, so an option ticker enters the store's
 ticker table only for an option the account holds or has a live order on (the engine
