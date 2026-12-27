@@ -7,6 +7,15 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — #4752 merged with master: ceilings
+
+Merging master `1df925b677` into #4752 (base `8884c92fd9`). Each cap is max(master, PR, master + PR - base). Families not
+listed are master's. CI's measurement on the merged head supersedes these if it differs.
+
+| module | cap base | cap PR | cap master | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| combined | 20234240 | 22862848 | 20242432 | 22871040 |
+
 ## 2026-12-27 — #4355 merged with master: combined ceiling
 
 Merging master `fdfb5b6041` into #4355. Base `95883333c3` combined cap 20114432; #4355 22715392 (+2600960, the

@@ -270,7 +270,7 @@ impl Out {
     }
 
     pub(crate) fn order_outcome(&self, name: &str, data: serde_json::Value) -> bool {
-        self.sequenced_outcome("order.outcome", name, data)
+        self.sequenced_outcome("order.outcome", name, data, false)
     }
 
     pub(crate) fn action_active(&self) -> bool {
@@ -278,9 +278,20 @@ impl Out {
             && self.order_binding(self.instance_id.as_deref())
     }
     pub(crate) fn action_outcome(&self, name: &str, data: serde_json::Value) -> bool {
-        self.sequenced_outcome("order.actionOutcome", name, data)
+        self.sequenced_outcome("order.actionOutcome", name, data, false)
     }
-    fn sequenced_outcome(&self, kind: &str, name: &str, mut data: serde_json::Value) -> bool {
+    /// An algo start or edit handed to its job: still `unknown` on the wire, but counted on
+    /// /health as dispatched, not as an unconfirmed write (TEAL-1265).
+    pub(crate) fn algo_dispatch_outcome(&self, name: &str, data: serde_json::Value) -> bool {
+        self.sequenced_outcome("order.actionOutcome", name, data, true)
+    }
+    fn sequenced_outcome(
+        &self,
+        kind: &str,
+        name: &str,
+        mut data: serde_json::Value,
+        dispatched: bool,
+    ) -> bool {
         let mut receipts = self.order_receipts.lock().unwrap();
         if receipts.retired {
             return false;
@@ -344,7 +355,9 @@ impl Out {
             return sent;
         }
         let sent = self.send(text);
-        if sent {
+        if sent && dispatched {
+            crate::audit::note_typed_dispatch();
+        } else if sent {
             crate::audit::note_typed_outcome(&data["outcome"]);
         }
         sent
