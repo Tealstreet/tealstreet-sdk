@@ -244,6 +244,42 @@ describe('Rust journal paths follow the TS venue declarations', () => {
     expect(await exchange.fetchHistoricalPositions(window)).toHaveProperty('incompleteReason', 'unresolvedLifecycle');
   });
 
+  describe('TEAL-7 Y2 USDC position held through an 8-hour settlement', () => {
+    // Opened at 100, settled at 108 (+8, funding -0.5), closed at 110: the close itself books only +2.
+    const fills = [fill('open', 1000, 'buy'), fill('close', 4000, 'sell')];
+    const read = (category: string, closedPnl: string, positionSide: PositionSide | 'both' = 'both') => {
+      const settlement = { symbol: 'BTCUSDT', asset: 'USDT', timestamp: 2000 };
+      const { exchange } = make('bybit', {
+        fetchClosedPositions: [{ ...close('close', 4000), closedPnl, openFee: '0.4', closeFee: '0.6' }],
+        fetchOrderHistory: ['open', 'close'].map((id) => ({ id, positionSide })),
+        fetchFills: fills,
+        fetchIncome: [
+          ...positionEvidence(fills, [1, 0], [0, 2]),
+          { ...settlement, category, income: 8, tranId: 'BTCUSDT-SETTLEMENT-2000:flow' },
+          { ...settlement, category: 'funding', income: -0.5, tranId: 'BTCUSDT-SETTLEMENT-2000:funding' },
+        ],
+      });
+      return exchange.fetchHistoricalPositions({ account: 'acct', from: 1000, to: 5000 });
+    };
+
+    // `funding` is what engines before the income mapper's fix call the settled profit.
+    it.each(['realized_pnl', 'funding'])('counts the settled profit as gross, filed as %s', async (category) => {
+      expect(await read(category, '8.5')).toMatchObject([
+        { openedAt: 1000, realizedPnl: 10, fees: 1, funding: -0.5, fundingAttributed: true },
+      ]);
+    });
+
+    it('shows the close alone when its row covers only the time since the settlement', async () => {
+      expect(await read('realized_pnl', '1')).toMatchObject([{ closingOrderIds: ['close'], openedAt: undefined }]);
+    });
+
+    it('shows the close alone for a hedge leg, whose share of the profit is unknown', async () => {
+      expect(await read('realized_pnl', '8.5', PositionSide.Long)).toMatchObject([
+        { closingOrderIds: ['close'], openedAt: undefined },
+      ]);
+    });
+  });
+
   it('TEAL-7 Y2 reconciles funding over both closed-PnL rows of one order', async () => {
     const fills = [
       fill('open', 1000, 'buy'),

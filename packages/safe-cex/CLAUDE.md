@@ -1357,6 +1357,9 @@ field never proves zero. A hedge leg with symbol funding in its lifetime is
 still published: native gross PnL, `funding: 0` and `fundingAttributed: false`,
 because the symbol ledger has no per-leg split. Only that leg skips the net check,
 since its closed PnL contains the funding we cannot attribute.
+A USDC settlement books eight hours of profit as cash flow on the same row as its
+funding. That profit is gross, not funding; for a hedge leg its share is unknown, so
+the leg keeps its per-order records.
 The existing grade is not a claim of fresh live reconciliation.
 
 A successful partial Rust history read returns the available rows with a

@@ -7,6 +7,12 @@ import BigNumber from 'bignumber.js';
 
 import { parseBybitDecimal } from './bybit.lifecycles';
 
+/**
+ * The cash flow of a USDC settlement: eight hours of profit, booked beside the funding of the same row.
+ * Matched by id, because engines before the income mapper's fix call it funding.
+ */
+const SETTLEMENT_PROFIT = /(^|-)SETTLEMENT-\d+:flow$/;
+
 /** Index once: native flow/fee projections can repeat one execution's evidence. */
 export const bybitFinancialContext = (
   income: readonly IncomeRecord[],
@@ -14,13 +20,14 @@ export const bybitFinancialContext = (
 ) => {
   const cashFlow = new Map<string, BigNumber>();
   const conflicts = new Set<string>();
-  const fundingBySymbol = new Map<string, IncomeRecord[]>();
+  const settledBySymbol = new Map<string, { row: IncomeRecord; isProfit: boolean }[]>();
   const key = (id: string, symbol: string, asset: string) => JSON.stringify([id, symbol, asset]);
   for (const row of income) {
-    if (row.category === 'funding') {
-      const list = fundingBySymbol.get(row.symbol) ?? [];
-      list.push(row);
-      fundingBySymbol.set(row.symbol, list);
+    const isProfit = SETTLEMENT_PROFIT.test(row.tranId ?? '');
+    if (isProfit || row.category === 'funding') {
+      const list = settledBySymbol.get(row.symbol) ?? [];
+      list.push({ row, isProfit });
+      settledBySymbol.set(row.symbol, list);
     }
     if (!row.tradeId || !('tradeCashFlow' in row)) continue;
     const id = key(row.tradeId, row.symbol, row.asset);
@@ -52,17 +59,20 @@ export const bybitFinancialContext = (
     }
     let funding = new BigNumber(0);
     let fundingAttributed = true;
-    for (const row of fundingBySymbol.get(interval.symbol) ?? []) {
+    for (const { row, isProfit } of settledBySymbol.get(interval.symbol) ?? []) {
       if (!Number.isFinite(row.timestamp)) return undefined;
       if (row.timestamp < interval.openedAt || row.timestamp > interval.closedAt) continue;
       const amount = parseBybitDecimal(row.income);
       if (!amount.isFinite() || row.asset !== asset) return undefined;
       // The symbol ledger cannot prove a hedge-leg allocation. Do not invent one.
       if (interval.positionSide !== 'both') {
+        // Gross without its settled profit would be wrong, not merely incomplete like funding.
+        if (isProfit) return undefined;
         fundingAttributed = false;
         continue;
       }
-      funding = funding.plus(amount);
+      if (isProfit) gross = gross.plus(amount);
+      else funding = funding.plus(amount);
     }
     let net = new BigNumber(0);
     let fees = new BigNumber(rows ? 0 : interval.fees);
