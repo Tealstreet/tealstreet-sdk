@@ -594,6 +594,27 @@ mod enabled {
         pub fn address_nonce_setup_ready(&self) -> bool {
             self.io.core.address_setup.initialized && self.io.core.address_setup.tasks.is_empty()
         }
+        /// The first declared slot's settled setup refusal, primary first; `None`
+        /// before initialization, while pending and once bound.
+        pub fn address_setup_refusal(&self) -> Option<SignError> {
+            let core = &self.io.core;
+            if !core.address_setup.initialized || !core.address_setup.tasks.is_empty() {
+                return None;
+            }
+            [CredentialSlot::Primary, CredentialSlot::Secondary]
+                .into_iter()
+                .filter(|slot| core.address_setup.slots.contains(*slot))
+                .find_map(|slot| {
+                    let identity = match slot {
+                        CredentialSlot::Primary => core.identities.primary.as_ref(),
+                        CredentialSlot::Secondary => core.identities.secondary.as_ref(),
+                    }?;
+                    match identity.address.state.as_deref() {
+                        Some(AddressState::Refused(error)) => Some(*error),
+                        _ => None,
+                    }
+                })
+        }
         pub fn poll_address_setup(&mut self, now: f64, cx: &mut TaskContext<'_>) {
             self.io.core.poll_address_setup(now, cx);
         }
