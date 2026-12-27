@@ -135,8 +135,9 @@ describe('createCoreAdapter', () => {
       });
   });
 
-  it('keeps the raw size on a reduce-only market order that rounds to zero', async () => {
-    const { host, placeOrder } = fakeHost();
+  it('keeps the raw size of a reduce-only market order that closes a whole leftover under one lot', async () => {
+    const store = { markets: [market()], tickers: [], positions: [position({ contracts: 0.04 })], orders: [] };
+    const { host, placeOrder } = fakeHost({ getStore: () => store as never });
     await createCoreAdapter(host).placeOrder(
       { symbol: 'BTCUSDT', side: 'sell', type: OrderType.Market, amount: 0.04, reduceOnly: true } as never,
       'main',
