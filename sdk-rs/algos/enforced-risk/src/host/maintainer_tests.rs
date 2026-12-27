@@ -1855,6 +1855,23 @@ fn blofin_a_closed_side_ends_its_refusal_beside_an_open_one() {
     }
 }
 
+// TEAL-1011: a sized stop ends BloFin's hold but not its backoff, which ends with the position all the same.
+#[test]
+fn blofin_a_closed_side_ends_the_backoff_a_sized_stop_outlived() {
+    let mut world = blofin_refusing_duplicate_stops();
+    let first = world.maintainer.blofin_stop_slot_retries[M];
+    world.maintainer.blofin_stop_slot_holds.remove(M);
+    world.maintainer.clear_first_stop(M);
+    world.orders_stale = true;
+    world.positions = Vec::new();
+    begin_round(&mut world);
+    world.positions = vec![long(1.0)];
+    round_and_pass(&mut world);
+    assert_eq!(world.placed().len(), 2);
+    let next = world.maintainer.blofin_stop_slot_retries[M];
+    assert_eq!((next.refuted, next.delay), (false, first.delay));
+}
+
 // TEAL-1011: a stop sent for an entry about to go is waited for, on a flat side and where its position closes meanwhile
 #[test]
 fn a_stop_sent_for_an_entry_is_still_waited_for_on_a_flat_side() {

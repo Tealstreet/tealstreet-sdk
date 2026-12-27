@@ -1855,12 +1855,16 @@ impl MaintainerState {
             self.sent_for_position.remove(&k);
             self.whole_pending_until.remove(&k);
             self.unseen_stops.remove(&k);
+            self.stop_awaiting_frame.remove(&k);
+            self.awaiting_frame.remove(&k);
         }
         let refused = self.blofin_stop_slot_holds.keys().filter(|m| closed(m, 1));
         for m in refused.cloned().collect::<Vec<_>>() {
             self.forget_blofin_stop_slot(&m);
             self.clear_first_stop(&m);
         }
+        // a sized stop ends the hold but not this backoff
+        self.blofin_stop_slot_retries.retain(|m, _| !closed(m, 1));
     }
 
     fn whole_pending(&self, k: &str, now: f64) -> bool {
