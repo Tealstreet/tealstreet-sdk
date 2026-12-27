@@ -7942,6 +7942,34 @@ pub(crate) mod tests {
         }
     }
 
+    /// Missing is not 0: only a fee the client sent may set one (TEAL-927).
+    #[test]
+    fn a_missing_builder_or_fee_never_becomes_a_zero_fee() {
+        let init = |builder: Option<serde_json::Value>| {
+            let mut init = json!({"accountName": "a", "exchangeName": "hyperliquid"});
+            if let Some(builder) = builder {
+                init["hyperliquidBuilder"] = builder;
+            }
+            serde_json::from_value::<InitPayload>(init)
+        };
+        for absent in [None, Some(serde_json::Value::Null)] {
+            let options = engine_options(&init(absent).unwrap(), false);
+            assert!(options.get("hyperliquidBuilder").is_none(), "{options}");
+        }
+        let address = format!("0x{}", "a".repeat(40));
+        let sent = init(Some(json!({"address": address, "feeTenthsBps": 0}))).unwrap();
+        assert_eq!(
+            engine_options(&sent, false)["hyperliquidBuilder"]["feeTenthsBps"],
+            0
+        );
+        for unset in [
+            json!({"address": address}),
+            json!({"address": address, "feeTenthsBps": null}),
+        ] {
+            assert!(init(Some(unset.clone())).is_err(), "{unset}");
+        }
+    }
+
     #[test]
     fn resume_ids_are_128_bit_random_hex() {
         let (a, b) = (resume_id(), resume_id());
