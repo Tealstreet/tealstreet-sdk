@@ -1,7 +1,7 @@
 //! The spike engine over JSON (the wasm `SpikeEngineHost`): one [`SpikeHost`] per account, every engine
 //! call through one entry. Shapes are documented in `sdk-rs/hosts/wasm/js/engine.d.mts`.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::spike::engine::{
@@ -10,7 +10,7 @@ use crate::spike::engine::{
 use crate::spike::plan::AccountView;
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Setup {
     host: String,
     account: String,
@@ -19,7 +19,7 @@ struct Setup {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Input {
     /// The host's monotonic milliseconds.
     now: f64,
@@ -28,7 +28,7 @@ struct Input {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "camelCase")]
+#[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 enum Call {
     Configure {
         rules: Vec<Value>,
@@ -44,6 +44,7 @@ enum Call {
     },
     Observe {
         symbol: String,
+        #[serde(deserialize_with = "number_or_null")]
         last: Option<f64>,
     },
     ResetSymbol {
@@ -57,8 +58,14 @@ enum Call {
         id: u64,
         result: ActionResult,
     },
-    OnAccount,
-    Tick,
+    // braces, or serde would let unknown fields through on these two
+    OnAccount {},
+    Tick {},
+}
+
+/// Named by `deserialize_with`, so a missing field is an error rather than null.
+fn number_or_null<'de, D: Deserializer<'de>>(input: D) -> Result<Option<f64>, D::Error> {
+    Option::deserialize(input)
 }
 
 /// What the host reads after a call.
@@ -101,8 +108,8 @@ impl SpikeHost {
                 engine.record_result(&firing, result, &view, now)
             }
             Call::Resolve { id, result } => engine.resolve(id, result, &view, now),
-            Call::OnAccount => engine.on_account(&view, now),
-            Call::Tick => engine.tick(&view, now),
+            Call::OnAccount {} => engine.on_account(&view, now),
+            Call::Tick {} => engine.tick(&view, now),
         };
         serde_json::to_string(&Answer {
             steps,

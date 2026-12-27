@@ -436,6 +436,15 @@ pub fn page_closed(
     )
 }
 
+/// The next page's notice of orders still out when a stopped firing's page closed.
+pub fn page_closed_unconfirmed(orders: Vec<RuntimeMessage>) -> RuntimeMessage {
+    runtime(
+        "trade.spike-trigger-page-closed-unconfirmed",
+        "Tealstreet closed before a stopped spike rule's order was confirmed: {{orders}}. Check your open orders and positions.",
+        [("orders", list(orders).into())],
+    )
+}
+
 /// Why a firing sends nothing more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

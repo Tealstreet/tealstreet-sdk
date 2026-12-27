@@ -3119,8 +3119,12 @@ fn unfinished(host: &Host) -> Unfinished {
     rows.remove(0)
 }
 
-fn closed_text(host: &Host) -> String {
-    unfinished(host).message.expect("a notice").text
+/// The page-closed notice's `sent`, `unconfirmed` and `unsent` lists, as the trader reads them.
+fn closed_lists(host: &Host) -> [String; 3] {
+    let message = unfinished(host).message.expect("a notice");
+    assert_eq!(message.key, "trade.spike-trigger-page-closed");
+    let params = serde_json::to_value(&message).unwrap()["params"].clone();
+    ["sent", "unconfirmed", "unsent"].map(|name| params[name]["text"].as_str().unwrap().to_owned())
 }
 
 #[test]
@@ -3135,18 +3139,19 @@ fn a_page_closing_names_the_steps_not_sent_and_not_confirmed() {
         (claim.id.as_str(), false)
     );
     assert!(claiming.resting.is_empty());
+    assert_eq!(
+        closed_lists(&host),
+        [
+            "nothing",
+            "nothing",
+            "close 50%, reduce-only sell 0.5, buy 0.5"
+        ]
+    );
     host.land(&claim.id);
     assert!(unfinished(&host).claimed);
-    let text = closed_text(&host);
-    let part = |from: &str, to: &str| {
-        let start = text.find(from).unwrap() + from.len();
-        text[start..].split(to).next().unwrap().to_owned()
-    };
-    assert!(!part("Not confirmed: ", ". Not sent").is_empty(), "{text}");
-    let unsent = part("Not sent: ", "\u{0}");
-    assert!(
-        unsent.to_lowercase().contains("sell") && unsent.to_lowercase().contains("buy"),
-        "{text}"
+    assert_eq!(
+        closed_lists(&host),
+        ["nothing", "close 50%", "reduce-only sell 0.5, buy 0.5"]
     );
 }
 
@@ -3181,18 +3186,42 @@ fn a_page_closing_with_only_a_limit_resting_names_the_limit() {
 }
 
 #[test]
-fn a_page_closing_after_a_stop_says_nothing_twice() {
-    let mut rule = sams_rule();
-    let (mut host, _, _) = fired_host(rule.clone(), 1.0);
+fn a_page_closing_after_a_stop_names_only_the_order_still_out() {
+    let mut rule = rule_with(
+        json!([
+            { "kind": "open", "side": "buy", "size": 0.5, "execution": { "style": "limit" } },
+            market_step("open", "buy", 0.3),
+            market_step("reduceOnly", "sell", 0.1)
+        ]),
+        json!({ "mode": "once" }),
+    );
+    let (mut host, limit, _) = fired_host(rule.clone(), 1.0);
+    let (market, _) = one_send(&host.placed(limit, 0.5));
     rule["armed"] = json!(false);
-    assert!(kinds(&disarm(&mut host, &rule, 2_000.0)).contains(&SpikeEventKind::Stopped));
-    assert_eq!(unfinished(&host).message, None);
+    let steps = disarm(&mut host, &rule, 2_000.0);
+    assert_eq!(
+        message_of(&steps, SpikeEventKind::Stopped).text,
+        "Spike rule stopped after 1 of 3 actions (the rule was disarmed)"
+    );
+    let message = unfinished(&host).message.expect("the market order is out");
+    assert_eq!(message.key, "trade.spike-trigger-page-closed-unconfirmed");
+    assert_eq!(
+        serde_json::to_value(&message).unwrap()["params"]["orders"]["text"],
+        "market buy 0.3 BTCUSDT"
+    );
+    // answered, it has been reported like any other
+    host.placed(market, 0.3);
+    let left = unfinished(&host);
+    assert_eq!(left.message, None);
+    assert_eq!(left.resting[0].order_ids, [format!("o{limit}")]);
 }
 
-#[test]
-fn a_page_closing_between_the_legs_of_a_hedged_close_says_which_part_went() {
+fn hedged_close_any() -> (Host, u64) {
     let rule = rule_with(
-        json!([{ "kind": "close", "percent": 100, "side": "any", "execution": { "style": "market" } }]),
+        json!([
+            { "kind": "close", "percent": 100, "side": "any", "execution": { "style": "market" } },
+            market_step("reduceOnly", "sell", 0.1)
+        ]),
         json!({ "mode": "once" }),
     );
     let mut host = Host::new(&[rule], 0.0);
@@ -3200,12 +3229,141 @@ fn a_page_closing_between_the_legs_of_a_hedged_close_says_which_part_went() {
     host.price(0.0, 42_000.0);
     let claim = records(&host.price(1_000.0, 42_400.0)).remove(0);
     let (long, _) = one_send(&host.land(&claim.id));
-    let both = closed_text(&host);
-    assert!(
-        both.contains("Not confirmed") && both.contains("Not sent"),
-        "{both}"
+    (host, long)
+}
+
+#[test]
+fn a_page_closing_between_the_legs_of_a_hedged_close_says_which_part_went() {
+    let (mut host, long) = hedged_close_any();
+    assert_eq!(
+        closed_lists(&host),
+        [
+            "nothing",
+            "part of close 100%",
+            "part of close 100%, reduce-only sell 0.1"
+        ]
     );
-    let (_, _) = one_send(&host.placed(long, 2.0));
-    let last = closed_text(&host);
-    assert!(last.contains("Not confirmed"), "{last}");
+    // the second leg waits for settings, with the first confirmed
+    host.engine
+        .set_settings_current(false, 1, &host.view, 1_000.0);
+    assert!(sends(&host.placed(long, 2.0)).is_empty());
+    assert_eq!(
+        closed_lists(&host),
+        [
+            "part of close 100%",
+            "nothing",
+            "part of close 100%, reduce-only sell 0.1"
+        ]
+    );
+    one_send(
+        &host
+            .engine
+            .set_settings_current(true, 2, &host.view, 1_100.0),
+    );
+    assert_eq!(
+        closed_lists(&host),
+        [
+            "part of close 100%",
+            "part of close 100%",
+            "reduce-only sell 0.1"
+        ]
+    );
+}
+
+#[test]
+fn a_page_closing_after_prices_were_lost_names_the_withheld_and_trimmed_steps() {
+    let rule = |first: Value| {
+        let mut rule = rule_with(
+            json!([
+                first,
+                market_step("open", "buy", 0.3),
+                market_step("reduceOnly", "sell", 0.6),
+                market_step("reduceOnly", "buy", 0.1)
+            ]),
+            json!({ "mode": "once" }),
+        );
+        rule["trigger"]["direction"] = json!("up");
+        rule
+    };
+    // one opening filled 0.2: the second is withheld and the reduce-only sent for 0.2 of 0.6
+    let (mut host, first, _) = fired_host(rule(market_step("open", "buy", 0.3)), 1.0);
+    host.engine.reset_symbol("BTCUSDT", 1_500.0);
+    let steps = host.resolve(
+        first,
+        ActionResult::Placed {
+            order_ids: vec!["o1".into()],
+            sent: 0.3,
+            filled: Some(0.2),
+        },
+    );
+    assert_eq!(side_size(&one_send(&steps).1), sell(0.2));
+    assert_eq!(
+        closed_lists(&host),
+        [
+            "buy 0.3",
+            "part of reduce-only sell 0.6",
+            "buy 0.3, part of reduce-only sell 0.6, reduce-only buy 0.1"
+        ]
+    );
+    // nothing opened: the reduce-only written for it goes out not at all
+    let (mut host, first, _) = fired_host(rule(market_step("reduceOnly", "sell", 0.1)), 1.0);
+    host.engine.reset_symbol("BTCUSDT", 1_500.0);
+    one_send(&host.placed(first, 0.1));
+    assert_eq!(
+        closed_lists(&host),
+        [
+            "reduce-only sell 0.1",
+            "reduce-only buy 0.1",
+            "buy 0.3, reduce-only sell 0.6"
+        ]
+    );
+}
+
+#[test]
+fn a_kept_limit_stays_among_what_a_closing_page_leaves() {
+    let (mut host, limit) = cancelling_limit();
+    host.resolve(
+        limit,
+        ActionResult::Kept {
+            filled: 0.2,
+            reason: None,
+        },
+    );
+    assert!(!host.engine.busy());
+    let left = unfinished(&host);
+    assert_eq!((left.claimed, &left.message), (true, &None));
+    assert_eq!(left.resting.len(), 1);
+    assert_eq!(left.resting[0].order_ids, [format!("o{limit}")]);
+}
+
+#[test]
+fn a_fill_left_without_a_stop_is_reported_however_the_order_ended() {
+    let ended = |unprotected| ActionResult::Ended {
+        filled: 0.3,
+        reason: None,
+        unprotected: Some(unprotected),
+    };
+    let chase = json!({ "kind": "reduceOnly", "side": "sell", "size": 0.5, "execution": { "style": "chase" } });
+    for (size, expected) in [(0.1, 1), (0.0, 0)] {
+        let count = |steps: &[Step]| {
+            kinds(steps)
+                .iter()
+                .filter(|kind| **kind == SpikeEventKind::Unprotected)
+                .count()
+        };
+        let (mut host, limit, _) = fired_host(limit_rule(), 0.0);
+        assert_eq!(count(&host.resolve(limit, ended(size))), expected);
+        let (mut host, limit) = cancelling_limit();
+        assert_eq!(count(&host.resolve(limit, ended(size))), expected);
+        let rule = rule_with(json!([chase]), json!({ "mode": "once" }));
+        let (mut host, id, _) = fired_host(rule, 1.0);
+        host.resolve(
+            id,
+            ActionResult::ChaseStarted {
+                sent: None,
+                job: "j".into(),
+            },
+        );
+        assert_eq!(count(&host.resolve(id, ended(size))), expected);
+    }
 }

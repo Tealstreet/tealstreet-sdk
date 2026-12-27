@@ -1365,9 +1365,55 @@ fn a_spike_rule_fires_over_json_and_names_what_a_closing_page_leaves() {
         {"kind": "kept", "filled": 0.2}}),
     );
     assert_eq!(kept["steps"][0]["kind"], "kept");
-    assert_eq!(kept["unfinished"], json!([]));
+    assert_eq!(
+        kept["unfinished"][0]["resting"][0]["orderIds"],
+        json!(["o1"])
+    );
+}
+
+#[test]
+fn the_spike_host_refuses_what_it_does_not_know() {
+    let setup = json!({"host": "h", "account": "Main"});
+    let mut host = super::spike::SpikeHost::new(&setup.to_string()).unwrap();
+    let mut misspelt = setup;
+    misspelt["accountkey"] = json!("key");
+    assert!(super::spike::SpikeHost::new(&misspelt.to_string()).is_err());
+
+    let input = |call: Value| json!({"now": 0, "view": {"venue": "x"}, "call": call});
+    let kept = json!({"op": "resolve", "id": 1, "result": {"kind": "kept", "filled": 0.1}});
+    let firings =
+        json!({"op": "configure", "rules": [], "firings": {"r": [{"id": "f", "armedAt": 1}]}});
+    let observe = json!({"op": "observe", "symbol": "A", "last": null});
+    for (call, path) in [
+        (json!({"op": "tick"}), ""),
+        (json!({"op": "tick"}), "/view"),
+        (json!({"op": "tick"}), "/call"),
+        (json!({"op": "onAccount"}), "/call"),
+        (observe.clone(), "/call"),
+        (kept, "/call/result"),
+        (firings, "/call/firings/r/0"),
+    ] {
+        let mut input = input(call);
+        host.call(&input.to_string()).unwrap();
+        input.pointer_mut(path).unwrap()["lockedLegs"] = json!([]);
+        let error = host.call(&input.to_string()).unwrap_err();
+        assert!(
+            error.contains("unknown field `lockedLegs`"),
+            "{path}: {error}"
+        );
+    }
+    let mut leg = input(json!({"op": "tick"}));
+    leg["view"]["locked"] = json!([{"symbol": "A", "side": "long"}]);
+    host.call(&leg.to_string()).unwrap();
+    leg["view"]["locked"][0]["leg"] = json!("long");
+    assert!(host.call(&leg.to_string()).is_err());
+
+    let mut missing = observe;
+    missing.as_object_mut().unwrap().remove("last");
+    let error = host.call(&input(missing).to_string()).unwrap_err();
+    assert!(error.contains("missing field `last`"), "{error}");
     assert!(
-        host.call(r#"{"now":0,"view":{"venue":"x"},"call":{"op":"nope"}}"#)
+        host.call(&input(json!({"op": "nope"})).to_string())
             .is_err()
     );
 }
