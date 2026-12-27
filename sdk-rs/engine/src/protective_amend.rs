@@ -74,7 +74,7 @@ fn fires(side: OrderSide, kind: OrderType, trigger: f64, reference: f64) -> bool
 /// refused leg leaves the position without it. `stop` and `profit` are the venue's default
 /// trigger sources. A leg must hold at the price now, where the venue judges it, and at a
 /// resting limit entry's own price. `reference` gives a source's price only while it is the
-/// venue's own and current ([`fresh_reference`]); without it a market entry is not judged.
+/// venue's own and current ([`fresh_reference`]); without it only a limit entry's stop is judged.
 /// `order` carries the prices as they will be sent, rounded.
 pub fn attached_leg_refusal(
     order: &PlaceOrderOpts,
@@ -103,7 +103,9 @@ pub fn attached_leg_refusal(
         let trigger = trigger.filter(|trigger| *trigger != 0.0)?;
         let market = reference(source);
         let resting = limit.filter(|limit| {
-            market.is_none_or(|market| match order.side {
+            // The limit bounds the fill, so a stop past it is wrong wherever the entry fills. A
+            // target is judged there only when a price shows the entry rests.
+            market.map_or(kind == OrderType::StopLoss, |market| match order.side {
                 OrderSide::Buy => *limit <= market,
                 OrderSide::Sell => *limit >= market,
             })
@@ -500,7 +502,7 @@ mod tests {
             judge(r#""type":"market","side":"buy","stopLoss":100"#, 1_000.0).unwrap(),
             "The stop loss at 100 must be below the mark price 100 for a buy order"
         );
-        // A stale price refuses nothing; a limit entry still has its own price.
+        // A stale price refuses nothing; a limit entry's stop still has its own price.
         let later = 1_000.0 + FRESH_TICKER_MS + 1.0;
         assert!(judge(r#""type":"market","side":"buy","stopLoss":100"#, later).is_none());
         assert!(
@@ -510,5 +512,57 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[test]
+    fn without_a_fresh_price_a_limit_entry_is_judged_for_its_stop_only() {
+        use StopTriggerType::{LastPrice, MarkPrice};
+        // Mark 100, last 101, index 99, seen at 1000 ms.
+        let store = fixture(OrderType::StopLoss, OrderSide::Sell, None);
+        let fresh = 1_000.0;
+        let stale = fresh + FRESH_TICKER_MS + 1.0;
+        let judge = |row: &str, now: Option<f64>| {
+            let order: PlaceOrderOpts = serde_json::from_str(&format!(
+                r#"{{"symbol":"X","type":"limit","amount":1,{row}}}"#
+            ))
+            .unwrap();
+            attached_leg_refusal(&order, (MarkPrice, LastPrice), |source| {
+                fresh_reference(&store, "X", source, now?)
+            })
+            .is_some()
+        };
+        for source in ["last_price", "mark_price", "index_price"] {
+            // These entries fill at the market, so the target is on its right side.
+            for row in [
+                r#""side":"buy","price":110,"takeProfit":105"#,
+                r#""side":"sell","price":90,"takeProfit":95"#,
+            ] {
+                let row = format!(r#"{row},"tpTriggerType":"{source}""#);
+                for now in [None, Some(stale), Some(fresh)] {
+                    assert!(!judge(&row, now), "{row} at {now:?}");
+                }
+            }
+            // These rest, but only a price can say so.
+            for row in [
+                r#""side":"buy","price":90,"takeProfit":85"#,
+                r#""side":"sell","price":110,"takeProfit":115"#,
+            ] {
+                let row = format!(r#"{row},"tpTriggerType":"{source}""#);
+                assert!(judge(&row, Some(fresh)), "{row}");
+                for now in [None, Some(stale)] {
+                    assert!(!judge(&row, now), "{row} at {now:?}");
+                }
+            }
+            // A buy fills at its limit or lower: a stop past the limit is always wrong.
+            for row in [
+                r#""side":"buy","price":90,"stopLoss":95"#,
+                r#""side":"sell","price":110,"stopLoss":105"#,
+            ] {
+                let row = format!(r#"{row},"slTriggerType":"{source}""#);
+                for now in [None, Some(stale), Some(fresh)] {
+                    assert!(judge(&row, now), "{row} at {now:?}");
+                }
+            }
+        }
     }
 }

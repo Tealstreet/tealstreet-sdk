@@ -168,8 +168,9 @@ filled or resting. `plan_place` refuses the whole command before any write, thro
 engine's shared `protective_amend::attached_leg_refusal`: against the leg's own trigger
 source (mark for a stop, last for a target, unless the order names one) and against a
 resting limit's price. So a target between a resting entry and the market is refused too;
-OKX does not take it (live, 51279). Only a price seen within 5 s refuses a market entry, and
-a mark or index only once OKX's own channel delivered it: the REST seed fills both with the
+OKX does not take it (live, 51279). Without a price seen within 5 s only a limit entry's stop is
+judged, against its limit: a marketable limit fills at the market, so its target may be right.
+A mark or index counts only once OKX's own channel delivered it: the REST seed fills both with the
 last price. Prices are compared as they are sent, rounded to the market's step.
 A leg that fails for any other reason is `notSent` or `unknown` under its `role`, with the
 entry's ID kept.

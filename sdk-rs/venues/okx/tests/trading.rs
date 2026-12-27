@@ -445,6 +445,19 @@ fn a_mark_judges_an_attached_stop_only_once_okx_delivered_it() {
     // The seed's mark is the last price, 40000: nothing says 40500 is wrong yet.
     let mut e = trading_engine();
     assert!(!refused(&place(&mut e, vec![bracket()])));
+    // Nor that a target short of a marketable limit's price is.
+    for legs in [
+        r#""side":"buy","price":41000,"takeProfit":40500"#,
+        r#""side":"sell","price":39000,"takeProfit":39500"#,
+    ] {
+        for source in ["mark_price", "index_price"] {
+            let row = format!(
+                r#"{{"symbol":"BTCUSDT","type":"limit","amount":1,{legs},"tpTriggerType":"{source}"}}"#
+            );
+            let mut e = trading_engine();
+            assert!(!refused(&place(&mut e, vec![order(&row)])), "{row}");
+        }
+    }
 
     for (mark, wrong) in [("41000", false), ("40400", true)] {
         let options = FixtureOptions {
