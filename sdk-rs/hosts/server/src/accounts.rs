@@ -1967,7 +1967,7 @@ pub fn engine_options(init: &InitPayload, public_only: bool) -> Value {
             options.insert(field.into(), true.into());
         }
     }
-    // As `isUsableBuilder`: an unusable builder falls back to the default.
+    // An unusable builder falls back to the default; an explicit 0 fee is usable.
     // The registry parses `feeTenthsBps` as u32, so it must go out as an integer.
     if let Some(builder) = init
         .hyperliquid_builder
@@ -2183,7 +2183,7 @@ fn usable_builder(builder: &crate::envelope::HyperliquidBuilder) -> bool {
         && address.starts_with(b"0x")
         && address[2..].iter().all(u8::is_ascii_hexdigit)
         && builder.fee_tenths_bps.fract() == 0.0
-        && builder.fee_tenths_bps > 0.0
+        && builder.fee_tenths_bps >= 0.0
         && builder.fee_tenths_bps <= f64::from(u32::MAX)
 }
 
@@ -7923,8 +7923,11 @@ pub(crate) mod tests {
             options.contains(r#""feeTenthsBps":10}"#),
             "the fee must serialize as an integer: {options}"
         );
+        // An explicit 0 is a rate, not a missing one (TEAL-927).
+        let options = engine_options(&init(&good, 0.0), false).to_string();
+        assert!(options.contains(r#""feeTenthsBps":0}"#), "{options}");
         for (address, fee) in [
-            (good.as_str(), 0.0),
+            (good.as_str(), -10.0),
             (good.as_str(), f64::NAN),
             (good.as_str(), f64::INFINITY),
             (good.as_str(), 10.5),
