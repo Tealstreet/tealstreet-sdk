@@ -1600,7 +1600,7 @@ async fn a_count_that_may_be_low_never_loosens_the_stop_before_proof() {
     hold(&world, 0.2);
     world.resident.note_landed(&frame);
     world.resident.deliver(&delivery(1, true));
-    world.resident.round(true).await;
+    world.round(true).await;
     let trigger = world.placed()[0].trigger_price.unwrap();
 
     world.venue.store.borrow_mut().orders = vec![full_stop_at("auto-1", trigger)];
@@ -1623,7 +1623,7 @@ async fn a_count_that_may_be_low_never_loosens_the_stop_before_proof() {
         clock.set(at);
         world.resident.ask_exchange();
         world.resident.note_landed(&frame);
-        world.resident.round(true).await;
+        world.round(true).await;
     }
     assert_eq!(world.venue.asked(), 3);
     let asked = world.venue.asked();
@@ -1631,7 +1631,7 @@ async fn a_count_that_may_be_low_never_loosens_the_stop_before_proof() {
 
     world.venue.store.borrow_mut().positions_requested_at = Some(1_090_000.0);
     assert!(world.resident.note_landed(&frame));
-    world.resident.round(true).await;
+    world.round(true).await;
     assert_eq!(
         world.venue.sent.borrow().len(),
         writes + asked + 1,
