@@ -6,10 +6,10 @@ import type {
   EngineCapabilities,
   EngineConstruction,
   EngineEvent,
-  HostObserverDiagnostic,
   EngineHealth,
   EngineHelperCapabilities,
   EngineHost as EngineHostType,
+  HostObserverDiagnostic,
   Transport,
   VenueErrorDetail,
   WasmEngineLike,
@@ -67,9 +67,16 @@ import type { ChaseEnd } from './algoControlWatch';
 import type { AsterDEXPublicSetup } from './asterdexSignerSetup';
 import type { PageCandleLease } from './pageCandleSources';
 import type { RustPublicFeedPort } from './publicFeed';
+import type { BracketLinkFacts, RestartRestore } from './restartState';
 import type { FailedPrivateReadKind } from './startupDiagnostics';
 
-import { DEFAULT_COMMAND_TIMEOUT_MS, EngineHost, ExchangeError, nativeTransport } from '@tealstreet/safe-cex-wasm/host';
+import {
+  commandWaitMs,
+  DEFAULT_COMMAND_TIMEOUT_MS,
+  EngineHost,
+  ExchangeError,
+  nativeTransport,
+} from '@tealstreet/safe-cex-wasm/host';
 import { Frame, LOADED_FLAG, TICKER_FIELDS } from '@tealstreet/safe-cex-wasm/wire';
 import {
   classifiedError,
@@ -92,6 +99,7 @@ import { WorkerFrameRecoveryScopes } from '../../store/workerFrameRecoveryScopes
 import { cancelTelemetryId } from '../../telemetry';
 import { bybitPublicRateLimitReport } from '../../transport/bybitPublicRateLimitTelemetry';
 import { assertEngineAccountRouting, createEngineTransport, withSecondaryReadKeyPolicy } from '../../transport/engine';
+import { withReadProgress } from '../../transport/readProgress';
 import { withRequestsLog } from '../../transport/requestsLog';
 import { tunnelProxyFallbackReport } from '../../transport/tunnelProxyFallbackTelemetry';
 import { LogSeverity, OrderSide, OrderStatus, OrderType, PositionSide } from '../../types';
@@ -129,8 +137,9 @@ import {
   HYROTRADER_SIMULATOR_WS_URL,
 } from '../bybit/bybit.types';
 import {
-  decodeWorkerOrderIds,
+  bitgetClientOrderIdRule,
   bitrueClientOrderIdRule,
+  decodeWorkerOrderIds,
   isRegularClientOrderShape,
   isStandaloneStopClientOrderShape,
   mintTsClientOrderId,
@@ -174,7 +183,7 @@ import {
   rustPublicFeedIdentity,
   serveInProcessPublicData,
 } from './publicFeed';
-import { restartStateScope, restoreRestartState, saveRestartState } from './restartState';
+import { releaseRestartState, restartStateScope, restoreRestartState, saveRestartState } from './restartState';
 import { RUST_SOCKET_STALE_MS, RustSocketHandle } from './rustSockets';
 import { failedPrivateReadKind, startupDiagnosticTags } from './startupDiagnostics';
 
@@ -216,12 +225,13 @@ const SOURCE_ORDERS_SLACK_MS = 500;
 const UNSYNCED_FENCE_GRACE_MS = 30_000;
 /** TS replaces `balance.info` on each REST balance tick; the engine caches the same payload. */
 const BALANCE_INFO_SYNC_MS = 2_000;
+/** `ensureReferrer` answers `pending` until its read lands and trading is quiet: ask again, a bounded number of times. */
+const REFERRER_RETRY_MS = 10_000;
+const REFERRER_TRIES = 30;
+/** Logged once when every ask answered `pending`; names no account, address or key. */
+const REFERRER_GAVE_UP = 'Hyperliquid referral code not set: the account was never quiet long enough to send it';
 // ApeX and KuCoin Spot retain their existing getAccount command aliases below.
 const orderlyClientOrderIdRule = patternClientOrderIdRule('Orderly', /^(?!-)[\x00-\x09\x0b\x0c\x0e-\x7f]{1,36}$/);
-const bitgetClientOrderIdRule = patternClientOrderIdRule('Bitget', /^[.A-Z:/a-z0-9_-]{1,32}$/, {
-  mint: () => mintTsClientOrderId(32),
-  isHonorableShape: isStandaloneStopClientOrderShape,
-});
 // Coinbase stores no reduce-only flag, so the engine reads it back from this prefix (TEAL-955).
 // The engine refuses a caller ID on a close and mints its own.
 const coinbaseClientOrderIdRule = patternClientOrderIdRule('Coinbase', /^\S{1,128}$/u, {
@@ -713,11 +723,14 @@ export class RustEngineExchange extends BaseExchange {
   private publicFeedDisabled = false;
   /** Why a start that never finishes has not: a venue answer is not a slow connection. */
   lastReadFailure?: string;
+  /** When startup last finished a read it had not finished before, on `performance.now()`. */
+  lastNewReadAt?: number;
+  private startupLoaded = false;
   lastFailedPrivateReadKind?: FailedPrivateReadKind;
-  private detectedBitgetAccountMode?: 'classic' | 'uta';
 
+  /** From the frames, not the once-only startup event: a late tab and a promoted account read it right. */
   get bitgetAccountMode() {
-    return this.detectedBitgetAccountMode;
+    return this.name.startsWith('bitget') ? this.store.bitgetAccountMode : undefined;
   }
 
   private nativeStartupTags: Record<string, string> = {};
@@ -760,6 +773,12 @@ export class RustEngineExchange extends BaseExchange {
   private sharedPublicFeed?: RustPublicFeedClient;
   /** Each chain view's option window, by view (TEAL-429). */
   private readonly optionViews = new Map<string, readonly string[]>();
+  /** What the host reads, once it has said; until then the engine streams every ticker. */
+  private declaredTickers?: readonly string[] | 'all';
+  /** Under `'all'`, the symbols that need a live price. */
+  private visibleTickers: readonly string[] = [];
+  private accountTickers: readonly string[] = [];
+  private stopAccountTickers?: () => void;
   /** The held and working options last named to the shared public feed. */
   private sharedHeldOptions: readonly string[] = [];
   private stopSharedHeldOptions?: () => void;
@@ -895,6 +914,7 @@ export class RustEngineExchange extends BaseExchange {
   private readonly startupWaiters = new Set<() => void>();
   private flushTimers: Array<ReturnType<typeof setInterval>> = [];
   private socketHealthTimer?: ReturnType<typeof setTimeout>;
+  private referrerTimer?: ReturnType<typeof setTimeout>;
   private socketHealthClock?: () => number;
   private privateSocketInitialized = false;
   private readonly bookListeners = new Map<string, Map<number, (book: OrderBook) => void>>();
@@ -940,6 +960,7 @@ export class RustEngineExchange extends BaseExchange {
   /** This page engine's account scope for restart state; undefined keeps none. */
   private restartScope?: string;
   private restartStateSaved?: string;
+  private restartRestore?: RestartRestore & { at: number };
   private sourceBaseline = false;
   /** The page write engine's own baseline: it takes frames the UI rejected for display (TEAL-290). */
   private pageBaseline = false;
@@ -1459,27 +1480,92 @@ export class RustEngineExchange extends BaseExchange {
   /** Every open chain view's window, so a recovering worker can register them again. */
   getOptionInterest = (): Array<[viewId: string, symbols: readonly string[]]> => [...this.optionViews];
 
+  /**
+   * Streams tickers only for these symbols, beside whatever the account holds, works or
+   * runs an algo on; `'all'` streams every market, for a host with a list of them open
+   * (TEAL-943). Never called, every ticker streams. Bitget cannot afford to stream a whole
+   * list: under `'all'` it streams `visible` and reads the other rows every 2 s, so name the
+   * rows on screen and everything else that needs a live price. Only an engine that reads an
+   * old price again before trading on it is told (`helpers.tickerInterest`: Bybit, Bitget);
+   * every other venue streams what it did before, and options follow `setOptionInterest` and
+   * active symbols. Returns whether the venue follows it.
+   */
+  setTickerInterest = (interest: readonly string[] | 'all', visible: readonly string[] = []): boolean => {
+    const followed = this.helperCapabilities.tickerInterest === true;
+    const clean = (symbols: readonly string[]) =>
+      [...new Set(symbols.filter((symbol) => typeof symbol === 'string' && symbol.trim()))].sort();
+    const next = interest === 'all' ? interest : clean(interest);
+    const shown = interest === 'all' ? clean(visible) : [];
+    // Sent every time: a worker that attached since the last call has not heard it.
+    if (this.isWorkerMirror)
+      this.emitter.emit('ui:state', { tickerInterest: next, ...(shown.length && { visibleTickers: shown }) });
+    const previous = this.declaredTickers;
+    const same = previous === next || (Array.isArray(previous) && next !== 'all' && sameSymbols(previous, next));
+    if (same && sameSymbols(this.visibleTickers, shown)) return followed;
+    this.declaredTickers = next;
+    this.visibleTickers = shown;
+    if (!followed) return false;
+    this.watchAccountTickers();
+    this.sendTickerInterest();
+    return true;
+  };
+
+  /** What `setTickerInterest` last named; undefined while every ticker streams by default. */
+  getTickerInterest = (): readonly string[] | 'all' | undefined => this.declaredTickers;
+
+  private sendTickerInterest() {
+    if (this.declaredTickers === undefined || this.helperCapabilities.tickerInterest !== true) return;
+    const all = this.declaredTickers === 'all';
+    const named = this.declaredTickers === 'all' ? this.visibleTickers : this.declaredTickers;
+    const symbols = [...new Set([...named, ...this.accountTickers])];
+    this.subscriptionCommand({ op: 'setTickerInterest', symbols, ...(all && { all }) });
+  }
+
+  /** Algos live in the host, not the venue, so a TWAP between slices is known only here. */
+  private watchAccountTickers() {
+    if (this.stopAccountTickers || this.isDisposed) return;
+    let seen: readonly unknown[] = [];
+    const sync = () => {
+      const { positions, orders, activeChasers, activeTWAPs } = this.store;
+      const slices = [positions, orders, activeChasers, activeTWAPs];
+      if (slices.every((slice, index) => slice === seen[index])) return;
+      seen = slices;
+      const symbols = new Set(this.heldSymbols());
+      for (const chaser of activeChasers) if (!chaser.isStopped) symbols.add(chaser.symbol);
+      for (const twap of activeTWAPs) if (twap.status !== 'completed' && !twap.markForCleanup) symbols.add(twap.symbol);
+      const next = [...symbols].sort();
+      if (sameSymbols(this.accountTickers, next)) return;
+      this.accountTickers = next;
+      this.sendTickerInterest();
+    };
+    this.stopAccountTickers = this.store.subscribe(sync);
+    sync();
+  }
+
   /** The active ticker symbols plus every view's option window; empty still means every ticker. */
-  private tickerInterest(): string[] {
+  private activeTickers(): string[] {
     const symbols = new Set(this.getActiveTickerSymbols());
     for (const window of this.optionViews.values()) for (const symbol of window) symbols.add(symbol);
     return [...symbols];
   }
 
-  /** Options with a position or a live order: an account on the shared feed names them itself. */
-  private heldOptions(): string[] {
-    const markets = this.store.marketsBySymbol;
+  /** Symbols with a position or a live order. */
+  private heldSymbols(): string[] {
     const held = new Set<string>();
-    for (const position of this.store.positions)
-      if (position.contracts !== 0 && markets[position.symbol]?.option) held.add(position.symbol);
+    for (const position of this.store.positions) if (position.contracts !== 0) held.add(position.symbol);
     for (const order of this.store.orders)
-      if (order.status !== OrderStatus.Closed && order.status !== OrderStatus.Canceled && markets[order.symbol]?.option)
-        held.add(order.symbol);
+      if (order.status !== OrderStatus.Closed && order.status !== OrderStatus.Canceled) held.add(order.symbol);
     return [...held].sort();
   }
 
+  /** An account on the shared feed names its own held options: that engine holds nothing. */
+  private heldOptions(): string[] {
+    const markets = this.store.marketsBySymbol;
+    return this.heldSymbols().filter((symbol) => markets[symbol]?.option);
+  }
+
   private updateTickerSymbols = () => {
-    const symbols = this.tickerInterest();
+    const symbols = this.activeTickers();
     this.sharedPublicFeed?.send({
       op: 'tickerSymbols',
       symbols: [...new Set([...symbols, ...this.sharedHeldOptions])],
@@ -1592,6 +1678,7 @@ export class RustEngineExchange extends BaseExchange {
     if (this.isDisposed || this.host !== host || this.isDelegatedMirror) return false;
     this.frameFed = true;
     host.start();
+    this.sendTickerInterest();
     const multiplier = this.options.tuning?.dataUpdateThrottleMultiplier || 1;
     this.flushTimers.push(setInterval(() => this.host?.flush(), STORE_FLUSH_MS * multiplier));
     host.flush();
@@ -2213,7 +2300,11 @@ export class RustEngineExchange extends BaseExchange {
     this.invalidateInfoCatalogue = routedTransport.invalidateCatalogue;
     this.readReconnectDiagnostics = routedTransport.reconnectDiagnostics;
     const transport = withRequestsLog(
-      routedTransport,
+      withReadProgress(
+        routedTransport,
+        () => !this.startupLoaded,
+        () => (this.lastNewReadAt = performance.now()),
+      ),
       this.name,
       (event, message) => this.emitter.emit(event, message),
       (event) => this.emitter.emit('ws-diagnostic', event),
@@ -2386,7 +2477,10 @@ export class RustEngineExchange extends BaseExchange {
           try {
             host.syncHostTime(utc);
           } catch (error) {
-            this.log(`Host clock sync was not applied: ${error instanceof Error ? error.message : String(error)}`, LogSeverity.Warning);
+            this.log(
+              `Host clock sync was not applied: ${error instanceof Error ? error.message : String(error)}`,
+              LogSeverity.Warning,
+            );
           }
         });
       }
@@ -2402,17 +2496,23 @@ export class RustEngineExchange extends BaseExchange {
       ? restartStateScope(this.name, this.options.key, this.options.testnet === true)
       : undefined;
     if (this.restartScope) {
-      // A breadcrumb for a later "order IDs aren't known here" warning: whether this tab had any.
-      diagnosticConsole.info(`${this.name} bracket links on restart: ${restoreRestartState(host, this.restartScope)}`);
+      // A failed cancel reports this too: the breadcrumb scrolls out of a busy page's report.
+      this.restartRestore = { ...restoreRestartState(host, this.restartScope), at: transport.now() };
+      diagnosticConsole.info(`${this.name} bracket links on restart: ${this.restartRestore.outcome}`);
     }
   };
 
   // Nuke and cancel-all run several engine commands in sequence on the worker.
-  protected override workerCommandTimeoutMs = (method: CallableMethodsInWorker) =>
-    Math.min(
-      (MULTI_COMMAND_WORKER_METHODS.has(method) ? MULTI_COMMAND_WAIT_FACTOR : 1) * this.commandTimeoutMs + 1000,
+  // A placement gets the host's own wait for its order count, so the page never gives up first.
+  protected override workerCommandTimeoutMs = (method: CallableMethodsInWorker, args: unknown[]) => {
+    const orders = method === 'placeOrders' && Array.isArray(args[0]) ? args[0].length : 0;
+    return Math.min(
+      (MULTI_COMMAND_WORKER_METHODS.has(method) ? MULTI_COMMAND_WAIT_FACTOR : 1) *
+        commandWaitMs(this.commandTimeoutMs, orders) +
+        1000,
       this.isWorkerReadDuringLoad(method) ? STARTUP_READ_WAIT_MS : 2_147_483_647,
     );
+  };
 
   private isWorkerReadDuringLoad(method: CallableMethodsInWorker) {
     if (WORKER_WRITE_METHODS.has(method) || MULTI_COMMAND_WORKER_METHODS.has(method)) return false;
@@ -2969,6 +3069,7 @@ export class RustEngineExchange extends BaseExchange {
     if (this.engineFailure) throw this.engineFailure;
     if (this.isDisposed || !this.host) throw new Error('Exchange disposed during startup');
     this.updateTickerSymbols();
+    this.sendTickerInterest();
     if (this.engineFailure) throw this.engineFailure;
     // Books, candles and fills go out at the venue's book cadence, the rest
     // at the store's, matching what the TS worker posts today.
@@ -2991,6 +3092,7 @@ export class RustEngineExchange extends BaseExchange {
     try {
       await this.untilLoaded();
       this.assertEngineAlive();
+      this.startupLoaded = true;
     } catch (error) {
       if (classifiedError(error)?.causeCode !== 'UNSUPPORTED_VENUE_ROUTE') this.dispose();
       throw error;
@@ -2999,10 +3101,32 @@ export class RustEngineExchange extends BaseExchange {
       void this.syncLighterTier();
       this.flushTimers.push(setInterval(() => void this.syncLighterTier(), LIGHTER_TIER_SYNC_MS));
     }
+    // Only the engine that reads and signs for the account; it sends at most one setReferrer.
+    if (this.capabilityRecord?.referrer && !this.isPublicDataOnly && !this.frameFed && !this.isWorkerMirror) {
+      this.ensureReferrer(REFERRER_TRIES);
+    }
     // Interval only: a background read never interleaves with the caller's first commands.
     if (this.capabilityRecord?.balanceInfo && !this.isPublicDataOnly) {
       this.flushTimers.push(setInterval(() => void this.syncBalanceInfo(), BALANCE_INFO_SYNC_MS));
     }
+  };
+
+  /** Unreported: a write no user asked for must never surface its failure. */
+  private ensureReferrer = (tries: number) => {
+    this.referrerTimer = undefined;
+    if (this.isDisposed) return;
+    this.command<string>({ op: 'ensureReferrer' }, { report: false }).then(
+      (answer) => {
+        if (answer !== 'pending' || this.isDisposed) return;
+        if (tries <= 1) {
+          this.log(REFERRER_GAVE_UP, LogSeverity.Info);
+          return;
+        }
+        this.referrerTimer = setTimeout(() => this.ensureReferrer(tries - 1), REFERRER_RETRY_MS);
+        this.referrerTimer.unref?.();
+      },
+      () => undefined,
+    );
   };
 
   /** Native queries publish their balance metadata in the following SCXF flush. */
@@ -3298,10 +3422,6 @@ export class RustEngineExchange extends BaseExchange {
   };
 
   private receiveEvent = (event: EngineEvent) => {
-    if (event.code === 'bitget.account.mode') {
-      const mode = event.fields?.accountMode;
-      if (mode === 'classic' || mode === 'uta') this.detectedBitgetAccountMode = mode;
-    }
     if (event.code === 'http.request_failed') event = { ...event, fields: { ...event.fields, venue: this.name } };
 
     if (event.code === 'startup.incomplete') {
@@ -3316,7 +3436,13 @@ export class RustEngineExchange extends BaseExchange {
       failedPrivateReadKind(event.fields?.lastFailedPrivateReadKind) === 'discovery'
     )
       this.invalidateInfoCatalogue?.();
-    if (event.code === 'request.failed' || event.code === 'auth.rejected') this.lastReadFailure = event.message;
+    // The referral read is no part of startup, so it never becomes a start timeout's reason.
+    // Nor does a read that ran out of time: nobody answered, which is what a slow connection is.
+    if (
+      (event.code === 'request.failed' && event.fields?.readKind !== 'referral' && event.fields?.kind !== 'timeout') ||
+      event.code === 'auth.rejected'
+    )
+      this.lastReadFailure = event.message;
     if (event.code === 'auth.rejected') this.noteAuthFailure();
     if (event.code === 'settings.held' && this.frameFed) this.refreshSourceSettings(event.fields?.symbol);
     if (event.code === 'orders.held' && this.frameFed) this.askSourceForOrders(event.fields);
@@ -3565,9 +3691,19 @@ export class RustEngineExchange extends BaseExchange {
       }
       const transientRead =
         op !== undefined && TRANSIENT_READ_OPS.has(op) && isTransportFailure(classifiedError(error));
+      const bracketLinks = (error as { bracketLinks?: BracketLinkFacts } | null | undefined)?.bracketLinks;
       this.emitAndLogError(error instanceof Error ? error : String(error), undefined, {
         ...(transientRead ? { transientRead, sentryTags: { transient_read_op: op } } : {}),
         ...(cancelRequestId ? { cancelRequestId } : {}),
+        ...(bracketLinks
+          ? {
+              sentryTags: {
+                bracket_links_restore: bracketLinks.outcome,
+                ...(bracketLinks.refusal ? { bracket_links_refusal: bracketLinks.refusal } : {}),
+              },
+              sentryExtra: { bracketLinks },
+            }
+          : {}),
       });
     } catch {
       /* Diagnostic listeners cannot replace the original write outcome. */
@@ -3627,6 +3763,7 @@ export class RustEngineExchange extends BaseExchange {
         ? this.host.command(command, options)
         : this.host.command(command))) as T;
     } catch (error) {
+      if (command.op === 'cancelOrders' || command.op === 'cancelOrdersWithSymbols') this.noteBracketLinks(error);
       // The web's placement failure names the order; a second raw report would only repeat it.
       const callerReports = command.op === 'placeOrders' && this.options.callerReportsPlacementFailures;
       // Nothing was sent and the caller gets the rejection: break-even tries again and may still succeed.
@@ -3658,6 +3795,25 @@ export class RustEngineExchange extends BaseExchange {
       if (RESTART_STATE_OPS.has(command.op)) this.saveRestartState();
     }
   };
+
+  /** Put on a failed order cancel why this page engine may not know a bracket's legs (TEAL-501). */
+  private noteBracketLinks(error: unknown) {
+    const restore = this.restartRestore;
+    if (!restore || !(error instanceof Error) || !Object.isExtensible(error)) return;
+    const { at, ...facts } = restore;
+    let held: number | undefined;
+    try {
+      held = this.host?.restartLinks?.()?.held;
+    } catch {
+      /* A dead engine still reports its restore. */
+    }
+    const bracketLinks: BracketLinkFacts = {
+      ...facts,
+      ...(held !== undefined ? { held } : {}),
+      engineAgeSeconds: Math.round((this.engineNow() - at) / 1000),
+    };
+    Object.assign(error, { bracketLinks });
+  }
 
   /** Keep this page engine's restart state for the next engine on this account. */
   private saveRestartState() {
@@ -4153,9 +4309,11 @@ export class RustEngineExchange extends BaseExchange {
   getHealth = (): EngineHealth | undefined => (this.host && !this.isDisposed ? this.host.health() : undefined);
 
   // Without an engine (a main-thread mirror) the open-order lookup still answers, non-definitively.
+  // Unreported: it settles a send whose answer was lost, so its caller owns that unknown outcome
+  // and a raw read failure beside it read as the order failing (TEAL-797).
   findOrderByClientOrderId = async (symbol: string, clientOrderId: string): Promise<ClientOrderLookup> =>
     this.capabilityRecord?.clientOrderLookup
-      ? this.command<ClientOrderLookup>({ op: 'findOrderByClientOrderId', symbol, clientOrderId })
+      ? this.command<ClientOrderLookup>({ op: 'findOrderByClientOrderId', symbol, clientOrderId }, { report: false })
       : this.findOrderFromOpenOrders(symbol, clientOrderId);
 
   /**
@@ -4566,6 +4724,8 @@ export class RustEngineExchange extends BaseExchange {
       source = lease.source(() => {
         const built = new RustEngineExchange(this.name, options, new FrameStore());
         built.pageCandleSource = true;
+        // It only answers candle reads: unnamed, it would stream every ticker a second time.
+        built.setTickerInterest([]);
         return built;
       });
     } catch (error) {
@@ -5109,6 +5269,8 @@ export class RustEngineExchange extends BaseExchange {
     this.stopWorkerCapabilitySync = undefined;
     this.stopSharedHeldOptions?.();
     this.stopSharedHeldOptions = undefined;
+    this.stopAccountTickers?.();
+    this.stopAccountTickers = undefined;
     this.sharedPublicFeed?.dispose();
     this.sharedPublicFeed = undefined;
     this.stopInProcessFeed?.();
@@ -5121,12 +5283,15 @@ export class RustEngineExchange extends BaseExchange {
     this.stopPollingConfig = undefined;
     clearTimeout(this.socketHealthTimer);
     this.socketHealthTimer = undefined;
+    clearTimeout(this.referrerTimer);
+    this.referrerTimer = undefined;
     this.socketHealthClock = undefined;
     this.privateSocketInitialized = false;
     this.flushTimers.forEach(clearInterval);
     this.flushTimers = [];
     this.saveRestartState();
     const host = this.host;
+    if (host && this.restartScope) releaseRestartState(host, this.restartScope);
     this.host = undefined;
     // Running chases cancel their resting orders first (bounded by the engine).
     if (host?.algosRunning) {

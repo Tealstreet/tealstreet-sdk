@@ -72,6 +72,7 @@
     "rust:replay": "ESBUILD_WORKER_THREADS=0 node --expose-gc --import tsx sdk-rs/harness/replay.mjs",
     "rust:test-harness": "node scripts/node-test.mjs sdk-rs/harness/*.test.mjs",
     "rust:test-server-adapter": "node scripts/node-test.mjs --import tsx sdk-rs/harness/server-adapter.integration.mts",
+    "rust:test-market-order-tif": "node scripts/node-test.mjs sdk-rs/harness/market-order-tif.integration.mjs",
     "rust:test-frame-wire": "node scripts/node-test.mjs --import tsx sdk-rs/harness/frame-wire.integration.mjs",
     "rust:test-product-semantics": "node scripts/node-test.mjs --import tsx sdk-rs/harness/product-semantics.integration.mjs sdk-rs/harness/bybit-products.integration.mjs sdk-rs/harness/okx-balance-reference.integration.mjs sdk-rs/harness/okx-history-reference.integration.mjs sdk-rs/harness/product-harness.test.mjs",
     "rust:private-tape-woo": "node sdk-rs/harness/private-tape-woo.mjs",

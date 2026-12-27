@@ -1979,6 +1979,43 @@ mod tests {
         e.store_mut().set_orders(Vec::new());
         assert!(!e.store().loaded().orders_stale);
     }
+    /// TEAL-1099: the same for the positions list.
+    #[test]
+    fn a_private_gap_marks_loaded_positions_stale_until_a_list_after_the_reopen() {
+        let list = |e: &mut Engine<_>| {
+            e.store_mut().set_positions(Vec::new());
+            e.store_mut().reconcile_positions(true);
+            e.store().loaded().positions_stale
+        };
+        let (mut e, socket) = engine();
+        e.handle(0., Event::WsOpened { socket });
+        assert!(!list(&mut e), "a first connection is no gap");
+        e.drain_actions().for_each(drop);
+        e.handle(1., Event::WsClosed { socket, code: 1006 });
+        assert!(e.store().positions_complete() && e.store().loaded().positions_stale);
+        assert!(!list(&mut e));
+        let (timer, at) = e
+            .drain_actions()
+            .find_map(|action| match action {
+                Action::SetTimer { timer, at_ms } => Some((timer, at_ms)),
+                _ => None,
+            })
+            .unwrap();
+        e.handle(at, Event::TimerFired { timer });
+        let socket = e
+            .drain_actions()
+            .find_map(|action| match action {
+                Action::WsConnect { socket, .. } => Some(socket),
+                _ => None,
+            })
+            .unwrap();
+        e.handle(at, Event::WsOpened { socket });
+        assert!(
+            e.store().loaded().positions_stale,
+            "read while the stream was down"
+        );
+        assert!(!list(&mut e));
+    }
     #[test]
     fn route_exhaustion_retires_as_exhausted_not_a_close() {
         let (mut e, socket) = engine();
