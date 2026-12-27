@@ -1842,6 +1842,10 @@ impl Okx {
                         ));
                     }
                 }
+                if delete_leg.is_some() && self.is_spot() {
+                    // OKX answers 51543: a Spot algo's sides can be moved, never removed.
+                    return Err("OKX Spot can’t remove just one side of a linked take profit and stop loss. Nothing was cancelled. To remove them, cancel both together.".into());
+                }
                 if let Some(stop) = delete_leg {
                     // Cancel-algos would take the sibling leg with it.
                     if seen.insert((m.id.as_str(), native_id(id))) {

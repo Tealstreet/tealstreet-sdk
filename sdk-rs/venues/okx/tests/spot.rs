@@ -313,19 +313,8 @@ fn both_sides_of_a_resting_pair_are_listed_and_move_without_losing_the_other() {
 }
 
 #[test]
-fn cancelling_one_side_of_a_pair_keeps_the_other_and_cancelling_both_ends_it() {
-    for (ids, path, wanted) in [
-        (
-            vec!["777_tp"],
-            "/trade/amend-algos",
-            json!({"instId":"BTC-USDT","algoId":"777","cxlOnFail":false,"newTpTriggerPx":"0","newTpOrdPx":"0"}),
-        ),
-        (
-            vec!["777_sl", "777_tp"],
-            "/trade/cancel-algos",
-            json!([{"instId":"BTC-USDT","algoId":"777"}]),
-        ),
-    ] {
+fn one_side_of_a_pair_is_never_cancelled_alone_and_both_go_together() {
+    let cancel = |ids: &[&str]| {
         let mut engine = account_with_pairs(false, "", PAIR);
         engine.handle(
             3.0,
@@ -334,10 +323,21 @@ fn cancelling_one_side_of_a_pair_keeps_the_other_and_cancelling_both_ends_it() {
                 ids: ids.iter().map(|id| (*id).to_owned()).collect(),
             }),
         );
-        let cancel = take_http(&mut prepared(&mut engine, 3.0));
-        assert!(request(&cancel).url.ends_with(path), "{ids:?}");
-        assert_eq!(body(&cancel), wanted);
+        prepared(&mut engine, 3.0)
+    };
+    for id in ["777_sl", "777_tp"] {
+        let sent = cancel(&[id]);
+        assert!(!sent.iter().any(|action| matches!(action, Action::Http(_))));
+        let error = failed(sent);
+        assert_eq!(
+            error.message,
+            "OKX Spot can’t remove just one side of a linked take profit and stop loss. Nothing was cancelled. To remove them, cancel both together."
+        );
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
     }
+    let both = take_http(&mut cancel(&["777_sl", "777_tp"]));
+    assert!(request(&both).url.ends_with("/trade/cancel-algos"));
+    assert_eq!(body(&both), json!([{"instId":"BTC-USDT","algoId":"777"}]));
 }
 
 #[test]
