@@ -117,7 +117,7 @@ resident for the owner), `accountNotFound` (residents, none with that digest on 
 (with `choices`, the closest markets, when there are any), `noStockMarket`,
 `ambiguousSymbol` and `contractMultiplier` (with `choices`, at most five of the account's markets),
 `symbolNotAllowed`, `overSizeCap`, `sizeUnavailable`, `invalidSize`, `invalidPrice`,
-`noPosition`, `ambiguousClose`, `notLoaded`, `riskPolicyStale` (with `revision`, the DO's),
+`noPosition`, `positionsStale`, `ambiguousClose`, `notLoaded`, `riskPolicyStale` (with `revision`, the DO's),
 `enforcedRiskOn`, `bracketUnacknowledged` (a governed opening's farthest-bracket fold, TEAL-837:
 `teal-837-farthest-bracket-fold.md`), `expired` (the envelope or intent aged out during that
 round trip), `draining`, `fenced`, `busy`, `unavailable`.
@@ -131,16 +131,29 @@ round trip), `draining`, `fenced`, `busy`, `unavailable`.
    `N$`, `N%`, `N%bal`, `N%pos`) converted as `parseSizeAndConvertIfUsd` converts it,
    `baseToNativeContracts` included, rounded as `roundParsedSize`. A limit converts at its own
    price, `best` and a chase at the side's best price, a market order at the last price.
-3. The size cap, on the rounded order's USD notional (inverse: contracts × contract size), every
-   close leg included. A buy is measured at its own price, or the last price for a market order; a
+3. The size cap, on the rounded order's USD notional (inverse: contracts × contract size), with the
+   exceptions listed below. A buy is measured at its own price, or the last price for a market order; a
    sell at the higher of its limit and the current bid, or the last price without a bid. With neither
    it is `sizeUnavailable`. An action that opens and names no `maxOrderUsd` is `overSizeCap`: on spot every
    buy opens, reduce-only or not, and no sell does; elsewhere every order or chase opens unless it is
    reduce-only and the venue enforces that itself (`Capabilities::reduce_only_enforced`). A close
    never opens. The cap applies to each order by itself, never to their sum. It refuses the whole action; it never
-   shrinks, so a position larger than the cap is not closed by the automation. A linear
+   shrinks an order to fit. A linear
    market quoted in anything but a USD quote (`safe_cex_symbols::USD_QUOTES`) cannot be compared
    with it and refuses `sizeUnavailable` when a cap is set.
+
+   What can only shrink a position may exceed the cap (TEAL-566), whether it is over it or cannot be
+   compared with it:
+   - a reduce-only order or chase on a market where the venue enforces reduce-only itself, cut to the
+     position it reduces when the list is current; with an out-of-date list it goes as written and the
+     venue holds it to the position;
+   - a close leg, which is never more than its position. Where the venue does not enforce reduce-only the
+     list must be current (`loaded.positionsStale` false). The box reads the positions again once, at most
+     5 s, plans again, and refuses `positionsStale` if the list is still out of date;
+   - a spot sell of no more than the account's free balance of the base coin.
+
+   Everything else keeps the cap, an opposite order without reduce-only and a reduce-only order the venue
+   does not enforce included.
 4. The enforced-risk interim (§14), for the openings of step 3 outside spot. Closes pass, and so does
    every spot order, reduce-only or not, as when placed by hand. A
    missing or older reported revision refuses `riskPolicyStale`; enforced risk on refuses

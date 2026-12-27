@@ -96,8 +96,10 @@ struct Book {
     tickers: Vec<Ticker>,
     positions: Vec<Position>,
     balance: Balance,
+    currencies: Vec<CurrencyBalance>,
     /// Whether the venue holds a reduce-only order to reducing.
     enforced: bool,
+    positions_stale: bool,
 }
 
 impl Book {
@@ -119,7 +121,9 @@ impl Book {
                 free: 1_000.,
                 ..Balance::default()
             },
+            currencies: Vec::new(),
             enforced: true,
+            positions_stale: false,
         }
     }
 
@@ -133,6 +137,8 @@ impl Book {
             balance: Some(&self.balance),
             markets_loaded: true,
             positions_loaded: true,
+            positions_stale: self.positions_stale,
+            currencies: &self.currencies,
             reduce_only_enforced: if self.enforced { &|_| true } else { &|_| false },
         }
     }
@@ -657,29 +663,140 @@ fn the_size_cap_refuses_rather_than_shrinks_on_the_converted_order() {
     );
 }
 
+/// A cap every order in the tests below is over.
+fn small() -> Limits {
+    Limits {
+        max_order_usd: Some(100.),
+        symbols: None,
+    }
+}
+
+fn refusal(action: &Action, book: &Book) -> Option<Reason> {
+    plan(action, &small(), &book.view("bybit"))
+        .err()
+        .map(|refusal| refusal.reason)
+}
+
 #[test]
-fn every_close_leg_is_held_to_the_cap_and_one_over_refuses_the_whole_close() {
+fn a_close_goes_over_the_cap_on_a_current_list_or_where_the_venue_holds_it_to_reducing() {
     let mut book = Book::new();
     book.positions = vec![
         position("ETHUSDT", PositionSide::Long, 0.01, 2_500.),
         position("BTCUSDT", PositionSide::Long, 1., 50_000.),
     ];
-    let cap = Limits {
-        max_order_usd: Some(100.),
-        symbols: None,
-    };
     let symbol = action(json!({"kind":"close","target":{"kind":"symbol","symbol":"BTCUSDT"}}));
     let longs = action(json!({"kind":"close","target":{"kind":"longs"}}));
-    for close in [&symbol, &longs] {
-        let refused = plan(close, &cap, &book.view("bybit")).unwrap_err();
-        assert_eq!(refused.reason, Reason::OverSizeCap);
-    }
-    // Under the cap, the same close runs: $25 of ETH.
-    let eth = action(json!({"kind":"close","target":{"kind":"symbol","symbol":"ETHUSDT"}}));
-    assert_eq!(
-        orders(&plan(&eth, &cap, &book.view("bybit")).unwrap()).len(),
-        1
+    let part = action(
+        json!({"kind":"close","target":{"kind":"symbol","symbol":"BTCUSDT"},
+        "size":{"kind":"usd","usd":1e6}}),
     );
+    for (enforced, stale, refused) in [
+        (true, false, None),
+        (true, true, None),
+        (false, false, None),
+        // Only the list stands between this close and the other side.
+        (false, true, Some(Reason::PositionsStale)),
+    ] {
+        book.enforced = enforced;
+        book.positions_stale = stale;
+        for close in [&symbol, &longs, &part] {
+            assert_eq!(
+                refusal(close, &book),
+                refused,
+                "{enforced} {stale} {close:?}"
+            );
+        }
+    }
+    book.positions_stale = false;
+    for close in [&symbol, &part] {
+        let planned = plan(close, &small(), &book.view("bybit")).unwrap();
+        assert_eq!(
+            orders(&planned)[0]["amount"],
+            1.,
+            "never more than the position"
+        );
+        assert_eq!(orders(&planned)[0]["reduceOnly"], true);
+    }
+    let planned = plan(&longs, &small(), &book.view("bybit")).unwrap();
+    assert_eq!(orders(&planned).len(), 2);
+
+    // Within the cap an out-of-date list changes nothing: $25 of ETH.
+    book.positions_stale = true;
+    let eth = action(json!({"kind":"close","target":{"kind":"symbol","symbol":"ETHUSDT"}}));
+    assert_eq!(refusal(&eth, &book), None);
+}
+
+#[test]
+fn a_reduce_only_order_goes_over_the_cap_only_where_the_venue_enforces_it() {
+    let sell_all = |reduce_only| sell("BTCUSDT", 40_000., reduce_only);
+    let mut chase = chase("sell", true);
+    let Action::Chase { size, .. } = &mut chase else {
+        unreachable!()
+    };
+    *size = OrderSize::Usd { usd: 40_000. };
+    let mut book = Book::new();
+    book.positions = vec![position("BTCUSDT", PositionSide::Long, 1., 50_000.)];
+    assert_eq!(refusal(&sell_all(true), &book), None);
+    assert_eq!(refusal(&chase, &book), None);
+    // The same order without reduce-only can open a short, so it keeps the cap.
+    assert_eq!(refusal(&sell_all(false), &book), Some(Reason::OverSizeCap));
+    book.enforced = false;
+    assert_eq!(refusal(&sell_all(true), &book), Some(Reason::OverSizeCap));
+    assert_eq!(refusal(&chase, &book), Some(Reason::OverSizeCap));
+}
+
+#[test]
+fn a_reduce_only_order_over_the_cap_is_never_more_than_the_position() {
+    let amount = |book: &Book| {
+        let planned = plan(
+            &sell("BTCUSDT", 100_000., true),
+            &small(),
+            &book.view("bybit"),
+        );
+        orders(&planned.unwrap())[0]["amount"].clone()
+    };
+    let mut book = Book::new();
+    book.positions = vec![
+        position("BTCUSDT", PositionSide::Short, 9., 50_000.),
+        position("BTCUSDT", PositionSide::Long, 0.5, 50_000.),
+    ];
+    assert_eq!(amount(&book), 0.5, "a sell reduces the long");
+    // An old size could be too small, so the venue alone holds the order to the position.
+    book.positions_stale = true;
+    assert_eq!(amount(&book), 2.);
+}
+
+#[test]
+fn a_spot_sell_of_held_coins_goes_over_the_cap_and_one_of_more_does_not() {
+    let mut book = Book {
+        enforced: false,
+        ..Book::new()
+    };
+    for market in &mut book.markets {
+        market.is_spot = Some(true);
+    }
+    let coins = |free: f64| CurrencyBalance {
+        currency: "BTC".into(),
+        balance: Balance {
+            free,
+            total: 5.,
+            ..Balance::default()
+        },
+    };
+    // $50,000 is one BTC.
+    let one = sell("BTCUSDT", 50_000., false);
+    assert_eq!(
+        refusal(&one, &book),
+        Some(Reason::OverSizeCap),
+        "none reported"
+    );
+    book.currencies = vec![coins(1.)];
+    assert_eq!(refusal(&one, &book), None);
+    book.currencies = vec![coins(0.9)];
+    assert_eq!(refusal(&one, &book), Some(Reason::OverSizeCap));
+    book.currencies = vec![coins(1.)];
+    let buy = buy_usd("BTCUSDT", 50_000.);
+    assert_eq!(refusal(&buy, &book), Some(Reason::OverSizeCap));
 }
 
 #[test]
@@ -691,18 +808,12 @@ fn a_cap_is_not_compared_with_a_notional_in_a_non_usd_quote() {
     book.tickers.push(ticker("ETHBTC", 0.05));
     let buy = action(json!({"kind":"order","side":"buy","symbol":"ETHBTC",
         "size":{"kind":"percent","percent":10,"scope":"balance","defaultScope":"balance"},
-        "entry":{"kind":"market"},"reduceOnly":true,"postOnly":false}));
+        "entry":{"kind":"market"},"reduceOnly":false,"postOnly":false}));
     book.positions = vec![position("ETHBTC", PositionSide::Short, 10., 0.05)];
-    let cap = Limits {
-        max_order_usd: Some(100.),
-        symbols: None,
-    };
-    assert_eq!(
-        plan(&buy, &cap, &book.view("bybit")).unwrap_err().reason,
-        Reason::SizeUnavailable
-    );
-    // Without a cap there is nothing to compare, so it plans.
-    assert!(plan(&buy, &Limits::default(), &book.view("bybit")).is_ok());
+    assert_eq!(refusal(&buy, &book), Some(Reason::SizeUnavailable));
+    // A close needs no comparison.
+    let close = action(json!({"kind":"close","target":{"kind":"shorts"}}));
+    assert_eq!(refusal(&close, &book), None);
 }
 
 #[test]
@@ -1282,14 +1393,6 @@ fn a_sell_is_capped_at_the_higher_of_its_limit_and_the_bid() {
         reason(&limit("sell", 100_000.), &book),
         Some(Reason::SizeUnavailable)
     );
-
-    // A close of a long is a sell too.
-    let mut book = Book::new();
-    book.positions = vec![position("BTCUSDT", PositionSide::Long, 0.0029, 50_000.)];
-    let close = action(json!({"kind":"close","target":{"kind":"all"}}));
-    assert_eq!(reason(&close, &book), None);
-    book.tickers[0].bid = 60_000.;
-    assert_eq!(reason(&close, &book), Some(Reason::OverSizeCap));
 }
 
 #[test]
@@ -1331,4 +1434,65 @@ fn an_action_with_a_field_this_box_does_not_know_is_an_invalid_envelope() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn an_out_of_date_list_is_read_again_once_before_the_close_is_refused() {
+    let stale = || Refusal {
+        reason: Reason::PositionsStale,
+        symbol_input: None,
+        market: None,
+        choices: Vec::new(),
+    };
+    let closed = || Plan {
+        symbol_input: None,
+        market: None,
+        opening: false,
+        work: Work::Nothing,
+    };
+    let other = || Refusal {
+        reason: Reason::NoMarket,
+        ..stale()
+    };
+    // What each plan answers, whether a read follows, and what the dispatch gets.
+    for (first, second, reads, result) in [
+        (Ok(closed()), Err(other()), 0, Ok(closed())),
+        (Err(other()), Ok(closed()), 0, Err(other())),
+        (Err(stale()), Ok(closed()), 1, Ok(closed())),
+        (Err(stale()), Err(stale()), 1, Err(stale())),
+    ] {
+        let read = std::cell::Cell::new(0);
+        let answers = std::cell::RefCell::new(vec![second, first]);
+        let planned = plan_current(
+            || std::future::ready(Ok(answers.borrow_mut().pop().unwrap())),
+            || {
+                read.set(read.get() + 1);
+                std::future::ready(())
+            },
+        )
+        .await;
+        assert_eq!(planned, Ok(result));
+        assert_eq!(read.get(), reads);
+    }
+}
+
+#[tokio::test]
+async fn the_algo_host_answers_a_positions_read() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let init = crate::envelope::InitPayload {
+                account_name: "main".into(),
+                exchange_name: "bybit".into(),
+                key: "synthetic-key".into(),
+                ..Default::default()
+            };
+            let account = crate::accounts::testing::trading_account(&registry, "A", &init);
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            let read = crate::algos::AlgoInput::ReadPositions { reply };
+            account.algos.as_ref().unwrap().send(read).ok().unwrap();
+            let answered = tokio::time::timeout(PLAN_READ, answer).await;
+            assert_eq!(answered, Ok(Ok(())));
+        })
+        .await;
 }
