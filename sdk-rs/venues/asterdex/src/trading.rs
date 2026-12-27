@@ -10,6 +10,7 @@ use safe_cex_engine::classify::{
 };
 use safe_cex_engine::credential_selection::CredentialRole;
 use safe_cex_engine::error::{GONE_ORDER_TEXT, closed_unconfirmed};
+use safe_cex_engine::gone_order::OrderEnd;
 use safe_cex_engine::model::{
     CancelOrderRef, MarginType, Order, OrderSide, OrderStatus, OrderType, PlaceOrderOpts,
     PositionSide, StopTriggerType, StpMode, TimeInForce,
@@ -1340,6 +1341,16 @@ impl AsterDex {
                     found_gone = true;
                 }
                 Ok("")
+            }
+            Ok(body) => {
+                // An accepted cancel whose own row says it filled cancelled nothing.
+                if let (None | Some(cascade::Link::Entry(_)), Some(id)) = (cancel_link, &cancel_id)
+                    && let Some(end @ OrderEnd::Filled(_)) = order_end(body, id)
+                {
+                    cx.cancel_found_gone(command, id, Some(end));
+                    found_gone = true;
+                }
+                Ok(body)
             }
             outcome => outcome,
         };

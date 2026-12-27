@@ -3,7 +3,6 @@
 //! shares one client ID stem and cancelling its unfilled entry cancels them in the
 //! same command. The design follows OKX's and BingX's.
 use super::*;
-use safe_cex_engine::gone_order::OrderEnd;
 
 /// Every link starts here. This venue refuses caller client IDs and sends none of
 /// its own otherwise, and Aster's generated IDs are 22 characters.

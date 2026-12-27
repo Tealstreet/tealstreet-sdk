@@ -476,6 +476,25 @@ fn gone_orders_are_read_one_at_a_time_and_never_assumed_cancelled() {
     }
 }
 #[test]
+fn an_accepted_cancel_whose_row_says_filled_is_not_a_cancel() {
+    let mut h = Harness::new();
+    h.engine
+        .store_mut()
+        .set_orders(vec![order("1", OrderType::Limit)]);
+    h.command(Command::CancelOrders {
+        command: 1,
+        ids: vec!["1".into()],
+    });
+    let cancel = h.take(Method::Delete);
+    h.reply(cancel, &gone_row("1", "FILLED", "1"));
+    let (_, error) = &h.failures[0];
+    assert_eq!(
+        error.cause_code,
+        Some(safe_cex_engine::ErrorCause::OrderGone)
+    );
+    assert!(!h.requests.iter().any(|r| r.url.contains("/order?")));
+}
+#[test]
 fn a_stop_edit_that_finds_its_stop_gone_places_nothing_and_reads_nothing() {
     let mut h = Harness::new();
     h.native_stop();
