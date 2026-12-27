@@ -7,6 +7,21 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — #4778 raises the WOO ceiling
+
+Keeping a whole-position stop when its take profit is added or cancelled (TEAL-1275). The first version
+measured [3228375](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52124127066/job/161175926832)
+in CI; sharing the existing decoders took off about 15 KB. What is left is the cancel, prove, place and
+put-back steps (about 12 KB), the shared lost-protection wording WOO had not linked before (about 6 KB),
+and their text and call sites. The size below is a local release build of this PR merged with master
+`389ab4d82d`, with Rust 1.99.0, wasm-bindgen 0.2.129 and Binaryen 132; the same setup builds the old WOO
+source 198 B larger than CI. The cap is rule 17 on it: plus the 10240 B reserve, rounded up to a KiB.
+The combined cap is unchanged.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| woo | 3213527 (local) | 3197952 | 3224576 |
+
 ## 2026-12-27 — #4355 merged with master `fc71f36e73`: combined ceiling
 
 Base `1df925b677` combined cap 20242432; #4355 22871040 (+2628608, the enforced-risk crate); master 20278272 (+35840,
