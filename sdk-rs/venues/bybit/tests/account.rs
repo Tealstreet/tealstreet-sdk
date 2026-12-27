@@ -397,6 +397,7 @@ fn a_trigger_entrys_stop_moves_from_its_row_to_its_own_when_it_fills() {
 }
 
 /// Half of 2 filled: Bybit lists a working stop for that half, while the rest still carries its own.
+/// The next fill enlarges that same stop.
 #[test]
 fn a_part_filled_limit_entry_has_a_stop_for_the_filled_part() {
     let mut h = ready();
@@ -417,6 +418,12 @@ fn a_part_filled_limit_entry_has_a_stop_for_the_filled_part() {
         (OrderType::StopLoss, 1.0, 93.0)
     );
     assert!(stop.reduce_only);
+    let grown = entry_stop_frame(&[3])
+        .replace(r#""qty":"1""#, r#""qty":"2""#)
+        .replace(r#""leavesQty":"1""#, r#""leavesQty":"2""#);
+    h.message("/v5/private", &grown);
+    let stop = h.engine.store().order("limit-entry-stop").unwrap();
+    assert_eq!((stop.amount, stop.remaining), (2.0, 2.0));
 }
 
 /// "Execution", the documented frame, as one fill of that order.

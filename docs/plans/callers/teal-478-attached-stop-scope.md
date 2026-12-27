@@ -112,6 +112,8 @@ adapters (`stop_entry_legs_refusal`, KuCoin's own refusal).
   read in the millisecond of the fill had the position but not the stop row yet; the next one had it.
 - **Limit entry, half filled:** a `PartialStopLoss` for exactly the filled half, while the rest went on
   resting with its own. Cancelling the rest left that stop in place.
+- **More of it filled:** the same stop row, same `orderId`, grew to everything filled so far; no second
+  stop appeared.
 - **Position closed:** the stop went with it.
 
 A trigger entry's own part fill was not seen; it uses the same `tpslMode: Partial` legs as the limit
