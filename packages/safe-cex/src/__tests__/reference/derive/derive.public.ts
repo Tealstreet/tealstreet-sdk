@@ -12,8 +12,11 @@ export const deriveNumber = (value: DeriveDecimal): number | undefined => {
 };
 
 export const mapDeriveMarket = (row: DeriveInstrument): Market | undefined => {
-  // Risk-universe suffixed names (ETH-PERP-42) would map to a duplicate symbol.
-  if (row.instrument_type !== 'perp' || row.instrument_name !== `${row.base_currency}-PERP`) return;
+  // Risk-universe suffixed perp names would map to a duplicate symbol.
+  if (row.instrument_type === 'perp' && row.instrument_name === `${row.base_currency}-PERP`) return commonMarket(row);
+};
+
+const commonMarket = (row: DeriveInstrument): Market | undefined => {
   const amount = deriveNumber(row.amount_step) ?? 0;
   const price = deriveNumber(row.tick_size) ?? 0;
   const min = deriveNumber(row.minimum_amount) ?? 0;
@@ -40,6 +43,48 @@ export const mapDeriveMarket = (row: DeriveInstrument): Market | undefined => {
     isPerpetual: true,
     takerFee: deriveNumber(row.taker_fee_rate),
     makerFee: deriveNumber(row.maker_fee_rate),
+  };
+};
+
+export const mapDeriveOptionMarket = (row: DeriveInstrument): Market | undefined => {
+  const details = row.option_details;
+  if (
+    row.instrument_type !== 'option' ||
+    !details ||
+    !row.instrument_name ||
+    !row.base_currency ||
+    !row.quote_currency ||
+    !details.index ||
+    row.risk_universe_id == null ||
+    !Number.isSafeInteger(details.expiry * 1000) ||
+    details.expiry <= 0
+  )
+    return;
+  const strike = deriveNumber(details.strike);
+  const right = details.option_type === 'C' ? 'call' : details.option_type === 'P' ? 'put' : undefined;
+  const market = commonMarket(row);
+  if (!market || !right || strike === undefined || strike <= 0) return;
+  const chain = `${row.base_currency}-USD${row.risk_universe_id === 1 ? '' : `@${row.risk_universe_id}`}`;
+  return {
+    ...market,
+    symbol: market.id,
+    isExpiring: true,
+    isPerpetual: false,
+    isReadOnly: true,
+    reduceOnlyMarket: false,
+    option: {
+      underlying: market.base,
+      strike,
+      expiry: details.expiry * 1000,
+      right,
+      style: 'european',
+      settlement: 'cash',
+      premiumAsset: market.quote,
+      settleAsset: market.quote,
+      chain,
+      index: details.index,
+      settlementPrice: deriveNumber(details.settlement_price) ?? null,
+    },
   };
 };
 
@@ -76,6 +121,53 @@ export const mapDeriveTicker = (ticker: Ticker, row: DeriveSlimTicker): Ticker =
     fundingTime: row.t == null ? ticker.fundingTime : Math.floor(row.t / HOUR_MS) * HOUR_MS + HOUR_MS,
     volume: deriveNumber(row.stats?.c) ?? ticker.volume,
     quoteVolume: deriveNumber(row.stats?.v) ?? ticker.quoteVolume,
+  };
+};
+
+const positive = (value: DeriveDecimal): number | null => {
+  const n = deriveNumber(value);
+  return n !== undefined && n > 0 ? n : null;
+};
+
+export const mapDeriveOptionTicker = (ticker: Ticker, row: DeriveSlimTicker): Ticker => {
+  const prices = mapDeriveTicker(ticker, row);
+  const p = row.option_pricing;
+  const delta = deriveNumber(p?.d) ?? null;
+  const gamma = deriveNumber(p?.g) ?? null;
+  const theta = deriveNumber(p?.t) ?? null;
+  const vega = deriveNumber(p?.v) ?? null;
+  const rho = deriveNumber(p?.r) ?? null;
+  const bid = positive(row.b);
+  const ask = positive(row.a);
+  return {
+    ...prices,
+    bid: bid ?? 0,
+    ask: ask ?? 0,
+    fundingRate: 0,
+    fundingTime: 0,
+    option: {
+      markIv: positive(p?.i),
+      bidIv: bid === null ? null : positive(p?.bi),
+      askIv: ask === null ? null : positive(p?.ai),
+      bidSize: bid === null ? null : (deriveNumber(row.B) ?? null),
+      askSize: ask === null ? null : (deriveNumber(row.A) ?? null),
+      underlyingPrice: positive(row.I),
+      forwardPrice: positive(p?.f),
+      minPrice: deriveNumber(row.minp) ?? null,
+      maxPrice: deriveNumber(row.maxp) ?? null,
+      greeks: [delta, gamma, theta, vega, rho].every((value) => value === null)
+        ? null
+        : {
+            delta,
+            gamma,
+            theta,
+            vega,
+            rho,
+            convention: 'bsQuote',
+            units:
+              'Black-Scholes in USDC per underlying unit, using the venue forward: vega per vol point, theta per calendar day; rho as published (premium times years)',
+          },
+    },
   };
 };
 
