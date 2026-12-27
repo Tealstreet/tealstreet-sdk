@@ -2498,6 +2498,13 @@ impl Session {
             .position(|(command, _)| *command == id)?;
         Some(self.answers.remove(at).1)
     }
+    /// The next poll's list. The store dates a list by the oldest reply since the last one it
+    /// reconciled, so a reply from before the gap can keep "out of date" up for one more.
+    fn poll_positions(&mut self, body: &str) {
+        let r = self.positions_request();
+        assert!(self.e.store().loaded().positions_stale);
+        self.reply(r, 200, body);
+    }
     fn refused(&mut self, id: u32, text: &str) {
         let error = self.settled(id).expect("answered").unwrap_err();
         assert!(error.message.contains(text), "{}", error.message);
@@ -2556,6 +2563,67 @@ fn a_failed_futures_read_is_not_sent_and_says_why() {
     }
 }
 
+/// TEAL-1180: an incomplete list leaves the old one out of date, so a second close reads again.
+#[test]
+fn a_futures_row_that_maps_only_on_the_next_read_leaves_the_list_out_of_date_until_then() {
+    let unmapped = CFM_POSITIONS.replace("SHORT", "UNKNOWN");
+    // The second list also holds a row it could read.
+    let some = CFM_POSITIONS.replace(
+        "]}",
+        r#",{"product_id":"","side":"LONG","number_of_contracts":"1"}]}"#,
+    );
+    for (body, shown) in [(unmapped, 0.02), (some.replace(r#""2""#, r#""3""#), 0.03)] {
+        let mut s = Session::new("DEFAULT", false).ready();
+        s.drop_private();
+        // The gap asks for a list itself; that one is as incomplete.
+        let own = s.positions_request();
+        s.reply(own, 200, &body);
+        for command in [80, 81] {
+            s.read_positions(command);
+            let r = s.positions_request();
+            s.reply(r, 200, &body);
+            s.refused(command, "could not be mapped");
+            let loaded = s.e.store().loaded();
+            assert!(loaded.positions_stale && !loaded.positions_complete);
+            assert_eq!(s.e.store().position("BTC-CDE").unwrap().contracts, shown);
+        }
+        s.read_positions(82);
+        let r = s.positions_request();
+        let flipped = CFM_POSITIONS.replace("SHORT", "LONG");
+        s.reply(r, 200, &flipped);
+        assert!(s.settled(82).expect("answered").is_ok());
+        assert!(s.e.store().positions_complete());
+        s.poll_positions(&flipped);
+        let loaded = s.e.store().loaded();
+        assert!(!loaded.positions_stale && loaded.positions_complete);
+        assert_eq!(
+            s.e.store().position("BTC-CDE").unwrap().side,
+            safe_cex_engine::model::PositionSide::Long
+        );
+    }
+}
+
+#[test]
+fn a_futures_read_an_order_change_overtook_leaves_no_trace() {
+    let mut s = Session::new("DEFAULT", false).ready();
+    let (timer, delay) = s.drop_private();
+    let socket = s.reconnect(timer, delay);
+    s.e.handle(s.now, Event::WsOpened { socket });
+    s.read_positions(83);
+    let r = s.positions_request();
+    s.message(0, "snapshot", "[]");
+    s.reply(r, 200, NO_POSITIONS);
+    assert!(s.settled(83).is_none(), "the list may predate the change");
+    let loaded = s.e.store().loaded();
+    assert!(loaded.positions_stale && !loaded.positions_complete);
+    assert_eq!(s.e.store().position("BTC-CDE").unwrap().contracts, 0.02);
+    let r = s.positions_request();
+    s.reply(r, 200, NO_POSITIONS);
+    assert!(s.settled(83).expect("answered").is_ok());
+    s.poll_positions(NO_POSITIONS);
+    assert!(!s.e.store().loaded().positions_stale);
+}
+
 #[test]
 fn a_throttled_futures_read_fails_at_once_until_the_pause_ends() {
     let mut s = Session::new("DEFAULT", false).ready();
@@ -2570,6 +2638,10 @@ fn a_throttled_futures_read_fails_at_once_until_the_pause_ends() {
 #[test]
 fn a_futures_read_names_a_position_on_no_listed_market() {
     let mut s = Session::new("DEFAULT", false).ready();
+    s.drop_private();
+    let own = s.positions_request();
+    s.reply(own, 503, "");
+    assert!(s.e.store().loaded().positions_stale);
     s.read_positions(75);
     let r = s.positions_request();
     s.reply(r, 200, &CFM_POSITIONS.replace("BTC-CDE", "ETH-CDE"));
@@ -2577,6 +2649,10 @@ fn a_futures_read_names_a_position_on_no_listed_market() {
         s.settled(75).expect("answered").unwrap(),
         r#"{"skipped":["ETH-CDE"],"open":[]}"#
     );
+    // Every row the store holds is from this read; only the unlisted one is missing.
+    s.poll_positions(&CFM_POSITIONS.replace("BTC-CDE", "ETH-CDE"));
+    let loaded = s.e.store().loaded();
+    assert!(!loaded.positions_stale && !loaded.positions_complete);
 }
 
 #[test]

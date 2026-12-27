@@ -1932,6 +1932,12 @@ impl Coinbase {
                     if !meta.positions.is_empty() {
                         return Err("Coinbase unstreamed positions".into());
                     }
+                    // An account change while the read was out may postdate its rows: drop them.
+                    if read_revision != self.account.revision {
+                        cx.store.invalidate_positions();
+                        self.positions_overtaken(cx);
+                        return Ok(());
+                    }
                     // A flat placeholder may only stand where the snapshot's silence is proof.
                     let mut flat = vec![];
                     for m in cx.store.markets() {
@@ -1962,9 +1968,7 @@ impl Coinbase {
                         builder.rejected() == 0,
                         builder.rows().iter().map(|p| p.symbol.as_str()),
                     );
-                    // An account change while the read was out may postdate its rows.
-                    let current = read_revision == self.account.revision;
-                    let complete = builder.rejected() == 0 && current;
+                    let complete = builder.rejected() == 0;
                     let unmapped = builder.rejected() as usize != unlisted.len();
                     let mut rows =
                         builder.commit(cx.store.positions().iter().cloned(), |p| p.symbol.clone());
@@ -1975,8 +1979,13 @@ impl Coinbase {
                             s.margin_type = Some(MarginType::Cross)
                         });
                     }
+                    let kept_old = rows.iter().any(|p| unlisted.contains(&p.symbol));
                     cx.store.set_positions(rows);
-                    cx.store.reconcile_positions(complete);
+                    // Reconciling ends "out of date", so never while an old row stands in for one
+                    // this read could not map: a close would be sized from it (TEAL-1180).
+                    if !unmapped && !kept_old {
+                        cx.store.reconcile_positions(complete);
+                    }
                     self.account.position_read_revision = Some(read_revision);
                     self.account.position_generation =
                         self.account.position_generation.wrapping_add(1);
@@ -1989,11 +1998,7 @@ impl Coinbase {
                     if unmapped {
                         return Err("Coinbase positions: a row could not be mapped".into());
                     }
-                    if current {
-                        self.positions_landed(cx, Ok(unlisted));
-                    } else {
-                        self.positions_overtaken(cx);
-                    }
+                    self.positions_landed(cx, Ok(unlisted));
                 }
                 Request::Orders(mut s) => {
                     if s.invalid {

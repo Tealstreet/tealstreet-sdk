@@ -72,8 +72,12 @@ impl Coinbase {
     }
 
     /// The account changed while the list was out, so it may be older than the change: ask again.
+    /// With no list yet, nothing loads until one lands, so that asks at once too.
     pub(crate) fn positions_overtaken(&mut self, cx: &mut Cx<'_, Pending>) {
         self.issue_owed_positions(cx);
+        if !self.private_drb.enabled && !cx.store.loaded().positions {
+            self.advanced_read_positions(cx);
+        }
     }
 
     /// No read can be sent now, so every waiter hears why.

@@ -33,8 +33,10 @@ struct Venue {
     read: Read,
     /// The store loses its rows and its proof when a close is sent.
     resync: bool,
-    /// A read puts its rows in the store, as the engine does.
+    /// A read puts its rows in the store, as the engine does; false while the store lags behind.
     lists: bool,
+    /// The rows of reads that fail, which the store shows all the same, before any read answers.
+    failing: RefCell<Vec<Vec<Position>>>,
     refuse: Vec<(&'static str, Outcome)>,
     null_reply: bool,
     /// What the reads answer in turn, before `read` decides; the last one stays.
@@ -144,7 +146,8 @@ impl Venue {
             fill: 1.,
             read: Read::None,
             resync: false,
-            lists: false,
+            lists: true,
+            failing: Default::default(),
             refuse: Vec::new(),
             null_reply: false,
             answers: Default::default(),
@@ -154,6 +157,14 @@ impl Venue {
             next: Default::default(),
             expired: Default::default(),
         }
+    }
+    /// The store after a read: only a complete one ends "out of date", as Coinbase does.
+    fn listed(&self, rows: Vec<Position>, complete: bool) {
+        let mut store = self.store.borrow_mut();
+        store.positions = rows;
+        let loaded = store.loaded.as_mut().unwrap();
+        loaded.positions_complete = complete;
+        loaded.positions_stale &= !complete;
     }
     fn answer(&self) -> String {
         let mut answers = self.answers.borrow_mut();
@@ -194,9 +205,14 @@ impl AccountPort for Port {
         let venue = self.0.clone();
         let Command::PlaceOrders { orders, .. } = command else {
             venue.reads.set(venue.reads.get() + 1);
+            if !venue.failing.borrow().is_empty() {
+                let rows = venue.failing.borrow_mut().remove(0);
+                venue.listed(rows, false);
+                return Box::pin(async { Err(VenueError::new("a row could not be mapped")) });
+            }
             let answer = venue.answer();
-            if venue.lists && matches!(venue.read, Read::Answers) {
-                let read: Value = serde_json::from_str(&answer).unwrap();
+            let read: Value = serde_json::from_str(&answer).unwrap();
+            if venue.lists && read.is_object() && !matches!(venue.read, Read::Fails | Read::Hangs) {
                 let rows = read["open"].as_array().unwrap().iter().map(|row| Position {
                     contracts: row["contracts"].as_f64().unwrap(),
                     side: match row["side"].as_str() {
@@ -205,7 +221,12 @@ impl AccountPort for Port {
                     },
                     ..long(row["symbol"].as_str().unwrap())
                 });
-                venue.store.borrow_mut().positions = rows.collect();
+                let mut rows: Vec<_> = rows.collect();
+                let skipped = read["skipped"].as_array().unwrap();
+                let left_out = |p: &&Position| skipped.iter().any(|s| *s == *p.symbol);
+                let kept = venue.store.borrow().positions.clone();
+                rows.extend(kept.iter().filter(left_out).cloned());
+                venue.listed(rows, skipped.is_empty());
             }
             return Box::pin(async move {
                 match venue.read {
@@ -281,7 +302,10 @@ fn result(venue: &Venue) -> Option<Value> {
     result.map(|(_, data)| data.clone())
 }
 async fn run(venue: Venue, command: &str) -> (Rc<Venue>, Value) {
-    let venue = Rc::new(venue);
+    run_again(Rc::new(venue), command).await
+}
+async fn run_again(venue: Rc<Venue>, command: &str) -> (Rc<Venue>, Value) {
+    venue.events.borrow_mut().clear();
     LocalSet::new()
         .run_until(async {
             let _cx = start(&venue, command);
@@ -401,7 +425,7 @@ async fn a_side_seen_flat_is_asked_again_with_the_others() {
 #[tokio::test(start_paused = true)]
 async fn a_fresh_read_speaks_over_an_emptied_store() {
     let mut venue = Venue::new(&["XLMUSDT"]);
-    (venue.resync, venue.read) = (true, Read::Answers);
+    (venue.resync, venue.read, venue.lists) = (true, Read::Answers, false);
     let (venue, result) = run(venue, "close").await;
     assert_eq!(result["success"], true, "{result}");
     assert_eq!(
@@ -411,6 +435,7 @@ async fn a_fresh_read_speaks_over_an_emptied_store() {
     );
     let mut venue = Venue::new(&["XLMUSDT"]);
     (venue.resync, venue.read, venue.fill) = (true, Read::Answers, 0.6);
+    venue.lists = false;
     let (_, result) = run(venue, "close").await;
     failed_with(&result, "40 of 100 is still open", "unknown");
 }
@@ -535,7 +560,8 @@ async fn a_close_that_matches_nothing_says_so_only_on_proof() {
         }
     }
     // The read shows a position the store never lists.
-    let venue = incomplete(&[], Read::Answers);
+    let mut venue = incomplete(&[], Read::Answers);
+    venue.lists = false;
     venue.truth.borrow_mut().push(("XLMUSDT".into(), 100.));
     let (_, result) = run(venue, "close").await;
     failed_with(&result, "Nothing was closed", "unknown");
@@ -550,7 +576,8 @@ async fn a_close_that_matches_nothing_says_so_only_on_proof() {
 #[tokio::test(start_paused = true)]
 async fn an_incomplete_list_closes_what_it_shows_then_says_others_may_be_open() {
     let ada = |read| {
-        let venue = incomplete(&["XLMUSDT"], read);
+        let mut venue = incomplete(&["XLMUSDT"], read);
+        venue.lists = false;
         venue.truth.borrow_mut().push(("ADAUSDT".into(), 100.));
         venue
     };
@@ -629,7 +656,6 @@ async fn a_position_only_the_read_shows_is_closed_too() {
         ("close XLMUSDT,ADAUSDT", &["XLMUSDT"], 2, "Positions closed"),
     ] {
         let mut venue = incomplete(listed, Read::Answers);
-        venue.lists = true;
         let truth = match legs {
             1 => vec!["XLMUSDT"],
             _ => vec!["XLMUSDT", "ADAUSDT"],
@@ -647,7 +673,7 @@ async fn a_position_only_the_read_shows_is_closed_too() {
 async fn a_fresh_read_speaks_over_the_complete_flag() {
     for command in ["close", "close all"] {
         let mut venue = Venue::new(&[]);
-        (venue.read, venue.lists) = (Read::Answers, true);
+        venue.read = Read::Answers;
         venue.truth.borrow_mut().push(("XLMUSDT".into(), 100.));
         let (venue, result) = run(venue, command).await;
         assert_eq!(result["success"], true, "{command}: {result}");
@@ -746,7 +772,8 @@ async fn an_out_of_date_list_does_not_prove_a_close() {
     let (_, result) = run(out_of_date(&["XLMUSDT"], Read::Answers), "close").await;
     assert_eq!(result["success"], true, "{result}");
     let short = json!([{"symbol":"XLMUSDT","side":"short","contracts":100.}]);
-    let venue = out_of_date(&["XLMUSDT"], Read::Answers);
+    let mut venue = out_of_date(&["XLMUSDT"], Read::Answers);
+    venue.lists = false;
     venue
         .answers
         .replace(vec![json!({"skipped":[],"open":short})]);
@@ -757,8 +784,7 @@ async fn an_out_of_date_list_does_not_prove_a_close() {
 #[tokio::test(start_paused = true)]
 async fn a_partial_close_reads_an_out_of_date_size_first() {
     for command in ["close 50%", "close all 50%"] {
-        let mut venue = out_of_date(&["XLMUSDT"], Read::Answers);
-        venue.lists = true;
+        let venue = out_of_date(&["XLMUSDT"], Read::Answers);
         venue.truth.borrow_mut()[0].1 = 60.;
         let (venue, _) = run(venue, command).await;
         assert_eq!(venue.reads.get(), 1, "{command}");
@@ -904,8 +930,7 @@ async fn an_expired_action_does_not_wait_for_a_read() {
 
 /// Coinbase US futures: a close there is a plain order, so past the position's size it opens the other side.
 fn plain_closes(symbols: &[&str], read: Read) -> Venue {
-    let mut venue = out_of_date(symbols, read);
-    venue.lists = true;
+    let venue = out_of_date(symbols, read);
     let mut store = venue.store.borrow_mut();
     let markets = store.markets.values_mut();
     markets.for_each(|market| market.reduce_only_market = false);
@@ -988,6 +1013,45 @@ async fn a_plain_close_whose_read_fails_or_hangs_is_not_sent_and_says_why() {
             failed_with(&result, cause, if others { "unknown" } else { "notSent" });
             assert!(venue.sent.borrow().is_empty(), "{command}");
         }
+    }
+}
+
+/// A failed read still shows the rows it could map, and the old row of the one it could not.
+#[tokio::test(start_paused = true)]
+async fn a_plain_close_after_a_failed_read_reads_again() {
+    for command in ["close", "close long", "close all", "nuke pos"] {
+        let venue = plain_closes(&["XLMUSDT"], Read::Answers);
+        held(&venue, 40.);
+        let old = || vec![long("XLMUSDT")];
+        let fails = if command == "nuke pos" { 20 } else { 2 };
+        venue.failing.replace((0..fails).map(|_| old()).collect());
+        let mut venue = Rc::new(venue);
+        for _ in 0..2 {
+            let result;
+            (venue, result) = run_again(venue, command).await;
+            assert_eq!(result["success"], false, "{command}: {result}");
+            let why = result.to_string();
+            assert!(why.contains("a row could not be mapped"), "{why}");
+            assert!(venue.sent.borrow().is_empty(), "{command}");
+        }
+        venue.failing.borrow_mut().clear();
+        let (venue, result) = run_again(venue, command).await;
+        assert_eq!(result["success"], true, "{command}: {result}");
+        assert_eq!(*venue.sent.borrow(), [("XLMUSDT".into(), 40.)], "{command}");
+    }
+}
+
+/// The row maps only on the second read, which shows the other side open.
+#[tokio::test(start_paused = true)]
+async fn a_side_that_changed_is_never_called_closed_after_a_failed_read() {
+    for command in ["close", "close all"] {
+        let venue = plain_closes(&["XLMUSDT"], Read::Answers);
+        venue.failing.replace(vec![vec![long("XLMUSDT")]]);
+        answers(&venue, "short", 30.);
+        let (venue, _) = run(venue, command).await;
+        let (venue, result) = run_again(venue, command).await;
+        failed_with(&result, "Your XLMUSDT position is now short", "notSent");
+        assert!(venue.sent.borrow().is_empty() && !said(&venue).contains("closed"));
     }
 }
 
