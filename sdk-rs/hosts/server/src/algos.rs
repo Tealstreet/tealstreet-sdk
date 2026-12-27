@@ -2800,6 +2800,8 @@ pub(crate) async fn run_with_identity(
                             || is_option_start_refusal(&op, &data, error) => Some(error.clone()),
                         _ => None,
                     };
+                    // Only a job actually handed off counts as dispatched; a refusal or unhandled op stays unknown.
+                    let handed_off = matches!(dispatched, Some(Ok(())));
                     crate::audit::log(&who, &origin, &crate::audit::algo_op(&op, &data), result);
                     if let Some(Err(error)) = dispatched {
                         port.emit("error", Value::String(error).to_string());
@@ -2814,7 +2816,9 @@ pub(crate) async fn run_with_identity(
                         // Dispatch admission is not proof that an asynchronous job or
                         // its venue writes completed. Ordinary algo events reconcile it.
                         // `dispatched` stays internal: /health counts this apart from real unknowns (TEAL-1265).
-                        receipt.finish(Err(serde_json::json!({"message":"Your automated-order request was sent. Check its status before trying again.","outcome":"unknown","dispatched":true})));
+                        let mut reply = serde_json::json!({"message":"Your automated-order request was sent. Check its status before trying again.","outcome":"unknown"});
+                        if handed_off { reply["dispatched"] = Value::Bool(true); }
+                        receipt.finish(Err(reply));
                     }
                 }
                 Some(AlgoInput::Automation(run)) => {
