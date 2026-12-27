@@ -1066,6 +1066,7 @@ async fn risk_policy_delivery_requires_the_current_delegated_registration() {
             assert_eq!(delivery.mode, json!({"enabled":true,"autoStopLoss":true}));
 
             assert!(delivery.mode_only, "it carried no records");
+            assert!(!delivery.unsendable, "an absent marker is false");
             let whole = json!({"t":"risk.policy","d":{
                 "accountName":"synthetic-main","revision":4,
                 "mode":{"enabled":true,"autoStopLoss":true},
@@ -1082,6 +1083,17 @@ async fn risk_policy_delivery_requires_the_current_delegated_registration() {
                 .expect("an exclusion saved at the same revision is delivered");
             assert!(!delivery.mode_only);
             assert_eq!(delivery.excluded, whole["d"]["excluded"]);
+
+            let mut marked = whole.clone();
+            marked["d"]["unsendable"] = json!(true);
+            session.handle(&marked.to_string()).await.unwrap();
+            let delivery = std::iter::from_fn(|| inbox.try_recv().ok())
+                .find_map(|input| match input {
+                    crate::algos::AlgoInput::RiskPolicy(delivery) => Some(delivery),
+                    _ => None,
+                })
+                .expect("a marked report at the same revision is delivered");
+            assert!(delivery.unsendable && delivery.mode_only);
 
             session
                 .handle(&frame("synthetic-main", None, 3))

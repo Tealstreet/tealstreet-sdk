@@ -125,6 +125,9 @@ pub struct Delivery {
     /// resident would manage positions the trader keeps out of Auto SL.
     #[serde(skip)]
     pub mode_only: bool,
+    /// `mode_only` because the client could not send its records: the ones held may be out of date.
+    #[serde(skip)]
+    pub unsendable: bool,
     /// Held until the resident applied it (`Running::risk_policy_in_transit`).
     #[serde(skip)]
     pub transit: Option<Arc<()>>,
@@ -768,8 +771,8 @@ pub(crate) struct Resident {
     delivered: bool,
     /// When the orders were last asked for because of a lost stop (epoch ms).
     lost_asked_at: f64,
-    /// The revision of a newer policy only its mode is known of: until a client delivers that one
-    /// or a later one whole, the clients write.
+    /// The revision of a policy only its mode is known of, or whose records a client could not send:
+    /// until a client delivers that one or a later one whole, the clients write.
     mode_only: Option<u64>,
     maintainer: MaintainerState,
     /// Names this resident's order reads (`read_token`); None without OS randomness, and then no
@@ -1531,7 +1534,11 @@ impl Resident {
     fn deliver(&mut self, delivery: &Delivery) {
         if delivery.mode_only {
             let known = self.policy.as_ref().map(|policy| policy.revision);
-            if known.is_none_or(|known| known < delivery.revision) {
+            // an older client reports the mode alone at any revision: at a known one that is no news
+            let news = |known: u64| {
+                known < delivery.revision || delivery.unsendable && known == delivery.revision
+            };
+            if known.is_none_or(news) {
                 self.mode_only = self.mode_only.max(Some(delivery.revision));
             }
             return;

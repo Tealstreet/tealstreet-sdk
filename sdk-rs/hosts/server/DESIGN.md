@@ -1759,11 +1759,15 @@ supplies no order authority; a COSIGNED one is ignored.
   trader excluded and could not know its earlier stops. Web sent only `mode` when this shipped, so
   such an account's pages keep Auto SL. If one names a newer revision than the resident has, the
   resident stops writing and says `client`, until that revision or a later one arrives whole.
-- **A report a client could not send** (over its size cap, or its settings reply lacked a record)
-  changes nothing here: the resident keeps running on the last whole report, and its pages stay stood
-  down. With none before, it never starts. A client that cannot send a changed policy should send that
-  revision with the mode alone, which hands writing back to the pages until a whole report arrives.
-  At a revision the resident already has whole, a mode-only report is ignored.
+- **`unsendable: true`** beside `mode` says the client has records it cannot send (unreadable, or over
+  its size limit), so the resident's may be out of date. Absent means false.
+  - At the revision the resident has, or a higher one, it hands Auto SL back: the resident stops
+    writing and says `client`. It cancels and moves nothing, so the resting stop stays. A stop change
+    already sent finishes first, under the delivery fence below.
+  - It stays handed back until a whole report arrives at that revision or a later one.
+  - Without the marker, a mode-only report at a revision the resident already has whole changes
+    nothing: older pages and phones send that. A lower revision is ignored either way.
+  - A marked report is read as mode only, whatever records it carries.
 - **An equal revision is delivered again.** The settings route does not raise it for an exclusion,
   a planned stop or an ownership change. The resident then takes the exclusions and planned stops, and
   the holds; the mode and frozen max loss need a newer one. An older frame is dropped by the session.

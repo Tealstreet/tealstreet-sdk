@@ -7770,6 +7770,103 @@ async fn a_newer_report_without_the_records_hands_writing_to_the_clients() {
     assert_eq!(world.writers().last(), Some(&json!("resident")));
 }
 
+fn unsendable(revision: u64) -> Delivery {
+    Delivery {
+        unsendable: true,
+        ..mode_only(revision)
+    }
+}
+
+// TEAL-656: a page that cannot send its records says so at the revision the resident already has, and
+// takes Auto SL back until a whole report at that revision. The resting stop stays as it is. Without
+// the marker (older clients), or at a lower revision, nothing changes.
+#[tokio::test]
+async fn an_unsendable_report_at_the_same_revision_hands_writing_to_the_clients() {
+    for (report, hands_back) in [
+        (unsendable(2), true),
+        (mode_only(2), false),
+        (unsendable(1), false),
+    ] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let mut world = world();
+        world.held.set(true);
+        world.stands_down.set(true);
+        world.resident.deliver(&delivery(2, true));
+        world.round(true).await;
+        let trigger = world.placed()[0].trigger_price.unwrap();
+        rest(&world, vec![full_stop_at("auto-1", trigger)]);
+        clock.set(1_010_000.0);
+        world.round(true).await;
+        assert_eq!(world.writers(), vec![json!("resident")]);
+
+        world.resident.deliver(&report);
+        world.round(true).await;
+        let after = if hands_back { "client" } else { "resident" };
+        assert_eq!(world.writers().last(), Some(&json!(after)), "{report:?}");
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.positions[0].contracts = 0.2;
+            store.positions[0].notional = 12_000.0;
+        }
+        clock.set(1_020_000.0);
+        world.round(true).await;
+        if !hands_back {
+            assert_eq!(world.writes(), ["place", "amend"], "control: {report:?}");
+            continue;
+        }
+        assert_eq!(world.writes(), ["place"], "its stop is not touched");
+        // neither ends it: an unmarked report, nor a whole one the resident has a newer of
+        world.resident.deliver(&mode_only(2));
+        world.resident.deliver(&delivery(1, true));
+        world.round(true).await;
+        assert_eq!(world.writers().last(), Some(&json!("client")));
+
+        world.resident.deliver(&delivery(2, true));
+        world.round(true).await;
+        assert_eq!(world.writers().last(), Some(&json!("resident")));
+        clock.set(1_030_000.0); // past the settle after a page that was told `client`
+        world.round(true).await;
+        assert_eq!(world.writes(), ["place", "amend"], "it maintains again");
+    }
+}
+
+// TEAL-656: a stop change already sent finishes (here at the 60 s answer deadline) before the page is
+// told it writes, and nothing follows it.
+#[tokio::test(start_paused = true)]
+async fn an_unsendable_report_during_a_write_waits_for_it() {
+    let world = world();
+    world.venue.silent.set(true);
+    world.held.set(true);
+    world.stands_down.set(true);
+    let (venue, frames) = (world.venue.clone(), world.frames.clone());
+    let writers = move || {
+        frames
+            .borrow()
+            .iter()
+            .filter(|frame| frame["d"]["op"] == "auto-stop-writer")
+            .map(|frame| frame["d"]["data"]["autoStopWriter"].clone())
+            .collect::<Vec<Value>>()
+    };
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::task::LocalSet::new()
+        .run_until(async move {
+            let task = tokio::task::spawn_local(world.resident.run(rx));
+            tx.send(Input::Deliver(Box::new(delivery(2, true))))
+                .unwrap();
+            while venue.sent.borrow().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            tx.send(Input::Deliver(Box::new(unsendable(2)))).unwrap();
+            tokio::time::sleep(WRITE_ANSWER - Duration::from_secs(1)).await;
+            assert_eq!(writers(), vec![json!("resident")], "it is still out");
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            assert_eq!(writers(), vec![json!("resident"), json!("client")]);
+            assert_eq!(venue.sent.borrow().len(), 1);
+            task.abort();
+        })
+        .await;
+}
+
 // TEAL-656: saving an exclusion never raises the policy's revision, so one at the same revision counts.
 #[tokio::test]
 async fn an_exclusion_at_the_same_revision_is_the_traders() {

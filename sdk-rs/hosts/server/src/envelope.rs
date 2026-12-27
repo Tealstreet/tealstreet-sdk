@@ -248,6 +248,10 @@ pub struct RiskPolicy {
     pub instance_id: Option<String>,
     pub revision: u64,
     pub mode: Value,
+    /// The client holds records it cannot send (unreadable or over its size limit), so the ones the
+    /// resident has may be out of date. An older client that never sends records leaves it out.
+    #[serde(default)]
+    pub unsendable: bool,
     #[serde(default)]
     pub planned_stops: Value,
     #[serde(default)]
@@ -268,7 +272,8 @@ impl RiskPolicy {
         };
         let planned = row(&self.planned_stops);
         let planned_stops = serde_json::from_value(planned).ok();
-        let mode_only = planned_stops.is_none()
+        let mode_only = self.unsendable
+            || planned_stops.is_none()
             || [
                 &self.planned_stops,
                 &self.frozen,
@@ -295,6 +300,7 @@ impl RiskPolicy {
             excluded: row(&self.excluded),
             owned: Value::Object(owned.collect()),
             mode_only,
+            unsendable: self.unsendable,
             transit: None,
         }
     }
