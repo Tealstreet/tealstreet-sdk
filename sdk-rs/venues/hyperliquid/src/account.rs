@@ -143,8 +143,8 @@ impl Request {
             Self::Fees | Self::Referral | Self::Builder { startup: true } => {
                 (ReadPriority::Background, true)
             }
-            // A settings check's live approval read skips staging; an amend waiting on it
-            // raises it to Foreground through `fence_read` (TEAL-797).
+            // A settings check's live approval read skips staging. An amend issues its own,
+            // Foreground through `fence_read`, or raises a queued startup read (TEAL-797).
             Self::Builder { startup: false } => (ReadPriority::Background, false),
             Self::Asset { .. }
             | Self::AmendSource { .. }
