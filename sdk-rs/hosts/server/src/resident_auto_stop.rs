@@ -3420,6 +3420,10 @@ impl Resident {
             )),
             _ => None,
         };
+        // BloFin moves a part-filled entry's stop by placing the entry again: its answer names that
+        // entry, not a stop (TEAL-1292)
+        let answers_with_entry = matches!(&action, Action::Amend { order, .. }
+            if self.port.store().venue == "blofin" && order.is_attached());
         let capabilities = self.port.capabilities();
         let id = self.port.next_command_id();
         let (kind, command) = match action {
@@ -3587,8 +3591,13 @@ impl Resident {
                 }
             },
             Ok(reply) => {
-                replaced = serde_json::from_str::<Vec<String>>(&reply).unwrap_or_default();
-                SendResult::Done { ids: Vec::new() }
+                let ids = serde_json::from_str::<Vec<String>>(&reply).unwrap_or_default();
+                if answers_with_entry {
+                    SendResult::Done { ids }
+                } else {
+                    replaced = ids.iter().map(|id| stop_row_id(&venue, id)).collect();
+                    SendResult::Done { ids: Vec::new() }
+                }
             }
             Err(error)
                 if error.outcome == Some(Outcome::NotSent)

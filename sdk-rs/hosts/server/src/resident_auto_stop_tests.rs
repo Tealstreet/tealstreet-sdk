@@ -9823,3 +9823,117 @@ async fn a_pause_never_dates_a_hold_after_the_trader_took_its_stop() {
         );
     }
 }
+
+/// A stop BloFin lists for an entry: attached while the entry rests, its own order once that filled.
+fn blofin_entry_stop(id: &str, entry: &str, price: f64, filled: bool) -> engine::Order {
+    let mut stop = resting_stop(id);
+    stop.parent_id = Some(entry.into());
+    stop.price = price;
+    if filled {
+        stop.extra.get_or_insert_default().stop_scope = Some(engine::StopScope::Standalone);
+    }
+    stop
+}
+
+// TEAL-1292: BloFin moves a part-filled entry's stop by placing the entry again, and answers with the
+// new entry's id. That id is no stop's, so it holds no side, and an entry of Auto SL's stays its own:
+// once it fills, its stop goes in favour of the side's whole one. The trader's entry stays theirs.
+#[tokio::test]
+async fn an_entry_blofin_places_again_stays_auto_sls_and_holds_no_side() {
+    for own in [true, false] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let (mut world, trigger) = with_own_stop("blofin", Holds::default()).await;
+        let old_whole = full_stop_at("auto-1__stop_loss", trigger);
+        let owned = if own {
+            json!({ "entries": { ACCOUNT: { "e1": 999_000.0 } } })
+        } else {
+            json!({ "ids": { ACCOUNT: { "e1__stop_loss": 999_000.0 } } })
+        };
+        world.resident.deliver(&Delivery {
+            owned,
+            ..delivery(1, true)
+        });
+        let entry = |id: &str, filled: f64| {
+            let mut entry = resting_stop(id);
+            entry.kind = engine::OrderType::Limit;
+            entry.side = engine::OrderSide::Buy;
+            entry.price = 60_000.0;
+            entry.reduce_only = false;
+            entry.filled = filled;
+            entry.remaining = entry.amount - filled;
+            entry
+        };
+        let too_far = blofin_entry_stop("e1__stop_loss", "e1", 50_000.0, false);
+        rest(&world, vec![old_whole, entry("e1", 0.04), too_far]);
+        *world.venue.answer.borrow_mut() = Some(Box::new(|command| match command {
+            Command::AmendOrder { id, .. } if id == "e1__stop_loss" => Ok(r#"["e2"]"#.to_owned()),
+            _ => Ok("[]".to_owned()),
+        }));
+        clock.set(1_100_000.0);
+        world.round(true).await;
+        let moved = |world: &World| {
+            let sent = world.venue.sent.borrow();
+            let to = sent.iter().find_map(|command| match command {
+                Command::AmendOrder { id, price, .. } if id == "e1__stop_loss" => *price,
+                _ => None,
+            });
+            to.expect("the entry's stop is moved")
+        };
+        let price = moved(&world);
+        assert!(world.resident.held().is_empty(), "own {own}: e2 is no stop");
+        {
+            let record = world.resident.policy.as_ref().unwrap().state.owned();
+            let has = |map: &Option<BTreeMap<String, BTreeMap<String, f64>>>| {
+                let ids = map.as_ref().and_then(|map| map.get(ACCOUNT));
+                ids.is_some_and(|ids| ids.keys().any(|id| id.starts_with("e2")))
+            };
+            assert!(!has(&record.ids), "own {own}: never recorded as a stop");
+            assert_eq!(has(&record.entries), own, "recorded as the entry's id");
+        }
+
+        // the rest fills: BloFin's stop for it names the new entry
+        let whole = full_stop_at("auto-1__stop_loss", price);
+        let left = blofin_entry_stop("t1__stop_loss", "e2", price, true);
+        rest(&world, vec![whole, left]);
+        for step in 1..5 {
+            clock.set(1_100_000.0 + f64::from(step) * 10_000.0);
+            world.round(true).await;
+        }
+        let cancelled: Vec<String> = world
+            .venue
+            .sent
+            .borrow()
+            .iter()
+            .flat_map(|command| match command {
+                Command::CancelOrders { ids, .. } => ids.clone(),
+                Command::CancelOrdersWithSymbols { orders, .. } => {
+                    orders.iter().map(|order| order.id.clone()).collect()
+                }
+                _ => Vec::new(),
+            })
+            .collect();
+        let expected: &[&str] = if own { &["t1__stop_loss"] } else { &[] };
+        assert_eq!(cancelled, expected, "own {own}");
+    }
+}
+
+// TEAL-1292: a stop BloFin replaces on a move is held under the id its row will have, as a placed one is.
+#[tokio::test]
+async fn a_stop_blofin_replaces_on_a_move_is_known_by_its_row() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let (mut world, trigger) = with_own_stop("blofin", Holds::default()).await;
+    rest(&world, vec![full_stop_at("auto-1__stop_loss", trigger)]);
+    *world.venue.answer.borrow_mut() = Some(Box::new(|_| Ok(r#"["92"]"#.to_owned())));
+    assert!(moves_its_stop_on_an_add(&mut world, &clock).await);
+    let moved = match world.venue.sent.borrow().last() {
+        Some(Command::AmendOrder {
+            price: Some(price), ..
+        }) => *price,
+        other => panic!("{other:?}"),
+    };
+    assert!(!world.resident.held().is_empty(), "control: not listed yet");
+    rest(&world, vec![full_stop_at("92__stop_loss", moved)]);
+    clock.set(1_101_000.0);
+    world.round(true).await;
+    assert!(world.resident.held().is_empty(), "its row settles it");
+}
