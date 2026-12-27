@@ -58,7 +58,7 @@ fn path(r: &HttpRequest) -> &str {
 }
 fn family(venue: &str) -> &str {
     match venue {
-        "bybitinverse" | "bybitdemo" | "bybitspot" | "hyrotrader" => "bybit",
+        "bybitinverse" | "bybitdemo" | "bybitspot" | "hyrotrader" | "paper" => "bybit",
         "binance" | "binancepm" | "binanceinverse" | "binancespot" | "binanceoptions" => "binance",
         "okx" | "okxdemo" | "okxeu" | "okxeudemo" => "okx",
         "bitget" | "bitgetusdc" | "bitgetinverse" => "bitget",
@@ -213,7 +213,31 @@ pub(crate) fn assert_variant_startup(venue: &str, seen: &Seen) {
                 .all(|url| url.starts_with("wss://sim-bybit.hyro.trade/"))
         );
     }
+    if venue == "paper" {
+        assert!(
+            seen.urls
+                .iter()
+                .all(|url| url.starts_with("https://paper-tyo.tealstreet.io/v5/")),
+            "{:?}",
+            seen.urls
+        );
+        assert!(
+            seen.sockets
+                .iter()
+                .any(|url| url == "wss://paper-tyo.tealstreet.io/v5/private")
+        );
+        // Public market data is Bybit's own; no other socket may open.
+        assert!(seen.sockets.iter().all(|url| {
+            url == "wss://paper-tyo.tealstreet.io/v5/private"
+                || url == "wss://stream.bybit.com/v5/public/linear"
+        }));
+    }
     let (origin, private, product) = match venue {
+        "paper" => (
+            "https://paper-tyo.tealstreet.io",
+            "/v5/account/wallet-balance",
+            "category=linear",
+        ),
         "hyrotrader" => (
             "https://sim-bybit.hyro.trade",
             "/v5/account/wallet-balance",
@@ -518,10 +542,10 @@ impl VenueIo {
         .unwrap();
         let bodies = variants
             .get(self.venue)
-            // Hyro's native linear V5 schema reuses this response corpus only;
+            // Hyro's and paper's native linear V5 schema reuses this response corpus only;
             // its actual REST/WS origins and HMACs are asserted independently.
             .or_else(|| {
-                if self.venue == "hyrotrader" {
+                if matches!(self.venue, "hyrotrader" | "paper") {
                     variants.get("bybitdemo")
                 } else {
                     None
@@ -1758,8 +1782,9 @@ fn generated_readiness_matches_every_per_venue_record() {
         );
         count += 1;
     }
-    // 42 since derive.json (excluded until its live Hosted test) joined the catalog.
-    assert_eq!(count, 42);
+    // 45 since paper.json joined, with okxspot.json and okxdemospot.json
+    // (excluded until a funded Hosted proof).
+    assert_eq!(count, 45);
     assert!(!cosigned_ready(&crate::envelope::InitPayload {
         exchange_name: "future-unproved-venue".into(),
         ..Default::default()

@@ -771,6 +771,10 @@ pub enum ExchangeName {
     Okx,
     #[serde(rename = "okxdemo")]
     Okxdemo,
+    #[serde(rename = "okxspot")]
+    Okxspot,
+    #[serde(rename = "okxdemospot")]
+    Okxdemospot,
     #[serde(rename = "okxeu")]
     Okxeu,
     #[serde(rename = "okxeudemo")]
@@ -1222,6 +1226,14 @@ pub struct PublicExchangeOptions {
         skip_serializing_if = "Option::is_none"
     )]
     pub caller_reports_placement_failures: Option<bool>,
+    /// Placements wait for the venue's own decision where its answer to one is provisional.
+    #[serde(
+        rename = "confirmPlacements",
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub confirm_placements: Option<bool>,
     #[serde(
         rename = "workerMirror",
         default,
@@ -2333,6 +2345,10 @@ mod strict_codecs {
         Okx,
         #[serde(rename = "okxdemo")]
         Okxdemo,
+        #[serde(rename = "okxspot")]
+        Okxspot,
+        #[serde(rename = "okxdemospot")]
+        Okxdemospot,
         #[serde(rename = "okxeu")]
         Okxeu,
         #[serde(rename = "okxeudemo")]
@@ -2816,6 +2832,13 @@ mod strict_codecs {
             skip_serializing_if = "Option::is_none"
         )]
         caller_reports_placement_failures: Option<bool>,
+        #[serde(
+            rename = "confirmPlacements",
+            default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        confirm_placements: Option<bool>,
         #[serde(
             rename = "workerMirror",
             default,
@@ -3327,6 +3350,16 @@ mod strict_codecs {
                         .unwrap()
                         .to_owned(),
                     serde_json::to_value(ExchangeName::Okxdemo)
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                    serde_json::to_value(ExchangeName::Okxspot)
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                    serde_json::to_value(ExchangeName::Okxdemospot)
                         .unwrap()
                         .as_str()
                         .unwrap()

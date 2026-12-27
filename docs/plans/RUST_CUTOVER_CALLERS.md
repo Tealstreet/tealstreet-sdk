@@ -10365,7 +10365,7 @@ Bitget inverse discovery with no contracts still terminates startup with
 `venueUnavailable`, and now emits the same cause through the standard classified
 error event. Contract/API selection and the terminal policy are unchanged.
 
-HyroTrader URLs are constants in `bybit.types.ts`, one host for production and one
+HyroTrader URLs are fixed in `exchanges/bybit/hyrotrader-hosts.json`, one host for production and one
 for the shared demo, with no environment override. A missing URL
 for the selected mode/network, checked through the declared endpoint setup policy,
 now emits an `invalidInput/notSent` error and
