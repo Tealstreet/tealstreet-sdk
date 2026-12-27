@@ -5912,6 +5912,9 @@ fn frame_fed_terminal_source_retirement_preserves_active_replacement_protection_
                     if !prior_unknown {
                         let read = page.take("/trade/order?");
                         page.reply(read.id, 200, &query_row(r#""takeProfit":{"type":"TAKE_PROFIT_MARKET","quantity":0.2,"stopPrice":61000,"price":0,"workingType":"MARK_PRICE"}"#));
+                        // TP/SL there earns the new order one read (TEAL-1261).
+                        let moved = page.take("orderId=replacement");
+                        page.reply(moved.id, 500, "{}");
                     }
                 }
                 let error = &page.failures.iter().find(|(id, _)| *id == 89)
@@ -6023,7 +6026,12 @@ fn frame_fed_omitted_source_reread_settles_replacement_warning() {
         );
         match read {
             Read::Clean(extra) | Read::Linked(extra) => {
-                page.reply(request.id, 200, &query_row(extra))
+                page.reply(request.id, 200, &query_row(extra));
+                // Only TP/SL, not a bare parent link, earns the new order a read (TEAL-1261).
+                if extra.contains("STOP_MARKET") {
+                    let moved = page.take("orderId=replacement");
+                    page.reply(moved.id, 500, "{}");
+                }
             }
             Read::Other(status, body) => page.reply(request.id, status, body),
             Read::Lost => page.event(Event::HttpFailed {
@@ -6081,6 +6089,199 @@ fn frame_fed_omitted_source_reread_settles_replacement_warning() {
             "{:?}",
             page.requests.iter().map(|r| &r.url).collect::<Vec<_>>()
         );
+    }
+}
+
+const NO_LEG: &str = r#"{"type":"","quantity":0,"stopPrice":0,"price":0,"workingType":""}"#;
+const STOP_LEG: &str = r#"{"type":"STOP_MARKET","quantity":0.2,"stopPrice":57000,"price":0,"workingType":"MARK_PRICE"}"#;
+const TAKE_LEG: &str = r#"{"type":"TAKE_PROFIT_MARKET","quantity":0.2,"stopPrice":61000,"price":0,"workingType":"MARK_PRICE"}"#;
+const GONE: &str =
+    "Order replaced. This order no longer has its TP/SL; add them again if you still want them.";
+const SEEN: &str = "Order replaced. Attached protection could not be confirmed because TP/SL was seen on the order during the change; check TP/SL.";
+
+/// The moved order's own Query Order reply, as BingX documents its empty TP/SL fields.
+fn moved_row(id: u64, extra: &str) -> String {
+    format!(
+        r#"{{"code":0,"data":{{"order":{{"orderId":{id},"symbol":"BTC-USDT","type":"LIMIT","side":"BUY","status":"NEW","origQty":"0.2","executedQty":"0","price":"58500","positionSide":"BOTH","timeInForce":"GTC"{}{extra}}}}}}}"#,
+        if extra.is_empty() { "" } else { "," }
+    )
+}
+fn legs(stop: &str, take: &str) -> String {
+    format!(r#""stopLoss":{stop},"takeProfit":{take}"#)
+}
+/// Settles command 89: its warning, or `None` when it succeeded with the new order's ID.
+fn moved_warning(h: &Harness) -> Option<String> {
+    if let Some((_, error)) = h.failures.iter().find(|(id, _)| *id == 89) {
+        // Both steps are settled facts; only their TP/SL is in doubt.
+        assert_eq!((error.outcome, error.protection), (None, None));
+        assert!(
+            error
+                .partial
+                .as_ref()
+                .is_some_and(|partial| partial.order_ids == ["7102"]),
+            "{error:?}"
+        );
+        return Some(error.message.clone());
+    }
+    assert!(
+        h.done
+            .iter()
+            .any(|(id, result)| *id == 89 && result.as_deref() == Ok(r#"["7102"]"#)),
+        "unsettled: {:?}",
+        h.done
+    );
+    None
+}
+
+/// TEAL-1261: TP/SL seen on the old order after the move was sent. The new order is read once.
+#[test]
+fn a_replacement_checks_the_new_order_when_tp_sl_were_seen_on_the_old_one() {
+    enum Read {
+        Reply(u16, String),
+        Lost,
+        Late,
+        /// TP/SL naming the new order arrives while its row says it has none.
+        Contradicted,
+        /// The old order's TP/SL order is still open.
+        StillOpen,
+        /// The entry was placed here with separate TP/SL orders.
+        OwnBracket,
+    }
+    const ONLY_STOP: &str = "Order replaced. Attached protection could not be confirmed because BingX shows only a stop loss on the new order; check TP/SL.";
+    const ONLY_TAKE: &str = "Order replaced. Attached protection could not be confirmed because BingX shows only a take profit on the new order; check TP/SL.";
+    let ok = |extra: &str| Read::Reply(200, moved_row(7102, extra));
+    for (case, read, expected) in [
+        ("both", ok(&legs(STOP_LEG, TAKE_LEG)), None),
+        ("gone", ok(&legs(NO_LEG, NO_LEG)), Some(GONE)),
+        ("stop only", ok(&legs(STOP_LEG, NO_LEG)), Some(ONLY_STOP)),
+        ("take only", ok(&legs(NO_LEG, TAKE_LEG)), Some(ONLY_TAKE)),
+        ("fields missing", ok(""), Some(SEEN)),
+        (
+            "one field missing",
+            ok(&format!(r#""stopLoss":{NO_LEG}"#)),
+            Some(SEEN),
+        ),
+        (
+            "fields blank",
+            ok(r#""stopLoss":"","takeProfit":"""#),
+            Some(SEEN),
+        ),
+        (
+            "another order",
+            Read::Reply(200, moved_row(7103, &legs(NO_LEG, NO_LEG))),
+            Some(SEEN),
+        ),
+        (
+            "not found",
+            Read::Reply(200, r#"{"code":109421,"msg":"order not exist"}"#.into()),
+            Some(SEEN),
+        ),
+        ("rate limit", Read::Reply(429, "{}".into()), Some(SEEN)),
+        ("server", Read::Reply(503, "{}".into()), Some(SEEN)),
+        ("lost", Read::Lost, Some(SEEN)),
+        ("late", Read::Late, Some(SEEN)),
+        ("contradicted", Read::Contradicted, Some(SEEN)),
+        ("still open", Read::StillOpen, Some(SEEN)),
+        ("own bracket", Read::OwnBracket, Some(SEEN)),
+    ] {
+        let mut h = if matches!(read, Read::OwnBracket) {
+            let link = format!("tslk{}eb", "0a".repeat(16));
+            let orders = OPEN.replace("\"client\"", &format!("\"{link}\""));
+            assert!(orders.contains(&link));
+            Harness::ready_with_orders(&orders)
+        } else {
+            Harness::ready()
+        };
+        h.requests.clear();
+        h.event(Event::Command(Command::AmendOrder {
+            command: 89,
+            id: ORDER_ID.into(),
+            price: Some(58500.0),
+            amount: None,
+        }));
+        finish_protection_price_reads(&mut h);
+        let replacement = h.take("/trade/cancelReplace");
+        let state = if matches!(read, Read::StillOpen) {
+            "NEW"
+        } else {
+            "CANCELED"
+        };
+        h.message(&r#"{"e":"TRADE_UPDATE","E":1001,"o":{"i":7101,"li":"8389765519993909000","s":"BTC-USDT","o":"STOP_MARKET","S":"SELL","X":"CANCELED","q":"0.2","z":"0","sp":"58000","ps":"BOTH"}}"#.replace("CANCELED", state));
+        h.reply(replacement.id, 200, r#"{"code":0,"data":{"cancelResult":"SUCCESS","newOrderResult":"SUCCESS","newOrderId":"7102"}}"#);
+        assert!(
+            h.failures.is_empty() && h.done.iter().all(|(id, _)| *id != 89),
+            "{case}: settled before its read"
+        );
+        let request = h.take("/trade/order?");
+        assert_eq!(request.method, Method::Get);
+        assert!(
+            request.url.contains("orderId=7102") && request.url.contains("signature="),
+            "{case}: {}",
+            request.url
+        );
+        match read {
+            Read::Reply(status, body) => h.reply(request.id, status, &body),
+            Read::Lost => h.event(Event::HttpFailed {
+                request: request.id,
+                error: "reply lost",
+            }),
+            Read::Late => {
+                let due = h.now + 5_000.0;
+                h.fire_at(due);
+            }
+            Read::StillOpen | Read::OwnBracket => {
+                h.reply(request.id, 200, &moved_row(7102, &legs(NO_LEG, NO_LEG)));
+            }
+            Read::Contradicted => {
+                h.message(r#"{"e":"TRADE_UPDATE","E":1002,"o":{"i":7104,"li":"7102","s":"BTC-USDT","o":"STOP_MARKET","S":"SELL","X":"NEW","q":"0.2","z":"0","sp":"57000","ps":"BOTH"}}"#);
+                h.reply(request.id, 200, &moved_row(7102, &legs(NO_LEG, NO_LEG)));
+            }
+        }
+        assert_eq!(moved_warning(&h).as_deref(), expected, "{case}");
+        assert!(
+            !h.requests
+                .iter()
+                .any(|r| r.method != Method::Get || r.url.contains("orderId=")),
+            "{case}: one read, no write"
+        );
+    }
+}
+
+/// The page only sees the old row vanish; its re-read shows TP/SL, so the new order is read too.
+#[test]
+fn a_reread_that_shows_tp_sl_on_the_old_order_checks_the_new_one() {
+    for (row, expected) in [
+        (legs(NO_LEG, NO_LEG), Some(GONE)),
+        (legs(STOP_LEG, TAKE_LEG), None),
+    ] {
+        let mut source = Harness::ready();
+        let mut page = Harness::unstarted_with_mode(|provider| provider, true);
+        page.respond("/quote/contracts", 200, MARKETS);
+        let frame = source.engine.snapshot_frame(source.now).to_vec();
+        page.engine.apply_frame(page.now, &frame, true).unwrap();
+        page.collect();
+        page.requests.clear();
+        page.event(Event::Command(Command::AmendOrder {
+            command: 89,
+            id: ORDER_ID.into(),
+            price: Some(58500.0),
+            amount: None,
+        }));
+        finish_protection_price_reads(&mut page);
+        let replacement = page.take("/trade/cancelReplace");
+        source.message(r#"{"e":"TRADE_UPDATE","o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"CANCELED","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#);
+        let frame = source.engine.snapshot_frame(source.now).to_vec();
+        page.engine.apply_frame(page.now, &frame, true).unwrap();
+        page.collect();
+        page.reply(replacement.id, 200, r#"{"code":0,"data":{"cancelResult":"SUCCESS","newOrderResult":"SUCCESS","newOrderId":"7102"}}"#);
+        let old = page.take("/trade/order?");
+        assert!(old.url.contains("orderId=8389765519993909000"));
+        page.reply(old.id, 200, &query_row(&legs(STOP_LEG, NO_LEG)));
+        let moved = page.take("/trade/order?");
+        assert!(moved.url.contains("orderId=7102"), "{}", moved.url);
+        page.reply(moved.id, 200, &moved_row(7102, &row));
+        assert_eq!(moved_warning(&page).as_deref(), expected);
+        assert!(page.requests.is_empty());
     }
 }
 
@@ -6182,6 +6383,10 @@ fn frame_fed_cancel_then_place_omitted_source_reread_settles_replacement_warning
                 request.url
             );
             page.reply(request.id, 200, &query(if protected { linked } else { "" }));
+            if protected && fields == closing {
+                let moved = page.take("orderId=777");
+                page.reply(moved.id, 500, "{}");
+            }
             if protected {
                 let error = &page
                     .failures

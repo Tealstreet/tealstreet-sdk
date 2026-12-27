@@ -2308,7 +2308,7 @@ fn observation(order: Order, native: &NativeOrder<'_>, rest: bool) -> OrderMeta 
 
 /// Whether one REST order row is `id` and, under the open-orders rule, proves it
 /// carried no TP/SL or group, nor a parent unless it is itself that parent's TP/SL.
-pub(crate) fn proves_unprotected(item: &str, id: &str, cx: &Cx<'_, crate::Pending>) -> bool {
+fn proves_unprotected(item: &str, id: &str, cx: &Cx<'_, crate::Pending>) -> bool {
     // Both the raw fields and the typed row must agree, as the open-orders read has it.
     let Some(evidence) = open_order::protection_evidence(item) else {
         return false;
@@ -2325,6 +2325,31 @@ pub(crate) fn proves_unprotected(item: &str, id: &str, cx: &Cx<'_, crate::Pendin
                 && (evidence.own_leg || !native_protection(&native))
                 && map_order(&native, cx).is_some()
         })
+}
+
+/// What one REST order row says about the TP/SL on `id`.
+pub(crate) fn row_protection(
+    item: &str,
+    id: &str,
+    cx: &Cx<'_, crate::Pending>,
+) -> crate::trading::RowProtection {
+    use crate::trading::RowProtection;
+    let Some(native) = serde_json::from_str::<NativeOrder<'_>>(item)
+        .ok()
+        .filter(|native| native.id() == Some(id))
+    else {
+        return RowProtection::Unclear;
+    };
+    if proves_unprotected(item, id, cx) {
+        return RowProtection::Free {
+            shown: native.take_profit.is_some() && native.stop_loss.is_some(),
+        };
+    }
+    let carries = |leg: &Option<Protection>| leg.as_ref().is_some_and(Protection::meaningful);
+    match (carries(&native.stop_loss), carries(&native.take_profit)) {
+        (false, false) => RowProtection::Unclear,
+        (stop, take) => RowProtection::Attached { stop, take },
+    }
 }
 
 fn native_protection(native: &NativeOrder<'_>) -> bool {

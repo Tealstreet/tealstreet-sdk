@@ -62,7 +62,19 @@ cause in closed words before "check TP/SL" (TEALSTREET-NEXT-F94): the re-read's 
 status class (never the number, which host health patterns read) or BingX code, an
 unproven row, a failed or late read, protection seen or left unknown during the change,
 or an unknown link to its TP/SL orders. Outcome, severity and IDs are unchanged; a few
-rarer paths (fences, child protection, an unqueued read) still give the plain text. Price amends
+rarer paths (fences, child protection, an unqueued read) still give the plain text.
+
+A limit move that saw TP/SL on the old order, during the change or in that re-read, signs
+one Query Order read of the NEW order instead of only warning (TEAL-1261; 5 s bound, never
+repeated). The move sends no `stopLoss`/`takeProfit`, and BingX does not document what
+becomes of the old order's. Both legs on the new row clear the warning. Both fields present
+and empty, as BingX's own example row shows them, say the order no longer has its TP/SL,
+unless an open TP/SL order names either order or this client placed separate legs for it. One leg keeps the warning and names that leg, because
+which legs the old order had is not known. A missing or blank field, another order's row, a
+refusal, a failure or a late reply keeps the "check TP/SL" text. A stop's move is left out:
+its link to its own entry reads like TP/SL and would make that claim false.
+
+Price amends
 declare the read role for this, so their mark and band prerequisites use
 `preflight_public_read_context` and stay unsigned.
 

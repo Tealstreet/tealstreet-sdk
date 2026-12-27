@@ -359,8 +359,19 @@ impl Trading {
 }
 
 impl Job {
+    /// A limit order's move; a stop's own parent link is no TP/SL on it.
+    pub(super) fn moves_limit(&self) -> bool {
+        self.replaces_order.is_some()
+            || self
+                .guard
+                .as_ref()
+                .is_some_and(|guard| guard.kind == OrderType::Limit)
+    }
     /// The placed-replacement warning, naming why protection stayed unconfirmed (F94).
     pub(super) fn replaced_unconfirmed(&self, fallback: Option<&str>) -> String {
+        if self.moved_protection == Some(MovedProtection::Gone) {
+            return REPLACED_WITHOUT.into();
+        }
         match self.attachment_cause.as_deref().or(fallback) {
             Some(cause) => {
                 REPLACED_UNCONFIRMED.replace("; check", &format!(" because {cause}; check"))

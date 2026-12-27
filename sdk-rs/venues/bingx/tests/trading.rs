@@ -6,6 +6,7 @@ mod paths;
 #[allow(dead_code)]
 #[path = "../src/sign.rs"]
 mod sign;
+#[allow(dead_code)]
 #[path = "../src/trading.rs"]
 mod trading;
 #[allow(dead_code)]
@@ -181,7 +182,7 @@ impl Venue for TestVenue {
             request,
             response,
             // This harness has no REST row decoder; tests/account.rs proves rows.
-            |_, _, _| false,
+            |_, _, _| trading::RowProtection::Unclear,
             |_, _| {},
         );
     }

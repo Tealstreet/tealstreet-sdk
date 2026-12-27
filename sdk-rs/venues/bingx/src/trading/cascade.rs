@@ -266,6 +266,10 @@ impl Links {
             .find(|(known, _)| known == id)
             .and_then(|(_, client)| client.as_deref())
     }
+    /// Whether separate TP/SL orders this client placed may belong to entry `id`.
+    pub(super) fn may_have_legs(&self, id: &str) -> bool {
+        self.unknown(id) || entry_link(self.get(id)).is_some()
+    }
     fn unknown(&self, id: &str) -> bool {
         self.placed
             .iter()

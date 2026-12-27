@@ -1387,7 +1387,7 @@ impl Venue for Bingx {
                     self.credentials.as_ref(),
                     request,
                     response,
-                    account::proves_unprotected,
+                    account::row_protection,
                     |cx, request| {
                         if request.changes_settings() {
                             account.settings_changed();
