@@ -690,3 +690,11 @@ describe('BreakevenCommand', () => {
     expect(ex.updateOrder).not.toHaveBeenCalled();
   });
 });
+
+describe('BreakevenCommand on a spot exchange', () => {
+  it.each(['bybitspot', 'kucoinspot', 'hyperliquidspot'])('refuses on %s and touches no order', async (name) => {
+    const ex = makeExchange([pos()], [order({})], name, { isSpot: true });
+    await expect(new BreakevenCommand().execute(ctx(['be'], ex))).rejects.toThrow('does not support Full');
+    for (const send of [ex.placeOrder, ex.updateOrder, ex.cancelOrders]) expect(send).not.toHaveBeenCalled();
+  });
+});

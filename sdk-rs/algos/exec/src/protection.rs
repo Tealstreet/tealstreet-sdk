@@ -219,10 +219,10 @@ fn stop(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Evalu
             && (s.ends_with('$') || price(s, 1.).is_ok())
     }) {
         return Err(format!(
-            "stop: refusing \"{stray}\": it would be ignored and the stop would cover the whole position. A stop size needs a $, e.g. `stop sell $500 at 1%`; nothing was placed"
+            "stop: refusing \"{stray}\": it would be ignored and the stop would cover the whole position. A stop size needs a $, e.g. `stop sell $500 at 18500`; nothing was placed"
         ));
     }
-    let text=index.and_then(|i|args.get(i)).ok_or_else(||format!("stop: could not find a trigger price in \"{raw}\". Expected e.g. `stop 18500`, `stop at 1%`, `stop sell $500 at 1%`."))?;
+    let text=index.and_then(|i|args.get(i)).ok_or_else(||format!("stop: could not find a trigger price in \"{raw}\". Expected e.g. `stop 18500`, `stop sell $500 at 18500`."))?;
     let t = priced(store, &target);
     let last = n(t, "last");
     if last == 0. {
@@ -284,8 +284,17 @@ fn stop(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Evalu
             .iter()
             .any(|m| m["symbol"] == target.as_str() && m["isSpot"] == true)
     {
+        // The trader's own prices and market: a made-up `1%` is above the market, so it would be a take profit.
+        let trigger = trigger_operand
+            .and_then(|i| args.get(i))
+            .map_or(String::new(), |s| format!(" trigger {s}"));
+        let elsewhere = if target == symbol {
+            String::new()
+        } else {
+            format!(" {target}")
+        };
         return Err(format!(
-            "stop: {target} is a spot market, so a stop sell needs a size, e.g. `stop sell $500 at 1%`; nothing was placed"
+            "stop: {target} is a spot market, so a stop sell needs a size, e.g. `stop sell $500 at {text}{trigger}{elsewhere}`; nothing was placed"
         ));
     }
     let mark = t.get("mark").and_then(Value::as_f64).unwrap_or(last);

@@ -20,14 +20,14 @@ export class StopCommand extends TradingBaseCommand {
     'stop at 0.1% ETHUSDT',
     'stop at 18500',
     'stop buy at +100',
-    'stop sell at 1%',
-    'stop $500 at 1%',
-    'stop $500 at 1% ETHUSDT',
+    'stop sell at 18500',
+    'stop $500 at 18500',
+    'stop $500 at 3000 ETHUSDT',
     'stop buy $500 at 1%',
     // Limit stops: trigger keyword separates trigger from limit price.
     'stop at 0.1% trigger 18500',
     'stop buy at +100 trigger 19500',
-    'stop 500$ at 1% trigger 19000',
+    'stop 500$ at 18900 trigger 19000',
     'stop buy 500$ at 1% trigger 1500',
   ];
   readonly requiresConnection = true;
@@ -96,7 +96,7 @@ export class StopCommand extends TradingBaseCommand {
       return invalid;
     }
     if (stray !== undefined) {
-      const refusal = `stop: refusing "${stray}": it would be ignored and the stop would cover the whole position. A stop size needs a $, e.g. \`stop sell $500 at 1%\`; nothing was placed`;
+      const refusal = `stop: refusing "${stray}": it would be ignored and the stop would cover the whole position. A stop size needs a $, e.g. \`stop sell $500 at 18500\`; nothing was placed`;
       this.printError(ctx, refusal);
       return this.error(refusal);
     }
@@ -169,8 +169,12 @@ export class StopCommand extends TradingBaseCommand {
       // Spot has no position for a whole stop to cover, and the balance row includes what other orders hold.
       const isSpot = exchange.store?.markets?.find((m) => m.symbol === targetSymbol)?.isSpot === true;
       if (isSpot && !hasExplicitSize && positionSides.some(({ side: held }) => held === PositionSide.Long)) {
+        // The trader's own prices and market: a made-up `1%` is above the market, so it would be a take profit.
+        const trigger = triggerIdx !== -1 ? ` trigger ${args[triggerIdx + 1]}` : '';
+        const elsewhere = targetSymbol === ctx.symbol ? '' : ` ${targetSymbol}`;
+        const example = `stop sell $500 at ${args[pricePosition]}${trigger}${elsewhere}`;
         return this.error(
-          `stop: ${targetSymbol} is a spot market, so a stop sell needs a size, e.g. \`stop sell $500 at 1%\`; nothing was placed`,
+          `stop: ${targetSymbol} is a spot market, so a stop sell needs a size, e.g. \`${example}\`; nothing was placed`,
         );
       }
 
@@ -226,7 +230,7 @@ export class StopCommand extends TradingBaseCommand {
     // Naming the expected form matters more than it looks: the previous message
     // here was the bare string "Not implemented", which a user reasonably read
     // as "this command does not exist yet" and gave up on.
-    const usage = `stop: could not find a trigger price in "${ctx.raw}". Expected e.g. \`stop 18500\`, \`stop at 1%\`, \`stop sell $500 at 1%\`.`;
+    const usage = `stop: could not find a trigger price in "${ctx.raw}". Expected e.g. \`stop 18500\`, \`stop sell $500 at 18500\`.`;
     this.printError(ctx, usage);
     return this.error(usage);
   }

@@ -136,11 +136,11 @@ command says so: on a long, `stop 1%` prints `Placing a take profit order, not a
 | `stop at 18500`                  | Same, with the optional `at`                 |
 | `stop $entry -1%`                | 1% below entry                               |
 | `stop buy at +100`               | Explicit side (when hedge-mode is ambiguous) |
-| `stop $500 at 1%`                | Partial-size stop                            |
+| `stop $500 at 18500`             | Partial-size stop                            |
 | `stop at 3000 ETHUSDT`           | Symbol override                              |
 | `stop at 18400 trigger 18500`    | **Limit** stop — trigger ≠ limit price       |
 
-On a spot market a `stop sell` needs a size (`stop sell $500 at 1%`), because
+On a spot market a `stop sell` needs a size (`stop sell $500 at 18500`), because
 there is no position for it to cover. Without one it is refused.
 
 Bare negative offsets such as `stop -1%` are

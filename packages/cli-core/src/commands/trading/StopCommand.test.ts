@@ -257,13 +257,48 @@ describe('StopCommand — a stop sell on a spot market', () => {
     return exchange;
   };
 
-  it.each(['bybitspot', 'binancespot', 'kucoinspot'])('asks for a size on %s, and sends nothing', async (name) => {
+  const refusal = (example: string, symbol = 'BTCUSDT') =>
+    `stop: ${symbol} is a spot market, so a stop sell needs a size, e.g. \`${example}\`; nothing was placed`;
+
+  it.each(['bybitspot', 'binancespot', 'kucoinspot', 'hyperliquidspot', 'hyperliquid'])(
+    'asks for a size on %s, and sends nothing',
+    async (name) => {
+      const ex = spot(name);
+      const r = await new StopCommand().execute(ctx(['stop', 'sell', 'at', '49000'], ex));
+      expect(r.success).toBe(false);
+      expect(r.error).toBe(refusal('stop sell $500 at 49000'));
+      expect(ex.placeOrder).not.toHaveBeenCalled();
+    },
+  );
+
+  // Copied as it stands, the example must be the order the trader asked for, on their market.
+  it.each([
+    ['stop 49000', 'stop sell $500 at 49000', 'BTCUSDT', OrderType.StopLoss],
+    ['stop sell at 1%', 'stop sell $500 at 1%', 'BTCUSDT', OrderType.TakeProfit],
+    [
+      'stop sell at 48900 trigger 49000',
+      'stop sell $500 at 48900 trigger 49000',
+      'BTCUSDT',
+      OrderType.StopLoss,
+    ],
+    ['stop sell at 2900 ETHUSDT', 'stop sell $500 at 2900 ETHUSDT', 'ETHUSDT', OrderType.StopLoss],
+  ])('suggests %s with a size', async (typed, example, symbol, type) => {
+    const ex = spot('bybitspot');
+    ex.store!.positions = [pos()];
+    const r = await new StopCommand().execute(ctx(typed.split(' '), ex));
+    expect(r.error).toBe(refusal(example, symbol));
+    expect(ex.placeOrder).not.toHaveBeenCalled();
+    expect((await new StopCommand().execute(ctx(example.split(' '), ex))).success).toBe(true);
+    expect(lastOrder(ex)).toMatchObject({ symbol, side: OrderSide.Sell, type });
+  });
+
+  it.each(['bybitspot', 'kucoinspot', 'hyperliquidspot'])('never sends a stop buy without a size on %s', async (name) => {
     const ex = spot(name);
-    const r = await new StopCommand().execute(ctx(['stop', 'sell', 'at', '49000'], ex));
-    expect(r.success).toBe(false);
-    expect(r.error).toBe(
-      'stop: BTCUSDT is a spot market, so a stop sell needs a size, e.g. `stop sell $500 at 1%`; nothing was placed',
-    );
+    const run = async () => {
+      const r = await new StopCommand().execute(ctx(['stop', 'buy', 'at', '51000'], ex));
+      if (!r.success) throw new Error(r.error);
+    };
+    await expect(run()).rejects.toThrow(/does not support Full|is a spot market/);
     expect(ex.placeOrder).not.toHaveBeenCalled();
   });
 
