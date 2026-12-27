@@ -166,6 +166,14 @@ export class StopCommand extends TradingBaseCommand {
         return this.error(`No position found for ${targetSymbol}`);
       }
 
+      // Spot has no position for a whole stop to cover, and the balance row includes what other orders hold.
+      const isSpot = exchange.store?.markets?.find((m) => m.symbol === targetSymbol)?.isSpot === true;
+      if (isSpot && !hasExplicitSize && positionSides.some(({ side: held }) => held === PositionSide.Long)) {
+        return this.error(
+          `stop: ${targetSymbol} is a spot market, so a stop sell needs a size, e.g. \`stop sell $500 at 1%\`; nothing was placed`,
+        );
+      }
+
       const explicitAmount = hasExplicitSize
         ? this.notionalToSize(exchange, targetSymbol, this.parseUsdAmount(args[sizePosition]), limitPrice)
         : 0;

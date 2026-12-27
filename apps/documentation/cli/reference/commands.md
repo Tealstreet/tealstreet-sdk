@@ -144,6 +144,9 @@ Bare negative offsets such as `stop -1%` are
 [refused for now](./sizing-and-prices.md#negative-offsets). On Bybit a limit stop
 currently rests as a market stop at the trigger.
 
+On a spot market a `stop sell` needs a size (`stop sell $500 at 1%`), because
+there is no position for it to cover. Without one it is refused.
+
 Source: `StopCommand.ts`.
 
 ---

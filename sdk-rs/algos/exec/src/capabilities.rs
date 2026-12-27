@@ -41,7 +41,6 @@ pub(crate) fn trailing(venue: &str) -> bool {
         "bybit"
             | "bybitdemo"
             | "hyrotrader"
-            | "bybitspot"
             | "bybitinverse"
             | "binance"
             | "binanceinverse"

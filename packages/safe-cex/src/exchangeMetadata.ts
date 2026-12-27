@@ -502,6 +502,8 @@ const BybitSpotMetadata: ExchangeMetadata = {
   // Closed Positions tab, not a generic capability advertisement.
   supportsClosedPnLEndpoint: false,
   supportsOpeningTriggerOrders: false,
+  // Bybit trails a position's stop, and Spot has no positions.
+  supportsTrailingStopLoss: false,
   forbidCors: true,
   enabled: true,
   enabledInDev: true,

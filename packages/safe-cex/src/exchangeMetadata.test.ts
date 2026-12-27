@@ -136,6 +136,13 @@ describe('exchangeMetadata', () => {
       expect(exchangeMetadata.okxdemo.supportsOpeningTriggerOrders).toBe(true);
       expect(exchangeMetadata.okxeu.supportsOpeningTriggerOrders).toBe(true);
     });
+
+    it('offers trailing stops on Spot only where the venue takes them', () => {
+      const spot = (Object.keys(exchangeMetadata) as ExchangeName[]).filter((name) => /spot$/.test(name));
+      expect(spot).toContain('bybitspot');
+      expect(spot.filter((name) => exchangeMetadata[name].supportsTrailingStopLoss)).toEqual(['krakenspot']);
+      expect(exchangeMetadata.bybit.supportsTrailingStopLoss).toBe(true);
+    });
   });
 
   describe('latencyDomainToExchanges', () => {
