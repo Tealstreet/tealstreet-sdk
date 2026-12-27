@@ -12,6 +12,7 @@ const LIMIT: &str = r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT",
 const TRIGGER: &str = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","algoId":"81","orderType":"trigger","side":"buy","size":"3","triggerPrice":"61000","orderPrice":"60900","triggerPriceType":"mark","marginMode":"cross","positionSide":"net","state":"live"}]}"#;
 const TAKE_PROFIT: &str = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"92","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","state":"live"}]}"#;
 const BOTH_LEGS: &str = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1","state":"live"}]}"#;
+const FILLED_ENTRY_STOP: &str = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"93","sourceOrderId":"12","side":"sell","size":"10","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slOrderPrice":"-1","state":"live"}]}"#;
 const ATTACHED: &str = r#"{"code":"0","data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"13","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","price":"59000","state":"live","tpTriggerPrice":"65000"}]}"#;
 const NOT_EXISTS: &str = r#"{"code":"1","data":[{"orderId":"12","code":"1000","msg":"Cancel failed as the order has been filled, triggered, canceled or does not exist"}]}"#;
 
@@ -160,6 +161,37 @@ fn a_dropped_take_profit_is_cancelled_by_its_tpsl_route() {
     );
     assert!(answer(&h, 7).is_ok(), "{:?}", answer(&h, 7));
     assert!(h.e.store().lost_order("92__take_profit").is_none());
+}
+
+/// A filled entry's stop names that entry (TEAL-1252) but is its own tpsl order, so its copy
+/// still goes to cancel-tpsl by its own id, unlike a leg still attached inline.
+#[test]
+fn a_dropped_stop_of_a_filled_entry_is_cancelled_by_its_tpsl_route() {
+    let mut h = dropped(&[FILLED_ENTRY_STOP], &["93__stop_loss"]);
+    cancel(&mut h, 7, &["93__stop_loss"]);
+    let request = h.take("cancel-tpsl");
+    let payload = body(&request);
+    assert_eq!(payload[0]["tpslId"], "93", "{payload}");
+    h.respond(
+        request,
+        r#"{"code":"0","data":[{"tpslId":"93","code":"0"}]}"#,
+    );
+    assert!(answer(&h, 7).is_ok(), "{:?}", answer(&h, 7));
+    assert!(h.e.store().lost_order("93__stop_loss").is_none());
+}
+
+/// Cancelling an order never takes along the stop of the position it opened.
+#[test]
+fn a_cancel_of_an_entry_leaves_the_stop_that_names_it() {
+    let mut h = listed(&[LIMIT, FILLED_ENTRY_STOP]);
+    cancel(&mut h, 7, &["12"]);
+    assert_eq!(cancels(&h), 1, "{:?}", h.requests);
+    h.reply(
+        "cancel-batch-orders",
+        r#"{"code":"0","data":[{"orderId":"12","code":"0"}]}"#,
+    );
+    let stop = h.e.store().order("93__stop_loss").expect("still listed");
+    assert_eq!(stop.status, safe_cex_engine::model::OrderStatus::Open);
 }
 
 /// One tpsl id carries both legs: cancelling it for one leg's copy would also end

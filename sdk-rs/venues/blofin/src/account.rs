@@ -1112,6 +1112,9 @@ impl Blofin {
             }];
         }
         if !o.tpsl_id.is_empty() {
+            // The filled entry's own leg, now the position's: named by its entry, but standalone.
+            let entry = (!matches!(o.source_order_id.as_ref(), "" | "0"))
+                .then(|| o.source_order_id.to_string());
             return [
                 (OrderType::TakeProfit, o.tp_trigger_price.0, "take_profit"),
                 (OrderType::StopLoss, o.sl_trigger_price.0, "stop_loss"),
@@ -1120,6 +1123,7 @@ impl Blofin {
             .filter(|(_, p, _)| *p > 0.0)
             .map(|(kind, price, suffix)| Order {
                 id: format!("{}__{suffix}", o.tpsl_id),
+                parent_id: entry.clone(),
                 kind,
                 price,
                 side: if o.order_id.is_empty() {
@@ -1138,6 +1142,7 @@ impl Blofin {
                     sl_trigger_type: (kind == OrderType::StopLoss)
                         .then_some(sl_trigger_type)
                         .flatten(),
+                    stop_scope: entry.is_some().then_some(StopScope::Standalone),
                     ..base.extra.clone().unwrap_or_default()
                 }),
                 ..base.clone()

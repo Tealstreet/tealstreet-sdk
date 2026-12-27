@@ -155,6 +155,16 @@ was carried, at planning and at the final send. A merged leg sends
 `last` for an unrecognised source. See
 [BloFin's trading API](https://docs.blofin.com/index.html#trading).
 
+Once an entry is fully filled BloFin replaces its attached leg with a TP/SL order under
+a new `tpslId`, with no client id. `sourceOrderId`, on the census and the
+`orders-algo` stream alike, is the only word of which entry it came from (live
+2026-12-27, TEAL-1252), so the row publishes it as `parentId` with `stopScope`
+`standalone`, as Orderly's do: Auto SL knows the stop of an entry it sent and places
+no second one, while the stop stays the position's own, with its own edit and cancel.
+OKX needs no such link, as its legs are separate orders under client ids derived from
+the entry's. A row with no `sourceOrderId` names no entry and is never matched to one by
+price or size: Auto SL then treats the stop as the trader's. TS published neither field.
+
 PARITY-EXCEPTION (AGT-46): TS refused reduce-only triggers; the port sends them
 on order-algo with the documented string `reduceOnly: "true"` and lists reduce-only
 trigger rows as reduce-only Conditionals. Close-only and non-GTC triggers stay refused.
