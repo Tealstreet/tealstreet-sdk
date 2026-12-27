@@ -71,6 +71,10 @@ Arguments are checked as you type:
 If rounding changes your number, the slot says so. A value that is not valid is
 underlined in red with the reason — it is never changed for you.
 
+A comma can be the decimal point, so `0,5` is 0.5. A number that could mean two
+things, like `87,500`, is refused and the bar shows both ways to type it. If your
+browser's language writes decimals with a comma, `87,500` is 87.5.
+
 ### Choosing a market
 
 Type a symbol the way you know it: `btc`, `BTCUSDT` and `BTC-USDT` all work,
@@ -91,6 +95,27 @@ whatever your exchange calls the market. TradingView symbols like
 - If you name another account and leave the symbol out, your focused market is used
   only when that account lists exactly the same one, spot or perp included. Otherwise the bar asks you to
   type a symbol.
+
+### Typing an order as a sentence
+
+You can type the whole order at once, and the slots are filled in for you to
+check:
+
+```
+buy 0.5 btc at 61000
+stop sell 0.5 btc at 58000
+buy $600 of btc at 40000
+close btc short
+```
+
+- With a price, a dollar size is worked out at that price: `$600` at 40000 is
+  0.015 BTC. Without one, the last price is used.
+- Nothing that changes the order is dropped. If the command cannot use a word, like
+  `reduce only` or `10x`, the bar names it and does not open the card. If you ask
+  for a limit but give no price, it asks for the price instead of sending a
+  market order.
+- If a limit price would fill straight away, the card says so and shows how far
+  it is from the last price.
 
 ### Orders always ask first
 
@@ -123,10 +148,19 @@ the single positions or markets that fit. A word no choice can follow, like
 `limit` or `50%`, or a side together with a coin in `cancel all btc buys`, is
 refused by name, with nothing offered.
 
-If the word is also a coin you have open, like `cancel all order` with ORDER
-orders, the bar asks which you mean: that coin, or every market. For other
-commands, any word the bar could not place is shown under the bar as **Not
-used**, so it is never quietly ignored.
+Some words can mean two things, and then the bar asks which you mean:
+
+- `cancel all order` while you have ORDER orders open: that coin, or every market.
+- `close all buys`: long positions, or buy orders.
+
+`close it` and `cancel my order` are about one thing. With exactly one open, it
+is filled in for you to check. With several, the bar lists them.
+
+`cancel`, `kill`, `clear` and `remove` are about orders, unless you type
+"position": `kill my btc position` closes it.
+
+For commands that do not trade, a word the bar could not place is shown under
+the bar as **Not used**, so it is never quietly ignored.
 
 ### Module and settings commands
 
