@@ -7,6 +7,15 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — #4759 combined ceiling from CI's measurement
+
+After merging master `04994f2c93`, CI measured `719f20e7a6` 107 B over the projected cap below. The cap is rule 17 on
+CI's number: plus the 10240 B reserve, rounded up to a KiB. Hyperliquid stays within its cap.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [22947947](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52125568220/job/161181016444) | 22947840 | 22959104 |
+
 ## 2026-12-27 — #4759 merged with master: ceilings
 
 Merging master `04994f2c93` into #4759 (base `d7da982aae`). Each cap is max(master, PR, master + PR - base). Families not
