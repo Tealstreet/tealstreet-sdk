@@ -344,6 +344,29 @@ describe('manual page writes never fall back to the hosted RPC', () => {
       expect(sent(fake)).toEqual(['cancelOrders', 'cancelSymbolOrders', 'placeOrders']);
     });
 
+    it('sends what completes a write already begun, and nothing else', async () => {
+      const { fake, exchange: account } = await mirrored(() => undefined);
+      const stop = { ...order, type: OrderType.StopLoss, triggerPrice: 2, reduceOnly: true };
+      const completing = account.finishWrite(() => account.placeOrder(stop));
+      const another = expect(account.placeOrder(market)).rejects.toMatchObject({ outcome: 'notSent' });
+      await completing;
+      await another;
+      expect(sent(fake)).toEqual(['placeOrders']);
+    });
+
+    it('sets every leverage once it has begun', async () => {
+      let begun = false;
+      const { fake, exchange: account } = await mirrored(() => (begun ? undefined : 1));
+      const { loaded } = account.store;
+      vi.spyOn(account.store, 'loaded', 'get').mockReturnValue({ ...loaded, positionsComplete: true });
+      vi.spyOn(account, 'fetchPositions').mockImplementation(async () => {
+        begun = true;
+        return [{ symbol: 'BTCUSDT' }, { symbol: 'ETHUSDT' }] as never;
+      });
+      await account.setAllLeverage(5);
+      expect(sent(fake)).toEqual(['setLeverage', 'setLeverage']);
+    });
+
     it('sends everything while the data is current', async () => {
       const { fake, exchange: account } = await mirrored(() => 1);
       await account.placeOrder(market);
@@ -376,18 +399,15 @@ describe('manual page writes never fall back to the hosted RPC', () => {
     await exchange.cancelOrders([resting]);
     const [market, edit, limit, cancel] = command.mock.calls
       .filter(([sent]) => /^(place|amend|cancel)/.test((sent as { op: string }).op))
-      .map(([, options]) => options as { assertCurrent?(): void; beforeSend?(wrote: boolean): void });
+      .map(([, options]) => options as { assertCurrent?(): void; beforeSend?(): void });
     // `assertCurrent` is asked of answers too: old data must never cost one.
     for (const options of [market, edit, limit, cancel]) expect(options.assertCurrent).toBeUndefined();
     expect([limit.beforeSend, cancel.beforeSend]).toEqual([undefined, undefined]);
-    market.beforeSend!(false);
-    edit.beforeSend!(false);
+    market.beforeSend!();
+    edit.beforeSend!();
     data = 2;
-    expect(() => market.beforeSend!(false)).toThrow('may be old');
-    expect(() => market.beforeSend!(true)).toThrow('may be old');
-    expect(() => edit.beforeSend!(false)).toThrow('may be old');
-    // Its old order may be gone by now: the replacement still goes out.
-    expect(edit.beforeSend!(true)).toBeUndefined();
+    expect(() => market.beforeSend!()).toThrow('may be old');
+    expect(() => edit.beforeSend!()).toThrow('may be old');
   });
 
   it('times out locally and never sends after late readiness', async () => {

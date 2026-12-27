@@ -506,10 +506,10 @@ export interface CommandOptions {
    * Requires native httpCommandOwner metadata. */
   assertCurrent?(): void;
   /** Synchronously return undefined, or throw to keep a request of this command from being sent; the
-   * command then fails NotSent with that error's message and kind. Asked before each request goes out and
-   * never of an answer. `wrote` says that a write of this command has already gone out.
+   * command then fails NotSent with that error's message and kind. Asked before each request until the
+   * command's first write has gone out, and never of an answer: a command that has begun must finish.
    * Requires native httpCommandOwner metadata. */
-  beforeSend?(wrote: boolean): void;
+  beforeSend?(): void;
   /** Override the host deadline for this call only; same bounds as commandTimeoutMs.
    * The effective wait also enters the engine as receipt metadata; never the venue. */
   timeoutMs?: number;

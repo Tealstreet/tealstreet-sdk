@@ -17,6 +17,10 @@ export const ingestSourceFrame = (exchange: Exchange, buffer: ArrayBuffer, snaps
   return exchange.ingestSourceFrame(buffer, snapshot) !== false;
 };
 
+/** Sends a write that completes one already begun, even while the account data is old. See `RustEngineExchange`. */
+export const finishWrite = <T>(exchange: object, part: () => T): T =>
+  'finishWrite' in exchange && typeof exchange.finishWrite === 'function' ? exchange.finishWrite(part) : part();
+
 /** The exchange asks `source` before it prices or sizes an order: undefined means its data is too old. */
 export const setAccountDataSource = (exchange: Exchange, source: () => number | undefined): void => {
   if ('setAccountDataSource' in exchange && typeof exchange.setAccountDataSource === 'function')

@@ -141,13 +141,13 @@ test('command owner fence rejects a retired response before native continuation'
   await result;
 });
 
-const guarded = (beforeSend, prepareHttp, requestClass = 2) => {
+const guarded = (beforeSend, prepareHttp) => {
   let command;
   const r = rig(prepareHttp);
   r.host.engine.command = (json) => { command = JSON.parse(json).command; return ''; };
   r.host.engine.httpCommandOwner = () => command;
   const result = r.host.command({ op: 'placeOrders', orders: [] }, { beforeSend }).catch((error) => error);
-  const send = () => { r.host.execute({ ...prepare, requestClass }); return tick(); };
+  const send = (requestClass = 2) => { r.host.execute({ ...prepare, requestClass }); return tick(); };
   const done = (fields) => { r.host.execute({ op: 'done', command, ...fields }); return result; };
   return { ...r, send, done };
 };
@@ -180,15 +180,16 @@ test('a send check stops a request that waited, and the caller hears its reason'
   }
 });
 
-test('a send check is told once a write of its command has gone out, and not for a read', async () => {
-  for (const [requestClass, wrote] of [[1, false], [2, true]]) {
-    const asked = [];
-    const r = guarded((written) => { asked.push(written); }, () => ({ bind: () => ({ ready: () => true, dispatch: () => Promise.resolve({ status: 200, body: new Uint8Array() }) }) }), requestClass);
+test('a send check stands until the first write of its command has gone out: what follows, like the stop of an entry, always goes', async () => {
+  for (const [first, sent] of [['a read', 1], ['the entry', 2]]) {
+    let stale = false, dispatched = 0;
+    const r = guarded(() => { if (stale) old(); }, () => ({ bind: () => ({ ready: () => true, dispatch: () => { dispatched++; return Promise.resolve({ status: 200, body: new Uint8Array() }); } }) }));
+    await r.send(first === 'a read' ? 1 : 2);
+    assert.equal(dispatched, 1);
+    // The page sleeps between the two.
+    stale = true;
     await r.send();
-    assert.equal(asked.every((written) => written === false), true);
-    asked.length = 0;
-    await r.send();
-    assert.equal(asked.length > 0 && asked.every((written) => written === wrote), true);
+    assert.equal(dispatched, sent, first);
     await r.done({ result: '[]' });
     r.host.dispose();
   }

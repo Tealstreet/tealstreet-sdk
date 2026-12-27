@@ -2625,9 +2625,25 @@ export class RustEngineExchange extends BaseExchange {
     };
   };
 
+  private finishing = false;
+
+  /**
+   * Sends a write that completes one already begun, such as the stop of an entry that was placed: it goes
+   * out even while the account data is old. `part` must call the exchange before it awaits.
+   */
+  finishWrite = <T>(part: () => T): T => {
+    const outer = this.finishing;
+    this.finishing = true;
+    try {
+      return part();
+    } finally {
+      this.finishing = outer;
+    }
+  };
+
   /** Asked at admission, after each wait and before each send, never of an answer: a pause can fall anywhere. */
   private captureCurrentData = (method: string, args: unknown[]): (() => void) | undefined => {
-    const source = this.accountDataSource;
+    const source = this.finishing ? undefined : this.accountDataSource;
     return source && captureAccountData(source, method, args);
   };
 
@@ -2716,6 +2732,7 @@ export class RustEngineExchange extends BaseExchange {
     if (bulkCancel) this.pageBulkCancels += 1;
     try {
       if (this.isDelegatedMirror) throw this.pageWriterUnavailable(method);
+      const { finishing } = this;
       const assertCurrentData = this.captureCurrentData(method, args);
       assertCurrentData?.();
       const admitted = this.captureWorkerAdmission();
@@ -2748,7 +2765,7 @@ export class RustEngineExchange extends BaseExchange {
       if (this.isDisposed) throw this.workerOwnerChanged(method, args);
       if (this.isDelegatedMirror) throw this.pageWriterUnavailable(method);
       assertCurrentData?.();
-      return await send();
+      return await (finishing ? this.finishWrite(send) : send());
     } catch (error) {
       const callerReports =
         (this.options.callerReportsPlacementFailures || isOrderFenced(error)) &&
@@ -3751,7 +3768,7 @@ export class RustEngineExchange extends BaseExchange {
       timing?: WriteTiming;
       timeoutMs?: number;
       assertCurrent?: () => void;
-      beforeSend?: (wrote: boolean) => void;
+      beforeSend?: () => void;
       cancelRequestId?: string;
     } = {},
   ): Promise<T> => {
@@ -3884,7 +3901,7 @@ export class RustEngineExchange extends BaseExchange {
     command: { op: string; [field: string]: unknown },
     assertCurrent?: () => void,
     cancelRequestId?: string,
-    beforeSend?: (wrote: boolean) => void,
+    beforeSend?: () => void,
   ): Promise<T> => {
     try {
       if (command.op === 'placeOrders' || command.op === 'amendOrder' || command.op === 'amendOrderWithSymbol') {
@@ -4011,11 +4028,7 @@ export class RustEngineExchange extends BaseExchange {
       },
       assertCurrent,
       undefined,
-      // Once its old order is cancelled the new one must follow, or the order is lost.
-      assertCurrentData &&
-        ((wrote) => {
-          if (!wrote) assertCurrentData();
-        }),
+      assertCurrentData,
     );
     return Array.isArray(result) ? result : withReplacementClientOrderId(result.orderIds, result.clientOrderId);
   };
@@ -4275,9 +4288,11 @@ export class RustEngineExchange extends BaseExchange {
           continue;
         }
         try {
-          if (order) {
+          const close = order;
+          if (close) {
             attempted = true;
-            await this.placeOrders([order]);
+            // Algos are stopped and orders cancelled by now: a close-all that has begun must finish.
+            await this.finishWrite(() => this.placeOrders([close]));
           }
         } catch (error) {
           failures.set(key, { symbol: position.symbol, error });
@@ -4438,12 +4453,12 @@ export class RustEngineExchange extends BaseExchange {
       for (const position of positions) {
         assertCurrent();
         if (this.isDisposed) return;
-        await this.setLeverage(position.symbol, leverage, position.side);
+        await this.finishWrite(() => this.setLeverage(position.symbol, leverage, position.side));
       }
       for (const symbol of flatSymbols) {
         assertCurrent();
         if (this.isDisposed) return;
-        await this.setLeverage(symbol, leverage);
+        await this.finishWrite(() => this.setLeverage(symbol, leverage));
       }
     }
   };

@@ -152,6 +152,8 @@ Until the server has sent the account's prices, positions and orders again:
 - **The client can't see how you worked out an `amount`.** If a limit order's size comes from the balance or
   the position, check `current` first.
 - An order that was about to go out when the page slept is refused too, even if the data is fresh again.
+- What has begun finishes. If the page slept after an entry was sent, its stop still goes out; if it slept
+  during `nuke` or `nukePositions`, the remaining positions are still closed.
 - An order already sent is never sent again. An answer that comes back after the sleep still counts, and
   the order ends as the exchange said. With no answer within the order's time limit it fails with
   `outcome: 'unknown'`: check the open orders. Some devices count the sleep toward that limit.

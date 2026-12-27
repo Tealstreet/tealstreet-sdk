@@ -162,6 +162,7 @@ const ROUTE: Record<PublicMethod, 'worker' | 'mirror' | 'unsupported' | 'writer'
   ingestSourceFrame: 'mirror',
   setWorkerOwner: 'mirror',
   setAccountDataSource: 'mirror',
+  finishWrite: 'mirror',
   rememberSeenEndsFor: 'mirror',
 };
 

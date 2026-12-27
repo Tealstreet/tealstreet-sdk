@@ -598,7 +598,7 @@ describe('Rust native current-account reads', () => {
     expect(r.exchange.isNuking).toBe(false);
   });
 
-  it('counts a close that was answered after a sleep, and sends the rest once the data is new', async () => {
+  it('finishes a close-all that has begun when the page sleeps after its first close', async () => {
     const r = fixture('mexc');
     Object.assign(r.native, { httpCommandOwner: () => undefined });
     await r.start();
@@ -610,16 +610,12 @@ describe('Rust native current-account reads', () => {
       options: { isHedged: true },
     });
     const sides = () => r.commands.filter((c) => c.op === 'placeOrders').map((c) => c.orders?.[0].side);
-    let updated = false;
-    // The page sleeps as the first close goes out.
-    r.exchange.setAccountDataSource(() => (updated ? 2 : sides().length ? undefined : 1));
-    const nuking = r.exchange.nukePositions(3);
-    await vi.advanceTimersByTimeAsync(50);
-    expect(sides()).toEqual([OrderSide.Sell]);
-    updated = true;
-    await vi.advanceTimersByTimeAsync(5_000);
-    await nuking;
+    r.exchange.setAccountDataSource(() => (sides().length ? undefined : 1));
+    await r.exchange.nukePositions(3);
     expect(sides()).toEqual([OrderSide.Sell, OrderSide.Buy]);
+    await expect(
+      r.exchange.placeOrder({ symbol: 'BTCUSDT', side: OrderSide.Buy, type: OrderType.Market, amount: 1 }),
+    ).rejects.toMatchObject({ outcome: 'notSent' });
   });
 
   it('uses inverse notional even when the published base quantity is zero', async () => {

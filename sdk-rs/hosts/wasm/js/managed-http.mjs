@@ -114,9 +114,10 @@ export class ManagedHttp {
   assertSendable(resource) {
     this.assertCurrent(resource);
     const send = resource.sendCheck;
-    if (!send) return;
+    // A command that has begun must finish: its next request may be the stop of an entry already placed.
+    if (!send || send.wrote) return;
     try {
-      if (send.check(send.wrote) !== undefined) throw new Error('Invalid send check');
+      if (send.check() !== undefined) throw new Error('Invalid send check');
     } catch (error) {
       send.refusal = error;
       throw new HttpPreparationError('invalid');

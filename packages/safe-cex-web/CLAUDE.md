@@ -64,7 +64,10 @@ Usage is in [`README.md`](README.md).
   (`accountDataGate.ts` in safe-cex): only cancels and plain limits pass. It is asked again as the request
   goes out, with a number that changes at each sleep, so an order prepared before one never follows it.
   **Never ask it when an answer arrives** (the host's `beforeSend`, not `assertCurrent`): the order may rest
-  or have filled, and dropping the answer reports it `unknown`. An edit whose old order is cancelled goes on.
+  or have filled, and dropping the answer reports it `unknown`.
+  **A write that has begun must finish.** The host stops asking once a command's first write is out, because
+  some venues send an entry's stop, or an edit's new order, as a later request. Close-all and `setAllLeverage`
+  send their later parts through `finishWrite`; a host that places an entry's stop itself must too.
   The source must not reconnect or call the host itself there. New order fields count as not plain.
 - **A Hyperliquid key is checked with `userRole` before the engine is built** (`hyperliquidKeyCheck.ts`).
   The account checked is the one orders act for, `vault` before `applicationId`, as the engine picks it.
