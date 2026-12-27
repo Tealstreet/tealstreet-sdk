@@ -71,6 +71,10 @@ Arguments are checked as you type:
 If rounding changes your number, the slot says so. A value that is not valid is
 underlined in red with the reason — it is never changed for you.
 
+A comma can be the decimal point, so `0,5` is 0.5. A number that could mean two
+things, like `87,500`, is refused and the bar shows both ways to type it. If your
+browser's language writes decimals with a comma, `87,500` is 87.5.
+
 ### Choosing a market
 
 Type a symbol the way you know it: `btc`, `BTCUSDT` and `BTC-USDT` all work,
@@ -92,6 +96,30 @@ whatever your exchange calls the market. TradingView symbols like
   only when that account lists exactly the same one, spot or perp included. Otherwise the bar asks you to
   type a symbol.
 
+### Typing an order as a sentence
+
+You can type the whole order at once, and the slots are filled in for you to
+check:
+
+```
+buy 0.5 btc at 61000
+stop sell 0.5 btc at 58000
+buy $600 of btc at 40000
+close btc short
+```
+
+- With a price, a dollar size is worked out at that price: `$600` at 40000 is
+  0.015 BTC. Without one, the last price is used.
+- Nothing that changes the order is dropped. If the command cannot use a word, like
+  `reduce only` or `10x`, the bar names it and does not open the card. If you ask
+  for a limit but give no price, it asks for the price instead of sending a
+  market order.
+- To reduce a position, type the percentage to sell, with its `%`: `reduce btc by 30%`.
+  `by 30` is refused, because it could mean coins. `to 30%` is refused too, because it
+  says how much to keep, not how much to sell.
+- If a limit price would fill straight away, the card says so and shows how far
+  it is from the last price.
+
 ### Orders always ask first
 
 Commands that place, cancel or close orders show a confirmation card listing
@@ -101,7 +129,7 @@ exactly what will be sent. Hover a size or price to change it before you send;
 if anything changed, you get the new numbers to review instead of an order.
 
 The account is the one shown in the slot — your focused module's account
-unless you type `account=` to choose another.
+unless you name another, as in `buy 0.5 btc on main` or `account=main`.
 
 The order commands are:
 
@@ -116,9 +144,26 @@ The order commands are:
 | `positions:closeAll`                    | Close every position, or every one on one account                                       |
 | `leverage:set`                          | Set leverage                                                                            |
 
-"All" without an account means every account that is switched on. Any word
-the bar could not place, like a symbol after `cancel all`, is shown under the
-bar as **Not used** so it is never quietly ignored.
+"All" without an account means every account that is switched on. If you add a
+word these two commands cannot limit themselves by, like `close all perp` or
+`cancel all btc`, nothing is closed or cancelled: the bar says why and offers
+the single positions or markets that fit. A word no choice can follow, like
+`limit` or `50%`, or a side together with a coin in `cancel all btc buys`, is
+refused by name, with nothing offered.
+
+Some words can mean two things, and then the bar asks which you mean:
+
+- `cancel all order` while you have ORDER orders open: that coin, or every market.
+- `close all buys`: long positions, or buy orders.
+
+`close it` and `cancel my order` are about one thing. With exactly one open, it
+is filled in for you to check. With several, the bar lists them.
+
+`cancel`, `kill`, `clear` and `remove` are about orders, unless you type
+"position": `kill my btc position` closes it.
+
+For commands that do not trade, a word the bar could not place is shown under
+the bar as **Not used**, so it is never quietly ignored.
 
 ### Module and settings commands
 
