@@ -1668,7 +1668,10 @@ web_family! {
     web_late_replacement_2 => "web.lateReplacement", shard 2 of 4;
     web_late_replacement_3 => "web.lateReplacement", shard 3 of 4;
     web_low_count => "web.lowCount";
-    web_low_count_late => "web.lowCountLate";
+    web_low_count_late_0 => "web.lowCountLate", shard 0 of 4;
+    web_low_count_late_1 => "web.lowCountLate", shard 1 of 4;
+    web_low_count_late_2 => "web.lowCountLate", shard 2 of 4;
+    web_low_count_late_3 => "web.lowCountLate", shard 3 of 4;
 }
 
 #[test]
