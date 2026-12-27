@@ -1,5 +1,5 @@
 // @vitest-environment node
-import type { PlaceOrderOpts } from '../../types';
+import type { ExchangeName, PlaceOrderOpts } from '../../types';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -24,8 +24,9 @@ const refused = (orderId: string, message: string, orderType = 'market') => ({
   message,
   fields: { orderId, orderType, kind: 'rejected', outcome: 'rejected' },
 });
+const watchOn = (name: ExchangeName = 'paradex', orders = [market]) => new PlacementWatch(name, orders);
 const decide = async (ids: string[], events: Parameters<PlacementWatch['receiveEvent']>[0][], fills: string[] = []) => {
-  const watch = new PlacementWatch();
+  const watch = watchOn();
   events.forEach(watch.receiveEvent);
   for (const orderId of fills) watch.receiveFill({ orderId } as Parameters<PlacementWatch['receiveFill']>[0]);
   const settled = watch.settle(ids);
@@ -37,13 +38,14 @@ beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
 
 it('waits only on venues proven to decide on their stream', () => {
-  expect(decidesAfterAnswer('paradex')).toBe(true);
+  const venues = ['paradex', 'apexomni', 'blofin', 'kucoin', 'lighter', 'mexc'] as const;
+  expect(venues.map(decidesAfterAnswer)).toEqual(venues.map(() => true));
   expect(decidesAfterAnswer('okx')).toBe(false);
 });
 
 describe('settle', () => {
   it('returns as soon as the last order is decided', async () => {
-    const watch = new PlacementWatch();
+    const watch = watchOn();
     watch.receiveEvent(accepted('a'));
     let done = false;
     void watch.settle(['a', 'b']).then(() => (done = true));
@@ -56,6 +58,34 @@ describe('settle', () => {
 
   it('stops at the limit and names what is still undecided', async () => {
     expect(await decide(['a', 'b'], [accepted('a')])).toMatchObject({ live: ['a'], refused: [], undecided: ['b'] });
+  });
+
+  it.each([
+    ['mexc', market, 5, 250],
+    ['blofin', market, 5, 250],
+    ['blofin', { ...market, reduceOnly: true }, 2_500, 3_000],
+  ] as const)('on %s an order that shows as open and is then cancelled was refused', async (name, order, gap, hold) => {
+    const watch = watchOn(name, [order]);
+    watch.receiveEvent(accepted('a'));
+    const settled = watch.settle(['a']);
+    await vi.advanceTimersByTimeAsync(gap);
+    watch.receiveEvent(refused('a', 'cancelled'));
+    expect(await settled).toMatchObject({ live: [], refused: [{ error: { message: 'cancelled' } }] });
+
+    const open = watchOn(name, [order]);
+    let done = false;
+    open.receiveEvent(accepted('a'));
+    void open.settle(['a']).then(() => (done = true));
+    await vi.advanceTimersByTimeAsync(hold - 1);
+    expect(done).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(done).toBe(true);
+  });
+
+  it('counts a fill at once, without the hold', async () => {
+    const watch = watchOn('mexc');
+    watch.receiveFill({ orderId: 'a' } as Parameters<PlacementWatch['receiveFill']>[0]);
+    expect(await watch.settle(['a'])).toMatchObject({ live: ['a'], refused: [], undecided: [] });
   });
 });
 
@@ -105,5 +135,8 @@ describe('placementFailure', () => {
   it('counts an order refused after part of it filled as placed', async () => {
     const decisions = await decide(['a'], [refused('a', 'cancelled')], ['a']);
     expect(placementFailure('Venue', [market], ['a'], decisions)).toBeUndefined();
+    const named = refused('a', 'cancelled');
+    const partly = await decide(['a'], [{ ...named, fields: { ...named.fields, filled: 1 } }] as never);
+    expect(placementFailure('Venue', [market], ['a'], partly)).toBeUndefined();
   });
 });
