@@ -101,22 +101,6 @@ cases, at most 10 seconds apart:
 - An account that was ready keeps its data while disconnected, and its `ready` stays resolved. Its
   `current` says that the data may be old.
 
-## When the data is current
-
-`addAccount` returns `current`, and calls the account's `onCurrent(current)` each time it changes.
-While it is `true`, `exchange.store` holds the positions and orders as read on this connection.
-
-- It turns `false` as soon as the connection drops, before `onConnection(false)`. The old rows stay in
-  the store.
-- It turns `true` only when the server has sent both the positions and the orders again, complete.
-  `onConnection(true)` alone doesn't mean that, and neither does a change in the store.
-- It can also be `false` while connected: when the server is still reading the account, has itself
-  lost part of the exchange's data, or a message to the page was missed or could not be used. Right
-  after `ready` it may therefore still be `false` for a moment.
-- Removing the account, with its `dispose()` or the client's `close()`, turns it `false` for good.
-- A connection that dies silently is noticed only after up to about 30 seconds; `current` can't
-  change before that.
-
 ## After a phone sleeps
 
 A phone that wakes can hold a connection that looks open and is dead, with prices from before. When the
@@ -139,6 +123,22 @@ Until the server has sent the account's prices, positions and orders again:
 - An order already sent is never sent again. If its answer was lost it fails with `outcome: 'unknown'`:
   check the open orders.
 - A clock set forward by more than 10 seconds looks the same and costs one reconnect.
+
+## When the data is current
+
+`addAccount` returns `current`, and calls the account's `onCurrent(current)` each time it changes.
+While it is `true`, `exchange.store` holds the positions and orders as read on this connection.
+
+- It turns `false` as soon as the connection drops, before `onConnection(false)`. The old rows stay in
+  the store.
+- It turns `true` only when the server has sent both the positions and the orders again, complete.
+  `onConnection(true)` alone doesn't mean that, and neither does a change in the store.
+- It can also be `false` while connected: when the server is still reading the account, has itself
+  lost part of the exchange's data, or a message to the page was missed or could not be used. Right
+  after `ready` it may therefore still be `false` for a moment.
+- Removing the account, with its `dispose()` or the client's `close()`, turns it `false` for good.
+- A connection that dies silently is noticed only after up to about 30 seconds; `current` can't
+  change before that.
 
 ## Hyperliquid keys
 
