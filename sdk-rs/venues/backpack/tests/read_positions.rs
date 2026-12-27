@@ -4,7 +4,6 @@
 mod fresh_positions;
 use fresh_positions::Fixture;
 
-#[allow(dead_code)]
 mod support;
 use safe_cex_engine::Engine;
 use safe_cex_venue_backpack::{Backpack, Options};
