@@ -561,7 +561,16 @@ fn an_entry_whose_stop_the_venue_refuses_is_refused_unreserved() {
     let limit = json!({
         "symbol": "BTCUSDT", "side": "buy", "type": "limit", "amount": 0.2, "price": 59_900.0, "stopLoss": 59_000.0,
     });
-    for venue in ["cryptocom", "derive", "txflow", "coinbase", "kraken"] {
+    let mut bare_limit = limit.clone();
+    bare_limit.as_object_mut().unwrap().remove("stopLoss");
+    for venue in [
+        "cryptocom",
+        "derive",
+        "txflow",
+        "polymarket",
+        "coinbase",
+        "kraken",
+    ] {
         let refused = admit(venue, market.clone(), 0.0);
         assert_eq!(
             refused["message"].as_str(),
@@ -576,6 +585,17 @@ fn an_entry_whose_stop_the_venue_refuses_is_refused_unreserved() {
             "refused"
         };
         assert_eq!(resting["kind"], expected, "{venue} {resting}");
+        if venue == "kraken" {
+            continue;
+        }
+        // the venue's reason, not Auto SL's: a market order or turning Auto SL off would be refused too
+        for refused in [resting, admit(venue, bare_limit.clone(), 0.0)] {
+            assert_eq!(
+                refused["message"],
+                "Not sent. This venue can't attach a stop loss to a resting order of this type.",
+                "{venue} {refused}"
+            );
+        }
     }
     assert_eq!(admit("okx", market.clone(), 0.1)["kind"], "admitted");
     assert_eq!(admit("apexomni", market.clone(), 0.2)["kind"], "admitted");

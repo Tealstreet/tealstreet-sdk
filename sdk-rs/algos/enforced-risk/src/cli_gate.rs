@@ -1581,6 +1581,25 @@ fn order_sizing(symbol: &str, sizing: Sizing) -> OrderSizing {
     }
 }
 
+/// Auto SL's wording of a refusal, except where the venue's engine refuses any stop on a resting entry
+/// (`entry_stop_refused`): neither a market order nor turning Auto SL off helps there, so the core's own text stands.
+fn auto_worded(outcome: Outcome, book: &Book, admitted: &Candidate, mode: GateMode) -> Outcome {
+    let by_venue = book
+        .entry_stop_refused
+        .is_some_and(|refused| refused.resting)
+        && matches!(
+            &outcome,
+            Outcome::NotSent(refused) if matches!(
+                &refused.decision,
+                Decision::Refuse(refuse) if refuse.reason == Refusal::RestingNeedsStop
+            )
+        );
+    if !by_venue {
+        return auto_stop_worded(outcome);
+    }
+    enforce_opening_risk(book, admitted, mode)
+}
+
 /// Web's `planOpening` under Auto SL, as far as the CLI sends: the trader's own stop takes the auto
 /// stop's place for that order (TEAL-478); otherwise the core sizes the order against the auto stop
 /// and the maintainer, not the order, carries it.
@@ -1631,12 +1650,7 @@ fn auto_order_decision(
             ..
         } => (outcome, candidate, auto_stop, auto_sized),
     };
-    let outcome = if own_stop_under_auto {
-        auto_stop_worded(outcome)
-    } else {
-        outcome
-    };
-    let outcome = match outcome {
+    let outcome = match auto_worded(outcome, &frozen, &admitted, GateMode::Cap) {
         Outcome::Sent(sent) => sent,
         Outcome::NotSent(refused) => return Err(refusal_text(&refused.message, &frozen)),
     };
@@ -1672,7 +1686,7 @@ fn auto_order_decision(
             _ if sent > 0.0 => messages::sized_down_mode(requested, sent),
             _ => {
                 let core = enforce_opening_risk(&frozen, &admitted, GateMode::Refuse);
-                let reason = match auto_stop_worded(core) {
+                let reason = match auto_worded(core, &frozen, &admitted, GateMode::Refuse) {
                     Outcome::Sent(_) => String::new(),
                     Outcome::NotSent(refused) => format!(" {}", refused.message),
                 };
