@@ -1711,6 +1711,7 @@ fn a_symbol_with_an_unreadable_order_is_not_forgotten() {
             true,
             true,
             false,
+            false,
             &|_, _| false,
             world.now,
         )

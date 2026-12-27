@@ -7,6 +7,19 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — four venue ceilings for #4785 from CI's measurement on master `7b9fdd36a8`
+
+After merging master `7b9fdd36a8` into #4785 (`1bba65b9a0`), CI measured four venue modules over their caps, each the same
+for both targets. Each cap is rule 17 on CI's figure: plus the 10240 B reserve, rounded up to a KiB. The combined module
+passed in the same run, so it and every other cap are unchanged.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bybit | [3062360](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52166789442/job/161312606518) | 3061760 | 3073024 |
+| paradex | [2672723](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52166789442/job/161312606672) | 2672640 | 2683904 |
+| phemex | [2481164](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52166789442/job/161312606721) | 2481152 | 2492416 |
+| bitunix | [2382631](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52166789442/job/161312606505) | 2381824 | 2393088 |
+
 ## 2026-12-27 — combined module for #4715 on master with #4489
 
 CI measured `112218919192` on master `7aebf06472` (#4361, #4489) at 22975724 B. Web and Node modules are
