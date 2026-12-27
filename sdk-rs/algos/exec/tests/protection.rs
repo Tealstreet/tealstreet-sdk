@@ -131,6 +131,48 @@ fn sized_limit_stop_keeps_trigger_and_limit_distinct_and_native_amount() {
     assert_eq!(o["price"], 49000.);
     assert_eq!(o["triggerPrice"], 49500.);
 }
+fn run_on_spot(text: &str, change: impl FnOnce(&mut Value)) -> Port {
+    let mut p = port();
+    p.store["markets"][0]["isSpot"] = json!(true);
+    change(&mut p.store);
+    Exec::default().handle(&req(text), &mut p);
+    p
+}
+#[test]
+fn a_sized_spot_stop_buy_is_an_ordinary_buy_and_a_sell_still_closes() {
+    let p = run_on_spot("stop buy $500 at 51000", |_| {});
+    let o = &p.calls[0].2[0];
+    assert_eq!(o["type"], "stop_market");
+    assert_eq!(o["side"], "buy");
+    assert_eq!(o["reduceOnly"], false);
+    let p = run_on_spot("stop sell $500 at 49000", |_| {});
+    assert_eq!(p.calls[0].2[0]["reduceOnly"], true);
+    let (_, p) = run("stop buy $500 at 51000");
+    assert_eq!(p.calls[0].2[0]["reduceOnly"], true);
+}
+#[test]
+fn a_spot_buy_that_only_closes_a_position_is_refused_before_any_call() {
+    let short = |store: &mut Value| {
+        store["venue"] = json!("krakenspot");
+        store["positions"][0]["side"] = json!("short");
+    };
+    for text in ["stop buy at 51000", "stop 51000", "trail 1%"] {
+        let p = run_on_spot(text, short);
+        assert!(p.calls.is_empty(), "{text}");
+        let error = result(&p)["error"].as_str().unwrap();
+        assert!(error.contains("is a spot market"), "{text}: {error}");
+    }
+}
+#[test]
+fn a_spot_stop_buy_waits_for_a_healthy_private_stream() {
+    let stale = |store: &mut Value| {
+        store["socketHealth"] = json!({"privateInitialized":true,"privateHealthy":false});
+    };
+    let p = run_on_spot("stop buy $500 at 51000", stale);
+    assert!(p.calls.is_empty());
+    let p = run_on_spot("stop sell $500 at 49000", stale);
+    assert_eq!(p.calls.len(), 1);
+}
 #[test]
 fn unsupported_infinity_and_malformed_trigger_refuse_before_call() {
     let mut p = port();
@@ -150,7 +192,7 @@ fn unsupported_infinity_and_malformed_trigger_refuse_before_call() {
         assert_eq!(result(&p)["success"], false);
     }
 }
-fn run_on_spot(venue: &str, command: &str) -> Port {
+fn run_on_spot_venue(venue: &str, command: &str) -> Port {
     let mut p = port();
     p.store["venue"] = json!(venue);
     for market in p.store["markets"].as_array_mut().unwrap() {
@@ -199,7 +241,7 @@ fn a_spot_stop_sell_without_a_size_is_refused_with_the_traders_own_trigger() {
         ),
     ] {
         for venue in ["bybitspot", "kucoinspot", "hyperliquidspot", "hyperliquid"] {
-            let p = run_on_spot(venue, typed);
+            let p = run_on_spot_venue(venue, typed);
             assert!(p.calls.is_empty(), "{venue}: {typed}");
             assert_eq!(
                 result(&p)["error"],
@@ -207,7 +249,7 @@ fn a_spot_stop_sell_without_a_size_is_refused_with_the_traders_own_trigger() {
                     "stop: {symbol} is a spot market, so a stop sell needs a size, e.g. `{example}`; nothing was placed"
                 )
             );
-            let p = run_on_spot(venue, example);
+            let p = run_on_spot_venue(venue, example);
             let order = &p.calls[0].2[0];
             assert_eq!(order["symbol"], symbol);
             assert_eq!(order["side"], "sell");
@@ -222,7 +264,7 @@ fn a_spot_stop_sell_without_a_size_is_refused_with_the_traders_own_trigger() {
 fn a_spot_stop_buy_without_a_size_and_break_even_send_nothing() {
     for venue in ["bybitspot", "kucoinspot", "hyperliquidspot"] {
         for command in ["stop buy at 51000", "be"] {
-            let p = run_on_spot(venue, command);
+            let p = run_on_spot_venue(venue, command);
             assert!(p.calls.is_empty(), "{venue}: {command}");
             assert_eq!(result(&p)["success"], false, "{venue}: {command}");
         }

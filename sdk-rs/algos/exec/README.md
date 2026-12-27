@@ -41,6 +41,9 @@ issue one engine command at a time, preparing each successor from the current
 store; failures stop that symbol fan-out without retry. An explicit semicolon
 chain continues after failures as in TS, except a failed sleep/wait stops its
 remaining steps so a false condition cannot release a trade.
+On a Spot market a sized `stop buy` is sent as an ordinary buy, never reduce-only,
+and a buy that could only close a position (`stop buy` with no size, `trail`) is
+refused before any call, as cli-core does (TEAL-1255).
 Successful capture data contains only the native returned IDs, including [].
 The account budget now counts every dispatched call, not just @ slices.
 

@@ -41,6 +41,8 @@ pub(super) struct Watch {
     askable: bool,
     ask_at: f64,
     ask_delay: f64,
+    /// Where auto stop loss's own nearest stop for this trade rests, or was last written (TEAL-1162).
+    pub(super) last_stop: Option<f64>,
 }
 
 /// Since when the side has shown no row on a live connection, and the complete lists known by then.
@@ -124,6 +126,7 @@ impl Watch {
             askable: false,
             ask_at: 0.0,
             ask_delay: ASK_AGAIN_MS,
+            last_stop: None,
         }
     }
 
