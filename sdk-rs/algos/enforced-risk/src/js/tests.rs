@@ -1212,6 +1212,52 @@ fn two_stop_tighten(stops: Vec<Value>) -> Value {
     })
 }
 
+/// TEAL-1099: an out-of-date positions list proves no trade closed, whether or not its row was seen here first.
+#[test]
+fn an_out_of_date_positions_list_closes_no_trade() {
+    let settings = json!({
+        "mode": { "enabled": true, "autoStopLoss": true, "maxLoss": { "kind": "amount", "value": 500 } },
+        "frozen": { "main": { "BTCUSDT": { "long": { "value": 400, "from": { "kind": "amount", "value": 500 } } } } },
+    });
+    let held = |m: &Maintainer| {
+        let record: Value = serde_json::from_str(&m.frozen()).unwrap();
+        record["main"]["BTCUSDT"]["long"]["value"].as_f64()
+    };
+    let look = |m: &mut Maintainer, rows: Vec<Value>, positions_stale: bool, at: f64| {
+        let mut shown = view("okx", vec![], rows);
+        shown["positionsStale"] = json!(positions_stale);
+        shown["positionsRequestedAt"] = json!(T0 + at - 1.0);
+        let input = json!({
+            "account": "main", "view": shown, "listedMarkets": ["BTCUSDT"], "canAsk": true, "now": T0 + at,
+        });
+        step(m.note_store(&input.to_string()).unwrap())
+    };
+    for seen in [false, true] {
+        let mut m = Maintainer::new(&settings.to_string()).unwrap();
+        if seen {
+            look(&mut m, vec![position(1.0)], false, 0.0);
+        }
+        let mut at = 10_000.0;
+        for _ in 0..4 {
+            let said = look(&mut m, vec![], true, at);
+            assert_eq!(held(&m), Some(400.0), "out of date, seen {seen}, {at}");
+            assert_eq!(said["round"], json!(false), "seen {seen}, {at}");
+            at += 10_000.0;
+        }
+        // the row back on the next current list is the same trade
+        let mut back = Maintainer::new(&settings.to_string()).unwrap();
+        look(&mut back, vec![position(1.0)], false, 0.0);
+        look(&mut back, vec![], true, 10_000.0);
+        look(&mut back, vec![position(1.0)], false, 20_000.0);
+        assert_eq!(held(&back), Some(400.0));
+
+        // current, complete and flat: closed
+        look(&mut m, vec![], false, at);
+        look(&mut m, vec![], false, at + 5_000.0);
+        assert_eq!(held(&m), None, "current, seen {seen}");
+    }
+}
+
 /// S6: between two amends, the second stop moved nearer by the trader, or disowned by a fresh read, is left as is.
 #[test]
 fn a_tighten_amends_only_stops_still_auto_stop_losss_and_still_looser() {
