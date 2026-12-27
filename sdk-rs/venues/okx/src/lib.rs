@@ -985,9 +985,10 @@ impl Venue for Okx {
     }
 
     // OKX documents `reduceOnly` for stop, trailing and chase algos only, not `trigger` ones.
+    // Spot holds no position: it refuses such a buy itself and sends the sell without the flag.
     fn trigger_entries(&self) -> safe_cex_engine::model::TriggerEntries {
         safe_cex_engine::model::TriggerEntries::Conditional {
-            reduce_only: false,
+            reduce_only: self.is_spot(),
             time_in_force: false,
         }
     }
