@@ -6441,9 +6441,10 @@ Combined is master's 20,278,272 B plus this PR's own raise of 22,528 B. The expe
 CI measured `efd8f5e451` at 2672813 B, 173 B over the cap: this PR reads a moved older stop back, puts the old one
 back when Paradex closes it, and tells the trader once. The next commit, `5cad444bd5`, lets a refusal Paradex already
 showed decide the move. Two local family builds (Binaryen 132) that differ only in that commit measure 2673988 B and
-2676294 B, so it adds 2306 B, about 2675119 B in CI. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. The
+2676294 B, so it adds 2306 B.
+Merged with master `af9d20b7ee` the same build measures 2677273 B, 979 B more, so about 2676098 B in CI. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. The
 combined cap is unchanged. No CI hash exists yet for the new head.
 
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| paradex | 2675119 ([2672813](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52133056840/job/161204797859) + 2306) | 2672640 | 2685952 | 10833 | n/a |
+| paradex | 2676098 ([2672813](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52133056840/job/161204797859) + 2306 + 979) | 2672640 | 2686976 | 10878 | n/a |
