@@ -50,10 +50,10 @@ impl Entry {
 pub struct HeldSides {
     sides: BTreeMap<String, Unresolved>,
     record: BTreeMap<Side, Entry>,
-    /// Bumped on every change of `record`, so the resident republishes.
+    /// Bumped on every change of `record` and every newly confirmed stop, so the resident republishes.
     changes: u64,
     /// The resident's confirmed stops by id, symbol and side, for a rebuilt account's resident on this box
-    /// (TEAL-871). Memory only: unlike the holds they are not recorded.
+    /// (TEAL-871). Published as the record's `ids` (TEAL-656), and kept in memory only.
     confirmed: BTreeMap<(String, String, &'static str), ScopedStop>,
     /// What a resident knows of the account's open trades, for a rebuilt account's too (TEAL-1071). Memory only.
     trades: TradeMemory,
@@ -437,6 +437,7 @@ impl HeldSides {
         listed: Option<&BTreeSet<&str>>,
         now: f64,
     ) {
+        let named: BTreeSet<_> = self.confirmed.keys().cloned().collect();
         for stop in confirmed {
             let key = stop.key();
             let later = self
@@ -458,6 +459,10 @@ impl HeldSides {
                 .min_by(|a, b| a.at.total_cmp(&b.at))
                 .map(ScopedStop::key);
             oldest.map(|key| self.confirmed.remove(&key));
+        }
+        // a stop gone needs no frame: a client's record of an id no order has names nothing
+        if self.confirmed.keys().any(|key| !named.contains(key)) {
+            self.changes += 1;
         }
         if !self.confirmed.is_empty() {
             self.kept_at = now;
@@ -497,10 +502,20 @@ impl HeldSides {
         self.changes
     }
 
-    /// The record of `account`'s holds as the ownership record stores it, or None while empty.
+    /// The record of `account`'s holds and of the stops confirmed the resident's (`ids`, each at the
+    /// time it became so), as the ownership record stores them, or None while empty.
     pub(super) fn record(&self, account: &str) -> Option<Value> {
+        let mut record = serde_json::Map::new();
+        if !self.confirmed.is_empty() {
+            let mut ids: BTreeMap<&str, f64> = BTreeMap::new();
+            for stop in self.confirmed.values() {
+                let at = ids.entry(&stop.id).or_insert(stop.at);
+                *at = at.max(stop.at);
+            }
+            record.insert("ids".into(), json!({ account: ids }));
+        }
         if self.record.is_empty() {
-            return None;
+            return (!record.is_empty()).then_some(Value::Object(record));
         }
         let sides: serde_json::Map<String, Value> = self
             .record
@@ -519,7 +534,8 @@ impl HeldSides {
                 })
             })
             .collect();
-        Some(json!({ "holds": { account: sides } }))
+        record.insert("holds".into(), json!({ account: sides }));
+        Some(Value::Object(record))
     }
 }
 
@@ -1079,6 +1095,31 @@ mod tests {
         assert_eq!(ids(&sides), ["b"], "a is no longer listed");
         assert!(!sides.idle(NOW + CONFIRMED_FOR_MS));
         assert!(sides.idle(NOW + CONFIRMED_FOR_MS + 1.0));
+    }
+
+    // TEAL-656: a newly confirmed stop is a change to publish, its removal or a repeat is not, and
+    // the record names it with or without a hold beside it.
+    #[test]
+    fn the_record_names_confirmed_stops_and_counts_each_new_one_once() {
+        let mut sides = HeldSides::default();
+        assert_eq!(sides.record("main"), None);
+        sides.keep_confirmed([scoped("a", 1.0)], None, NOW);
+        assert_eq!(
+            sides.record("main"),
+            Some(json!({ "ids": { "main": { "a": 1.0 } } }))
+        );
+        let once = sides.changes();
+        assert_ne!(once, 0);
+        sides.keep_confirmed([scoped("a", 2.0)], None, NOW);
+        assert_eq!(sides.changes(), once, "the same stop");
+        held(&mut sides, "BTCUSDT", &["b"], NOW);
+        let with_hold = sides.record("main").unwrap();
+        assert_eq!(with_hold["ids"]["main"], json!({ "a": 2.0 }));
+        assert_eq!(with_hold["holds"]["main"].as_object().unwrap().len(), 1);
+        let before = sides.changes();
+        sides.keep_confirmed([], Some(&BTreeSet::new()), NOW);
+        assert_eq!(sides.changes(), before, "none is left to name");
+        assert!(sides.record("main").unwrap().get("ids").is_none());
     }
 
     // #4464 CodeRabbit: one id confirmed on two symbols is two stops, so a rebuilt account's
