@@ -941,7 +941,7 @@ fn listed_open(
         .iter()
         .any(|row| row.contracts.is_finite() && row.contracts != 0.0)
     {
-        return (!view.positions_stale).then_some(true);
+        return (!stale).then_some(true);
     }
     let flat = rows
         .iter()
