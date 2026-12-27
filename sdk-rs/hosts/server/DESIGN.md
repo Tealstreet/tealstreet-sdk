@@ -691,6 +691,7 @@ explicit user action; no speculative restore or automatic cross-box replay runs.
   - The key that verified the token decides the namespace, never a claim: Flowstack's users are always `fs:<app-slug>:<32 hex>`, and a Tealstreet token naming an `fs:` id is refused.
   - A Flowstack token needs `iss` `https://api.flowstack.build`, an unexpired `exp` and a `userId` of exactly `<app-slug>:<32 hex>`; no other claim is read. `chatHandle`, `builderFeeExempt` and `blofinBrokerId` are ignored, and so are an init's `hyperliquidBuilder` and `okxBrokerId`, so its orders carry the server's own broker codes.
   - `fs:` users are COSIGNED only. A `delegated-key-req`, a DELEGATED init and a DELEGATED resume are each refused with `reason:"delegated_not_offered"` and `transient:false`, before a handover key is offered, and `obtain_with_setup` refuses to install such a key for any caller. The router refuses the init on its own as well.
+  - `okxspot` and `okxdemospot` get that same refusal for every user, with their own message, until their live check on our servers passes (`delegated::held`, TEAL-1256), and `delegated::enabled` is false for both. Their COSIGNED account identity reads `delegated::hosted` and doesn't change.
   - `fs:` users open accounts only on `TEALSTREET_FLOWSTACK_EXCHANGES`, private and public-only alike. Any other exchange is refused with `reason:"exchange_not_offered"`, `transient:false` and a message naming the supported ones, before a possession proof starts or a slot is taken; `apply-settings` answers with the same message, and `obtain_with_setup` refuses it for any caller. A testnet is the same venue id with `testnet`, so it follows its id. Flowstack accounts use one Hyperliquid account for perps and spot: `hyperliquid` with `enableSpotMarkets`, not `hyperliquidspot`.
   - Neither issuer's token may carry `aud`: the verifier expects none and refuses one.
   - Renewal is the ordinary one: the client reconnects with the renewed token and its resume id, and a resume binds to the user, so a token for another user takes nothing over.
@@ -1617,7 +1618,7 @@ Account construction, from `init`:
      fingerprint leaves out a builder that is the engine's own default (wallet and fee), so an
      init that names it and one that names none join the same account (TEAL-965). An explicit 0,
      another fee or another wallet still differs;
-   - on OKX venues (`okx`, `okxeu`, `okxdemo`, `okxeudemo`) of a private account, the init's
+   - on OKX venues (`okx`, `okxeu`, `okxdemo`, `okxeudemo`, `okxspot`, `okxdemospot`) of a private account, the init's
      optional `okxBrokerId` becomes `extra.okxBrokerId` only when it is 1-16 ASCII
      alphanumerics (a valid OKX `tag`). Anything else, including a non-string, is dropped
      without refusing the init, and the engine sends the main code. COSIGNED and DELEGATED
