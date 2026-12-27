@@ -1,3 +1,4 @@
+import { SLEEP_GAP_MS } from './answerWait';
 import { nanoid } from 'nanoid';
 import Emitter from 'tiny-emitter';
 
@@ -45,7 +46,9 @@ const WAITING_REDIAL_INTERVAL_MS = 5_000;
 const RENEWAL_LEAD_MS = 30_000;
 const CONNECT_TIMEOUT_MS = 4_000;
 /** How long a slept socket is kept for the answers to requests it already took. */
+// Shorter than `answerWait.ts`: new orders and cancels wait for the new socket meanwhile.
 const ANSWER_GRACE_MS = 2_000;
+const SILENCE_LIMIT_MS = 25_000;
 const CONNECT_AUDIT_MARGIN_MS = 2_000;
 const CONNECT_CHECK_TICK_MS = 1_000;
 
@@ -465,11 +468,13 @@ export class HOWWebSocket {
 
   private armSilenceReconnect = () => {
     clearTimeout(this.lastMessageTimeout);
+    const dueAt = Date.now() + SILENCE_LIMIT_MS;
     this.lastMessageTimeout = this.observedTimeout(() => {
-      if (!this.isDisposed) {
-        this.ws?.retryConnection();
-      }
-    }, 25_000);
+      if (this.isDisposed) return;
+      // Late means the page slept: an answer to a sent request may be waiting to be read.
+      if (this._activeEventHandlers.size && Date.now() - dueAt > SLEEP_GAP_MS) this.replaceSocket();
+      else this.ws?.retryConnection();
+    }, SILENCE_LIMIT_MS);
   };
 
   ping = () => {

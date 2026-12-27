@@ -125,7 +125,9 @@ export class ManagedHttp {
   }
 
   noteReleased(resource) {
-    if (resource.sendCheck && resource.requestClass === 'orderWrite') resource.sendCheck.wrote = true;
+    if (resource.requestClass !== 'orderWrite') return;
+    if (resource.sendCheck) resource.sendCheck.wrote = true;
+    resource.answered = this.host.transport.awaitAnswer?.();
   }
 
   cancel(token) {
@@ -133,6 +135,7 @@ export class ManagedHttp {
     const resource = this.resources.get(token);
     if (!resource) return;
     this.resources.delete(token);
+    resource.answered?.();
     this.host.stageCauses.delete(`prepare:${token}`);
     resource.controller.abort(ENGINE_CANCEL_REASON());
     if (resource.wake !== undefined) this.host.transport.clearTimeout(resource.wake);
@@ -409,7 +412,8 @@ export function prepareFetch(request, fetcher = globalThis.fetch) {
       const url = new URL(packet.url);
       if (bound || packet.request !== request.request || packet.method !== request.method
         || url.origin !== original.origin || packet.route !== request.route) throw new Error('HTTP preparation mismatch');
-      const signal = AbortSignal.any([packet.signal, AbortSignal.timeout(Math.max(1, deadline - Date.now()))].filter(Boolean));
+      const limit = packet.endsBySignal && packet.signal ? undefined : AbortSignal.timeout(Math.max(1, deadline - Date.now()));
+      const signal = AbortSignal.any([packet.signal, limit].filter(Boolean));
       const init = { method: packet.method, headers: { ...packet.headers }, body: packet.body, signal, redirect: 'error' };
       new Request(url, init); // Validate the exact immutable dispatch packet now.
       bound = true;

@@ -146,6 +146,9 @@ const UNANSWERED_OPS = new Set([
 const CHUNK_BYTES = 16 * 1024;
 const MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
+/** An order write's time limit in the engine. */
+const UNSENT_WRITE_LIMIT_MS = 20_000;
+const SLEEP_GAP_MS = 10_000;
 const COMMAND_WAIT_ORDERS = 32;
 const COMMAND_WAIT_PER_ORDER_MS = 2_000;
 const MAX_COMMAND_WAIT_MS = 2_147_483_647;
@@ -753,7 +756,8 @@ export class EngineHost {
         receiptKey: `${this.receiptSession ??= receiptSession(this.entropy)}:${reply}`, commandId: reply, orderIdentities: [] };
     } catch (error) { return Promise.reject(error); }
     if (reply !== undefined && assertCurrent) this.commandAdmissions.set(reply, assertCurrent);
-    if (reply !== undefined && beforeSend) this.commandSendChecks.set(reply, { check: beforeSend, wrote: false });
+    const sendCheck = WRITE_COMMANDS.has(command.op) ? this.unsentLimit(beforeSend) : beforeSend;
+    if (reply !== undefined && sendCheck) this.commandSendChecks.set(reply, { check: sendCheck, wrote: false });
     const promise = reply === undefined
       ? Promise.resolve()
       : new Promise((resolve, reject) => this.commands.set(reply, { resolve, reject, identity, onEvent, onStage,
@@ -777,10 +781,12 @@ export class EngineHost {
             ? this.transport : globalThis;
           const notify = () => {
             if (this.deferHttpNotification(notify)) return;
+            const early = this.sleptBefore(startedAt + timeoutMs);
+            if (early && this.commands.has(reply)) { timer = clock.setTimeout(notify, early); return; }
             const current = this.commands.get(reply);
             if (current) this.settleCommand(reply, new CommandTimeoutError(timeoutMs, current.identity, current.evidence), true);
           };
-          const timer = clock.setTimeout(notify, Math.max(0, timeoutMs - (this.transport.now() - startedAt)));
+          let timer = clock.setTimeout(notify, Math.max(0, timeoutMs - (this.transport.now() - startedAt)));
           pending.clearDeadline = () => clock.clearTimeout(timer);
           // Also tolerate synchronous timer adapters and disposal during scheduling.
           if (this.commands.get(reply) !== pending) {
@@ -835,6 +841,30 @@ export class EngineHost {
         if (evidence.stage === 'accepted') evidence.stage = 'sent';
       } else if (owner === undefined) evidence.unattributedSend = true;
     }
+  }
+
+  /** How long a timer that just fired still has to run, when a sleep was left out of the engine's time. */
+  sleptBefore(at) {
+    if (!this.transport.awaitAnswer) return 0;
+    const early = at - this.transport.now();
+    return early > 1_000 ? early : 0;
+  }
+
+  /**
+   * `check`, plus a write's own limit: an order the device slept on before anything of it was sent must
+   * not go out late. The engine's time leaves the sleep out, so it cannot tell.
+   */
+  unsentLimit(check) {
+    if (!this.transport.awaitAnswer || typeof this.engine.httpCommandOwner !== 'function') return check;
+    const wall = Date.now();
+    const startedAt = this.transport.now();
+    return () => {
+      const elapsed = Date.now() - wall;
+      if (elapsed >= UNSENT_WRITE_LIMIT_MS && elapsed - (this.transport.now() - startedAt) > SLEEP_GAP_MS) {
+        throw new ExchangeError('Request timed out', { kind: 'timeout', outcome: 'notSent' });
+      }
+      return check?.();
+    };
   }
 
   /** A response arrived for a request `owner` owns. */
@@ -1299,6 +1329,7 @@ export class EngineHost {
     const id = action.request;
     const controller = new AbortController();
     this.requests.set(id, controller);
+    let answered;
     let prepared;
     let bound;
     try {
@@ -1312,6 +1343,7 @@ export class EngineHost {
         signal: controller.signal,
       };
       let response;
+      if (packet.method !== 'GET') answered = this.transport.awaitAnswer?.();
       if (action.deadlineMs === undefined) {
         response = await this.transport.request(packet);
       } else {
@@ -1347,6 +1379,7 @@ export class EngineHost {
         if (!this.disposed) this.run(this.invoke(this.engine.httpFailed, id, message, this.transport.now()));
       }
     } finally {
+      answered?.();
       bound?.cancel?.();
       prepared?.cancel?.();
       this.requests.delete(id);
@@ -1863,6 +1896,12 @@ export class EngineHost {
         const notify = () => {
           if (this.deferHttpNotification(notify)) return;
           if (fired || this.disposed || (armed && this.timers.get(id) !== handle)) return;
+          const early = this.sleptBefore(action.at);
+          if (early) {
+            handle = transport.setTimeout(notify, early);
+            this.timers.set(id, handle);
+            return;
+          }
           fired = true;
           this.timers.delete(id);
           this.run(this.invoke(engine.timer, id, transport.now()));

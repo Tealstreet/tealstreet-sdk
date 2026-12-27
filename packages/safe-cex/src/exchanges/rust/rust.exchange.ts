@@ -73,6 +73,7 @@ import type { RustPublicFeedPort } from './publicFeed';
 import type { BracketLinkFacts, RestartRestore } from './restartState';
 import type { FailedPrivateReadKind } from './startupDiagnostics';
 
+import { SLEEP_GAP_MS } from '@tealstreet/http-over-websocket/src/answerWait';
 import {
   commandWaitMs,
   DEFAULT_COMMAND_TIMEOUT_MS,
@@ -391,6 +392,9 @@ const partialFillOf = (fields: EngineEvent['fields'] | undefined): PartialFill |
   return { orderId, symbol, side, amount, filled };
 };
 
+/** How often the clock is read while a write is unanswered, so that a longer gap is a sleep. */
+const ANSWER_BEAT_MS = 2_000;
+
 const synchronizedEngineTransport = (noteClockJump: (now: number, utc: number) => void): Transport => {
   // Keep scheduling stable across clock corrections and clocks that stop in
   // suspend. Clock reads record a correction and defer resync; EngineHost
@@ -399,10 +403,34 @@ const synchronizedEngineTransport = (noteClockJump: (now: number, utc: number) =
   const started = performance.now();
   let sampledMonotonic = started;
   let sampledWall = Date.now();
+  // Some devices' clocks keep running in suspend. A sleep with a sent write unanswered is left out
+  // of the engine's time, or every limit on that write would pass before its answer is read.
+  let slept = 0;
+  let lastRead = started;
+  let unanswered = 0;
+  let beat: ReturnType<typeof setInterval> | undefined;
+  const awakeTime = () => {
+    const read = performance.now();
+    const gap = read - lastRead;
+    if (unanswered > 0 && gap > SLEEP_GAP_MS) slept += gap - ANSWER_BEAT_MS;
+    lastRead = read;
+    return read - slept;
+  };
   return {
     ...nativeTransport(),
+    awaitAnswer: () => {
+      awakeTime();
+      if (unanswered++ === 0) beat = setInterval(awakeTime, ANSWER_BEAT_MS);
+      let waiting = true;
+      return () => {
+        if (!waiting) return;
+        waiting = false;
+        awakeTime();
+        if (--unanswered === 0) clearInterval(beat);
+      };
+    },
     now: () => {
-      const monotonic = performance.now();
+      const monotonic = awakeTime();
       const wall = Date.now();
       const now = origin + (monotonic - started);
       if (Number.isFinite(monotonic) && Number.isFinite(wall)) {

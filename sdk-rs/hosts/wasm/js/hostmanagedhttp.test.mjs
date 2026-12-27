@@ -195,6 +195,91 @@ test('a send check stands until the first write of its command has gone out: wha
   }
 });
 
+/** A transport whose clock leaves sleep out, as the SDK's own does: `asleep` moves only the wall clock. */
+const sleeper = (t, r) => {
+  const waiting = new Set();
+  let wall = 1_000_000;
+  t.mock.method(Date, 'now', () => wall);
+  r.host.transport.awaitAnswer = () => { const answer = {}; waiting.add(answer); return () => waiting.delete(answer); };
+  return { waiting, asleep(ms) { wall += ms; } };
+};
+const answering = () => ({ bind: () => ({ ready: () => true, dispatch: () => Promise.resolve({ status: 200, body: new Uint8Array() }) }) });
+
+test('an order the device slept on before it was sent is refused, not sent late', async (t) => {
+  for (const [slept, sent] of [[60_000, false], [0, true]]) {
+    await t.test(`${slept} ms`, async (t) => {
+      const r = rig(answering);
+      const { asleep } = sleeper(t, r);
+      let command;
+      r.host.engine.command = (json) => { command = JSON.parse(json).command; return ''; };
+      r.host.engine.httpCommandOwner = () => command;
+      const result = r.host.command({ op: 'placeOrders', orders: [] }).catch((error) => error);
+      asleep(slept);
+      r.host.execute({ ...prepare, requestClass: 2 });
+      await tick();
+      assert.equal(r.events.some(([kind]) => kind === 'claim'), sent);
+      r.host.execute({ op: 'done', command, ...(sent ? { result: '[]' } : { error: 'failed', detail: { message: 'failed', outcome: 'notSent' } }) });
+      if (!sent) assert.deepEqual([(await result).outcome, (await result).kind], ['notSent', 'timeout']);
+      await result;
+      r.host.dispose();
+    });
+  }
+});
+
+test('the clock is told of a sent write until its answer is in, and never of a read', async (t) => {
+  for (const [requestClass, expected] of [[2, 1], [4, 0]]) {
+    await t.test(`class ${requestClass}`, async (t) => {
+      let answer;
+      const r = rig(() => ({ bind: () => ({ ready: () => true, dispatch: () => new Promise((resolve) => { answer = resolve; }) }) }));
+      const { waiting } = sleeper(t, r);
+      r.host.execute({ ...prepare, requestClass });
+      await tick();
+      assert.equal(waiting.size, expected);
+      answer({ status: 200, body: new Uint8Array() });
+      await tick();
+      assert.equal(waiting.size, 0);
+      r.host.dispose();
+    });
+  }
+});
+
+test('an older-style request is covered the same way, whatever ends it', async (t) => {
+  for (const [method, ending, expected] of [['POST', 'answer', 1], ['DELETE', 'failure', 1], ['GET', 'answer', 0]]) {
+    await t.test(`${method} ${ending}`, async (t) => {
+      let settle;
+      const r = rig(answering);
+      const { waiting } = sleeper(t, r);
+      r.host.transport.request = () => new Promise((resolve, reject) => {
+        settle = () => (ending === 'answer' ? resolve({ status: 200, body: new Uint8Array() }) : reject(new Error('cut off')));
+      });
+      r.host.execute({ op: 'http', request: 9, method, url: 'https://venue.test/order', headers: [], body: '{}' });
+      await tick();
+      assert.equal(waiting.size, expected);
+      settle();
+      await tick();
+      assert.equal(waiting.size, 0);
+      r.host.dispose();
+    });
+  }
+});
+
+test('an engine timer that a sleep made overdue runs when the engine says, not on waking', async (t) => {
+  const r = rig(answering);
+  sleeper(t, r);
+  const fired = [];
+  r.host.engine.timer = (id, now) => { fired.push([id, now]); return ''; };
+  r.host.execute({ op: 'setTimer', timer: 3, at: 20_000 });
+  const run = () => { const [[id, { fn }]] = r.timers; r.timers.delete(id); fn(); };
+  r.at(2_000);
+  run();
+  assert.deepEqual(fired, []);
+  assert.equal([...r.timers.values()][0].at, 20_000);
+  r.at(20_000);
+  run();
+  assert.deepEqual(fired, [[3, 20_000]]);
+  r.host.dispose();
+});
+
 test('an owner-checked command refuses an older engine without native command metadata', async () => {
   const r = rig(() => { assert.fail('older engine prepared'); });
   r.host.engine.command = () => { assert.fail('older engine admitted'); };
