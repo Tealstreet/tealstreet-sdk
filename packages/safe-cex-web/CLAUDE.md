@@ -53,6 +53,12 @@ Usage is in [`README.md`](README.md).
   from a 1008 close, a failed dial with a JWT past its own expiry, or `getToken` throwing
   `TokenRefusedError`. A 1008 on a connection the server had answered is a token running out: it
   renews quietly. Never guess refused from failed dials: a rate limit or a full server looks the same.
+- **A Flowstack session's orders go through the trade tunnel** (`orderRoute.ts`), known by the token's
+  `iss`. The engine picks the route before it writes the request, so edits and cancels take it too;
+  only `/info` goes direct. A tunnel out of reach fails the order `notSent` after 20 s: never add a
+  fallback to direct or to the HTTP proxy. An order cut off after it was sent is `unknown` and is
+  never sent again. Sign-in and renewal ask `getToken` each time, never a kept token: the tunnel
+  asks for a new one 30 s before the old one ends. Other sessions never open the tunnel.
 - A Hyperliquid account needs `applicationId`, the wallet holding the funds. With only the API wallet
   the join succeeds and orders go out, but the balance, orders and positions never arrive.
 

@@ -2880,6 +2880,7 @@ mod tests {
             positions,
             positions_complete: false,
             orders_stale: false,
+            positions_stale: false,
         };
         assert_eq!(
             first_unloaded(Loaded::default(), true, true),

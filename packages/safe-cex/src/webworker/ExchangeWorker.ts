@@ -154,7 +154,7 @@ export class ExchangeWorker {
    * construction and once recovery ends.
    */
   private readonly _optionInterest = new Map<string, string[]>();
-  private _tickerInterest?: string[] | 'all';
+  private _tickerInterest?: ReturnType<typeof tickerInterestOf>;
   private _builderFeeBps?: number | null;
   private _latestUiState: StoreWorkerPayload | null = null;
 
@@ -949,7 +949,7 @@ export class ExchangeWorker {
     for (const [viewId] of exchange.getOptionInterest())
       if (!this._optionInterest.has(viewId)) exchange.setOptionInterest(viewId, []);
     for (const [viewId, symbols] of this._optionInterest) exchange.setOptionInterest(viewId, symbols);
-    if (this._tickerInterest) exchange.setTickerInterest(this._tickerInterest);
+    if (this._tickerInterest) exchange.setTickerInterest(...this._tickerInterest);
     if (this._builderFeeBps !== undefined) exchange.setBuilderFeeBps(this._builderFeeBps);
   }
 
@@ -958,6 +958,7 @@ export class ExchangeWorker {
       | {
           optionInterest?: { viewId?: unknown; symbols?: unknown };
           tickerInterest?: unknown;
+          visibleTickers?: unknown;
           builderFeeBps?: unknown;
         }
       | undefined,

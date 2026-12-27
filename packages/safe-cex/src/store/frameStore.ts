@@ -836,6 +836,9 @@ export class FrameStore {
       ...(this.statusLoaded.orders && this.statusLoaded.ordersStale === true && this.hasAccountState
         ? { ordersStale: true }
         : {}),
+      ...(this.statusLoaded.positions && this.statusLoaded.positionsStale === true && this.hasAccountState
+        ? { positionsStale: true }
+        : {}),
     };
 
     let changed = false;

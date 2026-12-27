@@ -32,6 +32,8 @@ await exchange.placeOrder(order);
   wallet's address and `secret` is its private key, which stays in the page. The client works out
   `hyperliquidSignerAddress`, which the server requires, from `secret`.
 - `ready` rejects if the server refuses the account. The same message arrives as an `error` event.
+- `getToken` is asked on every connection. For a Flowstack session it is also asked when the order
+  route signs in or renews, so always return a current token.
 - `onConnection(false, problem)` says why the client can't connect: `unavailable` (it retries) or
   `tokenRefused` (only another token helps, and a pending `ready` rejects with `TokenRefusedError`).
 - One client per page. Add every account to it; `close()` ends their sessions on the server.
