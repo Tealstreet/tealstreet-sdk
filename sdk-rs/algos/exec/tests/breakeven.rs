@@ -751,6 +751,65 @@ async fn finished_stops_and_an_open_entrys_own_stop_are_left_alone() {
     .await;
 }
 
+/// Bitunix and KuCoin name a leg's entry only in its id (TEAL-1183).
+#[tokio::test(start_paused = true)]
+async fn a_waiting_entrys_own_stop_is_never_moved_or_cancelled() {
+    fn entry() -> Order {
+        let mut entry = order("e", OrderSide::Buy, 45_000., 2.);
+        entry.kind = OrderType::Limit;
+        entry.reduce_only = false;
+        entry
+    }
+    local(async {
+        let mut copy = stop("e__stop_loss", 44_000., 2.);
+        copy.reduce_only = false;
+        let mut native = stop("native", 44_000., 1.);
+        native.parent_id = Some("e".into());
+        for leg in [stop("e__sl", 44_000., 2.), copy, native] {
+            for (own, sent) in [
+                (vec![], vec!["place stop 50000"]),
+                (vec![stop("own", 47_000., 0.)], vec!["edit own 50000"]),
+                (
+                    vec![stop("own", 47_000., 0.01)],
+                    vec!["place stop 50000", "cancel own"],
+                ),
+            ] {
+                let rows = [vec![entry(), leg.clone()], own].concat();
+                let run = Run::start(Venue::new("bitunix", rows), "be");
+                run.ok().await;
+                assert_eq!(run.venue.sent(), sent, "{}", leg.id);
+            }
+        }
+    })
+    .await;
+}
+/// Without a waiting entry that opens the position, the same stop is the position's.
+#[tokio::test(start_paused = true)]
+async fn a_stop_whose_entry_no_longer_waits_is_the_positions() {
+    type Change = fn(&mut Order);
+    let changes: [Change; 6] = [
+        |entry| entry.id = "other".into(),
+        |entry| entry.status = OrderStatus::Closed,
+        |entry| entry.side = OrderSide::Sell,
+        |entry| entry.symbol = "ETHUSDT".into(),
+        |entry| entry.reduce_only = true,
+        |entry| entry.close = Some(true),
+    ];
+    local(async {
+        for (index, change) in changes.into_iter().enumerate() {
+            let mut entry = order("e", OrderSide::Buy, 45_000., 2.);
+            entry.kind = OrderType::Limit;
+            entry.reduce_only = false;
+            change(&mut entry);
+            let leg = stop("e__sl", 44_000., 2.);
+            let run = Run::start(Venue::new("bitunix", vec![entry, leg]), "be");
+            run.ok().await;
+            assert_eq!(run.venue.sent(), ["edit e__sl 50000"], "case {index}");
+        }
+    })
+    .await;
+}
+
 #[test]
 fn an_attached_leg_is_told_apart_by_the_auto_stop_rule() {
     use safe_cex_enforced_risk::{attached_legs::attached_leg_entry, port::order_of};

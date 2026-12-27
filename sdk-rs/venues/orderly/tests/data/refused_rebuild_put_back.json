@@ -1,0 +1,6 @@
+{
+  "kind": "rejected",
+  "message": "Orderly HTTP 400: trigger price refused",
+  "outcome": "rejected",
+  "venueCode": "-1103"
+}
