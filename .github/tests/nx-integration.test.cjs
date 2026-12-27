@@ -32,7 +32,7 @@ test('SDK PRs run the NX caller gate on free hosted runners without publication 
 test('NX is checked out by one action alone, and no credential persists', () => {
   assert.doesNotMatch(workflow, /Tealstreet\/tealstreet-next|ssh-key/);
   assert.equal([...candidate.matchAll(/repository: Tealstreet\/tealstreet-next/g)].length, 1);
-  assert.match(candidate, /repository: Tealstreet\/tealstreet-next\n        ref: \$\{\{ inputs\.master \|\| 'master' \}\}\n        path: nx\n        fetch-depth: 0\n        filter: blob:none\n        ssh-key: \$\{\{ inputs\.nx-key \}\}\n        persist-credentials: false/);
+  assert.match(candidate, /repository: Tealstreet\/tealstreet-next\n        ref: \$\{\{ inputs\.master \|\| 'master' \}\}\n        path: nx\n        fetch-depth: 1\n        ssh-key: \$\{\{ inputs\.nx-key \}\}\n        persist-credentials: false/);
   for (const text of [workflow, candidate]) {
     assert.equal([...text.matchAll(/uses: actions\/checkout@/g)].length, [...text.matchAll(/persist-credentials: false/g)].length);
     assert.doesNotMatch(text, /gh api|GH_TOKEN|token: \$\{\{ secrets\./);
@@ -861,6 +861,38 @@ test('later jobs pinned to the base job choose the same NX tree after the staged
   assert.match(selectNxBase({ sdk: f.sdk, nx: later, prBase: f.prBase }).reason, /no staged SDK import branch/);
   assert.throws(() => pinReady(later, 'moving-branch'), /immutable staged import SHA/);
   assert.throws(() => pinReady(later, 'e'.repeat(40)), /Command failed/);
+});
+
+test('a one-commit checkout gets just the history the base needs, and picks the same tree with or without the pin', async (t) => {
+  const { fetchHistory, pinReady, selectNxBase } = await import(baseModulePath);
+  const f = baseFixture(t);
+  put(f.nx, 'apps/web/caller.ts', 'newer NX caller\n');
+  commit(f.nx);
+  const origin = join(f.nx, '../origin.git');
+  git(join(f.nx, '..'), 'init', '-q', '--bare', '-b', 'master', origin);
+  for (const key of ['uploadpack.allowFilter', 'uploadpack.allowAnySHA1InWant']) git(origin, 'config', key, 'true');
+  git(f.nx, 'push', '-q', origin, 'master', `${f.ready}:refs/heads/copybara/sdk-import-ready`, 'master:refs/heads/unrelated');
+  const checkout = (name) => {
+    const root = join(f.nx, '..', name);
+    git(join(f.nx, '..'), 'clone', '-q', '--depth=1', '--branch=master', pathToFileURL(origin).href, root);
+    return root;
+  };
+  const [base, later] = [checkout('base'), checkout('later')];
+  fetchHistory(base);
+  const pin = pinReady(base);
+  assert.equal(pin, f.ready);
+  git(origin, 'update-ref', '-d', 'refs/heads/copybara/sdk-import-ready');
+  fetchHistory(later, pin);
+  assert.equal(pinReady(later, pin), pin);
+  for (const nx of [base, later]) {
+    assert.equal(selectNxBase({ sdk: f.sdk, nx, prBase: f.prBase }).kind, 'import-ready+master');
+    assert.doesNotMatch(git(nx, 'for-each-ref'), /unrelated/);
+  }
+  assert.equal(git(later, 'rev-parse', 'HEAD^{tree}'), git(base, 'rev-parse', 'HEAD^{tree}'));
+  const none = checkout('none');
+  fetchHistory(none);
+  assert.equal(pinReady(none), 'none');
+  assert.equal(pinReady(none, 'none'), 'none');
 });
 
 const wasmModulePath = pathToFileURL(join(__dirname, '../scripts/nx-wasm.mjs')).href;

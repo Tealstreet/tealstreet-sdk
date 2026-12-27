@@ -21,6 +21,9 @@ inputs:
   types:
     description: Whether to build the internal packages and generate Next types; needs install
     default: 'false'
+  shard:
+    description: Experiment only
+    default: ''
 outputs:
   sha:
     description: NX baseline commit in this checkout
@@ -62,14 +65,13 @@ runs:
         filter: blob:none
         persist-credentials: false
     # The base job resolves NX master and copybara/sdk-import-ready once; every other job is pinned to them.
-    # Full commit history without blobs lets the base step test ancestry and merge.
+    # One commit here; the next step fetches the history of the two refs it reads.
     - uses: actions/checkout@v7
       with:
         repository: Tealstreet/tealstreet-next
         ref: ${{ inputs.master || 'master' }}
         path: nx
-        fetch-depth: 0
-        filter: blob:none
+        fetch-depth: 1
         ssh-key: ${{ inputs.nx-key }}
         persist-credentials: false
     # A staged, unadmitted SDK import makes NX master lag SDK master; PR deltas touching
@@ -128,10 +130,31 @@ runs:
       shell: bash
       env:
         SEED: ${{ steps.seed.outputs.dir }}
+        NX_TEST_SHARD: ${{ inputs.shard }}
       run: |
         mkdir -p "$RUNNER_TEMP/nx-yarn"
         if [ -d "$SEED" ]; then mv "$SEED" "$RUNNER_TEMP/nx-yarn/$(basename "$SEED")"; fi
-        node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" install corepack yarn install --frozen-lockfile --non-interactive --network-timeout 600000 --cache-folder "$RUNNER_TEMP/nx-yarn"
+        # EXPERIMENT, not for merge: each job tries one install setting and prints phase times only.
+        variant=$GITHUB_JOB; hook=(); net=()
+        if [ "$variant" = web-tests ]; then variant="web-$NX_TEST_SHARD"; fi
+        case "$variant" in
+          static) name=baseline ;;
+          tests) name=skip-browsers; export CYPRESS_INSTALL_BINARY=0 PUPPETEER_SKIP_DOWNLOAD=1 ;;
+          risk) name=net-64; net=(--network-concurrency 64) ;;
+          web-1) name=threads-16; export UV_THREADPOOL_SIZE=16 ;;
+          web-2) name=links; hook=(--require "$GITHUB_WORKSPACE/gate/.github/scripts/link-yarn-cache.cjs") ;;
+          *) name=all; export CYPRESS_INSTALL_BINARY=0 PUPPETEER_SKIP_DOWNLOAD=1 UV_THREADPOOL_SIZE=16
+             net=(--network-concurrency 64); hook=(--require "$GITHUB_WORKSPACE/gate/.github/scripts/link-yarn-cache.cjs") ;;
+        esac
+        log="$RUNNER_TEMP/nx-install.log"
+        ( last=''; start=$SECONDS
+          while sleep 1; do
+            now=$(grep -aoE '^\[[0-9]/[0-9]\] (Resolving|Fetching|Linking|Building)' "$log" 2>/dev/null | tail -1 || true)
+            if [ "$now" != "$last" ]; then echo "NX install $name: $now at $((SECONDS - start)) s"; last=$now; fi
+          done ) & watcher=$!
+        node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" install node "${hook[@]}" "$(readlink -f "$(command -v corepack)")" yarn install --frozen-lockfile --non-interactive --network-timeout 600000 "${net[@]}" --cache-folder "$RUNNER_TEMP/nx-yarn"
+        kill "$watcher"
+        echo "NX install $name: total $SECONDS s, cache $(du -sm "$RUNNER_TEMP/nx-yarn" | cut -f1) MB"
         corepack yarn global add bun@1.4.3
         corepack yarn global bin >> "$GITHUB_PATH"
     - name: Prepare NX internal packages and Next types

@@ -58,6 +58,15 @@ export function selectNxBase({ sdk, nx, prBase, readyRef = READY_REF }) {
     reason: `merged NX master ${master} into staged import ${ready}, which carries SDK ${revision}` };
 }
 
+// Only the refs the base needs, and quietly. Commits and trees are enough to test ancestry; Git fetches a file it merges.
+export function fetchHistory(nx, pin = '', readyRef = READY_REF) {
+  const branch = readyRef.replace('refs/remotes/origin/', 'refs/heads/');
+  const staged = !pin && run(nx, ['ls-remote', 'origin', branch]) ? [`+${branch}:${readyRef}`] : [];
+  const shallow = run(nx, ['rev-parse', '--is-shallow-repository']) === 'true' ? ['--unshallow'] : [];
+  const fetch = () => run(nx, ['fetch', '--quiet', '--no-tags', '--filter=blob:none', ...shallow, 'origin', run(nx, ['rev-parse', 'HEAD']), ...staged]);
+  try { fetch(); } catch { fetch(); }
+}
+
 // The base job resolves the staged import once (`pin` empty) and reports it; later jobs are pinned to that
 // answer, so a branch that moves in between cannot give them another tree.
 export function pinReady(nx, pin = '', readyRef = READY_REF) {
@@ -76,6 +85,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   try {
     const [sdk, nx, prBase, pin] = process.argv.slice(2);
     const master = run(nx, ['rev-parse', 'HEAD']);
+    fetchHistory(nx, pin);
     const ready = pinReady(nx, pin);
     const base = selectNxBase({ sdk, nx, prBase });
     const line = `NX base: ${base.kind} ${base.nxSha}, SDK base ${base.sdkBase} (${base.reason})`;
