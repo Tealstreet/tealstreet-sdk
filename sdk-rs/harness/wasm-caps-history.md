@@ -26,6 +26,17 @@ CI measured 2382384 B at 8eb1c254, 560 B over. The cap is rule 17: plus the 1024
 | --- | ---: | ---: | ---: |
 | bitunix | [2382384](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52140450119/job/161228530606) | 2381824 | 2393088 |
 
+## 2026-12-27 — master `7aebf06472`: combined ceiling from CI's measurement
+
+Master went over its own combined cap once #4667 and #4489 merged side by side, each within its own raise. CI measured
+`7aebf06472` at 22966033 B for both targets, SHA-256 `1b882eb08c920ac65ba818b4c408595b84cdcd393f9bd6800f6107983c64e220`,
+23313 B over the cap. `b21cff8a73` (#4784) changes no Rust. The cap is rule 17 on CI's figure: plus the 10240 B
+reserve, rounded up to a KiB. Every family cap is unchanged.
+
+| module | master B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [22966033](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52136952161/job/161217067298) | 22942720 | 22976512 |
+
 ## 2026-12-27 — #4361 combined ceiling from CI's measurement
 
 After merging master into #4361 (3eba0edc), CI measured the combined wasm at 22932278 B, 2870 B over the projected
