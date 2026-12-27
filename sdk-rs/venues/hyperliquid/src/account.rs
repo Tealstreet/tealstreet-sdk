@@ -3737,6 +3737,7 @@ impl Hyperliquid {
         self.observe_order_links(&row);
         self.present_linked_amend(cx);
         if terminal(&update.status) {
+            self.notice_refused_on_firing(cx, &id, &update.status);
             if failed_protective_status(&update.status)
                 && cx.store.order(&id).is_none()
                 && !self.account.suppressed.contains_key(&id)
@@ -3861,6 +3862,45 @@ impl Hyperliquid {
             self.schedule_orders(cx);
         }
         cx.store.upsert_order(order);
+    }
+    /// A resting stop or take profit the venue refused as it fired (TEAL-1298). The stream's row
+    /// names no trigger, so the stored order says what it was. `reduceOnlyRejected` means the
+    /// position was already closed.
+    fn notice_refused_on_firing(&self, cx: &mut Cx<'_, Pending>, id: &str, status: &str) {
+        if !failed_protective_status(status)
+            || !status.to_ascii_lowercase().ends_with("rejected")
+            || status == "reduceOnlyRejected"
+            || self.account.suppressed.contains_key(id)
+        {
+            return;
+        }
+        let Some(order) = cx.store.order(id) else {
+            return;
+        };
+        if !matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit) {
+            return;
+        }
+        let reason = if status == "minTradeNtlRejected" {
+            "it was worth under $10"
+        } else {
+            status
+        };
+        let symbol = order.symbol.clone();
+        let client_order_id = order.client_order_id.clone();
+        let message = format!(
+            "Your {symbol} {} was triggered, but Hyperliquid refused it ({reason}). Your position may still be open. Check your position.",
+            crate::trading::small_stop::stop_word(order.kind)
+        );
+        let mut fields = vec![
+            ("symbol", symbol.into()),
+            ("orderId", id.into()),
+            ("status", status.into()),
+            ("fired", true.into()),
+        ];
+        if let Some(client_order_id) = client_order_id {
+            fields.push(("clientOrderId", client_order_id.into()));
+        }
+        cx.event(Level::Warn, code::CHILD_LEG_FAILED, message, fields);
     }
     fn match_preplacement(
         &mut self,

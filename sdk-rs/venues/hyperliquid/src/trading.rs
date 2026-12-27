@@ -5,6 +5,7 @@ mod partial_fill;
 mod protective;
 mod referrer;
 mod schedule;
+pub(crate) mod small_stop;
 mod stop_move;
 mod unknown_telemetry;
 mod write_plan;
@@ -612,6 +613,13 @@ impl Hyperliquid {
                 }
                 if let Err(error) = self.preflight(cx, &orders) {
                     cx.refuse_command(Operation::Mutation, not_sent(error));
+                    return;
+                }
+                if !self.spot
+                    && let Some(small) = small_stop::small_stop(cx.store, &orders)
+                {
+                    let refusal = not_sent(small.refusal("nothing was sent"));
+                    cx.refuse_command(Operation::Mutation, refusal.kind(ErrorKind::InvalidInput));
                     return;
                 }
                 (command, self.place_steps(orders))
@@ -2600,7 +2608,14 @@ impl Hyperliquid {
             if opts.amount > 0. && (remaining < min || remaining <= 0.) {
                 return Err("Hyperliquid replacement remainder is below the lot minimum; the order was not changed".into());
             }
-            if opts.amount > 0. && value < MIN_ORDER_VALUE {
+            // A trigger that is not reduce-only is a stop entry, held to the minimum like a limit.
+            if opts.reduce_only == Some(true)
+                && matches!(opts.kind, OrderType::StopLoss | OrderType::TakeProfit)
+            {
+                if let Some(small) = small_stop::small_stop(cx.store, std::slice::from_ref(&*opts)) {
+                    return Err(small.refusal("the old one was kept"));
+                }
+            } else if opts.amount > 0. && value < MIN_ORDER_VALUE {
                 return Err(format!("Hyperliquid would refuse the replacement: {} left is worth under ${MIN_ORDER_VALUE}; the order was not changed", opts.amount));
             }
             job.count_fills(filled);

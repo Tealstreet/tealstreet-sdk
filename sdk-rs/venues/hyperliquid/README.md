@@ -354,7 +354,8 @@ the gap between cancel and place. A tick-size refusal now leaves the order intac
 and the client ID stays with the order. It does not protect against every
 placement refusal (TEAL-246):
 
-- **$10 minimum value.** Every amend (modify or cancel-then-replace) is refused
+- **$10 minimum value.** Every amend (modify or cancel-then-replace) of an order that is not a
+  reduce-only stop or take profit (see "Small stops and take profits") is refused
   `notSent` when its remaining size at the new price is worth under $10. A limit is
   valued at its wire price, after the five-significant-figure and decimal rounding,
   because that is the price HL checks: on a market with five size decimals, 0.11 at
@@ -571,3 +572,18 @@ or adds to a position, so it is edited with or without one (TEALSTREET-NEXT-DZG)
 replacement is refused after the cancel, it reads as a replaced order's loss with no
 protection claim, unless it also closes an open position.
 The frame-fed entry-linkage proof remains the earlier guard in both cases.
+
+## Small stops and take profits (TEAL-1298)
+
+Measured live 2026-12-27: Hyperliquid accepts a stop or take profit worth under $10, attached or
+separate, and refuses it only when it fires (`minTradeNtlRejected`). The position stays open.
+
+- `trading/small_stop.rs` refuses it `notSent`, for the whole command, when it is worth under $10 at its
+  trigger price and closes only part of the position. The position counts together with the plain orders
+  in the same command. A move that would land there is refused before the cancel, so the old stop stays.
+- Nothing is refused while the position list is incomplete or stale, or when the stop closes the whole
+  position.
+- Auto SL's own stops (cloid prefix `0x74736173`) are never refused by this check.
+- A resting stop or take profit that the venue refuses as it fires raises `child_leg.failed` with
+  `fired: true`. The stream's row names no trigger and `triggered` arrives in the same frame, so the
+  stored order says what it was. `reduceOnlyRejected` (the position was already closed) stays silent.
