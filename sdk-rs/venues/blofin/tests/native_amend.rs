@@ -1860,3 +1860,40 @@ fn a_filled_entry_whose_protection_reads_otherwise_stays_unconfirmed() {
         assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Internal));
     }
 }
+
+/// A filled entry's stop names its entry but is an order of its own (TEAL-1252): its edit keeps
+/// the guard against a price that would trigger at once or belongs to another symbol.
+#[test]
+fn a_filled_entrys_stop_edit_keeps_the_price_guard() {
+    let stop = |h: &mut Harness| {
+        h.open_private();
+        h.seed();
+        h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"93","sourceOrderId":"12","side":"sell","size":"4","marginMode":"cross","positionSide":"net","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark","state":"live"}]}"#);
+        let stop = h.e.store().order("93__stop_loss").expect("listed");
+        assert_eq!(stop.parent_id.as_deref(), Some("12"));
+        h.pending.clear();
+    };
+    for price in [61_000.0, 60_000.0, 5_000.0] {
+        let mut h = Harness::new();
+        stop(&mut h);
+        amend(&mut h, OrderType::StopLoss, Some(price), None);
+        let error = failure(&h).expect("refused");
+        assert_eq!(
+            (error.cause_code, error.outcome),
+            (
+                Some(safe_cex_engine::ErrorCause::ProtectiveAmendRefused),
+                Some(safe_cex_engine::Outcome::NotSent)
+            ),
+            "{price}"
+        );
+        assert!(h.pending.is_empty(), "{price}: nothing is sent");
+    }
+    let mut h = Harness::new();
+    stop(&mut h);
+    amend(&mut h, OrderType::StopLoss, Some(56_000.0), None);
+    assert!(failure(&h).is_none());
+    assert_eq!(
+        body(&h.take("amend-tpsl")),
+        serde_json::json!({"instId":"BTC-USDT","tpslId":"93","newSlTriggerPrice":"56000"})
+    );
+}

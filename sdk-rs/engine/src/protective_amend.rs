@@ -1,7 +1,7 @@
 //! A stop or take-profit edit that cannot stand is refused before anything is
 //! canceled. Most venues amend these by cancel-then-place, so a replacement the
 //! venue refuses would leave the position without its protection.
-use crate::model::{OrderSide, OrderStatus, OrderType, StopTriggerType};
+use crate::model::{OrderSide, OrderStatus, OrderType, StopScope, StopTriggerType};
 use crate::store::Store;
 
 /// A ticker older than this does not count as the price the venue will check.
@@ -11,7 +11,8 @@ pub const FRESH_TICKER_MS: f64 = 5_000.0;
 const IMPLAUSIBLE_RATIO: f64 = 10.0;
 
 /// A leg named after the order it belongs to (`{id}__tp`, `{id}_sl`, as in
-/// `order_locks`), or one naming its parent.
+/// `order_locks`), or one naming its parent. A standalone stop names its entry or
+/// group too, but is an order of its own, with its own edit (TEAL-1252).
 fn attached(store: &Store, order: &crate::model::Order) -> bool {
     const LEG_SUFFIXES: [&str; 8] = [
         "__stop_loss",
@@ -23,7 +24,9 @@ fn attached(store: &Store, order: &crate::model::Order) -> bool {
         "_sl",
         "_tp",
     ];
-    order.parent_id.is_some()
+    let standalone =
+        order.extra.as_ref().and_then(|extra| extra.stop_scope) == Some(StopScope::Standalone);
+    (order.parent_id.is_some() && !standalone)
         || LEG_SUFFIXES.iter().any(|suffix| {
             order
                 .id
@@ -266,6 +269,37 @@ mod tests {
                 refused,
                 "{kind:?} {side:?} {trigger:?} at {price}"
             );
+        }
+    }
+
+    #[test]
+    fn a_standalone_stop_naming_its_entry_is_checked_and_an_attached_leg_is_not() {
+        use crate::model::{OrderExtra, StopScope};
+        for (scope, checked) in [
+            (Some(StopScope::Standalone), true),
+            (Some(StopScope::Position), false),
+            (None, false),
+        ] {
+            let mut store = fixture(
+                OrderType::StopLoss,
+                OrderSide::Sell,
+                Some(StopTriggerType::MarkPrice),
+            );
+            store.update_order("o", |order| {
+                order.parent_id = Some("entry".into());
+                order.extra = Some(OrderExtra {
+                    stop_scope: scope,
+                    ..OrderExtra::default()
+                });
+            });
+            let refused = |price| refusal(&store, "o", Some(price), 1_000.0, |_, _| false);
+            assert_eq!(refused(100.0).is_some(), checked, "at the mark, {scope:?}");
+            assert_eq!(
+                refused(9.0).is_some(),
+                checked,
+                "another symbol's, {scope:?}"
+            );
+            assert!(refused(99.0).is_none(), "{scope:?}");
         }
     }
 
