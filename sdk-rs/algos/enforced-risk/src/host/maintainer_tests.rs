@@ -1666,6 +1666,86 @@ fn blofin_duplicate_stop_ignores_a_cancellation_in_a_stale_view() {
     );
 }
 
+/// One look of the host at the account: its round, then the side's pass where the symbol still holds something.
+fn round_and_pass(world: &mut World) {
+    let symbols = world.maintainer.begin_account_round(
+        &mut world.state,
+        ACCOUNT,
+        &world.exchange,
+        &world.orders,
+        &world.positions,
+        true,
+        world.positions_complete,
+        true,
+        world.orders_stale,
+        &|_, _| false,
+        world.now,
+    );
+    if symbols.iter().any(|symbol| symbol == SYMBOL) {
+        world.pass();
+    }
+}
+
+// TEAL-1011: BloFin's refusal says that position's slot was taken, and the slot goes with the position. An
+// out-of-date order list says nothing of the next one, so its first stop is not held for it.
+#[test]
+fn blofin_a_new_position_gets_its_stop_at_once_on_a_stale_list() {
+    // the old trade seen closed while the list is stale, and the list stale or current again when the next one opens
+    for current_again in [false, true] {
+        let mut world = blofin_refusing_duplicate_stops();
+        world.orders_stale = true;
+        world.advance(1_000.0);
+        round_and_pass(&mut world);
+        assert_eq!(world.placed().len(), 1, "the refused trade is held");
+        world.positions = Vec::new();
+        round_and_pass(&mut world);
+        assert!(!world.maintainer.has_blofin_stop_slot_hold());
+        world.advance(1_000.0);
+        world.positions = vec![long(1.0)];
+        world.orders_stale = !current_again;
+        world.venue = Box::new(ok_venue);
+        round_and_pass(&mut world);
+        assert_eq!(world.placed().len(), 2, "current again: {current_again}");
+        assert!(world.cancelled().is_empty());
+    }
+}
+
+// TEAL-1011: refused on the stale list, the new position has a stop: it is looked for again, not sent again.
+#[test]
+fn blofin_a_new_position_refused_on_a_stale_list_waits_for_the_next_read() {
+    let mut world = blofin_refusing_duplicate_stops();
+    world.orders_stale = true;
+    world.positions = Vec::new();
+    round_and_pass(&mut world);
+    world.positions = vec![long(1.0)];
+    for _ in 0..30 {
+        round_and_pass(&mut world);
+        world.advance(10_000.0);
+    }
+    assert_eq!(world.placed().len(), 2, "one send, refused once");
+    // the read lists the stop the venue spoke of: nothing joins it, and nothing cancels it
+    world.orders_stale = false;
+    world.orders_read_at = Some(world.now);
+    world.set_orders(vec![full("trader", 57_000.0)]);
+    round_and_pass(&mut world);
+    world.advance(FIRST_STOP_MAX_BACKOFF_MS);
+    round_and_pass(&mut world);
+    assert_eq!(world.sent.len(), 2);
+}
+
+// TEAL-1011: a missing row on a list not proven complete ends no trade, so its refusal still stands.
+#[test]
+fn blofin_a_position_not_proven_closed_keeps_its_refusal_on_a_stale_list() {
+    let mut world = blofin_refusing_duplicate_stops();
+    world.orders_stale = true;
+    world.positions_complete = false;
+    world.positions = Vec::new();
+    round_and_pass(&mut world);
+    world.positions = vec![long(1.0)];
+    round_and_pass(&mut world);
+    assert_eq!(world.placed().len(), 1);
+}
+
 // TS: "does not loosen a stop another session has just tightened for an add it cannot see"
 #[test]
 fn holds_loosening_after_another_session_tightens() {

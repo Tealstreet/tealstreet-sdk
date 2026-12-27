@@ -2032,8 +2032,11 @@ impl MaintainerState {
             let live: BTreeSet<String> = symbols.iter().cloned().collect();
             state.forget_frozen_max_loss_beyond(account, &live, on_its_way);
         }
-        if orders_read && positions_proven {
+        // BloFin's slot goes with its position, so its refusal holds no later one, whatever the order list shows
+        if positions_proven {
             self.blofin_stop_slot_holds.retain(|m, _| !gone(m, 2));
+        }
+        if orders_read && positions_proven {
             self.blofin_stop_slot_retries.retain(|m, _| !gone(m, 2));
             self.unseen_stops.retain(|k, _| !gone(k, 1));
             // a side seen open whose symbol now holds nothing: its trade ended

@@ -1848,7 +1848,7 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   refusal, releases it at once. The observed stop gone does so only until it is refuted: once a stop sent
   before its backoff ended is refused again, later ones wait the backoff out, or a view that keeps dropping
   the order would draw a refused stop each time. The backoff lasts until an own whole stop is placed
-  or kept, or the trade ends: it outlives a sized stop, which is kept until a refuted backoff ends. A complete post-refusal relist that lists no
+  or kept, or the trade ends (the hold too, on an out-of-date order list as well, TEAL-1011): it outlives a sized stop, which is kept until a refuted backoff ends. A complete post-refusal relist that lists no
   blocker explains nothing, so it releases only once the backoff has run out, and repeat refusals keep
   growing it (TEAL-995; it used to resend at every relist).
   One refused with the private connection down is tried again once on the reconnect, refuted or not, and
