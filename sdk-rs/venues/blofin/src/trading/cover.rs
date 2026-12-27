@@ -286,6 +286,8 @@ impl Blofin {
                             if !job.after_cover.is_empty() {
                                 job.steps = std::mem::take(&mut job.after_cover);
                                 job.cover = None;
+                                // A separate stop it moved is no order of the edit's own.
+                                job.ids.clear();
                             }
                             return Ok(());
                         }

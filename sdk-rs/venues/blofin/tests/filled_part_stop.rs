@@ -770,4 +770,15 @@ fn a_stop_edit_moves_the_separate_stop_with_it() {
     moved["slTriggerPrice"] = "56000".into();
     run.read("tpslId=50", &list(&[moved]));
     run.cancelled(&["13"]);
+    run.ended("4", "canceled");
+    // Refused, so the original goes back: the moved stop is not mistaken for a replacement.
+    let request = run.next();
+    run.h.respond_batch(
+        request,
+        r#"{"code":"1","msg":"All operations failed","data":[{"orderId":"0","code":"102014","msg":"trigger refused"}]}"#,
+    );
+    let restore = run.next();
+    assert!(restore.url.ends_with("/batch-orders"), "{}", restore.url);
+    let body: Value = serde_json::from_str(restore.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body[0]["slTriggerPrice"], "55000");
 }
