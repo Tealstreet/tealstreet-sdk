@@ -49,6 +49,8 @@ export type StoreData = {
         privateHealthy: boolean;
         publicInitialized: boolean;
         privateInitialized: boolean;
+        businessInitialized?: boolean;
+        businessDisconnectCount?: number;
         publicLastMessage?: number;
         privateLastMessage?: number;
         reconnectDiagnostics?: AccountReconnectDiagnostics;

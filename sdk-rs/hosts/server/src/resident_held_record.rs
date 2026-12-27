@@ -24,12 +24,18 @@ const MAX_TEXT: usize = 128;
 /// A side's symbol and the order side of the stop held on it.
 type Side = (String, &'static str);
 
-/// Whether a side was held or released at `at`, and the venue ids its placement returned.
+/// Whether a side was held or released at `at`, the venue ids its placement returned, and whether
+/// the trader was told Auto SL paused on it and not yet that it resumed (TEAL-935). The mark has
+/// its own time, `paused_at`, and merges by it alone: marking or clearing it never moves `at`, which
+/// a successor reads as when the stop was held (review of c8f98082).
 #[derive(Clone, Debug, PartialEq)]
 struct Entry {
     at: f64,
     held: bool,
     ids: BTreeSet<String>,
+    paused: bool,
+    /// When the mark was last set or cleared; 0 when it never was.
+    paused_at: f64,
 }
 
 impl Entry {
@@ -120,6 +126,11 @@ fn parse_entry(value: &Value, now: f64) -> Option<Entry> {
         at: at.min(now),
         held,
         ids,
+        paused: value["paused"].as_bool().unwrap_or(false),
+        paused_at: value["pausedAt"]
+            .as_f64()
+            .filter(|at| at.is_finite() && *at >= 0.0)
+            .map_or(0.0, |at| at.min(now)),
     })
 }
 
@@ -156,29 +167,90 @@ fn join(own: &mut Unresolved, entry: &mut Entry, held_at: f64) -> bool {
         at: entry.at + 1.0,
         held: true,
         ids: BTreeSet::new(),
+        paused: entry.paused,
+        paused_at: entry.paused_at,
     };
     true
 }
 
 impl HeldSides {
-    /// Writes a side's new state strictly after its last one, so the two never tie.
+    /// Writes a side's new state strictly after its last one, so the two never tie. Its pause mark
+    /// and that mark's time are kept as they are.
     fn write(&mut self, side: Side, held: bool, ids: BTreeSet<String>, now: f64) {
-        let at = self
-            .record
-            .get(&side)
-            .map_or(now, |last| now.max(last.at + 1.0));
-        self.record.insert(side, Entry { at, held, ids });
+        let (at, paused, paused_at) = self.record.get(&side).map_or((now, false, 0.0), |last| {
+            (now.max(last.at + 1.0), last.paused, last.paused_at)
+        });
+        self.record.insert(
+            side,
+            Entry {
+                at,
+                held,
+                ids,
+                paused,
+                paused_at,
+            },
+        );
         self.changes += 1;
         self.prune();
     }
 
-    /// Drops the oldest released sides over the cap. A held side is never dropped.
+    /// Marks or unmarks a pause told on the side a stop of `stop` guards on `symbol` (TEAL-935).
+    /// The mark rides the side's entry, so a successor on this box, or on another that restores a
+    /// client's saved copy, sends the all-clear. Only the mark and its time change: a side with no
+    /// entry gets a released one at time 0, which any recorded hold outranks.
+    pub(super) fn set_paused(
+        &mut self,
+        symbol: &str,
+        stop: engine::OrderSide,
+        paused: bool,
+        now: f64,
+    ) {
+        let side = (symbol.to_owned(), side_word(stop));
+        let entry = match self.record.get_mut(&side) {
+            Some(entry) if entry.paused == paused => return,
+            Some(entry) => entry,
+            None if !paused => return,
+            None => self.record.entry(side).or_insert(Entry {
+                at: 0.0,
+                held: false,
+                ids: BTreeSet::new(),
+                paused: false,
+                paused_at: 0.0,
+            }),
+        };
+        entry.paused = paused;
+        entry.paused_at = now.max(entry.paused_at + 1.0);
+        self.changes += 1;
+        self.prune();
+    }
+
+    /// The sides told a pause and not yet its all-clear: symbol and the side of the stop guarding it.
+    pub(super) fn paused(&self) -> Vec<(String, engine::OrderSide)> {
+        self.record
+            .iter()
+            .filter(|(_, entry)| entry.paused)
+            .map(|((symbol, side), _)| (symbol.clone(), order_side(side)))
+            .collect()
+    }
+
+    /// Clears every pause mark and returns the sides it was on, in one step, so two residents
+    /// sharing the entry (a predecessor not yet disposed) never both answer one mark.
+    pub(super) fn take_paused(&mut self, now: f64) -> Vec<(String, engine::OrderSide)> {
+        let paused = self.paused();
+        for (symbol, stop) in &paused {
+            self.set_paused(symbol, *stop, false, now);
+        }
+        paused
+    }
+
+    /// Drops the oldest released sides over the cap. A held side, or one told a pause, is never
+    /// dropped.
     fn prune(&mut self) {
         while self.record.len() > MAX_SIDES {
             let oldest = self
                 .record
                 .iter()
-                .filter(|(_, entry)| !entry.held)
+                .filter(|(_, entry)| !entry.held && !entry.paused)
                 .min_by(|(_, a), (_, b)| a.at.total_cmp(&b.at))
                 .map(|(side, _)| side.clone());
             let Some(side) = oldest else { return };
@@ -244,7 +316,12 @@ impl HeldSides {
             .iter()
             .filter(|(_, held)| held.did_not_land(store))
             .map(|(side, held)| {
-                let flat = held.guards_nothing(store, super::guarded(held.side));
+                // `did_not_land` read a loaded, current list, so it is covered either way
+                let flat = held.guards_nothing(
+                    store,
+                    super::guarded(held.side),
+                    super::OrderCoverage::Current,
+                );
                 let harmless = super::enforces_reduce_only(&store.venue, &held.symbol);
                 (side.clone(), flat, harmless)
             })
@@ -298,7 +375,21 @@ impl HeldSides {
         for (side, mut entry) in incoming {
             let key = side_key(&side.0, order_side(side.1));
             let known = self.record.get(&side);
+            // the pause mark merges by its own time, apart from the hold's
+            let pause = match known {
+                Some(known) if known.paused_at >= entry.paused_at => {
+                    (known.paused, known.paused_at)
+                }
+                _ => (entry.paused, entry.paused_at),
+            };
+            (entry.paused, entry.paused_at) = pause;
             if known.is_some_and(|known| !entry.beats(known)) {
+                if let Some(known) = self.record.get_mut(&side)
+                    && (known.paused, known.paused_at) != pause
+                {
+                    (known.paused, known.paused_at) = pause;
+                    self.changes += 1;
+                }
                 continue;
             }
             if let Some(own) = self.sides.get_mut(&key) {
@@ -390,6 +481,8 @@ impl HeldSides {
     /// or open trade kept within `CONFIRMED_FOR_MS`.
     pub(crate) fn idle(&self, now: f64) -> bool {
         self.sides.is_empty()
+            // a told pause keeps the entry, or a same-box rebuild would lose its all-clear
+            && !self.record.values().any(|entry| entry.paused)
             && (self.confirmed.is_empty() && self.trades.is_empty()
                 || now - self.kept_at > CONFIRMED_FOR_MS)
     }
@@ -408,10 +501,17 @@ impl HeldSides {
             .record
             .iter()
             .map(|(side, entry)| {
-                (
-                    json!(side).to_string(),
-                    json!({ "at": entry.at, "held": entry.held, "ids": entry.ids }),
-                )
+                (json!(side).to_string(), {
+                    let mut value = json!({ "at": entry.at, "held": entry.held, "ids": entry.ids });
+                    if entry.paused {
+                        value["paused"] = json!(true);
+                    }
+                    // a cleared mark keeps its time, so an older marked copy cannot bring it back
+                    if entry.paused_at > 0.0 {
+                        value["pausedAt"] = json!(entry.paused_at);
+                    }
+                    value
+                })
             })
             .collect();
         Some(json!({ "holds": { account: sides } }))
@@ -448,6 +548,75 @@ mod tests {
     /// A client's copy with one entry on BTCUSDT's sell side.
     fn copy(entry: Value) -> Value {
         json!({ "holds": { "main": { "[\"BTCUSDT\",\"sell\"]": entry } } })
+    }
+
+    // TEAL-935 review B: a told pause survives the side's later writes and a restart's read-back,
+    // and its all-clear clears it there too
+    #[test]
+    fn a_told_pause_rides_the_record_until_its_all_clear() {
+        let mut sides = HeldSides::default();
+        sides.set_paused("BTCUSDT", SELL, true, 1.0);
+        held(&mut sides, "BTCUSDT", &["7"], 2.0);
+        released(&mut sides, "BTCUSDT", 3.0);
+        let record = sides.record("main").unwrap();
+        assert_eq!(
+            record["holds"]["main"]["[\"BTCUSDT\",\"sell\"]"]["paused"],
+            true
+        );
+        let mut restored = restarted(&record);
+        assert_eq!(restored.paused(), [("BTCUSDT".to_owned(), SELL)]);
+        restored.set_paused("BTCUSDT", SELL, false, NOW);
+        assert!(restored.paused().is_empty());
+        let cleared = restored.record("main").unwrap();
+        assert!(
+            cleared["holds"]["main"]["[\"BTCUSDT\",\"sell\"]"]
+                .get("paused")
+                .is_none()
+        );
+        assert!(restarted(&cleared).paused().is_empty());
+        let mut stale = restarted(&cleared);
+        stale.restore(&record, "main", NOW);
+        assert!(
+            stale.paused().is_empty(),
+            "an older copy never revives a cleared pause"
+        );
+    }
+
+    // review of c8f98082: a pause mark keeps its own time, so marking or clearing it never moves
+    // the hold's `at`, which a successor reads as when the stop was held
+    #[test]
+    fn a_pause_mark_never_moves_the_holds_time() {
+        let mut sides = HeldSides::default();
+        held(&mut sides, "BTCUSDT", &["7"], 1.0);
+        let at = |sides: &HeldSides| {
+            sides.record("main").unwrap()["holds"]["main"]["[\"BTCUSDT\",\"sell\"]"]["at"].clone()
+        };
+        sides.set_paused("BTCUSDT", SELL, true, 50.0);
+        assert_eq!(at(&sides), 1.0);
+        assert_eq!(
+            restarted(&sides.record("main").unwrap())[&side_key("BTCUSDT", SELL)].restored,
+            Some(1.0)
+        );
+        sides.set_paused("BTCUSDT", SELL, false, 60.0);
+        assert_eq!(at(&sides), 1.0);
+        // a copy marked later, though its hold is older, still brings the mark, and only the mark
+        let marked = json!({ "holds": { "main": { "[\"BTCUSDT\",\"sell\"]":
+            { "at": 0.0, "held": false, "ids": [], "paused": true, "pausedAt": 70.0 } } } });
+        sides.restore(&marked, "main", NOW);
+        assert_eq!(sides.paused(), [("BTCUSDT".to_owned(), SELL)]);
+        assert_eq!(at(&sides), 1.0);
+        assert!(sides.contains_key(&side_key("BTCUSDT", SELL)), "still held");
+    }
+
+    // review of c8f98082: a same-box rebuild keeps an entry that holds only a told pause
+    #[test]
+    fn an_entry_holding_only_a_told_pause_is_not_idle() {
+        let mut sides = HeldSides::default();
+        assert!(sides.idle(NOW));
+        sides.set_paused("BTCUSDT", SELL, true, NOW);
+        assert!(!sides.idle(NOW));
+        sides.set_paused("BTCUSDT", SELL, false, NOW + 1.0);
+        assert!(sides.idle(NOW + 1.0));
     }
 
     #[test]
@@ -692,7 +861,9 @@ mod tests {
             hold.tag = Some("tsasltagged".into());
             sides.hold(key.clone(), hold, 1_000.0);
             assert!(
-                sides[&key].reconciled(&store).is_none(),
+                sides[&key]
+                    .reconciled(&store, crate::resident_auto_stop::OrderCoverage::Current)
+                    .is_none(),
                 "control: its stop is still live"
             );
             sides.restore(&other_box(3_000.0, true, &["new"]), "main", NOW);
@@ -703,7 +874,9 @@ mod tests {
                 super::super::Pending::Place { filled: false }
             ));
             assert!(
-                merged.reconciled(&store).is_none(),
+                merged
+                    .reconciled(&store, crate::resident_auto_stop::OrderCoverage::Current)
+                    .is_none(),
                 "the cancelled stop is still live: the side stays held"
             );
         }
@@ -721,7 +894,7 @@ mod tests {
         let mut gone = super::super::tests::long_store();
         gone.orders.clear();
         assert!(matches!(
-            control[&key].reconciled(&gone),
+            control[&key].reconciled(&gone, crate::resident_auto_stop::OrderCoverage::Current),
             Some(super::super::Reconciled::Ended)
         ));
     }
