@@ -23,6 +23,7 @@ fn signer() -> (Provider, Identities) {
 }
 
 struct Harness {
+    now: f64,
     e: Engine<Derive>,
     actions: Vec<Action>,
     requests: Vec<HttpRequest>,
@@ -34,15 +35,21 @@ impl Harness {
     }
     /// With a claimed session key address, which startup checks against the verified key.
     fn with(subaccount_id: Option<u64>, session_key: Option<&str>) -> Self {
-        Self::build(subaccount_id, session_key, session_key.is_some())
+        Self::build(subaccount_id, session_key, session_key.is_some(), false)
     }
     /// `verify` runs address setup before start; without it the signing address stays unverified.
-    fn build(subaccount_id: Option<u64>, session_key: Option<&str>, verify: bool) -> Self {
+    fn build(
+        subaccount_id: Option<u64>,
+        session_key: Option<&str>,
+        verify: bool,
+        enable_option_markets: bool,
+    ) -> Self {
         let (provider, identities) = signer();
         let mut e = safe_cex_engine::test_support::seeded_engine(Derive::new(Options {
             wallet: Some(WALLET.into()),
             credentials: identities.primary.clone(),
             subaccount_id,
+            enable_option_markets,
             session_key: session_key.map(Into::into),
             ..Default::default()
         }));
@@ -54,6 +61,7 @@ impl Harness {
         e.start(NOW);
         let mut h = Self {
             e,
+            now: NOW,
             actions: vec![],
             requests: vec![],
         };
@@ -61,7 +69,7 @@ impl Harness {
         h
     }
     fn collect(&mut self) {
-        for a in safe_cex_engine::test_support::prepared_actions(&mut self.e, NOW) {
+        for a in safe_cex_engine::test_support::prepared_actions(&mut self.e, self.now) {
             match a {
                 Action::Http(r) => self.requests.push(r),
                 a => self.actions.push(a),
@@ -76,7 +84,7 @@ impl Harness {
             .unwrap_or_else(|| panic!("no request {needle}"));
         let request = self.requests.remove(i);
         self.e.handle(
-            NOW,
+            self.now,
             Event::HttpResponse {
                 request: request.id,
                 response: Response {
@@ -275,7 +283,7 @@ fn a_session_key_address_must_name_the_signing_key() {
         ("0x2222222222222222222222222222222222222222", true, false),
         ("0x2222222222222222222222222222222222222222", false, true),
     ] {
-        let mut h = Harness::build(Some(9), Some(claimed), verify);
+        let mut h = Harness::build(Some(9), Some(claimed), verify, false);
         h.seed_public();
         let failed = h
             .actions
@@ -347,6 +355,76 @@ fn login_frame_then_stream_orders_and_fills() {
             .iter()
             .any(|r| r.url.ends_with("/private/get_trigger_orders"))
     );
+}
+
+#[test]
+fn option_catalogue_uses_the_selected_subaccounts_risk_universe() {
+    use serde_json::{Value, json};
+    let mut h = Harness::build(Some(9), None, false, true);
+    h.seed_public();
+    assert!(
+        !h.requests
+            .iter()
+            .any(|request| request.url.ends_with("/public/get_all_instruments"))
+    );
+    let mut account: Value = serde_json::from_str(&snapshot("", "")).unwrap();
+    account["result"]["risk_universe_id"] = json!(3);
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    h.reply("/private/get_subaccount", &account.to_string());
+
+    let tape: Value = serde_json::from_str(include_str!("fixtures/mainnet-options.json")).unwrap();
+    let response = json!({
+        "result": {
+            "instruments": tape["instruments"],
+            "pagination": { "count": 5, "num_pages": 1 },
+        },
+    });
+    let request = h.reply("/public/get_all_instruments", &response.to_string());
+    assert_eq!(
+        serde_json::from_str::<Value>(request.body.as_deref().unwrap()).unwrap()["risk_universe_id"],
+        3
+    );
+    assert!(
+        !request
+            .headers
+            .iter()
+            .any(|(name, _)| name.starts_with("X-Derive"))
+    );
+    assert_eq!(
+        h.e.store()
+            .markets()
+            .iter()
+            .map(|market| market.id.as_str())
+            .collect::<Vec<_>>(),
+        ["ETH-PERP", "ZEC-20261218-700-C"]
+    );
+
+    // A resting option order is never listed, and never keeps the account re-reading.
+    let snapshots = |h: &Harness| {
+        h.requests
+            .iter()
+            .filter(|request| request.url.contains("/private/get_"))
+            .count()
+    };
+    h.e.handle(
+        NOW,
+        Event::Command(safe_cex_engine::Command::Venue {
+            command: 903,
+            action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+                symbols: Some(vec!["ETHUSDC".into()]),
+                token: "01234567-89ab-4def-8123-456789abcdef-000000000003".into(),
+            },
+        }),
+    );
+    h.collect();
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    let resting = ORDER
+        .replace("ETH-PERP", "ZEC-20261218-700-C")
+        .replace("o-1", "opt-1");
+    h.reply("/private/get_subaccount", &snapshot(&resting, ""));
+    assert!(h.e.store().order("opt-1").is_none());
+    assert!(covered(&mut h));
+    assert_eq!(snapshots(&h), 0, "nothing is read again");
 }
 
 const STOP: &str = r#"{"result":{"subaccount_id":9,"orders":[{"order_id":"t-1","instrument_name":"ETH-PERP","direction":"sell","order_type":"market","order_status":"untriggered","time_in_force":"gtc","amount":"1","filled_amount":"0","limit_price":"1500","trigger_price":"1550","trigger_type":"stoploss","last_update_timestamp":1796221963000}]}}"#;
@@ -815,4 +893,52 @@ fn a_position_closed_during_a_disconnect_is_proven_closed_after_the_reconnect() 
             assert_eq!(held(&mut h), (0, true));
         }
     }
+}
+
+#[test]
+fn one_option_catalogue_read_keeps_the_universe_it_started_with() {
+    use serde_json::{Value, json};
+    let mut h = Harness::build(Some(9), None, false, true);
+    h.seed_public();
+    let mut account: Value = serde_json::from_str(&snapshot("", "")).unwrap();
+    account["result"]["risk_universe_id"] = json!(3);
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    h.reply("/private/get_subaccount", &account.to_string());
+    // A later snapshot that names no universe lands between the two pages.
+    h.e.handle(
+        NOW,
+        Event::Command(safe_cex_engine::Command::Venue {
+            command: 904,
+            action: safe_cex_engine::VenueAction::RefreshOrdersWithToken {
+                symbols: Some(vec!["ETHUSDC".into()]),
+                token: "01234567-89ab-4def-8123-456789abcdef-000000000004".into(),
+            },
+        }),
+    );
+    h.collect();
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    h.reply("/private/get_subaccount", &snapshot("", ""));
+    let tape: Value = serde_json::from_str(include_str!("fixtures/mainnet-options.json")).unwrap();
+    let page = json!({
+        "result": {
+            "instruments": tape["instruments"],
+            "pagination": { "count": 5, "num_pages": 2 },
+        },
+    });
+    // Public reads are paced, so the second page needs a later clock.
+    h.now += 251.;
+    h.reply("/public/get_all_instruments", &page.to_string());
+    let mut last = page;
+    last["result"]["instruments"] = json!([]);
+    let request = h.reply("/public/get_all_instruments", &last.to_string());
+    let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        (&body["page"], &body["risk_universe_id"]),
+        (&json!(2), &json!(3))
+    );
+    assert_eq!(
+        h.e.store().markets().len(),
+        2,
+        "one perp, one option of universe 3"
+    );
 }
