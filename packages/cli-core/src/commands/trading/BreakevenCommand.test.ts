@@ -391,6 +391,11 @@ describe('BreakevenCommand', () => {
       it.each([
         ["an unfilled entry's stop, with the new id not listed", ['new'], [entry, leg]],
         ["an unfilled entry's stop, with no id returned", [], [entry, leg]],
+        [
+          "an unfilled entry's stop, named only by its id",
+          [],
+          [entry, { ...leg, parentId: undefined, reduceOnly: true }],
+        ],
         ['a stop placed elsewhere, with the new id not listed', ['new'], [own()]],
         ['a larger stop, with no id returned', [], [own({ amount: 3 })]],
         ['two new stops alike, with no id returned', [], [own(), own({ id: 'own2' })]],
@@ -504,6 +509,35 @@ describe('BreakevenCommand', () => {
       expect(value?.success).toBe(true);
       expect(success).toContain(says);
       expect(success).not.toMatch(/moved|placed/);
+    });
+
+    // Cancelling a waiting entry's stop cancels the entry on Bitunix (TEAL-1183).
+    it("never moves or cancels a waiting entry's own stop, named only by its id", async () => {
+      const entry = order({ id: 'e', type: OrderType.Limit, side: OrderSide.Buy, amount: 2, reduceOnly: false });
+      for (const id of ['e__sl', 'e__stop_loss']) {
+        const leg = order({ id, amount: 2 });
+        const run = async (own: Order[]) => {
+          const ex = makeExchange([pos()], [entry, leg, ...own]);
+          expect((await cmd.execute(ctx(['be'], ex))).success).toBe(true);
+          expect(ex.store!.orders).toEqual(expect.arrayContaining([entry, leg]));
+          return ex;
+        };
+
+        const covering = order({ id: 'own' });
+        const edited = await run([covering]);
+        expect(edited.updateOrder).toHaveBeenCalledWith({ order: covering, update: { price: 50_000 } });
+        expect(edited.cancelOrders).not.toHaveBeenCalled();
+
+        const small = sized({ id: 'own' });
+        const replaced = await run([small]);
+        expect(replaced.updateOrder).not.toHaveBeenCalled();
+        expect(replaced.cancelOrders).toHaveBeenCalledWith([small]);
+
+        const bare = await run([]);
+        expect(placed(bare)).toMatchObject({ triggerPrice: 50_000 });
+        expect(bare.updateOrder).not.toHaveBeenCalled();
+        expect(bare.cancelOrders).not.toHaveBeenCalled();
+      }
     });
 
     it('names an old stop that could not be cancelled', async () => {

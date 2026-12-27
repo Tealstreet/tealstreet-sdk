@@ -152,15 +152,31 @@ impl AmendTarget {
     fn same_identity(&self, row: &NativeOrder) -> bool {
         self.market == row.market && self.side == row.side && self.kind == row.kind
     }
+    pub(crate) fn is_trigger(&self) -> bool {
+        self.trigger != "0"
+    }
     fn matches(&self, row: &NativeOrder) -> bool {
         self.same_identity(row)
             && crate::sign::quantum(&row.size).is_ok_and(|n| n == self.size)
-            && Self::quantity(&row.price).is_ok_and(|n| n == self.price)
+            // The venue derives a market trigger's price from its trigger.
+            && (self.kind.ends_with("_MARKET")
+                || Self::quantity(&row.price).is_ok_and(|n| n == self.price))
             && Self::quantity(&row.trigger_price).is_ok_and(|n| n == self.trigger)
     }
 }
+/// What a re-read of an edited trigger shows.
+pub(crate) enum TriggerRead {
+    Applied,
+    /// The row as it stood before the edit, at the same venue version.
+    Unchanged,
+    /// `Unchanged`, after the stream had shown the edit: one of the two is behind.
+    Contradicted,
+    Ended,
+}
 struct AmendFence {
     target: AmendTarget,
+    /// The order's venue version when the edit began.
+    before: f64,
     floor: f64,
     pending: bool,
     sent: bool,
@@ -357,6 +373,7 @@ impl Account {
             id.into(),
             AmendFence {
                 target,
+                before: floor,
                 floor,
                 pending: true,
                 sent: false,
@@ -375,6 +392,39 @@ impl Account {
             // A complete Modify response is venue evidence; an id-only ACK is not.
             self.apply_order(cx, row);
         }
+    }
+    pub(crate) fn trigger_read(&self, row: &NativeOrder) -> Option<TriggerRead> {
+        let fence = self.amend_fences.get(&row.id)?;
+        let version = OrderVersion::new(row).ok()?;
+        if !fence.target.same_identity(row) {
+            return None;
+        }
+        if self.stale_order(&row.id, version) {
+            let streamed = (self.native.get(&row.id)).is_some_and(|row| fence.target.matches(row));
+            return (streamed && row.status == "UNTRIGGERED" && version.updated == fence.before)
+                .then_some(TriggerRead::Contradicted);
+        }
+        if row.status != "UNTRIGGERED" {
+            return Some(TriggerRead::Ended);
+        }
+        if fence.target.matches(row) {
+            return Some(TriggerRead::Applied);
+        }
+        self.order_versions
+            .get(&row.id)
+            .is_some_and(|known| known.updated == version.updated)
+            .then_some(TriggerRead::Unchanged)
+    }
+    /// Takes a settled read-back of an edit Paradex dropped as the order's own version, so
+    /// neither the edit nor a row it replaces holds back what the stream shows next.
+    pub(crate) fn apply_dropped_edit(&mut self, cx: &mut Cx<'_, Pending>, row: NativeOrder) {
+        let Ok(version) = OrderVersion::new(&row) else {
+            return;
+        };
+        self.amend_fences.remove(&row.id);
+        self.native.remove(&row.id);
+        self.remember_order(&row.id, version);
+        self.apply_order(cx, row);
     }
     pub(crate) fn finish_amend(&mut self, id: &str, now: f64, rejected: bool) {
         let Some(mut fence) = self.amend_fences.remove(id) else {
@@ -858,6 +908,7 @@ impl Account {
     /// Events before the last subscribe ack were never delivered, the first open
     /// included. A read still running may predate the stream: repeat it afterwards.
     fn private_ready(&mut self, cx: &mut Cx<'_, Pending>) {
+        cx.order_stream_live();
         self.read_again = true;
         self.account_read_again(cx);
     }
@@ -2200,13 +2251,25 @@ impl Account {
             }
         }
     }
-    fn apply_order(&mut self, cx: &mut Cx<'_, Pending>, row: NativeOrder) -> bool {
+    pub(crate) fn apply_order(&mut self, cx: &mut Cx<'_, Pending>, row: NativeOrder) -> bool {
         if cx.store.market(&row.market).is_none() {
             return false;
         }
         let (Ok(mut order), Ok(version)) = (map_order(&row), OrderVersion::new(&row)) else {
             return false;
         };
+        // The user's own cancel is not a rejection.
+        let refused = !row.cancel_reason.is_empty() && row.cancel_reason != "USER_CANCELED";
+        // Paradex answers a placement `NEW` and decides afterwards, so the first other row is the
+        // decision. Reported before the guards below: a REST read may already hold this version.
+        if row.status != "NEW"
+            && (order.filled > 0.
+                || order.status != OrderStatus::Canceled
+                || row.cancel_reason == "USER_CANCELED")
+            && (order.filled == 0. || order.status != OrderStatus::Open)
+        {
+            cx.order_accepted(&row.id);
+        }
         if self.terminals.contains(&row.id) && order.status == OrderStatus::Open {
             return false;
         }
@@ -2229,21 +2292,16 @@ impl Account {
         } else {
             self.native.remove(&row.id);
         }
-        // The user's own cancel is not a rejection.
         // POST_ONLY_WOULD_CROSS: a post-only order would match immediately.
         // https://docs.paradex.trade/api/prod/orders/new
-        if row.cancel_reason == "POST_ONLY_WOULD_CROSS" {
-            let error = VenueError::post_only_refused(
-                format!("Paradex order rejected: {}", row.cancel_reason),
-                row.cancel_reason.as_str(),
-            );
-            cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
-        } else if !row.cancel_reason.is_empty() && row.cancel_reason != "USER_CANCELED" {
-            cx.notice(
-                Level::Error,
-                code::ORDER_REJECTED,
-                format!("Paradex order rejected: {}", row.cancel_reason),
-            );
+        if refused {
+            let message = format!("Paradex order rejected: {}", row.cancel_reason);
+            let error = if row.cancel_reason == "POST_ONLY_WOULD_CROSS" {
+                VenueError::post_only_refused(message, row.cancel_reason.as_str())
+            } else {
+                VenueError::new(message)
+            };
+            cx.order_rejected(&order, &error);
         }
         cx.store.upsert_order(order);
         if self.repair_orders.is_none() {

@@ -268,7 +268,9 @@ Three consequences worth knowing before debugging one:
 
 - **A command now refuses rather than sending an unrounded number.** "Market
   not loaded" is precisely the state that used to produce bad numbers, so it is
-  the state that has to fail. On a global `close` the refusal is caught per
+  the state that has to fail, already at USD sizing (`requireCliMarket`): `chase` has
+  no `prepareCliOrder`, and once started ungated and sized as if a contract were a
+  coin (TEAL-1250). The enforced-risk gate also refuses an opening with no market. On a global `close` the refusal is caught per
   position — one symbol that is not ready must not abort the sweep.
 - **Test fixtures need a REAL venue id.** `name: 'test'` answers "unknown
   venue" to every metadata question, so round-down, infinity stops and the
@@ -285,41 +287,77 @@ equity, ETF, commodity and FX refuse; empty/innovation crypto pass; absent and
 new venue labels retain their unknown classification. No additional venue read
 or agreement signing occurs during preflight.
 
-## Enforced risk mode gates openings in `prepareCliOrder` (TEAL-471)
+## Enforced risk mode gates openings in `prepareCliOrder` (TEAL-471, TEAL-751)
 
-`src/order/enforcedRisk/` is the CLI host over the shared core (`script-api-core` `enforceOpeningRisk`, cap mode,
-Sam 2026-12-11). It is inert until a host is registered (`setCliEnforcedRiskHost`); only the standalone CLI
-registers one, so the web worker and `exchange-mcp` never gate here (web refuses a governed account's CLI line).
+`src/order/enforcedRisk/` is the CLI HOST of the enforced-risk crate (`sdk-rs/algos/enforced-risk`, cap mode,
+Sam 2026-12-11). There is no TypeScript policy here: every decision, sizing line, refusal text, reservation step
+and settings default comes from the crate through `policy.ts`, the one binding to the combined wasm engine's
+`enforcedRiskCall(op, input)` (ops `cliAdmitOrder`, `cliAlgoStart`, `cliGovernedAccount`, `reservationOp`,
+`legPositions`, `isWorkingOpeningRow`, `withEnforcedRiskDefaults`; `$f` encodes non-finite numbers, as the parity
+oracle does). Op shapes live only in `policy.ts` and follow `sdk-rs/hosts/wasm/js/engine.d.mts`. Never import
+`@tealstreet/script-api-core/src/order/enforcedRisk*` or `riskCurrency` under `src/order/`, and never import the
+wasm package from cli-core source (the web worker shares it): the standalone CLI registers the call with
+`setEnforcedRiskPolicy`.
 
-- `prepareCliOrder` gates last, on the rounded and clamped order. Reduce-only and `close` orders pass (R3); a
-  one-way flip the core would split is refused, as on web. The sent order carries the stop it was checked
-  against (`bracketStop`); a different own stop refuses. A sized-down order is reported through the host.
-- `attachedStopOnResting` is false, so resting openings refuse `restingNeedsStop`. `farthestBrackets` is the
-  planned stop plus brackets this process sent: web's server record is not read.
-- Every admitted send is reserved (core ledger, `ledger.ts`) and settled by `installCliEnforcedRiskSettlement`,
-  which wraps the exchange's `placeOrder`/`placeOrders` the first time a send is reserved. **Callers must read
-  `exchange.placeOrder` after preparing** (`exchange.placeOrder(prepareCliOrder(...))` reads the callee first,
-  so the first send would bypass the wrapper). A prepared order that will not be sent must be released with
-  `releaseUnsentCliOrders` (`prepareCliOrders` does it for a refused rung). Release is evidence only (answer,
-  fills, venue reads scheduled from every gate), never a timer (a TWAP start stand-in, below, also expires after 15 s). The proof is `readPositions` (fresh, in the store
-  when it resolves, only where `capabilities.freshPositions`); `refreshAccountOrders` is only a reconcile ask, so
-  rows may be the engine's copy. That is safe for the market sends gated today, NOT for resting openings: before
-  admitting those, wait for an orders read issued after the read starts. `fetchPositions` is never evidence. A
-  timed-out send needs a read issued 10 s past its timeout. Without fresh positions the loop does not run, and a
-  venue that also lacks `fillEventUnits` refuses openings (`cannotConfirmFills`): nothing could release them.
-  The CLI has no Clear: a restart drops the ledger.
-- Known gaps: a TWAP slice between leaving `ordersSizes` and its fill, and a chase's last fill before
-  the position frame (where fill events are not verified), are counted nowhere for that moment. Each TWAP start
-  claims exactly one new TWAP (`claimedTwaps`).
-- The CLI script adapter binds `admitOpeningOrders` to `admitCliOpeningOrders`: the core adapter re-prepares
-  orders before dispatch, so script sends settle through the admission's `reserve`, not the wrapper. Its
-  `sizing` reaches the script's result and the `[script]` audit row.
-- `chase` and `twap` call `gateCliAlgoStart` (Sam, 2026-12-13): the whole algo is one capped opening at the
-  reference price (a chase at its side's best price); its children are not gated. A chase instance is created
-  right after its gate. A TWAP starts after the command returns, so its admission is reserved until the TWAP
-  manager shows it (or 15 s pass without it, web's bound); the book then counts the running instance.
+- Two registrations: `setCliEnforcedRiskHost` (settings, account, report, optional `autoStop`) and
+  `setEnforcedRiskPolicy`. Only the standalone CLI makes them, so the web worker and `exchange-mcp` never gate here
+  (web refuses a governed account's CLI line). With a host, the mode on and no policy, or a crate call that fails,
+  an opening refuses NotSent (`EnforcedRiskRefusalError`) and a reduce-only order or close still passes (R3).
+- The host's part: read the store into a `CliTradeSpec` (`book.ts`: balance slice, lot step, native remaining,
+  ticker) plus the running chases/TWAPs; hold the per-account ledgers, the brackets this process sent, pending
+  TWAP starts and flights (`ledger.ts`); apply the answer (sent amount and stop, `reserved` under the host's
+  `sendId`, the `ledger` and `sentBrackets` records stored as returned, the `sizing.reason` line through
+  `host.report`). A fill is journaled under the account `cliGovernedAccount` names.
+- **Callers must read `exchange.placeOrder` after preparing**: the first reservation (or deferred admission) installs
+  `installCliEnforcedRiskSettlement` (`exchange.placeOrder(prepareCliOrder(...))` reads the callee first, so the
+  first send would bypass the wrapper). A prepared order that will not be sent must be released with
+  `releaseUnsentCliOrders` (`prepareCliOrders` does it for a refused rung).
+- Release is evidence only (answer, fills, venue reads scheduled from every gate), never a timer (a TWAP start
+  stand-in also expires after 15 s). The proof is `readPositions` (fresh, only where `capabilities.freshPositions`);
+  `refreshAccountOrders` is only a reconcile ask. `fetchPositions` is never evidence. A timed-out send needs a read
+  issued 10 s past its timeout. The CLI has no Clear: a restart drops the ledger.
+- A send's fill journal starts at the position the store proves (`positionsComplete`; the crate opens it with the
+  reservation). Every fill is also held in `ledger.ts` as unproven until the position moves by it, a read asked for after
+  it lands, or the leg is flat; Auto SL moves no stop on that symbol farther meanwhile (TEAL-1150).
+- Auto SL (tighten, then admit; the web now sends the add first and moves after, the CLI stays with the safer order): where `host.autoStop.active` holds for an opening's side, the gate
+  does not decide synchronously. The order is marked pending; at send time the wrapper (or a script admission's
+  `beforeSend`) builds the exact `cliAdmitOrder` input, awaits `autoStop.tightenThenAdmit`, and applies the answer
+  as the synchronous path does. A refusal or failure is NotSent. A script's `beforeSend` admits each opening LEG the
+  adapter hands it (its close already sent, so `opening: true`, priced with no closing credit) and answers the terms
+  admitted, which the adapter sends: a size cut, and the bracket the crate attaches, never refuse for differing from
+  the unsplit order. The CLI's one-shot commands have a host too, which admits without a tighten; without `autoStop` every opening is
+  admitted synchronously. `updating` settings refuse an opening (`refuseUpdating`) except one deferred to that host,
+  which waits for the read itself.
+- Auto SL ownership (TEAL-645, as web's settle): an admission whose order carries Auto SL's own stop returns
+  `autoStopLeg`; its answer (ids, a journal's placed entry legs, or none; a batch's only where it answered exactly
+  one id per order, in order; a failed batch's only by the entry element carrying the order's own client id, since a
+  venue may plan a batch out of input order, or every order released where the whole batch's entries surely never went) goes to `autoStop.noteOwnEntry`, which
+  records the entries and the leg in the maintainer and sends the record. The crate sends an add bare where the
+  side's Full stop covers it and refuses one over the trader's Full stop farther out, or any resting or triggered
+  add over the trader's HyroTrader slot (its entry stop takes that slot on fill).
+- The trader's size-less stop loss (`stop` with no `$` size, `breakeven`, a script's): the settlement wrapper reads it
+  from the order itself and calls `autoStop.takeFullSlot` right before each send, a retry, a batch member or a
+  script's fresh object included (the slot is the trader's from then on, so Auto SL never moves it), and
+  `restoreFullSlot` only on a definitive refusal, and only if no later stop on the side took the slot since. It is
+  refused while an own HyroTrader entry's bracket rests on the side; `gateCliOrder` asks that already while preparing
+  (`fullSlotRefusal`), so `breakeven` changes nothing for an order it would refuse. Where `breakeven` edits the stop that
+  covers the position (`moveStop`), `editTraderStop` hands that stop over the same way, on every venue: it may be Auto
+  SL's own, which would move it back. `move` and `bump` of Auto SL's stop hand nothing over. The CLI script host
+  installs the wrapper in `getExchange`. Auto SL's own stops go through the same placement marked `asAutoStopSend`,
+  which skips the hand-off. Without the hooks the stop simply goes (R3).
+- An opening algo on a side Auto SL runs goes to `autoStop.algoStart` (the side's frozen max loss, refused during a
+  takeover or on settings that are not current); a host without it refuses such a start.
+- The CLI script adapter binds `admitOpeningOrders` to `admitCliOpeningOrders`: script sends settle through the
+  admission's `reserve`, not the wrapper. Its `sizing` reaches the script's result and the `[script]` audit row.
+- `chase` and `twap` call `gateCliAlgoStart` (Sam, 2026-12-13): the crate gates the whole algo as one capped
+  opening. A TWAP's start reservation is held until its manager shows it (or 15 s pass); then the book counts it.
+  Each TWAP start claims exactly one new TWAP (`claimedTwaps`). Known gaps: a TWAP slice between leaving
+  `ordersSizes` and its fill, and a chase's last fill before the position frame, are counted nowhere for that moment.
 - Overrides and planned stops are keyed by the CLI's saved account name.
-- Amends (`move`, `bump`) and stop edits are not gated in the CLI yet. Cross-trade copies are exempt (design Q7).
+- Tests: `gate.test.ts` pins the plumbing against a fake call; `gate.wasm.test.ts` runs the real engine
+  (`SAFE_CEX_WASM_TESTS=1`, `yarn workspace @tealstreet/cli-core test-wasm`, needs `pkg/node` built).
+- Amends (`move`, `bump`) and stop edits are not gated in the CLI yet. Cross-trade copies are exempt (design Q7);
+  `cross-trade run` prints that at start when the mode is on.
 
 ## Unknown position size refuses a close
 
@@ -711,7 +749,7 @@ stops go only after `requestOrdersRead` + `hasOrdersReadCover`: a read sent afte
 order replaces the rows. Engines without `refreshes_orders` can't prove that, so the old
 stops stay. The new order is found only by its returned id (or `<id>_…`, as OKX lists it).
 Bybit's whole-position stop returns none; then it must be the one row that is new since the send,
-has the new price and size, and is no open entry's leg (`attachedLegEntry`). Reads are cut off at
+has the new price and size, and is no open entry's leg (`isOpenEntrysLeg`). Reads are cut off at
 the 10 s limit, as the engine's own runs to 120 s. "Position closed" needs a fresh `readPositions`
 where the venue has one, else `loaded.positionsComplete` (`order/positionProof.ts`, shared with
 `close`); `loaded.positions` only means a table arrived. Derive never
