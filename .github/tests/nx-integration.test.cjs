@@ -13,44 +13,95 @@ isolateGitEnvironment();
 const workflowPath = join(__dirname, '../workflows/nx-integration.yml');
 const workflow = existsSync(workflowPath) ? readFileSync(workflowPath, 'utf8') : '';
 const caller = readFileSync(join(__dirname, '../workflows/ci.yml'), 'utf8');
+// The one place NX is checked out; every job that needs it uses this action.
+const candidate = readFileSync(join(__dirname, '../actions/nx-candidate/action.yml'), 'utf8');
+const jobs = Object.fromEntries(workflow.slice(workflow.indexOf('\njobs:\n') + 7).split(/^  (?=[a-z][a-z-]*:\n)/m).slice(1)
+  .map((text) => [text.slice(0, text.indexOf(':')), text.slice(text.indexOf('\n') + 1).replace(/(?:^  #.*\n|^\n)+$/m, '')]));
+const NX_JOBS = ['base', 'static', 'risk', 'tests', 'web-tests', 'build'];
 
 test('SDK PRs run the NX caller gate on free hosted runners without publication authority', () => {
   assert.match(caller, /^  pull_request:/m);
   assert.match(caller, /uses: \.\/\.github\/workflows\/nx-integration.yml/);
   assert.match(workflow, /^  workflow_call:/m);
-  assert.match(workflow, /runs-on: ubuntu-latest/);
+  assert.deepEqual(Object.keys(jobs), ['base', 'wasm', 'static', 'risk', 'tests', 'web-tests', 'build', 'nx']);
+  for (const [name, job] of Object.entries(jobs)) assert.match(job, /^    runs-on: ubuntu-latest$/m, name);
   assert.match(workflow, /cancel-in-progress: true/);
-  assert.doesNotMatch(workflow, /pull_request_target|self-hosted|: write\b|continue-on-error/);
+  for (const text of [workflow, candidate]) assert.doesNotMatch(text, /pull_request_target|self-hosted|: write\b|continue-on-error/);
 });
 
-test('NX master is resolved by one checkout and no credential persists', () => {
-  const checkouts = [...workflow.matchAll(/repository: Tealstreet\/tealstreet-next/g)];
-  assert.equal(checkouts.length, 1);
-  assert.match(workflow, /repository: Tealstreet\/tealstreet-next\n          ref: master\n          path: nx\n          fetch-depth: 0\n          filter: blob:none\n          ssh-key: \$\{\{ secrets\.NX_INTEGRATION_DEPLOY_KEY \}\}\n          persist-credentials: false/);
-  assert.ok(workflow.includes('node gate/.github/scripts/nx-base.mjs "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/nx" "$SDK_PR_BASE"'));
-  assert.ok(workflow.includes('SDK_BASE: ${{ steps.baseline.outputs.sdk-base }}'));
-  assert.ok(workflow.includes('NX_BASELINE: ${{ steps.baseline.outputs.sha }}'));
-  assert.doesNotMatch(workflow, /gh api|GH_TOKEN|token: \$\{\{ secrets\./);
+test('NX is checked out by one action alone, and no credential persists', () => {
+  assert.doesNotMatch(workflow, /Tealstreet\/tealstreet-next|ssh-key/);
+  assert.equal([...candidate.matchAll(/repository: Tealstreet\/tealstreet-next/g)].length, 1);
+  assert.match(candidate, /repository: Tealstreet\/tealstreet-next\n        ref: \$\{\{ inputs\.master \|\| 'master' \}\}\n        path: nx\n        fetch-depth: 0\n        filter: blob:none\n        ssh-key: \$\{\{ inputs\.nx-key \}\}\n        persist-credentials: false/);
+  for (const text of [workflow, candidate]) {
+    assert.equal([...text.matchAll(/uses: actions\/checkout@/g)].length, [...text.matchAll(/persist-credentials: false/g)].length);
+    assert.doesNotMatch(text, /gh api|GH_TOKEN|token: \$\{\{ secrets\./);
+  }
+  assert.ok(candidate.includes('node gate/.github/scripts/nx-base.mjs "$GITHUB_WORKSPACE/sdk" "$GITHUB_WORKSPACE/nx" "$SDK_PR_BASE" "$NX_READY"'));
+  assert.ok(candidate.includes('SDK_BASE: ${{ steps.baseline.outputs.sdk-base }}'));
+  assert.ok(workflow.includes('NX_BASELINE: ${{ steps.nx.outputs.sha }}'));
+});
+
+test('only the base job resolves moving refs; every other NX job is pinned to its answer and its tree', () => {
+  const pins = ['master', 'ready', 'tree'].map((name) => `          ${name}: \${{ needs.base.outputs.${name} }}\n`).join('');
+  for (const name of NX_JOBS) {
+    assert.equal(jobs[name].includes(pins), name !== 'base', name);
+    assert.equal([...jobs[name].matchAll(/uses: \.\/gate\/\.github\/actions\/nx-candidate/g)].length, 1, name);
+    if (name !== 'base') assert.match(jobs[name], /^    needs: (?:base|\[base, wasm\])$/m);
+  }
+  assert.match(candidate, /if \[ -n "\$EXPECTED_TREE" \] && \[ "\$tree" != "\$EXPECTED_TREE" \]; then\n[\s\S]*?exit 1\n/);
+  for (const name of ['master', 'ready', 'tree']) assert.ok(jobs.base.includes(`      ${name}: \${{ steps.nx.outputs.${name} }}\n`));
+});
+
+test('a job holds NX or shares files, never both', () => {
+  const sharing = /upload-artifact|actions\/cache@|cache\/save|--push\b|id-token:/;
+  assert.doesNotMatch(candidate, sharing);
+  for (const [name, job] of Object.entries(jobs)) {
+    const holdsNx = /nx-candidate|secrets\./.test(job);
+    assert.equal(holdsNx, NX_JOBS.includes(name), name);
+    if (holdsNx) assert.doesNotMatch(job, sharing, name);
+  }
+  // The sharing job sees the public SDK only: the workflow's own revision and the PR head.
+  assert.match(jobs.wasm, sharing);
+  assert.doesNotMatch(jobs.wasm, /repository:|GITHUB_WORKSPACE\/nx"|working-directory: nx/);
+  assert.deepEqual([...jobs.wasm.matchAll(/^          ref: (.*)$/gm)].map((match) => match[1]),
+    ['${{ github.sha }}', '${{ github.event.pull_request.head.sha }}']);
+  assert.doesNotMatch(jobs.wasm, /restore-keys/);
+  assert.ok(jobs.wasm.includes('key: nx-wasm-${{ runner.os }}-${{ runner.arch }}-${{ needs.base.outputs.wasm-fingerprint }}-'));
+  // The only cache an NX job reads is the one SDK CI saved from the public lockfile.
+  assert.equal([...candidate.matchAll(/actions\/cache/g)].length, 1);
+  assert.match(candidate, /uses: actions\/cache\/restore@v6\n[\s\S]*?key: yarn-dependencies-[^\n]*-\$\{\{ hashFiles\('sdk\/yarn\.lock'\) \}\}\n/);
 });
 
 test('caller validation includes reader/runbook checks and actual NX gates', () => {
   for (const command of ['unrolled-server-changes.test.mjs', 'rust-release-runbook.test.mjs',
-    'yarn typecheck:ci', 'yarn lint:ci', 'yarn "test:ci${NX_TEST_SUFFIX}"', 'nx-integration.mjs build']) {
+    'yarn typecheck:ci', 'yarn lint:ci', 'yarn test:ci:affected', 'nx-integration.mjs build']) {
     assert.ok(workflow.includes(command), `missing actual gate: ${command}`);
   }
 });
 
 test('the NX test scope comes only from NX\'s own selector, and a missing suffix fails the step', () => {
-  assert.ok(workflow.includes('GITHUB_EVENT_NAME=pull_request TURBO_SCM_BASE="$NX_BASELINE"'));
-  assert.ok(workflow.includes('scope node scripts/ci-affected.mjs'));
-  assert.ok(workflow.includes(`grep -q '^suffix=' "$GITHUB_OUTPUT"`));
-  assert.ok(workflow.includes('NX_TEST_SUFFIX: ${{ steps.scope.outputs.suffix }}'));
-  assert.ok(workflow.includes('if [ "$NX_TEST_SUFFIX" = :affected ]; then'));
+  assert.ok(jobs.base.includes('GITHUB_EVENT_NAME=pull_request TURBO_SCM_BASE="$NX_BASELINE"'));
+  assert.ok(jobs.base.includes('scope node scripts/ci-affected.mjs'));
+  assert.ok(jobs.base.includes(`grep -qE '^suffix=(:affected)?$' "$GITHUB_OUTPUT"`));
+  assert.ok(jobs.base.includes('suffix: ${{ steps.scope.outputs.suffix }}'));
+  assert.ok(jobs.tests.includes('NX_TEST_SUFFIX: ${{ needs.base.outputs.suffix }}'));
+  assert.ok(jobs.tests.includes('if [ "$NX_TEST_SUFFIX" = :affected ]; then'));
+});
+
+test('the web shards run exactly the suite the package tests leave out, and only then', () => {
+  const [affected, full] = jobs.tests.split('\n          else\n');
+  assert.match(affected, /script-api-core test-ci\n[^\n]* test corepack yarn test:ci:affected$/);
+  assert.match(full, /test corepack yarn test:ci '--filter=!tealstreet-next'\n/);
+  assert.match(jobs['web-tests'], /^    if: \$\{\{ needs\.base\.outputs\.suffix == '' \}\}$/m);
+  const shards = JSON.parse(jobs['web-tests'].match(/^        shard: (\[.*\])$/m)[1]);
+  const count = Number(jobs['web-tests'].match(/yarn workspace tealstreet-next test-ci --shard=\$\{\{ matrix\.shard \}\}\/(\d+)\n/)[1]);
+  assert.deepEqual(shards, Array.from({ length: count }, (_, index) => index + 1));
 });
 
 test('the NX diagnostic consumer runs only after its TypeScript/Jotai dependencies are installed', () => {
-  const install = workflow.indexOf('- name: Install frozen NX dependencies');
-  const consumer = workflow.indexOf('scripts/sdk-diagnostic-observability.test.cjs');
+  const install = jobs.static.indexOf("install: 'true'");
+  const consumer = jobs.static.indexOf('scripts/sdk-diagnostic-observability.test.cjs');
   assert.ok(install >= 0 && consumer > install, 'diagnostic consumer requires the frozen NX install first');
 });
 
@@ -62,8 +113,9 @@ test('the enforced-risk web parity step runs every ignored family against the NX
   assert.match(step, /cargo test --locked -p safe-cex-enforced-risk --test parity_web -- --include-ignored\n/);
   assert.ok(step.includes('ENFORCED_RISK_NX_ROOT: ${{ github.workspace }}/nx\n'));
   assert.ok(step.includes('working-directory: nx/sdk-rs\n'));
-  assert.ok(step.includes("if: ${{ !cancelled() && steps.install.outcome == 'success' }}\n"));
-  assert.match(step, /\n        run: node harness\/run-all-checks\.mjs\n/);
+  assert.ok(jobs.risk.includes(step) && jobs.risk.includes("install: 'true'"));
+  assert.doesNotMatch(step, /\bif:/);
+  assert.match(step, /\n        run: node harness\/run-all-checks\.mjs$/);
 });
 
 test('native production Dockerfiles already have a cache-only PR build', () => {
@@ -215,24 +267,70 @@ test('unknown Copybara syntax refuses while literal exclusions are honored', asy
 });
 
 test('private checkout credential is restricted to admission, the NX checkout and base selection', () => {
-  assert.equal([...workflow.matchAll(/secrets\.NX_INTEGRATION_DEPLOY_KEY/g)].length, 3);
-  const selection = workflow.match(/- name: Select the NX baseline[\s\S]*?(?=\n      - )/)?.[0] ?? '';
-  assert.match(selection, /NX_KEY: \$\{\{ secrets\.NX_INTEGRATION_DEPLOY_KEY \}\}/);
+  for (const name of NX_JOBS) assert.equal([...jobs[name].matchAll(/nx-key: \$\{\{ secrets\.NX_INTEGRATION_DEPLOY_KEY \}\}/g)].length, 1, name);
+  assert.equal([...workflow.matchAll(/secrets\./g)].length, NX_JOBS.length);
+  assert.equal([...candidate.matchAll(/inputs\.nx-key/g)].length, 3);
+  const selection = candidate.match(/- name: Select the NX baseline[\s\S]*?(?=\n    - )/)?.[0] ?? '';
+  assert.match(selection, /NX_KEY: \$\{\{ inputs\.nx-key \}\}/);
   assert.ok(selection.includes(`trap 'rm -rf "$ssh_dir"' EXIT`));
   assert.ok(selection.indexOf('unset NX_KEY') > selection.indexOf('"$NX_KEY" > "$ssh_dir/key"'));
   assert.ok(selection.indexOf('unset NX_KEY') < selection.indexOf('node gate/'));
   assert.ok(selection.includes('-o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts'));
-  assert.doesNotMatch(workflow.slice(workflow.indexOf(selection) + selection.length), /NX_KEY|ssh_dir/);
-  assert.doesNotMatch(workflow, /NX_INTEGRATION_READ_TOKEN/);
-  assert.match(workflow, /SAME_REPO: \$\{\{ github\.event\.pull_request\.head\.repo\.full_name == github\.repository \}\}/);
-  assert.match(workflow, /test -n "\$NX_KEY"/);
-  assert.doesNotMatch(workflow, /upload-artifact|cache\/save|--push\b|id-token:/);
-  assert.doesNotMatch(workflow, /uses: \.\/\.github\/actions\/(?:prepare-yarn|install-yarn)/);
-  assert.match(workflow, /--cache-folder "\$RUNNER_TEMP\/nx-yarn"/);
-  // Test runs after the scope step, which itself runs only after a successful types step.
-  for (const [name, step] of [['Typecheck', 'types'], ['Lint', 'types'], ['Select the NX test scope', 'types'], ['Test', 'scope'], ['Build', 'types']]) {
-    assert.match(workflow, new RegExp(`- name: ${name}\\n(?:        id: \\w+\\n)?        if: \\$\\{\\{ !cancelled\\(\\) && steps\\.${step}\\.outcome == 'success' \\}\\}`));
+  assert.doesNotMatch(candidate.slice(candidate.indexOf(selection) + selection.length), /NX_KEY|nx-key|ssh_dir/);
+  // Admission is the action's first step, so no job can reach the NX checkout past it.
+  const admission = candidate.indexOf('id: admission');
+  assert.ok(admission > 0 && admission < candidate.indexOf('uses: '));
+  assert.match(candidate, /SAME_REPO: \$\{\{ github\.event\.pull_request\.head\.repo\.full_name == github\.repository \}\}/);
+  assert.match(candidate, /test "\$SAME_REPO" = true \|\| \{[^}]*exit 1; \}/);
+  assert.match(candidate, /test -n "\$NX_KEY" \|\| \{[^}]*exit 1; \}/);
+  for (const text of [workflow, candidate]) {
+    assert.doesNotMatch(text, /NX_INTEGRATION_READ_TOKEN/);
+    assert.doesNotMatch(text, /actions\/(?:prepare-yarn|install-yarn)/);
   }
+  assert.match(candidate, /--cache-folder "\$RUNNER_TEMP\/nx-yarn"/);
+  // One failed gate does not hide the other.
+  for (const name of ['Typecheck', 'Lint']) {
+    assert.match(jobs.static, new RegExp(`- name: ${name}\\n        id: \\w+\\n        if: \\$\\{\\{ !cancelled\\(\\) && steps\\.nx\\.outcome == 'success' \\}\\}`));
+  }
+});
+
+test('the NX summary keeps its name, needs every part and is red for any wrong result or skip', () => {
+  assert.match(jobs.nx, /^    name: NX \/ SDK PR callers$/m);
+  assert.match(jobs.nx, /^    if: \$\{\{ always\(\) \}\}$/m);
+  const needs = jobs.nx.match(/^    needs: \[(.*)\]$/m)[1].split(', ');
+  assert.deepEqual([...needs, 'nx'].sort(), Object.keys(jobs).sort());
+  const script = jobs.nx.match(/        run: \|\n([\s\S]*)$/)[1].replace(/^          /gm, '');
+  // One shell runs every combination: a process per case would take minutes.
+  const cases = [];
+  const add = (source, suffix, passes, change = {}) => {
+    const parts = Object.fromEntries(needs.map((name) => [name, { result: 'success', outputs: {} }]));
+    parts.base.outputs = { 'wasm-source': source, suffix };
+    if (source !== 'shared') parts.wasm.result = 'skipped';
+    if (suffix) parts['web-tests'].result = 'skipped';
+    for (const [name, result] of Object.entries(change)) parts[name].result = result;
+    cases.push({ passes, parts, label: `${source}|${suffix}|${JSON.stringify(change)}` });
+  };
+  for (const [source, suffix] of [['shared', ''], ['shared', ':affected'], ['private', ''], ['published', ':affected']]) {
+    add(source, suffix, true);
+    for (const name of needs) {
+      const right = (name === 'wasm' && source !== 'shared') || (name === 'web-tests' && suffix) ? 'skipped' : 'success';
+      for (const result of ['success', 'failure', 'cancelled', 'skipped']) add(source, suffix, result === right, { [name]: result });
+    }
+  }
+  add('', '', false); // a base job that names no WASM source
+  add('shared', ':other', false); // an unknown test scope
+  const { spawnSync } = require('node:child_process');
+  for (const { passes, parts, label } of cases) {
+    const out = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', script], { encoding: 'utf8', env: { ...process.env, PARTS: JSON.stringify(parts) } });
+    assert.equal(out.status === 0, passes, `${label}\n${out.stdout}${out.stderr}`);
+  }
+});
+
+test('the build waits for the shared WASM, and runs without it only when none was to be shared', () => {
+  assert.match(jobs.build, /needs\.base\.result == 'success' && \(needs\.wasm\.result == 'success' \|\|\n      \(needs\.wasm\.result == 'skipped' && needs\.base\.outputs\.wasm-source != 'shared'\)\)/);
+  const groups = JSON.parse(jobs.wasm.match(/^        index: (\[.*\])$/m)[1]);
+  assert.match(readFileSync(join(__dirname, '../scripts/nx-wasm.mjs'), 'utf8'), new RegExp(`GROUPS = ${groups.length};`));
+  assert.deepEqual(groups, groups.map((_, index) => index));
 });
 
 test('required ci cannot accept a failed, skipped or cancelled PR consumer gate', () => {
@@ -360,12 +458,15 @@ test('a failing NX run names its failing tests and withholds their messages', as
   ]);
 });
 
-test('gate scripts run from the workflow merge ref, not the PR head checkout', () => {
-  // A PR branch cut before these scripts existed has no .github/scripts at its head.
-  assert.match(workflow, /ref: \$\{\{ github\.sha \}\}\n          path: gate\n          sparse-checkout: \.github\/scripts\n          persist-credentials: false/);
-  const invocations = [...workflow.matchAll(/node (\S*)\.github\/scripts\//g)].map((match) => match[1]);
+test('gate scripts and actions run from the workflow merge ref, not the PR head checkout', () => {
+  // A PR branch cut before these existed has none at its head.
+  for (const name of [...NX_JOBS, 'wasm']) {
+    assert.match(jobs[name], /ref: \$\{\{ github\.sha \}\}\n          path: gate\n          sparse-checkout: \|\n            \.github\/scripts\n            \.github\/actions\n          persist-credentials: false/, name);
+  }
+  const invocations = [...`${workflow}${candidate}`.matchAll(/node (\S*)\.github\/scripts\//g)].map((match) => match[1]);
   assert.ok(invocations.length >= 8, `found ${invocations.length} gate script invocations`);
   assert.deepEqual([...new Set(invocations)], ['gate/']);
+  assert.deepEqual([...new Set([...workflow.matchAll(/uses: (\.\S*)/g)].map((match) => match[1]))], ['./gate/.github/actions/nx-candidate']);
 });
 
 const baseModulePath = pathToFileURL(join(__dirname, '../scripts/nx-base.mjs')).href;
@@ -612,7 +713,7 @@ test('no public line can carry a legacy ##[ or line-start :: workflow command', 
   // The runner also breaks lines on CR, and .NET trims U+0085 before `::`.
   assert.equal(publicLine('a\r::warning::x'), 'a\\u000d::warning::x');
   assert.equal(publicLine('a\n\u0085::warning::x'), 'a\\u000a\\u0085::warning::x');
-  for (const script of ['nx-command.mjs', 'nx-overlay.mjs', 'nx-base.mjs']) {
+  for (const script of ['nx-command.mjs', 'nx-overlay.mjs', 'nx-base.mjs', 'nx-wasm.mjs']) {
     const source = readFileSync(join(__dirname, '../scripts', script), 'utf8');
     for (const [call] of source.matchAll(/console\.error\([^\n]*/g)) {
       assert.ok(/publicLine\(|console\.error\(error\.message\)/.test(call), `${script}: ${call}`);
@@ -667,24 +768,182 @@ test('an overlay conflict with an NX-side edit says so, and a missing import tra
   assert.match(conflictLines({ ...error.conflict, nxImport: null, missingImport: null, files: [] })[1], /no SdkMirror-RevId import trailer/);
 });
 
-test('the final summary names every failed step and its kind, including checkout failures', () => {
-  assert.match(workflow, /name: Summarize the NX caller failure\n        if: \$\{\{ failure\(\) \}\}/);
-  const body = workflow.match(/name: Summarize the NX caller failure[\s\S]*?        run: \|\n([\s\S]*)$/)?.[1];
-  assert.ok(body);
+test('each job names its failed steps and their kind, including how far the NX checkout came', (t) => {
+  for (const name of NX_JOBS) {
+    assert.match(jobs[name], /name: Summarize the NX caller failure\n        if: \$\{\{ failure\(\) \}\}\n        env:\n          STEPS: \$\{\{ toJSON\(steps\) \}\}\n        run: node gate\/\.github\/scripts\/nx-failed-steps\.mjs\n/, name);
+    for (const step of jobs[name].split(/\n      - /).slice(1)) {
+      if (!step.startsWith('name: Summarize')) assert.match(step, /(?:^|\n        )id: [\w-]+(?:\n|$)/, `${name} has a step without an id`);
+    }
+  }
   const directory = mkdtempSync(join(tmpdir(), 'nx-final-summary-'));
-  try {
-    const summary = join(directory, 'summary.md');
-    const steps = { nx: { outcome: 'failure' }, overlay: { outcome: 'skipped' }, test: { outcome: 'failure' }, lint: { outcome: 'success' } };
-    const out = require('node:child_process').spawnSync('bash', ['-e', '-c', body.replace(/^          /gm, '')],
-      { encoding: 'utf8', env: { ...process.env, STEPS: JSON.stringify(steps), GITHUB_STEP_SUMMARY: summary } });
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const run = (stage, steps) => {
+    const summary = join(directory, `summary-${stage}.md`);
+    if (stage) writeFileSync(join(directory, 'nx-stage'), `${stage}\n`);
+    const out = require('node:child_process').spawnSync(process.execPath, [join(__dirname, '../scripts/nx-failed-steps.mjs')],
+      { encoding: 'utf8', env: { ...process.env, RUNNER_TEMP: directory, STEPS: JSON.stringify(steps), GITHUB_STEP_SUMMARY: summary } });
     assert.equal(out.status, 0, out.stderr);
-    assert.equal(out.stdout, 'NX failed step nx: infra: runner setup, checkout or NX baseline selection failed\n' +
-      'NX failed step test: NX step failed: see its diagnosis above\n');
-    assert.match(readFileSync(summary, 'utf8'), /^- failed step `nx`: infra/);
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
+    assert.ok(readFileSync(summary, 'utf8').startsWith('- failed step `'));
+    return out.stdout;
+  };
+  const failure = { outcome: 'failure' };
+  const infra = 'infra: runner setup, checkout or NX baseline selection failed';
+  assert.equal(run('', { nx: failure }), `NX failed step nx (checkout): ${infra}\n`);
+  assert.equal(run('checkout', { nx: failure, test: { outcome: 'skipped' }, gate: { outcome: 'success' } }), `NX failed step nx (checkout): ${infra}\n`);
+  assert.match(run('admission', { nx: failure }), /configuration: not a maintainer branch/);
+  assert.match(run('overlay', { nx: failure }), /overlay refused/);
+  assert.match(run('tree', { nx: failure }), /did not rebuild the NX candidate/);
+  assert.equal(run('install', { nx: failure }), 'NX failed step nx (install): NX step failed: see its diagnosis above\n');
+  assert.equal(run('types', { nx: { outcome: 'success' }, test: failure, 'wasm-tools': failure }),
+    `NX failed step test: NX step failed: see its diagnosis above\nNX failed step wasm-tools: ${infra}\n`);
+  for (const stage of ['admission', 'checkout', 'overlay', 'tree', 'install', 'types']) {
+    assert.ok(candidate.includes(`echo ${stage} > "$RUNNER_TEMP/nx-stage"`), stage);
   }
-  for (const id of ['admission', 'sdk', 'gate', 'node', 'nx', 'baseline', 'overlay', 'typecheck', 'lint', 'test', 'build']) {
-    assert.match(workflow, new RegExp(`id: ${id}\\n`), `step ${id} needs an id for the final summary`);
+});
+
+test('later jobs pinned to the base job choose the same NX tree after the staged branch moves', async (t) => {
+  const { selectNxBase, pinReady } = await import(baseModulePath);
+  const f = baseFixture(t);
+  put(f.nx, 'apps/web/caller.ts', 'newer NX caller\n');
+  const master = commit(f.nx);
+  const later = join(f.nx, '../later');
+  git(join(f.nx, '..'), 'clone', '-q', f.nx, later);
+  assert.equal(pinReady(f.nx), f.ready);
+  selectNxBase(f);
+  const tree = git(f.nx, 'rev-parse', 'HEAD^{tree}');
+  // the later job sees a staged branch that moved on
+  git(later, 'fetch', '-q', f.nx, 'refs/remotes/origin/copybara/sdk-import-ready');
+  git(later, 'update-ref', 'refs/remotes/origin/copybara/sdk-import-ready', master);
+  assert.equal(pinReady(later, f.ready), f.ready);
+  assert.equal(selectNxBase({ sdk: f.sdk, nx: later, prBase: f.prBase }).kind, 'import-ready+master');
+  assert.equal(git(later, 'rev-parse', 'HEAD^{tree}'), tree);
+  // none staged at the base job stays none
+  git(later, 'checkout', '-q', '--detach', master);
+  assert.equal(pinReady(later, 'none'), 'none');
+  assert.match(selectNxBase({ sdk: f.sdk, nx: later, prBase: f.prBase }).reason, /no staged SDK import branch/);
+  assert.throws(() => pinReady(later, 'moving-branch'), /immutable staged import SHA/);
+  assert.throws(() => pinReady(later, 'e'.repeat(40)), /Command failed/);
+});
+
+const wasmModulePath = pathToFileURL(join(__dirname, '../scripts/nx-wasm.mjs')).href;
+const POLICY = 'packages/safe-cex/src/exchange-display-policy.json';
+// Both repositories carry the policy file, and NX's last import names the SDK revision.
+function sourceFixture(t) {
+  const f = fixture(t);
+  for (const root of [f.sdk, f.nx]) put(root, POLICY, '{}\n');
+  const base = commit(f.sdk);
+  git(f.nx, 'add', '.');
+  git(f.nx, 'commit', '-qm', `Import SDK\n\nSdkMirror-RevId: ${base}`);
+  return { ...f, base };
+}
+
+test('public SDK commits stand in for the candidate only when their Rust trees are the same bytes', async (t) => {
+  const { publicSource } = await import(wasmModulePath);
+  const { overlaySdk } = await import(modulePath);
+  const f = sourceFixture(t);
+  put(f.sdk, 'sdk-rs/new.rs', 'fn added() {}\n');
+  const head = commit(f.sdk);
+  overlaySdk({ ...f, head });
+  const args = { sdk: f.sdk, nx: f.nx, sdkBase: f.base, head };
+  assert.deepEqual(publicSource(args), { onto: f.base, ancestor: f.base });
+  put(f.nx, 'apps/web/caller.ts', 'an NX change outside the Rust tree\n');
+  commit(f.nx);
+  assert.ok(publicSource(args));
+  put(f.nx, 'sdk-rs/private.rs', 'NX-only\n');
+  commit(f.nx);
+  assert.equal(publicSource(args), null, 'an NX-side Rust edit is never shared');
+});
+
+test('an NX baseline older than the PR base is matched through the SDK revision it imported', async (t) => {
+  const { publicSource } = await import(wasmModulePath);
+  const { overlaySdk } = await import(modulePath);
+  const f = sourceFixture(t);
+  put(f.sdk, 'sdk-rs/not-imported-yet.rs', 'fn newer() {}\n');
+  const prBase = commit(f.sdk);
+  put(f.sdk, 'sdk-rs/pr.rs', 'fn pr() {}\n');
+  const head = commit(f.sdk);
+  overlaySdk({ sdk: f.sdk, nx: f.nx, base: prBase, head });
+  assert.deepEqual(publicSource({ sdk: f.sdk, nx: f.nx, sdkBase: prBase, head }), { onto: f.base, ancestor: prBase });
+});
+
+test('the public checkout must hash to the candidate inputs before anything is built', async (t) => {
+  const { checkoutSource } = await import(wasmModulePath);
+  const f = sourceFixture(t);
+  put(f.sdk, 'sdk-rs/harness/beta-wasm-inputs.mjs', `import {existsSync} from 'node:fs'; export const betaWasmInputs = root => ({ fingerprint: existsSync(root + '/sdk-rs/pr.rs') ? 'with-pr' : 'without' });`);
+  const onto = commit(f.sdk);
+  put(f.sdk, 'sdk-rs/pr.rs', 'fn pr() {}\n');
+  const head = commit(f.sdk);
+  git(f.sdk, 'checkout', '-q', '--detach', onto);
+  const source = { onto, ancestor: onto, head, bindgen: '0.2.129' };
+  await assert.rejects(checkoutSource(f.sdk, { ...source, fingerprint: 'other' }), /are not the candidate's other/);
+  await checkoutSource(f.sdk, { ...source, fingerprint: 'with-pr' });
+  assert.ok(existsSync(join(f.sdk, 'sdk-rs/pr.rs')));
+});
+
+const fakeBuild = 'mkdir -p sdk-rs/hosts/wasm/pkg/web\nfor f in safe_cex_wasm.js safe_cex_wasm_bg.wasm; do echo "built $2" > "sdk-rs/hosts/wasm/pkg/web/$f"; done\n';
+
+test('shared families are refused when one is missing, extra, changed or from other inputs', async (t) => {
+  const { buildFamilies, verifyShared, familyGroups } = await import(wasmModulePath);
+  const sdk = mkdtempSync(join(tmpdir(), 'nx-wasm-shared-'));
+  t.after(() => rmSync(sdk, { recursive: true, force: true }));
+  put(sdk, 'sdk-rs/harness/build.sh', fakeBuild);
+  const out = join(sdk, 'out');
+  buildFamilies(sdk, out, ['alpha', 'beta'], 'inputs');
+  assert.equal(readFileSync(join(out, 'beta/safe_cex_wasm.js'), 'utf8'), 'built beta\n');
+  verifyShared(out, ['alpha', 'beta'], 'inputs');
+  assert.throws(() => verifyShared(out, [], 'inputs'), /differ from the plan/);
+  assert.throws(() => verifyShared(out, ['alpha'], 'inputs'), /differ from the plan/);
+  assert.throws(() => verifyShared(out, ['alpha', 'beta', 'gamma'], 'inputs'), /differ from the plan/);
+  assert.throws(() => verifyShared(out, ['alpha', 'beta'], 'others'), /built from other inputs/);
+  put(out, 'alpha/extra.js', 'x');
+  assert.throws(() => verifyShared(out, ['alpha', 'beta'], 'inputs'), /alpha is incomplete/);
+  rmSync(join(out, 'alpha/extra.js'));
+  put(out, 'beta/safe_cex_wasm_bg.wasm', 'changed');
+  assert.throws(() => verifyShared(out, ['alpha', 'beta'], 'inputs'), /beta changed/);
+  assert.deepEqual(familyGroups(['a', 'b', 'c', 'd', 'e']), ['a e', 'b', 'c', 'd']);
+});
+
+test('prepared candidate WASM comes from the shared build when there is one, without building here', async (t) => {
+  const { prepareWasm } = await import(pathToFileURL(join(__dirname, '../scripts/nx-integration.mjs')).href);
+  const { buildFamilies } = await import(wasmModulePath);
+  const { root, receipt } = wasmFixture(t, { fingerprint: 'candidate', failBuild: true });
+  put(root, 'sdk/sdk-rs/harness/build.sh', fakeBuild);
+  const shared = join(root, 'shared');
+  buildFamilies(join(root, 'sdk'), shared, ['alpha'], 'candidate');
+  assert.equal((await prepareWasm(root, receipt, root, shared)).mode, 'candidate');
+  assert.equal(readFileSync(join(root, 'sdk-rs/hosts/wasm/pkg/web/alpha/safe_cex_wasm_bg.wasm'), 'utf8'), 'built alpha\n');
+  rmSync(receipt);
+  buildFamilies(join(root, 'sdk'), join(root, 'stale'), ['alpha'], 'older');
+  await assert.rejects(prepareWasm(root, receipt, root, join(root, 'stale')), /built from other inputs/);
+  assert.equal(existsSync(receipt), false);
+});
+
+test('the select command names the public commits, the groups and the exact inputs to the later jobs', async (t) => {
+  const { overlaySdk } = await import(modulePath);
+  const f = sourceFixture(t);
+  const { root } = wasmFixture(t, { fingerprint: 'candidate', families: ['alpha', 'beta'] });
+  for (const file of ['input.json', 'scripts/rust-beta-wasm.pin.json', 'scripts/fetch-rust-beta-wasm.mjs', 'mirrors/tealstreet-sdk/.github/workflows/rust.yml']) {
+    put(f.nx, file, readFileSync(join(root, file)));
   }
+  for (const file of ['sdk-rs/hosts/wasm/js/beta-venues.mjs', 'sdk-rs/harness/beta-wasm-inputs.mjs']) {
+    for (const side of [f.sdk, f.nx]) put(side, file, readFileSync(join(root, file)));
+  }
+  const base = commit(f.sdk);
+  git(f.nx, 'add', '.');
+  git(f.nx, 'commit', '-qm', `Import SDK\n\nSdkMirror-RevId: ${base}`);
+  put(f.sdk, 'sdk-rs/pr.rs', 'fn pr() {}\n');
+  const head = commit(f.sdk);
+  overlaySdk({ sdk: f.sdk, nx: f.nx, base, head });
+  const output = join(root, 'output');
+  const select = () => {
+    writeFileSync(output, '');
+    const run = require('node:child_process').spawnSync(process.execPath, [join(__dirname, '../scripts/nx-wasm.mjs'), 'select', f.sdk, f.nx, base],
+      { encoding: 'utf8', env: { ...process.env, SDK_HEAD: head, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: join(root, 'summary') } });
+    assert.equal(run.status, 0, run.stderr);
+    return Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]));
+  };
+  assert.deepEqual(select(), { source: 'shared', bindgen: '0.2.129', fingerprint: 'candidate', onto: base, ancestor: base, groups: '["alpha","beta"]' });
+  put(f.nx, 'sdk-rs/private.rs', 'NX-only\n');
+  commit(f.nx);
+  assert.deepEqual(select(), { source: 'private', bindgen: '0.2.129', fingerprint: 'candidate', onto: '', ancestor: '', groups: '["alpha","beta"]' });
 });

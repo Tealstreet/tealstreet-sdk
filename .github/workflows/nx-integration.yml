@@ -13,157 +13,211 @@ concurrency:
   group: nx-integration-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
+env:
+  HUSKY: '0'
+  TURBO_TELEMETRY_DISABLED: '1'
+  TURBO_CACHE: 'local:rw'
+  DISABLE_SENTRY_SOURCEMAP_UPLOAD: 'true'
+
+# This repository is public and NX is private. A job either checks out NX through the nx-candidate action and
+# saves, uploads and prints nothing of it, or (wasm) never has NX or its key and may share what it builds.
+# Gate scripts and actions come from the merge ref this workflow file came from: a PR branch cut before
+# they existed has none at its head.
 jobs:
-  nx:
-    name: NX / SDK PR callers
+  # Resolves every moving ref once and refuses a conflicting PR before the longer jobs start.
+  base:
+    name: NX base
     runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      HUSKY: '0'
-      TURBO_TELEMETRY_DISABLED: '1'
-      TURBO_CACHE: 'local:rw'
-      DISABLE_SENTRY_SOURCEMAP_UPLOAD: 'true'
+    timeout-minutes: 20
+    outputs:
+      master: ${{ steps.nx.outputs.master }}
+      ready: ${{ steps.nx.outputs.ready }}
+      tree: ${{ steps.nx.outputs.tree }}
+      suffix: ${{ steps.scope.outputs.suffix }}
+      wasm-source: ${{ steps.wasm.outputs.source }}
+      wasm-bindgen: ${{ steps.wasm.outputs.bindgen }}
+      wasm-fingerprint: ${{ steps.wasm.outputs.fingerprint }}
+      wasm-onto: ${{ steps.wasm.outputs.onto }}
+      wasm-ancestor: ${{ steps.wasm.outputs.ancestor }}
+      wasm-groups: ${{ steps.wasm.outputs.groups }}
     steps:
-      - name: Require a maintainer branch and read-only NX credential
-        id: admission
-        env:
-          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
-          NX_KEY: ${{ secrets.NX_INTEGRATION_DEPLOY_KEY }}
-        run: |
-          test "$SAME_REPO" = true || { printf '%s\n' 'NX integration requires a maintainer branch'; exit 1; }
-          test -n "$NX_KEY" || { printf '%s\n' 'NX_INTEGRATION_DEPLOY_KEY is not configured'; exit 1; }
-      - id: sdk
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 0
-          filter: blob:none
-          persist-credentials: false
-      # Gate scripts come from the merge ref this workflow file came from: a PR
-      # branch cut before they existed has none at its head.
       - id: gate
         uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           path: gate
-          sparse-checkout: .github/scripts
+          sparse-checkout: |
+            .github/scripts
+            .github/actions
           persist-credentials: false
-      - id: node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      # NX master and copybara/sdk-import-ready are resolved once, by this checkout.
-      # Full commit history without blobs lets the base step test ancestry and merge.
       - id: nx
-        uses: actions/checkout@v7
+        uses: ./gate/.github/actions/nx-candidate
         with:
-          repository: Tealstreet/tealstreet-next
-          ref: master
-          path: nx
-          fetch-depth: 0
-          filter: blob:none
-          ssh-key: ${{ secrets.NX_INTEGRATION_DEPLOY_KEY }}
-          persist-credentials: false
-      # A staged, unadmitted SDK import makes NX master lag SDK master; PR deltas touching
-      # files it changed would conflict. The key lives only for this step's blob fetches.
-      - name: Select the NX baseline and the SDK revision it carries
-        id: baseline
-        env:
-          NX_KEY: ${{ secrets.NX_INTEGRATION_DEPLOY_KEY }}
-          SDK_PR_BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          ssh_dir=$(mktemp -d "$RUNNER_TEMP/nx-ssh.XXXXXX")
-          trap 'rm -rf "$ssh_dir"' EXIT
-          (umask 077 && printf '%s\n' "$NX_KEY" > "$ssh_dir/key")
-          unset NX_KEY
-          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$ssh_dir/known_hosts"
-          GIT_SSH_COMMAND="ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts" \
-            node gate/.github/scripts/nx-base.mjs "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/nx" "$SDK_PR_BASE"
-      - name: Apply the exact SDK PR delta with conflict refusal
-        id: overlay
-        env:
-          SDK_BASE: ${{ steps.baseline.outputs.sdk-base }}
-          SDK_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: node gate/.github/scripts/nx-overlay.mjs "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/nx" "$SDK_BASE" "$SDK_HEAD"
+          nx-key: ${{ secrets.NX_INTEGRATION_DEPLOY_KEY }}
       - name: Check NX reader and release-runbook contracts
         id: readers
         run: node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" readers node --test --test-concurrency=1 infra/tofu/exchange-services/scripts/unrolled-server-changes.test.mjs scripts/rust-release-runbook.test.mjs scripts/fetch-rust-beta-wasm.test.mjs
-      - name: Install frozen NX dependencies
-        id: install
-        run: |
-          corepack enable
-          node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" install corepack yarn install --frozen-lockfile --non-interactive --network-timeout 600000 --cache-folder "$RUNNER_TEMP/nx-yarn"
-          corepack yarn global add bun@1.4.3
-          corepack yarn global bin >> "$GITHUB_PATH"
-      - name: Check NX SDK diagnostic consumers
-        id: consumers
-        run: node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" consumers node --test scripts/sdk-diagnostic-observability.test.cjs
-      - name: Select strict published assets or fresh candidate builds
-        id: wasm
-        run: node gate/.github/scripts/nx-integration.mjs plan "$GITHUB_WORKSPACE/nx"
-      - name: Install pinned candidate WASM tools
-        id: wasm-tools
-        if: ${{ steps.wasm.outputs.mode == 'candidate' }}
-        env:
-          WASM_BINDGEN_VERSION: ${{ steps.wasm.outputs.bindgen }}
-        working-directory: nx/sdk-rs
-        run: |
-          rustup show
-          cargo install --locked wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION" --root "$RUNNER_TEMP/nx-tools"
-          printf '%s\n' "$RUNNER_TEMP/nx-tools/bin" >> "$GITHUB_PATH"
-          bash harness/install-binaryen.sh
-      - name: Prepare all beta families from verified candidate inputs
-        id: prepared
-        run: node gate/.github/scripts/nx-integration.mjs prepare "$GITHUB_WORKSPACE/nx" "$RUNNER_TEMP/nx-prepared.json"
-      - name: Prepare NX internal packages and Next types
-        id: types
-        run: |
-          node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" internal corepack yarn turbo run build --filter='@tealstreet/ui-tokens' --filter='@tealstreet/theme' --filter='@tealstreet/ui'
-          node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" typegen corepack yarn workspace tealstreet-next typegen
-      - name: Typecheck
-        id: typecheck
-        if: ${{ !cancelled() && steps.types.outcome == 'success' }}
-        run: node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" typecheck corepack yarn typecheck:ci
-      - name: Lint
-        id: lint
-        if: ${{ !cancelled() && steps.types.outcome == 'success' }}
-        run: node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" lint corepack yarn lint:ci
       # NX's own PR selector over the overlay commit: workspace-only deltas test
-      # their affected graph, and any shared input keeps the full suite. The
-      # full run took most of this job's ~42 minutes on every SDK PR push.
+      # their affected graph, and any shared input keeps the full suite.
       - name: Select the NX test scope
         id: scope
-        if: ${{ !cancelled() && steps.types.outcome == 'success' }}
         env:
-          NX_BASELINE: ${{ steps.baseline.outputs.sha }}
+          NX_BASELINE: ${{ steps.nx.outputs.sha }}
         # GITHUB_* defaults cannot be overridden through `env:`; set them on the command.
         run: |
           GITHUB_EVENT_NAME=pull_request TURBO_SCM_BASE="$NX_BASELINE" \
             node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" scope node scripts/ci-affected.mjs
-          grep -q '^suffix=' "$GITHUB_OUTPUT"
-      - name: Test
-        id: test
-        if: ${{ !cancelled() && steps.scope.outcome == 'success' }}
+          grep -qE '^suffix=(:affected)?$' "$GITHUB_OUTPUT"
+      - name: Select published WASM, or the public SDK commits to build it from
+        id: wasm
         env:
-          TURBO_SCM_BASE: ${{ steps.baseline.outputs.sha }}
-          NX_TEST_SUFFIX: ${{ steps.scope.outputs.suffix }}
-        # Mirrors NX ci.yaml: affected mode always adds script-api-core's registry gates.
+          SDK_BASE: ${{ steps.nx.outputs.sdk-base }}
+          SDK_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: node gate/.github/scripts/nx-wasm.mjs select "$GITHUB_WORKSPACE/sdk" "$GITHUB_WORKSPACE/nx" "$SDK_BASE"
+      - name: Summarize the NX caller failure
+        if: ${{ failure() }}
+        env:
+          STEPS: ${{ toJSON(steps) }}
+        run: node gate/.github/scripts/nx-failed-steps.mjs
+
+  # No NX checkout and no key: only public SDK commits, whose inputs must hash to the candidate's.
+  # So these files, and only these, may be cached and uploaded.
+  wasm:
+    name: SDK beta WASM (${{ matrix.index }})
+    needs: base
+    if: ${{ needs.base.outputs.wasm-source == 'shared' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        index: [0, 1, 2, 3]
+    env:
+      WASM_BINDGEN_VERSION: ${{ needs.base.outputs.wasm-bindgen }}
+      FINGERPRINT: ${{ needs.base.outputs.wasm-fingerprint }}
+      FAMILIES: ${{ fromJSON(needs.base.outputs.wasm-groups)[matrix.index] }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: gate
+          sparse-checkout: |
+            .github/scripts
+            .github/actions
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # Exact key, no fallback: the inputs hash covers every Rust source, the roster, the tools and the build script.
+      - id: cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/nx-wasm
+          key: nx-wasm-${{ runner.os }}-${{ runner.arch }}-${{ needs.base.outputs.wasm-fingerprint }}-${{ hashFiles('gate/.github/scripts/nx-wasm.mjs') }}-${{ matrix.index }}
+      - if: ${{ steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: sdk
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Put the PR on the SDK revision NX carries and require the candidate's inputs
+        if: ${{ steps.cache.outputs.cache-hit != 'true' }}
+        env:
+          ONTO: ${{ needs.base.outputs.wasm-onto }}
+          ANCESTOR: ${{ needs.base.outputs.wasm-ancestor }}
+          SDK_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: node gate/.github/scripts/nx-wasm.mjs source "$GITHUB_WORKSPACE/sdk"
+      - name: Install pinned WASM tools
+        if: ${{ steps.cache.outputs.cache-hit != 'true' }}
+        working-directory: sdk/sdk-rs
         run: |
-          echo "NX test scope: ${NX_TEST_SUFFIX:-full}" >> "$GITHUB_STEP_SUMMARY"
-          if [ "$NX_TEST_SUFFIX" = :affected ]; then
-            node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" script-api-core corepack yarn workspace @tealstreet/script-api-core test-ci
-          fi
-          node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" test corepack yarn "test:ci${NX_TEST_SUFFIX}"
-      - name: Build
-        id: build
-        if: ${{ !cancelled() && steps.types.outcome == 'success' }}
-        run: node gate/.github/scripts/nx-integration.mjs build "$GITHUB_WORKSPACE/nx" "$RUNNER_TEMP/nx-prepared.json"
-      # The enforced-risk crate's host/ ports the web's Auto SL modules, which only NX has: its parity
-      # oracle runs here under the per-test cap. The tests send the oracle's stderr to a file, so no private
-      # source reaches the log. Last, so a divergence never hides the steps above.
+          rustup show
+          cargo install --locked wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION" --root "$RUNNER_TEMP/wasm-tools"
+          printf '%s\n' "$RUNNER_TEMP/wasm-tools/bin" >> "$GITHUB_PATH"
+          bash harness/install-binaryen.sh
+      - name: Build this group's families
+        if: ${{ steps.cache.outputs.cache-hit != 'true' }}
+        run: node gate/.github/scripts/nx-wasm.mjs build "$GITHUB_WORKSPACE/sdk" "$RUNNER_TEMP/nx-wasm"
+      - name: Check every family is whole and from these inputs
+        run: node gate/.github/scripts/nx-wasm.mjs verify "$RUNNER_TEMP/nx-wasm"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdk-beta-wasm-${{ matrix.index }}
+          path: ${{ runner.temp }}/nx-wasm/
+          retention-days: 1
+          if-no-files-found: error
+
+  static:
+    name: NX typecheck and lint
+    needs: base
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - id: gate
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: gate
+          sparse-checkout: |
+            .github/scripts
+            .github/actions
+          persist-credentials: false
+      - id: nx
+        uses: ./gate/.github/actions/nx-candidate
+        with:
+          nx-key: ${{ secrets.NX_INTEGRATION_DEPLOY_KEY }}
+          master: ${{ needs.base.outputs.master }}
+          ready: ${{ needs.base.outputs.ready }}
+          tree: ${{ needs.base.outputs.tree }}
+          install: 'true'
+          types: 'true'
+      - name: Check NX SDK diagnostic consumers
+        id: consumers
+        run: node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" consumers node --test scripts/sdk-diagnostic-observability.test.cjs
+      - name: Typecheck
+        id: typecheck
+        if: ${{ !cancelled() && steps.nx.outcome == 'success' }}
+        run: node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" typecheck corepack yarn typecheck:ci
+      - name: Lint
+        id: lint
+        if: ${{ !cancelled() && steps.nx.outcome == 'success' }}
+        run: node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" lint corepack yarn lint:ci
+      - name: Summarize the NX caller failure
+        if: ${{ failure() }}
+        env:
+          STEPS: ${{ toJSON(steps) }}
+        run: node gate/.github/scripts/nx-failed-steps.mjs
+
+  # The enforced-risk crate's host/ ports the web's Auto SL modules, which only NX has: its parity
+  # oracle runs here under the per-test cap. The tests send the oracle's stderr to a file, so no private
+  # source reaches the log.
+  risk:
+    name: Enforced-risk web comparison
+    needs: base
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - id: gate
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: gate
+          sparse-checkout: |
+            .github/scripts
+            .github/actions
+          persist-credentials: false
+      - id: nx
+        uses: ./gate/.github/actions/nx-candidate
+        with:
+          nx-key: ${{ secrets.NX_INTEGRATION_DEPLOY_KEY }}
+          master: ${{ needs.base.outputs.master }}
+          ready: ${{ needs.base.outputs.ready }}
+          tree: ${{ needs.base.outputs.tree }}
+          install: 'true'
       - name: Check the enforced-risk crate against the web modules
         id: enforced-risk-web
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         working-directory: nx/sdk-rs
         env:
           ENFORCED_RISK_NX_ROOT: ${{ github.workspace }}/nx
@@ -172,19 +226,192 @@ jobs:
             rustup show
             cargo test --locked -p safe-cex-enforced-risk --test parity_web -- --include-ignored
         run: node harness/run-all-checks.mjs
-      # Checkout and setup failures print nothing of the gate's own; name each failed step and its kind.
       - name: Summarize the NX caller failure
         if: ${{ failure() }}
         env:
           STEPS: ${{ toJSON(steps) }}
+        run: node gate/.github/scripts/nx-failed-steps.mjs
+
+  # Full scope: every package but the web app, whose suite the shards run, as NX's own CI splits them.
+  # Affected scope: the whole affected graph here, web included, and no shards.
+  tests:
+    name: NX package tests
+    needs: base
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - id: gate
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: gate
+          sparse-checkout: |
+            .github/scripts
+            .github/actions
+          persist-credentials: false
+      - id: nx
+        uses: ./gate/.github/actions/nx-candidate
+        with:
+          nx-key: ${{ secrets.NX_INTEGRATION_DEPLOY_KEY }}
+          master: ${{ needs.base.outputs.master }}
+          ready: ${{ needs.base.outputs.ready }}
+          tree: ${{ needs.base.outputs.tree }}
+          install: 'true'
+          types: 'true'
+      - name: Test
+        id: test
+        env:
+          TURBO_SCM_BASE: ${{ steps.nx.outputs.sha }}
+          NX_TEST_SUFFIX: ${{ needs.base.outputs.suffix }}
+        # Mirrors NX ci.yaml: affected mode always adds script-api-core's registry gates.
         run: |
-          jq -r 'to_entries[] | select(.value.outcome == "failure") | .key' <<<"$STEPS" | while read -r id; do
-            case "$id" in
-              admission) kind='configuration: not a maintainer branch, or NX_INTEGRATION_DEPLOY_KEY is missing' ;;
-              sdk|gate|node|nx|baseline|wasm-tools) kind='infra: runner setup, checkout or NX baseline selection failed' ;;
-              overlay) kind='overlay refused: see the overlay diagnosis above' ;;
-              *) kind='NX step failed: see its diagnosis above' ;;
-            esac
-            printf 'NX failed step %s: %s\n' "$id" "$kind"
-            printf -- '- failed step `%s`: %s\n' "$id" "$kind" >> "$GITHUB_STEP_SUMMARY"
-          done
+          echo "NX test scope: ${NX_TEST_SUFFIX:-full}" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$NX_TEST_SUFFIX" = :affected ]; then
+            node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" script-api-core corepack yarn workspace @tealstreet/script-api-core test-ci
+            node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" test corepack yarn test:ci:affected
+          else
+            node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" test corepack yarn test:ci '--filter=!tealstreet-next'
+          fi
+      - name: Summarize the NX caller failure
+        if: ${{ failure() }}
+        env:
+          STEPS: ${{ toJSON(steps) }}
+        run: node gate/.github/scripts/nx-failed-steps.mjs
+
+  web-tests:
+    name: NX web tests (${{ matrix.shard }}/3)
+    needs: base
+    if: ${{ needs.base.outputs.suffix == '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - id: gate
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: gate
+          sparse-checkout: |
+            .github/scripts
+            .github/actions
+          persist-credentials: false
+      - id: nx
+        uses: ./gate/.github/actions/nx-candidate
+        with:
+          nx-key: ${{ secrets.NX_INTEGRATION_DEPLOY_KEY }}
+          master: ${{ needs.base.outputs.master }}
+          ready: ${{ needs.base.outputs.ready }}
+          tree: ${{ needs.base.outputs.tree }}
+          install: 'true'
+          types: 'true'
+      - name: Test this shard of the web suite
+        id: test
+        run: node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" web-test node scripts/captest.mjs corepack yarn workspace tealstreet-next test-ci --shard=${{ matrix.shard }}/3
+      - name: Summarize the NX caller failure
+        if: ${{ failure() }}
+        env:
+          STEPS: ${{ toJSON(steps) }}
+        run: node gate/.github/scripts/nx-failed-steps.mjs
+
+  # The only consumer of the built WASM. With no matching public commits it builds the families itself.
+  build:
+    name: NX web build
+    needs: [base, wasm]
+    if: >-
+      ${{ !cancelled() && needs.base.result == 'success' && (needs.wasm.result == 'success' ||
+      (needs.wasm.result == 'skipped' && needs.base.outputs.wasm-source != 'shared')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - id: gate
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: gate
+          sparse-checkout: |
+            .github/scripts
+            .github/actions
+          persist-credentials: false
+      - id: nx
+        uses: ./gate/.github/actions/nx-candidate
+        with:
+          nx-key: ${{ secrets.NX_INTEGRATION_DEPLOY_KEY }}
+          master: ${{ needs.base.outputs.master }}
+          ready: ${{ needs.base.outputs.ready }}
+          tree: ${{ needs.base.outputs.tree }}
+          install: 'true'
+          types: 'true'
+      - id: wasm-assets
+        if: ${{ needs.base.outputs.wasm-source == 'shared' }}
+        uses: actions/download-artifact@v7
+        with:
+          pattern: sdk-beta-wasm-*
+          path: ${{ runner.temp }}/nx-wasm
+          merge-multiple: true
+      - name: Install pinned candidate WASM tools
+        id: wasm-tools
+        if: ${{ needs.base.outputs.wasm-source == 'private' }}
+        env:
+          WASM_BINDGEN_VERSION: ${{ needs.base.outputs.wasm-bindgen }}
+        working-directory: nx/sdk-rs
+        run: |
+          rustup show
+          cargo install --locked wasm-bindgen-cli --version "$WASM_BINDGEN_VERSION" --root "$RUNNER_TEMP/nx-tools"
+          printf '%s\n' "$RUNNER_TEMP/nx-tools/bin" >> "$GITHUB_PATH"
+          bash harness/install-binaryen.sh
+      - name: Prepare all beta families from verified candidate inputs
+        id: prepared
+        env:
+          SHARED: ${{ needs.base.outputs.wasm-source == 'shared' && format('{0}/nx-wasm', runner.temp) || '' }}
+        run: node gate/.github/scripts/nx-integration.mjs prepare "$GITHUB_WORKSPACE/nx" "$RUNNER_TEMP/nx-prepared.json" "$SHARED"
+      - name: Build
+        id: build
+        run: node gate/.github/scripts/nx-integration.mjs build "$GITHUB_WORKSPACE/nx" "$RUNNER_TEMP/nx-prepared.json"
+      - name: Summarize the NX caller failure
+        if: ${{ failure() }}
+        env:
+          STEPS: ${{ toJSON(steps) }}
+        run: node gate/.github/scripts/nx-failed-steps.mjs
+
+  # A reusable workflow whose job was skipped still reports success, so this job says which skips are right.
+  nx:
+    name: NX / SDK PR callers
+    needs: [base, wasm, static, risk, tests, web-tests, build]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every NX part
+        env:
+          PARTS: ${{ toJSON(needs) }}
+        run: |
+          part() { jq -r --arg name "$1" "$2" <<<"$PARTS"; }
+          source=$(part base '.[$name].outputs["wasm-source"] // ""')
+          suffix=$(part base '.[$name].outputs.suffix // ""')
+          wasm=skipped
+          [ "$source" != shared ] || wasm=success
+          web=skipped
+          [ -n "$suffix" ] || web=success
+          failed=0
+          while read -r name expected; do
+            result=$(part "$name" '.[$name].result // "missing"')
+            printf 'NX part %s: %s (required: %s)\n' "$name" "$result" "$expected"
+            [ "$result" = "$expected" ] || failed=1
+          done <<EOF
+          base success
+          wasm $wasm
+          static success
+          risk success
+          tests success
+          web-tests $web
+          build success
+          EOF
+          case "$source" in shared|private|published) ;; *) failed=1 ;; esac
+          case "$suffix" in ''|:affected) ;; *) failed=1 ;; esac
+          if [ "$failed" != 0 ]; then
+            printf '%s\n' 'NX callers failed: see the log of each part above that did not match'
+          fi
+          exit "$failed"
