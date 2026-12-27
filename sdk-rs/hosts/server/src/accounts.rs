@@ -5307,7 +5307,9 @@ pub(crate) fn shared_venue_account(
     public_only: bool,
 ) -> String {
     let own = || crate::host_notify::Scope::new(user, venue, registry_name, "").account_digest;
-    let _ = public_only;
+    if public_only {
+        return own();
+    }
     identity::venue_account(init).unwrap_or_else(|_| {
         // Closed fields only: the venue name, never the key or the user.
         Log::warn(&format!(
