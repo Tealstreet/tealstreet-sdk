@@ -25,11 +25,14 @@ pub fn legacy_auto_stop_book(spec: &Wire) -> Wire {
     spec
 }
 
-/// The case as the oracle priced it.
-pub fn legacy_auto_stop_case(family: &str, input: &Wire) -> Wire {
+pub fn is_legacy_family(family: &str) -> bool {
+    LEGACY_FAMILIES.contains(&family)
+}
+
+/// A legacy family's case as the oracle priced it.
+pub fn legacy_auto_stop_case(input: &Wire) -> Wire {
     let mut input = input.clone();
-    if LEGACY_FAMILIES.contains(&family)
-        && let Wire::Obj(members) = &mut input
+    if let Wire::Obj(members) = &mut input
         && let Some(book) = members.get("book")
     {
         let legacy = legacy_auto_stop_book(book);
