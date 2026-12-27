@@ -887,6 +887,20 @@ impl PlaceOrderOpts {
         (self.reduce_only == Some(true) || self.close == Some(true)) && self.has_attached_legs()
     }
 
+    /// TEAL-1255: why a buy marked `reduceOnly` or `close` is refused on Spot, which holds no
+    /// short: it would spend cash under a label that promises it can't. A sell is never refused.
+    pub fn position_only_buy(&self) -> Option<&'static str> {
+        if self.side != OrderSide::Buy {
+            None
+        } else if self.reduce_only == Some(true) {
+            Some("Reduce only can't be used on a Spot buy: there is no position to reduce.")
+        } else if self.close == Some(true) {
+            Some("Close can't be used on a Spot buy: there is no position to close.")
+        } else {
+            None
+        }
+    }
+
     /// TEAL-1181: a limit order that may rest carrying a non-zero stop-loss or take-profit.
     /// IOC and FOK never rest. A price that would cross counts too: its remainder can rest.
     pub fn resting_entry_with_attached_legs(&self) -> bool {
@@ -1050,6 +1064,37 @@ mod tests {
             stop_entry_legs_refusal("OKX"),
             "Attaching a stop-loss or take-profit to a stop entry isn't supported on OKX. Place the stop-loss after the entry fills."
         );
+    }
+
+    #[test]
+    fn only_a_buy_marked_reduce_only_or_close_is_a_position_only_buy() {
+        for (side, fields, expected) in [
+            ("buy", r#","reduceOnly":true"#, Some("Reduce only")),
+            ("buy", r#","close":true"#, Some("Close")),
+            (
+                "buy",
+                r#","reduceOnly":true,"close":true"#,
+                Some("Reduce only"),
+            ),
+            ("buy", r#","reduceOnly":false,"close":false"#, None),
+            ("buy", "", None),
+            ("sell", r#","reduceOnly":true,"close":true"#, None),
+        ] {
+            for kind in ["limit", "market", "conditional", "stop_market"] {
+                let order: PlaceOrderOpts = serde_json::from_str(&format!(
+                    r#"{{"symbol":"A","type":"{kind}","side":"{side}","amount":1{fields}}}"#
+                ))
+                .unwrap();
+                let reason = order.position_only_buy();
+                assert_eq!(reason.is_some(), expected.is_some(), "{kind}{side}{fields}");
+                assert!(
+                    reason
+                        .unwrap_or_default()
+                        .starts_with(expected.unwrap_or_default()),
+                    "{kind}{side}{fields}"
+                );
+            }
+        }
     }
 
     #[test]

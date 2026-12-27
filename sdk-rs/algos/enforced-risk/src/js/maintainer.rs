@@ -917,6 +917,7 @@ impl Maintainer {
             data.positions_complete,
             data.orders_read,
             data.orders_stale,
+            data.positions_stale,
             &|symbol, side| {
                 data.books
                     .get(symbol)
