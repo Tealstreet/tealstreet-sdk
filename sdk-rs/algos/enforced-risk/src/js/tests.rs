@@ -650,6 +650,53 @@ fn a_stop_entrys_planned_stop_is_judged_where_it_fills() {
 }
 
 #[test]
+fn an_order_that_fills_past_its_own_stop_is_refused_beside_an_open_position_too() {
+    let admit = |auto: bool, open: bool, price: f64, stop: Option<f64>| {
+        let mut order = json!({
+            "symbol": "BTCUSDT", "side": "buy", "type": "limit", "amount": 0.01, "price": price,
+        });
+        if let Some(stop) = stop {
+            order["stopLoss"] = json!(stop);
+        }
+        let stops = if open {
+            vec![own_stop("own", 59_800.0, 0.0)]
+        } else {
+            vec![]
+        };
+        let mut input = admit_input(order, stops);
+        input["trade"]["positions"] = if open {
+            json!([position(0.01)])
+        } else {
+            json!([])
+        };
+        if auto {
+            return serde_json::from_str::<Value>(
+                &maintainer().admit_order(&input.to_string()).unwrap(),
+            )
+            .unwrap();
+        }
+        input["settings"]["settings"]["autoStopLoss"] = json!(false);
+        ok("cliAdmitOrder", input)
+    };
+    for open in [true, false] {
+        for auto in [true, false] {
+            for stop in [58_000.0, 59_000.0, 61_000.0] {
+                let refused = admit(auto, open, 58_000.0, Some(stop));
+                assert_eq!(
+                    refused["kind"], "refused",
+                    "{open} {auto} {stop}: {refused}"
+                );
+            }
+        }
+        let sent = admit(true, open, 58_000.0, Some(57_000.0));
+        assert_eq!(sent["kind"], "admitted", "{open}: {sent}");
+        assert_eq!(sent["stopLoss"].as_f64(), Some(57_000.0), "{sent}");
+    }
+    let plain = admit(true, true, 59_900.0, None);
+    assert_eq!(plain["kind"], "admitted", "{plain}");
+}
+
+#[test]
 fn an_algo_start_reserves_a_twap_under_the_hosts_send_id() {
     let mut input = admit_input(Value::Null, vec![own_stop("keep", 59_800.0, 0.0)]);
     input["settings"]["settings"]["autoStopLoss"] = json!(false);

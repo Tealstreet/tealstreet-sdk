@@ -567,21 +567,36 @@ pub(crate) fn checked_warning(
     }
 }
 
+/// TS: fillNearestStop. Where the leg fills: at the market or its trigger, or at its limit where that is nearer the
+/// stop.
+fn fill_nearest_stop(leg: &Leg, reference: f64, is_long: bool) -> f64 {
+    let from = leg.trigger.unwrap_or(reference);
+    match (leg.market_filled, is_long) {
+        (true, _) => from,
+        (false, true) => math_min(from, leg.price),
+        (false, false) => math_max(from, leg.price),
+    }
+}
+
 /// TS: isOnLossSide. Whether `stop` sits strictly on the loss side of the market, as a planned stop must: one at or
 /// past it fires at once and protects nothing (TEAL-1281). A trigger ahead of the market is judged where it fills.
 fn is_on_loss_side(stop: f64, reference: f64, legs: &[Leg], is_long: bool) -> bool {
     legs.iter().all(|leg| {
-        let fill = match leg.trigger {
-            None => reference,
-            Some(trigger) if leg.market_filled => trigger,
-            Some(trigger) if is_long => math_min(trigger, leg.price),
-            Some(trigger) => math_max(trigger, leg.price),
-        };
+        let fill = fill_nearest_stop(leg, reference, is_long);
         if is_long {
             stop < math_max(reference, fill)
         } else {
             stop > math_min(reference, fill)
         }
+    })
+}
+
+/// TS: fillsPastOwnStop. Whether a leg fills only at or past the order's own stop. The walk sees that flat; beside an
+/// open position's stop it prices the leg at the farther of the two, though the order's own stop closes nothing.
+fn fills_past_own_stop(stop: f64, reference: f64, legs: &[Leg], is_long: bool) -> bool {
+    legs.iter().any(|leg| {
+        let fill = fill_nearest_stop(leg, reference, is_long);
+        leg.native_size != 0.0 && if is_long { fill <= stop } else { fill >= stop }
     })
 }
 
@@ -859,7 +874,13 @@ pub(crate) fn decide_opening(
         );
     }
     // the candidate's own bracket may also leave a resting entry with nothing to close it
-    if after.candidate_beyond_last_stop || after.entries_beyond_last_stop > 0 {
+    let past_own_stop = match (candidate.attached_stop, book.reference_price) {
+        (Some(stop), Some(reference)) if has_attached => {
+            fills_past_own_stop(stop, reference, &candidate.legs, side == PositionSide::Long)
+        }
+        _ => false,
+    };
+    if past_own_stop || after.candidate_beyond_last_stop || after.entries_beyond_last_stop > 0 {
         return refused(
             Refusal::BeyondLastStop,
             sizes,

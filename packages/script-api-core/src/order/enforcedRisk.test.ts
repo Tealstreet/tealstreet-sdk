@@ -8430,6 +8430,52 @@ describe('fail-closed inputs', () => {
         if (on.send) expect(on.sends[0].bracketStop).toBe(at(stop));
       });
 
+      describe.each([
+        ['no position', []],
+        ['an open position fully stopped', [openPosition(side, 0.01, 60_000)], [stopOrder(side, at(57_500))]],
+      ] as const)('%s', (_name, positions, orders: readonly Order[] = []) => {
+        const held = enforcedRiskBook({ positions: [...positions], orders: [...orders] });
+        const leg = (price: number, extra: Partial<EnforcedRiskLeg> = {}) => ({ price: at(price), ...extra });
+        const trigger = (price: number, limit?: number) =>
+          leg(limit ?? price, { trigger: at(price), marketFilled: limit === undefined });
+
+        it.each([
+          ['a limit past its stop', leg(58_000), 59_000, 'beyondLastStop'],
+          ['a limit at its stop', leg(58_000), 58_000, 'beyondLastStop'],
+          ['a limit with its stop past the market', leg(58_000), 61_000, undefined],
+          ['a crossing limit', leg(62_000), 61_000, 'noStop'],
+          ['a market order', leg(60_000, { marketFilled: true }), 61_000, 'noStop'],
+          ['a market order with its stop at the market', leg(60_000, { marketFilled: true }), 60_000, 'noStop'],
+          ['a stop entry', trigger(65_000), 65_500, 'noStop'],
+          ['a stop limit past its stop', trigger(65_000, 59_000), 59_500, 'beyondLastStop'],
+          ['a trigger already past the market', trigger(58_000), 59_000, 'beyondLastStop'],
+        ] as const)('refuses %s', (_kind, entry, stop, reason) => {
+          const decision = decide(held, order({ ...entry, nativeSize: 5 }, at(stop)));
+          expect(decision).toMatchObject({ kind: 'refuse', ...(reason === undefined ? {} : { reason }) });
+        });
+
+        it.each([
+          ['a limit', leg(58_000), 57_000],
+          ['a limit one tick before its stop', leg(58_000), 57_999.9],
+          ['a crossing limit', leg(62_000), 59_000],
+          ['a market order', leg(60_000, { marketFilled: true }), 59_000],
+          ['a stop entry', trigger(65_000), 61_000],
+        ] as const)('still sends %s with a valid stop', (_kind, entry, stop) => {
+          expect(decide(held, order({ ...entry, nativeSize: 0.001 }, at(stop))).kind).toBe('fits');
+        });
+      });
+
+      it('refuses a ladder with one rung past its stop, and leaves an add with no typed stop as it was', () => {
+        const legs = [59_500, 58_000].map((price) => ({ price: at(price), nativeSize: 0.01, marketFilled: false }));
+        const open = enforcedRiskBook({ positions: [openPosition(side, 0.01, 60_000)] });
+        const stopped = { ...open, orders: [stopOrder(side, at(57_000))] };
+        const ladder = (attachedStop: number) => ({ ...order({}, at(attachedStop)), legs });
+        expect(decide(stopped, ladder(59_000))).toMatchObject({ kind: 'refuse', reason: 'beyondLastStop' });
+        expect(decide(stopped, ladder(57_500)).kind).toBe('fits');
+        expect(decide(stopped, { ...order({}), legs }).kind).toBe('fits');
+        expect(decide(open, { ...order({}), legs })).toMatchObject({ kind: 'refuse', reason: 'noStop' });
+      });
+
       it('names the venue, not the stop, where it cannot attach one to a trigger order', () => {
         const entry = { price: at(65_000), marketFilled: true, trigger: at(65_000), nativeSize: 0.01 };
         for (const stop of [61_000, 59_000]) {

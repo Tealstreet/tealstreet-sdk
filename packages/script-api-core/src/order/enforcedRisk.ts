@@ -2319,16 +2319,31 @@ const canSendOpening = (decision: EnforcedRiskDecision, mode: EnforcedRiskGateMo
 const executesAtOnce = (candidate: EnforcedRiskCandidate) =>
   candidate.legs.every((leg) => leg.marketFilled && leg.trigger === undefined);
 
+/** Where the leg fills: at the market or its trigger, or at its limit where that is nearer the stop. */
+const fillNearestStop = ({ price, trigger, marketFilled }: EnforcedRiskLeg, reference: number, isLong: boolean) => {
+  const from = trigger ?? reference;
+  if (marketFilled) return from;
+  return isLong ? Math.min(from, price) : Math.max(from, price);
+};
+
 /**
  * Whether `stop` sits strictly on the loss side of the market, as a planned stop must (`onLossSide`): one at or past it
  * fires at once and protects nothing (TEAL-1281). A trigger still ahead of the market is judged where its order fills.
  */
 const isOnLossSide = (stop: number, reference: number, legs: readonly EnforcedRiskLeg[], isLong: boolean) =>
-  legs.every(({ price, trigger, marketFilled }) => {
-    let fill = trigger ?? reference;
-    // a stop limit fills no better than its limit
-    if (trigger !== undefined && !marketFilled) fill = isLong ? Math.min(trigger, price) : Math.max(trigger, price);
+  legs.every((leg) => {
+    const fill = fillNearestStop(leg, reference, isLong);
     return isLong ? stop < Math.max(reference, fill) : stop > Math.min(reference, fill);
+  });
+
+/**
+ * Whether a leg fills only at or past the order's own stop. The walk sees that flat; beside an open position's stop it
+ * prices the leg at the farther of the two, though the order's own stop closes nothing (TEAL-1281).
+ */
+const fillsPastOwnStop = (stop: number, reference: number, legs: readonly EnforcedRiskLeg[], isLong: boolean) =>
+  legs.some((leg) => {
+    const fill = fillNearestStop(leg, reference, isLong);
+    return leg.nativeSize !== 0 && (isLong ? fill <= stop : fill >= stop);
   });
 
 /**
@@ -2609,7 +2624,9 @@ const decideOpening = (
   // an entry the walk cannot place is never priced as anything, whatever the candidate's close leaves open
   if (after.unknown) return refusal(after.unknown, exposure, beforeRead, after.unknownBracketEntries);
   // the candidate's own bracket may also leave a resting entry with nothing to close it
-  if (after.candidateBeyondLastStop || after.entriesBeyondLastStop > 0) {
+  const pastOwnStop =
+    hasAttached && fillsPastOwnStop(candidate.attachedStop!, book.referencePrice!, candidate.legs, isLong);
+  if (pastOwnStop || after.candidateBeyondLastStop || after.entriesBeyondLastStop > 0) {
     return refusal('beyondLastStop', exposure, beforeRead, after.beyondUnknownEntries);
   }
   if (!Number.isFinite(after.committedLoss)) {
