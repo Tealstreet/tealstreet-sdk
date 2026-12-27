@@ -317,6 +317,8 @@ fn standalone_stops_keep_ts_primary_lot_allocation() {
         let mut intent = order(variant, r#""reduceOnly":true"#);
         intent.kind = safe_cex_engine::model::OrderType::StopLoss;
         intent.amount = 11.0;
+        // A reduce-only Spot buy is refused, so the stop here is a sell (TEAL-1255).
+        intent.side = safe_cex_engine::model::OrderSide::Sell;
         place(&mut h, vec![intent]);
         let mut lots = Vec::new();
         while !h.requests.is_empty() {

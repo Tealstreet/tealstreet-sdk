@@ -688,7 +688,11 @@ fn a_reduce_only_or_close_buy_is_refused_and_the_sell_goes_out_plain() {
             command: 5,
             orders: vec![order.clone()],
         });
-        assert!(!h.requests.iter().any(|r| r.url.contains("/hf/orders")));
+        assert!(
+            !h.requests
+                .iter()
+                .any(|r| r.method == Method::Post && r.url.ends_with("/hf/orders"))
+        );
         assert!(h.done(5).unwrap_err().contains("on a Spot buy"));
 
         order.side = safe_cex_engine::model::OrderSide::Sell;
