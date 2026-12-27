@@ -5,10 +5,13 @@ import { createExchange } from '@tealstreet/safe-cex/src';
 import { consumerFrame } from '@tealstreet/safe-cex/src/__tests__/cutover/consumerFrame';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { TokenRefusedError } from './accessTokens';
 import { createCosignedClient, type CosignedClient } from './cosignedClient';
+import { checkHyperliquidKey } from './hyperliquidKeyCheck';
 import { createMockMarket } from './testMarket.fixture';
 
 vi.mock('@tealstreet/safe-cex/src', () => ({ createExchange: vi.fn() }));
+vi.mock('./hyperliquidKeyCheck', () => ({ checkHyperliquidKey: vi.fn() }));
 
 const SECRET = 'SECRET-CANARY';
 
@@ -51,7 +54,7 @@ function fakeEngine() {
     emitter,
     on: emitter.on.bind(emitter),
     off: emitter.off.bind(emitter),
-    store: { invalidateOrdersReadProof: vi.fn() } as Record<string, unknown>,
+    store: { invalidateOrdersReadProof: vi.fn(), loaded: {} } as Record<string, unknown>,
     isFrameFed: true,
     frameFedReady: Promise.resolve(true),
     ingestSourceFrame: vi.fn(() => true),
@@ -118,6 +121,7 @@ beforeEach(async () => {
   vi.mocked(createExchange)
     .mockReset()
     .mockResolvedValue(engine as never);
+  vi.mocked(checkHyperliquidKey).mockReset().mockResolvedValue(undefined);
   client = createCosignedClient({
     url: 'wss://host/account',
     getToken: async () => 'token',
@@ -135,7 +139,12 @@ afterEach(() => {
 describe('attaching an account', () => {
   it('builds an engine the server feeds, and sends the key but never the secret', async () => {
     const account = await connected();
-    expect(createExchange).toHaveBeenCalledExactlyOnceWith('bybit', { key: 'k', secret: SECRET, workerMirror: true });
+    expect(createExchange).toHaveBeenCalledExactlyOnceWith('bybit', {
+      key: 'k',
+      secret: SECRET,
+      workerMirror: true,
+      transport: expect.objectContaining({ restAdapter: expect.any(Function) }),
+    });
     expect(engine.start).not.toHaveBeenCalled();
     expect(new URL(latest().url).search).toBe('?proxyToken=token&resumable=1');
     expect(latest().of('init')).toMatchObject([{ accountName: 'Main', exchangeName: 'bybit', key: 'k' }]);
@@ -177,6 +186,18 @@ describe('attaching an account', () => {
     await expect(add(over)).rejects.toThrow();
     expect(createExchange).not.toHaveBeenCalled();
     expect(latest().sent).toEqual([]);
+  });
+
+  it('builds and sends nothing for a key Hyperliquid refuses, and lets the account be added again', async () => {
+    await flush();
+    latest().open();
+    vi.mocked(checkHyperliquidKey).mockRejectedValueOnce(new Error('not approved'));
+    await expect(add()).rejects.toThrow('not approved');
+    expect(createExchange).not.toHaveBeenCalled();
+    expect(latest().sent).toEqual([]);
+    vi.mocked(checkHyperliquidKey).mockResolvedValueOnce('could not check');
+    expect((await add()).keyUnchecked).toBe('could not check');
+    expect((await flush(), latest().of('init'))).toHaveLength(1);
   });
 
   it('never asks the server to run an account this page cannot sign for', async () => {
@@ -729,4 +750,264 @@ describe('reconnecting', () => {
     expect(latest()).toBe(busy);
     expect(busy.of('echo-res')).toHaveLength(12);
   });
+});
+
+describe('whether the account data is current', () => {
+  const COMPLETE = { orders: true, positions: true, positionsComplete: true };
+  const onCurrent = vi.fn();
+  /** A frame, after which the store says this of itself. */
+  const frame = (loaded: object, over: object = {}) => {
+    engine.ingestSourceFrame.mockImplementationOnce(() => {
+      engine.store.loaded = loaded;
+      return true;
+    });
+    snapshot(over);
+  };
+  async function current() {
+    await flush();
+    latest().open();
+    const account = await add({ onCurrent });
+    frame(COMPLETE);
+    expect(account.current).toBe(true);
+    return account;
+  }
+  beforeEach(() => {
+    onCurrent.mockReset();
+  });
+
+  it('turns stale at the drop, before the page hears of it, and stays so until the new snapshot', async () => {
+    const account = await current();
+    latest().close(1006);
+    expect(account.current).toBe(false);
+    await redial();
+    await vi.advanceTimersByTimeAsync(5000);
+    // The store still says its old rows are complete.
+    expect(engine.store.loaded).toBe(COMPLETE);
+    expect(account.current).toBe(false);
+    frame(COMPLETE);
+    expect(account.current).toBe(true);
+    expect(onCurrent.mock.calls).toEqual([[true], [false], [true]]);
+  });
+
+  it.each([
+    ['orders', { ...COMPLETE, orders: false }],
+    ['positions', { orders: true, positions: false }],
+    ['a complete list of positions', { orders: true, positions: true }],
+    ['orders newer than a gap', { ...COMPLETE, ordersStale: true }],
+  ])('waits for %s', async (_, loaded) => {
+    const account = await current();
+    latest().close(1006);
+    await redial();
+    frame(loaded);
+    expect(account.current).toBe(false);
+    frame(COMPLETE, { seq: 2, snapshot: false });
+    expect(account.current).toBe(true);
+  });
+
+  it('turns stale when a frame is missed or refused, until the next snapshot', async () => {
+    const account = await current();
+    frame(COMPLETE, { seq: 3, snapshot: false });
+    expect(account.current).toBe(false);
+    engine.ingestSourceFrame.mockReset().mockReturnValue(true);
+    frame(COMPLETE);
+    expect(account.current).toBe(true);
+    engine.ingestSourceFrame.mockReturnValueOnce(false);
+    snapshot({ seq: 2, snapshot: false });
+    expect(account.current).toBe(false);
+    frame(COMPLETE, { seq: 3, snapshot: false });
+    expect(account.current).toBe(false);
+  });
+
+  it('can be acted on at once, and survives a handler that throws', async () => {
+    const problem = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    onCurrent.mockImplementation((now) => {
+      if (now) engine.emitter.emit('callMethod', { requestId: 'q1' });
+      else throw new Error('host');
+    });
+    const account = await current();
+    expect(latest().of('msg')).toMatchObject([{ op: 'callMethod' }]);
+    latest().close(1006);
+    expect(problem).toHaveBeenCalledOnce();
+    account.dispose();
+    expect(account.current).toBe(false);
+    // It was already false.
+    expect(onCurrent).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['dispose()', (account: { dispose(): void }) => account.dispose()],
+    ['close()', () => client.close()],
+  ])('says once that a removed account is no longer current, on %s', async (_, remove) => {
+    const account = await current();
+    const seen: boolean[] = [];
+    onCurrent.mockImplementation(() => seen.push(account.current));
+    remove(account);
+    expect(seen).toEqual([false]);
+    expect(onCurrent.mock.calls).toEqual([[true], [false]]);
+    account.dispose();
+    snapshot();
+    latest().close(1006);
+    expect(account.current).toBe(false);
+    expect(onCurrent).toHaveBeenCalledTimes(2);
+  });
+
+  it('finishes the removal when the handler throws', async () => {
+    const problem = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const account = await current();
+    onCurrent.mockImplementation(() => {
+      throw new Error('host');
+    });
+    account.dispose();
+    expect(problem).toHaveBeenCalledOnce();
+    expect(engine.dispose).toHaveBeenCalledOnce();
+    await expect(add()).resolves.toBeDefined();
+  });
+
+  it('never calls a removed account current, even one removed while its frame is applied', async () => {
+    await flush();
+    latest().open();
+    const account = await add({ onCurrent });
+    engine.ingestSourceFrame.mockImplementationOnce(() => {
+      engine.store.loaded = COMPLETE;
+      account.dispose();
+      return true;
+    });
+    snapshot();
+    expect(account.current).toBe(false);
+    expect(onCurrent).not.toHaveBeenCalled();
+  });
+});
+
+describe('a connection that cannot open', () => {
+  const onConnection = vi.fn();
+  const getToken = vi.fn<() => Promise<string>>();
+  const jwt = (exp: number, n = 0) => `h.${btoa(JSON.stringify({ exp, n }))}.s`;
+  const expired = (n = 0) => jwt(Date.now() / 1000 - 60, n);
+  const problems = () => onConnection.mock.calls.map(([up, problem]) => (up ? 'connected' : problem?.reason));
+
+  beforeEach(() => {
+    client.close();
+    FakeSocket.all = [];
+    onConnection.mockClear();
+    getToken.mockReset().mockResolvedValue('token');
+    client = createCosignedClient({ url: 'wss://host/account', getToken, onConnection });
+  });
+
+  it('keeps asking for a token while getToken fails, and says why once', async () => {
+    getToken.mockRejectedValue(new Error('HTTP 503'));
+    const account = await add();
+    const settled = vi.fn();
+    account.ready.then(settled, settled);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(getToken.mock.calls.length).toBeGreaterThan(3);
+    expect(onConnection).toHaveBeenCalledExactlyOnceWith(false, {
+      reason: 'unavailable',
+      message: 'Could not get an access token: HTTP 503',
+    });
+    expect(settled).not.toHaveBeenCalled();
+    expect(FakeSocket.all).toEqual([]);
+
+    getToken.mockResolvedValue('token');
+    await redial();
+    snapshot();
+    await account.ready;
+    expect(problems()).toEqual(['unavailable', 'connected']);
+  });
+
+  it('treats a missing token as a failure, never as a public connection', async () => {
+    getToken.mockResolvedValue('');
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(FakeSocket.all).toEqual([]);
+    expect(problems()).toEqual(['unavailable']);
+  });
+
+  it('keeps retrying a server it cannot reach, with the same token', async () => {
+    const account = await add();
+    const settled = vi.fn();
+    account.ready.then(settled, settled);
+    await flush();
+    latest().close(1006);
+    await nextDial();
+    latest().close(1006);
+    await nextDial();
+    expect(problems()).toEqual(['unavailable']);
+    expect(settled).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      'closes the new connection for its token',
+      'token',
+      () => {
+        latest().open();
+        latest().close(1008);
+      },
+    ],
+    ['turns down a token past its own expiry', expired(), () => latest().close(1006)],
+  ])('rejects `ready` when the server %s, and never sends that token again', async (_, token, refuse) => {
+    getToken.mockResolvedValue(token);
+    const account = await add();
+    await flush();
+    refuse();
+    await expect(account.ready).rejects.toBeInstanceOf(TokenRefusedError);
+    expect(problems().at(-1)).toBe('tokenRefused');
+    const calls = onConnection.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(FakeSocket.all).toHaveLength(1);
+    expect(onConnection).toHaveBeenCalledTimes(calls);
+    await expect((await add({ accountName: 'Late' })).ready).rejects.toBeInstanceOf(TokenRefusedError);
+
+    // Another token brings both accounts up on the same client.
+    getToken.mockResolvedValue('renewed');
+    await redial();
+    expect(new URL(latest().url).searchParams.get('proxyToken')).toBe('renewed');
+    expect(latest().of('init')).toHaveLength(2);
+    expect(problems().at(-1)).toBe('connected');
+  });
+
+  it('rejects `ready` when every new token is refused too', async () => {
+    let n = 0;
+    getToken.mockImplementation(async () => expired(++n));
+    const account = await add();
+    await flush();
+    latest().close(1006);
+    await expect(account.ready).rejects.toThrow('refused the access token');
+    await nextDial();
+    latest().close(1006);
+    expect(problems()).toEqual(['tokenRefused']);
+  });
+
+  it('lets getToken say that no token will come', async () => {
+    getToken.mockRejectedValue(new TokenRefusedError('Signed out'));
+    const account = await add();
+    await flush();
+    await expect(account.ready).rejects.toThrow('Signed out');
+    expect(onConnection).toHaveBeenCalledExactlyOnceWith(false, { reason: 'tokenRefused', message: 'Signed out' });
+  });
+
+  it('keeps a ready account through a drop, a refused token and the reconnect', async () => {
+    const account = await add();
+    await redialNow();
+    snapshot();
+    await account.ready;
+    const first = instanceId();
+    // The token ran out on a working connection: not an error until no other one comes.
+    latest().close(1008);
+    expect(problems()).toEqual(['connected', undefined]);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(problems()).toEqual(['connected', undefined, 'tokenRefused']);
+    expect(FakeSocket.all).toHaveLength(1);
+    await expect(account.ready).resolves.toBeUndefined();
+    expect(engine.dispose).not.toHaveBeenCalled();
+
+    getToken.mockResolvedValue('renewed');
+    await redial();
+    expect(instanceId()).toBe(first);
+    expect(createExchange).toHaveBeenCalledOnce();
+  });
+
+  async function redialNow() {
+    await flush();
+    latest().open();
+  }
 });

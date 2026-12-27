@@ -66,9 +66,11 @@ pub mod section {
     pub const REQUEST_STATS: u16 = 35;
     /// Repeatable ORDERS companion: token string ref, account flag, count, symbol refs.
     pub const ORDERS_READ_TOKEN: u16 = 36;
+    /// Sparse option fields keyed by the same ticker row as TICKER_DELTAS.
+    pub const OPTION_TICKERS: u16 = 37;
     /// Opt-in [ticker row, `ticker_receipt_flag`s] u32 pairs, one per watched row the
     /// venue delivered since the previous frame, changed or not. Never in a snapshot.
-    pub const TICKER_RECEIPTS: u16 = 37;
+    pub const TICKER_RECEIPTS: u16 = 38;
 }
 
 pub mod ticker_receipt_flag {
@@ -104,6 +106,7 @@ pub mod loaded_flag {
     pub const POSITIONS: u32 = 1 << 4;
     pub const POSITIONS_COMPLETE: u32 = 1 << 5;
     pub const ORDERS_STALE: u32 = 1 << 6;
+    pub const POSITIONS_STALE: u32 = 1 << 7;
 }
 
 /// Order enums packed into one u32, one field per byte:

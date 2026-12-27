@@ -140,7 +140,8 @@ describe('UiStateHandler', () => {
         (mockExchange as { setTickerInterest?: unknown }).setTickerInterest = setTickerInterest;
         for (const tickerInterest of [['BTCUSDT', 7], [], 'all', 'every', undefined])
           handler.handle({ op: 'ui:state', data: { tickerInterest } });
-        expect(setTickerInterest.mock.calls).toEqual([[['BTCUSDT']], [[]], ['all']]);
+        handler.handle({ op: 'ui:state', data: { tickerInterest: 'all', visibleTickers: ['ETHUSDT', 7] } });
+        expect(setTickerInterest.mock.calls).toEqual([[['BTCUSDT']], [[]], ['all'], ['all', ['ETHUSDT']]]);
       });
 
       it('forwards the tickers whose deliveries are counted, and an empty list to stop', () => {

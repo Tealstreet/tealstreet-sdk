@@ -1599,6 +1599,8 @@ impl Venue for Hyperliquid {
     fn http_read_class(&self, pending: &Pending) -> safe_cex_engine::HttpReadClass {
         match pending {
             Pending::ManagedInfo(read) => read.read_class,
+            // The client-ID lookup settles a lost placement: order work (TEAL-797).
+            Pending::History(read) if !read.streamed() => safe_cex_engine::HttpReadClass::Critical,
             Pending::ManagedCandles(_) | Pending::History(_) => {
                 safe_cex_engine::HttpReadClass::Bulk
             }
@@ -1749,7 +1751,7 @@ impl Venue for Hyperliquid {
             Some(symbol) => self.refresh_uncertain_settings(cx, symbol),
             None => self.refresh_account(cx),
         }
-        self.check_builder(cx);
+        self.check_builder(cx, false);
     }
     fn on_public_feed(&mut self, cx: &mut Cx<'_, Pending>) {
         // Public prices cannot establish a private snapshot or mark it loaded.

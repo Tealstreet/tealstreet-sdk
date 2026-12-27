@@ -1164,11 +1164,13 @@ impl PhemexPerpetuals {
             cx.store.set_positions(positions);
             self.account.slices[currency].positions_clean =
                 !rejected && request.position_observation == self.account.position_observation;
-            cx.store.reconcile_positions(
+            cx.store.reconcile_positions_part(
                 self.account
                     .slices
                     .iter()
                     .all(|slice| slice.positions_clean),
+                CURRENCIES[currency],
+                &CURRENCIES,
             );
             for (symbol, context) in request.contexts {
                 self.account.install_context(cx, &symbol, context, true);

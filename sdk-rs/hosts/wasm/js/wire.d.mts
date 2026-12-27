@@ -42,7 +42,8 @@ export const SECTION: {
   PUBLIC_MESSAGE_HANDLER_STATS: 34;
   REQUEST_STATS: 35;
   ORDERS_READ_TOKEN: 36;
-  TICKER_RECEIPTS: 37;
+  OPTION_TICKERS: 37;
+  TICKER_RECEIPTS: 38;
 };
 export const NONE: number;
 /** `wire::ticker_receipt_flag`: last is a trade print, and last itself was reported. */
@@ -71,7 +72,7 @@ export const QUANTITY_UNITS: readonly QuantityUnits[];
 /** A market's quantity convention, from its MARKETS flags. */
 export function marketQuantityUnits(flags: number): QuantityUnits;
 
-export const LOADED_FLAG: { BALANCE: 1; ORDERS: 2; MARKETS: 4; TICKERS: 8; POSITIONS: 16; POSITIONS_COMPLETE: 32; ORDERS_STALE: 64 };
+export const LOADED_FLAG: { BALANCE: 1; ORDERS: 2; MARKETS: 4; TICKERS: 8; POSITIONS: 16; POSITIONS_COMPLETE: 32; ORDERS_STALE: 64; POSITIONS_STALE: 128 };
 export const STATUS_FLAG: { HEDGED: 1; LATENCY_MEASURED: 2 };
 export const ORDER_COLUMNS: readonly ['price', 'amount', 'filled', 'remaining', 'lastUpdate', 'takeProfit', 'stopLoss'];
 export type OrderColumn = (typeof ORDER_COLUMNS)[number];
@@ -311,6 +312,26 @@ export class Frame {
   /** Owned copies survive source transfer; identities remain lazily decoded. */
   tickers(owned?: boolean): TickerTable | undefined;
   tickerDeltas(): Float64Array | undefined;
+  optionTickers(): Array<[number, {
+    markIv: number | null;
+    bidIv: number | null;
+    askIv: number | null;
+    bidSize: number | null;
+    askSize: number | null;
+    underlyingPrice: number | null;
+    forwardPrice: number | null;
+    minPrice: number | null;
+    maxPrice: number | null;
+    greeks: {
+      delta: number | null;
+      gamma: number | null;
+      theta: number | null;
+      vega: number | null;
+      rho: number | null;
+      convention: 'unmeasured' | 'bsQuote' | 'paPremium';
+      units: string;
+    } | null;
+  }]> | undefined;
   messageHandlerStats(): MessageHandlerStatsTable | undefined;
   publicMessageHandlerStats(): MessageHandlerStatsTable | undefined;
   /** Watched rows the venue delivered since the last frame, changed or not: [row, TICKER_RECEIPT flags]. */

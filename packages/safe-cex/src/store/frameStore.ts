@@ -731,6 +731,24 @@ export class FrameStore {
     });
 
     attempt(() => {
+      if (marketsFailed) return;
+      const options = frame.optionTickers?.();
+      if (!options?.length) return;
+      const current = update.tickers ?? this.tickers;
+      if (options.some(([index]) => !current[index])) throw new Error('Invalid option ticker row');
+      const rows: Writable<StoreData['tickers'][number]>[] = current === freshTickers ? current : [...current];
+      for (const [index, option] of options) {
+        const row = rows[index];
+        if (freshTickerRows.has(row)) row.option = option;
+        else {
+          rows[index] = { ...row, option };
+          freshTickerRows.add(rows[index]);
+        }
+      }
+      update.tickers = rows;
+    }, LOADED_FLAG.TICKERS);
+
+    attempt(() => {
       // Read even when markets failed: a skipped patch would break the section's chain.
       const ownership = frame.managedOrders?.(this.nativeSections);
       if (ownership !== undefined) this.managedOrders = ownership;
@@ -869,6 +887,9 @@ export class FrameStore {
         : {}),
       ...(this.statusLoaded.orders && this.statusLoaded.ordersStale === true && this.hasAccountState
         ? { ordersStale: true }
+        : {}),
+      ...(this.statusLoaded.positions && this.statusLoaded.positionsStale === true && this.hasAccountState
+        ? { positionsStale: true }
         : {}),
     };
 

@@ -203,7 +203,7 @@ const receiptFrame = (...words: number[]) => {
   view.setUint16(4, 1, true);
   view.setUint16(6, 1, true);
   view.setFloat64(8, 99_000, true);
-  view.setUint16(16, 37, true);
+  view.setUint16(16, 38, true);
   view.setUint32(20, words.length * 4, true);
   words.forEach((value, slot) => view.setUint32(24 + slot * 4, value, true));
   return new Frame(bytes);
