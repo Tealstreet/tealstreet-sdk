@@ -513,6 +513,9 @@ fn a_venues_own_wording_gives_the_log_its_reason_alone() {
         "We couldn’t confirm this change: no identity. Check your open orders before trying again."
             .into();
     assert_eq!(present(&mut worded.clone()).as_deref(), Some("no identity"));
+    // The message leaves them out too.
+    let unworded = unknown().venue_message("no identity; reconcile client order ID 42");
+    assert_eq!(presented(unworded).message, worded.message);
     worded.venue_message = None;
     worded.message = worded
         .message

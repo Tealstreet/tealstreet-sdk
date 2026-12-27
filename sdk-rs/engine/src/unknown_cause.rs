@@ -55,6 +55,8 @@ fn readable(text: &str) -> Option<String> {
 /// around it, or any advice to check, which the message gives once.
 fn reason(text: &str) -> &str {
     let text = text.split(". Check your open orders").next().unwrap_or("");
+    // The identities to reconcile stay in the diagnostic.
+    let text = text.split("; reconcile ").next().unwrap_or("");
     let text = split_action(text).0;
     let text = gap_before_detail(text).map_or(text, |end| &text[end..]);
     let text = text.trim_end_matches('.');

@@ -1834,12 +1834,8 @@ impl Grvt {
                                 error: Some(Box::new(error.clone())),
                             }
                         } else {
-                            // The identities to reconcile stay in the diagnostic, not the user's text.
-                            let said = std::mem::take(&mut error.message);
-                            let reason = said.split("; ").next().unwrap_or_default();
-                            error.message =
-                                safe_cex_engine::error::with_detail(UNKNOWN_TEXT, reason);
-                            error.venue_message = Some(said.into());
+                            // The engine names the cause from what this keeps.
+                            error = error.unconfirmed(UNKNOWN_TEXT);
                             error.outcome = Some(Outcome::Unknown);
                             // The terminal Unknown reports once through the closed projection.
                             ElementResult::Unknown {
@@ -1907,6 +1903,13 @@ impl Grvt {
             return;
         }
         let outcome = request.failed_outcome(response);
+        if outcome == Outcome::Unknown
+            && request.plan.create_report.is_some()
+            && let Some(error) = crate::wire::unconfirmed(response)
+        {
+            self.trade_failed_error(cx, request, error, outcome);
+            return;
+        }
         self.trade_failed(cx, request, error, outcome);
     }
     /// `outcome` is `Unknown` unless the write definitively did not reach the book.

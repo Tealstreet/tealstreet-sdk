@@ -1356,12 +1356,19 @@ fn a_reduce_only_order_with_nothing_to_reduce_is_the_engine_refusal() {
         let (error, _) = reduce_only_failure(status, &body);
         assert_eq!(error.outcome, Some(outcome), "{status} {body}");
         assert_ne!(error.message, REDUCE_ONLY_REFUSED, "{status} {body}");
+        if outcome == Outcome::Unknown {
+            // Unproven, so it gives GRVT's own words and code, never "rejected".
+            assert_eq!(
+                error.message,
+                "We couldn’t confirm this change: Reduce only order with no position (2400). Check your open orders before trying again."
+            );
+            assert_eq!(error.venue_code.as_deref(), Some("2400"));
+            continue;
+        }
         assert!(
-            [Some(error.message.as_str()), error.venue_message.as_deref()]
-                .iter()
-                .flatten()
-                .any(|text| text.starts_with("GRVT rejected request")),
-            "{error:?}"
+            error.message.starts_with("GRVT rejected request"),
+            "{}",
+            error.message
         );
         assert_eq!(error.venue_code, None, "{status} {body}");
     }
@@ -2505,6 +2512,66 @@ fn gateway_failure_on_create_keeps_reconcile_advice() {
     assert!(
         error.contains("reconcile GRVT client order ID 9223372036854775807"),
         "{error}"
+    );
+}
+/// The leg goes through the shared cleaning, and GRVT's 5xx answer is never called a rejection.
+#[test]
+fn an_unconfirmed_create_shows_cleaned_exchange_text_on_its_leg() {
+    use safe_cex_engine::write_plan::ElementResult;
+    const HEAD: &str = "We couldn’t confirm this change: ";
+    const TAIL: &str = " (1001). Check your open orders before trying again.";
+    let run = |text: &str| {
+        let mut e = boot();
+        let place = Command::PlaceOrders {
+            command: 48,
+            orders: vec![opts()],
+        };
+        let r = http(command(&mut e, place), "create_order");
+        let body = serde_json::json!({ "code": 1001, "message": text }).to_string();
+        let actions = reply(&mut e, &r, 503, &body);
+        let error = failure(&actions);
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+        let ElementResult::Unknown { error: leg } = &error.elements.as_ref().unwrap()[0].result
+        else {
+            panic!("the leg stays unknown");
+        };
+        assert_eq!(leg.outcome, Some(safe_cex_engine::Outcome::Unknown));
+        assert_eq!(leg.message, error.message);
+        let leg = leg.message.clone();
+        let kept = error.venue_message.as_deref().unwrap().to_owned();
+        assert!(!format!("{leg}{kept}").contains("rejected"), "{leg} {kept}");
+        (leg, kept)
+    };
+    let (leg, kept) = run("Service busy");
+    assert_eq!(leg, format!("{HEAD}Service busy{TAIL}"));
+    assert!(kept.contains("reconcile GRVT client order ID 9223372036854775807"));
+    let (leg, kept) = run(
+        "Busy GET https://venue.example/order?signature=madeupsig Authorization: Bearer madeuptoken",
+    );
+    assert!(leg.starts_with(&format!("{HEAD}Busy GET ")), "{leg}");
+    for secret in ["madeupsig", "madeuptoken"] {
+        assert!(!format!("{leg}{kept}").contains(secret), "{leg} {kept}");
+    }
+    let (leg, _) = run(&"busy ".repeat(40));
+    let cause = leg
+        .strip_prefix(HEAD)
+        .and_then(|rest| rest.strip_suffix(TAIL))
+        .unwrap();
+    assert!(
+        cause.ends_with('…') && cause.chars().count() <= 161,
+        "{leg}"
+    );
+    for page in ["<html>busy</html>", "{\"raw\":1}"] {
+        assert_eq!(
+            run(page).0,
+            "We couldn’t confirm this change: exchange code 1001. Check your open orders before trying again.",
+            "{page}"
+        );
+    }
+    // A reply that gives only a code is worded as unconfirmed.
+    assert_eq!(
+        run("").0,
+        format!("{HEAD}GRVT did not confirm the request (HTTP 503){TAIL}")
     );
 }
 #[test]

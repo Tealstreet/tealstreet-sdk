@@ -2,6 +2,7 @@
 use serde::{Deserialize, Deserializer, de};
 use std::{borrow::Cow, fmt, ops::Deref};
 pub type Str<'a> = Cow<'a, str>;
+use safe_cex_engine::VenueError;
 pub use safe_cex_engine::de::Number;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Text<'a>(pub Cow<'a, str>);
@@ -196,6 +197,27 @@ pub fn check(response: &safe_cex_engine::Response<'_>) -> Result<(), String> {
         return Err(error);
     }
     Ok(())
+}
+/// GRVT's own code and text on an answer that proves no outcome, so never worded as a refusal.
+pub fn unconfirmed(response: &safe_cex_engine::Response<'_>) -> Option<VenueError> {
+    let env: Envelope<'_> = serde_json::from_str(response.body).ok()?;
+    let (code, message) = env
+        .error
+        .map_or((env.code, env.message), |e| (e.code, e.message));
+    let message = message.as_deref().unwrap_or_default().trim();
+    let error = if message.is_empty() {
+        VenueError::new(format!(
+            "GRVT did not confirm the request (HTTP {})",
+            response.status
+        ))
+    } else {
+        VenueError::new(message)
+    };
+    Some(if code.is_empty() || &*code == "0" {
+        error
+    } else {
+        error.venue_code(&*code)
+    })
 }
 /// True only when GRVT answered a non-5xx status with its own error code, so a write was
 /// definitively not applied. Server/gateway failures and unparseable bodies stay unknown.
