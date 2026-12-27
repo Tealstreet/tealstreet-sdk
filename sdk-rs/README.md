@@ -190,6 +190,14 @@ port in `e3c58fb1eb`. Its representation and deliberate-divergence decisions
 do not require a second currency field here: AGT-391 already established this
 USD/native pair. The retained TS references mirror the mark-first policy.
 
+## Position and order places (TEAL-1263)
+
+A position or open order keeps its place in the store's list while it is listed, whatever
+order a venue, a fill handler or a frame lists it in; new rows go last. `Store::set_positions`,
+`set_orders`, `commit_orders_read` and frame ingest (across `reset_account` too) enforce it, so
+venues may rebuild a list in any order. A row that left the list and returns is new, and so is
+an order whose id changed. A restarted host has no earlier places and starts from the venue's order.
+
 ## Commands
 
 From `sdk-rs/`, with the toolchain pinned by `rust-toolchain.toml`:

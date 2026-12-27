@@ -82,6 +82,7 @@ any-field-envelope = []
 command-options = []
 # Bybit opts in the same way; other venues narrow tickers by `setTickerSymbols` alone.
 command-ticker-interest = []
+option-ticker-stream = ["command-options"]
 product-semantics = []
 # Hyperliquid opts in: the token behind a wrapped spot pair (UBTC behind BTC/USDC).
 underlying-tokens = []

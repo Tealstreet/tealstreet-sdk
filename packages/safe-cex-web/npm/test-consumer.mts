@@ -65,6 +65,12 @@ function buildProject(): string {
     `<!doctype html>
 <script>
   addEventListener('error', ({ message }) => fetch('/result', { method: 'POST', body: JSON.stringify({ error: message }) }));
+  // Hyperliquid has never heard of this made-up API wallet: answer for it that the made-up wallet approved it.
+  const venue = fetch;
+  fetch = (url, init) =>
+    String(init?.body).includes('"userRole"')
+      ? Promise.resolve(Response.json({ role: 'agent', data: { user: '${wallet}' } }))
+      : venue(url, init);
 </script>
 <script type="module" src="/src/main.ts"></script>
 `,

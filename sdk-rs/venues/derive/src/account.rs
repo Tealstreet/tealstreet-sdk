@@ -122,6 +122,7 @@ struct TriggerOrders {
 #[derive(Deserialize)]
 struct Subaccount {
     subaccount_id: u64,
+    risk_universe_id: Option<u32>,
     subaccount_value: N,
     initial_margin: N,
     positions: Vec<WirePosition>,
@@ -665,7 +666,9 @@ impl Derive {
         };
         for row in rows {
             let (Some(market), Some(side)) = (
-                cx.store.market_by_id(&row.instrument_name),
+                cx.store
+                    .market_by_id(&row.instrument_name)
+                    .filter(|market| market.is_read_only != Some(true)),
                 side(&row.direction),
             ) else {
                 continue;
@@ -699,7 +702,10 @@ impl Derive {
     }
 
     pub(crate) fn order_row(&self, cx: &Cx<'_, Pending>, row: &WireOrder) -> Option<Order> {
-        let market = cx.store.market_by_id(&row.instrument_name)?;
+        let market = cx
+            .store
+            .market_by_id(&row.instrument_name)
+            .filter(|market| market.is_read_only != Some(true))?;
         let side = side(&row.direction)?;
         let status = match row.order_status.as_str() {
             "open" | "untriggered" => OrderStatus::Open,
@@ -887,6 +893,8 @@ impl Derive {
                     }) if (200..300).contains(&response.status)
                         && Some(row.subaccount_id) == self.account.subaccount =>
                     {
+                        self.option_markets.universe = row.risk_universe_id;
+                        self.load_option_catalogue(cx);
                         self.commit_snapshot(cx, &row);
                         if let Some(triggers) = triggers {
                             self.commit_orders(cx, &row.open_orders, triggers);
@@ -1011,6 +1019,7 @@ impl Derive {
                     // The cover never speaks for a market this client does not carry, such as
                     // an option; a row naming no market might be on a carried one.
                     match cx.store.market_by_id(&row.instrument_name) {
+                        Some(market) if market.is_read_only == Some(true) => {}
                         Some(market) => unproven.push(market.symbol.clone()),
                         None if row.instrument_name.is_empty() => unproven.push(String::new()),
                         None => {}
