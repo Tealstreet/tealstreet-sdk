@@ -466,7 +466,7 @@ ready records name their actual probe and Session test sources. The server build
 validates all declarations and derives runtime readiness and shared fixture
 cohorts. There is no shared list to edit when a venue proof lands. Follow
 `src/delegated/cosigned-proof-catalog.md` for the record schema and migration.
-The declared/helper/production census is 43 / 41 / 36; disabled metadata remains visible
+The declared/helper/production census is 45 / 41 / 36; disabled metadata remains visible
 in accounting. Cargo signing features are only a family cross-check. The catalog
 changes no DELEGATED eligibility, client fallback or signing/origin policy.
 Partially-ready `asterdex.json` requires the closed `excludedShapes: ["v3"]` field;

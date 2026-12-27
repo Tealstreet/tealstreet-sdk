@@ -77,6 +77,8 @@ pub(crate) struct RowIdentity {
     pub(crate) state: String,
     #[serde(deserialize_with = "lenient")]
     pub(crate) ord_type: String,
+    #[serde(deserialize_with = "lenient")]
+    pub(crate) td_mode: String,
 }
 
 /// A string field, or empty when it holds anything else; one bad field keeps the rest.
@@ -136,6 +138,11 @@ pub enum Request {
         inst_id: String,
         version: u64,
     },
+    SpotBalance {
+        context: Option<Context>,
+        rows: Option<crate::spot::BalanceRows>,
+        invalid: bool,
+    },
     Balance {
         /// This physical page's Background Read, set once admitted.
         context: Option<Context>,
@@ -182,6 +189,7 @@ impl Request {
     pub(crate) fn page_context(&self) -> Option<&Context> {
         match self {
             Self::Balance { context, .. }
+            | Self::SpotBalance { context, .. }
             | Self::Positions { context, .. }
             | Self::Orders { context, .. } => context.as_ref(),
             Self::Config { .. } | Self::Leverage { .. } | Self::LeverageRefresh { .. } => None,
@@ -193,6 +201,7 @@ impl Request {
     fn delivered(&self, cx: &Cx<'_, Pending>) -> bool {
         match self {
             Self::Balance { context, .. }
+            | Self::SpotBalance { context, .. }
             | Self::Positions { context, .. }
             | Self::Orders { context, .. } => context
                 .as_ref()
@@ -203,6 +212,7 @@ impl Request {
 
     fn with_context(mut self, admitted: Context) -> Self {
         if let Self::Balance { context, .. }
+        | Self::SpotBalance { context, .. }
         | Self::Positions { context, .. }
         | Self::Orders { context, .. } = &mut self
         {
@@ -353,6 +363,12 @@ impl AccountState {
 
 /// How soon `readPositions` tries again after a read a stream frame overrode.
 const FRESH_POSITIONS_RETRY_MS: f64 = 500.0;
+
+fn stable(coin: &str) -> bool {
+    ["USD", "USDT", "USDC"]
+        .iter()
+        .any(|stable| coin.eq_ignore_ascii_case(stable))
+}
 
 impl Okx {
     pub(crate) fn account_after_uncertain_write(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -523,7 +539,22 @@ impl Okx {
     }
 
     fn reconcile(&mut self, cx: &mut Cx<'_, Pending>, include_orders: bool) {
-        if self.account.join.is_none() {
+        if let Some(spot) = &mut self.spot {
+            if spot.in_flight {
+                spot.reread = true;
+            } else {
+                spot.begin_read();
+                self.account_read(
+                    cx,
+                    "/api/v5/account/balance",
+                    Request::SpotBalance {
+                        context: None,
+                        rows: None,
+                        invalid: false,
+                    },
+                );
+            }
+        } else if self.account.join.is_none() {
             let version = self.account.revision;
             self.account.generation += 1;
             let generation = self.account.generation;
@@ -729,6 +760,7 @@ impl Okx {
 
     fn account_request_current(&self, request: &Request) -> bool {
         match request {
+            Request::SpotBalance { .. } => self.spot.as_ref().is_some_and(|spot| spot.in_flight),
             Request::Balance { generation, .. } | Request::Positions { generation, .. } => self
                 .account
                 .join
@@ -748,6 +780,11 @@ impl Okx {
                 .products
                 .get(inst_id)
                 .is_none_or(|instrument| instrument.kind.as_str() == expected)
+    }
+
+    /// Whether a streamed order row is this account's to hold: Spot holds only cash orders.
+    fn streamed_order_in_scope(&self, td_mode: &str, inst_id: &str, inst_type: &str) -> bool {
+        !self.is_spot() || (self.cash_order(td_mode) && self.account_scope(0, inst_id, inst_type))
     }
 
     fn order_margin_currency(&self, row: &OrderRow<'_>) -> String {
@@ -776,6 +813,14 @@ impl Okx {
         let (mut readable_position, mut readable_order) = (None, None);
         match request {
             Request::Config { .. } | Request::Leverage { .. } | Request::LeverageRefresh { .. } => {
+            }
+            Request::SpotBalance { rows, invalid, .. } => {
+                if rows.is_some() {
+                    *invalid = true;
+                } else {
+                    *rows = crate::spot::balance_rows(item);
+                    *invalid |= rows.is_none();
+                }
             }
             Request::Balance {
                 equity,
@@ -894,6 +939,9 @@ impl Okx {
                 Ok(o) => {
                     *page_count += 1;
                     *cursor = page_cursor(*kind, o.ord_id, o.algo_id).into();
+                    if !self.cash_order(o.td_mode) {
+                        return;
+                    }
                     if !self.account_scope(*product, o.inst_id, o.inst_type) {
                         *invalid = true;
                         return;
@@ -934,6 +982,9 @@ impl Okx {
                     let id = page_cursor(*kind, &row.ord_id, &row.algo_id);
                     if !id.is_empty() {
                         *cursor = id.to_owned();
+                    }
+                    if !self.cash_order(&row.td_mode) {
+                        return;
                     }
                     if !self.account_scope(*product, &row.inst_id, &row.inst_type) {
                         *invalid = true;
@@ -1133,7 +1184,8 @@ impl Okx {
                     self.config_unusable(cx, "OKX account config answered with no readable account".into());
                     return;
                 };
-                let config = match config.pos_mode {
+                let config = match if self.is_spot() { "net_mode" } else { config.pos_mode } {
+                    "net_mode" | "long_short_mode" if self.is_spot() => Config { pos_mode: "net_mode", ..config },
                     "net_mode" | "long_short_mode" => config,
                     // Simple (spot) mode accounts report no position mode: they trade one-way.
                     "" => {
@@ -1169,6 +1221,20 @@ impl Okx {
                 }
                 let _ = cx.finish_http_context(&context);
                 self.apply_config(cx, mode_version, hedged, level);
+            }
+            Request::SpotBalance { rows: Some(rows), invalid: false, .. } => {
+                if let Some(spot) = &mut self.spot {
+                    spot.in_flight = false;
+                    spot.replace(rows);
+                    spot.publish(cx.store);
+                    if !cx.store.loaded().positions {
+                        cx.store.set_no_positions();
+                    }
+                    self.account.ready = cx.store.loaded().orders && cx.store.loaded().balance;
+                    if std::mem::take(&mut spot.reread) {
+                        self.reconcile(cx, false);
+                    }
+                }
             }
             Request::Balance {
                 generation,
@@ -1599,8 +1665,10 @@ impl Okx {
             return;
         }
         // A key the config read passed can still be refused the risk or position read.
-        if matches!(request, Request::Balance { .. } | Request::Positions { .. })
-            && !cx.store.loaded().balance
+        if matches!(
+            request,
+            Request::SpotBalance { .. } | Request::Balance { .. } | Request::Positions { .. }
+        ) && !cx.store.loaded().balance
             && let Some(code) = error.venue_code.clone()
             && code != "50113"
             && let Some(kind) = rest_key_rejection(&code)
@@ -1616,6 +1684,13 @@ impl Okx {
             return;
         }
         match request {
+            Request::SpotBalance { .. } => {
+                // The retry below reads again for any refresh this one held.
+                if let Some(spot) = &mut self.spot {
+                    spot.in_flight = false;
+                    spot.reread = false;
+                }
+            }
             Request::Balance { generation, .. } | Request::Positions { generation, .. } => {
                 if self
                     .account
@@ -1648,7 +1723,9 @@ impl Okx {
         if self.account.retry.is_none() {
             self.account.retry = Some(cx.set_timer(5_000.0));
         }
-        self.read_fresh_positions_again(cx);
+        if !self.is_spot() {
+            self.read_fresh_positions_again(cx);
+        }
     }
 
     /// A config answer no retry will fix: before the account is configured the start
@@ -2049,6 +2126,14 @@ impl Okx {
     }
 
     pub(crate) fn account_prices(&mut self, cx: &mut Cx<'_, Pending>) {
+        if let Some(spot) = &mut self.spot {
+            let loaded = cx.store.loaded();
+            if spot.unvalued && loaded.positions {
+                spot.publish_aggregate(cx.store);
+                self.account.ready = loaded.orders && cx.store.loaded().balance;
+            }
+            return;
+        }
         if self.account.valuation_pending {
             let mut positions = cx.store.positions().to_vec();
             let mut risk_updates = Vec::new();
@@ -2061,7 +2146,7 @@ impl Okx {
                 };
                 if market.is_inverse == Some(true)
                     && risk.currency.eq_ignore_ascii_case(&market.base)
-                    && let Some(rate) = self.public_currency_rate(cx, &risk.currency)
+                    && let Some(rate) = Self::public_currency_rate(cx.store, &risk.currency)
                 {
                     let contracts = position.notional / rate;
                     let imr = risk.native_imr * rate;
@@ -2095,17 +2180,23 @@ impl Okx {
         }
     }
 
-    fn public_currency_rate(&self, cx: &Cx<'_, Pending>, currency: &str) -> Option<f64> {
-        let stable = |coin: &str| {
-            ["USD", "USDT", "USDC"]
-                .iter()
-                .any(|stable| coin.eq_ignore_ascii_case(stable))
-        };
+    /// Whether a listed market could still give this currency a public USD rate.
+    pub(super) fn has_usd_market(store: &safe_cex_engine::Store, currency: &str) -> bool {
+        store
+            .markets()
+            .iter()
+            .any(|market| market.base.eq_ignore_ascii_case(currency) && stable(&market.quote))
+    }
+
+    pub(super) fn public_currency_rate(
+        store: &safe_cex_engine::Store,
+        currency: &str,
+    ) -> Option<f64> {
         if stable(currency) {
             return Some(1.0);
         }
         for preference in 0..3 {
-            for market in cx.store.markets().iter().filter(|market| {
+            for market in store.markets().iter().filter(|market| {
                 let priority = if market.id.ends_with("-SWAP") {
                     if market.quote.eq_ignore_ascii_case("USDT") {
                         0
@@ -2119,7 +2210,7 @@ impl Okx {
                     && stable(&market.quote)
                     && preference == priority
             }) {
-                if let Some(rate) = cx.store.ticker(&market.symbol).and_then(|ticker| {
+                if let Some(rate) = store.ticker(&market.symbol).and_then(|ticker| {
                     [ticker.mark, ticker.last]
                         .into_iter()
                         .find(|price| price.is_finite() && *price > 0.0)
@@ -2132,7 +2223,7 @@ impl Okx {
     }
 
     fn currency_rate(&self, cx: &Cx<'_, Pending>, currency: &str) -> Option<f64> {
-        self.public_currency_rate(cx, currency).or_else(|| {
+        Self::public_currency_rate(cx.store, currency).or_else(|| {
             // Position notional below uses only a validated native/public mark.
             cx.store.positions().iter().find_map(|position| {
                 let market = cx.store.market(&position.symbol)?;
@@ -2244,7 +2335,7 @@ impl Okx {
         // must supersede them without waiting for another account poll.
         self.account.valuation_pending = self.account.total_equity.is_none()
             && self.account.equity.iter().any(|(currency, equity)| {
-                *equity != 0.0 && self.public_currency_rate(cx, currency).is_none()
+                *equity != 0.0 && Self::public_currency_rate(cx.store, currency).is_none()
             });
         let collateral = usd(collateral);
         let used = usd(self.account.risk.values().map(|risk| risk.imr).sum());
@@ -2405,7 +2496,13 @@ impl Okx {
                     let Ok(row) = serde_json::from_str::<OrderRow<'_>>(item.get()) else {
                         let row =
                             serde_json::from_str::<RowIdentity>(item.get()).unwrap_or_default();
-                        if unmodelled_algo(&row.ord_type) {
+                        if unmodelled_algo(&row.ord_type)
+                            || !self.streamed_order_in_scope(
+                                &row.td_mode,
+                                &row.inst_id,
+                                &row.inst_type,
+                            )
+                        {
                             return;
                         }
                         // No readable instrument is unreadable, as the census rejects it.
@@ -2422,7 +2519,9 @@ impl Okx {
                         }
                         return;
                     };
-                    if unmodelled_algo(row.ord_type) {
+                    if unmodelled_algo(row.ord_type)
+                        || !self.streamed_order_in_scope(row.td_mode, row.inst_id, row.inst_type)
+                    {
                         return;
                     }
                     if row.inst_id.is_empty() {
@@ -2571,7 +2670,7 @@ impl Okx {
                     self.recalculate(cx);
                 }
             }
-            "positions" => {
+            "positions" if !self.is_spot() => {
                 let mut valid = false;
                 let readable = serde_json::from_str::<Vec<PositionRow<'_>>>(data.get())
                     .is_err()
@@ -2605,6 +2704,26 @@ impl Okx {
                     return;
                 }
                 self.recalculate(cx);
+            }
+            "account" if self.is_spot() => {
+                let Some(spot) = &mut self.spot else { return };
+                let Ok(items) =
+                    serde_json::from_str::<Vec<&serde_json::value::RawValue>>(data.get())
+                else {
+                    return;
+                };
+                if let [item] = items.as_slice()
+                    && let Some(rows) = crate::spot::balance_rows(item.get())
+                {
+                    spot.update(rows);
+                    // OKX may split its first push, so only a full read can start the total.
+                    if !spot.seeded {
+                        return;
+                    }
+                    spot.publish(cx.store);
+                    let loaded = cx.store.loaded();
+                    self.account.ready = loaded.orders && loaded.balance && loaded.positions;
+                }
             }
             "account" => {
                 let mut equity = 0.0;
@@ -2827,7 +2946,6 @@ impl Okx {
         let Some(m) = cx.store.market_by_id(o.inst_id) else {
             return Vec::new();
         };
-        let native = num::parse(o.sz).abs();
         let filled = num::parse(o.acc_fill_sz);
         let reference = if matches!(
             o.ord_type,
@@ -2853,6 +2971,12 @@ impl Okx {
                 .ticker(&m.symbol)
                 .map_or(0.0, |t| if t.mark > 0.0 { t.mark } else { t.last })
         });
+        let native = num::parse(o.sz).abs();
+        let native = if self.is_spot() {
+            crate::spot::order_size(native, filled, o.tgt_ccy, reference)
+        } else {
+            native
+        };
         let mut legs = Vec::new();
         match o.ord_type {
             "trigger" => {
@@ -2980,7 +3104,7 @@ impl Okx {
                         self.contracts_to_base(cx, m, filled, reference)
                     },
                     remaining: self.contracts_to_base(cx, m, remaining_native, reference),
-                    reduce_only: trailing || o.reduce_only,
+                    reduce_only: !self.is_spot() && (trailing || o.reduce_only),
                     close: None,
                     client_order_id: if algo {
                         (!o.algo_cl_ord_id.is_empty()).then(|| o.algo_cl_ord_id.into())
@@ -3163,6 +3287,7 @@ impl Request {
         match self {
             Self::Config { .. } => S::ACCOUNT,
             Self::Balance { .. } => S::BALANCE,
+            Self::SpotBalance { .. } => S::BALANCE.union(S::POSITIONS),
             Self::Positions { .. } => S::POSITIONS,
             Self::Orders { .. } => S::ORDERS,
             _ => S::NONE,

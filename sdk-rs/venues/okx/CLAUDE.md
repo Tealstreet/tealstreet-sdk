@@ -20,6 +20,8 @@ A symbol-wide cancel on a stale list first reads that symbol's pending orders an
 then cancels what the read lists (known rows by store id, so legs and brackets follow; others by
 native id). A refused, unreadable or timed-out read cancels nothing and fails `NotSent`, saying the
 orders may still be open (TEAL-935 review B). An uncovered census retains acknowledged order IDs for cancellation.
+OKX Spot holds only cash orders, and OKX lists margin orders under the same `instId`. So every one of these paths
+skips a row whose `tdMode` is not cash: census, stream (undecodable rows too) and the symbol-wide cancel's read.
 
 OKX amend and algo edit acks answer the command and move no row; each burst gets a census at
 250 ms and a confirming one at 2 s (TEAL-226). See
