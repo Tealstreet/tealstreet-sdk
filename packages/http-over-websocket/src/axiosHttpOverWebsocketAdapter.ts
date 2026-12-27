@@ -548,6 +548,7 @@ export type DisposableAxiosAdapter = AxiosAdapter & {
   prepare(config: InternalAxiosRequestConfig): Promise<PreparedTunnelRequest>;
   /** Opaque TS/legacy requests only; never managed engine release proof. */
   prepareLegacy(config: InternalAxiosRequestConfig): Promise<PreparedTunnelRequest>;
+  reconnect(): void;
   dispose(): void;
 };
 
@@ -1118,6 +1119,10 @@ const createAxiosHttpOverWebsocketAdapter = (
     tunnelLatency: () => lastSocket?.tunnelLatency,
     prepare: (config: InternalAxiosRequestConfig) => prepare(config),
     prepareLegacy: (config: InternalAxiosRequestConfig) => prepare(config, true),
+    /** Replaces this adapter's own sockets. A request one already took and nobody answers fails, and is never sent again. */
+    reconnect: () => {
+      for (const socket of ownedSockets.values()) socket.replaceSocket();
+    },
     dispose: () => {
       if (disposed) return;
       disposed = true;

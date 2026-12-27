@@ -16,5 +16,8 @@ pub mod owned_record;
 pub mod planned_stops;
 #[cfg(test)]
 mod refused_move_tests;
+pub mod saved_max_loss;
+#[cfg(test)]
+mod saved_max_loss_tests;
 pub mod state;
 pub mod telemetry;
