@@ -6096,6 +6096,33 @@ unchanged. CI kept no combined module, so that row has no hash.
 | txflow | [2450103](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859536) | 2447360 | 2460672 | 10569 | `c298d32316fcb5e661051b39cac67a710f2687ec522122247c8d57489d52f831` |
 | combined | [20090273](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859116) | 20078592 | 20101120 | 10847 | n/a |
 
+## 2026-12-24 — TEAL-1166 Bitunix part-filled entries (#4636)
+
+Measured by CI on head `29111941a9a` merged with master `824de056763`, in Rust SDK run 51661486765, job 159692363265
+(`Rust / wasm family (bitunix)`), 2,420 B over the cap; the web, Node and replay outputs are identical. Master alone
+measures 2,357,157 B, so #4636 adds 5,583 B. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. Other families
+are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitunix | 2362740 | 2360320 | 2373632 | 10892 | `86db7200e70d0ce4104d694504604880b21e853e04509e0fcba39f2e56e8b4d2` |
+
+## 2026-12-24 — #4636 merged with master
+
+Master's #4659 raised the Bitunix cap to 2,372,608 B on its own measurement. This merge keeps #4636's higher cap,
+2,373,632 B. Master measures 2,362,332 B and #4636 adds about 5,583 B, so the two together should come to about
+2,367,915 B, under the cap. CI on this merge measures the real number. Other families take master's caps.
+
+## 2026-12-24 — combined cap for #4636 after its master merge
+
+With master `b33f0ae1e6` merged in at `263dcdd842`, the combined module is 3,523 B over its cap. Rust SDK run job
+159732582623 (`Rust / combined consumers`) measures 20,082,115 B; job 159732582700 measures the same bytes. Rule 17 adds
+the 10,240 B reserve and rounds up to a KiB. The per-family caps are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | 20082115 | 20078592 | 20092928 | 10813 | `867b639ef13aad7eb389e7a36c9ff946f922dcda334cf334edbde7d4c1fc88dc` |
+
 ## 2026-12-27 — #4683 raises the combined ceiling for `positionsStale` (TEAL-1099)
 
 Tracking when each family's positions list was asked for, and listing again after a stream gap, adds
