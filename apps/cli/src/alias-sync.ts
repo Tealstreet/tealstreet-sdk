@@ -6,9 +6,7 @@ import {
   captureStorageSession,
 } from './storage-context';
 // Keeps this CLI's aliases in step with the server, so an alias defined in a
-// browser (or another machine) resolves here too — which is what makes a
-// webhook body's alias work on whichever listener runs it
-// (docs/plans/WEBHOOK_RELAY_v1.md phase 5, supabase/cli_aliases.sql).
+// browser (or another machine) resolves here too (supabase/cli_aliases.sql).
 // REPL-only: one-shot commands must not hold timers open.
 
 import {
@@ -24,14 +22,12 @@ import type { FilePreprocessStore } from './preprocess-store';
 
 const PERIODIC_MS = 5 * 60_000;
 const AFTER_CHANGE_MS = 2_000;
-const STALE_BEFORE_WEBHOOK_MS = 30_000;
 
 let store: FilePreprocessStore | null = null;
 let warn: (message: string) => void = () => {};
 let periodicTimer: ReturnType<typeof setTimeout> | undefined;
 let changeTimer: ReturnType<typeof setTimeout> | undefined;
 let inFlight: Promise<boolean> | null = null;
-let lastAttemptAt = 0;
 let ownerSession: ReturnType<typeof captureStorageSession> | null = null;
 
 const unref = (timer: ReturnType<typeof setTimeout>) => {
@@ -88,7 +84,6 @@ export function syncAliasesNow(): Promise<boolean> {
   )
     .then((ok) => {
       assertStorageSession(epoch);
-      lastAttemptAt = Date.now();
       return ok;
     })
     .catch(() => false)
@@ -97,12 +92,6 @@ export function syncAliasesNow(): Promise<boolean> {
     });
   inFlight = pending;
   return pending;
-}
-
-/** Before a webhook runs, so an alias defined elsewhere moments ago resolves here. */
-export async function syncAliasesIfStale(): Promise<void> {
-  // Keyed on the last attempt: an unreachable server must not delay every alert.
-  if (Date.now() - lastAttemptAt > STALE_BEFORE_WEBHOOK_MS) await syncAliasesNow();
 }
 
 function schedulePeriodic(): void {
@@ -165,6 +154,5 @@ onStorageOwnerChange(() => {
   const notify = warn;
   stopAliasSync();
   inFlight = null;
-  lastAttemptAt = 0;
   if (currentStore) startAliasSync(currentStore, notify);
 });

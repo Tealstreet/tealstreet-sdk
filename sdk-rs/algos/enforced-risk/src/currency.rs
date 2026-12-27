@@ -37,6 +37,11 @@ fn btc_price_of(ctx: &RiskCurrencyContext) -> Option<f64> {
     }
 }
 
+/// TS: isDollarCurrency. USD, USDT, USDC and the like: amounts in them read as one another.
+pub(crate) fn is_dollar_currency(currency: &str) -> bool {
+    currency.contains("USD")
+}
+
 /// TS: riskCurrencyOf. Losses are measured in the currency the balance is held in.
 pub fn risk_currency_of(ctx: &RiskCurrencyContext) -> String {
     if ctx.balance_in_quote {

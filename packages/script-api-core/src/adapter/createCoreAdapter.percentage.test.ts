@@ -78,3 +78,58 @@ it('refuses ambiguous explicit amount plus percentage before sending', async () 
   await expect(run({ percent: 50, amount: 130 })).rejects.toThrow(/only one.*amount.*percent/);
   expect(placeOrder).not.toHaveBeenCalled();
 });
+
+describe('a close under one lot goes out only when it is the whole position (TEAL-1044)', () => {
+  const symbol = 'BTCUSDT';
+  const sized = (contracts: number, positionsStale?: boolean) => {
+    const placeOrder = vi.fn(async (_order: unknown) => ['close']);
+    const market = {
+      id: symbol,
+      symbol,
+      precision: { amount: 0.001, price: 0.1 },
+      limits: { amount: { min: 0.001, max: 1000 } },
+    };
+    const store = {
+      markets: [market],
+      positions: [{ symbol, side: PositionSide.Long, contracts }],
+      loaded: { positionsStale },
+      orders: [],
+      tickers: [],
+    };
+    const adapter = createCoreAdapter({
+      getExchange: () => ({ name: 'binance', placeOrder, store }),
+      getStore: () => store,
+    } as never);
+    const close = { symbol, side: OrderSide.Sell, type: OrderType.Market, reduceOnly: true };
+    return {
+      placeOrder,
+      paths: {
+        placeOrder: (amount: number) => adapter.placeOrder({ ...close, amount } as never, 'main'),
+        closePosition: (amount: number) => adapter.closePosition({ symbol, amount } as never, 'main'),
+      },
+    };
+  };
+
+  it.each(['placeOrder', 'closePosition'] as const)('%s', async (path) => {
+    const open = sized(0.5);
+    await expect(open.paths[path](0.0001)).rejects.toThrow('below the venue lot step');
+    expect(open.placeOrder).not.toHaveBeenCalled();
+
+    const leftover = sized(0.0004);
+    await expect(leftover.paths[path](0.0001)).rejects.toThrow('below the venue lot step');
+    await leftover.paths[path](0.0004);
+    expect(leftover.placeOrder).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ side: OrderSide.Sell, amount: 0.0004, reduceOnly: true }),
+    );
+  });
+
+  it.each(['placeOrder', 'closePosition'] as const)('%s sends no leftover from an out-of-date list', async (path) => {
+    const stale = sized(0.0004, true);
+    await expect(stale.paths[path](0.0004)).rejects.toThrow('position is out of date');
+    expect(stale.placeOrder).not.toHaveBeenCalled();
+
+    const whole = sized(0.5, true);
+    await whole.paths[path](0.5);
+    expect(whole.placeOrder).toHaveBeenCalledOnce();
+  });
+});

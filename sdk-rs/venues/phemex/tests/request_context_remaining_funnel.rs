@@ -233,6 +233,7 @@ fn opt(id: &str) -> PlaceOrderOpts {
         bybit_slippage_tolerance_ticks: None,
         implied_volatility: None,
         attached_stop_scope: None,
+        replaces_order_id: None,
     }
 }
 fn value(r: &HttpRequest, key: &str) -> String {
@@ -773,21 +774,22 @@ fn native_thousand_split_lots_complete_with_every_id_in_order() {
     let mut order = opt("caller-a");
     order.client_order_id = None;
     order.amount = 1000.;
-    let a = at(
-        &mut e,
-        NOW + 10.,
-        Event::Command(Command::PlaceOrders {
-            command: 51,
-            orders: vec![order],
-        }),
-    );
+    // One order in a thousand lots outlasts the default wait, so its caller names a longer one.
+    let place = Command::PlaceOrders {
+        command: 51,
+        orders: vec![order],
+    };
+    e.handle_command(NOW + 10., place, Some(600_000)).unwrap();
+    e.prepare_dispatch(NOW + 10.);
+    let a = e.drain_actions().collect();
     let mut a = release(&mut e, NOW + 10., a);
     let expected: Vec<_> = (0..1000).map(|i| format!("placed-{i}")).collect();
     for (i, id) in expected.iter().enumerate() {
         let request = wire(&a, "g-orders/create");
         assert_eq!(value(&request, "orderQtyRq"), "1");
         let body=json!({"code":0,"data":{"orderID":id,"clOrdID":value(&request,"clOrdID"),"symbol":"BTCUSDT","side":"Buy","posSide":"Merged","orderType":"Limit","orderQtyRq":"1","priceRp":"69000","ordStatus":"New","execStatus":"New","timeInForce":"GoodTillCancel"}}).to_string();
-        let now = NOW + 11. + i as f64;
+        // Slower than the pace, so each lot goes out on its predecessor's answer.
+        let now = NOW + 11. + 250. * i as f64;
         a = reply(&mut e, now, &request, 200, &body);
         a = release(&mut e, now, a);
     }

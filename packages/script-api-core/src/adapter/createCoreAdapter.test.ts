@@ -2,7 +2,7 @@ import { FrameStore } from '../../../safe-cex/src/store/frameStore';
 import { nativeFixture } from '../../../safe-cex/src/__tests__/cutover/nativeFixture';
 import type { Market, Order, Position } from '@tealstreet/safe-cex/src/types';
 import type { CoreAdapter } from './AdapterContext';
-import type { HostBindings, HostExchange, HostWriteEvent } from './HostBindings';
+import type { HostAccount, HostBindings, HostExchange, HostWriteEvent } from './HostBindings';
 
 import { describe, expect, it, vi } from 'vitest';
 
@@ -135,8 +135,9 @@ describe('createCoreAdapter', () => {
       });
   });
 
-  it('keeps the raw size on a reduce-only market order that rounds to zero', async () => {
-    const { host, placeOrder } = fakeHost();
+  it('keeps the raw size of a reduce-only market order that closes a whole leftover under one lot', async () => {
+    const store = { markets: [market()], tickers: [], positions: [position({ contracts: 0.04 })], orders: [] };
+    const { host, placeOrder } = fakeHost({ getStore: () => store as never });
     await createCoreAdapter(host).placeOrder(
       { symbol: 'BTCUSDT', side: 'sell', type: OrderType.Market, amount: 0.04, reduceOnly: true } as never,
       'main',
@@ -165,6 +166,24 @@ describe('createCoreAdapter', () => {
     expect(writes).toHaveLength(1);
     expect(writes[0]).toMatchObject({ method: 'placeOrder', ok: false });
     expect(writes[0].error).toMatch(/unknown market/);
+  });
+
+  it('says the markets have not loaded, not that the market is unknown, while the list is empty (TEAL-1250)', async () => {
+    const { host, placeOrder } = fakeHost();
+    const store = host.getStore('main');
+    const loading = {
+      ...host,
+      findMarket: undefined,
+      readMarkets: undefined,
+      getStore: () => ({ ...store, markets: [] }),
+    };
+    await expect(
+      createCoreAdapter(loading as never).placeOrder(
+        { symbol: 'BTCUSDT', side: 'buy', type: OrderType.Market, amount: 1 } as never,
+        'main',
+      ),
+    ).rejects.toThrow('Markets have not loaded yet, so an order on BTCUSDT cannot be checked; try again in a moment');
+    expect(placeOrder).not.toHaveBeenCalled();
   });
 
   describe('partial batch failures', () => {
@@ -429,6 +448,58 @@ describe('createCoreAdapter', () => {
     expect(adapter.getCombinedBalance({}).totalEquity).toBe(1000);
   });
 
+  describe('the demo account beside a real one', () => {
+    const REAL = { name: 'main', exchange: 'bybit' as never };
+    const DEMO = { name: 'Practice', exchange: 'paper' as never };
+    const balances: Record<string, number> = { main: 5_000, Practice: 10_000 };
+    const withAccounts = (saved: readonly HostAccount[], streaming = saved.map(({ name }) => name)) =>
+      fakeHost({
+        readAllAccounts: () => saved,
+        readStreamingAccounts: () => streaming,
+        getStore: (name) =>
+          ({
+            markets: [market()],
+            tickers: [{ symbol: 'BTCUSDT', mark: 60_000, last: 60_000 }],
+            positions: [position({ notional: balances[name] })],
+            orders: [],
+            balance: { total: balances[name], free: balances[name], used: 0, upnl: balances[name] / 100 },
+          }) as never,
+      });
+
+    it('sends the same percentage-sized order with the demo on as with it off', async () => {
+      const send = async (saved: readonly HostAccount[]) => {
+        const { host, placeOrder } = withAccounts(saved);
+        const adapter = createCoreAdapter(host);
+        const { totalEquity } = await adapter.getCombinedBalance({});
+        const amount = (totalEquity * 0.24) / 100;
+        await adapter.placeOrder({ symbol: 'BTCUSDT', side: 'buy', type: OrderType.Market, amount } as never, 'main');
+        return placeOrder.mock.calls;
+      };
+      const off = await send([REAL]);
+      expect(off).toEqual([[expect.objectContaining({ amount: 12 })]]);
+      expect(await send([REAL, DEMO])).toEqual(off);
+    });
+
+    it.each([undefined, ['main', 'Practice']])('keeps every demo figure out of the sum of %s', (accounts) => {
+      expect(createCoreAdapter(withAccounts([REAL, DEMO]).host).getCombinedBalance({ accounts })).toEqual(
+        createCoreAdapter(withAccounts([REAL]).host).getCombinedBalance({}),
+      );
+    });
+
+    it('does not stand in for a real account that is reconnecting', () => {
+      const { host } = withAccounts([REAL, DEMO], ['Practice']);
+      expect(createCoreAdapter(host).getCombinedBalance({})).toMatchObject({ totalEquity: 0, longExposure: 0 });
+    });
+
+    it('still sums to itself when named, or when it is the only account on', () => {
+      expect(
+        createCoreAdapter(withAccounts([REAL, DEMO]).host).getCombinedBalance({ accounts: ['Practice'] }),
+      ).toMatchObject({ totalEquity: 10_000 });
+      const { host } = withAccounts([{ ...REAL, active: false }, DEMO], ['Practice']);
+      expect(createCoreAdapter(host).getCombinedBalance({})).toMatchObject({ totalEquity: 10_000 });
+    });
+  });
+
   it('throws rather than reporting an empty candle list when the venue has none', async () => {
     const { host } = fakeHost();
     await expect(createCoreAdapter(host).getCandles('BTCUSDT', '1m' as never, { account: 'main' })).rejects.toThrow(
@@ -644,6 +715,49 @@ describe('createCoreAdapter', () => {
       }),
     );
     expect(raw).not.toHaveBeenCalled();
+  });
+
+  describe('a resized stop never becomes the whole position (TEAL-1165)', () => {
+    const resize = async (type: OrderType, amount: number, hosted: boolean) => {
+      const updateOrder = vi.fn(async () => undefined);
+      const submitOrderAmend = vi.fn(async () => undefined);
+      const { host } = fakeHost({
+        getExchange: fixedExchange({ name: 'bitget', updateOrder } as never),
+        getStore: () => ({ orders: [order({ type, reduceOnly: true })], markets: [market()] }) as never,
+        ...(hosted ? { submitOrderAmend } : {}),
+      });
+      const done = createCoreAdapter(host).updateOrder('o1', { update: { amount } } as never, 'main');
+      return { done, sent: hosted ? submitOrderAmend : updateOrder };
+    };
+    const stops = [OrderType.StopLoss, OrderType.TakeProfit, OrderType.TrailingStopLoss];
+
+    it.each(stops.flatMap((type) => [0.04, 1e-9, -0.04, -1, NaN, Infinity].map((amount) => [type, amount] as const)))(
+      'refuses a %s resized to %s and sends nothing',
+      async (type, amount) => {
+        for (const hosted of [false, true]) {
+          const { done, sent } = await resize(type, amount, hosted);
+          await expect(done).rejects.toThrow(`order size ${amount} rounds to `);
+          expect(sent).not.toHaveBeenCalled();
+        }
+      },
+    );
+
+    it.each(stops)('still sends an explicit 0 on a %s, and a size that rounds up to one lot', async (type) => {
+      for (const [asked, amount] of [
+        [0, 0],
+        [0.06, 0.1],
+      ]) {
+        const { done, sent } = await resize(type, asked, false);
+        await done;
+        expect(sent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ update: { amount } }));
+      }
+    });
+
+    it('refuses 0 on an order that has no whole-position meaning', async () => {
+      const { done, sent } = await resize(OrderType.Limit, 0, false);
+      await expect(done).rejects.toThrow('below the venue lot step');
+      expect(sent).not.toHaveBeenCalled();
+    });
   });
 
   describe('amendEntryStop (TEAL-541)', () => {
