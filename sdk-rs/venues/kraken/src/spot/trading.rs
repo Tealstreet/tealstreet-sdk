@@ -171,7 +171,7 @@ impl KrakenSpot {
             if stop_loss.is_some() || take_profit.is_some() {
                 if o.kind != OrderType::Limit {
                     return Err(
-                        "Kraken Spot does not support take-profit/stop-loss legs on a market entry; use a limit entry or place TP/SL separately"
+                        "Kraken Spot does not support take-profit/stop-loss legs on a market entry; place TP/SL separately"
                             .into(),
                     );
                 }

@@ -55,6 +55,14 @@ fn order(variant: Variant, fields: &str) -> PlaceOrderOpts {
     ))
     .unwrap()
 }
+/// An entry that carries legs: Spot takes them on a market order only (TEAL-1285).
+fn bracket(variant: Variant, fields: &str) -> PlaceOrderOpts {
+    let mut entry = order(variant, fields);
+    if variant == Variant::Spot {
+        entry.kind = safe_cex_engine::model::OrderType::Market;
+    }
+    entry
+}
 fn place(h: &mut Harness, orders: Vec<PlaceOrderOpts>) {
     h.event(Event::Command(Command::PlaceOrders {
         command: 77,
@@ -82,6 +90,50 @@ fn spot_post_only_and_native_identity() {
         h.done.last().unwrap().1.as_ref().unwrap(),
         r#"["caller_1"]"#
     );
+}
+/// TEAL-1285: the legs are orders of their own, so they could fill although the entry never did.
+#[test]
+fn a_spot_limit_with_a_stop_or_take_profit_is_refused_whole_and_unsent() {
+    use safe_cex_engine::model::TimeInForce;
+    for time_in_force in [
+        None,
+        Some(TimeInForce::GoodTillCancel),
+        Some(TimeInForce::PostOnly),
+        Some(TimeInForce::ImmediateOrCancel),
+        Some(TimeInForce::FillOrKill),
+    ] {
+        for legs in [
+            r#""stopLoss":90"#,
+            r#""takeProfit":110"#,
+            r#""stopLoss":90,"takeProfit":110"#,
+        ] {
+            let mut h = ready(Variant::Spot);
+            let mut entry = order(Variant::Spot, legs);
+            entry.time_in_force = time_in_force;
+            place(
+                &mut h,
+                vec![order(Variant::Spot, r#""reduceOnly":false"#), entry],
+            );
+            assert!(h.requests.is_empty(), "{time_in_force:?} {legs}");
+            assert_eq!(
+                h.result(77).unwrap().as_ref().unwrap_err(),
+                "Binance can't attach a stop-loss or take-profit to this limit order. Place it after the order fills."
+            );
+            assert_eq!(
+                h.failures.last().unwrap().1.outcome,
+                Some(safe_cex_engine::Outcome::NotSent)
+            );
+        }
+    }
+}
+/// The other Binance products keep their legs on a resting limit.
+#[test]
+fn a_futures_limit_still_carries_its_legs() {
+    let mut h = ready(Variant::CoinM);
+    place(&mut h, vec![order(Variant::CoinM, r#""stopLoss":90"#)]);
+    let entry = h.take("/dapi/v1/order");
+    h.reply(entry.id, 200, "", r#"{"orderId":1}"#);
+    h.take("/dapi/v1/algoOrder");
 }
 #[test]
 fn spot_drops_reduce_only_and_close_like_typescript() {
@@ -129,7 +181,7 @@ fn spot_brackets_have_no_limit_only_fields() {
     let mut h = ready(Variant::Spot);
     place(
         &mut h,
-        vec![order(Variant::Spot, r#""stopLoss":90,"takeProfit":110"#)],
+        vec![bracket(Variant::Spot, r#""stopLoss":90,"takeProfit":110"#)],
     );
     let entry = h.take("/api/v3/order");
     h.reply(entry.id, 200, "", r#"{"orderId":1}"#);
@@ -234,7 +286,7 @@ fn assert_attached_children_preserve_ts_whole_intent(variant: Variant) {
         (2.0, vec![2.0], 2.0),
     ] {
         let mut h = ready(variant);
-        let mut intent = order(variant, r#""stopLoss":90,"takeProfit":110"#);
+        let mut intent = bracket(variant, r#""stopLoss":90,"takeProfit":110"#);
         intent.amount = amount;
         place(&mut h, vec![intent]);
         let mut lots = std::collections::BTreeMap::<String, Vec<f64>>::new();
@@ -252,7 +304,7 @@ fn assert_attached_children_preserve_ts_whole_intent(variant: Variant) {
             let count = rows.len();
             for row in rows {
                 let kind = match row.kind.as_str() {
-                    "LIMIT" => "LIMIT",
+                    "LIMIT" | "MARKET" => "LIMIT",
                     "STOP_LOSS" | "STOP_MARKET" => "SL",
                     "TAKE_PROFIT" | "TAKE_PROFIT_MARKET" => "TP",
                     other => panic!("unexpected native type {other}"),
@@ -334,7 +386,7 @@ fn standalone_stops_keep_ts_primary_lot_allocation() {
 fn spot_and_inverse_splits_keep_ts_entry_and_whole_brackets() {
     for variant in [Variant::Spot, Variant::CoinM] {
         let mut h = ready(variant);
-        let mut o = order(variant, r#""stopLoss":90,"takeProfit":110"#);
+        let mut o = bracket(variant, r#""stopLoss":90,"takeProfit":110"#);
         o.amount = 11.0;
         place(&mut h, vec![o]);
         let mut totals = std::collections::BTreeMap::<String, f64>::new();
@@ -353,7 +405,7 @@ fn spot_and_inverse_splits_keep_ts_entry_and_whole_brackets() {
             for row in rows {
                 let qty = row.quantity.parse::<f64>().unwrap();
                 assert!(qty > 0.0, "{variant:?} {qty}");
-                if row.kind == "LIMIT" {
+                if matches!(row.kind.as_str(), "LIMIT" | "MARKET") {
                     assert!(qty <= 5.0, "{variant:?} {qty}");
                 }
                 lots.entry(row.kind.clone()).or_default().push(row.quantity);
@@ -376,7 +428,7 @@ fn spot_and_inverse_splits_keep_ts_entry_and_whole_brackets() {
         assert_eq!(native_orders, 6, "{variant:?}");
         assert_eq!(totals.len(), 3, "{variant:?}");
         for (kind, sequence) in &lots {
-            let (expected, total) = if kind == "LIMIT" {
+            let (expected, total) = if matches!(kind.as_str(), "LIMIT" | "MARKET") {
                 (&["3", "3", "3", "1"][..], 10.0)
             } else {
                 (&["11"][..], 11.0)
@@ -468,7 +520,7 @@ fn malformed_spot_placement_response_cannot_advance_brackets() {
     let mut h = ready(Variant::Spot);
     place(
         &mut h,
-        vec![order(Variant::Spot, r#""stopLoss":90,"takeProfit":110"#)],
+        vec![bracket(Variant::Spot, r#""stopLoss":90,"takeProfit":110"#)],
     );
     let request = h.take("/api/v3/order");
     h.reply(request.id, 200, "", "{}");
@@ -562,7 +614,7 @@ fn whitespace_negative_success_response_cannot_advance_brackets_or_retry() {
         let mut h = ready(variant);
         place(
             &mut h,
-            vec![order(variant, r#""stopLoss":90,"takeProfit":110"#)],
+            vec![bracket(variant, r#""stopLoss":90,"takeProfit":110"#)],
         );
         let request = h.requests.pop().unwrap();
         h.reply(
@@ -698,7 +750,7 @@ fn inverse_full_stop_requires_zero_input_or_an_explicit_close_intent() {
 fn generated_split_and_bracket_receipts_precede_each_actual_write() {
     for variant in [Variant::Spot, Variant::CoinM] {
         let mut h = ready(variant);
-        let mut o = order(variant, r#""reduceOnly":false"#);
+        let mut o = bracket(variant, r#""reduceOnly":false"#);
         o.amount = 7.0;
         o.stop_loss = Some(90.0);
         o.take_profit = Some(110.0);
@@ -773,7 +825,7 @@ fn generated_split_and_bracket_receipts_precede_each_actual_write() {
         assert!(writes > 0);
         assert_eq!(lots.len(), 3);
         for (kind, sequence) in &lots {
-            let (expected, total) = if kind == "LIMIT" {
+            let (expected, total) = if matches!(kind.as_str(), "LIMIT" | "MARKET") {
                 (&["3", "3", "2"][..], 8.0)
             } else {
                 (&["7"][..], 7.0)
