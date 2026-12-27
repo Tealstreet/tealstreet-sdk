@@ -7338,8 +7338,8 @@ async fn a_release_names_the_stop_it_was_for() {
     world.venue.store.borrow_mut().venue = "bybit".into();
     world.held.set(true);
     world.stands_down.set(true);
-    world.resident.take_input(Input::Joined);
     world.resident.deliver(&delivery(1, true));
+    world.resident.take_input(Input::Joined);
     world.resident.round(true).await;
     let trigger = world.placed()[0].trigger_price.unwrap();
     let side = json!([SYMBOL, "sell"]).to_string();
@@ -7443,7 +7443,10 @@ async fn a_restarted_resident_knows_its_stop_from_the_saved_ids() {
     for saved in [true, false] {
         let clock = ClockGuard::at(1_000_000.0);
         let (mut first, trigger) = placed_auto_1("bybit").await;
-        rest(&first, vec![full_stop_at("auto-1", trigger)]);
+        // as Bybit lists it: the trader's own would hold the side
+        let mut whole = full_stop_at("auto-1", trigger);
+        whole.extra.get_or_insert_default().stop_scope = Some(engine::StopScope::Position);
+        rest(&first, vec![whole]);
         clock.set(1_001_000.0);
         first.resident.round(true).await;
         let mut record = first.joined_record().await;
@@ -7452,9 +7455,11 @@ async fn a_restarted_resident_knows_its_stop_from_the_saved_ids() {
         }
         let mut restarted = world();
         *restarted.venue.store.borrow_mut() = first.venue.store.borrow().clone();
+        *restarted.venue.answer.borrow_mut() = Some(Box::new(|_| Ok(r#"["auto-9"]"#.to_owned())));
         clock.set(1_050_000.0);
         restarted.resident.deliver(&delivery_with(&record));
         restarted.resident.round(true).await;
+        assert!(restarted.writes().is_empty(), "never doubled: {record}");
         assert_eq!(
             moves_its_stop_on_an_add(&mut restarted, &clock).await,
             saved,
