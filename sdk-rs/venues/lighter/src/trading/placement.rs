@@ -29,6 +29,8 @@ pub(super) struct Proof {
     pub outcome: Option<Result<(), VenueError>>,
     /// One grouped transaction, entry first: its legs succeed or fail by role.
     group: bool,
+    /// The group's entry rested, then ended with no fill: no position came of it.
+    entry_gone: bool,
     /// A ModifyOrder: only its `tx` can prove it, and its receipt names the order.
     modify: bool,
     target: Option<ModifyTarget>,
@@ -108,6 +110,7 @@ impl Proof {
             verdicts: HashMap::new(),
             outcome: None,
             group: false,
+            entry_gone: false,
             modify: false,
             target: None,
             executed_at: None,
@@ -133,6 +136,7 @@ impl Proof {
             verdicts: HashMap::new(),
             outcome: None,
             group: false,
+            entry_gone: false,
             modify: true,
             target,
             executed_at: None,
@@ -208,6 +212,12 @@ impl Amount {
         match self {
             Self::Text(text) => text.parse::<f64>().is_ok_and(|n| n > 0.0),
             Self::Number(n) => *n > 0.0,
+        }
+    }
+    fn zero(&self) -> bool {
+        match self {
+            Self::Text(text) => text.parse::<f64>().is_ok_and(|n| n == 0.0),
+            Self::Number(n) => *n == 0.0,
         }
     }
 }
@@ -293,9 +303,15 @@ fn verdict(row: &OrderRow, shape: Shape) -> Option<Verdict> {
         _ => None,
     }
 }
-/// The venue's decision on one order of a group, its entry included, from the order's row: the
-/// status rules of an ordinary placement of that `shape`. `canceled-child` ends a leg whose entry
-/// was refused.
+/// The one rule for an order of a group, its entry included, whoever reads the row: an ordinary
+/// placement of that `shape`, except that a leg ended as `canceled-child` is not there.
+fn leg_verdict(row: &OrderRow, shape: Shape) -> Option<Verdict> {
+    match verdict(row, shape)? {
+        Verdict::Live if row.status == CHILD_STATUS => Some(Verdict::Refused(CHILD_STATUS.into())),
+        decided => Some(decided),
+    }
+}
+/// `leg_verdict` from a raw stream or snapshot row.
 pub(crate) fn leg_decision(
     raw: &serde_json::value::RawValue,
     shape: Shape,
@@ -307,11 +323,10 @@ pub(crate) fn leg_decision(
     }
     let nested = serde_json::from_str::<Nested<'_>>(raw.get()).ok()?;
     let row = serde_json::from_str::<OrderRow>(nested.order.unwrap_or(raw).get()).ok()?;
-    match verdict(&row, shape)? {
-        Verdict::Live if row.status == CHILD_STATUS => Some(Err(refused(CHILD_STATUS))),
-        Verdict::Live => Some(Ok(())),
-        Verdict::Refused(native) => Some(Err(refused(&native))),
-    }
+    Some(match leg_verdict(&row, shape)? {
+        Verdict::Live => Ok(()),
+        Verdict::Refused(native) => Err(refused(&native)),
+    })
 }
 /// A refused placement in the user's words.
 fn refused(native: &str) -> VenueError {
@@ -539,12 +554,17 @@ impl Lighter {
                         continue;
                     };
                     let shape = proof.shapes[index];
+                    let decided = if proof.group {
+                        leg_verdict(row, shape)
+                    } else {
+                        verdict(row, shape)
+                    };
                     if !proof.verdicts.contains_key(&id)
-                        && let Some(mut verdict) = verdict(row, shape)
+                        && let Some(verdict) = decided
                     {
-                        // Ended with its entry: the entry's own verdict decides it.
-                        if proof.group && row.status == CHILD_STATUS {
-                            verdict = Verdict::Refused(CHILD_STATUS.into());
+                        if proof.group && index == 0 {
+                            proof.entry_gone = row.status.starts_with("cancel")
+                                && row.filled_base_amount.as_ref().is_some_and(Amount::zero);
                         }
                         if matches!(verdict, Verdict::Live) {
                             cx.order_accepted(&id);
@@ -735,7 +755,11 @@ impl Lighter {
             "Lighter placed the {} but not the {}: {}",
             names(&mut live.iter()),
             names(&mut refused.iter().map(|(id, _)| id)),
-            reason_text(native).unwrap_or(native)
+            if native == CHILD_STATUS {
+                "cancelled by Lighter"
+            } else {
+                reason_text(native).unwrap_or(native)
+            }
         ))
         .kind(ErrorKind::Rejected)
         .venue_message(native.clone())
@@ -768,8 +792,12 @@ impl Lighter {
                     order_ids: vec![leg.id.clone()],
                 }
             } else if let Some((_, native)) = refused.iter().find(|(id, _)| *id == leg.id) {
+                let mut error = self::refused(native);
+                if native == CHILD_STATUS {
+                    error.message = "cancelled by Lighter".into();
+                }
                 ElementResult::NotSent {
-                    error: Some(Box::new(self::refused(native))),
+                    error: Some(Box::new(error)),
                 }
             } else {
                 continue;
@@ -786,16 +814,30 @@ impl Lighter {
         let Some(proof) = self.proof_mut(token) else {
             return true;
         };
+        if proof.group {
+            match proof.verdicts.get(&proof.ids[0]).cloned() {
+                // No stop outlives an entry Lighter refused; their rows may lag or never come.
+                Some(entry @ Verdict::Refused(_)) => {
+                    for id in &proof.ids[1..] {
+                        if !matches!(proof.verdicts.get(id), Some(Verdict::Refused(_))) {
+                            proof.verdicts.insert(id.clone(), entry.clone());
+                        }
+                    }
+                }
+                // Placed, then cancelled whole. After any fill, a cancelled child leaves
+                // the position without it and stays refused.
+                Some(Verdict::Live) if proof.entry_gone => {
+                    for verdict in proof.verdicts.values_mut() {
+                        if matches!(verdict, Verdict::Refused(native) if native == CHILD_STATUS) {
+                            *verdict = Verdict::Live;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         if !proof.unresolved().is_empty() {
             return false;
-        }
-        // Children cancelled with an entry the venue had accepted were accepted with it.
-        if proof.group && matches!(proof.verdicts.get(&proof.ids[0]), Some(Verdict::Live)) {
-            for verdict in proof.verdicts.values_mut() {
-                if matches!(verdict, Verdict::Refused(native) if native == CHILD_STATUS) {
-                    *verdict = Verdict::Live;
-                }
-            }
         }
         let refused: Vec<(String, String)> = proof
             .ids

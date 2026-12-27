@@ -512,7 +512,7 @@ fn send_grouped(
 }
 
 /// Accepts `sent`, then answers each row read with the asked-for `rows` (client index,
-/// status) and each transaction read with `tx`, until the command ends or the time is up.
+/// status, optionally "<status> filled <amount>") and each transaction read with `tx`, until the command ends or the time is up.
 /// Returns every other action, and the time.
 fn settle(
     e: &mut Engine<Lighter>,
@@ -535,8 +535,10 @@ fn settle(
                         .iter()
                         .filter(|(id, _)| asked.contains(id))
                         .map(|(id, status)| {
+                            let (status, filled) =
+                                status.split_once(" filled ").unwrap_or((status, "0"));
                             serde_json::json!({"client_order_index": id.parse::<u64>().unwrap(),
-                                "order_index": 1, "status": status, "filled_base_amount": "0"})
+                                "order_index": 1, "status": status, "filled_base_amount": filled})
                         })
                         .collect();
                     let body = serde_json::json!({"code":200,"orders":rows}).to_string();
@@ -687,6 +689,116 @@ fn a_group_cancelled_after_its_entry_rested_was_placed() {
         matches!(terminal(&out, 5), Some(Notice::CommandDone { .. })),
         "{out:?}"
     );
+}
+
+/// A trader's own cancel of a partly filled entry ends its stops too, and a stop can end while
+/// its entry rests: either way the entry stands without them, never "placed". An unreadable
+/// fill is no proof of a zero one.
+#[test]
+fn a_stop_cancelled_beside_a_filled_or_resting_entry_is_not_placed() {
+    for entry in [
+        "canceled filled 0.1",
+        "canceled-too-much-slippage filled 0.1",
+        "filled filled 0.2",
+        "canceled filled ?",
+        "open",
+    ] {
+        let (mut e, mut timers) = fed();
+        let sent = send_grouped(&mut e, &mut timers, vec![grouped(90)]);
+        let ids = legs(&sent);
+        let rows = [
+            (ids[0].clone(), entry),
+            (ids[1].clone(), "canceled-child"),
+            (ids[2].clone(), "canceled-child"),
+        ];
+        let (out, _) = settle(&mut e, &mut timers, &sent, &rows, TX_QUEUED);
+        let error = failed(&out);
+        assert!(
+            error.message.starts_with(
+                "Lighter placed the entry but not the stop loss and take profit: cancelled by Lighter"
+            ),
+            "{entry}: {error:?}"
+        );
+        assert_eq!(
+            journal(&error),
+            roles(&[
+                ("entry", "placed"),
+                ("stopLoss", "notSent"),
+                ("takeProfit", "notSent")
+            ]),
+            "{entry}"
+        );
+        assert!(http(&out).is_empty(), "sent once: {out:?}");
+    }
+}
+
+/// The entry's refusal decides the group even while a stop's row is behind or missing.
+#[test]
+fn a_refused_entry_refuses_stops_whose_rows_lag() {
+    for stop in [Some("pending"), None] {
+        let (mut e, mut timers) = fed();
+        let sent = send_grouped(&mut e, &mut timers, vec![grouped(90)]);
+        let ids = legs(&sent);
+        let mut rows = vec![(ids[0].clone(), "canceled-margin-not-allowed")];
+        rows.extend(stop.map(|status| (ids[1].clone(), status)));
+        let (out, now) = settle(&mut e, &mut timers, &sent, &rows, TX_QUEUED);
+        let error = failed(&out);
+        assert_eq!(
+            (error.message.as_str(), error.outcome, now),
+            (
+                "Lighter did not place the order: not enough margin",
+                Some(Outcome::Rejected),
+                NOW
+            ),
+            "{stop:?}: {error:?}"
+        );
+        assert!(ids.iter().all(|id| e.store().order(id).is_none()));
+    }
+}
+
+/// Cancel all during the confirmation is held, not refused: it goes out once the group is
+/// proven. After an unproven group it is refused like after any unconfirmed order.
+#[test]
+fn cancel_all_waits_for_the_group_and_runs_once_it_is_proven() {
+    for proven in [true, false] {
+        let (mut e, mut timers) = fed();
+        let sent = send_grouped(&mut e, &mut timers, vec![grouped(90)]);
+        let ids = legs(&sent);
+        nuke(&mut e, 9);
+        let held = run(&mut e, &mut timers, NOW);
+        assert!(
+            terminal(&held, 9).is_none() && http(&held).is_empty(),
+            "{held:?}"
+        );
+        let rows: Vec<_> = ids[..if proven { 3 } else { 1 }]
+            .iter()
+            .map(|id| (id.clone(), if *id == ids[0] { "open" } else { "pending" }))
+            .collect();
+        let (mut out, now) = settle(&mut e, &mut timers, &sent, &rows, TX_QUEUED);
+        out.extend(run(&mut e, &mut timers, now + 200.0));
+        if !proven {
+            // A held cancel settles on the engine's next event, here the source's next frame.
+            e.apply_frame(now + 200.0, &source_frame(), true).unwrap();
+            out.extend(run(&mut e, &mut timers, now + 200.0));
+        }
+        let cancels = http(&out);
+        if proven {
+            assert!(
+                matches!(terminal(&out, 5), Some(Notice::CommandDone { .. })),
+                "{out:?}"
+            );
+            assert_eq!(cancels.len(), 1, "{out:?}");
+            assert!(cancels[0].body.as_deref().unwrap().contains("tx_type=15"));
+        } else {
+            assert!(cancels.is_empty(), "{out:?}");
+            assert!(
+                matches!(terminal(&out, 9), Some(Notice::CommandFailed { error, .. })
+                    if error.outcome == Some(Outcome::NotSent)
+                        && error.message.contains("before cancelling all orders")),
+                "{out:?}"
+            );
+        }
+    }
 }
 
 #[test]

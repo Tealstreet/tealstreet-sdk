@@ -115,9 +115,13 @@ stream, so it proves a grouped entry with its TP/SL by the same reads, under the
 its data source's release does not matter. All legs live: done, with every ID. All
 refused, or the one transaction failed: `Rejected` with the entry's reason. Some
 refused: a known partial result that names the refused leg and its reason, keeps the
-live IDs, and carries each leg's role and result in `elements`. A leg cancelled with an
-entry that had rested (`canceled-child`) was placed. A leg with no decision by the
-bound is Unknown, and nothing is resent. Each group in a ladder is proven before the
+live IDs, and carries each leg's role and result in `elements`. A refused entry refuses
+its stops, whose rows may lag. A stop ended as `canceled-child` was placed only if its
+entry rested and then ended with no fill: Lighter also cancels the stops when the trader
+cancels a partly filled entry, and that position has none. A leg with no decision by the
+bound is Unknown, and nothing is resent. Until then a cancel or edit of a leg by its
+client index is refused, and cancel-all on the market is held: it runs once the group is
+proven, and is refused (with the source's next frame) if the group ends Unknown. Each group in a ladder is proven before the
 next is sent; a refused leg ends the ladder.
 
 ## Plain limit amends
