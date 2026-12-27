@@ -1153,7 +1153,7 @@ fn an_amend_places_nothing_when_the_cancel_reply_does_not_prove_its_fills() {
         assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
         assert_eq!(
             error.message,
-            "We couldn’t confirm this change. Check your open orders before trying again.",
+            "We couldn’t confirm this change: Backpack did not report the cancelled order's fills. Check your open orders before trying again.",
         );
         let elements = error.elements.expect("both rows");
         assert!(
