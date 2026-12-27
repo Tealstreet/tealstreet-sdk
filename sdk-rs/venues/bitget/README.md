@@ -299,6 +299,26 @@ amend is refused `notSent` with `PROTECTIVE_AMEND_REFUSED`; it never borrows a
 live price or guesses market execution.
 See [Classic modify TPSL](https://www.bitget.com/docs/catalog/classic-contract-plan/classic-contract-plan).
 
+### Stops sent together with other orders (TEAL-1297)
+
+The orders of a batch are sent before its stops, so a sized stop or take profit is capped at the
+position plus the batch's entries on that side, less the batch's orders that close it (`plan_size`).
+It never goes above that sum, and a stop sent on its own keeps the position as its cap.
+
+Measured on a unified account in hedge mode, 2026-12-27:
+
+- A stop above the open size is refused whole, `25225`, while its entry still rests. Once the entry has
+  filled, a stop for the sum is accepted right after it.
+- Resting close orders count against the open size, so a reduce-only limit is taken off as well.
+- With no position, both a sized and a whole-position stop are refused, `31008`.
+- A refused stop's `clientOid` can be used again.
+
+So a stop raised for an entry is sent once more at the position's own size, with the same `clientOid`,
+after a definite refusal only. An unknown answer is never followed by a second stop. When the size
+placed is below what was asked for, up to that sum, the user is told how much has no stop. That notice
+uses `order.partially_filled`, the warning code that both page and hosted accounts show. Classic uses the
+same rules; its refusal of a too-large stop has not been measured.
+
 ## Planned maintenance reconnect
 
 Bitget announces deployments on a live socket with "Service upgrade in progress.

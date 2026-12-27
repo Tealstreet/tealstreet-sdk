@@ -133,7 +133,22 @@ const getBitgetApiErrorMessage = (payload: { code?: string | number; msg?: strin
 const isBitgetEnvironmentMismatch = (message?: string): boolean =>
   message?.toLowerCase().includes('environment is incorrect') ?? false;
 
+// Answers that do not say whether a write was done, as the Rust engine's code table.
+const UNPROVEN_WRITE_CODES = new Set([429, 25000, 25001, 40010, 40015, 40200, 40604, 40725, 45001, 50008]);
+
+type StopCover = {
+  /** The size to fall back to when Bitget refuses the raised one. */
+  held?: number;
+  /** What the trader asked to have covered, up to the position and its entries. */
+  wanted: number;
+  leg: 'stop loss' | 'take profit';
+  unit: string;
+};
+
 export class BitgetExchange extends BaseExchange {
+  /** Local facts about a stop sent with other orders; never part of the request. */
+  protected stopCovers = new WeakMap<object, StopCover>();
+
   protected readonly clientOrderIdRule = patternClientOrderIdRule('Bitget', /^[.A-Z:/a-z0-9_-]{1,32}$/);
 
   /** Journal records: this venue has no reported closed axis, so round trips fold from fills. */
@@ -2088,7 +2103,7 @@ export class BitgetExchange extends BaseExchange {
         await Promise.all(normalOrders.map((o) => this.formatUtaCreateOrder(o)))
       ).flat();
       const normalOrdersOpts = normalOrdersOptsWithEmpty.filter((o) => this.toFiniteNumber(o.qty) > 0);
-      const strategyOrdersOpts = await Promise.all(algoOrders.map((o) => this.formatUtaStrategyOrder(o)));
+      const strategyOrdersOpts = await Promise.all(algoOrders.map((o) => this.formatUtaStrategyOrder(o, normalOrders)));
       return [
         ...(await this.placeUtaOrders(normalOrdersOpts)),
         ...(await this.placeUtaStrategyOrders(strategyOrdersOpts)),
@@ -2099,7 +2114,7 @@ export class BitgetExchange extends BaseExchange {
     const normalOrdersOpts = normalOrdersOptsWithEmpty.filter((o) => o.size > 0);
 
     // const derivedAlgoOrders = this.deriveAlgoOrdersFromNormalOrdersOpts(orders);
-    const algoOrdersOpts = await Promise.all(algoOrders.map((o) => this.formatAlgoOrder(o)));
+    const algoOrdersOpts = await Promise.all(algoOrders.map((o) => this.formatAlgoOrder(o, normalOrders)));
 
     return [...(await this.placeOrderBatch(normalOrdersOpts)), ...(await this.placeAlgoOrders(algoOrdersOpts))];
   };
@@ -2243,7 +2258,10 @@ export class BitgetExchange extends BaseExchange {
     return payloads;
   };
 
-  private formatUtaStrategyOrder = async (opts: PlaceOrderOpts): Promise<Record<string, any>> => {
+  private formatUtaStrategyOrder = async (
+    opts: PlaceOrderOpts,
+    batch: PlaceOrderOpts[] = [],
+  ): Promise<Record<string, any>> => {
     if (opts.type !== OrderType.StopLoss && opts.type !== OrderType.TakeProfit) {
       const msg = 'Bitget UTA currently supports only standalone stop-loss and take-profit strategy orders.';
       this.emitAndLogError(msg);
@@ -2261,7 +2279,7 @@ export class BitgetExchange extends BaseExchange {
 
     const positionMode = await this.getOrFetchPositionMode(opts.symbol);
     const { side, posSide } = this.getUtaStrategyOrderSide(opts, positionMode);
-    const [, rawAmount] = await this.getOrderPlanTypeAndAmount(opts);
+    const [, rawAmount, cover] = await this.getOrderPlanTypeAndAmount(opts, batch);
     let qty = rawAmount > 0 ? adjust(rawAmount, market.precision.amount) : 0;
 
     // Infinity-stops marker from the UI (amount = 0) means "close the whole position".
@@ -2285,7 +2303,7 @@ export class BitgetExchange extends BaseExchange {
 
     const triggerPrice = `${adjust(opts.price, market.precision.price)}`;
 
-    return omitUndefined({
+    const payload = omitUndefined({
       category: this.apiUtaCategory,
       symbol: market.id,
       type: 'tpsl',
@@ -2302,9 +2320,11 @@ export class BitgetExchange extends BaseExchange {
       tpOrderType: opts.type === OrderType.TakeProfit ? 'market' : undefined,
       slOrderType: opts.type === OrderType.StopLoss ? 'market' : undefined,
     });
+    if (cover) this.stopCovers.set(payload, cover);
+    return payload;
   };
 
-  formatAlgoOrder = async (opts: PlaceOrderOpts) => {
+  formatAlgoOrder = async (opts: PlaceOrderOpts, batch: PlaceOrderOpts[] = []) => {
     const market = this.store.marketsBySymbol[opts.symbol];
     if (!market) throw new Error(`Market ${opts.symbol} not found`);
 
@@ -2326,9 +2346,10 @@ export class BitgetExchange extends BaseExchange {
       const price = adjust(opts.price, market.precision.price);
       payload.triggerPrice = `${price}`;
       payload.holdSide = this.getAlgoOrderSide(opts, positionMode);
-      const [planType, amount] = await this.getOrderPlanTypeAndAmount(opts);
+      const [planType, amount, cover] = await this.getOrderPlanTypeAndAmount(opts, batch);
       payload.planType = planType;
       if (amount) payload.size = `${adjust(amount, market.precision.amount)}`;
+      if (cover) this.stopCovers.set(payload, cover);
       // Bitget V2 API: mark_price (default) or fill_price (last price)
       payload.triggerType = opts.tpTriggerType === OrderStopTriggerType.LastPrice ? 'fill_price' : 'mark_price';
     }
@@ -2337,9 +2358,10 @@ export class BitgetExchange extends BaseExchange {
       const price = adjust(opts.price, market.precision.price);
       payload.triggerPrice = `${price}`;
       payload.holdSide = this.getAlgoOrderSide(opts, positionMode);
-      const [planType, amount] = await this.getOrderPlanTypeAndAmount(opts);
+      const [planType, amount, cover] = await this.getOrderPlanTypeAndAmount(opts, batch);
       payload.planType = planType;
       if (amount) payload.size = `${adjust(amount, market.precision.amount)}`;
+      if (cover) this.stopCovers.set(payload, cover);
       // Bitget V2 API: mark_price (default) or fill_price (last price)
       payload.triggerType = opts.slTriggerType === OrderStopTriggerType.LastPrice ? 'fill_price' : 'mark_price';
     }
@@ -2437,16 +2459,47 @@ export class BitgetExchange extends BaseExchange {
     return newOrderIds;
   };
 
+  // Bitget refuses a stop above the open size, so one raised for an entry that has not filled
+  // is sent once more at the position's own size. Never after an answer that proves nothing.
+  private postStop = async (endpoint: string, payload: Record<string, any>, sizeKey: 'qty' | 'size') => {
+    const held = this.stopCovers.get(payload)?.held;
+    const answer = await this.unlimitedXHR.post(endpoint, payload).catch((err: any) => {
+      const status = err?.response?.status;
+      if (held && status >= 400 && status < 500 && status !== 408 && status !== 429) return err.response;
+      throw err;
+    });
+    const code = Number(answer.data?.code || NaN);
+    if (!held || code === 0) return answer.data;
+    if (Number.isNaN(code) || UNPROVEN_WRITE_CODES.has(code)) {
+      throw new Error(answer.data?.msg || 'Bitget did not confirm the stop');
+    }
+    payload[sizeKey] = `${held}`;
+    return (await this.unlimitedXHR.post(endpoint, payload)).data;
+  };
+
+  private warnUncoveredStop = (payload: Record<string, any>, sizeKey: 'qty' | 'size') => {
+    const cover = this.stopCovers.get(payload);
+    if (!cover) return;
+    const market = this.store.marketsBySymbol[payload.symbol];
+    const missing = adjust(cover.wanted - Number(payload[sizeKey]), market.precision.amount);
+    if (missing <= 0) return;
+    this.emitter.emit(
+      'warning',
+      `Your ${payload.symbol} ${cover.leg} covers ${payload[sizeKey]} ${cover.unit}. The other ${missing} ${cover.unit} has no ${cover.leg}. Check your position and add one if you need it.`,
+    );
+  };
+
   private placeUtaStrategyOrders = async (payloads: Array<Record<string, any>>) => {
     const newOrderIds: string[] = [];
 
     for (const payload of payloads) {
       try {
-        const { data } = await this.unlimitedXHR.post(ENDPOINTS.UTA_PLACE_STRATEGY_ORDER, payload);
+        const data = await this.postStop(ENDPOINTS.UTA_PLACE_STRATEGY_ORDER, payload, 'qty');
 
         if (!isBitgetSuccessCode(data?.code)) {
           throw new Error(data?.msg || 'Bitget UTA place strategy order request failed');
         }
+        this.warnUncoveredStop(payload, 'qty');
 
         const orderId = data?.data?.orderId || data?.data?.clientOid || payload.clientOid;
         if (orderId) newOrderIds.push(orderId);
@@ -2470,11 +2523,12 @@ export class BitgetExchange extends BaseExchange {
         const endpoint =
           payload.planType === 'track_plan' ? ENDPOINTS.PLACE_TRAILING_STOP_ORDER : ENDPOINTS.PLACE_ALGO_ORDER;
 
-        const { data } = await this.unlimitedXHR.post(endpoint, payload);
+        const data = await this.postStop(endpoint, payload, 'size');
 
         if (parseInt(data.code || '0') !== 0) {
           throw new Error(data.msg);
         }
+        this.warnUncoveredStop(payload, 'size');
 
         if (data?.data?.orderId) {
           newOrderIds.push(data.data.orderId);
@@ -3391,6 +3445,59 @@ export class BitgetExchange extends BaseExchange {
     return rounded > value ? adjust(rounded - step, step) : rounded;
   };
 
+  // What a stop sent together with `batch` may cover: the position plus the entries on its side,
+  // less the orders that close it. Undefined when nothing in the batch changes the size.
+  private stopCoverFor = (
+    opts: PlaceOrderOpts | Order,
+    positions: Position[],
+    batch: PlaceOrderOpts[],
+    isHedged: boolean,
+  ): (StopCover & { size: number }) | undefined => {
+    const market = this.store.marketsBySymbol[opts.symbol];
+    if (!market || opts.amount === 0) return undefined;
+    const step = market.precision.amount;
+    const protectedSide = opts.side === OrderSide.Buy ? PositionSide.Short : PositionSide.Long;
+    let entries = 0;
+    let closes = 0;
+    let resting = 0;
+    for (const order of batch) {
+      if (order.symbol !== opts.symbol) continue;
+      const amount = this.planTypeComparableAmount(order);
+      const isReducing = Boolean(order.reduceOnly || order.close);
+      if (order.side !== opts.side) {
+        if (!isReducing) entries += amount;
+      } else if (isReducing || !isHedged) {
+        closes += amount;
+        if (order.type === OrderType.Limit) resting += amount;
+      }
+    }
+    if (entries === 0 && closes === 0) return undefined;
+    const sizeOf = (isProtected: boolean) => {
+      const position = positions.find(
+        (p) => p.symbol === opts.symbol && (p.side === protectedSide) === isProtected && p.contracts > 0,
+      );
+      return position ? this.floorToLot(opts.symbol, this.stopPositionSize(position)) : 0;
+    };
+    // One-way: an opposite position is closed by the entries first.
+    const open = sizeOf(true) - (isHedged ? 0 : sizeOf(false));
+    const requested = this.planTypeComparableAmount(opts);
+    const fit = (cap: number) => Math.min(requested, this.floorToLot(opts.symbol, adjust(cap, step)));
+    const size = fit(open + entries - closes);
+    if (!(size > 0)) return undefined;
+    const held = fit(open - closes);
+    return {
+      size,
+      held: held > 0 && held < size ? held : undefined,
+      wanted: fit(open + entries - closes + resting),
+      leg: opts.type === OrderType.TakeProfit ? 'take profit' : 'stop loss',
+      unit: this.stopSizeUnit(market),
+    };
+  };
+
+  // The unit an order's amount is in, and the position's size in that unit.
+  protected stopSizeUnit = (market: Market): string => market.base;
+  protected stopPositionSize = (position: Position): number => position.contracts;
+
   // amount === 0 is the product's "full position" sentinel (isFullStop) and must
   // keep mapping to pos_loss/pos_profit — do not size it from the position.
   protected selectPlanTypeAndAmount = (opts: PlaceOrderOpts | Order, positions: Position[]): [string, number] => {
@@ -3443,7 +3550,10 @@ export class BitgetExchange extends BaseExchange {
     throw new Error(`Unknown order type: ${opts.type}`);
   };
 
-  protected getOrderPlanTypeAndAmount = async (opts: PlaceOrderOpts | Order): Promise<[string, number]> => {
+  protected getOrderPlanTypeAndAmount = async (
+    opts: PlaceOrderOpts | Order,
+    batch: PlaceOrderOpts[] = [],
+  ): Promise<[string, number, StopCover?]> => {
     const positions =
       opts.amount === 0 || opts.type === OrderType.TrailingStopLoss
         ? this.store.positions
@@ -3452,6 +3562,11 @@ export class BitgetExchange extends BaseExchange {
             opts.side === OrderSide.Buy ? PositionSide.Short : PositionSide.Long,
           );
 
+    if (batch.length > 0 && opts.type !== OrderType.TrailingStopLoss) {
+      const isHedged = (await this.getOrFetchPositionMode(opts.symbol)) === PositionMode.Hedged;
+      const cover = this.stopCoverFor(opts, positions, batch, isHedged);
+      if (cover) return [opts.type === OrderType.TakeProfit ? 'profit_plan' : 'loss_plan', cover.size, cover];
+    }
     return this.selectPlanTypeAndAmount(opts, positions);
   };
 }

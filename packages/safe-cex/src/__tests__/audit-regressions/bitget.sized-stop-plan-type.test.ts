@@ -5,6 +5,7 @@ import { FrameStore } from '../../store/frameStore';
 import { MarginType, OrderSide, OrderType, PositionMode, PositionSide } from '../../types';
 import { applyReferenceFixture } from '../cutover/referenceFixture';
 import { BitgetExchange } from '../reference/bitget/bitget.exchange';
+import { BitgetInverseExchange } from '../reference/bitget/bitgetinverse.exchange';
 
 const market = {
   reduceOnlyMarket: true,
@@ -343,5 +344,132 @@ describe('audit regression: Bitget cancel plan type after a partial close', () =
     );
 
     expect(planType).toBe('loss_plan');
+  });
+});
+
+describe.each(['classic', 'uta'] as const)('Bitget %s stop placed together with orders on the same side', (account) => {
+  const isUta = account === 'uta';
+  const entry = {
+    symbol: 'TRXUSDT',
+    type: OrderType.Limit,
+    side: OrderSide.Buy,
+    amount: 20,
+    price: 0.33,
+  };
+  const reduce = { ...entry, side: OrderSide.Sell, amount: 40, price: 0.4, reduceOnly: true };
+  const stop = { ...sizedStop, amount: 120 };
+  const refusal = { data: { code: '25225', msg: 'Insufficient available quantity in position' } };
+
+  const place = async (orders: any[], contracts: number, stopReplies: any[] = []) => {
+    const exchange = buildExchange();
+    vi.spyOn(exchange as any, 'ensureAccountTypeDetected').mockResolvedValue(undefined);
+    vi.spyOn(exchange as any, 'usesUtaRouting', 'get').mockReturnValue(isUta);
+    vi.spyOn(exchange as any, 'getOrFetchMarginType').mockResolvedValue('crossed');
+    vi.spyOn(exchange as any, 'schedulePrivateStreamWriteCheck').mockImplementation(() => undefined);
+    exchange.fetchOpenPositions = vi.fn().mockResolvedValue(contracts > 0 ? [{ ...openPosition, contracts }] : []);
+    exchange.placeOrderBatch = vi.fn().mockResolvedValue([]);
+    (exchange as any).placeUtaOrders = vi.fn().mockResolvedValue([]);
+    const warnings: string[] = [];
+    exchange.on('warning', (message: any) => warnings.push(message));
+    const stops: any[] = [];
+    vi.spyOn((exchange as any).unlimitedXHR, 'post').mockImplementation(async (_url: any, body: any) => {
+      stops.push({ ...body });
+      const reply = stopReplies.shift() ?? { data: { code: '00000', data: { orderId: `stop-${stops.length}` } } };
+      if (reply instanceof Error) throw reply;
+      return reply;
+    });
+    const result = await exchange.placeOrders(orders).then(
+      (ids: string[]) => ({ ids, error: undefined }),
+      (error: Error) => ({ ids: undefined, error }),
+    );
+    return { ...result, warnings, stops, sizes: stops.map((body) => (isUta ? body.qty : body.size)) };
+  };
+
+  it.each([
+    ['covers the position plus the entry', [entry, stop], 100, '120'],
+    ['never goes above that sum', [entry, { ...stop, amount: 500 }], 100, '120'],
+    ['keeps a smaller size as asked', [entry, { ...stop, amount: 30 }], 100, '30'],
+    ['adds up every entry', [entry, entry, { ...stop, amount: 500 }], 100, '140'],
+    ['takes reduce-only orders off', [{ ...reduce, type: OrderType.Market }, stop], 100, '60'],
+    ['covers an entry from flat', [entry, { ...stop, amount: 20 }], 0, '20'],
+    ['keeps the position size on its own', [stop], 100, '100'],
+  ])('%s', async (_name, orders, contracts, expected) => {
+    const run = await place(orders, contracts);
+
+    expect(run.error).toBeUndefined();
+    expect(run.sizes).toEqual([expected]);
+    expect(run.warnings).toEqual([]);
+  });
+
+  it('keeps today’s size when the reduce-only orders close everything', async () => {
+    const run = await place([{ ...reduce, amount: 100 }, stop], 100);
+
+    expect(run.sizes).toEqual(['100']);
+  });
+
+  it('places the position’s own size once when the exchange refuses the sum, and says so', async () => {
+    const run = await place([entry, stop], 100, [refusal]);
+
+    expect(run.error).toBeUndefined();
+    expect(run.sizes).toEqual(['120', '100']);
+    expect(run.stops[1].clientOid).toBe(run.stops[0].clientOid);
+    expect(run.ids).toEqual(['stop-2']);
+    expect(run.warnings).toEqual([
+      'Your TRXUSDT stop loss covers 100 TRX. The other 20 TRX has no stop loss. Check your position and add one if you need it.',
+    ]);
+  });
+
+  it('reports the refusal when the smaller stop is refused too', async () => {
+    const run = await place([entry, stop], 100, [refusal, refusal]);
+
+    expect(run.error?.message).toContain('Insufficient available quantity');
+    expect(run.sizes).toEqual(['120', '100']);
+    expect(run.warnings).toEqual([]);
+  });
+
+  it.each([
+    ['no answer', new Error('timeout')],
+    ['a code that proves nothing', { data: { code: '40725', msg: 'timeout' } }],
+  ])('sends nothing again after %s', async (_name, reply) => {
+    const run = await place([entry, stop], 100, [reply]);
+
+    expect(run.error?.message).toBe('timeout');
+    expect(run.sizes).toEqual(['120']);
+  });
+
+  it('says which part has no stop while a reduce-only limit rests', async () => {
+    const run = await place([reduce, { ...stop, amount: 100 }], 100);
+
+    expect(run.sizes).toEqual(['60']);
+    expect(run.warnings).toEqual([
+      'Your TRXUSDT stop loss covers 60 TRX. The other 40 TRX has no stop loss. Check your position and add one if you need it.',
+    ]);
+  });
+});
+
+describe('Bitget inverse stop placed together with an entry', () => {
+  it('adds the entry to the position in USD contracts', async () => {
+    const exchange = new BitgetInverseExchange(
+      'bitgetinverse',
+      { key: 'k', secret: 's', passphrase: 'p' },
+      new FrameStore(),
+    );
+    const inverseMarket = { ...market, id: 'BTCUSD', symbol: 'BTCUSD', base: 'BTC', quote: 'USD', isInverse: true };
+    applyReferenceFixture(
+      exchange.store,
+      { markets: [inverseMarket] as any },
+      exchange.store.markets.map((row) => row.symbol),
+    );
+    vi.spyOn(exchange as any, 'getOrFetchPositionMode').mockResolvedValue(PositionMode.OneWay);
+    exchange.fetchOpenPositions = vi
+      .fn()
+      .mockResolvedValue([{ ...openPosition, symbol: 'BTCUSD', contracts: 0.002, notional: 100 }]);
+    const stop = { ...sizedStop, symbol: 'BTCUSD', amount: 500, price: 40000 };
+    const entry = { symbol: 'BTCUSD', type: OrderType.Limit, side: OrderSide.Buy, amount: 20, price: 45000 };
+
+    const payload = await exchange.formatAlgoOrder(stop as any, [entry] as any);
+
+    expect(payload.planType).toBe('loss_plan');
+    expect(payload.size).toBe('120');
   });
 });

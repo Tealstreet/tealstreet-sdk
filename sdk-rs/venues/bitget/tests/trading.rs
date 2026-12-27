@@ -2152,3 +2152,251 @@ fn retained_whole_position_cancels_keep_their_plan_and_client_identity_before_pr
         );
     }
 }
+
+/// TEAL-1297: a long of 1 is open; `orders` go out with a stop, whose sent sizes come back.
+struct StopRun {
+    h: Harness,
+    is_uta: bool,
+}
+impl StopRun {
+    fn start(is_uta: bool, contracts: f64, orders: Vec<Value>) -> Self {
+        let mut h = if is_uta { uta() } else { Harness::classic() };
+        if contracts > 0.0 {
+            h.engine
+                .store_mut()
+                .update_positions(|p| p.contracts = contracts);
+        } else {
+            h.engine.store_mut().set_positions(vec![]);
+        }
+        let entries = orders
+            .iter()
+            .filter(|order| !order["type"].as_str().unwrap().ends_with("_market"))
+            .count();
+        place(&mut h, orders);
+        let mut run = Self { h, is_uta };
+        if contracts <= 0.0 {
+            run.answer_flat_read();
+        }
+        if is_uta {
+            for index in 0..entries {
+                let (request, _) = body(&mut run.h, "/place-order");
+                run.accept(request, &format!("entry-{index}"));
+            }
+        } else if entries > 0 {
+            let (request, sent) = body(&mut run.h, "/batch-place-order");
+            assert_eq!(sent["orderList"].as_array().unwrap().len(), entries);
+            let ids: Vec<_> = (0..entries).map(|index| format!("entry-{index}")).collect();
+            let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+            batch_success(&mut run.h, request, &ids);
+        }
+        run
+    }
+    /// A flat side is read again before a stop is sized against it.
+    fn answer_flat_read(&mut self) {
+        let (path, empty) = if self.is_uta {
+            (
+                "/current-position",
+                r#"{"code":"00000","data":{"list":[]}}"#,
+            )
+        } else {
+            ("/all-position", r#"{"code":"00000","data":[]}"#)
+        };
+        let reads = [
+            (
+                "/account/account?",
+                r#"{"code":"00000","data":{"posMode":"one_way_mode","marginMode":"crossed","crossedMarginLeverage":"20"}}"#,
+            ),
+            (
+                "/account/settings",
+                r#"{"code":"00000","data":{"holdMode":"hedge_mode"}}"#,
+            ),
+            (path, empty),
+        ];
+        for _ in 0..4 {
+            if self.h.requests.iter().any(|r| r.method == Method::Post) {
+                return;
+            }
+            let read = reads
+                .iter()
+                .find(|(path, _)| self.h.requests.iter().any(|r| r.url.contains(path)));
+            if let Some((path, reply)) = read {
+                self.h.respond(path, 200, reply);
+            }
+        }
+    }
+    fn path(&self) -> &'static str {
+        if self.is_uta {
+            "/place-strategy-order"
+        } else {
+            "/place-tpsl-order"
+        }
+    }
+    fn stop(&mut self) -> (safe_cex_engine::RequestId, Value, Value) {
+        let path = self.path();
+        let (request, sent) = body(&mut self.h, path);
+        let size = sent[if self.is_uta { "qty" } else { "size" }].clone();
+        (request, size, sent["clientOid"].clone())
+    }
+    fn accept(&mut self, request: safe_cex_engine::RequestId, id: &str) {
+        self.h.reply(
+            request,
+            200,
+            &json!({"code":"00000","data":{"orderId":id}}).to_string(),
+        );
+    }
+    fn refuse(&mut self, request: safe_cex_engine::RequestId) {
+        self.h.reply(
+            request,
+            400,
+            r#"{"code":"25225","msg":"Insufficient available quantity in position","data":null}"#,
+        );
+    }
+    fn warnings(&self) -> Vec<String> {
+        self.h
+            .events
+            .iter()
+            .filter(|event| event.code == safe_cex_engine::log::code::ORDER_PARTIALLY_FILLED)
+            .map(|event| event.message.clone())
+            .collect()
+    }
+    fn stop_waits(&self) -> bool {
+        self.h.requests.iter().any(|r| r.url.contains(self.path()))
+    }
+}
+fn entry(amount: f64) -> Value {
+    json!({"symbol":"BTCUSDT","type":"limit","side":"buy","amount":amount,"price":90})
+}
+fn closing(kind: &str, amount: f64) -> Value {
+    json!({"symbol":"BTCUSDT","type":kind,"side":"sell","amount":amount,"price":110,"reduceOnly":true})
+}
+fn stop_of(amount: f64) -> Value {
+    json!({"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":amount,"price":80})
+}
+
+#[test]
+fn a_stop_covers_the_position_and_the_orders_sent_with_it() {
+    for is_uta in [false, true] {
+        for (name, contracts, orders, expected) in [
+            (
+                "position plus entry",
+                1.0,
+                vec![entry(0.4), stop_of(1.4)],
+                "1.4",
+            ),
+            (
+                "never above the sum",
+                1.0,
+                vec![entry(0.4), stop_of(5.0)],
+                "1.4",
+            ),
+            (
+                "smaller as asked",
+                1.0,
+                vec![entry(0.4), stop_of(0.3)],
+                "0.3",
+            ),
+            (
+                "every entry",
+                1.0,
+                vec![entry(0.4), entry(0.2), stop_of(5.0)],
+                "1.6",
+            ),
+            (
+                "entry from flat",
+                0.0,
+                vec![entry(0.4), stop_of(0.4)],
+                "0.4",
+            ),
+            ("on its own", 1.0, vec![stop_of(1.4)], "1"),
+            (
+                "closing the whole position keeps the size",
+                1.0,
+                vec![closing("limit", 1.0), stop_of(1.0)],
+                "1",
+            ),
+        ] {
+            let mut run = StopRun::start(is_uta, contracts, orders);
+            let (request, size, _) = run.stop();
+            assert_eq!(size, expected, "{name}, uta={is_uta}");
+            run.accept(request, "stop");
+            assert!(run.h.done.last().unwrap().1.is_ok(), "{name}, uta={is_uta}");
+            assert!(run.warnings().is_empty(), "{name}, uta={is_uta}");
+        }
+    }
+}
+
+#[test]
+fn a_stop_leaves_out_what_a_reduce_only_order_closes_and_names_the_rest() {
+    for is_uta in [false, true] {
+        let mut run = StopRun::start(is_uta, 1.0, vec![closing("limit", 0.4), stop_of(1.0)]);
+        let (request, size, _) = run.stop();
+        assert_eq!(size, "0.6", "uta={is_uta}");
+        run.accept(request, "stop");
+        assert_eq!(
+            run.warnings(),
+            [
+                "Your BTCUSDT stop loss covers 0.6 BTC. The other 0.4 BTC has no stop loss. Check your position and add one if you need it."
+            ],
+            "uta={is_uta}"
+        );
+    }
+}
+
+#[test]
+fn a_refused_larger_stop_is_sent_once_at_the_position_size_and_the_rest_is_named() {
+    for is_uta in [false, true] {
+        let mut run = StopRun::start(is_uta, 1.0, vec![entry(0.4), stop_of(1.4)]);
+        let (request, size, client) = run.stop();
+        assert_eq!(size, "1.4", "uta={is_uta}");
+        run.refuse(request);
+        let (request, size, smaller) = run.stop();
+        assert_eq!(size, "1", "uta={is_uta}");
+        assert_eq!(smaller, client, "uta={is_uta}");
+        assert!(run.warnings().is_empty(), "not placed yet, uta={is_uta}");
+        run.accept(request, "stop");
+        assert!(run.h.done.last().unwrap().1.is_ok(), "uta={is_uta}");
+        assert_eq!(
+            run.warnings(),
+            [
+                "Your BTCUSDT stop loss covers 1 BTC. The other 0.4 BTC has no stop loss. Check your position and add one if you need it."
+            ],
+            "uta={is_uta}"
+        );
+    }
+}
+
+#[test]
+fn a_smaller_stop_refused_too_fails_the_command_and_is_not_sent_again() {
+    for is_uta in [false, true] {
+        let mut run = StopRun::start(is_uta, 1.0, vec![entry(0.4), stop_of(1.4)]);
+        let (request, ..) = run.stop();
+        run.refuse(request);
+        let (request, ..) = run.stop();
+        run.refuse(request);
+        assert!(!run.stop_waits(), "uta={is_uta}");
+        assert!(run.h.done.last().unwrap().1.is_err(), "uta={is_uta}");
+        assert!(run.warnings().is_empty(), "uta={is_uta}");
+    }
+}
+
+#[test]
+fn an_unknown_answer_to_a_larger_stop_sends_nothing_again() {
+    for is_uta in [false, true] {
+        for (status, reply) in [
+            (502, ""),
+            (
+                200,
+                r#"{"code":"40725","msg":"service return an error","data":null}"#,
+            ),
+        ] {
+            let mut run = StopRun::start(is_uta, 1.0, vec![entry(0.4), stop_of(1.4)]);
+            let (request, ..) = run.stop();
+            run.h.reply(request, status, reply);
+            assert!(!run.stop_waits(), "{status}, uta={is_uta}");
+            assert!(
+                run.h.done.last().unwrap().1.is_err(),
+                "{status}, uta={is_uta}"
+            );
+        }
+    }
+}
