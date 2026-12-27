@@ -132,6 +132,18 @@ pub enum ActionResult {
         filled: f64,
         #[serde(default)]
         reason: Option<String>,
+        /// What filled while the limit was being cancelled and is left with no stop, in native
+        /// units: its attached stop went with the order and a separate one was refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unprotected: Option<f64>,
+    },
+    /// A resting limit the host did not cancel, because the venue would drop the stop of its filled
+    /// part and a separate one was not confirmed: it stays open with its attached stop.
+    #[serde(rename_all = "camelCase")]
+    Kept {
+        filled: f64,
+        #[serde(default)]
+        reason: Option<String>,
     },
     /// Definitely not sent: a gate, venue or lock refusal.
     #[serde(rename_all = "camelCase")]
@@ -142,6 +154,27 @@ pub enum ActionResult {
         #[serde(default)]
         reason: Option<String>,
     },
+}
+
+/// A firing still under way, as the host stores it: should the page close now, the next one says
+/// what was left undone.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Unfinished {
+    pub firing_id: String,
+    /// False while its claim is out: it fired only if the server has the firing.
+    pub claimed: bool,
+    /// Which steps went and which did not; `None` when none is left or the trader was already told.
+    pub message: Option<RuntimeMessage>,
+    pub resting: Vec<RestingLimit>,
+}
+
+/// A limit that outlives the page.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestingLimit {
+    pub order_ids: Vec<String>,
+    pub order: RuntimeMessage,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -198,6 +231,10 @@ pub enum SpikeEventKind {
     Filled,
     Partial,
     Expired,
+    /// A limit left open past its time, since cancelling it would drop its filled part's stop.
+    Kept,
+    /// A filled part has no stop.
+    Unprotected,
     Chasing,
     ChaseEnded,
     Refused,
@@ -291,7 +328,11 @@ enum Pending {
         rest_ms: f64,
     },
     /// A resting limit whose cancel was asked for.
-    Cancelling { sent: f64, rest_ms: f64 },
+    Cancelling {
+        order_ids: Vec<String>,
+        sent: f64,
+        rest_ms: f64,
+    },
     /// A running chase.
     Chasing,
     /// A chase asked to stop (its rule was disarmed or removed), until it reports how much filled.
@@ -527,6 +568,7 @@ fn cancel_order(order: &mut Order, now: f64, steps: &mut Vec<Step>) {
                 },
             });
             order.pending = Pending::Cancelling {
+                order_ids: order_ids.clone(),
                 sent: *sent,
                 rest_ms: *rest_ms,
             };
@@ -1817,9 +1859,22 @@ impl SpikeEngine {
                 // a resting limit or a running chase stays, so the stop below cancels it
                 done = !matches!(order.pending, Pending::Resting { .. } | Pending::Chasing);
             }
+            (Pending::Cancelling { .. }, ActionResult::Kept { filled, reason }) => {
+                ended_fill = Some(filled);
+                events.push((
+                    SpikeEventKind::Kept,
+                    messages::kept(&summary, filled, reason.as_deref()),
+                ));
+                done = true;
+            }
             (
-                Pending::Resting { sent, rest_ms, .. } | Pending::Cancelling { sent, rest_ms },
-                ActionResult::Ended { filled, .. },
+                Pending::Resting { sent, rest_ms, .. }
+                | Pending::Cancelling { sent, rest_ms, .. },
+                ActionResult::Ended {
+                    filled,
+                    unprotected,
+                    ..
+                },
             ) => {
                 let (sent, rest_ms) = (*sent, *rest_ms);
                 ended_fill = Some(filled);
@@ -1836,6 +1891,12 @@ impl SpikeEngine {
                         messages::expired(&summary, rest_ms / 1_000.0),
                     )
                 });
+                if let Some(size) = unprotected {
+                    events.push((
+                        SpikeEventKind::Unprotected,
+                        messages::unprotected(&summary, size),
+                    ));
+                }
                 done = true;
             }
             (Pending::Cancelling { .. } | Pending::StoppingChase, ActionResult::Refused { .. }) => {
@@ -1844,7 +1905,10 @@ impl SpikeEngine {
                 unknown = true;
                 done = true;
             }
-            (Pending::Chasing | Pending::StoppingChase, ActionResult::Ended { filled, reason }) => {
+            (
+                Pending::Chasing | Pending::StoppingChase,
+                ActionResult::Ended { filled, reason, .. },
+            ) => {
                 events.push((
                     SpikeEventKind::ChaseEnded,
                     messages::chase_ended(&summary, filled, reason.as_deref()),
@@ -2168,6 +2232,35 @@ impl SpikeEngine {
         symbols.into_iter().collect()
     }
 
+    /// What a page closing now would leave undone, per firing (§5.2). A running chase is not in it:
+    /// the chaser's own host reports one it lost.
+    pub fn unfinished(&self) -> Vec<Unfinished> {
+        self.rules
+            .iter()
+            .filter_map(|state| {
+                let firing = state.firing.as_ref()?;
+                let resting = firing
+                    .orders
+                    .iter()
+                    .filter_map(|order| match &order.pending {
+                        Pending::Resting { order_ids, .. }
+                        | Pending::Cancelling { order_ids, .. } => Some(RestingLimit {
+                            order_ids: order_ids.clone(),
+                            order: messages::order_summary(&order.action),
+                        }),
+                        _ => None,
+                    })
+                    .collect();
+                Some(Unfinished {
+                    firing_id: firing.firing.id.clone(),
+                    claimed: matches!(firing.stage, FiringStage::Running),
+                    message: closed_message(&state.rule, firing),
+                    resting,
+                })
+            })
+            .collect()
+    }
+
     /// Whether any firing is still running (claims, placements, resting limits or chases).
     pub fn busy(&self) -> bool {
         self.rules.iter().any(|state| state.firing.is_some())
@@ -2207,6 +2300,39 @@ fn drop_held(state: &mut RuleState, reason: NotFiredReason, steps: &mut Vec<Step
     event.crossing = Some(crossing);
     event.not_fired = Some(reason);
     steps.push(Step::Event(event));
+}
+
+/// Each of the firing's steps as sent, not confirmed or not sent, were its page to close now.
+fn closed_message(rule: &SpikeRule, firing: &ActiveFiring) -> Option<RuntimeMessage> {
+    // a stop, or the notice of lost prices, already named what was not sent
+    if firing.stopped || firing.interrupted.as_ref().is_some_and(|i| i.reported) {
+        return None;
+    }
+    let (mut sent, mut unconfirmed, mut unsent) = (Vec::new(), Vec::new(), Vec::new());
+    for (index, spec) in rule.actions.iter().enumerate() {
+        let step = messages::step(spec);
+        let placing = firing
+            .orders
+            .iter()
+            .any(|order| order.action_index == index && order.pending == Pending::Placement);
+        // a hedged close's other leg still waits its turn
+        let queued = !firing.queued.is_empty() && index + 1 == firing.next_action;
+        if placing {
+            unconfirmed.push(step);
+        } else if firing.placed.contains(&index) {
+            if queued {
+                unsent.push(messages::part_of(step.clone()));
+                sent.push(messages::part_of(step));
+            } else {
+                sent.push(step);
+            }
+        } else if queued || index >= firing.next_action {
+            unsent.push(step);
+        }
+        // else refused or skipped, which was reported as it happened
+    }
+    (!unconfirmed.is_empty() || !unsent.is_empty())
+        .then(|| messages::page_closed(&rule.symbol, sent, unconfirmed, unsent))
 }
 
 /// The notice of an interrupted firing, once every step it still sends has been answered.

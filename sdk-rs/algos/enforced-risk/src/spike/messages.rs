@@ -194,6 +194,29 @@ pub fn expired(order: &RuntimeMessage, rest_s: f64) -> RuntimeMessage {
     )
 }
 
+pub fn kept(order: &RuntimeMessage, filled: f64, reason: Option<&str>) -> RuntimeMessage {
+    runtime(
+        "trade.spike-trigger-kept",
+        "Spike rule: {{order}} filled {{filled}} and stays open with its stop, because a separate stop for the filled part could not be confirmed{{reason}}. Set a stop before you cancel it.",
+        [
+            ("order", order.clone().into()),
+            ("filled", Param::Number(filled)),
+            ("reason", Param::reason(text(reason.unwrap_or_default()))),
+        ],
+    )
+}
+
+pub fn unprotected(order: &RuntimeMessage, size: f64) -> RuntimeMessage {
+    runtime(
+        "trade.spike-trigger-unprotected",
+        "Spike rule: {{size}} of {{order}} filled while it was being cancelled and has no stop. Set a stop now.",
+        [
+            ("order", order.clone().into()),
+            ("size", Param::Number(size)),
+        ],
+    )
+}
+
 pub fn chasing(order: &RuntimeMessage) -> RuntimeMessage {
     runtime(
         "trade.spike-trigger-chasing",
@@ -385,6 +408,25 @@ pub fn partly_sent(
     runtime(
         "trade.spike-trigger-partly-sent-unconfirmed",
         "Live prices for {{symbol}} were interrupted while a spike rule was running. Sent: {{sent}}. Not confirmed: {{unconfirmed}}. Not sent: {{unsent}}",
+        [
+            ("symbol", text(symbol)),
+            ("sent", list(sent).into()),
+            ("unconfirmed", list(unconfirmed).into()),
+            ("unsent", list(unsent).into()),
+        ],
+    )
+}
+
+/// The next page's notice of a firing whose page closed partway.
+pub fn page_closed(
+    symbol: &str,
+    sent: Vec<RuntimeMessage>,
+    unconfirmed: Vec<RuntimeMessage>,
+    unsent: Vec<RuntimeMessage>,
+) -> RuntimeMessage {
+    runtime(
+        "trade.spike-trigger-page-closed",
+        "Tealstreet closed while a spike rule was running on {{symbol}}. Sent: {{sent}}. Not confirmed: {{unconfirmed}}. Not sent: {{unsent}}",
         [
             ("symbol", text(symbol)),
             ("sent", list(sent).into()),
