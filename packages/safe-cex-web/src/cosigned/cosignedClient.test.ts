@@ -830,7 +830,51 @@ describe('whether the account data is current', () => {
     expect(problem).toHaveBeenCalledOnce();
     account.dispose();
     expect(account.current).toBe(false);
+    // It was already false.
     expect(onCurrent).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['dispose()', (account: { dispose(): void }) => account.dispose()],
+    ['close()', () => client.close()],
+  ])('says once that a removed account is no longer current, on %s', async (_, remove) => {
+    const account = await current();
+    const seen: boolean[] = [];
+    onCurrent.mockImplementation(() => seen.push(account.current));
+    remove(account);
+    expect(seen).toEqual([false]);
+    expect(onCurrent.mock.calls).toEqual([[true], [false]]);
+    account.dispose();
+    snapshot();
+    latest().close(1006);
+    expect(account.current).toBe(false);
+    expect(onCurrent).toHaveBeenCalledTimes(2);
+  });
+
+  it('finishes the removal when the handler throws', async () => {
+    const problem = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const account = await current();
+    onCurrent.mockImplementation(() => {
+      throw new Error('host');
+    });
+    account.dispose();
+    expect(problem).toHaveBeenCalledOnce();
+    expect(engine.dispose).toHaveBeenCalledOnce();
+    await expect(add()).resolves.toBeDefined();
+  });
+
+  it('never calls a removed account current, even one removed while its frame is applied', async () => {
+    await flush();
+    latest().open();
+    const account = await add({ onCurrent });
+    engine.ingestSourceFrame.mockImplementationOnce(() => {
+      engine.store.loaded = COMPLETE;
+      account.dispose();
+      return true;
+    });
+    snapshot();
+    expect(account.current).toBe(false);
+    expect(onCurrent).not.toHaveBeenCalled();
   });
 });
 

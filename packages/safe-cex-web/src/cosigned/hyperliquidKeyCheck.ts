@@ -10,12 +10,12 @@ const TIMEOUT_MS = 6000;
 const same = (a: string | undefined, b: string | undefined) => !!a && a.toLowerCase() === b?.toLowerCase();
 
 /** The documented `userRole` answer: what an address is, and the account it acts for. */
-async function roleOf(user: string, testnet: boolean): Promise<{ role: string; owner?: string }> {
+async function roleOf(user: string, testnet: boolean, signal: AbortSignal): Promise<{ role: string; owner?: string }> {
   const response = await fetch(`${testnet ? BASE_URLS.TESTNET : BASE_URLS.PRODUCTION}/info`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ type: 'userRole', user }),
-    signal: AbortSignal.timeout(TIMEOUT_MS),
+    signal,
   });
   if (!response.ok) throw new Error(`Hyperliquid answered ${response.status}`);
   const { role, data } = (await response.json()) as { role?: unknown; data?: { user?: string; master?: string } };
@@ -29,38 +29,37 @@ async function roleOf(user: string, testnet: boolean): Promise<{ role: string; o
 
 /**
  * Throws when Hyperliquid's answer shows that `secret` is not the key of an API wallet approved for
- * the account. Returns why when that could not be found out: the key may then be fine.
+ * the account its orders act for: `vault` if set, else `applicationId`. Returns why when that could
+ * not be found out: the key may then be fine.
  */
 export async function checkHyperliquidKey(exchangeName: string, options: ExchangeOptions): Promise<string | undefined> {
   const signer = hyperliquidSignerAddress(exchangeName, { ...options });
   // Not a key at all: the server refuses the account for that.
   if (!signer) return undefined;
   const { applicationId, vault, testnet = false } = options;
-  const account = applicationId || vault!;
+  const account = vault || applicationId!;
   const unchecked = (why: string) =>
     `Could not check that the signing key ${signer} is approved for ${account}: ${why}`;
+  // One deadline for both lookups.
+  const signal = AbortSignal.timeout(TIMEOUT_MS);
   let answer: Awaited<ReturnType<typeof roleOf>>;
-  let master: string | undefined;
+  let traded: typeof answer | undefined;
   try {
-    answer = await roleOf(signer, testnet);
-    if (answer.role === 'agent') {
-      if (same(answer.owner, applicationId)) return undefined;
-      // Its master's API wallet trades a sub-account, so that is who must have approved the key.
-      if (same(account, vault)) {
-        const traded = await roleOf(account, testnet);
-        if (traded.role === 'vault') return unchecked("give the vault leader's wallet in `applicationId`");
-        master = traded.owner;
-        if (same(answer.owner, master)) return undefined;
-      }
-    }
+    answer = await roleOf(signer, testnet, signal);
+    if (answer.role === 'agent' && vault) traded = await roleOf(vault, testnet, signal);
   } catch (error) {
     return unchecked(error instanceof Error ? error.message : String(error));
   }
-  if (answer.role === 'agent')
-    throw new Error(
-      `The signing key belongs to ${signer}, an API wallet approved for ${answer.owner}, not for ${account}`,
-    );
-  if (same(signer, account))
+  if (answer.role === 'agent') {
+    if (traded?.role === 'vault') return unchecked('Hyperliquid does not say who may trade a vault');
+    const approvedFor = `The signing key belongs to ${signer}, an API wallet approved for ${answer.owner}`;
+    if (traded && traded.role !== 'subAccount')
+      throw new Error(`${approvedFor}, but \`vault\` ${account} is not a sub-account or a vault`);
+    // The API wallet of its master trades a sub-account.
+    if (same(answer.owner, traded ? traded.owner : account)) return undefined;
+    throw new Error(`${approvedFor}, not for ${account}`);
+  }
+  if (same(signer, account) || same(signer, applicationId))
     throw new Error(
       `The signing key belongs to ${signer}, the account's own wallet. Use the key of an API wallet approved for it`,
     );

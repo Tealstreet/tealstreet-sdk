@@ -111,8 +111,9 @@ While it is `true`, `exchange.store` holds the positions and orders as read on t
 - It turns `true` only when the server has sent both the positions and the orders again, complete.
   `onConnection(true)` alone doesn't mean that, and neither does a change in the store.
 - It can also be `false` while connected: when the server is still reading the account, has itself
-  lost part of the exchange's data, or a message to the page was missed. Right after `ready` it may
-  therefore still be `false` for a moment.
+  lost part of the exchange's data, or a message to the page was missed or could not be used. Right
+  after `ready` it may therefore still be `false` for a moment.
+- Removing the account, with its `dispose()` or the client's `close()`, turns it `false` for good.
 - A connection that dies silently is noticed only after up to about 30 seconds; `current` can't
   change before that.
 
@@ -144,7 +145,12 @@ replaced. If `secret` isn't a 32-byte hex key there is no address to send, and t
 account. The key itself never leaves the page.
 
 To trade a vault or sub-account through the same API wallet, add its address as `vault` and keep its
-master's or leader's wallet in `applicationId`.
+master's or leader's wallet in `applicationId`. Orders then act for `vault`, so that is the account
+`addAccount` checks:
+
+- For a sub-account, the API wallet must be approved for its master.
+- For a vault, Hyperliquid doesn't say who may trade it, so an API wallet is added with `keyUnchecked`.
+- An address that is neither is refused.
 
 ## Venues
 

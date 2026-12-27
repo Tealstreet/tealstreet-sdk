@@ -37,10 +37,24 @@ for (const [options, message] of [
   ],
 ] as const)
   await assert.rejects(add(options), (error: Error) => error.message.includes(message));
+// With `vault`, that is the account orders act for: another wallet's sub-account is refused, though the
+// key is approved for `applicationId`.
+const vault = ethers.Wallet.createRandom().address;
+const { userRole } = venue;
+const vaultOf = (master: string) => {
+  venue.userRole = (user) => (user === vault ? { role: 'subAccount', data: { master } } : userRole(user));
+};
+vaultOf(own.address);
+await assert.rejects(add({ applicationId, key, secret, vault }), (error: Error) =>
+  error.message.endsWith(`, not for ${vault}`),
+);
 assert.equal(server.inits.length, 0);
+vaultOf(applicationId);
+const sub = await add({ applicationId, key, secret, vault }, 'Sub');
+assert.equal(sub.keyUnchecked, undefined);
+sub.dispose();
 
 // If Hyperliquid can't be asked, the account is added and says so.
-const { userRole } = venue;
 venue.userRole = () => {
   throw new Error('Failed to fetch');
 };
@@ -94,8 +108,12 @@ await settle();
 assert.equal(account.current, true);
 assert.deepEqual(changes, [true, false, true, false, true]);
 
+// Removing it says so once.
 account.dispose();
 assert.equal(account.current, false);
+account.dispose();
+await settle();
+assert.deepEqual(changes, [true, false, true, false, true, false]);
 assert.deepEqual(actions, [], 'something was sent to the exchange');
 clearTimeout(timer);
 client.close();

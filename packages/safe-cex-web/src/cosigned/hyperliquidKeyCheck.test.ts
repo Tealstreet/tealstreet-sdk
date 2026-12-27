@@ -55,21 +55,72 @@ describe('checkHyperliquidKey', () => {
     await expect(check({ applicationId: SIGNER.toLowerCase() })).rejects.toThrow("the account's own wallet");
   });
 
-  it('lets the API wallet of its master trade a sub-account', async () => {
+  describe('with a `vault`, the account its orders act for', () => {
+    // `applicationId` never decides: not when it is the approver, the sub-account itself, or absent.
+    const applicationIds: [string | undefined][] = [[WALLET], [SUB], [undefined]];
+    const vaultIs = (answer: unknown) => {
+      signerIs(agentOf(WALLET));
+      roles[SUB] = answer;
+    };
+    const asked = () => request.mock.calls.map(([, init]) => JSON.parse(String(init.body)).user);
+
+    it.each(applicationIds)("accepts a sub-account of the key's approver (applicationId %s)", async (applicationId) => {
+      vaultIs({ role: 'subAccount', data: { master: WALLET.toLowerCase() } });
+      await expect(check({ vault: SUB, applicationId })).resolves.toBeUndefined();
+      expect(asked()).toEqual([SIGNER, SUB]);
+    });
+
+    it.each(applicationIds)("refuses another wallet's sub-account (applicationId %s)", async (applicationId) => {
+      vaultIs({ role: 'subAccount', data: { master: OTHER } });
+      await expect(check({ vault: SUB, applicationId })).rejects.toThrow(
+        `${SIGNER}, an API wallet approved for ${WALLET}, not for ${SUB}`,
+      );
+    });
+
+    it.each([
+      ['another API wallet of the same owner', agentOf(WALLET)],
+      ['an ordinary wallet', { role: 'user' }],
+      ['an unknown address', { role: 'missing' }],
+    ])('refuses %s', async (_, answer) => {
+      vaultIs(answer);
+      for (const [applicationId] of applicationIds)
+        await expect(check({ vault: SUB, applicationId })).rejects.toThrow(
+          `${SIGNER}, an API wallet approved for ${WALLET}, but \`vault\` ${SUB} is not a sub-account or a vault`,
+        );
+    });
+
+    it.each(applicationIds)('says it could not check a real vault (applicationId %s)', async (applicationId) => {
+      vaultIs({ role: 'vault' });
+      await expect(check({ vault: SUB, applicationId })).resolves.toMatch(
+        new RegExp(`^Could not check .* approved for ${SUB}: `),
+      );
+    });
+
+    it('says it could not check when only the second lookup fails', async () => {
+      signerIs(agentOf(WALLET));
+      const answered = request.getMockImplementation()!;
+      for (const failure of [
+        () => Promise.reject(new TypeError('Failed to fetch')),
+        async () => new Response('null', { status: 429 }),
+        async () => Response.json({ role: 'subAccount' }),
+      ]) {
+        request.mockReset().mockImplementationOnce(answered).mockImplementationOnce(failure);
+        await expect(check({ vault: SUB })).resolves.toContain(
+          `Could not check that the signing key ${SIGNER} is approved for ${SUB}: `,
+        );
+        expect(request).toHaveBeenCalledTimes(2);
+      }
+    });
+
+    it("still refuses the account's own wallet key", async () => {
+      signerIs({ role: 'user' });
+      await expect(check({ vault: SUB, applicationId: SIGNER })).rejects.toThrow("the account's own wallet");
+    });
+  });
+
+  it('refuses a sub-account given without `vault`: its orders would go to the master', async () => {
     signerIs(agentOf(WALLET));
-    await expect(check({ vault: SUB })).resolves.toBeUndefined();
-    expect(request).toHaveBeenCalledOnce();
-    roles[SUB] = { role: 'subAccount', data: { master: WALLET } };
-    await expect(check({ vault: SUB, applicationId: SUB })).resolves.toBeUndefined();
-    await expect(check({ vault: SUB, applicationId: undefined })).resolves.toBeUndefined();
-    roles[SUB] = { role: 'subAccount', data: { master: OTHER } };
-    await expect(check({ vault: SUB, applicationId: undefined })).rejects.toThrow(
-      `approved for ${WALLET}, not for ${SUB}`,
-    );
-    // Without `vault` its orders would go to the master's account.
-    await expect(check({ applicationId: SUB })).rejects.toThrow(`not for ${SUB}`);
-    roles[SUB] = { role: 'vault' };
-    await expect(check({ vault: SUB, applicationId: undefined })).resolves.toMatch(/^Could not check/);
+    await expect(check({ applicationId: SUB })).rejects.toThrow(`approved for ${WALLET}, not for ${SUB}`);
   });
 
   it.each([
@@ -85,11 +136,22 @@ describe('checkHyperliquidKey', () => {
     expect(message).toContain(`Could not check that the signing key ${SIGNER} is approved for ${WALLET}: `);
   });
 
-  it('gives up after 6 s', async () => {
-    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(AbortSignal.abort(new Error('timed out')));
-    request.mockImplementation(async (_, { signal }) => (signal!.throwIfAborted(), Response.json(null)));
-    await expect(check()).resolves.toContain('timed out');
-    expect(timeout).toHaveBeenCalledWith(6000);
+  it('gives up 6 s after it began, however many lookups that takes', async () => {
+    const deadline = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => deadline.signal);
+    signerIs(agentOf(WALLET));
+    const answered = request.getMockImplementation()!;
+    request
+      .mockReset()
+      .mockImplementationOnce(answered)
+      .mockImplementationOnce(async (_, { signal }) => {
+        deadline.abort(new Error('timed out'));
+        signal!.throwIfAborted();
+        return Response.json(null);
+      });
+    await expect(check({ vault: SUB })).resolves.toContain('timed out');
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(timeout.mock.calls).toEqual([[6000]]);
     timeout.mockRestore();
   });
 

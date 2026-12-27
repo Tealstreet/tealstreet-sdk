@@ -110,7 +110,7 @@ export interface CosignedAccountOptions {
   exchangeName: ExchangeName;
   /** The account's safe-cex options. `secret` stays in this page. */
   options: ExchangeOptions;
-  /** Every change of the account's `current`. */
+  /** Every change of the account's `current`, including to false when the account is removed. */
   onCurrent?: (current: boolean) => void;
 }
 
@@ -123,7 +123,9 @@ export interface CosignedAccount {
   ready: Promise<void>;
   /**
    * Whether `exchange.store` holds the account's positions and orders as read on this connection.
-   * False from the moment the connection drops until both have been read again.
+   * False from the moment the connection drops until both have been read again, and for good once the
+   * account is removed. It can also be false while connected: before the first complete read, after a
+   * missed or refused frame, or while the server reports positions incomplete or orders stale.
    */
   readonly current: boolean;
   /**
@@ -284,9 +286,16 @@ export function createCosignedClient({
 
   /** The store itself says whether positions and orders are complete; this adds only the connection. */
   function updateCurrent(entry: Entry): void {
+    // Removed, perhaps by the page while this frame was applied: it stays false.
+    if (accounts.get(entry.accountName) !== entry) return;
     const { loaded } = entry.exchange.store;
-    const current =
-      entry.baseline && loaded.positions && loaded.positionsComplete === true && loaded.orders && !loaded.ordersStale;
+    setCurrent(
+      entry,
+      entry.baseline && loaded.positions && loaded.positionsComplete === true && loaded.orders && !loaded.ordersStale,
+    );
+  }
+
+  function setCurrent(entry: Entry, current: boolean): void {
     if (current === entry.current) return;
     entry.current = current;
     try {
@@ -534,7 +543,6 @@ export function createCosignedClient({
         const running = algosRunning(exchange.store, entry.algoStarts.unconfirmed());
         const stopping = removals.remove(accountName, running.length > 0) && running.length > 0;
         accounts.delete(accountName);
-        entry.current = false;
         entry.stopNoticesRetired = true;
         const report = (algos: AlgoStopReport) => {
           try {
@@ -567,6 +575,7 @@ export function createCosignedClient({
         for (const [op, listener] of listeners) exchange.off(op, listener);
         exchange.off('frameFed:needsSnapshot', onNeedsSnapshot);
         refuse(new Error(`${accountName} was closed`));
+        setCurrent(entry, false);
         if (stopping) return;
         shutDown();
         // Offline: the server stops them once it hears of the removal, but nobody signs their cancels.
