@@ -225,7 +225,6 @@ http('POST', '/api/v1/trade/batch-orders', '', ok([{ orderId: '301', clientOrder
     tpOrderPrice: '-1',
     slTriggerPrice: '55000',
     slOrderPrice: '-1',
-    attachAlgoOrders: [{ tpTriggerPrice: '65000', tpOrderPrice: '-1', slTriggerPrice: '55000', slOrderPrice: '-1' }],
   },
 ]);
 orderEvent(normal('301', { tpTriggerPrice: '65000', slTriggerPrice: '55000' }));

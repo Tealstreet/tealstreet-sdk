@@ -468,6 +468,7 @@ async fn nuke_after(
         reason: "account disposed".into(),
         server_stopped: None,
         stopped: None,
+        signer_failed: false,
     });
     Ended {
         in_time: texts(in_time),

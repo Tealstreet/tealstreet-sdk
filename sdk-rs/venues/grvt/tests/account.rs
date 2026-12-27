@@ -668,6 +668,59 @@ fn a_failed_order_read_leaves_orders_stale_after_a_reopen() {
     assert!(!stale(&h));
 }
 
+/// TEAL-1099: only a list that arrives after the stream is back ends the gap.
+#[test]
+fn a_failed_position_read_leaves_positions_stale_after_a_reopen() {
+    let mut h = Harness::new(true);
+    h.authenticate();
+    let stale = |h: &Harness| h.engine.store().loaded().positions_stale;
+    h.open();
+    h.reply("positions", r#"{"r":[]}"#, "");
+    let socket = h.socket.unwrap();
+    h.now += 1.;
+    h.engine
+        .handle(h.now, Event::WsClosed { socket, code: 1006 });
+    h.actions.clear();
+    h.collect();
+    assert!(h.engine.store().loaded().positions && stale(&h));
+    let (timer, at) = h
+        .actions
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+            _ => None,
+        })
+        .unwrap();
+    h.timer(timer, at);
+    h.socket = h.actions.iter().rev().find_map(|a| match a {
+        Action::WsConnect {
+            socket,
+            channel: Some(SocketChannel::Private),
+            ..
+        } => Some(*socket),
+        _ => None,
+    });
+    assert_ne!(h.socket, Some(socket));
+    h.open();
+    h.reply("positions", r#"{"message":"unavailable"}"#, "");
+    assert!(stale(&h), "a failed read lists nothing");
+    assert!(h.engine.store().loaded().positions);
+    let due = h.now + 5_000.;
+    let timer = h
+        .actions
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms == due => Some(*timer),
+            _ => None,
+        })
+        .expect("the failed list is retried");
+    h.timer(timer, due);
+    h.reply("positions", r#"{"r":[]}"#, "");
+    assert!(!stale(&h));
+}
+
 #[test]
 fn missing_expected_order_array_preserves_good_state() {
     let mut h = Harness::new(true);

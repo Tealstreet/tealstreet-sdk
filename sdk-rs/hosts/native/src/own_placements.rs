@@ -25,6 +25,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+pub(crate) use safe_cex_engine::exchange_cancel::result_ids;
+
 /// Identities kept per account; the oldest are forgotten first.
 const CAPACITY: usize = 4096;
 
@@ -1298,30 +1300,6 @@ fn join_prices(kinds: Option<&LegKinds>, symbol: &str) -> Vec<LegPrice> {
 fn caller_chosen(legs: &[Leg], identity: &str) -> bool {
     legs.iter()
         .any(|(_, caller)| caller.as_deref() == Some(identity))
-}
-
-/// Hyperliquid's amend completion: the replacement order's ids and cloid.
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Replacement {
-    order_ids: Vec<String>,
-    client_order_id: String,
-}
-
-/// The ids in a placement or amend completion's result: a JSON array of
-/// strings, one string, or an amend's `Replacement`. Any other shape records
-/// nothing, so an unknown order is never claimed.
-pub(crate) fn result_ids(result: &str) -> Vec<String> {
-    serde_json::from_str::<Vec<String>>(result)
-        .or_else(|_| serde_json::from_str::<String>(result).map(|id| vec![id]))
-        .or_else(|_| {
-            serde_json::from_str::<Replacement>(result).map(|replacement| {
-                let mut ids = replacement.order_ids;
-                ids.push(replacement.client_order_id);
-                ids
-            })
-        })
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

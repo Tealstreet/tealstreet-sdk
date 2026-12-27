@@ -414,6 +414,10 @@ Each exchange does exactly one of:
   orders itself (bybit, okx, binance, …) — the order comes back already
   clamped, so no client-side downsizing is needed.
 
+With the flag on, a full market close can still go out whole where the venue was
+measured to fill it beside resting orders: see `fullCloseIgnoresResting` in
+`script-api-core/src/order/downSizeReduceOrder.ts`.
+
 **Do NOT hand-roll a reduce-only clamp in `formatCreateOrder` / `placeOrder`.**
 Bitrue carried a `Math.min(opts.amount, foundPosition.contracts)` there for
 ~2 years; it was the lone exception, blind to hedge mode and orders-ahead,

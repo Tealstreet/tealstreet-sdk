@@ -23,6 +23,8 @@ pub(crate) const LIST: safe_cex_engine::json::ArrayAt =
 pub(crate) enum Key {
     Axis(Axis),
     Settings(String),
+    /// The fills that size an untyped TP/SL.
+    Fills,
 }
 pub(crate) struct State {
     retry: Backoff<Key>,

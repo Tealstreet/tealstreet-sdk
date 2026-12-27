@@ -31,6 +31,7 @@ The exact proof-ready venue names are:
 | `mexc` | Native signed position-mode/account reads and private-stream HMAC; wrong-key, replay and socket/Session controls; mainnet only |
 | `lighter`, `lighter-robinhood` | Local Schnorr challenge against routed venue registration for the captured account/API-key slot; wrong-key, replay, foreign-socket, retirement and registration-rotation controls |
 | `coinbase`, `coinbasespot` | Native CDP JWT ES256/Ed25519 and complete DRB/Advanced Trade private startup; server claims, signature-only replies, wrong-key/replay/socket/owner controls; mainnet only |
+| `paradex` | One-use Stark admission challenge for the captured account address, subkey public key, owner and network; wrong-key, replay and foreign-socket controls |
 | `backpack` | Local Ed25519 challenge against the captured canonical base64 API public key; wrong-key, replay, foreign-socket and actual-WASM Session controls |
 
 Backpack public keys must decode canonically to exactly 32 bytes; missing,
@@ -79,13 +80,29 @@ COSIGNED and DELEGATED construction recheck registration under the captured
 authority; a DELEGATED provider must also match before publication.
 Account sharing, venue policy/metadata, beta gates and signing modes are unchanged.
 
-Paradex's COSIGNED proof is prepared but stays unavailable while its catalog
-record is excluded. It captures the public account/subkey pair before queueing;
+Paradex's COSIGNED proof captures the public account/subkey pair before queueing;
 the public init key must be the account address. Hex spellings (prefix case,
 leading zeros, digit case) name one canonical account and attach the same
 resident. Malformed or mismatched facts get a typed refusal and never select a
 private-startup proof. Normal venue startup still handles subkey authorization
 and venue refusals. DELEGATED joins are unchanged.
+
+The prepared Paradex WASM family links the existing device admission recipe;
+this changes the WASM fingerprint and needs a measured release/pin. It does not
+lift the separate live Hosted test gate. After building the Paradex family,
+run the real-device Session controls from `sdk-rs/` with Node 22 on PATH:
+
+```sh
+SAFE_CEX_PARADEX_JOIN_WASM="$PWD/hosts/wasm/pkg/node/safe_cex_wasm.js" \
+  cargo test --locked -j1 -p safe-cex-exchange-server --lib \
+  paradex_actual_wasm_session -- --ignored --test-threads=1
+```
+
+These four explicitly selected tests execute positive mainnet/testnet challenges,
+a wrong-key refusal, consumed/previous-attempt replay and foreign-socket refusal
+through the real WASM provider. Their device fixture uses only synthetic scalars
+and forbids venue HTTP and sockets. Default native runs ignore these cases until
+the artifact is supplied; an ignored result is not a device-integration pass.
 
 Only these exact names are admitted; the catalog never matches a family prefix.
 AsterDEX additionally checks the init shape: address-prefixed keys or nonempty

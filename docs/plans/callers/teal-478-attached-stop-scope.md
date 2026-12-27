@@ -61,6 +61,7 @@ Not live-tested:
 - Orderly and WOO send a `POSITIONAL_TP_SL` pair (`CLOSE_POSITION` children), which is
   whole-position and, on Orderly, rebuilds the existing pair. Not atomic, not order-scoped.
 - Crypto.com, Derive, Polymarket, TxFlow refuse attached stops.
+- Paradex refuses them on a limit that may rest (`refusesRestingEntryLegs`, TEAL-1181).
 
 ## A resting entry after a take profit flattens the position (round 16)
 
