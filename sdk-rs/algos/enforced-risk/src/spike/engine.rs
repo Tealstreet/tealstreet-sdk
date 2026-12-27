@@ -11,8 +11,8 @@ use serde_json::Value;
 use super::messages;
 use super::plan::{AccountView, PlanSkip, PlannedExecution, SpikeAction, plan, recheck};
 use super::rules::{
-    CloseSide, Direction, Repeat, RuleProblem, RuleRefusal, SpikeActionSpec, SpikeRule, Threshold,
-    parse_rules,
+    CloseSide, Direction, Repeat, RuleProblem, RuleRefusal, Side, SpikeActionSpec, SpikeRule,
+    Threshold, parse_rules,
 };
 use super::window::{Moves, PriceWindow};
 use crate::currency::native_position_size;
@@ -204,6 +204,8 @@ pub enum SpikeEventKind {
     Unknown,
     Skipped,
     Stopped,
+    /// Prices were lost mid-firing: what was sent and what was not.
+    PartlySent,
     Done,
     NotFired,
     RecordFailed,
@@ -344,11 +346,51 @@ struct ActiveFiring {
     /// What every accepted market order so far should leave, until the view shows it: a
     /// following `close` is sized only after that.
     expected: Option<Expected>,
-    /// Stopped by lost prices: orders already out keep their own deadlines instead of being
-    /// cancelled, since they were placed on prices that were live.
-    keeps_orders: bool,
+    /// Native size this firing's openings proved filled, less what its later orders reduce, per
+    /// leg (`leg_index`).
+    opened: [f64; 2],
+    /// Prices were lost with openings still to send: those are withheld, the reducing steps go.
+    interrupted: Option<Interrupted>,
     /// Settings went stale mid-firing: the next order waits for them until this time.
     settings_wait_until: Option<f64>,
+}
+
+/// A firing that lost its prices partway. The steps are kept as messages, since an edit can
+/// replace the rule before the notice goes out.
+#[derive(Clone, Debug)]
+struct Interrupted {
+    symbol: String,
+    steps: Vec<RuntimeMessage>,
+    /// Whether an opening was withheld, per leg: a later reduce-only of that leg is sized to what
+    /// the firing's openings really filled.
+    withheld: [bool; 2],
+    /// Steps sent for less than the rule asked.
+    trimmed: BTreeSet<usize>,
+    unconfirmed: BTreeSet<usize>,
+    reported: bool,
+}
+
+/// `opened` and `withheld` hold the long leg first.
+fn leg_index(leg: PositionSide) -> usize {
+    match leg {
+        PositionSide::Long => 0,
+        PositionSide::Short => 1,
+    }
+}
+
+/// The leg an order opens, or the one it reduces.
+fn leg_of(action: &SpikeAction) -> usize {
+    leg_index(match action {
+        SpikeAction::Close { position_side, .. } => *position_side,
+        SpikeAction::Open { side, .. } => match side {
+            OrderSide::Buy => PositionSide::Long,
+            OrderSide::Sell => PositionSide::Short,
+        },
+        SpikeAction::ReduceOnly { side, .. } => match side {
+            OrderSide::Sell => PositionSide::Long,
+            OrderSide::Buy => PositionSide::Short,
+        },
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -970,7 +1012,6 @@ impl SpikeEngine {
             *firing = None;
             return;
         }
-        active.keeps_orders = false;
         stop(rule, active, reason, steps);
         cancel_running(active, now, steps);
         finish_if_done(state, steps);
@@ -1052,8 +1093,9 @@ impl SpikeEngine {
 
     /// Trade provenance for `symbol` was lost (a reconnect, a fall back to the mid): its windows
     /// start over, and the next trade is a new baseline (§3). Nothing that crossed before it sends
-    /// again: a held crossing is dropped, a claim still out stops if it lands, and a running firing
-    /// sends no more. Orders already out are left to report how they end.
+    /// again: a held crossing is dropped and a claim still out stops if it lands. A firing already
+    /// running opens nothing more, but its closes and reduce-only orders still go, since the
+    /// position they reduce may be open. Orders already out are left to report how they end.
     pub fn reset_symbol(&mut self, symbol: &str, now: f64) -> Vec<Step> {
         let mut steps = Vec::new();
         self.expire(now, &mut steps);
@@ -1080,11 +1122,23 @@ impl SpikeEngine {
             if matches!(active.stage, FiringStage::Claiming { .. }) {
                 active.lost.get_or_insert(StopReason::PricesLost);
             } else if !active.stopped
-                && (active.next_action < rule.actions.len() || !active.queued.is_empty())
+                && active.interrupted.is_none()
+                && (active
+                    .queued
+                    .iter()
+                    .any(|action| matches!(action, SpikeAction::Open { .. }))
+                    || rule.actions[active.next_action..]
+                        .iter()
+                        .any(|spec| matches!(spec, SpikeActionSpec::Open { .. })))
             {
-                active.keeps_orders = true;
-                stop(rule, active, StopReason::PricesLost, &mut steps);
-                finish_if_done(state, &mut steps);
+                active.interrupted = Some(Interrupted {
+                    symbol: rule.symbol.clone(),
+                    steps: rule.actions.iter().map(messages::step).collect(),
+                    withheld: [false; 2],
+                    trimmed: BTreeSet::new(),
+                    unconfirmed: BTreeSet::new(),
+                    reported: false,
+                });
             }
         }
         steps
@@ -1190,7 +1244,8 @@ impl SpikeEngine {
             stopped: false,
             in_flight: None,
             expected: None,
-            keeps_orders: false,
+            opened: [0.0; 2],
+            interrupted: None,
             settings_wait_until: None,
         });
     }
@@ -1365,6 +1420,20 @@ impl SpikeEngine {
             if active.queued.is_empty() && active.next_action >= rule.actions.len() {
                 break;
             }
+            if let Some(interrupted) = active.interrupted.as_mut() {
+                let opens = match (active.queued.last(), rule.actions.get(active.next_action)) {
+                    (Some(SpikeAction::Open { side, .. }), _) => Some(*side == OrderSide::Buy),
+                    (None, Some(SpikeActionSpec::Open { side, .. })) => Some(*side == Side::Buy),
+                    _ => None,
+                };
+                if let Some(long) = opens {
+                    interrupted.withheld[usize::from(!long)] = true;
+                    if active.queued.pop().is_none() {
+                        active.next_action += 1;
+                    }
+                    continue;
+                }
+            }
             // checked before every order, a queued close leg included
             if !holder {
                 stop(rule, active, StopReason::LostLease, steps);
@@ -1508,6 +1577,20 @@ impl SpikeEngine {
                 steps.push(Step::Event(event));
                 continue;
             }
+            let leg = leg_of(&action);
+            if let SpikeAction::ReduceOnly { size, .. } = &mut action
+                && let Some(interrupted) = active.interrupted.as_mut()
+                && interrupted.withheld[leg]
+                && active.opened[leg] < *size
+            {
+                // written for a position the withheld opening would have made: reduce only what
+                // this firing really opened, never the position the trader already had
+                *size = active.opened[leg];
+                if *size <= 0.0 {
+                    continue;
+                }
+                interrupted.trimmed.insert(active.next_action - 1);
+            }
             let id = self.next_id;
             self.next_id += 1;
             if action.execution() == PlannedExecution::Market {
@@ -1593,6 +1676,8 @@ impl SpikeEngine {
         let mut events: Vec<(SpikeEventKind, RuntimeMessage)> = Vec::new();
         let mut placed_action = false;
         let mut accepted_size: Option<f64> = None;
+        // what a limit proved filled when it ended
+        let mut ended_fill: Option<f64> = None;
         let mut unknown = false;
         let mut done = false;
         match (&order.pending, result) {
@@ -1675,6 +1760,7 @@ impl SpikeEngine {
             {
                 // a limit that ended (filled, or was cancelled) before its placement was reported
                 placed_action = true;
+                ended_fill = Some(filled);
                 let rest_ms = match order.action.execution() {
                     PlannedExecution::Limit { rest_ms, .. } => rest_ms,
                     _ => 0.0,
@@ -1736,6 +1822,7 @@ impl SpikeEngine {
                 ActionResult::Ended { filled, .. },
             ) => {
                 let (sent, rest_ms) = (*sent, *rest_ms);
+                ended_fill = Some(filled);
                 events.push(if filled + 1e-12 >= sent {
                     (SpikeEventKind::Filled, messages::filled(&summary))
                 } else if filled > 0.0 {
@@ -1771,7 +1858,7 @@ impl SpikeEngine {
                 done = !matches!(order.pending, Pending::Resting { .. } | Pending::Chasing);
             }
         }
-        if stopped && !firing.keeps_orders && !done {
+        if stopped && !done {
             // stopped while this order was being placed: it goes the way the others went
             cancel_order(order, now, &mut steps);
         }
@@ -1796,8 +1883,20 @@ impl SpikeEngine {
                 });
             }
         }
+        let leg = leg_of(&order_action);
+        if let SpikeAction::Open { .. } = order_action {
+            let filled = match order_action.execution() {
+                PlannedExecution::Market => accepted_size,
+                _ => ended_fill,
+            };
+            firing.opened[leg] += filled.unwrap_or(0.0);
+        } else if placed_action {
+            firing.opened[leg] = (firing.opened[leg] - requested).max(0.0);
+        }
         if placed_action {
             firing.placed.insert(action_index);
+        } else if unknown && let Some(interrupted) = firing.interrupted.as_mut() {
+            interrupted.unconfirmed.insert(action_index);
         }
         for (kind, message) in events {
             let mut event = SpikeEvent::new(kind, message);
@@ -1995,6 +2094,11 @@ impl SpikeEngine {
                 }
                 _ => messages::unknown(&summary, None),
             };
+            if order.pending == Pending::Placement
+                && let Some(interrupted) = firing.interrupted.as_mut()
+            {
+                interrupted.unconfirmed.insert(order.action_index);
+            }
             let mut event = SpikeEvent::new(SpikeEventKind::Unknown, message);
             event.rule_id = Some(state.rule.id.clone());
             event.firing_id = Some(firing.firing.id.clone());
@@ -2105,7 +2209,46 @@ fn drop_held(state: &mut RuleState, reason: NotFiredReason, steps: &mut Vec<Step
     steps.push(Step::Event(event));
 }
 
+/// The notice of an interrupted firing, once every step it still sends has been answered.
+fn report_interrupted(rule_id: &str, firing: &mut ActiveFiring, steps: &mut Vec<Step>) {
+    let awaiting = firing.awaiting_placement();
+    let Some(interrupted) = firing.interrupted.as_mut() else {
+        return;
+    };
+    let planning = !firing.stopped
+        && (firing.next_action < interrupted.steps.len() || !firing.queued.is_empty());
+    if interrupted.reported || awaiting || planning {
+        return;
+    }
+    interrupted.reported = true;
+    let (mut sent, mut unconfirmed, mut unsent) = (Vec::new(), Vec::new(), Vec::new());
+    for (index, step) in interrupted.steps.iter().enumerate() {
+        let step = if interrupted.trimmed.contains(&index) {
+            messages::part_of(step.clone())
+        } else {
+            step.clone()
+        };
+        if interrupted.unconfirmed.contains(&index) {
+            unconfirmed.push(step);
+        } else if firing.placed.contains(&index) {
+            sent.push(step);
+        } else {
+            unsent.push(interrupted.steps[index].clone());
+        }
+    }
+    let mut event = SpikeEvent::new(
+        SpikeEventKind::PartlySent,
+        messages::partly_sent(&interrupted.symbol, sent, unconfirmed, unsent),
+    );
+    event.rule_id = Some(rule_id.to_owned());
+    event.firing_id = Some(firing.firing.id.clone());
+    steps.push(Step::Event(event));
+}
+
 fn finish_if_done(state: &mut RuleState, steps: &mut Vec<Step>) {
+    if let Some(firing) = state.firing.as_mut() {
+        report_interrupted(&state.rule.id, firing, steps);
+    }
     let Some(firing) = state.firing.as_ref() else {
         return;
     };
@@ -2123,6 +2266,8 @@ fn finish_if_done(state: &mut RuleState, steps: &mut Vec<Step>) {
             SpikeEventKind::Done,
             messages::done(firing.placed.len(), state.rule.actions.len()),
         );
+        // the interrupted notice already named every step
+        event.feed = firing.interrupted.is_none();
         event.rule_id = Some(state.rule.id.clone());
         event.firing_id = Some(firing.firing.id);
         steps.push(Step::Event(event));

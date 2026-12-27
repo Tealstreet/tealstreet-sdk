@@ -7,7 +7,7 @@ use crate::host::messages::{Param, RuntimeMessage, runtime};
 
 use super::engine::NotFiredReason;
 use super::plan::{PlanSkip, PlannedExecution, SpikeAction};
-use super::rules::{Direction, RuleProblem};
+use super::rules::{Direction, RuleProblem, Side, SpikeActionSpec};
 use crate::types::OrderSide;
 
 fn text(value: impl Into<String>) -> Param {
@@ -311,6 +311,85 @@ pub fn skipped(index: usize, skip: PlanSkip) -> RuntimeMessage {
         [
             ("index", Param::Number((index + 1) as f64)),
             ("reason", skip_reason(skip).into()),
+        ],
+    )
+}
+
+/// "reduce-only sell 0.5": a rule's step as the trader wrote it, in base units.
+pub fn step(spec: &SpikeActionSpec) -> RuntimeMessage {
+    let side_of = |side: &Side| {
+        Param::from(side_message(match side {
+            Side::Buy => OrderSide::Buy,
+            Side::Sell => OrderSide::Sell,
+        }))
+    };
+    match spec {
+        SpikeActionSpec::Close { percent, .. } => runtime(
+            "trade.spike-trigger-step-close",
+            "close {{percent}}%",
+            [("percent", Param::Number(*percent))],
+        ),
+        SpikeActionSpec::ReduceOnly { side, size, .. } => runtime(
+            "trade.spike-trigger-step-reduce-only",
+            "reduce-only {{side}} {{size}}",
+            [("side", side_of(side)), ("size", Param::Number(*size))],
+        ),
+        SpikeActionSpec::Open { side, size, .. } => runtime(
+            "trade.spike-trigger-step-open",
+            "{{side}} {{size}}",
+            [("side", side_of(side)), ("size", Param::Number(*size))],
+        ),
+    }
+}
+
+/// A step sent for less than the rule asked, because its opening order did not fully go out.
+pub fn part_of(step: RuntimeMessage) -> RuntimeMessage {
+    runtime(
+        "trade.spike-trigger-step-part",
+        "part of {{step}}",
+        [("step", step.into())],
+    )
+}
+
+fn list(steps: Vec<RuntimeMessage>) -> RuntimeMessage {
+    steps
+        .into_iter()
+        .reduce(|before, next| {
+            runtime(
+                "trade.spike-trigger-step-list",
+                "{{before}}, {{next}}",
+                [("before", before.into()), ("next", next.into())],
+            )
+        })
+        .unwrap_or_else(|| runtime("trade.spike-trigger-step-none", "nothing", []))
+}
+
+/// The one notice of a firing that live prices broke off in: what went out and what did not.
+pub fn partly_sent(
+    symbol: &str,
+    sent: Vec<RuntimeMessage>,
+    unconfirmed: Vec<RuntimeMessage>,
+    unsent: Vec<RuntimeMessage>,
+) -> RuntimeMessage {
+    if unconfirmed.is_empty() {
+        return runtime(
+            "trade.spike-trigger-partly-sent",
+            "Live prices for {{symbol}} were interrupted while a spike rule was running. Sent: {{sent}}. Not sent: {{unsent}}",
+            [
+                ("symbol", text(symbol)),
+                ("sent", list(sent).into()),
+                ("unsent", list(unsent).into()),
+            ],
+        );
+    }
+    runtime(
+        "trade.spike-trigger-partly-sent-unconfirmed",
+        "Live prices for {{symbol}} were interrupted while a spike rule was running. Sent: {{sent}}. Not confirmed: {{unconfirmed}}. Not sent: {{unsent}}",
+        [
+            ("symbol", text(symbol)),
+            ("sent", list(sent).into()),
+            ("unconfirmed", list(unconfirmed).into()),
+            ("unsent", list(unsent).into()),
         ],
     )
 }

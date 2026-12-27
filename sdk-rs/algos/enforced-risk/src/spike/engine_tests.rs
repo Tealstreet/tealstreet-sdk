@@ -2741,52 +2741,151 @@ fn a_claim_that_lands_after_prices_were_lost_sends_nothing() {
     assert!(!host.engine.busy());
 }
 
-#[test]
-fn a_running_firing_sends_nothing_more_after_prices_were_lost() {
-    for (answer, kind) in [
-        (
-            ActionResult::Placed {
-                order_ids: vec!["o1".into()],
-                sent: 0.5,
-                filled: Some(0.5),
-            },
-            SpikeEventKind::Placed,
-        ),
-        (
-            ActionResult::Unknown { reason: None },
-            SpikeEventKind::Unknown,
-        ),
-    ] {
-        let (mut host, close, _) = fired_host(up_rule(), 1.0);
-        let steps = host.engine.reset_symbol("BTCUSDT", 1_500.0);
-        assert_eq!(stop_reasons(&steps), vec![StopReason::PricesLost]);
-        // the order already out still reports how it ended, and is never sent again
-        let steps = host.resolve(close, answer);
-        assert_eq!(kinds(&steps), vec![kind]);
-        assert!(sends(&steps).is_empty());
-        assert!(!host.engine.busy());
-    }
+fn partly_sent(steps: &[Step]) -> Vec<String> {
+    events(steps)
+        .into_iter()
+        .filter(|event| event.kind == SpikeEventKind::PartlySent)
+        .map(|event| event.message.text.clone())
+        .collect()
+}
+
+fn market_step(kind: &str, side: &str, size: f64) -> Value {
+    json!({ "kind": kind, "side": side, "size": size, "execution": { "style": "market" } })
 }
 
 #[test]
-fn limits_already_out_keep_their_rest_when_prices_are_lost() {
+fn prices_lost_mid_firing_withhold_the_opening_and_still_reduce() {
+    let (mut host, close, _) = fired_host(up_rule(), 1.0);
+    assert!(host.engine.reset_symbol("BTCUSDT", 1_500.0).is_empty());
+    // the reduce-only comes before the opening, so it goes in full
+    let (reduce, action) = one_send(&host.placed(close, 0.5));
+    assert!(matches!(action, SpikeAction::ReduceOnly { .. }));
+    assert_eq!(side_size(&action), sell(0.5));
+    let steps = host.placed(reduce, 0.5);
+    assert!(sends(&steps).is_empty());
+    assert_eq!(
+        partly_sent(&steps),
+        vec![
+            "Live prices for BTCUSDT were interrupted while a spike rule was running. Sent: close 50%, reduce-only sell 0.5. Not sent: buy 0.5"
+        ]
+    );
+    let done = events(&steps)
+        .into_iter()
+        .find(|event| event.kind == SpikeEventKind::Done)
+        .unwrap();
+    assert!(!done.feed, "one visible notice, not two");
+    assert!(!host.engine.busy());
+}
+
+#[test]
+fn prices_lost_mid_firing_never_reduce_for_an_opening_that_did_not_go() {
+    let rule = |first: Value| {
+        let mut rule = rule_with(
+            json!([
+                first,
+                market_step("open", "buy", 0.3),
+                market_step("reduceOnly", "sell", 0.6)
+            ]),
+            json!({ "mode": "once" }),
+        );
+        rule["trigger"]["direction"] = json!("up");
+        rule
+    };
+    // nothing opened: the position the trader already had is left alone
+    let (mut host, first, _) = fired_host(rule(market_step("reduceOnly", "sell", 0.1)), 1.0);
+    host.engine.reset_symbol("BTCUSDT", 1_500.0);
+    let steps = host.placed(first, 0.1);
+    assert!(sends(&steps).is_empty());
+    assert_eq!(
+        partly_sent(&steps),
+        vec![
+            "Live prices for BTCUSDT were interrupted while a spike rule was running. Sent: reduce-only sell 0.1. Not sent: buy 0.3, reduce-only sell 0.6"
+        ]
+    );
+
+    // one opening went out and filled 0.2 of 0.3: only that is reduced
+    let (mut host, first, _) = fired_host(rule(market_step("open", "buy", 0.3)), 1.0);
+    host.engine.reset_symbol("BTCUSDT", 1_500.0);
+    let (reduce, action) = one_send(&host.resolve(
+        first,
+        ActionResult::Placed {
+            order_ids: vec!["o1".into()],
+            sent: 0.3,
+            filled: Some(0.2),
+        },
+    ));
+    assert_eq!(side_size(&action), sell(0.2));
+    assert_eq!(
+        partly_sent(&host.placed(reduce, 0.2)),
+        vec![
+            "Live prices for BTCUSDT were interrupted while a spike rule was running. Sent: buy 0.3, part of reduce-only sell 0.6. Not sent: buy 0.3"
+        ]
+    );
+}
+
+#[test]
+fn a_close_after_a_withheld_opening_is_sized_from_the_position_held() {
+    let close = json!({ "kind": "close", "percent": 100, "side": "long", "execution": { "style": "market" } });
+    let rule = rule_with(
+        json!([
+            market_step("reduceOnly", "sell", 0.1),
+            market_step("open", "buy", 0.5),
+            close
+        ]),
+        json!({ "mode": "once" }),
+    );
+    let (mut host, first, _) = fired_host(rule.clone(), 1.0);
+    host.engine.reset_symbol("BTCUSDT", 1_500.0);
+    assert!(sends(&host.placed(first, 0.1)).is_empty());
+    host.view = btc_view(0.9);
+    let (_, action) = one_send(&host.engine.on_account(&host.view, 1_600.0));
+    assert_eq!(side_size(&action), sell(0.9));
+
+    // flat, and nothing opened: nothing is sent
+    let (mut host, first, _) = fired_host(rule, 0.0);
+    host.engine.reset_symbol("BTCUSDT", 1_500.0);
+    let refused = ActionResult::Refused {
+        reason: "no position".into(),
+    };
+    let steps = host.resolve(first, refused);
+    assert!(sends(&steps).is_empty());
+    assert_eq!(partly_sent(&steps).len(), 1);
+    assert!(!host.engine.busy());
+}
+
+#[test]
+fn an_unknown_order_when_prices_were_lost_is_never_resent_or_called_unsent() {
+    let (mut host, close, _) = fired_host(up_rule(), 1.0);
+    host.engine.reset_symbol("BTCUSDT", 1_500.0);
+    let steps = host.resolve(close, ActionResult::Unknown { reason: None });
+    assert!(sends(&steps).is_empty());
+    assert_eq!(stop_reasons(&steps), vec![StopReason::Unconfirmed]);
+    assert_eq!(
+        partly_sent(&steps),
+        vec![
+            "Live prices for BTCUSDT were interrupted while a spike rule was running. Sent: nothing. Not confirmed: close 50%. Not sent: reduce-only sell 0.5, buy 0.5"
+        ]
+    );
+    assert!(!host.engine.busy());
+}
+
+#[test]
+fn a_firing_with_no_opening_left_runs_on_when_prices_are_lost() {
     let limit = json!({ "kind": "reduceOnly", "side": "sell", "size": 0.5, "execution": { "style": "limit" } });
-    let market = json!({ "kind": "reduceOnly", "side": "sell", "size": 0.1, "execution": { "style": "market" } });
-    let mut rule = rule_with(json!([limit, market]), json!({ "mode": "once" }));
-    rule["trigger"]["direction"] = json!("up");
-    let (mut host, id, _) = fired_host(rule.clone(), 1.0);
+    let rule = rule_with(
+        json!([limit, market_step("reduceOnly", "sell", 0.1)]),
+        json!({ "mode": "once" }),
+    );
+    let (mut host, id, _) = fired_host(rule, 1.0);
     host.engine.reset_symbol("BTCUSDT", 1_500.0);
     host.now = 1_600.0;
     let steps = host.placed(id, 0.5);
-    assert!(sends(&steps).is_empty() && cancels(&steps).is_empty());
+    let (reduce, action) = one_send(&steps);
+    assert_eq!(side_size(&action), sell(0.1));
+    assert!(cancels(&steps).is_empty());
+    assert!(partly_sent(&host.placed(reduce, 0.1)).is_empty());
     let steps = host.engine.tick(&host.view, 61_600.0);
     assert_eq!(cancels(&steps).len(), 1, "cancelled at its own deadline");
-
-    // a disarm after the reset still cancels it, even while it is being placed
-    let (mut host, id, _) = fired_host(rule.clone(), 1.0);
-    host.engine.reset_symbol("BTCUSDT", 1_500.0);
-    disarm(&mut host, &rule, 1_600.0);
-    assert_eq!(cancels(&host.placed(id, 0.5)).len(), 1);
 }
 
 #[test]
