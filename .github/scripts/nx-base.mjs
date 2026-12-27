@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { publicLine } from './nx-command.mjs';
 
@@ -58,36 +58,30 @@ export function selectNxBase({ sdk, nx, prBase, readyRef = READY_REF }) {
     reason: `merged NX master ${master} into staged import ${ready}, which carries SDK ${revision}` };
 }
 
-// Only the refs the base needs, and quietly. Commits and trees are enough to test ancestry; Git fetches a file it merges.
-export function fetchHistory(nx, pin = '', readyRef = READY_REF) {
-  run(nx, ['config', 'maintenance.auto', 'false']);
-  const branch = readyRef.replace('refs/remotes/origin/', 'refs/heads/');
-  const staged = !pin && run(nx, ['ls-remote', 'origin', branch]) ? [`+${branch}:${readyRef}`] : [];
-  const shallow = run(nx, ['rev-parse', '--is-shallow-repository']) === 'true' ? ['--unshallow'] : [];
-  const fetch = () => run(nx, ['fetch', '--quiet', '--no-tags', '--filter=blob:none', ...shallow, 'origin', run(nx, ['rev-parse', 'HEAD']), ...staged]);
-  try { fetch(); } catch { fetch(); }
-}
-
-// The base job resolves the staged import once (`pin` empty) and reports it; later jobs are pinned to that
-// answer, so a branch that moves in between cannot give them another tree.
-export function pinReady(nx, pin = '', readyRef = READY_REF) {
-  if (pin === 'none') run(nx, ['update-ref', '-d', readyRef]);
-  else if (pin) {
-    if (!isSha(pin)) throw new Error('Expected an immutable staged import SHA');
-    // The branch may have been replaced since, which leaves the pinned commit out of this checkout.
-    const moved = !answer(nx, ['show-ref', '--verify', '--quiet', readyRef]) || run(nx, ['rev-parse', readyRef]) !== pin;
-    if (moved) run(nx, ['fetch', '--quiet', '--no-tags', 'origin', pin]);
-    run(nx, ['update-ref', readyRef, run(nx, ['rev-parse', '--verify', `${pin}^{commit}`])]);
-  }
-  return answer(nx, ['show-ref', '--verify', '--quiet', readyRef]) ? run(nx, ['rev-parse', '--verify', `${readyRef}^{commit}`]) : 'none';
+// Checks NX out with the full history of the two refs the base needs and nothing else, quietly. Commits and trees
+// are enough to test ancestry; Git fetches the files it checks out or merges. The base job resolves the refs once
+// (no pins) and later jobs pass its answer, so a branch that moves in between cannot give them another tree.
+export function checkoutNx(nx, url, { master = '', ready = '' } = {}) {
+  if (master && !isSha(master)) throw new Error('Expected an immutable NX master SHA');
+  if (ready && ready !== 'none' && !isSha(ready)) throw new Error('Expected an immutable staged import SHA');
+  mkdirSync(nx, { recursive: true });
+  run(nx, ['init', '--quiet']);
+  const config = { 'remote.origin.url': url, 'remote.origin.promisor': 'true', 'remote.origin.partialclonefilter': 'blob:none',
+    'gc.auto': '0', 'maintenance.auto': 'false' };
+  for (const [name, value] of Object.entries(config)) run(nx, ['config', name, value]);
+  const twice = (step) => { try { return step(); } catch { return step(); } };
+  const staged = READY_REF.replace('refs/remotes/origin/', 'refs/heads/');
+  const from = ready || (twice(() => run(nx, ['ls-remote', 'origin', staged])) ? staged : 'none');
+  twice(() => run(nx, ['fetch', '--quiet', '--no-tags', '--filter=blob:none', 'origin',
+    `+${master || 'refs/heads/master'}:refs/remotes/origin/master`, ...(from === 'none' ? [] : [`+${from}:${READY_REF}`])]));
+  twice(() => run(nx, ['checkout', '--quiet', '--force', '--detach', 'refs/remotes/origin/master']));
+  return { master: run(nx, ['rev-parse', 'HEAD']), ready: from === 'none' ? 'none' : run(nx, ['rev-parse', `${READY_REF}^{commit}`]) };
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   try {
-    const [sdk, nx, prBase, pin] = process.argv.slice(2);
-    const master = run(nx, ['rev-parse', 'HEAD']);
-    fetchHistory(nx, pin);
-    const ready = pinReady(nx, pin);
+    const [sdk, nx, prBase, url, pinnedMaster, pinnedReady] = process.argv.slice(2);
+    const { master, ready } = checkoutNx(nx, url, { master: pinnedMaster, ready: pinnedReady });
     const base = selectNxBase({ sdk, nx, prBase });
     const line = `NX base: ${base.kind} ${base.nxSha}, SDK base ${base.sdkBase} (${base.reason})`;
     console.log(line);

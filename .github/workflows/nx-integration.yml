@@ -322,7 +322,6 @@ jobs:
           tree: ${{ needs.base.outputs.tree }}
           install: 'true'
           types: 'true'
-          shard: ${{ matrix.shard }}
       - name: Test this shard of the web suite
         id: test
         run: node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" web-test node scripts/captest.mjs corepack yarn workspace tealstreet-next test-ci --shard=${{ matrix.shard }}/3

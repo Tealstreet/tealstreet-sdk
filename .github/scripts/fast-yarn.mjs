@@ -2,17 +2,24 @@ import { chmodSync, cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-// Yarn 1.22.21 takes each of ~430,000 files off the front of one array, which moves the whole array every time.
-// Reversed and read from the end, the order is the same and the cost is gone.
 const VERSION = '1.22.21';
 const EDITS = [
+  // Yarn takes each of ~430,000 files off the front of one array, which moves the whole array every time.
+  // Reversed and read from the end, the order is the same and that cost is gone.
   ['  arr = arr.slice();\n\n  var results = [];', '  arr = arr.slice().reverse();\n\n  var results = [];'],
   ['      var item = arr.shift();\n      var promise = promiseProducer(item);', '      var item = arr.pop();\n      var promise = promiseProducer(item);'],
+  // This runner uses its Yarn cache once, so node_modules links to those files instead of copying them.
+  ['      return (_fs || _load_fs()).default.copyFile(src, dest, flags, function (err) {', `      var fs = (_fs || _load_fs()).default;
+      var linkOrCopy = function (from, to, how, done) {
+        if (!from.startsWith(process.env.YARN_CACHE_FOLDER + '/')) return fs.copyFile(from, to, how, done);
+        fs.link(from, to, function (error) { return error ? fs.copyFile(from, to, how, done) : done(null); });
+      };
+      return linkOrCopy(src, dest, flags, function (err) {`],
 ];
 
 export function patchYarn(source) {
   for (const [before, after] of EDITS) {
-    if (source.split(before).length !== 2) throw new Error('This Yarn does not have the expected queue');
+    if (source.split(before).length !== 2) throw new Error('This Yarn is not the one these edits were written for');
     source = source.replace(before, () => after);
   }
   return source;
