@@ -337,6 +337,8 @@ struct Live {
     failure: Option<VenueError>,
     /// Native text that follows the journal's selected error.
     note: Option<String>,
+    /// The symbol of a cancelled entry whose replacement is being placed.
+    replacing: Option<String>,
     /// A settings write is released without a definitive answer yet.
     settings_released: bool,
     /// An amend job: its fallback replacement is fenced as a placement.
@@ -681,6 +683,7 @@ impl BitunixFutures {
                 waiting: None,
                 failure: None,
                 note: None,
+                replacing: None,
                 settings_released: false,
                 amend: matches!(command, Command::AmendOrder { .. }),
             },
@@ -1816,6 +1819,15 @@ impl BitunixFutures {
         let Some(mut step) = live.job.steps.pop_front() else {
             return self.finish(cx, command);
         };
+        if let Some(plan) = &live.plan {
+            // The engine ends an unproven reply itself, with these words.
+            if step.path != PLACE && live.replacing.take().is_some() {
+                let _ = cx.present_plan_failure(plan, safe_cex_engine::UNKNOWN_OUTCOME_TEXT);
+            } else if let Some(symbol) = &live.replacing {
+                let gone = safe_cex_engine::error::order_gone_text(symbol, true);
+                let _ = cx.present_plan_failure(plan, gone);
+            }
+        }
         // Native's gap between batch chunks: the Plan timer issues the call.
         if step.delay > 0.0
             && let Some(plan) = live.plan.clone()
@@ -2108,7 +2120,15 @@ impl BitunixFutures {
     }
     /// Fails the job under its owner; the journal projects the outcome.
     fn end(&mut self, cx: &mut Cx<'_, Pending>, command: u32, mut error: VenueError) {
-        if error.outcome == Some(Outcome::Unknown) {
+        let unknown = error.outcome == Some(Outcome::Unknown);
+        let replacing = (self.trading.live.get_mut(&command))
+            .and_then(|live| live.replacing.take())
+            .map(|symbol| safe_cex_engine::error::order_gone_text(&symbol, unknown));
+        // The entry is gone, so these words describe it better than the first leg's refusal.
+        if let Some(gone) = &replacing {
+            error.message = safe_cex_engine::error::with_detail(gone, &error.message);
+            error.presents = true;
+        } else if unknown {
             error.message = unknown_failure_text(&error.message);
             error.presents = true;
         }
@@ -4121,6 +4141,7 @@ impl BitunixFutures {
         match result {
             Ok(replacement) => {
                 if let Some(step) = replacement {
+                    live.replacing = payload.symbol.clone();
                     live.job.steps.push_front(step);
                 }
                 self.advance(cx, command);
