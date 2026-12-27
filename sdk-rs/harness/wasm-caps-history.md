@@ -6051,3 +6051,10 @@ rounds up to a KiB. Other families keep master's caps.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | okx | 2456029 | 2441216 | 2466816 | 10787 | `7b2a38590cdcb72dae33fedaeeb72689f3f63f8e61633d83f11d69c558cdd6bf` |
+
+The combined module at `44869d48e1` (merged with master `84a2b43de5`), measured by CI run 52035308630, job
+160891902970, is 3,501 B over its cap. Master alone measured 20,105,694 B; OKX Spot adds 12,239 B.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | 20117933 | 20114432 | 20128768 | 10835 | `ab248115fe5ea4de90eb0496a6c22fed4b77d877b718274fee84221a473530bd` |
