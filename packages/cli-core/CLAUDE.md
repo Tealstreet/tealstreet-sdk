@@ -380,7 +380,12 @@ ties by volume. An order may not: a venue, builder DEX, product or quote the use
 typed must be the market's, and several equal fits are a refusal. Such text resolves
 to `undefined`, so every "unknown symbol" path already sends nothing, and
 `marketRefusal` words the error with the choices. Conditions throw it, because `if not
-long X` would act on a market nobody could read. The rule and the refused fixture
+long X` would act on a market nobody could read. **Every part of an `either`/`both`
+resolves its markets (`ParsedCondition.resolveMarkets`) before the parts combine**:
+`some`/`every` stop early, so a refused part that never ran used to let
+`if (either (price > 1) or (long BINANCE:BTCUSDT.P)) (buy …)` send. `when` resolves at
+arm time and refuses rather than arming. The bare-symbol shorthand sends a refused
+token to `symbol`, so it prints the refusal rather than "Unknown command". The rule and the refused fixture
 rows are the command bar's (NX `command-core` `args/typedMarket.ts`, TEAL-581):
 change both together.
 
