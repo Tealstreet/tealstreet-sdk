@@ -145,6 +145,8 @@ pub struct StoreView<'a> {
     pub orders_read: &'a dyn Fn(u64) -> OrdersRead,
     /// `order.extra?.remainingNative`, which the crate's `Order` does not carry.
     pub remaining_native: &'a dyn Fn(&Order) -> Option<f64>,
+    /// TS countMayBeLow: the live book may leave out an order the exchange holds on the side being judged.
+    pub count_may_be_low: bool,
 }
 
 impl StoreView<'_> {
@@ -542,6 +544,30 @@ fn seen_position(view: StoreView<'_>, symbol: &str, side: PositionSide) -> Optio
         })
 }
 
+/// A side stop placed outside a pass (a tighten's): the stops resting before it, its price and
+/// amount (0 is a Full stop).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SentSideStop {
+    pub before: BTreeSet<String>,
+    pub price: f64,
+    pub amount: f64,
+    /// A whole-position TP/SL was listed when it was sent (BloFin's one slot per side).
+    pub whole_tpsl_visible: bool,
+    /// It covers the part of the position the side's other stops leave open.
+    pub part: bool,
+}
+
+/// How a side stop's send ended ([`MaintainerState::side_stop_answered`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SideStopAnswer {
+    Placed,
+    /// `may_rest`: the outcome is unknown, so it may be on the venue.
+    Refused {
+        reason: Param,
+        may_rest: bool,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct SentStop {
     before: BTreeSet<String>,
@@ -793,7 +819,11 @@ fn past_price(side: PositionSide, at: Option<f64>, price: f64, market: &Market) 
 }
 
 /// BloFin keeps one entire-position TP/SL per side, so a whole take profit fills it as well.
-fn has_whole_position_tpsl(view: StoreView<'_>, symbol: &str, side: PositionSide) -> bool {
+pub(crate) fn has_whole_position_tpsl(
+    view: StoreView<'_>,
+    symbol: &str,
+    side: PositionSide,
+) -> bool {
     view.orders.iter().any(|order| {
         !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
             && !order.is_attached()
@@ -1136,7 +1166,7 @@ impl MaintainerState {
     }
 
     /// TS warnOnce: compares the text, as TS compares the translated string.
-    fn warn_once(&mut self, m: &str, message: RuntimeMessage, now: f64) {
+    pub fn warn_once(&mut self, m: &str, message: RuntimeMessage, now: f64) {
         self.warn(m, message, false, now);
     }
 
@@ -1852,6 +1882,143 @@ impl MaintainerState {
             awaiting.extend(ids.iter().cloned());
         }
         self.recheck_after(k, WHOLE_PENDING_MS);
+    }
+
+    /// TS placeSideStop after its send, for a pass and for a tighten's first stop alike: a refusal backs off, an
+    /// unknown outcome waits for a frame rather than sending a second, a placement is recorded as auto stop
+    /// loss's and held until a frame shows it. `m` is the side's key (`keys`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn side_stop_answered(
+        &mut self,
+        state: &mut AutoStopState,
+        view: StoreView<'_>,
+        (account, symbol, side): (&str, &str, PositionSide),
+        m: &str,
+        sent: SentSideStop,
+        result: &SendResult,
+        now: f64,
+    ) -> SideStopAnswer {
+        let k = m.split_once('\u{0}').map_or(m, |(_, k)| k);
+        let venue = view.exchange_name;
+        let SentSideStop {
+            before,
+            price,
+            amount,
+            whole_tpsl_visible,
+            part,
+        } = sent;
+        let SendResult::Failed {
+            message,
+            may_have_taken_effect,
+            fields,
+        } = result
+        else {
+            let ids: Vec<String> = match result {
+                SendResult::Done { ids } => ids.iter().map(|id| stop_row_id(venue, id)).collect(),
+                _ => Vec::new(),
+            };
+            if part {
+                self.part_refusals.remove(m);
+            } else {
+                self.clear_first_stop(m);
+                self.blofin_stop_slot_holds.remove(m);
+            }
+            // a sized stop leaves the slot as it was: only a whole one ends its backoff
+            if amount == 0.0 {
+                self.forget_blofin_stop_slot(m);
+            }
+            for id in &ids {
+                state.remember_own_auto_stop_on(id, account, symbol, side, now);
+            }
+            self.hold_for_frame(k, &ids, now);
+            self.note_unseen_stop(k, &ids, now);
+            self.stop_awaiting_frame.insert(
+                k.to_owned(),
+                SentStop {
+                    before,
+                    price,
+                    size: amount,
+                    required_ids: pairs_by_replacement(venue).then_some(ids),
+                },
+            );
+            return SideStopAnswer::Placed;
+        };
+        if *may_have_taken_effect {
+            self.hold_for_frame(k, &[], now);
+            self.note_unseen_stop(k, &[], now);
+            self.stop_awaiting_frame.insert(
+                k.to_owned(),
+                SentStop {
+                    before,
+                    price,
+                    size: amount,
+                    required_ids: pairs_by_replacement(venue).then(Vec::new),
+                },
+            );
+        } else {
+            let offline = !self.connection(account).connected;
+            // BloFin's 102114: the side's whole TP/SL slot is taken, so wait for it to free
+            let of_slot = venue == "blofin"
+                && amount == 0.0
+                && fields.venue_code.as_deref() == Some("102114");
+            let slot_retry = self
+                .blofin_stop_slot_retries
+                .get(m)
+                .copied()
+                .filter(|_| of_slot);
+            let refusals = if part {
+                &self.part_refusals
+            } else {
+                &self.first_stop_refusals
+            };
+            let last_delay = refusals
+                .get(m)
+                .map(|refusal| refusal.delay)
+                .or(slot_retry.map(|retry| retry.delay))
+                .unwrap_or(WHOLE_PENDING_MS / 2.0);
+            let delay = math_min(last_delay * 2.0, FIRST_STOP_MAX_BACKOFF_MS);
+            if of_slot {
+                self.blofin_stop_slot_retries.insert(
+                    m.to_owned(),
+                    BlofinStopSlotRetry {
+                        delay,
+                        retry_at: now + delay,
+                        refuted: slot_retry
+                            .is_some_and(|retry| retry.refuted || retry.retry_at > now),
+                        refused_at: now,
+                        position: seen_position(view, symbol, side),
+                    },
+                );
+                self.blofin_stop_slot_holds.insert(
+                    m.to_owned(),
+                    BlofinStopSlotHold {
+                        refused_at: now,
+                        seen_occupied: whole_tpsl_visible
+                            || has_whole_position_tpsl(view, symbol, side),
+                    },
+                );
+            }
+            let refusals = if part {
+                &mut self.part_refusals
+            } else {
+                &mut self.first_stop_refusals
+            };
+            refusals.insert(
+                m.to_owned(),
+                Backoff {
+                    delay,
+                    retry_at: now + delay,
+                    offline,
+                    said: None,
+                },
+            );
+            self.recheck_after(k, delay);
+            self.record_retry(k, WriteAction::Place, delay, now);
+        }
+        SideStopAnswer::Refused {
+            reason: Param::Text(message.clone()),
+            may_rest: *may_have_taken_effect,
+        }
     }
 
     fn whole_pending(&self, k: &str, now: f64) -> bool {
@@ -2951,6 +3118,10 @@ pub struct SidePass {
 }
 
 impl SidePass {
+    pub fn side(&self) -> PositionSide {
+        self.side
+    }
+
     /// A round on `account`'s `symbol` `side`, under venue key `k` and memory key `m`.
     pub fn new(account: &str, symbol: &str, side: PositionSide, k: &str, m: &str) -> Self {
         SidePass {
@@ -3565,6 +3736,9 @@ impl SidePass {
     }
 
     fn next_step(&mut self, ctx: &mut PassContext<'_, '_>) -> PassStep {
+        if !ctx.view.orders_loaded {
+            return PassStep::Finished;
+        }
         let step = self.advance(ctx);
         if let PassStep::Send(action) = &step {
             self.record_sent(ctx, action);
@@ -3889,15 +4063,18 @@ impl SidePass {
             }
             Stage::AwaitReplaceCancel { stop, after } => {
                 let refused = match result {
-                    // a cancel refused because the order is already gone has done its job
+                    // a cancel refused because the order is already gone has done its job; an
+                    // unloaded list proves nothing gone
                     SendResult::Failed {
                         message,
                         may_have_taken_effect,
                         ..
-                    } => live_row(&ctx.view, &stop.id).map(|_| {
-                        let gone = says_order_gone(&message);
-                        (Param::Text(message), gone, may_have_taken_effect)
-                    }),
+                    } => (!ctx.view.orders_loaded || live_row(&ctx.view, &stop.id).is_some()).then(
+                        || {
+                            let gone = says_order_gone(&message);
+                            (Param::Text(message), gone, may_have_taken_effect)
+                        },
+                    ),
                     _ => None,
                 };
                 if let Some((error, gone, unknown)) = refused.clone()
@@ -4084,148 +4261,47 @@ impl SidePass {
                 amount,
                 whole_tpsl_visible,
                 part,
-            } => match result {
-                SendResult::Failed {
-                    message,
-                    may_have_taken_effect,
-                    fields,
-                } => {
-                    if may_have_taken_effect {
-                        ctx.maintainer.hold_for_frame(&k, &[], now);
-                        ctx.maintainer.note_unseen_stop(&k, &[], now);
-                        ctx.maintainer.stop_awaiting_frame.insert(
-                            k.clone(),
-                            SentStop {
-                                before,
-                                price,
-                                size: amount,
-                                required_ids: pairs_by_replacement(ctx.view.exchange_name)
-                                    .then(Vec::new),
-                            },
-                        );
-                    } else {
-                        let offline = !ctx.maintainer.connection(&self.account).connected;
-                        // BloFin's 102114: the side's whole TP/SL slot is taken, so wait for it to free
-                        let of_slot = ctx.view.exchange_name == "blofin"
-                            && amount == 0.0
-                            && fields.venue_code.as_deref() == Some("102114");
-                        let slot_retry = ctx
-                            .maintainer
-                            .blofin_stop_slot_retries
-                            .get(&m)
-                            .copied()
-                            .filter(|_| of_slot);
-                        let refusals = if part {
-                            &ctx.maintainer.part_refusals
-                        } else {
-                            &ctx.maintainer.first_stop_refusals
-                        };
-                        let last_delay = refusals
-                            .get(&m)
-                            .map(|refusal| refusal.delay)
-                            .or(slot_retry.map(|retry| retry.delay))
-                            .unwrap_or(WHOLE_PENDING_MS / 2.0);
-                        let delay = math_min(last_delay * 2.0, FIRST_STOP_MAX_BACKOFF_MS);
-                        if of_slot {
-                            ctx.maintainer.blofin_stop_slot_retries.insert(
-                                m.clone(),
-                                BlofinStopSlotRetry {
-                                    delay,
-                                    retry_at: now + delay,
-                                    refuted: slot_retry
-                                        .is_some_and(|retry| retry.refuted || retry.retry_at > now),
-                                    refused_at: now,
-                                    position: seen_position(ctx.view, &self.symbol, self.side),
-                                },
-                            );
-                            ctx.maintainer.blofin_stop_slot_holds.insert(
-                                m.clone(),
-                                BlofinStopSlotHold {
-                                    refused_at: now,
-                                    seen_occupied: whole_tpsl_visible
-                                        || has_whole_position_tpsl(
-                                            ctx.view,
-                                            &self.symbol,
-                                            self.side,
-                                        ),
-                                },
-                            );
-                        }
-                        let refusals = if part {
-                            &mut ctx.maintainer.part_refusals
-                        } else {
-                            &mut ctx.maintainer.first_stop_refusals
-                        };
-                        refusals.insert(
-                            m.clone(),
-                            Backoff {
-                                delay,
-                                retry_at: now + delay,
-                                offline,
-                                said: None,
-                            },
-                        );
+            } => {
+                let sent = SentSideStop {
+                    before,
+                    price,
+                    amount,
+                    whole_tpsl_visible,
+                    part,
+                };
+                let answered = ctx.maintainer.side_stop_answered(
+                    ctx.state,
+                    ctx.view,
+                    (&self.account, &self.symbol, self.side),
+                    &m,
+                    sent,
+                    &result,
+                    now,
+                );
+                match answered {
+                    SideStopAnswer::Placed => Ok(After::Done),
+                    // it is waited for: nothing says yet that the part has no stop
+                    SideStopAnswer::Refused {
+                        reason,
+                        may_rest: true,
+                    } => Err(PassError::Move(reason)),
+                    SideStopAnswer::Refused { reason, .. } => {
                         self.refused = Some(if part {
                             RefusedWrite::Part
                         } else {
                             RefusedWrite::FirstStop
                         });
-                        ctx.maintainer.recheck_after(&k, delay);
-                        ctx.maintainer
-                            .record_retry(&k, WriteAction::Place, delay, now);
+                        Err(match self.uncovered {
+                            Some((uncovered, size)) => PassError::PartUncovered {
+                                reason,
+                                uncovered,
+                                size,
+                            },
+                            None => PassError::Move(reason),
+                        })
                     }
-                    let reason = Param::Text(message);
-                    // one that may rest is waited for: nothing says yet that the part has no stop
-                    Err(match self.uncovered.filter(|_| !may_have_taken_effect) {
-                        Some((uncovered, size)) => PassError::PartUncovered {
-                            reason,
-                            uncovered,
-                            size,
-                        },
-                        None => PassError::Move(reason),
-                    })
                 }
-                _ => {
-                    let venue = ctx.view.exchange_name;
-                    let ids: Vec<String> = match result {
-                        SendResult::Done { ids } => {
-                            ids.iter().map(|id| stop_row_id(venue, id)).collect()
-                        }
-                        _ => Vec::new(),
-                    };
-                    if part {
-                        ctx.maintainer.part_refusals.remove(&m);
-                    } else {
-                        ctx.maintainer.clear_first_stop(&m);
-                        ctx.maintainer.blofin_stop_slot_holds.remove(&m);
-                    }
-                    // a sized stop leaves the slot as it was: only a whole one ends its backoff
-                    if amount == 0.0 {
-                        ctx.maintainer.forget_blofin_stop_slot(&m);
-                    }
-                    for id in &ids {
-                        ctx.state.remember_own_auto_stop_on(
-                            id,
-                            &self.account,
-                            &self.symbol,
-                            self.side,
-                            now,
-                        );
-                    }
-                    ctx.maintainer.hold_for_frame(&k, &ids, now);
-                    ctx.maintainer.note_unseen_stop(&k, &ids, now);
-                    ctx.maintainer.stop_awaiting_frame.insert(
-                        k.clone(),
-                        SentStop {
-                            before,
-                            price,
-                            size: amount,
-                            required_ids: pairs_by_replacement(venue).then_some(ids),
-                        },
-                    );
-                    Ok(After::Done)
-                }
-            },
+            }
             other => {
                 self.stage = other;
                 return PassStep::Finished;
@@ -4239,6 +4315,10 @@ impl SidePass {
         ctx: &mut PassContext<'_, '_>,
         outcome: Result<After, PassError>,
     ) -> PassStep {
+        // Keep the acknowledgement's evidence, then wait for current rows before planning.
+        if !ctx.view.orders_loaded {
+            return PassStep::Finished;
+        }
         match outcome {
             Ok(After::Stop(index)) => {
                 self.stage = Stage::Stops(index);
@@ -4497,6 +4577,7 @@ impl SidePass {
         if !ctx
             .state
             .may_be_next_trade(&self.account, &self.symbol, self.side)
+            && !ctx.view.count_may_be_low
         {
             return planned;
         }
@@ -4715,6 +4796,11 @@ impl SidePass {
             }
             self.landed = landed;
         }
+        let at = stop_trigger_of(&stop);
+        // no recheck: what proves the count wakes the resident (TEAL-1150)
+        if ctx.view.count_may_be_low && loosens(self.side, at, price) {
+            return Ok(None);
+        }
         // one that never showed is only looked for: the stop is judged as it rests
         let unseen = ctx.maintainer.unseen_replacements.get(&pending_key);
         if ctx
@@ -4730,7 +4816,6 @@ impl SidePass {
         {
             return self.replace(ctx, stop, price, &plan, None, After::Stop(index + 1));
         }
-        let at = stop_trigger_of(&stop);
         let clamped = matches!(&plan.result, AutoStopOrRefused::Price(at)
             if at.clamped_by_liquidation || at.clamped_by_venue_band);
         if same_price(at, price, &plan.market)

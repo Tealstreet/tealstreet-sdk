@@ -1068,7 +1068,7 @@ Two things that must not be re-simplified:
 `change` is bybit's own net for the row. It is deliberately NOT used to derive the fee —
 its exact composition is undocumented here — so the emitted incomes sum to
 `cashFlow + funding - fee` rather than to `change`. Category comes from the row `type`
-(`TRADE`/`DELIVERY` → realized PnL, `SETTLEMENT` → funding, `TRANSFER_*` → transfer,
+(`TRADE`/`DELIVERY`/`SETTLEMENT` → realized PnL, `TRANSFER_*` → transfer,
 `LIQUIDATION` → liquidation, `FEE_REFUND` → rebate); `incomeType` keeps the binance-style
 uppercase spellings the journal aggregator recognises.
 

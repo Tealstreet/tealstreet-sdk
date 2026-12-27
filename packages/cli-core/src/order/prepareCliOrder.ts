@@ -63,13 +63,14 @@ export const prepareCliOrder = <T extends { symbol: string; type: PlaceOrderOpts
     market,
     exchangeName,
     positions: exchange.store?.positions ?? [],
+    loaded: exchange.store?.loaded,
     restingOrders: (exchange.store?.orders ?? []).filter((order) => !replacing.some(({ id }) => id === order.id)),
     ticker: exchange.store?.tickers?.find((t) => t.symbol === opts.symbol),
     bitgetAccountMode: exchange.bitgetAccountMode,
     onCut: (cut) => notice(cutText(cut, market.precision?.amount)),
   });
 
-  // Enforced risk mode (TEAL-471): last, on the rounded size, so the cap is never rounded back up. The core caps
+  // Enforced risk mode (TEAL-471): last, on the rounded size, so the cap is never rounded back up. The crate caps
   // in whole lots, so the sent size needs no second rounding.
   return gateCliOrder(exchange, market, clamped);
 };

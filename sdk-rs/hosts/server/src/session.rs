@@ -3899,6 +3899,8 @@ pub fn socket_health(summary: SocketSummary) -> Value {
         "privateHealthy": summary.private_healthy,
         "publicInitialized": summary.public_initialized,
         "privateInitialized": summary.private_initialized,
+        "businessInitialized": summary.business_initialized,
+        "businessDisconnectCount": summary.business_disconnect_count,
         "publicLastMessage": summary.public_last_message,
         "privateLastMessage": summary.private_last_message,
         "publicCloseCode": summary.public.close_code,
@@ -4222,7 +4224,14 @@ fn notice_to_msg(
                 };
                 let _ = out.send(envelope::msg(name, "error", data));
             } else if notice["code"] == "order.partially_filled" {
-                let _ = out.send(envelope::msg(name, "warning", json!([notice["message"]])));
+                // Only the fill's own notice has numbers; the others with this code are text alone.
+                let fields = &notice["fields"];
+                let data = if fields.get("filled").is_some() {
+                    json!([notice["message"], fields])
+                } else {
+                    json!([notice["message"]])
+                };
+                let _ = out.send(envelope::msg(name, "warning", data));
             }
         }
         ("deactivate", _) => {
@@ -7851,6 +7860,16 @@ mod tests {
         assert_eq!(warning["d"]["op"], "warning");
         assert_eq!(warning["d"]["data"], json!(["m"]));
 
+        // Its numbers go beside the text, when the engine gave them.
+        let fill =
+            json!({"orderId":"1","symbol":"BTC-PERP","side":"sell","amount":2.0,"filled":0.5});
+        let mut detailed = partial.clone();
+        detailed["fields"] = fill.clone();
+        notice_to_msg(&out, "acct", &detailed, &pending);
+        sent.try_recv().unwrap();
+        let warning: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(warning["d"]["data"], json!(["m", fill]));
+
         // Any other warning or code stays on `engine-event` only.
         for event in [
             json!({"type":"event","level":"warn","code":"order.rejected","message":"m"}),
@@ -7988,6 +8007,8 @@ mod tests {
             private_healthy: true,
             public_initialized: true,
             private_initialized: true,
+            business_initialized: false,
+            business_disconnect_count: 2,
             public_last_message: Some(5),
             private_last_message: Some(7),
             public: safe_cex_native::SocketDiagnostics {
@@ -8000,7 +8021,8 @@ mod tests {
         assert_eq!(
             health,
             json!({"publicHealthy":true,"privateHealthy":true,"publicInitialized":true,
-                "privateInitialized":true,"publicLastMessage":5,"privateLastMessage":7,
+                "privateInitialized":true,"businessInitialized":false,"businessDisconnectCount":2,
+                "publicLastMessage":5,"privateLastMessage":7,
                 "publicCloseCode":1006,"publicCloseCountTotal":3,"publicCloseStreak":1,
                 "publicReconnectPaused":false,"privateCloseCode":null,"privateCloseCountTotal":0,
                 "privateCloseStreak":0,"privateReconnectPaused":false})

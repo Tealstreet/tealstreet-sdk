@@ -303,6 +303,8 @@ struct Job {
     /// The amended order's side and kind: what its lost replacement costs.
     amended: Option<(OrderSide, OrderType)>,
     protect: Option<StopProtect>,
+    /// An amend's new total, until its cancel's reply sizes the replacement.
+    resize: Option<Resize>,
     refused: Option<Box<NativeOrder>>,
     restoring: bool,
     /// Linked unfilled entries whose legs follow their cancellation (TEAL-180).
@@ -422,6 +424,77 @@ struct StopProtect {
     restore: Box<NativeOrder>,
     /// True once that reply proves the cancel and something is left to protect.
     restorable: bool,
+}
+
+/// Backpack has no order modify: an amend cancels, then places what the fills
+/// leave of the new total, counting those that landed during the cancel (TEAL-1160).
+struct Resize {
+    id: String,
+    symbol: String,
+    kind: OrderType,
+    total: f64,
+    /// Fills known when the edit was planned.
+    filled: f64,
+    step: f64,
+    min: f64,
+}
+
+impl Resize {
+    fn stop(&self) -> bool {
+        matches!(self.kind, OrderType::StopLoss | OrderType::TakeProfit)
+    }
+
+    /// What the cancel's reply proves filled. Backpack documents all three fields
+    /// as required on it.
+    fn executed(&self, body: &str) -> Option<f64> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Proof {
+            id: String,
+            status: String,
+            executed_quantity: crate::wire::Number,
+        }
+        serde_json::from_str::<Proof>(body)
+            .ok()
+            .filter(|proof| {
+                proof.id == self.id
+                    && matches!(proof.status.as_str(), "Cancelled" | "Expired" | "Filled")
+            })
+            .map(|proof| proof.executed_quantity.0)
+            .filter(|n| n.is_finite() && *n >= 0.0)
+    }
+
+    /// The replacement's quantity, or why nothing is placed.
+    fn left(&self, executed: f64) -> Result<String, VenueError> {
+        let symbol = &self.symbol;
+        let what = if self.stop() {
+            what(self.kind)
+        } else {
+            "order"
+        };
+        let filled = executed.max(self.filled);
+        let rejected = |message: String| VenueError::new(message).kind(ErrorKind::Rejected);
+        let left = num::left_of_total(self.total, filled).map_err(|_| {
+            rejected(format!(
+                "Your {symbol} {what} had already filled {} before the change, so nothing more was placed",
+                num::format(filled)
+            ))
+        })?;
+        if let Ok(quantity) = formatted(left, self.step)
+            && (filled == 0.0 || left >= self.min)
+        {
+            return Ok(quantity);
+        }
+        let mut error = rejected(format!(
+            "Your {symbol} {what} was cancelled and the rest was not placed: the {} left to fill is below Backpack’s minimum of {}",
+            num::format(num::adjust(left, self.step)),
+            num::format(self.min)
+        ));
+        error.protection = self
+            .stop()
+            .then_some(safe_cex_engine::error::Protection::Unprotected);
+        Err(error)
+    }
 }
 
 fn append_step(job: &mut Job, step: Step) {
@@ -963,6 +1036,7 @@ impl Backpack {
         };
         let mut protect = None;
         let mut linked = None;
+        let mut resize = None;
         let watch_links = matches!(&command, Command::CancelOrders { .. });
         let cancel_ids = match &command {
             Command::CancelOrders { ids, .. } => ids.clone(),
@@ -1026,8 +1100,8 @@ impl Backpack {
                     if amount.unwrap_or(old.amount) <= 0. {
                         return Err("Backpack amended total must be positive".into());
                     }
-                    // Backpack replaces an order, so only what its fills leave is placed (TEAL-866).
-                    let left = num::left_of_total(amount.unwrap_or(old.amount), old.filled)?;
+                    let total = amount.unwrap_or(old.amount);
+                    let left = num::left_of_total(total, old.filled)?;
                     let edited = |price: Option<f64>, amount: f64| PlaceOrderOpts {
                         symbol: old.symbol.clone(),
                         kind: old.kind,
@@ -1052,11 +1126,15 @@ impl Backpack {
                         attached_stop_scope: None,
                         replaces_order_id: None,
                     };
-                    let o = edited(price, left);
+                    let mut o = edited(price, left);
                     let execution_price = old
                         .extra
                         .as_ref()
                         .and_then(|extra| extra.conditional_order_price);
+                    // A trigger-limit's edited price is its trigger; its own limit stays (TEAL-1160).
+                    if let Some(limit) = execution_price {
+                        o.trigger_price = o.price.replace(limit);
+                    }
                     if matches!(old.kind, OrderType::StopLoss | OrderType::TakeProfit)
                         || execution_price.is_some()
                     {
@@ -1079,6 +1157,27 @@ impl Backpack {
                     {
                         return Err(refusal);
                     }
+                    let market = cx
+                        .store
+                        .market(&old.symbol)
+                        .ok_or_else(|| format!("Market not found: {}", old.symbol))?;
+                    if old.filled > 0.0 && left < market.limits.amount.min {
+                        return Err(format!(
+                            "Your {} order was not changed: the {} left to fill is below Backpack’s minimum of {}",
+                            old.symbol,
+                            num::format(num::adjust(left, market.precision.amount)),
+                            num::format(market.limits.amount.min)
+                        ));
+                    }
+                    resize = Some(Resize {
+                        id: id.clone(),
+                        symbol: old.symbol.clone(),
+                        kind: old.kind,
+                        total,
+                        filled: old.filled,
+                        step: market.precision.amount,
+                        min: market.limits.amount.min,
+                    });
                     let mut steps = self.placement_steps(cx, &o)?;
                     steps.insert(
                         0,
@@ -1168,6 +1267,7 @@ impl Backpack {
                         amendment,
                         amended,
                         protect,
+                        resize,
                         refused: None,
                         restoring: false,
                         cascade: linked,
@@ -1650,6 +1750,7 @@ impl Backpack {
         response: Response<'_>,
     ) {
         let mut recorded = false;
+        let mut ended = None;
         if let Some(managed) = &request.managed {
             if cx
                 .validate_plan_delivery(&managed.plan, &managed.context)
@@ -1830,6 +1931,17 @@ impl Backpack {
                         }
                     }
                     validate_ack(response.body)?;
+                    let resize = self
+                        .trading
+                        .jobs
+                        .get(&request.command)
+                        .and_then(|job| job.resize.as_ref());
+                    let executed = resize.and_then(|resize| resize.executed(response.body));
+                    // A stop still gets its planned replacement: it is reduce-only, and
+                    // withholding it would leave the position with no stop.
+                    if executed.is_none() && resize.is_some_and(|resize| !resize.stop()) {
+                        return Err("Backpack did not report the cancelled order's fills".into());
+                    }
                     accept_trade(cx, &request, vec![])?;
                     recorded = request.managed.is_some();
                     self.record_write(
@@ -1853,6 +1965,26 @@ impl Backpack {
                             o.status = OrderStatus::Canceled;
                         }
                     });
+                    if let Some(job) = self.trading.jobs.get_mut(&request.command)
+                        && let Some(resize) = job.resize.take()
+                        && let Some(executed) = executed
+                    {
+                        let streamed = cx.store.order(id).map_or(0.0, |order| order.filled);
+                        match (
+                            resize.left(executed.max(streamed)),
+                            job.steps.get_mut(job.next),
+                        ) {
+                            (Ok(left), Some(Step::Place { order, .. })) => {
+                                if order.trigger_quantity.is_some() {
+                                    order.trigger_quantity = Some(left);
+                                } else {
+                                    order.quantity = Some(left);
+                                }
+                            }
+                            (Err(error), _) => ended = Some(error),
+                            _ => {}
+                        }
+                    }
                     let link = match &request.step {
                         Step::Cancel { link, .. } => *link,
                         _ => None,
@@ -1941,6 +2073,9 @@ impl Backpack {
             }
             Ok(())
         })();
+        if let Some(error) = ended {
+            return self.end_amend(cx, &request, error);
+        }
         match result {
             Ok(()) => {
                 if self
@@ -2072,6 +2207,23 @@ impl Backpack {
                 self.trade_failed(cx, request, error)
             }
         }
+    }
+    /// An amend whose cancel landed and whose replacement is withheld.
+    fn end_amend(&mut self, cx: &mut Cx<'_, Pending>, request: &Request, mut error: VenueError) {
+        let Some(managed) = &request.managed else {
+            return;
+        };
+        error.presents = true;
+        if let Some(job) = self.trading.jobs.get_mut(&request.command) {
+            let withheld = not_sent(error.message.clone());
+            for indices in &job.elements[job.next..] {
+                record_failure(&mut job.write_plan, indices, &withheld);
+            }
+            error = job.write_plan.attach(error);
+        }
+        let _ = cx.finish_plan_call(&managed.plan, &managed.slot, &managed.context);
+        let _ = cx.override_plan_failure_message(&managed.plan, &error.message);
+        let _ = cx.fail_plan(&managed.plan, error);
     }
     pub(crate) fn trade_failed(
         &mut self,

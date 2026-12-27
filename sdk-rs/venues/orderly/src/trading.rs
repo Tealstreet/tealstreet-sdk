@@ -64,6 +64,7 @@ enum Effect {
         symbol: String,
         side: OrderSide,
         mode: MarginType,
+        restore: Restore,
     },
     Cancel {
         orders: Vec<Order>,
@@ -86,6 +87,28 @@ enum Effect {
         mode: MarginType,
     },
 }
+/// What a refused positional POST leaves behind (TEAL-956): Orderly keeps one positional TP/SL
+/// per side, so a rebuild cancels the old pair before it posts the new one.
+#[derive(Clone, Copy, PartialEq)]
+enum Restore {
+    /// No pair was cancelled for this POST.
+    Nothing,
+    /// It replaces a cancelled pair: a refusal puts these prices back.
+    Prior {
+        stop: Option<f64>,
+        take: Option<f64>,
+    },
+    /// It is the put-back, or a cancel's surviving legs: if it fails, those legs are gone.
+    Protection { stop: bool, take: bool },
+}
+/// The legs a failed positional write took away, as a notice names them.
+fn legs_named(stop: bool, take: bool) -> (&'static str, &'static str) {
+    match (stop, take) {
+        (true, true) => ("stop and take profit", "stop or take profit"),
+        (false, true) => ("take profit", "take profit"),
+        _ => ("stop", "stop"),
+    }
+}
 struct Job {
     command: CommandId,
     steps: VecDeque<Step>,
@@ -97,8 +120,10 @@ struct Job {
     waiting: Option<Waiting>,
     scopes: HashSet<String>,
     superseded: bool,
-    /// A write took effect, so a later failure cannot mean nothing happened.
-    effective: bool,
+    /// Writes that took effect, so a later failure cannot mean nothing happened.
+    effective: u32,
+    /// Writes a confirmed put-back cancelled out: the rebuild's cancel and the put-back itself.
+    undone: u32,
     ladder: bool,
     /// How many requests were not sent, and why.
     unsent: Option<(usize, &'static str)>,
@@ -295,6 +320,7 @@ impl Orderly {
                 symbol: symbol.into(),
                 side,
                 mode: mode_,
+                restore: Restore::Nothing,
             },
         })
     }
@@ -374,10 +400,16 @@ impl Orderly {
             );
         }
         let mut seen = HashSet::new();
+        let (mut prior_stop, mut prior_take) = (None, None);
         for o in &siblings {
             let key = if o.kind == OrderType::StopLoss { 0 } else { 1 };
             if !seen.insert(key) {
                 return Err("Orderly duplicate protective sibling".into());
+            }
+            if key == 0 {
+                prior_stop = Some(o.price);
+            } else {
+                prior_take = Some(o.price);
             }
             if key == 0 && stop.is_none() {
                 stop = Some(o.price);
@@ -386,10 +418,17 @@ impl Orderly {
             }
         }
         let mut steps = VecDeque::new();
+        let mut post = self.pair(cx, symbol, side, mode_, stop, take)?;
         if !siblings.is_empty() {
             steps.push_back(self.cancel(siblings, parents.into_iter().next())?);
+            if let Effect::Pair { restore, .. } = &mut post.effect {
+                *restore = Restore::Prior {
+                    stop: prior_stop,
+                    take: prior_take,
+                };
+            }
         }
-        steps.push_back(self.pair(cx, symbol, side, mode_, stop, take)?);
+        steps.push_back(post);
         Ok(steps)
     }
     fn cancel(&self, orders: Vec<Order>, parent: Option<String>) -> Result<Step, String> {
@@ -425,10 +464,15 @@ impl Orderly {
                 "Orderly protective state is still reconciling after an interrupted command".into(),
             );
         }
+        // Every SL/TP is sent as the position's CLOSE_POSITION leg, so amount 0 is
+        // the whole-position stop Auto SL asks for (TEAL-956); other sizes keep the minimum.
+        let whole_position =
+            matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit) && o.amount == 0.0;
         if !market.active
-            || !o.amount.is_finite()
-            || o.amount <= 0.0
-            || num::adjust(o.amount, market.precision.amount) < market.limits.amount.min
+            || !whole_position
+                && (!o.amount.is_finite()
+                    || o.amount <= 0.0
+                    || num::adjust(o.amount, market.precision.amount) < market.limits.amount.min)
         {
             return Err("Orderly amount must meet the market minimum".into());
         }
@@ -714,7 +758,14 @@ impl Orderly {
                 }
                 steps.push_back(self.cancel(siblings, Some(parent.clone()))?);
                 if stop.is_some() || take.is_some() {
-                    steps.push_back(self.pair(cx, &order.symbol, order.side, mode_, stop, take)?);
+                    let mut post = self.pair(cx, &order.symbol, order.side, mode_, stop, take)?;
+                    if let Effect::Pair { restore, .. } = &mut post.effect {
+                        *restore = Restore::Protection {
+                            stop: stop.is_some(),
+                            take: take.is_some(),
+                        };
+                    }
+                    steps.push_back(post);
                 }
             } else {
                 steps.push_back(self.cancel(vec![order.clone()], None)?);
@@ -1033,7 +1084,8 @@ impl Orderly {
             waiting: None,
             scopes,
             superseded: false,
-            effective: false,
+            effective: 0,
+            undone: 0,
             ladder: cx.is_ladder(id),
             unsent: None,
         })
@@ -1247,7 +1299,7 @@ impl Orderly {
                 safe_cex_engine::stopped_early(job.ids.len(), job.total, unsent, reason)
             });
             if let Some(mut error) = job.error.or(stopped) {
-                if (job.effective || !job.ids.is_empty())
+                if (job.effective > job.undone || !job.ids.is_empty())
                     && matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent))
                 {
                     error.outcome = None;
@@ -1379,6 +1431,7 @@ impl Orderly {
                     symbol,
                     side,
                     mode,
+                    restore,
                 } => {
                     #[derive(Deserialize)]
                     struct Row {
@@ -1444,12 +1497,22 @@ impl Orderly {
                             });
                         }
                     }
-                    self.trading
-                        .active
-                        .as_mut()
-                        .unwrap()
-                        .ids
-                        .extend(ids.clone());
+                    let job = self.trading.active.as_mut().unwrap();
+                    if let Restore::Protection { stop, take } = restore
+                        && job.error.is_some()
+                    {
+                        // The put-back restores what was there, so the refusal stays a refusal.
+                        job.undone += 2;
+                        let (legs, _) = legs_named(*stop, *take);
+                        let were = if *stop && *take { "were" } else { "was" };
+                        cx.notice(
+                            Level::Warn,
+                            code::ORDERS_REPLACED,
+                            format!("Orderly refused the new order on {symbol}, so the previous {legs} {were} put back"),
+                        );
+                    } else {
+                        job.ids.extend(ids.clone());
+                    }
                     self.account.order_revisions[1] += 1;
                     if !self.pair_known(cx, &parent, &ids, *legs) {
                         let wait = Waiting {
@@ -1677,7 +1740,7 @@ impl Orderly {
                 .as_mut()
                 .filter(|j| j.command == request.command)
         {
-            job.effective = true;
+            job.effective += 1;
         }
         if self
             .trading
@@ -1713,7 +1776,9 @@ impl Orderly {
         uncertain: bool,
     ) {
         let lost = uncertain || error.outcome == Some(Outcome::Unknown);
-        let error = if lost { ambiguous_write(error) } else { error };
+        let mut error = if lost { ambiguous_write(error) } else { error };
+        let mut put_back = None;
+        let mut unprotected = None;
         match request.step.effect {
             Effect::Place(order) if !uncertain => cx.store.remove_orders(&[&order.id]),
             Effect::Place(order) => {
@@ -1728,7 +1793,45 @@ impl Orderly {
                     });
                 }
             }
-            Effect::Pair { legs, .. } => {
+            Effect::Pair {
+                legs,
+                ref symbol,
+                side,
+                mode,
+                restore,
+            } => {
+                match restore {
+                    // An unknown outcome may have placed it: nothing is ever resent then.
+                    Restore::Prior { stop, take } if !lost => {
+                        match self.pair(cx, symbol, side, mode, stop, take) {
+                            Ok(mut step) => {
+                                if let Effect::Pair { restore, .. } = &mut step.effect {
+                                    *restore = Restore::Protection {
+                                        stop: stop.is_some(),
+                                        take: take.is_some(),
+                                    };
+                                }
+                                put_back = Some(step);
+                            }
+                            Err(e) => {
+                                unprotected =
+                                    Some((symbol.clone(), stop.is_some(), take.is_some(), e))
+                            }
+                        }
+                    }
+                    Restore::Prior { stop, take } => {
+                        let (legs, _) = legs_named(stop.is_some(), take.is_some());
+                        cx.notice(
+                            Level::Error,
+                            code::CHILD_LEG_FAILED,
+                            format!("Orderly cancelled the previous {legs} on {symbol}, and the new order may still be open. Check open orders"),
+                        );
+                    }
+                    Restore::Protection { stop, take } => {
+                        unprotected = Some((symbol.clone(), stop, take, error.message.clone()));
+                    }
+                    Restore::Nothing => {}
+                }
                 if let Some(job) = self
                     .trading
                     .active
@@ -1763,6 +1866,35 @@ impl Orderly {
             }
             _ => {}
         }
+        if let Some((symbol, stop, take, detail)) = &unprotected {
+            let (legs, gone) = legs_named(*stop, *take);
+            // A lost put-back keeps the venue's words in `venue_message` (ambiguous_write).
+            let (what, detail) = if lost {
+                (
+                    format!(
+                        "Orderly could not confirm it put back the {legs} on {symbol}, so it may have no {gone}"
+                    ),
+                    "",
+                )
+            } else {
+                (
+                    format!(
+                        "Orderly could not put back the {legs} on {symbol}, so it has no {gone}"
+                    ),
+                    detail.trim_end_matches('.'),
+                )
+            };
+            cx.notice(
+                Level::Error,
+                code::CHILD_LEG_FAILED,
+                format!("{what}. Check open orders"),
+            );
+            error.message = if detail.is_empty() {
+                format!("{what}. Check open orders")
+            } else {
+                format!("{what}: {detail}. Check open orders")
+            };
+        }
         cx.command_error(request.command, &error.message);
         let Some(job) = self
             .trading
@@ -1774,19 +1906,30 @@ impl Orderly {
         };
         // The first uncertainty owns the terminal warning and its diagnostics;
         // a definitive earlier refusal must not hide a later ambiguous write.
-        if lost
-            && job
-                .error
-                .as_ref()
-                .is_none_or(|first| first.outcome != Some(Outcome::Unknown))
-        {
+        let earlier_unknown = job
+            .error
+            .as_ref()
+            .is_some_and(|first| first.outcome == Some(Outcome::Unknown));
+        if lost && !earlier_unknown {
             job.error = Some(error.outcome(Outcome::Unknown));
+        } else if unprotected.is_some() {
+            // A side left without its stop outranks the refusal that caused it.
+            let outcome = if lost || earlier_unknown {
+                Some(Outcome::Unknown)
+            } else {
+                error.outcome
+            };
+            error.outcome = outcome;
+            job.error = Some(error);
         } else {
             job.error.get_or_insert(error);
         }
         // Bulk cancellation's two families are independent writes, not replacements.
         if !job.keep_going {
             job.steps.clear();
+        }
+        if let Some(step) = put_back {
+            job.steps.push_front(step);
         }
         self.trade_next(cx);
     }
