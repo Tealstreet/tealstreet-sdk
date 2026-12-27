@@ -420,13 +420,19 @@ describe("the host sends the crate's stop on the venue's protective trigger (TEA
     expect(sent.tpTriggerType).toBe(tpTriggerType);
   });
 
-  it('uses Mark for a governed KuCoin stop without a TP, dropping a stray TP source', () => {
-    // KuCoin sends one shared source, the TP's when one is set, so a stray TP source would override Mark
-    admit = stopped();
-    const sent = prepareCliOrder(venue('kucoin'), marketBuy(0.01, { tpTriggerType: OrderStopTriggerType.LastPrice }));
-    expect(sent.slTriggerType).toBe(OrderStopTriggerType.MarkPrice);
-    expect(sent.tpTriggerType).toBeUndefined();
-  });
+  it.each([undefined, OrderStopTriggerType.MarkPrice])(
+    'keeps a governed KuCoin stop without a TP on Last (%s), dropping a stray TP source',
+    (slTriggerType) => {
+      // KuCoin sends one shared source, the TP's when one is set, so a stray TP source would override Last
+      admit = stopped();
+      const sent = prepareCliOrder(
+        venue('kucoin'),
+        marketBuy(0.01, { slTriggerType, tpTriggerType: OrderStopTriggerType.MarkPrice }),
+      );
+      expect(sent.slTriggerType).toBe(OrderStopTriggerType.LastPrice);
+      expect(sent.tpTriggerType).toBeUndefined();
+    },
+  );
 
   it.each(['binance', 'kucoin'])("keeps the caller's sources on a %s buy the crate sends reduce-only", (name) => {
     admit = admitting(0.01, { reduceOnly: true });

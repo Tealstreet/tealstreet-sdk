@@ -1907,7 +1907,8 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   caller id elsewhere; the resident remembers the ids it placed. They trigger
   on mark wherever the venue's metadata lists mark (`sl_trigger_type`, from the crate's
   `auto_stop_trigger`, TEAL-755); elsewhere no source is sent and the venue's default stands.
-  KuCoin Futures keeps its default (last) until it keeps mark fresh without an open book. The
+  KuCoin Futures keeps its default (last) until it keeps mark fresh without an open book, and
+  Coinbase lists mark only on its USDC perpetuals. The
   price is still chosen against last, so a stop within the mark/last spread may trigger at once. A journal
   line `resident auto stop <kind>` precedes each write's order audit line. Outcomes map as TS
   `mayHaveTakenEffect`: `notSent` and `rejected` with no kept order took no effect (the maintainer

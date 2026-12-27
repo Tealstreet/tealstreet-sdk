@@ -335,18 +335,24 @@ const applyAdmission = (
   if (outcome.reserved) noteCliSendReserved(account, exchange, sendId, order.symbol);
 
   // Only an opening carries the enforced-risk stop; a reducing part keeps the caller's sources. KuCoin
-  // encodes one source for both attached legs, so a bracket with a TP keeps the caller's pair as sent.
+  // encodes one source for both attached legs, so a bracket with a TP keeps the caller's pair as sent. Its lone stop
+  // stays on last, as on every host: a mark stop there can't be amended without an open book (`MARK_UNMAINTAINABLE`).
   const opening = !outcome.reduceOnly;
   const kucoinBracket = exchange.name === 'kucoin' && order.takeProfit !== undefined;
   const slTriggerType =
     stopLoss === undefined
       ? undefined
-      : opening && !kucoinBracket
-        ? (resolveEnforcedRiskStopTrigger(
-            getExchangeMetadata(exchange.name as ExchangeName, { bitgetAccountMode: exchange.bitgetAccountMode }),
-            order.slTriggerType,
-          ) ?? order.slTriggerType)
-        : order.slTriggerType;
+      : !opening || kucoinBracket
+        ? order.slTriggerType
+        : exchange.name === 'kucoin'
+          ? OrderStopTriggerType.LastPrice
+          : (resolveEnforcedRiskStopTrigger(
+              getExchangeMetadata(exchange.name as ExchangeName, {
+                bitgetAccountMode: exchange.bitgetAccountMode,
+                symbol: order.symbol,
+              }),
+              order.slTriggerType,
+            ) ?? order.slTriggerType);
 
   // KuCoin sends the TP's source when one is set, so a stop without a TP drops a stray TP source.
   const strayKucoinTpSource =
