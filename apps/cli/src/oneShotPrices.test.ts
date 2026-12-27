@@ -7,8 +7,9 @@ import { MemoryPreprocessStore, type ExchangeLike } from '@tealstreet/cli-core';
 import { createPriceWait } from './oneShotPrices';
 import { findKeyRejection, stripAnsi, summarizeOneShot } from './oneShotResult';
 
-const market = (base: string) => ({ symbol: `${base}USDT`, base, quote: 'USDT' });
+const market = (base: string) => ({ id: `${base}USDT`, symbol: `${base}USDT`, base, quote: 'USDT' });
 const fakeExchange = () => ({
+  name: 'bybit',
   store: {
     loaded: { tickers: false },
     markets: [market('BTC'), market('ETH')],
@@ -124,6 +125,13 @@ describe('one-shot price wait', () => {
     exchange.store.tickers.push({ symbol: 'ETHUSDT', last: 1 });
     expect(await heldFor(wait.beforeStep('buy eth $100'))).toBe(0);
     expect(await heldFor(wait.beforeStep('buy $100'))).toBe(10_000);
+  });
+
+  it('does not hold a command naming a market it will refuse', async () => {
+    const { wait, warnings } = setup();
+    expect(await heldFor(wait.beforeChain('buy $100 BINANCE:BTCUSDT.P'))).toBe(0);
+    expect(await heldFor(wait.beforeStep('buy $100 BINANCE:BTCUSDT.P'))).toBe(0);
+    expect(warnings).toEqual([]);
   });
 
   it('says so on timeout, names the market, and waits once per run', async () => {
