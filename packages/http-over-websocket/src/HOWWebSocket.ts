@@ -41,6 +41,8 @@ const extractDomainFromUrl = (url: string): string | null => {
 };
 
 const WAITING_REDIAL_INTERVAL_MS = 5_000;
+// The tunnel asks this long before a token ends, so a token asked about sooner lasts no longer than this.
+const RENEWAL_LEAD_MS = 30_000;
 const CONNECT_TIMEOUT_MS = 4_000;
 const CONNECT_AUDIT_MARGIN_MS = 2_000;
 const CONNECT_CHECK_TICK_MS = 1_000;
@@ -75,6 +77,9 @@ export class HOWWebSocket {
   private sentToken = '';
   /** The tunnel asked for a new token before the accepted one ends: not tried yet, or tried and failed. */
   renewal?: 'due' | 'failed';
+  /** Renews with the token lookup that signed this session in. */
+  renew?: () => void;
+  private lastPromptedRenewalAt = 0;
 
   lastGoodPong = +new Date();
   lastMessageTimeout?: NodeJS.Timeout;
@@ -205,7 +210,7 @@ export class HOWWebSocket {
     return false;
   };
 
-  /** Whether to renew before sending. Once the accepted token ends, the ordinary Bad state renews instead. */
+  /** Whether the tunnel still waits for a new token. Once the accepted one ends, the ordinary Bad state renews instead. */
   isRenewalDue(): boolean {
     if (this.renewal && this.authState === HOWWebSocketAuthState.Good && isTokenExpired(this.acceptedToken)) {
       this.renewal = undefined;
@@ -218,6 +223,7 @@ export class HOWWebSocket {
     this.acceptedToken = '';
     this.sentToken = '';
     this.renewal = undefined;
+    this.renew = undefined;
   }
 
   private reportAuthFailure(error: string) {
@@ -453,6 +459,11 @@ export class HOWWebSocket {
           if (json?.error === 'ExpiredSignature' && accepted && !isTokenExpired(accepted)) {
             // Unprompted on a signed-in socket: the token ends soon and still works until then.
             this.renewal = 'due';
+            // Tokens too short-lived to stop the asking are not chased: the next request renews instead.
+            if (Date.now() - this.lastPromptedRenewalAt >= RENEWAL_LEAD_MS) {
+              this.lastPromptedRenewalAt = Date.now();
+              this.renew?.();
+            }
           } else if (Boolean(json?.error)) {
             this.reportAuthFailure(String(json.error));
           } else {
