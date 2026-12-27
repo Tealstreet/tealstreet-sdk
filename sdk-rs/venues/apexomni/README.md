@@ -108,6 +108,23 @@ does not change balance mapping. Malformed private rows,
 empty envelopes and unrelated messages cannot cancel the authentication deadline.
 An unrelated subscription rejection does not retire an authenticated socket.
 
+### Login refusals (TEAL-802)
+
+ApeX answers a request by echoing it under `request`, with no top-level `op`. It
+refuses the login itself with `ret_msg` "Auth not allowed" and `request.op`
+"login". Probed live on 2026-12-16, those words answered a wrong key, a
+timestamp an hour stale or ahead, and garbage args alike. The subscribe sent
+beside the login then draws the documented "login authority err" with
+`request.op` "subscribe": ApeX's reply to any request on a socket not logged in.
+
+The login refusal retires the socket as `auth.rejected` with
+`authRefusal: "loginRefused"`. A "login authority err" seen before any login
+refusal still retires it, as `authRefusal: "notLoggedIn"`. Neither carries
+`kind`, because neither proves the key was refused, so hosts keep an
+unclassified refusal at error severity. The echoed request holds the API key,
+passphrase and signature, so the notice quotes `ret_msg` alone. Fixtures:
+`tests/fixtures/ws-login-refusal.json` and `ws-subscribe-not-logged-in.json`.
+
 The existing public socket policy remains separate. Deterministic lifecycle
 regressions are in `tests/socket_liveness.rs`; private replay tapes provide
 scripted evidence, not live account connectivity evidence.

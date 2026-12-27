@@ -254,7 +254,8 @@ export const exchangeErrorCategory = (value: unknown): ErrorCategory | undefined
   return typeof kind === 'string' && KINDS.includes(kind) ? CATEGORIES[kind as ExchangeErrorKind] : undefined;
 };
 
-const AUTH_REFUSALS = ['lapsed', 'keyInvalid', 'unrecognised'] as const;
+// Bybit's readings, then ApeX Omni's private login refusal and a request refused without a login (TEAL-802).
+const AUTH_REFUSALS = ['lapsed', 'keyInvalid', 'unrecognised', 'loginRefused', 'notLoggedIn'] as const;
 export type AuthRefusal = (typeof AUTH_REFUSALS)[number];
 const authRefusalOf = (value: unknown): AuthRefusal | undefined => {
   const { authRefusal } = value as { authRefusal?: unknown };
@@ -270,7 +271,7 @@ export type ClassifiedError = {
   command?: string;
   /** The read command that failed; `command` names writes only. */
   readCommand?: string;
-  /** How the engine read a code-less private auth refusal (Bybit); never the venue's words. */
+  /** How the engine read a code-less private auth refusal (Bybit, ApeX Omni); never the venue's words. */
   authRefusal?: AuthRefusal;
   bingxWriteShape?: BingxWriteShapeDetail;
   timeoutEvidence?: CommandTimeoutEvidence;

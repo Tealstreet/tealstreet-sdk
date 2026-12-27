@@ -49,6 +49,8 @@ pub struct ApexOmni {
     account: account::Account,
     trading: trading::Trading,
     proof: std::cell::RefCell<Option<(SocketId, String)>>,
+    /// The closed reading of the login refusal `classify_control` just returned.
+    refusal: std::cell::Cell<Option<socket_codec::LoginRefusal>>,
     /// Successor reads a completing Background read queues after it retires.
     follow_ups: Vec<read::FollowUp>,
 }
@@ -187,6 +189,7 @@ impl ApexOmni {
             account: account::Account::new(),
             trading: trading::Trading::default(),
             proof: std::cell::RefCell::new(None),
+            refusal: std::cell::Cell::new(None),
             follow_ups: Vec::new(),
         }
     }

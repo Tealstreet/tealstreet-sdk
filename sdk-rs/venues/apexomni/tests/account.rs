@@ -1639,6 +1639,101 @@ fn a_documented_login_refusal_ends_the_socket_as_a_refused_key() {
     );
 }
 
+fn live_reply(fixture: &str) -> String {
+    let fixture: serde_json::Value = serde_json::from_str(fixture).unwrap();
+    fixture["reply"].as_str().unwrap().to_owned()
+}
+
+fn auth_rejections(actions: &[Action]) -> Vec<safe_cex_engine::LogEvent> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::Event(event)) if event.code == "auth.rejected" => {
+                Some(event.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn field<'a>(event: &'a safe_cex_engine::LogEvent, name: &str) -> Option<&'a str> {
+    event.fields.iter().find_map(|(key, value)| match value {
+        safe_cex_engine::log::Value::Str(value) if *key == name => Some(value.as_str()),
+        _ => None,
+    })
+}
+
+/// TEALSTREET-NEXT-FAY (TEAL-802): ApeX answers the login itself with `request.op` and no
+/// top-level op. That refusal ends the socket as `loginRefused`, never `kind`: ApeX gives the
+/// same words for a skewed clock. The subscribe refusal after it reaches a retired socket.
+#[test]
+fn the_live_login_refusal_retires_the_socket_with_a_closed_reading() {
+    let (mut e, socket, _) = seeded();
+    e.handle(20.0, Event::WsOpened { socket });
+    e.prepared(20.0).for_each(drop);
+    ws(
+        &mut e,
+        socket,
+        25.0,
+        &live_reply(include_str!("fixtures/ws-login-refusal.json")),
+    );
+    let actions: Vec<_> = e.prepared(25.0).collect();
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::WsClose { socket: s, .. } if *s == socket)),
+        "{actions:?}"
+    );
+    let rejected = auth_rejections(&actions);
+    assert_eq!(rejected.len(), 1, "{actions:?}");
+    assert_eq!(rejected[0].level, safe_cex_engine::Level::Warn);
+    assert_eq!(
+        rejected[0].message,
+        "ApeX private socket rejected request: Auth not allowed"
+    );
+    assert_eq!(field(&rejected[0], "authRefusal"), Some("loginRefused"));
+    assert_eq!(field(&rejected[0], "kind"), None, "the words prove nothing");
+    let echoed = format!("{actions:?}");
+    for secret in ["fixture-api-key", "fixture-passphrase", "fixture-signature"] {
+        assert!(!echoed.contains(secret), "{secret} leaked: {echoed}");
+    }
+
+    ws(
+        &mut e,
+        socket,
+        26.0,
+        &live_reply(include_str!("fixtures/ws-subscribe-not-logged-in.json")),
+    );
+    let actions: Vec<_> = e.prepared(26.0).collect();
+    assert!(auth_rejections(&actions).is_empty(), "{actions:?}");
+}
+
+/// A subscribe refused for want of a login, with no login refusal before it, still retires
+/// the socket as before, but reads `notLoggedIn`: it says nothing of the key.
+#[test]
+fn a_live_subscribe_refusal_alone_reads_not_logged_in() {
+    let (mut e, socket, _) = seeded();
+    e.handle(20.0, Event::WsOpened { socket });
+    e.prepared(20.0).for_each(drop);
+    ws(
+        &mut e,
+        socket,
+        25.0,
+        &live_reply(include_str!("fixtures/ws-subscribe-not-logged-in.json")),
+    );
+    let actions: Vec<_> = e.prepared(25.0).collect();
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::WsClose { socket: s, .. } if *s == socket)),
+        "{actions:?}"
+    );
+    let rejected = auth_rejections(&actions);
+    assert_eq!(rejected.len(), 1, "{actions:?}");
+    assert_eq!(field(&rejected[0], "authRefusal"), Some("notLoggedIn"));
+    assert_eq!(field(&rejected[0], "kind"), None);
+}
+
 #[test]
 fn malformed_account_position_population_revokes_completeness() {
     let (mut e, socket) = ready();

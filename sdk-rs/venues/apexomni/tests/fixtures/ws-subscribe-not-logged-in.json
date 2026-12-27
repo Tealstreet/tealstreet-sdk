@@ -1,0 +1,4 @@
+{
+  "captured": "2026-12-16 (TEAL-802): ApeX Omni mainnet, the reply to the three-channel subscribe the SDK sends right after its login, on a socket whose login was refused, and alike on a socket that sent no login at all. conn_id is a placeholder; every other byte is as received.",
+  "reply": "{\"success\":false,\"ret_msg\":\"login authority err\",\"conn_id\":\"fixture-conn\",\"request\":{\"op\":\"subscribe\",\"args\":[\"ws_zk_accounts_v3\",\"ws_user_v1\",\"ws_notify_v1\"]}}"
+}
