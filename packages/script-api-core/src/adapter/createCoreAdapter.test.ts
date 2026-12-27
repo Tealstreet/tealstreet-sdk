@@ -169,7 +169,7 @@ describe('createCoreAdapter', () => {
   });
 
   it('says the markets have not loaded, not that the market is unknown, while the list is empty (TEAL-1250)', async () => {
-    const { host, placed } = fakeHost();
+    const { host, placeOrder } = fakeHost();
     const store = host.getStore('main');
     const loading = {
       ...host,
@@ -183,7 +183,7 @@ describe('createCoreAdapter', () => {
         'main',
       ),
     ).rejects.toThrow('Markets have not loaded yet, so an order on BTCUSDT cannot be checked; try again in a moment');
-    expect(placed).toHaveLength(0);
+    expect(placeOrder).not.toHaveBeenCalled();
   });
 
   describe('partial batch failures', () => {
