@@ -260,6 +260,10 @@ fn after_a_takeover_an_extra_stop_goes_only_once_both_lists_were_read_again() {
         |event: &Event| matches!(event, Event::ReadOrders { symbol, .. } if symbol == SYMBOL);
     assert!(world.events.iter().any(asked));
     assert!(world.maintainer.awaits_orders_read());
+    let late = |world: &mut World, ms| world.maintainer.late_takeover_read(world.now, ms);
+    assert!(!late(&mut world, 60_000.0));
+    assert!(late(&mut world, 1.0));
+    assert!(!late(&mut world, 1.0), "said once");
     // the orders alone are not enough
     covers.set(true);
     settled_pass(&mut world);

@@ -635,6 +635,201 @@ async fn says_which_stops_it_places_and_settles_before_its_first() {
     assert!(outbox.said_covers().is_empty(), "nor once it is gone");
 }
 
+/// The hub's answer while the resident cannot place: what the page holding the lease places.
+fn hear_page(outbox: &crate::event_link::Outbox, covers: &[StopCover], expires_in_ms: u64) {
+    let page = tealstreet_events::v1::StopPage {
+        owner: "user-1".to_owned(),
+        lease: "asl:one".to_owned(),
+        covers: covers.to_vec(),
+        expires_in_ms,
+    };
+    outbox.hear_pages(vec![page], tokio::time::Instant::now());
+}
+
+/// The fixture telling `outbox` its stops under `asl:one`, its order list out of date from the start.
+fn waiting_world(outbox: &std::sync::Arc<crate::event_link::Outbox>) -> World {
+    let mut world = telling(world(), outbox);
+    set_orders_stale(&world, true);
+    world
+        .resident
+        .deliver(&delivery_known_as("asl:one", 1, true));
+    world
+}
+
+fn set_orders_stale(world: &World, stale: bool) {
+    let mut store = world.venue.store.borrow_mut();
+    store.loaded.as_mut().unwrap().orders_stale = stale;
+}
+
+// TEAL-1248: a gap a reconnect leaves never flips who places the stops
+#[tokio::test]
+async fn a_short_wait_for_a_current_list_keeps_the_cover() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let outbox = crate::event_link::Outbox::new("box-1");
+    let mut world = waiting_world(&outbox);
+    world.round(true).await;
+    clock.set(1_000_000.0 + COVER_KEPT_MS - 100.0);
+    world.round(true).await;
+    assert_eq!(outbox.said_covers().len(), 1);
+    assert!(outbox.asked_pages().is_empty());
+    assert!(world.placed().is_empty());
+    set_orders_stale(&world, false);
+    world.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+    clock.set(1_000_000.0 + COVER_KEPT_MS + 100.0);
+    world.round(false).await;
+    assert_eq!(outbox.said_covers().len(), 1, "that wait is over");
+}
+
+#[tokio::test]
+async fn a_long_wait_drops_the_cover_and_the_pages_stop_is_the_one_left() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let outbox = crate::event_link::Outbox::new("box-1");
+    let mut world = waiting_world(&outbox);
+    world.round(true).await;
+    let due = world.resident.cover_due(1_000_000.0);
+    assert_eq!(due, Some(1_000_000.0 + COVER_KEPT_MS), "it wakes for it");
+    clock.set(1_000_000.0 + COVER_KEPT_MS);
+    world.round(false).await;
+    assert!(outbox.said_covers().is_empty());
+    assert_eq!(outbox.asked_pages(), ["asl:one"]);
+    // the page takes over and places its stop
+    hear_page(&outbox, &[StopCover::AutoStop], 8_000);
+    clock.set(1_010_000.0);
+    world.round(true).await;
+    assert!(world.resident.yielding);
+    let stop = full_stop_at("page-1", 59_000.0);
+    world.venue.store.borrow_mut().orders.push(stop);
+    // the list is current again: the resident says so first, and settles
+    set_orders_stale(&world, false);
+    world.round(true).await;
+    assert_eq!(outbox.said_covers().len(), 1);
+    assert!(world.writes().is_empty(), "{:?}", world.writes());
+    for step in 1..5 {
+        clock.set(1_010_000.0 + 5_000.0 * f64::from(step));
+        world.round(true).await;
+    }
+    let writes = world.writes();
+    assert!(
+        !writes.contains(&"place") && !writes.contains(&"cancel"),
+        "the page's stop is the only one ({writes:?})"
+    );
+}
+
+// With no page open the server places as soon as it can. The control hears nothing from the hub, so
+// a page it cannot see may have a stop on its way.
+#[tokio::test]
+async fn after_a_long_wait_with_no_page_open_it_places_at_once() {
+    for hub_answers in [true, false] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let outbox = crate::event_link::Outbox::new("box-1");
+        let mut world = waiting_world(&outbox);
+        world.round(true).await;
+        clock.set(1_020_000.0);
+        world.round(false).await;
+        assert_eq!(outbox.asked_pages(), ["asl:one"]);
+        if hub_answers {
+            hear_page(&outbox, &[], 0);
+        }
+        set_orders_stale(&world, false);
+        world.round(true).await;
+        assert_eq!(outbox.said_covers().len(), 1);
+        assert_eq!(world.placed().len(), usize::from(hub_answers));
+        clock.set(1_022_100.0);
+        world.round(true).await;
+        assert_eq!(world.placed().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_placement_drops_the_cover_and_is_tried_until_a_page_places() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let outbox = crate::event_link::Outbox::new("box-1");
+    let mut world = telling(world(), &outbox);
+    *world.venue.answer.borrow_mut() = Some(refused_answer());
+    world
+        .resident
+        .deliver(&delivery_known_as("asl:one", 1, true));
+    world.round(true).await;
+    clock.set(1_002_100.0);
+    world.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+    world.round(false).await;
+    assert!(outbox.said_covers().is_empty());
+    assert_eq!(outbox.asked_pages(), ["asl:one"]);
+    // no page places them, or the one there does not say so: it keeps trying
+    hear_page(&outbox, &[], 8_000);
+    clock.set(1_200_000.0);
+    world.round(true).await;
+    assert_eq!(world.placed().len(), 2);
+    // a page does: it writes nothing more
+    hear_page(&outbox, &[StopCover::AutoStop], 8_000);
+    clock.set(1_400_000.0);
+    world.round(true).await;
+    assert_eq!(world.placed().len(), 2);
+    // that page is gone, and may have had a stop on its way
+    hear_page(&outbox, &[], 0);
+    *world.venue.answer.borrow_mut() = None;
+    world.round(false).await;
+    assert_eq!(world.placed().len(), 2);
+    clock.set(1_402_200.0);
+    world.round(true).await;
+    assert_eq!(world.placed().len(), 3);
+    world.round(false).await;
+    assert_eq!(outbox.said_covers().len(), 1, "it places them again");
+}
+
+#[tokio::test]
+async fn an_unknown_placement_keeps_the_cover_until_a_read_settles_it() {
+    use engine::OrderStatus::Open;
+    let clock = ClockGuard::at(1_000_000.0);
+    let outbox = crate::event_link::Outbox::new("box-1");
+    let mut world = telling(world_on("bitget", unknown_answer()), &outbox);
+    world
+        .resident
+        .deliver(&delivery_known_as("asl:one", 2, true));
+    world.round(true).await;
+    clock.set(1_002_100.0);
+    world.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+    clock.set(1_002_100.0 + COVER_KEPT_MS - 100.0);
+    world.round(false).await;
+    assert_eq!(outbox.said_covers().len(), 1);
+    clock.set(1_002_100.0 + COVER_KEPT_MS);
+    world.round(false).await;
+    assert!(outbox.said_covers().is_empty());
+    // it rested after all
+    let tag = world.placed()[0].client_order_id.clone();
+    let row = placed_row(&world, "v-1", tag, Open);
+    world.venue.store.borrow_mut().orders = vec![row];
+    world.round(true).await;
+    assert_eq!(outbox.said_covers().len(), 1);
+    assert_eq!(world.placed().len(), 1);
+}
+
+// The round that waits for the answer says nothing itself
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_placement_drops_the_cover_while_it_waits() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let outbox = crate::event_link::Outbox::new("box-1");
+    let mut world = telling(world(), &outbox);
+    world.venue.silent.set(true);
+    world
+        .resident
+        .deliver(&delivery_known_as("asl:one", 1, true));
+    world.round(true).await;
+    clock.set(1_002_100.0);
+    let round = world.round(true);
+    tokio::pin!(round);
+    let within = Duration::from_secs(7);
+    assert!(tokio::time::timeout(within, &mut round).await.is_err());
+    assert_eq!(outbox.said_covers().len(), 1);
+    let within = Duration::from_secs(2);
+    assert!(tokio::time::timeout(within, &mut round).await.is_err());
+    assert!(outbox.said_covers().is_empty());
+    assert_eq!(outbox.asked_pages(), ["asl:one"]);
+}
+
 // Control: no client named the account's key, so no page can be told and none is waited for.
 #[tokio::test]
 async fn without_the_accounts_key_it_says_nothing_and_places_at_once() {

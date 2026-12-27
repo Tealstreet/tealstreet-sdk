@@ -33,7 +33,7 @@ mod writers;
 use interest::{Applied, Leases};
 pub use outbox::Outbox;
 use positions::Projection;
-pub(crate) use writers::CoverTeller;
+pub(crate) use writers::{CoverTeller, Page};
 
 /// How often leases are checked and watched stores read for a change. A send
 /// due at its cadence wakes the link at that moment instead (`Leases::next_due`).
@@ -881,6 +881,7 @@ fn receive(text: &str, received: Instant, leases: &mut Leases, outbox: &Outbox) 
             };
         }
         HubFrame::Ack { ids, refused } => outbox.ack(&ids, &refused),
+        HubFrame::Pages { pages } => outbox.hear_pages(pages, received),
         HubFrame::Unknown => {}
     }
     Change::default()

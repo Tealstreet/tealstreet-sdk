@@ -615,6 +615,16 @@ impl Outbox {
         self.writers.due(now)
     }
 
+    pub(crate) fn hear_pages(&self, pages: Vec<tealstreet_events::v1::StopPage>, now: Instant) {
+        self.writers.hear(pages, now);
+    }
+
+    /// The accounts whose stops a resident cannot place now and asks about.
+    #[cfg(test)]
+    pub(crate) fn asked_pages(&self) -> Vec<String> {
+        self.writers.asked()
+    }
+
     /// The accounts whose stops a resident says it places now, with their kinds.
     #[cfg(test)]
     pub(crate) fn said_covers(&self) -> Vec<(String, Vec<tealstreet_events::v1::StopCover>)> {

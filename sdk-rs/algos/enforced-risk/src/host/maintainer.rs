@@ -670,8 +670,19 @@ struct Takeover {
     read_symbols: BTreeSet<String>,
     /// The orders those reads showed.
     found: BTreeSet<String>,
-    /// The orders read asked for by symbol: its number, the asks so far and when to ask again.
-    asked: BTreeMap<String, (u64, u32, f64)>,
+    /// The orders read asked for, by symbol.
+    asked: BTreeMap<String, TakeoverRead>,
+    /// [`MaintainerState::late_takeover_read`] answered.
+    late: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+struct TakeoverRead {
+    read: u64,
+    asks: u32,
+    since: f64,
+    again_at: f64,
 }
 
 /// The maintainer's page memory, keyed as TS keys it: venue key `k`
@@ -764,7 +775,7 @@ pub struct MaintainerState {
 impl MaintainerState {
     fn takeover_reads(&self) -> impl Iterator<Item = u64> + '_ {
         let asked = self.takeover.iter().flat_map(|over| over.asked.values());
-        asked.map(|(read, ..)| *read)
+        asked.map(|asked| asked.read)
     }
 
     /// TEAL-1248: this host starts to maintain the account, and a writer it could not see may have
@@ -802,7 +813,7 @@ impl MaintainerState {
         let covered = over
             .asked
             .get(symbol)
-            .is_some_and(|(read, ..)| (view.orders_read)(*read) == OrdersRead::Covers);
+            .is_some_and(|asked| (view.orders_read)(asked.read) == OrdersRead::Covers);
         if !all && !covered {
             return false;
         }
@@ -824,21 +835,35 @@ impl MaintainerState {
             return;
         };
         let next = self.last_read + 1;
-        let (read, asks, again_at) = over
-            .asked
-            .entry(symbol.to_owned())
-            .or_insert((next, 0, now));
-        self.last_read = self.last_read.max(*read);
-        if now >= *again_at {
-            *again_at = now + FIRST_STOP_REASK_MS * f64::from(1u32 << (*asks).min(8));
-            *asks += 1;
+        let asked = over.asked.entry(symbol.to_owned()).or_insert(TakeoverRead {
+            read: next,
+            asks: 0,
+            since: now,
+            again_at: now,
+        });
+        self.last_read = self.last_read.max(asked.read);
+        if now >= asked.again_at {
+            asked.again_at = now + FIRST_STOP_REASK_MS * f64::from(1u32 << asked.asks.min(8));
+            asked.asks += 1;
             self.events.push(Event::ReadOrders {
                 symbol: symbol.to_owned(),
-                read: *read,
+                read: asked.read,
             });
         }
-        let left = *again_at - now;
+        let left = asked.again_at - now;
         self.recheck_after(k, left);
+    }
+
+    /// Once per takeover, whether a read it waits for has been asked for this long.
+    pub fn late_takeover_read(&mut self, now: f64, after_ms: f64) -> bool {
+        let Some(over) = self.takeover.as_mut().filter(|over| !over.late) else {
+            return false;
+        };
+        over.late = over
+            .asked
+            .values()
+            .any(|asked| now - asked.since >= after_ms);
+        over.late
     }
 
     /// Whether the read after a takeover showed the stop: another writer may have placed it.

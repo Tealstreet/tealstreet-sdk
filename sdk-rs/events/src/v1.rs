@@ -1887,6 +1887,7 @@ pub enum BoxFrame {
     /// `WRITERS_REPEAT_MS` and never acked. The hub tells the owner's pages, so
     /// one that cannot see the server leaves those stops to it. An account the
     /// box stops repeating lapses; one named with nothing covered ends at once.
+    /// The hub answers each writer that `asks` in `pages`.
     Writers { writers: Vec<StopWriter> },
 }
 
@@ -1911,7 +1912,26 @@ pub struct StopWriter {
     /// The opaque key the account's own pages use for it (`valid_lease_key`).
     pub lease: String,
     pub covers: Vec<StopCover>,
+    /// The server cannot place its stops now and keeps trying: tell it which
+    /// ones a page places, so it stops once one does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asks: bool,
 }
+
+/// What the page holding an account's lease says it places. `covers` is empty
+/// when no page holds it or the holder does not say.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopPage {
+    pub owner: String,
+    pub lease: String,
+    pub covers: Vec<StopCover>,
+    /// How long the page holds the lease unless it renews it.
+    pub expires_in_ms: u64,
+}
+
+/// The longest hold a `pages` entry may name.
+pub const MAX_PAGE_HOLD_MS: u64 = 60_000;
 
 /// Printable ASCII, 1 to 128 bytes.
 pub fn valid_lease_key(key: &str) -> bool {
@@ -2111,6 +2131,10 @@ pub enum HubFrame {
         #[serde(rename = "stateFloorMs")]
         state_floor_ms: u64,
     },
+    /// The answer to every writer of a `writers` frame that `asks` (TEAL-1248).
+    Pages {
+        pages: Vec<StopPage>,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -2298,6 +2322,10 @@ impl std::fmt::Debug for HubFrame {
                 .debug_struct("Slow")
                 .field("state_floor_ms", state_floor_ms)
                 .finish(),
+            Self::Pages { pages } => f
+                .debug_struct("Pages")
+                .field("count", &pages.len())
+                .finish(),
             Self::Unknown => f.write_str("Unknown"),
         }
     }
@@ -2461,6 +2489,15 @@ impl HubFrame {
             }
             Self::Slow { state_floor_ms } => {
                 check(*state_floor_ms <= MAX_STATE_CADENCE_MS, Invalid::Bounds)
+            }
+            Self::Pages { pages } => {
+                check((1..=MAX_WRITERS).contains(&pages.len()), Invalid::Bounds)?;
+                for page in pages {
+                    check(valid_owner(&page.owner), Invalid::Owner)?;
+                    check(valid_lease_key(&page.lease), Invalid::Account)?;
+                    check(page.expires_in_ms <= MAX_PAGE_HOLD_MS, Invalid::Bounds)?;
+                }
+                Ok(())
             }
             Self::Unknown => Ok(()),
         }

@@ -84,6 +84,7 @@ fn writers_name_the_stops_a_box_places_by_owner_and_key() {
         owner: "auth0|someone".into(),
         lease: "asl:0123abcd".into(),
         covers: vec![StopCover::AutoStop, StopCover::FilledPart],
+        asks: false,
     };
     let frame = |writers| BoxFrame::Writers { writers };
     let one = frame(vec![writer.clone()]);
@@ -116,6 +117,37 @@ fn writers_name_the_stops_a_box_places_by_owner_and_key() {
         };
         assert_eq!(frame(vec![bad]).validate(), Err(Invalid::Account));
     }
+}
+
+#[test]
+fn a_box_that_asks_is_answered_with_what_the_page_places() {
+    let asks = json!({"type":"writers","writers":[
+        {"owner":"auth0|someone","lease":"asl:0123abcd","covers":[],"asks":true}
+    ]});
+    let frame = serde_json::from_value::<BoxFrame>(asks.clone()).unwrap();
+    frame.validate().unwrap();
+    assert_eq!(serde_json::to_value(&frame).unwrap(), asks);
+
+    let page = |lease: &str, expires: u64| {
+        json!({"type":"pages","pages":[
+            {"owner":"auth0|someone","lease":lease,"covers":["autoStop"],"expiresInMs":expires}
+        ]})
+    };
+    let read = |wire| serde_json::from_value::<HubFrame>(wire).unwrap();
+    let wire = page("asl:0123abcd", 8_000);
+    let answer = read(wire.clone());
+    answer.validate().unwrap();
+    assert_eq!(serde_json::to_value(&answer).unwrap(), wire);
+    let shown = format!("{answer:?}");
+    assert!(
+        !shown.contains("someone") && !shown.contains("asl:"),
+        "{shown}"
+    );
+    assert_eq!(read(page("", 0)).validate(), Err(Invalid::Account));
+    let long = read(page("asl:0123abcd", 60_001));
+    assert_eq!(long.validate(), Err(Invalid::Bounds));
+    let none = read(json!({"type":"pages","pages":[]}));
+    assert_eq!(none.validate(), Err(Invalid::Bounds));
 }
 
 #[test]

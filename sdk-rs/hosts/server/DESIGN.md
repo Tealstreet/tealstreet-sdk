@@ -1878,10 +1878,18 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   leaves the covered stops to the server. `covers` names every kind of stop the resident places, so a new kind must be
   added in `say_cover`. Any end (a client takes over, Auto SL off, a stop, a drop or a panic) goes at once; a dead box or
   link lapses in 8 s and the page places again. With no key nothing is said. Two stops for a while beat none.
+- **Says nothing it cannot do (TEAL-1248).** The resident drops the cover when a placement was refused or failed, and when
+  it has waited `COVER_KEPT_MS` (8 s) for a current list, for a placement's answer or for an unknown one's outcome; a
+  shorter wait never flips the maintainer. It keeps trying, and its `writers` entry says `asks`: the hub answers `pages`
+  with what the page holding the lease says it places. The resident stops writing only while such a page says `autoStop`
+  (`page_places`), so with no page, an older page or an older hub it writes as before. The cover comes back once the lists
+  are current and the failed side holds its stop, is flat or is excluded, with the takeover below. The settle is skipped
+  only when the hub just said no page places them and none did meanwhile.
 - **Takeover from a page it could not see.** When it starts saying so, its first write waits `TAKEOVER_SETTLE`, and the
   maintainer (`MaintainerState::take_over`) removes no extra stop on a symbol until a complete positions list and an
   orders read, both later than that, are in. An extra that read shows goes only at the kept stop's price or farther: the
-  nearer one TEAL-692 would remove stays. Where the engine can prove no such read, the extra stays.
+  nearer one TEAL-692 would remove stays. Where the engine can prove no such read, the extra stays: the read is asked for
+  again with a capped backoff for as long as it is wanted, and logged once when that passes a minute.
 - **Not on Coinbase yet (TEAL-1074, `refuses_stop_amends`).** Its engine refuses every stop amend. The maintainer replaces
   a stop there instead (TEAL-1103), but on US futures the engine counts the old stop against the new one's reduce-only size
   and refuses it. So the resident sends nothing there, tells a joiner `client`, and logs why once per account host. Remove it once a replacement gets through.
