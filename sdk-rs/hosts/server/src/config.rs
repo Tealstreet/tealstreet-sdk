@@ -56,7 +56,7 @@ impl Default for FlowstackLimits {
             per_box: 20,
             per_app: 5,
             per_user: 2,
-            exchanges: vec!["hyperliquid".into(), "hyperliquidspot".into()],
+            exchanges: vec!["hyperliquid".into()],
         }
     }
 }
@@ -245,8 +245,8 @@ fn parse_delegated_order_frames(value: Option<&str>) -> Result<bool, String> {
 }
 
 /// TEAL-835: whether a DELEGATED resident may maintain Auto SL itself. Startup-only, like
-/// `TEALSTREET_DELEGATED_ORDER_FRAMES`; on by default (Sam, 2026-12-18), `0` turns it off. It is
-/// inert until TEAL-656 delivers a risk policy.
+/// `TEALSTREET_DELEGATED_ORDER_FRAMES`; on by default (Sam, 2026-12-18), `0` turns it off. It
+/// writes only once a client reports its whole risk policy (TEAL-656).
 pub(crate) fn resident_auto_stop_from_env() -> Result<bool, String> {
     parse_resident_auto_stop(
         std::env::var("TEALSTREET_RESIDENT_AUTO_STOP")
@@ -366,10 +366,8 @@ mod tests {
         };
         for unset in [None, Some("")] {
             let limits = parsed(unset).unwrap();
-            for allowed in ["hyperliquid", "hyperliquidspot"] {
-                assert_eq!(limits.exchange_refusal(allowed), None);
-            }
-            for refused in ["bybit", "okx", "Hyperliquid", ""] {
+            assert_eq!(limits.exchange_refusal("hyperliquid"), None);
+            for refused in ["hyperliquidspot", "bybit", "okx", "Hyperliquid", ""] {
                 assert_eq!(
                     limits.exchange_refusal(refused).as_deref(),
                     Some("This app supports Hyperliquid only")
@@ -382,6 +380,10 @@ mod tests {
             limits.exchange_refusal("okx").as_deref(),
             Some("This app supports Hyperliquid, bybit only")
         );
+        let limits = parsed(Some("hyperliquid,hyperliquidspot")).unwrap();
+        for allowed in ["hyperliquid", "hyperliquidspot"] {
+            assert_eq!(limits.exchange_refusal(allowed), None);
+        }
         for invalid in ["hyperliquid,", "nowhere", ","] {
             assert!(parsed(Some(invalid)).is_err(), "{invalid}");
         }

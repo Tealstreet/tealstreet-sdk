@@ -30,4 +30,9 @@ export type PlaceOrderOpts = {
      * Absent keeps the venue's default (TEAL-644).
      */
     readonly attachedStopScope?: AttachedStopScope;
+    /**
+     * The resting stop this one replaces, by order id. Coinbase leaves it out of its reduce-only
+     * size check (TEAL-1122); other venues ignore it.
+     */
+    readonly replacesOrderId?: string;
 };

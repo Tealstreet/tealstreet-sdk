@@ -11,11 +11,12 @@ export function createOwedRemovals(send: (message: object) => boolean) {
 
   /**
    * Call when an account is removed, connected or not. It releases only this session's hold, so an
-   * account another device or tab holds keeps running.
+   * account another device or tab holds keeps running. `signStop` asks for this page to sign the
+   * cancels of algos this stops (`createSigningStops`); a repeat never does. False if not sent now.
    */
-  function remove(accountName: string): void {
+  function remove(accountName: string, signStop = false): boolean {
     owed.set(accountName, pingsSent + 1);
-    send({ t: 'dispose', d: { accountName } });
+    return send({ t: 'dispose', d: { accountName, ...(signStop ? { signStop } : {}) } });
   }
 
   return {

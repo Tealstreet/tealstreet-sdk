@@ -74,7 +74,6 @@ export const normalizeMarket = (raw: Record<string, any>): Market => {
   const quantityPrecision = raw.quantityPrecision ?? raw.baseAssetPrecision ?? 8;
   const priceStep = toNumber(parsePrecision(`${pricePrecision}`), 0.00000001);
   const amountStep = toNumber(raw.minOrderSize, toNumber(parsePrecision(`${quantityPrecision}`), 0.00000001));
-  const contractVal = toNumber(raw.contractVal, 1);
 
   return {
     reduceOnlyMarket: true,
@@ -97,7 +96,7 @@ export const normalizeMarket = (raw: Record<string, any>): Market => {
         max: toNumber(raw.maxLeverage, 1),
       },
     },
-    contractSize: contractVal,
+    contractSize: 1, // Amounts are coin; `contractVal` is only the lot (TEAL-1113).
     makerFee: toNumber(raw.makerFeeRate),
     takerFee: toNumber(raw.takerFeeRate),
     info: raw,

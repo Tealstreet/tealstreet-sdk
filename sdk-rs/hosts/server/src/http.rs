@@ -134,6 +134,12 @@ fn routes(app: Arc<App>, proof: Arc<Proof>) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(2048)),
         )
         .route(
+            "/proof/automation/dispatch",
+            post(automation_dispatch).with_state(proof.clone()).layer(
+                axum::extract::DefaultBodyLimit::max(crate::automation::BODY_MAX),
+            ),
+        )
+        .route(
             "/lease/router-heartbeat",
             post(router_heartbeat)
                 .with_state(proof)
@@ -328,6 +334,10 @@ impl Proof {
         if !self.limiter.allow(peer.ip()) {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
+        self.access(headers).await
+    }
+
+    async fn access(&self, headers: &HeaderMap) -> Result<(), StatusCode> {
         let token = headers
             .get("Cf-Access-Jwt-Assertion")
             .and_then(|token| token.to_str().ok())
@@ -493,6 +503,46 @@ async fn live_activity_algos(
     response
 }
 
+/// The router DO's signed automation dispatch (REALTIME_EVENTS_v1 §13.2b, TEAL-656). Access
+/// alone is not enough: the envelope must carry the router's own Ed25519 signature. The work
+/// runs to completion even if the router's fetch disconnects. Its rate is each signed owner's
+/// own (`automation_lanes`), not the `/proof/*` budget the router's one address shares.
+async fn automation_dispatch(
+    State(proof): State<Arc<Proof>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    dispatch_with(proof, headers, body, crate::automation::dispatch_key()).await
+}
+
+async fn dispatch_with(
+    proof: Arc<Proof>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+    key: Option<[u8; 32]>,
+) -> Response {
+    if let Err(status) = proof.access(&headers).await {
+        return status.into_response();
+    }
+    let registry = proof.registry.clone();
+    let task = tokio::spawn(async move {
+        crate::automation::run(registry, key, &body, crate::accounts::now_ms()).await
+    });
+    let (status, answer) = match task.await {
+        Ok(answered) => answered,
+        Err(_) => (500, serde_json::json!({"reason": "unknown"})),
+    };
+    let mut response = (
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        axum::Json(answer),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
 /// How long the account's engine thread may take to answer the read.
 const LIVE_POSITION_READ: Duration = Duration::from_millis(1000);
 
@@ -630,7 +680,11 @@ async fn router_heartbeat(
         return refuse(StatusCode::BAD_REQUEST);
     };
     match proof.registry.router_leases.accept_budgeted(&heartbeat) {
-        Ok(ack) => {
+        Ok(mut ack) => {
+            // The reply names no user, so only a one-user heartbeat can carry them.
+            if let [assertion] = heartbeat.users.as_slice() {
+                ack.open_addresses = proof.registry.partner_accounts.open(&assertion.user_id);
+            }
             let mut response = axum::Json(ack).into_response();
             response
                 .headers_mut()
@@ -1059,6 +1113,39 @@ async fn trusted_interruption(
 /// Flowstack's sockets may take one in this many of the box's connections.
 const FLOWSTACK_CONNECTION_SHARE: usize = 8;
 
+fn flowstack_share_full() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Too many Flowstack connections",
+    )
+        .into_response()
+}
+
+/// A browser cannot read a 401 on an upgrade, so this opens the socket only to close it with the
+/// reason. It never becomes a session, and while it lasts it counts as a Flowstack connection.
+fn refuse_flowstack(app: Arc<App>, upgrade: WebSocketUpgrade) -> Response {
+    let Ok(share) = app.registry.open_flowstack_socket(
+        crate::auth::FLOWSTACK_USER_PREFIX,
+        app.config.max_connections / FLOWSTACK_CONNECTION_SHARE,
+    ) else {
+        return flowstack_share_full();
+    };
+    upgrade.on_upgrade(move |mut socket| async move {
+        app.metrics.connections.fetch_add(1, Ordering::Relaxed);
+        let _ = tokio::time::timeout(
+            SEND_TIMEOUT,
+            socket.send(Message::Close(Some(CloseFrame {
+                code: 1008,
+                reason: crate::auth::TOKEN_REFUSED.into(),
+            }))),
+        )
+        .await;
+        drop(socket);
+        app.metrics.connections.fetch_sub(1, Ordering::Relaxed);
+        drop(share);
+    })
+}
+
 async fn upgrade(
     State(app): State<Arc<App>>,
     axum::Extension(access): axum::Extension<Arc<crate::access::Verifier>>,
@@ -1081,6 +1168,10 @@ async fn upgrade(
         Some(token) => {
             // A resume re-verifies here too: an expired token never takes a session back.
             let Some(verified) = app.verifier.verify(&token, now_ms()) else {
+                // Tealstreet's own clients read an open socket as signed in, so theirs stays a 401.
+                if crate::auth::names_flowstack(&token) {
+                    return refuse_flowstack(app, upgrade);
+                }
                 return (
                     StatusCode::UNAUTHORIZED,
                     "Valid Tealstreet proxy token required",
@@ -1111,11 +1202,7 @@ async fn upgrade(
         identity.user.as_deref().unwrap_or_default(),
         app.config.max_connections / FLOWSTACK_CONNECTION_SHARE,
     ) else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Too many Flowstack connections",
-        )
-            .into_response();
+        return flowstack_share_full();
     };
     let pending_socket = match identity
         .user
@@ -1823,6 +1910,109 @@ mod tests {
             .await;
     }
 
+    const DISPATCH_SEED: [u8; 32] = [7; 32];
+
+    /// A router-signed close for `owner`, who has no account here.
+    fn signed_dispatch(owner: &str, n: u32) -> Vec<u8> {
+        use base64::Engine as _;
+        let now = now_ms();
+        let ms = format!("{now:012x}");
+        let intent = format!("{}-{}-7000-8000-{n:012x}", &ms[..8], &ms[8..]);
+        let action = json!({"kind":"close","target":{"kind":"all"}});
+        let envelope = json!({"v":1,"owner":owner,"accountDigest":"a".repeat(64),"venue":"bybit",
+            "triggerId":"trg_1","automationId":"auto_1","source":"webhook","intentId":intent,
+            "fingerprint":crate::automation::fingerprint(&intent, "bybit", &action).unwrap(),
+            "limits":{"maxOrderUsd":100},"riskRevision":1,"expiresAtMs":now + 9_000,"action":action})
+        .to_string();
+        let message = [crate::automation::ENVELOPE_DOMAIN, envelope.as_bytes()].concat();
+        let signature = safe_cex_crypto::ed25519::sign(&message, &DISPATCH_SEED).unwrap();
+        let standard = base64::engine::general_purpose::STANDARD;
+        json!({"envelope":standard.encode(envelope),"signature":standard.encode(signature)})
+            .to_string()
+            .into_bytes()
+    }
+
+    /// One request to the dispatch route: its status and JSON body, `Null` when it has none.
+    async fn dispatched(
+        proof: &Arc<Proof>,
+        access: bool,
+        key: bool,
+        body: Vec<u8>,
+    ) -> (u16, serde_json::Value) {
+        let mut headers = HeaderMap::new();
+        if access {
+            headers.insert(
+                "Cf-Access-Jwt-Assertion",
+                HeaderValue::from_str(&crate::access::tests::token(json!({}), "test")).unwrap(),
+            );
+        }
+        let key = key.then(|| safe_cex_crypto::ed25519::public_key(&DISPATCH_SEED).unwrap());
+        let response = dispatch_with(proof.clone(), headers, body.into(), key).await;
+        let status = response.status().as_u16();
+        if access {
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+        let body = axum::body::to_bytes(response.into_body(), 16 * 1024).await;
+        (
+            status,
+            serde_json::from_slice(&body.unwrap()).unwrap_or_default(),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_dispatch_route_answers_each_refusal_as_the_router_reads_it() {
+        let proof = heartbeat_test_proof(false).await;
+        assert_eq!(
+            dispatched(&proof, false, true, signed_dispatch("A", 1)).await,
+            (403, serde_json::Value::Null)
+        );
+        assert_eq!(
+            dispatched(&proof, true, false, signed_dispatch("A", 1)).await,
+            (503, json!({"reason":"unavailable"}))
+        );
+        assert_eq!(
+            dispatched(&proof, true, true, b"{}".to_vec()).await,
+            (400, json!({"reason":"invalidEnvelope"}))
+        );
+        let mut forged: serde_json::Value =
+            serde_json::from_slice(&signed_dispatch("A", 1)).unwrap();
+        let other: serde_json::Value = serde_json::from_slice(&signed_dispatch("B", 1)).unwrap();
+        forged["signature"] = other["signature"].clone();
+        assert_eq!(
+            dispatched(&proof, true, true, forged.to_string().into_bytes()).await,
+            (403, json!({"reason":"badSignature"}))
+        );
+        let (status, receipt) = dispatched(&proof, true, true, signed_dispatch("A", 1)).await;
+        assert_eq!(status, 200);
+        assert_eq!(receipt["error"]["reason"], "noSession");
+    }
+
+    #[tokio::test]
+    async fn each_signed_user_has_its_own_dispatch_rate_and_past_it_hears_busy_not_sent() {
+        let proof = heartbeat_test_proof(false).await;
+        let mut busy = None;
+        // Well past the 40 at once that `/proof/*` allows one address.
+        for n in 0..2_000 {
+            let body = signed_dispatch("A", n);
+            let (status, receipt) = dispatched(&proof, true, true, body.clone()).await;
+            assert_eq!(status, 200, "never a bare 429");
+            if receipt["error"]["reason"] == "busy" {
+                busy = Some((n, body, receipt));
+                break;
+            }
+            assert_eq!(receipt["error"]["reason"], "noSession");
+        }
+        let (admitted, body, refused) = busy.expect("the rate is bounded");
+        assert!(admitted >= 300, "{admitted}");
+        assert_eq!(refused["outcome"], "refused");
+        assert_eq!(refused["error"]["outcome"], "notSent");
+        assert_eq!(dispatched(&proof, true, true, body).await.1, refused);
+        // Neither another user nor the other proof routes paid for it.
+        let (_, other) = dispatched(&proof, true, true, signed_dispatch("B", 0)).await;
+        assert_eq!(other["error"]["reason"], "noSession");
+        assert!(proof.limiter.allow("127.0.0.1".parse().unwrap()));
+    }
+
     #[tokio::test]
     async fn interruption_header_is_trusted_only_with_a_valid_access_assertion() {
         let verifier = crate::access::tests::verifier().await;
@@ -1985,6 +2175,62 @@ mod tests {
         );
         assert!(permit.allowed());
         assert_eq!(lease.status().sequence, Some(2));
+    }
+
+    async fn heartbeat_json(reply: Response) -> serde_json::Value {
+        assert_eq!(reply.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(reply.into_body(), 4096).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    /// Boxes and routers of different versions meet during a roll: an older router's
+    /// named fields must be unchanged, and a reply with nothing to report is the older one.
+    #[tokio::test]
+    async fn router_heartbeat_open_addresses_only_add_a_field_to_one_partner_users_reply() {
+        const PARTNER: &str = "fs:one:0123456789abcdef0123456789abcdef";
+        let address = format!("0x{}", "a".repeat(40));
+        let proof = heartbeat_test_proof(true).await;
+        let named = [
+            "accepted",
+            "bootId",
+            "checkedAt",
+            "enforcing",
+            "graceUntil",
+            "untracked",
+        ];
+        let keys = |reply: &serde_json::Value| -> Vec<String> {
+            let mut keys: Vec<_> = reply.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        let before = heartbeat_json(test_heartbeat(&proof, PARTNER, 1).await).await;
+        assert_eq!(keys(&before), named);
+
+        let partners = &proof.registry.partner_accounts;
+        partners.report_for_test(PARTNER, &address);
+        let with = heartbeat_json(test_heartbeat(&proof, PARTNER, 2).await).await;
+        assert_eq!(with["openAddresses"], json!([address]));
+        let mut older = with.clone();
+        older.as_object_mut().unwrap().remove("openAddresses");
+        older["checkedAt"] = before["checkedAt"].clone();
+        assert_eq!(older, before, "an older router reads the same reply");
+
+        let other = heartbeat_json(test_heartbeat(&proof, "auth0|someone", 1).await).await;
+        assert_eq!(keys(&other), named);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "Cf-Access-Jwt-Assertion",
+            HeaderValue::from_str(&crate::access::tests::token(json!({}), "test")).unwrap(),
+        );
+        let now = now_ms();
+        let user = |id: &str, sequence: u64| json!({"userId":id,"ownerEpoch":1,"sequence":sequence,"notAfter":now+45000});
+        let batch = json!({"box":"exchange-01","issuedAt":now,
+            "users":[user(PARTNER, 3), user("auth0|someone", 2)]});
+        let peer = ConnectInfo("127.0.0.1:5000".parse().unwrap());
+        let batch = batch.to_string().into();
+        let reply = router_heartbeat(State(proof.clone()), peer, headers, batch).await;
+        assert_eq!(keys(&heartbeat_json(reply).await), named);
     }
 
     #[tokio::test(start_paused = true)]

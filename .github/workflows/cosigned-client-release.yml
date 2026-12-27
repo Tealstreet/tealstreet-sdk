@@ -1,0 +1,82 @@
+# Publishes @tealstreet/cosigned-client to npm when a cosigned-client-vX.Y.Z tag is pushed.
+# Authenticates by npm trusted publishing (OIDC), so there is no token secret.
+# Release steps: packages/safe-cex-web/CLAUDE.md.
+name: cosigned-client release
+
+on:
+  push:
+    tags:
+      - 'cosigned-client-v*'
+
+concurrency:
+  group: cosigned-client-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test the release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # Before any repo script runs: only reviewed, landed source is released.
+      - name: Require the tagged commit on master
+        run: |
+          git fetch --no-tags origin +refs/heads/master:refs/remotes/origin/master
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/master || {
+            echo "$GITHUB_REF_NAME is not on master; refusing to publish it" >&2
+            exit 1
+          }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: ./.github/actions/prepare-yarn
+        id: yarn
+      - uses: ./.github/actions/install-yarn
+        with:
+          cache-dir: ${{ steps.yarn.outputs.cache-dir }}
+          cache-key: ${{ steps.yarn.outputs.cache-key }}
+          cache-hit: ${{ steps.yarn.outputs.cache-hit }}
+      # Fails unless a certified wasm release matches this commit's engine sources.
+      - name: Pack the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node packages/safe-cex-web/npm/build.mjs --release "${GITHUB_REF_NAME#cosigned-client-v}"
+      - name: Install, build and connect from an empty Vite project
+        run: node --import tsx packages/safe-cex-web/npm/test-consumer.mts
+      - name: Check the orders it really sends
+        run: node --import tsx packages/safe-cex-web/npm/test-requests.mts
+      - name: Check what it says about an account and its key
+        run: node --import tsx packages/safe-cex-web/npm/test-accounts.mts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cosigned-client-release
+          path: packages/safe-cex-web/npm/dist/*.tgz
+          if-no-files-found: error
+
+  # Apart from the build, so no dependency's code runs with permission to publish.
+  publish:
+    name: Publish to npm
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cosigned-client-release
+      # No `registry-url`: it writes an .npmrc expecting NODE_AUTH_TOKEN, which nothing sets.
+      # Trusted publishing needs Node >= 22.14 and npm >= 11.5.1.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          check-latest: true
+      - run: npm install -g npm@^11.5.1
+      - name: Publish the tested tarball
+        run: npm publish ./*.tgz --access public --provenance --registry https://registry.npmjs.org

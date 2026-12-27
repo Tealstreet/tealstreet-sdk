@@ -80,9 +80,32 @@ pub(super) fn backpack_projection(
         .map_err(|_| invalid())
 }
 
+/// Freeze a COSIGNED init's account address and subkey public key; a proof reply
+/// cannot replace either. Its `key` is the account address.
+pub(super) fn paradex_projection(
+    user: &str,
+    init: &InitPayload,
+) -> Result<safe_cex_crypto::admission::identity::Projection, String> {
+    let account = stark_address(init.paradex_address.as_deref())?;
+    let public = stark_public(init.subkey_address.as_deref())?;
+    if init.exchange_name != "paradex"
+        || init.signing_mode.as_deref() == Some("delegated")
+        || stark_address(Some(&init.key))? != account
+    {
+        return Err(INVALID.into());
+    }
+    let facts = serde_json::json!({
+        "venue": "paradex",
+        "network": if init.testnet == Some(true) { "testnet" } else { "mainnet" },
+        "credential": { "kind": "stark", "account": account, "publicKey": public }
+    });
+    safe_cex_crypto::admission::identity::Projection::from_json(user, &facts.to_string())
+        .map_err(|_| INVALID.into())
+}
+
 /// Lighter keeps its label identity: its registered-key admission owns that read.
 pub(crate) fn enabled(init: &InitPayload) -> bool {
-    crate::delegated::enabled(&init.exchange_name)
+    crate::delegated::hosted(&init.exchange_name)
         && !matches!(init.exchange_name.as_str(), "lighter" | "lighter-robinhood")
         && init.public_only != Some(true)
         && !init.account_name.starts_with("__pub_")
@@ -119,7 +142,7 @@ fn hex(text: &str, width: usize, padded: bool) -> Result<Vec<u8>, String> {
         .collect()
 }
 
-fn address(text: Option<&str>) -> Result<String, String> {
+pub(super) fn address(text: Option<&str>) -> Result<String, String> {
     let public = PublicKey::new(Family::Ethereum, &hex(text.ok_or(INVALID)?, 20, false)?)
         .map_err(|_| INVALID)?;
     Ok(format!("0x{}", safe_cex_crypto::hex(public.as_bytes())))
@@ -127,7 +150,7 @@ fn address(text: Option<&str>) -> Result<String, String> {
 
 /// Master's Hyperliquid engine read `key` and `vault` with or without `0x`
 /// (`ethereum::get_address`), so identity accepts both spellings; Derive too.
-fn prefixed(text: &str) -> String {
+pub(super) fn prefixed(text: &str) -> String {
     if text.starts_with("0x") || text.starts_with("0X") {
         text.to_owned()
     } else {
@@ -243,7 +266,7 @@ fn family(venue: &str) -> &str {
     match venue {
         "bybitinverse" | "bybitspot" | "bybitdemo" | "hyrotrader" => "bybit",
         "binancepm" | "binanceinverse" | "binancespot" | "binanceoptions" => "binance",
-        "okxeu" | "okxdemo" | "okxeudemo" => "okx",
+        "okxeu" | "okxdemo" | "okxeudemo" | "okxspot" | "okxdemospot" => "okx",
         "bitgetinverse" | "bitgetusdc" => "bitget",
         "kucoinspot" => "kucoin",
         "hyperliquidspot" => "hyperliquid",
@@ -258,7 +281,11 @@ fn scope(init: &InitPayload) -> String {
     let family = family(venue);
     let testnet = init.testnet == Some(true);
     let network = match venue {
-        "okx" | "okxeu" | "okxdemo" | "okxeudemo" if testnet || venue.ends_with("demo") => "demo",
+        "okx" | "okxeu" | "okxdemo" | "okxeudemo" | "okxspot" | "okxdemospot"
+            if testnet || venue.contains("demo") =>
+        {
+            "demo"
+        }
         "bybitdemo" if !testnet => "demo",
         "binancespot" if testnet => "spot-testnet",
         _ if testnet => "testnet",
@@ -299,6 +326,7 @@ pub(super) fn actor_digest(user: &str, init: &InitPayload) -> Result<Option<Stri
     let product = match (init.exchange_name.as_str(), init.testnet == Some(true)) {
         ("okxdemo", _) => "okx",
         ("okxeudemo", _) => "okxeu",
+        ("okxdemospot", _) => "okxspot",
         // Bybit demo with `testnet` routes to ordinary Bybit testnet.
         ("bybitdemo", true) => "bybit",
         (venue, _) => venue,

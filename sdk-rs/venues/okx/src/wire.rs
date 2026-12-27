@@ -177,6 +177,8 @@ pub struct Message<'a> {
     #[serde(default)]
     pub event: &'a str,
     #[serde(default)]
+    pub channel: &'a str,
+    #[serde(default)]
     pub code: &'a str,
     #[serde(default)]
     pub msg: &'a str,
@@ -286,6 +288,7 @@ pub struct OrderRow<'a> {
     pub order_px: &'a str,
     pub ord_px: &'a str,
     pub td_mode: &'a str,
+    pub tgt_ccy: &'a str,
     pub pos_side: &'a str,
     pub tag: &'a str,
     pub active_px: &'a str,

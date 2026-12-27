@@ -493,9 +493,11 @@ fn legacy_cancel_failure_halts_without_inventing_ids() -> Result {
 
 // Legacy TS: packages/safe-cex/src/__tests__/reference/backpack/backpack.exchange.ts:1104-1135.
 // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: backpack | amendment changed-fill/fresh-reference gates
+// PARITY-EXCEPTION: TEAL-1160; TS places the whole total again (:1105-1131), buying the filled
+// part twice. The replacement is the new total less the 3 the cancel's reply reports filled.
 #[test]
-fn legacy_amend_preserves_requested_total_after_cancel_fills() -> Result {
-    for (amount, expected) in [(None, "5.00"), (Some(4.), "4.00"), (Some(1.), "1.00")] {
+fn an_amend_replaces_only_what_the_cancel_leaves_of_the_total() -> Result {
+    for (amount, expected) in [(None, "2.00"), (Some(4.), "1.00"), (Some(8.), "5.00")] {
         let old = ORDER.replace("\"executedQuantity\":\"0\"", "\"executedQuantity\":\"2\"");
         let (mut engine, _) = ready_orders(&format!("[{old}]"));
         let mut transport = vec![];

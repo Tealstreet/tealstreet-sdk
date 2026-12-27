@@ -355,9 +355,13 @@ impl OrderRow<'_> {
         {
             return None;
         }
+        // Phemex sends leaves 0 until a trigger order fires; its whole size is still to go.
+        let leaves = self
+            .leaves()
+            .filter(|_| !self.status.eq_ignore_ascii_case("untriggered"));
         let filled = self
             .cumulative()
-            .or_else(|| self.leaves().map(|leaves| (amount - leaves).max(0.)))
+            .or_else(|| leaves.map(|leaves| (amount - leaves).max(0.)))
             .unwrap_or(self.exec_qty);
         if amount < 0.
             || filled < 0.
@@ -368,7 +372,7 @@ impl OrderRow<'_> {
         {
             return None;
         }
-        let remaining = self.leaves().unwrap_or((amount - filled).max(0.));
+        let remaining = leaves.unwrap_or((amount - filled).max(0.));
         let reduce_only = self.reduce_only
             || self.exec_inst.contains("ReduceOnly")
             || self.exec_inst.contains("CloseOnTrigger");

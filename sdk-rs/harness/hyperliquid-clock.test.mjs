@@ -10,9 +10,10 @@ import { Tape, expectedCheckpointPlan } from './tape.mjs';
 import { venueOf } from './venues.mjs';
 import { signHyperliquidFrame } from './hyperliquid-test-utils.mjs';
 
+// Re-pinned by PR #4501, which adds the Rust-only `referral` read to the generated tape.
 const originalHashes = [
-  '772f22cbda9a23fb714f9d8d0ee70ff1d20e0c00d4b88c9f4b1798def04f5dea',
-  '77390ec6d1cc8f5d8d76a711417392c663f45e16a4d7fb6b3c65f432ee9635a0',
+  '013e111f658d23a6268219bb889449dfd07d9f0d1b46f5a021fa62a65c0eb110',
+  '190914a956e7c6a01327f62d5922d480c114a0bde2169c0c9a17a33fc7c085e4',
 ];
 const generate = (spot) => {
   const directory = mkdtempSync(join(tmpdir(), 'hyperliquid-clock-'));
@@ -30,7 +31,8 @@ for (const spot of [false, true]) {
   test(`Hyperliquid ${label} fences reconciliation behind command ACKs despite timer pumping`, async () => {
     const records = generate(spot);
     const options = records.find((record) => record.type === 'config').options;
-    const tape = new Tape(records, venueOf('hyperliquid'), true, 30000, undefined, [], options);
+    // The referral read is tagged Rust-only (PR #4501), so the tape is read as Rust's.
+    const tape = new Tape(records, venueOf('hyperliquid'), true, 30000, 'rust', [], options);
     const reads = records.filter((record) => record.type === 'http' &&
       JSON.parse(record.requestBody).type === 'frontendOpenOrders');
     const core = reads.find((record) => !JSON.parse(record.requestBody).dex);
@@ -71,6 +73,8 @@ for (const spot of [false, true]) {
     const stripped = records.map(({ afterCommand, ...record }) => record);
     const bytes = `${stripped.map((record) => JSON.stringify(record)).join('\n')}\n`;
     assert.equal(createHash('sha256').update(bytes).digest('hex'), originalHashes[Number(spot)]);
-    assert.deepEqual(expectedCheckpointPlan(records), expectedCheckpointPlan(stripped));
+    for (const impl of ['ts', 'rust']) {
+      assert.deepEqual(expectedCheckpointPlan(records, {}, impl), expectedCheckpointPlan(stripped, {}, impl));
+    }
   });
 }
