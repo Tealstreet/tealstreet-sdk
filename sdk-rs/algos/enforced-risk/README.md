@@ -107,7 +107,7 @@ CI runs it on every SDK PR in `.github/workflows/nx-integration.yml`, against NX
 overlaid, through `harness/run-all-checks.mjs` like every CI cargo test. Elsewhere its checks are `#[ignore]`d,
 and run without `ENFORCED_RISK_NX_ROOT` they fail rather than pass. There is one test per family, and the
 maintainer family runs as four shards (`ENFORCED_RISK_PARITY_SHARD=k/n` in the oracle) so each stays under the
-120 s per-test cap. `web.restingEntryStop` is the same maintainer drawn around resting entries. `web.coinbase` is the maintainer on Coinbase alone, whose venue refuses half the cancels; each of its shards must still move, shrink, clear and take back a stop. `web_families_match` holds the oracle's family list to `FAMILIES` in both directions. The
+120 s per-test cap. `web.restingEntryStop` is the same maintainer drawn around resting entries, and `web.restingMaxLoss` around one on a flat side whose balance moves. `web.coinbase` is the maintainer on Coinbase alone, whose venue refuses half the cancels; each of its shards must still move, shrink, clear and take back a stop. `web_families_match` holds the oracle's family list to `FAMILIES` in both directions. The
 oracle's stderr and the full divergent cases go to files under `target/tmp/enforced-risk-web-parity/`, never to
 the log, because CI runs in a public mirror's job and the oracle is private NX code. The log
 lists every divergent case with where and how it first differs, never the values, so two runs can be compared. The shared core resolves
@@ -321,8 +321,8 @@ neither the entry nor a position: never while either is out of date, and never b
 entry such a list missed is then still at its own stop when it shows again. A list can come up to date
 with no row changed, so a host that wakes only on rows runs a round then too (`both_lists_current`). The web still drops the record once
 the order list has been out of date for 15 s, and does not look at `positionsStale` here.
-`host/flat_side_tests.rs` holds the cases; the web parity never moves the balance or drops
-`positionsComplete`, so it does not.
+`host/flat_side_tests.rs` holds the cases, and `web.restingMaxLoss` replays them against the web: the balance
+moves, the entry is resized and repriced, positions go incomplete and the order list goes out of date (TEAL-1011).
 
 **An out-of-date positions list proves no side flat** (`side_open` answers `None`, TEAL-1099), whether the side has no row
 there or one at zero, and however long it lasts. Until the next current list an exclusion or a pending one stays, a stop
@@ -334,7 +334,8 @@ The wait on an out-of-date order list, for everything but that record, is the we
 private connection is up and down, and started over once by an outage that long or by a drop after a
 steady minute. The host tells the connection with `note_connection`; without it the wait runs on the
 clock alone. A host that runs no round on every frame runs one when the wait ends
-(`stale_orders_wait_ends`).
+(`stale_orders_wait_ends`). It never holds BloFin's `102114` over to the next trade: that refusal ends with
+its position, once a complete positions list shows the side closed, however old the order list is (TEAL-1011).
 
 ### A closed trade's max loss
 
