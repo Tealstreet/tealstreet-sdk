@@ -19,8 +19,8 @@ use crate::cli_gate::{
 use crate::host::closed_trade::{SideAsk, SidePosition, TradesView};
 use crate::host::maintainer::{
     Action, AmountLimits, Connection, CorePricing, Event, MaintainerState, OrdersRead, PassContext,
-    PassStep, SendResult, SentSideStop, SidePass, SidePlan, SideStopAnswer, StoreView, TightenResult,
-    has_whole_position_tpsl, opening_on_its_way, places_before_cancel, plan_side,
+    PassStep, SendResult, SentSideStop, SidePass, SidePlan, SideStopAnswer, StoreView,
+    TightenResult, has_whole_position_tpsl, opening_on_its_way, places_before_cancel, plan_side,
     side_ownership_pending, tighten_lacks_full, tighten_settled, tighten_targets,
 };
 use crate::host::messages::{self, Param, RuntimeMessage};

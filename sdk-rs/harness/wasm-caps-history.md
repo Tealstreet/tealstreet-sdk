@@ -6217,3 +6217,6 @@ unchanged cap. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | bitget | 3295331 | 3266560 | 3306496 | 11165 | `d9598f44b9a7c4244223743bfa91907515fbcfac2a6b331610dbab28b4122488` |
+
+CI measured `a11a3c0bf2` (this PR on master `fdfb5b6041` and later) at a combined module of 22765952 B, over the merged cap
+22749184. Rule 17 on that size: combined 22749184 -> 22776832. No family cap changes.
