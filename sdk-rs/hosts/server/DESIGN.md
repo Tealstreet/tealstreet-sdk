@@ -1610,7 +1610,10 @@ Account construction, from `init`:
    - credential refs only;
    - the remote signer's `options_json` (`remoteSigning: true`, `payloadSigner: false`);
    - `hyperliquidBuilder` with a whole, non-negative fee; an explicit 0 stays 0, and an
-     unusable one is dropped so the engine uses its default (TEAL-927);
+     unusable one is dropped so the engine uses its default (TEAL-927). The account
+     fingerprint leaves out a builder that is the engine's own default (wallet and fee), so an
+     init that names it and one that names none join the same account (TEAL-965). An explicit 0,
+     another fee or another wallet still differs;
    - on OKX venues (`okx`, `okxeu`, `okxdemo`, `okxeudemo`) of a private account, the init's
      optional `okxBrokerId` becomes `extra.okxBrokerId` only when it is 1-16 ASCII
      alphanumerics (a valid OKX `tag`). Anything else, including a non-string, is dropped
