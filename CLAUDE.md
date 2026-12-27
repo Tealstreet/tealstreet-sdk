@@ -71,6 +71,8 @@ entry's attached stop works only once the entry has filled whole and is cancelle
 There a cancel first gives the filled part its own stop (one implementation, `sdk-rs/engine/src/cover.rs`). When it cannot, that order is kept and the error
 contains `CANCEL_HELD` (`isCancelHeld` in safe-cex); the other orders still go. Only a trader's own
 "cancel anyway" sends `withoutStop`; scripts, algos and hosted code report the kept order instead.
+The command `coverFilledPart {id}` places the same stop while the entry rests, and takes it back once the entry's
+own works; other venues refuse it `Unsupported`. A host decides when to send it; repeating it is safe.
 Unknown or older records read `false`.
 
 The capability `enforcesReduceOnly` (`Capabilities::enforces_reduce_only`, flag bit 31, TEAL-486) says

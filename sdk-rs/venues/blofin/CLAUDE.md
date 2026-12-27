@@ -40,4 +40,5 @@ bump `balance_revision`, so the read still out is not discarded.
 places a separate reduce-only stop for the filled part and is sent only once `orders-tpsl-pending` shows it. The
 decisions and texts are the engine's `cover` module, shared with Hyperliquid: change them there, never here
 (`trading/cover.rs` has only BloFin's reads and writes). Test suites that cancel a limit answer its `orders-pending?instId=`
-read through `support::take`. README "Cancelling a partly filled entry".
+read through `support::take`. README "Cancelling a partly filled entry". `CoverFilledPart` places it while the entry
+rests, and an attached leg's edit places it before the entry is cancelled and placed again; one that ended is never put back.

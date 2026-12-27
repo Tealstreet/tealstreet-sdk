@@ -396,6 +396,7 @@ fn a_carried_move_whose_last_crosses_before_the_send_cancels_nothing() {
     move_stop_without_send(&mut h, at);
     set_prices(&mut h, 56010.0, 55990.0);
     h.collect();
+    h.cover_reads();
     nothing_cancelled(&h);
     let error = failure(&h).expect("the move is refused at the send");
     assert!(error.message.contains("last price"), "{}", error.message);
@@ -532,6 +533,7 @@ fn a_carried_leg_copy_reads_as_masters_last() {
     set_prices(&mut h, 55990.0, 56010.0);
     move_stop_without_send(&mut h, at);
     h.collect();
+    h.cover_reads();
     assert!(
         h.pending
             .iter()
@@ -611,6 +613,7 @@ fn a_stale_crossed_or_changed_entry_at_the_final_send_cancels_nothing() {
                 h.collect();
             }
         }
+        h.cover_reads();
         assert!(
             !h.pending.iter().any(|r| r.url.contains("cancel")),
             "{case}: {:?}",

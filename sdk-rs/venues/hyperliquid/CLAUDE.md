@@ -72,7 +72,8 @@ In tests `support::reply` answers both reads; opt out with `answer_listing_by_ha
 **A partly filled entry's attached stop does not work, and dies with the entry (TEAL-1267).** A cancel
 first places a separate reduce-only stop for the filled part and is sent only once a list shows it
 (`trading/cover.rs`); anything else holds the cancel with `CANCEL_HELD`. Never cancel an entry on a
-stop's accepted answer alone, and never resend an unconfirmed one. README "Cancelling a partly filled entry".
+stop's accepted answer alone, and never resend an unconfirmed one. `CoverFilledPart` places it while the
+entry rests and never puts one back. README "Cancelling a partly filled entry".
 
 **Reads an order waits on are critical (TEAL-797).** The client-ID lookup that settles a
 lost placement, and an opening amend's approval read, are critical and slot-free. Under many

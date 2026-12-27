@@ -137,7 +137,7 @@ impl Hyperliquid {
             None => return false,
         });
         job.amend_deadline = Some(cx.now + AMEND_READ_MS);
-        if let Err(error) = self.settle_trade_write(cx, context) {
+        if let Err(error) = self.settle_trade_write(cx, context, AMEND_READ_MS) {
             self.trading
                 .active
                 .as_mut()

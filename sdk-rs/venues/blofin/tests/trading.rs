@@ -623,6 +623,7 @@ fn assert_dispatched_ambiguity_for<'a>(
             };
             h.handle(1.0, Event::Command(command));
             h.collect();
+            h.cover_reads();
             assert!(
                 h.pending.iter().any(|r| r.url.contains(path)),
                 "{operation}: {:?}",

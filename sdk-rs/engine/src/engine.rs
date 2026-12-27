@@ -929,6 +929,13 @@ pub enum Command {
         command: CommandId,
         ids: Vec<String>,
     },
+    /// Gives the filled part of a resting entry a stop of its own, or takes those stops back once
+    /// the entry's own works. Safe to repeat; only where
+    /// `attached_stop_starts_when_whole` (TEAL-1292).
+    CoverFilledPart {
+        command: CommandId,
+        id: String,
+    },
     /// Cancel using caller-supplied routing context before Store sees the order.
     CancelOrdersWithSymbols {
         command: CommandId,
@@ -1032,6 +1039,7 @@ impl Command {
             Self::PlaceOrders { .. } => Intent::Place,
             Self::CancelOrders { .. }
             | Self::CancelOrdersWithoutStop { .. }
+            | Self::CoverFilledPart { .. }
             | Self::CancelOrdersWithSymbols { .. }
             | Self::CancelVisibleOrder { .. }
             | Self::CancelSymbolOrders { .. }
@@ -1077,6 +1085,7 @@ impl Command {
             | Self::AmendOrder { command, .. }
             | Self::CancelOrders { command, .. }
             | Self::CancelOrdersWithoutStop { command, .. }
+            | Self::CoverFilledPart { command, .. }
             | Self::CancelOrdersWithSymbols { command, .. }
             | Self::CancelVisibleOrder { command, .. }
             | Self::CancelSymbolOrders { command, .. }
@@ -7428,6 +7437,7 @@ impl<V: Venue> Engine<V> {
                 Event::Command(
                     Command::CancelOrders { .. }
                         | Command::CancelOrdersWithoutStop { .. }
+                        | Command::CoverFilledPart { .. }
                         | Command::AmendOrder { .. }
                 )
             ) {
@@ -7923,6 +7933,17 @@ impl<V: Venue> Engine<V> {
                 } else {
                     command
                 };
+                if let Command::CoverFilledPart { command, .. } = &command
+                    && !self.venue.capabilities().attached_stop_starts_when_whole
+                {
+                    cx.refuse_before_entry(
+                        *command,
+                        VenueError::new("A partly filled order's own stop already works here")
+                            .kind(ErrorKind::Unsupported)
+                            .outcome(crate::Outcome::NotSent),
+                    );
+                    return;
+                }
                 // AGT-120: legs on an order that can only reduce would outlive the position,
                 // so the whole command is refused before any lock, fence or venue sees it.
                 if let Command::PlaceOrders { command, orders } = &command
@@ -8011,6 +8032,7 @@ impl<V: Venue> Engine<V> {
                         | Command::AmendOrderWithSymbol { command, .. }
                         | Command::CancelOrders { command, .. }
                         | Command::CancelOrdersWithoutStop { command, .. }
+                        | Command::CoverFilledPart { command, .. }
                         | Command::CancelOrdersWithSymbols { command, .. }
                         | Command::CancelSymbolOrders { command, .. } => Some(*command),
                         _ => None,

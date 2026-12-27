@@ -117,6 +117,13 @@ fn answer(
     )
 }
 
+/// A leg edit's command, past the reads that find nothing filled.
+fn edit(h: &mut Harness, amend: Command) -> HashMap<RequestId, RoutingIntent> {
+    let mut intents = command(h, amend);
+    h.cover_reads_with(|h, read, body| intents.extend(answer(h, &read, 200, body)));
+    intents
+}
+
 /// The one pending request for `path`, which must be a managed preparation.
 fn managed(
     h: &Harness,
@@ -411,7 +418,7 @@ fn verify_is_a_secondary_managed_read_after_one_native_pause() {
     let mut h = Harness::with_secondary();
     h.open_private();
     seed_entry(&mut h);
-    let intents = command(&mut h, amend(7));
+    let intents = edit(&mut h, amend(7));
     assert_eq!(
         managed(&h, &intents, "cancel-batch-orders").1,
         RoutingIntent::Primary
@@ -584,7 +591,7 @@ fn a_failed_verify_after_an_accepted_cancel_is_never_not_sent() {
     let mut h = Harness::new();
     h.open_private();
     seed_entry(&mut h);
-    let intents = command(&mut h, amend(7));
+    let intents = edit(&mut h, amend(7));
     managed(&h, &intents, "cancel-batch-orders");
     reply(&mut h, "cancel-batch-orders", 200, ACCEPTED_CANCEL);
     let at = h.now + 350.0;
@@ -665,7 +672,7 @@ fn a_replacement_cancel_gone_stops_without_a_replacement_prepare() {
     let mut h = Harness::new();
     h.open_private();
     seed_entry(&mut h);
-    let intents = command(&mut h, amend(7));
+    let intents = edit(&mut h, amend(7));
     managed(&h, &intents, "cancel-batch-orders");
     reply(&mut h, "cancel-batch-orders", 200, GONE_CANCEL);
     fire_until(&mut h, 10_000.0);
@@ -682,7 +689,7 @@ fn progress_between_steps_aborts_before_the_next_call() {
     let mut h = Harness::new();
     h.open_private();
     seed_entry(&mut h);
-    let intents = command(&mut h, amend(7));
+    let intents = edit(&mut h, amend(7));
     managed(&h, &intents, "cancel-batch-orders");
     // The order fills while its cancel is in flight.
     seed_order(&mut h, "12", r#","filledSize":"4""#);
@@ -1217,7 +1224,7 @@ fn a_verify_detail_in_the_wrong_state_is_never_not_sent() {
     let mut h = Harness::new();
     h.open_private();
     seed_entry(&mut h);
-    command(&mut h, amend(7));
+    edit(&mut h, amend(7));
     reply(&mut h, "cancel-batch-orders", 200, ACCEPTED_CANCEL);
     let at = h.now + 350.0;
     fire_until(&mut h, at);
@@ -1561,7 +1568,7 @@ fn a_partly_filled_amend_still_replaces_after_partially_canceled() {
     let mut h = Harness::with_secondary();
     h.open_private();
     seed_entry(&mut h);
-    command(&mut h, amend(7));
+    edit(&mut h, amend(7));
     reply(&mut h, "cancel-batch-orders", 200, ACCEPTED_CANCEL);
     let at = h.now + 350.0;
     fire_until(&mut h, at);

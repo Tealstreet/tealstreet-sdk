@@ -62,6 +62,10 @@ impl Custody {
     pub(super) fn owner(&self) -> safe_cex_engine::request_context::Owner {
         self.preflight.owner()
     }
+    /// The answered write not settled yet.
+    pub(super) fn answered(&self) -> Option<Context> {
+        self.context.clone()
+    }
     pub(super) fn parked(&self) -> bool {
         self.wait.is_some()
     }
@@ -290,6 +294,7 @@ impl Hyperliquid {
         &mut self,
         cx: &mut Cx<'_, Pending>,
         context: &Context,
+        bound: f64,
     ) -> Result<(), VenueError> {
         let custody = self
             .trading
@@ -300,8 +305,8 @@ impl Hyperliquid {
         let (Some(plan), Some(slot)) = (&custody.plan, &custody.slot) else {
             return Err(safe_cex_engine::request_context::Error::State.venue_error());
         };
-        // The amend's own bound ends first; the engine's only backs it up.
-        let bound = AMEND_READ_MS as u32 + 1_000;
+        // The caller's own bound ends first; the engine's only backs it up.
+        let bound = bound as u32 + 1_000;
         let wait = cx
             .serial_plan_settle_wait(plan, slot, context, bound)
             .map_err(|e| e.venue_error())?;

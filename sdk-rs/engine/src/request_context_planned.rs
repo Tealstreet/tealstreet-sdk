@@ -1653,6 +1653,21 @@ impl<P> Cx<'_, P> {
         self.seal_plan(plan, Some(result), None, None)
     }
 
+    /// `done_plan` for a serial Plan whose reads found nothing to write. One that did write
+    /// is judged exactly as `done_plan` judges it.
+    #[cfg(feature = "serial-plans")]
+    pub fn done_unwritten_plan(&mut self, plan: &Plan, result: String) -> Result<(), Error> {
+        let contexts = &mut self.io.core.request_contexts;
+        contexts.validate_unbound_plan(plan)?;
+        let owner = contexts
+            .owner_entry_mut(plan.owner())
+            .ok_or(Error::Revoked)?;
+        if let Some(writes) = owner.writes.as_mut() {
+            writes.allow_unwritten();
+        }
+        self.done_plan(plan, result)
+    }
+
     /// Complete a Read from the current validated DATA call, retiring only
     /// unissued remainder. Call before `finish_plan_call`; another selected
     /// call, write plan, failed delivery or expired authority cannot use this.

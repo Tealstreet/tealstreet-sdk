@@ -462,7 +462,22 @@ cancel names them all and is unchanged. An entry cut elsewhere (another client, 
 raises a warning that its filled part has no stop, except `marginCanceled`, where Hyperliquid places
 the stop itself. A take profit cancelled with the entry is named in the notice, not replaced (TEAL-1269).
 
-A resting, partly filled entry that nobody cancels still has no working stop for the filled part.
+### While the entry still rests
+
+`CoverFilledPart { id }` (`coverFilledPart`, TEAL-1292) places the same stop without cancelling the entry. It is
+safe to repeat: each call reads the open orders, `historicalOrders` and the position, and places at most one stop
+for what is not covered yet. The engine never sends it by itself: a host decides when. **No host does yet**, so
+until one does a resting entry's filled part still has no working stop.
+
+- Its `cloid` keeps the attached stop's first eight hex digits, then `f9`, a hash of the entry's ID, the lots of
+  smaller stops it replaced, and a random rest. Any client can tell from the venue's rows what the part was given.
+- One that ended still counts as given, so none is put back after the trader cancels it; history is asked at most
+  once a minute per entry. A lost answer counts too, so none is sent twice. A definite refusal does not count.
+- Fills worth less than a working stop are collected and told once. When one of ours is too small to run beside a
+  larger position, it is cancelled and one stop takes its size and the new fills. It protected nothing by then.
+- A whole-position stop on the list means nothing is placed.
+- Once the entry has filled whole and its own stop is listed, the separate ones are cancelled.
+- A cancel of the same entry waits for a stop still being placed, and counts it.
 
 ## Protective-edit mark freshness
 

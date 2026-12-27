@@ -548,3 +548,226 @@ fn an_entry_the_list_leaves_out_is_read_by_its_own_id() {
     run.cancelled(&["13"]);
     assert!(run.done(), "{:?}", run.failure());
 }
+
+/// TEAL-1292: the same stop while the entry still rests.
+fn keep(run: &mut Run) {
+    run.send(Command::CoverFilledPart {
+        command: 90,
+        id: "13".into(),
+    });
+}
+fn ours(id: &str, size: &str, client: &Value) -> Value {
+    let mut row = stop(id, size, "55000", "");
+    row["clientOrderId"] = client.clone();
+    row
+}
+/// The reads before a stop is placed. History is asked for once.
+fn looked(run: &mut Run, filled: &str, stops: &[Value], history: Option<&[Value]>) {
+    let row = entry("13", filled, "partially_filled");
+    run.read("orders-pending?", &list(&[row]));
+    run.read("orders-tpsl-pending?", &list(stops));
+    if let Some(rows) = history {
+        run.read("orders-tpsl-history?", &list(rows));
+    }
+    run.read("account/positions?", &position("10"));
+}
+fn resting() -> Run {
+    Run::new(&[entry("13", "4", "partially_filled")])
+}
+/// Up to the first separate stop, for 4 of 10, listed. Its client ID.
+fn kept(run: &mut Run) -> Value {
+    keep(run);
+    looked(run, "4", &[], Some(&[]));
+    let sent = run.placed("50");
+    assert_eq!(
+        (&sent["size"], &sent["slTriggerPrice"]),
+        (&json!("4"), &json!("55000"))
+    );
+    assert!(!run.done(), "a list shows it first");
+    run.listed("50");
+    assert!(run.done(), "{:?}", run.failure());
+    assert_eq!(run.posts(), 1, "the entry is not cancelled");
+    sent["clientOrderId"].clone()
+}
+
+#[test]
+fn a_resting_entrys_filled_part_gets_one_stop_and_new_fills_only_theirs() {
+    let mut run = resting();
+    let client = kept(&mut run);
+    let text = client.as_str().unwrap();
+    assert_eq!(text.len(), 32);
+    assert_eq!(&text[16..18], "f9");
+
+    keep(&mut run);
+    looked(&mut run, "4", &[ours("50", "4", &client)], None);
+    assert!(run.done());
+    assert_eq!(run.posts(), 1);
+
+    keep(&mut run);
+    looked(&mut run, "7", &[ours("50", "4", &client)], None);
+    let sent = run.placed("51");
+    assert_eq!(sent["size"], "3");
+    assert_ne!(sent["clientOrderId"], client);
+}
+
+#[test]
+fn a_separate_stop_the_trader_cancelled_is_never_put_back() {
+    let mut run = resting();
+    let client = kept(&mut run);
+    keep(&mut run);
+    looked(&mut run, "4", &[], None);
+    assert!(run.done());
+    assert_eq!(run.posts(), 1);
+
+    // Another client knows it from BloFin's history alone.
+    let mut other = resting();
+    keep(&mut other);
+    let mut ended = ours("50", "4", &client);
+    ended["state"] = "canceled".into();
+    looked(&mut other, "4", &[], Some(&[ended]));
+    assert!(other.done());
+    assert_eq!(other.posts(), 0);
+}
+
+#[test]
+fn a_whole_position_stop_needs_no_separate_one() {
+    let mut run = resting();
+    keep(&mut run);
+    let row = entry("13", "4", "partially_filled");
+    run.read("orders-pending?", &list(&[row]));
+    run.read(
+        "orders-tpsl-pending?",
+        &list(&[stop("60", "-1", "50000", "")]),
+    );
+    assert!(run.done());
+    assert_eq!(run.posts(), 0);
+}
+
+#[test]
+fn a_whole_filled_entrys_own_stop_replaces_the_separate_ones() {
+    let mut run = resting();
+    let client = kept(&mut run);
+    for own in [false, true] {
+        keep(&mut run);
+        run.read("orders-pending?", &list(&[]));
+        run.ended("10", "filled");
+        let mut stops = vec![ours("50", "4", &client)];
+        if own {
+            stops.push(stop("70", "10", "55000", "13"));
+        }
+        run.read("orders-tpsl-pending?", &list(&stops));
+        if own {
+            run.cancelled(&["50"]);
+        }
+        assert!(run.done(), "{:?}", run.failure());
+        assert_eq!(run.posts(), 1 + usize::from(own));
+    }
+}
+
+#[test]
+fn a_lost_separate_stop_is_never_sent_again() {
+    let mut run = resting();
+    keep(&mut run);
+    looked(&mut run, "4", &[], Some(&[]));
+    let (request, _) = run.placement();
+    run.h.respond_status(request, 500, "");
+    let error = run.failure().unwrap();
+    assert!(!error.message.contains(CANCEL_HELD), "{}", error.message);
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    keep(&mut run);
+    looked(&mut run, "4", &[], None);
+    assert!(run.done());
+    assert_eq!(run.posts(), 1);
+}
+
+fn edit(run: &mut Run, price: f64) {
+    run.h.e.store_mut().update_ticker("BTCUSDT", |t| {
+        t.mark = 60010.0;
+        t.last = 60005.0;
+        t.index = 60000.0;
+    });
+    run.send(Command::AmendOrder {
+        command: 90,
+        id: "13__stop_loss".into(),
+        price: Some(price),
+        amount: None,
+    });
+}
+fn looked_for_edit(run: &mut Run, stops: &[Value]) {
+    let row = entry("13", "4", "partially_filled");
+    run.read("orders-pending?", &list(&[row]));
+    run.read("orders-tpsl-pending?", &list(stops));
+    run.read("account/positions?", &position("4"));
+}
+
+#[test]
+fn a_stop_edit_protects_the_filled_part_before_it_re_places_the_entry() {
+    let mut run = resting();
+    edit(&mut run, 56000.);
+    looked_for_edit(&mut run, &[]);
+    let sent = run.placed("50");
+    assert_eq!(
+        (&sent["size"], &sent["slTriggerPrice"]),
+        (&json!("4"), &json!("56000"))
+    );
+    run.listed("50");
+    run.cancelled(&["13"]);
+    run.ended("4", "canceled");
+    let request = run.next();
+    assert!(request.url.ends_with("/batch-orders"), "{}", request.url);
+    let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        (&body[0]["size"], &body[0]["slTriggerPrice"]),
+        (&json!("6"), &json!("56000"))
+    );
+}
+
+#[test]
+fn a_refused_stop_leaves_the_edit_unsent() {
+    let mut run = resting();
+    edit(&mut run, 56000.);
+    looked_for_edit(&mut run, &[]);
+    let (request, _) = run.placement();
+    run.h.respond(
+        request,
+        r#"{"code":"102037","msg":"SL trigger price should be lower","data":null}"#,
+    );
+    let error = run.failure().expect("the edit was held");
+    assert!(
+        error.message.contains("Your stop was not changed"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("SL trigger price should be lower"),
+        "{}",
+        error.message
+    );
+    assert_eq!(run.posts(), 1);
+}
+
+#[test]
+fn a_stop_edit_moves_the_separate_stop_with_it() {
+    let mut run = resting();
+    let client = kept(&mut run);
+    let row = ours("50", "4", &client);
+    let frame = json!({"arg":{"channel":"orders-algo"},"data":[row]});
+    run.h.ws(&frame.to_string());
+    edit(&mut run, 56000.);
+    looked_for_edit(&mut run, &[row]);
+    let request = run.next();
+    assert!(request.url.ends_with("/amend-tpsl"), "{}", request.url);
+    let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        (&body["tpslId"], &body["newSlTriggerPrice"]),
+        (&json!("50"), &json!("56000"))
+    );
+    run.h.respond(
+        request,
+        r#"{"code":"0","data":{"tpslId":"50","code":"0","msg":null}}"#,
+    );
+    let mut moved = ours("50", "4", &client);
+    moved["slTriggerPrice"] = "56000".into();
+    run.read("tpslId=50", &list(&[moved]));
+    run.cancelled(&["13"]);
+}

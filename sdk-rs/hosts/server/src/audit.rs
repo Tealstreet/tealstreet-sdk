@@ -327,6 +327,7 @@ pub fn typed(command: &Command) -> Option<Map<String, Value>> {
         Command::CancelOrdersWithoutStop { ids, .. } => {
             json!({"op": "cancelOrders", "ids": ids, "withoutStop": true})
         }
+        Command::CoverFilledPart { id, .. } => json!({"op": "coverFilledPart", "id": id}),
         Command::CancelOrdersWithSymbols { orders, .. } => {
             let orders: Vec<Value> = orders
                 .iter()

@@ -3,9 +3,17 @@
 //! these are the reads and writes it needs here, one after another on the cancel's own Plan.
 use super::*;
 use crate::wire::{OrderRow, PositionRow};
-use safe_cex_engine::cover::{self as engine_cover, Attached, Closed, Failed, Guard, Next, Proof};
+use safe_cex_engine::cover::{
+    self as engine_cover, Attached, Closed, Failed, Guard, Next, Proof, Rules,
+};
 
-pub(super) use safe_cex_engine::cover::Stage;
+pub(super) use safe_cex_engine::cover::{Purpose, Stage, Stops};
+
+const RULES: Rules = Rules {
+    venue: "BloFin",
+    least: 0.,
+    keep: BROKER.len(),
+};
 
 /// Reads of one answer, [`VERIFY_PAUSE_MS`] apart, before it counts as never given.
 const READS: u8 = 10;
@@ -20,6 +28,8 @@ pub(super) enum CoverRead {
     Entry(String, String),
     /// The same instrument's stops, then its positions.
     Stops(String),
+    /// Its past stops too, so none that ended is put back.
+    History(String),
     Position(String),
     /// The separate stop, by its own ID.
     Placed(String, String),
@@ -40,6 +50,7 @@ impl CoverRead {
             Self::Stops(inst) | Self::Own(inst) => {
                 format!("{TPSL_PENDING}?instId={inst}&limit={PAGE}")
             }
+            Self::History(inst) => format!("{TPSL_HISTORY}?instId={inst}&limit={PAGE}"),
             Self::Position(inst) => format!("/api/v1/account/positions?instId={inst}"),
             Self::Placed(inst, id) => format!("{TPSL_PENDING}?instId={inst}&tpslId={id}"),
         }
@@ -61,7 +72,7 @@ pub(super) struct Cover {
     tpsl: Option<String>,
 }
 impl Cover {
-    pub(super) fn new(entries: Vec<(Order, Target)>, named: &[String]) -> Self {
+    pub(super) fn new(purpose: Purpose, entries: Vec<(Order, Target)>, named: &[String]) -> Self {
         let mut reads = VecDeque::new();
         for (_, target) in &entries {
             let read = CoverRead::Entries(target.inst_id.clone());
@@ -71,7 +82,7 @@ impl Cover {
         }
         let (orders, targets): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
         Self {
-            plan: engine_cover::Cover::new("BloFin", 0., orders, named.iter().cloned().collect()),
+            plan: engine_cover::Cover::new(RULES, purpose, orders, named.iter().cloned().collect()),
             targets: targets.into_iter().map(|t| (t.id.clone(), t)).collect(),
             reads,
             rows: Vec::new(),
@@ -79,6 +90,10 @@ impl Cover {
             tries: 0,
             tpsl: None,
         }
+    }
+    /// It can end with nothing to place.
+    pub(super) fn keeps(&self) -> bool {
+        self.plan.keeps()
     }
     pub(super) fn placing(&self) -> bool {
         self.plan.placing()
@@ -148,6 +163,74 @@ impl Blofin {
         .then(|| order.clone())
     }
 
+    /// What gives a resting entry's filled part its stop. An entry no longer stored counts while
+    /// separate stops for it still rest. `None` when neither can be.
+    pub(super) fn keep_cover(
+        &self,
+        cx: &Cx<'_, Pending>,
+        id: &str,
+    ) -> Result<Option<Box<Cover>>, String> {
+        let store = &*cx.store;
+        let entry = match store.order(id).or_else(|| store.lost_order(id)) {
+            Some(order) => {
+                (order.kind == OrderType::Limit && !order.reduce_only).then(|| order.clone())
+            }
+            None => store
+                .orders()
+                .iter()
+                .find(|stop| RULES.marks(stop.client_order_id.as_deref(), id))
+                .map(|stop| {
+                    let symbol = stop.symbol.clone();
+                    let id = id.to_owned();
+                    safe_cex_engine::model::CancelOrderRef { id, symbol }.limit_stand_in()
+                }),
+        };
+        entry
+            .map(|entry| {
+                let target = entry_target(cx, &entry)?;
+                Ok(Box::new(Cover::new(
+                    Purpose::Keep,
+                    vec![(entry, target)],
+                    &[],
+                )))
+            })
+            .transpose()
+    }
+    /// An attached leg's edit re-places its entry, and the filled part's stop would go with the
+    /// old one: that part first gets a separate stop at the edited price.
+    pub(super) fn edit_cover(
+        &self,
+        cx: &Cx<'_, Pending>,
+        leg: &Order,
+        price: Option<f64>,
+    ) -> Result<Option<Box<Cover>>, String> {
+        let source = self.account.sources.get(&leg.id);
+        let Some(entry) = source
+            .and_then(|source| cx.store.order(&source.order_id))
+            .filter(|entry| {
+                entry.kind == OrderType::Limit && entry.filled > 0. && !entry.reduce_only
+            })
+        else {
+            return Ok(None);
+        };
+        let stop = match (leg.kind, price) {
+            (OrderType::StopLoss, Some(price)) => {
+                let market = cx.store.market(&leg.symbol).ok_or("Unknown amend market")?;
+                num::adjust(price, market.precision.price)
+            }
+            _ => source.map_or(0., |source| source.sl),
+        };
+        if stop <= 0. {
+            return Ok(None);
+        }
+        let entries = vec![(entry.clone(), entry_target(cx, entry)?)];
+        Ok(Some(Box::new(Cover::new(
+            Purpose::Edit(stop),
+            entries,
+            &[],
+        ))))
+    }
+
     /// The next calls of a cancel whose last one is answered. `Err` ends the command.
     pub(super) fn cover_next(
         &mut self,
@@ -163,8 +246,11 @@ impl Blofin {
                     Some(read) => read_step(read),
                     None => {
                         // The cancels before this were the replaced and unneeded orders' own.
-                        job.replacement_targets.clear();
+                        if cover.plan.cancels() {
+                            job.replacement_targets.clear();
+                        }
                         let plain = cover.plan.end_judging();
+                        tell(cx, &mut cover.plan);
                         let targets = plain
                             .iter()
                             .filter_map(|order| cover.targets.get(&order.id).cloned())
@@ -186,11 +272,36 @@ impl Blofin {
                     }
                     None => return Err(cover.plan.unconfirmed()),
                 },
-                Stage::Next | Stage::Topping | Stage::Dropping => {
+                Stage::Next
+                | Stage::Topping
+                | Stage::Dropping
+                | Stage::Retiring
+                | Stage::Moving => {
                     cover.tpsl = None;
                     cover.tries = 0;
-                    match cover.plan.next(|_| minted(cx)) {
-                        Next::Done => return Ok(()),
+                    let stops = &mut self.trading.separate_stops;
+                    match cover.plan.next(stops, |_| minted(cx)) {
+                        Next::Done => {
+                            // An edit goes on now that its filled part is protected.
+                            if !job.after_cover.is_empty() {
+                                job.steps = std::mem::take(&mut job.after_cover);
+                                job.cover = None;
+                            }
+                            return Ok(());
+                        }
+                        Next::Drop(ids) => {
+                            let inst = cover.targets.values().next().map(|t| t.inst_id.clone());
+                            let inst = inst.unwrap_or_default();
+                            let stop = |id: String| separate_target(id, inst.clone());
+                            let start = job.steps.len();
+                            Self::add_cancels(job, ids.into_iter().map(stop).collect());
+                            job.enrol_from(start);
+                            continue;
+                        }
+                        Next::Move(ids, price) => {
+                            self.move_separate_stops(cx, job, &ids, price)?;
+                            continue;
+                        }
                         Next::Held(error) => return Err(error),
                         Next::Place(stop) => {
                             self.place_separate_stop(cx, job, *stop)?;
@@ -201,6 +312,33 @@ impl Blofin {
             };
             job.steps.push_back(step);
         }
+        Ok(())
+    }
+    fn move_separate_stops(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        job: &mut Job,
+        ids: &[String],
+        price: f64,
+    ) -> Result<(), VenueError> {
+        let start = job.steps.len();
+        for id in ids {
+            let steps = match cx.store.order(id) {
+                Some(stop) => self.native_amend(cx, stop, Some(price), None),
+                None => Ok(None),
+            };
+            match steps {
+                Ok(Some(steps)) => job.steps.extend(steps),
+                other => {
+                    job.steps.truncate(start);
+                    let words = other.err().unwrap_or_else(|| {
+                        "the filled part’s separate stop has not loaded yet, so try again".into()
+                    });
+                    return self.cover_failed(cx, job, not_sent(words), true);
+                }
+            }
+        }
+        job.enrol_from(start);
         Ok(())
     }
     /// The separate stop keeps the attached one's margin mode, position side, trigger source and
@@ -274,7 +412,12 @@ impl Blofin {
             too_small: false,
             unconfirmed,
         };
-        let failed = cover.plan.failed(error, proof, Some(cx.store));
+        let failed = cover.plan.failed(
+            error,
+            proof,
+            Some(cx.store),
+            &mut self.trading.separate_stops,
+        );
         tell(cx, &mut cover.plan);
         match failed {
             Failed::End(error) => Err(error),
@@ -315,7 +458,10 @@ impl Blofin {
         };
         match result {
             Some(ElementResult::Placed { order_ids }) => {
-                job.ids.retain(|id| !order_ids.contains(id));
+                // Only `Keep` answers the stops it placed.
+                if !cover.plan.keeps() {
+                    job.ids.retain(|id| !order_ids.contains(id));
+                }
                 if cover.plan.stage == Stage::Placing {
                     cover.tpsl = order_ids.into_iter().next();
                 }
@@ -365,6 +511,7 @@ impl Blofin {
         let settled = response.is_some_and(|response| match read {
             CoverRead::Entries(_) | CoverRead::Entry(..) => self.cover_entries(cx, job, response),
             CoverRead::Stops(inst) => self.cover_stops(cx, job, inst, response),
+            CoverRead::History(_) => self.cover_history(cx, job, response),
             CoverRead::Position(inst) => self.cover_position(cx, job, inst, response),
             CoverRead::Placed(_, id) => {
                 tpsl_keeps_leg(response, id, OrderType::StopLoss) && self.clear_entry(cx, job)
@@ -449,12 +596,14 @@ impl Blofin {
         if matches!(cover.reads.front(), Some(CoverRead::Entry(..))) {
             return true;
         }
-        if cover.rows.iter().any(|(entry, source)| {
-            entry.status == OrderStatus::Open && entry.filled > 0. && source.sl > 0.
+        if cover.rows.iter().any(|(entry, source)| match entry.status {
+            OrderStatus::Open => entry.filled > 0. && source.sl > 0.,
+            OrderStatus::Closed => cover.plan.keeps(),
+            _ => false,
         }) {
             cover.reads.push_front(CoverRead::Stops(inst));
         } else {
-            self.judge_entries(cover, &inst, &[]);
+            self.judge_entries(cover, &inst, Vec::new());
         }
         true
     }
@@ -471,19 +620,51 @@ impl Blofin {
         let Some(cover) = job.cover.as_mut() else {
             return true;
         };
-        let stops: Vec<Order> = read
-            .iter()
-            .flat_map(|row| self.map_orders(cx, row))
-            .filter(|stop| stop.kind == OrderType::StopLoss && stop.status == OrderStatus::Open)
-            .collect();
+        let mut stops = Vec::new();
+        for row in &read {
+            let listed = self.map_orders(cx, row).into_iter();
+            let listed = listed.filter(|stop| {
+                stop.kind == OrderType::StopLoss && stop.status == OrderStatus::Open
+            });
+            stops.extend(listed.map(|stop| (stop, row.source_order_id.to_string())));
+        }
         cover.reads.pop_front();
-        self.judge_entries(cover, inst, &stops);
+        self.judge_entries(cover, inst, stops);
         if !cover.plan.judged.is_empty() {
             cover.reads.push_front(CoverRead::Position(inst.into()));
         }
+        if cover
+            .plan
+            .wants_history(&self.trading.separate_stops, cx.now)
+        {
+            cover.reads.push_front(CoverRead::History(inst.into()));
+        }
         true
     }
-    fn judge_entries(&self, cover: &mut Cover, inst: &str, stops: &[Order]) {
+    fn cover_history(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        job: &mut Job,
+        response: &Response<'_>,
+    ) -> bool {
+        let Some(read) = rows::<OrderRow<'_>>(response) else {
+            return false;
+        };
+        let Some(cover) = job.cover.as_mut() else {
+            return true;
+        };
+        cover.reads.pop_front();
+        let stops: Vec<_> = read
+            .iter()
+            .flat_map(|row| self.map_orders(cx, row))
+            .filter(|stop| stop.kind == OrderType::StopLoss)
+            .filter_map(|stop| Some((stop.client_order_id?, stop.amount)))
+            .collect();
+        let known = &mut self.trading.separate_stops;
+        cover.plan.history(&stops, known, cx.now);
+        true
+    }
+    fn judge_entries(&mut self, cover: &mut Cover, inst: &str, stops: Vec<(Order, String)>) {
         let entries = std::mem::take(&mut cover.plan.entries);
         for entry in entries {
             if cover
@@ -499,8 +680,25 @@ impl Blofin {
                 cover.plan.plain(entry);
                 continue;
             };
+            let guards: Vec<_> = stops
+                .iter()
+                .filter(|(stop, _)| stop.symbol == live.symbol && stop.side != live.side)
+                .map(|(stop, from)| Guard {
+                    id: stop.id.clone(),
+                    tag: stop.client_order_id.clone(),
+                    price: Some(stop.price),
+                    size: stop.amount,
+                    auto: true,
+                    from: Some(from.clone()),
+                })
+                .collect();
             if live.status != OrderStatus::Open {
-                cover.plan.plain(entry);
+                if cover.plan.keeps() && live.status == OrderStatus::Closed {
+                    let known = &mut self.trading.separate_stops;
+                    cover.plan.filled_whole(live, &guards, known);
+                } else {
+                    cover.plan.plain(entry);
+                }
                 continue;
             }
             let attached = (source.sl > 0.).then(|| Attached {
@@ -511,15 +709,6 @@ impl Blofin {
                 auto: true,
                 take_profit: source.tp > 0.,
             });
-            let guards: Vec<_> = stops
-                .iter()
-                .filter(|stop| stop.symbol == live.symbol && stop.side != live.side)
-                .map(|stop| Guard {
-                    price: Some(stop.price),
-                    size: stop.amount,
-                    auto: true,
-                })
-                .collect();
             cover.sources.insert(live.id.clone(), source);
             let filled = (live.filled, live.amount);
             cover.plan.judge(live, filled, attached, guards);
@@ -553,7 +742,8 @@ impl Blofin {
                 .map(|position| position.contracts)
                 .sum();
             let step = self.lot(cx, &part.entry.symbol);
-            cover.plan.measure(part, held, cx.store, step);
+            let known = &mut self.trading.separate_stops;
+            cover.plan.measure(part, held, cx.store, step, known);
         }
         true
     }
@@ -599,7 +789,8 @@ impl Blofin {
             OrderStatus::Closed => f64::INFINITY,
             _ => ended.filled,
         };
-        match cover.plan.closed(total, step, |_| minted(cx)) {
+        let known = &mut self.trading.separate_stops;
+        match cover.plan.closed(total, step, known, |_| minted(cx)) {
             Closed::Whole => job.steps.push_back(read_step(CoverRead::Own(inst.clone()))),
             Closed::Next => {}
             Closed::Place(stop) => {
@@ -628,16 +819,7 @@ impl Blofin {
             return false;
         }
         cover.plan.whole(true);
-        let separate = Target {
-            store_ids: vec![format!("{id}__stop_loss")],
-            id,
-            inst_id: inst,
-            family: 1,
-            filled: 0.0,
-            filled_native: 0.0,
-            bracket: None,
-        };
-        self.cancel_entry(job, Some(separate));
+        self.cancel_entry(job, Some(separate_target(id, inst)));
         true
     }
 
@@ -670,6 +852,32 @@ impl Blofin {
             cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, text);
         }
     }
+}
+
+/// A separate stop's cancel, by its store or native ID.
+fn separate_target(id: String, inst_id: String) -> Target {
+    let id = id.split("__").next().unwrap_or(&id).to_owned();
+    Target {
+        store_ids: vec![format!("{id}__stop_loss")],
+        id,
+        inst_id,
+        family: 1,
+        filled: 0.0,
+        filled_native: 0.0,
+        bracket: None,
+    }
+}
+fn entry_target(cx: &Cx<'_, Pending>, entry: &Order) -> Result<Target, String> {
+    let market = cx.store.market(&entry.symbol);
+    Ok(Target {
+        store_ids: vec![entry.id.clone()],
+        id: entry.id.clone(),
+        inst_id: market.ok_or("Unknown market")?.id.clone(),
+        family: 0,
+        filled: entry.filled,
+        filled_native: 0.0,
+        bracket: None,
+    })
 }
 
 fn tell(cx: &mut Cx<'_, Pending>, plan: &mut engine_cover::Cover) {

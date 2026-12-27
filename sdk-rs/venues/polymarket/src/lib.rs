@@ -1543,6 +1543,7 @@ impl Venue for Polymarket {
             command @ (Command::PlaceOrders { .. }
             | Command::CancelOrders { .. }
             | Command::CancelOrdersWithoutStop { .. }
+            | Command::CoverFilledPart { .. }
             | Command::AmendOrder { .. }
             | Command::CancelSymbolOrders { .. }) => self.trading_command(cx, command),
             command @ (Command::Query { .. }
