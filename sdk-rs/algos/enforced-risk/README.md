@@ -324,7 +324,12 @@ private connection is up and down, and started over once by an outage that long 
 steady minute. The host tells the connection with `note_connection`; without it the wait runs on the
 clock alone. A host that runs no round on every frame runs one when the wait ends
 (`stale_orders_wait_ends`). It never holds BloFin's `102114` over to the next trade: that refusal ends with
-its position, once a complete positions list shows the side closed, however old the order list is (TEAL-1011).
+its position, once the positions prove the side closed, however old the order list is (TEAL-1011): a complete list
+without it, or a row for it at zero, complete or not. The next trade's own refusal then starts with no delay built up.
+Nor does a stop that was sent and never listed: its 10 s wait (`WHOLE_PENDING_MS`) ends with the position it was sent
+for, on the same proof (`end_closed_waits`; web: `endClosedWaits`). A stop sent for an entry is still waited for,
+because its side is flat all along. A side merely missing from an incomplete positions list ends neither hold; a web
+without tealstreet-next #12532 drops BloFin's there.
 
 **Two things have the orders read at once, whatever else reads them (TEAL-1011):** a trade that begins on an out-of-date
 order list, where the stop shown may be the last trade's, and BloFin's `102114`, which says a stop rests. A host that

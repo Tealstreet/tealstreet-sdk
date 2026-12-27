@@ -617,6 +617,8 @@ pub struct MaintainerState {
     own_writes: BTreeMap<String, Vec<OwnWrite>>,
     sides_seen_open: BTreeSet<String>,
     whole_pending_until: BTreeMap<String, f64>,
+    /// The sides whose last stop sent was for an open position, so its close ends the wait for that stop (TEAL-1011).
+    sent_for_position: BTreeSet<String>,
     replaced_pending_cancel: BTreeSet<String>,
     cancel_accepted: BTreeSet<String>,
     /// TS: unneeded, by `side_entry`. A replacement that showed late and protects less than the stop it was sent
@@ -806,17 +808,27 @@ fn has_whole_position_tpsl(view: StoreView<'_>, symbol: &str, side: PositionSide
 
 /// TS: sideOpen. Open, flat or unproven, from the store rows.
 pub fn side_open(view: &StoreView<'_>, symbol: &str, side: PositionSide) -> Option<bool> {
-    if !view.positions_loaded {
+    let (loaded, complete) = (view.positions_loaded, view.positions_complete);
+    listed_open(view.positions, loaded, complete, symbol, side)
+}
+
+fn listed_open(
+    positions: &[HostPosition],
+    loaded: bool,
+    complete: bool,
+    symbol: &str,
+    side: PositionSide,
+) -> Option<bool> {
+    if !loaded {
         return None;
     }
-    let rows: Vec<_> = view
-        .positions
+    let rows: Vec<_> = positions
         .iter()
         .map(|row| &row.position)
         .filter(|p| p.symbol == symbol && p.side == side)
         .collect();
     if rows.is_empty() {
-        return view.positions_complete.then_some(false);
+        return complete.then_some(false);
     }
     if rows
         .iter()
@@ -1845,6 +1857,42 @@ impl MaintainerState {
         self.recheck_after(k, WHOLE_PENDING_MS);
     }
 
+    /// A stop sent for an entry, or for an entry about to go, is waited for on a flat side too.
+    fn note_sent_for_position(&mut self, k: &str, for_position: bool) {
+        if for_position {
+            self.sent_for_position.insert(k.to_owned());
+        } else {
+            self.sent_for_position.remove(k);
+        }
+    }
+
+    /// TS: endClosedWaits (TEAL-1011). What a side waits for goes with the position it was sent for: once that is proven
+    /// closed, the next one's first stop waits neither for a stop never listed nor for BloFin's refusal, as its slot
+    /// went with the position.
+    fn end_closed_waits(&mut self, account: &str, is_closed: &dyn Fn(&str, PositionSide) -> bool) {
+        // `skip` 1 for a lifetime's key
+        let closed = |key: &str, skip: usize| {
+            let parts: Vec<&str> = key.split('\u{0}').skip(skip).collect();
+            let side = match parts.get(3) {
+                Some(&"short") => PositionSide::Short,
+                _ => PositionSide::Long,
+            };
+            parts.get(1) == Some(&account)
+                && parts.get(2).is_some_and(|symbol| is_closed(symbol, side))
+        };
+        let sent = self.sent_for_position.iter().filter(|k| closed(k, 0));
+        for k in sent.cloned().collect::<Vec<_>>() {
+            self.sent_for_position.remove(&k);
+            self.whole_pending_until.remove(&k);
+            self.unseen_stops.remove(&k);
+        }
+        let refused = self.blofin_stop_slot_holds.keys().filter(|m| closed(m, 1));
+        for m in refused.cloned().collect::<Vec<_>>() {
+            self.forget_blofin_stop_slot(&m);
+            self.clear_first_stop(&m);
+        }
+    }
+
     fn whole_pending(&self, k: &str, now: f64) -> bool {
         self.whole_pending_until.get(k).copied().unwrap_or(0.0) > now
     }
@@ -2293,10 +2341,16 @@ impl MaintainerState {
             let live: BTreeSet<String> = symbols.iter().cloned().collect();
             state.forget_frozen_max_loss_beyond(account, &live, on_its_way);
         }
-        // BloFin's slot goes with its position, so its refusal holds no later one, whatever the order list shows
-        if positions_proven {
-            self.blofin_stop_slot_holds.retain(|m, _| !gone(m, 2));
-        }
+        // whatever the order list shows
+        self.end_closed_waits(account, &|symbol, side| {
+            listed_open(
+                positions,
+                positions_loaded,
+                positions_complete,
+                symbol,
+                side,
+            ) == Some(false)
+        });
         if orders_read && positions_proven {
             self.blofin_stop_slot_retries.retain(|m, _| !gone(m, 2));
             self.unseen_stops.retain(|k, _| !gone(k, 1));
@@ -4899,6 +4953,12 @@ impl SidePass {
                 .map(|o| o.id.clone())
                 .collect();
             ctx.maintainer.note_own_write(&k, price, ctx.now);
+            let of_position = side_open(&view, &self.symbol, self.side) == Some(true)
+                && self.candidate_legs.is_none()
+                && !ctx
+                    .state
+                    .is_resting_entry_stop(&stop, view.orders, &self.account);
+            ctx.maintainer.note_sent_for_position(&k, of_position);
             let action = Action::PlaceStop {
                 symbol: self.symbol.clone(),
                 side: stop.side,
@@ -5580,6 +5640,9 @@ impl SidePass {
             .map(|o| o.id.clone())
             .collect();
         ctx.maintainer.note_own_write(&self.k, price, ctx.now);
+        let open = side_open(&view, &self.symbol, self.side) == Some(true);
+        ctx.maintainer
+            .note_sent_for_position(&self.k, open && self.candidate_legs.is_none());
         self.stage = Stage::AwaitSideStop {
             before,
             price,
