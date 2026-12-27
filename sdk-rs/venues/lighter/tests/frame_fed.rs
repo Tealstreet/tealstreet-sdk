@@ -521,6 +521,16 @@ fn settle(
     rows: &[(String, &str)],
     tx: &str,
 ) -> (Vec<Action>, f64) {
+    settle_by(e, timers, sent, rows, |_| tx.to_owned())
+}
+/// `settle` whose transaction answer depends on when it is read.
+fn settle_by(
+    e: &mut Engine<Lighter>,
+    timers: &mut Timers,
+    sent: &HttpRequest,
+    rows: &[(String, &str)],
+    tx: impl Fn(f64) -> String,
+) -> (Vec<Action>, f64) {
     reply(e, sent, 200, r#"{"code":200,"tx_hash":"transaction-hash"}"#);
     let (mut out, mut now) = (Vec::new(), NOW);
     while now <= NOW + 15_000.0 {
@@ -545,7 +555,7 @@ fn settle(
                     reply_at(e, now, r, 200, &body);
                 }
                 Action::Http(r) if r.url.contains("/api/v1/tx?by=hash") => {
-                    reply_at(e, now, r, 200, tx);
+                    reply_at(e, now, r, 200, &tx(now));
                 }
                 _ => out.push(action),
             }
@@ -642,6 +652,168 @@ fn a_group_whose_stop_is_refused_names_the_stop_and_keeps_the_entry() {
     assert!(e.store().order(&ids[0]).is_some() && e.store().order(&ids[2]).is_some());
     assert!(e.store().order(&ids[1]).is_none(), "the refused row goes");
     assert!(http(&out).is_empty(), "sent once: {out:?}");
+}
+
+/// A recorded `accountOrders` answer, its orders renamed to this group's client indexes.
+fn recorded(fixture: &str, ids: &[String]) -> String {
+    let mut body: serde_json::Value = serde_json::from_str(fixture).unwrap();
+    for row in body["orders"].as_array_mut().unwrap() {
+        let leg = match row["type"].as_str().unwrap() {
+            "limit" => 0,
+            "stop-loss" => 1,
+            "take-profit" => 2,
+            other => panic!("{other}"),
+        };
+        row["client_order_index"] = ids[leg].parse::<u64>().unwrap().into();
+    }
+    body.to_string()
+}
+
+/// Lighter's own rows for a resting entry with both stops, and for one the trader then
+/// cancelled: the first read places either (measured live, TEAL-1278).
+#[test]
+fn a_group_is_placed_by_the_rows_lighter_really_answers() {
+    for fixture in [
+        include_str!("fixtures/grouped-entry-resting.json"),
+        include_str!("fixtures/grouped-entry-cancelled.json"),
+    ] {
+        let (mut e, mut timers) = fed();
+        let sent = send_grouped(&mut e, &mut timers, vec![grouped(90)]);
+        let ids = legs(&sent);
+        reply(
+            &mut e,
+            &sent,
+            200,
+            r#"{"code":200,"tx_hash":"transaction-hash"}"#,
+        );
+        let read = http(&run(&mut e, &mut timers, NOW))
+            .into_iter()
+            .find(|r| r.url.contains("client_order_indexes="))
+            .expect("the legs are read");
+        reply_at(&mut e, NOW, &read, 200, &recorded(fixture, &ids));
+        let out = run(&mut e, &mut timers, NOW);
+        let Some(Notice::CommandDone { result, .. }) = terminal(&out, 5) else {
+            panic!("{out:?}");
+        };
+        assert_eq!(serde_json::from_str::<Vec<String>>(&result).unwrap(), ids);
+    }
+}
+
+const NO_MARGIN: &str = "not enough margin to create the order";
+/// A failed transaction whose `event_info` is `info`.
+fn tx_failed(info: serde_json::Value) -> String {
+    serde_json::json!({"code":200,"status":0,"event_info":info}).to_string()
+}
+
+/// Lighter accepts the transaction, lists no row, then reports the refusal on the transaction
+/// itself with the code and text of an immediate one (measured live, TEAL-1278).
+#[test]
+fn a_group_refused_late_gives_lighters_own_reason_and_is_never_resent() {
+    let info = serde_json::json!({"code":21739,"message":NO_MARGIN});
+    for info in [
+        info.clone(),
+        info.to_string().into(),
+        serde_json::json!({"ae":info}).to_string().into(),
+        serde_json::json!({"ae":info.to_string()})
+            .to_string()
+            .into(),
+    ] {
+        let failed_tx = tx_failed(info);
+        let (mut e, mut timers) = fed();
+        let sent = send_grouped(&mut e, &mut timers, vec![grouped(90)]);
+        let ids = legs(&sent);
+        let (out, now) = settle_by(&mut e, &mut timers, &sent, &[], |now| {
+            if now < NOW + 8_000.0 {
+                TX_QUEUED.to_owned()
+            } else {
+                failed_tx.clone()
+            }
+        });
+        let error = failed(&out);
+        assert_eq!(
+            (error.message.as_str(), error.outcome),
+            (
+                format!("Lighter did not place the order: {NO_MARGIN}").as_str(),
+                Some(Outcome::Rejected)
+            ),
+            "{failed_tx}: {error:?}"
+        );
+        assert_eq!(error.venue_code.as_deref(), Some("21739"), "{failed_tx}");
+        assert!((NOW + 8_000.0..NOW + 10_000.0).contains(&now), "{now}");
+        assert!(ids.iter().all(|id| e.store().order(id).is_none()));
+        let later = run(&mut e, &mut timers, NOW + 300_000.0);
+        assert!(
+            http(&out)
+                .iter()
+                .chain(&http(&later))
+                .all(|r| !r.url.contains("sendTx")),
+            "sent once: {out:?} {later:?}"
+        );
+    }
+}
+
+/// The entry rests and only its stop is missing: the failed transaction says why.
+#[test]
+fn a_missing_stop_beside_a_resting_entry_is_explained_by_the_transaction() {
+    let (mut e, mut timers) = fed();
+    let sent = send_grouped(&mut e, &mut timers, vec![grouped(90)]);
+    let ids = legs(&sent);
+    let rows = [(ids[0].clone(), "open"), (ids[2].clone(), "pending")];
+    let info = serde_json::json!({"code":21739,"message":NO_MARGIN});
+    let tx = tx_failed(info.to_string().into());
+    let (out, _) = settle(&mut e, &mut timers, &sent, &rows, &tx);
+    let error = failed(&out);
+    assert!(
+        error.message.starts_with(&format!(
+            "Lighter placed the entry and take profit but not the stop loss: {NO_MARGIN}"
+        )),
+        "{error:?}"
+    );
+    assert_eq!(error.venue_code.as_deref(), Some("21739"));
+    assert_eq!(error.outcome, None, "known, partly placed: {error:?}");
+    assert_eq!(
+        journal(&error),
+        roles(&[
+            ("entry", "placed"),
+            ("stopLoss", "notSent"),
+            ("takeProfit", "placed")
+        ])
+    );
+    assert!(e.store().order(&ids[0]).is_some());
+    assert!(http(&out).is_empty(), "sent once: {out:?}");
+}
+
+/// Only a failed transaction that gives its reason refuses: any other answer, with no rows or
+/// with the stop's alone missing, is Unknown at the bound.
+#[test]
+fn a_transaction_without_a_refusal_reason_leaves_missing_legs_unknown() {
+    let mut answers = vec![
+        r#"{"code":200,"status":0}"#.to_owned(),
+        r#"{"code":200,"status":3}"#.to_owned(),
+        r#"{"code":21500,"message":"transaction not found"}"#.to_owned(),
+    ];
+    for info in ["", "{}", r#"{"a":1,"ae":""}"#, r#"{"code":200}"#] {
+        answers.push(tx_failed(info.into()));
+    }
+    for tx in &answers {
+        for entry_rests in [false, true] {
+            let (mut e, mut timers) = fed();
+            let sent = send_grouped(&mut e, &mut timers, vec![grouped(90)]);
+            let ids = legs(&sent);
+            let rows = [(ids[0].clone(), "open"), (ids[2].clone(), "pending")];
+            let rows = if entry_rests { &rows[..] } else { &[] };
+            let (out, now) = settle(&mut e, &mut timers, &sent, rows, tx);
+            let error = failed(&out);
+            assert_eq!(error.outcome, Some(Outcome::Unknown), "{tx}: {error:?}");
+            assert_eq!(now, NOW + 10_000.0, "{tx}");
+            assert!(error.message.contains(&ids[1]), "{tx}: {error:?}");
+            let later = run(&mut e, &mut timers, NOW + 300_000.0);
+            assert!(
+                http(&out).is_empty() && http(&later).is_empty(),
+                "{tx}: no re-send or read: {out:?} {later:?}"
+            );
+        }
+    }
 }
 
 #[test]

@@ -26,6 +26,8 @@ pub(super) struct Proof {
     polls: usize,
     inflight: bool,
     verdicts: HashMap<String, Verdict>,
+    /// Lighter's code for each order its failed transaction refused.
+    codes: HashMap<String, u64>,
     pub outcome: Option<Result<(), VenueError>>,
     /// One grouped transaction, entry first: its legs succeed or fail by role.
     group: bool,
@@ -108,6 +110,7 @@ impl Proof {
             polls: 0,
             inflight: false,
             verdicts: HashMap::new(),
+            codes: HashMap::new(),
             outcome: None,
             group: false,
             entry_gone: false,
@@ -134,6 +137,7 @@ impl Proof {
             polls: 0,
             inflight: false,
             verdicts: HashMap::new(),
+            codes: HashMap::new(),
             outcome: None,
             group: false,
             entry_gone: false,
@@ -228,9 +232,7 @@ struct TxReply {
     #[serde(default)]
     status: Option<Number>,
     #[serde(default)]
-    event_info: String,
-    #[serde(default)]
-    message: String,
+    event_info: Option<EventText>,
     /// The sequencer's time for the tx (µs; units detected as for frames), the clock
     /// order frames are stamped with. Read leniently: it must never fail the proof.
     #[serde(default)]
@@ -345,32 +347,70 @@ fn refused(native: &str) -> VenueError {
         .outcome(Outcome::Rejected)
         .venue_message(native.to_owned())
 }
-/// The text fields a failed transaction's `event_info` has been seen to carry.
+/// Why a transaction failed: Lighter's code, when it gives one, and its words.
+type TxRefusal = (Option<u64>, String);
+/// `event_info` has no schema: a reason is plain text, or JSON (in text or not) holding one.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum EventText {
+    Text(String),
+    Info(Box<EventInfo>),
+    Other(serde::de::IgnoredAny),
+}
 #[derive(Deserialize)]
 struct EventInfo {
     #[serde(default)]
-    ae: Option<String>,
+    code: Option<Number>,
     #[serde(default)]
-    error: Option<String>,
+    ae: Option<EventText>,
     #[serde(default)]
-    err: Option<String>,
+    error: Option<EventText>,
     #[serde(default)]
-    message: Option<String>,
+    err: Option<EventText>,
     #[serde(default)]
-    reason: Option<String>,
+    message: Option<EventText>,
+    #[serde(default)]
+    reason: Option<EventText>,
 }
-/// A failed transaction's bounded native text; `event_info` has no schema.
-fn tx_reason(reply: &TxReply) -> String {
-    let text = serde_json::from_str::<EventInfo>(&reply.event_info)
-        .ok()
-        .and_then(|info| {
-            [info.ae, info.error, info.err, info.message, info.reason]
-                .into_iter()
-                .flatten()
-                .find(|text| !text.is_empty())
-        })
-        .or_else(|| (!reply.message.is_empty()).then(|| reply.message.clone()))
-        .unwrap_or_else(|| "transaction failed".into());
+impl EventText {
+    fn refusal(&self) -> Option<TxRefusal> {
+        match self {
+            Self::Text(text) => {
+                let text = text.trim();
+                if text.starts_with(['{', '[']) {
+                    return serde_json::from_str::<EventInfo>(text).ok()?.refusal();
+                }
+                (!text.is_empty()).then(|| (None, bounded(text)))
+            }
+            Self::Info(info) => info.refusal(),
+            Self::Other(_) => None,
+        }
+    }
+}
+impl EventInfo {
+    fn refusal(&self) -> Option<TxRefusal> {
+        let code = self
+            .code
+            .as_ref()
+            .and_then(Number::integer)
+            .filter(|code| !matches!(code, 0 | 200));
+        let said = [
+            &self.ae,
+            &self.error,
+            &self.err,
+            &self.message,
+            &self.reason,
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(EventText::refusal);
+        match said {
+            Some((own, text)) => Some((own.or(code), text)),
+            None => code.map(|code| (Some(code), format!("Lighter code {code}"))),
+        }
+    }
+}
+fn bounded(text: &str) -> String {
     let mut end = text.len().min(REASON_BYTES);
     while !text.is_char_boundary(end) {
         end -= 1;
@@ -601,19 +641,27 @@ impl Lighter {
                     .filter(|r| ok && r.code.as_ref().and_then(Number::integer) == Some(200));
                 match reply.as_ref().and_then(|r| r.status.as_ref()?.integer()) {
                     Some(0) => {
-                        let reason = tx_reason(reply.as_ref().unwrap());
-                        // A group is one transaction: its failure refuses every leg.
-                        let failed = if proof.group {
-                            proof.unresolved()
-                        } else {
-                            vec![id]
-                        };
-                        for id in failed {
-                            proof.verdicts.insert(id, Verdict::Refused(reason.clone()));
+                        // A zero with no reason may be a default: it proves nothing.
+                        let refusal = reply
+                            .as_ref()
+                            .and_then(|r| r.event_info.as_ref()?.refusal());
+                        if let Some((code, reason)) = refusal {
+                            // A group is one transaction: its failure refuses every leg.
+                            let failed = if proof.group {
+                                proof.unresolved()
+                            } else {
+                                vec![id]
+                            };
+                            for id in failed {
+                                if let Some(code) = code {
+                                    proof.codes.insert(id.clone(), code);
+                                }
+                                proof.verdicts.insert(id, Verdict::Refused(reason.clone()));
+                            }
+                            // A failed tx may not consume its nonce; the next write
+                            // reads the venue's own (AGT-77).
+                            self.trading.next_nonce.invalidate();
                         }
-                        // A failed tx may not consume its nonce; the next write
-                        // reads the venue's own (AGT-77).
-                        self.trading.next_nonce.invalidate();
                     }
                     // A placement's executed tx can still cancel its order; a modify's cannot.
                     Some(status) if proof.modify && executed(status) => {
@@ -847,6 +895,13 @@ impl Lighter {
                 _ => None,
             })
             .collect();
+        let code = refused
+            .first()
+            .and_then(|(id, _)| proof.codes.get(id).copied());
+        let with_code = |error: VenueError| match code {
+            Some(code) => error.venue_code(code.to_string()),
+            None => error,
+        };
         let ids = proof.ids.clone();
         let live = proof.live();
         let group = proof.group;
@@ -856,10 +911,12 @@ impl Lighter {
         let target = proof.target.take();
         let executed_at = proof.executed_at;
         let outcome = if let (true, Some((_, native))) = (modify, refused.first()) {
-            let error = VenueError::new(format!("Lighter order not changed: {native}"))
-                .kind(ErrorKind::Rejected)
-                .outcome(Outcome::Rejected)
-                .venue_message(native.clone());
+            let error = with_code(
+                VenueError::new(format!("Lighter order not changed: {native}"))
+                    .kind(ErrorKind::Rejected)
+                    .outcome(Outcome::Rejected)
+                    .venue_message(native.clone()),
+            );
             match receipt.map(|r| cx.reject_pending_placement(r, error.clone())) {
                 Some(Ok(())) => Err(error),
                 _ => Err(uncertain("Invalid Lighter amend evidence")),
@@ -871,14 +928,14 @@ impl Lighter {
             }
         } else if refused.len() == ids.len() {
             let (_, native) = &refused[0];
-            let error = self::refused(native);
+            let error = with_code(self::refused(native));
             match receipt.map(|r| cx.reject_pending_placement(r, error.clone())) {
                 Some(Ok(())) => Err(error),
                 _ => Err(uncertain("Invalid Lighter placement evidence")),
             }
         } else if group {
             match receipt.map(|r| cx.resolve_placement_identity(r, live.clone())) {
-                Some(Ok(())) => Err(self.group_partly_refused(&live, &refused)),
+                Some(Ok(())) => Err(with_code(self.group_partly_refused(&live, &refused))),
                 _ => Err(uncertain("Invalid Lighter placement evidence")),
             }
         } else {
