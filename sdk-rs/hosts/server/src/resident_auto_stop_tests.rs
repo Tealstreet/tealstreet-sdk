@@ -1116,24 +1116,35 @@ fn orderly_refused_rebuild_put_back(command: &Command) -> Result<String, VenueEr
     )
 }
 
+/// Orderly's first stop: its engine refuses the orders read a first stop waits on (TEAL-1002), so the
+/// stop goes at the next look, 0.6 s after `at`.
+async fn orderly_first_stop(world: &mut World, clock: &ClockGuard, at: f64) {
+    world.venue.store.borrow_mut().venue = "woofi".into();
+    world.venue.orders_read.set(ReadAnswer::Unsupported);
+    world.resident.deliver(&delivery(1, true));
+    clock.set(at);
+    world.round(true).await;
+    assert!(world.placed().is_empty(), "the read was refused just now");
+    clock.set(at + 600.0);
+    world.round(true).await;
+}
+
 #[tokio::test]
 async fn an_orderly_rebuild_refused_and_put_back_backs_off_across_rounds() {
-    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
-    let previous = executor::set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let clock = ClockGuard::at(1_000_000.0);
     let mut world = world();
     *world.venue.answer.borrow_mut() = Some(Box::new(orderly_refused_rebuild_put_back));
-    world.resident.deliver(&delivery(1, true));
-    world.resident.round(true).await;
+    orderly_first_stop(&mut world, &clock, 1_000_000.0).await;
     assert_eq!(world.placed().len(), 1);
     // refused at 0, then backing off 10, 20 and 40 s: 0, 10, 30 and 70 s. Without an outcome it
     // is held as unconfirmed instead (one send here), and no refusal backoff ever starts.
-    for _ in 0..14 {
-        clock.0.set(clock.0.get() + 5_000.0);
-        world.venue.store.borrow_mut().account_orders_read_at = Some(clock.0.get());
-        world.resident.round(true).await;
+    for step in 1..=14 {
+        let now = 1_000_600.0 + f64::from(step) * 5_000.0;
+        clock.set(now);
+        world.venue.store.borrow_mut().account_orders_read_at = Some(now);
+        world.round(true).await;
     }
     assert_eq!(world.placed().len(), 4, "70 s of refusals backs off");
-    executor::set_current(previous);
 }
 
 #[tokio::test]
@@ -7693,15 +7704,13 @@ async fn orderly_knows_its_stop_leg_under_the_root_id_its_answer_named() {
     for answer in [r#"["201"]"#, r#"["200"]"#] {
         let clock = ClockGuard::at(1_000_000.0);
         let mut world = world();
-        world.venue.store.borrow_mut().venue = "woofi".into();
         *world.venue.answer.borrow_mut() = Some(Box::new(move |command| {
             Ok(match command {
                 Command::PlaceOrders { .. } => answer.to_owned(),
                 _ => "null".to_owned(),
             })
         }));
-        world.resident.deliver(&delivery(1, true));
-        world.resident.round(true).await;
+        orderly_first_stop(&mut world, &clock, 1_000_000.0).await;
         assert_eq!(world.writes(), ["place"]);
         let trigger = world.placed()[0].trigger_price.unwrap();
         let mut leg = full_stop_at("201", trigger);
@@ -7710,7 +7719,7 @@ async fn orderly_knows_its_stop_leg_under_the_root_id_its_answer_named() {
         leg.extra.get_or_insert_default().stop_scope = Some(engine::StopScope::Standalone);
         rest(&world, vec![leg]);
         clock.set(1_011_000.0);
-        world.resident.round(true).await;
+        world.round(true).await;
         assert_eq!(
             world.writes(),
             ["place"],
@@ -7722,7 +7731,7 @@ async fn orderly_knows_its_stop_leg_under_the_root_id_its_answer_named() {
             store.positions[0].notional = 12_000.0;
         }
         clock.set(1_060_000.0);
-        world.resident.round(true).await;
+        world.round(true).await;
         assert_eq!(
             world.writes(),
             ["place", "amend"],
@@ -7736,29 +7745,27 @@ async fn orderly_knows_its_stop_leg_under_the_root_id_its_answer_named() {
 async fn orderly_takes_no_leg_under_another_root_as_its_own() {
     let clock = ClockGuard::at(1_000_000.0);
     let mut world = world();
-    world.venue.store.borrow_mut().venue = "woofi".into();
     *world.venue.answer.borrow_mut() = Some(Box::new(|command| {
         Ok(match command {
             Command::PlaceOrders { .. } => r#"["200"]"#.to_owned(),
             _ => "null".to_owned(),
         })
     }));
-    world.resident.deliver(&delivery(1, true));
-    world.resident.round(true).await;
+    orderly_first_stop(&mut world, &clock, 1_000_000.0).await;
     let trigger = world.placed()[0].trigger_price.unwrap();
     let mut leg = full_stop_at("301", trigger);
     leg.parent_id = Some("300".into());
     leg.extra.get_or_insert_default().stop_scope = Some(engine::StopScope::Standalone);
     rest(&world, vec![leg]);
     clock.set(1_011_000.0);
-    world.resident.round(true).await;
+    world.round(true).await;
     {
         let mut store = world.venue.store.borrow_mut();
         store.positions[0].contracts = 0.2;
         store.positions[0].notional = 12_000.0;
     }
     clock.set(1_060_000.0);
-    world.resident.round(true).await;
+    world.round(true).await;
     assert!(!world.writes().contains(&"amend"), "{:?}", world.writes());
 }
 
