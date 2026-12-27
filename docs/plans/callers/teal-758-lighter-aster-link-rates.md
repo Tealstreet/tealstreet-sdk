@@ -14,6 +14,8 @@ rate, in basis points: 0 to 10 in steps of 0.01.
   again whenever the rate is read. It needs no rebuild. An order already being prepared keeps the
   rate it started with. A mirror sends it on as `ui:state { builderFeeBps }`, and the worker keeps
   it for a recovered engine. Other venues ignore it.
+- **Call it again once the worker is registered.** A mirror's earlier message reaches no worker,
+  which would run LOCAL algos at the standard fee until the next call.
 - **A `null` never clears a known rate**, so a failed re-read is safe to report.
 - **Name `null` rather than nothing** while a signed-in trader's rate is unknown. Naming nothing
   charges the standard fee, which may be more than they agreed to.
@@ -22,7 +24,7 @@ rate, in basis points: 0 to 10 in steps of 0.01.
   not part of the account's identity, so it never rebuilds a resident. Flowstack accounts and
   public accounts carry none.
 - **Never charge above the approval.** `chargeableBuilderFeeBps(protocol, assigned, approved)`
-  gives the rate to name: a raised rate waits at the approved cap until the trader approves it.
+  takes basis points (a Lighter cap of 300 is 3) and gives the rate to name: a raised rate waits at the approved cap until the trader approves it.
 - **Approvals**: Lighter takes `lighterApprovalFeeCaps(bps)`. Aster takes
   `asterBuilderFeeRate(bps)`; a wallet that approved this builder before must pass
   `alreadyApproved: true`, because Aster changes a cap through `updateBuilder`.
