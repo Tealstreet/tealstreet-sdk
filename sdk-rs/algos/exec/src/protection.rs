@@ -278,6 +278,16 @@ fn stop(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Evalu
     } else {
         0.
     };
+    if side == "sell"
+        && size_index.is_none()
+        && rows(store, "markets")
+            .iter()
+            .any(|m| m["symbol"] == target.as_str() && m["isSpot"] == true)
+    {
+        return Err(format!(
+            "stop: {target} is a spot market, so a stop sell needs a size, e.g. `stop sell $500 at 1%`; nothing was placed"
+        ));
+    }
     let mark = t.get("mark").and_then(Value::as_f64).unwrap_or(last);
     Ok(sequence(
         vec![Action::Order(protective(

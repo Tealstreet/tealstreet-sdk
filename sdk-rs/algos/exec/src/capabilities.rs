@@ -7,7 +7,6 @@ pub(crate) fn infinity(venue: &str) -> bool {
             | "bybitdemo"
             | "hyrotrader"
             | "paper"
-            | "bybitspot"
             | "bybitinverse"
             | "binance"
             | "binanceinverse"
@@ -30,9 +29,7 @@ pub(crate) fn infinity(venue: &str) -> bool {
             | "mode"
             | "what"
             | "hyperliquid"
-            | "hyperliquidspot"
             | "kucoin"
-            | "kucoinspot"
     )
 }
 pub(crate) fn trailing(venue: &str) -> bool {

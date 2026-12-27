@@ -150,6 +150,25 @@ fn unsupported_infinity_and_malformed_trigger_refuse_before_call() {
         assert_eq!(result(&p)["success"], false);
     }
 }
+#[test]
+fn a_spot_stop_sell_without_a_size_is_refused_before_any_call() {
+    for command in ["stop sell at 49000", "stop 49000"] {
+        let mut p = port();
+        p.store["markets"][0]["isSpot"] = json!(true);
+        Exec::default().handle(&req(command), &mut p);
+        assert!(p.calls.is_empty(), "{command}");
+        assert_eq!(
+            result(&p)["error"],
+            "stop: BTCUSDT is a spot market, so a stop sell needs a size, e.g. `stop sell $500 at 1%`; nothing was placed"
+        );
+        let (_, p) = run(command);
+        assert_eq!(p.calls[0].2[0]["amount"], 0., "{command}");
+    }
+    let mut p = port();
+    p.store["markets"][0]["isSpot"] = json!(true);
+    Exec::default().handle(&req("stop sell $500 at 49000"), &mut p);
+    assert_eq!(p.calls[0].2[0]["amount"], 1.);
+}
 // How the move itself runs is in `breakeven.rs`.
 #[test]
 fn breakeven_makes_one_move_with_the_rounded_order_and_reports_its_result() {

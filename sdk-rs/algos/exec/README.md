@@ -44,6 +44,9 @@ remaining steps so a false condition cannot release a trade.
 Successful capture data contains only the native returned IDs, including [].
 The account budget now counts every dispatched call, not just @ slices.
 
+On a Spot market `stop sell` needs a size: Spot has no position to cover, so an
+unsized one is refused before any call, as cli-core does (TEAL-1290).
+
 Inject `ExecFactory::with_algos(account_name, chasers, twap)` with the same
 ChaserBook and cloned TwapFactory registered for direct ops. The account name
 is trusted server configuration. CLI TWAP starts a real shared schedule, fixing

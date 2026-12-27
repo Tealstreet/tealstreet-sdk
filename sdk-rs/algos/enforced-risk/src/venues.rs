@@ -66,13 +66,12 @@ pub(crate) const KNOWN_VENUES: [&str; 52] = [
 ];
 
 /// The venues whose `exchangeMetadata` sets `supportsInfinityStops`, pinned to the TS source.
-const INFINITY_STOP_VENUES: [&str; 31] = [
+const INFINITY_STOP_VENUES: [&str; 28] = [
     "asterdex",
     "bybit",
     "bybitdemo",
     "hyrotrader",
     "paper",
-    "bybitspot",
     "bybitinverse",
     "binance",
     "binanceinverse",
@@ -95,9 +94,7 @@ const INFINITY_STOP_VENUES: [&str; 31] = [
     "mode",
     "what",
     "hyperliquid",
-    "hyperliquidspot",
     "kucoin",
-    "kucoinspot",
 ];
 
 const ONE_WHOLE_STOP: &str =
