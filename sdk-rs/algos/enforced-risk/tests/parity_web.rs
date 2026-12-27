@@ -417,6 +417,7 @@ fn placement_amount(input: &Wire) -> Wire {
         orders_loaded: true,
         orders_stale: false,
         positions_stale: false,
+        count_may_be_low: false,
         account_orders_read_at: None,
         orders_read: &|_| OrdersRead::Pending,
         market: None,
