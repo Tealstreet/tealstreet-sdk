@@ -568,9 +568,10 @@ fn queued_leverage_uses_margin_mode_from_preceding_command() {
 }
 // TEAL-950: the (50, approved 30) row used to place without a builder; every
 // configured pair now rides the order and Hyperliquid enforces the approved rate.
+// An explicit 0 is a rate too, never the 1 bp default (TEAL-927).
 #[test]
 fn configured_builder_pair_rides_every_order_whatever_the_approved_rate() {
-    for fee in [30, 50] {
+    for fee in [0, 30, 50] {
         let (mut e, _) = ready_custom(
             "disabled",
             false,
