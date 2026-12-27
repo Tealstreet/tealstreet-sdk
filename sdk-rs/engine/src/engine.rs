@@ -11,6 +11,7 @@ pub use address_nonce_setup::{AddressSetupSlots, SetupRetirement};
 
 pub use crate::ControlFrame;
 use crate::book::{Book, BookSide};
+use crate::builder_fee::BuilderFee;
 use crate::capabilities::{AccountLookup, Capabilities};
 use crate::error::{ErrorKind, VenueError};
 use crate::json::{ArrayAt, ArraySplitter, ItemCheck};
@@ -874,6 +875,11 @@ pub enum Command {
     SetTickerInterest {
         interest: TickerInterest,
     },
+    /// The account's builder rate, for jobs that have not decided theirs yet
+    /// (TEAL-758); reaches `Venue::on_builder_fee`.
+    SetBuilderFee {
+        fee: BuilderFee,
+    },
     SubscribeOrderBook {
         symbol: String,
     },
@@ -1024,6 +1030,7 @@ impl Command {
             | Self::FetchAccountGreeks { .. }
             | Self::SetTickerSymbols { .. }
             | Self::SetTickerInterest { .. }
+            | Self::SetBuilderFee { .. }
             | Self::SubscribeOrderBook { .. }
             | Self::UnsubscribeOrderBook { .. }
             | Self::SubscribeCandles { .. }
@@ -5747,6 +5754,8 @@ pub trait Venue {
     /// The host named the tickers it reads. A venue that streams by interest must add
     /// every symbol the account holds, works or has a feed open on; others ignore it.
     fn on_ticker_interest(&mut self, _cx: &mut Cx<'_, Self::Pending>, _interest: TickerInterest) {}
+    /// The host learned the trader's builder rate. Only venues with per-trader rates act.
+    fn on_builder_fee(&mut self, _fee: BuilderFee) {}
     /// Revalue account-derived state after host-owned public prices change.
     fn on_public_feed(&mut self, _cx: &mut Cx<'_, Self::Pending>) {}
     fn on_timer(&mut self, cx: &mut Cx<'_, Self::Pending>, timer: TimerId);
@@ -7365,6 +7374,7 @@ impl<V: Venue> Engine<V> {
             Event::Command(Command::SetTickerInterest { interest }) => {
                 self.venue.on_ticker_interest(&mut cx, interest)
             }
+            Event::Command(Command::SetBuilderFee { fee }) => self.venue.on_builder_fee(fee),
             // Before the frame-fed refusal: an unimplemented read is Unsupported there too.
             Event::Command(Command::Venue {
                 command,

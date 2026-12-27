@@ -44,6 +44,10 @@ mod legacy {
         SetTickerInterest {
             symbols: Option<Vec<String>>,
         },
+        #[cfg(feature = "command-builder-fee")]
+        SetBuilderFee {
+            bps: crate::builder_fee::BuilderFee,
+        },
         SubscribeOrderBook {
             symbol: String,
         },
@@ -303,6 +307,8 @@ mod legacy {
                         crate::ticker_interest::TickerInterest::Symbols,
                     ),
                 },
+                #[cfg(feature = "command-builder-fee")]
+                CommandIn::SetBuilderFee { bps } => Self::SetBuilderFee { fee: bps },
                 CommandIn::SubscribeOrderBook { symbol } => Self::SubscribeOrderBook { symbol },
                 CommandIn::UnsubscribeOrderBook { symbol } => Self::UnsubscribeOrderBook { symbol },
                 CommandIn::SubscribeCandles { symbol, interval } => {
@@ -745,6 +751,11 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
             ("op", r#""setTickerInterest""#),
             ("symbols", r#"["BTCUSDT"]"#),
         ],
+    ]);
+    #[cfg(feature = "command-builder-fee")]
+    all.extend([
+        vec![("op", r#""setBuilderFee""#), ("bps", "null")],
+        vec![("op", r#""setBuilderFee""#), ("bps", "1.5")],
     ]);
     #[cfg(feature = "command-options")]
     all.extend([

@@ -1,4 +1,6 @@
 //! The shared JSON command boundary for engine hosts.
+#[cfg(feature = "command-builder-fee")]
+use crate::builder_fee::BuilderFee;
 #[cfg(any(
     feature = "command-asterdex",
     feature = "command-kucoinspot",
@@ -38,6 +40,11 @@ enum CommandIn {
     /// `null` streams every ticker; a list, even an empty one, streams only what it names.
     SetTickerInterest {
         symbols: Option<Vec<String>>,
+    },
+    /// The trader's builder rate in bps; `null` while it is unknown.
+    #[cfg(feature = "command-builder-fee")]
+    SetBuilderFee {
+        bps: BuilderFee,
     },
     SubscribeOrderBook {
         symbol: String,
@@ -243,6 +250,8 @@ enum Op {
     SetTickerSymbols,
     #[cfg(feature = "command-ticker-interest")]
     SetTickerInterest,
+    #[cfg(feature = "command-builder-fee")]
+    SetBuilderFee,
     SubscribeOrderBook,
     UnsubscribeOrderBook,
     SubscribeCandles,
@@ -332,6 +341,13 @@ struct SetTickerSymbolsIn {
 #[serde(expecting = "struct variant CommandIn::SetTickerInterest with 1 element")]
 struct SetTickerInterestIn {
     symbols: Option<Vec<String>>,
+}
+
+#[cfg(feature = "command-builder-fee")]
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::SetBuilderFee with 1 element")]
+struct SetBuilderFeeIn {
+    bps: BuilderFee,
 }
 
 #[derive(Deserialize)]
@@ -728,6 +744,11 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
             let SetTickerInterestIn { symbols } = payload(json)?;
             CommandIn::SetTickerInterest { symbols }
         }
+        #[cfg(feature = "command-builder-fee")]
+        Op::SetBuilderFee => {
+            let SetBuilderFeeIn { bps } = payload(json)?;
+            CommandIn::SetBuilderFee { bps }
+        }
         Op::SubscribeOrderBook => {
             let SubscribeOrderBookIn { symbol } = payload(json)?;
             CommandIn::SubscribeOrderBook { symbol }
@@ -1087,6 +1108,8 @@ impl From<CommandIn> for Command {
             CommandIn::SetTickerInterest { symbols } => Self::SetTickerInterest {
                 interest: symbols.map_or(TickerInterest::All, TickerInterest::Symbols),
             },
+            #[cfg(feature = "command-builder-fee")]
+            CommandIn::SetBuilderFee { bps } => Self::SetBuilderFee { fee: bps },
             CommandIn::SubscribeOrderBook { symbol } => Self::SubscribeOrderBook { symbol },
             CommandIn::UnsubscribeOrderBook { symbol } => Self::UnsubscribeOrderBook { symbol },
             CommandIn::SubscribeCandles { symbol, interval } => {
