@@ -44,7 +44,7 @@ const STANDING_TEXT: Record<LeaseStanding, string> = {
 };
 
 /** The settings as the crate parsed them, loading the engine first when no exchange has loaded it yet. */
-const snapshot = async (): Promise<EnforcedRiskSnapshot | null> => {
+export const freshEnforcedRiskSnapshot = async (): Promise<EnforcedRiskSnapshot | null> => {
   await refreshEnforcedRiskSettings();
   try {
     return readEnforcedRiskSnapshot();
@@ -62,7 +62,7 @@ const notSignedIn = (out: AutoStopPrinter): boolean => {
 
 export async function cmdRiskStatus(out: AutoStopPrinter): Promise<void> {
   if (notSignedIn(out)) return;
-  const snap = await snapshot();
+  const snap = await freshEnforcedRiskSnapshot();
   if (!snap) {
     out.printWarning('Enforced risk settings have not been read yet, so they are not enforced in this CLI.');
     return;
@@ -95,7 +95,7 @@ export async function cmdRiskStatus(out: AutoStopPrinter): Promise<void> {
 
 export async function cmdAutoStopStatus(out: AutoStopPrinter): Promise<void> {
   if (notSignedIn(out)) return;
-  const snap = await snapshot();
+  const snap = await freshEnforcedRiskSnapshot();
   const on = snap?.settings.autoStopLoss === true;
   const modeOn = snap?.settings.enabled === true;
   if (!snap) out.printWarning('Auto SL: unknown (the settings have not been read yet)');

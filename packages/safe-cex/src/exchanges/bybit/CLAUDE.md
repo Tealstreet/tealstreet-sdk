@@ -1064,6 +1064,8 @@ Two things that must not be re-simplified:
   income is `-fee`; a negative `fee` is a rebate.
 - **`tranId` is suffixed** (`:flow` / `:funding` / `:fee`). Splitting a row without
   distinct ids lets downstream dedupe collapse the terms back into one.
+  The native engine adds `:position`, an `other` row with income 0, when all three terms are
+  zero: it carries only the fill's `positionAfter` evidence. Skip it in sums and counts.
 
 `change` is bybit's own net for the row. It is deliberately NOT used to derive the fee —
 its exact composition is undocumented here — so the emitted incomes sum to

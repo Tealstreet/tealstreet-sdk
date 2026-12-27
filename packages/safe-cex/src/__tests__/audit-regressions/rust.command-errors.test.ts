@@ -218,7 +218,13 @@ it('uses the caller-known request identity for synchronous refusal without chang
     commandId: 1,
     requestId: telemetry.requestId,
   });
-  expect(r.commands.find(({ op }) => op === 'cancelOrders')).toEqual({ op: 'cancelOrders', orders: [], ids: [], command: 1, timeoutMs: 120000 });
+  expect(r.commands.find(({ op }) => op === 'cancelOrders')).toEqual({
+    op: 'cancelOrders',
+    orders: [],
+    ids: [],
+    command: 1,
+    timeoutMs: 120000,
+  });
   expect(captureException.mock.calls[0][1].extra).not.toHaveProperty('cancelRequestId');
   expect(captureException.mock.calls[0][1].tags).not.toHaveProperty('cancelRequestId');
 });
@@ -856,7 +862,8 @@ it.each([false, true])('OKX applied cancel keeps Unknown counts without created 
   const nativeIds = algo ? ['91', '92'] : ['1', '2'];
   const unknownMessage = `OKX cancellation target ${nativeIds[1]}: Cancellation timed out (code 51412). We couldn’t confirm this change. Check your open orders before trying again.`;
   const detail: VenueErrorDetail = {
-    message: 'Cancellation timed out (code 51412). We couldn’t confirm this change. Check your open orders before trying again.',
+    message:
+      'Cancellation timed out (code 51412). We couldn’t confirm this change. Check your open orders before trying again.',
     kind: 'timeout',
     outcome: 'unknown',
     venueCode: '51412',
@@ -950,7 +957,15 @@ it('an answered cancel settles when its error event reporting throws, and the fa
   const diagnostics = vi.fn();
   r.exchange.on('host-diagnostic', diagnostics);
   r.onCommand(() => []);
-  const target = { ...order, id: 'resting', status: OrderStatus.Open, filled: 0, remaining: 1, reduceOnly: false, lastUpdate: 0 };
+  const target = {
+    ...order,
+    id: 'resting',
+    status: OrderStatus.Open,
+    filled: 0,
+    remaining: 1,
+    reduceOnly: false,
+    lastUpdate: 0,
+  };
   const cancel = r.exchange.cancelOrders([target]).catch((error: unknown) => error);
   const command = r.commands.find(({ op }) => op === 'cancelOrders')!.command;
   r.deliver([
@@ -960,7 +975,12 @@ it('an answered cancel settles when its error event reporting throws, and the fa
   expect(await cancel).not.toBeInstanceOf(Error);
   expect(diagnostics).toHaveBeenCalledTimes(1);
   const [record] = diagnostics.mock.calls[0];
-  expect(record).toMatchObject({ code: 'host.observer_failed', handler: 'onEvent', eventCode: 'orders.refresh', errorName: 'Error' });
+  expect(record).toMatchObject({
+    code: 'host.observer_failed',
+    handler: 'onEvent',
+    eventCode: 'orders.refresh',
+    errorName: 'Error',
+  });
   // The chunk name survives: object redaction keeps it, and it is what names the thrower.
   expect(record.frame).toBe(`t (https://v3.tealstreet.io${CHUNK}:1:23456)`);
   expect(JSON.stringify(record)).not.toMatch(/PRIVATE/);
@@ -976,7 +996,15 @@ it('with no host-diagnostic listener the failure is a log warning, never lost an
     },
   });
   r.onCommand(() => []);
-  const target = { ...order, id: 'resting', status: OrderStatus.Open, filled: 0, remaining: 1, reduceOnly: false, lastUpdate: 0 };
+  const target = {
+    ...order,
+    id: 'resting',
+    status: OrderStatus.Open,
+    filled: 0,
+    remaining: 1,
+    reduceOnly: false,
+    lastUpdate: 0,
+  };
   const cancel = r.exchange.cancelOrders([target]).catch((error: unknown) => error);
   const command = r.commands.find(({ op }) => op === 'cancelOrders')!.command;
   r.deliver([
@@ -998,7 +1026,15 @@ it('a throwing log listener still gets the host diagnostic out on its own event'
     throw new Error('log listener');
   });
   r.onCommand(() => []);
-  const target = { ...order, id: 'resting', status: OrderStatus.Open, filled: 0, remaining: 1, reduceOnly: false, lastUpdate: 0 };
+  const target = {
+    ...order,
+    id: 'resting',
+    status: OrderStatus.Open,
+    filled: 0,
+    remaining: 1,
+    reduceOnly: false,
+    lastUpdate: 0,
+  };
   const cancel = r.exchange.cancelOrders([target]).catch((error: unknown) => error);
   const command = r.commands.find(({ op }) => op === 'cancelOrders')!.command;
   r.deliver([
@@ -1007,7 +1043,11 @@ it('a throwing log listener still gets the host diagnostic out on its own event'
   ]);
   expect(await cancel).not.toBeInstanceOf(Error);
   expect(diagnostics).toHaveBeenCalledTimes(1);
-  expect(diagnostics.mock.calls[0][0]).toMatchObject({ code: 'host.observer_failed', handler: 'onEvent', eventCode: 'orders.refresh' });
+  expect(diagnostics.mock.calls[0][0]).toMatchObject({
+    code: 'host.observer_failed',
+    handler: 'onEvent',
+    eventCode: 'orders.refresh',
+  });
   expect(JSON.stringify(r.errors.mock.calls)).not.toMatch(/Engine observer/);
 });
 
@@ -1018,6 +1058,7 @@ const lateRefusal = (orderId: string): Action => ({
   message: 'not enough margin',
   fields: { orderId, orderType: 'limit', kind: 'rejected', outcome: 'rejected' },
 });
+const streamLive: Action = { op: 'event', code: 'orders.stream_live', level: 'info', message: 'connected' };
 const placed =
   (...after: Action[]) =>
   ({ command, op }: NativeCommand): Action[] =>
@@ -1029,6 +1070,7 @@ it.each([
   ['bybit', true],
 ] as const)('%s with confirmPlacements=%s holds the result only when both apply', async (name, confirmPlacements) => {
   const r = await fixture(name, { confirmPlacements });
+  r.deliver([streamLive]);
   r.onCommand(placed());
   const result = r.exchange.placeOrders([{ ...order, clientOrderId: undefined }]).catch((error: unknown) => error);
   const waits = name === 'paradex' && confirmPlacements;
@@ -1043,6 +1085,7 @@ it.each([
 
 it('confirms a placement whose decision arrives with the answer, and reports no decision as unknown', async () => {
   const r = await fixture('paradex', { confirmPlacements: true });
+  r.deliver([streamLive]);
   const plain = { ...order, clientOrderId: undefined };
   r.onCommand(
     placed({ op: 'event', code: 'order.accepted', level: 'info', message: 'accepted', fields: { orderId: 'a' } }),
@@ -1053,4 +1096,24 @@ it('confirms a placement whose decision arrives with the answer, and reports no 
   await vi.advanceTimersByTimeAsync(5_000);
   expect(serializeCommandError(await undecided)).toMatchObject({ outcome: 'unknown', partialOrderIds: ['a'] });
   expect(r.commands.filter(({ op }) => op === 'placeOrders')).toHaveLength(2);
+});
+
+it('sends a confirmed placement once the order stream connects, or after 3 s without it', async () => {
+  const r = await fixture('kucoin', { confirmPlacements: true });
+  const plain = { ...order, clientOrderId: undefined };
+  const sent = () => r.commands.filter(({ op }) => op === 'placeOrders').length;
+  r.onCommand(
+    placed({ op: 'event', code: 'order.accepted', level: 'info', message: 'accepted', fields: { orderId: 'a' } }),
+  );
+  const late = r.exchange.placeOrders([plain]);
+  await vi.advanceTimersByTimeAsync(2_999);
+  expect(sent()).toBe(0);
+  await vi.advanceTimersByTimeAsync(1);
+  await expect(late).resolves.toEqual(['a']);
+  const waiting = r.exchange.placeOrders([plain]);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(sent()).toBe(1);
+  r.deliver([streamLive]);
+  await expect(waiting).resolves.toEqual(['a']);
+  expect(sent()).toBe(2);
 });

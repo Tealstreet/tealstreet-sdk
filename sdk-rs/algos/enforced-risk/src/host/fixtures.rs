@@ -11,6 +11,7 @@ use super::maintainer::{
     Action, AmountLimits, Connection, Event, MaintainerState, OrdersRead, PassContext, PassStep,
     Pricing, SendResult, SidePass, StoreView,
 };
+use super::saved_max_loss::SavedMaxLoss;
 use super::state::{AutoStopState, HostPosition};
 use crate::currency::RiskCurrencyContext;
 use crate::settings::{
@@ -55,6 +56,17 @@ pub fn mode() -> ModeSettings {
     mode.enabled = true;
     mode.auto_stop_loss = true;
     mode
+}
+
+/// The fixtures' account and symbol, with no row to read a liquidation price from.
+pub fn saved_on(pricing: &dyn Pricing) -> SavedMaxLoss<'_> {
+    SavedMaxLoss {
+        pricing,
+        account: ACCOUNT,
+        symbol: SYMBOL,
+        positions: &[],
+        now: T0,
+    }
 }
 
 pub fn state() -> AutoStopState {
@@ -369,8 +381,9 @@ impl World {
         run: impl FnOnce(&mut SidePass, &mut PassContext<'_, '_>) -> PassStep,
         pass: &mut SidePass,
     ) -> PassStep {
-        let mut book = book(&self.orders, MaxLoss::Amount { value: 100.0 });
+        let mut book = book(&self.orders, self.state.mode.max_loss.clone());
         book.adjusted_balance = self.adjusted_balance;
+        book.positions = self.positions.iter().map(|p| p.position.clone()).collect();
         let remaining_native = |order: &Order| self.native.get(&order.id).copied();
         let view = StoreView {
             exchange_name: &self.exchange,
