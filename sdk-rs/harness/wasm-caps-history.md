@@ -6206,3 +6206,6 @@ takes the combined module from 20105694 B to 20148555 B. Paradex is rule 17 on i
 CI then measured that merge at `496a06397b`: Bitget 3281358 B and the combined module 20180048 B. Both take rule 17 on
 those sizes plus the 101 B the combined module gained on master up to `b07ad14d22`: Bitget 3292160, combined 20191232.
 The other caps above stay higher than the bot's raise on master (#4629), which measured no hosted close.
+
+CI measured `4e40cad02e` (this PR on master `4024647703`) at Bitget 3324736 B, over the merged cap 3306496. Rule 17
+on that size: Bitget 3306496 -> 3335168. The combined module passed its cap and is unchanged.
