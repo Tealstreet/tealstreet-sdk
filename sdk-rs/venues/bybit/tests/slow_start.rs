@@ -3,11 +3,16 @@
 mod support;
 use safe_cex_engine::Event;
 use safe_cex_engine::HttpRequest;
+use safe_cex_venue_bybit::Variant;
 use serde_json::{Value, json};
 use support::{Harness, INSTRUMENTS, Options, PRELAUNCH};
 
 const LIST: &str = "/v5/market/instruments-info";
-const WINDOW_MS: f64 = 90_001.0;
+/// How long a full page and a smaller one may take.
+const FULL_MS: f64 = 45_000.0;
+const SMALLER_MS: f64 = 65_000.0;
+/// The worker starts the engine over after this long without a finished read.
+const WORKER_IDLE_MS: f64 = 120_000.0;
 
 /// The page Bybit sends for these coins, with its `first=..&last=..` cursor form.
 fn page(coins: &[&str], more: bool) -> String {
@@ -59,7 +64,7 @@ fn next(h: &mut Harness) -> HttpRequest {
 }
 fn times_out(h: &mut Harness) {
     h.take(LIST);
-    h.advance(WINDOW_MS);
+    h.advance(FULL_MS);
 }
 fn symbols(h: &Harness) -> Vec<String> {
     let markets = h.engine.store().markets();
@@ -74,7 +79,7 @@ fn pages_that_each_take_a_minute_load_after_the_full_page_times_out() {
     let mut h = start();
     let full = h.take(LIST);
     assert_eq!(param(&full, "limit").as_deref(), Some("1000"));
-    h.advance(WINDOW_MS);
+    h.advance(FULL_MS);
     let pages: [&[&str]; 4] = [&["AAA", "BBB"], &["CCC", "DDD"], &["EEE"], &["FFF"]];
     let mut asked = None;
     for (index, coins) in pages.iter().enumerate() {
@@ -96,17 +101,50 @@ fn pages_that_each_take_a_minute_load_after_the_full_page_times_out() {
 }
 
 #[test]
+fn a_full_page_and_one_smaller_page_fit_in_the_workers_idle_window() {
+    let mut h = start();
+    let from = h.now;
+    h.take(LIST);
+    h.advance(FULL_MS - 1.0);
+    assert!(!h.has_request(LIST));
+    h.advance(1.0);
+    let smaller = next(&mut h);
+    assert_eq!(param(&smaller, "limit").as_deref(), Some("250"));
+    // `next` looks every 500 ms, so the read may already be that old.
+    h.advance(SMALLER_MS - 1_000.0);
+    assert!(h.now - from < WORKER_IDLE_MS - 5_000.0);
+    h.reply(smaller.id, 200, &page(&["AAA"], false));
+    assert_eq!(symbols(&h), ["AAAUSDT"]);
+}
+
+/// Spot sends no `limit` or cursor: a retry could not ask for less, so it is not cut short.
+#[test]
+fn the_spot_list_keeps_the_whole_discovery_window() {
+    let mut h = Harness::started(Options {
+        public_data_only: true,
+        variant: Variant::Spot,
+        ..Options::default()
+    });
+    let list = h.take(LIST);
+    assert_eq!(param(&list, "limit"), None);
+    h.advance(89_000.0);
+    assert!(!h.has_request(LIST));
+    h.advance(1_000.0);
+    assert_eq!(param(&next(&mut h), "limit"), None);
+}
+
+#[test]
 fn a_page_that_times_out_is_asked_again_smaller_without_the_finished_ones() {
     let mut h = start();
     h.respond(LIST, 200, &page(&["AAA", "BBB"], true));
     let second = h.take(LIST);
     let at = param(&second, "cursor").expect("the second page has a cursor");
-    h.advance(WINDOW_MS);
+    h.advance(FULL_MS);
     for limit in ["250", "62", "50", "50"] {
         let again = next(&mut h);
         assert_eq!(param(&again, "cursor").as_ref(), Some(&at));
         assert_eq!(param(&again, "limit").as_deref(), Some(limit));
-        h.advance(WINDOW_MS);
+        h.advance(SMALLER_MS);
     }
     let again = next(&mut h);
     h.reply(again.id, 200, &page(&["CCC"], true));

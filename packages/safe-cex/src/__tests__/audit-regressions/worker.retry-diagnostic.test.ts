@@ -66,7 +66,7 @@ it.each([`gateway failed jwt="${material}"`, 'gateway busy (request-17)'])(
       expect(warnings).toHaveLength(1);
       expect(JSON.stringify(warnings)).not.toContain(material);
       expect(warnings[0].data[0]).toContain('retrying in 10s.');
-      expect(warnings[0].data[1]).toEqual({ forceToast: true });
+      expect(warnings[0].data[1]).toEqual({ forceToast: true, code: 'start.retrying' });
       expect((worker as unknown as { _startAnswer?: string })._startAnswer).not.toContain(material);
       if (!message.includes(material)) expect(warnings[0].data[0]).toContain(message);
       expect(fixture.message).toBe(message);
@@ -90,7 +90,7 @@ it('calls reads that ran out of time a slow connection, not a venue answer', asy
     const warning = postMessage.mock.calls.map(([packet]) => packet).find((packet) => packet.op === 'warning');
     expect(warning.data).toEqual([
       'bybit is still loading on a slow connection; retrying in 10s.',
-      { forceToast: true },
+      { forceToast: true, code: 'start.retrying' },
     ]);
   } finally {
     worker.dispose();

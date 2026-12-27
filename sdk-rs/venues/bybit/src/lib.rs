@@ -96,8 +96,13 @@ const SUBSCRIBE_PACE_MS: f64 = 10.0;
 const MARKETS_PAGE_LIMIT: u32 = 1000;
 /// The smallest page a slow link is brought down to, a quarter at a time (TEAL-119).
 const MARKETS_PAGE_LIMIT_FLOOR: u32 = 50;
-/// A page with no answer for this long was too big for the link, not merely cut off.
-const SLOW_PAGE_MS: f64 = 45_000.0;
+/// A full page gives way early, so that one smaller page also fits in the 120 s without a
+/// finished read after which the worker starts over. Together with the retry pause: 111 s.
+const FULL_PAGE_TIMEOUT_MS: u32 = 45_000;
+const SMALLER_PAGE_TIMEOUT_MS: u32 = 65_000;
+/// A page with no answer for this long was too big for the link, not merely cut off. Below
+/// the shortest timeout, as a host's timer may fire a moment before the engine's.
+const SLOW_PAGE_MS: f64 = 40_000.0;
 const PRELAUNCH_STARTUP_GRACE_MS: f64 = 1_500.0;
 const MARKETS_PATH: &[&str] = &["result", "list"];
 /// Diagnostics must not leave a definitive startup rejection waiting on another host.
@@ -1027,6 +1032,16 @@ impl BybitLinear {
                     );
                 }
                 remaining.min(policy::read_policy().timeout_ms)
+            }
+            // Spot has no pages to shrink, so its one read keeps the discovery window.
+            Then::Markets {
+                prelaunch: false, ..
+            } if !self.variant.is_spot() => {
+                if self.startup.trading_pages.limit == MARKETS_PAGE_LIMIT {
+                    FULL_PAGE_TIMEOUT_MS
+                } else {
+                    SMALLER_PAGE_TIMEOUT_MS
+                }
             }
             _ => policy::read_policy().timeout_ms,
         };

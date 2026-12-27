@@ -227,8 +227,15 @@ restart of the account or the shared public feed:
 
 Startup keeps every finished Trading page of the instrument list. A page with no answer
 (timeout, cut connection, 5xx, rate limit) is asked for again from the last good cursor by
-the same engine; other product types and account reads are unaffected. A page unanswered
-for 45 s or more is asked for with a quarter of the rows, down to 50.
+the same engine; other product types and account reads are unaffected. A full 1000-row
+page times out at 45 s and is asked for with a quarter of the rows, down to 50; those
+smaller pages get 65 s each. The two fit, with the retry pause, in the 120 s without a
+finished read after which the worker starts over (a new engine asks for 1000 rows again), so
+keep their sum below that. Spot sends no `limit` or cursor: its one read has nothing to
+shrink and keeps the 90 s discovery window.
+
+This differs from the TypeScript reference on purpose: `fetchTradingMarketsResponse` reads
+Trading as one 1000-row page, follows no cursor, keeps nothing and retries once.
 
 Pages read at different times are published only if the paging proves one list: each page
 has rows, its cursor moves on, and it repeats no symbol already held. A resumed page that

@@ -99,6 +99,9 @@ const RUST_START_TIMEOUT_MS = 120_000;
 /** However steadily reads finish, and over every attempt, an account gets this long to load. */
 const RUST_START_CAP_MS = 600_000;
 const START_TIMEOUT_MS = 30_000;
+/** How the page tells these two start messages from other forced toasts; hosts match them exactly. */
+const START_RETRYING = 'start.retrying';
+const START_GAVE_UP = 'start.gave_up';
 /** A Rust start that still ran out of time starts over after each of these, then gives up visibly. */
 const START_RETRY_DELAYS_MS = [10_000, 20_000, 40_000, 60_000];
 
@@ -995,7 +998,7 @@ export class ExchangeWorker {
         const attempts = this._startRetries + 1;
         const message = `${this._exchangeName} did not finish loading after ${attempts} attempt${attempts === 1 ? '' : 's'}. Check your connection and reload the account.`;
         // Forced: a start that never connected would otherwise fail the page's connected gate.
-        this._ctx.postMessage({ op: 'error', data: [message, { forceToast: true }] });
+        this._ctx.postMessage({ op: 'error', data: [message, { forceToast: true, code: START_GAVE_UP }] });
       }
       return false;
     }
@@ -1020,7 +1023,7 @@ export class ExchangeWorker {
         this._startAnswer
           ? `${this._exchangeName} did not load this account; retrying in ${delay / 1000}s. ${this._startAnswer}`
           : `${this._exchangeName} is still loading on a slow connection; retrying in ${delay / 1000}s.`,
-        { forceToast: true },
+        { forceToast: true, code: START_RETRYING },
       ],
     });
     const token = this._startupToken;

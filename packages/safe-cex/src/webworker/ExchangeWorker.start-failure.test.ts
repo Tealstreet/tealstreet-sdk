@@ -305,7 +305,7 @@ describe('a Rust start whose reads finish slowly', () => {
     expect(finalError(messages)).toHaveLength(1);
     expect(finalError(messages)[0].data).toEqual([
       'binance did not finish loading after 1 attempt. Check your connection and reload the account.',
-      { forceToast: true },
+      { forceToast: true, code: 'start.gave_up' },
     ]);
     await vi.advanceTimersByTimeAsync(600_000);
     expect(built).toHaveLength(1);
