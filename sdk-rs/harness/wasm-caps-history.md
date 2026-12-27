@@ -7,6 +7,16 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — combined module for the saved max loss currency rule (#4715)
+
+CI measured `4bd8cb32570a` on master `e3eebb617c` at 22914357 B, 7477 B over the cap. The enforced-risk crate is in this
+module since #4355, and #4715 adds its currency rule. Web and Node modules are byte-identical. Rule 17 adds the 10,240 B
+reserve and rounds up to a KiB. No family cap changes: no family build has the crate.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | [22914357](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52126918134/job/161184962610) | 22906880 | 22925312 | 10955 | `ee88927018942cbe0f834bb2e112cd800613a053b56be8cc38bfd4c2e6abc33b` |
+
 ## 2026-12-27 — #4355 merged with master `fc71f36e73`: combined ceiling
 
 Base `1df925b677` combined cap 20242432; #4355 22871040 (+2628608, the enforced-risk crate); master 20278272 (+35840,
