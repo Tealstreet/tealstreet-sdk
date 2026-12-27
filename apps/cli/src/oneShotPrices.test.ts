@@ -127,6 +127,13 @@ describe('one-shot price wait', () => {
     expect(await heldFor(wait.beforeStep('buy $100'))).toBe(10_000);
   });
 
+  it('does not hold a command naming a market it will refuse', async () => {
+    const { wait, warnings } = setup();
+    expect(await heldFor(wait.beforeChain('buy $100 BINANCE:BTCUSDT.P'))).toBe(0);
+    expect(await heldFor(wait.beforeStep('buy $100 BINANCE:BTCUSDT.P'))).toBe(0);
+    expect(warnings).toEqual([]);
+  });
+
   it('says so on timeout, names the market, and waits once per run', async () => {
     const { wait, warnings } = setup();
     expect(await heldFor(wait.beforeChain('buy $100 eth'))).toBe(10_000);

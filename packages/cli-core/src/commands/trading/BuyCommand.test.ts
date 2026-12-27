@@ -1136,6 +1136,8 @@ describe('BuyCommand', () => {
       const r = await command.execute(createMockContext(['buy', '$100', 'XBTUSD'], exchange, 'ETHUSDT'));
       expect(r.success).toBe(false);
       expect(r.error).toContain('type BTCUSDT for that market');
+      expect(r.error).toMatch(/Nothing was sent\.$/);
+      expect(r.error).not.toContain('focused symbol');
       expect(exchange.placeOrder).not.toHaveBeenCalled();
     });
 

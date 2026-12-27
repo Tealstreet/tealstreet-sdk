@@ -90,6 +90,13 @@ export abstract class BaseCommand implements Command {
     return `Unknown argument "${token}".${hint}${refusal ? ` ${refusal}` : ''} Nothing was sent.`;
   }
 
+  /** A refused market already names the one to type, so only a typo gets the focused-symbol advice. */
+  protected unknownSymbolArgument(ctx: CommandContext, token: string): string {
+    const refused = this.unknownOrderArgument(ctx, token);
+    if (marketRefusal(ctx.exchange, token)) return refused;
+    return `${refused} Unknown symbol "${token}". Use a valid market symbol, or omit it to trade the focused symbol (${ctx.symbol}).`;
+  }
+
   protected refuseOrderAssignments(ctx: CommandContext): CommandResult | undefined {
     const token = ctx.args._.slice(1).find((token) => /^(sl|tp)=/i.test(token));
     return token === undefined ? undefined : this.error(this.unknownOrderArgument(ctx, token));

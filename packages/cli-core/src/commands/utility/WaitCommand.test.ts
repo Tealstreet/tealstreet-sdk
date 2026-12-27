@@ -288,6 +288,18 @@ describe('WaitCommand — position / long / short', () => {
     }
   });
 
+  it.each([
+    'either (price > 50000 BTCUSDT) or (long BYBIT:BTCUSDT.P)',
+    'either (long BYBIT:BTCUSDT.P) or (price > 50000 BTCUSDT)',
+    'both (price < 50000 BTCUSDT) and (long BYBIT:BTCUSDT.P)',
+    'both (long BYBIT:BTCUSDT.P) and (price < 50000 BTCUSDT)',
+  ])('refuses %s before the other part decides it', async (condition) => {
+    const ex = () => makeExchange({ tickers: [{ symbol: 'BTCUSDT', last: 60_000, bid: 60_000, ask: 60_000 }] });
+    const single = await cmd.execute(ctx(['wait', 'long', 'BYBIT:BTCUSDT.P'], ex())).catch((err: Error) => err.message);
+    expect(single).toMatch(/^condition: BYBIT:BTCUSDT\.P names BYBIT/);
+    await expect(cmd.execute(ctx(['wait', ...condition.split(' ')], ex()))).rejects.toThrow(single as string);
+  });
+
   it('zero-contract positions don\'t satisfy', async () => {
     const ex = makeExchange({
       positions: [pos({ contracts: 0 })],

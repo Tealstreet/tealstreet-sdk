@@ -83,6 +83,14 @@ export class WhenCommand extends BaseCommand {
     const resolveExchange = () =>
       (account && ctx.adapter.getExchange ? ctx.adapter.getExchange(account) : undefined) ?? ctx.exchange;
 
+    // A market the user did not type refuses now, not on the first poll that happens to reach it.
+    try {
+      const armedOn = resolveExchange();
+      if (armedOn) condition.resolveMarkets(armedOn);
+    } catch (err) {
+      return this.error(err instanceof Error ? err.message : String(err));
+    }
+
     let trigger;
     try {
       trigger = armTrigger({

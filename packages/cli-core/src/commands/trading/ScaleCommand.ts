@@ -119,7 +119,7 @@ export class ScaleCommand extends TradingBaseCommand {
       // safe-cex resolution never takes a prefix, so a typo such as BTCUSDX is refused here.
       if (!resolvedSymbol) {
         return this.error(
-          `${this.unknownOrderArgument(ctx, parsedCommand.symbol)} Unknown symbol "${parsedCommand.symbol}". Use a valid market symbol, or omit it to trade the focused symbol (${ctx.symbol}).`,
+          this.unknownSymbolArgument(ctx, parsedCommand.symbol),
         );
       }
       targetSymbol = resolvedSymbol;

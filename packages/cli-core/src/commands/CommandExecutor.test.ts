@@ -105,6 +105,22 @@ describe('executeCommand — bare-instrument shorthand', () => {
     }
   });
 
+  it.each(['BYBIT:BTCUSDT.P', 'BTC/USD'])(
+    'refuses `%s` with the choices `symbol` gives, rather than "Unknown command"',
+    async (typed) => {
+      const viaSymbol = makeAdapter();
+      const expected = await executeCommand(`symbol ${typed}`, 'ETHUSDT', undefined, makeExchange(), viaSymbol);
+      expect(expected.error).toMatch(/BTCUSDT/);
+
+      const adapter = makeAdapter();
+      const result = await executeCommand(typed, 'ETHUSDT', undefined, makeExchange(), adapter);
+      expect(result).toMatchObject({ handled: true, success: false, error: expected.error });
+      expect(result.sessionChanged).toBeFalsy();
+      expect(vi.mocked(adapter.printError).mock.calls).toEqual(vi.mocked(viaSymbol.printError).mock.calls);
+      expect(adapter.setDefaultSymbol).not.toHaveBeenCalled();
+    },
+  );
+
   it('never reads a bare number as a market, though Lighter ids are numbers', async () => {
     const exchange = makeExchange();
     exchange.name = 'lighter';

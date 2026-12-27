@@ -64,6 +64,12 @@ export interface ParsedCondition {
   ) => boolean;
   /** Description used in error / log messages. */
   describe: string;
+  /**
+   * Resolves every market the condition names and throws the refusal `check` would, reading no
+   * prices or positions. A combinator runs it for every part before combining, so a refused part
+   * refuses the whole condition even when another part already decides the result.
+   */
+  resolveMarkets: (exchange: ExchangeLike) => void;
 }
 
 /** Order statuses we consider "live" for the `wait fill` family —
@@ -220,6 +226,7 @@ function parseConditionBody(args: string[]): ParsedCondition | null {
     if (!cmp) return null;
     return {
       describe: `@${name} ${op} ${describeRhs(rhs)}`,
+      resolveMarkets: () => {},
       check: (exchange, focusedSymbol, cctx) => {
         const value = resolveAtNameForCondition(
           name,
@@ -244,6 +251,7 @@ function parseConditionBody(args: string[]): ParsedCondition | null {
     const symbolOf = conditionSymbol(symbolArg);
     return {
       describe: `${head}${explicitSymbol ? ` ${explicitSymbol}` : ''}`,
+      resolveMarkets: (exchange) => void symbolOf(exchange),
       check: (exchange, focusedSymbol) => {
         const symbol = symbolArg ? (symbolOf(exchange) ?? explicitSymbol) : focusedSymbol;
         const positions = exchange.store?.positions ?? [];
@@ -264,6 +272,7 @@ function parseConditionBody(args: string[]): ParsedCondition | null {
   if (head === 'anyposition') {
     return {
       describe: 'anyposition',
+      resolveMarkets: () => {},
       check: (exchange) => {
         const positions = exchange.store?.positions ?? [];
         return positions.some((p) => p.contracts !== 0);
@@ -305,6 +314,7 @@ function parseConditionBody(args: string[]): ParsedCondition | null {
       const isDownside = op === '<' || op === '<=';
       return {
         describe: `${head} ${op} ${describeRhs(rhs)}${explicitSymbol ? ` ${explicitSymbol}` : ''}`,
+        resolveMarkets: (exchange) => void symbolOf(exchange),
         check: (exchange, focusedSymbol, cctx) => {
           const symbol = symbolArg ? (symbolOf(exchange) ?? explicitSymbol) : focusedSymbol;
           const ticker = (exchange.store?.tickers ?? []).find(
@@ -334,6 +344,7 @@ function parseConditionBody(args: string[]): ParsedCondition | null {
     // pnl — sum unrealizedPnl across all positions on the symbol
     return {
       describe: `pnl ${op} ${describeRhs(rhs)}${explicitSymbol ? ` ${explicitSymbol}` : ''}`,
+      resolveMarkets: (exchange) => void symbolOf(exchange),
       check: (exchange, focusedSymbol, cctx) => {
         const symbol = symbolArg ? (symbolOf(exchange) ?? explicitSymbol) : focusedSymbol;
         const positions = (exchange.store?.positions ?? []).filter(
@@ -363,6 +374,7 @@ function parseConditionBody(args: string[]): ParsedCondition | null {
     const symbolOf = conditionSymbol(symbolArg);
     return {
       describe: `${head} ${op} ${describeRhs(rhs)}${explicitSymbol ? ` ${explicitSymbol}` : ''}`,
+      resolveMarkets: (exchange) => void symbolOf(exchange),
       check: (exchange, focusedSymbol, cctx) => {
         const symbol = symbolArg ? (symbolOf(exchange) ?? explicitSymbol) : focusedSymbol;
         const ticker = (exchange.store?.tickers ?? []).find(
@@ -398,6 +410,7 @@ function parseConditionBody(args: string[]): ParsedCondition | null {
     const fillSymbolOf = conditionSymbol(arg && !/^\d+$/.test(arg) ? arg : undefined);
     return {
       describe: `fill${arg ? ` ${arg}` : ''}`,
+      resolveMarkets: (exchange) => void fillSymbolOf(exchange),
       check: (exchange, focusedSymbol) => {
         const orders = exchange.store?.orders ?? [];
         // No arg → focused-symbol scope, today's default.
@@ -476,17 +489,16 @@ export function parseConditionText(text: string): ParsedCondition | null {
     const describe = `${kw} ${subs
       .map((s) => `(${s.describe})`)
       .join(` ${sep} `)}`;
-    if (kw === 'either') {
-      return {
-        describe,
-        check: (exchange, focusedSymbol, cctx) =>
-          subs.some((s) => s.check(exchange, focusedSymbol, cctx)),
-      };
-    }
+    // Every part's market first: `some`/`every` stop early, and a part that never runs never refuses.
+    const resolveMarkets = (exchange: ExchangeLike) => subs.forEach((s) => s.resolveMarkets(exchange));
+    const combine = kw === 'either' ? 'some' : 'every';
     return {
       describe,
-      check: (exchange, focusedSymbol, cctx) =>
-        subs.every((s) => s.check(exchange, focusedSymbol, cctx)),
+      resolveMarkets,
+      check: (exchange, focusedSymbol, cctx) => {
+        resolveMarkets(exchange);
+        return subs[combine]((s) => s.check(exchange, focusedSymbol, cctx));
+      },
     };
   }
 
