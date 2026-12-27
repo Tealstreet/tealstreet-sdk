@@ -13,7 +13,7 @@ use super::state::{AutoStopState, AutoStopTradeState, HostPosition};
 use crate::attached_legs::fold_attached_legs;
 use crate::settings::MaxLoss;
 use crate::types::{
-    AutoStopOrRefused, Book, Leg, Order, OrderSide, OrderType, PositionSide, WorkingEntry,
+    AutoStopOrRefused, Book, Leg, Market, Order, OrderSide, OrderType, PositionSide, WorkingEntry,
 };
 
 const FAR_STOP: f64 = 50_000.0;
@@ -56,6 +56,9 @@ pub(super) struct Scene {
     /// The venue refuses every cancel.
     pub(super) cancels_refused: bool,
     pub(super) exchange: String,
+    pub(super) market: Market,
+    /// The balance is dollars, or the coin the market is margined in.
+    pub(super) balance_in_quote: bool,
 }
 
 impl Scene {
@@ -86,6 +89,8 @@ impl Scene {
             cancels: 0,
             cancels_refused: false,
             exchange: "bybit".into(),
+            market: market(),
+            balance_in_quote: true,
         };
         scene.state.mode.max_loss = percent(1.0);
         scene.rest(FAR_STOP);
@@ -122,6 +127,8 @@ impl Scene {
             .collect();
         let mut book = book(&fold_attached_legs(&rows), self.max_loss.clone());
         book.adjusted_balance = self.balance;
+        book.ctx.market = self.market.clone();
+        book.ctx.balance_in_quote = self.balance_in_quote;
         book.reference_price = Some(self.last);
         book.positions = self.positions.iter().map(|p| p.position.clone()).collect();
         book.positions_loaded = self.positions_loaded;
@@ -133,7 +140,7 @@ impl Scene {
     }
 
     pub(super) fn view<T>(&mut self, run: impl FnOnce(&mut Self, StoreView<'_>) -> T) -> T {
-        let (book, market) = (self.book(), market());
+        let (book, market) = (self.book(), self.market.clone());
         let (orders, positions) = (self.orders.clone(), self.positions.clone());
         let exchange = self.exchange.clone();
         let remaining_native = |_: &Order| None;
@@ -305,12 +312,13 @@ impl Scene {
             &self.max_loss.clone(),
             Some(resolved),
             false,
+            "USD",
         );
     }
 
     pub(super) fn frozen(&self, include_resting: bool) -> Option<f64> {
         self.state
-            .frozen_max_loss_of(ACCOUNT, SYMBOL, &self.max_loss, include_resting)
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &self.max_loss, include_resting, None)
             .long
     }
 

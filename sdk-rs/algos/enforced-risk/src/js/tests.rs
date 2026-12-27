@@ -1145,6 +1145,33 @@ fn an_algo_start_under_auto_stop_loss_uses_the_sides_frozen_max_loss() {
     );
 }
 
+/// TEAL-1162: a max loss saved in another currency than the side is priced in now is not used, by an order or an algo.
+#[test]
+fn an_opening_never_reads_a_saved_max_loss_in_another_currency() {
+    let sized = |currency: Option<&str>| {
+        let mut record = json!({ "value": 400, "from": { "kind": "amount", "value": 500 } });
+        if let Some(currency) = currency {
+            record["currency"] = json!(currency);
+        }
+        let settings = json!({
+            "mode": { "enabled": true, "autoStopLoss": true, "maxLoss": { "kind": "amount", "value": 500 } },
+            "frozen": { "main": { "BTCUSDT": { "long": record } } },
+        });
+        let mut m = Maintainer::new(&settings.to_string()).unwrap();
+        let mut input = admit_input(Value::Null, vec![own_stop("keep", 59_800.0, 0.0)]);
+        input["input"] = json!({ "symbol": "BTCUSDT", "side": "buy", "nativeSize": 1.0, "reduceOnly": false, "kind": "TWAP" });
+        let algo = step(m.algo_start(&input.to_string()).unwrap());
+        input["order"] =
+            json!({ "symbol": "BTCUSDT", "side": "buy", "type": "market", "amount": 1.0 });
+        let order = step(m.admit_order(&input.to_string()).unwrap());
+        (algo["nativeSize"].clone(), order)
+    };
+    let (none, dollars, coins) = (sized(None), sized(Some("USD")), sized(Some("BTC")));
+    assert_eq!(none, dollars, "dollars are one currency");
+    assert!(coins.0.as_f64().unwrap() > dollars.0.as_f64().unwrap());
+    assert_ne!(coins.1, dollars.1);
+}
+
 /// TEAL-1099: a resting entry's max loss goes only once both lists are current and show neither it nor a position.
 #[test]
 fn an_out_of_date_list_keeps_a_resting_entrys_max_loss() {

@@ -2300,6 +2300,11 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   currency and saying it reads the account's total (no amounts), when a round first prices from it; again only after a round saw a row of that currency
   and it went. A venue that never listed any says nothing. Only markets Auto SL manages, under a percentage
   max loss, are waited for or reported.
+  **A saved max loss is never read in another currency (TEAL-1162),** as in NX #12403: the crate's README, "The currency
+  of a saved max loss". One saved with no currency is read only beside its coin's balance, so there a missing row is
+  watched for under a fixed max loss too. The resident reads Binance COIN-M's missing coin as missing, where NX has a 0.
+  **The last price Auto SL wrote does not outlive the process** (accepted): after a restart a stop gone from the order list is
+  placed again from the saved max loss and the list as it is then, so it may rest farther than the last one did.
   **While one is bad or missing** the balances are read again only on a frame that changed a balance
   (`Change::balance`), a position or an order, on a delivery or a due recheck, never on tickers alone.
   **A row of 0 is a reading,** a max loss of 0: no stop fits, and a pending side is judged past it and left to the
