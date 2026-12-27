@@ -135,7 +135,10 @@ fn a_close_replayed_after_a_later_open_orders_read_is_silent() {
         match action {
             Action::Notice(Notice::Event(event)) if event.code == "order.rejected" => tell += 1,
             // The open-orders read the CREATE asked for.
-            Action::SetTimer { timer, at_ms } if at_ms == 1100. => timers.push(timer),
+            Action::SetTimer {
+                timer,
+                at_ms: 1100.,
+            } => timers.push(timer),
             _ => {}
         }
     }
