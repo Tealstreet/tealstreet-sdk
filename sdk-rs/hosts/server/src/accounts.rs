@@ -26,6 +26,7 @@ mod signing;
 pub(crate) use settings::SettingsConflict;
 use signing::AccountSigner;
 mod flowstack_cap;
+pub mod partner_accounts;
 mod proof_queue;
 mod resident_budget;
 mod retention;
@@ -1599,6 +1600,8 @@ pub struct Registry {
     proof_queues: proof_queue::ProofQueues,
     resident_budget: resident_budget::Budget,
     flowstack_cap: flowstack_cap::FlowstackCap,
+    /// Told of each account after it is published; the router's heartbeat reads it.
+    pub partner_accounts: partner_accounts::PartnerAccounts,
     parked: Mutex<HashMap<String, Parked>>,
     /// Only an init carrying an explicit Delegated choice (`claimDelegated`) lifts one.
     /// Lock order: `accounts` before this.
@@ -2199,6 +2202,7 @@ impl Registry {
             proof_queues: Default::default(),
             resident_budget: Default::default(),
             flowstack_cap: Default::default(),
+            partner_accounts: Default::default(),
             parked: Mutex::default(),
             delegated_bars: Mutex::default(),
             released_twaps: ReleasedTwaps::default(),
@@ -2243,6 +2247,15 @@ impl Registry {
 
     pub fn with_flowstack_limits(mut self, limits: crate::config::FlowstackLimits) -> Self {
         self.flowstack_cap = flowstack_cap::FlowstackCap::new(limits);
+        self
+    }
+
+    /// See `DESIGN.md` "Open addresses of partner sessions".
+    pub fn with_partner_accounts(
+        mut self,
+        partner_accounts: partner_accounts::PartnerAccounts,
+    ) -> Self {
+        self.partner_accounts = partner_accounts;
         self
     }
 
@@ -3092,6 +3105,7 @@ impl Registry {
                 return Err(error.into());
             }
         };
+        self.partner_accounts.watch(&account, init);
         if let Some(retired) = attempt.retired_resident.take() {
             self.dispose_for(
                 &retired,

@@ -26,10 +26,14 @@ pub type CommandFuture = Pin<Box<dyn Future<Output = Result<String, VenueError>>
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Change {
     pub orders: bool,
-    /// Account-wide order read coverage changed, even if the rows did not.
+    /// Order read coverage changed (account-wide or causal), even if the rows did not.
     pub orders_read: bool,
     pub positions: bool,
     pub tickers: bool,
+    /// The account's balance, one listed per currency, or whether it is loaded changed. Only the
+    /// native server's Auto SL resident reads it (TEAL-1091).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub balance: bool,
     pub fills: Vec<Fill>,
     /// The feed rejoined: fills sent while it was down are lost, so algos
     /// reconcile fills over REST before acting on the remainder again.
