@@ -54,6 +54,9 @@ sends one decision per order, usually within 0.2 s: `OPEN`, `UNTRIGGERED`, a fil
 Those become `order.accepted` and `order.rejected`, each naming its order; a `NEW`
 row reports neither. Stops attached to an entry are decided the same way, and a stop
 on a resting limit entry is refused (`REDUCE_ONLY_WILL_INCREASE`) while no position exists.
+The error-level notice is the trader's message. When Paradex refuses a stop that a move placed, the
+move's own failure tells the trader, with the reason, so that `order.rejected` is a warning: it
+still names its order, but is only logged.
 The `order.outcome_unknown` event uses the static engine seal hook and the same
 closed projection for native-decoded failures. Its only fields are a bounded
 `paradex.<command>` label, literal `unknown` outcome, decimal request ID, placed
