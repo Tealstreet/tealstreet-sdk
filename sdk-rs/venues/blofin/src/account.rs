@@ -2249,6 +2249,27 @@ impl Blofin {
             return;
         }
         let Ok(message) = serde_json::from_str::<Message<'_>>(text) else {
+            #[derive(Deserialize)]
+            struct Topic<'a> {
+                #[serde(borrow)]
+                arg: Channel<'a>,
+            }
+            #[derive(Deserialize)]
+            struct Channel<'a> {
+                channel: &'a str,
+            }
+            // The update is lost, so the list proves nothing until it is read again.
+            if self.account.authenticated
+                && serde_json::from_str::<Topic<'_>>(text)
+                    .is_ok_and(|event| event.arg.channel == "positions")
+            {
+                cx.store.invalidate_positions();
+                self.account.positions_revision += 1;
+                if self.account.fresh_positions_timer.is_none() {
+                    self.account.fresh_positions_timer =
+                        Some(cx.set_timer(FRESH_POSITIONS_RETRY_MS));
+                }
+            }
             return;
         };
         if message.event == "subscribe" && message.arg.channel == "orders-algo" {
@@ -2865,7 +2886,7 @@ impl Blofin {
     pub(crate) fn account_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
         if self.account.fresh_positions_timer == Some(timer) {
             self.account.fresh_positions_timer = None;
-            if self.account.fresh_positions.owed(0) {
+            if self.account.fresh_positions.owed(0) || !cx.store.positions_complete() {
                 self.refresh_account(cx);
             }
             return true;

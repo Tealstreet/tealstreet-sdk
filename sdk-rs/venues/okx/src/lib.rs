@@ -1253,6 +1253,7 @@ impl Venue for Okx {
         struct PositionChannel<'a> {
             channel: &'a str,
         }
+        let decoded = serde_json::from_str::<wire::Message<'_>>(text);
         if self.connections[channel]
             .feed
             .is_some_and(|feed| cx.socket_authenticated(feed))
@@ -1264,16 +1265,17 @@ impl Venue for Okx {
                             r#""subscribe""# | r#""unsubscribe""# | r#""error""# | r#""login""#
                         )
                     })
-                    && !message
-                        .data
-                        .is_some_and(|data| self.positions_readable(cx, data.get()))
+                    && !(decoded.is_ok()
+                        && message
+                            .data
+                            .is_some_and(|data| self.positions_readable(cx, data.get())))
             })
         {
             cx.store.invalidate_positions();
             self.account.revision += 1;
             self.reread_positions(cx);
         }
-        let Ok(message) = serde_json::from_str::<wire::Message<'_>>(text) else {
+        let Ok(message) = decoded else {
             return;
         };
         if message.event == "channel-conn-count-error"

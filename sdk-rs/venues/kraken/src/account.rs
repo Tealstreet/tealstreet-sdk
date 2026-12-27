@@ -1156,6 +1156,18 @@ impl Kraken {
             return true;
         }
         let Ok(msg) = serde_json::from_str::<Ws<'_>>(text) else {
+            #[derive(Deserialize)]
+            struct Feed<'a> {
+                feed: &'a str,
+            }
+            // The update is lost, so the list proves nothing until it is read again.
+            if serde_json::from_str::<Feed<'_>>(text).is_ok_and(|event| {
+                matches!(event.feed, "open_positions" | "open_positions_snapshot")
+            }) {
+                cx.store.invalidate_positions();
+                self.account.positions_revision += 1;
+                self.account_schedule_heal(cx);
+            }
             return true;
         };
         if msg.event == "challenge" {

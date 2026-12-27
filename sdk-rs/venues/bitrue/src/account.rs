@@ -1001,6 +1001,20 @@ impl Bitrue {
         if self.account.socket != Some(socket) {
             return false;
         }
+        #[derive(Deserialize)]
+        struct Topic<'a> {
+            #[serde(borrow, default)]
+            e: Cow<'a, str>,
+            #[serde(borrow, default)]
+            event: Cow<'a, str>,
+        }
+        // It names no position, so the list proves nothing until it is read again.
+        if serde_json::from_str::<Topic<'_>>(text).is_ok_and(|topic| {
+            topic.e == "ACCOUNT_UPDATE" || (topic.e.is_empty() && topic.event == "ACCOUNT_UPDATE")
+        }) {
+            cx.store.invalidate_positions();
+            self.fast_refresh(cx, None);
+        }
         let Ok(message) = serde_json::from_str::<PrivateMessage<'_>>(text) else {
             return true;
         };
@@ -1023,7 +1037,7 @@ impl Bitrue {
                     |ts| format!("{{\"event\":\"pong\",\"ts\":{}}}", ts.get()),
                 )),
             );
-        } else if matches!(event, "BALANCE" | "ACCOUNT_UPDATE") {
+        } else if event == "BALANCE" {
             self.fast_refresh(cx, None);
         } else if matches!(event, "ORDER" | "ORDER_TRADE_UPDATE" | "CANCEL") {
             let raw = message.o.map_or(text, |o| o.get());
