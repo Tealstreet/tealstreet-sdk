@@ -1,12 +1,15 @@
 //! TEAL-1129: `orderStatus` answers `unknownOid` for seconds about a stop that
 //! `frontendOpenOrders` lists as resting. Replays both recorded answers.
 mod support;
-use safe_cex_engine::{Action, Command, Engine, Event, HttpRequest, Notice, Outcome, VenueError};
+use safe_cex_engine::{
+    Action, Command, Engine, Event, HttpRequest, Notice, Outcome, SocketId, VenueError,
+};
 use safe_cex_venue_hyperliquid::Hyperliquid;
 use serde_json::{Value, json};
 use support::*;
 
 const CLOID: &str = "0x0000000000000000000000000000000c";
+const TAKE_PROFIT: &str = "Take Profit Market";
 const UNKNOWN: &str = r#"{"status":"unknownOid"}"#;
 const SUCCESS: &str =
     r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#;
@@ -22,11 +25,14 @@ fn row(oid: u64, kind: &str, trigger: f64) -> Value {
         "cloid":CLOID})
 }
 fn resting(row: &Value) -> Engine<Hyperliquid> {
+    resting_on(row).0
+}
+fn resting_on(row: &Value) -> (Engine<Hyperliquid>, SocketId) {
     let (mut e, socket) = ready("disabled");
     let frame = json!({"channel":"orderUpdates","data":[{"order":row,"status":"open"}]});
     message(&mut e, socket, 1500., &frame.to_string());
     prepared_now(&mut e);
-    e
+    (e, socket)
 }
 fn now(e: &Engine<Hyperliquid>) -> f64 {
     safe_cex_engine::test_support::dispatch_now(e).max(2000.)
@@ -99,40 +105,81 @@ fn assert_not_sent(actions: &[Action], text: &str) {
     assert!(error.message.contains(text), "{}", error.message);
 }
 
+/// Answers a write, then runs long enough for a stop move to look for its new stop.
+fn answer(e: &mut Engine<Hyperliquid>, write: &HttpRequest, text: &str) -> Vec<Action> {
+    reply(e, write, 200, text);
+    run(e)
+}
+fn assert_places(actions: &[Action], tag: &str, trigger: f64) -> HttpRequest {
+    let place = one(actions, "write");
+    let orders = body(&place)["action"]["orders"].clone();
+    assert_eq!(orders.as_array().unwrap().len(), 1);
+    assert_eq!(orders[0]["t"]["trigger"]["tpsl"], tag);
+    assert_eq!(orders[0]["t"]["trigger"]["triggerPx"], trigger.to_string());
+    place
+}
+/// A whole stop's new order goes first (TEAL-1158): accepts it and lists it as `oid`.
+fn new_stop_listed(
+    e: &mut Engine<Hyperliquid>,
+    socket: SocketId,
+    actions: &[Action],
+    oid: u64,
+    trigger: f64,
+) -> Vec<Action> {
+    let place = assert_places(actions, "sl", trigger);
+    reply(e, &place, 200, WAITING);
+    let mut new = row(oid, "Stop Market", trigger);
+    new["cloid"] = body(&place)["action"]["orders"][0]["c"].clone();
+    let frame = json!({"channel":"orderUpdates","data":[{"order":new,"status":"open"}]});
+    let at = now(e);
+    message(e, socket, at, &frame.to_string());
+    run(e)
+}
+fn done(actions: &[Action]) -> bool {
+    let done = |a: &Action| matches!(a, Action::Notice(Notice::CommandDone { command: 9, .. }));
+    actions.iter().any(done)
+}
+
 #[test]
-fn a_trigger_the_lookup_does_not_know_is_amended_from_the_open_orders() {
-    for (kind, tag, from, to) in [
-        ("Stop Market", "sl", 80., 82.),
-        ("Take Profit Market", "tp", 120., 122.),
-    ] {
-        let row = row(50, kind, from);
-        let mut e = resting(&row);
-        let actions = amend(&mut e, Some(to));
+fn a_whole_stop_the_lookup_does_not_know_is_moved_from_the_open_orders() {
+    // A cancel that no longer finds the old stop leaves the new one, already listed, in place.
+    for answered in [SUCCESS, MISSED] {
+        let row = row(50, "Stop Market", 80.);
+        let (mut e, socket) = resting_on(&row);
+        let actions = amend(&mut e, Some(82.));
         let actions = unknown_then(&mut e, &actions, &[row]);
+        let actions = new_stop_listed(&mut e, socket, &actions, 60, 82.);
         let cancel = assert_cancels(&actions, 50);
-        reply(&mut e, &cancel, 200, SUCCESS);
-        let place = one(&run(&mut e), "write");
-        let orders = body(&place)["action"]["orders"].clone();
-        assert_eq!(orders.as_array().unwrap().len(), 1);
-        assert_eq!(orders[0]["t"]["trigger"]["tpsl"], tag);
-        assert_eq!(orders[0]["t"]["trigger"]["triggerPx"], to.to_string());
-        reply(&mut e, &place, 200, WAITING);
-        let actions = run(&mut e);
-        assert!(failure(&actions).is_none(), "{actions:?}");
+        let actions = answer(&mut e, &cancel, answered);
+        assert!(done(&actions), "{answered}: {:?}", failure(&actions));
         assert!(requests(&actions, "write").is_empty(), "one replacement");
+        assert!(e.store().order("50").is_none());
+        assert_eq!(e.store().order("60").unwrap().price, 82.);
     }
 }
 
-/// The list can be stale: a cancel that finds no such order must not place a second stop.
 #[test]
-fn a_listed_stop_the_cancel_cannot_find_is_never_replaced() {
-    let row = row(50, "Stop Market", 80.);
+fn a_take_profit_the_lookup_does_not_know_is_amended_from_the_open_orders() {
+    let row = row(50, TAKE_PROFIT, 120.);
     let mut e = resting(&row);
-    let actions = amend(&mut e, Some(82.));
+    let actions = amend(&mut e, Some(122.));
     let actions = unknown_then(&mut e, &actions, &[row]);
     let cancel = assert_cancels(&actions, 50);
-    reply(&mut e, &cancel, 200, MISSED);
-    let actions = run(&mut e);
+    let place = assert_places(&answer(&mut e, &cancel, SUCCESS), "tp", 122.);
+    let actions = answer(&mut e, &place, WAITING);
+    assert!(failure(&actions).is_none(), "{actions:?}");
+    assert!(requests(&actions, "write").is_empty(), "one replacement");
+}
+
+/// The list can be stale: a cancel that finds no such order must not place a second one.
+#[test]
+fn a_listed_order_the_cancel_cannot_find_is_never_replaced() {
+    let row = row(50, TAKE_PROFIT, 120.);
+    let mut e = resting(&row);
+    let actions = amend(&mut e, Some(122.));
+    let actions = unknown_then(&mut e, &actions, &[row]);
+    let cancel = assert_cancels(&actions, 50);
+    let actions = answer(&mut e, &cancel, MISSED);
     assert!(requests(&actions, "write").is_empty(), "{actions:?}");
     let error = failure(&actions).expect("refused");
     // The engine leaves a planned write its rows' outcomes; every row says not sent.
@@ -147,10 +194,10 @@ fn a_listed_stop_the_cancel_cannot_find_is_never_replaced() {
 
 /// A cancel whose outcome is unknown ends the amend: nothing is retried or placed.
 #[test]
-fn an_unconfirmed_cancel_of_a_listed_stop_sends_nothing_more() {
-    let row = row(50, "Stop Market", 80.);
+fn an_unconfirmed_cancel_of_a_listed_order_sends_nothing_more() {
+    let row = row(50, TAKE_PROFIT, 120.);
     let mut e = resting(&row);
-    let actions = amend(&mut e, Some(82.));
+    let actions = amend(&mut e, Some(122.));
     let actions = unknown_then(&mut e, &actions, &[row]);
     let cancel = assert_cancels(&actions, 50);
     reply(&mut e, &cancel, 502, "bad gateway");
@@ -180,23 +227,27 @@ fn a_stop_listed_on_the_second_look_is_amended() {
     let actions = amend(&mut e, Some(82.));
     let actions = unknown_then(&mut e, &actions, &[]);
     let actions = unknown_then(&mut e, &actions, &[row]);
-    assert_cancels(&actions, 50);
+    assert_places(&actions, "sl", 82.);
 }
 
 /// Another session moved it: same client ID, new oid. That row is the one replaced.
 #[test]
-fn a_stop_resting_under_a_new_oid_is_amended_there() {
-    let mut e = resting(&row(50, "Stop Market", 80.));
+fn an_order_resting_under_a_new_oid_is_amended_there() {
+    let (mut e, socket) = resting_on(&row(50, "Stop Market", 80.));
     let actions = amend(&mut e, Some(82.));
     let actions = unknown_then(&mut e, &actions, &[row(51, "Stop Market", 78.)]);
+    assert!(e.store().order("50").is_none());
+    let actions = new_stop_listed(&mut e, socket, &actions, 60, 82.);
+    let cancel = assert_cancels(&actions, 51);
+    assert!(done(&answer(&mut e, &cancel, SUCCESS)));
+    assert!(e.store().order("51").is_none());
+
+    let mut e = resting(&row(50, TAKE_PROFIT, 120.));
+    let actions = amend(&mut e, Some(122.));
+    let actions = unknown_then(&mut e, &actions, &[row(51, TAKE_PROFIT, 118.)]);
     let cancel = assert_cancels(&actions, 51);
     assert!(e.store().order("50").is_none());
-    reply(&mut e, &cancel, 200, SUCCESS);
-    let place = body(&one(&run(&mut e), "write"));
-    assert_eq!(
-        place["action"]["orders"][0]["t"]["trigger"]["triggerPx"],
-        "82"
-    );
+    assert_places(&answer(&mut e, &cancel, SUCCESS), "tp", 122.);
 }
 
 #[test]

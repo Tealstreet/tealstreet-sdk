@@ -43,6 +43,8 @@ mod legacy {
         #[cfg(feature = "command-ticker-interest")]
         SetTickerInterest {
             symbols: Option<Vec<String>>,
+            #[serde(default)]
+            all: bool,
         },
         SubscribeOrderBook {
             symbol: String,
@@ -153,6 +155,10 @@ mod legacy {
             tier: String,
         },
         FetchBalanceInfo {
+            command: u32,
+        },
+        #[cfg(feature = "command-referrer")]
+        EnsureReferrer {
             command: u32,
         },
         RefreshSettings {
@@ -293,11 +299,15 @@ mod legacy {
                 },
                 CommandIn::SetTickerSymbols { symbols } => Self::SetTickerSymbols { symbols },
                 #[cfg(feature = "command-ticker-interest")]
-                CommandIn::SetTickerInterest { symbols } => Self::SetTickerInterest {
-                    interest: symbols.map_or(
-                        crate::ticker_interest::TickerInterest::All,
-                        crate::ticker_interest::TickerInterest::Symbols,
-                    ),
+                CommandIn::SetTickerInterest { symbols, all } => Self::SetTickerInterest {
+                    interest: match symbols {
+                        Some(symbols) if !all => {
+                            crate::ticker_interest::TickerInterest::Symbols(symbols)
+                        }
+                        symbols => {
+                            crate::ticker_interest::TickerInterest::All(symbols.unwrap_or_default())
+                        }
+                    },
                 },
                 CommandIn::SubscribeOrderBook { symbol } => Self::SubscribeOrderBook { symbol },
                 CommandIn::UnsubscribeOrderBook { symbol } => Self::UnsubscribeOrderBook { symbol },
@@ -399,6 +409,11 @@ mod legacy {
                 CommandIn::FetchBalanceInfo { command } => Self::Venue {
                     command,
                     action: crate::VenueAction::FetchBalanceInfo,
+                },
+                #[cfg(feature = "command-referrer")]
+                CommandIn::EnsureReferrer { command } => Self::Venue {
+                    command,
+                    action: crate::VenueAction::EnsureReferrer,
                 },
                 CommandIn::RefreshSettings { command, symbol } => Self::Venue {
                     command,
@@ -736,6 +751,11 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
             ("op", r#""setTickerInterest""#),
             ("symbols", r#"["BTCUSDT"]"#),
         ],
+        vec![
+            ("op", r#""setTickerInterest""#),
+            ("symbols", r#"["BTCUSDT"]"#),
+            ("all", "true"),
+        ],
     ]);
     #[cfg(feature = "command-options")]
     all.extend([
@@ -774,6 +794,8 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
         ("symbol", r#""BTCUSDT""#),
         ("limit", "50"),
     ]);
+    #[cfg(feature = "command-referrer")]
+    all.push(vec![("op", r#""ensureReferrer""#), ("command", "12")]);
     #[cfg(feature = "command-schedule-cancel")]
     all.push(vec![
         ("op", r#""scheduleCancel""#),

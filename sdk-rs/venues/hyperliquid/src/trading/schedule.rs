@@ -70,8 +70,10 @@ impl Hyperliquid {
                 protection: None,
                 linked_entry: false,
                 entry_link: None,
+                stop_move: None,
                 fills: None,
                 batch: None,
+                result: None,
             },
         );
     }
@@ -101,7 +103,7 @@ fn object<'a, T: Deserialize<'a>>(raw: &'a str) -> Option<T> {
         .then(|| serde_json::from_str(raw).ok())
         .flatten()
 }
-pub(super) fn reply(result: Result<Response<'_>, &str>) -> Result<(), VenueError> {
+pub(super) fn reply(result: Result<Response<'_>, &str>, action: &str) -> Result<(), VenueError> {
     let response = result.map_err(|error| unproven(error).kind(ErrorKind::Network))?;
     let ack = object::<Ack<'_>>(response.body);
     let rejection = ack
@@ -122,7 +124,7 @@ pub(super) fn reply(result: Result<Response<'_>, &str>) -> Result<(), VenueError
     {
         let message: String = message.chars().take(512).collect();
         return Err(
-            VenueError::new(format!("Hyperliquid scheduleCancel rejected: {message}"))
+            VenueError::new(format!("Hyperliquid {action} rejected: {message}"))
                 .venue_message(message)
                 .kind(if (200..300).contains(&response.status) {
                     ErrorKind::Rejected
@@ -144,7 +146,7 @@ pub(super) fn reply(result: Result<Response<'_>, &str>) -> Result<(), VenueError
         return Ok(());
     }
     let mut error = unproven(format!(
-        "Unproven Hyperliquid scheduleCancel response (HTTP {})",
+        "Unproven Hyperliquid {action} response (HTTP {})",
         response.status
     ))
     .kind(kind);

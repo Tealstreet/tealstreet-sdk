@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use serde_json::json;
 
-use super::closed_trade::{SideAsk, SidePosition, TradesView};
+use super::closed_trade::{SideAsk, SidePosition, TradesView, lists_live};
 use super::fixtures::*;
 use super::flat_side_tests::{Scene, percent};
 use super::maintainer::{CorePricing, MaintainerState, plan_side};
@@ -94,7 +94,7 @@ impl Trade {
                 positions_loaded: view.positions_loaded,
                 positions_complete: view.positions_complete,
                 balance_loaded: view.balance_loaded,
-                live: view.private_live && !view.orders_stale,
+                live: lists_live(view.private_live, view.orders_stale, view.positions_stale),
                 positions_requested_at: view.positions_requested_at,
                 positions_undated: view.positions_undated,
                 has_market: &|symbol| symbol == SYMBOL,
@@ -379,16 +379,18 @@ fn a_resting_entry_never_outweighs_an_open_answer() {
 // TS: "keeps it on a list proven complete while $state"
 #[test]
 fn a_complete_list_without_a_live_connection_or_a_new_read_ends_nothing() {
-    for (state, live, stale, reads) in [
-        ("its private connection is down", false, false, true),
-        ("its order list is out of date", true, true, true),
-        ("no list was asked for since", true, false, false),
+    for (state, live, orders_stale, positions_stale, reads) in [
+        ("its private connection is down", false, false, false, true),
+        ("its order list is out of date", true, true, false, true),
+        ("its positions list is out of date", true, false, true, true),
+        ("no list was asked for since", true, false, false, false),
     ] {
         let mut trade = Trade::open(percent(1.0));
         trade.restart(true, vec![]);
         trade.scene.positions_complete = true;
         trade.scene.private_live = live;
-        trade.scene.orders_stale = stale;
+        trade.scene.orders_stale = orders_stale;
+        trade.scene.positions_stale = positions_stale;
         trade.scene.balance = 20_000.0;
         for _ in 0..24 {
             if reads {
@@ -620,6 +622,41 @@ fn a_resident_keeps_the_nearer_stop_when_the_trade_may_be_the_next_one() {
         let rows = vec![sized("old", 59_500.0), sized("new", sent[0])];
         trade.frame(vec![long(0.1)], rows);
         assert_eq!(trade.scene.cancels, usize::from(!next), "next: {next}");
+    }
+}
+
+// The same for a cancel the venue refused before: it goes again only while the replacement is as near as the stop held.
+#[test]
+fn a_refused_cancel_is_not_sent_again_for_a_farther_stop_when_the_trade_may_be_the_next_one() {
+    for next in [false, true] {
+        let sized = |id: &str, price: f64| {
+            Rc::new(Order {
+                amount: 0.1,
+                remaining: 0.1,
+                close: None,
+                ..Order::clone(&stop(id, price))
+            })
+        };
+        let mut trade = Trade::open(percent(1.0));
+        trade.scene.exchange = "bitrue".into();
+        trade.scene.cancels_refused = true;
+        trade.frame(vec![long(0.1)], vec![sized("old", 58_500.0)]);
+        let sent = trade.scene.placed.clone();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        near(sent[0], 59_000.0);
+        let rows = vec![sized("old", 58_500.0), sized("new", sent[0])];
+        trade.frame(vec![long(0.1)], rows.clone());
+        assert_eq!(trade.scene.cancels, 1);
+        if next {
+            let maintainer = std::mem::take(&mut trade.scene.maintainer);
+            trade.restart(true, rows);
+            trade.scene.maintainer = maintainer;
+            trade.tick(STEP);
+        }
+        // half the position is planned at 58,000, and the replacement was moved to 58,200
+        let rows = vec![sized("old", 58_500.0), sized("new", 58_200.0)];
+        trade.frame(vec![long(0.05)], rows);
+        assert_eq!(trade.scene.cancels, 1 + usize::from(!next), "next: {next}");
     }
 }
 

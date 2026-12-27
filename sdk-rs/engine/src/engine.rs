@@ -80,7 +80,19 @@ pub type AuthorityGuard = Box<dyn std::any::Any + Send>;
 /// (`Engine::take_signing_authority`): held until the work itself ends.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
-pub struct SigningLease(#[allow(dead_code)] Vec<AuthorityGuard>);
+pub struct SigningLease(Vec<AuthorityGuard>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SigningLease {
+    pub fn new(guards: Vec<AuthorityGuard>) -> Self {
+        Self(guards)
+    }
+
+    /// Whether one of the signing command's authorities issued a `T` guard.
+    pub fn holds<T: std::any::Any>(&self) -> bool {
+        self.0.iter().any(|guard| (**guard).is::<T>())
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 impl std::fmt::Debug for SigningLease {
@@ -735,6 +747,10 @@ pub enum VenueAction {
     /// The venue's raw account balance payload as JSON, or `null` before one
     /// is read, for hosts that expose it as `balance.info`.
     FetchBalanceInfo,
+    /// Hyperliquid: set Tealstreet's referral code on an account that has none.
+    /// Hosts repeat it while it answers `"pending"`, where `Capabilities::referrer` says so.
+    #[cfg(feature = "command-referrer")]
+    EnsureReferrer,
 }
 
 /// The shared rejection for a venue action the venue does not implement.
@@ -997,6 +1013,11 @@ impl Command {
             | Self::SetMarginType { .. }
             | Self::SetPositionMode { .. }
             | Self::SetStpMode { .. } => Intent::Setting,
+            #[cfg(feature = "command-referrer")]
+            Self::Venue {
+                action: VenueAction::EnsureReferrer,
+                ..
+            } => Intent::Setting,
             Self::Venue { .. } => Intent::Place,
             Self::FetchOptionChain { .. }
             | Self::FetchOptionChains { .. }
@@ -1285,6 +1306,9 @@ struct TimerContext {
 struct PendingHttp<P> {
     #[cfg(not(target_arch = "wasm32"))]
     budget_write_owned: bool,
+    /// When it was made, for a venue whose reads carry no `OrderReadMark`.
+    #[cfg(not(feature = "order-locks"))]
+    asked: f64,
     startup: crate::startup::Sections,
     value: P,
     auth: Option<ReadAuth>,
@@ -2323,6 +2347,9 @@ struct IoCore {
     /// Setting commands in flight: a venue may issue its request after the dispatch window,
     /// so the request registry alone cannot say a command was a setting.
     setting_commands: std::collections::HashSet<CommandId>,
+    /// Writes no user asked for (Hyperliquid's setReferrer): their terminal is silent.
+    #[cfg(feature = "command-referrer")]
+    background_writes: std::collections::HashSet<CommandId>,
     #[cfg(feature = "order-locks")]
     active_commands: std::collections::HashSet<CommandId>,
     #[cfg(feature = "order-locks")]
@@ -2423,6 +2450,7 @@ struct IoCore {
     delivered_slot: Option<CredentialSlot>,
     /// Each retried read's latest Error time and digit-normalised text, by call site.
     retried_failures: HashMap<&'static str, (f64, String)>,
+    exchange_cancels: crate::exchange_cancel::Reported,
     #[cfg(feature = "managed-sockets")]
     socket_driver: crate::socket_driver::Driver,
     #[cfg(feature = "managed-sockets")]
@@ -2640,6 +2668,8 @@ impl Default for IoCore {
             #[cfg(feature = "order-locks")]
             order_locks: crate::order_locks::OrderLocks::default(),
             setting_commands: Default::default(),
+            #[cfg(feature = "command-referrer")]
+            background_writes: Default::default(),
             #[cfg(feature = "order-locks")]
             active_commands: Default::default(),
             #[cfg(feature = "order-locks")]
@@ -2709,6 +2739,7 @@ impl Default for IoCore {
             socket_backoffs: Vec::new(),
             delivered_slot: None,
             retried_failures: HashMap::new(),
+            exchange_cancels: Default::default(),
             #[cfg(feature = "managed-sockets")]
             socket_driver: Default::default(),
             #[cfg(feature = "managed-sockets")]
@@ -3038,6 +3069,17 @@ impl<P> Cx<'_, P> {
         Ok(())
     }
 
+    /// The installed provider holds its key in this process and signs inline (a
+    /// local or resident key). False for a host- or device-fulfilled signer, whose
+    /// signature a person's device would be asked for.
+    pub fn signs_locally(&self) -> bool {
+        self.io
+            .core
+            .signer
+            .as_ref()
+            .is_some_and(|signer| signer.immediate())
+    }
+
     /// Calibrated venue UTC for outbound timestamps, absolute expiry and
     /// time-based nonces. Timers, deadlines and emitted data retain `self.now`.
     pub fn protocol_now(&self) -> f64 {
@@ -3254,6 +3296,8 @@ impl<P> Cx<'_, P> {
             PendingHttp {
                 #[cfg(not(target_arch = "wasm32"))]
                 budget_write_owned: self.io.core.budget_write_owned(),
+                #[cfg(not(feature = "order-locks"))]
+                asked: self.now,
                 startup,
                 value: pending,
                 auth: None,
@@ -3709,6 +3753,13 @@ impl<P> Cx<'_, P> {
         self.core().command_error(command, message)
     }
 
+    /// A write no user asked for (Hyperliquid's setReferrer): its terminal emits no
+    /// Unknown-outcome event, queues no order reconcile and is no credential evidence.
+    #[cfg(feature = "command-referrer")]
+    pub fn background_write(&mut self, command: CommandId) {
+        self.io.core.background_writes.insert(command);
+    }
+
     /// A native startup failure with explicit section membership; no error text is retained.
     pub fn startup_read_failure(&mut self, sections: crate::startup::Sections, error: &VenueError) {
         if self.io.core.startup_delivery.sections == sections {
@@ -4060,8 +4111,10 @@ impl<P> Cx<'_, P> {
 
     /// Orders are delivered again from now. A venue whose order topics come back only after its
     /// socket opens says so, or a list read in between would end the stream gap too early.
+    /// Positions still stale from the same gap come back with them.
     pub fn orders_stream_resumed(&mut self) {
         self.io.core.sockets.orders_stale = true;
+        self.io.core.sockets.positions_stale |= self.store.loaded().positions_stale;
     }
 
     /// `commit_orders_read` for rows drawn from several independent reads: the
@@ -4247,6 +4300,22 @@ impl crate::engine::CoreCx<'_> {
     // Shared across venue pending types; no diagnostic work needs typed custody.
     #[inline(never)]
     fn notice_error(&mut self, level: Level, code: &'static str, error: &VenueError) {
+        self.notice_error_with(level, code, error, Vec::new())
+    }
+
+    pub(crate) fn exchange_cancels(&mut self) -> &mut crate::exchange_cancel::Reported {
+        &mut self.io.core.exchange_cancels
+    }
+
+    /// [`Self::notice_error`] whose event also carries `fields`, first.
+    #[inline(never)]
+    pub(crate) fn notice_error_with(
+        &mut self,
+        level: Level,
+        code: &'static str,
+        error: &VenueError,
+        mut fields: Vec<(&'static str, Value)>,
+    ) {
         let protective_refusal = error.cause_code
             == Some(crate::ErrorCause::ProtectiveAmendRefused)
             && error.unsent_without_effects();
@@ -4255,7 +4324,6 @@ impl crate::engine::CoreCx<'_> {
         } else {
             level
         };
-        let mut fields = Vec::new();
         let cause = match error.cause_code {
             Some(crate::ErrorCause::UnsupportedVenueRoute) => Some("UNSUPPORTED_VENUE_ROUTE"),
             Some(crate::ErrorCause::ProtectiveAmendRefused) if protective_refusal => {
@@ -4517,9 +4585,14 @@ impl crate::engine::CoreCx<'_> {
         for message in reports {
             self.command_error(command, message);
         }
+        #[cfg(feature = "command-referrer")]
+        let background = self.io.core.background_writes.remove(&command);
+        #[cfg(not(feature = "command-referrer"))]
+        let background = false;
         // A credential-free route's auth-kind refusal is no credential evidence.
         let engine_unknown = self.io.core.request_contexts.engine_unknown(command);
-        let credential_evidence = self.io.core.request_contexts.owner_credentialed(command);
+        let credential_evidence =
+            !background && self.io.core.request_contexts.owner_credentialed(command);
         #[cfg(feature = "order-locks")]
         let cancel = self.io.core.request_contexts.owner_intent(command)
             == Some(crate::classify::Intent::Cancel);
@@ -4562,7 +4635,7 @@ impl crate::engine::CoreCx<'_> {
             // A managed write the lock never held still reconciles: a full read.
             let scope = scope
                 .or(unscoped)
-                .or_else(|| (write_sealed && unknown).then_some(None));
+                .or_else(|| (write_sealed && unknown && !background).then_some(None));
             if let Some(scope) = scope.filter(|_| unknown || absent || !marked.is_empty()) {
                 // A rate limit or credential refusal must not fan out reads now.
                 let delay = match result.as_ref().err().and_then(|error| error.kind) {
@@ -4628,7 +4701,8 @@ impl crate::engine::CoreCx<'_> {
             self.io.core.unknown_outcome_telemetry,
         ) {
             (Notice::CommandFailed { error, .. }, Some(source), telemetry)
-                if error.outcome == Some(crate::Outcome::Unknown)
+                if !background
+                    && error.outcome == Some(crate::Outcome::Unknown)
                     && (telemetry.is_some() || source.journal && !source.projected) =>
             {
                 let facts = crate::EngineUnknownOutcome {
@@ -5335,9 +5409,17 @@ pub trait Venue {
         None
     }
     /// Restore [`Venue::export_restart_state`]'s payload, already checked to
-    /// belong to this engine's account. `false` when unreadable: nothing applied.
-    fn restore_restart_state(&mut self, _store: &crate::store::Store, _state: &[u8]) -> bool {
-        false
+    /// belong to this engine's account. A refusal applies nothing.
+    fn restore_restart_state(
+        &mut self,
+        _store: &crate::store::Store,
+        _state: &[u8],
+    ) -> Result<(), crate::restart_state::Refusal> {
+        Err(crate::restart_state::Refusal::Malformed)
+    }
+    /// How many restart links this engine holds now, for diagnostics only.
+    fn restart_link_count(&self) -> Option<u32> {
+        None
     }
     /// Host scheduling reply for an unissued background intent; zero negotiates support.
     fn on_background_read_admission(
@@ -6573,10 +6655,19 @@ impl<V: Venue> Engine<V> {
     }
 
     /// Restore a record [`Engine::export_restart_state`] sealed for this same
-    /// `scope`. Any other scope, version or a malformed record applies nothing.
-    pub fn restore_restart_state(&mut self, scope: &str, record: &[u8]) -> bool {
-        crate::restart_state::open(scope, record)
-            .is_some_and(|payload| self.venue.restore_restart_state(&self.store, payload))
+    /// `scope`. A refusal (another scope, version, a malformed record) applies nothing.
+    pub fn restore_restart_state(
+        &mut self,
+        scope: &str,
+        record: &[u8],
+    ) -> Result<(), crate::restart_state::Refusal> {
+        let payload = crate::restart_state::open(scope, record)?;
+        self.venue.restore_restart_state(&self.store, payload)
+    }
+
+    /// [`Venue::restart_link_count`].
+    pub fn restart_link_count(&self) -> Option<u32> {
+        self.venue.restart_link_count()
     }
 
     pub fn store(&self) -> &Store {
@@ -6703,8 +6794,7 @@ impl<V: Venue> Engine<V> {
         if let Event::Command(command) = &event
             && let Some(id) = command.completion_id()
         {
-            let deadline =
-                command_entry::wait_deadline(now, command_entry::DEFAULT_COMMAND_WAIT_MS);
+            let deadline = command_entry::wait_deadline(now, command_entry::default_wait(command));
             self.io.receive_command_wait(id, deadline, now);
         }
         match &event {
@@ -6740,7 +6830,7 @@ impl<V: Venue> Engine<V> {
         command: Command,
         wait_ms: Option<u32>,
     ) -> Result<(), crate::request_context::Error> {
-        let wait_ms = wait_ms.unwrap_or(command_entry::DEFAULT_COMMAND_WAIT_MS);
+        let wait_ms = wait_ms.unwrap_or_else(|| command_entry::default_wait(&command));
         if !(1..=command_entry::MAX_COMMAND_WAIT_MS).contains(&wait_ms) {
             return Err(crate::request_context::Error::Invalid);
         }
@@ -6814,12 +6904,16 @@ impl<V: Venue> Engine<V> {
     fn settle_store(&mut self) {
         self.store
             .retain_visible_cancels(&self.io.core.visible_cancel_commands);
-        self.settle_orders_gap();
+        self.settle_stream_gap();
     }
 
-    fn settle_orders_gap(&mut self) {
+    fn settle_stream_gap(&mut self) {
         if std::mem::take(&mut self.io.core.sockets.orders_stale) {
             self.store.mark_orders_stale(self.io.core.dispatch_now);
+        }
+        // Frame-fed, the source's STATUS says it, whatever this engine's own sockets do.
+        if std::mem::take(&mut self.io.core.sockets.positions_stale) && !self.io.core.frame_fed {
+            self.store.mark_positions_stale(self.io.core.dispatch_now);
         }
     }
 
@@ -7576,6 +7670,8 @@ impl<V: Venue> Engine<V> {
                 cx.io.begin_command_entry(Some(command));
                 // A venue action is never a setting; a reused id drops an earlier label.
                 cx.io.core.setting_commands.remove(&command);
+                #[cfg(feature = "command-referrer")]
+                cx.io.core.background_writes.remove(&command);
                 let intent = Command::Venue {
                     command,
                     action: action.clone(),
@@ -7592,6 +7688,10 @@ impl<V: Venue> Engine<V> {
                             | VenueAction::CancelAccountOrders
                             | VenueAction::SetAccountTier { .. }
                     );
+                    #[cfg(feature = "command-referrer")]
+                    if action == VenueAction::EnsureReferrer {
+                        cx.io.core.request_contexts.budget_read_only_dispatch = false;
+                    }
                 }
                 self.venue.on_venue_action(&mut cx, command, action);
                 #[cfg(not(target_arch = "wasm32"))]
@@ -8057,9 +8157,8 @@ impl<V: Venue> Engine<V> {
         {
             self.io.core.order_response_token = None;
             self.io.core.order_response_read = None;
-            #[cfg(not(target_arch = "wasm32"))]
-            self.store.note_read_landing(None);
         }
+        self.store.note_read_landing(None);
         self.io.core.auth_failure_counted = false;
     }
 
@@ -8368,7 +8467,6 @@ impl<V: Venue> Engine<V> {
             let read = self.io.core.order_read_tokens.remove(&request);
             self.io.core.order_response_token = read.map(|(epoch, _)| epoch);
             self.io.core.order_response_read = read;
-            #[cfg(not(target_arch = "wasm32"))]
             self.store
                 .note_read_landing(read.map(|(_, read)| read.sent));
         }
@@ -8378,6 +8476,8 @@ impl<V: Venue> Engine<V> {
         ) else {
             return;
         };
+        #[cfg(not(feature = "order-locks"))]
+        self.store.note_read_landing(Some(pending.asked));
         self.count_http_status(incoming.status);
         if incoming.status >= 400 {
             let kind = match incoming.status {
@@ -9252,7 +9352,7 @@ impl<V: Venue> Engine<V> {
         }
         self.flush_preflight_readiness(self.io.core.dispatch_now);
         // Draining can itself retire a socket.
-        self.settle_orders_gap();
+        self.settle_stream_gap();
         if self.store.take_rejected_empty_catalogue() {
             push_event(
                 &mut self.io.core.actions,
@@ -9865,6 +9965,8 @@ struct SocketRoles {
     gaps: [u32; 3],
     /// The store has yet to be told its orders may miss what a gap hid.
     orders_stale: bool,
+    /// The same of its positions, which only a Private socket carries.
+    positions_stale: bool,
 }
 
 impl SocketRoles {
@@ -9894,7 +9996,7 @@ impl SocketRoles {
     }
 
     /// A list read while the stream was down misses what changed before it came back, so the
-    /// reopened stream marks the orders stale again.
+    /// reopened stream marks the lists stale again.
     fn end_gap(&mut self, socket: SocketId) {
         if let Some(role) = self.role_of(socket)
             && self.carries_orders(role)
@@ -9902,6 +10004,7 @@ impl SocketRoles {
         {
             self.gaps[role as usize] -= 1;
             self.orders_stale = true;
+            self.positions_stale |= role == 1;
         }
     }
 
@@ -9939,6 +10042,7 @@ impl SocketRoles {
         if self.carries_orders(role) {
             self.gaps[role as usize] = self.gaps[role as usize].saturating_add(1);
             self.orders_stale = true;
+            self.positions_stale |= role == 1;
         }
         true
     }

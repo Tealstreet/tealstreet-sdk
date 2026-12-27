@@ -32,9 +32,27 @@ applied cancel; a plain cancel's row stays `applied`, which TWAP and the chaser 
 as gone. A failed replacement says the original "was already closed (filled or
 cancelled)", not "was cancelled" (or, for a sized stop, "was removed").
 
+**A whole-position stop moves by placing the new one first** (`trading/stop_move.rs`, TEAL-1158).
+Whole stops rest side by side on HL (live, TEAL-1182), so the old one is cancelled only
+once an order list shows the new one; `waitingForTrigger`, or an `oid` in the answer, proves nothing
+(TEAL-1087). While it waits (up to `stop_move::SHOWN_WAIT_MS`, 10 s, shared with Auto SL) the job sits
+in the queue and other trades go out. A refused new stop leaves the old one untouched. One never
+listed, or an unknown answer, keeps the old one and says both may still be open; so does a cancel
+that fails, naming both prices. If the position looks closed meanwhile, a position read issued after
+that decides: flat cancels both stops, still open cancels only the old one. Sized stops, a whole stop
+given a size and every take profit still cancel first; the put-back below serves all three.
+A moved stop keeps the first eight hex digits of its cloid on both paths, so Auto SL's stays Auto
+SL's, as on venues whose amend keeps the order.
+HL accepts a whole stop already past the mark and fires it at once (live 2026-12-24), so the engine's own
+crossed-trigger check is what refuses that move; HL itself refuses an off-tick price.
+
 Protective put-back kept per Sam's decision, SPLIT_PLAN_INVARIANT.md exception 2
-(doc #3355). After a definite full-position replacement refusal, master's existing
-policy attempts the captured original protection once with a fresh identity.
+(doc #3355). After a definite replacement refusal the captured original goes back once with a
+fresh identity: same size, trigger, kind and limit price. HL's modify cannot spare a sized stop this:
+it rejects triggers without `always_place`, and it cancels before it places. A sized original goes back
+under `na`, and no other stop supersedes it: sized and whole stops rest side by side (seen live with
+an Auto SL stop appearing mid-move, 2026-12-24). One the cancel found already
+closed may have fired, so it is not put back. An unconfirmed put-back says the position may have no stop.
 Source, fill, position, newer-protection and fresh-mark checks remain unchanged.
 The journal records this recovery without controlling dispatch.
 
@@ -204,7 +222,7 @@ take what should rest. So both send that total (or the old one, for a price-only
 minus the filled part, rounded down to the lot. Measured live on mainnet, 2026-12-24:
 
 - `orderStatus` keeps an **open** order's placement-time `sz`, however much has filled
-  since. It never sizes an amend. It once answered `unknownOid` for a listed order.
+  since. It never sizes an amend. It can answer `unknownOid` for a listed order (TEAL-1129).
 - `userFills` can lag a fill that the open-orders listing already shows.
 - `frontendOpenOrders.sz` is right while the order is open, so it is the source of the
   filled part (the stored row counts too when it has seen more). An order the listing
@@ -446,7 +464,8 @@ then reads the open orders, under the same owner and bound, before anything is s
   `rejected` / `notSent` with "the order is no longer open".
 
 A list can be stale, so on this path a cancel that finds no such order ends the amend and
-places nothing. Placing would risk a second stop. A cancel with an unknown outcome also
+places nothing. Placing would risk a second stop. A whole stop places its new one first
+(TEAL-1158), so there the same answer only says the old one is gone: the move is done. A cancel with an unknown outcome also
 places nothing, as on every amend. A reply that cannot be parsed says "unreadable".
 
 The put-back after a refused replacement never consults the mark: the position is
@@ -520,6 +539,18 @@ account read's priority and whether it is staged, with no wildcard default.
 Lease lifetimes use absolute performance time across realms, so wall-clock jumps
 cannot prematurely release a live slot. A staging-row failure does not switch
 otherwise healthy physical admission to fallback storage.
+
+**Reads an order waits on are critical (TEAL-797).** With many accounts on one egress,
+routine reconciliation holds the shared debt near its 60-second ceiling, where a normal or
+bulk read is never admitted. Two order reads used to sit there. The client-ID lookup (a
+`Query::OrderByClientId` that reaches the venue) settles a placement whose answer was lost,
+so it is critical, not bulk caller history. It failed "HTTP admission deadline expired" beside
+an order that had filled. The approval read an opening cancel-then-replace amend waits on is
+also critical and takes no account slot, though a settings check's own approval read stays
+normal. Left normal, it waited out the amend's bound and refused it unsent, and every write
+queued behind it waited that long. A place or cancel never reads `/info` and never waits on
+the budget. The SDK leaves a failed lookup to its caller, because that caller owns the
+unknown outcome.
 The SDK has no active-account signal. Active-account-first scheduling would need
 a caller-supplied hint; no such hint is introduced here.
 

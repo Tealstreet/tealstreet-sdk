@@ -3,7 +3,9 @@ mod custody;
 mod modify;
 mod partial_fill;
 mod protective;
+mod referrer;
 mod schedule;
+mod stop_move;
 mod unknown_telemetry;
 mod write_plan;
 
@@ -43,6 +45,7 @@ pub(crate) fn engine_unknown_telemetry(
 }
 
 pub(crate) use custody::PACING;
+pub(crate) use referrer::Referral;
 use safe_cex_engine::setting_holds::SettingKey;
 use safe_cex_engine::text::JoinWith;
 
@@ -68,9 +71,13 @@ const LINKED_UNKNOWN_TEXT: &str = "Hyperliquid could not confirm the replacement
 pub(crate) fn terminal_failure_text(error: &VenueError) -> String {
     // Projection consumes presents; appended stop notes also strip the final period.
     // Keep this venue-owned warning through the final formatter.
-    if error
-        .message
-        .starts_with(LINKED_UNKNOWN_TEXT.trim_end_matches('.'))
+    if [
+        LINKED_UNKNOWN_TEXT.trim_end_matches('.'),
+        stop_move::UNCONFIRMED,
+        protective::RESTORE_UNCONFIRMED,
+    ]
+    .iter()
+    .any(|start| error.message.starts_with(start))
     {
         return error.message.clone();
     }
@@ -110,6 +117,10 @@ pub struct Trading {
     /// The caller's time in force for orders a modify moved: HL rests them as ALO,
     /// which must not make a later amend through the mid post-only.
     intended_tif: std::collections::HashMap<String, Option<TimeInForce>>,
+    /// When a trade job last entered or left the queue: the referral write waits for quiet.
+    last_write: f64,
+    /// The engine retired the active job (no Cx there): `last_write` is stamped next turn.
+    retired_unstamped: bool,
 }
 /// A read continuation is bound to one genuine preflight and its original bound.
 #[derive(Clone, Copy, PartialEq)]
@@ -141,8 +152,8 @@ struct Job {
     /// The amend's cancel found its order already terminal: filled or cancelled, HL
     /// cannot say which, so a failed replacement must claim neither.
     cancel_missed: bool,
-    /// Only the open-orders list showed the source, and a list can be stale: a cancel that
-    /// then finds no such order sends no replacement, which could be a second stop.
+    /// Only the open-orders list showed the source, and a list can be stale: when a cancel
+    /// then finds no such order, a replacement not placed yet could be a second stop.
     listed_only: bool,
     /// The total the caller asked for, which the fresh read turns into what is left.
     amend_total: Option<f64>,
@@ -171,10 +182,15 @@ struct Job {
     /// Frame-fed: whether a fresh open-orders read listed the source as an entry's child.
     /// Frames carry no linkage, so a sized TP/SL needs this before it can be edited (F5Z).
     entry_link: Option<bool>,
+    /// A whole stop that moves by placing the new one first.
+    stop_move: Option<stop_move::StopMove>,
     /// A plain limit amend's fill evidence (TEAL-1185); triggers and placements have none.
     fills: Option<Box<partial_fill::Fills>>,
     /// Queued plain placements sharing this job's one order action.
     batch: Option<custody::Batch>,
+    /// The command's success answer when it is not the placed order IDs. Only the
+    /// background referral write sets it, and its failure reports no Unknown outcome.
+    result: Option<&'static str>,
 }
 #[derive(Clone, Copy, Default, PartialEq)]
 enum ApprovalRead {
@@ -189,6 +205,7 @@ enum Step {
     ScheduleCancel {
         time_ms: Option<u64>,
     },
+    SetReferrer,
     Place(PlaceOrderOpts),
     /// Plain orders sharing one `na` order action; each keeps its own status row.
     Places(Vec<PlaceOrderOpts>),
@@ -240,6 +257,11 @@ impl Job {
         }
         error
     }
+    fn waiting(&self) -> bool {
+        self.stop_move
+            .as_ref()
+            .is_some_and(stop_move::StopMove::waiting)
+    }
     fn urgent(&self) -> bool {
         self.replacing_stop.is_some()
             || self.steps.iter().any(|step| match step {
@@ -266,6 +288,7 @@ impl Job {
     fn touches(&self, symbol: &str) -> bool {
         self.steps.iter().any(|step| match step {
             Step::ScheduleCancel { .. } | Step::Restore => true,
+            Step::SetReferrer => false,
             Step::Place(order) => order.symbol == symbol,
             Step::Places(orders) => orders.iter().any(|order| order.symbol == symbol),
             Step::Cancel(orders) => orders.iter().any(|order| order.symbol == symbol),
@@ -309,7 +332,10 @@ impl Job {
                     .is_none_or(|id| !older.references(id))
         };
         self.steps.iter().all(|step| match step {
-            Step::ScheduleCancel { .. } | Step::Restore | Step::Modify { .. } => false,
+            Step::ScheduleCancel { .. }
+            | Step::SetReferrer
+            | Step::Restore
+            | Step::Modify { .. } => false,
             Step::Place(order) => place(order),
             Step::Places(orders) => orders.iter().all(place),
             Step::Cancel(orders) => orders.iter().all(|order| {
@@ -393,6 +419,7 @@ impl OrderReply {
 #[derive(Clone)]
 enum Effect {
     ScheduleCancel,
+    SetReferrer,
     Place(Vec<Placement>),
     Cancel(Vec<Order>),
     /// `record` is the order the modify asks for, under the client ID it carries.
@@ -409,11 +436,22 @@ enum Effect {
     },
 }
 impl Effect {
+    fn control_name(&self) -> &'static str {
+        match self {
+            Self::SetReferrer => "setReferrer",
+            _ => "scheduleCancel",
+        }
+    }
     fn is_cancel(&self) -> bool {
         matches!(self, Self::Cancel(_))
     }
-    fn is_schedule_control(&self) -> bool {
-        matches!(self, Self::ScheduleCancel)
+    /// The background referral write: silent, and nothing to reconcile.
+    fn is_referral(&self) -> bool {
+        matches!(self, Self::SetReferrer)
+    }
+    /// An account control with an empty `default` reply and no order rows.
+    fn is_account_control(&self) -> bool {
+        matches!(self, Self::ScheduleCancel | Self::SetReferrer)
     }
 }
 #[derive(Clone, Serialize)]
@@ -475,6 +513,8 @@ enum Action {
     /// refuses an action hashed with `a: false`.
     #[serde(rename = "batchModify")]
     BatchModify { modifies: Vec<ModifyWire> },
+    #[serde(rename = "setReferrer")]
+    SetReferrer { code: &'static str },
     #[serde(rename = "updateLeverage")]
     Leverage {
         asset: u32,
@@ -778,7 +818,13 @@ impl Hyperliquid {
                 // A modified order keeps its client ID, or has none; a replacement never reuses one.
                 let cloid = match native {
                     true => Ok(old.client_order_id.clone().filter(|c| valid_cloid(c))),
-                    false => mint_cloid(cx).map(Some),
+                    // A stop moved by hand stays whose it was, as where an amend keeps the order.
+                    false => mint_cloid(cx).map(|minted| match old.kind {
+                        OrderType::StopLoss => {
+                            Some(keep_namespace(old.client_order_id.as_deref(), minted))
+                        }
+                        _ => Some(minted),
+                    }),
                 };
                 let cloid = match cloid {
                     Ok(c) => c,
@@ -874,8 +920,10 @@ impl Hyperliquid {
                 protection: None,
                 linked_entry: false,
                 entry_link: None,
+                stop_move: None,
                 fills,
                 batch: None,
+                result: None,
             },
         );
     }
@@ -1186,6 +1234,13 @@ impl Hyperliquid {
         if self.trading.active.is_none() {
             return;
         }
+        // A stop move back from waiting for its new stop takes its turn again.
+        if self.trading.active.as_ref().is_some_and(|job| {
+            job.stop_move.is_some() && job.custody.as_ref().is_some_and(custody::Custody::parked)
+        }) {
+            self.release_trade_builder(cx);
+            return;
+        }
         if self.trading.active.as_ref().is_some_and(|job| {
             job.releases_source()
                 && job
@@ -1198,12 +1253,17 @@ impl Hyperliquid {
         if !self.trade_entry_ready(cx) {
             return;
         }
-        let job = self.trading.active.as_ref().unwrap();
-        if job.steps.is_empty() {
-            self.finish_trade(cx, Ok(()));
+        if self.await_new_stop(cx) {
+            self.pump_trades(cx);
             return;
         }
-        if job.amend_filled {
+        let job = self.trading.active.as_ref().unwrap();
+        if job.steps.is_empty() {
+            let outcome = Self::stop_move_outcome(job);
+            self.finish_trade(cx, outcome);
+            return;
+        }
+        if job.amend_filled && !(job.effective && job.stop_move.is_some()) {
             self.finish_trade(cx, Err(not_sent("Hyperliquid amendment source was filled")));
             return;
         }
@@ -1239,7 +1299,7 @@ impl Hyperliquid {
             // venue decides, since losing an entry never adds risk.
             let gated = self.unconfirmed_builder(self.trading.active.as_ref().unwrap());
             let read = gated
-                && (self.check_builder(cx)
+                && (self.check_builder(cx, true)
                     || (self.user().is_none() && self.options.key.is_some()));
             let job = self.trading.active.as_mut().unwrap();
             if read {
@@ -1283,6 +1343,7 @@ impl Hyperliquid {
             return;
         }
         self.batch_queued_placements(cx);
+        self.place_stop_first();
         let step = self
             .trading
             .active
@@ -1324,11 +1385,16 @@ impl Hyperliquid {
         let index = queue
             .iter()
             .enumerate()
+            .filter(|(_, job)| !job.waiting())
             .find_map(|(index, job)| {
-                (job.urgent() && queue.iter().take(index).all(|older| job.independent(older)))
-                    .then_some(index)
+                (job.urgent()
+                    && queue
+                        .iter()
+                        .take(index)
+                        .all(|older| older.waiting() || job.independent(older)))
+                .then_some(index)
             })
-            .unwrap_or(0);
+            .or_else(|| queue.iter().position(|job| !job.waiting()))?;
         self.trading.queue.remove(index)
     }
     fn remember_trade_effect(
@@ -1459,6 +1525,12 @@ impl Hyperliquid {
                 let time = schedule::deadline(time_ms.map(|time| time as f64), cx.protocol_now())?;
                 Ok((Action::ScheduleCancel { time }, Effect::ScheduleCancel))
             }
+            Step::SetReferrer => Ok((
+                Action::SetReferrer {
+                    code: referrer::CODE,
+                },
+                Effect::SetReferrer,
+            )),
 
             Step::Place(opts) => {
                 // An order sent or seen while this one waited may hold its cloid by now.
@@ -1704,7 +1776,7 @@ impl Hyperliquid {
             .active
             .as_ref()
             .is_some_and(|job| job.builder_read == ApprovalRead::Pending);
-        if waiting && self.account.builder_approved != Some(true) && !self.check_builder(cx) {
+        if waiting && self.account.builder_approved != Some(true) && !self.check_builder(cx, true) {
             if let Some(job) = self.trading.active.as_mut() {
                 job.builder_read = ApprovalRead::Unreadable;
             }
@@ -1732,9 +1804,12 @@ impl Hyperliquid {
             return;
         }
         self.trading.inflight = false;
-        if request.effect.is_schedule_control() {
+        if request.effect.is_account_control() {
             let status = result.as_ref().ok().map(|response| response.status);
-            let outcome = schedule::reply(result);
+            let outcome = schedule::reply(result, request.effect.control_name());
+            if request.effect.is_referral() {
+                self.referrer_answered(cx, &outcome);
+            }
             let reported = match &outcome {
                 Ok(()) => self.report_trade_batch(cx, &request, &[], "", false),
                 Err(error) => self.report_trade_failure(
@@ -1821,7 +1896,7 @@ impl Hyperliquid {
             }
         };
         let valid_shape = match &request.effect {
-            Effect::ScheduleCancel => unreachable!(),
+            Effect::ScheduleCancel | Effect::SetReferrer => unreachable!(),
             Effect::Cancel(orders) => {
                 kind == "cancel"
                     && statuses.len() == orders.len()
@@ -1910,11 +1985,12 @@ impl Hyperliquid {
         }
         self.settle_write_rows(&request, &statuses, status);
         let full_position = request.order_reply == OrderReply::FullPosition;
+        let placing_first = self.placing_stop_first();
         // Independent rows have no parent, so a deferred row proves nothing.
         let independent = request.order_reply == OrderReply::Independent;
         let cancelled = request.effect.is_cancel();
         match request.effect {
-            Effect::ScheduleCancel | Effect::Modify { .. } => unreachable!(),
+            Effect::ScheduleCancel | Effect::SetReferrer | Effect::Modify { .. } => unreachable!(),
             Effect::Place(records) => {
                 if statuses.is_empty() {
                     self.schedule_orders(cx);
@@ -2009,7 +2085,9 @@ impl Hyperliquid {
                                 record.order.status = OrderStatus::Open;
                             }
                         }
+                        // A stop placed first must be shown by a list, not by its own answer.
                         if resting
+                            && !placing_first
                             && (!self.spot || record.order.remaining > 0.0)
                             && cx.store.order(&id).is_none()
                             && !self.account.suppressed.contains_key(&id)
@@ -2085,7 +2163,7 @@ impl Hyperliquid {
             .trading
             .active
             .as_ref()
-            .is_some_and(|job| job.listed_only && job.cancel_missed)
+            .is_some_and(|job| job.listed_only && job.cancel_missed && !job.effective)
         {
             self.schedule_orders(cx);
             let error = not_sent(format!("Hyperliquid amendment not sent: {SOURCE_ENDED}"))
@@ -2246,6 +2324,7 @@ impl Hyperliquid {
             cx.clear_timer(timer);
         }
         self.trading.inflight = false;
+        self.trading.last_write = cx.now;
         if let Err(error) = &result
             && let Some(job) = self.trading.active.as_mut()
         {
@@ -2368,7 +2447,9 @@ impl Hyperliquid {
                 self.pump_trades(cx);
                 return;
             }
-            let data = if let Some(client_order_id) = job.replacement.as_ref() {
+            let data = if let Some(result) = job.result {
+                serde_json::to_string(result).unwrap()
+            } else if let Some(client_order_id) = job.replacement.as_ref() {
                 #[derive(Serialize)]
                 #[serde(rename_all = "camelCase")]
                 struct Replacement {
@@ -2733,6 +2814,7 @@ impl Hyperliquid {
         if self.expire_trade_intent(cx, timer) {
             return;
         }
+        self.look_for_new_stop(cx, timer);
         if self
             .trading
             .amend_retry
@@ -2794,10 +2876,11 @@ impl Hyperliquid {
 impl Job {
     /// The next write is the one that gives up the amend source (its cancel or modify).
     fn releases_source(&self) -> bool {
-        matches!(
-            self.steps.front(),
-            Some(Step::Cancel(_) | Step::Modify { .. })
-        )
+        self.stop_move.is_none()
+            && matches!(
+                self.steps.front(),
+                Some(Step::Cancel(_) | Step::Modify { .. })
+            )
     }
     fn amend_owner(&self) -> Option<AmendRead> {
         Some(AmendRead {
@@ -3045,6 +3128,10 @@ fn placement_records(cx: &Cx<'_, Pending>, symbol: &str, wires: &[OrderWire]) ->
         .collect()
 }
 
+/// A fresh cloid under `original`'s first eight hex digits, where Auto SL's tag sits (TEAL-1182).
+fn keep_namespace(original: Option<&str>, minted: String) -> String {
+    safe_cex_engine::client_order_id::inherit_prefix(original, minted, 10, false)
+}
 fn mint_cloid(cx: &Cx<'_, Pending>) -> Result<String, String> {
     let mut bytes = [0u8; 16];
     cx.fill_entropy(&mut bytes)?;
@@ -3316,7 +3403,40 @@ mod signing_tests {
                 time: Some(1_700_000_000_000),
             },
             Action::ScheduleCancel { time: None },
+            Action::SetReferrer {
+                code: referrer::CODE,
+            },
         ]
+    }
+
+    /// A referrer is set once and never changes: a device signs only Tealstreet's own
+    /// code, for the account itself, whatever a compromised server asks.
+    #[test]
+    fn a_device_signs_only_the_tealstreet_referral_code_for_its_own_account() {
+        let vault = "0x1719884eb866cb12b2287399b15f7db5e7d775ea";
+        let derive = |action: &str, vault: Option<&str>| {
+            let json = serde_json::value::RawValue::from_string(action.into()).unwrap();
+            let statement = sign::statement::encode(&json, 7, vault, true).unwrap();
+            sign::statement::derive(
+                &statement,
+                &sign::statement::Account {
+                    mainnet: true,
+                    vault,
+                },
+            )
+        };
+        assert!(derive(r#"{"type":"setReferrer","code":"TEALSTREET"}"#, None).is_ok());
+        for action in [
+            r#"{"type":"setReferrer","code":"MMCSI"}"#,
+            r#"{"type":"setReferrer","code":"tealstreet"}"#,
+            r#"{"type":"setReferrer"}"#,
+            r#"{"type":"setReferrer","code":7}"#,
+            r#"{"type":"setReferrer","code":"TEALSTREET","extra":1}"#,
+            r#"{"type":"setReferrer","code":"TEALSTREET","code":"MMCSI"}"#,
+        ] {
+            assert!(derive(action, None).is_err(), "{action}");
+        }
+        assert!(derive(r#"{"type":"setReferrer","code":"TEALSTREET"}"#, Some(vault)).is_err());
     }
 
     /// A remote device re-derives exactly the digest local signing signs, so a
@@ -3332,6 +3452,10 @@ mod signing_tests {
                 (Some(vault), true),
                 (Some(vault), false),
             ] {
+                // The engine never sets a vault's referrer, and a device refuses one.
+                if vault.is_some() && matches!(action, Action::SetReferrer { .. }) {
+                    continue;
+                }
                 for nonce in [0, 1_700_000_000_123, u64::MAX] {
                     let statement = sign::statement::encode(&json, nonce, vault, mainnet).unwrap();
                     let local = sign::agent_digest(

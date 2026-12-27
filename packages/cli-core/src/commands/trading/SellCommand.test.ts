@@ -14,9 +14,9 @@ function createMockExchange(overrides: Partial<ExchangeLike> = {}): ExchangeLike
     name: 'binance',
     store: {
       markets: [
-        { symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
-        { symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
-        { symbol: 'WIFUSDT', base: 'WIF', quote: 'USDT', precision: { amount: 1, price: 0.0001 } },
+        { id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
+        { id: 'ETHUSDT', symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
+        { id: 'WIFUSDT', symbol: 'WIFUSDT', base: 'WIF', quote: 'USDT', precision: { amount: 1, price: 0.0001 } },
       ],
       tickers: [
         { symbol: 'BTCUSDT', last: 50000 },
@@ -410,7 +410,7 @@ describe('SellCommand', () => {
       const exchange = createMockExchange();
       exchange.store!.markets = [
         ...exchange.store!.markets!,
-        { symbol: '1000PEPEUSDT', base: '1000PEPE', quote: 'USDT', precision: { amount: 1, price: 0.000001 } } as never,
+        { id: '1000PEPEUSDT', symbol: '1000PEPEUSDT', base: '1000PEPE', quote: 'USDT', precision: { amount: 1, price: 0.000001 } } as never,
       ];
       exchange.store!.tickers = [...exchange.store!.tickers!, { symbol: '1000PEPEUSDT', last: 0.001 } as never];
       const ctx = createMockContext(['sell', '1000$'], exchange, 'BTCUSDT');
@@ -431,7 +431,7 @@ describe('SellCommand', () => {
       const exchange = createMockExchange();
       exchange.store!.markets = [
         ...exchange.store!.markets!,
-        { symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
+        { id: '1000USDT', symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
       ];
       exchange.store!.tickers = [...exchange.store!.tickers!, { symbol: '1000USDT', last: 0.5 } as never];
       const ctx = createMockContext(['sell', '1000$'], exchange, 'BTCUSDT');
@@ -461,7 +461,7 @@ describe('SellCommand', () => {
       const exchange = createMockExchange();
       exchange.store!.markets = [
         ...exchange.store!.markets!,
-        { symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
+        { id: '1000USDT', symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
       ];
       exchange.store!.tickers = [...exchange.store!.tickers!, { symbol: '1000USDT', last: 0.5 } as never];
       const ctx = createMockContext(['sell', 'BTCUSDT,ETHUSDT', '1000$'], exchange);

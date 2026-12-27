@@ -161,6 +161,8 @@ fn full_position_stop(cloid: &str) -> PlaceOrderOpts {
 }
 const WAITING: &str =
     r#"{"status":"ok","response":{"type":"order","data":{"statuses":["waitingForTrigger"]}}}"#;
+const CANCELLED: &str =
+    r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#;
 
 #[test]
 fn a_placement_after_an_accepted_full_position_stop_of_its_client_id_is_not_sent() {
@@ -723,30 +725,18 @@ fn amend_read(actions: &[Action], command: CommandId) -> HttpRequest {
     read
 }
 
-/// Answers that read and the cancel it releases; returns the replacement's write.
-fn replace_after_read(
-    e: &mut Engine<Hyperliquid>,
-    read: &HttpRequest,
-    row: &serde_json::Value,
-) -> HttpRequest {
-    let status = json!({"status":"order","order":{"order":row,"status":"open"}}).to_string();
-    reply(e, read, 200, &status);
-    let actions = fire_timers(e);
-    let cancel = writes(&actions);
-    assert_eq!(
-        cancel.len(),
-        1,
-        "{:?}",
-        failed(&actions, 9).map(|e| e.message)
-    );
-    let body: serde_json::Value = serde_json::from_str(cancel[0].body.as_deref().unwrap()).unwrap();
-    assert_eq!(
-        body["action"],
-        json!({"type":"cancel","cancels":[{"a":0,"o":50}]})
-    );
-    let done = r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#;
-    reply(e, &cancel[0], 200, done);
-    writes(&fire_timers(e)).remove(0)
+/// The one write `actions` holds, as its request and its action.
+fn only_write(actions: &[Action]) -> (HttpRequest, serde_json::Value) {
+    let mut sent = writes(actions);
+    assert_eq!(sent.len(), 1, "{:?}", failed(actions, 9).map(|e| e.message));
+    let write = sent.remove(0);
+    let body: serde_json::Value = serde_json::from_str(write.body.as_deref().unwrap()).unwrap();
+    (write, body["action"].clone())
+}
+fn assert_replacement(action: &serde_json::Value, tag: &str, price: f64) {
+    let sent = &action["orders"][0]["t"]["trigger"];
+    assert_eq!(sent["tpsl"], tag);
+    assert_eq!(sent["triggerPx"], price.to_string());
 }
 
 /// TEAL-1124: an edit by the returned client ID replaces the listed row, as one by its oid does.
@@ -763,12 +753,29 @@ fn a_full_position_trigger_is_amended_by_the_client_id_its_placement_returned() 
             amend(&mut e, 9, id, price);
             let read = amend_read(&fire_timers(&mut e), 9);
             let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
-            let write = replace_after_read(&mut e, &read, &frame["data"][0]["order"]);
-            let body: serde_json::Value =
-                serde_json::from_str(write.body.as_deref().unwrap()).unwrap();
-            let sent = &body["action"]["orders"][0]["t"]["trigger"];
-            assert_eq!(sent["tpsl"], tag, "{id}");
-            assert_eq!(sent["triggerPx"], price.to_string(), "{id}");
+            let row = &frame["data"][0]["order"];
+            let status = json!({"status":"order","order":{"order":row,"status":"open"}});
+            reply(&mut e, &read, 200, &status.to_string());
+            // A whole stop is placed first and cancelled once the new one is listed (TEAL-1158).
+            let placed_first = tag == "sl";
+            if placed_first {
+                let (place, sent) = only_write(&fire_timers(&mut e));
+                assert_replacement(&sent, tag, price);
+                reply(&mut e, &place, 200, WAITING);
+                let new = sent["orders"][0]["c"].as_str().unwrap();
+                let now = safe_cex_engine::test_support::dispatch_now(&e);
+                message(&mut e, socket, now, &trigger_row(51, new, kind, price));
+                assert!(e.store().order("50").is_some(), "{id}: still resting");
+            }
+            let actions = e.drain_plain().collect();
+            let until = safe_cex_engine::test_support::dispatch_now(&e) + 1_000.0;
+            let (cancel, sent) = only_write(&advance_packet_timers(&mut e, actions, until));
+            let old = json!({"type":"cancel","cancels":[{"a":0,"o":50}]});
+            assert_eq!(sent, old, "{id}");
+            reply(&mut e, &cancel, 200, CANCELLED);
+            if !placed_first {
+                assert_replacement(&only_write(&fire_timers(&mut e)).1, tag, price);
+            }
             assert!(e.store().order("50").is_none(), "{id}: the old row is gone");
         }
     }
