@@ -17,6 +17,7 @@ Merging to `master` only builds a **Preview** deployment on Vercel. Production i
 - Root directory: `apps/documentation`
 - Production branch: **`prod-docs`** — an intentionally parked branch. It does not move; the Vercel project tracks it so master pushes can't auto-deploy prod.
 - Build rule: **`ignoreCommand` in `vercel.json`**, which runs `scripts/vercel-ignore.sh` in `apps/documentation` (previews build only on `master` and only when `apps/documentation/**` changed; production is blocked by default). It overrides the project's **Ignored Build Step** setting. Never rely on that setting or put the rule there: it was replaced unnoticed in December 2026 with a check of the wrong folder, so no merged docs change built, and the production block was gone (TEAL-1209).
+- Sync branches: `git.deploymentEnabled` in `vercel.json` turns off `copybara/*`, so mirror sync pushes never queue a docs build. Every other branch keeps the default (enabled) and is decided by the build rule above.
 
 The ignore step fetches only a missing previous deployment snapshot with
 `--depth=1 --filter=blob:none`, then compares the two trees with `--no-renames`.
