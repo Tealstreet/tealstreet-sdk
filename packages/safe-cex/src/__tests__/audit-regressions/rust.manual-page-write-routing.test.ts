@@ -110,10 +110,11 @@ const mirrorWith = (
   fake: Fake,
   failure?: Record<string, unknown>,
   pause?: (event: { requestId: string; method: string }, exchange: RustEngineExchange) => boolean,
+  venue: ExchangeName = 'bybit',
 ) => {
   void fake;
   const exchange = new RustEngineExchange(
-    'bybit',
+    venue,
     {
       key: 'k',
       secret: 's',
@@ -175,6 +176,32 @@ describe('manual page writes never fall back to the hosted RPC', () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     setTelemetrySink({});
+  });
+
+  it('reports a failed BingX cancel with what its bracket links were restored from (TEAL-501)', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('sessionStorage', { getItem: () => null, setItem: () => {}, removeItem: () => {} });
+    const captureException = vi.fn();
+    setTelemetrySink({ captureException });
+    const fake = fakeEngine({ venue: 'bingx' });
+    fake.cancelError = 'leg may still be open';
+    fake.commandError = 'placement refused';
+    ({ exchange } = mirrorWith(fake, undefined, undefined, 'bingx'));
+    await flush();
+    await expect(exchange.frameFedReady).resolves.toBe(true);
+    // Past the bounded wait for a source orders frame, which this fixture never sends.
+    await vi.advanceTimersByTimeAsync(80_000);
+    const cancelled = await exchange.cancelOrders([]).catch((error: unknown) => error);
+    const bracketLinks = { outcome: 'none', restored: 0, engineAgeSeconds: 80 };
+    expect(cancelled).toMatchObject({ message: 'leg may still be open', bracketLinks });
+    expect(captureException).toHaveBeenCalledTimes(1);
+    expect(captureException.mock.calls[0][1].extra).toMatchObject({ bracketLinks });
+    expect(captureException.mock.calls[0][1].tags).toMatchObject({ bracket_links_restore: 'none' });
+    // Only an order cancel carries it.
+    const placed = await exchange.placeOrders([order]).catch((error: unknown) => error);
+    expect(placed).toMatchObject({ message: 'placement refused' });
+    expect(placed).not.toHaveProperty('bracketLinks');
+    vi.unstubAllGlobals();
   });
 
   it.each(['direct', 'worker-helper'])('retains cancel correlation across page readiness through %s', async (entry) => {

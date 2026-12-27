@@ -6056,6 +6056,24 @@ unchanged. CI kept no combined module, so that row has no hash.
 | txflow | [2450103](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859536) | 2447360 | 2460672 | 10569 | `c298d32316fcb5e661051b39cac67a710f2687ec522122247c8d57489d52f831` |
 | combined | [20090273](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51673943845/job/159733859116) | 20078592 | 20101120 | 10847 | n/a |
 
+## 2026-12-27 — #4683 raises the combined ceiling for `positionsStale` (TEAL-1099)
+
+Tracking when each family's positions list was asked for, and listing again after a stream gap, adds
+12137 B to the combined module: 20097763 B on
+[master](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51992333518/job/160753998848), which left
+3357 B, to the size below at `9e1a37963f`. That is 8780 B over. Rule 17 adds the 10240 B reserve and rounds
+up to a KiB. Every family fits its own cap, and those are unchanged. CI kept no combined module, so the row has no hash.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | [20109900](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51994837103/job/160762058439) | 20101120 | 20120576 | 10676 | n/a |
+
+Master then took #4682 (20104162 B, cap 20114432). The cap here stays at the value above, which the two changes
+together should fit by about 4 KB; the caps bot restores the full reserve after the merge.
+
+Master then took #4652 (20133932 B, cap 20145152), and the merge keeps master's higher cap. The two together come to
+about 20146069 B by these measurements, some 0.9 KB over it, so the cap waits for CI's measurement of the merge.
+
 ## 2026-12-26 — Combined cap for whole-position stops on current master (#4652)
 
 With #4651 and the other commits master gained since the last measurement, the combined build is 3,509 B over the cap

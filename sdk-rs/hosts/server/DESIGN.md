@@ -85,7 +85,7 @@ Images do not contain credentials and the workflows do not deploy hosts.
 | `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_BOX` | `20` | Positive integer cap on the accounts all `fs:` users hold on the box together |
 | `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_APP` | `5` | Positive integer cap on the accounts one Flowstack app's users hold on the box |
 | `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_USER` | `2` | Positive integer cap on the accounts one `fs:` user holds on the box, kept below the app cap unless that is 1 |
-| `TEALSTREET_FLOWSTACK_EXCHANGES` | `hyperliquid,hyperliquidspot` | Comma-separated venue ids `fs:` users may open accounts on; an id this server does not host refuses startup |
+| `TEALSTREET_FLOWSTACK_EXCHANGES` | `hyperliquid` | Comma-separated venue ids `fs:` users may open accounts on; an id this server does not host refuses startup |
 | `TEALSTREET_DIAGNOSTIC_BUILD`                                                   | `0`            | `1` enables `diagnostic:server-health` frames for verbose clients                                                                                                                                      |
 | `TEALSTREET_HOST_NOTIFY_URL`, `TEALSTREET_HOST_NOTIFY_TOKEN`                    | unset          | AGT-37 host notification lane to the gateway; unset URL is off. The token is required with the URL, and `TEALSTREET_BOX` (else `TEALSTREET_ROUTER_BOX_ID`) names the box. See `DELEGATED_RETENTION.md` |
 | `TEALSTREET_DELEGATED_ORDER_FRAMES`                                             | `0`            | Startup opt-in for hosted venues' `order.*` frames: `0` disables, `1` enables only with compiled protocol support and hosted signing/origin support; other nonempty values refuse startup              |
@@ -204,7 +204,7 @@ blocks or fails a trading path.
 - **WebSocket upgrade:** accepted on `/` and on `/account`.
   - Query parameters: `proxyToken` (alias `token`), `resume`, `resumable=1`.
   - Without a token, the socket is an unauthenticated public-data socket.
-  - An invalid or expired token gets a 401 before the upgrade.
+  - An invalid or expired token gets a 401 before the upgrade. If it names Flowstack as its issuer, the socket opens and closes at once with 1008 `Access token refused` instead, because a browser cannot read a 401. Nothing else is sent or read, no session or account exists, and it counts against the box's connections and Flowstack's share until it is gone. Other tokens keep the 401: Tealstreet's own page takes an open socket as signed in and sends what it held back.
 - **`POST /proof/automation/dispatch`:** the router DO's automation dispatch (TEAL-656, REALTIME_EVENTS_v1 §13.2b). Access-checked like every `/proof/*` route, and the body must also carry the router's Ed25519-signed envelope. It acts only on an existing DELEGATED resident found by owner and account digest and only on the exchange the envelope names, never constructing, reviving or renewing one. Contract: `docs/plans/callers/teal-656-automation-dispatch.md`.
 - **Any other request:** 426 if it is not a WebSocket, otherwise 404.
 
@@ -691,7 +691,7 @@ explicit user action; no speculative restore or automatic cross-box replay runs.
   - The key that verified the token decides the namespace, never a claim: Flowstack's users are always `fs:<app-slug>:<32 hex>`, and a Tealstreet token naming an `fs:` id is refused.
   - A Flowstack token needs `iss` `https://api.flowstack.build`, an unexpired `exp` and a `userId` of exactly `<app-slug>:<32 hex>`; no other claim is read. `chatHandle`, `builderFeeExempt` and `blofinBrokerId` are ignored, and so are an init's `hyperliquidBuilder` and `okxBrokerId`, so its orders carry the server's own broker codes.
   - `fs:` users are COSIGNED only. A `delegated-key-req`, a DELEGATED init and a DELEGATED resume are each refused with `reason:"delegated_not_offered"` and `transient:false`, before a handover key is offered, and `obtain_with_setup` refuses to install such a key for any caller. The router refuses the init on its own as well.
-  - `fs:` users open accounts only on `TEALSTREET_FLOWSTACK_EXCHANGES`, private and public-only alike. Any other exchange is refused with `reason:"exchange_not_offered"`, `transient:false` and a message naming the supported ones, before a possession proof starts or a slot is taken; `apply-settings` answers with the same message, and `obtain_with_setup` refuses it for any caller. A testnet is the same venue id with `testnet`, so it follows its id.
+  - `fs:` users open accounts only on `TEALSTREET_FLOWSTACK_EXCHANGES`, private and public-only alike. Any other exchange is refused with `reason:"exchange_not_offered"`, `transient:false` and a message naming the supported ones, before a possession proof starts or a slot is taken; `apply-settings` answers with the same message, and `obtain_with_setup` refuses it for any caller. A testnet is the same venue id with `testnet`, so it follows its id. Flowstack accounts use one Hyperliquid account for perps and spot: `hyperliquid` with `enableSpotMarkets`, not `hyperliquidspot`.
   - Neither issuer's token may carry `aud`: the verifier expects none and refuses one.
   - Renewal is the ordinary one: the client reconnects with the renewed token and its resume id, and a resume binds to the user, so a token for another user takes nothing over.
   - `fs:` users together hold at most `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_BOX` accounts on a box, one app's users at most `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_APP`, and one user at most `TEALSTREET_FLOWSTACK_ACCOUNTS_PER_USER` or one fewer than the app cap, whichever is less but at least 1, so one visitor cannot fill an app's share unless that share is 1 (`src/accounts/flowstack_cap.rs`): live, parked, retained, public-only and in construction. A new one past that gets the resident-limit refusal with `reason:"flowstack-box-limit"`, `"flowstack-app-limit"` or `"flowstack-user-limit"`; the first two are `transient:true`, the user limit `transient:false` because that user must close an account first. Existing accounts rejoin and rebuild. Public-only accounts count because an authenticated one is never shared: it is an engine of its own that loads the venue's markets and opens its public sockets, saving only the private stream and signer. Tealstreet's users are never counted or refused by any of these. A join holds its slot from the start of its possession proof.
@@ -2209,6 +2209,25 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
 - **Balance readings (TEAL-1058).** A loaded balance of 0 or below is a reading: as in NX, a max loss of 0.
   **NaN or infinity is none (TEAL-1058):** it waits as an unread one does and is reported once per spell as
   `resident_auto_stop.balance_not_finite`, an error line and a Sentry event with the venue only.
+  **Each market is priced from its own margin currency (TEAL-1091),** as in NX (`balance_slice`, NX's
+  `getBalanceSlice`): that currency's total plus unrealised PnL where the venue reports one
+  (`AlgoStore::currency_balances`), else the account's. A currency that is no finite number holds back only its
+  own markets, is reported once per spell of its own (the journal line names it, Sentry never does) and wakes a
+  round when it reads again. An account total that is no finite number holds back only the markets
+  priced from it, as in NX: one whose own currency reads goes on.
+  **A coin with no row** on a venue that does list balances per currency (OKX in single-currency margin) is not
+  read yet: its coin-margined markets wait, with a journal line and no Sentry event, and the row wakes a round.
+  NX waits too (`lacksMarginRow`, TEAL-1132): the account's total is other currencies' money.
+  **A dollar currency with no row** there (its name contains `USD`) is priced from the account's total, as in NX, and so
+  is every market of a venue that lists none. The fallback is one journal line per account and currency, naming the
+  currency and saying it reads the account's total (no amounts), when a round first prices from it; again only after a round saw a row of that currency
+  and it went. A venue that never listed any says nothing. Only markets Auto SL manages, under a percentage
+  max loss, are waited for or reported.
+  **While one is bad or missing** the balances are read again only on a frame that changed a balance
+  (`Change::balance`), a position or an order, on a delivery or a due recheck, never on tickers alone.
+  **A row of 0 is a reading,** a max loss of 0: no stop fits, and a pending side is judged past it and left to the
+  trader, as in NX. An adapter must therefore never publish 0 for a currency it has not read. Phemex does, until each
+  currency's first read, and is safe only while positions arrive with their own currency's balance (TEAL-1133).
 - **A closed trade's max loss (TEAL-1071).** The resident follows each open trade's frozen max loss from the delivery that
   brings it, then on every positions read and every change of rows, of what is loaded or of the private connection, writer
   or not, and while a write of its own is out. Only proof that the trade closed ends it, never time (`closed_trade.rs`;
@@ -2223,9 +2242,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   doubt. Neither outlives the process. A loaded balance that is no finite number still proves the list was read, as in
   NX, so a trade that closes meanwhile is over.
 - **Not yet.** `risk.*` events (warnings go to the journal, but for the two notices above), sizing
-  automated openings, running chases/TWAPs in the book, and the store extras the CLI reads
-  (`currency_balances`, `balance_info`, `contracts_native`): a percent max loss on a coin-margined or unified account can
-  read the wrong balance slice. Each step re-reads the store and rebuilds the book on the engine
+  automated openings, running chases/TWAPs in the book, and two store extras the CLI reads
+  (`balance_info`, `contracts_native`). Each step re-reads the store and rebuilds the book on the engine
   thread, and every DELEGATED account runs a task that wakes every 5 s, before any policy
   arrives too. Measured idle (1000 residents, debug build): about 0.08 ms CPU per resident per
   minute.
