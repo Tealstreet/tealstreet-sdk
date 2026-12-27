@@ -287,3 +287,13 @@ A read that proposes or settles a trigger repair commits its cover first, so unc
 lift meanwhile. Only a read that starts a repair, or retires one whose order has gone, then withdraws
 its causal token, and the next read answers the ask. A repair that just waits for its order withdraws
 nothing. An uncertain write starts no extra read, as before.
+
+## Fresh positions read (TEAL-1214)
+
+`readPositions` asks `/api/v1/position`, one unpaged list of every open position. Only the
+newest read settles the table. Markets missing from the catalogue are named under `skipped`.
+
+A read already out when the question arrives never answers it; everyone who asks
+meanwhile shares the one read that follows. An unreadable row or a failed read fails the
+question, a newer live update sends it to another read 500 ms later, and a rate limit
+ends it at once with no new request.

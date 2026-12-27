@@ -73,3 +73,15 @@ return at most 100 rows a page and state no sort order, total or next-page marke
 shows that a list held still between two pages, and one symbol can hold more than 100 orders. The
 docs also do not say whether `openAlgoOrders` lists trailing stops placed on WEEX itself, which
 have their own endpoint. A read that can miss a resting order must not prove one absent.
+
+## Fresh positions read (TEAL-1214)
+
+`readPositions` asks `/capi/v3/account/position/allPosition`, one unpaged list of the whole
+account with both hedge sides. The read belongs to the account cycle, so it answers only
+when every request of that cycle succeeded. Unlisted markets stay in the table and are
+named under `open`.
+
+A read already out when the question arrives never answers it; everyone who asks
+meanwhile shares the one read that follows. An unreadable row or a failed read fails the
+question, a newer live update sends it to another read 500 ms later, and a rate limit
+ends it at once with no new request.

@@ -160,3 +160,14 @@ There is no agent/API-wallet signing mode in this integration. See
 [`kucoinspot-hosted-signing.md`](../../../docs/plans/callers/kucoinspot-hosted-signing.md)
 for caller impact and deterministic parity coverage. Explicit public-only accounts
 ignore unused signing configuration and install no signing authority.
+
+## Fresh positions read (TEAL-1214)
+
+Futures `readPositions` asks `/api/v1/positions` without `currency`, which returns every
+settle currency in one unpaged list. Unlisted contracts are named under `skipped`. Spot
+holds no positions and leaves the capability off.
+
+A read already out when the question arrives never answers it; everyone who asks
+meanwhile shares the one read that follows. An unreadable row or a failed read fails the
+question, a newer live update sends it to another read 500 ms later, and a rate limit
+ends it at once with no new request.

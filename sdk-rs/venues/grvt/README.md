@@ -286,3 +286,14 @@ ID crafted as `71…1<1|2|3>` reads as linked. Its cancel reads it back and
 then names its phantom legs as possibly open. Software outside this SDK
 would also have to place reduce-only opposite-side trigger orders with the
 exact derived leg IDs for anything to be cancelled.
+
+# Fresh positions read (TEAL-1214)
+
+`readPositions` asks `/lite/v1/positions` for the sub-account, one unpaged list. Instruments
+missing from the catalogue are named under `skipped`. HTTP 429 and code `1006` on account
+reads count as a rate limit.
+
+A read already out when the question arrives never answers it; everyone who asks
+meanwhile shares the one read that follows. An unreadable row or a failed read fails the
+question, a newer live update sends it to another read 500 ms later, and a rate limit
+ends it at once with no new request.
