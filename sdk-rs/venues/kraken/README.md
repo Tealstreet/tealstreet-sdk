@@ -25,7 +25,7 @@ under the same key permission as the old read. Each coin's `free` is Kraken's ow
 hold. `total` stays `balance`. An unsent or unreadable hold leaves `free` and `used` NaN:
 unknown, never 0 and never the whole balance. The `balances` stream carries ledger entries only,
 so a change to an order re-reads the balance 1 s after the last order frame; the 10 s poll covers the rest.
-The account's USD figure still counts everything held.
+The account's USD `free` and `used` are the sums of the coins' own, so one unknown hold makes both unknown.
 
 ## Spot rowless named cancellation
 

@@ -422,7 +422,7 @@ fn native_independent_spot_vector() {
                 "/0/private/BalanceEx"
             )
             .unwrap(),
-        "vkWVoPHiCpSwNZz8duXYFcqT2SZq3GwKIFzE3Ef0mcI1ibEAdkyAYiTVQ5NS/i/mNblY1rKxDOWnSQNWna9beA=="
+        "TPQpCvTo/HCRf4rN9uIeiHoMjxcDyNHkyaJKm2gvt3mzvvP4LXnqEMbZiW375R1uC9FM7yA0z0f+L2zy4Uh0Tg=="
     );
 }
 #[test]
@@ -984,7 +984,7 @@ fn spot_private_post_waits_for_host_preparation() {
     let (provider, identities) = provider(&opts, Some("spot-preparation-subject"), false);
     let mut engine = engine(KrakenSpot::new(opts), &provider, identities);
     let boundary = private_boundary(&mut engine);
-    for endpoint in ["Balance", "OpenOrders", "GetWebSocketsToken"] {
+    for endpoint in ["BalanceEx", "OpenOrders", "GetWebSocketsToken"] {
         let requests = boundary
             .iter()
             .filter(|(request, _)| request.url.ends_with(endpoint))

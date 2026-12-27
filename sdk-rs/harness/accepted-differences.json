@@ -67,7 +67,7 @@
     {
       "venue": "krakenspot",
       "tape": "sdk-rs/harness/tapes/krakenspot-private.jsonl",
-      "tapeSha256": "871a2a0c44aa9c767425308a6825bbd321c8e27af2e0bb65d8e99d231c3fed64",
+      "tapeSha256": "66e8f7f28af287c50adec0201d09b07545832f4a79e4541f53e808d00c76262f",
       "diagnostics": [
         {
           "failures": [

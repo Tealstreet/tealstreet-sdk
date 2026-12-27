@@ -166,6 +166,9 @@ fn coins_a_resting_order_holds_are_not_free() {
             "{name}"
         );
     }
+    // 1000 + 2 x 100 + 3 x 50 + 1, with 250 + 200 + 100 held and 3 of ETH credit unused.
+    let usd = e.store().balance();
+    assert_eq!((usd.total, usd.free, usd.used), (1351., 950., 550.));
 }
 #[test]
 fn an_unsent_or_unreadable_hold_leaves_free_unknown() {
@@ -200,7 +203,17 @@ fn an_order_change_rereads_what_is_held_and_ignores_the_read_it_overtook() {
         })
         .unwrap();
     e.handle(NOW + 1000., Event::TimerFired { timer });
-    reply(&mut e, &overtaken, BALANCE);
+    reply(
+        &mut e,
+        &overtaken,
+        r#"{"error":[],"result":{"XXBT":{"balance":"2","hold_trade":"2"}}}"#,
+    );
+    let row = coin(&e, "BTC");
+    assert_eq!(
+        (row.free, row.used),
+        (2., 0.),
+        "the overtaken read is dropped"
+    );
     let reread = requests(&mut e)
         .into_iter()
         .find(|r| r.url.ends_with("/BalanceEx"))

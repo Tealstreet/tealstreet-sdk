@@ -336,6 +336,7 @@ export class KrakenSpotPrivateWebsocket extends BaseWebSocket<KrakenSpotExchange
     this.ordersThrottleTimeout = setTimeout(async () => {
       try {
         await this.parent.fetchAndSetOrders();
+        await this.parent.refreshBalance();
       } catch (_e) {
         // Will retry on next event
       }

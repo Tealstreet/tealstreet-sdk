@@ -507,7 +507,7 @@ impl KrakenSpot {
         let Some(currencies) = cx.store.currency_balances() else {
             return;
         };
-        let mut total = 0.0;
+        let (mut total, mut free, mut used) = (0.0, 0.0, 0.0);
         let mut missing = false;
         let mut estimated = false;
         let mut zeroed = false;
@@ -564,6 +564,8 @@ impl KrakenSpot {
             };
             if let Some(rate) = rate {
                 total += holding.balance.total * rate;
+                free += holding.balance.free * rate;
+                used += holding.balance.used * rate;
             }
         }
         for base in &wanted {
@@ -599,8 +601,8 @@ impl KrakenSpot {
         self.account.wallet_valuation_pending = estimated;
         cx.store.set_balance(Balance {
             total,
-            free: total,
-            used: 0.0,
+            free,
+            used,
             upnl: 0.0,
         });
     }

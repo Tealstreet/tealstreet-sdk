@@ -583,10 +583,11 @@ export class KrakenSpotExchange extends BaseExchange {
 
       let totalUsd = 0;
       let freeUsd = 0;
+      let usedUsd = 0;
 
       for (const [asset, row] of Object.entries<any>(balances)) {
         const amount = parseFloat(row.balance);
-        if (amount <= 0) continue;
+        if (!(amount > 0)) continue;
 
         // Skip yield-bearing (.B) and rewards (.F) and tokenized (.T) sub-balances
         if (asset.includes('.')) continue;
@@ -594,8 +595,11 @@ export class KrakenSpotExchange extends BaseExchange {
         const normalized = normalizeAsset(asset);
 
         currencies[normalized] = {
-          free: Math.max(0, amount + Number(row.credit ?? 0) - Number(row.credit_used ?? 0) - Number(row.hold_trade)),
-          used: Number(row.hold_trade),
+          free: Math.max(
+            0,
+            amount + parseFloat(row.credit ?? '0') - parseFloat(row.credit_used ?? '0') - parseFloat(row.hold_trade),
+          ),
+          used: parseFloat(row.hold_trade),
           total: amount,
           upnl: 0,
           info: { raw: asset, ...row },
@@ -604,7 +608,8 @@ export class KrakenSpotExchange extends BaseExchange {
         // Sum USD-equivalent balances
         if (['USD', 'USDT', 'USDC'].includes(normalized)) {
           totalUsd += amount;
-          freeUsd += amount;
+          freeUsd += currencies[normalized].free;
+          usedUsd += currencies[normalized].used;
         }
       }
 
@@ -618,15 +623,15 @@ export class KrakenSpotExchange extends BaseExchange {
         const ticker = market ? this.store.tickersBySymbol[market.symbol] : undefined;
 
         if (ticker && ticker.last > 0) {
-          const usdValue = info.total * ticker.last;
-          totalUsd += usdValue;
-          freeUsd += usdValue;
+          totalUsd += info.total * ticker.last;
+          freeUsd += info.free * ticker.last;
+          usedUsd += info.used * ticker.last;
         }
       }
 
       return {
         free: freeUsd,
-        used: 0,
+        used: usedUsd,
         total: totalUsd,
         upnl: 0,
         currencies,
