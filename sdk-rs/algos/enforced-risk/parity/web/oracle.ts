@@ -25,7 +25,8 @@ import { world } from './stubs/world';
 /**
  * NX tier of the parity suite (`tests/parity_web.rs`): the web host's real modules answer seeded cases, one JSON line
  * each, through `loader.ts` (`@/`, the shared core of this checkout, and `stubs/` where the web tests `vi.mock`).
- * Nothing is written to disk. Env: `ENFORCED_RISK_PARITY_SEED` (657), `_SCALE`, `_ONLY`, `_SHARD`.
+ * Nothing is written to disk. Env: `ENFORCED_RISK_PARITY_SEED` (657), `_SCALE`, `_ONLY`, `_SHARD`, and
+ * `ENFORCED_RISK_WEB_RUNS=600`, which runs every sampled family in full.
  */
 
 const NX = process.env.ENFORCED_RISK_NX_ROOT ?? '';
@@ -53,6 +54,9 @@ const VENUES = [
 
 const scale = Number(process.env.ENFORCED_RISK_PARITY_SCALE ?? '1');
 const seed = Number(process.env.ENFORCED_RISK_PARITY_SEED ?? '657');
+/** The first this many cases of each sampled family, instead of its default sample. */
+const runs = Number(process.env.ENFORCED_RISK_WEB_RUNS || '0');
+if (!Number.isInteger(runs) || runs < 0) throw new Error('ENFORCED_RISK_WEB_RUNS must be a positive integer');
 const only = process.env.ENFORCED_RISK_PARITY_ONLY?.split(',').filter(Boolean);
 /** `k/n`: only the cases whose id is k mod n, so one family can run as several tests under CI's per-test cap. */
 const [shard, shards] = (process.env.ENFORCED_RISK_PARITY_SHARD ?? '0/1').split('/').map(Number);
@@ -133,6 +137,32 @@ const dress = (rng: Rng, orders: readonly Order[]): Order[] =>
     const shared = stop && order.parentId === undefined && rng.chance(0.2);
     return shared ? [dressed, { ...dressed, id: `${order.id}__${SYMBOL}__sl` } as Order] : [dressed];
   });
+
+/** A stop row as the venues write one: in one unit, in base or coin beside native fields, or with a field missing. */
+const resizeRow = (rng: Rng): Order => {
+  const left = rng.int(0, 40) / rng.pick([1, 10, 1000]);
+  const filled = rng.chance(0.4) ? 0 : rng.int(1, 40) / rng.pick([1, 10, 1000]);
+  const unit = rng.pick([1, 1, 0.01, 0.0001, 10]);
+  // OKX and the inverse venues keep `amount` native beside other units
+  const amountUnit = rng.chance(0.3) ? 1 : unit;
+  return {
+    id: 'stop',
+    status: OrderStatus.Open,
+    symbol: SYMBOL,
+    type: OrderType.StopLoss,
+    side: OrderSide.Sell,
+    price: 100,
+    amount: (left + filled) * amountUnit,
+    filled: rng.chance(0.05) ? Number.NaN : filled * unit,
+    remaining: left * unit,
+    reduceOnly: true,
+    lastUpdate: T0,
+    extra: {
+      ...(rng.chance(0.7) ? { remainingNative: left } : {}),
+      ...(rng.chance(0.6) ? { filledInPlacementUnits: rng.chance(0.05) ? Number.NaN : filled } : {}),
+    },
+  } as Order;
+};
 
 const times = (rng: Rng, ids: readonly string[]) =>
   rng.chance(0.15)
@@ -279,6 +309,8 @@ const settle = (mode: unknown, owned: unknown, now: number, frozen: unknown = {}
 
 interface Family {
   readonly cases: number;
+  /** A slow family's default run: its first cases, and later ones that showed a difference or catch a broken rule (TEAL-1213). */
+  readonly sample?: { readonly first: number; readonly keep: readonly number[] };
   /** The drawn input and the web modules' answer to it; `input` is what Rust reads. */
   readonly run: (rng: Rng) => Promise<{ input: unknown; output: unknown }> | { input: unknown; output: unknown };
 }
@@ -617,7 +649,18 @@ const FAMILIES: Record<string, Family> = {
       };
     },
   },
-  'web.maintainer': { cases: 600, run: (rng) => maintainerCase(rng, MAINTAINER_VENUES) },
+  'web.placementAmountOf': {
+    cases: 800,
+    run: (rng) => {
+      const input = drawn({ order: resizeRow(rng), size: rng.pick([0, 1, 2, 7.5, 20, 0.1 + 0.2, -1, Number.NaN]) });
+      return { input, output: world.placementAmountOf(input.order as Order, input.size) ?? null };
+    },
+  },
+  'web.maintainer': {
+    cases: 600,
+    sample: { first: 300, keep: [309, 313, 333, 341, 357, 374, 410, 519, 578] },
+    run: (rng) => maintainerCase(rng, MAINTAINER_VENUES),
+  },
   // the same maintainer, drawn around an entry that rests, fills in parts or goes, beside the side's own stop (TEAL-1076)
   'web.restingEntryStop': { cases: 160, run: (rng) => maintainerCase(rng, ENTRY_STOP_VENUES, ENTRY_KINDS) },
   // its venue refuses half the cancels, so the retry and the taking back of a new stop are reached too
@@ -625,12 +668,24 @@ const FAMILIES: Record<string, Family> = {
   // the account moves under the side: its balance, an opening sent and not yet listed, a position list that is not whole
   'web.maintainerBooks': { cases: 200, run: (rng) => maintainerCase(rng, MAINTAINER_VENUES, BOOK_KINDS) },
   // BloFin's one whole-position slot, which the trader's order fills whether or not the list shows it (TEAL-995)
-  'web.blofinSlot': { cases: 200, run: (rng) => maintainerCase(rng, ['blofin'], SLOT_KINDS) },
+  'web.blofinSlot': {
+    cases: 200,
+    sample: { first: 100, keep: [113, 160] },
+    run: (rng) => maintainerCase(rng, ['blofin'], SLOT_KINDS),
+  },
   // Coinbase's first stop beside one resting entry's
   'web.coinbaseEntryStop': { cases: 60, run: (rng) => maintainerCase(rng, ['coinbase'], COINBASE_ENTRY_KINDS) },
-  'web.closedTrade': { cases: 400, run: (rng) => closedTradeCase(rng) },
+  'web.closedTrade': {
+    cases: 400,
+    sample: { first: 140, keep: [150, 171, 244] },
+    run: (rng) => closedTradeCase(rng),
+  },
   // a replacement that shows late, in parts, too small, or goes again, beside a cancel often refused (TEAL-1087)
-  'web.lateReplacement': { cases: 400, run: (rng) => maintainerCase(rng, ['hyperliquid', 'bitrue'], LATE_KINDS) },
+  'web.lateReplacement': {
+    cases: 400,
+    sample: { first: 140, keep: [147, 194, 235, 330, 362, 378] },
+    run: (rng) => maintainerCase(rng, ['hyperliquid', 'bitrue'], LATE_KINDS),
+  },
 };
 
 // --- the maintainer: seeded events on a clock ----------------------------------------------------------------
@@ -1679,11 +1734,14 @@ const main = async () => {
     .appSettingsAtom;
   diagnosticLogAtom = ((await import(join(NX, 'apps/web/src/atoms/dev.atoms.ts'))) as { diagnosticLogAtom: unknown })
     .diagnosticLogAtom;
+  world.placementAmountOf = gate.placementAmountOf as unknown as typeof world.placementAmountOf;
   createStore = createJotaiStore as unknown as typeof createStore;
-  for (const [family, { cases, run }] of Object.entries(FAMILIES)) {
+  for (const [family, { cases, sample, run }] of Object.entries(FAMILIES)) {
     if (only && !only.includes(family)) continue;
     const count = Math.max(1, Math.round(cases * scale));
+    const first = sample ? Math.max(1, runs || Math.round(sample.first * scale)) : count;
     for (let i = shard; i < count; i += shards) {
+      if (i >= first && !sample?.keep.includes(i)) continue;
       const rng = rngOf(hash(`${seed}:${family}:${i}`));
       let line: string;
       try {

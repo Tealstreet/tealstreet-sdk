@@ -14,7 +14,7 @@ use safe_cex_num::{
 use super::client_order_id::is_auto_stop_client_order_id;
 use super::messages;
 use super::messages::{Param, RuntimeMessage};
-use super::opening::AutoStopRefusalReason;
+use super::opening::{AutoStopRefusalReason, judge_max_loss_alone};
 use super::state::{
     AutoStopState, AutoStopTradeState, HostPosition, by_venue_id, holds_one_whole_stop,
     is_full_slot_stop, is_full_stop, is_loss_stop_for, keeps_full_stop_on, may_be_placed_again,
@@ -158,6 +158,13 @@ pub enum Event {
     CancelPastLossCheck { k: String },
     /// Plan the side again as soon as this pass ends (TS `rerun`).
     PassAgain { k: String },
+    /// A resident judged a side the turn-on left pending: past its max loss, so the trader's, or
+    /// within it, so auto stop loss's (TEAL-1043).
+    JudgedPending {
+        symbol: String,
+        side: PositionSide,
+        past: bool,
+    },
     /// TEAL-631: a telemetry record for the host's diagnostic path (`super::telemetry`).
     Record(Box<AutoStopRecord>),
 }
@@ -2431,42 +2438,47 @@ pub fn side_ownership_pending(
     wait
 }
 
-/// TS: kucoinFilledContracts. Converted as KuCoin's own replacement converts them.
-fn kucoin_filled_contracts(view: &StoreView<'_>, order: &Order) -> Option<f64> {
-    if order.filled == 0.0 {
-        return Some(0.0);
-    }
-    let multiplier = view.market?.contract_size?;
-    if !multiplier.is_finite() || multiplier <= 0.0 {
-        return None;
-    }
-    let filled = order.filled / multiplier;
-    (filled.is_finite() && filled >= 0.0).then_some(filled)
+/// TS: sameNativeAmount.
+fn same_native_amount(a: f64, b: f64) -> bool {
+    a.is_finite()
+        && b.is_finite()
+        && (a - b).abs() <= f64::EPSILON * math_max(1.0, math_max(a.abs(), b.abs())) * 8.0
 }
 
-/// TS: placementAmountOf. `nativeSize` in the order's own amount unit.
-// ports JS `!(a > b)`, which NaN satisfies
-#[allow(clippy::neg_cmp_op_on_partial_ord)]
+/// TS: orderNativeFilled. An order's fills in the unit an amend's amount is in. Beside native leaves
+/// `filled` is native only where the two add up to `amount`; else it is coins, and unknown (TEAL-1161).
+fn filled_native_of(view: &StoreView<'_>, order: &Order) -> Option<f64> {
+    let known = order
+        .extra
+        .as_ref()
+        .and_then(|extra| extra.filled_in_placement_units);
+    let filled = known.unwrap_or(order.filled);
+    if !filled.is_finite() || filled < 0.0 {
+        return None;
+    }
+    match (view.remaining_native)(order) {
+        Some(remaining) if known.is_none() && filled != 0.0 => {
+            same_native_amount(filled + remaining, order.amount).then_some(filled)
+        }
+        _ => Some(filled),
+    }
+}
+
+/// TS: placementAmountOf. The amend amount that leaves `native_size` working: on every venue the
+/// order's new native total, fills included, never a share of its base `remaining` (TEAL-866).
+/// `None` where the fills are unknown.
 pub fn placement_amount_of(view: &StoreView<'_>, order: &Order, native_size: f64) -> Option<f64> {
     if !native_size.is_finite() || native_size < 0.0 {
         return None;
     }
-    if view.exchange_name == "kucoin" {
-        // KuCoin Futures stores base amounts but its replacement takes a total in contracts (TEAL-866).
-        let total = native_size + kucoin_filled_contracts(view, order)?;
-        return total.is_finite().then_some(total);
-    }
-    let current_native = (view.remaining_native)(order).unwrap_or(order.remaining);
-    if !(current_native > 0.0) || !(order.remaining > 0.0) {
-        return None;
-    }
-    if current_native == order.remaining {
+    let filled = filled_native_of(view, order)?;
+    if filled == 0.0 {
         return Some(native_size);
     }
-    Some(number_from_string(
-        &js_to_precision(native_size * order.remaining / current_native, 12.0)
-            .expect("precision is in 1..=100"),
-    ))
+    let total = native_size + filled;
+    total.is_finite().then(|| {
+        number_from_string(&js_to_precision(total, 12.0).expect("precision is in 1..=100"))
+    })
 }
 
 /// A side's own sized stops counted as one, oldest first, and what they cover (WOO, TEAL-961).
@@ -2899,6 +2911,7 @@ impl SidePass {
                 .forget_learned_band(ctx.state, &k, &account, &symbol, side);
             return Some(PassStep::Finished);
         }
+        self.judge_pending(ctx);
         // TEAL-600: an excluded side is the trader's until it is seen flat
         if ctx.state.is_auto_stop_excluded(&account, &symbol, side) {
             if side_open(&view, &symbol, side) != Some(false) {
@@ -2932,25 +2945,21 @@ impl SidePass {
         }
         ctx.maintainer
             .note_blofin_position(&m, view, &symbol, side, now);
-        // TEAL-1039: a side not judged yet is left alone until it is, or is seen flat
-        if side_open(&view, &symbol, side) == Some(false) {
-            ctx.state
-                .forget_auto_stop_exclusion(&account, &symbol, side);
-        }
-        // nothing is priced, frozen or written; the host rounds again once the balance loads
-        if waits_for_balance(ctx.state, &account, &view, &symbol, side)
+        // TEAL-1039: nothing is priced, frozen or written while the balance is unread, or on a side
+        // not judged yet; the host rounds again once the balance or the price arrives
+        let waits = waits_for_balance(ctx.state, &account, &view, &symbol, side);
+        if waits
             || ctx
                 .state
                 .is_auto_stop_exclusion_pending(&account, &symbol, side)
         {
-            ctx.maintainer.record_protection(
-                ctx.state,
-                &k,
-                &m,
-                &view,
-                Some(UnprotectedReason::BalanceUnread),
-                now,
-            );
+            let reason = if waits {
+                UnprotectedReason::BalanceUnread
+            } else {
+                UnprotectedReason::Unknown
+            };
+            ctx.maintainer
+                .record_protection(ctx.state, &k, &m, &view, Some(reason), now);
             return Some(PassStep::Finished);
         }
         let plan = plan_side(
@@ -3079,6 +3088,42 @@ impl SidePass {
                 self.stage = Stage::Start;
                 None
             }
+        }
+    }
+
+    /// TS: judgePendingExclusion. A side open at the turn-on with its balance unread: gone once flat,
+    /// and judged by a resident as the turn-on would have, once the balance, price and position are
+    /// all known. What is not known yet is no verdict (TEAL-1043).
+    fn judge_pending(&self, ctx: &mut PassContext<'_, '_>) {
+        let (account, symbol, side) = (self.account.as_str(), self.symbol.as_str(), self.side);
+        if !ctx
+            .state
+            .is_auto_stop_exclusion_pending(account, symbol, side)
+        {
+            return;
+        }
+        let view = ctx.view;
+        match side_open(&view, symbol, side) {
+            Some(false) => ctx.state.forget_auto_stop_exclusion(account, symbol, side),
+            Some(true)
+                if ctx.state.judges_pending()
+                    && !waits_for_balance(ctx.state, account, &view, symbol, side) =>
+            {
+                let past = view.live_book.and_then(|live| {
+                    let book = ctx.state.with_frozen_max_loss(live, account, symbol, false);
+                    judge_max_loss_alone(ctx.pricing, &book, side)
+                });
+                if let Some(past) = past {
+                    ctx.state
+                        .settle_pending_exclusion(account, symbol, side, past);
+                    ctx.maintainer.events.push(Event::JudgedPending {
+                        symbol: symbol.to_owned(),
+                        side,
+                        past,
+                    });
+                }
+            }
+            _ => {}
         }
     }
 

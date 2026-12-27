@@ -6,6 +6,7 @@ import {
   type CosignedAccount,
   type CosignedAccountOptions,
   type CosignedClientOptions as ClientOptions,
+  type RemovedAlgosReport,
 } from '../../src/cosigned/cosignedClient';
 import { refusesCosignedInit } from '../../src/cosigned/hostedVenues';
 import { requireVenue, useVenues } from './engine';
@@ -35,7 +36,7 @@ export function createCosignedClient({ venues, ...options }: CosignedClientOptio
   };
 }
 
-export type { CosignedAccount, CosignedAccountOptions, CosignedVenue };
+export type { CosignedAccount, CosignedAccountOptions, CosignedVenue, RemovedAlgosReport };
 export type { HostSignRefusalReport } from '../../src/cosigned/signRefusal';
 export type { BaseExchange } from '@tealstreet/safe-cex/src/exchanges/base';
 export { ExchangeError } from '@tealstreet/safe-cex-wasm/host';

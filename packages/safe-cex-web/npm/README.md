@@ -61,8 +61,13 @@ export async function buyLimit(exchange: BaseExchange, symbol: string, amount: n
   server owns the streams.
 - `ready` rejects if the server refuses the account. The same message arrives as an `error` event.
 - One client per page. Add every account to it; `close()` ends their sessions on the server.
-- A dropped connection resumes the same session if it returns within 60 seconds. After that the
-  server disposes of the account and stops its algos; the client registers it again on reconnect.
+- A dropped connection resumes the same session if it returns within 60 seconds of the server
+  noticing the drop, which can itself take about 30 seconds. After that the server disposes of the
+  account and stops its algos; the client registers it again on reconnect.
+- `addAccount` also returns `dispose()`, which removes that account. If the server was running a
+  chaser or TWAP for it, pass `onRemovedAlgos` to `createCosignedClient` and tell the user about
+  every order in the report's `open`: it may still rest on the exchange. Removed while disconnected,
+  the report says `unknown`, and those orders may still rest too.
 - The newest client to register an account signs for it.
 
 ## Hyperliquid keys
@@ -117,4 +122,5 @@ page.
 
 ## Licence
 
-MIT. Bundled packages and their licences are in `THIRD_PARTY_LICENSES.md`.
+MIT, in `LICENSE`. The bundled third-party packages keep their own licences, which are in
+`THIRD_PARTY_LICENSES.md`.
