@@ -249,6 +249,39 @@ describe('StopCommand — `at` is optional', () => {
   });
 });
 
+describe('StopCommand — a stop sell on a spot market', () => {
+  const spot = (name: string) => {
+    const exchange = makeExchange();
+    (exchange as { name: string }).name = name;
+    exchange.store!.markets = exchange.store!.markets!.map((market) => ({ ...market, isSpot: true }));
+    return exchange;
+  };
+
+  it.each(['bybitspot', 'binancespot', 'kucoinspot'])('asks for a size on %s, and sends nothing', async (name) => {
+    const ex = spot(name);
+    const r = await new StopCommand().execute(ctx(['stop', 'sell', 'at', '49000'], ex));
+    expect(r.success).toBe(false);
+    expect(r.error).toBe(
+      'stop: BTCUSDT is a spot market, so a stop sell needs a size, e.g. `stop sell $500 at 1%`; nothing was placed',
+    );
+    expect(ex.placeOrder).not.toHaveBeenCalled();
+  });
+
+  it('still sends one with a size', async () => {
+    const ex = spot('bybitspot');
+    const r = await new StopCommand().execute(ctx(['stop', 'sell', '$500', 'at', '49000'], ex));
+    expect(r.success).toBe(true);
+    expect(lastOrder(ex)).toMatchObject({ side: OrderSide.Sell, type: OrderType.StopLoss });
+    expect(lastOrder(ex).amount).toBeGreaterThan(0);
+  });
+
+  it('still covers the whole position on a perp', async () => {
+    const ex = makeExchange([pos()]);
+    await new StopCommand().execute(ctx(['stop', 'sell', 'at', '49000'], ex));
+    expect(lastOrder(ex).amount).toBe(0);
+  });
+});
+
 describe('StopCommand — market stops on a single position', () => {
   let cmd: StopCommand;
   beforeEach(() => {
@@ -638,38 +671,5 @@ describe('StopCommand — says what it placed (TEAL-1175)', () => {
       triggerPrice: 50_000,
     });
     expect(vi.mocked(c.adapter.printSuccess).mock.calls).toEqual([[message]]);
-  });
-});
-
-describe('StopCommand — a stop sell on a spot market', () => {
-  const spot = (name: string) => {
-    const exchange = makeExchange();
-    (exchange as { name: string }).name = name;
-    exchange.store!.markets = exchange.store!.markets!.map((market) => ({ ...market, isSpot: true }));
-    return exchange;
-  };
-
-  it.each(['bybitspot', 'binancespot', 'kucoinspot'])('asks for a size on %s, and sends nothing', async (name) => {
-    const ex = spot(name);
-    const r = await new StopCommand().execute(ctx(['stop', 'sell', 'at', '49000'], ex));
-    expect(r.success).toBe(false);
-    expect(r.error).toBe(
-      'stop: BTCUSDT is a spot market, so a stop sell needs a size, e.g. `stop sell $500 at 1%`; nothing was placed',
-    );
-    expect(ex.placeOrder).not.toHaveBeenCalled();
-  });
-
-  it('still sends one with a size', async () => {
-    const ex = spot('bybitspot');
-    const r = await new StopCommand().execute(ctx(['stop', 'sell', '$500', 'at', '49000'], ex));
-    expect(r.success).toBe(true);
-    expect(lastOrder(ex)).toMatchObject({ side: OrderSide.Sell, type: OrderType.StopLoss });
-    expect(lastOrder(ex).amount).toBeGreaterThan(0);
-  });
-
-  it('still covers the whole position on a perp', async () => {
-    const ex = makeExchange([pos()]);
-    await new StopCommand().execute(ctx(['stop', 'sell', 'at', '49000'], ex));
-    expect(lastOrder(ex).amount).toBe(0);
   });
 });
