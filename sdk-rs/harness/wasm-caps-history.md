@@ -7,6 +7,17 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — #4759 raises the Backpack and Bybit and Paradex ceilings
+
+Hyperliquid's protect-the-filled-part fix CI measured `8d54171dcf` at the sizes below. Each cap is rule 17 on that: plus the
+10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| backpack | [2469440](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52180402178/job/161357227586) | 2468864 | 2480128 |
+| bybit | [3062376](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52180402178/job/161357227533) | 3061760 | 3073024 |
+| paradex | [2673815](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52180402178/job/161357227546) | 2672640 | 2684928 |
+
 ## 2026-12-27 — #4759 merged with master `7a11a9ab5a`: ceilings
 
 #4759 and master (#4715, #4789, #4790) each raised the combined and Bitunix caps since base `af9d20b7ee`, so each cap is
