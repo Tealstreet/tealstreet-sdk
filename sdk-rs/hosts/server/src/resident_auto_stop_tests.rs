@@ -577,6 +577,75 @@ async fn places_the_missing_auto_stop_once_the_policy_arrives_and_no_client_hold
     assert_eq!(world.writers(), vec![json!("resident")]);
 }
 
+/// The fixture's resident telling `outbox` which stops it places.
+fn telling(world: World, outbox: &std::sync::Arc<crate::event_link::Outbox>) -> World {
+    let teller = crate::event_link::CoverTeller::new(outbox.clone(), "user-1");
+    World {
+        resident: world.resident.telling(Some(teller)),
+        ..world
+    }
+}
+
+fn delivery_known_as(lease: &str, revision: u64, auto_stop_loss: bool) -> Delivery {
+    Delivery {
+        lease: Some(lease.to_owned()),
+        ..delivery(revision, auto_stop_loss)
+    }
+}
+
+// TEAL-1248: a page that never attaches to this box hears which stops it places, and may have had one
+// on its way when that starts
+#[tokio::test]
+async fn says_which_stops_it_places_and_settles_before_its_first() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let outbox = crate::event_link::Outbox::new("box-1");
+    let mut world = telling(world(), &outbox);
+    world.round(true).await;
+    assert!(outbox.said_covers().is_empty(), "no policy yet");
+    let covers = vec![("asl:one".to_owned(), vec![StopCover::AutoStop])];
+    world
+        .resident
+        .deliver(&delivery_known_as("asl:one", 1, true));
+    world.round(true).await;
+    assert_eq!(outbox.said_covers(), covers);
+    assert!(world.placed().is_empty(), "it says so first");
+    clock.set(1_000_000.0 + TAKEOVER_SETTLE.as_millis() as f64 + 200.0);
+    world.round(true).await;
+    assert_eq!(world.placed().len(), 1);
+
+    // an older client's report names no key: the one known stays
+    world.resident.deliver(&delivery(2, true));
+    world.round(true).await;
+    assert_eq!(outbox.said_covers(), covers);
+    // Auto SL off places none, so it covers none
+    world.resident.deliver(&delivery(3, false));
+    world.round(true).await;
+    assert!(outbox.said_covers().is_empty());
+    world.resident.deliver(&delivery(4, true));
+    world.round(true).await;
+    assert_eq!(outbox.said_covers(), covers);
+    // a client that maintains took it back
+    world.held.set(true);
+    world.round(false).await;
+    assert!(outbox.said_covers().is_empty());
+    world.held.set(false);
+    world.round(false).await;
+    assert_eq!(outbox.said_covers(), covers);
+    drop(world);
+    assert!(outbox.said_covers().is_empty(), "nor once it is gone");
+}
+
+// Control: no client named the account's key, so no page can be told and none is waited for.
+#[tokio::test]
+async fn without_the_accounts_key_it_says_nothing_and_places_at_once() {
+    let outbox = crate::event_link::Outbox::new("box-1");
+    let mut world = telling(world(), &outbox);
+    world.resident.deliver(&delivery(1, true));
+    world.round(true).await;
+    assert!(outbox.said_covers().is_empty());
+    assert_eq!(world.placed().len(), 1);
+}
+
 #[tokio::test]
 async fn leaves_auto_stop_off_accounts_alone() {
     let mut world = world();

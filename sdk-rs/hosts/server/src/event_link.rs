@@ -3,7 +3,8 @@
 //! with the host-notify bearer and `X-Tealstreet-Box`. It says `hello`, keeps
 //! the hub's interest leases, sends each watched owner's `positions` state at
 //! the lease's cadence and at once on a change, and drains the transition
-//! outbox (`events`, `epoch` and `gap` frames) until the hub acks each id.
+//! outbox (`events`, `epoch` and `gap` frames) until the hub acks each id. It
+//! also repeats which accounts' stops the box places (`writers.rs`), never acked.
 //! Frames are the events crate's `BoxFrame`/`HubFrame`; T1 amounts go only
 //! under a lease asking for them. No key, order id, label or free text has a
 //! field to travel in.
@@ -27,10 +28,12 @@ mod outbox;
 mod positions;
 #[cfg(test)]
 mod tests;
+mod writers;
 
 use interest::{Applied, Leases};
 pub use outbox::Outbox;
 use positions::Projection;
+pub(crate) use writers::CoverTeller;
 
 /// How often leases are checked and watched stores read for a change. A send
 /// due at its cadence wakes the link at that moment instead (`Leases::next_due`).
@@ -786,7 +789,8 @@ where
         leases: &mut Leases,
         outbox: &Outbox,
     ) -> Result<(), &'static str> {
-        for frame in outbox.unsent() {
+        let writers = outbox.writers_due(Instant::now());
+        for frame in outbox.unsent().into_iter().chain(writers) {
             if let Err(why) = frame.validate() {
                 Log::warn(&format!("event link: frame not sent ({why:?}): {frame:?}"));
                 continue;

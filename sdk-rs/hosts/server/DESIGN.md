@@ -1871,6 +1871,17 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   what it was), and any other mode clears it. The algo host reads whether any live holder
   maintains, and a count of maintaining holds ever recorded (a held socket that stops standing
   down counts too); any other live holder makes the account the client's. It never takes the TEAL-648 lease.
+- **Says what it places to pages it cannot see (TEAL-1248).** A LOCAL page on another device never attaches here, so
+  neither side saw the other and an account could get two stops. A client's `risk.policy` may name the opaque `lease` key
+  its pages claim the TEAL-648 lease by. While the resident is the writer and Auto SL is on, the event link repeats
+  `writers {owner, lease, covers}` every 2 s (`event_link/writers.rs`); the hub shows it beside that lease and such a page
+  leaves the covered stops to the server. `covers` names every kind of stop the resident places, so a new kind must be
+  added in `say_cover`. Any end (a client takes over, Auto SL off, a stop, a drop or a panic) goes at once; a dead box or
+  link lapses in 8 s and the page places again. With no key nothing is said. Two stops for a while beat none.
+- **Takeover from a page it could not see.** When it starts saying so, its first write waits `TAKEOVER_SETTLE`, and the
+  maintainer (`MaintainerState::take_over`) removes no extra stop on a symbol until a complete positions list and an
+  orders read, both later than that, are in. An extra that read shows goes only at the kept stop's price or farther: the
+  nearer one TEAL-692 would remove stays. Where the engine can prove no such read, the extra stays.
 - **Not on Coinbase yet (TEAL-1074, `refuses_stop_amends`).** Its engine refuses every stop amend. The maintainer replaces
   a stop there instead (TEAL-1103), but on US futures the engine counts the old stop against the new one's reduce-only size
   and refuses it. So the resident sends nothing there, tells a joiner `client`, and logs why once per account host. Remove it once a replacement gets through.

@@ -1883,6 +1883,39 @@ pub enum BoxFrame {
     Gap(LinkGap),
     /// A resident's start, a change of its running jobs, or its end (§7).
     Epoch(LinkEpoch),
+    /// Which accounts' stops this box places now (TEAL-1248), repeated every
+    /// `WRITERS_REPEAT_MS` and never acked. The hub tells the owner's pages, so
+    /// one that cannot see the server leaves those stops to it. An account the
+    /// box stops repeating lapses; one named with nothing covered ends at once.
+    Writers { writers: Vec<StopWriter> },
+}
+
+/// How often a box repeats every account in `writers`. The hub keeps one for 8 s.
+pub const WRITERS_REPEAT_MS: u64 = 2_000;
+/// Accounts one `writers` frame may name.
+pub const MAX_WRITERS: usize = 250;
+
+/// The kinds of stop a server places for an account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StopCover {
+    AutoStop,
+    /// The stop for the filled part of an entry that is still open.
+    FilledPart,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopWriter {
+    pub owner: String,
+    /// The opaque key the account's own pages use for it (`valid_lease_key`).
+    pub lease: String,
+    pub covers: Vec<StopCover>,
+}
+
+/// Printable ASCII, 1 to 128 bytes.
+pub fn valid_lease_key(key: &str) -> bool {
+    (1..=128).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic())
 }
 
 /// Jobs one `epoch` frame lists; `jobCount` stays the true count.
@@ -2220,6 +2253,10 @@ impl std::fmt::Debug for BoxFrame {
             }
             Self::Gap(gap) => f.debug_tuple("Gap").field(gap).finish(),
             Self::Epoch(epoch) => f.debug_tuple("Epoch").field(epoch).finish(),
+            Self::Writers { writers } => f
+                .debug_struct("Writers")
+                .field("count", &writers.len())
+                .finish(),
         }
     }
 }
@@ -2325,6 +2362,14 @@ impl BoxFrame {
                             && stream.owner_epoch.is_some(),
                     Invalid::Stream,
                 )
+            }
+            Self::Writers { writers } => {
+                check((1..=MAX_WRITERS).contains(&writers.len()), Invalid::Bounds)?;
+                for writer in writers {
+                    check(valid_owner(&writer.owner), Invalid::Owner)?;
+                    check(valid_lease_key(&writer.lease), Invalid::Account)?;
+                }
+                Ok(())
             }
             Self::Gap(gap) => {
                 check(hex(&gap.id, 64), Invalid::Id)?;

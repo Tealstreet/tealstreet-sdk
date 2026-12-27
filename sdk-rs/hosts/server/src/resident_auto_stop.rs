@@ -62,7 +62,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tealstreet_events::v1::{
     AUTO_STOP_ORDERS_UNCONFIRMED, AccountBody, PositionSide as EventPositionSide,
-    RiskAutoStopFailedT0, RiskAutoStopFailedT1, RiskAutoStopPausedT0, RiskAutoStopResumedT0, T1,
+    RiskAutoStopFailedT0, RiskAutoStopFailedT1, RiskAutoStopPausedT0, RiskAutoStopResumedT0,
+    StopCover, T1,
 };
 use tokio::sync::mpsc;
 
@@ -139,6 +140,9 @@ pub struct Delivery {
     /// `mode_only` because the client could not send its records: the ones held may be out of date.
     #[serde(skip)]
     pub unsendable: bool,
+    /// The key the account's pages know it by between devices (`envelope::RiskPolicy::lease`).
+    #[serde(skip)]
+    pub lease: Option<String>,
     /// Held until the resident applied it (`Running::risk_policy_in_transit`).
     #[serde(skip)]
     pub transit: Option<Arc<()>>,
@@ -889,6 +893,10 @@ pub(crate) struct Resident {
     private_live: Box<dyn Fn() -> bool>,
     /// Sends a frame to every live holder.
     broadcast: Box<dyn Fn(String)>,
+    /// Tells pages that never attach to this box which stops it places (TEAL-1248).
+    cover: Option<crate::event_link::CoverTeller>,
+    /// The key those pages know the account by, from the policy a client delivered.
+    lease: Option<String>,
     /// Set by the algo host when the account's disposal begins.
     stopped: Rc<Cell<bool>>,
     /// Taken out for the length of a round; see `delivered`.
@@ -1654,6 +1662,8 @@ impl Resident {
             held_live,
             private_live,
             broadcast,
+            cover: None,
+            lease: None,
             stopped,
             policy: None,
             delivered: false,
@@ -1714,6 +1724,11 @@ impl Resident {
         }
     }
 
+    pub(crate) fn telling(mut self, cover: Option<crate::event_link::CoverTeller>) -> Self {
+        self.cover = cover;
+        self
+    }
+
     /// The cover its first orders read lands with.
     #[cfg(test)]
     pub(crate) fn first_read_cover(&self) -> OrdersReadCover {
@@ -1758,6 +1773,9 @@ impl Resident {
     }
 
     fn deliver(&mut self, delivery: &Delivery) {
+        if delivery.lease.is_some() {
+            self.lease.clone_from(&delivery.lease);
+        }
         if delivery.mode_only {
             let known = self.policy.as_ref().map(|policy| policy.revision);
             // an older client reports the mode alone at any revision: at a known one that is no news
@@ -1805,9 +1823,37 @@ impl Resident {
         self.drain_events(executor::now_ms());
     }
 
+    /// Tells the pages that cannot see this box which stops `writer` places (TEAL-1248). When that
+    /// starts, one of them may have a stop on its way: the first write waits its settle, and no
+    /// stop found then is removed before both lists were read again.
+    fn say_cover(&mut self, writer: Writer) {
+        let Some(cover) = &mut self.cover else {
+            return;
+        };
+        if writer == Writer::Client {
+            cover.says(None, &[]);
+            return;
+        }
+        // a round holds the policy: its own look says any change
+        let Some(policy) = &self.policy else {
+            return;
+        };
+        let covers: &[StopCover] = if policy.state.auto_stop_setting_on(&self.account) {
+            &[StopCover::AutoStop]
+        } else {
+            &[]
+        };
+        if cover.says(self.lease.as_deref(), covers) {
+            self.client_may_write = true;
+            self.maintainer
+                .take_over(executor::now_ms(), self.port.store().positions_undated);
+        }
+    }
+
     /// Tells live holders when the writer changes (`auto-stop-writer`, §15.1), and again after a
     /// join: the joiner never heard the last change.
     fn advertise(&mut self, writer: Writer) {
+        self.say_cover(writer);
         if writer == Writer::Client {
             // told `client` mid-round too (a joiner, a settled write): the next takeover is one,
             // and a live page may be writing by then

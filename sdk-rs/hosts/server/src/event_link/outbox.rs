@@ -238,6 +238,8 @@ impl State {
 pub struct Outbox {
     prefix: String,
     state: Mutex<State>,
+    /// The stops this box's residents place (TEAL-1248).
+    pub(super) writers: super::writers::Writers,
     /// Something new to send.
     pub(crate) wake: tokio::sync::Notify,
     /// Something was retired.
@@ -249,6 +251,7 @@ impl Outbox {
         Arc::new(Self {
             prefix: format!("{box_id}:{}", crate::state::boot_id()),
             state: Mutex::default(),
+            writers: Default::default(),
             wake: tokio::sync::Notify::new(),
             settled: tokio::sync::Notify::new(),
         })
@@ -607,8 +610,20 @@ impl Outbox {
         self.settled.notify_waiters();
     }
 
+    /// The `writers` frames to send now (`writers.rs`).
+    pub(super) fn writers_due(&self, now: Instant) -> Vec<BoxFrame> {
+        self.writers.due(now)
+    }
+
+    /// The accounts whose stops a resident says it places now, with their kinds.
+    #[cfg(test)]
+    pub(crate) fn said_covers(&self) -> Vec<(String, Vec<tealstreet_events::v1::StopCover>)> {
+        self.writers.said()
+    }
+
     /// A new link resends everything unacked.
     pub fn reconnected(&self) {
+        self.writers.reconnected();
         let mut state = self.state.lock().unwrap();
         for queued in &mut state.queue.items {
             queued.sent = false;

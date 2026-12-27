@@ -4,8 +4,9 @@ use serde_json::json;
 use tealstreet_events::v1::{
     AccountBody, AccountEventV1, AccountKind, AccountRef, AlgoType, BoxFrame, EpochEnd, EpochJob,
     EventClass, EventMeta, HubFrame, Interest, InterestTarget, Invalid, LinkEpoch, LinkGap,
-    LinkRefusal, MAX_EPOCH_JOBS, OrderSide, PositionRowT0, PositionRowT1, PositionSide,
-    PositionsT0, PositionsT1, ShutdownT0, Source, Stream, T1, Totals, V1, event_id,
+    LinkRefusal, MAX_EPOCH_JOBS, MAX_WRITERS, OrderSide, PositionRowT0, PositionRowT1,
+    PositionSide, PositionsT0, PositionsT1, ShutdownT0, Source, StopCover, StopWriter, Stream, T1,
+    Totals, V1, event_id,
 };
 
 const OWNER: &str = "disrupt:auth0|user";
@@ -74,6 +75,46 @@ fn amounts() -> PositionsT1 {
             upnl: Some(250.0),
             currency: Some("USDT".into()),
         }),
+    }
+}
+
+#[test]
+fn writers_name_the_stops_a_box_places_by_owner_and_key() {
+    let writer = StopWriter {
+        owner: "auth0|someone".into(),
+        lease: "asl:0123abcd".into(),
+        covers: vec![StopCover::AutoStop, StopCover::FilledPart],
+    };
+    let frame = |writers| BoxFrame::Writers { writers };
+    let one = frame(vec![writer.clone()]);
+    let wire = serde_json::to_value(&one).unwrap();
+    assert_eq!(
+        wire,
+        json!({"type":"writers","writers":[
+            {"owner":"auth0|someone","lease":"asl:0123abcd","covers":["autoStop","filledPart"]}
+        ]})
+    );
+    assert!(serde_json::from_value::<BoxFrame>(wire).unwrap() == one);
+    one.validate().unwrap();
+    let shown = format!("{one:?}");
+    assert!(
+        !shown.contains("someone") && !shown.contains("asl:"),
+        "{shown}"
+    );
+    let ended = StopWriter {
+        covers: Vec::new(),
+        ..writer.clone()
+    };
+    frame(vec![ended]).validate().unwrap();
+    assert_eq!(frame(Vec::new()).validate(), Err(Invalid::Bounds));
+    let many = vec![writer.clone(); MAX_WRITERS + 1];
+    assert_eq!(frame(many).validate(), Err(Invalid::Bounds));
+    for lease in ["", "has space", &"x".repeat(129)] {
+        let bad = StopWriter {
+            lease: lease.to_owned(),
+            ..writer.clone()
+        };
+        assert_eq!(frame(vec![bad]).validate(), Err(Invalid::Account));
     }
 }
 
