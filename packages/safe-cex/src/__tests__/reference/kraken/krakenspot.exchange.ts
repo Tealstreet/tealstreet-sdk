@@ -576,7 +576,7 @@ export class KrakenSpotExchange extends BaseExchange {
 
   fetchBalance = async (): Promise<Balance> => {
     try {
-      const { data } = await this.xhr.post(ENDPOINTS.BALANCE, {});
+      const { data } = await this.xhr.post(ENDPOINTS.EXTENDED_BALANCE, {});
 
       const balances = data?.result || {};
       const currencies: Record<string, any> = {};
@@ -584,8 +584,8 @@ export class KrakenSpotExchange extends BaseExchange {
       let totalUsd = 0;
       let freeUsd = 0;
 
-      for (const [asset, balanceStr] of Object.entries(balances)) {
-        const amount = parseFloat(String(balanceStr || '0'));
+      for (const [asset, row] of Object.entries<any>(balances)) {
+        const amount = parseFloat(row.balance);
         if (amount <= 0) continue;
 
         // Skip yield-bearing (.B) and rewards (.F) and tokenized (.T) sub-balances
@@ -594,11 +594,11 @@ export class KrakenSpotExchange extends BaseExchange {
         const normalized = normalizeAsset(asset);
 
         currencies[normalized] = {
-          free: amount,
-          used: 0,
+          free: Math.max(0, amount + Number(row.credit ?? 0) - Number(row.credit_used ?? 0) - Number(row.hold_trade)),
+          used: Number(row.hold_trade),
           total: amount,
           upnl: 0,
-          info: { raw: asset, balance: balanceStr },
+          info: { raw: asset, ...row },
         };
 
         // Sum USD-equivalent balances

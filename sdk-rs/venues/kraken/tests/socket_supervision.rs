@@ -48,7 +48,7 @@ fn spot_rest(url: &str) -> Option<&'static str> {
         spot_support::META
     } else if url.ends_with("Ticker") {
         spot_support::TICKERS
-    } else if url.ends_with("Balance") {
+    } else if url.ends_with("BalanceEx") {
         spot_support::BALANCE
     } else if url.ends_with("OpenOrders") {
         spot_support::OPEN

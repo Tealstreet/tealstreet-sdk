@@ -48,7 +48,7 @@ impl Venue for Origin {
             })
             .unwrap();
         let recipe = if self.spot {
-            selected.spot_http("/0/private/Balance", "", 5000.)
+            selected.spot_http("/0/private/BalanceEx", "", 5000.)
         } else {
             selected.futures_http(
                 Method::Get,

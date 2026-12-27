@@ -18,7 +18,7 @@ export function buildKrakenSpotTape() {
   const stage = () => ({ afterCommand: records.filter((r) => r.type === 'command').length });
   http('GET', '/0/public/AssetPairs', krakenSpotPairs.result);
   http('GET', '/0/public/Ticker', krakenSpotTickers.result);
-  http('POST', '/0/private/Balance', { ZUSD: '1000', XXBT: '2', 'XXBT.F': '0.01' }, {});
+  http('POST', '/0/private/BalanceEx', { ZUSD: { balance: '1000', hold_trade: '180' }, XXBT: { balance: '2', hold_trade: '0' }, 'XXBT.F': { balance: '0.01', hold_trade: '0' } }, {});
   http('POST', '/0/private/GetWebSocketsToken', { token: 'replay-spot-token', expires: 900 }, {});
   http('POST', '/0/private/GetWebSocketsToken', { token: 'replay-spot-token-2', expires: 900 }, {}, { availableAt: 5000 });
   const order = (price = '90', qty = '2', filled = '0') => ({ descr: { pair: 'XBTUSD', type: 'buy', ordertype: 'limit', price }, vol: qty, vol_exec: filled, oflags: 'post', opentm: KRAKEN_SPOT_EPOCH / 1000 });

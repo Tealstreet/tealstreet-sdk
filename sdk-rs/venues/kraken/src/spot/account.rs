@@ -117,6 +117,36 @@ struct Token<'a> {
 #[derive(Deserialize)]
 struct Amount(#[serde(deserialize_with = "number")] f64);
 #[derive(Deserialize)]
+struct Holding<'a> {
+    #[serde(deserialize_with = "number")]
+    balance: f64,
+    #[serde(default, borrow)]
+    credit: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    credit_used: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    hold_trade: Option<&'a RawValue>,
+}
+impl Holding<'_> {
+    /// Kraken's own sum: `balance + credit - credit_used - hold_trade`. An unsent hold leaves free
+    /// and used unknown (NaN), never 0; the credit fields are absent on an account with no credit line.
+    fn map(&self) -> Balance {
+        let read = |raw: Option<&RawValue>| {
+            raw.and_then(|raw| serde_json::from_str::<Amount>(raw.get()).ok())
+                .map_or(f64::NAN, |amount| amount.0)
+        };
+        let credit = |raw: Option<&RawValue>| if raw.is_some() { read(raw) } else { 0. };
+        let used = read(self.hold_trade);
+        let free = self.balance + credit(self.credit) - credit(self.credit_used) - used;
+        Balance {
+            total: self.balance,
+            free: if free < 0. { 0. } else { free },
+            used,
+            upnl: 0.0,
+        }
+    }
+}
+#[derive(Deserialize)]
 struct Triggers<'a> {
     #[serde(default, deserialize_with = "optional_number")]
     actual_price: Option<f64>,
@@ -403,7 +433,7 @@ impl KrakenSpot {
             .insert(self.account.balance_revision);
         self.request_private(
             cx,
-            "/0/private/Balance",
+            "/0/private/BalanceEx",
             vec![],
             Kind::Balance {
                 revision: self.account.balance_revision,
@@ -587,21 +617,16 @@ impl KrakenSpot {
                 return;
             }
             // An unreadable amount keeps the stored balance of its asset.
-            let Ok(Amount(amount)) = serde_json::from_str::<Amount>(value.get()) else {
+            let Ok(holding) = serde_json::from_str::<Holding<'_>>(value.get()) else {
                 skipped.push(asset(&raw).to_owned());
                 return;
             };
-            if amount <= 0. {
+            if holding.balance <= 0. {
                 return;
             }
             currencies.push(CurrencyBalance {
                 currency: asset(&raw).into(),
-                balance: Balance {
-                    total: amount,
-                    free: amount,
-                    used: 0.0,
-                    upnl: 0.0,
-                },
+                balance: holding.map(),
             });
         })
         .map_err(|_| "Kraken Spot invalid balance")?;
@@ -978,6 +1003,9 @@ impl KrakenSpot {
         if self.account.orders_throttle == Some(timer) {
             self.account.orders_throttle = None;
             self.orders_read(cx);
+            // Kraken's `balances` channel reports ledger entries only, not what a resting order holds.
+            self.account.balance_revision += 1;
+            self.balance_read(cx);
             return true;
         }
         false

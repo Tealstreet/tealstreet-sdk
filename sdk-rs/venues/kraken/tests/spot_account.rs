@@ -1,7 +1,7 @@
 mod spot_support;
 use safe_cex_engine::{
     Action, Command, Event, Notice,
-    model::{MarginType, OrderStatus},
+    model::{Balance, MarginType, OrderStatus},
 };
 use safe_cex_venue_kraken::sign::Signer;
 use spot_support::*;
@@ -122,7 +122,7 @@ fn malformed_snapshots_preserve_state_and_ws_fences_rest() {
     reply(
         &mut e,
         &balance,
-        r#"{"error":[],"result":{"ZUSD":"invalid","XXBT":"2","XETH":"3","USDT":"5"}}"#,
+        r#"{"error":[],"result":{"ZUSD":{"balance":"invalid","hold_trade":"0"},"XXBT":{"balance":"2","hold_trade":"0"},"XETH":{"balance":"3","hold_trade":"0"},"USDT":{"balance":"5","hold_trade":"0"}}}"#,
     );
     assert_eq!(e.store().balance().total, 1355.);
     message(
@@ -144,6 +144,75 @@ fn malformed_snapshots_preserve_state_and_ws_fences_rest() {
     );
     assert_eq!(e.store().order("O-100").unwrap().filled, 1.5);
 }
+fn coin(e: &safe_cex_engine::Engine<safe_cex_venue_kraken::KrakenSpot>, name: &str) -> Balance {
+    let coins = e.store().currency_balances().unwrap();
+    let coin = coins.iter().find(|c| c.currency == name).unwrap();
+    coin.balance.clone()
+}
+#[test]
+fn coins_a_resting_order_holds_are_not_free() {
+    const HELD: &str = r#"{"error":[],"result":{"ZUSD":{"balance":"1000","hold_trade":"250"},"XXBT":{"balance":"2","hold_trade":"2"},"XETH":{"balance":"3","credit":"4","credit_used":"1","hold_trade":"2"},"USDT":{"balance":"1","credit":"0","credit_used":"3","hold_trade":"0"}}}"#;
+    let (e, _, _) = ready_with_payloads(false, META, TICKERS, HELD);
+    for (name, total, free, used) in [
+        ("USD", 1000., 750., 250.),
+        ("BTC", 2., 0., 2.),
+        ("ETH", 3., 4., 2.),
+        ("USDT", 1., 0., 0.),
+    ] {
+        let row = coin(&e, name);
+        assert_eq!(
+            (row.total, row.free, row.used),
+            (total, free, used),
+            "{name}"
+        );
+    }
+}
+#[test]
+fn an_unsent_or_unreadable_hold_leaves_free_unknown() {
+    for hold in ["", r#","hold_trade":null"#, r#","hold_trade":"bad""#] {
+        let body = format!(r#"{{"error":[],"result":{{"ZUSD":{{"balance":"1000"{hold}}}}}}}"#);
+        let (e, _, _) = ready_with_payloads(false, META, TICKERS, &body);
+        let row = coin(&e, "USD");
+        assert_eq!(row.total, 1000., "{hold}");
+        assert!(row.free.is_nan() && row.used.is_nan(), "{hold}");
+    }
+}
+#[test]
+fn an_order_change_rereads_what_is_held_and_ignores_the_read_it_overtook() {
+    let (mut e, _, private) = ready(false);
+    let socket = private.unwrap();
+    message(
+        &mut e,
+        socket,
+        r#"{"channel":"balances","type":"update","data":[]}"#,
+    );
+    let overtaken = requests(&mut e).pop().unwrap();
+    message(
+        &mut e,
+        socket,
+        r#"{"channel":"executions","type":"update","data":[{"order_id":"O-200","symbol":"BTC/USD","side":"sell","order_type":"limit","exec_type":"new","limit_price":110,"order_qty":1,"cum_qty":0,"time_in_force":"GTC","timestamp":"2023-11-14T22:13:20Z"}]}"#,
+    );
+    let timer = e
+        .drain_plain()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if at_ms == NOW + 1000. => Some(timer),
+            _ => None,
+        })
+        .unwrap();
+    e.handle(NOW + 1000., Event::TimerFired { timer });
+    reply(&mut e, &overtaken, BALANCE);
+    let reread = requests(&mut e)
+        .into_iter()
+        .find(|r| r.url.ends_with("/BalanceEx"))
+        .unwrap();
+    reply(
+        &mut e,
+        &reread,
+        r#"{"error":[],"result":{"XXBT":{"balance":"2","hold_trade":"1"}}}"#,
+    );
+    let row = coin(&e, "BTC");
+    assert_eq!((row.total, row.free, row.used), (2., 1., 1.));
+}
 #[test]
 fn bad_balance_row_keeps_its_stored_asset_while_peers_update() {
     let (mut e, _, private) = ready(false);
@@ -156,7 +225,7 @@ fn bad_balance_row_keeps_its_stored_asset_while_peers_update() {
     reply(
         &mut e,
         &balance,
-        r#"{"error":[],"result":{"ZUSD":"invalid","XXBT":"3","XETH":"3","USDT":"5"}}"#,
+        r#"{"error":[],"result":{"ZUSD":{"balance":"invalid","hold_trade":"0"},"XXBT":{"balance":"3","hold_trade":"0"},"XETH":{"balance":"3","hold_trade":"0"},"USDT":{"balance":"5","hold_trade":"0"}}}"#,
     );
     assert_eq!(e.store().balance().total, 1455.);
 }
@@ -468,7 +537,9 @@ fn externally_placed_iceberg_does_not_poison_mixed_order_snapshot() {
 #[test]
 fn both_legacy_dogecoin_balance_codes_value_against_the_canonical_market_asset() {
     for asset in ["XDG", "XXDG"] {
-        let balance = format!(r#"{{"error":[],"result":{{"ZUSD":"50","{asset}":"100"}}}}"#);
+        let balance = format!(
+            r#"{{"error":[],"result":{{"ZUSD":{{"balance":"50","hold_trade":"0"}},"{asset}":{{"balance":"100","hold_trade":"0"}}}}}}"#
+        );
         let (e, _, _) = ready_with_payloads(false, DOGE_META, DOGE_TICKERS, &balance);
         assert_eq!(e.store().balance().total, 65.);
         let currency = e
@@ -876,7 +947,7 @@ fn periodic_account_policy_changes_preserve_inflight_reads_and_fence_stale_timer
         })
         .collect();
     assert!(
-        pending.iter().any(|r| r.url.ends_with("Balance")),
+        pending.iter().any(|r| r.url.ends_with("BalanceEx")),
         "actual native account request"
     );
     // Pause while REST is in flight. Completion may finish the current read
@@ -893,7 +964,7 @@ fn periodic_account_policy_changes_preserve_inflight_reads_and_fence_stale_timer
             break;
         }
         for r in std::mem::take(&mut pending) {
-            let body = if r.url.ends_with("Balance") {
+            let body = if r.url.ends_with("BalanceEx") {
                 BALANCE
             } else {
                 OPEN
@@ -946,13 +1017,16 @@ fn balance_frames_faster_than_the_balance_read_cannot_starve_the_balance() {
     let mut read = requests(&mut e).pop().unwrap();
     for step in 1..=3u32 {
         message(&mut e, s, frame);
-        let body = format!(r#"{{"error":[],"result":{{"ZUSD":"{}"}}}}"#, 2000 + step);
+        let body = format!(
+            r#"{{"error":[],"result":{{"ZUSD":{{"balance":"{}","hold_trade":"0"}}}}}}"#,
+            2000 + step
+        );
         reply(&mut e, &read, &body);
         let expected = if step <= 2 { 1355. } else { 2003. };
         assert_eq!(e.store().balance().total, expected, "step {step}");
         read = requests(&mut e)
             .into_iter()
-            .find(|r| r.url.ends_with("/Balance"))
+            .find(|r| r.url.ends_with("/BalanceEx"))
             .expect("a stale read is re-read");
     }
 }
@@ -983,7 +1057,11 @@ fn row_report_namespaces_and_empty_order_identity_rearm_independently() {
         r#"{"channel":"balances","type":"update","data":[]}"#,
     );
     let balance = requests(&mut e).pop().unwrap();
-    reply(&mut e, &balance, r#"{"error":[],"result":{"ZUSD":"bad"}}"#);
+    reply(
+        &mut e,
+        &balance,
+        r#"{"error":[],"result":{"ZUSD":{"balance":"bad","hold_trade":"0"}}}"#,
+    );
     assert_eq!(
         spot_row_reports(&mut e),
         ["Kraken Spot skipped malformed USD balance"]
@@ -1017,7 +1095,11 @@ fn row_report_namespaces_and_empty_order_identity_rearm_independently() {
         r#"{"channel":"balances","type":"update","data":[]}"#,
     );
     let balance = requests(&mut e).pop().unwrap();
-    reply(&mut e, &balance, r#"{"error":[],"result":{"ZUSD":"bad"}}"#);
+    reply(
+        &mut e,
+        &balance,
+        r#"{"error":[],"result":{"ZUSD":{"balance":"bad","hold_trade":"0"}}}"#,
+    );
     assert!(
         spot_row_reports(&mut e).is_empty(),
         "order cleanup did not forget coin:USD"
@@ -1032,7 +1114,11 @@ fn row_report_balance_rearm_follows_native_rejected_and_admitted_stale_reads() {
         let frame = r#"{"channel":"balances","type":"update","data":[]}"#;
         message(&mut e, socket, frame);
         let read = requests(&mut e).pop().unwrap();
-        reply(&mut e, &read, r#"{"error":[],"result":{"ZUSD":"bad"}}"#);
+        reply(
+            &mut e,
+            &read,
+            r#"{"error":[],"result":{"ZUSD":{"balance":"bad","hold_trade":"0"}}}"#,
+        );
         assert_eq!(spot_row_reports(&mut e).len(), 1);
         message(&mut e, socket, frame);
         let mut read = requests(&mut e).pop().unwrap();
@@ -1041,10 +1127,14 @@ fn row_report_balance_rearm_follows_native_rejected_and_admitted_stale_reads() {
             reply(&mut e, &read, BALANCE);
             read = requests(&mut e)
                 .into_iter()
-                .find(|read| read.url.ends_with("/Balance"))
+                .find(|read| read.url.ends_with("/BalanceEx"))
                 .unwrap();
         }
-        reply(&mut e, &read, r#"{"error":[],"result":{"ZUSD":"bad"}}"#);
+        reply(
+            &mut e,
+            &read,
+            r#"{"error":[],"result":{"ZUSD":{"balance":"bad","hold_trade":"0"}}}"#,
+        );
         assert_eq!(
             spot_row_reports(&mut e).len(),
             usize::from(stale_reads == 3),

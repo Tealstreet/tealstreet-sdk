@@ -60,7 +60,7 @@ impl Wallet {
             })
             .unwrap();
         let ticker = take("Ticker");
-        let balance = take("Balance");
+        let balance = take("BalanceEx");
         engine.handle(NOW, Event::WsOpened { socket: public });
         engine.drain_actions().for_each(drop);
         Self {
@@ -200,7 +200,7 @@ fn omitted_rest_conversion_peer_counts_as_zero_after_the_seed_and_live_recovery_
 #[test]
 fn assets_without_supported_conversion_keep_native_quantity_warn_and_do_not_block_readiness() {
     let mut wallet = Wallet::pending();
-    wallet.native(r#"{"error":[],"result":{"USDT":"5","ATOM":"4"}}"#);
+    wallet.native(r#"{"error":[],"result":{"USDT":{"balance":"5","hold_trade":"0"},"ATOM":{"balance":"4","hold_trade":"0"}}}"#);
     assert!(wallet.engine.store().loaded().balance);
     assert_eq!(wallet.engine.store().balance().total, 5.);
     assert_eq!(
@@ -251,12 +251,12 @@ fn shared_feed_quote_completes_pending_native_wallet_without_private_poll() {
     reply(&mut engine, &metadata, META);
     let balance = requests(&mut engine)
         .into_iter()
-        .find(|r| r.url.ends_with("Balance"))
+        .find(|r| r.url.ends_with("BalanceEx"))
         .unwrap();
     reply(
         &mut engine,
         &balance,
-        r#"{"error":[],"result":{"XXBT":"2"}}"#,
+        r#"{"error":[],"result":{"XXBT":{"balance":"2","hold_trade":"0"}}}"#,
     );
     assert!(!engine.store().loaded().balance);
     engine
@@ -283,7 +283,7 @@ fn shared_feed_quote_completes_pending_native_wallet_without_private_poll() {
 fn a_catalogued_usdc_quote_is_a_supported_conversion_not_an_unpriced_exclusion() {
     let meta = r#"{"error":[],"result":{"XDGUSDC":{"altname":"XDGUSDC","wsname":"XDG/USDC","pair_decimals":5,"lot_decimals":8,"ordermin":"13","status":"online"}}}"#;
     let mut wallet = Wallet::with_meta(meta);
-    wallet.native(r#"{"error":[],"result":{"XXDG":"4"}}"#);
+    wallet.native(r#"{"error":[],"result":{"XXDG":{"balance":"4","hold_trade":"0"}}}"#);
     assert!(!wallet.engine.store().loaded().balance);
     assert!(
         !wallet
@@ -314,7 +314,7 @@ fn rejected_pair_holds_its_funded_currency_until_the_reread_repairs_it() {
             wallet.engine.store_mut().set_balance(prior.clone());
         }
         wallet.tickers(TICKERS);
-        wallet.native(r#"{"error":[],"result":{"XXBT":"2"}}"#);
+        wallet.native(r#"{"error":[],"result":{"XXBT":{"balance":"2","hold_trade":"0"}}}"#);
         // XXBTZUSD is pending re-read, so BTC is never published at zero.
         assert_eq!(wallet.engine.store().loaded().balance, prior.is_some());
         assert_eq!(
@@ -353,7 +353,7 @@ fn funded_currency_without_any_usd_route_never_waits_on_a_partial_catalogue() {
     let mut partial: serde_json::Value = serde_json::from_str(META).unwrap();
     partial["result"]["XXBTZUSD"]["pair_decimals"] = serde_json::json!("bad");
     let mut wallet = Wallet::with_meta(&partial.to_string());
-    wallet.native(r#"{"error":[],"result":{"ATOM":"4","ZCAD":"7","KFEE":"100","ZUSD":"10"}}"#);
+    wallet.native(r#"{"error":[],"result":{"ATOM":{"balance":"4","hold_trade":"0"},"ZCAD":{"balance":"7","hold_trade":"0"},"KFEE":{"balance":"100","hold_trade":"0"},"ZUSD":{"balance":"10","hold_trade":"0"}}}"#);
     assert!(wallet.engine.store().loaded().balance);
     assert_eq!(wallet.engine.store().balance().total, 10.);
     assert!(
@@ -415,7 +415,7 @@ fn malformed_native_pair_holds_its_funded_currency_until_recovered() {
         let mut partial: serde_json::Value = serde_json::from_str(META).unwrap();
         partial["result"]["XXBTZUSD"]["wsname"] = serde_json::json!(wsname);
         let mut wallet = Wallet::with_meta(&partial.to_string());
-        wallet.native(r#"{"error":[],"result":{"XXBT":"2"}}"#);
+        wallet.native(r#"{"error":[],"result":{"XXBT":{"balance":"2","hold_trade":"0"}}}"#);
         assert!(
             !wallet.engine.store().loaded().balance,
             "invalid native pair {wsname:?}"
@@ -445,7 +445,7 @@ fn unquoted_wallet_publishes_after_the_seed_and_warns_once_across_balance_polls(
     wallet.engine.handle(at_ms, Event::TimerFired { timer });
     let balance = requests(&mut wallet.engine)
         .into_iter()
-        .find(|request| request.url.ends_with("Balance"))
+        .find(|request| request.url.ends_with("BalanceEx"))
         .unwrap();
     reply_at(&mut wallet.engine, at_ms, &balance, BALANCE);
     wallet.collect();

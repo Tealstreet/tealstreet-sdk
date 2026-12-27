@@ -776,7 +776,7 @@ Token-based auth flow:
 | `TICKER`       | `/0/public/Ticker`              | GET    | No   | Ticker data            |
 | `OHLC`         | `/0/public/OHLC`                | GET    | No   | Candlestick data       |
 | `ORDERBOOK`    | `/0/public/Depth`               | GET    | No   | Orderbook snapshot     |
-| `BALANCE`      | `/0/private/Balance`            | POST   | Yes  | Account balances       |
+| `EXTENDED_BALANCE` | `/0/private/BalanceEx`      | POST   | Yes  | Account balances       |
 | `OPEN_ORDERS`  | `/0/private/OpenOrders`         | POST   | Yes  | Open orders            |
 | `ADD_ORDER`    | `/0/private/AddOrder`           | POST   | Yes  | Place order            |
 | `AMEND_ORDER`  | `/0/private/AmendOrder`         | POST   | Yes  | Atomically amend order |

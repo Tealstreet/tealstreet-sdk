@@ -8,7 +8,7 @@ startup failures and `request.failed`: `authPermission` for missing permission a
 Permission messages retain Kraken's native error text and identify the closed
 request path with its required API-key permission:
 
-- [Balance](https://docs.kraken.com/api-reference/account-data/get-account-balance):
+- [BalanceEx](https://docs.kraken.com/api-reference/account-data/get-extended-balance):
   `Funds permissions - Query`.
 - [OpenOrders](https://docs.kraken.com/api-reference/account-data/get-open-orders):
   `Orders and trades - Query open orders & trades`.
@@ -16,6 +16,16 @@ request path with its required API-key permission:
   `WebSocket interface - On`.
 
 This context does not change the existing retry, deactivation or trading policy.
+
+## Spot free balance per coin (TEAL-1295)
+
+Balances come from [`/0/private/BalanceEx`](https://docs.kraken.com/api-reference/account-data/get-extended-balance),
+under the same key permission as the old read. Each coin's `free` is Kraken's own sum,
+`balance + credit - credit_used - hold_trade`, and `used` is `hold_trade`, what resting orders
+hold. `total` stays `balance`. An unsent or unreadable hold leaves `free` and `used` NaN:
+unknown, never 0 and never the whole balance. The `balances` stream carries ledger entries only,
+so a change to an order re-reads the balance 1 s after the last order frame; the 10 s poll covers the rest.
+The account's USD figure still counts everything held.
 
 ## Spot rowless named cancellation
 

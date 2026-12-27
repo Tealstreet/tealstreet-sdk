@@ -10,7 +10,7 @@ function rig() {
     const path = new URL(request.url).pathname;
     if (path.endsWith('/AssetPairs')) return spotResponse(krakenSpotPairs);
     if (path.endsWith('/Ticker')) return spotResponse(krakenSpotTickers);
-    if (path.endsWith('/Balance')) return spotResponse({ error: [], result: { ZUSD: '1000', XXBT: '2' } });
+    if (path.endsWith('/BalanceEx')) return spotResponse({ error: [], result: { ZUSD: { balance: '1000', hold_trade: '180' }, XXBT: { balance: '2', hold_trade: '0' } } });
     if (path.endsWith('/OpenOrders')) return spotResponse({ error: [], result: { open: { 'O-100': { descr: { pair: 'XBTUSD', type: 'buy', ordertype: 'limit', price: '90' }, vol: '2', vol_exec: '0', oflags: 'post', opentm: KRAKEN_SPOT_EPOCH / 1000 } } } });
     if (path.endsWith('/GetWebSocketsToken')) return spotResponse({ error: [], result: { token: 'replay-spot-token', expires: 900 } });
     if (path.endsWith('/AmendOrder')) return spotResponse({ error: [], result: { amend_id: 'amend-123' } });

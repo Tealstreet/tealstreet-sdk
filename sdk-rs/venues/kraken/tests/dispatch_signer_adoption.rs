@@ -119,7 +119,7 @@ fn boot<V: Venue>(e: &mut Engine<V>, spot: bool) -> (Vec<HttpRequest>, Vec<Socke
                         spot_support::META
                     } else if path.ends_with("Ticker") {
                         spot_support::TICKERS
-                    } else if path.ends_with("Balance") {
+                    } else if path.ends_with("BalanceEx") {
                         spot_support::BALANCE
                     } else if path.ends_with("OpenOrders") {
                         spot_support::OPEN
@@ -210,7 +210,7 @@ fn futures_account_reads_consult_the_installed_provider() {
 #[test]
 fn spot_balance_orders_token_consult_the_installed_provider() {
     let (_, p, r) = spot(true);
-    assert!(r.iter().any(|r| r.url.ends_with("Balance")));
+    assert!(r.iter().any(|r| r.url.ends_with("BalanceEx")));
     assert!(r.iter().any(|r| r.url.ends_with("GetWebSocketsToken")));
     assert!(p.count() >= 3, "Spot balance/orders/token bypass provider");
 }
@@ -365,7 +365,7 @@ fn native_futures_secondary_wire_and_mac() {
 #[test]
 fn native_spot_ignores_read_key_nonce_body_and_timeout() {
     let (_, _, r) = spot(true);
-    let r = r.iter().find(|r| r.url.ends_with("Balance")).unwrap();
+    let r = r.iter().find(|r| r.url.ends_with("BalanceEx")).unwrap();
     assert_eq!(header(r, "API-Key"), KEY);
     assert_eq!(r.method, Method::Post);
     assert_eq!(r.timeout_ms, Some(20000));
@@ -379,7 +379,7 @@ fn native_spot_ignores_read_key_nonce_body_and_timeout() {
         header(r, "API-Sign"),
         sign::Signer::new(SECRET)
             .unwrap()
-            .spot_signature(b, b.strip_prefix("nonce=").unwrap(), "/0/private/Balance")
+            .spot_signature(b, b.strip_prefix("nonce=").unwrap(), "/0/private/BalanceEx")
             .unwrap()
     );
 }
@@ -419,7 +419,7 @@ fn native_independent_spot_vector() {
             .spot_signature(
                 "nonce=1700000000000000",
                 "1700000000000000",
-                "/0/private/Balance"
+                "/0/private/BalanceEx"
             )
             .unwrap(),
         "vkWVoPHiCpSwNZz8duXYFcqT2SZq3GwKIFzE3Ef0mcI1ibEAdkyAYiTVQ5NS/i/mNblY1rKxDOWnSQNWna9beA=="
@@ -653,7 +653,7 @@ fn held_spot_token() -> (Engine<SpotDeliveryProbe>, HttpRequest, SocketId) {
                         spot_support::META
                     } else if r.url.ends_with("Ticker") {
                         spot_support::TICKERS
-                    } else if r.url.ends_with("Balance") {
+                    } else if r.url.ends_with("BalanceEx") {
                         spot_support::BALANCE
                     } else if r.url.ends_with("OpenOrders") {
                         spot_support::OPEN

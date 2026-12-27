@@ -355,7 +355,7 @@ fn first_rest_seed_retains_live_quotes_and_values_early_native_holdings_with_the
     let balance = actions
         .iter()
         .find_map(|action| match action {
-            Action::Http(request) if request.url.ends_with("Balance") => Some(request),
+            Action::Http(request) if request.url.ends_with("BalanceEx") => Some(request),
             _ => None,
         })
         .unwrap();

@@ -56,7 +56,7 @@ impl Rig {
                                             && !value.is_empty())
                                 );
                             }
-                            if request.url.ends_with("Balance") {
+                            if request.url.ends_with("BalanceEx") {
                                 BALANCE
                             } else if request.url.ends_with("OpenOrders") {
                                 OPEN

@@ -5,8 +5,7 @@ pub const NOW: f64 = 1_700_000_000_000.;
 pub const META: &str = r#"{"error":[],"result":{"XXBTZUSD":{"altname":"XBTUSD","wsname":"XBT/USD","pair_decimals":1,"lot_decimals":4,"ordermin":"0.0001","status":"online"},"XETHZUSD":{"altname":"ETHUSD","wsname":"ETH/USD","pair_decimals":2,"lot_decimals":3,"ordermin":"0.001","status":"online"},"XXBTZEUR":{"wsname":"XBT/EUR","status":"online"},"XXBTZUSD.d":{"wsname":"XBT/USD","status":"online"}}}"#;
 pub const TICKERS: &str = r#"{"error":[],"result":{"XXBTZUSD":{"a":["101","1","1"],"b":["99","1","1"],"c":["100","1"],"v":["2","4"],"o":"80"},"XETHZUSD":{"a":["51","1","1"],"b":["49","1","1"],"c":["50","1"],"v":["2","4"],"o":"50"}}}"#;
 pub const OPEN: &str = r#"{"error":[],"result":{"open":{"O-100":{"descr":{"pair":"XBTUSD","type":"buy","ordertype":"limit","price":"99"},"vol":"2","vol_exec":"0.5","opentm":1700000000,"oflags":"post"}}}}"#;
-pub const BALANCE: &str =
-    r#"{"error":[],"result":{"ZUSD":"1000","XXBT":"2","XETH":"3","USDT":"5","XXBT.B":"4"}}"#;
+pub const BALANCE: &str = r#"{"error":[],"result":{"ZUSD":{"balance":"1000","hold_trade":"0"},"XXBT":{"balance":"2","hold_trade":"0"},"XETH":{"balance":"3","hold_trade":"0"},"USDT":{"balance":"5","hold_trade":"0"},"XXBT.B":{"balance":"4","hold_trade":"0"}}}"#;
 pub fn options() -> Options {
     Options {
         key: Some("replay-key".into()),
@@ -88,7 +87,7 @@ fn ready_open_mode(
                         meta
                     } else if r.url.ends_with("Ticker") {
                         tickers
-                    } else if r.url.ends_with("Balance") {
+                    } else if r.url.ends_with("BalanceEx") {
                         balance
                     } else if r.url.ends_with("OpenOrders") {
                         OPEN

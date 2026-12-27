@@ -11,7 +11,7 @@ Terminal write credential refusals retain `authInvalid` in auth/startup diagnost
 the command's own classified error and outcome remain unchanged.
 
 Permission guidance names only the closed private read path and its documented
-Kraken permission: Balance needs `Funds permissions - Query`, OpenOrders needs
+Kraken permission: BalanceEx needs `Funds permissions - Query`, OpenOrders needs
 `Orders and trades - Query open orders & trades`, and GetWebSocketsToken needs
 `WebSocket interface - On`. The original native error text and event codes remain
 available to NX diagnostic consumers. Retry, deactivation and write policies stay
