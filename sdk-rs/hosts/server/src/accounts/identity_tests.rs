@@ -174,6 +174,23 @@ fn identity_outputs_keep_twap_labels_local_and_preserve_owner_ids() {
 }
 
 #[test]
+fn a_device_hears_the_ownership_record_under_its_own_label() {
+    let owned = |name: &str| {
+        serde_json::json!({ "autoStopOwned": {
+            "holds": { name: { "side": { "at": 1.0, "held": false, "ids": [] } } },
+            "ids": { name: { "auto-1": 1.0 } },
+        } })
+    };
+    let output = crate::envelope::with_account_label(
+        crate::envelope::msg("first", "auto-stop-owned", owned("first")),
+        "second",
+    );
+    let output: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(output["d"]["accountName"], "second");
+    assert_eq!(output["d"]["data"], owned("second"));
+}
+
+#[test]
 fn private_hosted_and_public_accounts_select_their_identity_paths() {
     let private = InitPayload {
         exchange_name: "bybitinverse".into(),

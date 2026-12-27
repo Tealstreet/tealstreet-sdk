@@ -1040,6 +1040,7 @@ DELEGATED account, behind `TEALSTREET_RESIDENT_AUTO_STOP` (on by default since S
 ship decision; `0` off), a delivered policy and no live holder. Contract and what is still missing:
 `DESIGN.md` "Resident Auto SL". Held placements outlive a box restart or move only through the
 ownership record's `holds` map, which clients are to save from `auto-stop-owned` (TEAL-875; TEAL-918).
+That frame's `ids` name the resident's live stops (TEAL-656), so call `keep_confirmed` before publishing.
 A failed stop placement sends `risk.autoStop.failed` once per side through the event link's
 outbox (TEAL-984; DESIGN "Resident Auto SL" -> Risk events); build risk events only
 through `host_notify::risk_event`, never a second envelope.

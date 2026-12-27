@@ -850,20 +850,39 @@ impl AutoStopState {
         self.remember_own_auto_stop(id, account, now);
     }
 
-    /// Rust only (TEAL-871): the resident's own stops on `account`.
+    /// Rust only (TEAL-871): the resident's own stops on `account`, less any the trader has taken since.
     pub fn scoped_own_stops<'a>(
         &'a self,
         account: &'a str,
     ) -> impl Iterator<Item = ScopedStop> + 'a {
         self.scoped
             .iter()
-            .filter(move |((on, ..), _)| on == account)
+            .filter(move |((on, id, ..), (_, at, _))| {
+                on == account && !self.trader_took(account, id, *at)
+            })
             .map(|((_, id, symbol, _), (side, at, _))| ScopedStop {
                 id: id.clone(),
                 symbol: symbol.clone(),
                 side: *side,
                 at: *at,
             })
+    }
+
+    /// Rust only (TEAL-656): whether the trader took `id`, the resident's own since `at`, after that.
+    pub fn trader_took(&self, account: &str, id: &str, at: f64) -> bool {
+        let own = self
+            .newest_recorded(OwnedMap::Ids, account, id)
+            .map_or(at, |own| math_max(own, at));
+        self.newest_recorded(OwnedMap::Disowned, account, id)
+            .is_some_and(|disowned| disowned > own)
+    }
+
+    /// The latest time `map` records `id` at, under either of a Bitunix stop's names (TEAL-959).
+    fn newest_recorded(&self, map: OwnedMap, account: &str, id: &str) -> Option<f64> {
+        recorded_ids_of(id)
+            .iter()
+            .filter_map(|name| recorded_at(&self.owned, map, account, name))
+            .reduce(math_max)
     }
 
     /// Rust only (TEAL-875): `remember_own_auto_stop` for a placement recorded held at `held_at`
@@ -878,12 +897,13 @@ impl AutoStopState {
         held_at: f64,
         now: f64,
     ) {
-        let disowned = recorded_ids_of(id)
-            .iter()
-            .filter_map(|name| recorded_at(&self.owned, OwnedMap::Disowned, account, name))
-            .reduce(math_max);
+        let disowned = self.newest_recorded(OwnedMap::Disowned, account, id);
         if disowned.is_none_or(|at| at <= held_at) {
             self.remember_own_auto_stop_on(id, account, symbol, side, now);
+            // read back at the time it was held: a disown not delivered yet is still the later word
+            if let Some(scope) = self.scoped.get_mut(&scope_key(account, id, symbol, side)) {
+                scope.1 = held_at;
+            }
         }
     }
 
@@ -999,18 +1019,12 @@ impl AutoStopState {
                 .scoped
                 .keys()
                 .any(|(on, scoped, ..)| on == account && scoped == id);
-        let newest = |map: OwnedMap| {
-            recorded_ids_of(id)
-                .iter()
-                .filter_map(|name| recorded_at(&self.owned, map, account, name))
-                .reduce(math_max)
-        };
-        let disowned = newest(OwnedMap::Disowned);
+        let disowned = self.newest_recorded(OwnedMap::Disowned, account, id);
         // an id scoped elsewhere owns nothing here, but a disown of it still stands (#4464 review)
         if elsewhere {
             return disowned.map(|_| false);
         }
-        let own = newest(OwnedMap::Ids);
+        let own = self.newest_recorded(OwnedMap::Ids, account, id);
         if own.is_none() && disowned.is_none() {
             return None;
         }

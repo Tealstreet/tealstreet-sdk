@@ -1759,6 +1759,11 @@ supplies no order authority; a COSIGNED one is ignored.
   trader excluded and could not know its earlier stops. Web sent only `mode` when this shipped, so
   such an account's pages keep Auto SL. If one names a newer revision than the resident has, the
   resident stops writing and says `client`, until that revision or a later one arrives whole.
+- **A report a client could not send** (over its size cap, or its settings reply lacked a record)
+  changes nothing here: the resident keeps running on the last whole report, and its pages stay stood
+  down. With none before, it never starts. A client that cannot send a changed policy should send that
+  revision with the mode alone, which hands writing back to the pages until a whole report arrives.
+  At a revision the resident already has whole, a mode-only report is ignored.
 - **An equal revision is delivered again.** The settings route does not raise it for an exclusion,
   a planned stop or an ownership change. The resident then takes the exclusions and planned stops, and
   the holds; the mode and frozen max loss need a newer one. An older frame is dropped by the session.
@@ -1943,7 +1948,21 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   Only symbol, side and venue ids are recorded, never key material.
   The box keeps that record beside the holds and sends it, whenever it changed since they last
   heard it and to every socket that joins, to live holders as `msg` op `auto-stop-owned`
-  `{autoStopOwned: {holds}}`; the client merges it into its ownership record and saves it.
+  `{autoStopOwned: {holds, ids}}`; the client merges it into its ownership record and saves it.
+  `ids` (TEAL-656) is `{<account>: {<stop id>: <epoch ms>}}`, the shape of the ownership record's own
+  `ids`: every stop the resident placed that the venue's orders list. A page reads an untagged stop
+  as the trader's, so without it a page closed during the write would never move that stop.
+  - It goes out in the frame that releases the hold, before any `client` that follows, and in the
+    whole record each joining socket hears (init or resume). A newly named stop alone sends a frame.
+  - It follows the venue: a stop replaced under a new id is named by the new id once it is listed,
+    and an id no longer listed is dropped. The frame names what is live, so a client adds its ids and
+    removes none.
+  - Each time is when the resident's write was held, so a trader's later disown of the id wins on the
+    client, delivered here or not. An id the trader took is not named.
+  - A member may be absent: no `holds` where none was ever recorded, no `ids` while no stop is named.
+  - Both maps are keyed by the name the receiving device gave the account.
+  - Ids live in this box's memory. A box restart before any client saved them loses them, and the
+    stop then reads as the trader's: left in place, never doubled, not moved.
   A delivered policy's `owned` is merged into the box's record (the box's own later releases win,
   so a stale copy never revives a hold) and every side it holds that the box does not is held
   again. What copies may carry is bounded: they never take the account past 200 held
@@ -2125,8 +2144,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   - clients saving `auto-stop-owned` into the ownership record, and the settings route
     and SQL merge keeping its `holds` map (TEAL-918; the box half, TEAL-875, is in place). Until then an
     unknown placement's side is free again after a full **box restart**, and its stop may be sent
-    a second time; confirmed ownership is not recorded at all, so after a restart an untagged
-    resident stop reads as the trader's;
+    a second time, and an untagged resident stop reads as the trader's after a restart. Confirmed
+    ownership is published as `ids` (TEAL-656) and comes back in the policy once a client saves it;
   - the rest of the web's one-whole-stop rules (TEAL-959). The crate keeps NX master's: the
     single slot on Bybit, HyroTrader, Orderly venues, Bitunix, WOO and paper, a whole stop of the
     trader's left alone on OKX and BloFin too, a sized stop split over WOO's max lot counted as

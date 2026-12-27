@@ -400,7 +400,21 @@ pub(crate) fn with_account_label(text: String, label: &str) -> String {
             }
         }
     }
-    data.insert("accountName".into(), label.into());
+    let named = data.insert("accountName".into(), label.into());
+    // the ownership record is keyed by account name, and a client reads only its own (TEAL-656)
+    if data.get("op").and_then(Value::as_str) == Some("auto-stop-owned")
+        && let Some(named) = named.as_ref().and_then(Value::as_str)
+        && let Some(maps) = data
+            .get_mut("data")
+            .and_then(|data| data.get_mut("autoStopOwned"))
+            .and_then(Value::as_object_mut)
+    {
+        for map in maps.values_mut().filter_map(Value::as_object_mut) {
+            if let Some(rows) = map.remove(named) {
+                map.insert(label.into(), rows);
+            }
+        }
+    }
     envelope(kind, frame["d"].take())
 }
 

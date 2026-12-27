@@ -993,6 +993,26 @@ fn a_residents_scoped_stops_read_back_for_its_successor() {
     assert!(successor.owns_auto_stop(&own, &[], ACCOUNT, T0));
 }
 
+// Rust only (TEAL-656): a held stop reads back at the time it was held, and one the trader took
+// after that does not read back at all, whenever the resident heard of it.
+#[test]
+fn a_resident_stop_reads_back_as_held_until_the_trader_takes_it() {
+    let mut resident = state().resident();
+    let scope = (SYMBOL, PositionSide::Long);
+    resident.remember_restored_auto_stop("auto-1", ACCOUNT, scope, T0, T0 + 20.0);
+    let times = |state: &AutoStopState| -> Vec<f64> {
+        state
+            .scoped_own_stops(ACCOUNT)
+            .map(|stop| stop.at)
+            .collect()
+    };
+    assert_eq!(times(&resident), [T0]);
+    resident.disown_auto_stops(&["auto-1".into()], ACCOUNT, T0 - 10.0);
+    assert_eq!(times(&resident), [T0], "control: an older disown");
+    resident.disown_auto_stops(&["auto-1".into()], ACCOUNT, T0 + 30.0);
+    assert!(times(&resident).is_empty());
+}
+
 // Rust only (#4464 review A6): a resident stop still resting keeps its scope however many ids the
 // resident remembers after it, as its account-wide record is kept fresh, so another symbol's order
 // sharing its id never becomes its own once the scoped map is full. The control is the same stop

@@ -5567,7 +5567,9 @@ async fn a_client_joining_and_leaving_inside_one_write_still_costs_the_settle() 
     world.resident.take_input(Input::Joined);
     world.held.set(false);
     world.resident.writing_out = false;
-    world.resident.after_write();
+    let policy = world.resident.policy.take().unwrap();
+    world.resident.after_write(&policy.state);
+    world.resident.policy = Some(policy);
     assert_eq!(world.writers(), vec![json!("resident"), json!("resident")]);
     clock.0.set(1_000_100.0);
     world.resident.deliver(&delivery(2, true));
@@ -7315,6 +7317,148 @@ async fn an_untagged_lost_placement_is_tried_again_once_a_later_list_shows_no_st
             world.placed().len(),
             placed,
             "asked {asked:?} stale {stale} resting {resting}"
+        );
+    }
+}
+
+/// The ids a record sent to a client names as the resident's stops.
+fn named(record: &Value) -> Vec<String> {
+    record["ids"][ACCOUNT]
+        .as_object()
+        .map(|ids| ids.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+// TEAL-656: a page reads an untagged stop as the trader's, so the frame that releases a hold names
+// the stop it was for, and says nothing again while nothing changes.
+#[tokio::test]
+async fn a_release_names_the_stop_it_was_for() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    world.venue.store.borrow_mut().venue = "bybit".into();
+    world.held.set(true);
+    world.stands_down.set(true);
+    world.resident.take_input(Input::Joined);
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    let trigger = world.placed()[0].trigger_price.unwrap();
+    let side = json!([SYMBOL, "sell"]).to_string();
+    let last = |world: &World| world.owned_frames().pop().unwrap();
+    assert_eq!(last(&world)["holds"][ACCOUNT][&side]["held"], true);
+    assert!(named(&last(&world)).is_empty(), "not shown yet");
+    rest(&world, vec![full_stop_at("auto-1", trigger)]);
+    clock.set(1_001_000.0);
+    world.resident.round(true).await;
+    let released = last(&world);
+    assert_eq!(released["holds"][ACCOUNT][&side]["held"], false);
+    assert_eq!(
+        released["ids"][ACCOUNT],
+        json!({ "auto-1": 1_000_000.0 }),
+        "at the time it was sent, so a trader's later disown wins"
+    );
+    let sent = world.owned_frames().len();
+    clock.set(1_002_000.0);
+    world.resident.round(true).await;
+    assert_eq!(world.owned_frames().len(), sent, "nothing changed");
+}
+
+// TEAL-656: a page closed for the whole write hears the stop's id when it joins, also from the
+// resident of an account rebuilt on this box.
+#[tokio::test]
+async fn a_page_joining_later_hears_the_stops_id() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let holds = Holds::default();
+    let trigger = confirmed_auto_1(&holds, &clock).await;
+    let mut rebuilt = world_holding(holds);
+    rest(&rebuilt, vec![full_stop_at("auto-1", trigger)]);
+    rebuilt.resident.deliver(&delivery(1, true));
+    clock.set(1_010_000.0);
+    rebuilt.resident.round(true).await;
+    for _ in 0..2 {
+        assert_eq!(named(&rebuilt.joined_record().await), ["auto-1"]);
+    }
+}
+
+// TEAL-656: the venue's new id for a moved stop is named in place of the old one, to a page
+// connected at the time and to one that joins after.
+#[tokio::test]
+async fn a_replaced_stop_is_named_by_its_new_id() {
+    let clock = ClockGuard::at(1_200_000.0);
+    let mut world = own_stop_to_move(Box::new(|command| match command {
+        Command::PlaceOrders { .. } => Ok(r#"["auto-9"]"#.to_owned()),
+        _ => Ok(r#"["auto-2"]"#.to_owned()),
+    }))
+    .await;
+    world.stands_down.set(true);
+    world.resident.round(true).await;
+    let amended = match &world.venue.sent.borrow()[1] {
+        Command::AmendOrder { price, .. } => price.unwrap(),
+        other => panic!("{other:?}"),
+    };
+    world.held.set(true);
+    world.resident.take_input(Input::Joined);
+    assert_eq!(
+        named(&world.owned_frames().pop().unwrap()),
+        ["auto-1"],
+        "control: the old one while it is all the venue lists"
+    );
+    rest(&world, vec![full_stop_at("auto-2", amended)]);
+    clock.set(1_201_000.0);
+    world.resident.round(true).await;
+    assert!(world.resident.held().is_empty(), "shown");
+    assert_eq!(named(&world.owned_frames().pop().unwrap()), ["auto-2"]);
+    assert_eq!(named(&world.joined_record().await), ["auto-2"]);
+}
+
+// TEAL-656: a stop the trader took is not named, or a page would move it. The control is a disown
+// from before the resident's stop.
+#[tokio::test]
+async fn a_stop_the_trader_took_is_not_named() {
+    let clock = ClockGuard::at(1_000_000.0);
+    for (disowned, expected) in [(1_005_000.0, vec![]), (900_000.0, vec!["auto-1"])] {
+        clock.set(1_000_000.0);
+        let (mut world, trigger) = placed_auto_1("bybit").await;
+        rest(&world, vec![full_stop_at("auto-1", trigger)]);
+        clock.set(1_001_000.0);
+        world.resident.round(true).await;
+        assert_eq!(named(&world.joined_record().await), ["auto-1"], "control");
+        clock.set(1_010_000.0);
+        world.resident.deliver(&Delivery {
+            owned: json!({ "disowned": { ACCOUNT: { "auto-1": disowned } } }),
+            ..delivery(2, true)
+        });
+        world.held.set(true);
+        world.stands_down.set(true);
+        world.resident.round(true).await;
+        world.resident.take_input(Input::Joined);
+        let record = world.owned_frames().pop().unwrap();
+        assert_eq!(named(&record), expected, "disowned at {disowned}");
+    }
+}
+
+// TEAL-656: a page saves the ids it heard, so after a box restart the resident knows its untagged
+// stop again and moves it. The control is a record without them: the stop reads as the trader's.
+#[tokio::test]
+async fn a_restarted_resident_knows_its_stop_from_the_saved_ids() {
+    for saved in [true, false] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let (mut first, trigger) = placed_auto_1("bybit").await;
+        rest(&first, vec![full_stop_at("auto-1", trigger)]);
+        clock.set(1_001_000.0);
+        first.resident.round(true).await;
+        let mut record = first.joined_record().await;
+        if !saved {
+            record.as_object_mut().unwrap().remove("ids").unwrap();
+        }
+        let mut restarted = world();
+        *restarted.venue.store.borrow_mut() = first.venue.store.borrow().clone();
+        clock.set(1_050_000.0);
+        restarted.resident.deliver(&delivery_with(&record));
+        restarted.resident.round(true).await;
+        assert_eq!(
+            moves_its_stop_on_an_add(&mut restarted, &clock).await,
+            saved,
+            "{record}"
         );
     }
 }
