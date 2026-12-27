@@ -168,7 +168,7 @@ fn an_order_known_only_by_the_client_id_it_was_sent_with_is_told_once() {
         2001.,
         Event::Command(Command::PlaceOrders { command: 7, orders }),
     );
-    let actions = e.drain_actions().collect();
+    let actions = e.drain_plain().collect();
     let end = safe_cex_engine::test_support::dispatch_now(&e) + 334.;
     let sent = advance_packet_timers(&mut e, actions, end);
     let write = sent.iter().find_map(|action| match action {

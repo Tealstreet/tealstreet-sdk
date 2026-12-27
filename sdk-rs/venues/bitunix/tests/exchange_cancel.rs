@@ -122,7 +122,10 @@ fn a_wrong_computer_clock_changes_nothing() {
 
 #[test]
 fn a_close_replayed_after_a_later_open_orders_read_is_silent() {
-    let (mut e, socket) = created("GTC", "");
+    let (mut e, socket) = startup();
+    let made = "2026-12-24T16:39:03.367735000Z";
+    let create = row("CREATE", "GTC", "NEW", made, "0", "");
+    event(&mut e, socket, &create);
     event(&mut e, socket, r#"{"op":"login","data":{"result":true}}"#);
     let close = row("CLOSE", "GTC", "SYSTEM_CANCELED", LATER, "0", "");
     event(&mut e, socket, &close);
@@ -131,7 +134,8 @@ fn a_close_replayed_after_a_later_open_orders_read_is_silent() {
     for action in e.drain_actions() {
         match action {
             Action::Notice(Notice::Event(event)) if event.code == "order.rejected" => tell += 1,
-            Action::SetTimer { timer, .. } => timers.push(timer),
+            // The open-orders read the CREATE asked for.
+            Action::SetTimer { timer, at_ms } if at_ms == 1100. => timers.push(timer),
             _ => {}
         }
     }
