@@ -34,7 +34,8 @@ const fixture = (command: string, answers: Answer[]) => {
     name: 'binance',
     store: {
       markets: ['BTC', 'ETH'].map((base) => ({
-        symbol: `${base}USDT`, base, quote: 'USDT', precision: { amount: 0.001, price: 0.5 },
+        id: `${base}USDT`, symbol: `${base}USDT`, base, quote: 'USDT', active: true,
+        precision: { amount: 0.001, price: 0.5 },
       })),
       tickers: [{ symbol: 'BTCUSDT', last: 50000 }, { symbol: 'ETHUSDT', last: 2000 }],
       positions: ['BTCUSDT', 'ETHUSDT'].map((symbol) => ({ symbol, side, contracts: 1, entryPrice: 1000 })),
