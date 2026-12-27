@@ -3320,6 +3320,20 @@ pub struct HyperliquidBuilder {
     pub fee_tenths_bps: u32,
 }
 
+/// Whether naming this `hyperliquidBuilder` builds the engine that naming none does.
+pub fn is_default_hyperliquid_builder(testnet: bool, address: &str, fee_tenths_bps: u64) -> bool {
+    #[cfg(feature = "hyperliquid")]
+    {
+        let default = Builder::default_for(testnet);
+        address.eq_ignore_ascii_case(&default.b) && fee_tenths_bps == u64::from(default.f)
+    }
+    #[cfg(not(feature = "hyperliquid"))]
+    {
+        let _ = (testnet, address, fee_tenths_bps);
+        false
+    }
+}
+
 #[cfg(feature = "lighter")]
 fn optional_lighter_index<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     #[derive(Deserialize)]
