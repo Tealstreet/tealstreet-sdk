@@ -239,6 +239,7 @@ pub fn unload_account(store: &mut Store) {
         bits.orders_stale = false;
         bits.positions = false;
         bits.positions_complete = false;
+        bits.positions_stale = false;
         bits.balance = false;
     });
 }
@@ -1034,6 +1035,7 @@ fn status(
         bits.tickers = has(loaded_flag::TICKERS);
         bits.positions = has(loaded_flag::POSITIONS);
         bits.positions_complete = bits.positions && has(loaded_flag::POSITIONS_COMPLETE);
+        bits.positions_stale = bits.positions && has(loaded_flag::POSITIONS_STALE);
     });
     store.set_hedged(flags & status_flag::HEDGED != 0);
     store.set_latency_sample(
@@ -1237,6 +1239,28 @@ pub(crate) mod tests {
         source.set_orders(Vec::new());
         ingest(&mut source, &mut state, &mut target, false);
         assert!(target.loaded().orders && !target.loaded().orders_stale);
+    }
+
+    /// TEAL-1099: the source alone says when its positions are listed again.
+    #[test]
+    fn stale_positions_round_trip_and_rows_alone_do_not_clear_them() {
+        let (mut source, mut target) = (Store::default(), Store::default());
+        let mut state = IngestState::default();
+        source.set_positions(Vec::new());
+        source.reconcile_positions(true);
+        ingest(&mut source, &mut state, &mut target, true);
+        assert!(target.positions_complete() && !target.loaded().positions_stale);
+        source.mark_positions_stale(1.);
+        ingest(&mut source, &mut state, &mut target, false);
+        assert!(target.loaded().positions && target.loaded().positions_stale);
+        assert!(!target.loaded().orders_stale);
+        target.set_frame_positions(Vec::new(), Vec::new());
+        assert!(target.loaded().positions_stale);
+        assert!(round_trip(&source).0.loaded().positions_stale);
+        source.set_positions(Vec::new());
+        source.reconcile_positions(true);
+        ingest(&mut source, &mut state, &mut target, false);
+        assert!(target.positions_complete() && !target.loaded().positions_stale);
     }
 
     /// Copy of `frame` keeping only `kinds` and its string table, as a split route sends it.
