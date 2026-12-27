@@ -14,7 +14,7 @@ measured [3228375](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/521
 in CI; sharing the existing decoders took off about 15 KB. What is left is the cancel, prove, place and
 put-back steps (about 12 KB), the shared lost-protection wording WOO had not linked before (about 6 KB),
 and their text and call sites. The size below is a local release build of this PR merged with master
-`389ab4d82d`, with Rust 1.99.0, wasm-bindgen 0.2.129 and Binaryen 132; the same setup builds the old WOO
+`b758681935`, with Rust 1.99.0, wasm-bindgen 0.2.129 and Binaryen 132; the same setup builds the old WOO
 source 198 B larger than CI. The cap is rule 17 on it: plus the 10240 B reserve, rounded up to a KiB.
 The combined cap is unchanged.
 
