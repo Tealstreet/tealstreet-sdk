@@ -552,6 +552,8 @@ Source: `PositionCommand.ts`.
 | `margin` / `bal` | Account margin / balance |
 | `bal --all`      | Multi-account view       |
 
+In every `--all` view the demo account has its own row but is left out of the total.
+
 Source: `MarginCommand.ts`.
 
 ---

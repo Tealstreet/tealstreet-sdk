@@ -233,7 +233,7 @@ impl AccountPort for Port {
             if !venue.resync {
                 let mut store = venue.store.borrow_mut();
                 store.positions.iter_mut().for_each(|p| {
-                    if p.symbol == symbol {
+                    if p.symbol == symbol && p.side == PositionSide::Long {
                         p.contracts = held.1;
                     }
                 });
@@ -659,4 +659,36 @@ async fn two_rows_of_one_leg_close_as_one() {
     let (venue, result) = run(venue, "close").await;
     assert_eq!(venue.sent.borrow().len(), 2);
     failed_with(&result, "100 of 200 is still open", "unknown");
+}
+
+/// Hedge mode: the other side stays open, and neither blocks nor proves this one.
+#[tokio::test(start_paused = true)]
+async fn closing_one_side_ignores_the_other() {
+    let row = |side: &str| json!({"symbol":"XLMUSDT","side":side,"contracts":100.});
+    let hedged = |read, open: Value| {
+        let mut venue = Venue::new(&["XLMUSDT"]);
+        venue.read = read;
+        if read == Read::Answers {
+            venue.answers = RefCell::new(vec![json!({"skipped":[],"open":open})]);
+        }
+        let mut short = long("XLMUSDT");
+        short.side = PositionSide::Short;
+        venue.store.borrow_mut().positions.push(short);
+        venue
+    };
+    for venue in [
+        hedged(Read::None, Value::Null),
+        hedged(Read::Answers, json!([row("short")])),
+    ] {
+        let (venue, result) = run(venue, "close long").await;
+        assert_eq!(result["success"], true, "{result}");
+        assert_eq!(said(&venue), "Positions closed");
+        assert_eq!(*venue.sent.borrow(), [("XLMUSDT".to_owned(), 100.)]);
+        let left = &venue.store.borrow().positions;
+        assert!(left.iter().all(|p| p.side == PositionSide::Short) && left.len() == 1);
+    }
+    let venue = hedged(Read::Answers, json!([row("long"), row("short")]));
+    let (_, result) = run(venue, "close long").await;
+    failed_with(&result, "XLMUSDT long was accepted, but", "unknown");
+    assert!(!result["error"].as_str().unwrap().contains("short"));
 }

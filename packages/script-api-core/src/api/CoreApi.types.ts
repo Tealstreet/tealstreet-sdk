@@ -463,7 +463,7 @@ export interface OrderQueryOpts extends AccountOpts {
 }
 
 export interface CombinedBalanceOpts {
-  /** When omitted, all streaming accounts are aggregated. */
+  /** When omitted, all streaming accounts are aggregated. The demo account is left out beside a real one. */
   readonly accounts?: readonly string[];
 }
 
