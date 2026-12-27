@@ -722,7 +722,8 @@ pub fn both_lists_current(
     orders_loaded && !orders_stale && positions_loaded && !positions_stale
 }
 
-/// TS: sideOpen. Open, flat or unproven, from the store rows.
+/// TS: sideOpen. Open, flat or unproven, from the store rows. An out-of-date list proves no side flat, so each
+/// caller keeps what it knew until the next current one (TEAL-1099).
 pub fn side_open(view: &StoreView<'_>, symbol: &str, side: PositionSide) -> Option<bool> {
     if !view.positions_loaded {
         return None;
@@ -734,7 +735,7 @@ pub fn side_open(view: &StoreView<'_>, symbol: &str, side: PositionSide) -> Opti
         .filter(|p| p.symbol == symbol && p.side == side)
         .collect();
     if rows.is_empty() {
-        return view.positions_complete.then_some(false);
+        return (view.positions_complete && !view.positions_stale).then_some(false);
     }
     if rows
         .iter()
@@ -742,9 +743,10 @@ pub fn side_open(view: &StoreView<'_>, symbol: &str, side: PositionSide) -> Opti
     {
         return Some(true);
     }
-    rows.iter()
-        .all(|row| row.contracts == 0.0 && row.notional == Some(0.0))
-        .then_some(false)
+    let flat = rows
+        .iter()
+        .all(|row| row.contracts == 0.0 && row.notional == Some(0.0));
+    (flat && !view.positions_stale).then_some(false)
 }
 
 /// TS: waitsForBalance (TEAL-1035). The side's max loss is a share of a balance not read yet
@@ -2039,7 +2041,7 @@ impl MaintainerState {
         };
         // an out-of-date list can miss an order on the symbol; past the wait it is all there is
         let orders_read = self.stale_orders_settled(account, orders_stale, now) && orders_loaded;
-        let positions_proven = positions_loaded && positions_complete;
+        let positions_proven = positions_loaded && positions_complete && !positions_stale;
         // whatever the wait: only current lists prove a resting entry gone (TEAL-1099)
         if both_lists_current(
             orders_loaded,
@@ -2116,7 +2118,7 @@ impl MaintainerState {
         }
         // TEAL-631: a side no pass visits (nothing on its symbol) ends its window, once the store
         // can say so
-        if positions_loaded && positions_complete && orders_loaded {
+        if positions_proven && orders_loaded {
             let kept: BTreeSet<String> = symbols.iter().cloned().collect();
             self.telemetry.end_windows(
                 account,
@@ -2924,6 +2926,7 @@ impl SidePass {
             ..
         }) = &plan
             && none.reason == AutoStopNoneReason::Flat
+            && !view.positions_stale
         {
             ctx.maintainer.forget_side_trigger(&k);
             ctx.maintainer.failed_moves.remove(&k);

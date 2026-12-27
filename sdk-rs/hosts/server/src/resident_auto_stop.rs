@@ -1104,7 +1104,7 @@ impl Unresolved {
             })
     }
 
-    /// A positions read proves its side flat, by the risk crate's `side_open`: an incomplete read
+    /// A positions read proves its side flat, by the risk crate's `side_open`: an out-of-date read, an incomplete one
     /// with no row of it, or a row of zero contracts with notional left, proves nothing.
     fn guards_nothing(&self, store: &AlgoStore, guards: PositionSide) -> bool {
         proven_flat(store, &self.symbol, guards)
@@ -1137,8 +1137,8 @@ fn store_lists_current(store: &AlgoStore) -> bool {
 }
 
 /// A positions read proves `side` of `symbol` flat, by the risk crate's `side_open`: an unloaded
-/// read, an incomplete one with no row of it, or a row of zero contracts with notional left,
-/// proves nothing.
+/// read, an out-of-date one, an incomplete one with no row of it, or a row of zero contracts with
+/// notional left, proves nothing.
 fn proven_flat(store: &AlgoStore, symbol: &str, side: PositionSide) -> bool {
     let loaded = store.loaded.unwrap_or_default();
     let positions: Vec<HostPosition> = store
@@ -1840,6 +1840,8 @@ impl Resident {
     /// Advertises the writer and, while it is the resident, maintains when `woken` or when it has
     /// just become the writer.
     async fn round(&mut self, woken: bool) {
+        // also when not the writer: a side can be proven flat with no row changed (TEAL-1099)
+        self.awaits_lists = !store_lists_current(&self.port.store());
         let mut settled = Settled::default();
         if let Some(mut policy) = self.policy.take() {
             settled = settle_shown(
@@ -2094,7 +2096,6 @@ impl Resident {
         };
         let all = self.snapshot(policy, None, now);
         self.note_balance();
-        self.awaits_lists = !store_lists_current(&self.port.store());
         let symbols = self.maintainer.begin_account_round(
             &mut policy.state,
             &self.account,

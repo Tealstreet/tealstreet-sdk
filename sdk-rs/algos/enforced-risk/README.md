@@ -309,6 +309,12 @@ the order list has been out of date for 15 s, and does not look at `positionsSta
 `host/flat_side_tests.rs` holds the cases; the web parity never moves the balance or drops
 `positionsComplete`, so it does not.
 
+**An out-of-date positions list proves no side flat** (`side_open` answers `None`, TEAL-1099), whether the side has no row
+there or one at zero, and however long it lasts. Until the next current list an exclusion or a pending one stays, a stop
+the exchange may put back is still waited for, the side's own legs stay ours, its unprotected window stays open, no
+leftover stop is cancelled, and the resident keeps a held write and a side's "already told" mark (`proven_flat`). A
+position such a list does show still counts as open. The web's `sideOpen` does not look at `positionsStale` yet.
+
 The wait on an out-of-date order list, for everything but that record, is the web's (`staleOrdersWaited`): 15 s, counted apart while the
 private connection is up and down, and started over once by an outage that long or by a drop after a
 steady minute. The host tells the connection with `note_connection`; without it the wait runs on the
