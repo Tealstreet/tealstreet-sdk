@@ -129,6 +129,13 @@ const timer = setTimeout(() => {
   console.error('Timed out');
   process.exit(1);
 }, 45_000);
+for (const [exchangeName, why] of [
+  ['hyperliquidspot', /enableSpotMarkets: true/],
+  ['bybit', /does not offer bybit/],
+] as const) {
+  const refused = client.addAccount({ accountName: 'Other', exchangeName, options: { key: '', secret: '' } });
+  await assert.rejects(refused, { message: why, outcome: 'notSent' });
+}
 const plain = await placed('Plain', {});
 assert.deepEqual(plain.builder, DEFAULT_BUILDER);
 assert.equal(plain.orders[0].b, true);

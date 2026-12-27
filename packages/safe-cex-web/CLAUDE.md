@@ -76,9 +76,11 @@ node --import tsx npm/test-requests.mts                       # the orders it re
 - **It takes the time from Hyperliquid** (`npm/src/hyperliquidTime.ts`), not from Bybit, safe-cex's
   default. The engine needs it: it edits a limit in place only against a quote at most 5 s old. A
   package without Hyperliquid needs another source.
-- **Adding a venue:** add its wasm family to `VENUES` in `npm/build.mjs`, a row to the README's venue
-  table, and a live test. Each is its own import, so an app's build holds only the venues it uses;
-  every packaged venue is still downloaded by `npm install`.
+- **It offers `hyperliquid` only**, one account for perps and spot (`enableSpotMarkets: true`). `hyperliquidspot`
+  is not in its `ExchangeName` and is refused at run time (`requireOffered` in `npm/src/index.ts`).
+- **Adding a venue:** add its names to `ExchangeName` in `npm/src/index.ts`, its wasm family to `VENUES`
+  in `npm/build.mjs`, a row to the README's venue table, and a live test. Each is its own import, so an
+  app's build holds only the venues it uses; every packaged venue is still downloaded by `npm install`.
 - **Node built-ins are empty stubs**, which Hyperliquid never reaches. Check a new venue's signing in
   a real browser: neither the type check nor the build notices a stub that is called.
 - `check-pack.mjs` refuses unexpected files, source maps, credentials, private hosts and any
