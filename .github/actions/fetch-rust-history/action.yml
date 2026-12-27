@@ -1,5 +1,5 @@
 name: Fetch targeted Rust history
-description: Fetch complete tested-source and landing ancestry without unrelated branches or tags
+description: Fetch complete tested-source and landing ancestry, with file contents only for the commits the guards read
 runs:
   using: composite
   steps:
