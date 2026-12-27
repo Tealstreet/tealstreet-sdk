@@ -172,7 +172,7 @@ describe('ExchangeWorker start that keeps timing out', () => {
     expect(retried).toBe(true);
     const warning = messages.find((m) => m.op === 'warning');
     expect(warning.data[0]).toContain('retrying');
-    expect(warning.data[1]).toEqual({ forceToast: true });
+    expect(warning.data[1]).toEqual({ forceToast: true, code: 'start.retrying' });
   });
 
   it('says so, forced, when the retries are spent', () => {
@@ -181,6 +181,6 @@ describe('ExchangeWorker start that keeps timing out', () => {
     expect(retried).toBe(false);
     const error = errorPayloads(messages)[0];
     expect(error.data[0]).toContain('did not finish loading');
-    expect(error.data[1]).toEqual({ forceToast: true });
+    expect(error.data[1]).toEqual({ forceToast: true, code: 'start.gave_up' });
   });
 });

@@ -224,6 +224,39 @@ fn a_nearer_stop_goes_only_after_the_hold() {
     }
 }
 
+// TEAL-1150: a fill not counted yet may mean the side's max loss is nearer than planned
+#[test]
+fn a_nearer_stop_stays_while_the_count_may_be_low() {
+    for mut world in worlds() {
+        world.orders.push(Rc::new(sized("near", 0.2, 58_500.0)));
+        world.count_may_be_low = true;
+        world.pass();
+        list_whole(&mut world);
+        run(&mut world, 60_000.0);
+        assert_eq!(world.cancelled().len(), 2, "{:?}", wrote(&world));
+        assert!(!world.cancelled().contains(&"near".into()));
+        world.count_may_be_low = false;
+        run(&mut world, 30_000.0);
+        assert!(world.cancelled().contains(&"near".into()));
+    }
+}
+
+// TEAL-1099: the position may have changed unseen, so the stops not replaced wait for a current list
+#[test]
+fn an_out_of_date_positions_list_cancels_only_the_replaced_stop() {
+    for mut world in worlds() {
+        world.pass();
+        list_whole(&mut world);
+        world.positions_stale = true;
+        run(&mut world, 60_000.0);
+        assert_eq!(wrote(&world), [PLACED, "cancel a"]);
+        world.positions_stale = false;
+        run(&mut world, 30_000.0);
+        assert_eq!(wrote(&world), [PLACED, "cancel a", "cancel b"]);
+        assert!(world.warnings().is_empty());
+    }
+}
+
 #[test]
 fn no_other_venue_gathers() {
     let mut world = World::new();

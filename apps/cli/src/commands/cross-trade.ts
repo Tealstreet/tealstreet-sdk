@@ -14,6 +14,7 @@ import {
   type StoredCrossTradeConfig,
 } from '../cross-trade-store';
 import { BRAND } from '../brand';
+import { commaNumberHint, parseOrderNumber } from '@tealstreet/cli-core/src/order/orderNumber';
 
 const SUPPORTED_EXECUTIONS: CrossTradeExecution[] = ['LimitSlippage', 'Market', 'Chase'];
 
@@ -75,9 +76,9 @@ export function registerCrossTradeCommand(program: Command): void {
         process.exitCode = 1;
         return;
       }
-      const weight = Number.parseFloat(options.weight);
+      const weight = parseOrderNumber(options.weight);
       if (!Number.isFinite(weight)) {
-        console.log(chalk.red(`Invalid --weight: ${options.weight}`));
+        console.log(chalk.red(`Invalid --weight: ${commaNumberHint(options.weight) ?? options.weight}`));
         process.exitCode = 1;
         return;
       }
