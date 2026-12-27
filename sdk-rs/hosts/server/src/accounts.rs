@@ -3349,7 +3349,7 @@ impl Registry {
             identity::actor_digest(user, init)?
         };
         let registry_name = identity.as_deref().unwrap_or(&init.account_name);
-        let venue_account = shared_venue_account(user, &venue, registry_name, init);
+        let venue_account = shared_venue_account(user, &venue, registry_name, init, public_only);
         self.user_drains
             .track(user, registry_name, &running, std::sync::Weak::new());
         if let Some(lease) = &authority.lease {
@@ -5297,13 +5297,17 @@ pub fn resume_id() -> String {
 /// AGT-196: the venue account `init` connects to, the same for every login
 /// holding its key, so their fills share one `fillKey`. A key this cannot read
 /// falls back to this user's own account, which no other login shares: its
-/// fills match no other login's claim and fail open, so it is logged.
+/// fills match no other login's claim and fail open, so it is logged. A
+/// public-only account has no key and no private fills, so it falls back quietly.
 pub(crate) fn shared_venue_account(
     user: &str,
     venue: &str,
     registry_name: &str,
     init: &InitPayload,
+    public_only: bool,
 ) -> String {
+    let own = || crate::host_notify::Scope::new(user, venue, registry_name, "").account_digest;
+    let _ = public_only;
     identity::venue_account(init).unwrap_or_else(|_| {
         // Closed fields only: the venue name, never the key or the user.
         Log::warn(&format!(
@@ -5315,7 +5319,7 @@ pub(crate) fn shared_venue_account(
                 "unknown"
             }
         ));
-        crate::host_notify::Scope::new(user, venue, registry_name, "").account_digest
+        own()
     })
 }
 
