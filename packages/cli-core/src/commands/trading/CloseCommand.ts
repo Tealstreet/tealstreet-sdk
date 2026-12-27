@@ -13,7 +13,8 @@ import {
 import { assertCloseLikeOrderAmount } from '@tealstreet/script-api-core/src/order/orderPricing';
 import { serializeCommandError, type SerializedCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
 import { closeSelectorOf, isSizeToken } from '../../order/orderTokens';
-import { provePositions } from '../../order/positionProof';
+import { positionsStale, provePositions } from '../../order/positionProof';
+import type { PositionList } from '../../types';
 
 type Exchange = NonNullable<CommandContext['exchange']>;
 
@@ -141,11 +142,13 @@ export class CloseCommand extends TradingBaseCommand {
       [PositionSide.Long, PositionSide.Short].filter((leg) => closes.attempted.has(legOf({ symbol, side: leg })))
         .length;
 
-    // Symbols whose listed rows may not be the whole answer: none, or one leg where the account can hold two.
+    // Symbols whose listed rows may not be the whole answer: none, one leg where the account can hold two, or any from
+    // an out-of-date list, where even the side can have changed.
+    const stale = positionsStale(exchange);
     const hedged = (p: Position) => exchange.store?.options?.isHedged || p.positionMode === PositionMode.Hedged;
     const unsure = possibleSymbols.filter((symbol) => {
       const rows = openOn(symbol);
-      return rows.length === 0 || (!side && rows.some(hedged) && new Set(rows.map((p) => p.side)).size === 1);
+      return stale || rows.length === 0 || (!side && rows.some(hedged) && new Set(rows.map((p) => p.side)).size === 1);
     });
 
     const closeListed = async (symbols: readonly string[]): Promise<void> => {
@@ -163,7 +166,8 @@ export class CloseCommand extends TradingBaseCommand {
     };
 
     const prove = provePositions(exchange);
-    // A second leg makes a partial close ambiguous, so that one looks first. A full close sends what it sees at once.
+    // A second leg makes a partial close ambiguous, and an old size makes it wrong, so those look first. A full close
+    // sends what it sees at once.
     let leftOut = sizeArg && unsure.length > 0 ? await prove() : undefined;
     const ambiguous = sizeArg && possibleSymbols.find((symbol) => openOn(symbol).length > 1);
     if (ambiguous) {
@@ -183,6 +187,8 @@ export class CloseCommand extends TradingBaseCommand {
       await closeListed(unsure);
     }
 
+    const { stillOpen, list } = await confirmClosed(exchange, closes.full);
+    if (list) leftOut = this.leftOutOf(list, closes, side);
     const proven = (symbol: string) => leftOut !== undefined && !leftOut.includes(symbol);
     const flat = unsure.filter((symbol) => attemptedOn(symbol) === 0 && proven(symbol));
     const unlisted = unsure.filter((symbol) => attemptedOn(symbol) === 0 && !proven(symbol));
@@ -201,7 +207,7 @@ export class CloseCommand extends TradingBaseCommand {
       return this.success();
     }
     const partial = sizeArg && closes.full.length < closes.placed;
-    const failed = await this.settle(ctx, exchange, closes, notes.join('. '), () => {
+    const failed = this.settle(ctx, closes, stillOpen, notes.join('. '), () => {
       if (partial) return 'Partial close placed';
       return notes.length > 0 ? `Closed ${closes.placed} listed position(s)` : 'Positions closed';
     });
@@ -240,18 +246,26 @@ export class CloseCommand extends TradingBaseCommand {
     return new Error('not sent');
   }
 
+  /** The symbols a proven list can't account for: skipped, or open with no close sent. */
+  private leftOutOf(list: PositionList, closes: Closes, side?: PositionSide): string[] {
+    const open = list.open.filter(
+      (row) => row.contracts !== 0 && (!side || row.side === side) && !closes.attempted.has(legOf(row)),
+    );
+    return [...list.skipped, ...open.map((row) => row.symbol)];
+  }
+
   /**
-   * Waits until the full closes are proven, and prints `said` only when none was refused or is still open. `unsure`
-   * names what the position list may have left out. Returns the failure, if any.
+   * Prints `said` only when no close was refused or is still open. `unsure` names what the position list may have left
+   * out. Returns the failure, if any.
    */
-  private async settle(
+  private settle(
     ctx: CommandContext,
-    exchange: Exchange,
     closes: Closes,
+    stillOpen: Error | undefined,
     unsure: string,
     said: () => string,
-  ): Promise<CommandResult | undefined> {
-    const failure = combineCloseFailures(closes.refused, await confirmClosed(exchange, closes.full), closes.placed);
+  ): CommandResult | undefined {
+    const failure = combineCloseFailures(closes.refused, stillOpen, closes.placed);
     if (!failure) this.printSuccess(ctx, said());
     return failure || unsure ? this.failed(failure, unsure) : undefined;
   }
@@ -349,10 +363,19 @@ export class CloseCommand extends TradingBaseCommand {
     };
 
     const prove = provePositions(exchange);
-    await closeListed();
-    // The listed ones never wait for this read. It may show positions the store didn't have yet.
-    const leftOut = await prove();
-    await closeListed();
+    let leftOut: readonly string[] | undefined;
+    if (sizeArg && positionsStale(exchange)) {
+      // An out-of-date size makes a partial close wrong, so it looks first.
+      leftOut = await prove();
+      await closeListed();
+    } else {
+      await closeListed();
+      // The listed ones never wait for this read. It may show positions the store didn't have yet.
+      leftOut = await prove();
+      await closeListed();
+    }
+    const { stillOpen, list } = await confirmClosed(exchange, closes.full);
+    if (list) leftOut = this.leftOutOf(list, closes, side);
 
     const skippedNote = skipped.size > 0 ? ` (skipped whitelisted: ${[...skipped].sort().join(', ')})` : '';
     const proven = leftOut?.every(whitelisted) === true;
@@ -360,7 +383,7 @@ export class CloseCommand extends TradingBaseCommand {
       if (!proven)
         return this.failed(
           undefined,
-          `No ${label} positions are listed, ${UNCONFIRMED} one may still be open. Nothing was closed${skippedNote}`,
+          `No ${side ? `${side} ` : ''}positions are listed, ${UNCONFIRMED} one may still be open. Nothing was closed${skippedNote}`,
         );
       this.printInfo(ctx, `No open ${side ? `${side} ` : ''}positions${skippedNote}`);
       return this.success();
@@ -368,7 +391,7 @@ export class CloseCommand extends TradingBaseCommand {
     const unsure = proven
       ? ''
       : `This covers only the listed positions. The position list couldn't be confirmed, so another ${held} may still be open`;
-    const failed = await this.settle(ctx, exchange, closes, unsure, () =>
+    const failed = this.settle(ctx, closes, stillOpen, unsure, () =>
       closes.full.length === closes.placed
         ? `Closed ${closes.placed} ${label} position(s)`
         : `Partial close placed on ${closes.placed} ${label} position(s)`,

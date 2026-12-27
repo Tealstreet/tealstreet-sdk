@@ -1,4 +1,4 @@
-use super::{Exec, Host, Pending, call_outcome, log, message_of, reply};
+use super::{Chain, Exec, Host, Pending, call_outcome, log, message_of, reply};
 use serde_json::{Value, json};
 
 pub(super) struct ExpiredOutcome {
@@ -107,16 +107,22 @@ impl Exec {
             completed,
             nothing_sent,
         } = outcome;
-        let skipped_steps = chain
-            .and_then(|id| self.chains.remove(&id))
-            .is_some_and(|chain| !chain.steps.is_empty());
+        let mut left = chain.and_then(|id| self.chains.remove(&id));
+        let skipped_steps = left.as_ref().is_some_and(|chain| !chain.steps.is_empty());
+        let stopped = left
+            .as_mut()
+            .filter(|_| !completed)
+            .and_then(Chain::stop_after_close);
         let success = completed && !skipped_steps;
         let mut message = format!("Command reached its time limit. {message}");
         if skipped_steps {
             if !message.ends_with(['.', '?', '!']) {
                 message.push('.');
             }
-            message.push_str(" Remaining command steps were not run.");
+            match stopped {
+                Some(stopped) => message.push_str(&format!(" {stopped}.")),
+                None => message.push_str(" Remaining command steps were not run."),
+            }
         }
         if !order_ids.is_empty() {
             let ids = order_ids

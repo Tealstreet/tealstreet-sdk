@@ -197,7 +197,11 @@ impl AccountPort for Port {
             if venue.lists {
                 let truth = venue.truth.borrow();
                 let open = truth.iter().filter(|(_, size)| *size > 0.);
-                venue.store.borrow_mut().positions = open.map(|(s, _)| long(s)).collect();
+                let rows = open.map(|(symbol, size)| Position {
+                    contracts: *size,
+                    ..long(symbol)
+                });
+                venue.store.borrow_mut().positions = rows.collect();
             }
             return Box::pin(async move {
                 match venue.read {
@@ -691,4 +695,151 @@ async fn closing_one_side_ignores_the_other() {
     let (_, result) = run(venue, "close long").await;
     failed_with(&result, "XLMUSDT long was accepted, but", "unknown");
     assert!(!result["error"].as_str().unwrap().contains("short"));
+}
+
+/// The engine keeps the complete flag when the private stream drops: only the stale one says it is old.
+fn out_of_date(symbols: &[&str], read: Read) -> Venue {
+    let mut venue = Venue::new(symbols);
+    venue.read = read;
+    let mut store = venue.store.borrow_mut();
+    store.loaded.as_mut().unwrap().positions_stale = true;
+    for position in &mut store.positions {
+        position.position_mode = Some(PositionMode::Oneway);
+    }
+    drop(store);
+    venue
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_out_of_date_list_never_says_nothing_is_open() {
+    for command in [
+        "close",
+        "close short",
+        "close all",
+        "close longs",
+        "close 50%",
+    ] {
+        let (venue, result) = run(out_of_date(&[], Read::None), command).await;
+        failed_with(
+            &result,
+            "the position list couldn't be confirmed",
+            "unknown",
+        );
+        failed_with(&result, "Nothing was closed", "unknown");
+        assert!(!said(&venue).contains("No open"), "{command}");
+        let (venue, result) = run(out_of_date(&[], Read::Answers), command).await;
+        assert_eq!(result["success"], true, "{command}: {result}");
+        assert!(said(&venue).contains("No open"), "{command}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_out_of_date_list_does_not_prove_a_close() {
+    let (venue, result) = run(out_of_date(&["XLMUSDT"], Read::None), "close").await;
+    assert_eq!(venue.sent.borrow().len(), 1);
+    failed_with(&result, UNCONFIRMED, "unknown");
+    // The listed side is gone and nothing says the other one is not open.
+    let (_, result) = run(out_of_date(&["XLMUSDT"], Read::Answers), "close").await;
+    assert_eq!(result["success"], true, "{result}");
+    let short = json!([{"symbol":"XLMUSDT","side":"short","contracts":100.}]);
+    let venue = out_of_date(&["XLMUSDT"], Read::Answers);
+    venue
+        .answers
+        .replace(vec![json!({"skipped":[],"open":short})]);
+    let (_, result) = run(venue, "close").await;
+    failed_with(&result, "the other may still be open", "unknown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_partial_close_reads_an_out_of_date_size_first() {
+    for command in ["close 50%", "close all 50%"] {
+        let mut venue = out_of_date(&["XLMUSDT"], Read::Answers);
+        venue.lists = true;
+        venue.truth.borrow_mut()[0].1 = 60.;
+        let (venue, _) = run(venue, command).await;
+        assert_eq!(venue.reads.get(), 1, "{command}");
+        assert_eq!(*venue.sent.borrow(), [("XLMUSDT".to_owned(), 30.)]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_read_proves_what_the_first_one_could_not() {
+    let flat = || json!({"skipped":[],"open":[]});
+    let other = json!({"skipped":[],"open":[{"symbol":"ADAUSDT","side":"long","contracts":100.}]});
+    for command in ["close", "close all"] {
+        let mut venue = Venue::new(&["XLMUSDT"]);
+        venue.read = Read::Answers;
+        venue.answers.replace(vec![json!([]), flat()]);
+        let (_, result) = run(venue, command).await;
+        assert_eq!(result["success"], true, "{command}: {result}");
+    }
+    let mut venue = Venue::new(&["XLMUSDT"]);
+    venue.read = Read::Answers;
+    venue.answers.replace(vec![json!([]), other]);
+    let (_, result) = run(venue, "close all").await;
+    failed_with(&result, "another position may still be open", "unknown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_whole_close_says_what_rounding_left() {
+    for command in ["close", "close 100%", "close 100%pos", "close all 100%"] {
+        let venue = Venue::new(&["XLMUSDT"]);
+        venue.store.borrow_mut().positions[0].contracts = 100.3;
+        venue.truth.borrow_mut()[0].1 = 100.3;
+        let (venue, result) = run(venue, command).await;
+        assert_eq!(venue.sent.borrow()[0].1, 100.);
+        failed_with(&result, "is only partly closed: 0.", "unknown");
+        assert!(!said(&venue).contains("Partial close placed"), "{command}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_close_stops_the_steps_after_it_and_names_them() {
+    let skipped = "Chain stopped after a failed step. Not run: buy $100; echo done";
+    for head in ["close", "c", "close all"] {
+        let mut venue = Venue::new(&["XLMUSDT"]);
+        venue.fill = 0.;
+        let (venue, result) = run(venue, &format!("{head}; buy $100; echo done")).await;
+        failed_with(&result, "100 may still be open", "unknown");
+        failed_with(&result, skipped, "unknown");
+        assert_eq!(venue.sent.borrow().len(), 1, "nothing after {head}");
+        let events = venue.events.borrow();
+        let mut errors = events.iter().filter(|(op, _)| op == "error");
+        assert!(errors.any(|(_, data)| data.as_str().unwrap().contains(skipped)));
+    }
+    // Refused before anything is sent: the same rule.
+    let venue = Venue::new(&["XLMUSDT"]);
+    let mut short = long("XLMUSDT");
+    short.side = PositionSide::Short;
+    venue.store.borrow_mut().positions.push(short);
+    let (venue, result) = run(venue, "close 50%; echo done").await;
+    assert!(venue.sent.borrow().is_empty());
+    let error = result["error"].as_str().unwrap();
+    assert!(
+        error.contains("Multiple positions") && error.contains("Not run: echo done"),
+        "{error}"
+    );
+    let (venue, result) = run(Venue::new(&["XLMUSDT"]), "close; echo done").await;
+    assert_eq!(result["success"], true, "{result}");
+    assert!(said(&venue).contains("done"), "a proven close goes on");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_action_does_not_wait_for_a_read() {
+    let mut venue = Venue::new(&["XLMUSDT"]);
+    venue.read = Read::Hangs;
+    let venue = Rc::new(venue);
+    LocalSet::new()
+        .run_until(async {
+            let _cx = start(&venue, "close; buy $100");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(venue.reads.get(), 1, "a read is out");
+            assert!(result(&venue).is_none());
+            venue.expired.set(true);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let result = result(&venue).expect("ends at the deadline, not at the read's limit");
+            failed_with(&result, "Not run: buy $100.", "unknown");
+            assert_eq!(venue.sent.borrow().len(), 1);
+        })
+        .await;
 }

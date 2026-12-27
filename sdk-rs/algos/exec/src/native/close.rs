@@ -128,14 +128,19 @@ impl Adapter {
         );
         // As it was before the send: a fill can clear the flag.
         let complete = self.list_complete();
+        let stale = self.list_stale();
         let mut closes = Closes::default();
         let listed = protection::close_targets(scope, &self.snapshot());
-        // Symbols whose listed rows may not be the whole answer: none, or one leg where there can be two.
+        // Symbols whose listed rows may not be the whole answer: none, one leg where there can be
+        // two, or any from an out-of-date list, where even the side can have changed.
         let unsure: Vec<&str> = named
             .iter()
             .flatten()
             .copied()
             .filter(|symbol| {
+                if stale {
+                    return true;
+                }
                 let mut rows = listed.iter().filter(|p| p["symbol"] == *symbol);
                 let Some(first) = rows.next() else {
                     return true;
@@ -147,8 +152,8 @@ impl Adapter {
             .collect();
         let look = named.is_none() || !unsure.is_empty();
         let mut read = None;
-        if look && sized && named.is_some() {
-            // A second leg makes a partial close ambiguous, so that one looks first.
+        if look && sized && (named.is_some() || stale) {
+            // A second leg makes a partial close ambiguous, and an old size makes it wrong, so those look first.
             read = self.current_list(complete).await;
             let listed = protection::close_targets(scope, &self.snapshot());
             if let Some(message) = protection::ambiguous_close(scope, &listed) {
@@ -172,7 +177,8 @@ impl Adapter {
             error["message"] = json!(format!("{cuts}{}", message_of(error)));
             return Err(error.take());
         }
-        self.confirm_closed(&mut closes.sent).await;
+        // The exchange's latest answer counts: it can prove what an earlier read could not.
+        read = self.confirm_closed(&mut closes.sent).await.or(read);
 
         // Rows only the read has were not closed, so they leave their symbol unproven.
         let left: Option<Vec<&str>> = read.as_ref().map(|read| {
@@ -223,8 +229,10 @@ impl Adapter {
             }
         } else if left.as_ref().is_none_or(|left| !left.is_empty()) {
             unproven = if closes.attempted.is_empty() {
-                let label = if side.is_empty() { "open" } else { side };
-                format!("No {label} positions are listed, {UNCONFIRMED} one may still be open")
+                format!(
+                    "{}positions are listed, {UNCONFIRMED} one may still be open",
+                    words("No ")
+                )
             } else {
                 format!(
                     "This covers only the listed positions. The position list couldn't be confirmed, so {}position may still be open",
@@ -390,8 +398,10 @@ impl Adapter {
     }
 
     /// Acceptance is not a close: waits until one read shows every side flat, and leaves in `sent`
-    /// what is not proven gone. A side seen flat before is asked again with the others.
-    async fn confirm_closed(&self, sent: &mut Vec<Sent>) {
+    /// what is not proven gone. A side seen flat before is asked again with the others. Returns the
+    /// last list the exchange answered.
+    async fn confirm_closed(&self, sent: &mut Vec<Sent>) -> Option<FreshRead> {
+        let mut latest = None;
         let started = Instant::now();
         let elapsed = || started.elapsed().as_secs_f64() * 1000.;
         let gone = |close: &Sent| close.proven == Some(0.);
@@ -402,7 +412,8 @@ impl Adapter {
                 .iter()
                 .all(|close| gone(close) || self.stored(close) == 0.);
             if looks_closed || last {
-                self.prove(sent, READ_LIMIT_MS - elapsed()).await;
+                let read = self.prove(sent, READ_LIMIT_MS - elapsed()).await;
+                latest = read.or(latest);
             }
             if last {
                 break;
@@ -412,11 +423,21 @@ impl Adapter {
             }
         }
         sent.retain(|close| !gone(close));
+        latest
     }
 
+    /// The private stream dropped and the positions were not listed since: the rows are old.
+    fn list_stale(&self) -> bool {
+        let store = self.cx.port.store();
+        store.loaded.is_some_and(|loaded| loaded.positions_stale)
+    }
+
+    /// The engine keeps `positions_complete` through a gap, so an out-of-date list needs its own check.
     fn list_complete(&self) -> bool {
         let store = self.cx.port.store();
-        store.loaded.is_some_and(|loaded| loaded.positions_complete)
+        store
+            .loaded
+            .is_some_and(|loaded| loaded.positions_complete && !loaded.positions_stale)
     }
 
     /// Proof of what is open now, or `None`. Where the venue can be asked, only a read issued now
@@ -428,37 +449,49 @@ impl Adapter {
                 open: Vec::new(),
             });
         }
-        if self.past_deadline() {
-            return None;
+        self.fresh_read(READ_LIMIT_MS).await
+    }
+
+    /// The exchange's answer, or `None` when it failed or `ms` or the action's deadline came first.
+    async fn fresh_read(&self, ms: f64) -> Option<FreshRead> {
+        let started = Instant::now();
+        let mut read = pin!(self.read_fresh_positions());
+        loop {
+            let left = (ms - started.elapsed().as_secs_f64() * 1000.).ceil();
+            if left <= 0. || self.past_deadline() {
+                return None;
+            }
+            if let Some(answer) = within(read.as_mut(), POLL_MS.min(left as u64)).await {
+                return answer.ok();
+            }
         }
-        let read = within(self.read_fresh_positions(), READ_LIMIT_MS as u64).await;
-        read.and_then(Result::ok)
     }
 
     /// Reads a complete current list: one issued now, or the store with the engine's own proof
     /// where the venue has no such read. A resync empties the store without anything closing.
-    async fn prove(&self, left: &mut [Sent], wait_ms: f64) {
-        if self.cx.port.capabilities().fresh_positions {
-            let read = within(self.read_fresh_positions(), wait_ms.max(0.) as u64).await;
-            let read: Option<FreshRead> = read.and_then(Result::ok);
+    /// Returns the read, which also proves what else is open; a store proven only now does not.
+    async fn prove(&self, left: &mut [Sent], wait_ms: f64) -> Option<FreshRead> {
+        if !self.cx.port.capabilities().fresh_positions {
+            let complete = self.list_complete();
             for close in left {
-                close.proven = read
-                    .as_ref()
-                    .filter(|read| !read.skipped.contains(&close.symbol))
-                    .map(|read| {
-                        close.size_in(
-                            read.open
-                                .iter()
-                                .map(|r| (r.symbol.as_str(), r.side.as_str(), r.contracts)),
-                        )
-                    });
+                close.proven = complete.then(|| self.stored(close));
             }
-            return;
+            return None;
         }
-        let complete = self.list_complete();
+        let read = self.fresh_read(wait_ms).await;
         for close in left {
-            close.proven = complete.then(|| self.stored(close));
+            close.proven = read
+                .as_ref()
+                .filter(|read| !read.skipped.contains(&close.symbol))
+                .map(|read| {
+                    close.size_in(
+                        read.open
+                            .iter()
+                            .map(|r| (r.symbol.as_str(), r.side.as_str(), r.contracts)),
+                    )
+                });
         }
+        read
     }
 
     fn stored(&self, close: &Sent) -> f64 {

@@ -83,10 +83,25 @@ struct Chain {
     /// The next step's prices were read, or could not be.
     priced: bool,
     wait_barrier: bool,
+    /// The step running is a `close`: nothing after it may run unless it is confirmed.
+    close_step: bool,
     symbol: String,
     req_id: Option<Value>,
     steps: VecDeque<String>,
     last: Option<Value>,
+}
+impl Chain {
+    /// Drops the steps after a failed `close` and names them, in the CLI runner's words.
+    fn stop_after_close(&mut self) -> Option<String> {
+        if !self.close_step || self.steps.is_empty() {
+            return None;
+        }
+        let steps: Vec<_> = self.steps.drain(..).collect();
+        Some(format!(
+            "Chain stopped after a failed step. Not run: {}",
+            steps.join("; ")
+        ))
+    }
 }
 struct Pending {
     #[cfg(not(target_arch = "wasm32"))]
@@ -292,6 +307,7 @@ impl Exec {
             Chain {
                 priced: false,
                 wait_barrier: false,
+                close_step: false,
                 symbol: object
                     .get("symbol")
                     .and_then(Value::as_str)
@@ -404,12 +420,19 @@ impl Exec {
                 }
                 result
             }
-            Err(error) => {
-                let original = error
+            Err(mut error) => {
+                let mut message = error
                     .get("message")
                     .and_then(Value::as_str)
-                    .unwrap_or("Command failed");
-                let message = original.to_string();
+                    .unwrap_or("Command failed")
+                    .to_string();
+                let chain = pending.chain.and_then(|id| self.chains.get_mut(&id));
+                if let Some(stopped) = chain.and_then(Chain::stop_after_close) {
+                    message = format!("{message}\n{stopped}");
+                    if let Some(details) = error.as_object_mut() {
+                        details.insert("message".into(), json!(message));
+                    }
+                }
                 log(
                     host,
                     &pending.req_id,
@@ -579,12 +602,11 @@ impl Exec {
                 None => (false, text.as_str()),
             };
             if !parallel {
-                chain.wait_barrier = matches!(
-                    positional(text)
-                        .first()
-                        .and_then(|head| display::canonical(head)),
-                    Some("wait" | "sleep")
-                );
+                let head = positional(text)
+                    .first()
+                    .and_then(|head| display::canonical(head));
+                chain.wait_barrier = matches!(head, Some("wait" | "sleep"));
+                chain.close_step = head == Some("close");
             }
             #[cfg(not(target_arch = "wasm32"))]
             let step = self
@@ -609,6 +631,12 @@ impl Exec {
                     if !parallel {
                         if chain.wait_barrier && result["success"] == false {
                             stop_wait_chain(&mut chain, &mut result, host);
+                        }
+                        if result["success"] == false
+                            && let Some(stopped) = chain.stop_after_close()
+                        {
+                            let error = result["error"].as_str().unwrap_or("Command failed");
+                            result["error"] = json!(format!("{error}\n{stopped}"));
                         }
                         if chain.req_id.is_none()
                             && result["handled"] == true

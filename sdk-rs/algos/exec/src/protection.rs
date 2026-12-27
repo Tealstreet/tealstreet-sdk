@@ -191,7 +191,8 @@ pub(crate) fn prepare_close(
     } else {
         "buy"
     };
-    let amount = if let Some(size) = size {
+    // All of it is the position's own size: rounding a percentage first would leave the rest unsaid.
+    let amount = if let Some(size) = size.filter(|size| !whole_position(size)) {
         Placement::sized(symbol, side, size, true)
             .size(
                 store,
@@ -213,6 +214,14 @@ pub(crate) fn prepare_close(
     )?;
     let full = amount >= full;
     Ok(CloseLeg { order, full, cut })
+}
+/// `100%` of a position, or more.
+fn whole_position(size: &str) -> bool {
+    let size = size.trim();
+    let percent = size.strip_suffix("%pos").or_else(|| size.strip_suffix('%'));
+    percent
+        .and_then(|percent| number(percent.trim_start_matches('+')))
+        .is_some_and(|percent| percent >= 100.)
 }
 fn stop(symbol: &str, args: &[String], store: &Value, raw: &str) -> Result<Evaluation, String> {
     let target = target(symbol, args, store, &["buy", "sell", "at", "trigger"]);
