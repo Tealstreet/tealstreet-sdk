@@ -152,6 +152,7 @@ fn dispatched_ambiguous_protective_writes_are_unknown_without_put_back() {
                 let mut order = opts(OrderType::Limit);
                 order.client_order_id = None;
                 order.stop_loss = Some(90.);
+                order.time_in_force = Some(TimeInForce::ImmediateOrCancel);
                 place(&mut h, 91, vec![order]);
                 let entry = h.take("/orders");
                 let payload: Payload =
@@ -347,6 +348,7 @@ fn brackets_have_individual_signatures_and_accept_child_responses_without_a_clie
     order.client_order_id = None;
     order.take_profit = Some(110.);
     order.stop_loss = Some(90.);
+    order.time_in_force = Some(TimeInForce::ImmediateOrCancel);
     place(&mut h, 9, vec![order]);
     let main = h.take("/orders");
     let payload: Payload = serde_json::from_str(main.body.as_deref().unwrap()).unwrap();
@@ -398,6 +400,7 @@ fn bracket_entry(h: &mut Harness, command: u32, next: Option<PlaceOrderOpts>) {
     order.client_order_id = None;
     order.take_profit = Some(110.);
     order.stop_loss = Some(90.);
+    order.time_in_force = Some(TimeInForce::ImmediateOrCancel);
     place(
         h,
         command,
@@ -462,6 +465,38 @@ fn a_rejected_stop_loss_keeps_the_take_profit_and_the_next_order() {
         "TP/SL stop-loss placement failed: Paradex HTTP 400: REJECTED"
     ));
 }
+/// A flat Paradex account refuses the reduce-only legs, so the entry would fill unprotected.
+#[test]
+fn a_resting_entry_with_a_leg_is_refused_whole_and_unsent() {
+    for (tif, leg_is_stop) in [
+        (None, true),
+        (None, false),
+        (Some(TimeInForce::GoodTillCancel), true),
+        (Some(TimeInForce::PostOnly), false),
+    ] {
+        let mut h = private();
+        let mut plain = opts(OrderType::Limit);
+        plain.client_order_id = Some("plain".into());
+        let mut entry = opts(OrderType::Limit);
+        entry.client_order_id = None;
+        entry.time_in_force = tif;
+        if leg_is_stop {
+            entry.stop_loss = Some(90.);
+        } else {
+            entry.take_profit = Some(110.);
+        }
+        place(&mut h, 9, vec![plain, entry]);
+        assert!(h.pending.is_empty());
+        assert_eq!(
+            h.result(9).unwrap_err(),
+            "Paradex can't attach a stop-loss or take-profit to a limit order that may rest. Place it after the order fills, or use a market order."
+        );
+        assert_eq!(
+            h.failures.last().unwrap().outcome,
+            Some(safe_cex_engine::Outcome::NotSent)
+        );
+    }
+}
 #[test]
 fn a_wrong_side_bracket_rejects_the_whole_command_before_any_write() {
     let mut h = private();
@@ -502,6 +537,7 @@ fn a_wrong_side_bracket_rejects_the_whole_command_before_any_write() {
         order.side = side;
         order.take_profit = Some(take_profit);
         order.stop_loss = Some(stop_loss);
+        order.time_in_force = Some(TimeInForce::ImmediateOrCancel);
         place(&mut h, command, vec![first, order]);
         assert!(h.pending.is_empty());
         let error = h.result(command).unwrap_err();
@@ -1239,6 +1275,61 @@ fn a_refused_stop_replacement_puts_the_exact_original_back_once() {
     assert_eq!(order_posts(&h), 0);
 }
 
+/// The 2-lot stop with 0.5 already filled: both the resize and the put-back carry only
+/// what is left. Paradex refused every edit of such a stop until TEAL-866.
+#[test]
+fn a_part_filled_stop_is_replaced_and_put_back_for_what_is_left() {
+    for (total, replaced) in [(None, "1.5"), (Some(1.2), "0.7"), (Some(3.), "2.5")] {
+        let mut h = with_stop_left("1.5");
+        h.command(Command::AmendOrder {
+            command: 13,
+            id: "123".into(),
+            price: Some(91.),
+            amount: total,
+        });
+        let cancel = take_method(&mut h, Method::Delete, "/orders/123");
+        h.respond(cancel, 204, "");
+        let row =
+            canceled_stop_row().replace(r#""remaining_size":"2""#, r#""remaining_size":"1.5""#);
+        confirm_cancel_row(&mut h, &row);
+        let place = h.take("/orders");
+        let payload: Payload = serde_json::from_str(place.body.as_deref().unwrap()).unwrap();
+        assert_eq!(payload.size.as_deref(), Some(replaced), "{total:?}");
+        assert_eq!(payload.trigger_price.as_deref(), Some("91"));
+        h.respond(place, 400, r#"{"error":"VALIDATION","message":"refused"}"#);
+        let restore = h.take("/orders");
+        let payload: Payload = serde_json::from_str(restore.body.as_deref().unwrap()).unwrap();
+        assert_eq!(payload.size.as_deref(), Some("1.5"), "{total:?}");
+        assert_eq!(payload.trigger_price.as_deref(), Some("90"));
+        assert_eq!(payload.flags, Some(vec!["REDUCE_ONLY".to_owned()]));
+        h.respond(
+            restore,
+            201,
+            &serde_json::json!({"id":"124","client_id":payload.client_id}).to_string(),
+        );
+        let error = h.result(13).unwrap_err();
+        assert!(error.contains("put back"), "{error}");
+        assert_eq!(
+            h.failures.last().unwrap().protection,
+            Some(safe_cex_engine::error::Protection::Restored)
+        );
+        assert_eq!(order_posts(&h), 0);
+    }
+}
+
+#[test]
+fn a_part_filled_stop_whose_total_is_already_filled_is_never_cancelled() {
+    let mut h = with_stop_left("1.5");
+    h.command(Command::AmendOrder {
+        command: 13,
+        id: "123".into(),
+        price: None,
+        amount: Some(0.5),
+    });
+    assert!(!h.pending.iter().any(|r| r.method == Method::Delete));
+    assert!(h.result(13).is_err());
+}
+
 #[test]
 fn a_refused_restore_is_visibly_unprotected_and_never_retried() {
     let mut h = with_untriggered_stop();
@@ -1642,6 +1733,116 @@ fn a_cancel_during_the_replacement_is_never_undone_by_a_put_back() {
         body.contains("\"123\"") && body.contains("\"124\""),
         "{body}"
     );
+}
+
+/// Cancels the amended stop, by id or with its whole market, while the order replacing
+/// it (`put_back`: the old one placed again) is sent and unanswered, then answers both.
+fn cancelled_in_flight(put_back: bool, by_id: bool, answer: (u16, &str)) -> Harness {
+    let mut h = with_stop_left("1.5");
+    amend_stop(&mut h, 13);
+    let cancel = take_method(&mut h, Method::Delete, "/orders/123");
+    h.respond(cancel, 204, "");
+    let row = canceled_stop_row().replace(r#""remaining_size":"2""#, r#""remaining_size":"1.5""#);
+    confirm_cancel_row(&mut h, &row);
+    // the venue's own row says so too, so nothing but the edit still names the market
+    let socket = h
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            safe_cex_engine::Action::WsConnect {
+                socket,
+                channel: Some(safe_cex_engine::SocketChannel::Private),
+                ..
+            } => Some(*socket),
+            _ => None,
+        })
+        .unwrap();
+    let update = format!(
+        r#"{{"jsonrpc":"2.0","method":"subscription","params":{{"channel":"orders.ALL","data":{row}}}}}"#
+    );
+    h.e.handle(
+        h.now,
+        Event::WsMessage {
+            socket,
+            text: &update,
+        },
+    );
+    h.collect();
+    let mut sent = h.take("/orders");
+    if put_back {
+        h.respond(sent, 400, r#"{"error":"VALIDATION","message":"refused"}"#);
+        sent = h.take("/orders");
+    }
+    h.command(if by_id {
+        Command::CancelOrders {
+            command: 14,
+            ids: vec!["123".into()],
+        }
+    } else {
+        Command::CancelSymbolOrders {
+            command: 14,
+            symbol: "BTC-USD-PERP".into(),
+        }
+    });
+    while let Some(index) = h.pending.iter().position(|r| r.method == Method::Delete) {
+        let user = h.pending.remove(index);
+        h.respond(user, 204, "");
+    }
+    assert!(h.result(14).is_ok());
+    let payload: Payload = serde_json::from_str(sent.body.as_deref().unwrap()).unwrap();
+    let body = serde_json::json!({"id":"124","client_id":payload.client_id}).to_string();
+    h.respond(sent, 201, &body);
+    let follow = take_method(&mut h, Method::Delete, "/orders/124");
+    h.respond(follow, answer.0, answer.1);
+    assert_eq!(order_posts(&h), 0);
+    assert!(!h.pending.iter().any(|r| r.method == Method::Delete));
+    h
+}
+
+// the cancel was answered as done, so the order placed meanwhile must not stay open (TEAL-866)
+#[test]
+fn a_cancel_during_an_unanswered_put_back_or_replacement_follows_the_new_order() {
+    for put_back in [true, false] {
+        for by_id in [true, false] {
+            let h = cancelled_in_flight(put_back, by_id, (204, ""));
+            let error = h.result(13).unwrap_err();
+            assert!(
+                error.contains("stop was cancelled while it was being changed"),
+                "{put_back} {by_id}: {error}"
+            );
+            assert!(
+                !error.contains("put back") && !error.contains("124"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_followed_cancel_that_fails_says_the_new_stop_may_still_be_open() {
+    for put_back in [true, false] {
+        for answer in [(503, ""), (400, r#"{"error":"VALIDATION","message":"no"}"#)] {
+            let h = cancelled_in_flight(put_back, true, answer);
+            let error = h.result(13).unwrap_err();
+            assert!(error.contains("may still be open"), "{error}");
+            assert!(!error.contains("is unchanged"), "{error}");
+        }
+    }
+}
+
+// 0.5 of 2 filled, then more during the cancel: the size left is no longer proven
+#[test]
+fn a_part_filled_stop_that_fills_again_during_its_cancel_places_nothing() {
+    let mut h = with_stop_left("1.5");
+    amend_stop(&mut h, 13);
+    let cancel = take_method(&mut h, Method::Delete, "/orders/123");
+    h.respond(cancel, 204, "");
+    let row = canceled_stop_row().replace(r#""remaining_size":"2""#, r#""remaining_size":"1""#);
+    confirm_cancel_row(&mut h, &row);
+    expire_cancel_proof(&mut h);
+    assert_eq!(order_posts(&h), 0);
+    let error = h.result(13).unwrap_err();
+    assert!(error.contains("Check your open orders"), "{error}");
 }
 
 #[test]
@@ -2967,6 +3168,7 @@ fn a_refused_bracket_leg_is_reported_with_the_entry_as_partial() {
     let mut order = opts(OrderType::Limit);
     order.client_order_id = None;
     order.stop_loss = Some(90.);
+    order.time_in_force = Some(TimeInForce::ImmediateOrCancel);
     place(&mut h, 9, vec![order]);
     let main = h.take("/orders");
     let payload: Payload = serde_json::from_str(main.body.as_deref().unwrap()).unwrap();
@@ -3017,6 +3219,9 @@ fn a_reduce_only_refusal_reads_as_the_engine_reason() {
 }
 
 fn with_untriggered_stop() -> Harness {
+    with_stop_left("2")
+}
+fn with_stop_left(left: &str) -> Harness {
     let mut h = private();
     let private = h
         .actions
@@ -3040,7 +3245,7 @@ fn with_untriggered_stop() -> Harness {
         },
     );
     h.collect();
-    h.e.handle(h.now,Event::WsMessage{socket:private,text:r#"{"jsonrpc":"2.0","method":"subscription","params":{"channel":"orders.ALL","data":{"id":"123","market":"BTC-USD-PERP","type":"STOP_MARKET","status":"UNTRIGGERED","side":"SELL","size":"2","remaining_size":"2","price":"95","trigger_price":"90","flags":["REDUCE_ONLY"],"instruction":"GTC","created_at":1700000000000}}}"#});
+    h.e.handle(h.now,Event::WsMessage{socket:private,text:&r#"{"jsonrpc":"2.0","method":"subscription","params":{"channel":"orders.ALL","data":{"id":"123","market":"BTC-USD-PERP","type":"STOP_MARKET","status":"UNTRIGGERED","side":"SELL","size":"2","remaining_size":"2","price":"95","trigger_price":"90","flags":["REDUCE_ONLY"],"instruction":"GTC","created_at":1700000000000}}}"#.replace(r#""remaining_size":"2""#, &format!(r#""remaining_size":"{left}""#))});
     h.collect();
     h
 }
@@ -3528,6 +3733,7 @@ fn a_clientless_bracket_leg_can_prove_its_cancel_in_the_bounded_history_window()
     entry.amount = 2.;
     entry.client_order_id = None;
     entry.stop_loss = Some(90.);
+    entry.time_in_force = Some(TimeInForce::ImmediateOrCancel);
     place(&mut h, 9, vec![entry]);
     let parent = take_method(&mut h, Method::Post, "/orders");
     let parent_payload: Payload = serde_json::from_str(parent.body.as_deref().unwrap()).unwrap();
@@ -4053,6 +4259,7 @@ fn parity_an_off_tick_child_is_submitted_after_its_parent() {
     let mut order = opts(OrderType::Limit);
     order.client_order_id = None;
     order.stop_loss = Some(90.05);
+    order.time_in_force = Some(TimeInForce::ImmediateOrCancel);
     place(&mut h, 91, vec![order]);
     let parent = h.take("/orders");
     let payload: Payload = serde_json::from_str(parent.body.as_deref().unwrap()).unwrap();

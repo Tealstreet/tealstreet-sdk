@@ -8,7 +8,7 @@ const UNCONFIRMED_ORDER = 'We couldn’t confirm this order. Check Open Orders a
 type Elements = NonNullable<SerializedCommandError['elements']>;
 
 /** What one failure proves about its order: definite only when no part of it took effect or is unsettled. */
-const callOutcome = (error: SerializedCommandError): CommandOutcome => {
+export const callOutcome = (error: SerializedCommandError): CommandOutcome => {
   const effects =
     !!error.partialOrderIds?.length ||
     !!error.partialOrderCount ||

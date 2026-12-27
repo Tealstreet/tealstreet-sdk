@@ -10,27 +10,56 @@ use safe_cex_engine::model::{
 
 use safe_cex_engine::model::OrderType;
 use safe_cex_engine::order_minimum::{OrderMinimum, OrderMinimums};
+use safe_cex_engine::store::ReadMark;
 
 use crate::{AlgoStore, Change};
 
-/// One read of the engine store, taken between engine turns.
+/// One read of the engine store, taken between engine turns. The market tables
+/// are large and rarely change, so a read carries only what differs from `since`.
 pub struct Snapshot {
     pub orders: Vec<Order>,
     #[cfg(not(target_arch = "wasm32"))]
     pub filled_stop_groups:
         Option<std::sync::Arc<std::collections::VecDeque<safe_cex_engine::model::FilledStopGroup>>>,
     pub positions: Vec<Position>,
+    pub unified_account: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub positions_requested_at: Option<f64>,
     #[cfg(not(target_arch = "wasm32"))]
     pub positions_undated: u64,
+    /// The rows changed or added since the last read; the others stand, unless
+    /// `all_tickers` says these are the whole table.
     pub tickers: Vec<Ticker>,
-    pub markets: Vec<Market>,
+    pub all_tickers: bool,
+    /// `None` when unchanged since the last read.
+    pub catalogue: Option<Catalogue>,
     pub balance: Balance,
     pub loaded: Loaded,
     pub account_orders_read_at: Option<f64>,
-    pub classifications: Option<Vec<InstrumentClassification>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub orders_read_covers: Vec<safe_cex_engine::model::OrdersReadCover>,
     pub coins: Option<Vec<CoinBalance>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub currency_balances: Option<Vec<safe_cex_engine::model::CurrencyBalance>>,
+    /// The engine's whole `stale_tickers` on every read, which the host adds: a price grows
+    /// old without a write, so no `mark` tells.
+    #[cfg(feature = "ticker-interest")]
+    pub stale_tickers: Vec<String>,
+    pub mark: ReadMark,
+}
+
+/// How far an algo store has read the engine's, opaque to the algos.
+#[derive(Clone, Copy, Debug)]
+pub struct EngineRead {
+    mark: ReadMark,
+    /// Held tickers with a NaN, which never compare equal.
+    unequal_tickers: usize,
+}
+
+/// The markets and what is derived from them.
+pub struct Catalogue {
+    pub markets: Vec<Market>,
+    pub classifications: Option<Vec<InstrumentClassification>>,
     /// The venue's minimum per market, as the engine refuses commands below it.
     pub order_minimums: Vec<OrderMinimums>,
     /// The option markets' symbols, read from the engine's derivative products.
@@ -39,38 +68,54 @@ pub struct Snapshot {
 }
 
 /// `minimum` is the venue's `order_minimum`, which can read venue state the
-/// Store does not hold, so the host passes it from the engine.
+/// Store does not hold, so the host passes it from the engine; that state must
+/// change only with the markets. `since` is the reading store's `engine_read`.
 pub fn project(
     store: &safe_cex_engine::Store,
     minimum: &dyn Fn(&Market, OrderType) -> OrderMinimum,
+    since: Option<EngineRead>,
 ) -> Snapshot {
+    let (all_tickers, tickers) = store.tickers_since(since.map(|read| read.mark));
     Snapshot {
-        order_minimums: OrderMinimums::of_store(store, minimum),
         orders: store.orders().to_vec(),
         #[cfg(not(target_arch = "wasm32"))]
         filled_stop_groups: store.filled_stop_groups(),
         positions: store.public_positions(),
+        unified_account: store.unified_account(),
         #[cfg(not(target_arch = "wasm32"))]
         positions_requested_at: store.positions_requested_at(),
         #[cfg(not(target_arch = "wasm32"))]
         positions_undated: store.positions_undated(),
-        tickers: store.tickers().to_vec(),
-        markets: store.markets().to_vec(),
+        tickers,
+        all_tickers,
+        catalogue: since
+            .is_none_or(|read| store.catalogue_changed_since(read.mark))
+            .then(|| Catalogue {
+                markets: store.markets().to_vec(),
+                #[cfg(feature = "product-semantics")]
+                classifications: store.instrument_classifications().map(<[_]>::to_vec),
+                #[cfg(not(feature = "product-semantics"))]
+                classifications: None,
+                order_minimums: OrderMinimums::of_store(store, minimum),
+                #[cfg(feature = "product-semantics")]
+                option_symbols: option_symbols(store),
+            }),
         balance: store.balance().clone(),
         loaded: store.loaded(),
         account_orders_read_at: store.account_read_cover(),
-        #[cfg(feature = "product-semantics")]
-        classifications: store.instrument_classifications().map(<[_]>::to_vec),
-        #[cfg(not(feature = "product-semantics"))]
-        classifications: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        orders_read_covers: store.orders_read_covers(),
         coins: store.coin_balances().map(<[_]>::to_vec),
-        #[cfg(feature = "product-semantics")]
-        option_symbols: option_symbols(store),
+        #[cfg(not(target_arch = "wasm32"))]
+        currency_balances: store.currency_balances().map(<[_]>::to_vec),
+        #[cfg(feature = "ticker-interest")]
+        stale_tickers: Vec::new(),
+        mark: store.read_mark(),
     }
 }
 
 /// One pass over the products, not `is_option_market` per market: an option
-/// venue lists thousands of markets and this runs on every engine read.
+/// venue lists thousands of markets.
 #[cfg(feature = "product-semantics")]
 fn option_symbols(store: &safe_cex_engine::Store) -> Vec<String> {
     use safe_cex_engine::model::ProductKind;
@@ -96,13 +141,19 @@ pub fn apply(
 ) -> Change {
     let orders = store.orders != snapshot.orders;
     let orders_read = store.account_orders_read_at != snapshot.account_orders_read_at;
+    #[cfg(not(target_arch = "wasm32"))]
+    let orders_read = orders_read || store.orders_read_covers != snapshot.orders_read_covers;
     let positions = store.positions != snapshot.positions;
-    let tickers: HashMap<String, Ticker> = snapshot
-        .tickers
-        .into_iter()
-        .map(|ticker| (ticker.symbol.clone(), ticker))
-        .collect();
-    let tickers_changed = store.tickers != tickers;
+    #[cfg(not(target_arch = "wasm32"))]
+    let balance = balance_changed(store, &snapshot);
+    let mut unequal_tickers = store.engine_read.map_or(0, |read| read.unequal_tickers);
+    #[cfg_attr(not(feature = "ticker-interest"), allow(unused_mut))]
+    let mut tickers = apply_tickers(
+        store,
+        snapshot.tickers,
+        snapshot.all_tickers,
+        &mut unequal_tickers,
+    );
     if orders {
         store.update_ids.orders += 1;
     }
@@ -115,34 +166,30 @@ pub fn apply(
         store.filled_stop_groups = snapshot.filled_stop_groups;
         store.positions_requested_at = snapshot.positions_requested_at;
         store.positions_undated = snapshot.positions_undated;
+        store.currency_balances = snapshot.currency_balances;
     }
     store.account_orders_read_at = snapshot.account_orders_read_at;
-    store.positions = snapshot.positions;
-    store.tickers = tickers;
-    store.instrument_classifications = snapshot.classifications.map(|labels| {
-        labels
-            .into_iter()
-            .filter_map(|label| {
-                let market = snapshot.markets.get(label.market as usize)?;
-                Some((market.symbol.clone(), label))
-            })
-            .collect()
-    });
-    store.markets = snapshot
-        .markets
-        .into_iter()
-        .map(|market| (market.symbol.clone(), market))
-        .collect();
-    store.coins = snapshot.coins;
-    #[cfg(feature = "product-semantics")]
+    #[cfg(not(target_arch = "wasm32"))]
     {
-        store.option_symbols = snapshot.option_symbols.into_iter().collect();
+        store.orders_read_covers = snapshot.orders_read_covers;
     }
-    store.order_minimums = snapshot
-        .order_minimums
-        .into_iter()
-        .map(|minimums| (minimums.symbol.clone(), minimums))
-        .collect();
+    store.positions = snapshot.positions;
+    store.unified_account = snapshot.unified_account;
+    if let Some(catalogue) = snapshot.catalogue {
+        apply_catalogue(store, catalogue);
+    }
+    #[cfg(feature = "ticker-interest")]
+    {
+        let stale = snapshot.stale_tickers.into_iter().collect();
+        // A price seen again is news even when it did not move; one growing old is not.
+        tickers |= !store.stale_tickers.is_subset(&stale);
+        store.stale_tickers = stale;
+    }
+    store.coins = snapshot.coins;
+    store.engine_read = Some(EngineRead {
+        mark: snapshot.mark,
+        unequal_tickers,
+    });
     store.loaded = Some(snapshot.loaded);
     if snapshot.loaded.balance {
         store.balance = Some(snapshot.balance);
@@ -154,17 +201,212 @@ pub fn apply(
         orders: orders || rejoined,
         orders_read,
         positions: positions || rejoined,
-        tickers: tickers_changed,
+        tickers,
+        #[cfg(not(target_arch = "wasm32"))]
+        balance,
         fills,
         // Set by the port on a feed rejoin (fe7lgm).
         resync: rejoined,
     }
 }
 
+/// By bits: a NaN equals itself here, or a balance that holds one would change on every read.
+#[cfg(not(target_arch = "wasm32"))]
+fn balance_changed(store: &AlgoStore, snapshot: &Snapshot) -> bool {
+    let bits = |b: &Balance| [b.used, b.free, b.total, b.upnl].map(f64::to_bits);
+    let same_rows = match (&store.currency_balances, &snapshot.currency_balances) {
+        (Some(held), Some(read)) => {
+            held.len() == read.len()
+                && held.iter().zip(read).all(|(held, read)| {
+                    held.currency == read.currency && bits(&held.balance) == bits(&read.balance)
+                })
+        }
+        (held, read) => held.is_none() && read.is_none(),
+    };
+    let loaded = snapshot.loaded.balance;
+    !same_rows
+        || store.loaded.is_some_and(|held| held.balance) != loaded
+        || (loaded && store.balance.as_ref().map(bits) != Some(bits(&snapshot.balance)))
+}
+
+/// Whether any ticker differs from the last read. `all`: `rows` are the whole table.
+fn apply_tickers(
+    store: &mut AlgoStore,
+    rows: Vec<Ticker>,
+    all: bool,
+    unequal_tickers: &mut usize,
+) -> bool {
+    // A row holding NaN equals nothing, itself included, so it counts as a
+    // change on every read, as comparing the whole tables would find.
+    let unequal = |ticker: &Ticker| usize::from(PartialEq::ne(ticker, ticker));
+    let mut replaced = HashMap::new();
+    if all {
+        replaced = std::mem::take(&mut store.tickers);
+        *unequal_tickers = 0;
+    }
+    let mut changed = false;
+    for row in rows {
+        *unequal_tickers += unequal(&row);
+        let held = if all {
+            replaced.remove(&row.symbol)
+        } else {
+            let held = store.tickers.remove(&row.symbol);
+            *unequal_tickers -= held.as_ref().map_or(0, unequal);
+            held
+        };
+        changed |= held.as_ref() != Some(&row);
+        store.tickers.insert(row.symbol.clone(), row);
+    }
+    changed || !replaced.is_empty() || *unequal_tickers > 0
+}
+
+fn apply_catalogue(store: &mut AlgoStore, catalogue: Catalogue) {
+    store.instrument_classifications = catalogue.classifications.map(|labels| {
+        labels
+            .into_iter()
+            .filter_map(|label| {
+                let market = catalogue.markets.get(label.market as usize)?;
+                Some((market.symbol.clone(), label))
+            })
+            .collect()
+    });
+    store.markets = catalogue
+        .markets
+        .into_iter()
+        .map(|market| (market.symbol.clone(), market))
+        .collect();
+    #[cfg(feature = "product-semantics")]
+    {
+        store.option_symbols = catalogue.option_symbols.into_iter().collect();
+    }
+    store.order_minimums = catalogue
+        .order_minimums
+        .into_iter()
+        .map(|minimums| (minimums.symbol.clone(), minimums))
+        .collect();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use safe_cex_engine::Store;
     use safe_cex_engine::model::{Limits, MinMax, Precision};
+
+    /// One incremental read, checked against a store that reads everything.
+    pub(super) fn read(
+        store: &mut AlgoStore,
+        engine: &Store,
+        minimum: &dyn Fn(&Market, OrderType) -> OrderMinimum,
+    ) -> Change {
+        let snapshot = project(engine, minimum, store.engine_read);
+        let change = apply(store, snapshot, Vec::new(), false);
+        let mut whole = AlgoStore::default();
+        apply(
+            &mut whole,
+            project(engine, minimum, None),
+            Vec::new(),
+            false,
+        );
+        whole.update_ids = store.update_ids;
+        let rows = |store: &AlgoStore| {
+            let mut tickers: Vec<_> = store.tickers.values().map(|t| format!("{t:?}")).collect();
+            tickers.sort();
+            tickers
+        };
+        assert_eq!(rows(store), rows(&whole));
+        assert_eq!(store.markets, whole.markets);
+        assert_eq!(store.order_minimums, whole.order_minimums);
+        assert_eq!(
+            store.instrument_classifications,
+            whole.instrument_classifications
+        );
+        #[cfg(feature = "product-semantics")]
+        assert_eq!(store.option_symbols, whole.option_symbols);
+        let unequal = |store: &AlgoStore| store.engine_read.unwrap().unequal_tickers;
+        assert_eq!(unequal(store), unequal(&whole));
+        change
+    }
+
+    pub(super) fn ticker(symbol: &str, last: f64) -> Ticker {
+        Ticker {
+            symbol: symbol.into(),
+            last,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_read_carries_only_what_changed_and_equals_a_whole_read() {
+        let mut engine = Store::default();
+        let mut store = AlgoStore::default();
+        let minimum = |market: &Market, _| OrderMinimum::of_market(market);
+        engine.set_markets(vec![
+            market("BTCUSDT"),
+            market("ETHUSDT"),
+            market("SOLUSDT"),
+        ]);
+        // Live data recovers rows before the seed, without a table replacement.
+        engine.update_ticker("BTCUSDT", |t| t.last = 1.);
+        assert!(read(&mut store, &engine, &minimum).tickers);
+        engine.update_ticker("ETHUSDT", |t| t.last = 2.);
+        assert!(read(&mut store, &engine, &minimum).tickers);
+        engine.ensure_ticker("SOLUSDT");
+        assert!(read(&mut store, &engine, &minimum).tickers, "an added row");
+
+        engine.update_ticker("BTCUSDT", |t| t.last = 3.);
+        let snapshot = project(&engine, &minimum, store.engine_read);
+        assert!(snapshot.catalogue.is_none());
+        assert!(!snapshot.all_tickers && snapshot.tickers.len() == 1);
+        assert!(read(&mut store, &engine, &minimum).tickers);
+        assert!(!read(&mut store, &engine, &minimum).tickers, "a quiet read");
+
+        engine.update_ticker("BTCUSDT", |t| t.last = 4.);
+        engine.update_ticker("BTCUSDT", |t| t.last = 3.);
+        assert!(
+            !read(&mut store, &engine, &minimum).tickers,
+            "moved and back"
+        );
+
+        // A replaced table drops rows; of duplicate symbols the last one stands.
+        engine.set_tickers(vec![ticker("ETHUSDT", 5.), ticker("ETHUSDT", 6.)]);
+        assert!(read(&mut store, &engine, &minimum).tickers);
+        engine.update_ticker_at(0, |t| t.last = 7.);
+        read(&mut store, &engine, &minimum);
+        assert_eq!(store.tickers["ETHUSDT"].last, 6.);
+
+        engine.update_markets(|market| market.taker_fee = Some(0.1));
+        assert!(!read(&mut store, &engine, &minimum).tickers);
+        assert_eq!(store.markets["BTCUSDT"].taker_fee, Some(0.1));
+        engine.set_markets(vec![market("ETHUSDT")]);
+        read(&mut store, &engine, &minimum);
+        assert_eq!(store.markets.len(), 1);
+        #[cfg(feature = "product-semantics")]
+        {
+            engine.set_instrument_classifications(vec![InstrumentClassification {
+                market: 0,
+                symbol_type: Some("stock".into()),
+                market_region: None,
+                underlying_ticker: None,
+            }]);
+            read(&mut store, &engine, &minimum);
+            assert!(store.instrument_classifications.is_some());
+        }
+    }
+
+    #[test]
+    fn a_ticker_holding_nan_counts_as_changed_on_every_read() {
+        let mut engine = Store::default();
+        let mut store = AlgoStore::default();
+        let minimum = |market: &Market, _| OrderMinimum::of_market(market);
+        engine.set_tickers(vec![ticker("BTCUSDT", 1.), ticker("ETHUSDT", 2.)]);
+        read(&mut store, &engine, &minimum);
+        engine.update_ticker("ETHUSDT", |t| t.funding_time = f64::NAN);
+        assert!(read(&mut store, &engine, &minimum).tickers);
+        assert!(read(&mut store, &engine, &minimum).tickers);
+        engine.update_ticker("ETHUSDT", |t| t.funding_time = 1.);
+        assert!(read(&mut store, &engine, &minimum).tickers);
+        assert!(!read(&mut store, &engine, &minimum).tickers);
+    }
 
     pub(super) fn market(symbol: &str) -> Market {
         Market {
@@ -205,12 +447,13 @@ mod tests {
             #[cfg(not(target_arch = "wasm32"))]
             filled_stop_groups: Default::default(),
             positions: Vec::new(),
+            unified_account: false,
             #[cfg(not(target_arch = "wasm32"))]
             positions_requested_at: None,
             #[cfg(not(target_arch = "wasm32"))]
             positions_undated: 0,
             tickers: Vec::new(),
-            markets: vec![market("BTCUSDT"), market("ETHUSDT")],
+            all_tickers: true,
             balance: Balance::default(),
             loaded: Loaded {
                 balance: balance_loaded,
@@ -220,23 +463,34 @@ mod tests {
                 positions: true,
                 positions_complete: true,
                 orders_stale: false,
+                positions_stale: false,
             },
             coins: None,
-            order_minimums: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            currency_balances: None,
             account_orders_read_at: None,
-            #[cfg(feature = "product-semantics")]
-            option_symbols: if classified {
-                vec!["ETHUSDT".into()]
-            } else {
-                Vec::new()
-            },
-            classifications: classified.then(|| {
-                vec![InstrumentClassification {
-                    market: 1,
-                    symbol_type: Some("stock".into()),
-                    market_region: None,
-                    underlying_ticker: None,
-                }]
+            #[cfg(not(target_arch = "wasm32"))]
+            orders_read_covers: Vec::new(),
+            #[cfg(feature = "ticker-interest")]
+            stale_tickers: Vec::new(),
+            mark: Store::default().read_mark(),
+            catalogue: Some(Catalogue {
+                markets: vec![market("BTCUSDT"), market("ETHUSDT")],
+                order_minimums: Vec::new(),
+                #[cfg(feature = "product-semantics")]
+                option_symbols: if classified {
+                    vec!["ETHUSDT".into()]
+                } else {
+                    Vec::new()
+                },
+                classifications: classified.then(|| {
+                    vec![InstrumentClassification {
+                        market: 1,
+                        symbol_type: Some("stock".into()),
+                        market_region: None,
+                        underlying_ticker: None,
+                    }]
+                }),
             }),
         }
     }
@@ -288,6 +542,73 @@ mod tests {
         assert_eq!(store.update_ids.orders, 0);
     }
 
+    /// TEAL-1002: a first stop waits on this change, and most reads bring in no new row.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_causal_cover_notifies_algos_when_it_lands_and_when_it_is_withdrawn() {
+        use safe_cex_engine::model::OrdersReadCover;
+        let mut store = AlgoStore::default();
+        let covered = |covers: &[OrdersReadCover]| Snapshot {
+            orders_read_covers: covers.to_vec(),
+            ..snapshot(false, false)
+        };
+        let btc = OrdersReadCover {
+            token: "read-1".into(),
+            symbols: Some(vec!["BTCUSDT".into()]),
+        };
+        apply(&mut store, covered(&[]), Vec::new(), false);
+        for (covers, changed) in [
+            (std::slice::from_ref(&btc), true),
+            (std::slice::from_ref(&btc), false),
+            (&[], true),
+        ] {
+            let change = apply(&mut store, covered(covers), Vec::new(), false);
+            assert_eq!(change.orders_read, changed);
+            assert!(!change.orders);
+            assert_eq!(store.orders_read_covers, covers);
+        }
+    }
+
+    /// The same price seen again is news to an algo that was waiting for it.
+    #[cfg(feature = "ticker-interest")]
+    #[test]
+    fn a_ticker_that_is_no_longer_stale_notifies_algos_at_an_unchanged_price() {
+        let mut store = AlgoStore::default();
+        for (stale, notified) in [(true, false), (false, true), (false, false)] {
+            let mut read = snapshot(true, true);
+            read.stale_tickers = stale.then(|| "BTCUSDT".into()).into_iter().collect();
+            let change = apply(&mut store, read, Vec::new(), false);
+            assert_eq!(change.tickers, notified, "stale {stale}");
+        }
+    }
+
+    /// An incremental read that carries no row says nothing about the price's age.
+    #[cfg(feature = "ticker-interest")]
+    #[test]
+    fn a_price_that_grows_old_without_a_write_is_stale_on_an_unchanged_read() {
+        let mut engine = Store::default();
+        engine.set_markets(vec![market("BTCUSDT")]);
+        engine.set_tickers(vec![Ticker {
+            id: "BTCUSDT".into(),
+            symbol: "BTCUSDT".into(),
+            last: 100.,
+            ..Ticker::default()
+        }]);
+        let minimum = |market: &Market, _| OrderMinimum::of_market(market);
+        let mut store = AlgoStore::default();
+        read(&mut store, &engine, &minimum);
+        for (stale, notified) in [(true, false), (true, false), (false, true), (true, false)] {
+            let mut unchanged = project(&engine, &minimum, store.engine_read);
+            assert!(unchanged.tickers.is_empty() && !unchanged.all_tickers);
+            assert!(unchanged.catalogue.is_none());
+            unchanged.stale_tickers = stale.then(|| "BTCUSDT".into()).into_iter().collect();
+            let change = apply(&mut store, unchanged, Vec::new(), false);
+            assert_eq!(store.is_stale("BTCUSDT"), stale);
+            assert_eq!(change.tickers, notified, "stale {stale}");
+            assert_eq!(store.tickers["BTCUSDT"].last, 100.);
+        }
+    }
+
     #[test]
     fn a_complete_order_relist_notifies_algos_even_when_empty_rows_are_unchanged() {
         use safe_cex_engine::order_read_cover::{OrderReadMark, OrderReadScope};
@@ -315,7 +636,7 @@ mod tests {
                 engine.commit_orders_read(mark, scope, |_| true, Vec::new(), unproven),
                 Some(Vec::new())
             );
-            let change = apply(&mut store, project(&engine, &minimum), Vec::new(), false);
+            let change = read(&mut store, &engine, &minimum);
             assert_eq!(store.account_orders_read_at, expected);
             assert_eq!(change.orders_read, advanced);
             assert!(!change.orders);
@@ -325,6 +646,7 @@ mod tests {
 
 #[cfg(test)]
 mod review_b {
+    use super::tests::read;
     use super::*;
 
     #[test]
@@ -377,8 +699,8 @@ mod review_b {
         }]);
         let mut store = AlgoStore::default();
         let raw = |market: &Market, _| OrderMinimum::of_market(market);
-        apply(&mut store, project(&engine, &raw), Vec::new(), false);
-        let change = apply(&mut store, project(&engine, &raw), Vec::new(), false);
+        read(&mut store, &engine, &raw);
+        let change = read(&mut store, &engine, &raw);
         assert!(
             !change.positions,
             "an unchanged read woke every algo subscriber"
@@ -422,10 +744,70 @@ mod review_b {
         ]);
         let mut store = AlgoStore::default();
         let raw = |market: &Market, _| OrderMinimum::of_market(market);
-        apply(&mut store, project(&engine, &raw), Vec::new(), false);
+        read(&mut store, &engine, &raw);
         assert!(store.is_option("BTC-27DEC26-100000-C"));
         assert!(store.is_option("BTC-27DEC26-90000-P"));
         assert!(!store.is_option("BTC-27DEC26") && !store.is_option("BTCUSDT"));
+    }
+
+    /// TEAL-1091: tickers alone are no balance change, even beside a NaN, which equals nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn only_a_changed_balance_is_a_balance_change() {
+        use safe_cex_engine::model::CurrencyBalance;
+        let mut engine = safe_cex_engine::Store::default();
+        let mut store = AlgoStore::default();
+        let raw = |market: &Market, _| OrderMinimum::of_market(market);
+        let of = |total: f64| Balance {
+            total,
+            ..Balance::default()
+        };
+        let row = |total: f64| CurrencyBalance {
+            currency: "USDC".into(),
+            balance: of(total),
+        };
+        engine.set_tickers(vec![super::tests::ticker("BTCUSDT", 1.)]);
+        assert!(!read(&mut store, &engine, &raw).balance, "none loaded");
+        engine.set_balance(of(f64::NAN));
+        assert!(read(&mut store, &engine, &raw).balance, "loaded");
+        engine.set_currency_balances(vec![row(f64::NAN)]);
+        assert!(read(&mut store, &engine, &raw).balance, "listed");
+        engine.update_ticker("BTCUSDT", |t| t.last = 2.);
+        let change = read(&mut store, &engine, &raw);
+        assert!(change.tickers && !change.balance);
+        engine.set_currency_balances(vec![row(5.)]);
+        assert!(read(&mut store, &engine, &raw).balance, "a row");
+        engine.set_balance(of(5.));
+        assert!(read(&mut store, &engine, &raw).balance, "the total");
+        engine.set_currency_balances(vec![]);
+        assert!(read(&mut store, &engine, &raw).balance, "a dropped row");
+        assert!(!read(&mut store, &engine, &raw).balance, "a quiet read");
+    }
+
+    #[test]
+    fn currency_balances_reach_the_algo_store_and_a_reset_clears_them() {
+        use safe_cex_engine::model::CurrencyBalance;
+        let mut engine = safe_cex_engine::Store::default();
+        let mut store = AlgoStore::default();
+        let raw = |market: &Market, _| OrderMinimum::of_market(market);
+        read(&mut store, &engine, &raw);
+        assert_eq!(store.currency_balances, None, "never reported");
+        let usdc = vec![CurrencyBalance {
+            currency: "USDC".into(),
+            balance: Balance {
+                total: 5.,
+                ..Balance::default()
+            },
+        }];
+        engine.set_currency_balances(usdc.clone());
+        read(&mut store, &engine, &raw);
+        assert_eq!(store.currency_balances, Some(usdc));
+        engine.set_currency_balances(vec![]);
+        read(&mut store, &engine, &raw);
+        assert_eq!(store.currency_balances, Some(vec![]));
+        engine.reset_account();
+        read(&mut store, &engine, &raw);
+        assert_eq!(store.currency_balances, None, "a reset forgets them");
     }
 
     #[test]
@@ -441,7 +823,7 @@ mod review_b {
             ..OrderMinimum::of_market(market)
         };
         let mut store = AlgoStore::default();
-        apply(&mut store, project(&engine, &venue), Vec::new(), false);
+        read(&mut store, &engine, &venue);
         let minimums = &store.order_minimums["BTCUSDT"];
         assert_eq!(minimums.of_kind(OrderType::Market).amount, 0.01);
         assert_eq!(minimums.of_kind(OrderType::Limit).amount, 0.002);

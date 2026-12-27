@@ -259,6 +259,12 @@ fn client_id_paradex() {
 }
 
 #[test]
+fn client_id_paper() {
+    let actual = serde_json::to_value(client_order_id("paper", INTENT)).unwrap();
+    assert_eq!(actual, json!(INTENT), "paper: native uuid contract");
+}
+
+#[test]
 fn client_id_phemex() {
     let actual = serde_json::to_value(client_order_id("phemex", INTENT)).unwrap();
     assert_eq!(actual, json!(INTENT), "phemex: native uuid contract");
@@ -312,6 +318,7 @@ fn client_id_audit_covers_every_hosted_delegated_venue() {
         "okxdemo",
         "okxeu",
         "okxeudemo",
+        "paper",
         "paradex",
         "phemex",
         "woo",

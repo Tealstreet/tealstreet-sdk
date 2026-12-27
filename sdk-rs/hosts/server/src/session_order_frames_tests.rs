@@ -534,8 +534,9 @@ async fn order_frames_successful_reverification_drops_previous_deferred_completi
 
 #[tokio::test]
 async fn unsupported_init_preserves_live_delegated_receipts_and_pending_completion() {
+    // Keep the session's large debug dispatch futures off the test thread's stack.
     tokio::task::LocalSet::new()
-        .run_until(async {
+        .run_until(Box::pin(async {
             let registry = crate::accounts::tests::registry();
             let tape = Tape {
                 hold: true,
@@ -679,7 +680,7 @@ async fn unsupported_init_preserves_live_delegated_receipts_and_pending_completi
             bob.close();
             registry.dispose(&account, Disposal::PageDisposed);
             registry.dispose(&b, Disposal::PageDisposed);
-        })
+        }))
         .await;
 }
 
