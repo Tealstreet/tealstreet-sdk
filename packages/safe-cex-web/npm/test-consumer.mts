@@ -7,7 +7,16 @@ import type { WebSocket } from 'ws';
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -28,7 +37,12 @@ const { values: args } = parseArgs({
   },
 });
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const packed = () => path.join(HERE, 'dist', readdirSync(path.join(HERE, 'dist')).find((n) => n.endsWith('.tgz'))!);
+const packed = () =>
+  path.join(
+    HERE,
+    'dist',
+    readdirSync(path.join(HERE, 'dist')).find((n) => n.endsWith('.tgz'))!,
+  );
 const tarball = args.tarball ? path.resolve(args.tarball) : packed();
 
 // Made up for this run: the wallet holds nothing and has approved nobody.
@@ -64,6 +78,28 @@ connect({ url, getToken: async () => token, ...keys }).then(
   ({ exchange }) => report({ markets: exchange.store.markets.map((market) => market.symbol) }),
   (error: unknown) => report({ error: String(error) }),
 );
+`,
+  );
+  // Only `tsc` reads this one: nothing imports it.
+  write(
+    'src/types.ts',
+    `import { type BaseExchange, type ExchangeOptions, OrderSide, OrderType } from '@tealstreet/cosigned-client';
+export const orders = (exchange: BaseExchange) => [
+  exchange.placeOrder({ symbol: 'BTC', side: 'buy', type: 'limit', amount: 1, price: 1 }),
+  exchange.placeOrders([{ symbol: 'BTC', side: OrderSide.Sell, type: OrderType.Market, amount: 1 }]),
+  // @ts-expect-error: not a side
+  exchange.placeOrder({ symbol: 'BTC', side: 'long', type: 'limit', amount: 1, price: 1 }),
+];
+const keys = { key: '', secret: '' };
+export const options: ExchangeOptions[] = [
+  keys,
+  // @ts-expect-error: the fee is not the app's to choose
+  { ...keys, builderFeeExempt: true },
+  // @ts-expect-error: nor is the builder
+  { ...keys, hyperliquidBuilder: { address: '', feeTenthsBps: 0 } },
+  // @ts-expect-error: nor is another venue's broker
+  { ...keys, extra: { okxBrokerId: '' } },
+];
 `,
   );
   write('package.json', JSON.stringify({ private: true, type: 'module' }));
@@ -207,7 +243,12 @@ async function runInChrome(site: string): Promise<void> {
     assert.deepEqual(outcome, { markets: ['BTC'] });
     assert(!received.join().includes(agent.privateKey.slice(2)), 'the private key left the page');
   } catch (error) {
-    console.error(log.split('\n').filter((line) => line.includes('CONSOLE')).join('\n'));
+    console.error(
+      log
+        .split('\n')
+        .filter((line) => line.includes('CONSOLE'))
+        .join('\n'),
+    );
     throw error;
   } finally {
     clearTimeout(timer);

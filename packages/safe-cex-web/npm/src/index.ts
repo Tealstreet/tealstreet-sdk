@@ -1,15 +1,44 @@
 /** The published entry: `../../src/cosigned` as it is, plus the venues this app ships. */
+import type { ClientOrderIdPlaceOrderOpts, PlacedOrderRef } from '@tealstreet/safe-cex/src/exchanges/clientOrderId';
+import type { BaseExchange as EngineExchange } from '@tealstreet/safe-cex/src/exchanges/base';
+import type { PlaceOrderOpts as EngineOrder } from '@tealstreet/safe-cex/src/types';
 import type { CosignedVenue } from './engine';
+import type { ExchangeOptions } from './ownBuilder';
+
+import { virtualClock } from '@tealstreet/safe-cex/src/utils/virtualClock';
 
 import {
   createCosignedClient as createClient,
-  type CosignedAccount,
-  type CosignedAccountOptions,
+  type CosignedAccount as ClientAccount,
+  type CosignedAccountOptions as ClientAccountOptions,
   type CosignedClientOptions as ClientOptions,
   type RemovedAlgosReport,
 } from '../../src/cosigned/cosignedClient';
 import { refusesCosignedInit } from '../../src/cosigned/hostedVenues';
 import { requireVenue, useVenues } from './engine';
+import { hyperliquidTime } from './hyperliquidTime';
+import { withOwnBuilder } from './ownBuilder';
+
+/** Each enum field takes its member or its plain string: `OrderSide.Buy` or `'buy'`. */
+type WithStrings<T> = { [K in keyof T]: T[K] extends string | undefined ? T[K] | `${NonNullable<T[K]>}` : T[K] };
+
+export type PlaceOrderOpts = WithStrings<EngineOrder>;
+
+export type BaseExchange = EngineExchange & {
+  placeOrder(opts: PlaceOrderOpts): Promise<string[]>;
+  placeOrders(orders: PlaceOrderOpts[]): Promise<string[]>;
+  placeOrderWithClientOrderId(opts: WithStrings<ClientOrderIdPlaceOrderOpts>): Promise<PlacedOrderRef>;
+  mintClientOrderId(opts: PlaceOrderOpts): string | undefined;
+};
+
+export interface CosignedAccountOptions extends Omit<ClientAccountOptions, 'options'> {
+  /** The account's options. `secret` stays in this page. */
+  options: ExchangeOptions;
+}
+
+export interface CosignedAccount extends ClientAccount {
+  exchange: BaseExchange;
+}
 
 export interface CosignedClientOptions extends ClientOptions {
   /** The venues this app trades, each imported from its own subpath, e.g. `/hyperliquid`. */
@@ -26,28 +55,21 @@ export interface CosignedClient {
 export function createCosignedClient({ venues, ...options }: CosignedClientOptions): CosignedClient {
   const client = createClient(options);
   useVenues(venues);
+  virtualClock.setServerTimeSource(hyperliquidTime);
   return {
     async addAccount(account) {
       // The client says why it refuses a venue; only ask for one it would run.
       if (!refusesCosignedInit(account.exchangeName)) requireVenue(account.exchangeName);
-      return client.addAccount(account);
+      return client.addAccount({ ...account, options: withOwnBuilder(account.options) });
     },
     close: client.close,
   };
 }
 
-export type { CosignedAccount, CosignedAccountOptions, CosignedVenue, RemovedAlgosReport };
+export type { CosignedVenue, ExchangeOptions, RemovedAlgosReport };
+export type { ConnectionProblem } from '../../src/cosigned/accessTokens';
+export { TokenRefusedError } from '../../src/cosigned/accessTokens';
 export type { HostSignRefusalReport } from '../../src/cosigned/signRefusal';
-export type { BaseExchange } from '@tealstreet/safe-cex/src/exchanges/base';
 export { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
 export { OrderSide, OrderStatus, OrderTimeInForce, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
-export type {
-  Balance,
-  ExchangeName,
-  ExchangeOptions,
-  Market,
-  Order,
-  PlaceOrderOpts,
-  Position,
-  Ticker,
-} from '@tealstreet/safe-cex/src/types';
+export type { Balance, ExchangeName, Market, Order, Position, Ticker } from '@tealstreet/safe-cex/src/types';
