@@ -46,7 +46,7 @@ ownership, retry or resend authority; it is not forwarded to Sentry.
 
 Session command audit lines carry `stages_us` (µs offsets for received, admitted,
 queued, sent, responded, replied); `/health` `typedOutcomes` counts settled and
-unknown typed receipts. Contract and the `scripts/audit-latency.sh` report are in
+unknown typed receipts, and algo dispatches apart from unknown (TEAL-1265). Contract and the `scripts/audit-latency.sh` report are in
 `DESIGN.md` under "Order audit stage timings". The audit line is written after the
 reply is handed to the socket, so `replied` is real; keep that order. Add only
 numeric stages here, never identifiers, and never estimate a stage not observed.

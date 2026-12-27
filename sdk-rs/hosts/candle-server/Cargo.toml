@@ -21,5 +21,8 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "toki
 tokio = { version = "1.53.3", features = ["rt", "macros", "sync", "time", "net", "process", "io-util", "signal"] }
 redis = { version = "1.7.1", default-features = false, features = ["tokio-comp", "tokio-rustls-comp"] }
 
+[dev-dependencies]
+safe-cex-engine = { workspace = true, features = ["test-support"] }
+
 [lints]
 workspace = true
