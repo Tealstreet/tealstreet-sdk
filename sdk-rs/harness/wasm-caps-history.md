@@ -37,19 +37,6 @@ Giving a partly filled entry's filled part its own stop before the entry is canc
 | hyperliquid | [2752492](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52106061507/job/161118905479) | 2727936 | 2762752 |
 | combined | [20272489](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52106061507/job/161118905194) | 20242432 | 20283392 |
 
-## 2026-12-27 — Bitget ticker interest on top of whole-position stops (#4620)
-
-First build with both #4620 and #4652: 28,771 B over the cap. Measured by CI at `2e7aa5d2d26`: Rust SDK run
-52045164474, job 160924297106 (`Rust / wasm family (bitget)`). Master with #4652 alone measures 3,254,025 B
-(run 52044618095, job 160921815802), so #4620 adds 41,306 B, about what it added before #4652 (41,132 B).
-The family now turns on `ticker-interest`, which compiles the shared engine and algo code Bybit already uses, plus
-Bitget's own reads. The combined build already had that shared code: it grows 3,284 B to 20,140,391 B, under its
-unchanged cap. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
-
-| module | measured B | cap before | cap after | reserve B | SHA-256 |
-| --- | ---: | ---: | ---: | ---: | --- |
-| bitget | 3295331 | 3266560 | 3306496 | 11165 | `d9598f44b9a7c4244223743bfa91907515fbcfac2a6b331610dbab28b4122488` |
-
 ## 2026-12-27 — #4355 merged with master `fc71f36e73`: combined ceiling
 
 Base `1df925b677` combined cap 20242432; #4355 22871040 (+2628608, the enforced-risk crate); master 20278272 (+35840,
