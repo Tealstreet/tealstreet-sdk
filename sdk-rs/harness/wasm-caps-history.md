@@ -6233,3 +6233,8 @@ module. The other caps keep this PR's values, which are all higher than master's
 | --- | ---: | ---: | ---: | ---: |
 | derive | [2369541](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52080800928/job/161037317811) | 2396892 | 2302976 | 2407424 |
 | combined | [20231322](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52080800928/job/161037317503) | 20274183 | 20191232 | 20285440 |
+
+## 2026-12-27 — #4661 merged with master `07fefdff45`
+
+Master raised its caps to restore the reserve (`27e1a7e926`), on a master without the hosted close. This PR's caps are
+all higher and unchanged; CI on this merge measures them.
