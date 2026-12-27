@@ -12,8 +12,10 @@ test('the independently loaded wasm exposes the policy and isolates tracker stat
     const run = (tracker, command) => JSON.parse(tracker.command(JSON.stringify(command)));
     const key = { account: 'account', symbol: 'BTCUSDT', side: 'long' };
 
-    assert.equal(run(first, { kind: 'attachesStopOnResting', venue: 'bybitinverse', conditional: false }), true);
-    assert.equal(run(first, { kind: 'holdDecision', venue: 'bybit', sideOpen: false, mayBeOpening: false, onStopSide: true }), 'hold');
+    assert.equal(
+      run(first, { kind: 'holdDecision', venue: 'bybit', sideOpen: false, mayBeOpening: false, onStopSide: true }),
+      'hold',
+    );
     run(first, { kind: 'latch', key, sendId: 'open-1' });
     assert.equal(run(first, { kind: 'isLatched', key }), true);
     assert.equal(run(second, { kind: 'isLatched', key }), false);

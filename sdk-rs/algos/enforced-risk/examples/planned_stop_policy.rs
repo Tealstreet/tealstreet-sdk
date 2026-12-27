@@ -1,7 +1,6 @@
 //! Page-owned state for planned stops, independent of the venue engine lifecycle.
-use safe_cex_enforced_risk::{
-    host::planned_stops::{PlannedStopTracker, SideKey, decide_hold},
-    venues::attaches_stop_on_resting,
+use safe_cex_enforced_risk::host::planned_stops::{
+    PlannedStopObservation, PlannedStopTracker, SideKey, decide_hold,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use wasm_bindgen::prelude::*;
@@ -27,10 +26,6 @@ enum Command {
         may_be_opening: bool,
         on_stop_side: bool,
     },
-    AttachesStopOnResting {
-        venue: String,
-        conditional: bool,
-    },
     NoteStopHeld {
         key: SideKey,
         price: f64,
@@ -53,7 +48,7 @@ enum Command {
     },
     Reconcile {
         key: SideKey,
-        observation: safe_cex_enforced_risk::host::planned_stops::PlannedStopObservation,
+        observation: PlannedStopObservation,
     },
     Forget,
 }
@@ -84,9 +79,6 @@ impl WasmPlannedStops {
                 may_be_opening,
                 on_stop_side,
             )),
-            Command::AttachesStopOnResting { venue, conditional } => {
-                encode(&attaches_stop_on_resting(&venue, conditional))
-            }
             Command::NoteStopHeld { key, price } => {
                 tracker.note_stop_held(key, price);
                 Ok("null".into())
@@ -121,14 +113,6 @@ mod tests {
     fn planned_stops_wire_keeps_unknown_distinct_and_round_trips_effects() {
         let mut policy = WasmPlannedStops::new();
         assert_eq!(policy.command(r#"{"kind":"holdDecision","venue":"bybit","mayBeOpening":false,"onStopSide":true}"#).unwrap(), r#""send""#);
-        assert_eq!(
-            policy
-                .command(
-                    r#"{"kind":"attachesStopOnResting","venue":"bybitinverse","conditional":false}"#
-                )
-                .unwrap(),
-            "true"
-        );
 
         let key = r#"{"account":"primary","symbol":"BTCUSDT","side":"long"}"#;
         policy
