@@ -45,6 +45,8 @@ pub struct TradeRead {
     pub adjusted_balance: f64,
     pub positions: Vec<Position>,
     pub positions_loaded: bool,
+    /// The list is known to hold every open position (TS `loaded.positionsComplete`).
+    pub positions_complete: bool,
     /// The symbol's rows in store order, attached legs not folded.
     pub orders: Vec<Rc<Order>>,
     pub native_remaining: OrderHook<f64>,
@@ -54,6 +56,8 @@ pub struct TradeRead {
     /// The ticker's raw bid and ask, `None` without a ticker.
     pub bid: Option<f64>,
     pub ask: Option<f64>,
+    /// A quanto market's BTC price (TS `btcPriceOf`); the engine lists no quanto market.
+    pub btc_price: Option<f64>,
 }
 
 fn positive(value: f64) -> bool {
@@ -322,21 +326,23 @@ pub fn read_trade(store: &AlgoStore, extras: &StoreExtras, symbol: &str) -> Opti
         adjusted_balance,
         positions,
         positions_loaded: store.loaded.is_some_and(|loaded| loaded.positions),
+        positions_complete: store.loaded.is_some_and(|loaded| loaded.positions_complete),
         orders: rows.iter().map(|row| Rc::new(order_of(row))).collect(),
         native_remaining: native_remaining_of(&rows),
         reference_price: ticker_last(store, symbol),
         lot_step: native_lot_step(&market, &store.venue),
         bid: ticker.map(|t| t.bid),
         ask: ticker.map(|t| t.ask),
+        btc_price: None,
         market,
     })
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn engine_market(symbol: &str) -> engine::Market {
+    pub(crate) fn engine_market(symbol: &str) -> engine::Market {
         engine::Market {
             id: symbol.into(),
             symbol: symbol.into(),
@@ -372,7 +378,7 @@ mod tests {
         }
     }
 
-    fn engine_order(id: &str, symbol: &str) -> engine::Order {
+    pub(crate) fn engine_order(id: &str, symbol: &str) -> engine::Order {
         let mut order = engine::CancelOrderRef {
             id: id.into(),
             symbol: symbol.into(),
@@ -384,7 +390,7 @@ mod tests {
         order
     }
 
-    fn engine_position(symbol: &str, notional: f64) -> engine::Position {
+    pub(crate) fn engine_position(symbol: &str, notional: f64) -> engine::Position {
         engine::Position {
             id: format!("{symbol}:long"),
             symbol: symbol.into(),

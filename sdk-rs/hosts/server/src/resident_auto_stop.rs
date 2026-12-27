@@ -41,6 +41,7 @@ use safe_cex_enforced_risk::host::state::{
 use safe_cex_enforced_risk::host::telemetry::{
     AutoStopRecord, FailureFields, RecordBody, WindowEnd,
 };
+use safe_cex_enforced_risk::landed_fills::LandedFills;
 use safe_cex_enforced_risk::port::{
     StoreExtras, balance_slice, get_margin_currency, lacks_margin_row, market_of, order_of,
     position_of, read_trade, ticker_last,
@@ -685,6 +686,7 @@ impl Snapshot {
         account: &str,
         policy: &Policy,
         symbol: Option<&str>,
+        landed: &LandedFills,
         at: f64,
         coverage: OrderCoverage,
     ) -> Self {
@@ -703,6 +705,7 @@ impl Snapshot {
                 resolve_enforced_risk_account(&policy.state.mode, account),
                 Some(&policy.planned),
                 Vec::new(),
+                Some(landed),
                 at,
             )
         });
@@ -951,6 +954,8 @@ pub(crate) struct Resident {
     /// The account's private connection.
     connection: Box<dyn Fn() -> Connection>,
     /// Clients' whole orders heard of and not noted yet, and those noted and not answered yet.
+    /// Which filled lots the positions hold, so a part-filled entry counts once (TEAL-1150).
+    landed: LandedFills,
     whole_order_notes: Vec<WholeOrdersNote>,
     whole_orders: BTreeMap<u64, WholeOrdersInFlight>,
 }
@@ -1343,6 +1348,7 @@ fn proven_flat(
         amount_limits: AmountLimits::default(),
         live_book: None,
         remaining_native: &remaining_native,
+        count_may_be_low: false,
     };
     side_open(&view, symbol, side) == Some(false)
 }
@@ -1612,6 +1618,7 @@ impl Resident {
             failed: Alerted::new(),
             connection,
             whole_orders: BTreeMap::new(),
+            landed: LandedFills::default(),
             whole_order_notes: Vec::new(),
         }
     }
@@ -1718,6 +1725,8 @@ impl Resident {
 
     pub(crate) async fn run(mut self, inputs: mpsc::UnboundedReceiver<Input>) {
         let mut changes = self.port.subscribe();
+        self.landed
+            .observe(&self.port.store(), &[], executor::now_ms());
         self.inputs = Some(inputs);
         loop {
             self.ask_exchange();
@@ -1728,6 +1737,7 @@ impl Resident {
                 .copied()
                 .chain(self.maintainer.next_unprotected_overdue())
                 .chain(self.closed_trades_due())
+                .chain(self.counts_due())
                 .fold(f64::INFINITY, f64::min);
             let wait = if due.is_finite() {
                 Duration::from_millis((due - now).clamp(0.0, IDLE_CHECK.as_millis() as f64) as u64)
@@ -1741,7 +1751,11 @@ impl Resident {
             // the maintainer runs as the web's does: on rows, a delivery or a due recheck
             let mut woken = tokio::select! {
                 Some((asked, read)) = self.side_reads.next(), if !self.side_reads.is_empty() => {
-                    self.note_side_answers(&asked, read.as_ref())
+                    let answered = self.note_side_answers(&asked, read.as_ref());
+                    let landed = self
+                        .landed
+                        .observe(&self.port.store(), &[], executor::now_ms());
+                    answered || landed
                 }
                 change = changes.recv() => {
                     let Some(change) = change else {
@@ -1749,7 +1763,8 @@ impl Resident {
                         return;
                     };
                     self.settle_filled(&change.fills);
-                    self.wakes(&change)
+                    let landed = self.note_landed(&change);
+                    self.wakes(&change) || landed
                 }
                 input = inputs.recv() => match input {
                     None => {
@@ -1771,6 +1786,7 @@ impl Resident {
             // one round for everything already queued: it reads the store as it is now
             while let Ok(change) = changes.try_recv() {
                 self.settle_filled(&change.fills);
+                woken |= self.note_landed(&change);
                 woken |= self.wakes(&change);
             }
             woken |= self.take_inputs();
@@ -1858,8 +1874,14 @@ impl Resident {
         self.may_ask_exchange().then_some(due)
     }
 
+    /// The same for a count that may be low (TEAL-1150).
+    fn counts_due(&self) -> Option<f64> {
+        let due = self.landed.ask_due()?;
+        self.may_ask_exchange().then_some(due)
+    }
+
     /// Asks the exchange for the positions of the sides that wait for it, all in one read and beside the
-    /// rounds.
+    /// rounds. A count that may be low needs no more than the read: it lands in the store.
     fn ask_exchange(&mut self) {
         if !self.may_ask_exchange() {
             return;
@@ -1870,7 +1892,8 @@ impl Resident {
         let asks = policy
             .state
             .take_side_asks(&self.account, executor::now_ms());
-        if asks.is_empty() {
+        let counts = self.landed.take_ask(executor::now_ms());
+        if asks.is_empty() && !counts {
             return;
         }
         let answer = self.port.command(Command::Venue {
@@ -2301,6 +2324,18 @@ impl Resident {
     }
 
     /// A fill of a held placement's order settles it too: it may fill before it ever rests.
+    /// True when what the positions are proven to hold changed: the next stop may differ on the same rows.
+    fn note_landed(&mut self, change: &Change) -> bool {
+        if change.resync {
+            self.landed.missed_fills();
+        }
+        let moved = change.orders || change.positions || change.orders_read || change.resync;
+        (moved || !change.fills.is_empty())
+            && self
+                .landed
+                .observe(&self.port.store(), &change.fills, executor::now_ms())
+    }
+
     fn settle_filled(&self, fills: &[Fill]) {
         let mut held = self.held();
         if held.is_empty() || fills.is_empty() {
@@ -2359,6 +2394,7 @@ impl Resident {
             amount_limits: AmountLimits::default(),
             live_book: None,
             remaining_native: &remaining,
+            count_may_be_low: false,
         };
         self.maintainer
             .note_shared_stops(&self.owner, &self.account, &view, now);
@@ -2370,6 +2406,7 @@ impl Resident {
             &self.account,
             policy,
             symbol,
+            &self.landed,
             at,
             self.coverage,
         )
@@ -2595,6 +2632,7 @@ impl Resident {
             amount_limits: snapshot.amount_limits,
             live_book: snapshot.book.as_ref(),
             remaining_native: &remaining,
+            count_may_be_low: self.landed.count_may_be_low(symbol, pass.side()),
         };
         let mut ctx = PassContext {
             pricing: &CorePricing,

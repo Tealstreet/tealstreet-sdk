@@ -4,18 +4,20 @@ The one implementation of enforced risk mode and the Auto SL maintainer's policy
 (TEAL-657, `docs/plans/REALTIME_EVENTS_v1.md` §14–15 in the monorepo). It is pure
 (no clock, threads or I/O: callers pass `now`), builds for wasm32, and reaches
 the engine only through `safe-cex-algos`' account port (`port.rs` builds the
-policy book from an `AlgoStore`). The hosted server links it for the DELEGATED
+policy book from an `AlgoStore`). The CLI runs it through the combined wasm
+engine (TEAL-751, below). The hosted server links it for the DELEGATED
 resident's Auto SL maintainer (TEAL-835, off by default; `hosts/server/DESIGN.md`
-"Resident Auto SL"). Wiring it into the venue wasm and deleting the TypeScript
-happen in later TEAL-657 rows.
+"Resident Auto SL"). Switching the web's maintainer to it and deleting the web's
+TypeScript happen in later TEAL-657 rows.
 
-| Module                                                                                  | TypeScript it ports                                                                                      |
-| --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `core/`                                                                                 | `packages/script-api-core/src/order/enforcedRisk.ts` (gate, budgets, Auto SL pricing, entry-stop amends) |
-| `reservations.rs`                                                                       | `enforcedRiskReservations.ts`                                                                            |
-| `settings.rs`, `currency.rs`, `walk.rs`, `messages.rs`, `attached_legs.rs`, `venues.rs` | the matching `enforcedRisk*.ts` / `riskCurrency.ts` leaves                                               |
-| `cli_gate.rs`, `port.rs`                                                                | `packages/cli-core/src/order/enforcedRisk/` (`gateCliAlgoStart` and its book)                            |
-| `host/`                                                                                 | the web host's `apps/web/src/order/enforcedRisk{Opening,AutoStop,AutoStopState,AutoStopExclusion}.ts`    |
+| Module                                                                                  | TypeScript it ports                                                                                         |
+| --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `core/`                                                                                 | `packages/script-api-core/src/order/enforcedRisk.ts` (gate, budgets, Auto SL pricing, entry-stop amends)    |
+| `reservations.rs`                                                                       | `enforcedRiskReservations.ts`                                                                               |
+| `settings.rs`, `currency.rs`, `walk.rs`, `messages.rs`, `attached_legs.rs`, `venues.rs` | the matching `enforcedRisk*.ts` / `riskCurrency.ts` leaves                                                  |
+| `cli_gate.rs`, `port.rs`                                                                | `packages/cli-core/src/order/enforcedRisk/` (`admitGated`, `gateCliAlgoStart`, their book and ledger reads) |
+| `js/`                                                                                   | the JSON boundary TS hosts call through the wasm engine (below)                                             |
+| `host/`                                                                                 | the web host's `apps/web/src/order/enforcedRisk{Opening,AutoStop,AutoStopState,AutoStopExclusion}.ts`       |
 
 `spike/` is not a port: spike triggers (TEAL-750, `docs/plans/SPIKE_TRIGGERS_v1.md` in the monorepo)
 have no TypeScript, so its functional tests are the spec and the parity oracle does not cover it.
@@ -52,17 +54,30 @@ regressions cover admissions and the stranding refusals that must remain.
 The maintenance pass keeps a standing stop up to 5 bps closer to the market
 than the target. Clamped targets and pre-entry tightening use tick equality.
 
-## Known gap: an order counted twice (TEAL-1150)
+## An order counts once, whatever arrives first (TEAL-1150)
 
-`tests/order_counted_twice.rs` pins two over-counts, each putting the stop too near. `read_store_book` reserves
-resting rows on a new ledger every pass, so a part-filled entry's filled lots count beside the position until it is
-done. `reservations.rs` counts high where the TypeScript ledger settles, and `parity/reservationFamilies.ts` drops the
-fields it lacks (no Rust host runs these operations yet). Three things are not ported, and no parity draw reaches them:
+A send, its answer, its fills and the position frames that hold them arrive in any order. While it is unclear
+whether the position holds a lot, it counts beside it: twice puts the stop too near, left out puts it past the max loss.
 
-- **The late claim by order id** (`learnVenueIds`): a fill heard before the answer names its order is never matched to it.
-- **`openFillJournal`**, with the rule that an order resting unfilled leaves the early journal (`restsUnfilled`,
-  `firstFillAt`): Rust starts every journal at the first fill, so a position frame that beats the fill counts twice.
-- **`landedFills`**: a venue read while an answer is pending drops the fills that answer would have claimed.
+- **`reservations.rs`** is the ledger, matched to the TypeScript case by case. Its rules are in
+  `packages/script-api-core/CLAUDE.md`, "Arrivals come in any order". `tests/order_arrivals.rs` plays every order.
+- **`landed_fills.rs`** is for a host that reads its book from the store alone, the box resident. Such a book reserves
+  the resting rows anew each pass, and used to count what a row showed filled beside the position until the order was
+  done. `LandedFills` follows rows, fills and positions and credits a lot only when the position moved by it from a
+  known start, or a complete positions read was asked for after it showed. It credits what left the list first, then the
+  entries that lose least. Two things it does not prove, so they keep counting until a read: what a row already showed
+  filled when the host first saw it, and anything after a gap in the private feed. A venue `fill_event_units` does not
+  list is followed by its rows alone. A move or fill still unmatched 15 s after the last change is dropped from the
+  match, never credited; a fill of an order that has left the list stops counting then.
+  **While a lot stopped counting that the position has not moved by since it showed, the count may be low**
+  (`count_may_be_low`): the side's stop may move nearer, never farther, until the position moves by it, the other
+  order's fill comes, a read asked for after it lands, or the side closes. Time never ends that. The resident asks the
+  exchange itself where it has such a read; elsewhere the engine's own next dated read proves it. Not covered: an equal
+  order from elsewhere whose position update comes after our fill, which looks exactly like our own.
+- **The CLI** keeps the ledger itself, so it passes no `LandedFills`. Its gate opens a send's fill journal from the position
+  the store proves (`reserve_from_proven`), and its Auto SL reads the same ledger. It holds a loosening more simply than
+  the web and the box: any fill it hears holds it until the position moves by it, a read asked for after it lands, or the
+  leg is flat (`unprovenFills` in the maintainer's view). That can hold a stop a second or two longer, never less.
 
 ## Parity: the TypeScript is the oracle
 
@@ -75,11 +90,23 @@ its `Market` implements `safe_cex_num::sizing::SizingMarket` for the latter.
 
 `tests/parity.rs` spawns `node --import tsx parity/oracle.ts` from the repo
 root. The oracle draws each family's cases from a fixed seed, runs the real
-TypeScript on them and prints one JSON line per case. The test runs every case
-through the crate and fails on any divergence, or on a family that one side
-runs and the other does not. No case or expected value is stored anywhere:
-add a family to `parity/*Families.ts` and give it a runner arm in
-`tests/parity/*.rs`, and never copy an expected value by hand.
+TypeScript on them and prints one JSON line per case. The tests run every case
+through `js::call` (what the wasm export runs) and fails on any divergence, or
+on a family that one side runs and the other does not. No case or expected value
+is stored anywhere: add a family to `parity/*Families.ts` and give it a runner
+arm in `src/js/*.rs`, and never copy an expected value by hand. The tests hold
+only the oracle spawn and the comparison (`tests/parity/diff.rs`).
+
+The families are split over several tests by `parity!`, each with its own oracle
+run, because CI stops a test after 120 s. Add a new family to one of them, and give
+a slow one a test to itself. `every_family_is_compared` fails for a family the crate
+runs that is in no test or in two, and `the_oracle_draws_every_family` for one the
+oracle draws that the crate does not run.
+
+The CLI gate's TypeScript is gone from cli-core (TEAL-751), so `parity/cli/` keeps
+it as it shipped, as the oracle of `cliFamilies.ts` only. Change it only together
+with `cli_gate.rs`, for a deliberate change of the CLI's rule. It is deleted with
+the TEAL-657 TypeScript cutover, together with the rest of the TS oracle.
 
 ```
 cargo test -p safe-cex-enforced-risk --test parity -- --nocapture
@@ -226,16 +253,44 @@ the stop just placed.
 The reason is the venue's only where the same order goes through once those stops could move. The web applies it to a
 send no row shows yet as well, and to an order with the trader's own stop; both rest on the unported parts below.
 
-**Nothing calls `decide_enforced_risk_opening` yet.** Not ported, because they rest on the web page's own memory or I/O and no host of this crate sends openings:
+**The CLI is the one host that calls `decide_enforced_risk_opening`** (`js/`, TEAL-751), and it differs from the web on
+purpose: it moves the side's stops first and sends the order only once they rest there, where the web sends the add first
+and moves the stops after (TEAL-1004, TEAL-1049). A move that fails or never shows refuses the order, so no add is judged on
+a stop that did not move. The order waits for the venue's answer; that is the price.
+
+Not ported, because they rest on the web page's own memory or I/O:
 deciding on the stop where it rests after a failed move (`isStopMoveFailed`, `autoMoveStuck`), a first stop held
 back (`isFirstStopHeldBack`), the page's sends that no row shows yet (`isAutoStopSend`), an order with the
 trader's own stop (`autoStopFollows`), the 15 s answer deadline, the orders read after an unknown answer, and
-the hand-over to another session. A host that sends openings on this decision needs the first four. The first matters most:
+the hand-over to another session. A host that sends openings before its stops move needs the first four. The first matters most:
 without it, every add after a failed or timed-out move is judged as if the stop had moved, so several adds
 together can risk many times the max loss.
 
 Host messages are `host::messages::RuntimeMessage`: the web's `trade.enforced-risk-runtime-*` key, its
 params, and the English default, so a host translates them as the web does today.
+
+## The JSON boundary (`js/`, TEAL-751)
+
+TS hosts run the crate through the combined wasm engine (`sdk-rs/hosts/wasm`,
+feature `enforced-risk`): `enforcedRiskCall(op, input)` is `js::call`, and the
+`AutoStopMaintainer` class wraps `js::maintainer::Maintainer`. Every parity family is
+an op by its own name; the host ops (`cliAdmitOrder`, `cliAlgoStart`,
+`cliGovernedAccount`, `reservationOp`, `legPositions`, `isWorkingOpeningRow`,
+`withEnforcedRiskDefaults`, `tagAutoStopClientOrderId`) and the maintainer's methods
+are documented in `sdk-rs/hosts/wasm/js/engine.d.mts`. Non-finite numbers travel as
+`{"$f": …}` both ways. The adapters live here so they are tested natively
+(`js/tests.rs`); `hosts/wasm/js/enforced-risk.test.mjs` feeds every oracle case to the
+built wasm with the same comparison.
+
+The maintainer replays the web host's call order: an account round runs
+`begin_account_round`, plans every side before any applies, then answers one write
+at a time; a tighten is `tightenAutoStopBeforeOpening`'s state machine, its waits
+returned to the host as `{wait}` steps. Timers, leases and the venue calls stay the
+host's.
+
+`admitOrder` prices an opening on the book as the tighten leaves it, the side's own stops already moved. A host that
+ran no tighten and moves no stop (a one-shot CLI command) sends `stopsStay: true`: the admitted order must then also
+fit the side's frozen max loss with every stop where it is (`fits_with_stops_as_they_are`), or it is refused.
 
 ### Auto SL telemetry (TEAL-631)
 
@@ -305,7 +360,9 @@ market or the deepest entry binds, and the two fields never appear together. The
 floor first, then `blockedBy`.
 
 The seeded Auto SL parity cases explicitly use the legacy tick bound. Both
-harnesses supply a positive distance small enough to leave that bound in force.
+harnesses (`tests/parity/legacy.rs` and the wasm test) put a positive distance
+small enough to leave that bound in force on the case they hand to `call`.
+`call` itself is the production op and always applies the real floor.
 The `autoStopOpeningFloor` and `autoStopPriceFloor` families keep the floor live
 (TEAL-828): default, configured and invalid floors, with the reference set so the
 floor lands exactly on a tick or between ticks. They compare the floor price, every

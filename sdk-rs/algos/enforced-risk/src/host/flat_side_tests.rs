@@ -163,6 +163,7 @@ impl Scene {
             amount_limits: AmountLimits::default(),
             live_book: Some(&book),
             remaining_native: &remaining_native,
+            count_may_be_low: false,
         };
         run(self, view)
     }

@@ -84,6 +84,21 @@ pub struct SideAsk {
     watch: u64,
 }
 
+impl SideAsk {
+    /// The ask as a TS host hands it back with its answer: `id` is [`Self::id`].
+    pub fn with_id(symbol: String, side: PositionSide, id: u64) -> Self {
+        SideAsk {
+            symbol,
+            side,
+            watch: id,
+        }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.watch
+    }
+}
+
 /// TS: SidePositionRead. `Unlisted`: the symbol's rows could not be mapped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidePosition {
