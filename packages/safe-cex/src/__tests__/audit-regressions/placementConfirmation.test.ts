@@ -105,7 +105,7 @@ describe('placementFailure', () => {
     const decisions = await decide(['a', 's'], [accepted('a'), refused('s', 'bad trigger', 'stop_market')]);
     const error = placementFailure('Venue', orders, ['a', 's'], decisions);
     expect(error?.message).toBe(
-      'bad trigger. Your position is open and has no stop loss from this order. Placed: ID a.',
+      'bad trigger. If your position is open, it has no stop loss from this order. Placed: ID a.',
     );
     expect(error?.outcome).toBeUndefined();
     expect(error?.partialOrderIds).toEqual(['a']);
@@ -117,7 +117,7 @@ describe('placementFailure', () => {
     const resting = placementFailure('Venue', orders, ['a', 's'], await decide(['a', 's'], events));
     const filled = placementFailure('Venue', orders, ['a', 's'], await decide(['a', 's'], events, ['a']));
     expect(resting?.message).toContain('Your entry order is open and has no stop loss');
-    expect(filled?.message).toContain('Your position is open and has no stop loss');
+    expect(filled?.message).toContain('If your position is open, it has no stop loss');
   });
 
   it('is unknown with every possible id when an order has no decision', async () => {
@@ -152,7 +152,7 @@ describe('placementFailure', () => {
     bracket.receiveEvent(closed);
     const error = placementFailure('Venue', [{ ...market, stopLoss: 90 }], ['a', 's'], await settled);
     expect(error?.message).toBe(
-      'closed by the venue. Part of the stop loss had already filled. Your position is open and has no stop loss from this order. Placed: ID a.',
+      'closed by the venue. Part of the stop loss had already filled. If your position is open, it has no stop loss from this order. Placed: ID a.',
     );
     expect(error?.outcome).toBeUndefined();
     expect(error?.partialOrderIds).toEqual(['a', 's']);
@@ -173,6 +173,8 @@ describe('placementFailure', () => {
       [{ ...entry, fields: { ...entry.fields, filled: 1 } } as never, refused('s', 'too large', 'stop_market')],
     );
     const error = placementFailure('Venue', [{ ...market, stopLoss: 90 }], ['a', 's'], decisions);
-    expect(error?.message).toBe('too large. Your position is open and has no stop loss from this order. Placed: ID a.');
+    expect(error?.message).toBe(
+      'too large. If your position is open, it has no stop loss from this order. Placed: ID a.',
+    );
   });
 });

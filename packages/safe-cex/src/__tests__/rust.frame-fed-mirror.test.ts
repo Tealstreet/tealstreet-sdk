@@ -283,9 +283,10 @@ describe('frame-fed main-thread mirror', () => {
         page.emitter.emit('engine-event', event, 'source');
         if (error) page.emitter.emit('error', error);
       };
+      const sourceError = (error: string) => page.emitter.emit('error', error);
       const sent = () => fake.commands.filter(({ op }) => op === 'placeOrders').length;
       await vi.advanceTimersByTimeAsync(1);
-      return { result, shown, source, sent, isSettled: () => settled };
+      return { result, shown, source, sourceError, sent, isSettled: () => settled };
     };
 
     it('is placed once the source engine reports it accepted', async () => {
@@ -304,6 +305,49 @@ describe('frame-fed main-thread mirror', () => {
       expect(await page.result).toMatchObject({ error: { message: refusal.message, outcome: 'rejected' } });
       await vi.advanceTimersByTimeAsync(0);
       expect(page.shown).toEqual([refusal.message]);
+    });
+
+    // The event and its error are separate messages, so the placement can end between them.
+    describe.each(['', 'Exchange Error: '])('with the error a message later (source error "%s…")', (prefix) => {
+      const error = `${prefix}${refusal.message}`;
+      const refused = async () => {
+        const page = await place();
+        page.source(refusal);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(await page.result).toMatchObject({ error: { message: refusal.message, outcome: 'rejected' } });
+        expect(page.shown).toEqual([refusal.message]);
+        return page;
+      };
+
+      it('tells the refusal once', async () => {
+        const page = await refused();
+        page.sourceError(error);
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(page.shown).toEqual([refusal.message]);
+      });
+
+      it('drops that error only, and only once', async () => {
+        const page = await refused();
+        page.sourceError(`${prefix}Paradex order rejected: OTHER_REASON`);
+        page.sourceError(error);
+        page.sourceError(error);
+        expect(page.shown).toEqual([refusal.message, `${prefix}Paradex order rejected: OTHER_REASON`, error]);
+      });
+
+      it('shows another order refused in the same words', async () => {
+        const page = await refused();
+        page.source({ ...refusal, fields: { ...refusal.fields, orderId: 'other' } });
+        await vi.advanceTimersByTimeAsync(0);
+        page.sourceError(error);
+        expect(page.shown).toEqual([refusal.message, error]);
+      });
+
+      it('hides nothing once the window ends', async () => {
+        const page = await refused();
+        await vi.advanceTimersByTimeAsync(1_000);
+        page.sourceError(error);
+        expect(page.shown).toEqual([refusal.message, error]);
+      });
     });
 
     it('still shows the refusal of an order this page did not place', async () => {

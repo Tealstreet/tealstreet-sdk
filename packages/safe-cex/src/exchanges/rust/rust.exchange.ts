@@ -2788,8 +2788,9 @@ export class RustEngineExchange extends BaseExchange {
         (method === 'placeOrder' || method === 'placeOrders' || method === 'placeOrderWithClientOrderId');
       if (!callerReports) {
         const requestId = method === 'cancelOrders' ? cancelTelemetryId(args[1]) : undefined;
-        if (requestId) this.reportCommandError(error, undefined, requestId);
-        else this.reportCommandError(error);
+        const report = () => this.reportCommandError(error, undefined, requestId);
+        if (this.refusalNotices) this.refusalNotices.tell(report);
+        else report();
       }
       throw error;
     } finally {

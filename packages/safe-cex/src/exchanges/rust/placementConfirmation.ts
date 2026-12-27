@@ -143,7 +143,8 @@ const unprotectedEntry = (
   const missing = refused.map(({ type }) => LEG_NAMES[type ?? '']);
   if (!missing.length || missing.includes(undefined)) return undefined;
   const open = orders[0].type === OrderType.Market || filled.has(entry);
-  return `${open ? 'Your position is open' : 'Your entry order is open'} and has no ${missing.join(' or ')} from this order.`;
+  // A stop that filled in part, or an entry that closed a position, can have left none open.
+  return `${open ? 'If your position is open, it' : 'Your entry order is open and'} has no ${missing.join(' or ')} from this order.`;
 };
 
 /**
@@ -192,31 +193,49 @@ export const placementFailure = (
   });
 };
 
+/** How long a refusal a placement told still waits for its source's error, which is a message of its own. */
+export const TOLD_REFUSAL_MS = 1_000;
+
+type ExpectedError = { id: string; message: string; told?: ReturnType<typeof setTimeout> };
+
 /**
- * Keeps a page from telling a refusal twice. The source engine reports it as an error too, often
- * before the placement answer says whose order it is, so that error waits for the open placements.
+ * Keeps a page from telling a refusal twice. The source engine reports it as an error too, in a
+ * message after the refusal's event: before the placement ends that error is held, after it dropped.
  */
 export class RefusalNotices {
   private open = 0;
-  private expected: Array<{ id: string; message: string }> = [];
+  private isTelling = false;
+  private expected: ExpectedError[] = [];
   private held: Array<{ id: string; show: () => void }> = [];
 
   begin = () => {
     this.open++;
   };
 
-  receiveEvent = ({ code, message, fields }: EngineEvent) => {
-    if (this.open && code === 'order.rejected' && typeof fields?.orderId === 'string')
-      this.expected.push({ id: fields.orderId, message });
+  receiveEvent = ({ code, level, message, fields }: EngineEvent) => {
+    if (code !== 'order.rejected' || level !== 'error' || typeof fields?.orderId !== 'string') return;
+    // A source sends each error right after its event, so an older one with these words is not coming.
+    for (const old of this.expected.filter((refusal) => refusal.told && refusal.message === message)) this.forget(old);
+    if (this.open) this.expected.push({ id: fields.orderId, message });
+  };
+
+  /** Runs the page's own report, which `hold` must never take for the source's. */
+  tell = (report: () => void) => {
+    this.isTelling = true;
+    try {
+      report();
+    } finally {
+      this.isTelling = false;
+    }
   };
 
   /** Takes the error of a refusal just reported; false for every other error. A worker puts a prefix before it. */
   hold = (message: unknown, show: () => void): boolean => {
-    if (typeof message !== 'string') return false;
-    const index = this.expected.findIndex((refusal) => message.endsWith(refusal.message));
-    if (index < 0) return false;
-    const [{ id }] = this.expected.splice(index, 1);
-    this.held.push({ id, show });
+    if (this.isTelling || typeof message !== 'string') return false;
+    const refusal = this.expected.find((expected) => message.endsWith(expected.message));
+    if (!refusal) return false;
+    this.forget(refusal);
+    if (!refusal.told) this.held.push({ id: refusal.id, show });
     return true;
   };
 
@@ -224,10 +243,17 @@ export class RefusalNotices {
   end = (told: readonly string[]) => {
     this.open--;
     this.held = this.held.filter(({ id }) => !told.includes(id));
+    for (const refusal of this.expected)
+      if (told.includes(refusal.id)) refusal.told ??= setTimeout(() => this.forget(refusal), TOLD_REFUSAL_MS);
     if (this.open) return;
     const rest = this.held;
     this.held = [];
-    this.expected = [];
+    this.expected = this.expected.filter((refusal) => refusal.told);
     for (const { show } of rest) show();
+  };
+
+  private forget = (refusal: ExpectedError) => {
+    clearTimeout(refusal.told);
+    this.expected = this.expected.filter((other) => other !== refusal);
   };
 }
