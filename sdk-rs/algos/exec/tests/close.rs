@@ -763,6 +763,60 @@ async fn a_partial_close_reads_an_out_of_date_size_first() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_part_of_an_out_of_date_size_is_not_sent_without_a_read() {
+    let parts = [
+        "close 50%",
+        "close long 50%",
+        "close $5",
+        "close all 50%",
+        "close longs 50%",
+    ];
+    for (read, cause) in [
+        (Read::None, "the position list is out of date."),
+        (Read::Fails, "down."),
+        (Read::Hangs, "the exchange didn’t answer in time."),
+        (Read::OtherShape, "Invalid positions read result."),
+        (Read::Skips, "the exchange’s answer left it out."),
+    ] {
+        for command in parts {
+            let (venue, result) = run(out_of_date(&["XLMUSDT"], read), command).await;
+            let text =
+                format!("Couldn’t read your XLMUSDT position, so the close wasn’t sent: {cause}");
+            // A sweep whose list left a symbol out can't say nothing else is open.
+            let others = matches!(read, Read::Skips)
+                && (command.contains("all") || command.contains("longs"));
+            let outcome = if others { "unknown" } else { "notSent" };
+            failed_with(&result, &text, outcome);
+            assert!(venue.sent.borrow().is_empty(), "{command}");
+        }
+        for command in ["close 100%", "close all 100%"] {
+            let (venue, _) = run(out_of_date(&["XLMUSDT"], read), command).await;
+            assert_eq!(*venue.sent.borrow(), [("XLMUSDT".to_owned(), 100.)]);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_part_waiting_for_its_size_is_not_sent_at_the_deadline() {
+    let venue = Rc::new(out_of_date(&["XLMUSDT"], Read::Hangs));
+    LocalSet::new()
+        .run_until(async {
+            let _cx = start(&venue, "close 50%");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            venue.expired.set(true);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let result = result(&venue).expect("answered at the deadline");
+            failed_with(
+                &result,
+                "so the close wasn’t sent: This action expired",
+                "notSent",
+            );
+            assert!(venue.sent.borrow().is_empty());
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_later_read_proves_what_the_first_one_could_not() {
     let flat = || json!({"skipped":[],"open":[]});
     let other = json!({"skipped":[],"open":[{"symbol":"ADAUSDT","side":"long","contracts":100.}]});

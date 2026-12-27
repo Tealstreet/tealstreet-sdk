@@ -19,6 +19,16 @@ export const positionsStale = (exchange: ExchangeLike): boolean => exchange.stor
 export const positionsComplete = (exchange: ExchangeLike): boolean =>
   exchange.store?.loaded?.positionsComplete === true && !positionsStale(exchange);
 
+/** A read issued now, its rows in the store. It throws why there is none. */
+export const readPositionsNow = async (exchange: ExchangeLike, waitMs = READ_LIMIT_MS): Promise<PositionList> => {
+  if (!hasFreshPositionsRead(exchange)) throw new Error('the position list is out of date');
+  const read = await answered(exchange.readPositions!(), waitMs);
+  if (!read) throw new Error('the exchange didn’t answer in time');
+  if (!Array.isArray(read.open) || !Array.isArray(read.skipped)) throw new Error('Invalid positions read result');
+  exchange.syncAccountState?.();
+  return read;
+};
+
 /**
  * The positions the exchange has now, or undefined when nothing proves them: a store row can be missing for a moment,
  * or not listed yet after a fill. Where the exchange can be asked, only a read issued now counts, and its rows are in
@@ -34,10 +44,7 @@ export const currentPositions = async (
     return complete && open ? { open, skipped: [] } : undefined;
   }
   try {
-    const read = await answered(exchange.readPositions!(), waitMs);
-    if (!Array.isArray(read?.open) || !Array.isArray(read.skipped)) return undefined;
-    exchange.syncAccountState?.();
-    return read;
+    return await readPositionsNow(exchange, waitMs);
   } catch {
     return undefined; // A failed read proves nothing.
   }

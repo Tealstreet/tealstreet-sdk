@@ -33,7 +33,7 @@ impl Exec {
             .is_some_and(|error| call_outcome(error) == "notSent")
             && previous_successes == 0
             && pending.failed == 0
-            && !pending.native_summary
+            && (!pending.native_summary || pending.whole_outcome)
             && self.only_step_begun(pending.activity, pending.chain);
         let confirmed = result.is_ok();
         pending.succeeded += usize::from(confirmed);

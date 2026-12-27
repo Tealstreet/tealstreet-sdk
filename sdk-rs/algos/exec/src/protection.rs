@@ -216,7 +216,7 @@ pub(crate) fn prepare_close(
     Ok(CloseLeg { order, full, cut })
 }
 /// `100%` of a position, or more.
-fn whole_position(size: &str) -> bool {
+pub(crate) fn whole_position(size: &str) -> bool {
     let size = size.trim();
     let percent = size.strip_suffix("%pos").or_else(|| size.strip_suffix('%'));
     percent
