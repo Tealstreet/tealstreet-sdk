@@ -7,6 +7,8 @@ import {
   pinnedSurfacesEnabled,
   reserveAlert,
   reserveBottom,
+  resetRegion,
+  suspendRegion,
 } from './scroll-region';
 
 describe('computeRegion', () => {
@@ -111,6 +113,25 @@ describe('applied region', () => {
     written = '';
     reserveBottom(0);
     expect(written).toBe('\x1b7\x1b[1;23r\x1b8');
+  });
+
+  // DECSTBM homes the cursor even on a reset (TEAL-1241): every drop must put it back.
+  it.each([
+    ['a watch view opens', () => suspendRegion()],
+    ['everything is reset', () => resetRegion()],
+    ['the process exits', () => (process.listeners('exit').at(-1) as () => void)()],
+  ])('erases the pinned rows and keeps the cursor when %s', (_when, drop) => {
+    reserveBottom(2);
+    written = '';
+    drop();
+    expect(written).toBe('\x1b7\x1b[r\x1b[23;1H\x1b[J\x1b8');
+  });
+
+  it('keeps the cursor when the last reservation is released', () => {
+    reserveBottom(2);
+    written = '';
+    reserveBottom(0);
+    expect(written).toBe('\x1b7\x1b[r\x1b8');
   });
 
   it('applies no region at all inside tmux', () => {

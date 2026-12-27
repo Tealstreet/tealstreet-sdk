@@ -18,10 +18,11 @@ import { createPrivateRecorder } from './live-smoke-tape.mjs';
 import { venueMarketRules } from './live-smoke-rules.mjs';
 
 const BigNumber = createRequire(import.meta.url)('bignumber.js');
-// ORDERS_STALE is a warning, not a section to wait for.
-const REQUIRED = Object.values(LOADED_FLAG).reduce((mask, bit) => mask | bit, 0) & ~LOADED_FLAG.ORDERS_STALE;
-/** Every section loaded, and no order list that a stream gap may have left behind. */
-const accountReady = (loaded = 0) => (loaded & REQUIRED) === REQUIRED && !(loaded & LOADED_FLAG.ORDERS_STALE);
+// The stale bits are warnings, not sections to wait for.
+const STALE = LOADED_FLAG.ORDERS_STALE | LOADED_FLAG.POSITIONS_STALE;
+const REQUIRED = Object.values(LOADED_FLAG).reduce((mask, bit) => mask | bit, 0) & ~STALE;
+/** Every section loaded, and no list that a stream gap may have left behind. */
+const accountReady = (loaded = 0) => (loaded & REQUIRED) === REQUIRED && !(loaded & STALE);
 const positive = (value) => Number.isFinite(value) && value > 0;
 class SmokeFailure extends Error {}
 const fail = (code) => { throw new SmokeFailure(code); };
