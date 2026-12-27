@@ -7,6 +7,17 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — combined module for #4715 on master with #4489
+
+CI measured `112218919192` on master `7aebf06472` (#4361, #4489) at 22975724 B. Web and Node modules are
+byte-identical. Master's own raise to 22976512 (#4790) landed first and changed no Rust, so this measurement stands; it
+leaves only 788 B under that cap, less than the reserve. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. No
+family cap changes.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | [22975724](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52138197858/job/161221182404) | 22976512 | 22986752 | 11028 | `63abbad1886661479df80f27b1461d1618cdeb88ed18626c7c2712125542470f` |
+
 ## 2026-12-27 — master `7aebf06472`: combined ceiling from CI's measurement
 
 Master went over its own combined cap once #4667 and #4489 merged side by side, each within its own raise. CI measured
