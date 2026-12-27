@@ -94,6 +94,13 @@ forward on a read that spoke for S. A complete read clears `symbol_read` and
 sets `account_read`. A partial read sets only its symbols. Stream events don't
 touch either (H5: no flush or stream event can raise a cover).
 
+**A cover speaks only for the markets the client carries.** An order on any
+other market (one the catalogue filters out or never listed) is skipped: it does
+not block the cover, and the cover does not claim it absent. So a complete
+account cover never means "this account has no other open orders", and no reader
+may use it for account-wide risk or margin. A row whose market cannot be
+identified might belong to a carried one, so it still leaves the read unproven.
+
 Send time is the existing `order_read_tokens` epoch pair extended with time
 (done in #2990's head). For one managed logical read, it is the earliest
 released leg (`read_mark`).

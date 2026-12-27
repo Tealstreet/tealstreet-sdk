@@ -20,6 +20,7 @@ import {
   delegatedIntentFingerprint,
   delegatedIntentTime,
   delegatedLegResults,
+  type DelegatedCapacityRefusal,
   type DelegatedLegResult,
 } from './delegatedOrderFrames';
 import { deriveRemoteSigningPolicy } from './exchanges/rust/construction';
@@ -36,6 +37,11 @@ const unknownWriteCauses = [
 ] as const;
 type UnknownWriteCause = (typeof unknownWriteCauses)[number];
 const readUnknownWriteCause = (value: unknown) => unknownWriteCauses.find((cause) => cause === value);
+const readCapacityRefusal = (venue: ExchangeName, error: Record<string, unknown>): DelegatedCapacityRefusal | undefined =>
+  venue === 'phemex' && error.outcome === 'notSent' &&
+  error.kind === 'rateLimited' && error.causeCode === 'PHEMEX_TRADING_CAPACITY'
+    ? { kind: 'rateLimited', causeCode: 'PHEMEX_TRADING_CAPACITY' }
+    : undefined;
 
 export interface OutboxScope {
   owner: string;
@@ -111,7 +117,8 @@ export interface DelegatedIntent extends OutboxScope {
     message: string;
     outcome?: 'unknown' | 'unsupported' | ProvenNotSent;
     elements?: DelegatedLegResult[];
-    causeCode?: UnknownWriteCause;
+    kind?: DelegatedCapacityRefusal['kind'];
+    causeCode?: UnknownWriteCause | DelegatedCapacityRefusal['causeCode'];
   };
 }
 export interface OutboxStorage {
@@ -487,8 +494,10 @@ export class DelegatedOutbox {
           if (elements) row.error.elements = elements;
           else delete row.error.elements;
         }
-        if (record(row.error) && (row.state !== 'unknown' || !readUnknownWriteCause(row.error.causeCode)))
-          delete row.error.causeCode;
+        if (record(row.error) && (row.state !== 'notSent' || !readCapacityRefusal(row.venue, row.error))) {
+          delete row.error.kind;
+          if (row.state !== 'unknown' || !readUnknownWriteCause(row.error.causeCode)) delete row.error.causeCode;
+        }
         box.intents.set(row.intentId, row);
         await box.persist(row);
       }
@@ -847,13 +856,14 @@ export class DelegatedOutbox {
           const causeCode = data.outcome === 'unknown' ? readUnknownWriteCause(data.error.causeCode) : undefined;
           if (causeCode) row.error.causeCode = causeCode;
           if (data.error.outcome === 'notSent') {
-            markDelegatedNotSent(row, {
+            const proven = markDelegatedNotSent(row, {
               kind: 'routerRefusal',
               receipt: 'outcome',
               outcome: 'refused',
               errorOutcome: 'notSent',
               venueOrderId: null,
             });
+            if (proven) Object.assign(row.error, readCapacityRefusal(row.venue, data.error));
           }
         } else if (row.state === 'placed') {
           delete row.error;
@@ -919,13 +929,14 @@ export class DelegatedOutbox {
         row.error = { message: data.error.message };
         // result:null plus this admitted router refusal proves the whole action
         // was not handed off. Normalize it to the shared intent evidence shape.
-        markDelegatedNotSent(row, {
+        const proven = markDelegatedNotSent(row, {
           kind: 'routerRefusal',
           receipt: 'outcome',
           outcome: 'refused',
           errorOutcome: 'notSent',
           venueOrderId: null,
         });
+        if (proven) Object.assign(row.error, readCapacityRefusal(row.venue, data.error));
       } else if (data.outcome === 'unsupported' && data.error.outcome === 'unsupported') {
         // A closed-schema rejection is terminal, but is never a replay brand.
         row.state = 'unsupported';

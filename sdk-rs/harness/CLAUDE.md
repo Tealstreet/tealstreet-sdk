@@ -13,6 +13,9 @@ Fresh optimized family/combined artifacts and executed native/SDK consumers
 must cover future-only edits, immutable quantities and retained issued outcomes.
 No profile, byte ceiling or replay policy is relaxed by this change.
 
+Incremental algo-store reads (TEAL-1021) change the shared Store, algo projection and WASM
+algo host, so every family needs fresh artifacts. Existing profiles and caps are unchanged.
+
 BloFin whole-position trigger projection recognizes native `size: -1` without
 negative display quantities. Its hedge closing-side controls preserve wire behavior;
 native changes require fresh BloFin/combined artifacts with existing caps and flags.
@@ -44,6 +47,27 @@ certification instructions are not current CI requirements.
 - Fingerprint movers still need fresh optimized web/Node CI size evidence;
   the module must fit its current cap (see Generated WASM caps).
 
+## Hyperliquid grid proof
+
+`grid-proof-hyperliquid.mjs` measures how the venue treats a grid level and its attached
+stop (`normalTpsl`). It is a manual probe: without `--live` it only reads public data, and
+CI runs it only against the scripted `grid-proof-venue.mjs`, which is not venue evidence.
+
+- A case the market did not produce stays `unproven`. Never turn a timeout into a pass.
+- Verdicts come from fresh `/info` reads by client ID. The SDK lookup is reported beside
+  them, so an SDK gap is not mistaken for a venue answer.
+- "No client connected" disposes the engine and its sockets; only address reads continue.
+- Partial fills in `partial-cancel` and `stop-fires` are forced by taking a thin best ask,
+  so those entries are not post-only. The post-only partial in `fills` rests alone at the
+  best bid of a quiet market, and is not forced.
+- After a lost reply the engine refuses new orders until it reads the account afresh. The
+  probe reconnects after each dropped case; it never works around the hold.
+- Measured live 2026-12-22: the venue reports a waiting attached stop as `open`, so `open`
+  does not prove it is live. Only `attached-fires` does. A level the venue ends may hide its
+  partial fill in `sz`, so `stop-fires` counts fills.
+- Notional caps are constants. Cleanup asks for every order by its own ID, because the
+  open-order lists can omit a waiting stop.
+
 ## Binance replay isolation (Lever 9)
 
 The former eleven-case Binance suite is partitioned across `binance`,
@@ -63,6 +87,10 @@ CPU-contention timeouts in scripted child fixtures. The full test glob, per-chil
 10-second timeout and replay assertions stay unchanged.
 
 ## Generated WASM caps (AGT-23, 2026-11-19)
+
+Phemex family and combined builds run Binaryen's instruction outlining pass
+after the two standard size passes. Both shipped bindings retain their existing
+caps and go through the same replay validation.
 
 Sam approved generated caps in place of hand-edited rule-17 commits: on #3640
 those cap raises cost four extra CI/review rounds and `wasm-budget.mjs` was the
@@ -226,7 +254,9 @@ nonpositive runner IDs still refuse, and replay/signing deadlines stay unchanged
 
 **Re-running failed jobs never recovers "Seal approved CPU measurement inputs"
 (TEAL-47).** A re-run is attempt 2, and `cpu-ci.mjs` measures only attempt 1, so
-the step says so and names the recovery: push a fresh commit. A runner_id still
+the step says so and names the recovery: push a fresh commit. One exception (TEAL-1206):
+approving a waiting run, as `wasm-caps.yml` does for the bot PR, also starts attempt 2.
+`measurableAttempt` accepts it only when attempt 1's job list reads back empty. A runner_id still
 0 after the window fails the same way, with "GitHub runner metadata lagged". Run
 46501060693 had 9 of 35 jobs at runner_id=0 for 6.5 minutes. A sample of 1,451
 passing seals from runs since 2026-11-20 all finished within 59s, so no seal has

@@ -19,8 +19,8 @@ entry (the book's `attachedStopOnResting`). It replaces NX's local `ATTACHED_STO
 `apps/web/src/order/enforcedRiskGate.ts`, with the same entries. A venue is listed only when it is
 measured atomic **and** order-scoped below; anything else keeps refusing `restingNeedsStop`.
 Admitted for resting LIMIT entries (NX #11356, TEAL-478): hyperliquid, bitunix, blofin, kucoin,
-mexc, lighter, and bybit and bybitinverse since this change shipped in all three engines that send
-Bybit orders (2026-12-13: the NX wasm pin, both hosted boxes and mobile). No trigger (stop-entry) kind is
+mexc, lighter, and bybit and bybitinverse since 2026-12-13, when every engine that sends Bybit orders carried this
+change. `attachedStopHeldBy` beside it lists where auto stop loss cannot move such a stop later (TEAL-1004). No trigger (stop-entry) kind is
 admitted: Bitget, Bitunix, Hyperliquid, Lighter, MEXC and KuCoin refuse a stop on a stop entry
 (`stop_entry_legs_refusal`, KuCoin's own refusal), and no venue was measured with one.
 
@@ -61,6 +61,7 @@ Not live-tested:
 - Orderly and WOO send a `POSITIONAL_TP_SL` pair (`CLOSE_POSITION` children), which is
   whole-position and, on Orderly, rebuilds the existing pair. Not atomic, not order-scoped.
 - Crypto.com, Derive, Polymarket, TxFlow refuse attached stops.
+- Paradex refuses them on a limit that may rest (`refusesRestingEntryLegs`, TEAL-1181).
 
 ## A resting entry after a take profit flattens the position (round 16)
 

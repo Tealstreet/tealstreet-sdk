@@ -7,7 +7,8 @@ struct Member {
     token: Preparation,
     permit: Permit,
     packet: Option<Box<dyn BoundHttp>>,
-    task: Option<AbortHandle>,
+    /// `None` after a panicking send, which may have begun.
+    task: Option<Result<AbortHandle, SendRefusal>>,
 }
 
 impl<V: Venue, T: Transport> Host<V, T> {
@@ -162,13 +163,20 @@ impl<V: Venue, T: Transport> Host<V, T> {
             self.fail_http_preparation(first_token, HttpPrepareError::Expired);
             return;
         }
+        if let Err(message) = members
+            .iter()
+            .try_for_each(|member| self.check_write_fence(member.request))
+        {
+            self.restore_group_resources(members, None);
+            self.refuse_expired_write(first_token, message);
+            return;
+        }
         let now = (self.clock)();
         match self.engine.claim_http_group(now, permit.clone()) {
             Ok(GroupClaim::Released(releases)) => {
                 assert_eq!(members.len(), releases.len(), "group release cardinality");
                 for (member, release) in members.iter_mut().zip(releases) {
                     let packet = member.packet.take().unwrap();
-                    let events = self.events.clone();
                     let clock = &self.clock;
                     member.task = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let raw_now = clock();
@@ -176,29 +184,32 @@ impl<V: Venue, T: Transport> Host<V, T> {
                             || !release.send_before.is_finite()
                             || raw_now >= release.send_before
                         {
-                            return None;
+                            return Err(SendRefusal::Expired);
                         }
-                        Some(packet.dispatch(events))
+                        self.dispatch_http_packet(member.request, packet)
                     }))
-                    .ok()
-                    .flatten();
+                    .ok();
                 }
                 // All sends above precede resource notices and engine events.
                 for member in members {
-                    if let Some(task) = member.task {
-                        self.managed_http.resources.insert(
-                            member.request,
-                            Resource::InFlight {
-                                token: member.token,
-                                _task: Task(task),
-                            },
-                        );
-                    } else {
-                        let _ = self.events.send(HostEvent::HttpFailed(
+                    let event = match member.task {
+                        Some(Ok(task)) => {
+                            self.managed_http.resources.insert(
+                                member.request,
+                                Resource::InFlight {
+                                    token: member.token,
+                                    _task: Task(task),
+                                },
+                            );
+                            continue;
+                        }
+                        Some(Err(refusal)) => HostEvent::HttpNotSent(member.request, refusal),
+                        None => HostEvent::HttpFailed(
                             member.request,
                             "HTTP transport request failed".into(),
-                        ));
-                    }
+                        ),
+                    };
+                    let _ = self.events.send(event);
                 }
             }
             Ok(GroupClaim::WaitUntil(at)) => {

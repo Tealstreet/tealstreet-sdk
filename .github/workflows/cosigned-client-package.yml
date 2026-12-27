@@ -1,0 +1,54 @@
+# Packs packages/safe-cex-web/npm and tests the tarball in a project outside the repo.
+# It never publishes; the tarball is kept as a run artifact.
+name: COSIGNED client package
+
+on:
+  pull_request:
+    paths:
+      - packages/safe-cex-web/**
+      - packages/exchange-mcp/scripts/**
+      - packages/safe-cex/src/**
+      - packages/service-telemetry/**
+      - sdk-rs/hosts/wasm/js/**
+      - thirdparty/reconnecting-websocket/**
+      - yarn.lock
+      - .github/workflows/cosigned-client-package.yml
+  # A run by hand needs a wasm release built from exactly this commit's engine sources.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cosigned-client-package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: Pack and install outside the repo
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: ./.github/actions/prepare-yarn
+        id: yarn
+      - uses: ./.github/actions/install-yarn
+        with:
+          cache-dir: ${{ steps.yarn.outputs.cache-dir }}
+          cache-key: ${{ steps.yarn.outputs.cache-key }}
+          cache-hit: ${{ steps.yarn.outputs.cache-hit }}
+      # A pull request's engine sources may not be released yet, so it tests with the newest wasm.
+      - name: Pack
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node packages/safe-cex-web/npm/build.mjs ${{ github.event_name == 'pull_request' && '--newest-wasm' || '' }}
+      - name: Install, build and connect from an empty Vite project
+        run: node --import tsx packages/safe-cex-web/npm/test-consumer.mts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cosigned-client-package
+          path: packages/safe-cex-web/npm/dist/*.tgz
+          if-no-files-found: error

@@ -1,0 +1,38 @@
+import { describe, expect, it } from 'vitest';
+
+import { buildHostedInitPayload } from './hostedInitPayload';
+import { refusesCosignedInit } from './hostedVenues';
+
+const SECRET = 'SECRET-CANARY';
+
+describe('buildHostedInitPayload', () => {
+  it('sends the key and never the secret', () => {
+    const payload = buildHostedInitPayload('Main', 'bybit', { key: 'k', secret: SECRET, privateKey: SECRET });
+    expect(payload).toMatchObject({ accountName: 'Main', exchangeName: 'bybit', key: 'k' });
+    expect(payload).not.toHaveProperty('publicOnly');
+    expect(JSON.stringify(payload)).not.toContain(SECRET);
+  });
+
+  it('sends a Paradex address in place of its key, which is the private key', () => {
+    const payload = buildHostedInitPayload('P', 'paradex', { key: SECRET, secret: SECRET, paradexAddress: '0xabc' });
+    expect(payload.key).toBe('0xabc');
+    expect(JSON.stringify(payload)).not.toContain(SECRET);
+  });
+
+  it('marks an account without a key as public', () => {
+    expect(buildHostedInitPayload('Main', 'bybit', {}).publicOnly).toBe(true);
+    expect(
+      buildHostedInitPayload('Main', 'bybit', { key: 'k', passphrase: 'p', publicDataOnly: true }),
+    ).not.toHaveProperty('passphrase');
+  });
+
+  it('asks for diagnostics only when told to', () => {
+    expect(buildHostedInitPayload('Main', 'bybit', { key: 'k' })).not.toHaveProperty('verbose');
+    expect(buildHostedInitPayload('Main', 'bybit', { key: 'k' }, { verbose: true }).verbose).toBe(true);
+  });
+});
+
+it('admits only venues whose signing is proven on the hosted server', () => {
+  expect(refusesCosignedInit('bybit')).toBe(false);
+  for (const venue of ['paradex', 'derive', 'polymarket', 'not-a-venue']) expect(refusesCosignedInit(venue)).toBe(true);
+});

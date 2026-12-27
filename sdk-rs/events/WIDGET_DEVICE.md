@@ -122,10 +122,26 @@ true`, server-side, below) or when the box sent no amounts. Show `****`, never
 widgets`, topic `io.tealstreet.mobile.push-type.widgets`, body
   `{"aps":{"content-changed":true}}`. A push carries no data; the reload's read
   gets it.
-- Budget: a position opening or closing pushes at once (still counted); other
-  changes, uPnL included, at most once per 15 minutes (§10.3, tuned after
-  measuring Apple's widget budget). A quiet book is refreshed by the widget's own
-  timeline policy, not by pushes.
+- Budget: each registered `widgetId` has one bucket of reload tokens. It earns
+  one every 36 minutes (40 a day), holds at most 3 and starts full. Every push
+  spends one, and nothing bypasses the bucket. Re-registering or a new push token
+  keeps the bucket; an unregister, an owner change or a hub restart starts a full
+  one.
+  - These spend a held token at once, or go when the next token is earned if none
+    is held:
+    - a position opening or closing;
+    - privacy mode turning on while the widget may still show amounts;
+    - a known account view losing its amounts for any other reason, such as the
+      box sending none;
+    - an account's view going from unknown to known with positions in it, such as
+      the first one after registering.
+  - Any other change, uPnL included while privacy mode is off, waits until the bucket is full, so it never
+    spends the reserve kept for opens and closes. With changes always waiting,
+    that is one push every 36 minutes; after opens and closes have spent the
+    reserve, it is longer.
+  - A push carries no data, so a waiting change is never stale: the reload reads
+    the latest summary. A quiet book is refreshed by the widget's own timeline
+    policy, not by pushes.
 - A token APNs calls dead deletes its registration's push token; the app's next
   `widget.register` restores it.
 

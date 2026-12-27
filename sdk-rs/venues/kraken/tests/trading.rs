@@ -2713,3 +2713,27 @@ fn postmerge_documented_server_error_is_actionable_in_batch_and_cancel_all() {
         "{errors:?}"
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_write_refused_before_the_host_sends_it_names_its_command_and_reports_not_sent() {
+    // The unmanaged lane, also when this file runs against a signing provider.
+    let (mut e, _) = support::ready();
+    place(&mut e, vec![limit()]);
+    let write = http(&mut e, "/sendorder");
+    assert_eq!(e.http_write_commands(write.id), [7]);
+    e.legacy_http_not_sent(
+        NOW,
+        write.id,
+        safe_cex_engine::request_context::Error::Revoked,
+        safe_cex_engine::VenueError::new("The command ran out of time."),
+    );
+    let out: Vec<_> = e.drain_plain().collect();
+    assert!(
+        !out.iter()
+            .any(|a| matches!(a, Action::Http(r) if r.method != Method::Get))
+    );
+    assert!(out.iter().any(|a| matches!(a,
+        Action::Notice(Notice::CommandFailed { command: 7, error })
+            if error.outcome == Some(safe_cex_engine::Outcome::NotSent))));
+}

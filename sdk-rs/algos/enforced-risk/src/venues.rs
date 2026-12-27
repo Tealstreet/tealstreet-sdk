@@ -10,7 +10,7 @@ use crate::messages::{AutoStopUnavailableParams, AutoStopUnavailableReason, Mess
 use crate::types::Literal;
 
 /// Every `exchangeMetadata` key in safe-cex `exchangeMetadata.ts`, pinned to the TS source.
-const KNOWN_VENUES: [&str; 50] = [
+pub(crate) const KNOWN_VENUES: [&str; 50] = [
     "asterdex",
     "backpack",
     "bybit",
@@ -165,6 +165,23 @@ pub fn auto_stop_places_before_cancel(exchange_name: &str) -> bool {
     exchange_name == "bitrue"
 }
 
+/// TS: cannotAmendStops. The engine refuses every stop amend, size or price (TEAL-1074): the side's
+/// own sized stops count as one, grown by one more stop and moved or shrunk by a replacement.
+pub fn cannot_amend_stops(exchange_name: &str) -> bool {
+    exchange_name == "coinbase"
+}
+
+/// TS: isCoinbaseDrbPerp. Coinbase enforces reduce-only on these, not on its US futures.
+pub fn is_coinbase_drb_perp(exchange_name: &str, symbol: &str) -> bool {
+    exchange_name == "coinbase"
+        && (symbol.ends_with("-PERP-INTX") || symbol.ends_with("_USDC-PERPETUAL"))
+}
+
+/// Whether the venue keeps a reduce-only stop from opening a position, so a second one is harmless.
+pub fn enforces_reduce_only(exchange_name: &str, symbol: &str) -> bool {
+    !cannot_amend_stops(exchange_name) || is_coinbase_drb_perp(exchange_name, symbol)
+}
+
 /// TS: autoStopUnavailableMessage.
 pub fn auto_stop_unavailable_message(
     venue_label: &str,
@@ -198,8 +215,7 @@ pub fn auto_stop_unavailable_message_info(
 }
 
 /// TS: attachesStopOnResting. Venue and resting kind where the gate's named stop rides the entry,
-/// measured live (TEAL-478); no trigger kind is listed anywhere. Bybit and Bybit inverse since every engine that
-/// sends their orders carries SDK #4178's `tpslMode: Partial` (2026-12-13).
+/// measured live (TEAL-478); no trigger kind is listed anywhere.
 pub fn attaches_stop_on_resting(exchange_name: &str, conditional: bool) -> bool {
     let limit = matches!(
         exchange_name,
@@ -213,6 +229,33 @@ pub fn attaches_stop_on_resting(exchange_name: &str, conditional: bool) -> bool 
             | "bybitinverse"
     );
     limit && !conditional
+}
+
+/// TS: AttachedStopHeld.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AttachedStopHeld {
+    /// The venue or its engine refuses to move a stop attached to a resting entry.
+    AttachedStop,
+    /// It would take the change, but the engine's rows give auto stop loss nothing to move.
+    AttachedStopUnread,
+}
+
+/// TS: attachedStopHeldBy. Why auto stop loss cannot move a resting entry's attached stop on this
+/// venue (TEAL-1004); `None` where it can. The reason for each venue is beside its TS entry.
+pub fn attached_stop_held_by(exchange_name: &str) -> Option<AttachedStopHeld> {
+    match exchange_name {
+        "hyperliquid" | "bitrue" | "coinbase" | "lighter" => Some(AttachedStopHeld::AttachedStop),
+        "mexc" | "bitunix" | "blofin" | "kucoin" => Some(AttachedStopHeld::AttachedStopUnread),
+        _ => None,
+    }
+}
+
+/// TS: leavesEntryStops. No pass moves a resting entry's stop here: the venue refuses it, or on KuCoin
+/// the engine's amend cancels the entry and places it again untagged (TEAL-1076).
+pub fn leaves_entry_stops(exchange_name: &str) -> bool {
+    exchange_name == "kucoin"
+        || attached_stop_held_by(exchange_name) == Some(AttachedStopHeld::AttachedStop)
 }
 
 /// TS: placesRealStopWhileFlat. No venue has met the bar yet (2026-12-12 probes).

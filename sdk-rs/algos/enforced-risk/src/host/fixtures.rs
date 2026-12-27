@@ -2,12 +2,14 @@
 //! account `main`, BTCUSDT at a 0.1 tick, a long of 1, and the core's price mocked where TS mocks it.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use serde_json::{Value, json};
 
 use super::maintainer::{
-    Action, Event, MaintainerState, PassContext, PassStep, Pricing, SendResult, SidePass, StoreView,
+    Action, AmountLimits, Connection, Event, MaintainerState, PassContext, PassStep, Pricing,
+    SendResult, SidePass, StoreView,
 };
 use super::state::{AutoStopState, HostPosition};
 use crate::currency::RiskCurrencyContext;
@@ -21,7 +23,7 @@ use crate::types::{
 };
 
 type PricedAnswer = Box<dyn Fn(&Book) -> AutoStopOrRefused>;
-type VenueAnswer = Box<dyn FnMut(&Action, &mut Vec<Rc<Order>>) -> SendResult>;
+pub(super) type VenueAnswer = Box<dyn FnMut(&Action, &mut Vec<Rc<Order>>) -> SendResult>;
 
 pub const ACCOUNT: &str = "main";
 pub const SYMBOL: &str = "BTCUSDT";
@@ -97,6 +99,7 @@ pub fn partial(id: &str, size: f64, price: f64) -> Order {
         extra: Some(OrderExtra {
             stop_scope: Some(OrderStopScope::Position),
             conditional_order_price: None,
+            filled_in_placement_units: None,
         }),
         ..stop(id, price)
     }
@@ -109,6 +112,7 @@ pub fn full(id: &str, price: f64) -> Order {
         extra: Some(OrderExtra {
             stop_scope: Some(OrderStopScope::Position),
             conditional_order_price: None,
+            filled_in_placement_units: None,
         }),
         ..untagged(stop(id, price))
     }
@@ -187,12 +191,13 @@ pub fn book(orders: &[Rc<Order>], max_loss: MaxLoss) -> Book {
         reservation_of: None,
         frozen_max_loss: None,
         auto_stop_max_adverse_move_bps: None,
+        auto_stop_loss: false,
     }
 }
 
 /// TS's mocked core: `{ kind: 'price', price: autoPrice }`, and no budget.
 pub struct FixedPrice {
-    pub price: Cell<f64>,
+    pub price: Rc<Cell<f64>>,
     pub clamped: Cell<bool>,
     /// Prices answered before falling back to `price` (TS `mockReturnValueOnce`).
     pub once: RefCell<Vec<f64>>,
@@ -274,11 +279,19 @@ pub struct World {
     pub maintainer: MaintainerState,
     pub exchange: String,
     pub orders: Vec<Rc<Order>>,
+    /// Venue-native leaves by order id, as the resident's snapshot keeps them.
+    pub native: BTreeMap<String, f64>,
     pub positions: Vec<HostPosition>,
     pub positions_complete: bool,
+    pub balance_loaded: bool,
+    pub adjusted_balance: f64,
     pub market: Market,
+    pub amount_limits: AmountLimits,
     pub pricing: FixedPrice,
     pub settings_current: bool,
+    /// `StoreView::orders_stale` and `account_orders_read_at`, as the venue's census sets them.
+    pub orders_stale: bool,
+    pub orders_read_at: Option<f64>,
     pub now: f64,
     pub sent: Vec<Action>,
     pub events: Vec<Event>,
@@ -303,17 +316,23 @@ impl World {
             maintainer: MaintainerState::default(),
             exchange: "bybit".into(),
             orders: vec![Rc::new(stop("a", 57_000.0)), Rc::new(stop("b", 57_000.0))],
+            native: BTreeMap::new(),
             positions: vec![long(1.0)],
             positions_complete: true,
+            balance_loaded: true,
+            adjusted_balance: 10_000.0,
             market: market(),
+            amount_limits: AmountLimits::default(),
             pricing: FixedPrice {
-                price: Cell::new(58_000.0),
+                price: Rc::new(Cell::new(58_000.0)),
                 clamped: Cell::new(false),
                 once: RefCell::new(Vec::new()),
                 committed_loss: Cell::new(None),
                 answer: RefCell::new(None),
             },
             settings_current: true,
+            orders_stale: false,
+            orders_read_at: None,
             now: T0,
             sent: Vec::new(),
             events: Vec::new(),
@@ -345,16 +364,24 @@ impl World {
         run: impl FnOnce(&mut SidePass, &mut PassContext<'_, '_>) -> PassStep,
         pass: &mut SidePass,
     ) -> PassStep {
-        let book = book(&self.orders, MaxLoss::Amount { value: 100.0 });
-        let remaining_native = |_: &Order| None;
+        let mut book = book(&self.orders, MaxLoss::Amount { value: 100.0 });
+        book.adjusted_balance = self.adjusted_balance;
+        let remaining_native = |order: &Order| self.native.get(&order.id).copied();
         let view = StoreView {
             exchange_name: &self.exchange,
             orders: &self.orders,
             positions: &self.positions,
             positions_loaded: true,
+            balance_loaded: self.balance_loaded,
             positions_complete: self.positions_complete,
+            positions_requested_at: None,
+            positions_undated: 0,
+            private_live: true,
             orders_loaded: true,
+            orders_stale: self.orders_stale,
+            account_orders_read_at: self.orders_read_at,
             market: Some(&self.market),
+            amount_limits: self.amount_limits,
             live_book: Some(&book),
             remaining_native: &remaining_native,
         };
@@ -369,6 +396,19 @@ impl World {
         let step = run(pass, &mut ctx);
         self.events.extend(self.maintainer.take_events());
         step
+    }
+
+    /// The pass's plan alone, before any write.
+    pub fn plan(&mut self, pass: &mut SidePass) -> Option<PassStep> {
+        let mut out = None;
+        self.step(
+            |pass, ctx| {
+                out = pass.plan(ctx);
+                PassStep::Finished
+            },
+            pass,
+        );
+        out
     }
 
     pub fn amends(&self) -> Vec<(String, Option<f64>, Option<f64>)> {
@@ -416,12 +456,33 @@ impl World {
             .collect()
     }
 
+    /// The telemetry records so far, as the web's `AutoStopRecord` JSON (TEAL-631).
+    pub fn records(&self) -> Vec<Value> {
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Record(record) => Some(serde_json::to_value(record).unwrap()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The latest recheck the pass asked for on `K`.
     pub fn recheck(&self) -> Option<f64> {
         self.events.iter().rev().find_map(|event| match event {
             Event::RecheckAfter { k, delay_ms } if k == K => Some(*delay_ms),
             _ => None,
         })
+    }
+
+    /// Tells the maintainer of the private connection; true when it owes a round.
+    pub fn reconnect(&mut self, connected: bool, orders_stale: bool) -> bool {
+        let connection = Connection {
+            connected,
+            closes: 0,
+        };
+        self.maintainer
+            .note_connection(ACCOUNT, connection, true, orders_stale, self.now)
     }
 
     pub fn advance(&mut self, ms: f64) {

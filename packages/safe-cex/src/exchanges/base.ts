@@ -328,6 +328,13 @@ export type ExchangeCapabilities = Record<keyof typeof CAPABILITY_METHODS, boole
 export const enforcesReduceOnly = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
   capabilities?.enforcesReduceOnly === true;
 
+/**
+ * Whether a limit order that may rest is refused, unsent, when it carries a stop-loss or take-profit
+ * (TEAL-1181). Send it without one and place the stop after the fill. Unknown and older engines read false.
+ */
+export const refusesRestingEntryLegs = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
+  capabilities?.refusesRestingEntryLegs === true;
+
 /** Unknown and older market metadata never grants closing credit. */
 export const reduceOnlyMarket = (market: Partial<Market> | undefined): boolean => market?.reduceOnlyMarket === true;
 
@@ -401,6 +408,8 @@ export const WORKER_OPTIONAL_METHODS = [
   'refreshAccountSettings',
   // ...and, while it holds an uncertain write, for orders from a fresh read.
   'refreshAccountOrders',
+  // Account shutdown closes order admission on the engine that sends the writes.
+  'stopAcceptingNewOrders',
 ] as const;
 
 const WORKER_READ_METHODS: ReadonlySet<string> = new Set([
@@ -432,6 +441,8 @@ const WORKER_READ_METHODS: ReadonlySet<string> = new Set([
   'fetchOptionChain',
   'fetchOptionChains',
   'fetchAccountGreeks',
+  // Closes local order admission; it sends nothing to the venue.
+  'stopAcceptingNewOrders',
 ]);
 
 /** Worker RPCs that dispatch venue writes: an interrupted one has an unknown outcome. */
@@ -571,6 +582,8 @@ export interface Exchange {
   setActiveTickerSymbols: (symbols: string[]) => void;
   /** Rust engines only: one chain view's on-screen option rows; an empty list closes the view (TEAL-429). */
   setOptionInterest?: (viewId: string, symbols: readonly string[]) => void;
+  /** Rust engines only: the symbols the host reads, or 'all' while it lists every market (TEAL-943). */
+  setTickerInterest?: (interest: readonly string[] | 'all') => void;
   listenOHLCV: (
     o: OHLCVOptions,
     c: (c: Candle) => void,
@@ -2111,7 +2124,7 @@ export class BaseExchange implements Exchange {
     });
   };
 
-  protected workerCommandTimeoutMs = (_method: CallableMethodsInWorker) => 5000;
+  protected workerCommandTimeoutMs = (_method: CallableMethodsInWorker, _args: unknown[]) => 5000;
 
   protected workerCommandTimeoutError = (_method: CallableMethodsInWorker, _args: unknown[]): Error =>
     new Error('Timeout callMethodInWorker');
@@ -2152,7 +2165,7 @@ export class BaseExchange implements Exchange {
         this.emitter.off('callMethod:done', handleDone);
         if (timing) emitWriteTiming(this, timing, 'error');
         reject(this.workerCommandTimeoutError(method, args));
-      }, this.workerCommandTimeoutMs(method));
+      }, this.workerCommandTimeoutMs(method, args));
       const handleDone = (event: any) => {
         if (event.requestId === requestId) {
           clearTimeout(timeout);

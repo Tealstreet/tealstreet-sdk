@@ -18,6 +18,12 @@ pub struct Trading {
     waiting: bool,
     deferred_failures: Vec<(safe_cex_engine::request_context::Context, VenueError)>,
 }
+impl Trading {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn command(&self) -> Option<CommandId> {
+        self.active.as_ref().map(|job| job.command)
+    }
+}
 struct Job {
     command: CommandId,
     root: Option<safe_cex_engine::request_context::Context>,
