@@ -1667,6 +1667,87 @@ fn blofin_duplicate_stop_ignores_a_cancellation_in_a_stale_view() {
     );
 }
 
+/// One look of the host at the account: its round, then the side's pass where the symbol still holds something.
+fn round_and_pass(world: &mut World) {
+    let symbols = world.maintainer.begin_account_round(
+        &mut world.state,
+        ACCOUNT,
+        &world.exchange,
+        &world.orders,
+        &world.positions,
+        true,
+        world.positions_complete,
+        true,
+        world.orders_stale,
+        world.positions_stale,
+        &|_, _| false,
+        world.now,
+    );
+    if symbols.iter().any(|symbol| symbol == SYMBOL) {
+        world.pass();
+    }
+}
+
+// TEAL-1011: BloFin's refusal says that position's slot was taken, and the slot goes with the position. An
+// out-of-date order list says nothing of the next one, so its first stop is not held for it.
+#[test]
+fn blofin_a_new_position_gets_its_stop_at_once_on_a_stale_list() {
+    // the old trade seen closed while the list is stale, and the list stale or current again when the next one opens
+    for current_again in [false, true] {
+        let mut world = blofin_refusing_duplicate_stops();
+        world.orders_stale = true;
+        world.advance(1_000.0);
+        round_and_pass(&mut world);
+        assert_eq!(world.placed().len(), 1, "the refused trade is held");
+        world.positions = Vec::new();
+        round_and_pass(&mut world);
+        assert!(!world.maintainer.has_blofin_stop_slot_hold());
+        world.advance(1_000.0);
+        world.positions = vec![long(1.0)];
+        world.orders_stale = !current_again;
+        world.venue = Box::new(ok_venue);
+        round_and_pass(&mut world);
+        assert_eq!(world.placed().len(), 2, "current again: {current_again}");
+        assert!(world.cancelled().is_empty());
+    }
+}
+
+// TEAL-1011: refused on the stale list, the new position has a stop: it is looked for again, not sent again.
+#[test]
+fn blofin_a_new_position_refused_on_a_stale_list_waits_for_the_next_read() {
+    let mut world = blofin_refusing_duplicate_stops();
+    world.orders_stale = true;
+    world.positions = Vec::new();
+    round_and_pass(&mut world);
+    world.positions = vec![long(1.0)];
+    for _ in 0..30 {
+        round_and_pass(&mut world);
+        world.advance(10_000.0);
+    }
+    assert_eq!(world.placed().len(), 2, "one send, refused once");
+    // the read lists the stop the venue spoke of: nothing joins it, and nothing cancels it
+    world.orders_stale = false;
+    world.orders_read_at = Some(world.now);
+    world.set_orders(vec![full("trader", 57_000.0)]);
+    round_and_pass(&mut world);
+    world.advance(FIRST_STOP_MAX_BACKOFF_MS);
+    round_and_pass(&mut world);
+    assert_eq!(world.sent.len(), 2);
+}
+
+// TEAL-1011: a missing row on a list not proven complete ends no trade, so its refusal still stands.
+#[test]
+fn blofin_a_position_not_proven_closed_keeps_its_refusal_on_a_stale_list() {
+    let mut world = blofin_refusing_duplicate_stops();
+    world.orders_stale = true;
+    world.positions_complete = false;
+    world.positions = Vec::new();
+    round_and_pass(&mut world);
+    world.positions = vec![long(1.0)];
+    round_and_pass(&mut world);
+    assert_eq!(world.placed().len(), 1);
+}
+
 // TS: "does not loosen a stop another session has just tightened for an add it cannot see"
 #[test]
 fn holds_loosening_after_another_session_tightens() {
@@ -2111,6 +2192,7 @@ fn view_of<'a>(
         orders_stale: false,
         positions_stale: false,
         account_orders_read_at: None,
+        orders_read: &|_| OrdersRead::Pending,
         market: Some(market),
         amount_limits: AmountLimits::default(),
         live_book: None,
@@ -2341,6 +2423,7 @@ fn a_tighten_moves_only_looser_own_stops() {
         orders_stale: false,
         positions_stale: false,
         account_orders_read_at: None,
+        orders_read: &|_| OrdersRead::Pending,
         market: Some(&world.market),
         amount_limits: AmountLimits::default(),
         live_book: Some(&book),
@@ -3156,6 +3239,171 @@ fn bitunix_counts_the_put_back_from_the_old_stop_gone_and_waits_20_s_at_most() {
     assert_eq!(world.placed().len(), 1);
 }
 
+/// The numbers of the orders reads a world's passes asked for.
+fn reads(world: &World) -> Vec<u64> {
+    world
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::ReadOrders { read, .. } => Some(*read),
+            _ => None,
+        })
+        .collect()
+}
+
+fn unproven(world: &World) -> usize {
+    world
+        .events
+        .iter()
+        .filter(|event| matches!(event, Event::FirstStopUnproven { .. }))
+        .count()
+}
+
+fn reading_world() -> World {
+    let mut world = World::new();
+    world.maintainer = MaintainerState::default().reading_before_first_stop();
+    world.set_orders(Vec::new());
+    world
+}
+
+fn covering(read: u64) -> Box<dyn Fn(u64) -> OrdersRead> {
+    Box::new(move |asked| {
+        if asked == read {
+            OrdersRead::Covers
+        } else {
+            OrdersRead::Pending
+        }
+    })
+}
+
+/// Looks at the side as its own rechecks do, until it writes: how long that took.
+fn wait_for_the_stop(world: &mut World, step_ms: f64) -> f64 {
+    let from = world.now;
+    for _ in 0..100 {
+        world.pass();
+        if !writes(world).is_empty() {
+            return world.now - from;
+        }
+        world.advance(step_ms);
+    }
+    panic!("no stop after {} ms", world.now - from);
+}
+
+// TEAL-1002, NX #11900: a first stop waits for a read asked for once the side was empty. The
+// control places on its first pass.
+#[test]
+fn reading_before_first_stop_places_once_its_read_covers() {
+    let mut control = World::new();
+    control.set_orders(Vec::new());
+    control.pass();
+    assert_eq!(writes(&control), ["place"]);
+    assert!(reads(&control).is_empty());
+
+    let mut world = reading_world();
+    world.pass();
+    world.advance(FIRST_STOP_LOOK_MS + 100.0);
+    world.pass();
+    assert!(writes(&world).is_empty());
+    assert_eq!(world.recheck(), Some(FIRST_STOP_LOOK_MS));
+    world.orders_read = covering(reads(&world)[0]);
+    world.pass();
+    assert_eq!(writes(&world), ["place"]);
+    assert_eq!(unproven(&world), 0);
+}
+
+// TEAL-1006: no side waits for a read without end. A read that never covers costs 3 s and two asks
+// under one token; one the host can never prove costs nothing.
+#[test]
+fn a_first_stop_is_placed_when_no_read_ever_covers_it() {
+    let mut world = reading_world();
+    let waited = wait_for_the_stop(&mut world, FIRST_STOP_LOOK_MS + 100.0);
+    assert!(
+        (FIRST_STOP_READ_WAIT_MS..FIRST_STOP_READ_WAIT_MS + 700.0).contains(&waited),
+        "{waited}"
+    );
+    assert_eq!(reads(&world), [1, 1], "asked again under one token");
+    assert_eq!(unproven(&world), 1);
+
+    let mut world = reading_world();
+    world.orders_read = Box::new(|_| OrdersRead::Unprovable);
+    assert_eq!(wait_for_the_stop(&mut world, 1.0), 0.0);
+    assert!(reads(&world).is_empty());
+    assert_eq!(unproven(&world), 1);
+}
+
+// Passes too far apart to watch the side, or a clock set back, cannot stretch the wait: the first
+// break reads again and the second places.
+#[test]
+fn breaks_in_the_watch_cannot_hold_a_first_stop_for_good() {
+    let mut slow = reading_world();
+    assert_eq!(wait_for_the_stop(&mut slow, 60_000.0), 120_000.0);
+    assert_eq!(reads(&slow), [1, 2]);
+
+    let mut set_back = reading_world();
+    set_back.pass();
+    set_back.advance(-3_600_000.0);
+    let waited = wait_for_the_stop(&mut set_back, FIRST_STOP_LOOK_MS + 100.0);
+    assert!(waited < FIRST_STOP_READ_WAIT_MS + 700.0, "{waited}");
+}
+
+// Every wait before the gate still comes first: a refused first stop backs off, then its next one
+// reads again rather than reusing the spent bound.
+#[test]
+fn a_refused_unproven_stop_still_waits_out_its_backoff() {
+    let mut world = reading_world();
+    world.venue = Box::new(|_, _| fail("refused"));
+    wait_for_the_stop(&mut world, FIRST_STOP_LOOK_MS + 100.0);
+    world.advance(WHOLE_PENDING_MS - 1.0);
+    world.pass();
+    assert_eq!(writes(&world), ["place"], "backing off");
+    world.advance(2.0);
+    world.pass();
+    assert_eq!(writes(&world), ["place"], "reads first");
+    for _ in 0..6 {
+        world.advance(FIRST_STOP_LOOK_MS + 100.0);
+        world.pass();
+    }
+    assert_eq!(writes(&world), ["place", "place"]);
+}
+
+// A read asked for before the side was unwatched, before it last had a stop, or before another
+// writer acted proves nothing: a stop may have been placed since that the store has not shown.
+#[test]
+fn a_first_stop_read_speaks_only_for_one_watched_emptiness() {
+    type Between = fn(&mut World);
+    let cases: [(&str, Between); 4] = [
+        ("a break in the watch", |world| {
+            world.advance(FIRST_STOP_GAP_MS + 1.0);
+        }),
+        ("a stop on the side", |world| {
+            world.set_orders(vec![stop("a", 58_000.0)]);
+            world.pass();
+            world.set_orders(Vec::new());
+        }),
+        ("the side flat", |world| {
+            world.positions = Vec::new();
+            world.pass();
+            world.positions = vec![long(1.0)];
+        }),
+        ("another writer", |world| {
+            world.maintainer.forget_orders_reads();
+        }),
+    ];
+    for (case, between) in cases {
+        let mut world = reading_world();
+        world.pass();
+        assert_eq!(reads(&world), [1], "{case}");
+        between(&mut world);
+        world.orders_read = covering(1);
+        world.pass();
+        assert!(writes(&world).is_empty(), "{case}");
+        assert_eq!(reads(&world), [1, 2], "{case}: asks a read of its own");
+        world.orders_read = covering(2);
+        world.pass();
+        assert_eq!(writes(&world), ["place"], "{case}");
+    }
+}
+
 // TEAL-631 telemetry, as the TS maintainer test "records the rejected first stop with its venue
 // code and the window from start through overdue to stopLive" runs it
 
@@ -3339,6 +3587,7 @@ fn a_failed_pre_entry_tighten_records_the_gate_refusal_behind_it() {
             orders_stale: false,
             positions_stale: false,
             account_orders_read_at: None,
+            orders_read: &|_| OrdersRead::Pending,
             market: Some(&world.market),
             amount_limits: AmountLimits::default(),
             live_book: Some(&book),
@@ -3621,6 +3870,49 @@ fn places_a_sized_stop_beside_the_traders_whole_take_profit() {
         world.pass();
         assert_eq!(world.placed(), vec![(58_000.0, 0.0)], "{venue}");
         assert!(world.cancelled().is_empty(), "{venue}: placed first");
+    }
+}
+
+// TEAL-1002: the whole stop replacing a sized one there is a first stop too. The sized one still
+// showing must not start its wait over each pass, or it would never go out
+#[test]
+fn a_whole_stop_replacing_a_sized_one_waits_once_for_its_read() {
+    for venue in ["woo", "blofin"] {
+        let mut world = world_on(venue, 0.002, vec![sized("own", 0.002, 58_000.0)]);
+        world.maintainer = MaintainerState::default().reading_before_first_stop();
+        let waited = wait_for_the_stop(&mut world, FIRST_STOP_LOOK_MS + 100.0);
+        assert!(
+            (FIRST_STOP_READ_WAIT_MS..FIRST_STOP_READ_WAIT_MS + 700.0).contains(&waited),
+            "{venue}: {waited}"
+        );
+        assert_eq!(reads(&world), [1, 1], "{venue}: one read, asked twice");
+        assert_eq!(world.placed(), vec![(58_000.0, 0.0)], "{venue}");
+    }
+}
+
+// an old whole stop the side no longer needs still shows beside its sized one: it neither ends the
+// wait nor starts it over, so a read that never covers still costs 3 s once
+#[test]
+fn a_showing_unneeded_stop_does_not_start_the_read_over() {
+    for venue in ["woo", "blofin"] {
+        let orders = vec![sized("own", 0.001, 58_000.0), stop("late", 56_000.0)];
+        let mut world = world_on(venue, 0.002, orders);
+        world.maintainer = MaintainerState::default().reading_before_first_stop();
+        let late = side_entry(K, "late");
+        world.maintainer.set_unneeded(&late, Unneeded::default());
+        let waited = wait_for_the_stop(&mut world, FIRST_STOP_LOOK_MS + 100.0);
+        assert!(
+            (FIRST_STOP_READ_WAIT_MS..FIRST_STOP_READ_WAIT_MS + 700.0).contains(&waited),
+            "{venue}: {waited}"
+        );
+        assert!(world.maintainer.is_unneeded(&late), "{venue}");
+        assert_eq!(reads(&world), [1, 1], "{venue}: one read, asked twice");
+        assert_eq!(world.placed(), vec![(58_000.0, 0.0)], "{venue}");
+        let waits = world.events.iter().filter_map(|event| match event {
+            Event::FirstStopUnproven { read, waited, .. } => Some((*read, *waited)),
+            _ => None,
+        });
+        assert_eq!(waits.collect::<Vec<_>>(), [(1, true)], "{venue}");
     }
 }
 
