@@ -321,6 +321,18 @@ impl Drop for Held {
 /// cycling exchanges from turning the pool into a venue-request amplifier.
 const MAX_CONCURRENT_STARTS: usize = 3;
 
+/// The public engine behind `venue`. A chart names its account's venue, so the
+/// markets an account can add to that venue must be loaded here too.
+fn engine_options(venue: &str) -> serde_json::Result<safe_cex_venues::EngineOptions> {
+    serde_json::from_value(serde_json::json!({
+        "publicDataOnly": true,
+        "publicFeed": {"mode": "disabled"},
+        "logLevel": "warn",
+        "enableSpotMarkets": venue == "hyperliquid",
+        "enableInverseMarkets": venue == "bybit",
+    }))
+}
+
 pub struct Pool {
     residents: RefCell<HashMap<String, Rc<Resident>>>,
     starting: Rc<Cell<usize>>,
@@ -365,10 +377,7 @@ impl Pool {
                 "{MAX_CONCURRENT_STARTS} exchange engines are already starting"
             ));
         }
-        let options: safe_cex_venues::EngineOptions = serde_json::from_str(
-            r#"{"publicDataOnly":true,"publicFeed":{"mode":"disabled"},"logLevel":"warn"}"#,
-        )
-        .map_err(|error| error.to_string())?;
+        let options = engine_options(venue).map_err(|error| error.to_string())?;
         let shared = Rc::new(Shared::default());
         let (frame_tx, frames) = watch::channel(0_u64);
         *shared.frames.borrow_mut() = Some(frame_tx);
@@ -531,6 +540,73 @@ mod tests {
         shared.on_notice(event(Level::Warn, code::REQUEST_FAILED));
         assert!(!shared.startup_read_failed.get());
         assert_eq!(shared.error_seq.get(), 0);
+    }
+
+    /// Starts the engine and returns what it says to a candle read of `symbol`,
+    /// with every request it sends.
+    struct Read(&'static str);
+
+    impl safe_cex_venues::Visit for Read {
+        type Output = (Vec<String>, Vec<String>);
+
+        fn visit<V: Venue + 'static>(self, mut engine: Engine<V>) -> Self::Output {
+            let now = 1_798_000_000_000.;
+            engine.start(now);
+            engine.handle(
+                now,
+                safe_cex_engine::Event::Command(Command::FetchCandles {
+                    command: 1,
+                    symbol: self.0.into(),
+                    interval: safe_cex_engine::model::Interval::H1,
+                    limit: Some(10),
+                    from_ms: None,
+                    to_ms: None,
+                }),
+            );
+            let (mut requests, mut refusals) = (Vec::new(), Vec::new());
+            for action in safe_cex_engine::test_support::prepared_now(&mut engine) {
+                match action {
+                    safe_cex_engine::Action::Http(request) => requests.push(format!(
+                        "{} {}",
+                        request.url,
+                        request.body.as_deref().unwrap_or_default()
+                    )),
+                    safe_cex_engine::Action::Notice(Notice::CommandFailed { error, .. }) => {
+                        refusals.push(error.message)
+                    }
+                    _ => {}
+                }
+            }
+            (requests, refusals)
+        }
+    }
+
+    fn read(venue: &str, symbol: &'static str) -> (Vec<String>, Vec<String>) {
+        safe_cex_venues::build(
+            venue,
+            engine_options(venue).unwrap(),
+            Some(safe_cex_native::production_entropy()),
+            Read(symbol),
+        )
+        .unwrap()
+    }
+
+    /// Accounts can add these markets to a perp venue, and their charts ask for them by that venue.
+    #[test]
+    fn engines_serve_the_markets_an_account_can_switch_on() {
+        let (requests, refusals) = read("hyperliquid", "HYPE/USDC");
+        assert!(
+            requests.iter().any(|r| r.contains("spotMetaAndAssetCtxs")),
+            "{requests:?}"
+        );
+        assert!(refusals.is_empty(), "{refusals:?}");
+
+        let (requests, refusals) = read("bybit", "BTCUSD");
+        assert!(
+            requests.iter().any(|r| r.contains("category=inverse")),
+            "{requests:?}"
+        );
+        assert!(refusals.is_empty(), "{refusals:?}");
     }
 
     #[test]

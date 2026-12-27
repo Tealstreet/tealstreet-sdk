@@ -633,6 +633,8 @@ const httpTransport = (
         variant: { region: routing.howEgress === 'jp' ? 'JA' : 'SG', raw: true, WebSocket: transport.WebSocket },
       })
     : undefined;
+  const carries = (request: Pick<Request, 'method' | 'url'>): boolean =>
+    adapter !== undefined && (adapter.carries?.(request) ?? true);
   let disposed = false;
   const infoBudget =
     exchange === 'hyperliquid' || exchange === 'hyperliquidspot'
@@ -659,7 +661,7 @@ const httpTransport = (
     failing = false,
   ): RestTransport | undefined => {
     const outage = tunnelOutage();
-    if (!adapter || (!outage && !failing)) return undefined;
+    if (!carries(request) || (!outage && !failing)) return undefined;
     proxyRouting ??= resolved(exchange, proxyOptions, provider).restRouting;
     const route = restRoute(provider, exchange, proxyOptions, proxyRouting, request, transport.serverHeaders, intent);
     const skipped =
@@ -696,7 +698,7 @@ const httpTransport = (
   let committedProxyTokenProbe = 0;
   let directProxyRouting: ResolvedRouting | undefined;
   const directFailoverEligible = (request: Request, intent?: CredentialIntent): boolean =>
-    !adapter && publicPrefix === undefined && intent === 'public' && isGet(request.method);
+    !carries(request) && publicPrefix === undefined && intent === 'public' && isGet(request.method);
   const exchangeProxyRoute = (request: Request, intent?: CredentialIntent): RestTransport | undefined => {
     directProxyRouting ??= resolved(exchange, proxyOptions, provider).restRouting;
     const route = restRoute(provider, exchange, proxyOptions, directProxyRouting, request, transport.serverHeaders, intent);
@@ -773,7 +775,7 @@ const httpTransport = (
     } catch {
       proxyRoute = undefined;
     }
-    const tunnelAdapter = proxyRoute ? undefined : adapter;
+    const tunnelAdapter = proxyRoute || !carries(request) ? undefined : adapter;
     // A read the tunnel never readied may leave only for the trading fleet's own proxy endpoint:
     // never direct (Binance Futures public reads) or the public CORS proxy (Binance Spot's).
     const fleetProxyRoute = (): RestTransport | undefined => {
@@ -1514,7 +1516,7 @@ const httpTransport = (
   // Not async: off the tunnel path the preparation resolves exactly as an
   // unwrapped prepare, so the engine's dispatch order stays its own.
   const preparePublic = (request: Request): Promise<PreparedHttp> => {
-    if (!adapter || publicPrefix !== undefined) return prepare(request, 'public');
+    if (!carries(request) || publicPrefix !== undefined) return prepare(request, 'public');
     const startedAt = Date.now();
     if (tunnelFailing()) return prepare(request, 'public', { rerouted: { startedAt } });
     const abandon = new AbortController();
@@ -1538,6 +1540,7 @@ const httpTransport = (
     backgroundReadAdmission: async (url, weight, core, signal) => {
       if (!infoBudget) throw new HttpPreparationError('unsupported');
       const request = { url, method: 'POST', headers: {}, body: undefined };
+      const tunnelled = carries(request);
       const route =
         publicPrefix === undefined
           ? restRoute(provider, exchange, restOptions, restRouting, request, transport.serverHeaders, 'public')
@@ -1545,8 +1548,8 @@ const httpTransport = (
       const target = route.baseURL ?? url;
       const key = hyperliquidInfoBudgetKey(
         new URL(url).origin,
-        adapter ? tunnelEgressUrl(routing.howEgress) : target === url ? undefined : target.slice(0, -url.length),
-        Boolean(adapter),
+        tunnelled ? tunnelEgressUrl(routing.howEgress) : target === url ? undefined : target.slice(0, -url.length),
+        tunnelled,
       );
       return infoBudget.backgroundIssuance(key, weight, core, signal);
     },

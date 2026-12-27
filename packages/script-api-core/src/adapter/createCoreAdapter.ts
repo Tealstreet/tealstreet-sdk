@@ -39,6 +39,7 @@ import type {
 import { dispatchAcknowledgedOrders } from './dispatchAcknowledgedOrders';
 import { ownerChangedBeforeSend, ScriptOwnerChangedError } from './ScriptOwnerChangedError';
 
+import { demoNamesOutsideTotal } from '@tealstreet/safe-cex/src/accounts/demoTotals';
 import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 
 import { cutText, type ReduceOrderLock } from '../order/downSizeReduceOrder';
@@ -301,6 +302,14 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
     // explicitly empty list means "no accounts", not "all of them". The three
     // old copies disagreed on exactly this.
     const names = accounts ?? host.readStreamingAccounts();
+    const saved = host.readAllAccounts();
+    // Judged on the saved accounts, not the connected ones: while a real account reconnects, the demo
+    // must not become the total a script sizes a real order from.
+    const outside = demoNamesOutsideTotal(
+      accounts
+        ? accounts.map((name) => ({ name, exchange: saved.find((account) => account.name === name)?.exchange }))
+        : saved.filter((account) => account.active !== false),
+    );
     let totalEquity = 0;
     let totalAvailable = 0;
     let totalUsed = 0;
@@ -308,6 +317,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
     let longExposure = 0;
     let shortExposure = 0;
     for (const name of names) {
+      if (outside.has(name)) continue;
       const store = host.getStore(name);
       if (!store) continue;
       const balance = store.balance;
