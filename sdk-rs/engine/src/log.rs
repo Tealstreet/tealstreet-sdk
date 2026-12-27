@@ -207,6 +207,11 @@ pub mod code {
     pub const SUBSCRIPTION_REPAIRED: &str = "subscription.repaired";
     /// The subscriptions one account's socket holds, against a venue's per-IP cap.
     pub const SUBSCRIPTION_COUNT: &str = "subscription.count";
+    /// A working order the SDK cannot read holds the account's order list stale, so
+    /// order-based protection (Auto SL) waits; once per order, with `orderId` and `symbol`.
+    pub const ORDERS_UNREADABLE: &str = "orders.unreadable";
+    /// An `orders.unreadable` order has ended or become readable; same fields.
+    pub const ORDERS_READABLE: &str = "orders.readable";
     /// A REST read failed; the venue retries on its own schedule.
     pub const REQUEST_FAILED: &str = "request.failed";
     /// Reads are paused after the venue limited them.

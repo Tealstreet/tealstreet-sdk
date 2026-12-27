@@ -216,6 +216,7 @@ const runOneShot = async (
     emitJson: async (result: (typeof emitted)[number]) => void emitted.push(result),
     emitJsonAndExit: async () => {},
     teardownOneShot: exit,
+    saveOneShotAutoStop: async () => {},
     twapManager: { runningTwaps: new Map() },
     watchOneShotChases: () => async () => undefined,
     waitForTwapsStartedByCommand: async () => {},

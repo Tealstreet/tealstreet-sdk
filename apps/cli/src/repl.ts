@@ -136,6 +136,8 @@ import {
   startEnforcedRiskRefresh,
   stopEnforcedRiskRefresh,
 } from './enforced-risk-settings';
+import { cliAutoStopHost, flushOneShotAutoStop, startAutoStop, stopAutoStop } from './auto-stop';
+import { runAutoStopCommand, runRiskCommand } from './auto-stop/commands';
 import { cmdClientsList, cmdClientsRevoke } from './listener/clients';
 import { cmdHookList, cmdHookCreate, cmdHookRevoke, cmdHookRotate, cmdHookShow } from './listener/hook-repl';
 import { getAdapterContext, runWithAdapterContext } from './listener/adapter-context';
@@ -205,6 +207,8 @@ setCliEnforcedRiskHost({
     exchangeManager.getAll().find((entry) => entry.exchange === exchange)?.accountName ??
     (session.currentExchange === exchange ? session.currentAccountName || undefined : undefined),
   report: (message) => adapter.printWarning(message),
+  // Auto SL (TEAL-751): the REPL tightens, then admits; a one-shot command admits against the stops as they are
+  autoStop: cliAutoStopHost,
 });
 
 let promptConfig: PromptConfig = PROMPT_PRESETS.default;
@@ -1271,6 +1275,24 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     } else {
       throw stepFailure('Usage: audit [on|off|status|tail [N]]');
     }
+    return;
+  }
+
+  // Auto SL and enforced risk (TEAL-751). Changing the synced setting is refused from a webhook body or web tab.
+  if (command === 'autosl' || command.startsWith('autosl ')) {
+    const sub = command.slice('autosl'.length).trim().toLowerCase();
+    const ctxSource = getAdapterContext()?.source;
+    if (sub === 'off' && (ctxSource === 'cmd-exec' || ctxSource === 'webhook')) {
+      throw stepFailure('"autosl off" changes your synced settings and can only be typed at the CLI prompt.');
+    }
+    // the command printed its own error
+    if (!(await runAutoStopCommand(adapter, sub)))
+      throw Object.assign(new Error('autosl failed'), { alreadyReported: true });
+    return;
+  }
+  if (command === 'risk' || command.startsWith('risk ')) {
+    if (!(await runRiskCommand(adapter, command.slice('risk'.length))))
+      throw Object.assign(new Error('risk failed'), { alreadyReported: true });
     return;
   }
 
@@ -2529,12 +2551,26 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
   });
   networkMonitor.start(5000); // Check every 5 seconds
 
+  // before the first command can run, so none takes the one-shot path
+  startEnforcedRiskRefresh();
+  // Auto SL maintainer (TEAL-751): REPL only, and it writes only while this CLI holds the account's lease
+  startAutoStop({
+    accounts: () =>
+      exchangeManager.getAll().map((running) => ({
+        name: running.accountName,
+        exchange: running.exchange,
+        accountConfig: running.accountConfig,
+      })),
+    warn: (text) => console.warn(text),
+    // simulation covers every write: Auto SL places, moves and cancels nothing while it is on
+    simulating: () => preprocessStore.getSimulation(),
+  });
+
   rl.prompt();
 
   await startListener({ adapter, processCommand });
 
   startAliasSync(preprocessStore, (message) => adapter.printWarning(message));
-  startEnforcedRiskRefresh();
 
   // What the session stops when it ends, also when its terminal goes away under it (TEALSTREET-CLI-A/B).
   // A hung-up pty ends readline and the terminal together: both callers await this one run.
@@ -2552,6 +2588,7 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
     }
 
     stopListener();
+    stopAutoStop();
     stopAliasSync();
     stopEnforcedRiskRefresh();
 
@@ -2753,6 +2790,7 @@ export async function runSingleCommand(
   await waitForTwapsStartedByCommand(twapsBeforeCommand);
   const chaseProblem = await settleChases();
   if (chaseProblem) adapter.printError(chaseProblem.error);
+  await saveOneShotAutoStop();
   const { ok } = summarizeOneShot([], undefined, exchange.lines, chainSucceeded);
   await teardownOneShot(session.currentExchange, chaseProblem || !ok ? 1 : 0);
 }
@@ -2835,6 +2873,7 @@ async function runSingleCommandJson(commandString: string, accountName?: string,
         } catch (error) {
           threw = error;
         }
+        await saveOneShotAutoStop();
         const exchangeDuring = exchangeLines.slice(exchangeStart);
         const lateRejection = needsKey ? findKeyRejection(exchangeDuring.map((line) => line.text)) : undefined;
         const summary = chaseProblem
@@ -2850,6 +2889,12 @@ async function runSingleCommandJson(commandString: string, accountName?: string,
   } catch (error) {
     await emitJsonAndExit(result(false, 'INTERNAL_ERROR', error instanceof Error ? error.message : String(error)), 1);
   }
+}
+
+/** An order's Auto SL stop is recorded as Auto SL's before the process exits; a failed save is printed. */
+async function saveOneShotAutoStop(): Promise<void> {
+  const problem = await flushOneShotAutoStop();
+  if (problem) adapter.printWarning(problem);
 }
 
 /**
