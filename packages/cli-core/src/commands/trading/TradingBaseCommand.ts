@@ -1,11 +1,11 @@
 import { BaseCommand } from '../BaseCommand';
 import type { CommandContext, CommandResult } from '../Command';
 import type { ExchangeLike } from '../../types';
-import { PositionSide } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, PositionSide } from '@tealstreet/safe-cex/src/types';
 import { add, adjust } from '@tealstreet/safe-cex/src/utils/safe-math';
 import { roundToNearestMultipleDown } from '@tealstreet/math/src/roundToNearestMultiple';
 import { amountPrecisionOf } from '../../utils/marketPrecision';
-import { resolveCompleteMarketSymbol, resolveMarketSymbol } from '../../utils/resolveMarketSymbol';
+import { resolveMarketSymbol } from '../../utils/resolveMarketSymbol';
 import { baseToNativeContracts } from '@tealstreet/safe-cex/src/utils/baseToNativeContracts';
 import { nativeCloseSize, prepareCliAmendPrice } from '../../order/prepareCliOrder';
 import type { Market } from '@tealstreet/safe-cex/src/types';
@@ -42,6 +42,11 @@ class OrderArgumentError extends Error {
  * Base class for trading commands with utility methods for size/price processing
  */
 export abstract class TradingBaseCommand extends BaseCommand {
+  /** For `prepareCliOrder`: warns when resting orders made a reduce-only order smaller than asked. */
+  protected cutNotice(ctx: CommandContext): (cut: string) => void {
+    return (cut) => this.printWarning(ctx, cut);
+  }
+
   // Resolve the leading symbol slot before scanning modifiers, so an alias
   // such as REDUCE has only its symbol role in this position.
   protected resolveLeadingSymbolSlot(ctx: CommandContext, index: number): CommandContext {
@@ -68,11 +73,11 @@ export abstract class TradingBaseCommand extends BaseCommand {
     operands: Readonly<Record<string, number>> = {},
     symbolAfter = leadingSymbolIndex,
   ): void {
-    if (ctx.exchange === null) return;
+    const exchange = ctx.exchange;
+    if (exchange === null) return;
     const args = ctx.args._;
-    const catalog = ctx.exchange.store?.markets;
     if (args[leadingSymbolIndex] === '%all%') return;
-    if (this.validateSymbols(ctx.exchange, args[leadingSymbolIndex]?.split(',')).length > 0) return;
+    if (this.validateSymbols(exchange, args[leadingSymbolIndex]?.split(',')).length > 0) return;
     const operandSlots = new Set<number>();
     const keywordSlots = new Set<number>();
     for (let index = 1; index < args.length; index++) {
@@ -88,7 +93,9 @@ export abstract class TradingBaseCommand extends BaseCommand {
       if (operandSlots.has(index) || keywordSlots.has(index)) continue;
       const token = args[index];
       if (token === '%all%') return;
-      const listed = token.split(',').every((symbol) => resolveCompleteMarketSymbol(catalog, symbol) !== undefined);
+      const listed = token
+        .split(',')
+        .every((symbol) => !this.tokenLooksLikeNonSymbol(symbol) && resolveMarketSymbol(exchange, symbol) !== undefined);
       if (listed === false) continue;
       if (modifiers.includes(token.toLowerCase())) candidates.push(token);
       else return;
@@ -164,7 +171,7 @@ export abstract class TradingBaseCommand extends BaseCommand {
    * Convert a percentage string to an absolute price
    */
   protected convertPercentageToPrice(percentage: string, currentPrice: number): number {
-    const cleanPercentage = parseFloat(percentage.replace('%', ''));
+    const cleanPercentage = this.parseOrderNumber(percentage.replace('%', ''));
     return currentPrice + currentPrice * (cleanPercentage / 100);
   }
 
@@ -183,6 +190,25 @@ export abstract class TradingBaseCommand extends BaseCommand {
       return String(add(currentPrice, parsed.amount));
     }
     return parsed.text;
+  }
+
+  /**
+   * The leg a percentage size is measured on. An order that reduces closes the opposite side; an entry uses its own
+   * side when a hedge account holds it, else the only position there is.
+   */
+  protected sizingSide(
+    exchange: ExchangeLike,
+    symbol: string,
+    side: OrderSide,
+    reduceOnly: boolean,
+  ): PositionSide | undefined {
+    const [opens, closes] =
+      side === OrderSide.Buy ? [PositionSide.Long, PositionSide.Short] : [PositionSide.Short, PositionSide.Long];
+    if (reduceOnly) return closes;
+    const holdsOwnSide = (exchange.store?.positions ?? []).some(
+      (position) => position.symbol === symbol && position.side === opens && position.contracts !== 0,
+    );
+    return holdsOwnSide ? opens : undefined;
   }
 
   /**
@@ -257,7 +283,9 @@ export abstract class TradingBaseCommand extends BaseCommand {
       if (!balance) {
         throw new Error('Balance not available yet, try again');
       }
-      const positionForLev = (exchange.store?.positions ?? []).find((p) => p.symbol === symbol && p.contracts !== 0);
+      const positionForLev = (exchange.store?.positions ?? []).find(
+        (p) => p.symbol === symbol && p.contracts !== 0 && (side === undefined || p.side === side),
+      );
       const leverage = positionForLev?.leverage ?? 1;
       const notional = (balance.free * leverage * pct * sizeFraction) / 100;
       // Inverse contracts are USD-denominated: each contract is
@@ -351,10 +379,11 @@ export abstract class TradingBaseCommand extends BaseCommand {
   }
 
   /**
-   * Transform a symbol to the exchange's format
+   * The exchange's own symbol for typed input, or the input uppercased when no market matches, so
+   * the caller's `validateSymbol` reports it as unknown.
    */
   protected transformSymbol(exchange: ExchangeLike, symbol: string): string {
-    return resolveMarketSymbol(exchange.store?.markets, symbol);
+    return resolveMarketSymbol(exchange, symbol) ?? symbol.trim().toUpperCase();
   }
 
   /**
@@ -377,8 +406,8 @@ export abstract class TradingBaseCommand extends BaseCommand {
     }
     const resolved = symbols.map((symbol) => {
       if (this.tokenLooksLikeNonSymbol(symbol)) return undefined;
-      const complete = resolveCompleteMarketSymbol(exchange.store?.markets, symbol);
-      return complete !== undefined && this.validateSymbol(exchange, complete) ? complete : undefined;
+      const market = resolveMarketSymbol(exchange, symbol);
+      return market !== undefined && this.validateSymbol(exchange, market) ? market : undefined;
     });
     if (!resolved.every((symbol): symbol is string => symbol !== undefined)) return [];
     this.assertUniqueSymbols(resolved);

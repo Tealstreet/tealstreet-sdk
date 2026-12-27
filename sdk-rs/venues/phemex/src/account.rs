@@ -125,6 +125,8 @@ struct Reconcile {
     abandoned: bool,
     /// clOrdIDs of unknown-outcome placements, tagged with the generation that owes their read.
     lost: Vec<(String, u64)>,
+    /// An unknown outcome here names no order, so no order seen can settle it early.
+    unnamed: bool,
     /// Partly filled snapshot rows the active list must confirm, or they are gone.
     unconfirmed: Vec<String>,
     /// Long-resting limit rows the periodic read checks; absent from a short list, they are gone.
@@ -140,6 +142,17 @@ struct Reconcile {
     amend_unproven: u32,
     /// Opened by an amend census alone: once its amends retire, nothing else is owed.
     amend_only: bool,
+}
+impl Reconcile {
+    /// Every order this symbol's unknown outcomes could have left is already in view, so its
+    /// read need not wait for their signatures to expire. A failed read keeps its backoff.
+    fn landed(&self, store: &safe_cex_engine::Store) -> bool {
+        !(self.unnamed || self.reading || self.abandoned || self.lost.is_empty())
+            && (self.failures, self.incomplete) == (0, 0)
+            && (self.lost.iter()).all(|(id, _)| {
+                (store.orders().iter()).any(|order| order.client_order_id.as_ref() == Some(id))
+            })
+    }
 }
 /// The census a symbol's amend burst asks for 250 ms after its last ack, and the
 /// confirming one 2 s after it, for a replica that lagged past the first (TEAL-226).
@@ -924,8 +937,11 @@ impl PhemexPerpetuals {
             slice.positions_clean =
                 request.position_observation == self.account.position_observation;
             cx.store.set_positions(cx.store.positions().to_vec());
-            cx.store
-                .reconcile_positions(self.account.slices.iter().all(|s| s.positions_clean));
+            cx.store.reconcile_positions_part(
+                self.account.slices.iter().all(|s| s.positions_clean),
+                CURRENCIES[currency],
+                &CURRENCIES,
+            );
             self.account_publish_balance(cx);
             let (key, cycle) = (currency as u8, request.cycle as u32);
             self.account.fresh_positions.committed(cx, key, cycle, &[]);
@@ -1217,11 +1233,13 @@ impl PhemexPerpetuals {
             cx.store.set_positions(positions);
             self.account.slices[currency].positions_clean =
                 !rejected && request.position_observation == self.account.position_observation;
-            cx.store.reconcile_positions(
+            cx.store.reconcile_positions_part(
                 self.account
                     .slices
                     .iter()
                     .all(|slice| slice.positions_clean),
+                CURRENCIES[currency],
+                &CURRENCIES,
             );
             for (symbol, context) in request.contexts {
                 self.account.install_context(cx, &symbol, context, true);
@@ -1907,6 +1925,9 @@ impl PhemexPerpetuals {
                 self.cancel_landed(cx, &symbol);
             }
             self.retire_late_subjects(cx, None);
+            if (self.account.reconcile.values()).any(|entry| entry.landed(cx.store)) {
+                self.orders_reconcile(cx);
+            }
         }
         if message.positions_p.is_some() {
             for (row, currency, context, position, version, key, last) in staged_positions {
@@ -2024,6 +2045,8 @@ impl PhemexPerpetuals {
                 .and_then(|order| order.client_order_id.clone())
             {
                 entry.lost.push((id, entry.generation));
+            } else {
+                entry.unnamed = true;
             }
         }
     }
@@ -2201,7 +2224,13 @@ impl PhemexPerpetuals {
             if read.reading || read.abandoned || self.trading.placing(symbol) {
                 continue;
             }
-            let at = read.not_before.max(self.paused_until);
+            // The wait only covers an order that may still land; one already seen is read now.
+            let not_before = if read.landed(cx.store) {
+                cx.now
+            } else {
+                read.not_before
+            };
+            let at = not_before.max(self.paused_until);
             if at <= cx.now {
                 due.push((symbol.clone(), read.generation));
             } else {

@@ -49,6 +49,24 @@ ingestion re-asks the same window every hour, so a strict check against a field 
 loses the account's order history for good. Unknown values (other directions, statuses, peg types) still
 fail closed.
 
+**A multi-leg placement is paced to Phemex's minute limit (TEAL-1219).** Phemex has no batch
+place call, so each leg is one `/g-orders/create`. Creates, cancels, `activeList` and
+`accountPositions` share one budget of 500 requests a minute per user. Live (2026-12-26) it is a
+fixed window that refills whole at the minute, not a rolling one, and a create past it answers HTTP
+429 / `39995`. The browser proxy does not expose the `x-ratelimit-*` headers, so pace without them:
+61 legs go at once, later ones 200 ms apart across all ladders (`legs_paced_to`), at most 361 a minute
+beside the 2 s account poll. Where the header is readable and shows 100 or fewer left, legs go 3 s
+apart until it refills. Do not read the account after each leg: two reads a leg is what spent the
+budget (341 legs: 313 creates and 388 reads, then a 429 at 76 s). It is read after the last leg.
+A leg due during a 429 pause waits for it. No leg starts that could not be answered 5 s before the
+caller's deadline; the command then ends with every leg's own result, the rest never sent.
+The TS reference paces the same way (`waitForLegTurn`).
+
+A 429 on a leg stays Unknown and is never resent, but it is an answer: its symbol is read back when
+the pause ends. An unanswered leg waits for its signed expiry plus 5 s, unless its clOrdID is already
+in view, which makes that read due at once (`Reconcile::landed`). `activeList` returned 312 rows in
+one answer, so its 20-row cut (`RESTING_LIST_MAX_ROWS`) is more careful than Phemex needs.
+
 The 32-job trading cap refuses new writes before any position-mode read or mutation is admitted.
 It returns `rateLimited` / `notSent` with `PHEMEX_TRADING_CAPACITY`. A chaser stops on this
 placement refusal. Once a slot frees, a new explicit request can proceed.
@@ -78,6 +96,9 @@ and taken as the truth it lost a stop being moved. An unsafe list keeps rows it 
 `loaded.ordersStale` stays set until the next reconnect. Do not reopen the stream to get a clean list:
 a stop being moved waits on that stream for its cancel.
 
+An untriggered trigger order's `leavesQtyRq` is `0`, not its size; `OrderRow::orders` ignores it
+until the order fires, so `remaining` comes from the order size.
+
 **The balance is loaded only once USDT and USDC are both settled (TEAL-1133).** Each is its own
 `accountPositions` read. A currency is listed in `currency_balances` from its first read or `accounts_p`
 row; until both are settled, the account total and `loaded.balance` wait, because a USDC position judged on
@@ -85,10 +106,12 @@ an unread balance of 0 gets a stop far too tight. A position push alone reads no
 currency keeps its last value through failed refreshes and reconnects. A currency never read is settled by:
 - **Code 11097 (`TE_CANNOT_FIND_WALLET_OF_THIS_CURRENCY`):** no wallet, so it is read and left out. While a
   position in that currency is stored the answer is not believed. Phemex documents the code but not that this
-  endpoint sends it for an account with no USDC wallet, and no capture shows what it does send.
+  endpoint sends it for an account with no USDC wallet, and no capture shows what it does send. For
+  `positionsStale` the answer lists its own currency only, like any other read.
 - **Three misses in a row** (any other error, rate limit or 20 s deadline), once the other currency is read:
-  it is listed as NaN, "no reading", never 0, and the total is the other currency's. NX's `balanceUnread` then
-  holds back that currency's markets alone; the Rust Auto SL needs #4549 and #4555 for the same.
+  it is listed as NaN, "no reading", never 0, and the total is the other currency's. NX's `balanceUnread`
+  and the Rust Auto SL resident (`BalanceReads`, TEAL-1091) then hold back that currency's markets alone.
+  Leaving the row out would not do: both read a missing dollar row as the account's total.
 Each miss is still the `Phemex <currency> account read: …` warning and is retried with backoff. With neither
 currency read, nothing loads and the startup watch names the missing balance after 60 s.
 Deliberate difference from the TypeScript reference (`fetchPositionsAndBalance`): it waits for both reads,

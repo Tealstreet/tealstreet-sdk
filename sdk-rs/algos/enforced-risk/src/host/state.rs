@@ -10,6 +10,7 @@ use safe_cex_num::{js_number_string, math_max, math_min, number_from_string};
 use serde_json::{Map, Value};
 
 use super::client_order_id::{AUTO_STOP_CLOID_PREFIX, is_auto_stop_client_order_id};
+use super::closed_trade::{Watch, WatchKey};
 use super::owned_record::{
     AutoStopOwned, MAX_RECORDED_PER_ACCOUNT, OwnedMap, OwnedTimes, merge_auto_stop_owned,
     read_auto_stop_owned, recorded_at,
@@ -89,9 +90,17 @@ const TRADER_WHOLE_STOP_VENUES: [&str; 5] = ["okx", "okxdemo", "okxeu", "okxeude
 /// again as a pair with the other one just placed.
 const PAIRED_BY_REPLACEMENT_VENUES: [&str; 2] = ["woo", "blofin"];
 /// TS: NO_LEGACY_ADOPTION_VENUES. Their list cannot tell an older build's whole stop from the
-/// trader's, so it is taken as the trader's (TEAL-939).
-const NO_LEGACY_ADOPTION_VENUES: [&str; 7] = [
-    "woofi", "kodiakfi", "mode", "what", "woo", "blofin", "bitunix",
+/// trader's, so it is taken as the trader's (TEAL-939). On Hyperliquid every own stop carries its
+/// tag, and an adopted one would be cancelled to move it (TEAL-1150).
+const NO_LEGACY_ADOPTION_VENUES: [&str; 8] = [
+    "woofi",
+    "kodiakfi",
+    "mode",
+    "what",
+    "woo",
+    "blofin",
+    "bitunix",
+    "hyperliquid",
 ];
 
 /// TS: AutoStopTradeState (`undefined` is `None` at the call: nothing known, the record stays).
@@ -113,6 +122,14 @@ pub enum ExclusionMark {
     Excluded,
     /// Open at turn-on with its balance unread, so not judged yet: nobody's to take over (TEAL-1035).
     Pending,
+}
+
+/// A mark the settings carry, and what the resident holds the side as instead: free of it (seen
+/// flat, or judged within its max loss), or excluded (judged past it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SettledMark {
+    stored: ExclusionMark,
+    held: Option<ExclusionMark>,
 }
 
 /// One symbol's marked sides.
@@ -182,11 +199,18 @@ pub struct AutoStopState {
     stored: AutoStopOwned,
     page: AutoStopOwned,
     owned: AutoStopOwned,
-    frozen: Value,
+    pub(super) frozen: Value,
+    /// TS: watches (TEAL-1071). The open trades whose records may have to go.
+    pub(super) closed_trades: BTreeMap<WatchKey, Watch>,
+    pub(super) last_watch: u64,
+    /// Rust only (TEAL-1071): the frozen max loss as last delivered, and the sides whose trade there a
+    /// resident knows is over, which the settings still carry until a page saves them. Memory only.
+    pub(super) delivered_frozen: Value,
+    pub(super) ended_trades: BTreeSet<WatchKey>,
     excluded: AutoStopExcluded,
-    /// Rust only (TEAL-1039): the marks a resident forgot at flat, which the settings still carry
-    /// until a page saves them. Memory only.
-    seen_flat: AutoStopExcluded,
+    /// Rust only (TEAL-1039, TEAL-1043): the marks a resident settled itself, which the settings
+    /// still carry until a page saves its own word. Memory only.
+    settled: BTreeMap<(String, String, &'static str), SettledMark>,
     own_leg_triggers: BTreeMap<String, OwnLeg>,
     /// TS: besideOwnSince. When a whole stop not known as ours was first seen on WOO beside a
     /// working one of ours.
@@ -239,7 +263,7 @@ impl ScopedStop {
     }
 }
 
-fn side_name(side: PositionSide) -> &'static str {
+pub(super) fn side_name(side: PositionSide) -> &'static str {
     match side {
         PositionSide::Long => "long",
         PositionSide::Short => "short",
@@ -272,6 +296,25 @@ pub fn stop_guards_side(order: &Order) -> PositionSide {
 /// TS: isLossStopFor.
 pub fn is_loss_stop_for(order: &Order, symbol: &str, side: PositionSide) -> bool {
     order.symbol == symbol && is_protective_stop(order) && stop_guards_side(order) == side
+}
+
+/// Whether a live `order` limits the side's loss, whoever placed it: a loss stop, or a closing
+/// trigger order proven to sit on the loss side of `last`. A take profit never does.
+pub fn limits_loss(order: &Order, symbol: &str, side: PositionSide, last: Option<f64>) -> bool {
+    if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
+        return false;
+    }
+    is_loss_stop_for(order, symbol, side)
+        || order.symbol == symbol
+            && order.order_type == OrderType::Conditional
+            && stop_guards_side(order) == side
+            && (order.reduce_only || order.close == Some(true))
+            && stop_trigger_of(order)
+                .zip(last)
+                .is_some_and(|(at, last)| match side {
+                    PositionSide::Long => at < last,
+                    PositionSide::Short => at > last,
+                })
 }
 
 /// TS: stopTriggerOf.
@@ -567,6 +610,23 @@ pub fn read_auto_stop_excluded(value: &Value) -> AutoStopExcluded {
     out
 }
 
+/// One side's record in a stored frozen max loss.
+pub(super) fn frozen_record<'a>(
+    frozen: &'a Value,
+    account: &str,
+    symbol: &str,
+    side: &str,
+) -> Option<&'a Value> {
+    object(object(Some(frozen))?.get(account))?
+        .get(symbol)?
+        .get(side)
+}
+
+/// TS: isRestingRecord, on the record itself.
+fn is_resting(record: &Value) -> bool {
+    record.get("resting") == Some(&Value::Bool(true))
+}
+
 impl AutoStopState {
     /// The store as the settings hold it. `owned`, `frozen` and `excluded` are the stored JSON.
     pub fn new(mode: ModeSettings, owned: &Value, frozen: &Value, excluded: &Value) -> Self {
@@ -581,9 +641,13 @@ impl AutoStopState {
             owned: stored.clone(),
             stored,
             page: AutoStopOwned::default(),
+            delivered_frozen: frozen.clone(),
             frozen,
+            closed_trades: BTreeMap::new(),
+            last_watch: 0,
+            ended_trades: BTreeSet::new(),
             excluded: read_auto_stop_excluded(excluded),
-            seen_flat: AutoStopExcluded::new(),
+            settled: BTreeMap::new(),
             own_leg_triggers: BTreeMap::new(),
             beside_own_since: BTreeMap::new(),
             placed_again: BTreeMap::new(),
@@ -612,33 +676,45 @@ impl AutoStopState {
         }
     }
 
-    /// The stored frozen max loss changed (`trade.enforcedRiskAutoStopFrozen`): replaced whole.
+    /// The stored frozen max loss changed (`trade.enforcedRiskAutoStopFrozen`): replaced whole, but for a
+    /// record a resident knows ended, which these settings only still carry (TEAL-1071).
     pub fn set_frozen_max_loss(&mut self, frozen: &Value) {
-        self.frozen = if frozen.is_object() {
+        let frozen = if frozen.is_object() {
             frozen.clone()
         } else {
             Value::Object(Map::new())
         };
+        let ours = std::mem::replace(&mut self.frozen, frozen.clone());
+        let before = std::mem::replace(&mut self.delivered_frozen, frozen);
+        for key in std::mem::take(&mut self.ended_trades) {
+            let (account, symbol, side) = &key;
+            let delivered = frozen_record(&self.frozen, account, symbol, side);
+            if delivered.is_some() && delivered == frozen_record(&before, account, symbol, side) {
+                let held = frozen_record(&ours, account, symbol, side).cloned();
+                self.write_frozen(account, symbol, side, held);
+                self.ended_trades.insert(key);
+            }
+        }
     }
 
     /// The stored exclusions changed (`trade.enforcedRiskAutoStopExcluded`, TEAL-600): replaced whole,
-    /// but for a resident's marks seen flat since, which these settings only still carry (TEAL-1039).
+    /// but for the marks a resident settled since, which these settings only still carry.
     /// Set `mode` first: off ends every mark, so one that follows is a new turn-on's.
     pub fn set_auto_stop_excluded(&mut self, excluded: &Value) {
         self.excluded = read_auto_stop_excluded(excluded);
-        let seen_flat = std::mem::take(&mut self.seen_flat);
+        let settled = std::mem::take(&mut self.settled);
         if !self.mode.enabled || !self.mode.auto_stop_loss {
             return;
         }
-        for (account, symbols) in seen_flat {
-            for (symbol, sides) in symbols {
-                for side in [PositionSide::Long, PositionSide::Short] {
-                    let seen = sides.get(side);
-                    // another mark there, or none, is the settings' newer word
-                    if seen.is_some() && self.exclusion_mark(&account, &symbol, side) == seen {
-                        self.forget_auto_stop_exclusion(&account, &symbol, side);
-                    }
-                }
+        for ((account, symbol, side), mark) in settled {
+            let guarded = match side {
+                "long" => PositionSide::Long,
+                _ => PositionSide::Short,
+            };
+            // another mark there, or none, is the settings' newer word
+            if self.exclusion_mark(&account, &symbol, guarded) == Some(mark.stored) {
+                self.put_exclusion_mark(&account, &symbol, guarded, mark.held);
+                self.settled.insert((account, symbol, side), mark);
             }
         }
     }
@@ -2016,16 +2092,13 @@ impl AutoStopState {
     // --- frozen max loss ---
 
     fn frozen_side(&self, account: &str, symbol: &str, side: PositionSide) -> Option<&Value> {
-        object(object(Some(&self.frozen))?.get(account))?
-            .get(symbol)
-            .and_then(|row| row.get(side_name(side)))
+        frozen_record(&self.frozen, account, symbol, side_name(side))
     }
 
     /// TS: isRestingRecord.
     fn is_resting_record(&self, account: &str, symbol: &str, side: PositionSide) -> bool {
         self.frozen_side(account, symbol, side)
-            .and_then(|record| record.get("resting"))
-            == Some(&Value::Bool(true))
+            .is_some_and(is_resting)
     }
 
     fn patch_frozen(
@@ -2035,12 +2108,36 @@ impl AutoStopState {
         side: PositionSide,
         value: Option<Value>,
     ) {
+        let name = side_name(side);
+        // an open trade's record goes, or gives way to an entry's, only once that trade is over
+        let ends = value.as_ref().is_none_or(is_resting)
+            && self
+                .frozen_side(account, symbol, side)
+                .is_some_and(|record| !is_resting(record));
+        if ends
+            && self.resident
+            && frozen_record(&self.delivered_frozen, account, symbol, name)
+                .is_some_and(|record| !is_resting(record))
+        {
+            self.ended_trades
+                .insert((account.to_owned(), symbol.to_owned(), name));
+        }
+        self.write_frozen(account, symbol, name, value);
+    }
+
+    pub(super) fn write_frozen(
+        &mut self,
+        account: &str,
+        symbol: &str,
+        side: &str,
+        value: Option<Value>,
+    ) {
         let mut all = self.frozen.as_object().cloned().unwrap_or_default();
         let mut account_row = object(all.get(account)).cloned().unwrap_or_default();
         let mut symbol_row = object(account_row.get(symbol)).cloned().unwrap_or_default();
-        symbol_row.remove(side_name(side));
+        symbol_row.remove(side);
         if let Some(value) = value {
-            symbol_row.insert(side_name(side).to_owned(), value);
+            symbol_row.insert(side.to_owned(), value);
         }
         account_row.remove(symbol);
         if !symbol_row.is_empty() {
@@ -2074,6 +2171,65 @@ impl AutoStopState {
         }
     }
 
+    /// TS: openFrozenMaxLosses. The account's open trades' records (never a resting one), each with the text
+    /// that tells it from a later trade's.
+    pub(super) fn open_frozen_max_losses(
+        &self,
+        account: &str,
+    ) -> Vec<(String, PositionSide, String)> {
+        let Some(row) = object(object(Some(&self.frozen)).and_then(|all| all.get(account))) else {
+            return Vec::new();
+        };
+        row.keys()
+            .flat_map(|symbol| {
+                [PositionSide::Long, PositionSide::Short].map(|side| {
+                    let record = self.frozen_side(account, symbol, side)?;
+                    (!is_resting(record)).then(|| (symbol.clone(), side, record.to_string()))
+                })
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// TS: forgetOpenFrozenMaxLoss. That trade is over (TEAL-1071).
+    pub(super) fn forget_open_frozen_max_loss(
+        &mut self,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+    ) {
+        if !self.is_resting_record(account, symbol, side) {
+            self.patch_frozen(account, symbol, side, None);
+        }
+    }
+
+    /// TS: withoutUnshownTrades (TEAL-1071). On a loaded list that shows no position on a side, an open trade's
+    /// record prices nothing: it is a closed trade's, or that of a trade the list still lacks, which its row
+    /// brings back.
+    fn without_unshown_trades(
+        &self,
+        frozen: PerSide,
+        book: &Book,
+        account: &str,
+        symbol: &str,
+    ) -> PerSide {
+        if !book.positions_loaded {
+            return frozen;
+        }
+        let counts = |side: PositionSide| {
+            self.is_resting_record(account, symbol, side)
+                || book.positions.iter().any(|p| {
+                    p.symbol == symbol
+                        && p.side == side
+                        && (p.contracts != 0.0 || p.notional != Some(0.0))
+                })
+        };
+        PerSide {
+            long: frozen.long.filter(|_| counts(PositionSide::Long)),
+            short: frozen.short.filter(|_| counts(PositionSide::Short)),
+        }
+    }
+
     /// TS: withFrozenMaxLoss. TS default: `includeResting` false.
     pub fn with_frozen_max_loss(
         &self,
@@ -2085,21 +2241,19 @@ impl AutoStopState {
         match &book.policy {
             AccountPolicy::Enforced(policy) if self.auto_stop_setting_on(account) => {
                 let mut out = book.clone();
-                out.frozen_max_loss = Some(self.frozen_max_loss_of(
-                    account,
-                    symbol,
-                    &policy.max_loss,
-                    include_resting,
-                ));
+                let frozen =
+                    self.frozen_max_loss_of(account, symbol, &policy.max_loss, include_resting);
+                out.frozen_max_loss =
+                    Some(self.without_unshown_trades(frozen, book, account, symbol));
                 out
             }
             _ => book.clone(),
         }
     }
 
-    /// TS: noteAutoStopTrade. Freeze the side's max loss when it opens, forget it when flat. On a side
-    /// not proven flat an open trade's record is never touched: its position may only be missing from
-    /// the list (TEAL-633). TS default: `renew` false.
+    /// TS: noteAutoStopTrade. Freeze the side's max loss when it opens or an entry rests, forget a resting
+    /// record when flat. An open trade's record ends only in `closed_trade.rs` (TEAL-1071), so proven or not
+    /// makes no difference here; TS still drops one on `flat`. TS default: `renew` false.
     #[allow(clippy::too_many_arguments)]
     pub fn note_auto_stop_trade(
         &mut self,
@@ -2113,30 +2267,25 @@ impl AutoStopState {
     ) {
         let Some(state) = state else { return };
         let resting_record = self.is_resting_record(account, symbol, side);
-        if state == AutoStopTradeState::Flat
-            || (state == AutoStopTradeState::IdleUnproven && resting_record)
-        {
-            if self
-                .frozen_side(account, symbol, side)
-                .is_some_and(js_truthy)
-            {
+        if matches!(
+            state,
+            AutoStopTradeState::Flat | AutoStopTradeState::IdleUnproven
+        ) {
+            if resting_record {
                 self.patch_frozen(account, symbol, side, None);
             }
             return;
         }
-        if state == AutoStopTradeState::IdleUnproven {
-            return;
-        }
         let resting = state != AutoStopTradeState::Open;
         let held = frozen_max_loss_for(Some(&self.frozen), account, symbol, side, current);
-        if state == AutoStopTradeState::RestingUnproven && held.is_some() && !resting_record {
+        if resting && held.is_some() && !resting_record {
             return;
         }
         if held.is_some() && resting_record == resting && !renew {
             return;
         }
         let Some(resolved) = resolved.filter(|value| is_positive_finite(*value)) else {
-            // unreadable now: a record of the other kind belongs to a trade that is over
+            // unreadable now: a resting record at the fill belongs to entries now filled
             if held.is_some() && resting_record != resting {
                 self.patch_frozen(account, symbol, side, None);
             }
@@ -2154,13 +2303,12 @@ impl AutoStopState {
         self.patch_frozen(account, symbol, side, Some(Value::Object(record)));
     }
 
-    /// TS: forgetFrozenMaxLossBeyond. `keeps` names a side whose record stays: an opening on its way.
-    /// Unless positions are proven complete only resting records go: an open trade may just not show.
+    /// TS: forgetFrozenMaxLossBeyond. Resting entries' records only: an open trade's ends in `closed_trade.rs`
+    /// (TEAL-1071). `keeps` names a side whose record stays: an opening on its way.
     pub fn forget_frozen_max_loss_beyond(
         &mut self,
         account: &str,
         live: &BTreeSet<String>,
-        positions_proven: bool,
         keeps: &dyn Fn(&str, PositionSide) -> bool,
     ) {
         let Some(row) = object(object(Some(&self.frozen)).and_then(|all| all.get(account))) else {
@@ -2173,10 +2321,7 @@ impl AutoStopState {
             .collect();
         for symbol in beyond {
             for side in [PositionSide::Long, PositionSide::Short] {
-                if self.frozen_side(account, &symbol, side).is_some()
-                    && (positions_proven || self.is_resting_record(account, &symbol, side))
-                    && !keeps(&symbol, side)
-                {
+                if self.is_resting_record(account, &symbol, side) && !keeps(&symbol, side) {
                     self.patch_frozen(account, &symbol, side, None);
                 }
             }
@@ -2195,8 +2340,8 @@ impl AutoStopState {
         self.exclusion_mark(account, symbol, side) == Some(ExclusionMark::Excluded)
     }
 
-    /// TS: isAutoStopExclusionPending. Only the page judges the side; its verdict arrives in the
-    /// settings.
+    /// TS: isAutoStopExclusionPending. A page judges the side, and its verdict arrives in the settings;
+    /// so does a resident (`SidePass::judge_pending`), whose verdict stays in memory.
     pub fn is_auto_stop_exclusion_pending(
         &self,
         account: &str,
@@ -2247,23 +2392,65 @@ impl AutoStopState {
 
     /// TS: forgetAutoStopExclusion, for either mark.
     pub fn forget_auto_stop_exclusion(&mut self, account: &str, symbol: &str, side: PositionSide) {
-        let mark = self.exclusion_mark(account, symbol, side);
-        if mark.is_none() {
+        self.settle_exclusion(account, symbol, side, None);
+    }
+
+    /// The verdict of [`Self::judges_pending`] on a pending side: past its max loss it is excluded,
+    /// within it auto stop loss's.
+    pub fn settle_pending_exclusion(
+        &mut self,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+        past: bool,
+    ) {
+        self.settle_exclusion(
+            account,
+            symbol,
+            side,
+            past.then_some(ExclusionMark::Excluded),
+        );
+    }
+
+    /// Whether this state judges a pending side itself (TEAL-1043): a resident's does, as no page may
+    /// be open to. A page judges and saves its own.
+    pub fn judges_pending(&self) -> bool {
+        self.resident
+    }
+
+    fn settle_exclusion(
+        &mut self,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+        held: Option<ExclusionMark>,
+    ) {
+        let Some(mark) = self.exclusion_mark(account, symbol, side) else {
             return;
-        }
+        };
         if self.resident {
-            self.seen_flat
-                .entry(account.to_owned())
-                .or_default()
-                .entry(symbol.to_owned())
-                .or_default()
-                .set(side, mark);
+            let key = (account.to_owned(), symbol.to_owned(), side_name(side));
+            // the settings' own mark stays the one compared against, however often it is settled
+            self.settled
+                .entry(key)
+                .or_insert(SettledMark { stored: mark, held })
+                .held = held;
         }
+        self.put_exclusion_mark(account, symbol, side, held);
+    }
+
+    fn put_exclusion_mark(
+        &mut self,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+        mark: Option<ExclusionMark>,
+    ) {
         let Some(row) = self.excluded.get_mut(account) else {
             return;
         };
         if let Some(sides) = row.get_mut(symbol) {
-            sides.set(side, None);
+            sides.set(side, mark);
             if *sides == ExcludedSides::default() {
                 row.remove(symbol);
             }
@@ -2298,17 +2485,6 @@ impl AutoStopState {
     ) -> bool {
         self.auto_stop_active(account, market, exchange_name)
             && !market.is_some_and(|m| self.is_auto_stop_excluded(account, &m.symbol, side))
-    }
-}
-
-/// JS truthiness of a stored JSON value.
-fn js_truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(flag) => *flag,
-        Value::Number(number) => number.as_f64().is_some_and(|n| n != 0.0 && !n.is_nan()),
-        Value::String(text) => !text.is_empty(),
-        Value::Array(_) | Value::Object(_) => true,
     }
 }
 

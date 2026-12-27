@@ -37,6 +37,8 @@ enum Step {
         payload: Create,
         order: Box<Order>,
         reducer: Reducer,
+        /// The resting stop this one replaces.
+        replaces: Option<String>,
     },
     Cancel {
         ids: Vec<String>,
@@ -433,6 +435,7 @@ impl Coinbase {
                 }),
             }),
             reducer: reducer(opts.kind, opts.close == Some(true)),
+            replaces: opts.replaces_order_id.clone(),
         })
     }
 
@@ -541,6 +544,11 @@ impl Coinbase {
                 if orders.is_empty() || orders.len() > 100 {
                     return Err("Coinbase placement batch must contain 1 to 100 orders".into());
                 }
+                // the caller can cancel no old stop between two placements, so a second one would be refused halfway
+                let named: HashSet<_> = orders.iter().flat_map(|o| &o.replaces_order_id).collect();
+                if named.len() > 1 {
+                    return Err("Coinbase batch may replace only one resting stop".into());
+                }
                 let mut ids = HashSet::new();
                 let mut elements = Vec::with_capacity(orders.len());
                 for (index, opts) in orders.iter().enumerate() {
@@ -587,6 +595,8 @@ impl Coinbase {
         }
         let mut planned = HashMap::<(String, OrderSide, Reducer), f64>::new();
         let mut constrained = HashSet::new();
+        // every planned replacement is counted here, so each stop one names is left out once
+        let mut replaced = Vec::new();
         for step in self
             .trading
             .active
@@ -595,7 +605,14 @@ impl Coinbase {
             .chain(self.trading.queue.iter().flat_map(|j| &j.steps))
             .chain(&job.steps)
         {
-            if let Step::Place { order, reducer, .. } = step {
+            if let Step::Place {
+                order,
+                reducer,
+                replaces,
+                ..
+            } = step
+            {
+                replaced.extend(replaces.as_deref());
                 if order.reduce_only {
                     constrained.insert((order.symbol.clone(), order.side, *reducer));
                 }
@@ -615,7 +632,7 @@ impl Coinbase {
         }
         for ((symbol, side, class), amount) in planned {
             if constrained.contains(&(symbol.clone(), side, class))
-                && amount > self.reduction_capacity(cx, &symbol, side, class)?
+                && amount > self.reduction_capacity(cx, &symbol, side, class, &replaced)?
             {
                 return Err(
                     "Coinbase reduce-only orders exceed observed unreserved position size".into(),
@@ -625,12 +642,15 @@ impl Coinbase {
         Ok(job)
     }
 
+    /// The size a reduce-only order may still take. `replaced` names resting stops whose replacements
+    /// are being placed: each goes once its replacement is accepted, so it takes none (TEAL-1122).
     fn reduction_capacity(
         &self,
         cx: &Cx<'_, Pending>,
         symbol: &str,
         side: OrderSide,
         class: Reducer,
+        replaced: &[&str],
     ) -> Result<f64, String> {
         if self
             .trading
@@ -675,6 +695,9 @@ impl Coinbase {
                 && o.side == side
                 && reserves(self.stored_reducer(o), class)
                 && live(o)
+                && !(o.kind == OrderType::StopLoss
+                    && o.status == OrderStatus::Open
+                    && replaced.contains(&o.id.as_str()))
         }) {
             let amount = order
                 .extra
@@ -1146,6 +1169,7 @@ impl Coinbase {
                 order,
                 payload,
                 reducer,
+                replaces,
             } => {
                 let market = cx
                     .store
@@ -1168,7 +1192,14 @@ impl Coinbase {
                     .and_then(|e| e.remaining_native)
                     .unwrap();
                 if order.reduce_only
-                    && amount > self.reduction_capacity(cx, &order.symbol, order.side, *reducer)?
+                    && amount
+                        > self.reduction_capacity(
+                            cx,
+                            &order.symbol,
+                            order.side,
+                            *reducer,
+                            replaces.as_deref().as_slice(),
+                        )?
                 {
                     return Err("Coinbase reduce-only position changed before dispatch".into());
                 }

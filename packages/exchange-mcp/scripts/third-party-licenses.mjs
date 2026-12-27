@@ -13,7 +13,13 @@ const PACKAGE_DIR = path.resolve(SCRIPTS_DIR, '..');
 const REPO_ROOT = path.resolve(PACKAGE_DIR, '../..');
 // Another bundled package passes its own metafile, esbuild working directory and output.
 const { values: args } = parseArgs({
-  options: { metafile: { type: 'string' }, base: { type: 'string' }, output: { type: 'string' } },
+  options: {
+    metafile: { type: 'string' },
+    base: { type: 'string' },
+    output: { type: 'string' },
+    // A source whose licence is its header, shipped where the metafile cannot see it, e.g. in types.
+    header: { type: 'string', multiple: true, default: [] },
+  },
 });
 const METAFILE = args.metafile ?? path.join(PACKAGE_DIR, 'dist/metafile-esm.json');
 const INPUTS_BASE = args.base ?? PACKAGE_DIR;
@@ -178,6 +184,19 @@ for (const root of roots) {
     .join('\n\n');
   if (!text) refused.push(`${name}@${version}: ${license} with no licence text to ship`);
   packages.set(key, { name, version, license, text });
+}
+
+for (const file of args.header) {
+  const text = readFileSync(path.join(REPO_ROOT, file), 'utf8').match(/^\/\*\*?([\s\S]*?)\*\//)?.[1];
+  const license = text?.match(/\b(MIT) License\b/)?.[1];
+  if (!license) refused.push(`${file}: no MIT licence header`);
+  else
+    packages.set(file, {
+      name: file,
+      version: 'adapted',
+      license,
+      text: text.replace(/^ \* ?/gm, '').trim(),
+    });
 }
 
 if (refused.length) {
