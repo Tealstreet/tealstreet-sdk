@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { checkBuilderFeeApproved } from '../exchanges/hyperliquid/hyperliquid.builderFee';
+import { builderFeeRateFromTenthsBps, checkBuilderFeeApproved } from '../exchanges/hyperliquid/hyperliquid.builderFee';
 
 const mockFetch = (impl: () => Promise<Partial<Response>> | never) => {
   vi.stubGlobal('fetch', vi.fn(impl) as unknown as typeof fetch);
@@ -68,5 +68,21 @@ describe('checkBuilderFeeApproved', () => {
 
     expect(result.approved).toBe(false);
     expect(result.error).toBe('Failed to fetch');
+  });
+});
+
+describe('builderFeeRateFromTenthsBps', () => {
+  it('prints every tenth of a basis point exactly', () => {
+    expect([0, 1, 7, 10, 30, 50].map(builderFeeRateFromTenthsBps)).toEqual([
+      '0%',
+      '0.001%',
+      '0.007%',
+      '0.01%',
+      '0.03%',
+      '0.05%',
+    ]);
+    for (let tenths = 0; tenths <= 100; tenths += 1) {
+      expect(builderFeeRateFromTenthsBps(tenths)).toBe(`${Number((tenths / 1000).toFixed(3))}%`);
+    }
   });
 });

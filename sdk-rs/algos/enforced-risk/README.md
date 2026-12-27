@@ -19,6 +19,14 @@ TypeScript happen in later TEAL-657 rows.
 | `js/`                                                                                   | the JSON boundary TS hosts call through the wasm engine (below)                                             |
 | `host/`                                                                                 | the web host's `apps/web/src/order/enforcedRisk{Opening,AutoStop,AutoStopState,AutoStopExclusion}.ts`       |
 
+`spike/` is not a port: spike triggers (TEAL-750, `docs/plans/SPIKE_TRIGGERS_v1.md` in the monorepo)
+have no TypeScript, so its functional tests are the spec and the parity oracle does not cover it.
+`SpikeEngine` is a step machine every host drives (the page and the CLI through the wasm, the
+DELEGATED resident natively): it watches last prices, claims a firing (`Step::Record`) and sends
+nothing until the host reports the claim landed, then plans one order at a time for the host's own
+gated write path. A `close` after a market order waits until the position the host shows has moved.
+Nothing hosts it yet; the wasm export and the resident's `SpikeFactory` are later phases.
+
 `host::lease_key` derives the key a venue account's automation lease is held under (TEAL-750), byte
 for byte what the web's `autoStopLeaseKey` returns, so a page, the CLI and the resident contend for
 one key. Its tests pin keys the TypeScript produced. The TypeScript copy goes when the web calls this.
@@ -88,12 +96,18 @@ its `Market` implements `safe_cex_num::sizing::SizingMarket` for the latter.
 
 `tests/parity.rs` spawns `node --import tsx parity/oracle.ts` from the repo
 root. The oracle draws each family's cases from a fixed seed, runs the real
-TypeScript on them and prints one JSON line per case. The test runs every case
+TypeScript on them and prints one JSON line per case. The tests run every case
 through `js::call` (what the wasm export runs) and fails on any divergence, or
 on a family that one side runs and the other does not. No case or expected value
 is stored anywhere: add a family to `parity/*Families.ts` and give it a runner
 arm in `src/js/*.rs`, and never copy an expected value by hand. The tests hold
 only the oracle spawn and the comparison (`tests/parity/diff.rs`).
+
+The families are split over several tests by `parity!`, each with its own oracle
+run, because CI stops a test after 120 s. Add a new family to one of them, and give
+a slow one a test to itself. `every_family_is_compared` fails for a family the crate
+runs that is in no test or in two, and `the_oracle_draws_every_family` for one the
+oracle draws that the crate does not run.
 
 The CLI gate's TypeScript is gone from cli-core (TEAL-751), so `parity/cli/` keeps
 it as it shipped, as the oracle of `cliFamilies.ts` only. Change it only together
