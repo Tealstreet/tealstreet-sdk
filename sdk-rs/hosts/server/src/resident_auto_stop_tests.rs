@@ -8985,15 +8985,17 @@ async fn a_released_symbol_gets_a_new_stop_for_one_cancelled_while_disconnected(
     let clock = ClockGuard::at(1_000_000.0);
     let mut world = world();
     with_other_long(&world);
-    let stop_on = |id: &str, symbol: &str| engine::Order {
+    // Auto SL's own: it keeps its stop beside a trader's, so only its own leaves nothing to place
+    let own_stop_on = |id: &str, symbol: &str| engine::Order {
         symbol: symbol.into(),
-        ..full_stop_at(id, 59_500.0)
+        client_order_id: Some(format!("tsasl{id}aaaaaaaaaaaaaaa")),
+        ..full_stop_at(id, 59_059.1)
     };
-    let (kept, cancelled) = (stop_on("btc-stop", SYMBOL), stop_on("eth-stop", OTHER));
+    let (kept, cancelled) = (own_stop_on("btc", SYMBOL), own_stop_on("eth", OTHER));
     rest(&world, vec![kept.clone(), cancelled]);
     world.resident.deliver(&delivery(1, true));
     world.round(true).await;
-    assert!(world.placed().is_empty(), "both are protected");
+    assert!(world.writes().is_empty(), "both are protected");
 
     set_loaded(&world, |loaded| loaded.orders_stale = true);
     clock.set(1_020_000.0);
@@ -9009,12 +9011,13 @@ async fn a_released_symbol_gets_a_new_stop_for_one_cancelled_while_disconnected(
     rest(&world, vec![kept]);
     clock.set(1_040_000.0);
     world.round(true).await;
-    assert!(world.placed().is_empty(), "both are held");
+    assert!(world.writes().is_empty(), "both are held");
 
     unread_on_symbol(&world);
     assert!(world.resident.symbol_current_again(), "wakes a round");
     clock.set(1_060_000.0);
     world.round(true).await;
+    assert_eq!(world.writes(), ["place"]);
     assert_eq!(placed_symbols(&world), [OTHER]);
     assert!(world.resident.waiting_symbols.contains_key(SYMBOL));
 }
