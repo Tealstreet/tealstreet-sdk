@@ -7,15 +7,16 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
-## 2026-12-27 — #4779 merged with master `af9d20b7ee`: combined ceiling
+## 2026-12-27 — master `7aebf06472`: combined ceiling from CI's measurement
 
-#4779 changes no Rust; the growth is master's own, from pull requests that merged side by side. CI measured
-`e4c862ec8e` at the size below, 9950 B over the cap. The cap is rule 17 on that: plus the 10240 B reserve, rounded up
-to a KiB.
+Master went over its own combined cap once #4667 and #4489 merged side by side, each within its own raise. CI measured
+`7aebf06472` at 22966033 B for both targets, SHA-256 `1b882eb08c920ac65ba818b4c408595b84cdcd393f9bd6800f6107983c64e220`,
+23313 B over the cap. `b21cff8a73` (#4784) changes no Rust. The cap is rule 17 on CI's figure: plus the 10240 B
+reserve, rounded up to a KiB. Every family cap is unchanged.
 
-| module | PR B | cap before | cap after |
+| module | master B | cap before | cap after |
 | --- | ---: | ---: | ---: |
-| combined | [22952670](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52135984904/job/161214251140) | 22942720 | 22963200 |
+| combined | [22966033](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52136952161/job/161217067298) | 22942720 | 22976512 |
 
 ## 2026-12-27 — #4361 combined ceiling from CI's measurement
 
