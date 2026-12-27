@@ -1942,6 +1942,17 @@ impl Venue for Okx {
                     break 'settle;
                 }
                 let mut rows = rows;
+                // The read has no mark or index, only its last price in their place.
+                for row in &mut rows {
+                    if let Some(old) = cx.store.ticker(&row.symbol) {
+                        if self.marks.contains(&row.id) && old.mark > 0.0 {
+                            row.mark = old.mark;
+                        }
+                        if self.indexes.contains(&row.id) && old.index > 0.0 {
+                            row.index = old.index;
+                        }
+                    }
+                }
                 if incomplete || self.catalogue_incomplete || refresh {
                     for old in cx.store.tickers() {
                         if !rows.iter().any(|row| row.id == old.id) {
@@ -2326,6 +2337,19 @@ fn candle_policy() -> Policy {
         timeout_ms: 20_000,
         pacing: None,
         retry: RetryPolicy::Never,
+    }
+}
+
+impl Okx {
+    /// Whether the ticker row holds `source`'s own price. The REST seed fills mark and index
+    /// with the last price until their channels deliver.
+    fn price_delivered(&self, id: &str, source: safe_cex_engine::model::StopTriggerType) -> bool {
+        use safe_cex_engine::model::StopTriggerType;
+        match source {
+            StopTriggerType::MarkPrice => self.marks.contains(id),
+            StopTriggerType::IndexPrice => self.indexes.contains(id),
+            StopTriggerType::LastPrice => true,
+        }
     }
 }
 

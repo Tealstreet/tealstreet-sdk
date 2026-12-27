@@ -1,4 +1,5 @@
 import type { SerializedCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
+import type { OrderFillEvent } from '@tealstreet/safe-cex/src/types';
 import type { ExchangeLike } from '../types';
 
 import { OrderStatus, OrderType } from '@tealstreet/safe-cex/src/types';
@@ -15,29 +16,34 @@ const legNames = (elements: Elements, status: Elements[number]['status']): strin
 ];
 const sentence = (text: string) => (/[.!?]$/.test(text) ? text : `${text}.`);
 
-/** What the entry left behind: an order still resting, a position, or neither seen yet. A filled
- *  entry's row can outlast its fill, and a market order never rests. */
-const seenEntryState = (
-  ids: readonly string[],
-  symbols: readonly string[],
-  exchange: ExchangeLike | null | undefined,
-): string | undefined => {
-  const store = exchange?.store;
-  const rows = store?.orders?.filter(({ id }) => ids.includes(id)) ?? [];
-  if (rows.some(({ type, filled }) => type === OrderType.Market || filled > 0)) return 'Your position is open';
-  if (rows.some(({ status }) => status === OrderStatus.Open)) return 'Your entry order is open';
-  if (store?.positions?.some(({ symbol, contracts }) => symbols.includes(symbol) && contracts !== 0))
-    return 'Your position is open';
-  return undefined;
+/** IDs of the orders that filled from now until `stop`: a position alone never says which order opened it. */
+export const watchFilledOrders = (exchange: ExchangeLike | null | undefined) => {
+  const ids = new Set<string>();
+  const onFill = (fill: unknown) => {
+    const id = (fill as OrderFillEvent | undefined)?.orderId;
+    if (id) ids.add(id);
+  };
+  exchange?.emitter?.on('fill', onFill);
+  return { ids, stop: () => exchange?.emitter?.off('fill', onFill) };
 };
 
 /** The refused leg's answer can beat the fill's account update by a few milliseconds. */
 const ENTRY_STATE_WAIT_MS = 1_000;
-const entryState = async (...seen: Parameters<typeof seenEntryState>): Promise<string> => {
+/** What the entry left behind. Only its own fill says a position is open; a row still open at the
+ *  end of the wait is resting, except a market order's, which never rests. */
+const entryState = async (
+  ids: readonly string[],
+  exchange: ExchangeLike | null | undefined,
+  filledIds: ReadonlySet<string>,
+): Promise<string> => {
   const deadline = Date.now() + ENTRY_STATE_WAIT_MS;
   for (;;) {
-    const state = seenEntryState(...seen);
-    if (state || Date.now() >= deadline) return state ?? 'Your entry order went in';
+    const rows = exchange?.store?.orders?.filter(({ id }) => ids.includes(id)) ?? [];
+    if (ids.some((id) => filledIds.has(id)) || rows.some(({ filled }) => filled > 0)) return 'Your position is open';
+    if (Date.now() >= deadline) {
+      const resting = rows.some(({ type, status }) => type !== OrderType.Market && status === OrderStatus.Open);
+      return resting ? 'Your entry order is open' : 'Your entry order went in';
+    }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
 };
@@ -49,8 +55,8 @@ const entryState = async (...seen: Parameters<typeof seenEntryState>): Promise<s
  */
 export const placementFailureText = async (
   error: SerializedCommandError,
-  symbol: string,
   exchange: ExchangeLike | null | undefined,
+  filledIds: ReadonlySet<string>,
 ): Promise<string> => {
   const ids = error.partialOrderIds ?? [];
   const words = new Set(error.message.split(/[\s,.;:()]+/));
@@ -63,11 +69,10 @@ export const placementFailureText = async (
     ...(missing.length ? [`has no ${missing.join(' or ')} from this order`] : []),
     ...(unconfirmed.length ? [`its ${unconfirmed.join(' and ')} isn’t confirmed`] : []),
   ];
-  const symbols = [symbol, ...(error.orderIdentities ?? []).map((row) => row.symbol)];
   return [
     sentence(error.message),
     ...(entries.length && legs.length
-      ? [`${await entryState(entries, symbols, exchange)} and ${legs.join(', and ')}.`]
+      ? [`${await entryState(entries, exchange, filledIds)} and ${legs.join(', and ')}.`]
       : []),
     `Placed: ${ids.length > 1 ? 'IDs' : 'ID'} ${ids.join(', ')}.`,
   ].join(' ');

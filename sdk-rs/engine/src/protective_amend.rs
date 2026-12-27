@@ -72,13 +72,14 @@ fn fires(side: OrderSide, kind: OrderType, trigger: f64, reference: f64) -> bool
 /// Why an entry must not be sent with its attached stop-loss or take-profit: the leg would
 /// fire at once (TEAL-1173). For a venue that places the legs after the entry, where a
 /// refused leg leaves the position without it. `stop` and `profit` are the venue's default
-/// trigger references. A leg must hold at the price now, where the venue judges it, and at a
-/// resting limit entry's own price. Without a fresh price a market entry is not judged.
+/// trigger sources. A leg must hold at the price now, where the venue judges it, and at a
+/// resting limit entry's own price. `reference` gives a source's price only while it is the
+/// venue's own and current ([`fresh_reference`]); without it a market entry is not judged.
+/// `order` carries the prices as they will be sent, rounded.
 pub fn attached_leg_refusal(
-    store: &Store,
     order: &PlaceOrderOpts,
     (stop, profit): (StopTriggerType, StopTriggerType),
-    now: f64,
+    reference: impl Fn(StopTriggerType) -> Option<f64>,
 ) -> Option<String> {
     let limit = order
         .price
@@ -100,7 +101,7 @@ pub fn attached_leg_refusal(
     .into_iter()
     .find_map(|(name, kind, trigger, source)| {
         let trigger = trigger.filter(|trigger| *trigger != 0.0)?;
-        let market = fresh_reference(store, &order.symbol, source, now);
+        let market = reference(source);
         let resting = limit.filter(|limit| {
             market.is_none_or(|market| match order.side {
                 OrderSide::Buy => *limit <= market,
@@ -440,7 +441,9 @@ mod tests {
         let judge = |row: &str, now| {
             let order: PlaceOrderOpts =
                 serde_json::from_str(&format!(r#"{{"symbol":"X","amount":1,{row}}}"#)).unwrap();
-            attached_leg_refusal(&store, &order, (MarkPrice, LastPrice), now)
+            attached_leg_refusal(&order, (MarkPrice, LastPrice), |source| {
+                fresh_reference(&store, &order.symbol, source, now)
+            })
         };
         for (row, refused) in [
             (r#""type":"market","side":"buy","stopLoss":100"#, true),

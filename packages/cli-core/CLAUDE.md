@@ -752,7 +752,8 @@ The worker router forwards it alongside the existing error string and
 without becoming unknown outcomes. Neither serialization nor timeout authorizes
 a retry or reconstructs missing native-generated IDs.
 A thrown failure that placed orders names them, and an entry left without its stop or target
-says so (`order/placementFailureText.ts`, TEAL-1173), from the legs' `role`. `errorDetails.message`
+says so (`order/placementFailureText.ts`, TEAL-1173), from the legs' `role`.
+"Your position is open" needs a fill of that entry's own ID, never a position on the symbol. `errorDetails.message`
 keeps the original words.
 The outer executor always prints a thrown failure as the command's result, even
 when safe-cex already emitted it as an exchange `'error'`: that listener filters

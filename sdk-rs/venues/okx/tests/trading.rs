@@ -412,6 +412,8 @@ fn an_attached_leg_on_the_wrong_side_refuses_the_whole_command_unsent() {
         r#""side":"sell","takeProfit":41000"#,
         r#""side":"buy","stopLoss":41000,"slTriggerType":"last_price""#,
         r#""side":"sell","stopLoss":39000,"slTriggerType":"last_price""#,
+        // Sent as 40000, the last price itself.
+        r#""side":"buy","takeProfit":40000.04"#,
     ] {
         let mut e = trading_engine();
         let plain = order(r#"{"symbol":"BTCUSDT","type":"market","side":"buy","amount":1}"#);
@@ -428,6 +430,46 @@ fn an_attached_leg_on_the_wrong_side_refuses_the_whole_command_unsent() {
             ),
             "{legs}: {out:?}"
         );
+    }
+}
+
+#[test]
+fn a_mark_judges_an_attached_stop_only_once_okx_delivered_it() {
+    let bracket = || {
+        order(r#"{"symbol":"BTCUSDT","type":"market","side":"buy","amount":1,"stopLoss":40500}"#)
+    };
+    let refused = |out: &[Action]| {
+        out.iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { .. })))
+    };
+    // The seed's mark is the last price, 40000: nothing says 40500 is wrong yet.
+    let mut e = trading_engine();
+    assert!(!refused(&place(&mut e, vec![bracket()])));
+
+    for (mark, wrong) in [("41000", false), ("40400", true)] {
+        let options = FixtureOptions {
+            key: Some("test-key".into()),
+            secret: Some("test-secret".into()),
+            passphrase: Some("test-passphrase".into()),
+            ..FixtureOptions::default()
+        };
+        let (mut e, startup) = trading_engine_and_startup(options, |_| {}, "2", MARKET);
+        let socket = startup
+            .iter()
+            .find_map(|action| match action {
+                Action::WsConnect { socket, url, .. } if url.ends_with("/public") => Some(*socket),
+                _ => None,
+            })
+            .expect("public socket");
+        e.handle(4.0, Event::WsOpened { socket });
+        ws(
+            &mut e,
+            socket,
+            &format!(
+                r#"{{"arg":{{"channel":"mark-price"}},"data":[{{"instId":"BTC-USDT-SWAP","markPx":"{mark}"}}]}}"#
+            ),
+        );
+        assert_eq!(refused(&place(&mut e, vec![bracket()])), wrong, "{mark}");
     }
 }
 

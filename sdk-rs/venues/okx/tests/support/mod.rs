@@ -193,6 +193,16 @@ pub fn trading_engine_at_level_with_instrument(
     level: &str,
     instrument: &str,
 ) -> Engine<Okx> {
+    trading_engine_and_startup(options, configure, level, instrument).0
+}
+
+/// The same account, with what its startup sent, e.g. to find a socket.
+pub fn trading_engine_and_startup(
+    options: FixtureOptions,
+    configure: impl FnOnce(&mut Engine<Okx>),
+    level: &str,
+    instrument: &str,
+) -> (Engine<Okx>, Vec<Action>) {
     let mut e = engine(options);
     configure(&mut e);
     e.start(0.0);
@@ -229,7 +239,7 @@ pub fn trading_engine_at_level_with_instrument(
                 .filter(|a| matches!(a, Action::Http(_))),
         );
     }
-    e
+    (e, out)
 }
 
 /// Raw test inputs enter the same trusted local-provider setup as the registry.

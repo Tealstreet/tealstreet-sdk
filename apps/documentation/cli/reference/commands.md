@@ -53,9 +53,14 @@ conflicting modifiers and numeric operands with trailing text are refused. `po` 
 applied to a market order.
 
 On OKX an attached stop or target on the wrong side of the price is refused and
-nothing is sent. If an entry goes in but its stop or target is refused on any
-exchange that places them separately, the error says what is open without a stop
-and names the order ID. Do not send the order again: add the stop with `stop`.
+nothing is sent, as long as the CLI has a price from the last five seconds to
+check it against. Without one, a market order can go in and OKX then refuses its
+stop. When an entry goes in but its stop or target is refused, on any exchange
+that places them separately, the error says what is open without a stop and
+names the order ID. Do not send the order again. If the position is open, add the
+stop with `stop PRICE`. If the entry is still waiting to fill, `stop` has no
+position to protect: cancel it with `cancel ORDER_ID` and place it again with a
+valid stop.
 
 Use `stop PRICE` for an attached stop loss and `tp PRICE` for an attached
 take-profit on `buy`/`sell` (market, limit, or `best`). Relative prices use the

@@ -8,6 +8,7 @@ use safe_cex_engine::classify::{
 use safe_cex_engine::error::ErrorCause;
 use safe_cex_engine::log::Level;
 use safe_cex_engine::model::*;
+use safe_cex_engine::protective_amend::{attached_leg_refusal, fresh_reference};
 use safe_cex_engine::request_context::plan::{SerialCall, SerialPolicy, Slot};
 use safe_cex_engine::request_context::{
     Context, Credential, HttpOwnerRetirement, Operation, Plan, Policy, Preflight, PreflightPolicy,
@@ -1242,13 +1243,29 @@ impl Okx {
                 .market(&o.symbol)
                 .ok_or_else(|| format!("Market {} not found on OKX", o.symbol))?;
             // The legs go out after the entry, so OKX would refuse one with the position open.
-            if let Some(reason) = safe_cex_engine::protective_amend::attached_leg_refusal(
-                cx.store,
-                o,
-                (SL_TRIGGER, TP_TRIGGER),
-                cx.now,
-            ) {
-                return Err(reason);
+            if o.stop_loss.is_some() || o.take_profit.is_some() {
+                let sent = |price: Option<f64>| {
+                    price
+                        .filter(|price| *price != 0.0)
+                        .map(|price| adjusted(price, m.precision.price, false))
+                        .transpose()
+                };
+                let as_sent = PlaceOrderOpts {
+                    price: sent(o.price)?,
+                    stop_loss: sent(o.stop_loss)?,
+                    take_profit: sent(o.take_profit)?,
+                    ..o.clone()
+                };
+                let reference = |source| {
+                    self.price_delivered(&m.id, source)
+                        .then(|| fresh_reference(cx.store, &o.symbol, source, cx.now))
+                        .flatten()
+                };
+                if let Some(reason) =
+                    attached_leg_refusal(&as_sent, (SL_TRIGGER, TP_TRIGGER), reference)
+                {
+                    return Err(reason);
+                }
             }
             if let Some(id) = &o.client_order_id {
                 // A caller ID shaped as a bracket link would cascade to foreign legs.
