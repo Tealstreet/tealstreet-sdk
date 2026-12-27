@@ -13,14 +13,15 @@ Keeping a whole-position stop when its take profit is added or cancelled (TEAL-1
 measured [3228375](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52124127066/job/161175926832)
 in CI; sharing the existing decoders took off about 15 KB. What is left is the cancel, prove, place and
 put-back steps (about 12 KB), the shared lost-protection wording WOO had not linked before (about 6 KB),
-and their text and call sites. The size below is a local release build of this PR merged with master
-`b758681935`, with Rust 1.99.0, wasm-bindgen 0.2.129 and Binaryen 132; the same setup builds the old WOO
-source 198 B larger than CI. The cap is rule 17 on it: plus the 10240 B reserve, rounded up to a KiB.
-The combined cap is unchanged.
+and their text and call sites. The sizes below are CI's, at `f8d567c6` (this PR merged with master
+`b758681935`); a local release build measured WOO at 3213527 B, which gives the same cap. The added code
+also reaches the combined module, which CI measured 16731 B over its old cap. Both caps are rule 17 on
+CI's figure: plus the 10240 B reserve, rounded up to a KiB.
 
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
-| woo | 3213527 (local) | 3197952 | 3224576 |
+| woo | [3213324](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52132214208/job/161201863473) | 3197952 | 3224576 |
+| combined | [22923611](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52132214208/job/161201862617) | 22906880 | 22934528 |
 
 ## 2026-12-27 — #4355 merged with master `fc71f36e73`: combined ceiling
 
