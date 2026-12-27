@@ -1750,17 +1750,10 @@ pub const NOTICE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// If that origin is absent, refuse instead of falling back to Bybit.
 pub const HYROTRADER_UNHOSTED: &str = "HyroTrader accounts cannot run on the hosted server: its HyroTrader endpoints are not configured. Turn hosted mode off for this account.";
 
-/// Tealstreet Demo is LOCAL only until its hosted modes are verified (TEAL-594).
-pub const PAPER_UNHOSTED: &str =
-    "Tealstreet Demo accounts run only in the browser. Turn hosted mode off for this account.";
-
 /// A venue the server cannot run correctly is refused at init, never started degraded.
 pub fn refuse_unhosted(venue: &str) -> Result<(), String> {
     if venue == "hyrotrader" && resolve::rest_base_url(venue, false).is_err() {
         return Err(HYROTRADER_UNHOSTED.into());
-    }
-    if venue == "paper" {
-        return Err(PAPER_UNHOSTED.into());
     }
     Ok(())
 }
@@ -2014,12 +2007,18 @@ pub struct Prepared {
 /// The account's resolved routing, as its engine thread receives it.
 pub(crate) fn routing_plan(init: &InitPayload, public_only: bool) -> Result<RoutingPlan, String> {
     let venue = &init.exchange_name;
-    let transport_flags = AccountTransport {
-        tealstreet_proxy: init.tealstreet_proxy,
-        tealstreet_tunnel: init.tealstreet_tunnel,
-        tealstreet_ws_route: init.tealstreet_ws_route,
-        proxy_region: init.proxy_region.clone(),
-        testnet: init.testnet,
+    // The demo account talks to Tealstreet's own service, so no saved route applies:
+    // its key never passes through a proxy, tunnel or relay (TEAL-594).
+    let transport_flags = if venue == "paper" {
+        AccountTransport::default()
+    } else {
+        AccountTransport {
+            tealstreet_proxy: init.tealstreet_proxy,
+            tealstreet_tunnel: init.tealstreet_tunnel,
+            tealstreet_ws_route: init.tealstreet_ws_route,
+            proxy_region: init.proxy_region.clone(),
+            testnet: init.testnet,
+        }
     };
     refuse_unhosted(venue)?;
     refuse_misplaced_site(init)?;
@@ -8805,14 +8804,48 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn hosted_paper_is_refused_at_init() {
-        assert_eq!(refuse_unhosted("paper"), Err(PAPER_UNHOSTED.into()));
-        let init = InitPayload {
-            exchange_name: "paper".into(),
-            ..Default::default()
-        };
-        assert_eq!(routing_plan(&init, true).err(), Some(PAPER_UNHOSTED.into()));
-        assert!(!crate::delegated::enabled("paper"));
+    fn hosted_paper_reaches_only_the_paper_service() {
+        const PAPER: &str = "https://paper-tyo.tealstreet.io";
+        assert_eq!(refuse_unhosted("paper"), Ok(()));
+        assert!(crate::delegated::enabled("paper"));
+        assert_eq!(resolve::rest_base_url("paper", false), Ok(PAPER));
+        for venue in crate::delegated::enabled_venues() {
+            if venue != "paper" {
+                assert_ne!(
+                    resolve::rest_base_url(&venue, false),
+                    Ok(PAPER),
+                    "{venue}: a real key must never reach the paper service"
+                );
+            }
+        }
+        let plain: InitPayload = serde_json::from_value(json!({
+            "accountName":"demo", "exchangeName":"paper", "key":"synthetic-key",
+            "endpoints":{"rest":"https://client.invalid"}
+        }))
+        .unwrap();
+        assert_eq!(
+            engine_options(&plain, false),
+            json!({"brokerAttribution":true,"key":"synthetic-key"})
+        );
+        // No saved route may put a proxy, tunnel or relay between a demo key and its service.
+        let mut routed = plain.clone();
+        routed.tealstreet_proxy = Some(true);
+        routed.tealstreet_tunnel = Some(true);
+        routed.tealstreet_ws_route = Some(true);
+        routed.proxy_region = Some("JA".into());
+        for public_only in [false, true] {
+            let expected = routing_plan(&plain, public_only).unwrap();
+            assert_eq!(expected.http.prefix, "");
+            assert!(expected.http.tunnel_url.is_none());
+            assert!(expected.ws.private.host.is_none());
+            assert_eq!(
+                serde_json::to_value(routing_plan(&routed, public_only).unwrap()).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+        }
+        // The paper service has one network; a testnet flag would name a second account on it.
+        routed.testnet = Some(true);
+        assert!(routing_plan(&routed, false).is_err());
     }
 
     #[test]
