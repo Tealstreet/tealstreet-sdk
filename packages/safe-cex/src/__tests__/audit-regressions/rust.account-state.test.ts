@@ -600,6 +600,28 @@ describe('Rust native current-account reads', () => {
     expect(r.exchange.isNuking).toBe(false);
   });
 
+  it('finishes a close-all that has begun when the page sleeps after its first close', async () => {
+    const r = fixture('mexc');
+    Object.assign(r.native, { httpCommandOwner: () => undefined });
+    await r.start();
+    r.update({
+      positions: [
+        { ...position(), id: 'BTCUSDT-long' },
+        { ...position(), id: 'BTCUSDT-short', side: PositionSide.Short, contracts: 3 },
+      ],
+      options: { isHedged: true },
+    });
+    const sides = () => r.commands.filter((c) => c.op === 'placeOrders').map((c) => c.orders?.[0].side);
+    r.exchange.setAccountDataSource(() => (sides().length ? undefined : 1));
+    const nuking = r.exchange.nukePositions(3);
+    await vi.advanceTimersByTimeAsync(600);
+    await nuking;
+    expect(sides()).toEqual([OrderSide.Sell, OrderSide.Buy]);
+    await expect(
+      r.exchange.placeOrder({ symbol: 'BTCUSDT', side: OrderSide.Buy, type: OrderType.Market, amount: 1 }),
+    ).rejects.toMatchObject({ outcome: 'notSent' });
+  });
+
   it('uses inverse notional even when the published base quantity is zero', async () => {
     const r = fixture('binanceinverse');
     await r.start();

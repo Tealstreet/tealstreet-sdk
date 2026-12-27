@@ -58,6 +58,10 @@ export interface ExchangeLike {
     markets?: Market[];
     orders?: Order[];
     hasOrdersReadCover?: (symbol: string, token: string) => boolean;
+    /** When the shown orders were asked for (`''`: the whole account), on this process's clock. */
+    ordersReadCover?: (symbol: string) => number | undefined;
+    /** Counts each table and row change the engine published. */
+    observationIds?: { readonly orders: number; readonly positions: number };
     positions?: Position[];
     options?: { isHedged?: boolean };
     tickers?: Ticker[];
@@ -77,6 +81,7 @@ export interface ExchangeLike {
       privateInitialized: boolean;
       publicLastMessage?: number;
       privateLastMessage?: number;
+      privateCloseCountTotal?: number;
     };
   };
   /** Non-zero once the venue has rejected the credentials. The one-shot path

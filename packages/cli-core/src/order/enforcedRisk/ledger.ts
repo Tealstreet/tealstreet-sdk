@@ -1,32 +1,17 @@
 import type { ExchangeLike } from '../../types';
-import type { Market, Order, OrderFillEvent, Position } from '@tealstreet/safe-cex/src/types';
-import type {
-  EnforcedRiskReservations,
-  NewReservation,
-  ReservationLeg,
-} from '@tealstreet/script-api-core/src/order/enforcedRiskReservations';
+import type { Market, Order, OrderFillEvent } from '@tealstreet/safe-cex/src/types';
+import type { EnforcedRiskReservations, ReservationLeg, ReservationOp, SentBrackets } from './policy';
 
 import { fillEventUnits } from '@tealstreet/safe-cex/src/exchanges/fillEventUnits';
-import { OrderSide, OrderType, PositionMode, PositionSide } from '@tealstreet/safe-cex/src/types';
-import { nativePositionSize } from '@tealstreet/safe-cex/src/utils/nativePositionSize';
-import { isWorkingOpeningRow } from '@tealstreet/script-api-core/src/order/enforcedRiskAttachedLegs';
-import {
-  absorbFills,
-  acknowledgeSend,
-  applyVenueRead,
-  NO_RESERVATIONS,
-  openFillJournal,
-  recordFill,
-  releaseNotSent,
-  reserveSend,
-} from '@tealstreet/script-api-core/src/order/enforcedRiskReservations';
+import { OrderSide, OrderType } from '@tealstreet/safe-cex/src/types';
 import { currentPositions, hasFreshPositionsRead } from '@tealstreet/script-api-core/src/order/positionProof';
+import { EMPTY_RESERVATIONS, isWorkingOpeningRow, legPositions, reservationOp } from './policy';
 
 /**
  * The CLI's reservation ledger, one per account (TEAL-471; web's `enforcedRiskReservations.ts`). The state and
- * its rules are the shared core's; this holds the instances and feeds the evidence that releases a send: its
- * answer, fills, position frames and fresh venue reads. Nothing here releases on a timer or elapsed time. A
- * restart drops the ledger, and the first gate after it reserves the resting orders again.
+ * every step on it are the crate's (`reservationOp`); this holds the instances and feeds the evidence that releases
+ * a send: its answer, fills, position frames and fresh venue reads. Nothing here releases on a timer or elapsed
+ * time. A restart drops the ledger, and the first gate after it reserves the resting orders again.
  */
 
 /** The fresh reads the release loop needs; the Rust engine exchange implements both. */
@@ -46,12 +31,37 @@ const flights = new Map<string, Flight>();
 const exchanges = new Map<string, ReadableExchange>();
 const readLoops = new Map<string, { timer: ReturnType<typeof setTimeout> | undefined; attempt: number }>();
 /** Brackets sent with opening orders, per account and symbol: part of the side's farthest-bracket record. */
-const sentBrackets = new Map<string, { long?: number; short?: number }>();
+const sentBrackets = new Map<string, SentBrackets>();
+
+/**
+ * Fills heard on a leg that the position is not yet seen to hold (TEAL-1150). The ledger can match one to an earlier
+ * move that was another order's, so the count may be low until the position moves by them, a read asked for after the
+ * last one lands, or the leg is flat. Time alone proves nothing.
+ */
+interface UnprovenFills {
+  readonly account: string;
+  readonly symbol: string;
+  readonly leg: ReservationLeg;
+  /** The position when the first was heard; null when it was not known. */
+  readonly from: number | null;
+  moved: number;
+  heardAt: number;
+}
+const unproven = new Map<string, UnprovenFills>();
+let countsProven: ((account: string) => void) | undefined;
+
+/** Called when a read proves an account's counts: the stop it held may move now, with no new row to say so. */
+export const onCliCountsProven = (listener: ((account: string) => void) | undefined): void => {
+  countsProven = listener;
+};
 
 const now = () => Date.now();
 const tradeKey = (account: string, symbol: string) => `${account}\u0000${symbol}`;
 
-export const cliLedgerOf = (account: string): EnforcedRiskReservations => ledgers.get(account) ?? NO_RESERVATIONS;
+export const cliLedgerOf = (account: string): EnforcedRiskReservations => ledgers.get(account) ?? EMPTY_RESERVATIONS;
+
+/** The ledger as the crate reads it: null before the account's first gate. */
+export const heldCliLedger = (account: string): EnforcedRiskReservations | null => ledgers.get(account) ?? null;
 
 export const writeCliLedger = (account: string, next: EnforcedRiskReservations): void => {
   ledgers.set(account, next);
@@ -59,14 +69,16 @@ export const writeCliLedger = (account: string, next: EnforcedRiskReservations):
     if (flight.account === account && !next.sends.some((r) => r.sendId === id)) flights.delete(id);
 };
 
-export const sentBracketsOf = (account: string, symbol: string) => sentBrackets.get(tradeKey(account, symbol)) ?? {};
+const stepCliLedger = (account: string, op: ReservationOp): void => {
+  writeCliLedger(account, reservationOp(heldCliLedger(account), op));
+};
 
-export const noteSentBracket = (account: string, symbol: string, side: OrderSide, stop: number): void => {
-  const key = tradeKey(account, symbol);
-  const record = { ...(sentBrackets.get(key) ?? {}) };
-  if (side === OrderSide.Buy) record.long = record.long === undefined ? stop : Math.min(record.long, stop);
-  else record.short = record.short === undefined ? stop : Math.max(record.short, stop);
-  sentBrackets.set(key, record);
+export const sentBracketsOf = (account: string, symbol: string): SentBrackets =>
+  sentBrackets.get(tradeKey(account, symbol)) ?? {};
+
+/** The crate's bracket record for the trade after an admitted send, stored as it is. */
+export const storeSentBrackets = (account: string, symbol: string, record: SentBrackets): void => {
+  sentBrackets.set(tradeKey(account, symbol), record);
 };
 
 /** The exchange a read for this account goes through: the one its latest gate read. */
@@ -74,26 +86,16 @@ export const trackCliExchange = (account: string, exchange: ExchangeLike): void 
   exchanges.set(account, exchange as ReadableExchange);
 };
 
-/** Admission: reserve every row in the same synchronous step as the decision. */
-export const reserveCliSends = (account: string, exchange: ExchangeLike, rows: readonly NewReservation[]): void => {
-  let next = cliLedgerOf(account);
-  const at = now();
-  for (const row of rows) {
-    next = reserveSend(next, row);
-    // a position frame can beat the fill event: the journal starts from the position before the send (TEAL-1150)
-    const market = marketOf(exchange, row.symbol);
-    const position = market ? provenLegs(exchange, row.symbol, market).legs[row.leg] : null;
-    next = openFillJournal(next, { account, symbol: row.symbol, leg: row.leg, position, at });
-  }
-  writeCliLedger(account, next);
+/** The crate reserved `sendId` in the ledger it returned: track its flight until evidence releases it. */
+export const noteCliSendReserved = (account: string, exchange: ExchangeLike, sendId: string, symbol: string): void => {
   exchanges.set(account, exchange as ReadableExchange);
-  for (const row of rows) flights.set(row.sendId, { account, symbol: row.symbol, answered: false });
+  flights.set(sendId, { account, symbol, answered: false });
 };
 
 /** The venue answered with these ids. */
 export const answerCliSend = (account: string, sendId: string, venueOrderIds: readonly string[]): void => {
   const at = now();
-  writeCliLedger(account, acknowledgeSend(cliLedgerOf(account), sendId, { venueOrderIds, readAfter: at }));
+  stepCliLedger(account, { op: 'acknowledgeSend', id: sendId, ack: { venueOrderIds, readAfter: at } });
   const flight = flights.get(sendId);
   if (flight) {
     flight.answered = true;
@@ -105,10 +107,17 @@ export const answerCliSend = (account: string, sendId: string, venueOrderIds: re
 /** A timed-out request can still reach the venue inside its receive window; a read must be issued after that. */
 const UNANSWERED_READ_MARGIN_MS = 10_000;
 
-/** No usable answer (a timeout, an unknown outcome): the send stays in flight until a read issued past the window. */
-export const unansweredCliSend = (account: string, sendId: string): void => {
+/**
+ * No usable answer (a timeout, an unknown outcome): the send stays in flight until a read issued past the window.
+ * `venueOrderIds` are what it is known to have placed (a bracket's entry beside a failed leg), so its fills bind.
+ */
+export const unansweredCliSend = (account: string, sendId: string, venueOrderIds: readonly string[] = []): void => {
   const at = now() + UNANSWERED_READ_MARGIN_MS;
-  writeCliLedger(account, acknowledgeSend(cliLedgerOf(account), sendId, { readAfter: at }));
+  stepCliLedger(account, {
+    op: 'acknowledgeSend',
+    id: sendId,
+    ack: { ...(venueOrderIds.length > 0 ? { venueOrderIds } : {}), readAfter: at },
+  });
   const flight = flights.get(sendId);
   if (flight) flight.readAfter = at;
   scheduleCliVenueReads(account);
@@ -116,30 +125,7 @@ export const unansweredCliSend = (account: string, sendId: string): void => {
 
 /** Rule 1: thrown before the send, or a definitive refusal. */
 export const releaseCliSend = (account: string, sendId: string): void => {
-  writeCliLedger(account, releaseNotSent(cliLedgerOf(account), sendId));
-};
-
-/** The store's native size per leg for one symbol; null where a row's size cannot be read. */
-export const legPositions = (positions: readonly Position[], symbol: string, market: Market) => {
-  const rows = positions.filter((p) => p.symbol === symbol);
-  const sizeOf = (side: PositionSide) => {
-    let total = 0;
-    for (const row of rows.filter((p) => p.side === side)) {
-      const size = nativePositionSize(row, market);
-      if (size === null) return null;
-      total += size;
-    }
-    return total;
-  };
-  const long = sizeOf(PositionSide.Long);
-  const short = sizeOf(PositionSide.Short);
-  return {
-    hedged: rows.some((p) => p.positionMode === PositionMode.Hedged),
-    legs: { long, short, net: long === null || short === null ? null : long - short } as Record<
-      ReservationLeg,
-      number | null
-    >,
-  };
+  stepCliLedger(account, { op: 'releaseNotSent', id: sendId });
 };
 
 /** `legPositions` of the store, null where it proves nothing: not loaded, or a leg missing from an incomplete list. */
@@ -153,9 +139,35 @@ const provenLegs = (exchange: ExchangeLike, symbol: string, market: Market): Ret
 
 const marketOf = (exchange: ExchangeLike, symbol: string) => exchange.store?.markets?.find((m) => m.symbol === symbol);
 
+/** The account's symbols whose count may be low, judged on the positions the store shows now. */
+export const unprovenCliFills = (account: string, exchange: ExchangeLike): string[] => {
+  const symbols = new Set<string>();
+  for (const [key, held] of unproven) {
+    if (held.account !== account) continue;
+    const market = marketOf(exchange, held.symbol);
+    const position = market ? provenLegs(exchange, held.symbol, market).legs[held.leg] : null;
+    const movedBy = held.from === null || position === null ? null : position - held.from;
+    const noise = 1e-9 * (Math.abs(position ?? 0) + Math.abs(held.moved));
+    // flat proves it too, but not where the fills are still to show
+    const closed = position === 0 && held.from !== null && held.from !== 0;
+    if (closed || (movedBy !== null && Math.abs(movedBy - held.moved) <= noise)) unproven.delete(key);
+    else symbols.add(held.symbol);
+  }
+  return [...symbols];
+};
+
+const noteUnproven = (account: string, symbol: string, leg: ReservationLeg, move: number, from: number | null) => {
+  const key = `${tradeKey(account, symbol)}\u0000${leg}`;
+  const held = unproven.get(key);
+  if (held) {
+    held.moved += move;
+    held.heardAt = now();
+  } else unproven.set(key, { account, symbol, leg, from, moved: move, heardAt: now() });
+};
+
 /**
- * Every fill on a governed trade, held or not (the caller checks governance). Venues whose fill event is not
- * verified as one execution in known units record none (`fillEventUnits`).
+ * Every fill on a gated trade, held or not. Venues whose fill event is not verified as one execution in known
+ * units record none (`fillEventUnits`).
  */
 export const noteCliFill = (account: string, exchange: ExchangeLike, fill: OrderFillEvent): void => {
   const units = fillEventUnits(exchange.name);
@@ -173,33 +185,33 @@ export const noteCliFill = (account: string, exchange: ExchangeLike, fill: Order
     if (reduce === undefined) leg = fill.side === OrderSide.Buy ? 'long' : 'short';
     else leg = fill.side === OrderSide.Buy ? (reduce ? 'short' : 'long') : reduce ? 'long' : 'short';
   }
-  writeCliLedger(
-    account,
-    recordFill(
-      cliLedgerOf(account),
-      {
-        account,
-        symbol: fill.symbol,
-        leg,
-        side: fill.side,
-        nativeSize,
-        price: fill.price,
-        ...(fill.orderId !== undefined ? { orderId: String(fill.orderId) } : {}),
-        heardAt: now(),
-      },
-      legs[leg],
-    ),
-  );
+  // a hedge short grows by sells
+  const grows = (leg === 'short') === (fill.side === OrderSide.Sell);
+  noteUnproven(account, fill.symbol, leg, grows ? nativeSize : -nativeSize, legs[leg]);
+  stepCliLedger(account, {
+    op: 'recordFill',
+    event: {
+      account,
+      symbol: fill.symbol,
+      leg,
+      side: fill.side,
+      nativeSize,
+      price: fill.price,
+      ...(fill.orderId !== undefined ? { orderId: String(fill.orderId) } : {}),
+      heardAt: now(),
+    },
+    positionBefore: legs[leg],
+  });
+  scheduleCliVenueReads(account);
 };
 
 /** Rule 3: absorb fills the store position now holds. Run before every gate read. */
 export const noteCliPositions = (account: string, exchange: ExchangeLike, symbol: string): void => {
-  const ledger = ledgers.get(account);
-  if (!ledger) return;
+  if (!ledgers.has(account)) return;
   const market = marketOf(exchange, symbol);
   if (!market) return;
   const { legs } = provenLegs(exchange, symbol, market);
-  writeCliLedger(account, absorbFills(ledger, account, symbol, legs));
+  stepCliLedger(account, { op: 'absorbFills', account, symbol, positions: legs });
 };
 
 const READ_BACKOFF_MS = [1_500, 3_000, 6_000, 15_000, 30_000, 60_000];
@@ -212,8 +224,12 @@ const readableSymbols = (account: string, orders: readonly Order[]) => {
     const live = orders.some(
       (o) =>
         o.symbol === r.symbol &&
-        isWorkingOpeningRow(o, r.side, orders) &&
-        (r.venueOrderIds.includes(o.id) || (o.clientOrderId !== undefined && r.clientIds.includes(o.clientOrderId))),
+        (r.venueOrderIds.includes(o.id) || (o.clientOrderId !== undefined && r.clientIds.includes(o.clientOrderId))) &&
+        isWorkingOpeningRow(
+          o,
+          r.side,
+          orders.filter((row) => row.symbol === r.symbol),
+        ),
     );
     if (!live || flights.get(r.sendId)?.answered === false) symbols.add(r.symbol);
   }
@@ -246,19 +262,29 @@ const runVenueRead = async (account: string, symbol: string): Promise<void> => {
       issuedAt >= flight.readAfter
     )
       flight.answered = true;
-  writeCliLedger(
+  stepCliLedger(account, {
+    op: 'applyVenueRead',
     account,
-    applyVenueRead(cliLedgerOf(account), account, symbol, {
+    symbol,
+    read: {
       issuedAt,
       orders: orders.filter((o) => o.symbol === symbol && o.type !== OrderType.Market),
       positions: legs,
-    }),
-  );
+    },
+  });
+  let proven = false;
+  for (const [key, held] of unproven)
+    if (held.account === account && held.symbol === symbol && held.heardAt < issuedAt)
+      proven = unproven.delete(key) || proven;
+  if (proven) countsProven?.(account);
 };
+
+const hasReadWork = (account: string): boolean =>
+  cliLedgerOf(account).sends.length > 0 || [...unproven.values()].some((held) => held.account === account);
 
 /** Keep reading while a held send could be released by a read; stop once none is. Timers are unref'd. */
 export const scheduleCliVenueReads = (account: string): void => {
-  if (cliLedgerOf(account).sends.length === 0 || readLoops.has(account)) return;
+  if (!hasReadWork(account) || readLoops.has(account)) return;
   const loop: { timer: ReturnType<typeof setTimeout> | undefined; attempt: number } = { timer: undefined, attempt: 0 };
   readLoops.set(account, loop);
   const arm = (delay: number) => {
@@ -267,27 +293,29 @@ export const scheduleCliVenueReads = (account: string): void => {
   };
   const tick = async () => {
     loop.timer = undefined;
-    const exchange = exchanges.get(account);
-    // without a fresh positions read no read can release anything: fills or a restart must
-    const symbols =
-      exchange && hasFreshPositionsRead(exchange)
-        ? readableSymbols(account, exchange.store?.orders ?? [])
-        : new Set<string>();
-    if (symbols.size === 0) {
-      // nothing readable now; a later answer schedules again
-      readLoops.delete(account);
-      return;
-    }
     try {
+      const exchange = exchanges.get(account);
+      // without a fresh positions read no read can release anything: fills or a restart must
+      const symbols =
+        exchange && hasFreshPositionsRead(exchange)
+          ? readableSymbols(account, exchange.store?.orders ?? [])
+          : new Set<string>();
+      if (exchange && hasFreshPositionsRead(exchange))
+        for (const symbol of unprovenCliFills(account, exchange)) symbols.add(symbol);
+      if (symbols.size === 0) {
+        // nothing readable now; a later answer schedules again
+        readLoops.delete(account);
+        return;
+      }
       for (const symbol of symbols) await runVenueRead(account, symbol);
     } catch {
-      // a failed read proves nothing; the next attempt reads again
-    } finally {
-      const delay = READ_BACKOFF_MS[Math.min(loop.attempt, READ_BACKOFF_MS.length - 1)];
-      loop.attempt += 1;
-      if (readLoops.get(account) === loop && cliLedgerOf(account).sends.length > 0) arm(delay);
-      else readLoops.delete(account);
+      // a failed read (or a crate step that refused it) proves nothing; the next attempt reads again
     }
+    if (!readLoops.has(account) || readLoops.get(account) !== loop) return;
+    const delay = READ_BACKOFF_MS[Math.min(loop.attempt, READ_BACKOFF_MS.length - 1)];
+    loop.attempt += 1;
+    if (hasReadWork(account)) arm(delay);
+    else readLoops.delete(account);
   };
   arm(READ_BACKOFF_MS[0]);
 };
@@ -300,4 +328,5 @@ export const resetCliLedgers = (): void => {
   flights.clear();
   exchanges.clear();
   sentBrackets.clear();
+  unproven.clear();
 };

@@ -73,7 +73,7 @@ audit. Its reviewed fallback returns only `open` or `unavailable`; restoring
 All 26 Rust venue families were inspected, including their variants and shared
 REST/stream mappers. The paths below previously had no engine completeness
 invalidation, even where they retained a previously known row. Rejection of a
-first-ever row has no previous row to retain.
+first-ever row has no previous row to retain. Derive was added later (TEAL-1200).
 
 | Family      | Rejection/drop paths covered                                                                                                                | Clean reconciliation boundary                                                                                 |
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
@@ -89,6 +89,7 @@ first-ever row has no previous row to retain.
 | Bybit       | Unreadable size/identity/numbers, malformed frames, Greeks/inactive row filtering, uncatalogued exposure; Hyro atomic snapshot rejection    | Every enabled category and settle-coin join clean and unheld, including degraded Options; Hyro clean snapshot |
 | Coinbase    | INTX/CFM position mapping/identity and partial snapshots; DRB array/row/duplicate/market/overlay validation and changes notifications       | Current complete positions response; DRB validated full population plus bounded post-issue overlay            |
 | Crypto.com  | REST decode/strict quantity and native cost/identity/market; user.positions nested envelopes, rows and closure filters                      | Full positions read without rejected/unlisted or held rows                                                    |
+| Derive      | Unreadable or `failed_to_fetch` subaccount, unported instrument, unlisted market, zero size with nonzero mark value; trades/balances frames | `get_subaccount` sent after the last known change, every row shown or a plain zero                            |
 | GRVT        | REST position decode/instrument/numeric mapping; v1.position decode and stale-read fallback                                                 | Current full positions census with no rejected records                                                        |
 | Hyperliquid | AssetPosition decode/unknown coin/excluded exposure, size/value mismatch; dex and fill-derived partial populations                          | Core and every discovered dex have a clean authoritative/full population                                      |
 | Kraken      | REST/WS position decode/identity/market/economics, partial open_positions arrays                                                            | Current clean REST census or complete clean WS snapshot, with no unlisted exposure                            |
@@ -151,3 +152,11 @@ grant census proof. Bybit Inactive-only notifications fence older censuses, and
 foreign zero-size rows require explicit zero value before they can be omitted.
 Each of these paths has a regression and clean census controls; the concrete
 venue failures and malformed-frame proof leaks were observed before their fixes.
+
+Proof that was taken away has to come back without a reconnect, since hosts end a
+closed trade on a complete list (TEAL-1258). Nothing polls positions on OKX and
+GRVT, so they ask again themselves. An OKX push whose every row can be stored keeps
+the proof the list had; any other push, or a push of positions or balance during a
+read, has the list read again 0.5 s later. GRVT reads again 0.5 s after any position
+message and 5 s after a read that failed. A list that is incomplete only because of a
+row in a market the engine does not list is not read again until the next push.
