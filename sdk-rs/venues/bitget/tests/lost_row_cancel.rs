@@ -659,6 +659,51 @@ fn a_symbol_cancel_whose_dropped_row_had_filled_is_unknown() {
     );
 }
 
+/// Any fill of the entry arms its preset legs, so a named one goes with the entry only on an
+/// explicit zero fill. Legs nobody named do not cloud what the entry's own row proves.
+#[test]
+fn a_named_preset_leg_is_cancelled_only_when_its_entry_never_filled() {
+    let named: &[&str] = &["1", "1__stop_loss"];
+    for (ids, state, filled, answered) in [
+        (named, "canceled", "0", Some(true)),
+        (named, "canceled", "0.4", None),
+        (named, "canceled", "", None),
+        (named, "filled", "2", None),
+        (&["1"], "canceled", "0.4", Some(true)),
+        (&["1"], "filled", "2", Some(false)),
+    ] {
+        let case = format!("{ids:?} {state} {filled:?}");
+        let mut h = preset_entry(false);
+        cancel_ids(&mut h, 7, ids);
+        let request = take_entry_cancel(&mut h);
+        h.reply(request, 200, GONE);
+        h.answer_gone("1", state, filled);
+        let done = h.done.iter().find(|(id, _)| *id == 7);
+        assert_eq!(done.map(|(_, result)| result.is_ok()), answered, "{case}");
+        if answered == Some(false) {
+            let cause = failure(&h).cause_code;
+            assert_eq!(
+                cause,
+                Some(safe_cex_engine::error::ErrorCause::OrderGone),
+                "{case}"
+            );
+        }
+        if answered.is_none() {
+            // Still asking for the leg, until the bound leaves it unknown.
+            h.answer_gone("1", state, filled);
+            while let Some((timer, at)) = (h.timers.iter().copied())
+                .filter(|_| !h.done.iter().any(|(id, _)| *id == 7))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+            {
+                h.timers.retain(|(held, _)| *held != timer);
+                h.now = h.now.max(at);
+                h.event(safe_cex_engine::Event::TimerFired { timer });
+            }
+            assert_eq!(failure(&h).outcome, Some(Outcome::Unknown), "{case}");
+        }
+    }
+}
+
 /// An open row or a failed read proves nothing: unknown at the bound.
 #[test]
 fn an_unread_status_is_unknown_and_says_to_check_fills() {

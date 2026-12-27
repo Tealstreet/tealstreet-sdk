@@ -102,5 +102,5 @@ until the order fires, so `remaining` comes from the order size.
 `10002` (`OM_ORDER_NOT_FOUND`) on a cancel covers a fill and a cancel alike, whole reply or batch row. A plain
 cancel then ends as the order's own row says (TEAL-1262, `src/gone_order.rs`): `orders/by-order-id`, one read at
 a time, none while a 429 pause runs. An accepted cancel whose row says `Filled` is "already filled" with no read.
-A leg attached to an entry follows a cancelled entry; a filled entry arms it, so the leg stays Unknown. See
+A leg attached to an entry follows one cancelled with a zero `cumQtyRq`; any fill arms it, so the leg stays Unknown. See
 "A cancel that finds its order already gone" in `sdk-rs/README.md`.

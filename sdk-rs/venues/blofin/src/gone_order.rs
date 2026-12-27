@@ -27,6 +27,9 @@ impl Blofin {
         end: Option<OrderEnd>,
     ) {
         for id in &target.named {
+            let attached = target.attached(id);
+            // An answer proving the entry cancelled shows no fill, so a leg needs its row.
+            let end = end.filter(|_| !attached);
             if end.is_none() {
                 let kept = &mut self.trading.gone.0;
                 kept.retain(|(held, _)| held != id);
@@ -56,13 +59,22 @@ impl Blofin {
             token: read.token,
             family: target.family,
             id: target.id.clone(),
+            attached: target.attached(&read.id),
         };
         self.private_read(cx, &path, request, false);
     }
 }
 
-/// `None` while the order is live, not listed, or not the one asked for.
-pub(crate) fn order_end(body: &str, family: u8, id: &str) -> Option<OrderEnd> {
+impl Target {
+    /// Whether `id` is a leg attached to this entry, not an order of its own.
+    fn attached(&self, id: &str) -> bool {
+        self.family == 0 && id != self.id
+    }
+}
+
+/// `None` while the order is live, not listed, or not the one asked for. An `attached` leg is
+/// settled from its entry's row.
+pub(crate) fn order_end(body: &str, family: u8, id: &str, attached: bool) -> Option<OrderEnd> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Row<'a> {
@@ -74,6 +86,11 @@ pub(crate) fn order_end(body: &str, family: u8, id: &str) -> Option<OrderEnd> {
         algo_id: Str<'a>,
         #[serde(borrow, default, deserialize_with = "nullable_text")]
         state: Str<'a>,
+        #[serde(
+            default,
+            deserialize_with = "safe_cex_engine::de::lenient_optional_number"
+        )]
+        filled_size: Option<f64>,
     }
     #[derive(Deserialize)]
     #[serde(untagged)]
@@ -100,11 +117,16 @@ pub(crate) fn order_end(body: &str, family: u8, id: &str) -> Option<OrderEnd> {
     let (Some(row), None) = (rows.next(), rows.next()) else {
         return None;
     };
-    match &*row.state {
+    let end = match &*row.state {
         // BloFin counts contracts, so the message leaves the amounts out.
-        "filled" => Some(OrderEnd::Filled(None)),
-        "canceled" | "partially_canceled" | "order_failed" => Some(OrderEnd::Cancelled),
-        "effective" => Some(OrderEnd::Triggered),
-        _ => None,
+        "filled" => OrderEnd::Filled(None),
+        "canceled" | "partially_canceled" | "order_failed" => OrderEnd::Cancelled,
+        "effective" => OrderEnd::Triggered,
+        _ => return None,
+    };
+    if attached {
+        end.of_attached(row.filled_size)
+    } else {
+        Some(end)
     }
 }

@@ -35,7 +35,7 @@ impl PhemexPerpetuals {
         symbol: &str,
         end: Option<OrderEnd>,
     ) {
-        let end = end.and_then(|end| own_end(id, end));
+        let end = end.and_then(|end| own_end(id, end, None));
         if end.is_none() {
             let kept = &mut self.trading.gone.0;
             kept.retain(|(held, _)| held != id);
@@ -108,19 +108,23 @@ impl PhemexPerpetuals {
             .ok()
             .zip(body)
             .and_then(|(order, body)| order_end(body, order))
-            .and_then(|end| own_end(&id, end));
+            .and_then(|(end, filled)| own_end(&id, end, filled));
         cx.gone_order_read(token, end);
     }
 }
 
-/// An attached leg goes with its cancelled order, but that order's fill arms the leg.
-fn own_end(id: &str, end: OrderEnd) -> Option<OrderEnd> {
-    let own = native(id).is_ok_and(|order| order == id);
-    (own || end == OrderEnd::Cancelled).then_some(end)
+/// `end` as it holds for `id` itself, which may be a leg attached to the order that ended.
+fn own_end(id: &str, end: OrderEnd, filled: Option<f64>) -> Option<OrderEnd> {
+    if native(id).is_ok_and(|order| order == id) {
+        Some(end)
+    } else {
+        end.of_attached(filled)
+    }
 }
 
-/// `None` while the order is live, not listed, or not the one asked for.
-fn order_end(body: &str, id: &str) -> Option<OrderEnd> {
+/// The end and the fill its row shows; `None` while the order is live, not listed, or not
+/// the one asked for.
+fn order_end(body: &str, id: &str) -> Option<(OrderEnd, Option<f64>)> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Row<'a> {
@@ -138,13 +142,14 @@ fn order_end(body: &str, id: &str) -> Option<OrderEnd> {
     let (Some(row), None) = (rows.next(), rows.next()) else {
         return None;
     };
-    match &*row.ord_status {
-        "Filled" => Some(OrderEnd::filled(
+    let end = match &*row.ord_status {
+        "Filled" => OrderEnd::filled(
             row.cum_qty_rq.unwrap_or_default(),
             row.order_qty_rq.unwrap_or_default(),
-        )),
-        "Canceled" | "Deactivated" | "Rejected" => Some(OrderEnd::Cancelled),
-        "Triggered" => Some(OrderEnd::Triggered),
-        _ => None,
-    }
+        ),
+        "Canceled" | "Deactivated" | "Rejected" => OrderEnd::Cancelled,
+        "Triggered" => OrderEnd::Triggered,
+        _ => return None,
+    };
+    Some((end, row.cum_qty_rq))
 }

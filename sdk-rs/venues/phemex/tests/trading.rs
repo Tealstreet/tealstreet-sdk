@@ -4155,6 +4155,60 @@ fn a_cancel_that_found_its_order_gone_says_what_the_status_proves() {
     }
 }
 
+/// Any fill of the entry arms its attached leg, so a named one goes with the entry only on
+/// an explicit zero fill.
+#[test]
+fn a_named_attached_leg_is_cancelled_only_when_its_entry_never_filled() {
+    let mut unfilled = gone_order("old", "Canceled", "0");
+    unfilled[0].as_object_mut().unwrap().remove("cumQtyRq");
+    for (row, gone) in [
+        (gone_order("old", "Canceled", "0"), true),
+        (gone_order("old", "Canceled", "0.04"), false),
+        (unfilled, false),
+        (gone_order("old", "Filled", "0.1"), false),
+    ] {
+        let (mut e, _) = authenticated("OneWay");
+        bracketed_limit(&mut e);
+        let a = command(
+            &mut e,
+            Command::CancelOrders {
+                command: 1,
+                ids: vec!["old".into(), "old__stop_loss".into()],
+            },
+        );
+        let mut a = raw(
+            &mut e,
+            &writes(&a)[0],
+            r#"{"code":10002,"msg":"OM_ORDER_NOT_FOUND","data":null}"#,
+        );
+        let mut timers = a.clone();
+        for _ in 0..2 {
+            let read = gone_read(&a, "old");
+            a = respond(&mut e, &read, row.clone());
+            timers.extend(a.clone());
+        }
+        if gone {
+            assert!(done(&a).is_ok(), "{row}");
+            continue;
+        }
+        assert!(!settled(&a, 1), "{row}");
+        let bound = timers
+            .iter()
+            .filter_map(|x| match x {
+                Action::SetTimer { timer, at_ms } if *at_ms <= 7_000. => Some((*timer, *at_ms)),
+                _ => None,
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        let (timer, wake) = bound.expect("the bound");
+        let a = at(&mut e, wake, Event::TimerFired { timer });
+        assert_eq!(
+            failure(&a).outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "{row}"
+        );
+    }
+}
+
 /// An open or unlisted order, or a failed read, proves nothing: unknown at the bound.
 #[test]
 fn a_gone_order_whose_status_cannot_be_read_is_unknown() {

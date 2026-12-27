@@ -5503,6 +5503,13 @@ impl BitgetFutures {
             if job.settled_if_absent.contains(&native) && !job.kept_unnamed.contains(&native) {
                 continue;
             }
+            // A preset leg its caller never named says nothing about the entry's cancel.
+            if book == Some(Book::Regular)
+                && order.id != native
+                && !cx.cancel_asked_for(request.command, &order.id)
+            {
+                continue;
+            }
             let target = book.map(|book| Target {
                 by_client: order.client_order_id.as_ref() == Some(&native),
                 symbol: order.symbol.clone(),

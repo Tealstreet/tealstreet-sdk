@@ -715,6 +715,50 @@ fn an_accepted_cancel_of_an_acknowledged_entry_named_last_ends_its_attached_leg(
     acknowledged_pair_ends_both(ENTRY_13_ACCEPTED, ["13__take_profit", "13"]);
 }
 
+/// Any fill of the entry arms its attached leg, so a named one goes with the entry only on
+/// an explicit zero fill; an answer that just says "canceled" shows no fill.
+#[test]
+fn a_named_attached_leg_is_cancelled_only_when_its_entry_never_filled() {
+    const CANCELED: &str =
+        r#"{"code":"1","data":[{"orderId":"13","code":"1000","msg":"Order already canceled"}]}"#;
+    for (reply, reads) in [(ENTRY_13_GONE, 2), (CANCELED, 1)] {
+        for (state, filled, gone) in [
+            ("canceled", r#""0""#, true),
+            ("partially_canceled", r#""4""#, false),
+            ("canceled", "null", false),
+            ("filled", r#""10""#, false),
+        ] {
+            let case = format!("{state} {filled}");
+            let mut h = attached_dropped();
+            cancel(&mut h, 7, &["13", "13__take_profit"]);
+            h.reply("cancel-batch-orders", reply);
+            let row = format!(
+                r#"{{"code":"0","data":{{"instId":"BTC-USDT","orderId":"13","state":"{state}","size":"10","filledSize":{filled}}}}}"#
+            );
+            for _ in 0..reads {
+                h.reply("order-detail", &row);
+            }
+            if gone {
+                assert!(answer(&h, 7).is_ok(), "{case}: {:?}", answer(&h, 7));
+                continue;
+            }
+            let bound = (h.actions.iter())
+                .filter_map(|a| match a {
+                    Action::SetTimer { timer, at_ms } if *at_ms <= h.now + 5_000.0 => {
+                        Some((*timer, *at_ms))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            for (timer, at) in bound {
+                h.handle(at.max(h.now), Event::TimerFired { timer });
+                h.collect();
+            }
+            assert_eq!(failure(&h, 7).outcome, Some(Outcome::Unknown), "{case}");
+        }
+    }
+}
+
 #[test]
 fn an_acknowledged_entry_already_gone_named_first_ends_its_attached_leg() {
     acknowledged_pair_ends_both(ENTRY_13_GONE, ["13", "13__take_profit"]);

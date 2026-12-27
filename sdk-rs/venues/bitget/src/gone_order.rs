@@ -136,25 +136,30 @@ impl BitgetFutures {
         let end = response
             .filter(|response| delivered && response.status == 200)
             .and_then(|response| order_end(response.body, &read.target));
-        if end == Some(OrderEnd::Cancelled) {
-            // An entry's preset legs go with it, so its one row settles them too.
-            for (id, command, target) in &self.trading.gone.0 {
-                if *target == read.target {
-                    cx.cancel_found_gone(*command, id, end);
-                }
+        // An entry's preset leg settles from the entry's row.
+        let own = |id: &str| {
+            let (end, filled) = end?;
+            if read.target.book == Book::Regular && id != read.target.native {
+                end.of_attached(filled)
+            } else {
+                Some(end)
+            }
+        };
+        // So its one row settles the entry and its legs alike.
+        for (id, command, target) in &self.trading.gone.0 {
+            if *target == read.target
+                && let Some(end) = own(id)
+            {
+                cx.cancel_found_gone(*command, id, Some(end));
             }
         }
-        // The entry's fill arms its preset leg.
-        let preset = read.target.book == Book::Regular && read.id != read.target.native;
-        cx.gone_order_read(
-            read.token,
-            end.filter(|end| !preset || *end == OrderEnd::Cancelled),
-        );
+        cx.gone_order_read(read.token, own(&read.id));
     }
 }
 
-/// `None` while the order is live, not listed, or not the one asked for.
-fn order_end(body: &str, target: &Target) -> Option<OrderEnd> {
+/// The end and the fill its row shows; `None` while the order is live, not listed, or not
+/// the one asked for.
+fn order_end(body: &str, target: &Target) -> Option<(OrderEnd, Option<f64>)> {
     #[derive(Default, Deserialize)]
     #[serde(rename_all = "camelCase", default)]
     struct Row<'a> {
@@ -206,13 +211,15 @@ fn order_end(body: &str, target: &Target) -> Option<OrderEnd> {
         .into_iter()
         .flatten()
         .find(|status| !status.is_empty())?;
-    match order_status(status)? {
-        OrderStatus::Canceled => Some(OrderEnd::Cancelled),
-        OrderStatus::Closed if target.book != Book::Regular => Some(OrderEnd::Triggered),
-        OrderStatus::Closed => Some(OrderEnd::filled(
-            row.base_volume.0.or(row.cum_exec_qty.0).unwrap_or_default(),
+    let filled = row.base_volume.0.or(row.cum_exec_qty.0);
+    let end = match order_status(status)? {
+        OrderStatus::Canceled => OrderEnd::Cancelled,
+        OrderStatus::Closed if target.book != Book::Regular => OrderEnd::Triggered,
+        OrderStatus::Closed => OrderEnd::filled(
+            filled.unwrap_or_default(),
             row.size.0.or(row.qty.0).unwrap_or_default(),
-        )),
-        _ => None,
-    }
+        ),
+        _ => return None,
+    };
+    Some((end, filled))
 }

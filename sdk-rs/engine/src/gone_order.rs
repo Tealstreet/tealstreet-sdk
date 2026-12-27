@@ -33,6 +33,12 @@ impl OrderEnd {
         let whole = filled.is_finite() && size > 0. && filled >= size;
         Self::Filled(whole.then_some((filled, size)))
     }
+
+    /// What an entry's end proves of a leg attached to it, given the fill its row shows. A
+    /// leg goes with an entry cancelled unfilled; any fill may have armed it on the position.
+    pub fn of_attached(self, entry_filled: Option<f64>) -> Option<Self> {
+        (self == Self::Cancelled && entry_filled == Some(0.)).then_some(self)
+    }
 }
 
 /// One status read the engine asks the venue for.
@@ -319,6 +325,16 @@ impl<P> Cx<'_, P> {
             symbol,
             ids,
         });
+    }
+
+    /// Whether this plain cancel's caller asked for `id`: it named it, or named nothing.
+    #[inline]
+    pub fn cancel_asked_for(&mut self, command: CommandId, id: &str) -> bool {
+        let mut cancels = self.gone_orders().targets.iter();
+        let Some(cancel) = cancels.find(|held| held.command == command) else {
+            return false;
+        };
+        (cancel.ids.as_ref()).is_none_or(|ids| ids.iter().any(|named| named.id == id))
     }
 
     /// The answer to [`crate::Venue::read_gone_order`]: how the order ended, or `None` when

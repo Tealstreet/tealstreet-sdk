@@ -91,7 +91,8 @@ several orders, `20007` stays refused.
 
 An entry that just filled can show its attached legs as cancelled until the next read:
 Bitunix has moved them onto the position, but the cancel only knows the entry is gone. A leg
-named in such a cancel ends Unknown, since it may now rest on the position.
+named in such a cancel ends Unknown, since it may now rest on the position. It counts as cancelled only
+when the entry's row says cancelled with a `tradeQty` of zero.
 
 Bitunix also answers _success_ to cancelling an order that had filled (live, 2026-12-24). That reply
 is not covered here: a plain cancel still reports it as cancelled.

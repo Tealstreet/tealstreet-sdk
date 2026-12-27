@@ -7,6 +7,7 @@ use crate::wire::OrderRow;
 use crate::{BitunixFutures, Pending, error};
 use safe_cex_engine::gone_order::{GoneRead, OrderEnd};
 use safe_cex_engine::{CommandId, Cx, Response};
+use serde::Deserialize;
 use std::collections::VecDeque;
 
 /// Orders kept for their status read; an evicted one's cancel ends unconfirmed.
@@ -18,7 +19,7 @@ struct Target {
     native: String,
     /// A standalone TP/SL order, which only the TP/SL history lists.
     tpsl: bool,
-    /// An entry's own leg: it goes with a cancelled entry, but the entry's fill arms it.
+    /// An entry's own leg, settled from the entry's row (`OrderEnd::of_attached`).
     attached: bool,
 }
 
@@ -100,10 +101,30 @@ impl BitunixFutures {
     ) {
         let end = response
             .and_then(|response| error::response_data(response, false).ok())
-            .and_then(|data| order_end(data, &read.target))
-            .filter(|end| !read.target.attached || *end == OrderEnd::Cancelled);
+            .and_then(|data| {
+                let end = order_end(data, &read.target)?;
+                if read.target.attached {
+                    end.of_attached(entry_filled(data))
+                } else {
+                    Some(end)
+                }
+            });
         cx.gone_order_read(read.token, end);
     }
+}
+
+/// An order's fill, only as its row states it: `OrderRow` reads a missing one as zero.
+fn entry_filled(data: &str) -> Option<f64> {
+    #[derive(Deserialize)]
+    struct Fill {
+        #[serde(
+            rename = "tradeQty",
+            default,
+            deserialize_with = "safe_cex_engine::de::lenient_optional_number"
+        )]
+        filled: Option<f64>,
+    }
+    serde_json::from_str::<Fill>(data).ok()?.filled
 }
 
 /// `None` while the order is live, not listed, or not the one asked for. A fired TP/SL reads

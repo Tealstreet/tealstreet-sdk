@@ -183,7 +183,8 @@ already confirmed cancelled is done.
 **Already gone.** Wherever "does not exist" ends an order above, a plain cancel succeeds only once the
 order's own row says cancelled (TEAL-1262, `src/gone_order.rs`): `order/detail` or UTA `order-info` for a
 regular order, `orders-plan-history` for a Classic plan, `history-strategy-orders` (its newest 100) for a
-UTA strategy. A plan that left the pending list after an empty cancel answer is read the same way: it may
+UTA strategy. A preset leg its caller named counts as cancelled only when the entry's row says cancelled with a
+zero fill. A plan that left the pending list after an empty cancel answer is read the same way: it may
 have fired. Bitget's per-order "does not exist" for a listed row stays a refusal. See "A cancel that finds its order already gone" in `sdk-rs/README.md`.
 An id with no row, acknowledgement or kept copy is still refused NotSent and
 never guessed onto a symbol: "Open orders are still loading" while the store's

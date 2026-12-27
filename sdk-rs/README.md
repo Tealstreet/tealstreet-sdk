@@ -624,6 +624,10 @@ answers `Venue::read_gone_order` with `Cx::gone_order_read`: one read at a time 
 again after 400 ms, all inside 5 s per command or the caller's own deadline if sooner. A cancel-all
 of many gone orders therefore never sends one read per order at once.
 
+A leg attached to an entry goes with an entry cancelled unfilled; any fill may have armed it on the
+position. So where only the entry's row can speak for a leg, `OrderEnd::of_attached` takes it as
+cancelled only on an explicit zero fill; anything else leaves the leg Unknown.
+
 Edits and stop moves that cancel first are never held: they settle their own cancel. A command that
 fails for another reason ends at once without reads, so the venue must record its gone rows as
 Unknown (`closed_unconfirmed`), never as applied. Wired: AsterDEX, Binance, BingX, Bitget, Bitunix,

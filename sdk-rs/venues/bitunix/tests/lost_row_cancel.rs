@@ -340,6 +340,30 @@ fn a_leg_named_with_its_filled_entry_is_unknown() {
     assert_eq!(error.cause_code, None);
 }
 
+/// A part fill arms the leg too: only an explicit zero fill says it went with its entry.
+#[test]
+fn a_leg_of_a_cancelled_entry_is_cancelled_only_when_the_entry_never_filled() {
+    for (filled, gone) in [("0", true), ("1", false), ("", false), ("?", false)] {
+        let mut h = ready().0;
+        h.command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["one".into(), "one__tp".into()],
+        });
+        let request = h.take_cancel();
+        h.reply(request.id, NOT_FOUND);
+        h.answer_gone("one", "CANCELED", filled);
+        h.answer_gone("one", "CANCELED", filled);
+        if gone {
+            assert!(matches!(h.result(7), Some(Ok(_))), "{:?}", h.result(7));
+            continue;
+        }
+        assert!(h.result(7).is_none(), "{filled:?}: {:?}", h.result(7));
+        h.advance(5_000.0);
+        let error = h.failure(7);
+        assert_eq!(error.outcome, Some(Outcome::Unknown), "{filled:?}");
+    }
+}
+
 /// An open row or a failed read proves nothing: unknown at the bound.
 #[test]
 fn an_unread_status_is_unknown_and_says_to_check_fills() {

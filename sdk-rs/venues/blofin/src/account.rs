@@ -326,6 +326,8 @@ pub enum Request {
         token: u64,
         family: u8,
         id: String,
+        /// The order asked about is a leg attached to `id`.
+        attached: bool,
     },
     Margin {
         revision: u64,
@@ -1729,8 +1731,13 @@ impl Blofin {
         }
         self.account.auth_failures = 0;
         match request {
-            Request::GoneOrder { token, family, id } => {
-                let end = crate::gone_order::order_end(response.body, family, &id);
+            Request::GoneOrder {
+                token,
+                family,
+                id,
+                attached,
+            } => {
+                let end = crate::gone_order::order_end(response.body, family, &id, attached);
                 cx.gone_order_read(token, end);
             }
             Request::Margin { revision } => {
