@@ -232,12 +232,22 @@ pub struct AutoStopState {
     read_generation: u64,
     owned_changes: Vec<AutoStopOwned>,
     reads: Vec<OwnershipRead>,
+    /// TS learnedBands (TEAL-643): the nearer band a venue's distance refusal taught each side, in
+    /// bps from the reference, by `band_key`. Memory only, like the web's.
+    learned_bands: BTreeMap<String, f64>,
     /// Rust only (TEAL-871): a DELEGATED resident's state ([`AutoStopState::resident`]).
     resident: bool,
+    /// Rust only: this host saves an ended trade's record itself, so settings read before that land
+    /// still carry it ([`AutoStopState::keeps_ended_trades`]).
+    settings_lag: bool,
     /// The resident's own stops by `ScopeKey`: the side each was placed on, when it was
     /// remembered, and when it was last seen resting (what the cap keeps the newest of). One id on
     /// two symbols or sides is two stops (#4464 CodeRabbit): a venue's ids may repeat across them.
     scoped: BTreeMap<ScopeKey, (PositionSide, f64, f64)>,
+}
+
+fn band_key(account: &str, symbol: &str, side: PositionSide) -> String {
+    format!("{account}\u{0}{symbol}\u{0}{}", side_name(side))
 }
 
 /// A resident stop's identity: its account, id, symbol and guarded side (`side_name`).
@@ -667,7 +677,9 @@ impl AutoStopState {
             read_generation: 0,
             owned_changes: Vec::new(),
             reads: Vec::new(),
+            learned_bands: BTreeMap::new(),
             resident: false,
+            settings_lag: false,
             scoped: BTreeMap::new(),
         }
     }
@@ -679,6 +691,16 @@ impl AutoStopState {
     pub fn resident(self) -> Self {
         AutoStopState {
             resident: true,
+            settings_lag: true,
+            ..self
+        }
+    }
+
+    /// For a host whose settings reads lag its own writes (the CLI): a trade it knows ended stays ended
+    /// while a read still carries its record (TEAL-1071), without a resident's ownership rules.
+    pub fn keeps_ended_trades(self) -> Self {
+        AutoStopState {
+            settings_lag: true,
             ..self
         }
     }
@@ -1952,6 +1974,12 @@ impl AutoStopState {
         );
     }
 
+    /// Whether another session was seen moving the stop, and no read has settled whose it is.
+    pub(super) fn moved_by_another(&self, order: &Order, account: &str) -> bool {
+        let id = format!("{account}|{}", order.id);
+        self.moved_by_other.contains_key(&id)
+    }
+
     /// TS: autoStopMoveRecheck.
     pub fn auto_stop_move_recheck(
         &mut self,
@@ -2175,12 +2203,22 @@ impl AutoStopState {
 
     // --- frozen max loss ---
 
-    fn frozen_side(&self, account: &str, symbol: &str, side: PositionSide) -> Option<&Value> {
+    pub(super) fn frozen_side(
+        &self,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+    ) -> Option<&Value> {
         frozen_record(&self.frozen, account, symbol, side_name(side))
     }
 
     /// TS: isRestingRecord.
-    fn is_resting_record(&self, account: &str, symbol: &str, side: PositionSide) -> bool {
+    pub(super) fn is_resting_record(
+        &self,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+    ) -> bool {
         self.frozen_side(account, symbol, side)
             .is_some_and(is_resting)
     }
@@ -2199,7 +2237,7 @@ impl AutoStopState {
                 .frozen_side(account, symbol, side)
                 .is_some_and(|record| !is_resting(record));
         if ends
-            && self.resident
+            && self.settings_lag
             && frozen_record(&self.delivered_frozen, account, symbol, name)
                 .is_some_and(|record| !is_resting(record))
         {
@@ -2232,27 +2270,6 @@ impl AutoStopState {
             all.insert(account.to_owned(), Value::Object(account_row));
         }
         self.frozen = Value::Object(all);
-    }
-
-    /// TS: frozenMaxLossOf. TS default: `includeResting` false.
-    pub fn frozen_max_loss_of(
-        &self,
-        account: &str,
-        symbol: &str,
-        max_loss: &MaxLoss,
-        include_resting: bool,
-    ) -> PerSide {
-        let read = |side: PositionSide| {
-            if !include_resting && self.is_resting_record(account, symbol, side) {
-                None
-            } else {
-                frozen_max_loss_for(Some(&self.frozen), account, symbol, side, max_loss)
-            }
-        };
-        PerSide {
-            long: read(PositionSide::Long),
-            short: read(PositionSide::Short),
-        }
     }
 
     /// TS: openFrozenMaxLosses. The account's open trades' records (never a resting one), each with the text
@@ -2290,7 +2307,7 @@ impl AutoStopState {
     /// TS: withoutUnshownTrades (TEAL-1071). On a loaded list that shows no position on a side, an open trade's
     /// record prices nothing: it is a closed trade's, or that of a trade the list still lacks, which its row
     /// brings back.
-    fn without_unshown_trades(
+    pub(super) fn without_unshown_trades(
         &self,
         frozen: PerSide,
         book: &Book,
@@ -2314,30 +2331,74 @@ impl AutoStopState {
         }
     }
 
-    /// TS: withFrozenMaxLoss. TS default: `includeResting` false.
-    pub fn with_frozen_max_loss(
+    /// TS: learnedAutoStopBand.
+    pub fn learned_auto_stop_band(
         &self,
-        book: &Book,
         account: &str,
         symbol: &str,
-        include_resting: bool,
+        side: PositionSide,
+    ) -> Option<f64> {
+        self.learned_bands
+            .get(&band_key(account, symbol, side))
+            .copied()
+    }
+
+    /// TS: learnAutoStopBand.
+    pub fn learn_auto_stop_band(
+        &mut self,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+        bps: f64,
+    ) {
+        self.learned_bands
+            .insert(band_key(account, symbol, side), bps);
+    }
+
+    /// TS: forgetLearnedAutoStopBand.
+    pub fn forget_learned_auto_stop_band(
+        &mut self,
+        account: &str,
+        symbol: &str,
+        side: PositionSide,
+    ) {
+        self.learned_bands.remove(&band_key(account, symbol, side));
+    }
+
+    /// TS: forgetLearnedAutoStopBandsBeyond. The bands of `account`'s symbols not in `live`.
+    pub fn forget_learned_bands_beyond(&mut self, account: &str, live: &[String]) {
+        self.learned_bands.retain(|key, _| {
+            let mut parts = key.split('\u{0}');
+            parts.next() != Some(account)
+                || parts
+                    .next()
+                    .is_none_or(|symbol| live.iter().any(|held| held == symbol))
+        });
+    }
+
+    /// TS: withLearnedAutoStopBand. The book with each side's learned band, if any.
+    pub(super) fn with_learned_auto_stop_band(
+        &self,
+        book: Book,
+        account: &str,
+        symbol: &str,
     ) -> Book {
-        match &book.policy {
-            AccountPolicy::Enforced(policy) if self.auto_stop_setting_on(account) => {
-                let mut out = book.clone();
-                let frozen =
-                    self.frozen_max_loss_of(account, symbol, &policy.max_loss, include_resting);
-                out.frozen_max_loss =
-                    Some(self.without_unshown_trades(frozen, book, account, symbol));
-                out
-            }
-            _ => book.clone(),
+        let long = self.learned_auto_stop_band(account, symbol, PositionSide::Long);
+        let short = self.learned_auto_stop_band(account, symbol, PositionSide::Short);
+        if long.is_none() && short.is_none() {
+            return book;
+        }
+        Book {
+            auto_stop_max_adverse_move_bps: Some(PerSide { long, short }),
+            ..book
         }
     }
 
     /// TS: noteAutoStopTrade. Freeze the side's max loss when it opens or an entry rests, forget a resting
     /// record when flat. An open trade's record ends only in `closed_trade.rs` (TEAL-1071), so proven or not
     /// makes no difference here; TS still drops one on `flat`. TS default: `renew` false.
+    /// `currency` is what `resolved` is in, saved beside it. A record in another currency, or in none, is kept:
+    /// it says which trade is open, and its number applies again once the side is priced in that currency.
     #[allow(clippy::too_many_arguments)]
     pub fn note_auto_stop_trade(
         &mut self,
@@ -2348,6 +2409,7 @@ impl AutoStopState {
         current: &MaxLoss,
         resolved: Option<f64>,
         renew: bool,
+        currency: &str,
     ) {
         let Some(state) = state else { return };
         let resting_record = self.is_resting_record(account, symbol, side);
@@ -2381,6 +2443,9 @@ impl AutoStopState {
             "from".into(),
             serde_json::to_value(current).unwrap_or_default(),
         );
+        if !currency.is_empty() {
+            record.insert("currency".into(), Value::String(currency.to_owned()));
+        }
         if resting {
             record.insert("resting".into(), Value::Bool(true));
         }

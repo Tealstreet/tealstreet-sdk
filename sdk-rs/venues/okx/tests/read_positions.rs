@@ -273,8 +273,8 @@ fn an_unmappable_row_or_a_malformed_reply_fails_the_command() {
     assert_eq!(h.failure(46).outcome, Some(Outcome::NotSent));
 }
 
-#[test]
-fn a_read_a_newer_stream_frame_held_is_not_a_commit() {
+/// Logged in to the private stream, with every read it asked for answered flat.
+fn streaming() -> (H, SocketId) {
     let mut h = started(Options::default());
     let private = h
         .sockets
@@ -294,6 +294,12 @@ fn a_read_a_newer_stream_frame_held_is_not_a_commit() {
         h.read_all("");
     }
     h.http.clear();
+    (h, private)
+}
+
+#[test]
+fn a_read_a_newer_stream_frame_held_is_not_a_commit() {
+    let (mut h, private) = streaming();
     h.read(47);
     let frame = format!(r#"{{"arg":{{"channel":"positions"}},"data":[{POSITION}]}}"#);
     ws(&mut h.e, private, &frame);
@@ -307,6 +313,54 @@ fn a_read_a_newer_stream_frame_held_is_not_a_commit() {
     h.read_all("");
     assert!(h.succeeded(47), "{:?}", h.done);
     assert_eq!(h.open(), 0.0);
+}
+
+fn push(h: &mut H, private: SocketId, channel: &str, rows: &str) {
+    let frame = format!(r#"{{"arg":{{"channel":"{channel}"}},"data":[{rows}]}}"#);
+    ws(&mut h.e, private, &frame);
+    h.pump();
+}
+
+/// TEAL-1258: a complete list stays one through readable pushes, so a closed position's missing row says so.
+#[test]
+fn a_readable_push_keeps_the_list_complete() {
+    let (mut h, private) = streaming();
+    assert!(h.e.store().positions_complete());
+    push(&mut h, private, "positions", POSITION);
+    assert!(h.open() == 0.05 && h.e.store().positions_complete());
+    let closed = POSITION.replace(r#""pos":"5""#, r#""pos":"0""#);
+    push(&mut h, private, "positions", &closed);
+    assert!(h.open() == 0.0 && h.e.store().positions_complete());
+    h.advance(h.now + 1_000.0);
+    assert!(!h.has(POSITIONS), "nothing to read again");
+}
+
+#[test]
+fn a_push_with_an_unreadable_row_has_the_list_read_again() {
+    let (mut h, private) = streaming();
+    let rows = format!(r#"{POSITION},{{"instId":"NOT-LISTED-SWAP","pos":"1"}}"#);
+    push(&mut h, private, "positions", &rows);
+    assert_eq!(h.open(), 0.05, "the readable row is stored");
+    assert!(!h.e.store().positions_complete());
+    h.advance(h.now + 500.0);
+    h.read_all(POSITION);
+    assert!(h.e.store().positions_complete());
+}
+
+#[test]
+fn a_list_a_push_overtook_is_read_again_until_it_is_complete() {
+    const ACCOUNT: &str =
+        r#"{"totalEq":"5000","details":[{"ccy":"USDT","eq":"5000","availEq":"5000"}]}"#;
+    for (channel, row) in [("account", ACCOUNT), ("positions", POSITION)] {
+        let (mut h, private) = streaming();
+        h.read(48);
+        push(&mut h, private, channel, row);
+        h.read_all(POSITION);
+        assert!(!h.e.store().positions_complete(), "{channel}");
+        h.advance(h.now + 500.0);
+        h.read_all(POSITION);
+        assert!(h.e.store().positions_complete(), "{channel}");
+    }
 }
 
 #[test]

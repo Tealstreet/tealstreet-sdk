@@ -11,7 +11,9 @@ import type {
 
 import {
   admitCliOpeningOrders,
+  cliClassifyExposure,
   executeCommand,
+  installCliEnforcedRiskSettlement,
   type CLIPlatformAdapter,
   type CLISession,
   type ExchangeLike,
@@ -88,7 +90,10 @@ export const createStandaloneHostBindings = (
   return {
     getExchange: (account): HostExchange | undefined => {
       checkSession();
-      return exchangeManager.getExchange(account) as unknown as HostExchange | undefined;
+      const exchange = exchangeManager.getExchange(account);
+      // before the adapter reads `placeOrder`: a script's size-less stop hands Auto SL's Full slot over at its send
+      if (exchange) installCliEnforcedRiskSettlement(exchange as unknown as ExchangeLike);
+      return exchange as unknown as HostExchange | undefined;
     },
     getStore: (account) => {
       checkSession();
@@ -147,6 +152,8 @@ export const createStandaloneHostBindings = (
       const exchange = exchangeManager.getExchange(account);
       return exchange ? admitCliOpeningOrders(exchange, orders) : undefined;
     },
+    // the close a script sends before its opening is split by the crate, as the gate that admits the opening is
+    classifyExposure: cliClassifyExposure,
 
     /** The audit log. It fires from inside the body's own catch, so a
      *  `closePosition` that throws between legs still records the ids that DID

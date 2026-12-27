@@ -92,6 +92,8 @@ export function toBinance(symbol: string, from: ExchangeName): string {
     // -- OKX: strip special suffixes like _UM --------------------------------
     case 'okx':
     case 'okxdemo':
+    case 'okxspot':
+    case 'okxdemospot':
     case 'okxeu':
     case 'okxeudemo': {
       const idx = symbol.indexOf('_');
@@ -278,6 +280,8 @@ export function fromBinance(symbol: string, to: ExchangeName): string {
     case 'woo':
     case 'okx':
     case 'okxdemo':
+    case 'okxspot':
+    case 'okxdemospot':
     case 'okxeu':
     case 'okxeudemo':
     case 'blofin':

@@ -384,11 +384,13 @@ fn bybit_demo_on_testnet_shares_the_bybit_testnet_actor() {
     );
 }
 
-const CAPTURED_PASSPHRASE_VENUES: [&str; 9] = [
+const CAPTURED_PASSPHRASE_VENUES: [&str; 11] = [
     "okx",
     "okxeu",
     "okxdemo",
     "okxeudemo",
+    "okxspot",
+    "okxdemospot",
     "bitget",
     "bitgetinverse",
     "bitgetusdc",
@@ -676,11 +678,16 @@ fn okx_environment_aliases_eu_keep_one_actor_identity() {
     check_okx_environment_alias_identity("okxeu", "okxeudemo");
 }
 
+#[test]
+fn okx_environment_aliases_spot_keep_one_actor_identity() {
+    check_okx_environment_alias_identity("okxspot", "okxdemospot");
+}
+
 #[tokio::test]
 async fn effective_demo_aliases_keep_one_actor_and_the_settings_gate() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            for (base, demo) in [("okx", "okxdemo"), ("okxeu", "okxeudemo")] {
+            for (base, demo) in [("okx", "okxdemo"), ("okxeu", "okxeudemo"), ("okxspot", "okxdemospot")] {
                 for (resident, proposed) in [(base, demo), (demo, base)] {
                     let registry = tests::registry();
                     let first = InitPayload {

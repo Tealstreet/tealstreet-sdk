@@ -87,6 +87,22 @@ impl Harness {
         let request = self.take(path);
         self.respond(request, body, headers);
     }
+    /// Fires what is due within `ms` and answers the positions read it asks for, flat.
+    fn relist_positions(&mut self, ms: f64) {
+        let until = self.now + ms;
+        let due: Vec<_> = self
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::SetTimer { timer, at_ms } if *at_ms <= until => Some(*timer),
+                _ => None,
+            })
+            .collect();
+        for timer in due {
+            self.timer(timer, until);
+        }
+        self.reply("positions", r#"{"r":[]}"#, "");
+    }
     fn authenticate(&mut self) {
         self.reply(
             "login",
@@ -2044,7 +2060,21 @@ fn missing_position_feed_revokes_completeness() {
             h.reply("positions", r#"{"r":[]}"#, "");
             assert!(!h.engine.store().positions_complete());
         }
+        h.relist_positions(500.);
+        assert!(h.engine.store().positions_complete(), "held: {held}");
     }
+}
+
+/// TEAL-1258: nothing polls positions, so a failed read is asked again on a healthy stream too.
+#[test]
+fn a_failed_position_read_is_asked_again_without_a_gap() {
+    let mut h = Harness::new(true);
+    h.authenticate();
+    h.open();
+    h.reply("positions", r#"{"message":"unavailable"}"#, "");
+    assert!(!h.engine.store().positions_complete());
+    h.relist_positions(5_000.);
+    assert!(h.engine.store().positions_complete());
 }
 
 #[test]
