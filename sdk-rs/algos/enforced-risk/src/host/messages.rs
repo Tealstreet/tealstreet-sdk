@@ -95,7 +95,7 @@ fn risk_text(default_value: &str, values: &BTreeMap<&'static str, Param>) -> Str
     out
 }
 
-fn runtime<const N: usize>(
+pub(crate) fn runtime<const N: usize>(
     key: &'static str,
     default_value: &str,
     params: [(&'static str, Param); N],
