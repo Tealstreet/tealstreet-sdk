@@ -2300,6 +2300,23 @@ async fn a_list_back_up_to_date_wakes_the_resident_to_drop_a_resting_record() {
     }
 }
 
+// TEAL-1099: what waits on the positions alone does not wait for an order list that is still out of date
+#[tokio::test]
+async fn a_positions_list_back_up_to_date_wakes_the_resident_once_beside_a_stale_order_list() {
+    let _clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    world.resident.deliver(&delivery(1, true));
+    set_loaded(&world, |loaded| {
+        (loaded.orders_stale, loaded.positions_stale) = (true, true);
+    });
+    world.round(true).await;
+    assert!(!world.resident.wakes(&Change::default()));
+    set_loaded(&world, |loaded| loaded.positions_stale = false);
+    assert!(world.resident.wakes(&Change::default()));
+    world.round(true).await;
+    assert!(!world.resident.wakes(&Change::default()), "it wakes once");
+}
+
 // TS staleOrdersWaited: the list asked for on a reconnect gets its own wait, and with no row to wake it
 // the resident wakes when that one ends (TEAL-1060). That wait is the crate's where the resident plans
 // on a stale list (`OrderCoverage::Loaded`); a venue that tells its unreadable orders waits (TEAL-935).
