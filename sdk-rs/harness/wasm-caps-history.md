@@ -6077,3 +6077,15 @@ no hash.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | paradex | [2660490](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52001036129/job/160781809385) | 2660352 | 2671616 | 11126 | n/a |
+
+## 2026-12-26 — BingX and combined caps for bracket links shared between tabs (TEAL-501)
+
+Tabs of one account now merge their bracket links into one record, with removals and a closed check. Measured
+locally at `bf669814c6` with `sdk-rs/harness/build.sh` and binaryen 132, not by CI. Unstable sorts saved 1,373 B;
+B-tree maps instead of hash maps cost 17,109 B more and were not kept. Rule 17 adds the 10,240 B reserve and rounds
+up to a KiB.
+
+| module | measured B | cap before | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: |
+| bingx | 2685684 | 2646016 | 2696192 | 10508 |
+| combined | 20183813 | 20145152 | 20194304 | 10491 |
