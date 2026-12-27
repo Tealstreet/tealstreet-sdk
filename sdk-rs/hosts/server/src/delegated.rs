@@ -514,6 +514,7 @@ pub(crate) mod tests {
             "bybitinverse",
             "bybitdemo",
             "hyrotrader",
+            "paper",
             "binance",
             "binanceoptions",
             "okx",
