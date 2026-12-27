@@ -772,7 +772,11 @@ export class FrameStore {
       const status = frame.status();
       if (status) {
         const statusUpdate = readStoreStatus(status);
-        this.statusLoaded = { ...this.statusLoaded, ...statusUpdate.loaded };
+        this.statusLoaded = {
+          ...this.statusLoaded,
+          ...statusUpdate.loaded,
+          ordersStaleSymbols: frame.ordersStaleSymbols?.(),
+        };
         update.latency = statusUpdate.latency;
         update.options = { ...this.options, ...statusUpdate.options };
         statusRead = true;
@@ -852,7 +856,10 @@ export class FrameStore {
         ? { positionsComplete: true }
         : {}),
       ...(this.statusLoaded.orders && this.statusLoaded.ordersStale === true && this.hasAccountState
-        ? { ordersStale: true }
+        ? {
+            ordersStale: true,
+            ...(this.statusLoaded.ordersStaleSymbols && { ordersStaleSymbols: this.statusLoaded.ordersStaleSymbols }),
+          }
         : {}),
       ...(this.statusLoaded.positions && this.statusLoaded.positionsStale === true && this.hasAccountState
         ? { positionsStale: true }

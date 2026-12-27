@@ -185,6 +185,9 @@ pub struct Store {
     /// While `loaded.orders_stale`: when the stream closed or reopened, and the parts of the
     /// account listed by reads sent since.
     orders_gap: (f64, Vec<Box<str>>),
+    /// While `loaded.orders_stale`: the only symbols it is stale for, each with a working order
+    /// the SDK can't read. Empty while stale means the whole account (TEAL-992).
+    orders_stale_symbols: Vec<Box<str>>,
     /// Advances on every loss of order freshness, which moves no row and so no `orders_revision`.
     orders_freshness: u64,
     #[cfg(feature = "repair-mutations")]
@@ -1196,6 +1199,82 @@ impl Store {
         self.orders_gap = (now, Vec::new());
         self.orders_freshness = self.orders_freshness.wrapping_add(1);
         self.set_loaded(|loaded| loaded.orders_stale = loaded.orders);
+        self.set_orders_stale_symbols(Vec::new());
+    }
+
+    /// `symbol` has a working order the SDK can't read, so its rows prove nothing. A list already
+    /// stale for the account stays so, and `symbol` must name a market.
+    pub(crate) fn mark_orders_stale_on(&mut self, symbol: &str) {
+        if !self.loaded.orders || self.orders_stale_everywhere() || self.orders_stale_for(symbol) {
+            return;
+        }
+        self.orders_freshness = self.orders_freshness.wrapping_add(1);
+        self.set_loaded(|loaded| loaded.orders_stale = true);
+        let mut symbols = std::mem::take(&mut self.orders_stale_symbols);
+        symbols.push(symbol.into());
+        self.set_orders_stale_symbols(symbols);
+    }
+
+    /// The account was listed whole by a read sent at `sent`, but for orders on `symbols` the SDK
+    /// can't read. Nothing changes when the list went stale for the account after that.
+    pub(crate) fn orders_listed_except(&mut self, sent: f64, symbols: &[String]) -> bool {
+        if !self.loaded.orders || sent < self.orders_gap.0 || symbols.is_empty() {
+            return false;
+        }
+        let mut symbols: Vec<Box<str>> = symbols.iter().map(|s| s.as_str().into()).collect();
+        symbols.sort_unstable();
+        symbols.dedup();
+        if symbols.iter().any(|symbol| !self.orders_stale_for(symbol)) {
+            self.orders_freshness = self.orders_freshness.wrapping_add(1);
+        }
+        self.set_loaded(|loaded| loaded.orders_stale = true);
+        self.set_orders_stale_symbols(symbols);
+        true
+    }
+
+    /// Drops the stale symbols `keep` refuses; the last one leaves the list as stale as it was.
+    pub(crate) fn retain_orders_stale_symbols(&mut self, keep: impl Fn(&str) -> bool) {
+        let kept: Vec<Box<str>> = self
+            .orders_stale_symbols
+            .iter()
+            .filter(|symbol| keep(symbol))
+            .cloned()
+            .collect();
+        if !kept.is_empty() {
+            self.set_orders_stale_symbols(kept);
+        }
+    }
+
+    pub(crate) fn set_orders_stale_symbols(&mut self, symbols: Vec<Box<str>>) {
+        if self.orders_stale_symbols != symbols {
+            self.orders_stale_symbols = symbols;
+            self.changes.status = true;
+        }
+    }
+
+    /// The symbols the list is stale for, when it is current for every other one. Empty while
+    /// `loaded.orders_stale` means the whole account is stale.
+    pub fn orders_stale_symbols(&self) -> &[Box<str>] {
+        if self.loaded.orders_stale {
+            &self.orders_stale_symbols
+        } else {
+            &[]
+        }
+    }
+
+    /// The list is stale for the whole account: a gap, a failed read, or an order on no known symbol.
+    pub fn orders_stale_everywhere(&self) -> bool {
+        self.loaded.orders_stale && self.orders_stale_symbols.is_empty()
+    }
+
+    /// Whether `symbol`'s rows may miss an order.
+    pub fn orders_stale_for(&self, symbol: &str) -> bool {
+        self.loaded.orders_stale
+            && (self.orders_stale_symbols.is_empty()
+                || self
+                    .orders_stale_symbols
+                    .iter()
+                    .any(|stale| **stale == *symbol))
     }
 
     /// `part` of the account was listed whole since the gap; `account` names every part.
@@ -1219,9 +1298,11 @@ impl Store {
     /// the names of all its parts), or `None` for rows kept after a failed or discarded read.
     pub fn set_orders_part(&mut self, orders: Vec<Order>, part: Option<(&str, &[&str])>) {
         let stale = self.loaded.orders_stale;
+        let symbols = std::mem::take(&mut self.orders_stale_symbols);
         self.set_orders(orders);
         if stale {
             self.set_loaded(|loaded| loaded.orders_stale = true);
+            self.orders_stale_symbols = symbols;
             if let Some((part, account)) = part {
                 self.orders_relisted(part, account);
             }
@@ -1418,6 +1499,7 @@ impl Store {
         self.loaded.balance = false;
         self.loaded.orders = false;
         self.loaded.orders_stale = false;
+        self.orders_stale_symbols.clear();
         self.loaded.positions = false;
         self.loaded.positions_complete = false;
         self.loaded.positions_stale = false;
@@ -2107,6 +2189,9 @@ impl Store {
     pub(crate) fn set_loaded(&mut self, update: impl FnOnce(&mut Loaded)) {
         let before = self.loaded;
         update(&mut self.loaded);
+        if !self.loaded.orders_stale {
+            self.orders_stale_symbols.clear();
+        }
         if self.loaded != before {
             self.changes.status = true;
         }
@@ -2382,6 +2467,16 @@ impl Store {
             w.u32s([loaded, flags]);
             w.f64(self.latency.unwrap_or(0.0));
             w.end();
+            let symbols = self.orders_stale_symbols();
+            if !symbols.is_empty() {
+                w.begin(section::ORDERS_STALE_SYMBOLS);
+                w.u32(symbols.len() as u32);
+                for symbol in symbols {
+                    let symbol = w.string(symbol);
+                    w.u32(symbol);
+                }
+                w.end();
+            }
         }
         if changes.status {
             if let Some(stats) = &self.public_message_stats {
@@ -4819,6 +4914,58 @@ mod tests {
         assert!(read(31., "stop", &[String::new()]), "partly unreadable");
         assert!(read(31., "stop", &["BTC".into()]), "an unreadable market");
         assert!(!read(31., "stop", &[]));
+    }
+
+    /// TEAL-992: an order the SDK can't read holds its own symbol; anything else holds the account.
+    #[test]
+    fn an_unreadable_order_makes_only_its_symbol_stale() {
+        let mut store = Store::default();
+        store.mark_orders_stale_on("BTC");
+        assert!(!store.loaded().orders_stale, "nothing loaded to be stale");
+        store.set_orders(Vec::new());
+        let fresh = store.orders_freshness();
+        store.mark_orders_stale_on("BTC");
+        assert!(
+            store.loaded().orders_stale,
+            "older readers see the whole flag"
+        );
+        assert!(store.orders_stale_for("BTC") && !store.orders_stale_for("ETH"));
+        assert!(!store.orders_stale_everywhere());
+        let held = store.orders_freshness();
+        assert_ne!(held, fresh, "a view read before it is spoilt");
+        store.mark_orders_stale_on("BTC");
+        assert_eq!(store.orders_freshness(), held, "the same symbol again");
+
+        // Rows kept after a failed read change nothing; a gap takes the whole account.
+        store.set_orders_part(Vec::new(), None);
+        assert!(!store.orders_stale_for("ETH"));
+        store.mark_orders_stale(10.);
+        assert!(store.orders_stale_everywhere() && store.orders_stale_for("ETH"));
+        store.mark_orders_stale_on("BTC");
+        assert!(
+            store.orders_stale_everywhere(),
+            "one symbol narrows nothing"
+        );
+
+        // Only a list read since the gap leaves the unreadable symbols alone.
+        assert!(!store.orders_listed_except(9., &["BTC".into()]));
+        assert!(store.orders_stale_everywhere());
+        assert!(store.orders_listed_except(11., &["ETH".into(), "BTC".into(), "ETH".into()]));
+        assert_eq!(store.orders_stale_symbols().len(), 2);
+        store.retain_orders_stale_symbols(|symbol| symbol == "ETH");
+        assert!(store.orders_stale_for("ETH") && !store.orders_stale_for("BTC"));
+        store.retain_orders_stale_symbols(|_| false);
+        assert!(
+            store.orders_stale_for("ETH"),
+            "the last waits for a whole list"
+        );
+        store.set_orders(Vec::new());
+        assert!(!store.loaded().orders_stale && store.orders_stale_symbols().is_empty());
+        store.mark_orders_stale(20.);
+        assert!(
+            store.orders_stale_everywhere(),
+            "no symbol outlives its hold"
+        );
     }
 
     /// TEAL-935: a gap read over with the same rows moves no `orders_revision`, so only the

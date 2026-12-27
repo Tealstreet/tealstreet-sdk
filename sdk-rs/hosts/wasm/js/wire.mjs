@@ -41,6 +41,7 @@ export const SECTION = {
   REQUEST_STATS: 35,
   ORDERS_READ_TOKEN: 36,
   OPTION_TICKERS: 37,
+  ORDERS_STALE_SYMBOLS: 38,
 };
 
 export const NONE = 0xffffffff;
@@ -52,8 +53,8 @@ export const TICKER_FIELDS = [
 
 const LEGACY_TICKER_FIELDS = TICKER_FIELDS.slice(0, 11);
 const REVISED_SECTIONS = new Set([SECTION.MARKETS, SECTION.TICKERS, SECTION.TICKER_DELTAS, SECTION.ORDERS, SECTION.POSITIONS, SECTION.FILLS, SECTION.SETTINGS, SECTION.SOCKET_HEALTH, SECTION.ACTIVE_CHASERS, SECTION.ACTIVE_TWAPS, SECTION.ORDERS_RISK, SECTION.DISPLAYED_POSITIONS, SECTION.DISPLAYED_MARGIN, SECTION.BALANCE_INFO, SECTION.MANAGED_ORDERS]);
-// ORDERS_READ and VENUE_STATE are read leniently: another revision is absent, not a frame error.
-const KNOWN_SECTIONS = new Set(Object.values(SECTION).filter((kind) => kind !== SECTION.ORDERS_READ && kind !== SECTION.ORDERS_READ_TOKEN && kind !== SECTION.VENUE_STATE));
+// ORDERS_READ, ORDERS_STALE_SYMBOLS and VENUE_STATE are read leniently: another revision is absent, not a frame error.
+const KNOWN_SECTIONS = new Set(Object.values(SECTION).filter((kind) => kind !== SECTION.ORDERS_READ && kind !== SECTION.ORDERS_READ_TOKEN && kind !== SECTION.ORDERS_STALE_SYMBOLS && kind !== SECTION.VENUE_STATE));
 /** Native-store sections a negotiated client may receive as revision-2 patches (TEAL-406). */
 const DELTA_SECTIONS = new Set([SECTION.SOCKET_HEALTH, SECTION.ACTIVE_CHASERS, SECTION.ACTIVE_TWAPS, SECTION.ORDERS_RISK, SECTION.DISPLAYED_POSITIONS, SECTION.DISPLAYED_MARGIN, SECTION.BALANCE_INFO, SECTION.MANAGED_ORDERS]);
 export const NATIVE_DELTA_REVISION = 2;
@@ -1235,6 +1236,25 @@ export class Frame {
       loaded, hedged: (flags & STATUS_FLAG.HEDGED) !== 0,
       latency: (flags & STATUS_FLAG.LATENCY_MEASURED) !== 0 || latency > 0 ? latency : null,
     };
+  }
+
+  /** The only symbols a STATUS with ORDERS_STALE is stale for; undefined means the whole account. */
+  ordersStaleSymbols() {
+    const section = this.first(SECTION.ORDERS_STALE_SYMBOLS);
+    if (!section || section.revision !== 0 || section.length < 8) return undefined;
+    const count = this.view.getUint32(section.offset, true);
+    if (count === 0 || count > (section.length - 4) / 4) return undefined;
+    const symbols = [];
+    try {
+      for (let i = 0; i < count; i++) {
+        const symbol = this.string(this.view.getUint32(section.offset + 4 + i * 4, true));
+        if (!symbol) return undefined;
+        symbols.push(symbol);
+      }
+    } catch {
+      return undefined;
+    }
+    return symbols;
   }
 
   /** Per-market account settings, replacing any earlier table. */

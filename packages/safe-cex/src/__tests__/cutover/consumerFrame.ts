@@ -309,6 +309,8 @@ export function consumerFrame(
       ],
       [[data.latency ?? 0]],
     );
+  const staleSymbols = data.loaded?.ordersStaleSymbols;
+  if (staleSymbols) table(38, [staleSymbols.length, ...staleSymbols.map((symbol) => ref(symbol))], []);
   if (data.fetchedLeverage) {
     const entries = Object.entries(data.fetchedLeverage);
     const rows = entries.map(([, value]) => value);

@@ -1184,10 +1184,89 @@ fn review_streamed_stop_survives_an_uncovered_empty_census() {
     assert!(e.store().loaded().orders_stale);
 }
 
-/// Review O6: an unreadable stop that keeps resting keeps the WHOLE account stale on every retry
-/// (Auto SL waits on every symbol), with the retry capped rather than ending.
+/// The one symbol held back by an order of its own; `loaded.ordersStale` still says stale.
+fn assert_only_btc_is_held(e: &Engine<Okx>) {
+    assert!(
+        e.store().loaded().orders_stale,
+        "older readers still see it"
+    );
+    assert!(!e.store().orders_stale_everywhere());
+    assert!(e.store().orders_stale_for("BTCUSDT"));
+    assert!(!e.store().orders_stale_for("ETHUSDT"));
+}
+
+fn assert_the_account_is_held(e: &Engine<Okx>) {
+    assert!(e.store().loaded().orders_stale);
+    assert!(e.store().orders_stale_everywhere());
+}
+
+/// TEAL-992: a pushed row that can't be read holds its own symbol; one naming no market we know
+/// holds the account.
 #[test]
-fn review_a_persistent_unreadable_stop_keeps_the_account_stale_indefinitely() {
+fn a_pushed_unreadable_stop_holds_only_the_symbol_it_names() {
+    for (row, named) in [
+        (UNREADABLE_STOP.to_owned(), true),
+        (
+            UNREADABLE_STOP.replace("BTC-USDT-SWAP", "NEW-USDT-SWAP"),
+            false,
+        ),
+        (
+            UNREADABLE_STOP.replace(r#""instId":"BTC-USDT-SWAP","#, ""),
+            false,
+        ),
+        (UNREADABLE_STOP.replace(r#""algoId":"42","#, ""), false),
+    ] {
+        let (mut e, business) = engine_with_business();
+        let push =
+            format!(r#"{{"arg":{{"channel":"orders-algo","instType":"SWAP"}},"data":[{row}]}}"#);
+        e.handle(
+            5.,
+            Event::WsMessage {
+                socket: business,
+                text: &push,
+            },
+        );
+        if named {
+            assert_only_btc_is_held(&e);
+        } else {
+            assert_the_account_is_held(&e);
+        }
+    }
+}
+
+/// TEAL-992: a reconnect holds the account whatever was held before it, until a covering census
+/// leaves only the symbol whose stop still can't be read.
+#[test]
+fn a_reconnect_holds_the_account_until_a_covering_census_narrows_it() {
+    let (mut e, business) = engine_with_business();
+    refresh(&mut e, 4.5, UNREADABLE_STOP);
+    assert_only_btc_is_held(&e);
+    let reconnect_actions = close_business(&mut e, business);
+    assert_the_account_is_held(&e);
+    let (socket, at) = reconnect(&mut e, reconnect_actions);
+    refresh(&mut e, at, UNREADABLE_STOP);
+    assert_the_account_is_held(&e);
+    e.handle(
+        at,
+        Event::WsMessage {
+            socket,
+            text: LOGIN,
+        },
+    );
+    let actions = prepared(&mut e, at);
+    census(&mut e, at, actions, UNREADABLE_STOP);
+    subscription_ack(&mut e, socket, at, "orders-algo");
+    let actions = subscription_ack(&mut e, socket, at, "algo-advance");
+    census(&mut e, at, actions, UNREADABLE_STOP);
+    assert_only_btc_is_held(&e);
+    refresh(&mut e, at + 1., "");
+    assert!(!e.store().loaded().orders_stale);
+}
+
+/// Review O6: an unreadable stop that keeps resting keeps its symbol stale on every retry, with
+/// the retry capped rather than ending; no other symbol waits for it (TEAL-992).
+#[test]
+fn review_a_persistent_unreadable_stop_keeps_only_its_symbol_stale() {
     let (mut e, _) = engine_with_business();
     let mut pool: Vec<(f64, safe_cex_engine::TimerId)> = Vec::new();
     let track_timers = |pool: &mut Vec<(f64, safe_cex_engine::TimerId)>, effects: Vec<Action>| {
@@ -1219,7 +1298,7 @@ fn review_a_persistent_unreadable_stop_keeps_the_account_stale_indefinitely() {
         track_timers(&mut pool, effects);
     }
     assert!(censuses.len() >= 8, "the retry chain ended: {censuses:?}");
-    assert!(e.store().loaded().orders_stale);
+    assert_only_btc_is_held(&e);
 }
 
 const STALE_LIST_ORDER: &str = r#"{"instId":"BTC-USDT-SWAP","ordId":"123","clOrdId":"","state":"live","side":"buy","ordType":"limit","px":"38000","sz":"4","accFillSz":"0"}"#;

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use support::Options;
 
 const NOW: f64 = 1_700_000_000_000.;
-const PRODUCTS: &str = r#"{"code":0,"data":{"perpProductsV2":[{"symbol":"BTCUSDT","type":"PerpetualV2","settleCurrency":"USDT","baseCurrency":"BTC","quoteCurrency":"USDT","qtyStepSize":"0.001","tickSize":"0.1","maxOrderQtyRq":"1000","maxLeverage":"100"}]}}"#;
+const PRODUCTS: &str = r#"{"code":0,"data":{"perpProductsV2":[{"symbol":"BTCUSDT","type":"PerpetualV2","settleCurrency":"USDT","baseCurrency":"BTC","quoteCurrency":"USDT","qtyStepSize":"0.001","tickSize":"0.1","maxOrderQtyRq":"1000","maxLeverage":"100"},{"symbol":"ETHUSDT","type":"PerpetualV2","settleCurrency":"USDT","baseCurrency":"ETH","quoteCurrency":"USDT","qtyStepSize":"0.001","tickSize":"0.1","maxOrderQtyRq":"1000","maxLeverage":"100"}]}}"#;
 const DAILY: &str = r#"{"result":[{"symbol":"BTCUSDT","bidRp":"69999","askRp":"70001","lastRp":"70000","markRp":"70000","indexRp":"70000","openRp":"69000","openInterestRv":"100","fundingRateRr":"0","volumeRq":"10"}]}"#;
 const AUTHED: &str = r#"{"id":999,"error":null,"result":{"status":"success"}}"#;
 const PONG: &str = r#"{"id":1201,"error":null,"result":"pong"}"#;
@@ -1817,4 +1817,99 @@ fn review_b_a_missed_terminal_row_is_refreshed_by_the_backstop() {
     h.message(&unreadable);
     assert!(h.e.store().loaded().orders_stale);
     assert_eq!(h.unreadable.len(), 1, "told once, never repeated");
+}
+
+/// TEAL-992: BTCUSDT alone is held; `loaded.ordersStale` still says stale to older readers.
+fn assert_only_btc_is_held(h: &Harness) {
+    let store = h.e.store();
+    assert!(store.loaded().orders_stale);
+    assert!(!store.orders_stale_everywhere());
+    assert!(store.orders_stale_for("BTCUSDT"));
+    assert!(!store.orders_stale_for("ETHUSDT"));
+}
+
+fn on_eth(row: &str, id: &str) -> String {
+    row.replace("BTCUSDT", "ETHUSDT").replace("one", id)
+}
+
+/// TEAL-992: a pushed working order it can't read holds its own symbol; one naming a market it
+/// does not know holds the account.
+#[test]
+fn a_pushed_unreadable_order_holds_only_the_symbol_it_names() {
+    for symbol in ["BTCUSDT", "OTHERUSDT"] {
+        let mut h = Harness::new();
+        h.open();
+        h.message(AUTHED);
+        h.message(&snapshot(1));
+        let row = unreadable_working(2).replace("BTCUSDT", symbol);
+        h.message(&format!(
+            r#"{{"type":"incremental","sequence":2,"orders_p":[{row}]}}"#
+        ));
+        if symbol == "BTCUSDT" {
+            assert_only_btc_is_held(&h);
+        } else {
+            assert!(h.e.store().orders_stale_everywhere());
+        }
+    }
+}
+
+/// TEAL-992: the snapshot after a reconnect ends the account's gap for every symbol but the one
+/// with an order it can't read, whose own rows it proves nothing about.
+#[test]
+fn a_reconnect_snapshot_covers_every_symbol_but_the_unreadable_one() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    let (gone, kept) = (on_eth(ORDER, "eth-gone"), on_eth(ORDER, "eth-kept"));
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{ORDER},{gone},{kept}]}}"#
+    ));
+    assert!(!h.e.store().loaded().orders_stale);
+    h.event(Event::WsClosed {
+        socket: h.socket(),
+        code: 1006,
+    });
+    assert!(
+        h.e.store().orders_stale_everywhere(),
+        "the gap is everyone's"
+    );
+    h.advance(h.now + 10_000.);
+    h.open();
+    h.message(AUTHED);
+    let unread = unreadable_working(2);
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{unread},{kept}]}}"#
+    ));
+    assert_only_btc_is_held(&h);
+    let store = h.e.store();
+    assert!(store.order("eth-gone").is_none(), "proven gone");
+    assert!(store.order("eth-kept").is_some());
+    assert!(
+        store.order("one").is_some(),
+        "not proven gone: still counted"
+    );
+}
+
+/// TEAL-992: with two symbols held, the one whose order ends is released on its own.
+#[test]
+fn an_ended_unreadable_order_releases_its_symbol_while_another_is_held() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    h.message(&snapshot(1));
+    let eth = on_eth(&at_version(ORDER, 2), "eth-stop")
+        .replace("Limit", "Stop")
+        .replace("New", "UntriggeredV2");
+    let btc = unreadable_working(2);
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":2,"orders_p":[{btc},{eth}]}}"#
+    ));
+    assert!(!h.e.store().orders_stale_everywhere());
+    assert_eq!(h.e.store().orders_stale_symbols().len(), 2);
+    let ended = on_eth(&at_version(ORDER, 3), "eth-stop")
+        .replace(r#""ordStatus":"New""#, r#""ordStatus":"Canceled""#);
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":3,"orders_p":[{ended}]}}"#
+    ));
+    assert_only_btc_is_held(&h);
 }

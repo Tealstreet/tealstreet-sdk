@@ -43,6 +43,7 @@ export const SECTION: {
   REQUEST_STATS: 35;
   ORDERS_READ_TOKEN: 36;
   OPTION_TICKERS: 37;
+  ORDERS_STALE_SYMBOLS: 38;
 };
 export const NONE: number;
 export const TICKER_FIELDS: readonly [
@@ -354,6 +355,8 @@ export class Frame {
   managedOrders(state?: NativeSectionState): Readonly<Record<string, ManagedOrderOwnership>> | undefined;
   requestStats(): StoreData['requestStats'] | undefined;
   status(): Status | undefined;
+  /** The only symbols a STATUS with ORDERS_STALE is stale for; undefined means the whole account. */
+  ordersStaleSymbols(): string[] | undefined;
   capabilities(): EngineCapabilities | undefined;
   settings(): SettingTable | undefined;
   fills(): FillRows | undefined;

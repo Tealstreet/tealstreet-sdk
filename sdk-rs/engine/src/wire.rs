@@ -68,6 +68,9 @@ pub mod section {
     pub const ORDERS_READ_TOKEN: u16 = 36;
     /// Sparse option fields keyed by the same ticker row as TICKER_DELTAS.
     pub const OPTION_TICKERS: u16 = 37;
+    /// Directly after a STATUS with ORDERS_STALE: u32 count, then count u32 symbol refs, the only
+    /// symbols the order list is stale for. Absent beside that bit means the whole account (TEAL-992).
+    pub const ORDERS_STALE_SYMBOLS: u16 = 38;
 }
 
 pub mod status_flag {

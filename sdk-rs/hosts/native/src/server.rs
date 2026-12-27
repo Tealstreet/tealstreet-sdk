@@ -912,7 +912,8 @@ impl Outgoing {
 
 pub type CommandFence = Arc<dyn Fn() -> Result<(), &'static str> + Send + Sync>;
 
-/// The order rows a projection read, and the freshness generation they were current under.
+/// The order rows a projection read, and the freshness generation they were current under. A list
+/// stale for some symbols only is a view too: the generation moves whenever another goes stale.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OrderView {
     revision: u64,
@@ -930,7 +931,7 @@ impl OrderView {
 
 fn has_order_view(store: &safe_cex_engine::Store, view: OrderView) -> bool {
     let loaded = store.loaded();
-    loaded.orders && !loaded.orders_stale && OrderView::of(store) == view
+    loaded.orders && !store.orders_stale_everywhere() && OrderView::of(store) == view
 }
 
 enum Control {
@@ -2703,7 +2704,9 @@ fn segment_frame(frame: &[u8], max: usize) -> Option<Vec<Arc<[u8]>>> {
         at += bytes.len();
         match (kind, section_parent(kind)) {
             (section::STRINGS, _) => strings = bytes,
-            (section::STATUS | section::SETTINGS, _) => tail.push(bytes),
+            (section::STATUS | section::ORDERS_STALE_SYMBOLS | section::SETTINGS, _) => {
+                tail.push(bytes)
+            }
             (_, Some(parent)) => {
                 let unit = units.last_mut().filter(|unit| unit.0 == parent)?;
                 unit.1 += bytes.len();
@@ -4314,6 +4317,26 @@ mod tests {
         assert!(segment_frame(&orphan, 900).is_none());
     }
 
+    /// TEAL-992: the stale symbols follow the STATUS they narrow, in the same segment.
+    #[test]
+    fn segments_keep_stale_symbols_with_their_status() {
+        use safe_cex_engine::wire::section::*;
+        let frame = kinded_frame(&[
+            (STATUS, 64),
+            (ORDERS_STALE_SYMBOLS, 16),
+            (ORDERS, 400),
+            (POSITIONS, 400),
+            (BOOK, 400),
+        ]);
+        let segments = segment_frame(&frame, 900).expect("units fit");
+        assert!(segments.len() >= 2);
+        let kinds: Vec<u16> = safe_cex_engine::wire::sections(segments.last().unwrap())
+            .map(|(kind, _)| kind)
+            .collect();
+        let status = kinds.iter().position(|kind| *kind == STATUS).unwrap();
+        assert_eq!(kinds.get(status + 1), Some(&ORDERS_STALE_SYMBOLS));
+    }
+
     /// Codex on #4068 at 435edbcd: a segment carrying a replacement POSITIONS table
     /// before its STATUS showed that table under the previous population's proof.
     #[test]
@@ -4508,6 +4531,42 @@ mod tests {
             None,
         );
         assert_eq!(actor.host.engine.venue().0.borrow().len(), 1);
+    }
+
+    /// TEAL-992: a list stale for one symbol is a view for the others; a list stale for the account is not.
+    #[test]
+    fn a_list_stale_for_one_symbol_is_still_an_order_view() {
+        let mut target = safe_cex_engine::Store::default();
+        for (symbols, viewed) in [(&["BTC-USD"][..], true), (&[], false)] {
+            let mut writer = safe_cex_engine::wire::FrameWriter::new(Vec::new(), 0.);
+            writer.begin(safe_cex_engine::wire::section::STATUS);
+            writer.u32s([
+                safe_cex_engine::wire::loaded_flag::ORDERS
+                    | safe_cex_engine::wire::loaded_flag::ORDERS_STALE,
+                0,
+            ]);
+            writer.f64(0.);
+            writer.end();
+            if !symbols.is_empty() {
+                writer.begin(safe_cex_engine::wire::section::ORDERS_STALE_SYMBOLS);
+                writer.u32(symbols.len() as u32);
+                for symbol in symbols {
+                    let symbol = writer.string(symbol);
+                    writer.u32(symbol);
+                }
+                writer.end();
+            }
+            let frame = writer.finish();
+            safe_cex_engine::ingest::apply(
+                &mut target,
+                &mut Default::default(),
+                &safe_cex_engine::ingest::parse(&frame).unwrap(),
+                false,
+            )
+            .unwrap();
+            assert!(target.loaded().orders_stale);
+            assert_eq!(has_order_view(&target, OrderView::of(&target)), viewed);
+        }
     }
 
     /// Review D1 (PR #4482): a gap opens and is read over with IDENTICAL rows, so the order

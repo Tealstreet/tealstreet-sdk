@@ -8921,6 +8921,121 @@ async fn a_minute_long_order_list_wait_tells_the_pause_and_its_end() {
     assert!(world.resident.held().paused().is_empty());
 }
 
+const OTHER: &str = "ETHUSDT";
+
+/// A second long, on `OTHER`, as unprotected as the first.
+fn with_other_long(world: &World) {
+    let mut store = world.venue.store.borrow_mut();
+    let mut market = market();
+    market.id = OTHER.into();
+    market.symbol = OTHER.into();
+    store.markets.insert(OTHER.into(), market);
+    let ticker = Ticker {
+        symbol: OTHER.into(),
+        ..store.tickers[SYMBOL].clone()
+    };
+    store.tickers.insert(OTHER.into(), ticker);
+    let mut long = store.positions[0].clone();
+    long.id = format!("{OTHER}:long");
+    long.symbol = OTHER.into();
+    store.positions.push(long);
+}
+
+/// The venue lists an order on `SYMBOL` the SDK can't read: the flag older readers know, and the
+/// symbol it is about.
+fn unread_on_symbol(world: &World) {
+    set_loaded(world, |loaded| loaded.orders_stale = true);
+    world.venue.store.borrow_mut().orders_stale_symbols = vec![SYMBOL.into()];
+}
+
+fn all_read(world: &World) {
+    current(world);
+    world.venue.store.borrow_mut().orders_stale_symbols.clear();
+}
+
+fn placed_symbols(world: &World) -> Vec<String> {
+    let placed = world.placed();
+    placed.into_iter().map(|order| order.symbol).collect()
+}
+
+/// TEAL-992: an order the SDK can't read pauses its own symbol only. The other position gets its
+/// stop, and the held one gets its own once the order can be read or has ended.
+#[tokio::test]
+async fn an_unreadable_order_pauses_only_its_symbol() {
+    let mut world = world();
+    with_other_long(&world);
+    unread_on_symbol(&world);
+    world.resident.deliver(&delivery(1, true));
+    world.round(true).await;
+    assert_eq!(placed_symbols(&world), [OTHER]);
+    assert!(world.resident.waiting_for_orders.is_none());
+    assert!(world.resident.waiting_symbols.contains_key(SYMBOL));
+
+    all_read(&world);
+    assert!(world.resident.symbol_current_again(), "wakes a round");
+    world.round(true).await;
+    assert!(placed_symbols(&world).contains(&SYMBOL.to_owned()));
+    assert!(world.resident.waiting_symbols.is_empty());
+}
+
+/// TEAL-992: with no symbol named, the whole account waits, as before.
+#[tokio::test]
+async fn an_unreadable_order_of_an_unknown_symbol_pauses_the_account() {
+    let mut world = world();
+    with_other_long(&world);
+    set_loaded(&world, |loaded| loaded.orders_stale = true);
+    world.resident.deliver(&delivery(1, true));
+    world.round(true).await;
+    assert!(world.writes().is_empty());
+    assert!(world.resident.waiting_for_orders.is_some());
+}
+
+/// TEAL-992: only the held symbol's side is told paused, and the all-clear is its own.
+#[tokio::test]
+async fn a_symbol_held_alone_tells_its_own_pause_and_all_clear() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    with_other_long(&world);
+    unread_on_symbol(&world);
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    clock.set(1_061_000.0);
+    world.resident.round(true).await;
+    assert_eq!(pause_events(&world), [("paused", SYMBOL.to_owned())]);
+
+    all_read(&world);
+    clock.set(1_065_000.0);
+    world.resident.round(true).await;
+    assert_eq!(
+        pause_events(&world),
+        [
+            ("paused", SYMBOL.to_owned()),
+            ("resumed", SYMBOL.to_owned())
+        ]
+    );
+}
+
+/// TEAL-992: an account pause that narrows to one symbol clears the other side alone.
+#[tokio::test]
+async fn an_account_pause_narrowed_to_a_symbol_clears_the_others() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    with_other_long(&world);
+    set_loaded(&world, |loaded| loaded.orders_stale = true);
+    world.resident.deliver(&delivery(1, true));
+    world.resident.round(true).await;
+    clock.set(1_061_000.0);
+    world.resident.round(false).await;
+    assert_eq!(pause_events(&world).len(), 2, "both sides are told");
+
+    unread_on_symbol(&world);
+    clock.set(1_065_000.0);
+    world.resident.round(true).await;
+    let events = pause_events(&world);
+    assert_eq!(events[2..], [("resumed", OTHER.to_owned())]);
+    assert!(world.resident.waiting_symbols.contains_key(SYMBOL));
+}
+
 /// The `risk.autoStop.paused` and `risk.autoStop.resumed` events sent, as ("paused" | "resumed",
 /// symbol).
 fn pause_events(world: &World) -> Vec<(&'static str, String)> {

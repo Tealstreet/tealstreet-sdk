@@ -131,6 +131,34 @@ function numericFrame(sections) {
   return new Frame(structuredClone(buffer, { transfer: [buffer] }));
 }
 
+const words = (kind, values, revision) => ({
+  kind,
+  revision,
+  length: values.length * 4,
+  write(view, offset) {
+    values.forEach((value, i) => view.setUint32(offset + i * 4, value, true));
+  },
+});
+
+// A one-string table holding "BTC".
+const btcStrings = {
+  kind: SECTION.STRINGS,
+  length: 16,
+  write(view, offset) {
+    [1, 0, 3, 0x00435442].forEach((value, i) => view.setUint32(offset + i * 4, value, true));
+  },
+};
+
+test('stale order symbols name the symbols, and anything unreadable means the account', () => {
+  const kind = SECTION.ORDERS_STALE_SYMBOLS;
+  const read = (...sections) => numericFrame([btcStrings, ...sections]).ordersStaleSymbols();
+  assert.deepEqual(read(words(kind, [1, 0])), ['BTC']);
+  assert.equal(read(), undefined, 'an older source');
+  for (const [values, revision] of [[[0]], [[0, 0]], [[2, 0]], [[1, 7]], [[1, 0], 1]]) {
+    assert.equal(read(words(kind, values, revision)), undefined);
+  }
+});
+
 const tickerTable = (start) => ({
   kind: SECTION.TICKERS,
   length: 16 + 11 * 16,

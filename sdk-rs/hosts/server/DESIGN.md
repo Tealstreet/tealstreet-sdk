@@ -1785,7 +1785,11 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   generation), a write is admitted only on that view (`command_from_order_view`, refused `notSent`
   with `RESIDENT_ORDER_VIEW_CHANGED`), and a frame restoring freshness wakes the waiting resident.
   Every other venue keeps the loaded-list gate it had before (`OrderCoverage::Loaded`), since its
-  list can stay stale with nobody told, until per-symbol coverage (TEAL-992). Each wait's start
+  list can stay stale with nobody told. When the list is stale only for `Store::orders_stale_symbols`
+  (TEAL-992) the resident pauses those symbols alone: no plan, write, hold release, flat proof or
+  closed-trade reading on them, their known stops kept, and every other symbol maintained. An
+  unreadable order on no known market, or a gap, pauses the account. The waits, `risk.autoStop.paused`
+  and `risk.autoStop.resumed` below are then per symbol. Each wait's start
   (at most one a minute, or once that minute ends) and its end with the duration are journal lines.
   A wait that lasts `ORDER_WAIT_NOTICE_MS` (a minute) while the resident is the writer sends
   `risk.autoStop.paused` (`ordersUnconfirmed`) once for each open side it maintains (excluded sides

@@ -35,6 +35,8 @@ pub struct Snapshot {
     pub catalogue: Option<Catalogue>,
     pub balance: Balance,
     pub loaded: Loaded,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub orders_stale_symbols: Vec<Box<str>>,
     pub account_orders_read_at: Option<f64>,
     #[cfg(not(target_arch = "wasm32"))]
     pub orders_read_covers: Vec<safe_cex_engine::model::OrdersReadCover>,
@@ -102,6 +104,8 @@ pub fn project(
             }),
         balance: store.balance().clone(),
         loaded: store.loaded(),
+        #[cfg(not(target_arch = "wasm32"))]
+        orders_stale_symbols: store.orders_stale_symbols().to_vec(),
         account_orders_read_at: store.account_read_cover(),
         #[cfg(not(target_arch = "wasm32"))]
         orders_read_covers: store.orders_read_covers(),
@@ -191,6 +195,10 @@ pub fn apply(
         unequal_tickers,
     });
     store.loaded = Some(snapshot.loaded);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        store.orders_stale_symbols = snapshot.orders_stale_symbols;
+    }
     if snapshot.loaded.balance {
         store.balance = Some(snapshot.balance);
     }
@@ -465,6 +473,8 @@ mod tests {
                 orders_stale: false,
                 positions_stale: false,
             },
+            #[cfg(not(target_arch = "wasm32"))]
+            orders_stale_symbols: Vec::new(),
             coins: None,
             #[cfg(not(target_arch = "wasm32"))]
             currency_balances: None,

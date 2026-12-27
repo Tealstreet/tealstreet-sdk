@@ -197,6 +197,14 @@ pub struct StoreDataLoaded {
         skip_serializing_if = "Option::is_none"
     )]
     pub orders_stale: Option<bool>,
+    /// The only symbols `orders_stale` is true for, each with a working order the SDK can't read.
+    /// Absent while the list is stale means the whole account (TEAL-992).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub orders_stale_symbols: Option<Vec<String>>,
     #[serde(
         default,
         deserialize_with = "deserialize_present",
@@ -432,6 +440,7 @@ pub fn initial_store_data() -> StoreData {
             positions: false,
             positions_complete: None,
             orders_stale: None,
+            orders_stale_symbols: None,
             positions_stale: None,
         },
         options: StoreOptions { is_hedged: false },
@@ -506,6 +515,12 @@ mod strict_codecs {
             skip_serializing_if = "Option::is_none"
         )]
         orders_stale: Option<bool>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        orders_stale_symbols: Option<Vec<String>>,
         #[serde(
             default,
             deserialize_with = "deserialize_present",

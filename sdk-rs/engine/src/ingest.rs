@@ -335,6 +335,14 @@ pub fn apply(
                     status(store, state, frame, section)?;
                     applied.status = true;
                 }
+                section::ORDERS_STALE_SYMBOLS => {
+                    // Anything unreadable leaves the whole account stale, as STATUS said.
+                    if let Some(symbols) = orders_stale_symbols(frame, section)
+                        && store.loaded().orders_stale
+                    {
+                        store.set_orders_stale_symbols(symbols);
+                    }
+                }
                 section::VENUE_STATE => {
                     applied.venue_state = Some(venue_state(section)?.to_vec());
                 }
@@ -407,6 +415,21 @@ fn orders_read(frame: &Frame<'_>, section: &Section<'_>) -> Option<ReadCovers> {
         }
     }
     (cursor.at == section.payload.len()).then_some(ReadCovers { account, symbols })
+}
+
+/// `ORDERS_STALE_SYMBOLS` (`Store::write`): the symbols the STATUS before it calls stale.
+fn orders_stale_symbols(frame: &Frame<'_>, section: &Section<'_>) -> Option<Vec<Box<str>>> {
+    let mut cursor = Cursor::new(section.payload);
+    let count = cursor.u32().ok()? as usize;
+    if section.revision != 0 || count == 0 || count > section.payload.len() / 4 {
+        return None;
+    }
+    (0..count)
+        .map(|_| {
+            let symbol = frame.strings.required(cursor.u32().ok()?).ok()?;
+            (!symbol.is_empty()).then(|| symbol.into())
+        })
+        .collect()
 }
 
 /// `VENUE_STATE`: a u32 length, then the venue's own encoding.
@@ -1022,6 +1045,8 @@ fn status(
     let mut cursor = Cursor::new(section.payload);
     let (loaded, flags, latency) = (cursor.u32()?, cursor.u32()?, cursor.f64()?);
     let has = |flag: u32| loaded & flag != 0;
+    // The section after this one names the symbols again when it is not the whole account.
+    store.set_orders_stale_symbols(Vec::new());
     store.set_loaded(|bits| {
         bits.balance = has(loaded_flag::BALANCE);
         bits.orders = has(loaded_flag::ORDERS);
@@ -1233,6 +1258,57 @@ pub(crate) mod tests {
         source.set_orders(Vec::new());
         ingest(&mut source, &mut state, &mut target, false);
         assert!(target.loaded().orders && !target.loaded().orders_stale);
+    }
+
+    /// TEAL-992: the symbols travel beside the flag; without them it is the whole account's.
+    #[test]
+    fn stale_symbols_round_trip_and_an_older_source_stales_the_account() {
+        let symbols = |store: &Store| -> Vec<String> {
+            let held = store.orders_stale_symbols().iter();
+            held.map(|symbol| symbol.to_string()).collect()
+        };
+        let (mut source, mut target) = (Store::default(), Store::default());
+        let mut state = IngestState::default();
+        source.set_orders(Vec::new());
+        ingest(&mut source, &mut state, &mut target, true);
+        source.mark_orders_stale_on("BTCUSDT");
+        ingest(&mut source, &mut state, &mut target, false);
+        assert_eq!(symbols(&target), ["BTCUSDT"]);
+        assert!(target.loaded().orders_stale && !target.orders_stale_everywhere());
+        // A second symbol moves no loaded bit, and is sent all the same.
+        source.mark_orders_stale_on("ETHUSDT");
+        ingest(&mut source, &mut state, &mut target, false);
+        assert_eq!(symbols(&target), ["BTCUSDT", "ETHUSDT"]);
+        assert_eq!(symbols(&round_trip(&source).0), ["BTCUSDT", "ETHUSDT"]);
+
+        source.mark_orders_stale(1.);
+        ingest(&mut source, &mut state, &mut target, false);
+        assert!(target.orders_stale_everywhere(), "the account's own gap");
+        source.set_orders(Vec::new());
+        ingest(&mut source, &mut state, &mut target, false);
+        assert!(!target.loaded().orders_stale);
+
+        // A STATUS alone, as an older source sends, or beside symbols that cannot be read.
+        for refs in [None, Some(vec![0]), Some(vec![2, 0])] {
+            source.set_orders(Vec::new());
+            source.mark_orders_stale_on("BTCUSDT");
+            ingest(&mut source, &mut state, &mut target, false);
+            assert!(!target.orders_stale_everywhere(), "control");
+            let mut writer = FrameWriter::new(Vec::new(), 0.0);
+            writer.begin(section::STATUS);
+            let flags = crate::wire::loaded_flag::ORDERS | crate::wire::loaded_flag::ORDERS_STALE;
+            writer.u32s([flags, 0]);
+            writer.f64(0.0);
+            writer.end();
+            if let Some(refs) = refs {
+                writer.begin(section::ORDERS_STALE_SYMBOLS);
+                writer.u32s(refs);
+                writer.end();
+            }
+            let frame = writer.finish();
+            apply(&mut target, &mut state, &parse(&frame).unwrap(), false).unwrap();
+            assert!(target.orders_stale_everywhere());
+        }
     }
 
     /// TEAL-1099: the source alone says when its positions are listed again.

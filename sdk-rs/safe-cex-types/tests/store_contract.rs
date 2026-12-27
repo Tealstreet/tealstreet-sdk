@@ -153,3 +153,14 @@ fn stale_lists_are_optional_and_absent_from_an_older_source() {
         assert!(serde_json::from_value::<StoreDataLoaded>(value).is_err());
     }
 }
+
+#[test]
+fn stale_symbols_are_optional_and_round_trip() {
+    let old = json!({"balance":true,"orders":true,"markets":true,"tickers":true,"positions":true,"ordersStale":true});
+    let loaded: StoreDataLoaded = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(loaded.orders_stale_symbols, None, "the whole account");
+    let mut value = old;
+    value["ordersStaleSymbols"] = json!(["BTCUSDT"]);
+    let loaded: StoreDataLoaded = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&loaded).unwrap(), value);
+}
