@@ -41,6 +41,8 @@ pub(super) struct Watch {
     askable: bool,
     ask_at: f64,
     ask_delay: f64,
+    /// Where auto stop loss's own nearest stop for this trade rests, or was last written (TEAL-1162).
+    pub(super) last_stop: Option<f64>,
 }
 
 /// Since when the side has shown no row on a live connection, and the complete lists known by then.
@@ -82,6 +84,21 @@ pub struct SideAsk {
     watch: u64,
 }
 
+impl SideAsk {
+    /// The ask as a TS host hands it back with its answer: `id` is [`Self::id`].
+    pub fn with_id(symbol: String, side: PositionSide, id: u64) -> Self {
+        SideAsk {
+            symbol,
+            side,
+            watch: id,
+        }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.watch
+    }
+}
+
 /// TS: SidePositionRead. `Unlisted`: the symbol's rows could not be mapped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidePosition {
@@ -109,6 +126,7 @@ impl Watch {
             askable: false,
             ask_at: 0.0,
             ask_delay: ASK_AGAIN_MS,
+            last_stop: None,
         }
     }
 
