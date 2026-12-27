@@ -21,8 +21,14 @@ pub const HANDOVER_TTL_MS: u64 = 30_000;
 const MAX_ATTEMPTS: usize = 64;
 const MAX_CIPHERTEXT: usize = 16 * 1024;
 
-/// Execution location adds no venue allowlist to hosted construction support.
+/// Whether Delegated is open on this venue: hosted, and not held back for now.
 pub fn enabled(venue: &str) -> bool {
+    hosted(venue) && held(venue).is_none()
+}
+
+/// Execution location adds no venue allowlist to hosted construction support.
+/// Account identity reads this, so a held venue's COSIGNED accounts keep theirs.
+pub(crate) fn hosted(venue: &str) -> bool {
     let signing = safe_cex_remote_signer::supports_remote_signing(venue);
     #[cfg(test)]
     let signing = TEST_DECLARATION
@@ -33,6 +39,15 @@ pub fn enabled(venue: &str) -> bool {
     signing
         && crate::accounts::refuse_unhosted(venue).is_ok()
         && safe_cex_native::resolve::rest_base_url(venue, false).is_ok()
+}
+
+/// Why Delegated refuses a hosted venue for now.
+pub(crate) fn held(venue: &str) -> Option<&'static str> {
+    match venue {
+        // TEAL-756: delete this line once OKX Spot's hosted proof passes.
+        "okxspot" | "okxdemospot" => Some("OKX Spot isn't available in Delegated yet. Use Local."),
+        _ => None,
+    }
 }
 
 /// Global protocol availability; individual actions still check the account venue.
@@ -524,6 +539,10 @@ pub(crate) mod tests {
         }
         for venue in ["txflow", "bingxspot", "", "BYBIT", "unknown"] {
             assert!(!enabled(venue), "{venue}");
+        }
+        for venue in ["okxspot", "okxdemospot"] {
+            assert!(!enabled(venue) && hosted(venue), "{venue}");
+            assert!(!enabled_venues().iter().any(|enabled| enabled == venue));
         }
     }
 

@@ -215,7 +215,7 @@ fn standalone_conditional_and_oco_use_the_same_cash_configuration() {
 }
 
 #[test]
-fn reduce_only_orders_are_plain_cash_orders() {
+fn reduce_only_sells_are_plain_cash_orders() {
     // The web TP/SL ticket always sends reduceOnly with triggerPrice equal to price.
     let stop = place(
         &mut account(false),
@@ -247,6 +247,170 @@ fn reduce_only_orders_are_plain_cash_orders() {
             "ordType":"market","clOrdId":"spotMarket","sz":"0.001","tgtCcy":"base_ccy","banAmend":true
         }])
     );
+}
+
+/// One order of each kind Spot takes, on this side.
+fn each_kind(side: &str) -> Vec<Value> {
+    [
+        json!({"type":"limit","price":35000}),
+        json!({"type":"market"}),
+        json!({"type":"conditional","price":35000,"triggerPrice":35000}),
+        json!({"type":"stop_market","price":35000,"triggerPrice":35000}),
+        json!({"type":"take_profit_market","price":45000,"triggerPrice":45000}),
+    ]
+    .into_iter()
+    .map(|mut order| {
+        order["side"] = side.into();
+        order["symbol"] = "BTCUSDT".into();
+        order["amount"] = 0.001.into();
+        order
+    })
+    .collect()
+}
+
+fn failed(actions: Vec<Action>) -> safe_cex_engine::VenueError {
+    actions
+        .into_iter()
+        .find_map(|action| match action {
+            Action::Notice(safe_cex_engine::Notice::CommandFailed { error, .. }) => Some(error),
+            _ => None,
+        })
+        .expect("the command reports a failure")
+}
+
+fn send(engine: &mut Engine<Okx>, orders: &[Value]) -> Vec<Action> {
+    let orders = orders
+        .iter()
+        .map(|order| serde_json::from_value(order.clone()).unwrap())
+        .collect();
+    engine.handle(
+        3.0,
+        Event::Command(Command::PlaceOrders { command: 1, orders }),
+    );
+    prepared(engine, 3.0)
+}
+
+const REDUCE_ONLY_BUY: &str =
+    "Reduce only can't be used on a Spot buy: there is no position to reduce.";
+
+#[test]
+fn a_buy_that_may_only_reduce_or_close_is_refused_unsent_whatever_its_kind() {
+    for (flag, reason) in [
+        ("reduceOnly", REDUCE_ONLY_BUY),
+        (
+            "close",
+            "Close can't be used on a Spot buy: there is no position to close.",
+        ),
+    ] {
+        for mut order in each_kind("buy") {
+            order[flag] = true.into();
+            let sent = send(&mut account(false), std::slice::from_ref(&order));
+            assert!(
+                !sent.iter().any(|action| matches!(action, Action::Http(_))),
+                "{order}"
+            );
+            let error = failed(sent);
+            assert_eq!(error.message, reason, "{order}");
+            assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+        }
+    }
+}
+
+#[test]
+fn a_sell_that_may_only_reduce_or_close_is_the_plain_sell_whatever_its_kind() {
+    for order in each_kind("sell") {
+        let mut plain = order.clone();
+        plain["clientOrderId"] = "spotSell".into();
+        let mut flagged = plain.clone();
+        flagged["reduceOnly"] = true.into();
+        flagged["close"] = true.into();
+        let expected = body(&place(&mut account(false), 1, plain));
+        assert_eq!(
+            body(&place(&mut account(false), 1, flagged)),
+            expected,
+            "{order}"
+        );
+    }
+}
+
+/// A batch whose middle order is a reduce-only buy, and the request for the other two.
+fn batch_with_a_refused_buy() -> (Engine<Okx>, Action) {
+    let mut engine = account(false);
+    let order = |side: &str, id: &str| {
+        json!({
+            "type":"limit","side":side,"symbol":"BTCUSDT","amount":0.001,"price":35000,
+            "clientOrderId":id
+        })
+    };
+    let mut refused = order("buy", "second");
+    refused["reduceOnly"] = true.into();
+    let sent = send(
+        &mut engine,
+        &[order("buy", "first"), refused, order("sell", "third")],
+    );
+    let request = sent
+        .into_iter()
+        .find(|action| matches!(action, Action::Http(_)))
+        .expect("the other orders are sent");
+    let rows = body(&request);
+    let ids: Vec<_> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["clOrdId"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["first", "third"]);
+    (engine, request)
+}
+
+#[test]
+fn a_refused_buy_neither_stops_nor_hides_the_rest_of_its_batch() {
+    let (mut engine, request) = batch_with_a_refused_buy();
+    reply(
+        &mut engine,
+        &request,
+        &envelope(
+            r#"{"ordId":"11","clOrdId":"first","sCode":"0","sMsg":""},{"ordId":"13","clOrdId":"third","sCode":"0","sMsg":""}"#,
+        ),
+        4.0,
+    );
+    let error = failed(actions(&mut engine));
+    assert_eq!(error.message, REDUCE_ONLY_BUY);
+    assert_eq!(error.outcome, None, "part of the batch took effect");
+    assert_eq!(error.partial.as_ref().unwrap().order_ids, ["11", "13"]);
+    let rows = serde_json::to_value(error.elements.as_ref().unwrap()).unwrap();
+    let row = |index: usize| {
+        let row = &rows[index];
+        assert_eq!(row["index"], index);
+        (row["clientOrderId"].clone(), row["status"].clone())
+    };
+    assert_eq!(row(0), (json!("first"), json!("placed")));
+    assert_eq!(row(1), (json!("second"), json!("notSent")));
+    assert_eq!(row(2), (json!("third"), json!("placed")));
+    assert_eq!(rows[0]["orderIds"], json!(["11"]));
+    assert_eq!(rows[1]["error"]["message"], REDUCE_ONLY_BUY);
+    assert_eq!(rows[2]["orderIds"], json!(["13"]));
+}
+
+#[test]
+fn a_refused_buy_is_named_beside_an_order_okx_refuses() {
+    let (mut engine, request) = batch_with_a_refused_buy();
+    let reply_body = r#"{"code":"2","msg":"","data":[{"ordId":"11","clOrdId":"first","sCode":"0","sMsg":""},{"ordId":"","clOrdId":"third","sCode":"51008","sMsg":"Insufficient balance"}]}"#;
+    reply(&mut engine, &request, reply_body, 4.0);
+    let error = failed(actions(&mut engine));
+    assert!(
+        error.message.contains("Insufficient balance"),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains(REDUCE_ONLY_BUY), "{}", error.message);
+    assert_eq!(error.partial.as_ref().unwrap().order_ids, ["11"]);
+    let rows = serde_json::to_value(error.elements.as_ref().unwrap()).unwrap();
+    assert_eq!(rows[0]["status"], "placed");
+    assert_eq!(rows[1]["error"]["message"], REDUCE_ONLY_BUY);
+    assert_eq!(rows[2]["error"]["venueCode"], "51008");
+    let own = rows[2]["error"]["message"].as_str().unwrap();
+    assert!(!own.contains(REDUCE_ONLY_BUY), "{own}");
 }
 
 #[test]

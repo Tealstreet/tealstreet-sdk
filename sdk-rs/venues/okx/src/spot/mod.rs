@@ -245,6 +245,20 @@ pub(super) fn price(value: f64, market: &Market) -> Result<String, String> {
     }
 }
 
+/// Why a buy marked to only reduce or close a position is refused: Spot holds no short,
+/// so it would spend cash under a label that promises it can't.
+pub(super) fn position_only_buy(order: &PlaceOrderOpts) -> Option<&'static str> {
+    if order.side != OrderSide::Buy {
+        None
+    } else if order.reduce_only == Some(true) {
+        Some("Reduce only can't be used on a Spot buy: there is no position to reduce.")
+    } else if order.close == Some(true) {
+        Some("Close can't be used on a Spot buy: there is no position to close.")
+    } else {
+        None
+    }
+}
+
 pub(super) fn validate_order(order: &PlaceOrderOpts, market: &Market) -> Result<(), String> {
     if market.is_spot != Some(true) || !market.active {
         return Err("OKX Spot requires a live spot market".into());

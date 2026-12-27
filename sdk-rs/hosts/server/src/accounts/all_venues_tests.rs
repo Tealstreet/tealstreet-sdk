@@ -32,7 +32,7 @@ fn hosted_identity_covers_each_declared_remote_venue() {
     for (venue, rule) in rules["venues"].as_object().unwrap() {
         // Unhosted venues are refused before construction and keep label identity.
         if rule["remoteSigning"]["enabled"] != true
-            || !crate::delegated::enabled(venue)
+            || !crate::delegated::hosted(venue)
             || wallets.contains(&venue.as_str())
         {
             assert!(

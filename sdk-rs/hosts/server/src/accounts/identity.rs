@@ -105,7 +105,7 @@ pub(super) fn paradex_projection(
 
 /// Lighter keeps its label identity: its registered-key admission owns that read.
 pub(crate) fn enabled(init: &InitPayload) -> bool {
-    crate::delegated::enabled(&init.exchange_name)
+    crate::delegated::hosted(&init.exchange_name)
         && !matches!(init.exchange_name.as_str(), "lighter" | "lighter-robinhood")
         && init.public_only != Some(true)
         && !init.account_name.starts_with("__pub_")
