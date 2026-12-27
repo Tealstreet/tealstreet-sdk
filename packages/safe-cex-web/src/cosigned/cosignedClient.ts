@@ -12,7 +12,7 @@ import { ReconnectingWebSocket } from '@tealstreet/reconnecting-websocket/src/Re
 import { createExchange } from '@tealstreet/safe-cex/src';
 
 import { isFlowstackToken, isPastExpiry, TokenRefusedError } from './accessTokens';
-import { frameFedReady, ingestSourceFrame } from './frameFed';
+import { frameFedReady, ingestSourceFrame, setAccountDataSource } from './frameFed';
 import {
   acceptFrameAccountSnapshot,
   configureFrameClient,
@@ -42,6 +42,7 @@ import { hyperliquidSignerAddress } from './hyperliquidSigner';
 import { respondToJoinProof } from './joinProofTransport';
 import { createOrderRoute } from './orderRoute';
 import { createOwedRemovals } from './owedRemovals';
+import { createPulse } from './pulse';
 import { forgetSigningAccount, isSignRequestFrame, keepSignerForStop, registerSigningExchange } from './signingHost';
 import { algosRunning, createSentAlgoStarts, createSigningStops, type AlgoStopReport } from './signingStops';
 import { createSignRequestResponder, type SignResponderAccount } from './signRequestResponder';
@@ -99,6 +100,12 @@ export interface CosignedClientOptions {
   /** A signing request this page refused, or one that is running slowly. */
   onSignIssue?: (report: HostSignRefusalReport) => void;
   /**
+   * Whether orders can get through, each time `orderRouteOpen` changes: true once their connection is
+   * open and signed in, false when it is lost, refused or cannot open, and when the client is closed.
+   * Never called for a session whose orders go straight to the exchange.
+   */
+  onOrderRoute?: (open: boolean) => void;
+  /**
    * Once per account removed while an algo ran for it, within 15 s. Tell the user about every
    * order in `open`: it may still rest on the exchange.
    */
@@ -146,6 +153,8 @@ interface Entry extends SignResponderAccount {
   /** The store's rows follow a snapshot of this connection, with nothing missed since. */
   baseline: boolean;
   current: boolean;
+  /** The page has slept, and no snapshot has come since: the rows and prices are from before. */
+  slept: boolean;
   onCurrent?: (current: boolean) => void;
   initSentAt: number;
   publishing: boolean;
@@ -171,6 +180,7 @@ export function createCosignedClient({
   onConnection,
   onSignIssue,
   onRemovedAlgos,
+  onOrderRoute,
 }: CosignedClientOptions) {
   if (pageHasClient) throw new Error('This page already has a COSIGNED client; add the account to it');
   pageHasClient = true;
@@ -187,7 +197,11 @@ export function createCosignedClient({
   let resumeId: string | null = null;
   let resumeProof: string | null = null;
   let lastInboundAt = 0;
-  let pingTimer: ReturnType<typeof setTimeout> | undefined;
+  let tickTimer: ReturnType<typeof setTimeout> | undefined;
+  const pulse = createPulse();
+  /** How often the page has slept. */
+  let sleeps = 0;
+  let redialing = false;
   /** The token of the latest dial, and the last one known to be refused: that one is never dialed again. */
   let dialedToken = '';
   let refusedToken: string | undefined;
@@ -195,7 +209,18 @@ export function createCosignedClient({
   let served = false;
   let problem: ConnectionProblem | undefined;
 
-  const orders = createOrderRoute(getToken, () => isFlowstackToken(dialedToken));
+  const orders = createOrderRoute(
+    getToken,
+    () => isFlowstackToken(dialedToken),
+    (open) => {
+      try {
+        onOrderRoute?.(open);
+      } catch (error) {
+        // The host's own handler failed; the connection must still finish what it was doing.
+        console.error('[cosigned] onOrderRoute failed', error);
+      }
+    },
+  );
 
   function reportProblem(reason: ConnectionProblem['reason'], message: string): void {
     if (closing) return;
@@ -323,21 +348,62 @@ export function createCosignedClient({
     }
   }
 
-  function schedulePing(): void {
-    clearTimeout(pingTimer);
-    const scheduledAt = Date.now();
-    pingTimer = setTimeout(() => {
-      const now = Date.now();
-      // A suspended page wakes to an old timestamp: give the socket one fresh window first.
-      if (now - scheduledAt > PING_INTERVAL_MS * 2) lastInboundAt = now;
-      if (now - lastInboundAt > PONG_TIMEOUT_MS) {
-        ws.reconnect();
-        return;
+  /**
+   * Called whenever something of ours runs. After a sleep the socket can look open for a long time, so
+   * it is replaced at once. True when it was.
+   */
+  function noticeSleep(): boolean {
+    if (closed) return false;
+    const slept = pulse.overdue();
+    pulse.beat();
+    if (!slept) return false;
+    sleeps++;
+    for (const entry of accounts.values()) entry.slept = true;
+    // Said here: the browser may have closed the socket already, and `reconnect` then reports no close.
+    if (connected) {
+      connected = false;
+      connectionChanged();
+      if (!closing) onConnection?.(false);
+    }
+    // Losing the connection can finish a `close()` that waited for algos to stop.
+    if (closed) return true;
+    redialing = true;
+    try {
+      ws.reconnect();
+    } finally {
+      redialing = false;
+    }
+    orders.reconnect();
+    return true;
+  }
+
+  /** What an order may be priced or sized from. It can be asked while a request goes out, so it only reads. */
+  function accountData(entry: Entry): number | undefined {
+    if (!pulse.overdue()) return entry.slept ? undefined : sleeps;
+    queueMicrotask(noticeSleep);
+    return undefined;
+  }
+
+  function scheduleTick(): void {
+    clearTimeout(tickTimer);
+    tickTimer = setTimeout(() => {
+      if (!noticeSleep() && isOpen()) {
+        const now = Date.now();
+        // A clock set back must not hide a silence.
+        lastInboundAt = Math.min(lastInboundAt, now);
+        if (now - lastInboundAt > PONG_TIMEOUT_MS) ws.reconnect();
+        else if (send({ t: 'ping', d: { accounts: [...accounts.keys()] } })) removals.pingSent();
       }
-      if (send({ t: 'ping', d: { accounts: [...accounts.keys()] } })) removals.pingSent();
-      schedulePing();
+      if (!closed) scheduleTick();
     }, PING_INTERVAL_MS);
   }
+
+  const page = globalThis.document as Document | undefined;
+  const onVisibility = () => {
+    if (page?.visibilityState === 'visible') noticeSleep();
+  };
+  page?.addEventListener('visibilitychange', onVisibility);
+  scheduleTick();
 
   function ingestFrame(entry: Entry, data: ArrayBuffer, snapshot: boolean): void {
     entry.publishing = true;
@@ -349,6 +415,9 @@ export function createCosignedClient({
       entry.publishing = false;
     }
     entry.algoStarts.frameApplied();
+    const { loaded } = entry.exchange.store;
+    // Not `current`: a list the server can't complete must not keep a position from being closed.
+    if (entry.baseline && loaded.tickers && loaded.positions && loaded.orders) entry.slept = false;
     if (!snapshot) return;
     acceptFrameAccountSnapshot(entry.accountName, data);
     removals.readmitted(entry.accountName);
@@ -393,17 +462,18 @@ export function createCosignedClient({
     if (presentedProof) send({ t: 'resume', d: { resumeProof: presentedProof } });
     removals.connectionOpened(resumeId !== null);
     for (const entry of accounts.values()) sendInit(entry);
-    schedulePing();
+    scheduleTick();
     if (!closing) onConnection?.(true);
   };
 
   ws.onclose = (event) => {
-    clearTimeout(pingTimer);
     // A draining server released the session instead of parking it.
     if (event.code === DRAINING_CLOSE_CODE) {
       resumeId = null;
       resumeProof = null;
     }
+    // `noticeSleep` has dealt with the old connection, and an attempt it cuts short did not fail.
+    if (redialing) return;
     const dropped = connected;
     connected = false;
     if (dropped) connectionChanged();
@@ -417,7 +487,8 @@ export function createCosignedClient({
 
   ws.onmessage = (event: MessageEvent) => {
     const raw: unknown = event.data;
-    if (closed || typeof raw !== 'string') return;
+    // What arrived before the sleep is delivered after it, and is old.
+    if (closed || noticeSleep() || typeof raw !== 'string') return;
     served = true;
     // Every frame shows the socket is alive, echoes included.
     lastInboundAt = Date.now();
@@ -457,6 +528,7 @@ export function createCosignedClient({
 
   function forwardToServer(entry: Entry, op: string, data: unknown): void {
     const { accountName, instanceId, exchange } = entry;
+    noticeSleep();
     if (entry.attached && send({ t: 'msg', d: { op, data, instanceId, accountName } })) {
       entry.algoStarts.noteSent(op, data, exchange.store);
       return;
@@ -532,6 +604,7 @@ export function createCosignedClient({
       attached: false,
       baseline: false,
       current: false,
+      slept: false,
       onCurrent,
       initSentAt: -Infinity,
       publishing: false,
@@ -586,6 +659,7 @@ export function createCosignedClient({
     exchange.on('frameFed:needsSnapshot', onNeedsSnapshot);
     registerFrameAccount(accountName, exchangeName, undefined);
     registerSigningExchange(accountName, exchange);
+    setAccountDataSource(exchange, () => accountData(entry));
     accounts.set(accountName, entry);
     if (problem?.reason === 'tokenRefused') refuse(new TokenRefusedError(problem.message));
     sendInit(entry);
@@ -603,6 +677,14 @@ export function createCosignedClient({
   return {
     addAccount,
     /**
+     * Whether an order sent now would find its connection open and signed in. It informs only: an order
+     * is tried either way. Undefined until the first attempt to connect ends, and for a session whose
+     * orders go straight to the exchange.
+     */
+    get orderRouteOpen(): boolean | undefined {
+      return orders.open;
+    },
+    /**
      * Stops every account's session on the server, then closes the socket: at once, or when the
      * algos of the accounts it removed have stopped.
      */
@@ -610,10 +692,12 @@ export function createCosignedClient({
       if (closing) return;
       closing = true;
       for (const entry of [...accounts.values()]) entry.dispose();
+      orders.end();
       pageHasClient = false;
       stops.whenIdle(() => {
         closed = true;
-        clearTimeout(pingTimer);
+        clearTimeout(tickTimer);
+        page?.removeEventListener('visibilitychange', onVisibility);
         ws.close();
         orders.dispose();
       });
