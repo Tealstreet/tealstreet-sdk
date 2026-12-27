@@ -450,6 +450,7 @@ fn a_limit_rests_for_the_window_then_reports_its_fill() {
         ActionResult::Ended {
             filled: 0.2,
             reason: None,
+            unprotected: None,
         },
     );
     assert_eq!(
@@ -501,6 +502,7 @@ fn a_duplicate_answer_for_a_resting_limit_cancels_it() {
         ActionResult::Ended {
             filled: 0.0,
             reason: None,
+            unprotected: None,
         },
     );
     assert!(
@@ -539,6 +541,7 @@ fn an_unknown_answer_for_a_resting_limit_cancels_it() {
         ActionResult::Ended {
             filled: 0.0,
             reason: None,
+            unprotected: None,
         },
     );
     assert!(!host.engine.busy());
@@ -590,6 +593,7 @@ fn an_unknown_answer_for_a_running_chase_stops_it() {
         ActionResult::Ended {
             filled: 0.0,
             reason: None,
+            unprotected: None,
         },
     );
     assert!(!host.engine.busy());
@@ -611,6 +615,7 @@ fn a_limit_that_fills_before_expiry_is_never_cancelled() {
         ActionResult::Ended {
             filled: 0.5,
             reason: None,
+            unprotected: None,
         },
     );
     assert_eq!(
@@ -730,6 +735,7 @@ fn disarming_mid_firing_stops_it_and_cancels_resting_limits() {
         ActionResult::Ended {
             filled: 0.0,
             reason: None,
+            unprotected: None,
         },
     );
     assert!(!host.engine.busy());
@@ -811,6 +817,7 @@ fn a_chase_starts_and_the_next_action_proceeds() {
         ActionResult::Ended {
             filled: 0.5,
             reason: None,
+            unprotected: None,
         },
     );
     assert_eq!(
@@ -1213,6 +1220,7 @@ fn an_answer_that_fits_nothing_is_reported_and_stops_the_chase() {
         ActionResult::Ended {
             filled: 0.0,
             reason: None,
+            unprotected: None,
         },
     );
     assert!(!host.engine.busy());
@@ -1338,6 +1346,7 @@ fn disarming_stops_a_running_chase_and_waits_for_its_fill() {
         ActionResult::Ended {
             filled: 0.3,
             reason: Some("stopped".into()),
+            unprotected: None,
         },
     );
     assert_eq!(kinds(&steps), vec![SpikeEventKind::ChaseEnded]);
@@ -1412,6 +1421,7 @@ fn an_order_stopped_while_being_placed_is_cancelled_when_its_answer_arrives() {
         ActionResult::Ended {
             filled: 0.0,
             reason: None,
+            unprotected: None,
         },
     );
     assert!(!host.engine.busy());
@@ -1435,6 +1445,7 @@ fn an_order_stopped_while_being_placed_is_cancelled_when_its_answer_arrives() {
         ActionResult::Ended {
             filled: 0.1,
             reason: None,
+            unprotected: None,
         },
     );
     assert!(!host.engine.busy());
@@ -2284,6 +2295,7 @@ fn a_market_order_that_ends_short_at_placement_is_partial() {
         ActionResult::Ended {
             filled: 0.2,
             reason: None,
+            unprotected: None,
         },
     );
     assert_eq!(kinds(&steps)[0], SpikeEventKind::Partial);
@@ -2301,6 +2313,7 @@ fn a_limit_that_ends_before_its_placement_is_reported_is_partial() {
         ActionResult::Ended {
             filled: 0.2,
             reason: None,
+            unprotected: None,
         },
     );
     assert_eq!(
@@ -2459,6 +2472,7 @@ fn removing_a_rule_mid_firing_stops_it_and_cancels_its_limit() {
         ActionResult::Ended {
             filled: 0.0,
             reason: None,
+            unprotected: None,
         },
     );
     assert!(!host.engine.busy());
@@ -3017,4 +3031,181 @@ fn a_new_lease_holder_does_not_say_another_device_acted() {
         event.message.text,
         "BTCUSDT crossed a spike rule, but this device did not act (the trigger was already claimed, and no order is confirmed)"
     );
+}
+
+fn limit_rule() -> Value {
+    rule_with(
+        json!([{ "kind": "open", "side": "buy", "size": 0.5, "execution": { "style": "limit" } }]),
+        json!({ "mode": "once" }),
+    )
+}
+
+/// A 0.5 buy limit of one firing, its time up and its cancel asked for.
+fn cancelling_limit() -> (Host, u64) {
+    let mut host = Host::new(&[limit_rule()], 0.0);
+    host.price(0.0, 42_400.0);
+    let claim = records(&host.price(1_000.0, 42_000.0)).remove(0);
+    let (limit, _) = one_send(&host.land(&claim.id));
+    host.placed(limit, 0.5);
+    let steps = host.engine.tick(&host.view, 61_000.0);
+    assert_eq!(cancels(&steps), vec![(limit, vec![format!("o{limit}")])]);
+    (host, limit)
+}
+
+fn message_of(steps: &[Step], kind: SpikeEventKind) -> crate::host::messages::RuntimeMessage {
+    steps
+        .iter()
+        .find_map(|step| match step {
+            Step::Event(event) if event.kind == kind => Some(event.message.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no {kind:?} in {steps:?}"))
+}
+
+#[test]
+fn a_limit_kept_for_its_stop_is_reported_and_ends_the_firing() {
+    let (mut host, limit) = cancelling_limit();
+    let steps = host.resolve(
+        limit,
+        ActionResult::Kept {
+            filled: 0.2,
+            reason: Some("Stop price is too close".into()),
+        },
+    );
+    assert_eq!(
+        kinds(&steps),
+        vec![SpikeEventKind::Kept, SpikeEventKind::Done]
+    );
+    let message = message_of(&steps, SpikeEventKind::Kept);
+    assert_eq!(message.key, "trade.spike-trigger-kept");
+    assert!(
+        message.text.contains("filled 0.2 and stays open")
+            && message.text.contains("Stop price is too close"),
+        "{}",
+        message.text
+    );
+    assert!(!host.engine.busy());
+}
+
+#[test]
+fn a_fill_left_without_a_stop_is_reported_beside_the_partial() {
+    let (mut host, limit) = cancelling_limit();
+    let steps = host.resolve(
+        limit,
+        ActionResult::Ended {
+            filled: 0.3,
+            reason: None,
+            unprotected: Some(0.1),
+        },
+    );
+    assert_eq!(
+        kinds(&steps),
+        vec![
+            SpikeEventKind::Partial,
+            SpikeEventKind::Unprotected,
+            SpikeEventKind::Done
+        ]
+    );
+    let text = message_of(&steps, SpikeEventKind::Unprotected).text;
+    assert!(
+        text.contains("0.1 of") && text.contains("has no stop"),
+        "{text}"
+    );
+}
+
+fn unfinished(host: &Host) -> Unfinished {
+    let mut rows = host.engine.unfinished();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    rows.remove(0)
+}
+
+fn closed_text(host: &Host) -> String {
+    unfinished(host).message.expect("a notice").text
+}
+
+#[test]
+fn a_page_closing_names_the_steps_not_sent_and_not_confirmed() {
+    let mut host = Host::new(&[sams_rule()], 1.0);
+    assert!(host.engine.unfinished().is_empty());
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0)).remove(0);
+    let claiming = unfinished(&host);
+    assert_eq!(
+        (claiming.firing_id.as_str(), claiming.claimed),
+        (claim.id.as_str(), false)
+    );
+    assert!(claiming.resting.is_empty());
+    host.land(&claim.id);
+    assert!(unfinished(&host).claimed);
+    let text = closed_text(&host);
+    let part = |from: &str, to: &str| {
+        let start = text.find(from).unwrap() + from.len();
+        text[start..].split(to).next().unwrap().to_owned()
+    };
+    assert!(!part("Not confirmed: ", ". Not sent").is_empty(), "{text}");
+    let unsent = part("Not sent: ", "\u{0}");
+    assert!(
+        unsent.to_lowercase().contains("sell") && unsent.to_lowercase().contains("buy"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_page_closing_with_only_a_limit_resting_names_the_limit() {
+    let mut host = Host::new(&[limit_rule()], 0.0);
+    host.price(0.0, 42_400.0);
+    let claim = records(&host.price(1_000.0, 42_000.0)).remove(0);
+    let (limit, _) = one_send(&host.land(&claim.id));
+    host.placed(limit, 0.5);
+    let resting = |host: &Host| {
+        let row = unfinished(host);
+        assert_eq!(row.message, None, "every step went");
+        row.resting[0].order_ids.clone()
+    };
+    assert_eq!(resting(&host), [format!("o{limit}")]);
+    host.engine.tick(&host.view, 61_000.0);
+    assert_eq!(
+        resting(&host),
+        [format!("o{limit}")],
+        "a cancel may not land"
+    );
+    host.resolve(
+        limit,
+        ActionResult::Ended {
+            filled: 0.0,
+            reason: None,
+            unprotected: None,
+        },
+    );
+    assert!(host.engine.unfinished().is_empty());
+}
+
+#[test]
+fn a_page_closing_after_a_stop_says_nothing_twice() {
+    let mut rule = sams_rule();
+    let (mut host, _, _) = fired_host(rule.clone(), 1.0);
+    rule["armed"] = json!(false);
+    assert!(kinds(&disarm(&mut host, &rule, 2_000.0)).contains(&SpikeEventKind::Stopped));
+    assert_eq!(unfinished(&host).message, None);
+}
+
+#[test]
+fn a_page_closing_between_the_legs_of_a_hedged_close_says_which_part_went() {
+    let rule = rule_with(
+        json!([{ "kind": "close", "percent": 100, "side": "any", "execution": { "style": "market" } }]),
+        json!({ "mode": "once" }),
+    );
+    let mut host = Host::new(&[rule], 0.0);
+    host.view = hedged_view();
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0)).remove(0);
+    let (long, _) = one_send(&host.land(&claim.id));
+    let both = closed_text(&host);
+    assert!(
+        both.contains("Not confirmed") && both.contains("Not sent"),
+        "{both}"
+    );
+    let (_, _) = one_send(&host.placed(long, 2.0));
+    let last = closed_text(&host);
+    assert!(last.contains("Not confirmed"), "{last}");
 }

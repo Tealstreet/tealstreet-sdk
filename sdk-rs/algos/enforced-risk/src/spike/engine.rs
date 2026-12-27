@@ -137,8 +137,8 @@ pub enum ActionResult {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unprotected: Option<f64>,
     },
-    /// A resting limit the host did not cancel, because the venue would drop the stop of its filled
-    /// part and a separate one was not confirmed: it stays open with its attached stop.
+    /// A partly filled limit the host did not cancel: the venue would drop its attached stop (live
+    /// only once it fills whole on Hyperliquid) and a separate one was not confirmed.
     #[serde(rename_all = "camelCase")]
     Kept {
         filled: f64,
@@ -231,7 +231,7 @@ pub enum SpikeEventKind {
     Filled,
     Partial,
     Expired,
-    /// A limit left open past its time, since cancelling it would drop its filled part's stop.
+    /// A limit left open past its time: no stop for its filled part could be confirmed.
     Kept,
     /// A filled part has no stop.
     Unprotected,
@@ -1868,8 +1868,7 @@ impl SpikeEngine {
                 done = true;
             }
             (
-                Pending::Resting { sent, rest_ms, .. }
-                | Pending::Cancelling { sent, rest_ms, .. },
+                Pending::Resting { sent, rest_ms, .. } | Pending::Cancelling { sent, rest_ms, .. },
                 ActionResult::Ended {
                     filled,
                     unprotected,
@@ -2071,6 +2070,7 @@ impl SpikeEngine {
                         },
                     });
                     order.pending = Pending::Cancelling {
+                        order_ids: order_ids.clone(),
                         sent: *sent,
                         rest_ms: *rest_ms,
                     };

@@ -1279,3 +1279,95 @@ fn a_filled_entry_the_position_holds_counts_once_in_the_live_book() {
         "{first}"
     );
 }
+
+/// A whole firing through the spike engine's one entry, as a page drives it (TEAL-750).
+#[test]
+fn a_spike_rule_fires_over_json_and_names_what_a_closing_page_leaves() {
+    let setup = json!({"host": "web-1", "account": "Main", "accountKey": "key"}).to_string();
+    let mut host = super::spike::SpikeHost::new(&setup).unwrap();
+    let view = json!({
+        "venue": "binance",
+        "markets": [serde_json::to_value(crate::spike::plan::fixtures::market("BTCUSDT", 0.001, 0.1, None)).unwrap()],
+        "autoStopLabels": ["Main"],
+    });
+    let mut call = |now: f64, call: Value| -> Value {
+        let input = json!({"now": now, "view": view, "call": call}).to_string();
+        serde_json::from_str(&host.call(&input).unwrap()).unwrap()
+    };
+    let rule = json!({
+        "id": "r1", "account": "Main", "accountKey": "key", "symbol": "BTCUSDT",
+        "armed": true, "armedAt": T0, "updatedAt": T0,
+        "trigger": {"windowMs": 60_000, "threshold": {"kind": "absolute", "value": 300}, "direction": "either"},
+        "repeat": {"mode": "once"},
+        "actions": [{"kind": "open", "side": "buy", "size": 0.5, "execution": {"style": "limit"}}],
+    });
+    call(
+        0.0,
+        json!({"op": "setSettingsCurrent", "current": true, "revision": 7}),
+    );
+    call(
+        0.0,
+        json!({"op": "setStanding", "standing": "holder", "takeover": false}),
+    );
+    let idle = call(
+        0.0,
+        json!({"op": "configure", "rules": [rule], "firings": {}}),
+    );
+    assert_eq!(idle["watchedSymbols"], json!(["BTCUSDT"]));
+    assert_eq!(
+        (&idle["steps"], &idle["unfinished"]),
+        (&json!([]), &json!([]))
+    );
+    call(
+        0.0,
+        json!({"op": "observe", "symbol": "BTCUSDT", "last": 42_400.0}),
+    );
+    let fired = call(
+        1_000.0,
+        json!({"op": "observe", "symbol": "BTCUSDT", "last": 42_000.0}),
+    );
+    assert_eq!(fired["steps"][0]["step"], "record");
+    assert_eq!(fired["steps"][0]["criticalRevision"], 7);
+    assert_eq!(fired["unfinished"][0]["claimed"], false);
+    let firing = fired["steps"][0]["id"].clone();
+    let sent = call(
+        1_000.0,
+        json!({"op": "recordResult", "firing": firing, "result": "landed"}),
+    );
+    let send = sent["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|step| step["step"] == "send")
+        .unwrap()
+        .clone();
+    assert_eq!(send["action"]["execution"]["style"], "limit");
+    assert_eq!(
+        sent["unfinished"][0]["message"]["key"],
+        "trade.spike-trigger-page-closed"
+    );
+    let resting = call(
+        1_000.0,
+        json!({"op": "resolve", "id": send["id"], "result":
+        {"kind": "placed", "orderIds": ["o1"], "sent": 0.5}}),
+    );
+    assert_eq!(resting["nextWake"], 61_000.0);
+    assert_eq!(resting["unfinished"][0]["message"], Value::Null);
+    assert_eq!(
+        resting["unfinished"][0]["resting"][0]["orderIds"],
+        json!(["o1"])
+    );
+    let due = call(61_000.0, json!({"op": "tick"}));
+    assert_eq!(due["steps"][0]["target"]["orderIds"], json!(["o1"]));
+    let kept = call(
+        61_000.0,
+        json!({"op": "resolve", "id": send["id"], "result":
+        {"kind": "kept", "filled": 0.2}}),
+    );
+    assert_eq!(kept["steps"][0]["kind"], "kept");
+    assert_eq!(kept["unfinished"], json!([]));
+    assert!(
+        host.call(r#"{"now":0,"view":{"venue":"x"},"call":{"op":"nope"}}"#)
+            .is_err()
+    );
+}

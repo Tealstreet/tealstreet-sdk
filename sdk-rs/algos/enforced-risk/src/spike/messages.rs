@@ -197,7 +197,7 @@ pub fn expired(order: &RuntimeMessage, rest_s: f64) -> RuntimeMessage {
 pub fn kept(order: &RuntimeMessage, filled: f64, reason: Option<&str>) -> RuntimeMessage {
     runtime(
         "trade.spike-trigger-kept",
-        "Spike rule: {{order}} filled {{filled}} and stays open with its stop, because a separate stop for the filled part could not be confirmed{{reason}}. Set a stop before you cancel it.",
+        "Spike rule: {{order}} filled {{filled}} and stays open, because a stop for the filled part could not be confirmed{{reason}}. Its own stop starts only once it fills completely. Set a stop now.",
         [
             ("order", order.clone().into()),
             ("filled", Param::Number(filled)),
