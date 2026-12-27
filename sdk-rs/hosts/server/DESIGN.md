@@ -451,7 +451,8 @@ display/Sentry label and is not an ownership identifier. The router
 must return public 404 for `/lease/*`, as for `/proof/*` and `/admin/*`.
 
 `POST /lease/router-heartbeat` returns
-`{accepted, untracked, checkedAt, enforcing, graceUntil, bootId}` with Unix milliseconds.
+`{accepted, untracked, checkedAt, enforcing, graceUntil, bootId}` with Unix milliseconds,
+plus `openAddresses` for some partner sessions (below).
 `enforcing` is true only with enforcement on and no active explicit enable grace.
 The ACK stays conservative for the whole submitted batch, including users whose
 first heartbeat has already ended the missing-heartbeat exception. Users share
@@ -469,6 +470,28 @@ must force a new heartbeat rather than coalesce with an old ACK. No-proof
 takeover remains disabled by default and must not be enabled until both the box
 and router changes are deployed and re-reviewed. An ACK is not a release proof
 and never replaces the persisted maximum-issued `notAfter` and skew wait.
+
+### Open addresses of partner sessions
+
+A reply to a heartbeat naming one user may also carry `openAddresses`: 1 to 8 lowercase
+Hyperliquid account addresses that partner session has open on this box (`src/accounts/partner_accounts.rs`,
+TEAL-1244). It is absent when there are none, for every user outside partner sessions, and for a
+heartbeat naming several users, since the reply names no user. It says nothing about the lease:
+a router that does not know the field ignores it, and one that does must accept a reply without it.
+The router takes the app name from its own user id.
+
+- **Which accounts:** private mainnet `hyperliquid` and `hyperliquidspot` accounts; one address open
+  on both is listed once. Vaults are not listed.
+- **When:** after the account has loaded its orders and positions, and Hyperliquid's
+  `userRole` ties the proven signing key to the address: the wallet itself, the account its API
+  wallet belongs to, or a sub-account of that account. It stays listed for 60 seconds after the
+  account closes, so a visit shorter than a heartbeat is still seen.
+- **Never on a session or trading path:** each account is checked in its own task, which holds it
+  only weakly. Reads use their own HTTP client, one at a time and at least 10 seconds apart across
+  the box, because they share the box's Hyperliquid request weight with trading reads. No answer,
+  or a key Hyperliquid does not know yet, is asked again after 15 seconds, backing off to 5 minutes,
+  while the account is open. A confirmed result is reused for an hour.
+- **Memory only:** a restart starts empty and refills as accounts load again; the router keeps the history.
 
 A batch contains 1–256 distinct users, user IDs at most 512 bytes,
 and a body at most 256 KiB. Epoch and sequence are positive JS-safe integers.
@@ -1848,7 +1871,7 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   refusal, releases it at once. The observed stop gone does so only until it is refuted: once a stop sent
   before its backoff ended is refused again, later ones wait the backoff out, or a view that keeps dropping
   the order would draw a refused stop each time. The backoff lasts until an own whole stop is placed
-  or kept, or the trade ends: it outlives a sized stop, which is kept until a refuted backoff ends. A complete post-refusal relist that lists no
+  or kept, or the trade ends (the hold too, on an out-of-date order list as well, TEAL-1011): it outlives a sized stop, which is kept until a refuted backoff ends. A complete post-refusal relist that lists no
   blocker explains nothing, so it releases only once the backoff has run out, and repeat refusals keep
   growing it (TEAL-995; it used to resend at every relist).
   One refused with the private connection down is tried again once on the reconnect, refuted or not, and
