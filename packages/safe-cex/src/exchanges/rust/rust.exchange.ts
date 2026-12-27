@@ -2615,7 +2615,7 @@ export class RustEngineExchange extends BaseExchange {
     };
   };
 
-  /** Asked at admission, after each wait and as the request goes out: a pause can fall anywhere between. */
+  /** Asked at admission, after each wait and before each send, never of an answer: a pause can fall anywhere. */
   private captureCurrentData = (method: string, args: unknown[]): (() => void) | undefined => {
     const source = this.accountDataSource;
     return source && captureAccountData(source, method, args);
@@ -3733,12 +3733,14 @@ export class RustEngineExchange extends BaseExchange {
       timing,
       timeoutMs,
       assertCurrent,
+      beforeSend,
       cancelRequestId,
     }: {
       report?: boolean;
       timing?: WriteTiming;
       timeoutMs?: number;
       assertCurrent?: () => void;
+      beforeSend?: (wrote: boolean) => void;
       cancelRequestId?: string;
     } = {},
   ): Promise<T> => {
@@ -3762,6 +3764,7 @@ export class RustEngineExchange extends BaseExchange {
       }
       const options = {
         ...(assertCurrent ? { assertCurrent } : {}),
+        ...(beforeSend ? { beforeSend } : {}),
         ...(timing ? { onStage: timing.mark } : {}),
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       };
@@ -3870,12 +3873,18 @@ export class RustEngineExchange extends BaseExchange {
     command: { op: string; [field: string]: unknown },
     assertCurrent?: () => void,
     cancelRequestId?: string,
+    beforeSend?: (wrote: boolean) => void,
   ): Promise<T> => {
     try {
       if (command.op === 'placeOrders' || command.op === 'amendOrder' || command.op === 'amendOrderWithSymbol') {
         this.assertAcceptingNewOrders();
       }
-      const result = await this.command<T>(command, { timing: claimed.timing, assertCurrent, cancelRequestId });
+      const result = await this.command<T>(command, {
+        timing: claimed.timing,
+        assertCurrent,
+        beforeSend,
+        cancelRequestId,
+      });
       if (claimed.owned) emitWriteTiming(this, claimed.timing, 'ok');
       return result;
     } catch (error) {
@@ -3957,7 +3966,7 @@ export class RustEngineExchange extends BaseExchange {
     if (capabilities.stpControls) for (const order of orders) this.validateAsterStp(order.stpMode);
     for (const order of orders) this.attemptedPlacementSymbols.add(order.symbol);
     assertCurrent();
-    return this.writeCommand<string[]>(timing, { op: 'placeOrders', orders }, assertCurrentData);
+    return this.writeCommand<string[]>(timing, { op: 'placeOrders', orders }, undefined, undefined, assertCurrentData);
   };
 
   placeOrder = async (opts: AsterDEXPlaceOrderOpts) => {
@@ -3968,14 +3977,9 @@ export class RustEngineExchange extends BaseExchange {
   updateOrder = async (options: UpdateOrderOpts) => {
     const admitted = this.isWorkerMirror ? this.captureWorkerAdmission() : undefined;
     const assertCurrentData = this.captureCurrentData('updateOrder', [options]);
-    const assertCurrent =
-      admitted || assertCurrentData
-        ? () => {
-            admitted?.('updateOrder', [options]);
-            assertCurrentData?.();
-          }
-        : undefined;
+    const assertCurrent = admitted && (() => admitted('updateOrder', [options]));
     assertCurrent?.();
+    assertCurrentData?.();
     const { order, update } = options;
     const timing = claimWriteTiming('amendOrder');
     const price = 'price' in update ? update.price : undefined;
@@ -3995,6 +3999,12 @@ export class RustEngineExchange extends BaseExchange {
         ...('amount' in update ? { amount: update.amount } : {}),
       },
       assertCurrent,
+      undefined,
+      // Once its old order is cancelled the new one must follow, or the order is lost.
+      assertCurrentData &&
+        ((wrote) => {
+          if (!wrote) assertCurrentData();
+        }),
     );
     return Array.isArray(result) ? result : withReplacementClientOrderId(result.orderIds, result.clientOrderId);
   };

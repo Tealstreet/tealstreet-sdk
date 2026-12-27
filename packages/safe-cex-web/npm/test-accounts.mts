@@ -123,13 +123,22 @@ assert.deepEqual(changes, [true, false, true, false, true]);
 assert.deepEqual(actions, []);
 const { exchange } = account;
 const sent = (): any => actions.pop();
+const hasSent = () => actions.length > 0;
 const marketBuy = { ...limitBuy, type: 'market', price: undefined };
 const { socket: silent } = server.inits.at(-1)!;
 server.answers = false;
-const clock = Date.now;
+// Both `Date.now()` and `new Date()` move, as they do when a device wakes.
+const RealDate = Date;
+let sleptFor = 0;
+globalThis.Date = class extends RealDate {
+  constructor(...at: any[]) {
+    super(...((at.length ? at : [RealDate.now() + sleptFor]) as [number]));
+  }
+  static now = () => RealDate.now() + sleptFor;
+} as DateConstructor;
 // One was on its way through the engine when the phone fell asleep.
 const caught = exchange.placeOrder(marketBuy);
-Date.now = () => clock() + 60_000;
+sleptFor = 60_000;
 await assert.rejects(caught, { outcome: 'notSent' });
 await assert.rejects(exchange.placeOrder(marketBuy), { message: /may be old/, outcome: 'notSent' });
 assert.deepEqual(actions, []);
@@ -148,6 +157,33 @@ await exchange.placeOrder(marketBuy);
 assert.equal(actions.length, 1);
 assert(Number(sent().orders[0].p) <= 42_001, 'a market order used the price from before the sleep');
 assert.deepEqual(changes.splice(-2), [false, true]);
+
+// An answer that comes back after a sleep counts: only an order nobody answered is unknown.
+server.answers = true;
+server.loaded = COMPLETE;
+for (const [what, send] of [
+  ['a market order', () => exchange.placeOrder(marketBuy)],
+  ['an edit', () => exchange.updateOrder({ order: restingOrder, update: { price: 39_000 } })],
+  ['a cancel', () => exchange.cancelOrders([restingOrder])],
+] as const) {
+  while (!account.current) await settle();
+  let answer = () => {};
+  venue.answers = new Promise((resolve) => (answer = resolve));
+  const registered: number = server.inits.length;
+  const result = send();
+  while (!hasSent()) await settle();
+  sleptFor += 60_000;
+  // The page has noticed the sleep, and has a new connection, by the time the answer is read.
+  server.inits.at(-1)!.socket.receive({ t: 'echo', d: { id: 1 } });
+  while (server.inits.length === registered) await settle();
+  answer();
+  await assert.doesNotReject(result, `${what} that was answered`);
+  sent();
+  assert.equal(hasSent(), false, `${what} was sent twice`);
+}
+while (!account.current) await settle();
+venue.answers = undefined;
+changes.splice(5);
 
 // Removing it says so once.
 account.dispose();

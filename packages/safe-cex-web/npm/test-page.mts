@@ -1,6 +1,6 @@
 // The packed client, with its released engine, in a page whose every connection is a stub that
 // gives recorded answers. Nothing leaves this process.
-import type { Market, Order, Ticker } from '@tealstreet/safe-cex/src/types';
+import type { Market, Order, Position, Ticker } from '@tealstreet/safe-cex/src/types';
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -50,6 +50,8 @@ export const actions: any[] = [];
 export const approvals = new Map<string, string>();
 /** What Hyperliquid answers when asked about an address, unless a test changes that. */
 export const venue = {
+  /** What its answer to an order waits for. */
+  answers: undefined as Promise<void> | undefined,
   userRole(user: string): object {
     const owner = approvals.get(user.toLowerCase());
     return owner ? { role: 'agent', data: { user: owner } } : { role: 'missing' };
@@ -92,7 +94,9 @@ page.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   hosts.add(url.origin);
   assert.equal(url.origin, VENUE, `the page asked ${url.origin}`);
   const body = JSON.parse(request ? await request.text() : String(init?.body));
-  return Response.json(answer(url, body));
+  const answered = answer(url, body);
+  if (url.pathname === '/exchange') await venue.answers;
+  return Response.json(answered);
 };
 page.XMLHttpRequest = class {
   open(_: string, url: string) {
@@ -146,7 +150,11 @@ export const ticker = {
   ...{ percentage: 0, fundingRate: 0, volume: 0, quoteVolume: 0, openInterest: 0 },
 } as Ticker;
 
-const account = { orders: [restingOrder], positions: [], balance: { used: 0, free: 1, total: 1, upnl: 0 } };
+export const account = {
+  orders: [restingOrder],
+  positions: [] as Position[],
+  balance: { used: 0, free: 1, total: 1, upnl: 0 },
+};
 const LOADED = { markets: true, tickers: true, balance: true, orders: true, positions: true, positionsComplete: true };
 
 /** The hosted server: every account it was sent, and what it knows of each when asked for a snapshot. */

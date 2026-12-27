@@ -1117,9 +1117,9 @@ const createAxiosHttpOverWebsocketAdapter = (
     tunnelLatency: () => lastSocket?.tunnelLatency,
     prepare: (config: InternalAxiosRequestConfig) => prepare(config),
     prepareLegacy: (config: InternalAxiosRequestConfig) => prepare(config, true),
-    /** Replaces this adapter's own sockets. A request already handed to one fails, and is never sent again. */
+    /** Replaces this adapter's own sockets. A request one already took and nobody answers fails, and is never sent again. */
     reconnect: () => {
-      for (const socket of ownedSockets.values()) socket.ws?.reconnect();
+      for (const socket of ownedSockets.values()) socket.replaceSocket();
     },
     dispose: () => {
       if (disposed) return;

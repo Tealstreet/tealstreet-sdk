@@ -387,7 +387,7 @@ describe('manual page writes never fall back to the hosted RPC', () => {
     expect(() => market.beforeSend!(true)).toThrow('may be old');
     expect(() => edit.beforeSend!(false)).toThrow('may be old');
     // Its old order may be gone by now: the replacement still goes out.
-    expect(() => edit.beforeSend!(true)).not.toThrow();
+    expect(edit.beforeSend!(true)).toBeUndefined();
   });
 
   it('times out locally and never sends after late readiness', async () => {
