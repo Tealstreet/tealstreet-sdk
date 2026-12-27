@@ -1692,11 +1692,13 @@ impl Trading {
                 message = format!("{note}: {message}");
             }
             if declined {
-                message = match (&replace_reason, &envelope) {
-                    (_, Ok(e)) if !e.msg.is_empty() && e.code != 0 => e.msg.to_string(),
-                    (Some(reason), _) => reason.clone(),
-                    _ => String::new(),
-                };
+                message = envelope
+                    .as_ref()
+                    .ok()
+                    .filter(|e| e.code != 0 && !e.msg.is_empty())
+                    .map(|e| e.msg.to_string())
+                    .or_else(|| replace_reason.clone())
+                    .unwrap_or_default();
             }
             // Gateway codes (100xxx) and stale timestamps precede the backend's cancel;
             // any other refusal may follow it under STOP_ON_FAILURE (TEAL-32).
