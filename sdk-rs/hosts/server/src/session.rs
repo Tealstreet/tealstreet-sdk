@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use tokio::task::JoinHandle;
 
 pub(crate) mod bounds;
-mod history_completeness;
+pub(crate) mod history_completeness;
 mod order_actions;
 pub(crate) mod order_frames;
 mod settings;

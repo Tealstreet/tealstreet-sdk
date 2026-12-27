@@ -956,7 +956,11 @@ off, and no host notify means no link.
   The Tap sends each execution as a `fill` with `replayed: true`, no `clientPresent` and
   no push section, `occurredAt` the venue time, keyed `replayed_fill_key` (order and
   execution), with the live fill's AGT-196 `fillKey` and `placedHere`; `partiallyFilled`,
-  since one execution never proves the order done. A window keeps its oldest 100 fills.
+  since one execution never proves the order done. A window sends at most 100 fills, the
+  oldest of each read. A read that covers only part of the window (`history.incomplete`,
+  which `Port::settle` keeps for the replay's own command) sends what it read and warns with
+  the reason and row count; a failed page or a budget refusal is read once more after 60 s,
+  sending only the fills still missing.
 
 ## DELEGATED reconnect resume
 

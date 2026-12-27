@@ -158,15 +158,57 @@ pub(crate) struct ReplayedFill {
     pub realized_pnl: Option<f64>,
 }
 
-/// The executions in `from_ms..=to_ms`, oldest first, at most
-/// `MAX_REPLAYED_FILLS`, and how many past that were dropped. A venue may
+/// What a fills read could not cover (the engine's `history.incomplete`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Gap {
+    pub reason: &'static str,
+    /// A later read may cover it: a page failed or the request budget refused it.
+    /// A stalled cursor, a page cap or a retention limit would only end the same way.
+    pub may_fill: bool,
+}
+
+impl Gap {
+    pub(crate) fn from_fields(fields: &serde_json::Value) -> Self {
+        use safe_cex_engine::history::IncompleteReason;
+        let reason = crate::session::history_completeness::known_reason(fields);
+        let refused = fields["requestBudgetRefused"] == true;
+        Self {
+            reason: reason.unwrap_or("unknown"),
+            may_fill: refused || reason == Some(IncompleteReason::LaterPageFailed.code()),
+        }
+    }
+}
+
+/// The fills one window has sent, so reading it again sends only what is new.
+#[derive(Default)]
+pub(crate) struct Sent(std::collections::HashSet<(String, String)>);
+
+impl Sent {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The fills to send now, at most `MAX_REPLAYED_FILLS` for the whole
+    /// window, and how many past that were dropped.
+    pub(crate) fn admit(&mut self, mut fills: Vec<ReplayedFill>) -> (Vec<ReplayedFill>, usize) {
+        let key = |fill: &ReplayedFill| (fill.order_id.clone(), fill.execution_id.clone());
+        fills.retain(|fill| !self.0.contains(&key(fill)));
+        let room = MAX_REPLAYED_FILLS.saturating_sub(self.0.len());
+        let dropped = fills.len().saturating_sub(room);
+        fills.truncate(room);
+        self.0.extend(fills.iter().map(key));
+        (fills, dropped)
+    }
+}
+
+/// The executions in `from_ms..=to_ms`, oldest first. A venue may
 /// ignore a bound, so the window is applied here too. An execution without
 /// its order id cannot carry the AGT-196 claim, so it is not replayed.
 pub(crate) fn parse(
     result: &str,
     from_ms: u64,
     to_ms: u64,
-) -> Result<(Vec<ReplayedFill>, usize), serde_json::Error> {
+) -> Result<Vec<ReplayedFill>, serde_json::Error> {
     let rows: Vec<Execution> = serde_json::from_str(result)?;
     let mut fills: Vec<ReplayedFill> = rows
         .into_iter()
@@ -202,9 +244,7 @@ pub(crate) fn parse(
         ))
     });
     fills.dedup_by(|a, b| a.order_id == b.order_id && a.execution_id == b.execution_id);
-    let dropped = fills.len().saturating_sub(MAX_REPLAYED_FILLS);
-    fills.truncate(MAX_REPLAYED_FILLS);
-    Ok((fills, dropped))
+    Ok(fills)
 }
 
 impl ReplayedFill {
@@ -338,8 +378,7 @@ mod tests {
             row("e1", "o1", at(FROM)),
             {"id":"orphan","timestamp":at(FROM + 1),"symbol":"BTCUSDT","price":1.0,"qty":1.0,"side":"sell"},
         ]);
-        let (fills, dropped) = parse(&rows.to_string(), FROM, TO).unwrap();
-        assert_eq!(dropped, 0);
+        let fills = parse(&rows.to_string(), FROM, TO).unwrap();
         let ids: Vec<_> = fills.iter().map(|f| f.execution_id.as_str()).collect();
         assert_eq!(ids, ["e1", "e3", "e2"]);
         assert_eq!(fills[0].occurred_at, FROM);
@@ -353,20 +392,60 @@ mod tests {
         let rows = serde_json::json!([
             {"timestamp":FROM as f64 / 1000.0,"symbol":"ETHUSDT","orderId":"o9","price":2.0,"qty":3.0,"side":"sell"},
         ]);
-        let (fills, _) = parse(&rows.to_string(), FROM, TO).unwrap();
+        let fills = parse(&rows.to_string(), FROM, TO).unwrap();
         assert_eq!(fills[0].execution_id, format!("{FROM}:2:3"));
         assert_eq!(fills[0].fee, None);
     }
 
     #[test]
-    fn replay_parse_caps_a_window_and_counts_the_rest() {
+    fn a_window_sends_its_oldest_fills_once_up_to_the_cap() {
         let rows: Vec<_> = (0..MAX_REPLAYED_FILLS as u64 + 5)
             .map(|n| row(&format!("e{n:03}"), "o1", (FROM + n) as f64 / 1000.0))
             .collect();
-        let (fills, dropped) = parse(&serde_json::Value::from(rows).to_string(), FROM, TO).unwrap();
-        assert_eq!(fills.len(), MAX_REPLAYED_FILLS);
-        assert_eq!(dropped, 5);
-        assert_eq!(fills[0].execution_id, "e000");
+        let all = parse(&serde_json::Value::from(rows).to_string(), FROM, TO).unwrap();
+        let mut sent = Sent::default();
+        let (first, dropped) = sent.admit(all[2..4].to_vec());
+        assert_eq!((first.len(), dropped), (2, 0));
+        let (rest, dropped) = sent.admit(all);
+        assert_eq!((rest.len(), dropped), (MAX_REPLAYED_FILLS - 2, 5));
+        let ids: Vec<_> = rest[..3].iter().map(|f| f.execution_id.as_str()).collect();
+        assert_eq!(ids, ["e000", "e001", "e004"], "never one already sent");
+        assert_eq!(sent.len(), MAX_REPLAYED_FILLS);
+    }
+
+    #[test]
+    fn only_a_gap_a_later_read_may_cover_is_worth_reading_again() {
+        let gap = |fields| Gap::from_fields(&fields);
+        for (fields, reason, may_fill) in [
+            (
+                serde_json::json!({"reason":"laterPageFailed"}),
+                "laterPageFailed",
+                true,
+            ),
+            (
+                serde_json::json!({"reason":"coverageGap","requestBudgetRefused":true}),
+                "coverageGap",
+                true,
+            ),
+            (
+                serde_json::json!({"reason":"cursorStalled"}),
+                "cursorStalled",
+                false,
+            ),
+            (
+                serde_json::json!({"reason":"pageBudget"}),
+                "pageBudget",
+                false,
+            ),
+            (
+                serde_json::json!({"reason":"retentionLimit"}),
+                "retentionLimit",
+                false,
+            ),
+            (serde_json::json!({"reason":"new words"}), "unknown", false),
+        ] {
+            assert_eq!(gap(fields), Gap { reason, may_fill });
+        }
     }
 
     #[test]
@@ -376,7 +455,7 @@ mod tests {
 
     #[test]
     fn replayed_fill_body_is_a_partial_fill_with_its_amounts() {
-        let (fills, _) = parse(
+        let fills = parse(
             &serde_json::json!([row("e1", "o1", FROM as f64 / 1000.0)]).to_string(),
             FROM,
             TO,

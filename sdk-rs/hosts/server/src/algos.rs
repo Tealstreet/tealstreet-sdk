@@ -1000,6 +1000,8 @@ pub(crate) struct Port {
     /// Commands whose pre-dispatch refusal settles them `NotSent`: Resident Auto SL writes (which
     /// also retain native write evidence) and the host's own venue reads (`venue_answer`).
     resident_commands: RefCell<std::collections::HashSet<CommandId>>,
+    /// The history reads awaiting an answer, each with the gap its answer has, if any.
+    history_gaps: RefCell<HashMap<CommandId, Option<crate::event_link::replay::Gap>>>,
     /// The resident Auto SL's inputs, where the account runs one.
     resident: std::cell::OnceCell<mpsc::UnboundedSender<crate::resident_auto_stop::Input>>,
     name: String,
@@ -1398,6 +1400,7 @@ impl Port {
             next: Cell::new(0),
             pending: RefCell::default(),
             resident_commands: RefCell::default(),
+            history_gaps: RefCell::default(),
             resident: Default::default(),
             name: "main".into(),
             who: crate::audit::Who {
@@ -1913,6 +1916,19 @@ impl Port {
     }
 
     fn settle(&self, notice: &Value) {
+        // The engine tells a partial history read's gap just before the `done` with its rows.
+        if notice["type"] == "event" && notice["code"] == "history.incomplete" {
+            let owner =
+                crate::session::history_completeness::command_owner(&notice["fields"]["command"]);
+            if let Some(id) = owner
+                && let Some(gap) = self.history_gaps.borrow_mut().get_mut(&id)
+            {
+                *gap = Some(crate::event_link::replay::Gap::from_fields(
+                    &notice["fields"],
+                ));
+            }
+            return;
+        }
         let Some(id) = notice["command"]
             .as_u64()
             .and_then(|id| u32::try_from(id).ok())
@@ -2175,20 +2191,32 @@ async fn venue_read(port: &Port, action: VenueAction) -> Option<Value> {
     venue_answer(port, action, None).await.ok().flatten()
 }
 
-/// Marked so a refusal before dispatch settles it `NotSent` at once, and bounded past the
-/// engine's own command wait, so a lost answer cannot hold the caller (or its signer hold) forever.
 async fn venue_answer(
     port: &Port,
     action: VenueAction,
     authority: Option<safe_cex_engine::CommandAuthority>,
 ) -> Result<Option<Value>, VenueError> {
     let id = port.next_command_id();
-    port.resident_commands.borrow_mut().insert(id);
-    let _mark = ReadMark(port, id);
     let command = Command::Venue {
         command: id,
         action,
     };
+    let reply = bounded_read(port, id, command, authority).await?;
+    Ok(serde_json::from_str::<Value>(&reply)
+        .ok()
+        .filter(|value| !value.is_null()))
+}
+
+/// Marked so a refusal before dispatch settles it `NotSent` at once, and bounded past the
+/// engine's own command wait, so a lost answer cannot hold the caller (or its signer hold) forever.
+async fn bounded_read(
+    port: &Port,
+    id: CommandId,
+    command: Command,
+    authority: Option<safe_cex_engine::CommandAuthority>,
+) -> Result<String, VenueError> {
+    port.resident_commands.borrow_mut().insert(id);
+    let _mark = ReadMark(port, id);
     let command = match authority {
         Some(authority) => port.command_with_authority(command, authority),
         None => port.command(command),
@@ -2198,16 +2226,14 @@ async fn venue_answer(
         port.pending.borrow_mut().remove(&id);
         return Err(VenueError::new("the venue read was not answered").outcome(Outcome::Unknown));
     };
-    Ok(serde_json::from_str::<Value>(&reply?)
-        .ok()
-        .filter(|value| !value.is_null()))
+    reply
 }
 
 /// The engine answers every command it accepted within its own wait; this is only the backstop.
 const VENUE_READ_LIMIT: Duration =
     Duration::from_millis(safe_cex_engine::DEFAULT_COMMAND_WAIT_MS as u64 + 10_000);
 
-/// Unmarks a venue read once it is over, so its id never stays marked for a later command.
+/// Unmarks a read once it is over, so its id never stays marked for a later command.
 struct ReadMark<'a>(&'a Port, CommandId);
 
 impl Drop for ReadMark<'_> {
@@ -2281,29 +2307,82 @@ async fn ensure_referrer(port: Rc<Port>) {
 const REFERRER_GAVE_UP: &str =
     "Hyperliquid referral code not set: the account was never quiet long enough to send it";
 
-/// §10.4: one account-wide fills read for the window, through the same typed
-/// read as `fetchHistoricalFills` and under the account's venue budget.
+/// How long after a partial read its gap is read again, once.
+const REPLAY_AGAIN_AFTER: Duration = Duration::from_secs(60);
+
+/// §10.4: the window's fills, through the same typed read as `fetchHistoricalFills` and under
+/// the account's venue budget. A gap a later read may fill is read once more; what a read
+/// could not cover is always logged, never replayed as if it were the whole window.
 async fn replay_fills(port: Rc<Port>, tap: Rc<crate::algo_notify::Tap>, from_ms: u64, to_ms: u64) {
+    use crate::event_link::replay::{MAX_REPLAYED_FILLS, Sent};
+    let mut sent = Sent::default();
+    let Some(gap) = replay_window(&port, &tap, &mut sent, from_ms, to_ms).await else {
+        return;
+    };
+    if !gap.may_fill || sent.len() >= MAX_REPLAYED_FILLS {
+        return;
+    }
+    tokio::time::sleep(REPLAY_AGAIN_AFTER).await;
+    replay_window(&port, &tap, &mut sent, from_ms, to_ms).await;
+}
+
+/// One read of the window: sends the fills not in `sent` yet and returns the gap it left.
+async fn replay_window(
+    port: &Port,
+    tap: &crate::algo_notify::Tap,
+    sent: &mut crate::event_link::replay::Sent,
+    from_ms: u64,
+    to_ms: u64,
+) -> Option<crate::event_link::replay::Gap> {
     use crate::event_link::replay;
-    let read = port.command(replay::query(port.next_command_id(), from_ms, to_ms));
-    let result = match read.await {
-        Ok(result) => result,
+    let (result, gap) = match history_answer(port, |id| replay::query(id, from_ms, to_ms)).await {
+        Ok(answer) => answer,
         Err(error) => {
             crate::state::Log::warn(&format!("fill replay read failed: {}", error.message));
-            return;
+            return None;
         }
     };
-    match replay::parse(&result, from_ms, to_ms) {
-        Ok((fills, dropped)) => {
-            if dropped > 0 {
-                crate::state::Log::warn(&format!(
-                    "fill replay kept the first {} fills, dropped {dropped}",
-                    fills.len()
-                ));
-            }
-            tap.replay_fills(fills);
-        }
-        Err(_) => crate::state::Log::warn("fill replay: unreadable fills result"),
+    let Ok(fills) = replay::parse(&result, from_ms, to_ms) else {
+        crate::state::Log::warn("fill replay: unreadable fills result");
+        return None;
+    };
+    if let Some(gap) = &gap {
+        crate::state::Log::warn(&format!(
+            "fill replay read only part of its window ({}): {} fills read",
+            gap.reason,
+            fills.len()
+        ));
+    }
+    let (fills, dropped) = sent.admit(fills);
+    if dropped > 0 {
+        crate::state::Log::warn(&format!(
+            "fill replay kept the first {} fills, dropped {dropped}",
+            sent.len()
+        ));
+    }
+    tap.replay_fills(fills);
+    gap
+}
+
+/// A history read's rows and, where they are not the whole range, the gap the engine told.
+async fn history_answer(
+    port: &Port,
+    query: impl FnOnce(CommandId) -> Command,
+) -> Result<(String, Option<crate::event_link::replay::Gap>), VenueError> {
+    let id = port.next_command_id();
+    port.history_gaps.borrow_mut().insert(id, None);
+    let _watch = GapWatch(port, id);
+    let result = bounded_read(port, id, query(id), None).await?;
+    let gap = port.history_gaps.borrow_mut().remove(&id).flatten();
+    Ok((result, gap))
+}
+
+/// Stops recording a history read's gap once the read is over, however it ended.
+struct GapWatch<'a>(&'a Port, CommandId);
+
+impl Drop for GapWatch<'_> {
+    fn drop(&mut self) {
+        self.0.history_gaps.borrow_mut().remove(&self.1);
     }
 }
 
@@ -2428,6 +2507,7 @@ pub(crate) async fn run_with_identity(
         next: Cell::new(0),
         pending: RefCell::default(),
         resident_commands: RefCell::default(),
+        history_gaps: RefCell::default(),
         resident: Default::default(),
         name: name.clone(),
         who: who.clone(),
@@ -2723,6 +2803,7 @@ pub(crate) async fn run_with_identity(
                     let readable = crate::event_link::replay::replays(&who.venue)
                         && port.capabilities().fill_history;
                     match &tap {
+                        // A draining account still reads: a replay starts no order or job.
                         Some(tap) if readable && running.io_allowed() => {
                             cx.spawn(replay_fills(port.clone(), tap.clone(), from_ms, to_ms));
                         }
@@ -4036,6 +4117,7 @@ mod tests {
                     next: Cell::new(0),
                     pending: RefCell::default(),
                     resident_commands: RefCell::default(),
+                    history_gaps: RefCell::default(),
                     order_view: Cell::default(),
                     resident: Default::default(),
                     name: "main".into(),
