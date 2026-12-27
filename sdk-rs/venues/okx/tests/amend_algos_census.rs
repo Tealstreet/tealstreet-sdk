@@ -723,7 +723,7 @@ fn replacement_sent_after(rtt: f64, push: f64) -> Option<f64> {
     }
 }
 
-/// TEAL-929: break-even tries its replacement stop for 6 s (`FENCED_REPLACEMENT_WAIT_MS`).
+/// TEAL-929: a replacement stop must go out well inside a hosted action's 10 s limit.
 /// A cancel push during the re-read makes OKX read again at 2 s, so 3 s was too short.
 #[test]
 fn a_replacement_stop_is_sent_within_break_evens_wait_on_a_slow_connection() {

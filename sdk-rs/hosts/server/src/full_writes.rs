@@ -32,6 +32,7 @@ pub(crate) fn order(v: &Value, close: bool) -> bool {
         "bybitSlippageToleranceTicks",
         "impliedVolatility",
         "attachedStopScope",
+        "replacesOrderId",
     ];
     let Some(fields) = v.as_object() else {
         return false;
@@ -113,11 +114,13 @@ pub(crate) fn order(v: &Value, close: bool) -> bool {
             return false;
         }
     }
-    if fields
-        .get("clientOrderId")
-        .is_some_and(|v| !v.as_str().is_some_and(text))
-    {
-        return false;
+    for key in ["clientOrderId", "replacesOrderId"] {
+        if fields
+            .get(key)
+            .is_some_and(|v| !v.as_str().is_some_and(text))
+        {
+            return false;
+        }
     }
     if let Some(bbo) = fields.get("bybitBbo") {
         let Some(bbo) = bbo.as_object() else {
@@ -510,6 +513,17 @@ mod tests {
         ] {
             let mut invalid = entry.clone();
             invalid["attachedStopScope"] = scope;
+            assert!(!order(&invalid, false), "{invalid}");
+        }
+    }
+    #[test]
+    fn a_replacement_names_the_stop_it_replaces_by_a_bounded_id() {
+        let stop = json!({"symbol":"BTC-CDE","type":"stop_market","side":"buy","amount":2,
+            "triggerPrice":105,"reduceOnly":true,"replacesOrderId":"old-stop"});
+        assert!(order(&stop, false));
+        for name in [json!(""), json!(1), Value::Null] {
+            let mut invalid = stop.clone();
+            invalid["replacesOrderId"] = name;
             assert!(!order(&invalid, false), "{invalid}");
         }
     }

@@ -29,3 +29,20 @@ code (`M87`).
 `tests/fixtures/symbol-resolution.json` runs here (`tests/symbol_resolution.rs`) and
 against the TS parity copy `packages/safe-cex/src/utils/symbolResolver.ts`; change all
 three together.
+
+`named_market` (`named.rs`, TEAL-656, TEAL-566) is the rule for an order nobody is watching. It is
+success first too: a crypto exchange's prefix is only a hint, and another USD quote stands in where the
+written one is not listed. Until TEAL-566 it refused every other exchange's prefix and quote; do not
+restore that. But trading a different asset is never a success, so it refuses, and names the markets:
+- a tie (`Ambiguous`) and another contract multiple (`Multiplier`);
+- a stock ticker (`NYSE:W`) unless the market is one the venue marks as a stock (`MarketFacts::kind`) or a
+  builder DEX's (`NoStockMarket`, no names): many tickers are also coins. `listing_of` is the prefix list;
+- a bare ticker behind a prefix nobody knows, for the same reason. With a quote it goes ahead;
+- another builder DEX's market for `HIP3NEWDEX:`, `NEWDEX|` or a listed DEX's name. Those are part of the
+  market's name, not hints, also for a DEX not yet in `HYPERLIQUID_BUILDERS`, the one list;
+- an inverse contract the text does not name. `USD` alone never does: OKX quotes its inverse swaps in it.
+
+The nearest reading wins, in `Reach` order. The box's automation route reads it through
+`named_account_market`, which adds the venue's marks: only Bybit publishes them to the store today, so a
+stock listed on Binance needs its own symbol. The cases shared with the router are the server's
+`automation-symbols.json`.

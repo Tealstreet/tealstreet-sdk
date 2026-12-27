@@ -1,6 +1,19 @@
 import { StoreWorkerPayload } from '../StoreWorkerPayload';
 import { BaseHandler } from './BaseHandler';
 
+type TickerInterestState = { tickerInterest?: unknown; visibleTickers?: unknown };
+
+/** The arguments of `setTickerInterest` a `ui:state` payload carries, if any. */
+export function tickerInterestOf(
+  data: TickerInterestState | undefined,
+): [interest: string[] | 'all', visible?: string[]] | undefined {
+  const interest = data?.tickerInterest;
+  const symbols = (list: unknown[]) => list.filter((symbol): symbol is string => typeof symbol === 'string');
+  if (Array.isArray(interest)) return [symbols(interest)];
+  if (interest !== 'all') return undefined;
+  return Array.isArray(data?.visibleTickers) ? [interest, symbols(data.visibleTickers)] : [interest];
+}
+
 export class UiStateHandler extends BaseHandler {
   handle(payload: StoreWorkerPayload): void {
     switch (payload.op) {
@@ -8,6 +21,7 @@ export class UiStateHandler extends BaseHandler {
         this.handleActiveSymbolsChange(payload.data);
         this.handleActiveMarginSymbolChange(payload.data);
         this.handleOptionInterest(payload.data);
+        this.handleTickerInterest(payload.data);
         break;
     }
   }
@@ -21,6 +35,15 @@ export class UiStateHandler extends BaseHandler {
     const existingSymbols = this._exchange.getActiveTickerSymbols?.() || [];
     const mergedSymbols = [...new Set([...existingSymbols, ...activeSymbols])];
     this._exchange.setActiveTickerSymbols(mergedSymbols);
+  }
+
+  /**
+   * `{ tickerInterest, visibleTickers }`: every symbol the page reads, or 'all' while it lists all
+   * markets, with the ones that need a live price meanwhile.
+   */
+  private handleTickerInterest(data: TickerInterestState) {
+    const interest = tickerInterestOf(data);
+    if (interest) this._exchange.setTickerInterest?.(...interest);
   }
 
   /** `{ optionInterest: { viewId, symbols } }`: one chain view's rows; `symbols: []` closes it. */
@@ -39,7 +62,8 @@ export class UiStateHandler extends BaseHandler {
     if (!symbol || this._exchange.store.fetchedLeverage[symbol] || this.fetchingLeverage.has(symbol)) return;
     this.fetchingLeverage.add(symbol);
     // The native read publishes SETTINGS. Pending UI requests do not fabricate state.
-    void this._exchange.fetchLeverageForSymbol(symbol)
+    void this._exchange
+      .fetchLeverageForSymbol(symbol)
       .catch(() => undefined)
       .finally(() => this.fetchingLeverage.delete(symbol));
   }

@@ -1483,3 +1483,22 @@ fn a_list_in_flight_at_a_reopen_is_followed_by_another() {
     answer(&mut e, next);
     assert!(!e.store().loaded().orders_stale);
 }
+
+/// TEAL-1099: each dex lists its own positions, so the core dex alone does not end a gap.
+#[test]
+fn stale_positions_wait_for_every_dex_to_be_listed() {
+    let (mut e, s) = ready_with_dex("disabled", true);
+    assert!(e.store().loaded().positions && !e.store().loaded().positions_stale);
+    let (s, _) = reconnect(&mut e, s, 2000.0);
+    assert!(e.store().loaded().positions_stale);
+    // The snapshots the new subscriptions send.
+    let mut snapshot = |dex: &str, time: u32| {
+        let frame = format!(
+            r#"{{"channel":"clearinghouseState","data":{{"dex":"{dex}","clearinghouseState":{{"assetPositions":[],"time":{time}}}}}}}"#
+        );
+        message(&mut e, s, f64::from(time), &frame);
+        e.store().loaded().positions_stale
+    };
+    assert!(snapshot("", 5000), "a dex is still out");
+    assert!(!snapshot("xyz", 6000));
+}

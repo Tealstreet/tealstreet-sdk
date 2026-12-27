@@ -1,5 +1,7 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Documented g-API payloads and mutation lifecycle regressions.
+#[path = "trading/long_ladder.rs"]
+mod long_ladder;
 #[path = "trading/native_amend.rs"]
 mod native_amend;
 mod support;
@@ -259,6 +261,7 @@ fn opts(id: &str) -> PlaceOrderOpts {
         bybit_slippage_tolerance_ticks: None,
         implied_volatility: None,
         attached_stop_scope: None,
+        replaces_order_id: None,
     }
 }
 

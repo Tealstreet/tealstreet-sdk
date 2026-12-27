@@ -93,49 +93,37 @@ erases the key; it never cancels resting orders or closes positions.
 
 ## Host notification lane
 
-`src/host_notify.rs` posts DELEGATED lifecycle and trading events to the
-gateway (`POST ${TEALSTREET_HOST_NOTIFY_URL}`), which pushes them to the user's
-devices. The wire contract is shared with the gateway and clients (Linear
-AGT-37). Startup environment:
+DELEGATED lifecycle and trading events reach the gateway, which pushes them to
+the user's devices, only as REALTIME_EVENTS_v1 transitions on the event link
+(`src/event_link.rs`, TEAL-655): the v0 HTTP lane (`POST
+${TEALSTREET_HOST_NOTIFY_URL}`) is no longer used. `src/host_notify.rs` holds
+the account scope, ids and drafts; `event_link::Outbox` queues them. The link
+rides on the same startup environment:
 
 | Variable | Meaning |
 |---|---|
-| `TEALSTREET_HOST_NOTIFY_URL` | Gateway ingest URL (production `https://news.tealstreet.io/internal/host-notifications`). Unset: the lane is off, nothing is queued and no warning timer is armed. `https` only; `http` only for loopback. |
+| `TEALSTREET_HOST_NOTIFY_URL` | Names the gateway host the link dials (`wss://<host>/internal/events`). Unset: no link, nothing is queued and no warning timer is armed. `https` only; `http` only for loopback. |
 | `TEALSTREET_HOST_NOTIFY_TOKEN` | Bearer secret, required when the URL is set. Never logged; the header is marked sensitive. |
 | `TEALSTREET_BOX` | Sent as `X-Tealstreet-Box`; `TEALSTREET_ROUTER_BOX_ID` is the fallback. One of them is required when the URL is set. |
+| `TEALSTREET_EVENT_LINK_URL` | Optional override of the link URL on the same host, or `off`, which turns transitions off too. |
 
-Delivery uses its own HTTP client (never venue egress), a 5-second timeout and
-a bounded in-memory outbox of 1000, with at most 200 queued per user and
-aggregate drop counts. At either cap, only that user's oldest `fill`, then own
-oldest other low-priority notice (`orderRejected`), can be evicted.
-`delegated.shutdown`, `delegated.shutdownWarning` and `algoStopped` are never
-evicted for low-priority notices; incoming priority can replace own oldest
-priority when necessary. Within the user cap, priority notices can replace
-another user's fill or other low-priority notice at total capacity, including
-when a failed batch returns. Fills never evict another user's queued notices.
-Sizing and request budgets are in `DESIGN.md`.
-Batches carry at most 50. Network failures and non-2xx statuses retry the same
-batch in order with backoff from 1 second, doubling to a 10-minute cap; the
-gateway dedupes the at-least-once delivery on `id`. 400/413/422 drop the batch
-(logged), since a resend cannot succeed. Nothing is persisted; a restart loses
-the queue.
+The outbox is in memory and bounded: 1000 transitions, at most 200 per user.
+At either cap a user's oldest live-only event goes first, then fill, then other
+stored kind; `delegated.shutdown`, `delegated.shutdownWarning` and `algo.stopped`
+go last. A live-only arrival never evicts a stored event; with nothing it may
+evict, it is dropped. Every transition lost either way is named in its epoch's
+`gap`. A transition carries its epoch, `ownerEpoch` and a gapless per-epoch
+`seq`, and is sent at once in batches of at most 50, resent on every new link
+until the hub acks or refuses its id; refusals are logged by reason. `epoch`
+frames (a resident's start, each change of its running jobs, its end) sit
+outside the caps, at most a start, the newest list and an end per epoch.
+Nothing is persisted; a restart loses the queue, and the hub reads the old
+boot's open epochs as ended at the next `hello`.
 
-**v1 events (TEAL-984).** Kinds v0 has no spelling for, today the resident Auto SL's
-`risk.autoStop.failed`, go as `tealstreet_events` `AccountEventV1` envelopes
-(`host_notify::account_event`) to the hub's v1 ingest, `POST /internal/events` on the
-same host, bearer and `X-Tealstreet-Box` (REALTIME_EVENTS_v1 §7), as
-`{"v":1,"events":[...]}`. They sit in their own queue with the same caps, and
-`risk.autoStop.failed` ranks with the priority kinds. Each lane has its own delivery
-task and backoff, so a v1 route that keeps failing (503 when the hub has no router
-mapping for this box, a timeout) never delays a fill or a shutdown notice; a drain's
-flush cuts each lane's backoff once and waits for both within its bound. A 404 on the
-v1 route (a hub build without that ingest) drops the batch, logged with that cause,
-since resending cannot land until the hub is redeployed; 503s and network failures
-retry and are bounded by the caps, whose drops are logged per lane. Each event is
-checked by the events crate's `validate` before it is queued. Until Phase 3 an envelope carries no `stream`, and its id's natural key is
-the box's boot id and a per-boot counter. The hub answers 200 with per-envelope
-refusals (`invalid`, `unsupportedKind`, `notOwner`), which are logged by reason and
-never retried.
+**Risk events (TEAL-984).** The resident Auto SL's `risk.autoStop.failed`
+(`host_notify::risk_event`) goes through the same outbox and goes last at a full cap
+too. Its id's natural key is the box's boot id and a per-boot counter. It carries no
+`clientPresent` and no collapse key, so one side's failure never replaces another's.
 
 `id` is `sha256(user \0 accountDigest \0 kind \0 naturalKey)`. `accountDigest`
 is a domain-separated hash of the owner, venue and registry name (the identity
@@ -159,8 +147,8 @@ Retention emits for DELEGATED residents only:
   user-specific). An ordinary roll waits for the user's chases and TWAPs, so it
   stops only idle residents; what a drain cuts short is reported per algo below.
   The drain waits for delivery beside the engine shutdown, bounded to 3 seconds
-  in all: first for each algo host to queue its `algoStopped` notices, then for
-  the outbox to empty.
+  in all: first for each algo host to queue its `algo.stopped` events, then for
+  the hub to ack everything the outbox holds.
 
 The algo host (`src/algo_notify.rs`) emits, for DELEGATED residents only and
 never from a snapshot or a rejoin replay:
@@ -214,21 +202,21 @@ never from a snapshot or a rejoin replay:
   children and Bybit/BingX attached TP/SL, which carry no link. The gateway
   withholds a fill only when ANOTHER user's resident claimed the same key;
   unclaimed fills reach every login on the account exactly as before.
-- `orderRejected`: a chase or TWAP placement the venue refused outright
+- `order.rejected` (`reason: venueRejected`): a chase or TWAP placement the venue refused outright
   (`Outcome::Rejected`). Client writes, exec and nuke legs use the untapped
   port and never emit; unknown and not-sent outcomes never emit. At most one
   per algo, symbol and side per 60 seconds, so a retrying chase pages once.
   A chase placement on a market whose live chases are all TWAP slices reports
   `algo: "twap"`.
-- `algoStopped`: a chase end whose recorded reason is not an explicit client
+- `algo.stopped`: a chase end whose recorded reason is not an explicit client
   stop (`User cancelled`, kept order, `chaser:terminateAll`, nuke), or a TWAP
   leaving the state map without a client `twap:stop`/`twap:cleanup` or nuke.
   Reasons are compared before any `; ...` retried-cancel suffix the chaser adds.
   `Completed`/length-condition chase ends and TWAPs without a slice-failure or
-  shortfall report are `finished`/`algoFinished`; the rest `stopped`/`algoError`.
-  TWAP slice chases report through their TWAP. Exec has no `algoStopped`: it
+  shortfall report have cause `finished`; the rest `error`.
+  TWAP slice chases report through their TWAP. Exec has no `algo.stopped`: it
   is a one-shot client command answered on its own socket.
-- `algoStopped` with `verb: stopped`, `cause: serverRestart` for each chase and
+- `algo.stopped` with cause `serverRestart` for each chase and
   TWAP a box stop cuts short: a drain or SIGTERM (`roll.sh --now`,
   `POST /admin/drain?now=1`, a host shutdown) or a forced user drain
   (`/admin/user-drain/force`, `exchange-roll --on-cap force`). Chases are never
@@ -242,13 +230,18 @@ never from a snapshot or a rejoin replay:
   with that end. The host reads the account's DELEGATED state through a weak
   signer, so a forced user drain holds each account until its host has queued
   these, bounded to 3 seconds.
+- `algo.stopped` with cause `error` for each listed chase and TWAP when the
+  account's algo feed fails (the account runs on), a TWAP's under an id minted
+  for that stop, then an emptied `epoch` list (REALTIME_EVENTS_v1 §7).
 
-Other stops caused by account disposal emit no `algoStopped`: the host's own
+Other stops caused by account disposal emit no `algo.stopped`: the host's own
 chase ends and TWAP removals during disposal are not ordinary ends. Retention
-expiry is covered by `delegated.shutdown`; router-lease fences and revocation
-disposals send neither notification (a server-lost notice from the router is
-deferred). Fills still waiting out the debounce are sent when the algo host
-shuts down or is fenced.
+expiry is covered by `delegated.shutdown`. Every end, a router-lease fence and
+a signer failure included, sends the epoch's `epoch` end frame after the host's
+final flush of fills; a fence's or a signer failure's lists the chases and
+TWAPs the host found before it acted, from which the hub derives `hostLost`
+(§7's table). A stop site with no algo host sends the end with an empty list;
+an AGT-383 in-place return sends its own, empty, since its jobs run on.
 
 The lane adds no timing, admission, custody, signing or key lifecycle behavior
 beyond the warning timer, and never cancels resting orders.

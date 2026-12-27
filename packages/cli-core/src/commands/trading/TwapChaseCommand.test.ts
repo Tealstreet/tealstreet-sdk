@@ -14,8 +14,8 @@ function makeExchange(): ExchangeLike {
     name: 'binance',
     store: {
       markets: [
-        { symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
-        { symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
+        { id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
+        { id: 'ETHUSDT', symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
       ],
       tickers: [
         { symbol: 'BTCUSDT', last: 50000 },
@@ -84,8 +84,12 @@ describe('TwapCommand — twap chase parsing', () => {
     expect(r).toMatchObject({
       success: true,
       taskAction: {
-        action: 'start', type: 'twap', params: {
-          symbol: 'BTCUSDT', side, progress: { filled: 0, total: 0.02, percentage: 0 },
+        action: 'start',
+        type: 'twap',
+        params: {
+          symbol: 'BTCUSDT',
+          side,
+          progress: { filled: 0, total: 0.02, percentage: 0 },
           params: { totalSize: 0.02, duration: 3_600_000, slices: 10, ordersExecuted: 0, useChaserOrders: chase },
         },
       },
@@ -100,6 +104,29 @@ describe('TwapCommand — twap chase parsing', () => {
       expect(params).not.toHaveProperty('timeoutAction');
       expect(params).not.toHaveProperty('failAction');
     }
+  });
+
+  it.each([
+    ['okx', { contractSize: 1000 }],
+    ['binance', {}],
+    ['binanceinverse', { contractSize: 100, isInverse: true, precision: { amount: 1, price: 0.01 } }],
+  ])('shows the size in dollars on %s', async (name, market) => {
+    const ex = makeExchange();
+    ex.name = name;
+    Object.assign(ex.store!.markets![0], { precision: { amount: 0.00001, price: 0.01 } }, market);
+    const c = ctx(['twap', 'buy', '$1000', 'into', '2', 'over', '10'], ex);
+    expect((await cmd.execute(c)).success).toBe(true);
+    expect(c.adapter.printInfo).toHaveBeenCalledWith(
+      expect.stringMatching(/Starting TWAP buy \$1,?000\.00 of BTCUSDT/),
+    );
+  });
+
+  it('refuses without a price, so it never shows $0.00', async () => {
+    const ex = makeExchange();
+    ex.store!.tickers = [];
+    const c = ctx(['twap', 'buy', '$1000', 'into', '2', 'over', '10'], ex);
+    expect(await cmd.execute(c)).toMatchObject({ success: false, error: expect.stringContaining('Price data') });
+    expect(c.adapter.printInfo).not.toHaveBeenCalled();
   });
 
   describe('argument validation', () => {
@@ -344,7 +371,7 @@ describe('TwapCommand — twap chase parsing', () => {
       const ex = makeExchange();
       ex.store!.markets = [
         ...(ex.store!.markets ?? []),
-        { symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
+        { id: '1000USDT', symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
       ];
       ex.store!.tickers = [...(ex.store!.tickers ?? []), { symbol: '1000USDT', last: 0.5 } as never];
       const r = await cmd.execute(ctx(['twap', 'buy', '1000$', 'into', '5', 'over', '10'], ex));
@@ -360,7 +387,7 @@ describe('TwapCommand — twap chase parsing', () => {
       const ex = makeExchange();
       ex.store!.markets = [
         ...(ex.store!.markets ?? []),
-        { symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
+        { id: '1000USDT', symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
       ];
       ex.store!.tickers = [...(ex.store!.tickers ?? []), { symbol: '1000USDT', last: 0.5 } as never];
       const r = await cmd.execute(ctx(['twap', 'chase', 'buy', '1000$', 'into', '5', 'over', '10'], ex));

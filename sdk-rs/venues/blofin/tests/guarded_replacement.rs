@@ -93,10 +93,9 @@ fn a_refused_replacement_puts_the_original_entry_and_legs_back_once() {
     partly_filled(&mut h);
     edit_stop(&mut h, 56000.0);
     let replacement = to_replacement(&mut h);
-    assert_eq!(
-        body(&replacement)[0]["attachAlgoOrders"][0]["slTriggerPrice"],
-        "56000"
-    );
+    let sent = body(&replacement);
+    assert_eq!(sent[0]["slTriggerPrice"], "56000");
+    assert!(sent[0].get("attachAlgoOrders").is_none(), "{sent}");
     h.respond_batch(replacement, REFUSED);
     let restore = h.take("batch-orders");
     let p = body(&restore);
@@ -268,12 +267,12 @@ fn a_put_back_keeps_each_legs_trigger_reference() {
             let replacement = to_replacement(&mut h);
             h.respond_batch(replacement, REFUSED);
             let restore = body(&h.take("batch-orders"));
-            for p in [&restore[0], &restore[0]["attachAlgoOrders"][0]] {
-                assert_eq!(p["tpTriggerPrice"], "65000", "{leg}: {restore}");
-                assert_eq!(p["slTriggerPrice"], "55000", "{leg}: {restore}");
-                assert_eq!(p["tpTriggerPriceType"], tp, "{leg}: {restore}");
-                assert_eq!(p["slTriggerPriceType"], sl, "{leg}: {restore}");
-            }
+            let p = &restore[0];
+            assert_eq!(p["tpTriggerPrice"], "65000", "{leg}: {restore}");
+            assert_eq!(p["slTriggerPrice"], "55000", "{leg}: {restore}");
+            assert_eq!(p["tpTriggerPriceType"], tp, "{leg}: {restore}");
+            assert_eq!(p["slTriggerPriceType"], sl, "{leg}: {restore}");
+            assert!(p.get("attachAlgoOrders").is_none(), "{leg}: {restore}");
         }
     }
 }

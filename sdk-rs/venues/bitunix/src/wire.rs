@@ -435,6 +435,8 @@ pub struct OrderRow<'a> {
     pub average_price: Num,
     #[serde(borrow, default, deserialize_with = "text")]
     pub mtime: Str<'a>,
+    #[serde(borrow, default, deserialize_with = "text")]
+    pub ctime: Str<'a>,
     #[serde(default)]
     pub tp_price: Option<Num>,
     #[serde(default)]

@@ -415,6 +415,7 @@ pub fn settle(
 ) -> bool {
     let mut data = json!({"version":1,"intentId":id,"seq":seq,"outcome":"unknown","result":null,
         "error":{"message":"We couldn’t confirm this action. Check your open orders and positions before trying again.","outcome":"unknown"}});
+    let mut dispatched = false;
     match answer {
         Ok(result) => {
             let applied = match kind {
@@ -467,6 +468,7 @@ pub fn settle(
             let not_sent = matches!(error["outcome"].as_str(), Some("notSent" | "rejected"))
                 && !crate::session::order_frames::partial_effects(&error);
             data["outcome"] = if not_sent { "refused" } else { "unknown" }.into();
+            dispatched = kind == "algo" && !not_sent && error["dispatched"] == true;
             let message: String = error["message"]
                 .as_str()
                 .unwrap_or("We couldn’t confirm this action. Check your open orders and positions before trying again.")
@@ -477,6 +479,9 @@ pub fn settle(
                 json!({"message":message,"outcome":if not_sent {"notSent"} else {"unknown"}});
             crate::order_contract::copy_error_classification(&error, &mut data["error"]);
         }
+    }
+    if dispatched {
+        return out.algo_dispatch_outcome(name, data);
     }
     out.action_outcome(name, data)
 }
@@ -876,6 +881,22 @@ mod tests {
             settle(&out, "main", &json!("intent"), 1, kind, answer);
             let frame: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
             assert_eq!(frame["d"]["outcome"], expected, "{kind}: {frame}");
+        }
+    }
+
+    /// TEAL-1265: an algo handed to its job stays `unknown` on the wire, the marker never
+    /// reaches the receipt, and a real algo unknown (interrupted) is not marked dispatched.
+    #[tokio::test]
+    async fn an_algo_dispatch_stays_unknown_on_the_wire_without_its_marker() {
+        for error in [
+            json!({"message":"Your automated-order request was sent. Check its status before trying again.","outcome":"unknown","dispatched":true}),
+            json!({"message":"This action was interrupted. Check your open orders and positions before trying again.","outcome":"unknown"}),
+        ] {
+            let (out, mut sent, _) = Out::channel(4);
+            settle(&out, "main", &json!("intent"), 1, "algo", Err(error));
+            let frame: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
+            assert_eq!(frame["d"]["outcome"], "unknown", "{frame}");
+            assert!(frame["d"]["error"].get("dispatched").is_none(), "{frame}");
         }
     }
 
