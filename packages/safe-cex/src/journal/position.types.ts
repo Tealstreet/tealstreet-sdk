@@ -139,6 +139,12 @@ export type PositionRecord = {
    */
   readonly realizedPnl: number;
 
+  /**
+   * True when the venue settled profit to cash while the position was open and it could not be
+   * tied to this record, so `realizedPnl` leaves it out. Absent when nothing is known missing.
+   */
+  readonly realizedPnlIncomplete?: true;
+
   /** Positive = cost to the trader. */
   readonly fees: number;
 

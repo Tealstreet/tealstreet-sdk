@@ -244,39 +244,159 @@ describe('Rust journal paths follow the TS venue declarations', () => {
     expect(await exchange.fetchHistoricalPositions(window)).toHaveProperty('incompleteReason', 'unresolvedLifecycle');
   });
 
-  describe('TEAL-7 Y2 USDC position held through an 8-hour settlement', () => {
-    // Opened at 100, settled at 108 (+8, funding -0.5), closed at 110: the close itself books only +2.
-    const fills = [fill('open', 1000, 'buy'), fill('close', 4000, 'sell')];
-    const read = (category: string, closedPnl: string, positionSide: PositionSide | 'both' = 'both') => {
-      const settlement = { symbol: 'BTCUSDT', asset: 'USDT', timestamp: 2000 };
+  describe('TEAL-7 Y2 USDC position held through 8-hour settlements', () => {
+    // Opened at 100, settled at 108 (+8, funding -0.5), closed at 110. The close books only +2, and
+    // Bybit's closed-PnL row starts again at the settlement: entry 108, and none of the +8.
+    const paid = (trade: ReturnType<typeof fill>, commission: number) => ({
+      ...trade,
+      commission,
+      commissionAsset: 'USDT',
+    });
+    const opened = paid(fill('open', 1000, 'buy'), 0.4);
+    const closed = paid(fill('close', 4000, 'sell'), 0.6);
+    const restarted = (id: string, at: number, closedPnl: string) => ({
+      ...close(id, at, 108),
+      avgExitPrice: '110',
+      closedPnl,
+      openFee: '0',
+      closeFee: '0.6',
+    });
+    const settlement = (at: number, profit: number, funding = 0, category = 'realized_pnl') => {
+      const row = { symbol: 'BTCUSDT', asset: 'USDT', timestamp: at };
+      return [
+        { ...row, category, income: profit, tranId: `BTCUSDT-SETTLEMENT-${at}:flow` },
+        ...(funding
+          ? [{ ...row, category: 'funding', income: funding, tranId: `BTCUSDT-SETTLEMENT-${at}:funding` }]
+          : []),
+      ];
+    };
+    const read = (
+      over: {
+        rows?: Record<string, unknown>[];
+        fills?: ReturnType<typeof fill>[];
+        income?: Record<string, unknown>[];
+        leg?: PositionSide | 'both';
+      } = {},
+    ) => {
+      const fills = over.fills ?? [opened, closed];
       const { exchange } = make('bybit', {
-        fetchClosedPositions: [{ ...close('close', 4000), closedPnl, openFee: '0.4', closeFee: '0.6' }],
-        fetchOrderHistory: ['open', 'close'].map((id) => ({ id, positionSide })),
+        fetchClosedPositions: over.rows ?? [restarted('close', 4000, '1.4')],
+        fetchOrderHistory: fills.map(({ orderId }) => ({ id: orderId, positionSide: over.leg ?? 'both' })),
         fetchFills: fills,
-        fetchIncome: [
-          ...positionEvidence(fills, [1, 0], [0, 2]),
-          { ...settlement, category, income: 8, tranId: 'BTCUSDT-SETTLEMENT-2000:flow' },
-          { ...settlement, category: 'funding', income: -0.5, tranId: 'BTCUSDT-SETTLEMENT-2000:funding' },
+        fetchIncome: over.income ?? [
+          ...positionEvidence([opened, closed], [1, 0], [0, 2]),
+          ...settlement(2000, 8, -0.5),
         ],
       });
-      return exchange.fetchHistoricalPositions({ account: 'acct', from: 1000, to: 5000 });
+      return exchange.fetchHistoricalPositions({ account: 'acct', from: 1000, to: 9000 });
+    };
+    const whole = {
+      openedAt: 1000,
+      avgEntryPrice: 100,
+      avgExitPrice: 110,
+      realizedPnl: 10,
+      fees: 1,
+      funding: -0.5,
+      fundingAttributed: true,
     };
 
-    // `funding` is what engines before the income mapper's fix call the settled profit.
-    it.each(['realized_pnl', 'funding'])('counts the settled profit as gross, filed as %s', async (category) => {
-      expect(await read(category, '8.5')).toMatchObject([
-        { openedAt: 1000, realizedPnl: 10, fees: 1, funding: -0.5, fundingAttributed: true },
+    it.each([
+      ['without the earlier funding', '1.4'],
+      ['with the earlier funding', '0.9'],
+    ])('adds the settled profit to a row that restarted, %s', async (_, closedPnl) => {
+      const records = await read({ rows: [restarted('close', 4000, closedPnl)] });
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject(whole);
+      expect(records[0]).not.toHaveProperty('realizedPnlIncomplete');
+    });
+
+    it('does so when an engine from before the income mapper fix files the profit as funding', async () => {
+      const income = [...positionEvidence([opened, closed], [1, 0], [0, 2]), ...settlement(2000, 8, -0.5, 'funding')];
+      expect((await read({ income }))[0]).toMatchObject(whole);
+    });
+
+    it('adds every settlement once across a partial close', async () => {
+      const partial = { ...paid(fill('part', 2500, 'sell'), 0.3), qty: 0.5 };
+      const last = { ...closed, qty: 0.5 };
+      const fills = [opened, partial, last];
+      const records = await read({
+        fills,
+        rows: [
+          { ...restarted('part', 2500, '0.7'), closedSize: '0.5', closeFee: '0.3' },
+          { ...restarted('close', 4000, '-0.6'), closedSize: '0.5' },
+        ],
+        // +8 on the whole size, +1 closing half, then +1 on the half still open and nothing after it.
+        income: [...positionEvidence(fills, [1, 0.5, 0], [0, 1, 0]), ...settlement(2000, 8), ...settlement(3000, 1)],
+      });
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({ realizedPnl: 10, closeCount: 2, avgEntryPrice: 100 });
+      expect(records[0]).not.toHaveProperty('realizedPnlIncomplete');
+    });
+
+    it('keeps a settlement out of the position opened after it', async () => {
+      const again = [fill('open-2', 5000, 'buy', 'open-2', 108), fill('close-2', 6000, 'sell')];
+      const fills = [opened, closed, ...again];
+      const records = await read({
+        fills,
+        rows: [restarted('close', 4000, '1.4'), { ...restarted('close-2', 6000, '2'), closeFee: '0' }],
+        income: [...positionEvidence(fills, [1, 0, 1, 0], [0, 2, 0, 2]), ...settlement(2000, 8, -0.5)],
+      });
+      expect(records).toHaveLength(2);
+      expect(records[0]).toMatchObject(whole);
+      expect(records[1]).toMatchObject({ openedAt: 5000, realizedPnl: 2, avgEntryPrice: 108, funding: 0 });
+      expect(records[1]).not.toHaveProperty('realizedPnlIncomplete');
+    });
+
+    it('leaves the profit out and says so when two positions meet at the settlement', async () => {
+      const flip = { ...fill('flip', 2000, 'sell', 'flip', 108), qty: 2 };
+      const cover = fill('cover', 4000, 'buy', 'cover', 105);
+      const fills = [fill('open', 1000, 'buy'), flip, cover];
+      const records = await read({
+        fills,
+        rows: [
+          { ...restarted('flip', 2000, '1'), avgExitPrice: '108', closeFee: '0' },
+          { ...restarted('cover', 4000, '3'), side: 'Buy', avgExitPrice: '105', closeFee: '0' },
+        ],
+        income: [...positionEvidence(fills, [1, -1, 0], [0, 1, 3]), ...settlement(2000, 7)],
+      });
+      expect(
+        records.map(({ side, realizedPnl, realizedPnlIncomplete }) => [side, realizedPnl, realizedPnlIncomplete]),
+      ).toEqual([
+        ['long', 1, true],
+        ['short', 3, true],
       ]);
     });
 
-    it('shows the close alone when its row covers only the time since the settlement', async () => {
-      expect(await read('realized_pnl', '1')).toMatchObject([{ closingOrderIds: ['close'], openedAt: undefined }]);
+    it('leaves the profit out of a hedge leg, whose share is unknown, and says so', async () => {
+      expect(await read({ leg: PositionSide.Long })).toMatchObject([
+        {
+          openedAt: 1000,
+          avgEntryPrice: 100,
+          realizedPnl: 2,
+          funding: 0,
+          fundingAttributed: false,
+          realizedPnlIncomplete: true,
+        },
+      ]);
     });
 
-    it('shows the close alone for a hedge leg, whose share of the profit is unknown', async () => {
-      expect(await read('realized_pnl', '8.5', PositionSide.Long)).toMatchObject([
-        { closingOrderIds: ['close'], openedAt: undefined },
-      ]);
+    it("marks a close shown alone after a settlement, at Bybit's own price", async () => {
+      const records = await read({ rows: [restarted('close', 4000, '99')] });
+      expect(records).toMatchObject([{ openedAt: undefined, avgEntryPrice: 108, realizedPnlIncomplete: true }]);
+      const unopened = await read({
+        fills: [closed],
+        income: [...positionEvidence([closed], [0], [2]), ...settlement(2000, 8)],
+      });
+      expect(unopened).toMatchObject([{ openedAt: undefined, avgEntryPrice: 108, realizedPnlIncomplete: true }]);
+    });
+
+    it('does not mark a close shown alone when nothing was settled before it', async () => {
+      const [record] = await read({
+        fills: [closed],
+        income: [...positionEvidence([closed], [0], [2]), ...settlement(4500, 8)],
+      });
+      expect(record).toMatchObject({ openedAt: undefined });
+      expect(record).not.toHaveProperty('realizedPnlIncomplete');
     });
   });
 
