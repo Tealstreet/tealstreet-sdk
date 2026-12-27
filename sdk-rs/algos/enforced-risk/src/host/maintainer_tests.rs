@@ -1750,7 +1750,8 @@ fn blofin_a_position_not_proven_closed_keeps_its_refusal_on_a_stale_list() {
 }
 
 // TEAL-1011: a stop sent and never listed holds its side for the trade it was sent for, not for the next one. Whatever
-// the venue answered, whatever the order list is, and only once a complete positions list shows the side closed.
+// the venue answered, whatever the order list is, and only once the positions prove the side closed: a complete list
+// without it, or its row at zero, complete or not.
 #[test]
 fn a_stop_never_listed_does_not_hold_the_next_trade() {
     let unanswered = |_: &Action, _: &mut Vec<Rc<Order>>| SendResult::Failed {
@@ -1760,7 +1761,8 @@ fn a_stop_never_listed_does_not_hold_the_next_trade() {
     };
     for exchange in ["blofin", "woo", "bybit", "okx", "hyperliquid", "coinbase"] {
         for (answered, stale) in [(true, false), (true, true), (false, false), (false, true)] {
-            for proven in [true, false] {
+            for (complete, zero_row) in [(true, false), (false, false), (false, true)] {
+                let proven = complete || zero_row;
                 let mut world = World::new();
                 world.exchange = exchange.into();
                 world.set_orders(Vec::new());
@@ -1772,8 +1774,8 @@ fn a_stop_never_listed_does_not_hold_the_next_trade() {
                 round_and_pass(&mut world);
                 assert_eq!(world.placed().len(), 1, "{exchange}: the same trade waits");
                 world.orders_stale = stale;
-                world.positions = Vec::new();
-                world.positions_complete = proven;
+                world.positions = zero_row.then(|| long(0.0)).into_iter().collect();
+                world.positions_complete = complete;
                 round_and_pass(&mut world);
                 world.advance(1_000.0);
                 world.positions = vec![long(1.0)];
@@ -1781,7 +1783,7 @@ fn a_stop_never_listed_does_not_hold_the_next_trade() {
                 assert_eq!(
                     world.placed().len(),
                     if proven { 2 } else { 1 },
-                    "{exchange}: answered {answered}, stale {stale}, proven {proven}"
+                    "{exchange}: answered {answered}, stale {stale}, complete {complete}, zero row {zero_row}"
                 );
                 assert!(world.cancelled().is_empty());
             }
@@ -1811,10 +1813,10 @@ fn a_closed_side_ends_its_wait_beside_an_open_one() {
     assert_eq!(world.placed().len(), 2);
 }
 
-// TEAL-1011: BloFin's refusal ends with its side too, though no pass sees the side flat and the symbol still holds a short.
+// TEAL-1011: BloFin's refusal ends with its side too, though no pass sees the side flat and the symbol still holds a
+// short. The next trade's own refusal starts fresh: not refuted, and with no delay built up.
 #[test]
 fn blofin_a_closed_side_ends_its_refusal_beside_an_open_one() {
-    let mut world = blofin_refusing_duplicate_stops();
     let short = HostPosition {
         position: crate::types::Position {
             side: PositionSide::Short,
@@ -1822,32 +1824,52 @@ fn blofin_a_closed_side_ends_its_refusal_beside_an_open_one() {
         },
         liquidation_price: None,
     };
-    world.orders_stale = true;
-    world.positions = vec![short.clone()];
-    begin_round(&mut world);
-    world.positions = vec![long(1.0), short];
-    round_and_pass(&mut world);
-    assert_eq!(world.placed().len(), 2);
+    for (complete, zero_row) in [(true, false), (false, true)] {
+        let mut world = blofin_refusing_duplicate_stops();
+        let first = world.maintainer.blofin_stop_slot_retries[M];
+        // what the last trade can leave behind: a slot seen free and refused again, and a read its stop waited on
+        let retry = world.maintainer.blofin_stop_slot_retries.get_mut(M);
+        retry.unwrap().refuted = true;
+        let read = FirstStopRead {
+            since: world.now,
+            read: 1,
+            watch_from: world.now,
+            asks: 1,
+            ask_again_at: world.now,
+            held_at: world.now,
+            rewatched: false,
+        };
+        world.maintainer.first_stop_reads.insert(M.into(), read);
+        world.orders_stale = true;
+        world.positions = vec![short.clone()];
+        world.positions.extend(zero_row.then(|| long(0.0)));
+        world.positions_complete = complete;
+        begin_round(&mut world);
+        assert!(!world.maintainer.first_stop_waits(M));
+        world.positions = vec![long(1.0), short.clone()];
+        round_and_pass(&mut world);
+        assert_eq!(world.placed().len(), 2, "zero row {zero_row}");
+        let next = world.maintainer.blofin_stop_slot_retries[M];
+        assert_eq!((next.refuted, next.delay), (false, first.delay));
+        assert_eq!(world.maintainer.first_stop_refusals[M].delay, first.delay);
+    }
 }
 
-// TEAL-1011: the flat side of an entry about to go is no closed trade: the stop just sent for that entry is waited for.
+// TEAL-1011: a stop sent for an entry about to go is waited for, on a flat side and where its position closes meanwhile
 #[test]
 fn a_stop_sent_for_an_entry_is_still_waited_for_on_a_flat_side() {
-    let mut world = World::new();
-    world.set_orders(Vec::new());
-    round_and_pass(&mut world);
-    assert_eq!(world.placed().len(), 1);
-    let k = world
-        .maintainer
-        .whole_pending_until
-        .keys()
-        .next()
-        .cloned()
-        .unwrap();
-    world.maintainer.note_sent_for_position(&k, false);
-    world.positions = Vec::new();
-    round_and_pass(&mut world);
-    assert!(world.maintainer.whole_pending(&k, world.now));
+    for open in [false, true] {
+        let mut world = World::new();
+        world.exchange = "bitrue".into();
+        world.positions = open.then(|| long(1.0)).into_iter().collect();
+        world.set_orders(vec![stop("loose", 57_000.0)]);
+        tighten_before_an_entry(&mut world);
+        assert_eq!(world.placed().len(), 1, "open: {open}");
+        assert!(world.maintainer.whole_pending(K, world.now));
+        world.positions = Vec::new();
+        begin_round(&mut world);
+        assert!(world.maintainer.whole_pending(K, world.now), "open: {open}");
+    }
 }
 
 // TS: "does not loosen a stop another session has just tightened for an add it cannot see"
@@ -3580,12 +3602,8 @@ fn a_side_seen_flat_ends_its_window() {
     assert_eq!(windows[0]["durationMs"], 4_000.0);
 }
 
-#[test]
-fn a_failed_pre_entry_tighten_records_the_gate_refusal_behind_it() {
-    let mut world = World::new();
-    world.exchange = "bitrue".into();
-    world.set_orders(vec![stop("loose", 57_000.0)]);
-    world.venue = Box::new(refused_by_venue);
+/// The tighten of the side's stops that goes before an opening order, on `world` as it is.
+fn tighten_before_an_entry(world: &mut World) -> SidePass {
     let legs = vec![Leg {
         price: 60_000.0,
         native_size: 0.001,
@@ -3596,7 +3614,7 @@ fn a_failed_pre_entry_tighten_records_the_gate_refusal_behind_it() {
         let book = book(&world.orders, MaxLoss::Amount { value: 100.0 });
         let remaining_native = |_: &Order| None;
         let view = StoreView {
-            exchange_name: "bitrue",
+            exchange_name: &world.exchange,
             orders: &world.orders,
             positions: &world.positions,
             positions_loaded: true,
@@ -3630,8 +3648,19 @@ fn a_failed_pre_entry_tighten_records_the_gate_refusal_behind_it() {
     let mut step = world.step(|pass, ctx| pass.next(ctx), &mut pass);
     while let PassStep::Send(action) = step {
         let result = (world.venue)(&action, &mut world.orders);
+        world.sent.push(action);
         step = world.step(|pass, ctx| pass.resolve(ctx, result.clone()), &mut pass);
     }
+    pass
+}
+
+#[test]
+fn a_failed_pre_entry_tighten_records_the_gate_refusal_behind_it() {
+    let mut world = World::new();
+    world.exchange = "bitrue".into();
+    world.set_orders(vec![stop("loose", 57_000.0)]);
+    world.venue = Box::new(refused_by_venue);
+    let pass = tighten_before_an_entry(&mut world);
     assert!(matches!(
         pass.tighten_result(),
         Some(TightenResult::Failed(_))

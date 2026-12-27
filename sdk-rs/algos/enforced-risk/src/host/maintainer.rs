@@ -1858,8 +1858,8 @@ impl MaintainerState {
         }
         let refused = self.blofin_stop_slot_holds.keys().filter(|m| closed(m, 1));
         for m in refused.cloned().collect::<Vec<_>>() {
-            self.blofin_stop_slot_holds.remove(&m);
-            self.first_stop_refusals.remove(&m);
+            self.forget_blofin_stop_slot(&m);
+            self.clear_first_stop(&m);
         }
     }
 
