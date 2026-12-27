@@ -613,12 +613,13 @@ pub fn leg_positions(
     }
 }
 
-/// TS: provenLegs. The legs the store proves: `None` before a table, and for a leg missing from a
-/// list that may be incomplete.
+/// TS: provenLegs. The legs the store proves: `None` before a table, on one a stream gap may have
+/// outdated (TEAL-1180), and for a leg missing from a list that may be incomplete.
 pub(crate) fn proven_legs(trade: &TradeRead) -> ReservationLegPositions {
     let legs = leg_positions(&trade.positions, &trade.market.symbol, &trade.market);
+    let listed = trade.positions_loaded && !trade.positions_stale;
     let proven = |size: Option<f64>| {
-        size.filter(|size| trade.positions_loaded && (*size != 0.0 || trade.positions_complete))
+        size.filter(|size| listed && (*size != 0.0 || trade.positions_complete))
     };
     ReservationLegPositions {
         long: proven(legs.long),

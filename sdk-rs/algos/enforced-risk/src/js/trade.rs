@@ -34,6 +34,9 @@ struct TradeSpec {
     /// `store.loaded.positionsComplete === true`.
     #[serde(default)]
     positions_complete: bool,
+    /// `store.loaded.positionsStale === true`.
+    #[serde(default)]
+    positions_stale: bool,
     /// `store.options.isHedged === true`.
     #[serde(default)]
     account_hedged: bool,
@@ -83,6 +86,7 @@ pub fn trade_of(spec: &Wire, rows: Option<(&[Position], &[Rc<Order>])>) -> Res<T
             .collect(),
         positions_loaded: spec.positions_loaded,
         positions_complete: spec.positions_complete,
+        positions_stale: spec.positions_stale,
         account_hedged: spec.account_hedged,
         orders: orders.into_iter().filter(|o| o.symbol == symbol).collect(),
         native_remaining: Rc::new(move |order: &Rc<Order>| {
@@ -117,6 +121,7 @@ pub fn spec_of(trade: &TradeRead) -> Wire {
         ("positions", Wire::of(&trade.positions)),
         ("positionsLoaded", Wire::Bool(trade.positions_loaded)),
         ("positionsComplete", Wire::Bool(trade.positions_complete)),
+        ("positionsStale", Wire::Bool(trade.positions_stale)),
         ("accountHedged", Wire::Bool(trade.account_hedged)),
         (
             "orders",

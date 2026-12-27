@@ -1272,11 +1272,18 @@ fn a_filled_entry_the_position_holds_counts_once_in_the_live_book() {
     );
     let mut scene = view("okx", vec![], vec![position(1.0)]);
     scene["ledger"] = ledger;
-    let first = begin(&mut maintainer(), scene, T0 + 2.0);
+    let first = begin(&mut maintainer(), scene.clone(), T0 + 2.0);
     assert_eq!(
         first["send"]["price"].as_f64(),
         Some(auto_price()),
         "{first}"
+    );
+    // an out-of-date list does not prove it holds the lot: both count, and the stop comes nearer (TEAL-1180)
+    scene["trades"]["BTCUSDT"]["positionsStale"] = json!(true);
+    let stale = begin(&mut maintainer(), scene, T0 + 2.0);
+    assert!(
+        stale["send"]["price"].as_f64().unwrap() > auto_price(),
+        "{stale}"
     );
 }
 
@@ -1394,4 +1401,71 @@ fn a_flat_hedge_accounts_entry_counts_once_in_the_live_book() {
     // on two legs neither explains the other, so the stop comes nearer: the bug this pins
     send["leg"] = json!("net");
     assert!(price(&send).unwrap() > auto_price());
+}
+
+/// The ledger the next order's gate leaves on a trade listing `held` contracts, whether it admits the order or refuses
+/// it for what is still counted.
+fn ledger_after_gate(ledger: &Value, send_id: &str, held: f64, stale: bool) -> Value {
+    let order = json!({ "symbol": "BTCUSDT", "side": "buy", "type": "market", "amount": 0.05 });
+    let (rows, stops) = if held > 0.0 {
+        (vec![position(held)], vec![own_stop("own", 59_800.0, 0.0)])
+    } else {
+        (vec![], vec![])
+    };
+    let mut input = admit_input(order, stops);
+    input["trade"]["positions"] = json!(rows);
+    input["trade"]["positionsComplete"] = json!(true);
+    input["trade"]["positionsStale"] = json!(stale);
+    input["ledger"] = ledger.clone();
+    input["sendId"] = json!(send_id);
+    let answer: Value =
+        serde_json::from_str(&maintainer().admit_order(&input.to_string()).unwrap()).unwrap();
+    answer["ledger"].clone()
+}
+
+/// `send-1` answered and its whole fill heard, with no position known at the fill.
+fn first_send_filled(ledger: Value) -> Value {
+    assert!(counts_first_send(&ledger), "never admitted: {ledger}");
+    let size = ledger["sends"][0]["nativeSize"].clone();
+    let step = |state: Value, op: Value| {
+        ok("reservationOp", json!({ "state": state, "op": op }))["state"].clone()
+    };
+    let state = step(
+        ledger,
+        json!({ "op": "acknowledgeSend", "id": "send-1", "ack": { "venueOrderIds": ["v1"], "readAfter": T0 } }),
+    );
+    step(
+        state,
+        json!({ "op": "recordFill", "positionBefore": null, "event": {
+            "account": "main", "symbol": "BTCUSDT", "leg": "net", "side": "buy", "nativeSize": size,
+            "price": 60_000.0, "orderId": "v1", "heardAt": T0 + 1.0,
+        } }),
+    )
+}
+
+fn counts_first_send(ledger: &Value) -> bool {
+    let sends = ledger["sends"].as_array().unwrap();
+    sends.iter().any(|send| send["sendId"] == "send-1")
+}
+
+/// TEAL-1180: the engine keeps `positionsComplete` through a stream gap, so only `positionsStale` says the rows are old.
+#[test]
+fn an_out_of_date_list_is_never_the_position_before_a_send() {
+    for held in [0.02, 0.0] {
+        let sent = first_send_filled(ledger_after_gate(&Value::Null, "send-1", held, true));
+        // listed again, as it was before our fill: the size grew in the gap, not from our order
+        let next = ledger_after_gate(&sent, "send-2", held + 0.05, false);
+        assert!(counts_first_send(&next), "held {held}: {next}");
+    }
+}
+
+#[test]
+fn an_out_of_date_list_never_releases_a_send_and_a_current_one_does() {
+    for held in [0.02, 0.0] {
+        let sent = first_send_filled(ledger_after_gate(&Value::Null, "send-1", held, false));
+        let next = ledger_after_gate(&sent, "send-2", held + 0.05, true);
+        assert!(counts_first_send(&next), "held {held}: {next}");
+        let next = ledger_after_gate(&sent, "send-2", held + 0.05, false);
+        assert!(!counts_first_send(&next), "held {held}: {next}");
+    }
 }

@@ -19,7 +19,7 @@ import {
   resetCliEnforcedRiskLedgers,
 } from './gate';
 import { setCliEnforcedRiskHost } from './host';
-import { cliLedgerOf } from './ledger';
+import { cliLedgerOf, noteCliPositions } from './ledger';
 import { cliClassifyExposure, decodeWire, encodeWire, EnforcedRiskPolicyError, setEnforcedRiskPolicy } from './policy';
 
 /**
@@ -646,6 +646,29 @@ describe('settlement releases a reservation only on evidence', () => {
     });
     const recorded = calls.find((c) => c.op === 'reservationOp' && (c.input.op as { op: string }).op === 'recordFill');
     expect(recorded?.input.op).toMatchObject({ event: { leg: 'long' } });
+  });
+
+  it('hands the crate no position from an out-of-date list, for the order, its fill or its release', () => {
+    governed = ACCOUNT;
+    admit = admitting(0.1);
+    const exchange = exchangeWith();
+    const handed = (stale: boolean) => {
+      calls.length = 0;
+      Object.assign(exchange.store!.loaded!, { positions: true, positionsComplete: true, positionsStale: stale });
+      prepareCliOrder(exchange, marketBuy(0.1));
+      const fill = { symbol: MARKET.symbol, side: OrderSide.Buy, amount: 0.1, price: 60_000, orderId: 'venue-1' };
+      noteCliEnforcedRiskFill(exchange, fill as never);
+      noteCliPositions(ACCOUNT, exchange, MARKET.symbol);
+      const step = (op: string) =>
+        calls.find((c) => c.op === 'reservationOp' && (c.input.op as { op: string }).op === op)?.input.op;
+      expect(calls.find((c) => c.op === 'cliAdmitOrder')?.input.trade).toMatchObject({ positionsStale: stale });
+      return [step('recordFill'), step('absorbFills')];
+    };
+    expect(handed(true)).toMatchObject([
+      { positionBefore: null },
+      { positions: { long: null, short: null, net: null } },
+    ]);
+    expect(handed(false)).toMatchObject([{ positionBefore: 0 }, { positions: { long: 0, short: 0, net: 0 } }]);
   });
 });
 

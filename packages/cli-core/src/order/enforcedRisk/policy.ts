@@ -99,6 +99,8 @@ export interface CliTradeSpec {
   readonly positionsLoaded: boolean;
   /** The list is known to hold every open position: only then is a missing one proof of none. */
   readonly positionsComplete: boolean;
+  /** A stream gap may have outdated the list: its sizes prove nothing, zero or not (TEAL-1180). */
+  readonly positionsStale: boolean;
   /** The account reports hedge mode: read where a flat trade lists no row and the ledger holds nothing. */
   readonly accountHedged: boolean;
   /** The symbol's rows in store order, attached legs not folded. */

@@ -321,6 +321,9 @@ wasm package from cli-core source (the web worker shares it): the standalone CLI
 - A send's fill journal starts at the position the store proves (`positionsComplete`; the crate opens it with the
   reservation). Every fill is also held in `ledger.ts` as unproven until the position moves by it, a read asked for after
   it lands, or the leg is flat; Auto SL moves no stop on that symbol farther meanwhile (TEAL-1150).
+- An out-of-date position list (`loaded.positionsStale`) proves no size, zero or not, in `provenLegs` and in the crate's
+  `proven_legs` (the trade spec's `positionsStale`, TEAL-1180): an order first counted from one stays counted until a
+  fresh read, or a restart where the venue has none.
 - Auto SL (tighten, then admit; the web now sends the add first and moves after, the CLI stays with the safer order): where `host.autoStop.active` holds for an opening's side, the gate
   does not decide synchronously. The order is marked pending; at send time the wrapper (or a script admission's
   `beforeSend`) builds the exact `cliAdmitOrder` input, awaits `autoStop.tightenThenAdmit`, and applies the answer

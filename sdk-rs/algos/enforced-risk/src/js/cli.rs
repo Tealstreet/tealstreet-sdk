@@ -317,6 +317,7 @@ fn store_of(name: &str, spec: &Wire) -> Res<(AlgoStore, StoreExtras)> {
     store.loaded = Some(engine::Loaded {
         positions: spec.get("loaded").get("positions").is_true(),
         positions_complete: spec.get("loaded").get("positionsComplete").is_true(),
+        positions_stale: spec.get("loaded").get("positionsStale").is_true(),
         ..Default::default()
     });
     Ok((store, extras))

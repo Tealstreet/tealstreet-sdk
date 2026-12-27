@@ -65,6 +65,7 @@ export const cliTradeSpec = (exchange: ExchangeLike, market: Market): CliTradeSp
     positions: (store.positions ?? []).filter((p) => p.symbol === symbol),
     positionsLoaded: store.loaded?.positions === true,
     positionsComplete: positionsComplete(exchange),
+    positionsStale: store.loaded?.positionsStale === true,
     accountHedged: store.options?.isHedged === true,
     orders,
     nativeRemaining: Object.fromEntries(orders.map((o) => [o.id, nativeRemainingOf(o)])),

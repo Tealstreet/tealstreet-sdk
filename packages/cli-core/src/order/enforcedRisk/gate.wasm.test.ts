@@ -353,6 +353,52 @@ describe('reservations price the next order beside the last', () => {
     expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(1);
   });
 
+  // The engine keeps `positionsComplete` when the private stream drops: only `positionsStale` says the rows are old.
+  it.each([
+    { name: 'an empty', held: 0 },
+    { name: 'an old nonzero', held: 0.02 },
+  ])('never takes $name out-of-date list for the position before a send', async ({ held }) => {
+    const orders = held > 0 ? [stopOrder(PositionSide.Long, 59_000, 0, { id: 'stop' })] : [];
+    const listed = held > 0 ? [openPosition(PositionSide.Long, held, 60_000)] : [];
+    const exchange = exchangeWith({ positions: listed, orders });
+    Object.assign(exchange.store!.loaded!, { positionsComplete: true, positionsStale: true });
+    const sent = prepareCliOrder(exchange, marketBuy(0.05));
+    await exchange.placeOrder!(sent);
+    noteCliEnforcedRiskFill(exchange, {
+      symbol: MARKET.symbol,
+      side: OrderSide.Buy,
+      price: 60_000,
+      amount: sent.amount,
+      orderId: 'venue-1',
+    } as OrderFillEvent);
+    // the account is listed again, as it was before our fill: the size grew in the gap, not from our order
+    exchange.store!.positions = [openPosition(PositionSide.Long, held + sent.amount, 60_000)];
+    Object.assign(exchange.store!.loaded!, { positionsStale: false });
+    noteCliPositions(ACCOUNT, exchange, MARKET.symbol);
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(1);
+  });
+
+  it('keeps an order counted while the list is out of date, and releases it once listed again', async () => {
+    const exchange = exchangeWith();
+    Object.assign(exchange.store!.loaded!, { positionsComplete: true });
+    const sent = prepareCliOrder(exchange, marketBuy(0.05));
+    await exchange.placeOrder!(sent);
+    noteCliEnforcedRiskFill(exchange, {
+      symbol: MARKET.symbol,
+      side: OrderSide.Buy,
+      price: 60_000,
+      amount: sent.amount,
+      orderId: 'venue-1',
+    } as OrderFillEvent);
+    exchange.store!.positions = [openPosition(PositionSide.Long, sent.amount, 60_000)];
+    Object.assign(exchange.store!.loaded!, { positionsStale: true });
+    noteCliPositions(ACCOUNT, exchange, MARKET.symbol);
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(1);
+    Object.assign(exchange.store!.loaded!, { positionsStale: false });
+    noteCliPositions(ACCOUNT, exchange, MARKET.symbol);
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+  });
+
   it('binds the venue id to the send when the venue answers', async () => {
     const exchange = exchangeWith();
     installCliEnforcedRiskSettlement(exchange);

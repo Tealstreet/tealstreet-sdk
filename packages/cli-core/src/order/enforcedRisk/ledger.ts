@@ -132,12 +132,15 @@ export const releaseCliSend = (account: string, sendId: string): void => {
   stepCliLedger(account, { op: 'releaseNotSent', id: sendId });
 };
 
-/** `legPositions` of the store, null where it proves nothing: not loaded, or a leg missing from an incomplete list. */
+/**
+ * `legPositions` of the store, null where it proves nothing: not loaded, out of date (the engine keeps
+ * `positionsComplete` through a stream gap), or a leg missing from an incomplete list.
+ */
 const provenLegs = (exchange: ExchangeLike, symbol: string, market: Market): ReturnType<typeof legPositions> => {
   const { legs } = legPositions(exchange.store?.positions ?? [], symbol, market);
-  const { positions, positionsComplete } = exchange.store?.loaded ?? {};
+  const { positions, positionsComplete, positionsStale } = exchange.store?.loaded ?? {};
   const proven = (size: number | null) =>
-    positions !== true || (size === 0 && positionsComplete !== true) ? null : size;
+    positions !== true || positionsStale === true || (size === 0 && positionsComplete !== true) ? null : size;
   return { legs: { long: proven(legs.long), short: proven(legs.short), net: proven(legs.net) } };
 };
 

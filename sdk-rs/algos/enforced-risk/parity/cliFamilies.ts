@@ -59,7 +59,11 @@ interface StoreSpec {
   readonly positions: Position[];
   readonly orders: Order[];
   readonly balance?: Record<string, unknown>;
-  readonly loaded: { readonly positions: boolean; readonly positionsComplete: boolean };
+  readonly loaded: {
+    readonly positions: boolean;
+    readonly positionsComplete: boolean;
+    readonly positionsStale: boolean;
+  };
   /** The account's reported mode; the algo family leaves it out (its answer shows no leg). */
   readonly options?: { readonly isHedged: boolean };
 }
@@ -202,7 +206,11 @@ const genStore = (rng: Rng, kept: boolean) => {
     positions,
     orders,
     ...(balance ? { balance } : {}),
-    loaded: { positions: kept || !rng.chance(0.05), positionsComplete: rng.chance(0.8) },
+    loaded: {
+      positions: kept || !rng.chance(0.05),
+      positionsComplete: rng.chance(0.8),
+      positionsStale: rng.chance(0.15),
+    },
   };
   return { store, market, center, lot };
 };

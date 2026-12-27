@@ -128,7 +128,7 @@ export function resolveConstruction(venue: string, optionsJson: string): string;
  *
  * `TradeSpec`: one trade as the host's store shows it: `{exchangeName, market, minimumAmount,
  * reduceOnlyMarket, balanceInQuote, adjustedBalance, positions, positionsLoaded,
- * positionsComplete (`=== true`), accountHedged (`store.options.isHedged === true`), orders, nativeRemaining: {[orderId]: number}, referencePrice?, lotStep?, bid?, ask?, btcPrice?}`, where
+ * positionsComplete (`=== true`), positionsStale (`=== true`: no size proves anything), accountHedged (`store.options.isHedged === true`), orders, nativeRemaining: {[orderId]: number}, referencePrice?, lotStep?, bid?, ask?, btcPrice?}`, where
  * `adjustedBalance` is the margin-currency slice plus its uPnL (NaN unloaded), `referencePrice` the
  * ticker's positive last, `lotStep` `cliNativeLotStep`, and `bid`/`ask` the raw ticker touch.
  * `RunningChase`: `{id, symbol, side, reduceOnly, twapId?, isStopped, remainingSize}`;
