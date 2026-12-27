@@ -49,10 +49,25 @@ Usage is in [`README.md`](README.md).
 - **`onConnection` is the only connection status**; its `problem` tells a refused token from a server
   out of reach (`accessTokens.ts`). A refused token is never dialed again, but `getToken` is still
   asked with backoff, so a new one brings the same accounts back. Only a pending `ready` rejects.
+- **`current` is the only word on whether an account's data is fresh** (`updateCurrent`, TEAL-1245): the
+  store's own `positionsComplete` and `ordersStale`, on a snapshot of this connection with no frame
+  missed or refused since. Removing the account turns it false for good, and `onCurrent` hears that too.
+  Never add a timer or a second definition: after a drop the store still calls its old rows complete.
+- **A Hyperliquid key is checked with `userRole` before the engine is built** (`hyperliquidKeyCheck.ts`).
+  The account checked is the one orders act for, `vault` before `applicationId`, as the engine picks it.
+  Refuse only on an answer that settles it; anything else adds the account with `keyUnchecked`. The
+  account's own wallet key is refused, because it can withdraw. Each read (two with `vault`) weighs 60 of
+  the 1200 a minute that Hyperliquid allows an address, outside the engine's own count.
 - A browser sees an HTTP 401 on a WebSocket as a plain failure to open. Refused is therefore known only
   from a 1008 close, a failed dial with a JWT past its own expiry, or `getToken` throwing
   `TokenRefusedError`. A 1008 on a connection the server had answered is a token running out: it
   renews quietly. Never guess refused from failed dials: a rate limit or a full server looks the same.
+- **A Flowstack session's orders go through the trade tunnel** (`orderRoute.ts`), known by the token's
+  `iss`. The engine picks the route before it writes the request, so edits and cancels take it too;
+  only `/info` goes direct. A tunnel out of reach fails the order `notSent` after 20 s: never add a
+  fallback to direct or to the HTTP proxy. An order cut off after it was sent is `unknown` and is
+  never sent again. Sign-in and renewal ask `getToken` each time, never a kept token: the tunnel
+  asks for a new one 30 s before the old one ends. Other sessions never open the tunnel.
 - A Hyperliquid account needs `applicationId`, the wallet holding the funds. With only the API wallet
   the join succeeds and orders go out, but the balance, orders and positions never arrive.
 
@@ -66,6 +81,7 @@ directories, and a new `packages/*` one would be outside the slice.
 GH_TOKEN=$(gh auth token) node npm/build.mjs [--newest-wasm]  # dist/*.tgz, with its file list
 node --import tsx npm/test-consumer.mts [--chrome <path>]     # installs it outside the repo
 node --import tsx npm/test-requests.mts                       # the orders it really sends, no browser
+node --import tsx npm/test-accounts.mts                       # whether its data is current and its key approved
 ```
 
 - **Released wasm, never a local build.** The build takes the `rust-beta-wasm-*` release whose inputs
