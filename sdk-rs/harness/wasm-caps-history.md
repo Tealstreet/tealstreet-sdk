@@ -9,6 +9,16 @@ measurement tables, so new rows here are only needed for a hand-approved ceiling
 
 ## 2026-12-27 — #4759 merged with master: ceilings
 
+Merging master `04994f2c93` into #4759 (base `d7da982aae`). Each cap is max(master, PR, master + PR - base). Families not
+listed are master's. CI's measurement on the merged head supersedes these if it differs.
+
+| module | cap base | cap PR | cap master | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| hyperliquid | 2727936 | 2762752 | 2727936 | 2762752 |
+| combined | 20278272 | 20319232 | 22906880 | 22947840 |
+
+## 2026-12-27 — #4759 merged with master: ceilings
+
 Merging master `fc71f36e73` into #4759 (base `1df925b677`). Each cap is max(master, PR, master + PR - base). Families not
 listed are master's. CI's measurement on the merged head supersedes these if it differs.
 
@@ -26,6 +36,61 @@ Giving a partly filled entry's filled part its own stop before the entry is canc
 | --- | ---: | ---: | ---: |
 | hyperliquid | [2752492](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52106061507/job/161118905479) | 2727936 | 2762752 |
 | combined | [20272489](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52106061507/job/161118905194) | 20242432 | 20283392 |
+
+## 2026-12-27 — Bitget ticker interest on top of whole-position stops (#4620)
+
+First build with both #4620 and #4652: 28,771 B over the cap. Measured by CI at `2e7aa5d2d26`: Rust SDK run
+52045164474, job 160924297106 (`Rust / wasm family (bitget)`). Master with #4652 alone measures 3,254,025 B
+(run 52044618095, job 160921815802), so #4620 adds 41,306 B, about what it added before #4652 (41,132 B).
+The family now turns on `ticker-interest`, which compiles the shared engine and algo code Bybit already uses, plus
+Bitget's own reads. The combined build already had that shared code: it grows 3,284 B to 20,140,391 B, under its
+unchanged cap. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3295331 | 3266560 | 3306496 | 11165 | `d9598f44b9a7c4244223743bfa91907515fbcfac2a6b331610dbab28b4122488` |
+
+## 2026-12-27 — #4355 merged with master `fc71f36e73`: combined ceiling
+
+Base `1df925b677` combined cap 20242432; #4355 22871040 (+2628608, the enforced-risk crate); master 20278272 (+35840,
+#4482). Combined = master + this PR's growth = 22906880. Each family keeps the higher cap, which is master's. No local
+build: CI's combined measurement on the merged head supersedes this if it differs.
+
+| module | cap base | cap PR | cap master | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| combined | 20242432 | 22871040 | 20278272 | 22906880 |
+
+## 2026-12-27 — #4355 merged with master `1df925b677`: combined ceiling
+
+Base `8884c92fd9` combined cap 20234240; #4355 22862848 (+2628608, the enforced-risk crate); master 20242432 (+8192).
+Combined = max(master, PR, master + PR - base) = 22871040. Family caps are master's (#4355 changed none). No local
+build: CI's combined measurement on the merged head supersedes this if it differs.
+
+| module | cap base | cap PR | cap master | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| combined | 20234240 | 22862848 | 20242432 | 22871040 |
+
+## 2026-12-27 — #4355 merged with master: combined ceiling
+
+Merging master `fdfb5b6041` into #4355. Base `95883333c3` combined cap 20114432; #4355 22715392 (+2600960, the
+enforced-risk crate); master 20148224 (+33792). Combined = max(master, PR, master + PR - base) = 22749184. Family
+caps are master's (#4355 changed none). CI's combined measurement on the merged head supersedes this if it differs.
+
+| module | cap base | cap PR | cap master | cap after |
+| --- | ---: | ---: | ---: | ---: |
+| combined | 20114432 | 22715392 | 20148224 | 22749184 |
+
+## 2026-12-26 — #4355 raises the combined ceiling
+
+The combined engine now carries the enforced-risk crate and its Auto SL maintainer, so the CLI runs the hosted
+engine's rules (TEAL-751). Family builds leave the feature out, so no family cap changes. CI measured `f1d3bd333d`
+at the size below, 314 B over the local estimate the first cap (22714368) came from. The cap is rule 17 on CI's
+number: plus the 10240 B reserve, rounded up to a KiB. The review fixes on top add about 4.1 KB (local build 22708939 B,
+against 22704818 B before them), which the reserve holds.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [22704289](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52018098681/job/160836509438) | 20114432 | 22715392 |
 
 ## 2026-12-26 — #4652 raises the Bitget and combined ceilings
 
@@ -207,6 +272,36 @@ master measured 19906753 B and #4507 19948746 B, against 19953664 B.
 | polymarket | [1907406](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369525978) | 3378 |  | 1910784 | 1917952 |
 | woo | [3150315](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51268835541/job/158369526095) | 1557 | 3152084 | 3151872 | 3161088 |
 
+## 2026-12-21 — #4355 raises the combined cap after merging master `28195134`
+
+Merging master `28195134` (TEAL-755's resident mark trigger, TEAL-959/960) into #4355
+(TEAL-751), with the review fixes since (the crate's trader Full-stop check, the tighten's
+Full-slot recheck and the CLI's `slTriggerType`). Still the combined build alone: no family
+cap moves. At head `5689e3a252e11bb36c065cfde681c532f4d313c7`, the combined consumers job
+([run 50747014658, job 156596109160](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50747014658/job/156596109160))
+measured 22052775 B for both targets, SHA-256
+`6fd91c4ccfe030618fabfafbd0b2c9785051618bebd49dba3ad8d03eafbd3d65`. The commits after it change
+no Rust. Rule 17 adds 10240 B of reserve and rounds up to the next KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 22052775 | 21723136 | 22063104 |
+
+## 2026-12-21 — #4355 raises the combined cap after merging master `371945bf`
+
+Merging master `371945bf` into #4355 (TEAL-751) adds master's growth since the last #4355
+measurement (TEAL-828/844/858 floor work, TEAL-835's resident, TEAL-755) to this PR's
+enforced-risk build. Still the combined build alone: no family cap moves. At merge head
+`71a50e055d0eb7d1f0184a55d364259ff9590a5d`, the replay combined consumers job
+([run 50733961736, job 156554717358](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50733961736/job/156554717358))
+measured 21712676 B for both targets, SHA-256
+`740636cd9562f6e5b86587bc9566b0ae7439f62ea9fefed2d5049a324b850369`. Rule 17 adds 10240 B of
+reserve and rounds up to the next KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 21712676 | 21600256 | 21723136 |
+
 ## 2026-12-18 — #4391 raises the combined ceiling after merging master `b8a3960`
 
 At merge head `d4f81da631c98b59539af8f63e699d364a461ab8`, both optimized targets in
@@ -315,6 +410,35 @@ Binaryen 132. Rule 17 adds 10240 B of reserve and rounds up to KiB.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | bitunix | 2290500 (local review fixes) | 2271232 | 2300928 |
+## 2026-12-17 — #4355 raises the combined cap again, for its review fixes
+
+The review fixes on #4355 (TEAL-751) add to the same crate and binding: the Full-slot checks web's gate makes for an
+add, the tighten's re-plan, the entry, leg and trader Full-stop ownership hooks (`noteOwnEntry`, `noteTraderFullStop`,
+`restoreOwnAutoStops`), the algo start under a frozen side (`algoStart`) and the ownership deltas. Still the combined
+build alone: no family cap moves. At head `6c008f22178cf7476db96e8036aa5f3eabc7d413`, the replay combined consumers
+job ([run 50115321701, job 154524435163](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50115321701/job/154524435163))
+measured 21589584 B, 27216 B above the cap. Rule 17 adds 10240 B of reserve and rounds up to the next KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 21589584 | 21562368 | 21600256 |
+
+## 2026-12-17 — #4355 raises the combined cap
+
+The CLI runs enforced risk and Auto SL from the `safe-cex-enforced-risk` crate (TEAL-751):
+feature `enforced-risk`, on in the combined build's `default` only, adds the crate, its JSON
+boundary (`enforcedRiskCall`) and the `AutoStopMaintainer` export. No venue family links it, so
+no family cap moves, and the web, which loads family modules, does not download it. The
+combined module is embedded by the CLI and the MCP server only. At head
+`26978ce929b25acf82356da6f277ab144919d7d3`, the combined consumers job
+([run 50081066016, job 154402816546](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/50081066016/job/154402816546))
+measured 21551607 B, 1695223 B above the cap (the replay combined consumers job, 154402816854,
+measured the same). Rule 17 adds 10240 B of reserve and rounds up to the next KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 21551607 | 19856384 | 21562368 |
+
 ## 2026-12-17 — #4387 raises the combined cap
 
 The closed trigger codes for Unknown writes (TEAL-808) link into the combined WASM module.
@@ -6256,6 +6380,9 @@ unchanged cap. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | bitget | 3295331 | 3266560 | 3306496 | 11165 | `d9598f44b9a7c4244223743bfa91907515fbcfac2a6b331610dbab28b4122488` |
+
+CI measured `a11a3c0bf2` (this PR on master `fdfb5b6041` and later) at a combined module of 22765952 B, over the merged cap
+22749184. Rule 17 on that size: combined 22749184 -> 22776832. No family cap changes.
 
 ## 2026-12-26 — five families and the combined module after #4482's master merge
 
