@@ -14,8 +14,8 @@
 `testnet` does not change these origins, and custom endpoints are refused.
 Paper sends no broker header and uses single create/cancel routes. Its catalogue
 contains only trading USDT perpetuals. It has no identity, income or closed-PnL
-reads. Hosted modes and mobile remain outside this LOCAL-only integration
-(TEAL-594). Chase is offered on it (TEAL-593); additional order features belong
+reads. It runs in LOCAL, COSIGNED and DELEGATED; the hosted rules are in
+`sdk-rs/hosts/server/DESIGN.md` under Hosted method scope (TEAL-594). Chase is offered on it (TEAL-593); additional order features belong
 to TEAL-596 and the other algos to TEAL-592.
 
 `tests/paper_variant.rs` drives private authentication, subscriptions, signed
