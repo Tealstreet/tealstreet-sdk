@@ -188,8 +188,8 @@ export type ExchangeMetadata = {
   /** Whether to automatically reduce order size if it exceeds position size */
   autoDownSizeReduceOrders: boolean;
   /**
-   * Whether resting close orders (reduce-only limits, sized TP/SL and trigger closes) lock position
-   * size, so only the free part can be closed. Position-level TP/SL (size 0) lock nothing.
+   * Whether resting reduce-only limits lock position size, so only the free part can be closed. Sized
+   * TP/SL lock it too, except on a detected unified Bitget account (`downSizeReduceOrder`).
    */
   reduceOrdersLockPositionSize: boolean;
   /** Whether the exchange supports chaser orders (orders that follow price) */
@@ -467,7 +467,7 @@ const PaperMetadata: ExchangeMetadata = {
   enabled: true,
   enabledInDev: true,
   enableInPreview: true,
-  supportedOnMobile: false,
+  supportedOnMobile: true,
   supportsPublicOnly: false,
   supportsOptionsToggle: false,
   supportsInverseToggle: false,
@@ -954,7 +954,8 @@ const BitgetMetadata: ExchangeMetadata = {
   tvMaxGetBarFetches: 5,
   hasIndependentHedgedLeverageInIsolatedMargin: true,
   autoDownSizeReduceOrders: true,
-  // Sized close plans and reduce-only limits hold position size: "Not enough position is available".
+  // Reduce-only limits hold position size; on Classic, sized close plans do too:
+  // "Not enough position is available".
   reduceOrdersLockPositionSize: true,
   supportsChaser: true,
   supportsPositionMargin: true,
@@ -1331,6 +1332,38 @@ const OkxDemoMetadata: ExchangeMetadata = {
   // OKX Demo uses direct `wspap.okx.com` sockets and authenticates with a
   // post-connect login frame, so it must not inherit Bybit Demo's WS tunnel flag.
   enforceWsTunnel: false,
+};
+
+const OkxSpotMetadata: ExchangeMetadata = {
+  ...OkxMetadata,
+  exchangeName: 'okxspot',
+  prettyName: 'OKX Spot',
+  // Web first (TEAL-756); mobile has not been reviewed for cash orders.
+  supportedOnMobile: false,
+  marginTypes: [],
+  positionModes: [PositionMode.OneWay],
+  hideMarginTypeSelector: true,
+  hidePositionModeSelector: true,
+  positionModeIsGlobal: false,
+  hasEmptyPositions: true,
+  doesNotSupportOpenInterest: true,
+  supportsChaser: false,
+  // There is no position for closeFraction to close: every stop needs a size.
+  supportsInfinityStops: false,
+  supportedTPSLTriggerTypes: [OrderStopTriggerType.LastPrice],
+  defaultSLTriggerType: OrderStopTriggerType.LastPrice,
+  features: { ...OkxMetadata.features, positions: false },
+};
+
+const OkxDemoSpotMetadata: ExchangeMetadata = {
+  ...OkxSpotMetadata,
+  exchangeName: 'okxdemospot',
+  prettyName: 'OKX Demo Spot',
+  supportedOnMobile: OkxDemoMetadata.supportedOnMobile,
+  requiresCors: OkxDemoMetadata.requiresCors,
+  forbidCors: OkxDemoMetadata.forbidCors,
+  latencyDomain: OkxDemoMetadata.latencyDomain,
+  enforceWsTunnel: OkxDemoMetadata.enforceWsTunnel,
 };
 
 const OkxEUDemoMetadata: ExchangeMetadata = {
@@ -2380,6 +2413,8 @@ export const exchangeMetadata: {
   'lighter-robinhood': LighterRobinhoodMetadata,
   okx: OkxMetadata,
   okxdemo: OkxDemoMetadata,
+  okxspot: OkxSpotMetadata,
+  okxdemospot: OkxDemoSpotMetadata,
   okxeu: OkxEUMetadata,
   okxeudemo: OkxEUDemoMetadata,
   woo: WooMetadata,

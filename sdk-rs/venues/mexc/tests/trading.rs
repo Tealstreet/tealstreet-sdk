@@ -1295,6 +1295,7 @@ fn plan_stop_amend_keeps_latest_native_source_after_ws() {
         bybit_slippage_tolerance_ticks: None,
         implied_volatility: None,
         attached_stop_scope: None,
+        replaces_order_id: None,
     };
     e.handle(
         200.0,

@@ -2322,27 +2322,16 @@ export class BlofinExchange extends BaseExchange {
           }
         : {}),
     });
-    const attachAlgoOrder: Record<string, string> = {};
 
+    // Never `attachAlgoOrders` as well: BloFin refuses both forms on one order (152612, TEAL-1216).
     if (opts.stopLoss) {
       req.slTriggerPrice = `${opts.stopLoss}`;
       req.slOrderPrice = `-1`;
-      attachAlgoOrder.slTriggerPrice = `${opts.stopLoss}`;
-      attachAlgoOrder.slOrderPrice = '-1';
     }
 
     if (opts.takeProfit) {
       req.tpTriggerPrice = `${opts.takeProfit}`;
       req.tpOrderPrice = `-1`;
-      attachAlgoOrder.tpTriggerPrice = `${opts.takeProfit}`;
-      attachAlgoOrder.tpOrderPrice = '-1';
-    }
-
-    if (Object.keys(attachAlgoOrder).length > 0) {
-      // BloFin has evolved TP/SL attachment schemas over time.
-      // Keep legacy top-level fields above for compatibility, and also send
-      // the newer attachAlgoOrders shape so attached protection is not dropped.
-      req.attachAlgoOrders = [attachAlgoOrder];
     }
 
     // If the order fits within maxSize, return a single payload

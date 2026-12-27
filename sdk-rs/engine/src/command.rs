@@ -8,6 +8,8 @@ use crate::model::CancelOrderRef;
 #[cfg(feature = "command-asterdex")]
 use crate::model::StpMode;
 use crate::model::{Interval, PlaceOrderOpts, PositionSide};
+#[cfg(feature = "command-ticker-interest")]
+use crate::ticker_interest::TickerInterest;
 use crate::{Command, Query, SubscriptionTopic};
 use serde::Deserialize;
 
@@ -31,6 +33,13 @@ enum CommandIn {
     },
     SetTickerSymbols {
         symbols: Vec<String>,
+    },
+    #[cfg(feature = "command-ticker-interest")]
+    /// `null` streams every ticker; a list, even an empty one, streams only what it names.
+    /// `all` beside a list also says a list of every market is open.
+    SetTickerInterest {
+        symbols: Option<Vec<String>>,
+        all: bool,
     },
     SubscribeOrderBook {
         symbol: String,
@@ -133,6 +142,10 @@ enum CommandIn {
     FetchBalanceInfo {
         command: u32,
     },
+    #[cfg(feature = "command-referrer")]
+    EnsureReferrer {
+        command: u32,
+    },
     RefreshSettings {
         command: u32,
         symbol: Option<String>,
@@ -230,6 +243,8 @@ enum Op {
     #[cfg(feature = "command-options")]
     FetchAccountGreeks,
     SetTickerSymbols,
+    #[cfg(feature = "command-ticker-interest")]
+    SetTickerInterest,
     SubscribeOrderBook,
     UnsubscribeOrderBook,
     SubscribeCandles,
@@ -260,6 +275,8 @@ enum Op {
     FetchAccountTier,
     SetAccountTier,
     FetchBalanceInfo,
+    #[cfg(feature = "command-referrer")]
+    EnsureReferrer,
     RefreshSettings,
     RefreshOrders,
     #[cfg(feature = "command-bitget")]
@@ -310,6 +327,15 @@ struct FetchAccountGreeksIn {
 #[serde(expecting = "struct variant CommandIn::SetTickerSymbols with 1 element")]
 struct SetTickerSymbolsIn {
     symbols: Vec<String>,
+}
+
+#[cfg(feature = "command-ticker-interest")]
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::SetTickerInterest with 2 elements")]
+struct SetTickerInterestIn {
+    symbols: Option<Vec<String>>,
+    #[serde(default)]
+    all: bool,
 }
 
 #[derive(Deserialize)]
@@ -491,6 +517,13 @@ struct SetAccountTierIn {
 #[derive(Deserialize)]
 #[serde(expecting = "struct variant CommandIn::FetchBalanceInfo with 1 element")]
 struct FetchBalanceInfoIn {
+    command: u32,
+}
+
+#[cfg(feature = "command-referrer")]
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::EnsureReferrer with 1 element")]
+struct EnsureReferrerIn {
     command: u32,
 }
 
@@ -694,6 +727,11 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
             let SetTickerSymbolsIn { symbols } = payload(json)?;
             CommandIn::SetTickerSymbols { symbols }
         }
+        #[cfg(feature = "command-ticker-interest")]
+        Op::SetTickerInterest => {
+            let SetTickerInterestIn { symbols, all } = payload(json)?;
+            CommandIn::SetTickerInterest { symbols, all }
+        }
         Op::SubscribeOrderBook => {
             let SubscribeOrderBookIn { symbol } = payload(json)?;
             CommandIn::SubscribeOrderBook { symbol }
@@ -847,6 +885,11 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
         Op::FetchBalanceInfo => {
             let FetchBalanceInfoIn { command } = payload(json)?;
             CommandIn::FetchBalanceInfo { command }
+        }
+        #[cfg(feature = "command-referrer")]
+        Op::EnsureReferrer => {
+            let EnsureReferrerIn { command } = payload(json)?;
+            CommandIn::EnsureReferrer { command }
         }
         Op::RefreshSettings => {
             let RefreshSettingsIn { command, symbol } = payload(json)?;
@@ -1044,6 +1087,13 @@ impl From<CommandIn> for Command {
                 },
             },
             CommandIn::SetTickerSymbols { symbols } => Self::SetTickerSymbols { symbols },
+            #[cfg(feature = "command-ticker-interest")]
+            CommandIn::SetTickerInterest { symbols, all } => Self::SetTickerInterest {
+                interest: match symbols {
+                    Some(symbols) if !all => TickerInterest::Symbols(symbols),
+                    symbols => TickerInterest::All(symbols.unwrap_or_default()),
+                },
+            },
             CommandIn::SubscribeOrderBook { symbol } => Self::SubscribeOrderBook { symbol },
             CommandIn::UnsubscribeOrderBook { symbol } => Self::UnsubscribeOrderBook { symbol },
             CommandIn::SubscribeCandles { symbol, interval } => {
@@ -1141,6 +1191,11 @@ impl From<CommandIn> for Command {
             CommandIn::FetchBalanceInfo { command } => Self::Venue {
                 command,
                 action: crate::VenueAction::FetchBalanceInfo,
+            },
+            #[cfg(feature = "command-referrer")]
+            CommandIn::EnsureReferrer { command } => Self::Venue {
+                command,
+                action: crate::VenueAction::EnsureReferrer,
             },
             CommandIn::RefreshSettings { command, symbol } => Self::Venue {
                 command,
@@ -1660,6 +1715,17 @@ mod tests {
             Command::Venue {
                 command: 6,
                 action: crate::VenueAction::FetchAccountTier,
+            }
+        );
+    }
+    #[cfg(feature = "command-referrer")]
+    #[test]
+    fn ensure_referrer_op_decodes_to_a_venue_action() {
+        assert_eq!(
+            decode_command(r#"{"op":"ensureReferrer","command":9}"#).unwrap(),
+            Command::Venue {
+                command: 9,
+                action: crate::VenueAction::EnsureReferrer,
             }
         );
     }

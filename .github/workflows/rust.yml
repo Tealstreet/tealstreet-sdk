@@ -793,6 +793,8 @@ jobs:
         run: corepack yarn -s node scripts/node-test.mjs sdk-rs/harness/grvt-join-proof.integration.mjs
       - name: Paradex join proof on the combined engine
         run: corepack yarn -s node scripts/node-test.mjs sdk-rs/harness/paradex-join-proof.integration.mjs
+      - name: Every venue's market order without a time in force
+        run: corepack yarn rust:test-market-order-tif
       - name: Check the shipped combined wasm size budget
         if: needs.selection.outputs.sizeRequired == 'true'
         run: corepack yarn -s rust:wasm-budget --combined
@@ -819,6 +821,7 @@ jobs:
           corepack yarn workspace @tealstreet/safe-cex-server test-wasm
           corepack yarn workspace @tealstreet/exchange-mcp test-wasm
           corepack yarn workspace @tealstreet/cli test-wasm
+          corepack yarn workspace @tealstreet/cli-core test-wasm
           corepack yarn workspace @tealstreet/safe-cex-react-native test-unit
           corepack yarn -s workspace @tealstreet/exchange-mcp build
           corepack yarn -s workspace @tealstreet/exchange-mcp smoke
@@ -1235,6 +1238,7 @@ jobs:
           corepack yarn workspace @tealstreet/safe-cex-server test-wasm
           corepack yarn workspace @tealstreet/exchange-mcp test-wasm
           corepack yarn workspace @tealstreet/cli test-wasm
+          corepack yarn workspace @tealstreet/cli-core test-wasm
           corepack yarn workspace @tealstreet/safe-cex-react-native test-unit
           corepack yarn -s workspace @tealstreet/exchange-mcp build
           corepack yarn -s workspace @tealstreet/exchange-mcp smoke

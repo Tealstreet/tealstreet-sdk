@@ -14,8 +14,8 @@
 `testnet` does not change these origins, and custom endpoints are refused.
 Paper sends no broker header and uses single create/cancel routes. Its catalogue
 contains only trading USDT perpetuals. It has no identity, income or closed-PnL
-reads. Hosted modes and mobile remain outside this LOCAL-only integration
-(TEAL-594). Chase is offered on it (TEAL-593); additional order features belong
+reads. It runs in LOCAL, COSIGNED and DELEGATED; the hosted rules are in
+`sdk-rs/hosts/server/DESIGN.md` under Hosted method scope (TEAL-594). Chase is offered on it (TEAL-593); additional order features belong
 to TEAL-596 and the other algos to TEAL-592.
 
 `tests/paper_variant.rs` drives private authentication, subscriptions, signed
@@ -223,6 +223,28 @@ restart of the account or the shared public feed:
   options but no other rows still lists options. A
   `refreshMarkets` arriving mid-walk supersedes it and lists every category.
 
+## Market list on a slow link (TEAL-119)
+
+Startup keeps every finished Trading page of the instrument list. A page with no answer
+(timeout, cut connection, 5xx, rate limit) is asked for again from the last good cursor by
+the same engine; other product types and account reads are unaffected. A full 1000-row
+page times out at 45 s and is asked for with a quarter of the rows, down to 50; those
+smaller pages get 65 s each. The two fit, with the retry pause, in the 120 s without a
+finished read after which the worker starts over (a new engine asks for 1000 rows again), so
+keep their sum below that. Spot sends no `limit` or cursor: its one read has nothing to
+shrink and keeps the 90 s discovery window.
+
+This differs from the TypeScript reference on purpose: `fetchTradingMarketsResponse` reads
+Trading as one 1000-row page, follows no cursor, keeps nothing and retries once.
+
+Pages read at different times are published only if the paging proves one list: each page
+has rows, its cursor moves on, and it repeats no symbol already held. A resumed page that
+fails this, or a refused cursor, drops every page and starts the list over. Until the last
+page arrives nothing is published, so a partial list is never reported as complete.
+
+Bybit's docs do not say whether a cursor survives a change of `limit`; that is unverified
+live, and the check above is what makes it safe.
+
 ## Balance between wallet events
 
 Bybit's `wallet` and `position` topics push on fills, fees and transfers, never on
@@ -260,6 +282,24 @@ are re-read over REST every 5 s tick; flat accounts keep the 60 s safety reconci
   `used` wait for the next wallet.
 - A wallet push drops any wallet read still in flight, so an older read never
   overwrites it.
+
+## Spot free balance per coin (TEAL-1293)
+
+`bybitspot` publishes each coin of the unified wallet at `balance.currencies` (`total`, `used`,
+`free`), from the wallet read and every wallet push. Other Bybit engines publish none, so perp
+sizing never reads a coin row as margin. `free` follows
+[Bybit's wallet docs](https://bybit-exchange.github.io/docs/v5/account/wallet-balance):
+
+- `walletBalance - locked`, where `locked` is what resting Spot orders hold.
+- Isolated margin also subtracts `totalPositionIM`, `totalOrderIM` and `bonus`.
+- Cross and portfolio margin with margin in use (`totalInitialMargin` not 0): no more than
+  `totalAvailableBalance` in that coin, at the wallet's own `usdValue / equity`. This can offer
+  less than Bybit would take. A coin that backs no margin is not limited this way.
+
+A figure Bybit did not send makes `free` and `used` NaN, which hosts read as unknown. It is never
+0. Nothing is published before a whole wallet read, because a push may name only the changed
+coins and a coin missing from the list reads as not held; a push that overtakes that first read
+asks for it again. A classic account's contract wallet holds no Spot coins, so it publishes none.
 
 ## Amend acknowledgements (TEAL-226)
 
@@ -389,6 +429,23 @@ the SDK, and the worker posts `{ op: 'ws-diagnostic', data: [event] }`.
 Account UX, consuming that event in the web Requests Log, and the beta user
 document belong to the NX web workstream. Production promotion requires separate
 approval after reachability and that smoke pass are accepted.
+
+## Closed-history lifecycle evidence
+
+Transaction-log rows with an execution reference retain optional native decimal
+strings `positionAfter` and `executionQuantity` beside `tradeId`. They preserve
+signed post-event position size and exact execution quantity. Missing, empty or
+invalid evidence is omitted, never converted to flat. A source event whose
+explicit cash flow and fee are zero (an opening maker fill with no fee, for
+example) retains one balance-neutral `other` record, income 0 and `tranId`
+suffix `:position`, so its position evidence is not lost. Existing financial components, signs
+and identities are unchanged.
+
+The SDK joins these facts to executions, validates their quantities using decimal
+arithmetic, and independently establishes the initial position size. This keeps
+an add and partial close of a pre-window position from becoming a round trip.
+Income history retains its existing read-only cursor, owner and pacing path.
+The source contract is [Bybit's transaction log](https://bybit-exchange.github.io/docs/v5/account/transaction-log).
 
 ## Order-history terminal retention
 
@@ -534,6 +591,9 @@ Partial retains its sized quantity. `closeOnTrigger` supplies reduce-only intent
 not whole-position size; only Full mode or zero-quantity protection normalizes as `close`.
 Native standalone conditional stops are
 `standalone`. Virtual attached legs retain their parent's position lifetime.
+HyroTrader's private `order` push has no `tpslMode` or `createType`, though its REST rows do (live
+2026-12-23, TEAL-972). There `stopOrderType` names the mode: `StopLoss`/`TakeProfit` are Full and
+`PartialStopLoss`/`PartialTakeProfit` are Partial, so a whole stop stays at amount 0 on every push.
 A TP/SL row with a missing or unrecognized mode, or a HyroTrader row, leaves
 the scope unknown. The order frame preserves this field for the enforced-risk
 walk, so a position stop cannot protect an entry that fills after a sized stop

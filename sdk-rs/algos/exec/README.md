@@ -41,6 +41,9 @@ issue one engine command at a time, preparing each successor from the current
 store; failures stop that symbol fan-out without retry. An explicit semicolon
 chain continues after failures as in TS, except a failed sleep/wait stops its
 remaining steps so a false condition cannot release a trade.
+On a Spot market a sized `stop buy` is sent as an ordinary buy, never reduce-only,
+and a buy that could only close a position (`stop buy` with no size, `trail`) is
+refused before any call, as cli-core does (TEAL-1255).
 Successful capture data contains only the native returned IDs, including [].
 The account budget now counts every dispatched call, not just @ slices.
 
@@ -76,6 +79,11 @@ result. Prompt preview reads the current snapshot and keeps unknown socket
 telemetry unknown; terminal clear is unavailable. Exchange schemas and prompt
 presets are generated with the help catalog, with a scoped drift check. Legacy
 sequential callers without reqId receive the TS worker's refusal-log fallback.
+
+**A symbol cancel refused unsent still cancels what the store shows (TEAL-935).** OKX refuses
+a symbol-wide cancel NotSent while its order list is stale, since an empty list there proves
+nothing. Before any close, a nuke then cancels by id the open orders the store shows for that
+target. The refusal stays a named failure, so the nuke never reports the symbol cleared.
 
 **Nuke and close-all on options (TEAL-426, Sam 2026-12-09).** An option is a
 symbol in `AlgoStore::option_symbols` (engine derivative products naming a call
