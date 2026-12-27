@@ -57,10 +57,9 @@ its own ID and listed size. In the same capture that changed exactly the order n
 gave the type. A whole one placed at half the position's later size was edited that way and then
 triggered: it closed the entire position (one observation).
 
-A new whole stop or take profit placed alone would copy the other leg from an unproven order, and
-cancelling one leg of such an order would place the other again as a kind nobody has proven. Both
-are refused NotSent. Placing both legs together copies nothing and is sent. Moving one of its legs
-brings the typed push that settles the order.
+A new whole stop or take profit placed alone would copy the other leg from an unproven order, so it
+is refused NotSent. Placing both legs together copies nothing and is sent. Moving one of the
+order's legs brings the typed push that settles it.
 
 ## TP/SL cancel confirmation (TEAL-919)
 
@@ -70,12 +69,50 @@ say a successful reply does not mean the cancel succeeded. A receipt for the
 exact target ID, with `clientId` null or absent and no other field, is held
 open in the engine (`Cx::http_pending_cancel`). The command then reads
 [TP/SL history](https://www.bitunix.com/api-docs/futures/tp_sl/get_history_tp_sl_order.html)
-once for the symbol (`limit=100`) on Primary, with a five-second timeout. The
+for the symbol (`limit=100`) on Primary, with a five-second timeout. The
 cancel is Applied only when exactly one row has that ID and symbol and status
-`CANCELED`. Absence, any other status, duplicates or an unreadable or lost
-read leave it Unknown. A kept sibling leg is placed only after that proof. Any
-other receipt stays Unknown without a read. The read never resends the cancel.
-Ordinary order history never lists TP/SL IDs, so it cannot serve as this proof.
+`CANCELED`, or `SYSTEM_CANCELED` (Bitunix ended it itself, for example with its
+position) when the command places nothing afterwards. History can list the order
+late: live on 2026-12-23 one first read in about forty did not have it yet. So any
+other answer is read again, at most three times and 500 ms apart. After that,
+absence, any other status, duplicates or an unreadable reply leave it Unknown, as
+a lost read does at once. Any other receipt stays Unknown without a read. The reads
+never resend the cancel. Ordinary order history never lists TP/SL IDs, so it cannot
+serve as this proof.
+
+A `20007` (order not found) answer to a cancel that places nothing afterwards also
+counts as cancelled (TEAL-1147), without a history read. It must be the whole reply,
+under a 2xx status, to a cancel of one native order, or that order's only failure row.
+It does not say how the order ended, so listed rows keep their status until the order
+read that follows. Before a placement, and as the whole reply for
+several orders, `20007` stays refused.
+
+An entry that just filled can show its attached legs as cancelled until the next read:
+Bitunix has moved them onto the position, but the cancel only knows the entry is gone.
+
+## Cancelling one leg of a TP/SL (TEAL-1104)
+
+One order holds both legs, and `/tpsl/cancel_order` ends both. Cancelling one leg used
+to cancel the order and then place the other leg again, so a late history read lost the stop. Now
+one leg is removed by an edit that names only the leg that stays, and the stop never leaves the
+venue. Live on 2026-12-23, both directions and both kinds:
+
+- a whole TP/SL uses `/tpsl/position/modify_order` with its position. It answers null IDs. An
+  edit by order ID also works, but then the order lists like a sized one after a reload;
+- a sized TP/SL uses `/tpsl/modify_order` with its order ID, and the size, type and limit price
+  of the leg that stays. Without a size Bitunix refuses it (30006).
+
+The removal is Applied only when the pending list shows that exact order with the kept leg priced
+and the other leg's price null, or when the order's own cancellation was proven meanwhile. It is
+read with the same limits as above, and an order missing from the list proves nothing. An Unknown
+removal says which leg the request kept. The edit restates the kept price, so it is refused
+NotSent while another change to the order, or a new whole TP/SL on the position, is still in flight.
+
+The only unproven order on a position (above) goes to the position endpoint too. If it was a sized
+one after all, that changes nothing and the removal ends Unknown with both legs in place. With two
+unproven orders on a position, each is named by its ID and listed size, so only it changes.
+
+A `20007` answer to that edit stays refused: the whole order is gone, the kept leg with it.
 
 ## Cancelling a dropped row (TEAL-289)
 
@@ -85,7 +122,7 @@ or a page engine's later source snapshot) is cancelled from that kept copy in
 copy's own symbol. Only a placed plain limit or market copy is routed this way, because
 its row id is its native id; a placement still creating has only a placeholder id. A TP/SL
 copy asked for on its own (a position TP/SL, or an attached leg without its entry) is still
-refused NotSent. Bitunix keeps both legs under one native order and re-places the kept leg from
+refused NotSent. Bitunix keeps both legs under one native order, and naming the leg that stays needs
 metadata that the copy doesn't have (AGT-71).
 
 Bitunix carries an entry's attached legs under the entry's native order, so the one
@@ -97,10 +134,11 @@ asked for together with its entry rides the entry's cancel, so the leg is never 
 second time. Asked for alone, a kept leg is still refused, as above.
 
 An accepted cancel ends every covered row and copy, including rows a private CREATE
-restored before the reply; a Closed row and its fill stay. A failure row with `20007`
-(order not found) ends every covered copy only in a well-formed reply where it is that
-target's only answer, and answers the same as it does for a listed row; rows it covers
-are left to the census, as listed rows are. A malformed reply, or one that also accepts
+restored before the reply; a Closed row and its fill stay. A `20007` (order
+not found) ends every covered copy. When nothing is placed afterwards it also counts as
+cancelled, as it does for a listed row. It must be that target's only failure row in a
+well-formed reply, or the whole reply to a cancel of one native order; rows it covers are
+left to the next order read, as listed rows are. A malformed reply, or one that also accepts
 or fails the same target, proves nothing about it, nor does one with a failure row that
 carries no order id. A success echo such a reply can't vouch for reports the target and the
 legs it covers Unknown, never Applied or Rejected. An Unknown answer keeps

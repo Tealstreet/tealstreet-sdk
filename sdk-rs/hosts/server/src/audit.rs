@@ -519,6 +519,7 @@ impl Stages {
 
 static TYPED_SETTLED: AtomicU64 = AtomicU64::new(0);
 static TYPED_UNKNOWN: AtomicU64 = AtomicU64::new(0);
+static TYPED_DISPATCHED: AtomicU64 = AtomicU64::new(0);
 
 /// Counts one typed `order.outcome`/`order.actionOutcome` as it is sent.
 pub(crate) fn note_typed_outcome(outcome: &Value) {
@@ -528,11 +529,19 @@ pub(crate) fn note_typed_outcome(outcome: &Value) {
     }
 }
 
+/// Counts one algo start or edit handed to its job: settled, and dispatched rather than
+/// unknown, since its outcome is the job's own to report (TEAL-1265).
+pub(crate) fn note_typed_dispatch() {
+    TYPED_SETTLED.fetch_add(1, Ordering::Relaxed);
+    TYPED_DISPATCHED.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Process-lifetime typed receipt counts for `/health`.
 pub fn typed_outcomes() -> Value {
     json!({
         "settled": TYPED_SETTLED.load(Ordering::Relaxed),
         "unknown": TYPED_UNKNOWN.load(Ordering::Relaxed),
+        "dispatched": TYPED_DISPATCHED.load(Ordering::Relaxed),
     })
 }
 
@@ -777,6 +786,17 @@ mod tests {
         // Other tests settle receipts concurrently; this test's own five are a floor.
         assert!(delta("settled") >= 5);
         assert!(delta("unknown") >= 2);
+    }
+
+    /// An algo dispatch settles without reading as unknown (TEAL-1265).
+    #[test]
+    fn an_algo_dispatch_counts_as_dispatched_not_unknown() {
+        let before = typed_outcomes();
+        note_typed_dispatch();
+        let after = typed_outcomes();
+        let delta = |key: &str| after[key].as_u64().unwrap() - before[key].as_u64().unwrap();
+        assert!(delta("settled") >= 1);
+        assert!(delta("dispatched") >= 1);
     }
 
     fn who() -> Who {
