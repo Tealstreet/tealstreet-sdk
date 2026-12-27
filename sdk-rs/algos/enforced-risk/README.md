@@ -319,16 +319,20 @@ without the walk when the walk cannot price the entries, and an opening the live
 The record is dropped only once the order list and the positions list are both loaded and up to date and show
 neither the entry nor a position: never while either is out of date, and never because time passed (TEAL-1099). An
 entry such a list missed is then still at its own stop when it shows again. A list can come up to date
-with no row changed, so a host that wakes only on rows runs a round then too (`both_lists_current`). The web still drops the record once
-the order list has been out of date for 15 s, and does not look at `positionsStale` here.
+with no row changed, so a host that wakes only on rows runs a round then too (`both_lists_current`). The web does the
+same (`bothListsCurrent`, NX #12522).
 `host/flat_side_tests.rs` holds the cases; the web parity never moves the balance or drops
 `positionsComplete`, so it does not.
 
 **An out-of-date positions list proves no side flat** (`side_open` answers `None`, TEAL-1099), whether the side has no row
 there or one at zero, and however long it lasts. Until the next current list an exclusion or a pending one stays, a stop
 the exchange may put back is still waited for, the side's own legs stay ours, its unprotected window stays open, no
-leftover stop is cancelled, and the resident keeps a held write and a side's "already told" mark (`proven_flat`). A
-position such a list does show still counts as open. The web's `sideOpen` does not look at `positionsStale` yet.
+leftover stop is cancelled, and the resident keeps a held write and a side's "already told" mark (`proven_flat`).
+
+**Nor does it prove a side open**: a position it shows is `side_open` `None` and `side_shown` true, as in the web
+(NX #12522). That is enough to place a missing first stop, to move one nearer and to grow one, all at once. Nothing is
+loosened (`SidePlan::loosens_none`), sized down or cancelled as an extra, a pending exclusion is not judged, and the
+position freezes a max loss only on a side with no record. The first current list runs a round, which does what waited.
 
 The wait on an out-of-date order list, for everything but that record, is the web's (`staleOrdersWaited`): 15 s, counted apart while the
 private connection is up and down, and started over once by an outage that long or by a drop after a

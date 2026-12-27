@@ -4115,7 +4115,10 @@ fn a_resident_judges_a_pending_side_only_on_what_it_knows() {
     };
     // unknown is no verdict
     type Unknown = fn(&mut World);
-    let unknowns: [(&str, Unknown); 4] = [
+    let unknowns: [(&str, Unknown); 5] = [
+        ("positions out of date", |world| {
+            world.positions_stale = true;
+        }),
         ("price, costs or positions", |world| {
             *world.pricing.answer.borrow_mut() = Some(Box::new(|_| none_for(Reason::Unknown)));
         }),
@@ -4663,4 +4666,76 @@ fn several_leftover_coinbase_stops_are_counted_and_the_last_is_named() {
     }
     let perp = closed(true, "BTC_USDC-PERPETUAL");
     assert!(perp.cancelled().len() > 2 && perp.warnings().is_empty());
+}
+
+// TEAL-1099, NX #12522: a positions list that is out of date proves a side neither open nor flat. What it shows is still
+// protected; nothing is loosened, sized down, cancelled or judged from it until a list is current again.
+fn out_of_date_world(orders: Vec<Order>) -> World {
+    let mut world = World::new();
+    world.set_orders(orders);
+    world.positions_stale = true;
+    world
+}
+
+/// A minute of looks: past every settle, hold and backoff a side has.
+fn look_for_a_minute(world: &mut World) {
+    for _ in 0..12 {
+        world.pass();
+        world.advance(5_000.0);
+    }
+}
+
+#[test]
+fn an_out_of_date_positions_list_still_places_a_missing_first_stop_at_once() {
+    let mut world = out_of_date_world(Vec::new());
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+}
+
+#[test]
+fn an_out_of_date_positions_list_still_moves_a_stop_nearer_and_none_farther() {
+    let mut world = out_of_date_world(vec![stop("a", 57_000.0)]);
+    world.pricing.price.set(58_000.0);
+    world.pass();
+    assert_eq!(world.amends(), [("a".into(), Some(58_000.0), None)]);
+
+    let mut world = out_of_date_world(vec![stop("a", 58_000.0)]);
+    world.pricing.price.set(56_000.0);
+    look_for_a_minute(&mut world);
+    assert!(world.sent.is_empty(), "{:?}", world.sent);
+    world.positions_stale = false;
+    world.pass();
+    assert_eq!(world.amends(), [("a".into(), Some(56_000.0), None)]);
+}
+
+#[test]
+fn an_out_of_date_positions_list_grows_a_stop_and_sizes_none_down() {
+    let of = |size: f64| {
+        let mut world = out_of_date_world(vec![sized("own", size, 58_000.0)]);
+        world.exchange = "kraken".into();
+        world.pricing.price.set(58_000.0);
+        world
+    };
+    let mut world = of(0.5);
+    world.pass();
+    assert_eq!(world.amends(), [("own".into(), None, Some(1.0))]);
+
+    let mut world = of(2.0);
+    look_for_a_minute(&mut world);
+    assert!(world.sent.is_empty(), "{:?}", world.sent);
+    world.positions_stale = false;
+    world.pass();
+    assert_eq!(world.amends(), [("own".into(), None, Some(1.0))]);
+}
+
+#[test]
+fn an_out_of_date_positions_list_cancels_no_extra_stop() {
+    let mut world = out_of_date_world(vec![full("f", 58_000.0), partial("p1", 0.001, 58_000.0)]);
+    world.positions = vec![long(0.002)];
+    look_for_a_minute(&mut world);
+    assert!(world.sent.is_empty(), "{:?}", world.sent);
+    world.positions_stale = false;
+    look_for_a_minute(&mut world);
+    assert!(world.cancelled().iter().all(|id| id == "p1"));
+    assert!(!world.cancelled().is_empty());
 }

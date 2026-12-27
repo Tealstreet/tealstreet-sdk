@@ -274,6 +274,10 @@ pub struct SidePlan {
     pub market: Market,
     pub result: AutoStopOrRefused,
     pub open: Option<bool>,
+    /// The list shows a position there, though an out-of-date one leaves `open` unknown ([`side_shown`], TEAL-1099).
+    pub shown: bool,
+    /// No stop is loosened: the price comes from an out-of-date positions list (TEAL-1099).
+    pub loosens_none: bool,
     pub stops: Vec<Rc<Order>>,
     pub whole: Option<Rc<Order>>,
     pub reference: Option<f64>,
@@ -729,8 +733,8 @@ pub fn both_lists_current(
     orders_loaded && !orders_stale && positions_loaded && !positions_stale
 }
 
-/// TS: sideOpen. Open, flat or unproven, from the store rows. An out-of-date list proves no side flat, so each
-/// caller keeps what it knew until the next current one (TEAL-1099).
+/// TS: sideOpen. Open, flat or unproven, from the store rows. An out-of-date list proves neither, so each
+/// caller keeps what it knew until the next current one (TEAL-1099); [`side_shown`] is what it may still place for.
 pub fn side_open(view: &StoreView<'_>, symbol: &str, side: PositionSide) -> Option<bool> {
     if !view.positions_loaded {
         return None;
@@ -748,12 +752,21 @@ pub fn side_open(view: &StoreView<'_>, symbol: &str, side: PositionSide) -> Opti
         .iter()
         .any(|row| row.contracts.is_finite() && row.contracts != 0.0)
     {
-        return Some(true);
+        return (!view.positions_stale).then_some(true);
     }
     let flat = rows
         .iter()
         .all(|row| row.contracts == 0.0 && row.notional == Some(0.0));
     (flat && !view.positions_stale).then_some(false)
+}
+
+/// TS: sideShown. The list shows a position on the side, out of date or not: enough to place, tighten or grow its
+/// stop, never to loosen, size down or cancel one (TEAL-1099).
+pub fn side_shown(view: &StoreView<'_>, symbol: &str, side: PositionSide) -> bool {
+    view.positions_loaded
+        && view.positions.iter().map(|row| &row.position).any(|p| {
+            p.symbol == symbol && p.side == side && p.contracts.is_finite() && p.contracts != 0.0
+        })
 }
 
 /// TS: waitsForBalance (TEAL-1035). The side's max loss is a share of a balance not read yet
@@ -792,7 +805,7 @@ pub fn waits_for_balance(
         PositionSide::Long => frozen.long,
         PositionSide::Short => frozen.short,
     };
-    open != Some(true) || !frozen.is_some_and(is_positive_finite)
+    !side_shown(view, symbol, side) || !frozen.is_some_and(is_positive_finite)
 }
 
 fn price_of_opening(opening: AutoStopOpening) -> AutoStopOrRefused {
@@ -874,12 +887,13 @@ pub fn plan_side(
     } else {
         side_open(view, symbol, side)
     };
+    let shown = open.unwrap_or_else(|| side_shown(view, symbol, side));
     let orders = view.orders;
     // TEAL-633: while only entries rest their stops keep the first entry's max loss
     let entry_working = orders
         .iter()
         .any(|o| o.symbol == symbol && is_working_opening_row(o, entry_side(side), orders, None));
-    let opening = candidate_legs.is_some() && open != Some(true);
+    let opening = candidate_legs.is_some() && !shown;
     // a sent entry holds the max loss it was placed at until its row shows
     let entering = entry_working || opening_on_its_way(live, symbol, side) || opening;
     // some accounts never prove a side flat (a Bybit position in an unlisted market), so their entries
@@ -890,8 +904,18 @@ pub fn plan_side(
         view.positions_loaded,
         view.positions_stale,
     );
+    // a position only an out-of-date list shows freezes a side with no record, and replaces none (TEAL-1099)
+    let recorded = || {
+        let frozen = state.frozen_max_loss_of(account, symbol, &policy.max_loss, true);
+        match side {
+            PositionSide::Long => frozen.long,
+            PositionSide::Short => frozen.short,
+        }
+        .is_some()
+    };
     let trade = match open {
         Some(true) => Some(AutoStopTradeState::Open),
+        None if shown => (!recorded()).then_some(AutoStopTradeState::Open),
         Some(false) if entering => Some(AutoStopTradeState::Resting),
         None if entering => Some(AutoStopTradeState::RestingUnproven),
         _ if !current => None,
@@ -899,8 +923,8 @@ pub fn plan_side(
         None => Some(AutoStopTradeState::IdleUnproven),
     };
     // always the current max loss: a close must not hand the frozen value on to an add
-    let resolved = if open == Some(true) || entering {
-        current_max_loss_of(pricing, live, side, open == Some(true), &policy.max_loss)
+    let resolved = if shown || entering {
+        current_max_loss_of(pricing, live, side, shown, &policy.max_loss)
     } else {
         None
     };
@@ -928,7 +952,7 @@ pub fn plan_side(
         .collect();
     state.keep_own_auto_stops_recorded(account, &stops, now);
     let whole = state.whole_stop_of(account, &working, orders, symbol, side, now);
-    if trade == Some(AutoStopTradeState::Open) {
+    if shown {
         state.keep_own_slot_trigger_recorded(
             account,
             view.exchange_name,
@@ -1016,6 +1040,8 @@ pub fn plan_side(
         market: market.clone(),
         result,
         open,
+        shown,
+        loosens_none: view.positions_stale,
         stops,
         whole,
         reference: book.reference_price,
@@ -4128,9 +4154,10 @@ impl SidePass {
         let covers_first = cannot_amend_stops(view.exchange_name)
             && self.tighten.is_none()
             && refused_for <= 0.0
-            && self.initial.as_ref().is_some_and(|plan| {
-                plan.open == Some(true) && self.coverage_of(ctx, plan) == Ordering::Less
-            });
+            && self
+                .initial
+                .as_ref()
+                .is_some_and(|plan| plan.shown && self.coverage_of(ctx, plan) == Ordering::Less);
         if covers_first {
             self.landed = false;
             self.stop_ids.clear();
@@ -4279,10 +4306,12 @@ impl SidePass {
 
     /// TS: heldStopPrice (TEAL-1071). The price a pass moves or places the side's stop at. While the trade there may
     /// be the next one, a planned price farther than auto stop loss's own nearest stop is the closed trade's.
+    /// The same where the price may be looser than the trade's max loss (`loosens_none`).
     fn held_stop_price(&self, ctx: &PassContext<'_, '_>, plan: &SidePlan, planned: f64) -> f64 {
-        if !ctx
-            .state
-            .may_be_next_trade(&self.account, &self.symbol, self.side)
+        if !plan.loosens_none
+            && !ctx
+                .state
+                .may_be_next_trade(&self.account, &self.symbol, self.side)
         {
             return planned;
         }
@@ -4367,9 +4396,7 @@ impl SidePass {
             let maintainer = &mut *ctx.maintainer;
             let accepted = maintainer.cancel_accepted.contains(&pending_key);
             // a closed position needs none: `clear_leftovers` cancels it
-            if (accepted && maintainer.whole_pending(&k, now))
-                || (plan.open != Some(true) && !of_entry)
-            {
+            if (accepted && maintainer.whole_pending(&k, now)) || (!plan.shown && !of_entry) {
                 self.replaced.insert(stop.id.clone());
                 return Ok(None);
             }
@@ -4498,7 +4525,7 @@ impl SidePass {
         self.stage = Stage::Unneeded(keys.clone());
         let stop = plan.stops.iter().find(|o| side_entry(&k, &o.id) == key);
         // unread; or closed, and then `clear_leftovers` cancels it
-        let Some(stop) = stop.filter(|_| plan.open == Some(true)).cloned() else {
+        let Some(stop) = stop.filter(|_| plan.shown).cloned() else {
             return Ok(None);
         };
         // of the others, only those at least as near as it count
@@ -4510,6 +4537,10 @@ impl SidePass {
                 ctx.maintainer.needed_again(&key);
                 ctx.maintainer.pass_again(&k);
             }
+            return Ok(None);
+        }
+        // an out-of-date positions list cancels nothing; the next current one looks again (TEAL-1099)
+        if plan.open != Some(true) {
             return Ok(None);
         }
         if ctx
@@ -5338,7 +5369,7 @@ impl SidePass {
         let (account, symbol, side) = (self.account.as_str(), self.symbol.as_str(), self.side);
         let (view, now) = (ctx.view, ctx.now);
         let venue = view.exchange_name;
-        if !holds_one_whole_stop(venue) || side_open(&view, symbol, side) != Some(true) {
+        if !holds_one_whole_stop(venue) || !side_shown(&view, symbol, side) {
             return None;
         }
         let theirs =
@@ -5388,7 +5419,7 @@ impl SidePass {
         let Some((plan, price)) = self.fresh(ctx) else {
             return self.done(ctx);
         };
-        if plan.open != Some(true) || !ctx.settings_current {
+        if !plan.shown || !ctx.settings_current {
             return self.done(ctx);
         }
         let price = self.held_stop_price(ctx, &plan, price);
@@ -5493,6 +5524,10 @@ impl SidePass {
         // a sized whole stop follows the position: grown first on an add, shrunk after
         if group.is_none() && sized > 0.0 && !is_full_stop(&kept) {
             let current = view.remaining_of(&kept);
+            // sized down only for a position a current list shows (TEAL-1099)
+            if current > sized && plan.open != Some(true) {
+                return self.done(ctx);
+            }
             if (current - sized).abs() > 1e-12 {
                 let Some(amount) = placement_amount_of(&view, &kept, sized) else {
                     return Err(PassError::Move(messages::auto_size_conversion().into()));
@@ -5517,6 +5552,10 @@ impl SidePass {
         }
         // an out-of-date list places a stop, never cancels one: the stop kept may be gone (TEAL-933)
         if view.orders_stale || (cannot_amend_stops(view.exchange_name) && !view.orders_loaded) {
+            return self.done(ctx);
+        }
+        // nor is anything cancelled or sized down for a position only an out-of-date list shows (TEAL-1099)
+        if plan.open != Some(true) {
             return self.done(ctx);
         }
         let extras: Vec<Rc<Order>> = ctx
