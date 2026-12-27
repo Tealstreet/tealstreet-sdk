@@ -113,9 +113,11 @@ class Socket extends EventTarget {
         tunnel.failed.push(new URL(url).port);
         return this.close(1006);
       }
+      const toTunnel = new URL(url).hostname === TUNNEL;
       this.readyState = 1;
+      if (toTunnel) tunnel.open.add(this);
       this.dispatchEvent(new Event('open'));
-      if (new URL(url).hostname === TUNNEL) this.receive({ type: 'serverTime', serverTime: Date.now() });
+      if (toTunnel) this.receive({ type: 'serverTime', serverTime: Date.now() });
     });
   }
   receive(message: object) {
@@ -129,6 +131,7 @@ class Socket extends EventTarget {
   close(code = 1000) {
     if (this.readyState === 3) return;
     this.readyState = 3;
+    tunnel.open.delete(this);
     setTimeout(() => this.dispatchEvent(Object.assign(new Event('close'), { code, reason: '', wasClean: true })));
   }
 }
@@ -177,6 +180,9 @@ export const tunnel = {
   unreachable: false,
   /** The ports of the dials that failed. */
   failed: [] as string[],
+  /** The connections open now, including one that has sent nothing yet. */
+  open: new Set<Socket>(),
+  /** The connection that last sent something, which may have closed since. */
   socket: undefined as Socket | undefined,
   tokens: [] as string[],
   requests: [] as { url: string; action: any }[],
