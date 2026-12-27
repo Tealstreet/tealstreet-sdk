@@ -2043,6 +2043,36 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   rejoin), so no id stays marked for another algo's later command; other algos' answers are
   unchanged. The engine's uncertain-placement fence cannot stand in, since it admits enforced
   reduce-only orders.
+- **A first stop waits on an orders read (TEAL-1002, TEAL-1006).** A store shows a cancel at once
+  but can show the stop that replaced it only after the next orders read (Hyperliquid answers a
+  whole stop with no order id), so another device's place-before-cancel read as a side with no stop
+  and the resident placed a second one. Before it places on an empty side, the maintainer
+  (`MaintainerState::reading_before_first_stop`) asks the engine for a read of the symbol's orders
+  (`RefreshOrdersWithToken`, the page's `requestOrdersRead`) and waits for that read's causal cover
+  (`AlgoStore::orders_read_covers`, projected with the rows). A cover usually lands within one read.
+  **The wait is bounded, as NX #11900's is:** with no cover after 3 s the stop is placed all the same,
+  since a second reduce-only stop is recoverable and a position with none is not. Every other hold
+  still comes first (`Unresolved`, the frame and refusal waits, put-back, ownership, the trader's
+  Full slot). An engine that cannot prove a read (`Venue::refreshes_orders` false; the list is
+  `UNSUPPORTED` in `registry/tests/orders_read_support.rs`) refuses it `Unsupported`: that first stop goes at the next look (0.6 s), and later ones on the symbol at
+  once, as does every one when the OS gives no randomness to name a read. There, and wherever a
+  stop goes without a cover, the two-device race stays open; each is journaled with its reason.
+  **What withdraws a cover:** any later order row change on the symbol, and on a venue that reads
+  the whole account (Hyperliquid) a change on ANY symbol. An account whose rows keep changing
+  (laddered fills, a chaser or TWAP) may therefore never show one and waits out the 3 s.
+  **Cost:** a wait asks twice at most (0 and 1 s), both under one token, so an empty side holds one of
+  the engine's 64 token slots (120 s each); a break in the watch adds one more. A refused stop reads
+  again only after its backoff. A read speaks for one watched emptiness: a stop seen on the side, the
+  side flat, or a client that maintained since starts it over. Passes more than 2 s apart read again
+  once, and a second such break past 3 s places. Two devices that both send a side's very first stop
+  at once are not ordered by any read.
+- **Two notices to clients**, as `warning`s, since they stand their own maintainer down:
+  - *No stop shows.* While the maintainer's warning on an open side stands and no order limits its
+    loss (`limits_loss`: a loss stop, or a closing trigger proven on the loss side of the last
+    price; never a take profit), clients hear why, once, and again only after the side was protected,
+    flat or its warning cleared.
+  - *A second stop may still be open.* A first stop placed because the 3 s wait ran out says so once
+    it is placed. An engine that can never prove a read stays journal-only.
 - **Ownership (TEAL-871).** The resident's crate state is `AutoStopState::resident()`. An id it
   remembers (an answered placement or amend, a shown hold) is scoped to the symbol and side it was
   placed on, so another symbol's or side's order sharing that id (venue ids need not be unique
@@ -2181,15 +2211,23 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
 - **Unread balance and pending sides (TEAL-1039).** Until the account's balance loads (`loaded.balance`, false
   again after a reset even though the old balance is kept), a side whose max loss is a percentage of it
   is not priced, frozen, placed or moved (`waits_for_balance`, NX's `waitsForBalance`); a fixed max loss or
-  one already frozen for the open trade goes on. The frame that loads the balance wakes a round. A side the
-  turn-on marked `'pending'` in `enforcedRiskAutoStopExcluded` (open then, balance unread) is left alone,
-  balance or not, until a delivery drops the mark or excludes the side, or the side is seen flat. **Only a page
-  judges it (NX #12235):** with none open since the balance loaded, that position keeps no auto stop. Both
-  show as `balanceUnread` unprotected windows. **A mark ends at flat, but only a page saves that:** the resident
-  keeps the marks it saw flat and drops them again from each delivery that still carries them, until one does
-  not or Auto SL is off. That memory goes with a box roll or an account rebuild. The new resident then forgets a mark
-  again if it sees the side flat; a trade already open on it by then reads as the marked one and is left alone
-  until a page judges it or it closes. A loaded balance of 0 or below is a reading: as in NX, a max loss of 0.
+  one already frozen for the open trade goes on. The frame that loads the balance wakes a round. It shows
+  as a `balanceUnread` unprotected window.
+- **Pending sides (TEAL-1043).** A side the turn-on marked `'pending'` in `enforcedRiskAutoStopExcluded` (open
+  then, balance unread) is judged once, by whoever can first: a page (NX #12235, `judgePendingExclusion`), or
+  the resident itself, since no page may be open and a side within its max loss must not go without a
+  stop for that. The rule is the same (`judge_max_loss_alone`): **within** its max loss the resident takes the
+  side over, **past** it the side is the trader's, as a turn-on's exclusion is. **Unknown is no verdict:** until
+  the balance, price and position are all known the side stays pending and untouched, with an open unprotected
+  window (`balanceUnread`, else `unknown`). Each verdict is a journal line. Only a page saves one: the settings go on
+  saying `'pending'`, so the next page to open judges the side too and tells the trader.
+  **The resident's verdict, and a mark's end at flat, stand across deliveries** that still carry the same mark. A
+  delivery with another mark or none is a page's newer word and wins, and Auto SL off ends every one.
+  **Excluded by a page after the resident placed its stop** (the price moved between the two verdicts): that stop
+  stays resting as it is and is the trader's from then on, neither moved nor cancelled, since cancelling it would
+  leave the position with none. **After a box roll or an account rebuild** the verdicts and ended marks are gone
+  (memory only): the new resident judges a side still open anew at the price it finds, and a stop already resting stays either way.
+- **Balance readings (TEAL-1058).** A loaded balance of 0 or below is a reading: as in NX, a max loss of 0.
   **NaN or infinity is none (TEAL-1058):** it waits as an unread one does and is reported once per spell as
   `resident_auto_stop.balance_not_finite`, an error line and a Sentry event with the venue only.
 - **A closed trade's max loss (TEAL-1071).** The resident follows each open trade's frozen max loss from the delivery that
@@ -2205,9 +2243,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   account rebuilt on this box takes that over beside the holds (`HeldSides::keep_trades`), with which trades are in
   doubt. Neither outlives the process. A loaded balance that is no finite number still proves the list was read, as in
   NX, so a trade that closes meanwhile is over.
-- **Not yet.** `risk.*` events (warnings go to the journal), sizing automated openings, running
-  chases/TWAPs in the book, and the store extras the CLI reads (`currency_balances`,
-  `balance_info`, `contracts_native`): a percent max loss on a coin-margined or unified account can
+- **Not yet.** `risk.*` events (warnings go to the journal, but for the two notices above), sizing
+  automated openings, running chases/TWAPs in the book, and the store extras the CLI reads
+  (`currency_balances`, `balance_info`, `contracts_native`): a percent max loss on a coin-margined or unified account can
   read the wrong balance slice. Each step re-reads the store and rebuilds the book on the engine
   thread, and every DELEGATED account runs a task that wakes every 5 s, before any policy
   arrives too. Measured idle (1000 residents, debug build): about 0.08 ms CPU per resident per

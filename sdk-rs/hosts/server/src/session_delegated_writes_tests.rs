@@ -1194,7 +1194,8 @@ async fn a_clients_report_starts_the_server_run_auto_stop() {
             let frame = json!({"t": "risk.policy", "d": report});
             session.handle(&frame.to_string()).await.unwrap();
         }
-        let _ = tokio::time::timeout(Duration::from_secs(6), async {
+        // past the 3 s a first stop waits on an orders read this tape never proves (TEAL-1002)
+        let _ = tokio::time::timeout(Duration::from_secs(15), async {
             while writes.lock().unwrap().is_empty() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
