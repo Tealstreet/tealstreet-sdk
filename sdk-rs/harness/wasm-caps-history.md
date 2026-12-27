@@ -7,6 +7,16 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — #4690 combined ceiling from CI's measurement
+
+After merging master into #4690 (540e1013), CI measured the combined wasm at 22916060 B, 9180 B over master's 22906880:
+the resident Coinbase moves reach the enforced-risk crate the combined module carries. Rule 17 adds the 10240 B
+reserve and rounds up to a KiB. No family cap changes.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [22916060](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52127449140/job/161186593887) | 22906880 | 22926336 |
+
 ## 2026-12-27 — #4355 merged with master `fc71f36e73`: combined ceiling
 
 Base `1df925b677` combined cap 20242432; #4355 22871040 (+2628608, the enforced-risk crate); master 20278272 (+35840,
