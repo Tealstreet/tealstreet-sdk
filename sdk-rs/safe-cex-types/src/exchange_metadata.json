@@ -641,7 +641,7 @@
       "enabled": true,
       "enabledInDev": true,
       "enableInPreview": true,
-      "supportedOnMobile": false,
+      "supportedOnMobile": true,
       "supportsTestnet": false,
       "orderbookTickDelay": 60,
       "prettyName": "Tealstreet Demo",

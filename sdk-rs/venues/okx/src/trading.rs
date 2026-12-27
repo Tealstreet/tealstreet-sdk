@@ -102,6 +102,7 @@ pub(crate) const CODES: CodeTable = CodeTable {
         refused(59137, ErrorKind::Rejected),
         refused(59138, ErrorKind::Rejected),
         refused(59139, ErrorKind::Rejected),
+        refused(59247, ErrorKind::InvalidInput),
         refused(59668, ErrorKind::Rejected),
         refused(59669, ErrorKind::Rejected),
         refused(59670, ErrorKind::Rejected),

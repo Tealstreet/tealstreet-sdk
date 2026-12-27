@@ -163,12 +163,12 @@ test('every declared remoteSigning venue has an exact proof or a reason', () => 
   accounted(declared, ready, excluded);
 });
 
-test('production cohort reproduces the 44 / 40 / 35 census without hiding disabled venues', () => {
-  assert.equal(declared.size, 44);
+test('production cohort reproduces the 45 / 41 / 36 census without hiding disabled venues', () => {
+  assert.equal(declared.size, 45);
   // NX #9737 removed the origin gate after SDK #3567/#3570 supplied origins.
   // Retain all five disabled metadata entries in the declared accounting.
-  assert.equal(helperEligible.size, 40);
-  assert.equal(productionOffered.size, 35);
+  assert.equal(helperEligible.size, 41);
+  assert.equal(productionOffered.size, 36);
   assert(helperEligible.has('binanceoptions'), 'binanceoptions: live origin must remain in review');
   assert(!productionOffered.has('binanceoptions'), 'binanceoptions: disabled metadata must remain disabled');
   // AGT-240 (2026-11-25) enabled HyroTrader and Lighter Robinhood in production.

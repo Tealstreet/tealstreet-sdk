@@ -467,7 +467,7 @@ const PaperMetadata: ExchangeMetadata = {
   enabled: true,
   enabledInDev: true,
   enableInPreview: true,
-  supportedOnMobile: false,
+  supportedOnMobile: true,
   supportsPublicOnly: false,
   supportsOptionsToggle: false,
   supportsInverseToggle: false,
