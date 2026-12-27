@@ -204,7 +204,7 @@ fn a_malformed_or_foreign_request_never_blames_the_clock() {
 }
 
 #[test]
-fn an_unread_key_names_the_venue_and_never_the_key() {
+fn an_unread_key_is_named_without_showing_it() {
     let ids = Identities {
         primary: Some(Identity::new(KeyRef("private-looking-ref".into()), None)),
         secondary: None,
@@ -215,7 +215,7 @@ fn an_unread_key_names_the_venue_and_never_the_key() {
         };
         assert_eq!(
             error.to_string(),
-            "The backpack API key could not be read on this device, so this account could not connect. Enter the key again, then reconnect the account."
+            "This account's API key could not be read on this device, so it could not connect. Enter the key again, then reconnect the account."
         );
     }
     let Err(error) = Account::capture("bybit", &Default::default(), &options()) else {

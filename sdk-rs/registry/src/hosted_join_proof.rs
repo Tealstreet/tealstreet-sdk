@@ -22,11 +22,9 @@ fn refused(message: String, cause: ErrorCause) -> VenueError {
         .cause_code(cause)
 }
 
-fn key_unreadable(venue: &str) -> VenueError {
+fn key_unreadable() -> VenueError {
     refused(
-        format!(
-            "The {venue} API key could not be read on this device, so this account could not connect. Enter the key again, then reconnect the account."
-        ),
+        "This account's API key could not be read on this device, so it could not connect. Enter the key again, then reconnect the account.".into(),
         ErrorCause::SigningKeyUnreadable,
     )
 }
@@ -79,7 +77,7 @@ impl Account {
     ) -> Result<Self, VenueError> {
         Self::read(venue, identities, options).map_err(|error| match error {
             SignError::Unsupported => error.venue_error(),
-            _ => key_unreadable(venue),
+            _ => key_unreadable(),
         })
     }
 

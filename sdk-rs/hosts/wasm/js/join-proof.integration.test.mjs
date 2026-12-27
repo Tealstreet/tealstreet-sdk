@@ -107,7 +107,7 @@ test('actual WASM says why a wrong clock or an unread key refused the join, with
   const host = new EngineHost(engine, { now: () => 1000, setTimeout, clearTimeout });
   try {
     assert.deepEqual(await detail(host, request()), { kind: 'invalidInput', outcome: 'notSent', causeCode: 'SIGNING_KEY_UNREADABLE',
-      message: 'The backpack API key could not be read on this device, so this account could not connect. Enter the key again, then reconnect the account.' });
+      message: "This account's API key could not be read on this device, so it could not connect. Enter the key again, then reconnect the account." });
   } finally { host.dispose(); engine.free(); }
 });
 
