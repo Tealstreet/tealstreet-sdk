@@ -275,6 +275,7 @@ pub(crate) fn long_store() -> AlgoStore {
         positions: true,
         positions_complete: true,
         orders_stale: false,
+        positions_stale: false,
     });
     store
 }
@@ -1292,6 +1293,7 @@ async fn a_turn_off_taken_with_its_turn_on_forgets_the_moves_wait() {
         world.resident.rechecks.clear();
         world.round(true).await;
         assert_eq!(wait(&world), expected);
+        clock.0.set(clock.0.get() + expected);
     }
     for (revision, on) in [(2, false), (3, true)] {
         world
@@ -1342,6 +1344,22 @@ async fn a_long_recheck_never_holds_back_a_moves_retry() {
         assert_eq!(world.resident.rechecks.get("k"), Some(&180_100.0));
     }
     assert_eq!(due, vec![2_100.0, 2_100.0]);
+}
+
+// Each refused move has its own wait, so a side's nearest retry is the one that counts (TEAL-1176)
+#[tokio::test]
+async fn a_later_retry_never_puts_off_a_nearer_one() {
+    let mut world = world();
+    for delays in [[2_000.0, 60_000.0], [60_000.0, 2_000.0]] {
+        world.resident.rechecks.clear();
+        for delay_ms in delays {
+            let k = "k".to_owned();
+            let retry = Event::RetryAfter { k, delay_ms };
+            world.resident.on_event(retry, 0.0);
+        }
+        let due: Vec<f64> = world.resident.rechecks.values().copied().collect();
+        assert_eq!(due, vec![2_100.0]);
+    }
 }
 
 // TS recheckAfter: a side's earliest wait wins, whichever was asked for last (TEAL-1086)
@@ -1648,6 +1666,40 @@ async fn the_first_complete_list_after_a_restart_ends_an_unseen_trade_where_ther
     assert_eq!(frozen_value(&world.resident), None);
 }
 
+// TEAL-1099: a list the private stream missed changes to is no proof that the trade is over.
+#[tokio::test]
+async fn an_out_of_date_list_ends_no_unseen_trade() {
+    let _clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    // held before the engine has read a list, as after a restart
+    world.venue.store.borrow_mut().positions.clear();
+    world
+        .venue
+        .store
+        .borrow_mut()
+        .loaded
+        .as_mut()
+        .unwrap()
+        .positions = false;
+    world.resident.deliver(&frozen_long(1));
+    assert!(!world.resident.follow_trades(true));
+    let show = |world: &World, orders_stale, positions_stale| {
+        let mut store = world.venue.store.borrow_mut();
+        store.positions_requested_at = Some(1_000_001.0);
+        let loaded = store.loaded.as_mut().unwrap();
+        loaded.positions = true;
+        (loaded.orders_stale, loaded.positions_stale) = (orders_stale, positions_stale);
+    };
+    for (orders_stale, positions_stale) in [(false, true), (true, false)] {
+        show(&world, orders_stale, positions_stale);
+        assert!(!world.resident.follow_trades(true));
+        assert_eq!(frozen_value(&world.resident), Some(25.0));
+    }
+    show(&world, false, false);
+    assert!(world.resident.follow_trades(true));
+    assert_eq!(frozen_value(&world.resident), None);
+}
+
 // TEAL-1071: a list on its way before the settings came may be older than the trade, however long ago it landed. The
 // next one asked for counts.
 #[tokio::test]
@@ -1917,12 +1969,15 @@ async fn a_reconnect_starts_the_wait_on_a_stale_order_list_over() {
 
 fn tickers_only() -> Change {
     Change {
-        orders: false,
-        orders_read: false,
-        positions: false,
         tickers: true,
-        fills: Vec::new(),
-        resync: false,
+        ..Change::default()
+    }
+}
+
+fn balance_frame() -> Change {
+    Change {
+        balance: true,
+        ..Change::default()
     }
 }
 
@@ -5617,6 +5672,7 @@ async fn a_client_joining_during_a_write_hears_client_after_the_hold_then_settle
 async fn places_the_auto_stop_on_mark_where_the_venue_offers_it() {
     for (venue, source) in [
         ("bybit", Some(engine::StopTriggerType::MarkPrice)),
+        ("paper", Some(engine::StopTriggerType::MarkPrice)),
         ("blofin", Some(engine::StopTriggerType::MarkPrice)),
         ("apexomni", None),
         ("hyperliquid", None),
@@ -6467,12 +6523,12 @@ async fn the_traders_whole_stop_sent_with_a_take_profit_stays_the_traders() {
 /// account's resident too, unless the send is proven to have done nothing.
 #[tokio::test]
 async fn the_traders_whole_stop_takes_the_slot_unless_it_is_refused() {
-    for venue in ["bybit", "woo", "blofin", "okx"] {
+    for venue in ["bybit", "paper", "woo", "blofin", "okx"] {
         for (refused, rebuilt) in [(false, false), (true, false), (false, true), (true, true)] {
             let clock = ClockGuard::at(1_000_000.0);
             let holds = Holds::default();
             let (mut world, trigger) = with_own_stop(venue, holds.clone()).await;
-            if venue == "bybit" {
+            if matches!(venue, "bybit" | "paper") {
                 world.venue.store.borrow_mut().orders[0]
                     .extra
                     .get_or_insert_default()
@@ -6647,7 +6703,7 @@ impl World {
             });
             store.loaded.as_mut().unwrap().balance = true;
         }
-        let woken = self.resident.wakes(&Change::default());
+        let woken = self.resident.wakes(&balance_frame());
         assert!(woken, "the balance's first read wakes the maintainer");
         self.rounds().await;
     }
@@ -6672,7 +6728,7 @@ async fn an_unread_balance_places_nothing_until_it_loads() {
         world.resident.deliver(&percent_delivery(1, json!({})));
         world.rounds().await;
         assert!(world.placed().is_empty(), "{:?}", world.placed());
-        assert!(!world.resident.wakes(&Change::default()), "still unread");
+        assert!(!world.resident.wakes(&balance_frame()), "still unread");
         world.load_balance().await;
         let placed = world.placed();
         assert_eq!(placed.len(), 1, "{:?}", world.venue.sent.borrow());
@@ -6681,7 +6737,7 @@ async fn an_unread_balance_places_nothing_until_it_loads() {
             trigger < 59_500.0 && trigger > 58_000.0,
             "1% of 10,000: {trigger}"
         );
-        assert!(!world.resident.wakes(&Change::default()), "woken once");
+        assert!(!world.resident.wakes(&balance_frame()), "woken once");
     }
 }
 
@@ -6945,16 +7001,10 @@ async fn a_balance_that_is_no_finite_number_waits_and_is_reported_once() {
             .as_mut()
             .unwrap()
             .balance = true;
-        assert!(
-            world.resident.wakes(&Change::default()),
-            "so it is reported"
-        );
+        assert!(world.resident.wakes(&balance_frame()), "so it is reported");
         world.rounds().await;
         world.rounds().await;
-        assert!(
-            !world.resident.wakes(&Change::default()),
-            "still no reading"
-        );
+        assert!(!world.resident.wakes(&balance_frame()), "still no reading");
         assert!(world.placed().is_empty(), "{total}: {:?}", world.placed());
         let reports = log.reports();
         assert_eq!(reports.len(), 1, "{reports:#?}");
@@ -6967,7 +7017,7 @@ async fn a_balance_that_is_no_finite_number_waits_and_is_reported_once() {
         );
         drop(log);
         set(&world, 10_000.0, 0.0);
-        assert!(world.resident.wakes(&Change::default()));
+        assert!(world.resident.wakes(&balance_frame()));
         world.rounds().await;
         let placed = world.placed();
         assert_eq!(placed.len(), 1);
@@ -6997,6 +7047,414 @@ async fn a_balance_that_is_no_finite_number_moves_no_stop() {
     clock.set(1_060_000.0);
     world.rounds().await;
     assert_eq!(world.writes(), vec!["place"]);
+}
+
+/// The account's total, and what the venue lists per currency.
+fn set_balances(world: &World, total: f64, currencies: &[(&str, f64)]) {
+    let balance = |total: f64| engine::Balance {
+        used: 0.0,
+        free: total,
+        total,
+        upnl: 0.0,
+    };
+    let mut store = world.venue.store.borrow_mut();
+    store.balance = Some(balance(total));
+    store.currency_balances = Some(
+        currencies
+            .iter()
+            .map(|(currency, total)| engine::CurrencyBalance {
+                currency: (*currency).into(),
+                balance: balance(*total),
+            })
+            .collect(),
+    );
+}
+
+/// The BTC long is margined in USDT, an ETH one beside it in USDC.
+fn world_in_two_currencies() -> World {
+    let world = world();
+    with_eth(&world);
+    let mut store = world.venue.store.borrow_mut();
+    store.markets.get_mut("ETHUSDT").unwrap().quote = "USDC".into();
+    drop(store);
+    world
+}
+
+impl World {
+    fn placed_on(&self) -> Vec<String> {
+        self.placed().into_iter().map(|opts| opts.symbol).collect()
+    }
+}
+
+// TEAL-1091: one bad currency holds back its own markets only, is reported once with the venue, and
+// wakes the resident when it reads again
+#[tokio::test]
+async fn one_bad_margin_currency_holds_back_only_its_own_markets() {
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut world = world_in_two_currencies();
+        set_balances(&world, 10_000.0, &[("USDT", 10_000.0), ("USDC", bad)]);
+        world.resident.deliver(&percent_delivery(1, json!({})));
+        let log = crate::state::log_capture::capture();
+        world.rounds().await;
+        world.rounds().await;
+        assert_eq!(world.placed_on(), [SYMBOL], "{bad}");
+        assert!(!world.resident.wakes(&balance_frame()), "still bad");
+        let reports = log.reports();
+        assert_eq!(reports.len(), 1, "{reports:#?}");
+        assert!(
+            reports[0].contains("kind=resident_auto_stop.balance_not_finite")
+                && reports[0].contains(r#"venue=Some("bybit")"#)
+                && !reports[0].contains("USDC")
+                && !reports[0].contains(ACCOUNT)
+                && !reports[0].contains("user-1"),
+            "{reports:#?}"
+        );
+        drop(log);
+        set_balances(&world, 10_000.0, &[("USDT", 10_000.0), ("USDC", 10_000.0)]);
+        assert!(world.resident.wakes(&balance_frame()), "USDC reads again");
+        world.rounds().await;
+        assert_eq!(world.placed_on(), [SYMBOL, "ETHUSDT"]);
+        assert!(!world.resident.wakes(&balance_frame()), "woken once");
+    }
+}
+
+// TEAL-1091: each currency has its own spell, so a second one going bad is reported and the first
+// recovering is not held back by it
+#[tokio::test]
+async fn each_margin_currency_is_reported_and_resumes_on_its_own() {
+    let mut world = world_in_two_currencies();
+    set_balances(&world, 10_000.0, &[("USDT", 10_000.0), ("USDC", f64::NAN)]);
+    let log = crate::state::log_capture::capture();
+    world.resident.deliver(&percent_delivery(1, json!({})));
+    let policy = world.resident.policy.take().unwrap();
+    world.resident.note_balance(&policy);
+    world.resident.policy = Some(policy);
+    assert_eq!(log.reports().len(), 1);
+    set_balances(&world, 10_000.0, &[("USDT", f64::NAN), ("USDC", f64::NAN)]);
+    assert!(world.resident.wakes(&balance_frame()));
+    world.rounds().await;
+    assert_eq!(log.reports().len(), 2, "USDT is a new one");
+    assert!(world.placed().is_empty());
+    set_balances(&world, 10_000.0, &[("USDT", 10_000.0), ("USDC", f64::NAN)]);
+    assert!(world.resident.wakes(&balance_frame()));
+    world.rounds().await;
+    assert_eq!(world.placed_on(), [SYMBOL]);
+    assert_eq!(log.reports().len(), 2);
+}
+
+// TEAL-1091: as the page prices it, from the market's own currency where the venue lists one
+#[tokio::test]
+async fn a_market_is_priced_from_its_own_margin_currency() {
+    // the long is 0.1 BTC at 60,000, so 1% of 5,000 is a stop about 500 away
+    let near = 59_400.0..59_700.0;
+    for (currencies, own) in [
+        (&[("USDT", 5_000.0)][..], true),
+        (&[("USDC", 5_000.0)][..], false),
+        (&[][..], false),
+    ] {
+        let mut world = world();
+        set_balances(&world, 20_000.0, currencies);
+        world.resident.deliver(&percent_delivery(1, json!({})));
+        world.rounds().await;
+        let trigger = world.placed()[0].trigger_price.unwrap();
+        assert_eq!(near.contains(&trigger), own, "{currencies:?}: {trigger}");
+    }
+}
+
+const INVERSE: &str = "BTCUSD";
+
+/// The fixture's long as the inverse BTCUSD (6,000 contracts of $1), margined in BTC, on `venue`.
+fn inverse_world(venue: &str) -> World {
+    let world = world();
+    {
+        let mut store = world.venue.store.borrow_mut();
+        store.venue = venue.into();
+        let mut inverse = store.markets.remove(SYMBOL).unwrap();
+        inverse.id = INVERSE.into();
+        inverse.symbol = INVERSE.into();
+        inverse.quote = "USD".into();
+        inverse.is_inverse = Some(true);
+        inverse.precision.amount = 1.0;
+        inverse.limits.amount.min = 1.0;
+        inverse.limits.amount.max = 1_000_000.0;
+        store.markets.insert(INVERSE.into(), inverse);
+        let mut ticker = store.tickers.remove(SYMBOL).unwrap();
+        ticker.symbol = INVERSE.into();
+        store.tickers.insert(INVERSE.into(), ticker);
+        store.positions[0].id = format!("{INVERSE}:long");
+        store.positions[0].symbol = INVERSE.into();
+    }
+    world
+}
+
+// TEAL-1091: 1% of 0.5 BTC is 0.005 BTC, which 6,000 / 60,000 - 6,000 / x loses at 57,143. With no
+// currencies listed it is 1% of the $10,000 total, lost at 59,000.
+#[tokio::test]
+async fn an_inverse_market_is_priced_from_its_coin() {
+    for (currencies, at) in [
+        (Some(&[("BTC", 0.5), ("USDT", 10_000.0)][..]), 57_143.0),
+        (Some(&[][..]), 59_000.0),
+        (None, 59_000.0),
+    ] {
+        let mut world = inverse_world("okx");
+        set_balances(&world, 10_000.0, currencies.unwrap_or_default());
+        if currencies.is_none() {
+            world.venue.store.borrow_mut().currency_balances = None;
+        }
+        world.resident.deliver(&percent_delivery(1, json!({})));
+        world.rounds().await;
+        assert_eq!(world.placed_on(), [INVERSE], "{currencies:?}");
+        // the stop allows for the fee and the buffer, so it sits a little nearer
+        let trigger = world.placed()[0].trigger_price.unwrap();
+        assert!(
+            (at..at + 150.0).contains(&trigger),
+            "{currencies:?}: {trigger}"
+        );
+    }
+}
+
+// TEAL-1091: a linear market quoted in a coin is margined in it too: 1% of 20 ETH on 0.1 BTC
+// bought at 20 ETH is lost at 18, and the $60,000 total is never read as ETH
+#[tokio::test]
+async fn a_linear_market_margined_in_a_coin_is_priced_from_that_coin() {
+    let mut world = world();
+    {
+        let mut store = world.venue.store.borrow_mut();
+        let market = store.markets.get_mut(SYMBOL).unwrap();
+        market.quote = "ETH".into();
+        market.precision.price = 0.001;
+        let ticker = store.tickers.get_mut(SYMBOL).unwrap();
+        (ticker.last, ticker.bid, ticker.ask) = (20.0, 19.999, 20.001);
+        store.positions[0].entry_price = 20.0;
+        store.positions[0].notional = 2.0;
+    }
+    set_balances(&world, 60_000.0, &[("USDT", 5_000.0)]);
+    world.resident.deliver(&percent_delivery(1, json!({})));
+    world.rounds().await;
+    assert!(world.placed().is_empty(), "{:?}", world.placed());
+    set_balances(&world, 60_000.0, &[("USDT", 5_000.0), ("ETH", 20.0)]);
+    assert!(world.resident.wakes(&balance_frame()));
+    world.rounds().await;
+    let trigger = world.placed()[0].trigger_price.unwrap();
+    assert!((18.0..18.05).contains(&trigger), "{trigger}");
+}
+
+// TEAL-1091: with no row for the coin, or one that is no number, the inverse market waits and the
+// USDT one beside it goes on; it resumes once the coin reads
+#[tokio::test]
+async fn an_inverse_market_waits_while_its_coins_balance_is_missing() {
+    for (bad, reported) in [(None, 0), (Some(f64::NAN), 1)] {
+        let mut world = inverse_world("okx");
+        with_usdt_long(&world);
+        let mut currencies = vec![("USDT", 10_000.0)];
+        currencies.extend(bad.map(|bad| ("BTC", bad)));
+        set_balances(&world, 10_000.0, &currencies);
+        let log = crate::state::log_capture::capture();
+        world.resident.deliver(&percent_delivery(1, json!({})));
+        world.rounds().await;
+        world.rounds().await;
+        assert_eq!(world.placed_on(), [SYMBOL], "{bad:?}");
+        assert!(!world.resident.wakes(&balance_frame()), "still waiting");
+        assert_eq!(log.reports().len(), reported, "{bad:?}");
+        set_balances(&world, 10_000.0, &[("USDT", 10_000.0), ("BTC", 0.5)]);
+        assert!(world.resident.wakes(&balance_frame()), "BTC reads");
+        world.rounds().await;
+        assert_eq!(world.placed_on(), [SYMBOL, INVERSE]);
+        let trigger = world.placed()[1].trigger_price.unwrap();
+        assert!((57_143.0..57_293.0).contains(&trigger), "{trigger}");
+    }
+}
+
+/// The fixture's USDT long beside the inverse one.
+fn with_usdt_long(world: &World) {
+    let linear = long_store();
+    let mut store = world.venue.store.borrow_mut();
+    store.markets.extend(linear.markets);
+    store.tickers.extend(linear.tickers);
+    store.positions.extend(linear.positions);
+}
+
+// TEAL-1091: a currency nothing is priced from is neither waited for nor reported: a fixed max
+// loss, Auto SL off, a venue or a market it does not run on
+#[tokio::test]
+async fn a_bad_currency_no_max_loss_needs_is_not_reported() {
+    let percent = percent_delivery(1, json!({}));
+    let mut off = percent.clone();
+    off.mode["autoStopLoss"] = json!(false);
+    for (delivery, venue, option, reported) in [
+        (&percent, "bybit", false, 1),
+        (&delivery(1, true), "bybit", false, 0),
+        (&off, "bybit", false, 0),
+        (&percent, "binance", false, 0),
+        (&percent, "bybit", true, 0),
+    ] {
+        let mut world = world();
+        set_balances(&world, 10_000.0, &[("USDT", f64::NAN)]);
+        {
+            let mut store = world.venue.store.borrow_mut();
+            store.venue = venue.into();
+            store
+                .option_symbols
+                .extend(option.then(|| SYMBOL.to_owned()));
+        }
+        let log = crate::state::log_capture::capture();
+        world.resident.deliver(delivery);
+        world.rounds().await;
+        assert_eq!(log.reports().len(), reported, "{venue} option {option}");
+        assert_eq!(world.resident.balances.all_read(), reported == 0);
+    }
+}
+
+// TEAL-1091: the resident's verdict on a pending side is the page's: past 1% of its own currency,
+// though within 1% of the account's total
+#[tokio::test]
+async fn a_pending_side_is_judged_by_its_own_margin_currency() {
+    for (usdt, stops) in [(5_000.0, 0), (50_000.0, 1)] {
+        let mut world = world();
+        set_balances(&world, 50_000.0, &[("USDT", usdt)]);
+        set_last(&world, 59_000.0);
+        world.resident.deliver(&percent_delivery(1, pending_long()));
+        world.rounds().await;
+        assert!(!world.long_is_pending());
+        assert_eq!(world.placed().len(), stops, "{usdt}");
+    }
+}
+
+// TEAL-1091: as on the page, an account total that is no finite number holds back only the markets
+// priced from it: one whose own currency reads goes on, and the other does once it has a row
+#[tokio::test]
+async fn a_bad_account_total_holds_back_only_the_markets_priced_from_it() {
+    for bad in [f64::NAN, f64::INFINITY] {
+        let mut world = world_in_two_currencies();
+        set_balances(&world, bad, &[("USDT", 5_000.0)]);
+        let log = crate::state::log_capture::capture();
+        world.resident.deliver(&percent_delivery(1, json!({})));
+        world.rounds().await;
+        world.rounds().await;
+        assert_eq!(world.placed_on(), [SYMBOL], "{bad}");
+        let trigger = world.placed()[0].trigger_price.unwrap();
+        assert!((59_400.0..59_700.0).contains(&trigger), "{trigger}");
+        assert!(!world.resident.wakes(&balance_frame()), "still bad");
+        assert_eq!(log.reports().len(), 1, "the total, once");
+        set_balances(&world, bad, &[("USDT", 5_000.0), ("USDC", 5_000.0)]);
+        assert!(world.resident.wakes(&balance_frame()), "USDC has a row");
+        world.rounds().await;
+        assert_eq!(world.placed_on(), [SYMBOL, "ETHUSDT"]);
+    }
+}
+
+// TEAL-1091: a total that reads again resumes the market priced from it, and a bad row beside a bad
+// total holds its market back and is reported on its own
+#[tokio::test]
+async fn a_market_priced_from_a_bad_total_resumes_with_it() {
+    let mut world = world_in_two_currencies();
+    set_balances(&world, f64::NAN, &[("USDT", f64::NAN)]);
+    let log = crate::state::log_capture::capture();
+    world.resident.deliver(&percent_delivery(1, json!({})));
+    world.rounds().await;
+    assert!(world.placed().is_empty());
+    assert_eq!(log.reports().len(), 2, "the total and USDT");
+    set_balances(&world, 10_000.0, &[("USDT", f64::NAN)]);
+    assert!(world.resident.wakes(&balance_frame()));
+    world.rounds().await;
+    assert_eq!(world.placed_on(), ["ETHUSDT"]);
+}
+
+/// Runs rounds and returns the journal lines that said a currency reads the account's total.
+async fn priced_from_total(world: &mut World) -> Vec<String> {
+    let log = crate::state::log_capture::capture();
+    world.rounds().await;
+    world.rounds().await;
+    assert!(log.reports().is_empty(), "the journal alone");
+    let mut lines = log.finish();
+    lines.retain(|line| line.contains("are priced from the account total"));
+    lines
+}
+
+// TEAL-1091: a dollar currency the venue lists no row for reads the account's total, as on the web,
+// and the journal says so once, naming it: again only after a row of it was seen
+#[tokio::test]
+async fn a_dollar_currency_with_no_row_is_priced_from_the_total_and_said_once() {
+    let mut world = world_in_two_currencies();
+    set_balances(&world, 10_000.0, &[("USDT", 10_000.0)]);
+    world.resident.deliver(&percent_delivery(1, json!({})));
+    let said = priced_from_total(&mut world).await;
+    assert_eq!(world.placed_on(), [SYMBOL, "ETHUSDT"], "never listed");
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("no USDC balance"), "{said:?}");
+    // its market closed and open again is the same spell
+    let eth = world.venue.store.borrow_mut().positions.pop().unwrap();
+    assert!(priced_from_total(&mut world).await.is_empty());
+    world.venue.store.borrow_mut().positions.push(eth);
+    assert!(priced_from_total(&mut world).await.is_empty());
+    set_balances(&world, 10_000.0, &[("USDT", 10_000.0), ("USDC", 5_000.0)]);
+    assert!(priced_from_total(&mut world).await.is_empty(), "listed");
+    set_balances(&world, 10_000.0, &[("USDT", 10_000.0)]);
+    let said = priced_from_total(&mut world).await;
+    assert_eq!(said.len(), 1, "dropped again: {said:?}");
+}
+
+// TEAL-1091: the last row dropped leaves an empty list, which reads the total too. A venue that
+// never listed any has nothing to say.
+#[tokio::test]
+async fn a_dropped_dollar_row_is_said_and_moves_no_resting_stop() {
+    let clock = ClockGuard::at(1_000_000.0);
+    for left in [&[][..], &[("BTC", 1.0)][..]] {
+        let mut world = world();
+        set_balances(&world, 20_000.0, &[("USDT", 5_000.0)]);
+        world.resident.deliver(&percent_delivery(1, json!({})));
+        assert!(priced_from_total(&mut world).await.is_empty(), "listed");
+        let trigger = world.placed()[0].trigger_price.unwrap();
+        let stop = full_stop_at("auto-1", trigger);
+        world.venue.store.borrow_mut().orders.push(stop);
+        set_balances(&world, 20_000.0, left);
+        clock.set(executor::now_ms() + 60_000.0);
+        let said = priced_from_total(&mut world).await;
+        assert_eq!(said.len(), 1, "{left:?}: {said:?}");
+        assert!(said[0].contains("no USDT balance"), "{said:?}");
+        assert_eq!(world.writes(), ["place"], "{left:?}");
+    }
+    let mut world = world();
+    set_balances(&world, 20_000.0, &[]);
+    world.resident.deliver(&percent_delivery(1, json!({})));
+    assert!(priced_from_total(&mut world).await.is_empty());
+    assert_eq!(world.placed().len(), 1);
+}
+
+// TEAL-1091: a bad or missing currency is read again only on a change that can end it. The balance
+// is good from the start here, so a frame that read it would wake.
+#[tokio::test]
+async fn tickers_alone_never_read_the_balances_again() {
+    for waiting in [("USDC", f64::NAN), ("BTC", 1.0)] {
+        let mut world = world_in_two_currencies();
+        if waiting.0 == "BTC" {
+            // no row for the coin it is margined in
+            let mut store = world.venue.store.borrow_mut();
+            store.markets.get_mut("ETHUSDT").unwrap().quote = "ETH".into();
+        }
+        set_balances(&world, 10_000.0, &[("USDT", 10_000.0), waiting]);
+        world.resident.deliver(&percent_delivery(1, json!({})));
+        world.rounds().await;
+        assert!(!world.resident.balances.all_read());
+        let rows = [("USDT", 10_000.0), ("USDC", 10_000.0), ("ETH", 5.0)];
+        set_balances(&world, 10_000.0, &rows);
+        assert!(!world.resident.wakes(&tickers_only()), "{waiting:?}");
+        assert!(!world.resident.wakes(&Change::default()), "{waiting:?}");
+        assert!(world.resident.wakes(&balance_frame()), "{waiting:?}");
+        let rows_changed = [
+            Change {
+                orders: true,
+                ..tickers_only()
+            },
+            Change {
+                positions: true,
+                ..tickers_only()
+            },
+        ];
+        for change in rows_changed {
+            assert!(world.resident.wakes(&change), "{waiting:?}");
+        }
+    }
 }
 
 /// Where the fixture's own auto stop goes.

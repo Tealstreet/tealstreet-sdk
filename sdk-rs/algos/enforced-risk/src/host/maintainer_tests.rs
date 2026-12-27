@@ -302,6 +302,7 @@ fn a_failed_move_is_retried_with_a_doubling_wait_until_it_lands() {
     for _ in 0..7 {
         world.pass();
         waits.extend(retries(&mut world));
+        world.advance(60_000.0);
     }
     assert_eq!(
         waits,
@@ -334,6 +335,8 @@ fn after_failed_moves(orders: Vec<Order>, size: Option<f64>) -> World {
     world.venue = Box::new(|_, _| fail("amend refused"));
     for _ in 0..6 {
         world.pass();
+        // a refused move is sent again only once its wait ends (TEAL-1176)
+        world.advance(60_000.0);
     }
     assert_eq!(retries(&mut world).last(), Some(&60_000.0));
     world
@@ -413,6 +416,8 @@ fn a_landed_move_leaves_the_refused_first_stops_warning() {
     ]);
     world.venue = Box::new(|_, _| fail("amend refused"));
     world.pass();
+    // the move's wait ends well before the first stop's
+    world.advance(4_000.0);
     world.venue = listing_venue();
     world.pass();
     let said: Vec<String> = world.warnings().into_iter().map(|w| w.text).collect();
@@ -502,6 +507,7 @@ fn a_failure_with_positions_unread_keeps_the_wait() {
     for complete in [true, true, false, true] {
         world.positions_complete = complete;
         world.pass();
+        world.advance(60_000.0);
     }
     assert_eq!(
         retries(&mut world),
@@ -2150,6 +2156,7 @@ fn view_of<'a>(
         private_live: true,
         orders_loaded: true,
         orders_stale: false,
+        positions_stale: false,
         account_orders_read_at: None,
         orders_read: &|_| OrdersRead::Pending,
         market: Some(market),
@@ -2380,6 +2387,7 @@ fn a_tighten_moves_only_looser_own_stops() {
         private_live: true,
         orders_loaded: true,
         orders_stale: false,
+        positions_stale: false,
         account_orders_read_at: None,
         orders_read: &|_| OrdersRead::Pending,
         market: Some(&world.market),
@@ -3503,6 +3511,7 @@ fn a_failed_pre_entry_tighten_records_the_gate_refusal_behind_it() {
             private_live: true,
             orders_loaded: true,
             orders_stale: false,
+            positions_stale: false,
             account_orders_read_at: None,
             orders_read: &|_| OrdersRead::Pending,
             market: Some(&world.market),
@@ -4577,6 +4586,9 @@ fn another_refusal_of_an_entrys_stop_is_sent_again() {
     let limited = || fail("Too many visits. Exceeded the API Rate Limit.");
     for mut world in [part_filled_entry(limited), part_filled_entry(unknown)] {
         world.pass();
+        world.pass();
+        assert_eq!(moves_of(&world, "e1__stop_loss"), 1, "held");
+        world.advance(60_000.0);
         world.pass();
         assert_eq!(moves_of(&world, "e1__stop_loss"), 2);
     }

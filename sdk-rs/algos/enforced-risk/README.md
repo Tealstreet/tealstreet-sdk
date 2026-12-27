@@ -17,6 +17,14 @@ happen in later TEAL-657 rows.
 | `cli_gate.rs`, `port.rs`                                                                | `packages/cli-core/src/order/enforcedRisk/` (`gateCliAlgoStart` and its book)                            |
 | `host/`                                                                                 | the web host's `apps/web/src/order/enforcedRisk{Opening,AutoStop,AutoStopState,AutoStopExclusion}.ts`    |
 
+`spike/` is not a port: spike triggers (TEAL-750, `docs/plans/SPIKE_TRIGGERS_v1.md` in the monorepo)
+have no TypeScript, so its functional tests are the spec and the parity oracle does not cover it.
+`SpikeEngine` is a step machine every host drives (the page and the CLI through the wasm, the
+DELEGATED resident natively): it watches last prices, claims a firing (`Step::Record`) and sends
+nothing until the host reports the claim landed, then plans one order at a time for the host's own
+gated write path. A `close` after a market order waits until the position the host shows has moved.
+Nothing hosts it yet; the wasm export and the resident's `SpikeFactory` are later phases.
+
 `host::lease_key` derives the key a venue account's automation lease is held under (TEAL-750), byte
 for byte what the web's `autoStopLeaseKey` returns, so a page, the CLI and the resident contend for
 one key. Its tests pin keys the TypeScript produced. The TypeScript copy goes when the web calls this.
@@ -155,6 +163,12 @@ closed and reopened too fast to be seen flat still keeps the old wait (TEAL-1063
 stop). Once a move lands its warning goes, and a stop still refused is warned about in its own words,
 kept on its backoff. A replacement with
 no answer warns `auto_move_unanswered` and keeps the warning until the stop rests or the side is flat.
+
+**Every pass waits for a refused move, not only the retry** (`move_holds`, TEAL-1176; the web's `moveRetries.held`). The
+stop whose move or resize was refused is left as it is until that move's own wait ends, while its warning stays; the side's
+other stops are still moved, and none stretches another's wait. A stop's price moves and resizes are held apart (`move_key`):
+a refused resize never holds back a price move. Hosts run a side's earliest `Event::RetryAfter`. A side with no stop is still sent one at once, and so is a tighter price, or a bigger size, once the
+position has grown since the refused one was asked. An opening's tighten never waits.
 
 **A side has one recheck, and its earliest wait wins** (`Event::RecheckAfter`, TEAL-1086). A host never lets a later one put off a
 nearer one, and nothing cancels it, since another wait may rest on it. In turn every pass, as it ends, asks again for the waits it may
@@ -354,7 +368,8 @@ another balance. The rule is the web's (`host/closed_trade.rs`, NX `autoStopClos
 - The exchange answers that the side is flat (`take_side_asks`, `note_side_answer`). It counts for the record it was
   asked about, though a row shows by the time it arrives. `Open`, `Unlisted` and a failed read keep the record; the
   host asks again after 15 s, doubling to 5 min.
-- A complete list without the side, on a live connection. A record held before this engine read its first list ends with
+- A complete list without the side, on a live connection: the private one is up and neither `ordersStale` nor
+  `positionsStale` is set, since a list read across a gap can miss a trade (TEAL-1099). A record held before this engine read its first list ends with
   the first one asked for since, as after a restart. One that came later needs a list that lands 2 s or more after the
   side was first seen empty, since an exchange can lag a trade that just opened, and that was asked for after the record
   came or the row was last seen (`positions_requested_at`). A stream's list has no such date (`positions_undated`).

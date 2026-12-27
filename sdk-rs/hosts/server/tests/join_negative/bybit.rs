@@ -53,6 +53,7 @@ impl<const VARIANT: u8, const TESTNET: bool, const BRAZIL: bool> Venue
         1 => "bybitinverse",
         2 => "bybitdemo",
         3 => "bybitspot",
+        4 => "paper",
         _ => panic!("invalid Bybit test variant"),
     };
     fn algorithm() -> Algorithm {
@@ -170,9 +171,14 @@ impl<const VARIANT: u8, const TESTNET: bool, const BRAZIL: bool> Venue
                 include_str!("../fixtures/admission-variant-reads.json")
             })
             .unwrap();
-            let bodies = captures[Self::NAME]
-                .as_object()
-                .expect("exact Bybit product fixture");
+            // The paper service answers in Bybit linear's own schema.
+            let bodies = captures[if VARIANT == 4 {
+                "bybitdemo"
+            } else {
+                Self::NAME
+            }]
+            .as_object()
+            .expect("exact Bybit product fixture");
             let response = if path.ends_with("/market/instruments-info")
                 && uri.query().is_some_and(|q| q.contains("PreLaunch"))
             {

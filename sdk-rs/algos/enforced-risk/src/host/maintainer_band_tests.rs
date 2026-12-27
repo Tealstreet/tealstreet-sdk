@@ -237,6 +237,9 @@ fn never_blames_a_refused_resize_on_the_price_just_moved_to() {
     assert_eq!(first[0].1, Some(58_000.0));
     assert!(first[1].2.is_some());
     world.pass();
+    assert_eq!(world.amends().len(), 2, "the resize waits (TEAL-1176)");
+    world.advance(MOVE_RETRY_MS);
+    world.pass();
     // the accepted 58,000 is not held back and teaches no band: the next pass resizes again
     assert_eq!(band(&world), None);
     assert_eq!(world.amends().len(), 3);
@@ -431,4 +434,44 @@ fn a_repriced_first_stop_waits_on_a_new_read() {
         assert_eq!(band(&world), learned);
     }
     assert!(world.warnings().is_empty());
+}
+
+/// TEAL-971 and TEAL-1176 on one stop: a nearer price the refusal teaches goes out at once, the move
+/// refused last waits, whatever its price, and both are forgotten with the trade.
+#[test]
+fn a_stop_refused_for_its_distance_is_repriced_then_held_until_its_wait_ends() {
+    let mut world = okx();
+    world.set_orders(vec![stop("a", 50_000.0)]);
+    world.venue = Box::new(|action, orders| match action {
+        Action::Amend { .. } => refuse(LIMIT),
+        _ => ok_venue(action, orders),
+    });
+    let asked = |world: &World| -> Vec<f64> {
+        let amends = world.amends().into_iter();
+        amends.filter_map(|(_, price, _)| price).collect()
+    };
+    world.pass();
+    let repriced = [15_000.0, 37_500.0, 45_000.0];
+    assert_eq!(asked(&world), repriced, "no hold between them");
+
+    // a price never refused is no refused price, so only the stop's own wait keeps it back
+    *world.pricing.answer.borrow_mut() = Some(banded_long(46_000.0));
+    world.advance(MOVE_RETRY_MS - 100.0);
+    world.pass();
+    assert_eq!(asked(&world), repriced, "held");
+    world.advance(200.0);
+    world.pass();
+    assert_eq!(asked(&world)[3..], [46_000.0]);
+    assert!(!world.maintainer.move_holds.is_empty());
+
+    world.positions = Vec::new();
+    world.set_orders(Vec::new());
+    account_round(&mut world);
+    assert_eq!(band(&world), None);
+    assert!(world.maintainer.move_holds.is_empty());
+    *world.pricing.answer.borrow_mut() = Some(banded_long(0.1));
+    world.positions = vec![long(1.0)];
+    world.set_orders(vec![stop("a", 50_000.0)]);
+    world.pass();
+    assert_eq!(asked(&world)[4..], repriced, "the next trade starts anew");
 }
