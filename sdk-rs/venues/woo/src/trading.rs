@@ -778,10 +778,11 @@ impl Woo {
         &self,
         cx: &Cx<'_, Pending>,
         row: &Order,
-        old: Vec<swap::Leg>,
+        mut old: Vec<swap::Leg>,
         change: swap::Change,
     ) -> Result<Step, String> {
         let m = cx.store.market(&row.symbol).ok_or("WOO market not found")?;
+        swap::stop_first(&mut old);
         Ok(Step::Swap(Box::new(swap::Swap {
             symbol: row.symbol.clone(),
             native: native(m),
@@ -2014,14 +2015,7 @@ impl Woo {
             self.trade_pump(cx);
             return;
         }
-        let checked = Envelope::checked(response.body).and_then(|e| {
-            if response.status >= 400 {
-                Err(format!("WOO HTTP {}: {}", response.status, e.message))
-            } else {
-                Ok(e)
-            }
-        });
-        let envelope = match checked {
+        let envelope = match accepted(&response) {
             Ok(e) => e,
             Err(error) => {
                 if matches!(request.step, Step::Mode { .. } | Step::Leverage { .. }) {
@@ -2061,15 +2055,8 @@ impl Woo {
         let outcome: Result<(), String> = (|| {
             match &request.step {
                 Step::Write { accepted, .. } => {
-                    #[derive(Deserialize)]
-                    struct Ack {
-                        success: Option<bool>,
-                    }
-                    if let Some(data) = envelope.data
-                        && serde_json::from_str::<Ack>(data.get())
-                            .is_ok_and(|a| a.success == Some(false))
-                    {
-                        return Err("WOO mutation was not accepted".into());
+                    if nested_refusal(&envelope) {
+                        return Err(NOT_ACCEPTED.into());
                     }
                     match accepted {
                         Accepted::Regular(_, _, link) => {
@@ -2094,31 +2081,13 @@ impl Woo {
                                 .push(result.order_id);
                         }
                         Accepted::Algo(_) => {
-                            #[derive(Deserialize)]
-                            struct Rows {
-                                rows: Vec<Row>,
-                            }
-                            #[derive(Deserialize)]
-                            #[serde(rename_all = "camelCase")]
-                            struct Row {
-                                #[serde(deserialize_with = "id")]
-                                order_id: String,
-                            }
-                            let rows: Rows = serde_json::from_str(envelope.payload()?)
-                                .map_err(|e| e.to_string())?;
-                            if rows.rows.is_empty()
-                                || rows.rows.iter().any(|r| !native_id(&r.order_id))
-                            {
-                                return Err(
-                                    "WOO algo placement returned no valid native IDs".into()
-                                );
-                            }
+                            let rows = algo_receipts(envelope.payload()?)?;
                             self.trading
                                 .active
                                 .as_mut()
                                 .unwrap()
                                 .ids
-                                .extend(rows.rows.into_iter().map(|r| r.order_id));
+                                .extend(rows.into_iter().map(|r| r.order_id));
                         }
                         Accepted::CancelAll => (),
                         Accepted::TrailingEdit(id) => {
@@ -2264,7 +2233,7 @@ impl Woo {
                     return;
                 }
                 // An explicit `success: false` ack is a refusal without a code table.
-                let error = if error == "WOO mutation was not accepted" {
+                let error = if error == NOT_ACCEPTED {
                     VenueError::new(error)
                 } else {
                     VenueError::new(error).outcome(Outcome::Unknown)
@@ -2443,6 +2412,49 @@ impl Woo {
 }
 
 /// Refused before any request was sent.
+const NOT_ACCEPTED: &str = "WOO mutation was not accepted";
+fn accepted<'a>(response: &Response<'a>) -> Result<Envelope<'a>, String> {
+    let envelope = Envelope::checked(response.body)?;
+    if response.status >= 400 {
+        return Err(format!(
+            "WOO HTTP {}: {}",
+            response.status, envelope.message
+        ));
+    }
+    Ok(envelope)
+}
+/// A successful envelope can still hold a result that says no.
+fn nested_refusal(envelope: &Envelope<'_>) -> bool {
+    #[derive(Deserialize)]
+    struct Ack {
+        success: Option<bool>,
+    }
+    envelope.data.is_some_and(|data| {
+        serde_json::from_str::<Ack>(data.get()).is_ok_and(|ack| ack.success == Some(false))
+    })
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AlgoReceipt {
+    #[serde(deserialize_with = "id")]
+    order_id: String,
+    #[serde(default)]
+    algo_type: String,
+}
+/// What an accepted algo placement created: at least one row, each with a native ID.
+fn algo_receipts(data: &str) -> Result<Vec<AlgoReceipt>, String> {
+    #[derive(Deserialize)]
+    struct Rows {
+        rows: Vec<AlgoReceipt>,
+    }
+    let rows = serde_json::from_str::<Rows>(data)
+        .map_err(|e| e.to_string())?
+        .rows;
+    if rows.is_empty() || rows.iter().any(|r| !native_id(&r.order_id)) {
+        return Err("WOO algo placement returned no valid native IDs".into());
+    }
+    Ok(rows)
+}
 fn not_sent(message: impl Into<String>) -> VenueError {
     VenueError::new(message).outcome(Outcome::NotSent)
 }

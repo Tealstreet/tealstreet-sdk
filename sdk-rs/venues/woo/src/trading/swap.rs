@@ -1,15 +1,14 @@
 //! WOO holds a side's whole-position stop and take profit in one algo, so adding or dropping a leg
 //! cancels it and places the wanted legs. Placing waits for WOO's read to prove the cancel; a
 //! refusal puts the old legs back once; an unknown answer is never resent.
-use super::{Algo, AlgoChild, Pending, Step, answer_failure, json};
+use super::{Algo, AlgoChild, AlgoReceipt, Pending, Step, algo_receipts, answer_failure, json};
 use crate::Woo;
-use crate::wire::{Envelope, id, optional_number};
+use crate::account::OrderRow;
 use safe_cex_engine::error::{
     Protection, REDUCE_ONLY_REFUSED, restore_unconfirmed_text, stop_gone_text, with_detail,
 };
 use safe_cex_engine::model::{OrderSide, OrderType};
 use safe_cex_engine::{Cx, Method, Outcome, Response, VenueError, num};
-use serde::Deserialize;
 
 /// With the re-read delay, well inside the 5 s Auto SL waits for a stop to come back.
 const READS: u8 = 8;
@@ -97,56 +96,43 @@ pub(super) fn positional_body(
     })
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
-struct Row {
-    #[serde(deserialize_with = "id")]
-    algo_order_id: String,
-    algo_type: String,
-    algo_status: String,
-    #[serde(deserialize_with = "optional_number")]
-    trigger_price: Option<f64>,
-    trigger_price_type: String,
-    is_triggered: Option<bool>,
-    #[serde(deserialize_with = "optional_number")]
-    total_executed_quantity: Option<f64>,
-    child_orders: Vec<Row>,
+fn fired(row: &OrderRow<'_>) -> bool {
+    row.is_triggered == Some(true)
+        || row.total_executed.is_some_and(|n| n > 0.0)
+        || matches!(&*row.algo_status, "FILLED" | "PARTIAL_FILLED")
+        || row.children.iter().flatten().any(fired)
 }
-impl Row {
-    fn fired(&self) -> bool {
-        self.is_triggered == Some(true)
-            || self.total_executed_quantity.is_some_and(|n| n > 0.0)
-            || matches!(self.algo_status.as_str(), "FILLED" | "PARTIAL_FILLED")
-            || self.child_orders.iter().any(Row::fired)
-    }
-    /// The legs as WOO holds them; `None` when any is unreadable.
-    fn legs(&self) -> Option<Vec<Leg>> {
-        let mut legs: Vec<Leg> = self
-            .child_orders
-            .iter()
-            .map(|child| {
-                Some(Leg {
-                    kind: match child.algo_type.as_str() {
-                        "STOP_LOSS" => OrderType::StopLoss,
-                        "TAKE_PROFIT" => OrderType::TakeProfit,
-                        _ => return None,
-                    },
-                    price: child.trigger_price.filter(|p| super::positive(*p))?,
-                    source: match child.trigger_price_type.as_str() {
-                        "MARK_PRICE" => "MARK_PRICE",
-                        "MARKET_PRICE" => "MARKET_PRICE",
-                        _ => return None,
-                    },
-                })
-            })
-            .collect::<Option<_>>()?;
-        sort(&mut legs);
-        (!legs.is_empty()).then_some(legs)
+fn leg_kind(row: &OrderRow<'_>) -> Option<OrderType> {
+    match &*row.algo_type {
+        "STOP_LOSS" => Some(OrderType::StopLoss),
+        "TAKE_PROFIT" => Some(OrderType::TakeProfit),
+        _ => None,
     }
 }
-/// Stop first, as every pair is sent.
-pub(super) fn sort(legs: &mut [Leg]) {
-    legs.sort_by_key(|leg| leg.kind == OrderType::TakeProfit);
+/// The legs as WOO holds them; `None` when any is unreadable.
+fn held(row: &OrderRow<'_>) -> Option<Vec<Leg>> {
+    let mut legs = Vec::new();
+    for child in row.children.iter().flatten() {
+        legs.push(Leg {
+            kind: leg_kind(child)?,
+            price: child.trigger_price.filter(|p| super::positive(*p))?,
+            source: match &*child.trigger_price_type {
+                "MARK_PRICE" => "MARK_PRICE",
+                "MARKET_PRICE" => "MARKET_PRICE",
+                _ => return None,
+            },
+        });
+    }
+    stop_first(&mut legs);
+    (!legs.is_empty()).then_some(legs)
+}
+/// The order every pair is sent in.
+pub(super) fn stop_first(legs: &mut [Leg]) {
+    if let [first, _] = legs
+        && first.kind == OrderType::TakeProfit
+    {
+        legs.reverse();
+    }
 }
 fn name(kind: OrderType) -> &'static str {
     if kind == OrderType::TakeProfit {
@@ -172,11 +158,24 @@ impl Swap {
         };
         let kept = self.old.iter().filter(|leg| leg.kind != kind).cloned();
         let mut legs: Vec<Leg> = kept.chain(added).collect();
-        sort(&mut legs);
+        stop_first(&mut legs);
         legs
     }
     fn gone(&self, unknown: bool) -> String {
         stop_gone_text(&self.symbol, self.side, self.guard(), unknown)
+    }
+    /// Names what fired; WOO's row may not say which of a pair did.
+    fn triggered(&self, row: &OrderRow<'_>) -> VenueError {
+        let mut legs = row.children.iter().flatten().filter(|leg| fired(leg));
+        let what = match (legs.next().and_then(leg_kind), legs.next()) {
+            (Some(kind), None) => name(kind),
+            _ if self.old.len() < 2 => name(self.guard()),
+            _ => "stop or take profit",
+        };
+        VenueError::new(format!(
+            "Your {} {what} triggered while it was being changed, so nothing was placed. Check your open orders and positions before trying again.",
+            self.symbol
+        ))
     }
     fn unproven(&self) -> VenueError {
         let position = if self.side == OrderSide::Sell {
@@ -311,11 +310,11 @@ impl Woo {
             }
         }
     }
-    fn swap_decide(&mut self, swap: &mut Swap, payload: Result<Reply, VenueError>) -> Next {
+    fn swap_decide(&mut self, swap: &mut Swap, payload: Result<Reply<'_>, VenueError>) -> Next {
         let refused = |error: &VenueError| {
             matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent))
         };
-        match swap.phase.clone() {
+        match std::mem::replace(&mut swap.phase, Phase::Cancel) {
             Phase::Cancel => match payload {
                 Err(error) if refused(&error) => Next::Fail(error),
                 // Accepted or unknown, only the read says whether it is gone.
@@ -324,16 +323,10 @@ impl Woo {
             Phase::Prove(read) => {
                 let row = payload.ok().and_then(|reply| reply.row(&swap.root));
                 match row {
-                    Some(row) if row.fired() => {
-                        let what = name(swap.guard());
-                        Next::Fail(VenueError::new(format!(
-                            "Your {} {what} triggered while it was being changed, so nothing was placed. Check your open orders and positions before trying again.",
-                            swap.symbol
-                        )))
-                    }
+                    Some(row) if fired(&row) => Next::Fail(swap.triggered(&row)),
                     Some(row) if row.algo_status == "CANCELLED" => {
                         self.swap_effect(swap);
-                        if let Some(legs) = row.legs() {
+                        if let Some(legs) = held(&row) {
                             swap.old = legs;
                         }
                         if swap.wanted().is_empty() {
@@ -388,8 +381,8 @@ impl Woo {
                 match row {
                     Some(row)
                         if row.algo_status == "NEW"
-                            && !row.fired()
-                            && row.legs().as_ref() == Some(&swap.old) =>
+                            && !fired(&row)
+                            && held(&row).as_ref() == Some(&swap.old) =>
                     {
                         Next::Fail(swap.restored(declined))
                     }
@@ -413,55 +406,22 @@ impl Woo {
 }
 
 /// An accepted answer's `data`.
-struct Reply(Option<String>);
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PlacedRow {
-    #[serde(deserialize_with = "id")]
-    order_id: String,
-    #[serde(default)]
-    algo_type: String,
-}
-impl Reply {
-    fn row(self, root: &str) -> Option<Row> {
-        serde_json::from_str::<Row>(&self.0?)
+struct Reply<'a>(Option<&'a str>);
+impl<'a> Reply<'a> {
+    fn row(self, root: &str) -> Option<OrderRow<'a>> {
+        serde_json::from_str::<OrderRow<'a>>(self.0?)
             .ok()
             .filter(|row| row.algo_order_id == root)
     }
-    fn placed(self) -> Result<Vec<PlacedRow>, VenueError> {
-        #[derive(Deserialize)]
-        struct Rows {
-            rows: Vec<PlacedRow>,
-        }
-        self.0
-            .and_then(|data| serde_json::from_str::<Rows>(&data).ok())
-            .map(|data| data.rows)
-            .filter(|rows| !rows.is_empty() && rows.iter().all(|r| super::native_id(&r.order_id)))
-            .ok_or_else(|| {
-                VenueError::new("WOO algo placement returned no valid native IDs")
-                    .outcome(Outcome::Unknown)
-            })
+    fn placed(self) -> Result<Vec<AlgoReceipt>, VenueError> {
+        algo_receipts(self.0.unwrap_or_default())
+            .map_err(|error| VenueError::new(error).outcome(Outcome::Unknown))
     }
 }
-fn payload(response: &Response<'_>) -> Result<Reply, VenueError> {
-    #[derive(Deserialize)]
-    struct Ack {
-        success: Option<bool>,
+fn payload<'a>(response: &Response<'a>) -> Result<Reply<'a>, VenueError> {
+    let envelope = super::accepted(response).map_err(|error| answer_failure(response, error))?;
+    if super::nested_refusal(&envelope) {
+        return Err(VenueError::new(super::NOT_ACCEPTED).outcome(Outcome::Rejected));
     }
-    let envelope = Envelope::checked(response.body)
-        .and_then(|e| {
-            if response.status >= 400 {
-                Err(format!("WOO HTTP {}: {}", response.status, e.message))
-            } else {
-                Ok(e)
-            }
-        })
-        .map_err(|error| answer_failure(response, error))?;
-    let data = envelope.data.map(|data| data.get().to_owned());
-    if data.as_deref().is_some_and(|data| {
-        serde_json::from_str::<Ack>(data).is_ok_and(|ack| ack.success == Some(false))
-    }) {
-        return Err(VenueError::new("WOO mutation was not accepted").outcome(Outcome::Rejected));
-    }
-    Ok(Reply(data))
+    Ok(Reply(envelope.payload().ok()))
 }

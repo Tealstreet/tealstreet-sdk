@@ -114,6 +114,8 @@ struct Ran {
     calls: Vec<(String, String)>,
     result: Result<String, VenueError>,
     took_ms: f64,
+    /// `order.outcome_unknown` events up to the result.
+    unknown_events: usize,
 }
 impl Ran {
     fn calls(&self) -> Vec<&str> {
@@ -163,9 +165,14 @@ fn run(e: &mut TestEngine, command: Command, script: &[(u16, &str)]) -> Ran {
     let mut now = 1000.0;
     let mut calls = Vec::new();
     let mut timers: Vec<(TimerId, f64)> = Vec::new();
+    let mut unknown_events = 0;
     e.handle(now, Event::Command(command));
     for _ in 0..200 {
         let actions: Vec<Action> = e.drain_actions().collect();
+        unknown_events += actions
+            .iter()
+            .filter(|a| matches!(a, Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown"))
+            .count();
         for action in &actions {
             match action {
                 Action::SetTimer { timer, at_ms } => timers.push((*timer, *at_ms)),
@@ -175,6 +182,7 @@ fn run(e: &mut TestEngine, command: Command, script: &[(u16, &str)]) -> Ran {
                         calls,
                         result,
                         took_ms,
+                        unknown_events,
                     };
                 }
                 Action::Notice(Notice::CommandFailed { command: 1, error }) => {
@@ -183,6 +191,7 @@ fn run(e: &mut TestEngine, command: Command, script: &[(u16, &str)]) -> Ran {
                         calls,
                         result,
                         took_ms,
+                        unknown_events,
                     };
                 }
                 _ => (),
@@ -424,6 +433,11 @@ fn an_unproven_cancel_places_nothing_and_warns_about_the_stop() {
         let rows = error.elements.as_ref().unwrap();
         assert_eq!(rows.len(), 2);
         assert!(matches!(rows[0].result, ElementResult::Unknown { .. }));
+        assert!(matches!(
+            rows[1].result,
+            ElementResult::NotSent { error: None }
+        ));
+        assert_eq!(ran.unknown_events, 1);
     }
 }
 
@@ -457,6 +471,40 @@ fn a_stop_that_fired_during_the_cancel_is_not_put_back() {
         assert_eq!(
             ran.error().message,
             "Your BTCUSDT stop triggered while it was being changed, so nothing was placed. Check your open orders and positions before trying again."
+        );
+    }
+}
+
+#[test]
+fn a_leg_that_fired_is_named_and_an_unclear_one_is_not_guessed() {
+    let read = |stop: bool, profit: bool| {
+        let row = root_row("100", "CANCELLED", &[SL, TP], false);
+        let mut root: serde_json::Value = serde_json::from_str(&row).unwrap();
+        root["childOrders"][0]["isTriggered"] = stop.into();
+        root["childOrders"][1]["isTriggered"] = profit.into();
+        if !stop && !profit {
+            root["algoStatus"] = "FILLED".into();
+        }
+        serde_json::json!({"success": true, "data": root}).to_string()
+    };
+    for (stop, profit, what) in [
+        (false, true, "take profit"),
+        (true, false, "stop"),
+        (true, true, "stop or take profit"),
+        (false, false, "stop or take profit"),
+    ] {
+        let proof = read(stop, profit);
+        let ran = run(
+            &mut engine(&[SL, TP]),
+            cancel(&["102"]),
+            &[SENT, (200, &proof)],
+        );
+        assert_eq!(ran.calls(), [CANCEL, PROOF]);
+        assert_eq!(
+            ran.error().message,
+            format!(
+                "Your BTCUSDT {what} triggered while it was being changed, so nothing was placed. Check your open orders and positions before trying again."
+            )
         );
     }
 }
