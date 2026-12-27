@@ -1004,13 +1004,18 @@ impl Okx {
                 // A delisted Spot pair needs no contract data: its fill sizes are base units.
                 let symbol = match market {
                     Some(market) => market.symbol.clone(),
-                    None if self.is_spot()
-                        && row.inst_type == "SPOT"
-                        && !row.inst_id.is_empty() =>
-                    {
+                    None if self.is_spot() && !row.inst_id.is_empty() => {
                         crate::spot::symbol(row.inst_id)
                     }
-                    None => return,
+                    None => {
+                        if self.is_spot() {
+                            r.completion.incomplete(
+                                safe_cex_engine::history::IncompleteReason::CoverageGap,
+                                "OKX fill history has a fill without an instrument",
+                            );
+                        }
+                        return;
+                    }
                 };
                 let order_id = first(&[row.ord_id, row.order_id]);
                 let (Some(price), Some(size), Some(time)) = (

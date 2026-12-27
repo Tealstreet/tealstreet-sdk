@@ -326,9 +326,12 @@ fn the_history_axes_request_spot() {
     }
 }
 
-#[test]
-fn account_wide_fills_reach_the_venue_and_keep_every_cash_market() {
-    use safe_cex_engine::Query;
+const FILL: &str = r#"{"instId":"BTC-USDT","instType":"SPOT","tradeId":"7","billId":"8","ordId":"9","side":"buy","fillPx":"40000","fillSz":"0.001","fee":"-0.000001","feeCcy":"BTC","ts":"1700000000000","fillTime":"1700000000000"}"#;
+
+/// The account-wide fills read for these rows: each symbol with its size, and whether
+/// the read was marked as missing some fills.
+fn account_wide_fills(rows: &[String]) -> (Vec<(String, f64)>, bool) {
+    use safe_cex_engine::{Notice, Query, Value as Field};
     let mut engine = account(false);
     let query = Query::Fills {
         symbol: None,
@@ -341,44 +344,66 @@ fn account_wide_fills_reach_the_venue_and_keep_every_cash_market() {
     let read = take_http(&mut prepared(&mut engine, 3.0));
     let url = &request(&read).url;
     assert!(url.contains("/trade/fills?instType=SPOT&limit="), "{url}");
-    let row = r#"{"instId":"BTC-USDT","instType":"SPOT","tradeId":"7","billId":"8","ordId":"9","side":"buy","fillPx":"40000","fillSz":"0.001","fee":"-0.000001","feeCcy":"BTC","ts":"1700000000000","fillTime":"1700000000000"}"#;
-    // OKX trade IDs are unique per instrument only, so another market may reuse "7".
-    let other = row
-        .replace("BTC-USDT", "ETH-USDT")
-        .replace("\"billId\":\"8\"", "\"billId\":\"6\"");
-    // OKX keeps the fills of a pair it no longer lists.
-    let delisted = row
-        .replace("BTC-USDT", "OLD-USDT")
-        .replace("\"billId\":\"8\"", "\"billId\":\"5\"");
-    reply(
-        &mut engine,
-        &read,
-        &envelope(&format!("{row},{other},{delisted},{row}")),
-        4.0,
-    );
-    let body = actions(&mut engine)
-        .into_iter()
-        .find_map(|action| match action {
-            Action::Notice(safe_cex_engine::Notice::CommandDone { result, .. }) => Some(result),
-            _ => None,
-        })
-        .expect("the read completes");
-    let fills: Value = serde_json::from_str(&body).unwrap();
+    reply(&mut engine, &read, &envelope(&rows.join(",")), 4.0);
+    let (mut body, mut gap) = (None, false);
+    for action in actions(&mut engine) {
+        match action {
+            Action::Notice(Notice::CommandDone { result, .. }) => body = Some(result),
+            Action::Notice(Notice::Event(event)) => {
+                gap |= event
+                    .fields
+                    .contains(&("reason", Field::Str("coverageGap".into())));
+            }
+            _ => (),
+        }
+    }
+    let fills: Value = serde_json::from_str(&body.expect("the read completes")).unwrap();
     let mut symbols: Vec<_> = fills
         .as_array()
         .unwrap()
         .iter()
-        .map(|fill| (fill["symbol"].as_str().unwrap(), fill["qty"].as_f64()))
+        .map(|fill| {
+            (
+                fill["symbol"].as_str().unwrap().to_owned(),
+                fill["qty"].as_f64().unwrap(),
+            )
+        })
         .collect();
-    symbols.sort_by_key(|(symbol, _)| *symbol);
+    symbols.sort_by(|a, b| a.0.cmp(&b.0));
+    (symbols, gap)
+}
+
+#[test]
+fn account_wide_fills_reach_the_venue_and_keep_every_cash_market() {
+    // OKX trade IDs are unique per instrument only, so another market may reuse "7".
+    let other = FILL
+        .replace("BTC-USDT", "ETH-USDT")
+        .replace("\"billId\":\"8\"", "\"billId\":\"6\"");
+    // OKX keeps the fills of a pair it no longer lists; the read already asked for Spot.
+    let delisted = FILL
+        .replace("BTC-USDT", "OLD-USDT")
+        .replace("\"instType\":\"SPOT\",", "")
+        .replace("\"billId\":\"8\"", "\"billId\":\"5\"");
+    let (fills, gap) = account_wide_fills(&[FILL.into(), other, delisted, FILL.into()]);
     assert_eq!(
-        symbols,
+        fills,
         [
-            ("BTCUSDT", Some(0.001)),
-            ("ETHUSDT", Some(0.001)),
-            ("OLDUSDT", Some(0.001))
+            ("BTCUSDT".to_owned(), 0.001),
+            ("ETHUSDT".to_owned(), 0.001),
+            ("OLDUSDT".to_owned(), 0.001)
         ]
     );
+    assert!(!gap);
+}
+
+#[test]
+fn a_fill_without_an_instrument_marks_the_read_incomplete() {
+    let fill = |bill: &str| FILL.replace("\"7\"", bill).replace("\"8\"", bill);
+    let unnamed = fill("\"4\"").replace("\"instId\":\"BTC-USDT\",", "");
+    let (fills, gap) = account_wide_fills(&[FILL.into(), fill("\"6\""), unnamed, fill("\"3\"")]);
+    assert_eq!(fills.len(), 3);
+    assert!(fills.iter().all(|(symbol, _)| symbol == "BTCUSDT"));
+    assert!(gap);
 }
 
 fn is_balance_read(action: &Action) -> bool {
