@@ -44,7 +44,7 @@ pub(crate) fn hosted(venue: &str) -> bool {
 /// Why Delegated refuses a hosted venue for now.
 pub(crate) fn held(venue: &str) -> Option<&'static str> {
     match venue {
-        // TEAL-756: delete this line once OKX Spot's hosted proof passes.
+        // TEAL-1256: delete this line once OKX Spot's live check on our servers passes.
         "okxspot" | "okxdemospot" => Some("OKX Spot isn't available in Delegated yet. Use Local."),
         _ => None,
     }

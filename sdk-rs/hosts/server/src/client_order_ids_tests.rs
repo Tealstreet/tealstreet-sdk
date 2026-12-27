@@ -333,7 +333,7 @@ fn client_id_audit_covers_every_hosted_delegated_venue() {
             .collect::<std::collections::BTreeSet<_>>(),
         audited
     );
-    // OKX Spot is held until its hosted proof passes (TEAL-756); `client_id_okxspot` audits its IDs.
+    // OKX Spot is held until its live check on our servers passes (TEAL-1256); `client_id_okxspot` audits its IDs.
     for venue in ["bingxspot", "txflow", "okxspot", "okxdemospot"] {
         assert!(!crate::delegated::enabled(venue));
     }
