@@ -935,9 +935,12 @@ impl Replay {
                     }
                 }
                 Event::RetryAfter { k, delay_ms } => {
+                    let due = self.now + delay_ms + 100.0;
                     let retry = Timer::Retry(k);
-                    if !self.timers.iter().any(|(_, _, timer)| *timer == retry) {
-                        self.add_timer(self.now + delay_ms + 100.0, retry);
+                    let sooner = |(at, _, timer): &(f64, u64, Timer)| *timer == retry && *at <= due;
+                    if !self.timers.iter().any(sooner) {
+                        self.timers.retain(|(_, _, timer)| *timer != retry);
+                        self.add_timer(due, retry);
                     }
                 }
                 Event::CancelRetry { k } => self
