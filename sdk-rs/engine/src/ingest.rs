@@ -1286,20 +1286,35 @@ pub(crate) mod tests {
     /// `frameStore.test.ts` replays the same frames, so both readers prove the same.
     #[test]
     fn recorded_frames_prove_what_the_page_reads_from_them() {
-        let steps: serde_json::Value =
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Step {
+            step: String,
+            frame: Vec<u8>,
+            snapshot: bool,
+            positions_complete: bool,
+            positions_complete_except: Vec<Box<str>>,
+        }
+        let steps: Vec<Step> =
             serde_json::from_str(include_str!("../tests/fixtures/position-proof-frames.json"))
                 .unwrap();
+        assert!(!steps.is_empty());
         let (mut store, mut state) = (Store::default(), IngestState::default());
-        for step in steps.as_array().unwrap() {
-            let bytes: Vec<u8> = serde_json::from_value(step["frame"].clone()).unwrap();
-            let snapshot = step["snapshot"].as_bool().unwrap();
-            apply(&mut store, &mut state, &parse(&bytes).unwrap(), snapshot).unwrap();
-            let read = serde_json::json!([
+        for step in steps {
+            let frame = parse(&step.frame).unwrap();
+            apply(&mut store, &mut state, &frame, step.snapshot).unwrap();
+            assert_eq!(
                 store.positions_complete(),
-                store.positions_complete_except()
-            ]);
-            let recorded = [&step["positionsComplete"], &step["positionsCompleteExcept"]];
-            assert_eq!(read, serde_json::json!(recorded), "{}", step["step"]);
+                step.positions_complete,
+                "{}",
+                step.step
+            );
+            assert_eq!(
+                store.positions_complete_except(),
+                step.positions_complete_except,
+                "{}",
+                step.step
+            );
         }
     }
 
