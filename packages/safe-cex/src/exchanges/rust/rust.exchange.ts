@@ -99,6 +99,7 @@ import { WorkerFrameRecoveryScopes } from '../../store/workerFrameRecoveryScopes
 import { cancelTelemetryId } from '../../telemetry';
 import { bybitPublicRateLimitReport } from '../../transport/bybitPublicRateLimitTelemetry';
 import { assertEngineAccountRouting, createEngineTransport, withSecondaryReadKeyPolicy } from '../../transport/engine';
+import { withReadProgress } from '../../transport/readProgress';
 import { withRequestsLog } from '../../transport/requestsLog';
 import { tunnelProxyFallbackReport } from '../../transport/tunnelProxyFallbackTelemetry';
 import { LogSeverity, OrderSide, OrderStatus, OrderType, PositionSide } from '../../types';
@@ -722,6 +723,9 @@ export class RustEngineExchange extends BaseExchange {
   private publicFeedDisabled = false;
   /** Why a start that never finishes has not: a venue answer is not a slow connection. */
   lastReadFailure?: string;
+  /** When startup last finished a read it had not finished before, on `performance.now()`. */
+  lastNewReadAt?: number;
+  private startupLoaded = false;
   lastFailedPrivateReadKind?: FailedPrivateReadKind;
 
   /** From the frames, not the once-only startup event: a late tab and a promoted account read it right. */
@@ -2313,7 +2317,11 @@ export class RustEngineExchange extends BaseExchange {
     this.invalidateInfoCatalogue = routedTransport.invalidateCatalogue;
     this.readReconnectDiagnostics = routedTransport.reconnectDiagnostics;
     const transport = withRequestsLog(
-      routedTransport,
+      withReadProgress(
+        routedTransport,
+        () => !this.startupLoaded,
+        () => (this.lastNewReadAt = performance.now()),
+      ),
       this.name,
       (event, message) => this.emitter.emit(event, message),
       (event) => this.emitter.emit('ws-diagnostic', event),
@@ -3102,6 +3110,7 @@ export class RustEngineExchange extends BaseExchange {
     try {
       await this.untilLoaded();
       this.assertEngineAlive();
+      this.startupLoaded = true;
     } catch (error) {
       if (classifiedError(error)?.causeCode !== 'UNSUPPORTED_VENUE_ROUTE') this.dispose();
       throw error;
@@ -3446,7 +3455,11 @@ export class RustEngineExchange extends BaseExchange {
     )
       this.invalidateInfoCatalogue?.();
     // The referral read is no part of startup, so it never becomes a start timeout's reason.
-    if ((event.code === 'request.failed' && event.fields?.readKind !== 'referral') || event.code === 'auth.rejected')
+    // Nor does a read that ran out of time: nobody answered, which is what a slow connection is.
+    if (
+      (event.code === 'request.failed' && event.fields?.readKind !== 'referral' && event.fields?.kind !== 'timeout') ||
+      event.code === 'auth.rejected'
+    )
       this.lastReadFailure = event.message;
     if (event.code === 'auth.rejected') this.noteAuthFailure();
     if (event.code === 'settings.held' && this.frameFed) this.refreshSourceSettings(event.fields?.symbol);

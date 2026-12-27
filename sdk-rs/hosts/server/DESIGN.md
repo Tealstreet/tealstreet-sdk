@@ -1620,7 +1620,8 @@ Account construction, from `init`:
 2. Build options JSON for `safe_cex_venues::build_with_signer`:
    - credential refs only;
    - the remote signer's `options_json` (`remoteSigning: true`, `payloadSigner: false`);
-   - `hyperliquidBuilder` validated as in `server.ts`;
+   - `hyperliquidBuilder` with a whole, non-negative fee; an explicit 0 stays 0, and an
+     unusable one is dropped so the engine uses its default (TEAL-927);
    - on OKX venues (`okx`, `okxeu`, `okxdemo`, `okxeudemo`) of a private account, the init's
      optional `okxBrokerId` becomes `extra.okxBrokerId` only when it is 1-16 ASCII
      alphanumerics (a valid OKX `tag`). Anything else, including a non-string, is dropped

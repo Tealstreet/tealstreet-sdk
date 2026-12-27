@@ -82,6 +82,7 @@ command-options = []
 command-ticker-interest = []
 # Venues with a per-trader builder rate (Lighter, AsterDEX) opt in the same way.
 command-builder-fee = []
+option-ticker-stream = ["command-options"]
 product-semantics = []
 # Hyperliquid opts in: the token behind a wrapped spot pair (UBTC behind BTC/USDC).
 underlying-tokens = []

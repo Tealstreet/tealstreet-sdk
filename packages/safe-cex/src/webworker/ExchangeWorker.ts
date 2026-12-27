@@ -91,9 +91,17 @@ const splitWorkerLogExtra = (extra: Record<string, any> | undefined) => {
   return { extra: plainExtra, sentryTags, sentryExtra, suppressConsoleLog };
 };
 
-/** A slow link is not a failed start: the Rust engine gets this long, other venues keep their 30 s. */
+/**
+ * A slow link is not a failed start: the Rust engine gets this long without finishing a new read
+ * (TEAL-119), other venues keep their 30 s in total.
+ */
 const RUST_START_TIMEOUT_MS = 120_000;
+/** However steadily reads finish, and over every attempt, an account gets this long to load. */
+const RUST_START_CAP_MS = 600_000;
 const START_TIMEOUT_MS = 30_000;
+/** How the page tells these two start messages from other forced toasts; hosts match them exactly. */
+const START_RETRYING = 'start.retrying';
+const START_GAVE_UP = 'start.gave_up';
 /** A Rust start that still ran out of time starts over after each of these, then gives up visibly. */
 const START_RETRY_DELAYS_MS = [10_000, 20_000, 40_000, 60_000];
 
@@ -140,6 +148,8 @@ export class ExchangeWorker {
   private _routeResumePending = false;
   private _startAnswer: string | undefined;
   private _startRetries = 0;
+  /** When the first of these attempts began; a start that succeeds clears it. */
+  private _firstStartAt: number | undefined;
   /** Runs once, when a retried start finally brings the account up. */
   onStartRetrySucceeded: (() => void) | undefined;
   private _unsubscribeStore: (() => void) | null = null;
@@ -428,26 +438,37 @@ export class ExchangeWorker {
       const isRust = this._exchange instanceof RustEngineExchange;
       const startTimeoutMs = isRust ? RUST_START_TIMEOUT_MS : START_TIMEOUT_MS;
       const startedAt = performance.now();
+      this._firstStartAt ??= startedAt;
+      const capAt = isRust ? this._firstStartAt + RUST_START_CAP_MS : Infinity;
       const startPromise = this._exchange.start().then(() => 'started' as const);
       // Its calls queue under the engine's own bounds; held here they would wait out the whole start.
       if (isRust) this._flushBufferedCalls();
       const timeoutPromise = new Promise<never>((_, reject) => {
-        startupTimeout = setTimeout(() => {
+        const expire = () => {
+          const now = performance.now();
+          const progressAt = (this._exchange as { lastNewReadAt?: number } | null)?.lastNewReadAt ?? startedAt;
+          const deadline = Math.min(Math.max(startedAt, progressAt) + startTimeoutMs, capAt);
+          if (now < deadline) {
+            startupTimeout = setTimeout(expire, Math.ceil(deadline - now));
+            return;
+          }
+          const waitedMs = Math.max(0, now - startedAt);
           this._startTimedOut = isRust;
           const answered = (this._exchange as { lastReadFailure?: string } | undefined)?.lastReadFailure;
           this._startAnswer = answered === undefined ? undefined : diagnosticText(answered);
           const error = new Error(
-            `Exchange start timed out after ${startTimeoutMs / 1000}s${answered ? `; ${answered}` : ''}`,
+            `Exchange start timed out after ${Math.round(waitedMs / 1000)}s${answered ? `; ${answered}` : ''}`,
           );
           Object.assign(error, {
             safeCexSentryTags: {
               ...(this._exchange instanceof RustEngineExchange ? this._exchange.startupDiagnostics : {}),
-              startup_elapsed_ms: String(Math.max(0, performance.now() - startedAt)),
+              startup_elapsed_ms: String(waitedMs),
               startup_deadline_ms: String(startTimeoutMs),
             },
           });
           reject(error);
-        }, startTimeoutMs);
+        };
+        startupTimeout = setTimeout(expire, startTimeoutMs);
       });
 
       const result = await Promise.race([startPromise, timeoutPromise, cancelledPromise]);
@@ -517,6 +538,7 @@ export class ExchangeWorker {
     this.sendSnapshot();
     if (this._exchange?.isDisposed) return false;
     this._started = true;
+    this._firstStartAt = undefined;
     return true;
   }
 
@@ -980,12 +1002,16 @@ export class ExchangeWorker {
    */
   retryTimedOutStart(): boolean {
     const delay = START_RETRY_DELAYS_MS[this._startRetries];
+    const spentMs = performance.now() - (this._firstStartAt ?? performance.now());
+    // Another attempt is worth starting only if the cap leaves it the full wait for a first read.
+    const outOfTime = delay === undefined || spentMs + delay + RUST_START_TIMEOUT_MS > RUST_START_CAP_MS;
     // A shared port needs a fresh provider attachment, as after an engine failure.
-    if (!this._startTimedOut || this._stopped || delay === undefined || this._options.publicFeed?.mode === 'shared') {
+    if (!this._startTimedOut || this._stopped || outOfTime || this._options.publicFeed?.mode === 'shared') {
       if (this._startTimedOut && !this._stopped) {
-        const message = `${this._exchangeName} did not finish loading after ${this._startRetries + 1} attempts. Check your connection and reload the account.`;
+        const attempts = this._startRetries + 1;
+        const message = `${this._exchangeName} did not finish loading after ${attempts} attempt${attempts === 1 ? '' : 's'}. Check your connection and reload the account.`;
         // Forced: a start that never connected would otherwise fail the page's connected gate.
-        this._ctx.postMessage({ op: 'error', data: [message, { forceToast: true }] });
+        this._ctx.postMessage({ op: 'error', data: [message, { forceToast: true, code: START_GAVE_UP }] });
       }
       return false;
     }
@@ -1010,7 +1036,7 @@ export class ExchangeWorker {
         this._startAnswer
           ? `${this._exchangeName} did not load this account; retrying in ${delay / 1000}s. ${this._startAnswer}`
           : `${this._exchangeName} is still loading on a slow connection; retrying in ${delay / 1000}s.`,
-        { forceToast: true },
+        { forceToast: true, code: START_RETRYING },
       ],
     });
     const token = this._startupToken;
