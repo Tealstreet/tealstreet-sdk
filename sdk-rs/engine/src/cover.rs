@@ -680,3 +680,44 @@ fn separate_stop(part: &Part, amount: f64, client_order_id: String) -> Box<Place
         replaces_order_id: None,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry() -> Order {
+        let mut entry = crate::model::CancelOrderRef {
+            id: "9".into(),
+            symbol: "BTCUSDT".into(),
+        }
+        .limit_stand_in();
+        entry.price = 99.;
+        entry.amount = 3.;
+        entry
+    }
+    fn attached() -> Option<Attached> {
+        Some(Attached {
+            id: "10".into(),
+            price: 80.,
+            tag: None,
+            auto: false,
+            take_profit: false,
+        })
+    }
+
+    #[test]
+    fn a_stop_under_the_least_value_counts_only_as_the_whole_position() {
+        for (held, placed) in [(0.1, Some(0.1)), (2., None)] {
+            let store = Store::default();
+            let mut cover = Cover::new("Hyperliquid", 11., vec![], HashSet::new());
+            cover.judge(entry(), (0.1, 3.), attached(), []);
+            let part = cover.judged.pop().unwrap();
+            cover.measure(part, held, &store, 0.1);
+            let size = match cover.next(|_| Ok("id".into())) {
+                Next::Place(stop) => Some(stop.amount),
+                _ => None,
+            };
+            assert_eq!(size, placed, "{held} held");
+        }
+    }
+}

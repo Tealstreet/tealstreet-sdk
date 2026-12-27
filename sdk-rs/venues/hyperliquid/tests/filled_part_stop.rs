@@ -658,12 +658,6 @@ fn a_stop_too_small_to_fire_neither_counts_nor_is_placed() {
     let told = said(&actions);
     assert!(told.contains("The 0.1 that filled is too small"), "{told}");
 
-    // The same $8 as the whole position fires, so it is placed.
-    let mut run = started();
-    let actions = run.cancel(&["9"]);
-    let actions = run.judge(&actions, &part(&legs()), "0.1");
-    run.separate(&actions, "0.1");
-
     // A standing stop that small protects nothing.
     let mut run = started();
     let actions = run.cancel(&["9"]);

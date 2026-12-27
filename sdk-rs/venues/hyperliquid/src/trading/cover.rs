@@ -225,6 +225,7 @@ impl Hyperliquid {
                     && let Some(cover) = job.cover.as_mut()
                 {
                     let plain = cover.plan.end_judging();
+                    tell(cx, &mut cover.plan);
                     if !plain.is_empty() {
                         job.steps.push_back(Step::Cancel(plain));
                     }
