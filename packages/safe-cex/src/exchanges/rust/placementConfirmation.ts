@@ -5,18 +5,25 @@ import type { ExchangeName, OrderFillEvent, PlaceOrderOpts } from '../../types';
 import { deserializeCommandError, serializeCommandError } from '../../commandOutcome';
 import { OrderType } from '../../types';
 
-/**
- * Venues whose placement answer only says the request arrived: the order is accepted or refused
- * a moment later on the account stream, which their engine reports as `order.accepted` /
- * `order.rejected` with an `orderId`. List a venue only once its live stream was seen to decide
- * every order that way; elsewhere a confirmed placement would read as unknown.
- */
-const DECIDES_AFTER_ANSWER: ReadonlySet<ExchangeName> = new Set<ExchangeName>(['paradex']);
+// Venues that accept or refuse an order on the account stream, after their placement answer, and how
+// long an unfilled one must stay accepted to count: MEXC and BloFin show a refused order as open first.
+// List a venue only if its stream decides every order; see "Orders decided after…" in sdk-rs/README.md.
+const DECIDES_AFTER_ANSWER: Partial<Record<ExchangeName, (orders: readonly PlaceOrderOpts[]) => number>> = {
+  apexomni: () => 0,
+  blofin: (orders) => (orders.some((order) => order.reduceOnly) ? 3_000 : 250),
+  kucoin: () => 0,
+  lighter: () => 0,
+  mexc: () => 250,
+  paradex: () => 0,
+};
 
-export const decidesAfterAnswer = (name: ExchangeName): boolean => DECIDES_AFTER_ANSWER.has(name);
+export const decidesAfterAnswer = (name: ExchangeName): boolean => name in DECIDES_AFTER_ANSWER;
 
 /** Decisions were measured at about 0.2 s; past this the outcome is unknown. */
 export const PLACEMENT_DECISION_WAIT_MS = 5_000;
+
+/** How long a placement waits for the order stream to connect, so its decision isn't missed. */
+export const ORDER_STREAM_WAIT_MS = 3_000;
 
 const UNCONFIRMED = 'We couldn’t confirm this change. Check your open orders before trying again.';
 
@@ -25,16 +32,24 @@ type Decisions = { live: string[]; refused: Refusal[]; undecided: string[]; fill
 
 /** Collects the venue's decisions. Create it before the send: a decision can beat the placement answer. */
 export class PlacementWatch {
-  private readonly accepted = new Set<string>();
+  /** When each order was first accepted. */
+  private readonly accepted = new Map<string, number>();
   private readonly filled = new Set<string>();
   private readonly refused = new Map<string, Refusal>();
+  private readonly holdMs: number;
   private wake?: () => void;
+
+  constructor(name: ExchangeName, orders: readonly PlaceOrderOpts[]) {
+    this.holdMs = DECIDES_AFTER_ANSWER[name]?.(orders) ?? 0;
+  }
 
   receiveEvent = ({ code, message, fields }: EngineEvent) => {
     const id = fields?.orderId;
     if (typeof id !== 'string') return;
-    if (code === 'order.accepted') this.accepted.add(id);
+    if (code === 'order.accepted') this.accept(id);
     else if (code === 'order.rejected') {
+      // An order refused after part of it filled still took effect.
+      if (fields?.filled) this.filled.add(id);
       const type = typeof fields?.orderType === 'string' ? fields.orderType : undefined;
       this.refused.set(id, { type, error: serializeCommandError({ ...fields, message }) });
     }
@@ -44,29 +59,50 @@ export class PlacementWatch {
   receiveFill = ({ orderId }: OrderFillEvent) => {
     if (!orderId) return;
     this.filled.add(orderId);
-    this.accepted.add(orderId);
     this.wake?.();
   };
 
-  private undecided = (ids: readonly string[]) => ids.filter((id) => !this.accepted.has(id) && !this.refused.has(id));
+  private accept = (id: string) => {
+    if (!this.accepted.has(id)) this.accepted.set(id, Date.now());
+  };
+
+  private isDecided = (id: string) => this.filled.has(id) || this.refused.has(id) || this.accepted.has(id);
+
+  /** How long until every order is decided for good: 0 when they are, Infinity while one has no decision. */
+  private remainingMs = (ids: readonly string[]) =>
+    Math.max(
+      0,
+      ...ids.map((id) => {
+        if (this.filled.has(id) || this.refused.has(id)) return 0;
+        const at = this.accepted.get(id);
+        return at === undefined ? Infinity : at + this.holdMs - Date.now();
+      }),
+    );
 
   /** Resolves once every order is decided, or the wait is over. */
   settle = async (ids: readonly string[]): Promise<Decisions> => {
     await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, PLACEMENT_DECISION_WAIT_MS);
+      const limit = setTimeout(resolve, PLACEMENT_DECISION_WAIT_MS);
+      let hold: ReturnType<typeof setTimeout> | undefined;
       this.wake = () => {
-        if (this.undecided(ids).length) return;
-        clearTimeout(timer);
+        clearTimeout(hold);
+        const remaining = this.remainingMs(ids);
+        if (remaining === Infinity) return;
+        if (remaining > 0) {
+          hold = setTimeout(() => this.wake?.(), remaining);
+          return;
+        }
+        clearTimeout(limit);
         resolve();
       };
       this.wake();
     });
     this.wake = undefined;
+    const isRefused = (id: string) => this.refused.has(id) && !this.filled.has(id);
     return {
-      // An order refused after part of it filled still took effect.
-      live: ids.filter((id) => this.accepted.has(id)),
-      refused: ids.flatMap((id) => (this.accepted.has(id) ? [] : (this.refused.get(id) ?? []))),
-      undecided: this.undecided(ids),
+      live: ids.filter((id) => this.isDecided(id) && !isRefused(id)),
+      refused: ids.flatMap((id) => (isRefused(id) ? (this.refused.get(id) ?? []) : [])),
+      undecided: ids.filter((id) => !this.isDecided(id)),
       filled: this.filled,
     };
   };

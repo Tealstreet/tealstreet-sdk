@@ -235,6 +235,7 @@ it.each(switches)('keeps daemon shutdown out of the new audit owner: %s', async 
       chalk: { gray: identity, cyan: identity, yellow: identity, red: identity, green: identity },
       G: {},
       BRAND: {},
+      copiedTradesRiskNotice: async () => undefined,
       process: { once: (signal: string, fn: () => void) => handlers.set(signal, fn) },
       onTerminalGone: () => () => {},
       createStandalonePlatformAdapter: () => ({ setExchangeManager() {} }),
