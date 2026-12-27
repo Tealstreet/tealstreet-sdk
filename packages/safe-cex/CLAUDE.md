@@ -2462,6 +2462,12 @@ running chasers and TWAPs. Only Bybit is narrowed (`helpers.tickerInterest`); ev
 venue keeps the set `setActiveTickerSymbols` gives it, because only Bybit reads an old price
 again before trading on it. Contract: `docs/plans/callers/ticker-interest.md`.
 
+**`setBuilderFeeBps(bps | null)` names the trader's own builder rate on Lighter and AsterDEX**
+(TEAL-758; worker: `ui:state` with `builderFeeBps`, which a page mirror emits itself). Never
+called, the venue's standard fee applies; `null` (unknown) and 0 send no builder fields. It
+reaches a running engine, and an order already being prepared keeps its rate. Contract:
+`docs/plans/callers/teal-758-lighter-aster-link-rates.md`.
+
 **Option tickers stream only by interest** (TEAL-429), which `setTickerInterest` never touches.
 A chain is about 1,000 options per underlying, so an option ticker enters the store's
 ticker table only for an option the account holds or has a live order on (the engine

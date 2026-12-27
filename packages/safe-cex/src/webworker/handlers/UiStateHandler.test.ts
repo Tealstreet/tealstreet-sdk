@@ -143,6 +143,14 @@ describe('UiStateHandler', () => {
         expect(setTickerInterest.mock.calls).toEqual([[['BTCUSDT']], [[]], ['all']]);
       });
 
+      it('forwards a builder rate or null, and nothing malformed', () => {
+        const setBuilderFeeBps = vi.fn();
+        (mockExchange as { setBuilderFeeBps?: unknown }).setBuilderFeeBps = setBuilderFeeBps;
+        for (const builderFeeBps of [1, 0, null, '1', 11, Number.NaN, undefined])
+          handler.handle({ op: 'ui:state', data: { builderFeeBps } });
+        expect(setBuilderFeeBps.mock.calls).toEqual([[1], [0], [null]]);
+      });
+
       it('should not fetch if fetchLeverageOnMarginSymbolChange is false', () => {
         mockMetadata.fetchLeverageOnMarginSymbolChange = false;
         handler = new UiStateHandler(

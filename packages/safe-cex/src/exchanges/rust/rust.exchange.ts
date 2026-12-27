@@ -128,6 +128,7 @@ import {
   workerCallClientOrderIds,
 } from '../base';
 import { BROKER_ID as BLOFIN_BROKER_ID } from '../blofin/blofin.types';
+import { builderFeeRateProtocol, isBuilderFeeBps } from '../builderFeeRate';
 import {
   HYROTRADER_PROD_URL,
   HYROTRADER_PROD_WS_URL,
@@ -769,6 +770,8 @@ export class RustEngineExchange extends BaseExchange {
   private readonly optionViews = new Map<string, readonly string[]>();
   /** What the host reads, once it has said; until then the engine streams every ticker. */
   private declaredTickers?: readonly string[] | 'all';
+  /** The trader's builder rate once a host names one; null while it does not know it. */
+  private declaredBuilderFeeBps?: number | null;
   private accountTickers: readonly string[] = [];
   private stopAccountTickers?: () => void;
   /** The held and working options last named to the shared public feed. */
@@ -1493,6 +1496,23 @@ export class RustEngineExchange extends BaseExchange {
 
   /** What `setTickerInterest` last named; undefined while every ticker streams by default. */
   getTickerInterest = (): readonly string[] | 'all' | undefined => this.declaredTickers;
+
+  /**
+   * The rate this trader pays Tealstreet, for orders not yet being signed; `null` while the
+   * host does not know it, and those orders carry no fee (TEAL-758). Never called, the venue's
+   * standard fee applies. Lighter and AsterDEX only: other venues ignore it.
+   */
+  setBuilderFeeBps = (bps: number | null) => {
+    if (builderFeeRateProtocol(this.name) === undefined) return;
+    if (bps !== null && !isBuilderFeeBps(bps)) throw new Error(`${this.name} builder rate is out of range`);
+    // As the engine: a failed read never clears a rate already known.
+    const next = bps ?? this.declaredBuilderFeeBps ?? null;
+    // Sent every time: a worker that attached since the last call has not heard it.
+    if (this.isWorkerMirror) this.emitter.emit('ui:state', { builderFeeBps: next });
+    if (next === this.declaredBuilderFeeBps) return;
+    this.declaredBuilderFeeBps = next;
+    this.subscriptionCommand({ op: 'setBuilderFee', bps: next });
+  };
 
   private sendTickerInterest() {
     if (this.declaredTickers === undefined || this.helperCapabilities.tickerInterest !== true) return;
@@ -2353,6 +2373,7 @@ export class RustEngineExchange extends BaseExchange {
         hyperliquidBuilder,
         hyperliquidFastBook: options.hyperliquidFastBook === true,
         builderFeeExempt: options.builderFeeExempt === true,
+        builderFeeBps: this.declaredBuilderFeeBps,
         enableSpotMarkets: Boolean(enableSpotMarkets),
         enableInverseMarkets: Boolean(options.enableInverseMarkets && !options.externalPublicData),
         enableOptionMarkets: Boolean(options.enableOptionMarkets),

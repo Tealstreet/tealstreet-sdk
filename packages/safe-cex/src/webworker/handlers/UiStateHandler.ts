@@ -1,4 +1,5 @@
 import { StoreWorkerPayload } from '../StoreWorkerPayload';
+import { isBuilderFeeBps } from '../../exchanges/builderFeeRate';
 import { BaseHandler } from './BaseHandler';
 
 /** The ticker interest a `ui:state` payload carries, if any. */
@@ -9,6 +10,12 @@ export function tickerInterestOf(data: { tickerInterest?: unknown } | undefined)
   return interest.filter((symbol): symbol is string => typeof symbol === 'string');
 }
 
+/** The builder rate a `ui:state` payload carries; undefined when it says nothing about one. */
+export function builderFeeBpsOf(data: { builderFeeBps?: unknown } | undefined): number | null | undefined {
+  const bps = data?.builderFeeBps;
+  return bps === null || isBuilderFeeBps(bps) ? bps : undefined;
+}
+
 export class UiStateHandler extends BaseHandler {
   handle(payload: StoreWorkerPayload): void {
     switch (payload.op) {
@@ -17,6 +24,7 @@ export class UiStateHandler extends BaseHandler {
         this.handleActiveMarginSymbolChange(payload.data);
         this.handleOptionInterest(payload.data);
         this.handleTickerInterest(payload.data);
+        this.handleBuilderFee(payload.data);
         break;
     }
   }
@@ -36,6 +44,11 @@ export class UiStateHandler extends BaseHandler {
   private handleTickerInterest(data: { tickerInterest?: unknown }) {
     const interest = tickerInterestOf(data);
     if (interest) this._exchange.setTickerInterest?.(interest);
+  }
+
+  private handleBuilderFee(data: { builderFeeBps?: unknown }) {
+    const bps = builderFeeBpsOf(data);
+    if (bps !== undefined) this._exchange.setBuilderFeeBps?.(bps);
   }
 
   /** `{ optionInterest: { viewId, symbols } }`: one chain view's rows; `symbols: []` closes it. */

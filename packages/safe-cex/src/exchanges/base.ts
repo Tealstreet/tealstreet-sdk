@@ -584,6 +584,8 @@ export interface Exchange {
   setOptionInterest?: (viewId: string, symbols: readonly string[]) => void;
   /** Rust engines only: the symbols the host reads, or 'all' while it lists every market (TEAL-943). */
   setTickerInterest?: (interest: readonly string[] | 'all') => void;
+  /** Rust engines only: the trader's own builder rate, null while unknown (TEAL-758). */
+  setBuilderFeeBps?: (bps: number | null) => void;
   listenOHLCV: (
     o: OHLCVOptions,
     c: (c: Candle) => void,
