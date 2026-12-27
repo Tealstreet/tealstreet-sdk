@@ -115,6 +115,7 @@ An unguarded limit edit is one native `ModifyOrder` (tx 17) of the resting order
 with trigger price 0 (the venue's nil trigger) and the left-of-total amount. A
 refusal leaves the original untouched. Edits that cannot be one modify (split
 lots) refuse before any write; there is no cancel-then-replace fallback.
+An edit of an order whose row already ended is refused unsent with the `OrderGone` cause.
 
 The tx 17 acknowledgement is not the result (AGT-77): a size-up the venue
 refuses for margin is queued, then fails at execution and leaves the order

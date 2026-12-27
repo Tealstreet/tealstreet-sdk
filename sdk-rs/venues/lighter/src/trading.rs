@@ -621,6 +621,16 @@ impl Lighter {
                     refuse(cx, not_sent("Lighter order not found"));
                     return;
                 };
+                if matches!(old.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                    refuse(
+                        cx,
+                        not_sent(
+                            "Lighter order was already filled or cancelled; check Open Orders",
+                        )
+                        .cause_code(safe_cex_engine::ErrorCause::OrderGone),
+                    );
+                    return;
+                }
                 if !matches!(old.status, OrderStatus::Open | OrderStatus::Creating) {
                     refuse(cx, not_sent("Lighter order is not open for amendment"));
                     return;

@@ -276,6 +276,38 @@ fn order_frame(price: &str, amount: &str, filled: &str) -> String {
     )
 }
 
+/// TEALSTREET-NEXT-FH3: the order filled before the edit was sent, so nothing is left to change.
+#[test]
+fn an_edit_of_a_filled_order_says_so_and_sends_nothing() {
+    let (mut e, socket, mut timers) = ready_live();
+    let filled = order_frame("90", "2", "2").replace(r#""status":"open""#, r#""status":"filled""#);
+    message(&mut e, socket, NOW + 1.0, &filled);
+    drain_at(&mut e, &mut timers, NOW + 1.0);
+    e.handle(
+        NOW + 2.0,
+        Event::Command(Command::AmendOrder {
+            command: 8,
+            id: "42".into(),
+            price: Some(95.0),
+            amount: None,
+        }),
+    );
+    let out = drain_at(&mut e, &mut timers, NOW + 2.0);
+    let Some(Err(error)) = terminal(&out, 8) else {
+        panic!("an edit of a filled order fails: {out:?}");
+    };
+    assert_eq!(
+        error.message,
+        "Lighter order was already filled or cancelled; check Open Orders"
+    );
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert_eq!(
+        error.cause_code,
+        Some(safe_cex_engine::ErrorCause::OrderGone)
+    );
+    assert!(find(&out, "sendTx").is_none(), "{out:?}");
+}
+
 #[test]
 fn a_proven_modify_moves_the_stored_row_with_the_private_socket_down() {
     let (mut e, socket, mut timers) = ready_live();
