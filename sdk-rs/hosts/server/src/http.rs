@@ -1113,6 +1113,39 @@ async fn trusted_interruption(
 /// Flowstack's sockets may take one in this many of the box's connections.
 const FLOWSTACK_CONNECTION_SHARE: usize = 8;
 
+fn flowstack_share_full() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Too many Flowstack connections",
+    )
+        .into_response()
+}
+
+/// A browser cannot read a 401 on an upgrade, so this opens the socket only to close it with the
+/// reason. It never becomes a session, and while it lasts it counts as a Flowstack connection.
+fn refuse_flowstack(app: Arc<App>, upgrade: WebSocketUpgrade) -> Response {
+    let Ok(share) = app.registry.open_flowstack_socket(
+        crate::auth::FLOWSTACK_USER_PREFIX,
+        app.config.max_connections / FLOWSTACK_CONNECTION_SHARE,
+    ) else {
+        return flowstack_share_full();
+    };
+    upgrade.on_upgrade(move |mut socket| async move {
+        app.metrics.connections.fetch_add(1, Ordering::Relaxed);
+        let _ = tokio::time::timeout(
+            SEND_TIMEOUT,
+            socket.send(Message::Close(Some(CloseFrame {
+                code: 1008,
+                reason: crate::auth::TOKEN_REFUSED.into(),
+            }))),
+        )
+        .await;
+        drop(socket);
+        app.metrics.connections.fetch_sub(1, Ordering::Relaxed);
+        drop(share);
+    })
+}
+
 async fn upgrade(
     State(app): State<Arc<App>>,
     axum::Extension(access): axum::Extension<Arc<crate::access::Verifier>>,
@@ -1135,6 +1168,10 @@ async fn upgrade(
         Some(token) => {
             // A resume re-verifies here too: an expired token never takes a session back.
             let Some(verified) = app.verifier.verify(&token, now_ms()) else {
+                // Tealstreet's own clients read an open socket as signed in, so theirs stays a 401.
+                if crate::auth::names_flowstack(&token) {
+                    return refuse_flowstack(app, upgrade);
+                }
                 return (
                     StatusCode::UNAUTHORIZED,
                     "Valid Tealstreet proxy token required",
@@ -1165,11 +1202,7 @@ async fn upgrade(
         identity.user.as_deref().unwrap_or_default(),
         app.config.max_connections / FLOWSTACK_CONNECTION_SHARE,
     ) else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Too many Flowstack connections",
-        )
-            .into_response();
+        return flowstack_share_full();
     };
     let pending_socket = match identity
         .user
