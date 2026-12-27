@@ -110,6 +110,24 @@ export class ManagedHttp {
     }
   }
 
+  /** Before a request goes out. An answer is never asked about: it says what the venue did. */
+  assertSendable(resource) {
+    this.assertCurrent(resource);
+    const send = resource.sendCheck;
+    // A command that has begun must finish: its next request may be the stop of an entry already placed.
+    if (!send || send.wrote) return;
+    try {
+      if (send.check() !== undefined) throw new Error('Invalid send check');
+    } catch (error) {
+      send.refusal = error;
+      throw new HttpPreparationError('invalid');
+    }
+  }
+
+  noteReleased(resource) {
+    if (resource.sendCheck && resource.requestClass === 'orderWrite') resource.sendCheck.wrote = true;
+  }
+
   cancel(token) {
     if (this.groupHandoff) throw new Error('HTTP group handoff cannot be interrupted');
     const resource = this.resources.get(token);
@@ -235,14 +253,15 @@ export class ManagedHttp {
     this.resources.set(token, resource);
     if (typeof host.transport.prepareHttp !== 'function') { this.fail(token, resource, 'unsupported'); return; }
     try {
-      resource.command = host.commandAdmissions?.size && typeof host.engine.httpCommandOwner === 'function'
+      resource.command = (host.commandAdmissions?.size || host.commandSendChecks?.size) && typeof host.engine.httpCommandOwner === 'function'
         ? host.invoke(host.engine.httpCommandOwner, action.packet.request) : undefined;
       if (resource.command !== undefined && (!Number.isSafeInteger(resource.command) || resource.command < 0)) {
         throw new HttpPreparationError('invalid');
       }
       resource.assertCurrent = host.commandAdmissions?.get(resource.command);
+      resource.sendCheck = host.commandSendChecks?.get(resource.command);
       resource.owner = this.evidenceOwner(action.packet.request, resource.command);
-      this.assertCurrent(resource);
+      this.assertSendable(resource);
       const nativeReadClass = typeof host.engine.httpReadClass === 'function'
         ? host.invoke(host.engine.httpReadClass, action.packet.request) : 0;
       const readClass = Number.isInteger(nativeReadClass) ? readClasses[nativeReadClass] ?? 'normal' : 'normal';
@@ -257,7 +276,7 @@ export class ManagedHttp {
         return;
       }
       resource.prepared = prepared;
-      this.assertCurrent(resource);
+      this.assertSendable(resource);
       if (!prepared || typeof prepared.bind !== 'function') { this.fail(token, resource, 'invalid'); return; }
       if (this.next === 0xffff_ffff_ffff_ffffn) { this.fail(token, resource, 'invalid'); return; }
       this.notePreparation(token, resource, 'prepared');
@@ -298,7 +317,7 @@ export class ManagedHttp {
     try {
       if (!resource.bound.ready()) { this.fail(token, resource, 'timedOut'); return; }
       const now = host.transport.now();
-      this.assertCurrent(resource);
+      this.assertSendable(resource);
       const result = JSON.parse(host.invoke(host.engine.httpClaim, permit, now));
       if (result.status === 'wait' && Number.isFinite(result.until)) {
         this.notePreparation(token, resource, 'budget_wait');
@@ -319,6 +338,7 @@ export class ManagedHttp {
       this.notePreparation(token, resource, 'sent');
       resource.phase = 'released';
       this.assertCurrent(resource);
+      this.noteReleased(resource);
       // Before dispatch: a dispatch that throws may already have handed the request off.
       try { host.noteSend('http', resource.owner); } catch { /* Evidence cannot change the claim. */ }
       response = observeResponse(resource.bound.dispatch()); // Synchronous transport API handoff.
