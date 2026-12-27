@@ -5654,9 +5654,15 @@ fn terminal_stream_orders_retire_unknown_protection_without_erasing_open_or_link
     );
     h.message(r#"{"e":"TRADE_UPDATE","o":{"i":7100,"li":"retired-linked-parent","s":"BTC-USDT","o":"STOP_MARKET","S":"SELL","X":"CANCELED","q":"0.2","z":"0","sp":"58000","ps":"BOTH"}}"#);
     let state = h.engine.venue().export_venue_state().unwrap();
-    for id in [ORDER_ID, "7100", "retired-linked-parent"] {
-        assert!(
+    // The closed leg has no edit left to fence; the entry it named keeps its fence.
+    for (id, fenced) in [
+        (ORDER_ID, true),
+        ("7100", false),
+        ("retired-linked-parent", true),
+    ] {
+        assert_eq!(
             state.windows(id.len()).any(|bytes| bytes == id.as_bytes()),
+            fenced,
             "{id}"
         );
     }
@@ -6201,6 +6207,95 @@ fn frame_fed_cancel_then_place_omitted_source_reread_settles_replacement_warning
                 page.requests.is_empty(),
                 "{:?}",
                 page.requests.iter().map(|r| &r.url).collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+/// BingX's `li` names the entry a take profit or stop belongs to, not TP/SL on that order, and
+/// a moved one first shows it on the row that closes it. Read here directly or from a data source.
+#[test]
+fn moving_a_take_profit_that_belongs_to_an_entry_never_warns_about_its_own_link() {
+    const TP: &str = r#""orderId":8389765519993909000,"symbol":"BTC-USDT","type":"TAKE_PROFIT_MARKET","side":"SELL","origQty":"0.1","executedQty":"0","price":"0","stopPrice":"61000","positionSide":"BOTH","workingType":"MARK_PRICE","reduceOnly":true"#;
+    const CLOSED: &str = r#"{"e":"TRADE_UPDATE","o":{"i":8389765519993909000,"s":"BTC-USDT","S":"SELL","o":"TAKE_PROFIT_MARKET","X":"CANCELED","q":"0.1","z":"0","p":"0","sp":"61000","ps":"BOTH","wt":"MARK_PRICE","R":true,"li":"8389765519993909001"}}"#;
+    let orders = format!(r#"{{"code":0,"data":{{"orders":[{{{TP},"status":"NEW"}}]}}}}"#);
+    let row = |extra: &str| {
+        format!(r#"{{"code":0,"data":{{"order":{{{TP},"status":"CANCELLED"{extra}}}}}}}"#)
+    };
+    let parent = r#","parentOrderId":"8389765519993909001""#;
+    let nested = r#","stopLoss":{"type":"STOP_MARKET","quantity":0.1,"stopPrice":57000,"price":0,"workingType":"MARK_PRICE"}"#;
+    for (framed, reread, warns) in [
+        (false, "", false),
+        (true, "", false),
+        (true, parent, false),
+        (true, nested, true),
+    ] {
+        let mut source = Harness::ready_with_orders(&orders);
+        let mut page = if framed {
+            let mut page = Harness::unstarted_with_mode(|provider| provider, true);
+            page.respond("/quote/contracts", 200, MARKETS);
+            let frame = source.engine.snapshot_frame(source.now).to_vec();
+            page.engine.apply_frame(page.now, &frame, true).unwrap();
+            page.collect();
+            page
+        } else {
+            Harness::ready_with_orders(&orders)
+        };
+        page.requests.clear();
+        page.event(Event::Command(Command::AmendOrder {
+            command: 89,
+            id: ORDER_ID.into(),
+            price: Some(61500.0),
+            amount: None,
+        }));
+        if framed {
+            page.respond("/quote/premiumIndex", 200, PREMIUM);
+            finish_protection_price_reads(&mut page);
+        }
+        let cancel = page
+            .requests
+            .iter()
+            .position(|request| request.method == Method::Delete)
+            .map(|i| page.requests.remove(i))
+            .expect("the take profit is cancelled first");
+        if framed {
+            source.message(CLOSED);
+            let frame = source.engine.snapshot_frame(source.now).to_vec();
+            page.engine.apply_frame(page.now, &frame, true).unwrap();
+            page.collect();
+        } else {
+            page.message(CLOSED);
+        }
+        page.reply(cancel.id, 200, &row(""));
+        let place = page
+            .requests
+            .iter()
+            .position(|request| request.method == Method::Post)
+            .map(|i| page.requests.remove(i))
+            .expect("the moved take profit is placed");
+        page.reply(place.id, 200, r#"{"code":0,"data":{"order":{"orderId":"777","symbol":"BTC-USDT","side":"SELL","type":"TAKE_PROFIT_MARKET","status":"NEW"}}}"#);
+        if framed {
+            let read = page.take("/trade/order?");
+            assert_eq!(read.method, Method::Get);
+            page.reply(read.id, 200, &row(reread));
+        }
+        let failures: Vec<_> = page.failures.iter().map(|(_, e)| &e.message).collect();
+        if warns {
+            assert!(
+                failures.iter().any(|m| m.contains("check TP/SL")),
+                "{failures:?}"
+            );
+        } else {
+            assert!(
+                failures.is_empty(),
+                "framed={framed} {reread}: {failures:?}"
+            );
+            assert!(
+                page.done
+                    .iter()
+                    .any(|(id, result)| *id == 89 && result.as_deref() == Ok(r#"["777"]"#)),
+                "framed={framed} {reread}: {:?}",
+                page.done
             );
         }
     }

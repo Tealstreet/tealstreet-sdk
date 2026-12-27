@@ -50,7 +50,10 @@ When that bare omission is the only evidence and `cancelReplace` succeeded, the
 command signs one Query Order read of the ORIGINAL order (5 s bound) before it
 settles (TEAL-510). A closing limit or stop moved by cancel then place earns
 the same read after its placement succeeds (TEALSTREET-NEXT-F8G). Only a row that meets the open-orders absence rule (same id,
-complete metadata, no parent, group or non-zero TP/SL) clears the warning. That
+complete metadata, no parent, group or non-zero TP/SL) clears the warning. A take profit
+or stop may name a parent: BingX's `li` is the entry it belongs to, not TP/SL on it, and
+the row that closes it is often the first to carry it, so that link neither warns nor
+fences the closed order. That
 rule does not ask whether the order could be replayed: a stop's re-read row is
 CANCELLED and carries BingX's `positionID`/`stopGuaranteed`, so judging it by the
 replay rule kept the warning on every stop move (TEALSTREET-NEXT-F94). A
