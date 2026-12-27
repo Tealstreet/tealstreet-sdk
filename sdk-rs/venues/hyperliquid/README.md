@@ -434,7 +434,8 @@ never guessed onto an asset:
 An entry's attached stop (`normalTpsl` child) works only once the entry has filled whole, and
 Hyperliquid cancels it with a partly filled entry (mainnet 2026-12-27; evidence in
 `docs/plans/callers/teal-478-attached-stop-scope.md`). So `CancelOrders` and
-`CancelOrdersWithSymbols` protect the filled part first (`src/trading/cover.rs`):
+`CancelOrdersWithSymbols` protect the filled part first. The engine's `cover` module decides and words it, for BloFin too; the
+reads, writes and waits here are in `src/trading/cover.rs`:
 
 1. Orders that need nothing go at once. An opening perp limit in a market with a sized stop resting on
    the other side, or any such limit while the order list is unloaded or stale, is read first:

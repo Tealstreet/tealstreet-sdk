@@ -265,6 +265,9 @@ pub struct OrderRow<'a> {
     pub tpsl_id: Str<'a>,
     #[serde(borrow, default, deserialize_with = "nullable_text")]
     pub algo_id: Str<'a>,
+    /// A listed TP/SL's entry, once that entry has filled whole (live 2026-12-27); `orderId` is absent.
+    #[serde(borrow, default, deserialize_with = "nullable_text")]
+    pub source_order_id: Str<'a>,
     #[serde(borrow, default)]
     pub order_category: Str<'a>,
     #[serde(borrow, default, deserialize_with = "nullable_text")]

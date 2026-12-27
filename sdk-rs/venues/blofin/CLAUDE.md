@@ -35,3 +35,9 @@ amount it is placed with (TEAL-939); web knows a whole stop by that. `remaining_
 **The first balance is a REST read's (TEAL-1133).** A `positions` push carries the margin in use and PnL, an
 `account` push the equity; neither alone is a balance. Until `loaded.balance`, both leave it alone and do not
 bump `balance_revision`, so the read still out is not discarded.
+
+**A partly filled entry has no stop, and cancelling it drops the one it was placed with (TEAL-1292).** A cancel
+places a separate reduce-only stop for the filled part and is sent only once `orders-tpsl-pending` shows it. The
+decisions and texts are the engine's `cover` module, shared with Hyperliquid: change them there, never here
+(`trading/cover.rs` has only BloFin's reads and writes). Test suites that cancel a limit answer its `orders-pending?instId=`
+read through `support::take`. README "Cancelling a partly filled entry".

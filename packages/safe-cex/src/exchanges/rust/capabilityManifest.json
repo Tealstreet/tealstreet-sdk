@@ -827,7 +827,7 @@
     "enforcesReduceOnly": false,
     "reduceOnlyMarket": true,
     "refusesRestingEntryLegs": false,
-    "attachedStopStartsWhenWhole": false,
+    "attachedStopStartsWhenWhole": true,
     "referrer": false,
     "startup": true,
     "trading": true,

@@ -20,9 +20,9 @@ fn bare(id: &str) -> Value {
         "side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0",
         "price":"59000","state":"live"})
 }
-/// A stop BloFin lists. An entry's own names it and carries the entry's side.
+/// A stop BloFin lists. An entry's own names it (`sourceOrderId`, live 2026-12-27).
 fn stop(id: &str, size: &str, trigger: &str, entry: &str) -> Value {
-    json!({"instId":"BTC-USDT","tpslId":id,"orderId":entry,"side":if entry.is_empty() {"sell"} else {"buy"},
+    json!({"instId":"BTC-USDT","tpslId":id,"sourceOrderId":entry,"side":"sell",
         "marginMode":"isolated","positionSide":"net","size":size,"state":"live",
         "slTriggerPrice":trigger,"slOrderPrice":"-1","reduceOnly":"true"})
 }
@@ -447,9 +447,9 @@ fn the_separate_stop_is_never_larger_than_what_is_unprotected() {
         (vec![stop("40", "1", "56000", "")], "4", Some("3")),
         (vec![stop("40", "1", "54000", "")], "4", Some("4")),
         (vec![stop("40", "4", "55000", "")], "4", None),
-        // A whole-position stop at least as near is enough.
+        // A whole-position stop is enough wherever it stands: it may be auto stop loss's.
         (vec![stop("40", "-1", "56000", "")], "4", None),
-        (vec![stop("40", "-1", "54000", "")], "4", Some("4")),
+        (vec![stop("40", "-1", "54000", "")], "4", None),
     ] {
         let mut run = started();
         run.read(
@@ -525,4 +525,26 @@ fn a_refused_cancel_says_the_entry_may_still_be_open() {
         error.message
     );
     assert_eq!(run.posts(), 2);
+}
+
+#[test]
+fn an_entry_the_list_leaves_out_is_read_by_its_own_id() {
+    let mut run = started();
+    // Just after a fill the list can miss the entry, and its own row can trail the stream.
+    run.read("orders-pending?", &list(&[]));
+    run.read(
+        "order-detail?",
+        r#"{"code":"102068","msg":"does not exist","data":null}"#,
+    );
+    let row = json!({"code":"0","data":entry("13", "0", "live")});
+    run.read("order-detail?", &row.to_string());
+    run.read("orders-tpsl-pending?", &list(&[]));
+    run.read("account/positions?", &position("4"));
+    assert_eq!(run.placed("50")["size"], "4");
+
+    let mut run = started();
+    run.read("orders-pending?", &list(&[]));
+    run.read("order-detail?", &list(&[entry("13", "10", "filled")]));
+    run.cancelled(&["13"]);
+    assert!(run.done(), "{:?}", run.failure());
 }

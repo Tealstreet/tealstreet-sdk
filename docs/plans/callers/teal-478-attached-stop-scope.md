@@ -88,7 +88,7 @@ position and no orders.
   matched") and cancels the parent with its child; the test could not cross the remainder that way.
 
 Not run on the other admitted venues: partial fills need a book thin enough to fill part of one
-order, and the Bybit/BloFin keys need the Tealstreet proxy (its CLI token had expired).
+order, and the Bybit/BloFin keys needed the Tealstreet proxy (BloFin since measured, below).
 
 ### Correction: Hyperliquid's attached stop starts only once the entry has filled whole (TEAL-1267)
 
@@ -104,7 +104,19 @@ Mainnet 2026-12-27 (XRP, team account), ended flat with no orders:
 
 The capability `attachedStopStartsWhenWhole` says so to hosts, and a cancel gives the filled part a
 stop of its own first (`sdk-rs/venues/hyperliquid/README.md`, "Cancelling a partly filled entry").
-No other venue is proven to behave this way; partial fills remain untested there.
+
+### BloFin: no stop exists until the entry has filled whole (TEAL-1292)
+
+Mainnet 2026-12-27 (thin perps, team account, through the Tealstreet proxy), ended flat:
+
+- Partly filled, the entry's row still shows its stop price but the stop list is empty (3 entries, up to
+  about a minute). Cancelling the rest left the filled part with no stop (3 entries).
+- After a whole fill BloFin lists one stop for the entry's size, as a new order naming its entry.
+
+BloFin carries the same capability, and its cancels run the same engine code
+(`sdk-rs/venues/blofin/README.md`, "Cancelling a partly filled entry"). OKX documents the same rule for
+attached stops, but the SDK sends OKX separate reduce-only stops for the whole size and a partly filled
+entry's cancel keeps them (read from the code, not measured). Other venues' partial fills remain untested.
 
 ## A real full-position stop while flat (TEAL-465, design Q8)
 

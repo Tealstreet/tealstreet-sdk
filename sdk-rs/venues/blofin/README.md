@@ -338,6 +338,36 @@ guessed onto a symbol: "Open orders are still loading" while the store's orders 
 unloaded, otherwise "isn’t among your open orders". BloFin does not answer
 `CancelOrdersWithSymbols`, so a named cancel is refused before planning.
 
+## Cancelling a partly filled entry (TEAL-1292)
+
+BloFin has no working stop for a partly filled entry, and cancelling the rest drops the stop it was placed
+with (live 2026-12-27; `docs/plans/callers/teal-478-attached-stop-scope.md`). After a whole fill it lists one
+stop for the entry's size, a new order naming its entry. So `CancelOrders` gives the filled part a stop first.
+The engine's `cover` module (`sdk-rs/engine/src/cover.rs`) decides and words it, as for Hyperliquid;
+`src/trading/cover.rs` holds BloFin's reads and writes, all on the cancel's own Plan:
+
+1. Orders that need nothing go at once. A limit entry whose row carries a stop, or whose row or source this client does not
+   have, is read first: `orders-pending` for its instrument, and, when something has filled, `orders-tpsl-pending` and
+   `account/positions`. An entry that list leaves out is read by its own ID (`order-detail`): 0.2 s after a fill the list was still
+   empty (live 2026-12-27), so absence proves nothing. The larger of the read and streamed fills counts.
+2. The filled part gets one sized reduce-only `order-tpsl` at the attached stop's price, with that stop's
+   margin mode, position side, trigger source and execution price, never larger than what is held and not
+   already covered by a sized stop at least as near. A whole-position stop on that list is enough wherever it
+   stands: BloFin's carry no owner, so it may be auto stop loss's own.
+3. The entry is cancelled only once `orders-tpsl-pending` shows that stop by its ID.
+4. `order-detail` then says how the entry ended. More fills during the cancel get their own stop. An entry
+   that filled whole (its cancel then answers "gone", or is accepted) keeps BloFin's own stop, and the separate one is cancelled once
+   BloFin lists a stop naming that entry (`sourceOrderId`). Until then both stay and the trader is told; the filled part never has none.
+
+Each read is asked again every 500 ms, ten times at most; other BloFin commands wait behind it. A stop that is
+refused, unconfirmed or never listed, or a read with no answer, **holds that cancel**: the error contains
+`CANCEL_HELD`, the other orders still go, and an unknown stop is never sent again. `CancelOrdersWithoutStop` is the
+trader's "cancel anyway". A stop named beside its entry, and a symbol cancel, give the stop up. An entry cancelled in part
+elsewhere raises one warning when its filled part is held with no stop. Pins: `tests/filled_part_stop.rs`.
+
+A resting, partly filled entry that nobody cancels still has no stop for the filled part. Nor does an edit that
+has to cancel and re-place a partly filled entry add one: the new entry's stop covers only the rest.
+
 ## Stale request timestamps (152405)
 
 BloFin refuses an `ACCESS-TIMESTAMP` more than 60 s behind its clock with 152405,

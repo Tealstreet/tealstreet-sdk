@@ -15,7 +15,7 @@ const PAGE: usize = 100;
 /// What a cancel reads before and after it is sent.
 #[derive(Clone, PartialEq)]
 pub(super) enum CoverRead {
-    /// One instrument's open entries, or one entry a full page left out.
+    /// One instrument's open entries, then each one that list leaves out.
     Entries(String),
     Entry(String, String),
     /// The same instrument's stops, then its positions.
@@ -418,40 +418,43 @@ impl Blofin {
         };
         for row in &read {
             let entry = self.map_orders(cx, row).into_iter().next();
-            if let Some(entry) = entry.filter(|entry| cover.targets.contains_key(&entry.id)) {
+            if let Some(mut entry) = entry.filter(|entry| cover.targets.contains_key(&entry.id)) {
+                // The stream can be ahead of a read.
+                if let Some(seen) = cx.store.order(&entry.id) {
+                    entry.filled = entry.filled.max(seen.filled);
+                }
                 cover.rows.push((entry, Self::source(row)));
             }
         }
-        if let CoverRead::Entries(inst) = asked {
-            // A full page can leave an entry out; any other absent one has ended.
-            if read.len() >= PAGE {
-                for target in cover.targets.values() {
-                    if target.inst_id == inst
-                        && !cover.rows.iter().any(|(entry, _)| entry.id == target.id)
-                    {
-                        let read = CoverRead::Entry(inst.clone(), target.id.clone());
-                        cover.reads.push_front(read);
-                    }
-                }
-            }
-            let stop = |(entry, source): &(Order, account::Source)| {
-                entry.filled > 0. && source.sl > 0. && source.inst_id == inst
-            };
-            if cover.rows.iter().any(stop)
-                || cover
-                    .reads
-                    .iter()
-                    .any(|read| matches!(read, CoverRead::Entry(..)))
+        if let CoverRead::Entry(_, id) = &asked
+            && !cover.rows.iter().any(|(entry, _)| &entry.id == id)
+        {
+            cover.reads.push_front(asked);
+            return false;
+        }
+        let (inst, listed) = match asked {
+            CoverRead::Entries(inst) => (inst, true),
+            CoverRead::Entry(inst, _) => (inst, false),
+            _ => return true,
+        };
+        // An open entry can be missing for a moment (live 2026-12-27), or past a full page: only
+        // its own row says it has ended.
+        for target in cover.targets.values().filter(|_| listed) {
+            if target.inst_id == inst && !cover.rows.iter().any(|(entry, _)| entry.id == target.id)
             {
-                let next = cover
-                    .reads
-                    .iter()
-                    .take_while(|read| matches!(read, CoverRead::Entry(..)))
-                    .count();
-                cover.reads.insert(next, CoverRead::Stops(inst));
-            } else {
-                self.judge_entries(cover, &inst, &[]);
+                let read = CoverRead::Entry(inst.clone(), target.id.clone());
+                cover.reads.push_front(read);
             }
+        }
+        if matches!(cover.reads.front(), Some(CoverRead::Entry(..))) {
+            return true;
+        }
+        if cover.rows.iter().any(|(entry, source)| {
+            entry.status == OrderStatus::Open && entry.filled > 0. && source.sl > 0.
+        }) {
+            cover.reads.push_front(CoverRead::Stops(inst));
+        } else {
+            self.judge_entries(cover, &inst, &[]);
         }
         true
     }
@@ -504,7 +507,8 @@ impl Blofin {
                 id: format!("{}__stop_loss", live.id),
                 price: source.sl,
                 tag: None,
-                auto: false,
+                // BloFin's whole stops carry no owner, so any of them may be auto stop loss's.
+                auto: true,
                 take_profit: source.tp > 0.,
             });
             let guards: Vec<_> = stops
@@ -513,7 +517,7 @@ impl Blofin {
                 .map(|stop| Guard {
                     price: Some(stop.price),
                     size: stop.amount,
-                    auto: false,
+                    auto: true,
                 })
                 .collect();
             cover.sources.insert(live.id.clone(), source);
@@ -619,7 +623,7 @@ impl Blofin {
             return false;
         };
         if !read.iter().any(|row| {
-            row.order_id == entry && !row.tpsl_id.is_empty() && row.sl_trigger_price.0 > 0.
+            row.source_order_id == entry && !row.tpsl_id.is_empty() && row.sl_trigger_price.0 > 0.
         }) {
             return false;
         }

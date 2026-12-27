@@ -299,6 +299,15 @@ impl Harness {
         {
             let read = self.pending.remove(index);
             self.respond(read, r#"{"code":"0","data":[]}"#);
+            let gone = |r: &HttpRequest| r.url.contains("order-detail?");
+            while let Some(index) = self.pending.iter().position(gone) {
+                let read = self.pending.remove(index);
+                let id = read.url.rsplit('=').next().unwrap();
+                let row = format!(
+                    r#"{{"code":"0","data":{{"instId":"BTC-USDT","orderId":"{id}","orderCategory":"normal","orderType":"limit","side":"buy","size":"10","filledSize":"0","price":"60000","state":"live"}}}}"#
+                );
+                self.respond(read, &row);
+            }
         }
         let i = self
             .pending
