@@ -40,6 +40,8 @@ describe('order ids stay readable', () => {
 
 describe('an exchange reason stays readable', () => {
   it.each([
+    'Phemex refused the API key (Request IP mismatch)',
+    'Invalid API-key, IP, or permissions for action',
     'Passphrase error',
     'Incorrect passphrase',
     'The passphrase does not match this API key',

@@ -219,7 +219,7 @@ pub(crate) fn key_refusal(response: &Response<'_>) -> Option<safe_cex_engine::Ve
         || safe_cex_engine::diagnostic::scrub_text(response.body),
         |e| e.msg.to_string(),
     );
-    let error = safe_cex_engine::VenueError::new(format!("Phemex refused the API key: {detail}"))
+    let error = safe_cex_engine::VenueError::new(format!("Phemex refused the API key ({detail})"))
         .kind(safe_cex_engine::ErrorKind::AuthInvalid)
         .venue_message(detail.clone());
     Some(if response.body.contains("IP mismatch") {

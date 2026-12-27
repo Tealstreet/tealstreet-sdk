@@ -408,7 +408,7 @@ pub(crate) fn key_refusal(response: &Response<'_>) -> Option<safe_cex_engine::Ve
     crate::trading::KEY_REFUSALS
         .contains(&evidence.code)
         .then(|| {
-            safe_cex_engine::VenueError::new(format!("BingX refused the API key: {}", evidence.msg))
+            safe_cex_engine::VenueError::new(format!("BingX refused the API key ({})", evidence.msg))
                 .kind(safe_cex_engine::ErrorKind::AuthInvalid)
                 .venue_code(evidence.code.to_string())
                 .venue_message(evidence.msg.to_string())

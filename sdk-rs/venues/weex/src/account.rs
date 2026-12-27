@@ -77,7 +77,7 @@ pub(crate) fn key_refusal(body: &str) -> Option<safe_cex_engine::VenueError> {
         Code::Text(text) => text.parse().ok()?,
     };
     matches!(code, 40006 | 40009 | 40012 | 40014 | 40018).then(|| {
-        safe_cex_engine::VenueError::new(format!("WEEX refused the API key: {}", evidence.msg))
+        safe_cex_engine::VenueError::new(format!("WEEX refused the API key ({})", evidence.msg))
             .kind(safe_cex_engine::ErrorKind::AuthInvalid)
             .venue_code(code.to_string())
     })
