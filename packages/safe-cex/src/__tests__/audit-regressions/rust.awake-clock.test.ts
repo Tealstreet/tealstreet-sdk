@@ -57,22 +57,21 @@ it('keeps running on time through a long wait, and stops reading once every writ
   expect(vi.getTimerCount()).toBe(0);
 });
 
-it('leaves out three late minutes of a slowed background tab, then runs on, and never goes back', () => {
+it('leaves out one slow tick of a hidden tab that never slept, then runs on, and never goes back', () => {
   const clock = createAwakeClock();
   let last = clock.now();
   const start = last;
   const answered = clock.awaitAnswer();
-  for (let minute = 0; minute < 3; minute++) {
-    stop(60_000);
+  for (const passed of [1_000, 61_000, 121_000]) {
+    stop(60_000 - BEAT_MS);
     vi.advanceTimersToNextTimer();
     const now = clock.now();
     expect(now).toBeGreaterThanOrEqual(last);
     last = now;
+    expect(last - start).toBeLessThanOrEqual(passed);
   }
-  expect(last - start).toBeLessThan(3_000);
-  stop(60_000);
-  expect(clock.now() - last).toBe(60_000);
-  // The next write gets its own three.
+  expect(last - start).toBeGreaterThan(119_000);
+  // The next write gets its own.
   const next = clock.awaitAnswer();
   last = clock.now();
   stop(60_000);

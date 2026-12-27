@@ -34,8 +34,9 @@ whose clock stops: UTC is corrected as described below, and a host timer that wa
   and refuses it `notSent` when nothing remains, unless an earlier request of its command is already out.
   Older-style requests rely on the wall-clock checks of `prepareFetch` and the tunnel's `dispatch`.
 - **A busy page or a slowed background tab counts as late too.** That only gives a sent write more time.
-  A tab hidden for minutes runs its timers once a minute, so the engine's time nearly stops while a write
-  is unanswered; the clock leaves time out at most three times after a write goes out, as its limit does. `LATE_MS` must not decide anything else:
+  A browser runs the timers of a tab hidden for minutes once a minute. Such a tab is awake, but one slow
+  tick looks like a short sleep, so everything up to 65 s late shares 65 s in total (`createExtraTime`), for
+  the clock as for the limit. Without an answer, an order there is unknown after two or three ticks. `LATE_MS` must not decide anything else:
   dropping a connection or distrusting data takes the 10 s of `cosigned/pulse.ts`. The tunnel's silence
   timer needs no threshold: it reconnects either way, up to 2 s later while a request waits.
 - Reads get nothing extra, so old account data is not taken for new. Older-style requests carry no class:

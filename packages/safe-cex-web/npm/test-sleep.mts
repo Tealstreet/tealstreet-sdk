@@ -135,7 +135,7 @@ for (const [index, { token, sent, hold, answer, grace }] of routes.entries()) {
   await start();
   count = sent.length;
   for (let slept = 0; slept < 4; slept++) {
-    sleep(60_000);
+    sleep(120_000);
     await wait();
   }
   assert.equal(await Promise.race([result, wait(1_000)]), 'unknown', `route ${index}: still waiting after four sleeps`);
