@@ -2658,7 +2658,7 @@ async fn a_slice_that_filled_before_its_cancel_is_not_told_left_open() {
                 role: None,
             };
             let mut filled = VenueError::new(
-                "Your BTCUSDT order had already filled (0.5 of 0.5) before the cancel, so nothing was cancelled.",
+                "Your BTCUSDT order had already filled (0.5 of 0.5) before the cancel, so it was not cancelled.",
             )
             .outcome(safe_cex_engine::error::Outcome::Rejected);
             filled.cause_code = Some(safe_cex_engine::error::ErrorCause::OrderGone);

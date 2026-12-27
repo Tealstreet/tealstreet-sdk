@@ -1140,6 +1140,7 @@ impl Hyperliquid {
             .active
             .as_ref()
             .is_some_and(|job| job.amend_source.is_some());
+        let plain = self.trading.active.as_ref().is_some_and(Job::plain_cancel);
         let mut results = Vec::new();
         for row in 0..count {
             let status = if let Effect::Place(_) = &request.effect
@@ -1159,13 +1160,21 @@ impl Hyperliquid {
                 (Effect::Cancel(orders), Some(Status::Text(text))) if text == "success" => {
                     applied(AppliedEffect::Cancel, Some(orders[row].id.clone()), None)
                 }
+                // Unproven until the order's final status is read (`cancel_check`).
+                (Effect::Cancel(_), Some(Status::Error { error }))
+                    if idempotent_cancel && only_terminal_cancel(error) && plain =>
+                {
+                    ElementResult::Unknown {
+                        error: Box::new(unproven(error)),
+                    }
+                }
                 (Effect::Cancel(orders), Some(Status::Error { error }))
                     if idempotent_cancel && only_terminal_cancel(error) && !amending =>
                 {
                     applied(AppliedEffect::Cancel, Some(orders[row].id.clone()), None)
                 }
                 // An amend's original already ended, filled or cancelled; HL cannot say
-                // which, so its journal claims no cancel. Plain cancels keep `applied`.
+                // which, so its journal claims no cancel.
                 (Effect::Cancel(_), Some(Status::Error { error }))
                     if idempotent_cancel && only_terminal_cancel(error) =>
                 {
@@ -1296,6 +1305,13 @@ impl Hyperliquid {
             && statuses.iter().all(|status| matches!(status, Status::Text(text) if text == "success")
                 || matches!(status, Status::Error { error } if idempotent_cancel && only_terminal_cancel(error)))
         {
+            // An already-gone row proves no cancel: the write stays pending for `cancel_check`.
+            if self.trading.active.as_ref().is_some_and(Job::plain_cancel)
+                && statuses.iter().any(|status| matches!(status, Status::Error { .. }))
+            {
+                self.trading.gone_receipt = Some(cx.http_pending_cancel(&request.context)?);
+                return Ok(());
+            }
             return cx.http_write_fact(&request.context, WriteFact::Accepted { order_ids: vec![] }, None).map(drop);
         }
         let ids: Vec<_> = statuses
@@ -1368,8 +1384,17 @@ impl Hyperliquid {
                         })
                         .collect(),
                 );
+                let plain = self.trading.active.as_ref().is_some_and(Job::plain_cancel);
                 for (index, item) in items.iter().enumerate() {
                     let result = match item {
+                        // Already gone, and the refused sibling ends the command unread.
+                        BatchItem::Accepted(_)
+                            if plain && matches!(statuses[index], Status::Error { .. }) =>
+                        {
+                            ElementResult::Unknown {
+                                error: Box::new(unproven(CANCEL_UNKNOWN)),
+                            }
+                        }
                         BatchItem::Accepted(_) => ElementResult::Applied {
                             effect: AppliedEffect::Cancel,
                             target_order_id: Some(orders[index].id.clone()),

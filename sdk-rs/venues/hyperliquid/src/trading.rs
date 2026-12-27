@@ -110,6 +110,8 @@ pub struct Trading {
     expected: HashSet<String>,
     uncertain_settings: HashSet<String>,
     amend_wait: Option<(TimerId, AmendRead)>,
+    /// The engine's receipt for a plain cancel answered already gone, until its check starts.
+    gone_receipt: Option<safe_cex_engine::request_context::PendingCancel>,
     amend_issuing: bool,
     amend_retry: Option<(TimerId, String, AmendRead)>,
     retired_intent_timers: Vec<TimerId>,
@@ -1253,9 +1255,12 @@ impl Hyperliquid {
             self.pump_trades(cx);
             return;
         }
-        let job = self.trading.active.as_ref().unwrap();
+        let job = self.trading.active.as_mut().unwrap();
         if job.steps.is_empty() {
-            let outcome = Self::stop_move_outcome(job);
+            let outcome = match job.take_gone_error() {
+                Some(error) => Err(error),
+                None => Self::stop_move_outcome(job),
+            };
             self.finish_trade(cx, outcome);
             return;
         }
@@ -2106,12 +2111,7 @@ impl Hyperliquid {
                 }
             }
             Effect::Cancel(orders) => {
-                // Only an amend or a stop move reads its own orders after the cancel.
-                let plain = self.trading.active.as_ref().is_some_and(|job| {
-                    job.amend_source.is_none()
-                        && job.stop_move.is_none()
-                        && job.protection.is_none()
-                });
+                let plain = self.trading.active.as_ref().is_some_and(Job::plain_cancel);
                 for (row, (o, status)) in orders.into_iter().zip(statuses).enumerate() {
                     if let Status::Error { error } = &status
                         && !(idempotent_cancel && only_terminal_cancel(error))

@@ -418,9 +418,10 @@ export interface CoreStorage {
 export interface CoreExchange {
   placeOrder(opts: PlaceOrderOptions): Promise<PlaceOrderResult>;
   placeOrders(opts: readonly PlaceOrderOptions[]): Promise<PlaceOrdersResult>;
-  /** Resolves only once the order is proven cancelled. An order that filled just before the cancel rejects
-   *  (`causeCode: 'ORDER_GONE'`), and one whose end the venue cannot confirm rejects with an unknown outcome
-   *  (TEAL-1262): read the fills before placing it again. */
+  /** On Hyperliquid, resolves only once the order is proven cancelled: one that filled just before the cancel
+   *  rejects (`causeCode: 'ORDER_GONE'`), and one whose end the venue cannot confirm rejects with an unknown
+   *  outcome (TEAL-1262). Other venues may still resolve for an order that had filled. Part of a cancelled order
+   *  may have filled first, so read its fills before placing it again. */
   cancelOrder(orderId: string, opts?: { account?: string; symbol?: string }): Promise<void>;
   /** As `cancelOrder`: any order that filled first, or whose end is unconfirmed, rejects the whole call. */
   cancelOrders(filter: CancelFilter, opts?: { account?: string }): Promise<{ canceled: number }>;

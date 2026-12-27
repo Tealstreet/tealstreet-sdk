@@ -2501,17 +2501,36 @@ impl<P> Cx<'_, P> {
         receipt: crate::request_context::PendingPlacement,
         error: VenueError,
     ) -> Result<(), Error> {
+        self.reject_pending(&receipt.context, receipt.attempt, error)
+    }
+
+    /// `reject_pending_placement` for a cancellation: an authoritative read proves the
+    /// order had already filled, so this cancel took no effect (TEAL-1262).
+    pub fn reject_pending_cancel(
+        &mut self,
+        receipt: crate::request_context::PendingCancel,
+        error: VenueError,
+    ) -> Result<(), Error> {
+        self.reject_pending(&receipt.context, receipt.attempt, error)
+    }
+
+    fn reject_pending(
+        &mut self,
+        context: &Context,
+        attempt: RequestId,
+        error: VenueError,
+    ) -> Result<(), Error> {
         let registry = &mut self.io.core.request_contexts;
-        if registry.latest_write(&receipt.context)? != Some(receipt.attempt) {
+        if registry.latest_write(context)? != Some(attempt) {
             return Err(Error::Revoked);
         }
         registry
-            .owner_entry_mut(receipt.context.owner())
+            .owner_entry_mut(context.owner())
             .ok_or(Error::Revoked)?
             .writes
             .as_mut()
             .ok_or(Error::State)?
-            .reject_placement(receipt.attempt, error)
+            .reject_pending(attempt, error)
     }
 
     /// Check normalized native facts before synchronous codec-selected effects.

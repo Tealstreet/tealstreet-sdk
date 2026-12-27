@@ -1425,7 +1425,7 @@ async fn a_stop_whose_order_filled_before_the_cancel_says_filled() {
         *port.responder.borrow_mut() = Box::new(move |command| match command {
             Command::CancelOrders { .. } | Command::CancelOrdersWithSymbols { .. } => {
                 let mut error = VenueError::new(
-                    "Your BTCUSDT order had already filled or triggered before the cancel, so nothing was cancelled.",
+                    "Your BTCUSDT order had already filled (0.5 of 0.5) before the cancel, so it was not cancelled.",
                 )
                 .kind(ErrorKind::Rejected)
                 .outcome(Outcome::Rejected);

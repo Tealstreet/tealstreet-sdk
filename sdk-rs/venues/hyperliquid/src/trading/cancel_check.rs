@@ -1,9 +1,10 @@
 //! A plain cancel HL answers "Order was never placed, already canceled, or filled" proves only
 //! that the order is no longer open. Its own final status says whether it was cancelled or
-//! filled; only a cancel proves "cancelled", so a caller never places a filled order again
-//! (TEAL-1262).
+//! filled. Until it does, the cancel's outcome is unknown, so a caller never places a filled
+//! order again (TEAL-1262).
 use super::*;
-use safe_cex_engine::write_plan::ElementResult;
+use safe_cex_engine::request_context::PendingCancel;
+use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
 
 const RETRY_MS: f64 = 200.;
 
@@ -11,6 +12,7 @@ pub(crate) struct GoneCheck {
     check: AmendRead,
     timer: TimerId,
     rows: Vec<Gone>,
+    receipt: Option<PendingCancel>,
     /// Why the cancel fails, once every row is settled. A parked plan ends from its callback.
     error: Option<VenueError>,
 }
@@ -26,10 +28,18 @@ enum Ended {
     Cancelled,
     /// Filled, with `(filled, size)` when its final status gives them.
     Filled(Option<(f64, f64)>),
-    Unknown,
+    /// A trigger order that fired: nothing says what its execution filled.
+    Triggered,
+    Unread,
 }
 
 impl Job {
+    /// Whether this cancel must prove its own gone orders. An amend, a stop move and a
+    /// protection job read theirs themselves.
+    pub(super) fn plain_cancel(&self) -> bool {
+        self.amend_source.is_none() && self.stop_move.is_none() && self.protection.is_none()
+    }
+    /// The settled check's failure, for the caller that ends the job with it.
     pub(super) fn take_gone_error(&mut self) -> Option<VenueError> {
         self.gone.as_mut()?.error.take()
     }
@@ -39,10 +49,10 @@ fn filled_error(order: &Order, amount: Option<(f64, f64)>) -> VenueError {
     let symbol = &order.symbol;
     let message = match amount {
         Some((filled, size)) => format!(
-            "Your {symbol} order had already filled ({filled} of {size}) before the cancel, so nothing was cancelled."
+            "Your {symbol} order had already filled ({filled} of {size}) before the cancel, so it was not cancelled."
         ),
         None => format!(
-            "Your {symbol} order had already filled or triggered before the cancel, so nothing was cancelled."
+            "Your {symbol} order had already filled before the cancel, so it was not cancelled."
         ),
     };
     let mut error = VenueError::new(message)
@@ -53,9 +63,14 @@ fn filled_error(order: &Order, amount: Option<(f64, f64)>) -> VenueError {
     error
 }
 
-fn unknown_error(order: &Order) -> VenueError {
+fn unknown_error(order: &Order, triggered: bool) -> VenueError {
+    let closed = if triggered {
+        "had already triggered"
+    } else {
+        "was already closed"
+    };
     let mut error = VenueError::new(format!(
-        "Your {} order was already closed when the cancel arrived (Hyperliquid: Order was never placed, already canceled, or filled), and whether it filled is not confirmed yet. Check your fills before placing it again.",
+        "Your {} order {closed} when the cancel arrived (Hyperliquid: Order was never placed, already canceled, or filled), and whether it filled is not confirmed yet. Check your fills before placing it again.",
         order.symbol
     ))
     .kind(ErrorKind::Rejected)
@@ -80,6 +95,7 @@ impl Hyperliquid {
             self.finish_trade(cx, Err(error));
             return true;
         }
+        let receipt = self.trading.gone_receipt.take();
         let Some(job) = self.trading.active.as_mut() else {
             return true;
         };
@@ -100,6 +116,7 @@ impl Hyperliquid {
                     ended: None,
                 })
                 .collect(),
+            receipt,
             error: None,
         });
         for id in ids {
@@ -132,10 +149,11 @@ impl Hyperliquid {
             return;
         };
         let ended = match read {
-            Ok((status, orig, open)) if status == "filled" || status == "triggered" => {
-                let known = status == "filled" && orig.is_finite() && (0. ..=orig).contains(&open);
-                Ended::Filled(known.then_some((orig - open, orig)))
+            Ok(("filled", orig, open)) => {
+                let known = orig.is_finite() && orig > 0. && open == 0.;
+                Ended::Filled(known.then_some((orig, orig)))
             }
+            Ok(("triggered", ..)) => Ended::Triggered,
             Ok((status, ..)) if crate::account::terminal(status) => Ended::Cancelled,
             // Still called open, or unread: ask again while the bound allows.
             _ if cx.now + RETRY_MS < check.deadline => {
@@ -146,7 +164,7 @@ impl Hyperliquid {
                 row.retry = Some(cx.set_timer(wait));
                 return;
             }
-            _ => Ended::Unknown,
+            _ => Ended::Unread,
         };
         row.ended = Some(ended);
         self.settle_gone(cx);
@@ -167,7 +185,7 @@ impl Hyperliquid {
                 if let Some(retry) = row.retry.take() {
                     cx.clear_timer(retry);
                 }
-                row.ended = Some(Ended::Unknown);
+                row.ended = Some(Ended::Unread);
             }
             self.settle_gone(cx);
             return true;
@@ -196,8 +214,17 @@ impl Hyperliquid {
         for row in &gone.rows {
             let error = match row.ended {
                 Some(Ended::Filled(amount)) => filled_error(&row.order, amount),
-                Some(Ended::Unknown) => unknown_error(&row.order),
-                _ => continue,
+                Some(Ended::Triggered) => unknown_error(&row.order, true),
+                Some(Ended::Unread) | None => unknown_error(&row.order, false),
+                Some(Ended::Cancelled) => {
+                    let cancelled = ElementResult::Applied {
+                        effect: AppliedEffect::Cancel,
+                        target_order_id: Some(row.order.id.clone()),
+                        position_key: None,
+                    };
+                    job.journal.revise_last(row.row, cancelled);
+                    continue;
+                }
             };
             let result = if error.outcome == Some(Outcome::Unknown) {
                 ElementResult::Unknown {
@@ -213,14 +240,34 @@ impl Hyperliquid {
         }
         // An unconfirmed fill outranks a known one: the caller must not place again either way.
         errors.sort_by_key(|error| error.outcome != Some(Outcome::Unknown));
-        if let Some(mut error) = errors.first().cloned() {
+        let mut failure = errors.first().cloned();
+        if let Some(error) = &mut failure {
             error.message = errors
                 .iter()
                 .map(|error| error.message.as_str())
                 .collect::<Vec<_>>()
                 .join(" ");
-            gone.error = Some(error);
         }
+        // The engine decides the outcome from the write itself. Its receipt is settled only by
+        // proof about every order; otherwise it stays pending, which is Unknown.
+        let any_cancelled = job
+            .journal
+            .row_outcomes()
+            .iter()
+            .any(|row| matches!(row.result, ElementResult::Applied { .. }));
+        let settled = match (gone.receipt.take(), &failure) {
+            (Some(receipt), None) => cx.confirm_pending_cancel(receipt),
+            (Some(receipt), Some(error))
+                if error.outcome == Some(Outcome::Rejected) && !any_cancelled =>
+            {
+                cx.reject_pending_cancel(receipt, error.clone())
+            }
+            _ => Ok(()),
+        };
+        gone.error = match settled {
+            Ok(()) => failure,
+            Err(error) => Some(error.venue_error()),
+        };
         self.release_trade_builder(cx);
     }
 }

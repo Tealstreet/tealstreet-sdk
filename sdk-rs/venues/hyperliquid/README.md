@@ -34,11 +34,15 @@ cancelled)", not "was cancelled" (or, for a sized stop, "was removed").
 **A plain cancel never reports "cancelled" for an order that filled** (`trading/cancel_check.rs`,
 TEAL-1262). For the same answer it reads each such order's final `orderStatus` (a fence read,
 bounded by `AMEND_READ_MS`, asked again while it still says open) before the command ends:
-- ended without a fill (`canceled` and the like, e.g. a repeated cancel): the cancel resolves,
-  quietly, as any cancel does;
-- `filled` or `triggered`: the cancel rejects `ORDER_GONE` (Rejected), its row `notSent`, saying it
-  had already filled, with "N of M" when the status gives the sizes;
-- no answer in the bound: Unknown, keeping HL's words and asking to check fills first.
+- cancelled (`canceled` and the like, e.g. a repeated cancel): the cancel resolves, quietly. As
+  with any cancel, part of the order may have filled first;
+- `filled`: the cancel rejects `ORDER_GONE` (Rejected), its row `notSent`, saying it had already
+  filled, with "N of M" when the status gives the sizes. When the same command did cancel another
+  order the whole is Unknown, as any partly applied batch, and the rows say which;
+- `triggered`, or no answer in the bound: Unknown, keeping HL's words and asking to check fills.
+
+Until that proof the row is `unknown`, never `applied`. A command that also had a row refused ends
+at once without the reads, so its gone rows stay `unknown`.
 
 A caller that cancels and places again therefore places only after a proven cancel. The store
 row goes either way, since HL proved the order is not open. Amends, stop moves and protection
@@ -419,14 +423,15 @@ publication; one correlated event retains the actual Unknown indices and placed 
 
 `tests/support/beta_batch_outcomes.rs` records the real cancel payload, checks
 store effects and empty created IDs, and pins journal, terminal guidance and
-diagnostics independently with the Unknown row first, middle and last. Confirmed
-and already-gone cancellations remain successful without Unknown diagnostics.
+diagnostics independently with the Unknown row first, middle and last. A
+confirmed cancellation succeeds without Unknown diagnostics; an already-gone one does once its
+final status shows it cancelled (TEAL-1262).
 
 `CancelOrdersWithSymbols` cancels an id the store holds no row for only when the
 command carries `own_orders`: the chaser or a TWAP naming an order it placed, so
 the asset is proven. Any other caller's rowless id is refused NotSent before
 sending (TEAL-25): on perps "Order was never placed, already canceled, or filled"
-on a wrong asset is already-gone, so it would read as cancelled while the order
+on a wrong asset is already-gone, so it would drop the row while the order
 rests on its real asset. A listed row's own asset routes its cancel.
 
 A row a snapshot dropped while it was open (`Store::lost_order`: a reconnect, or a

@@ -1586,7 +1586,10 @@ impl Venue for Hyperliquid {
             Pending::ManagedInfo(read) => return self.http_budget_write_owned(&read.pending),
             Pending::Account(request) => {
                 request.amend_read().is_some()
-                    || matches!(request, account::Request::Builder { .. })
+                    || matches!(
+                        request,
+                        account::Request::Builder { .. } | account::Request::CancelCheck { .. }
+                    )
             }
             Pending::Trade(_) => true,
             _ => false,
