@@ -78,10 +78,12 @@ await exchange.cancelOrders([restingOrder]);
 assert.match(sentAction().type, /cancel/);
 assert.equal(tunnel.tokens.length, 1);
 
-// Asked to renew, it signs in again with a new token on the same socket.
+// Asked to renew, it signs in again with a new token on the same socket, before any order needs it.
 const { socket } = tunnel;
 socket!.receive({ type: 'rpc.auth', error: 'ExpiredSignature' });
 await new Promise((resolve) => setTimeout(resolve, 50));
+assert.equal(new Set(tunnel.tokens).size, 2, 'the renewal waited for an order');
+assert.deepEqual(tunnel.requests, []);
 await exchange.placeOrder({ ...limitBuy, price: 50_001 });
 sentAction();
 assert.equal(tunnel.socket, socket);
