@@ -6631,41 +6631,125 @@ async fn an_unread_balance_moves_nothing_and_a_fixed_max_loss_needs_none() {
     drop(clock);
 }
 
+// TEAL-1043: with no page open the resident judges the side itself, once its balance loads. `last`
+// is the price then: 1% of 10,000 on 0.1 BTC puts the max loss near 59,000.
 #[tokio::test]
-async fn a_pending_side_is_never_taken_over_until_it_is_judged() {
-    let pending = serde_json::json!({ACCOUNT: {SYMBOL: {"long": "pending"}}});
-    let mut world = world();
+async fn a_pending_side_is_judged_when_the_balance_loads_on_the_server_first() {
+    for (last, stops) in [(60_000.0, 1), (58_000.0, 0)] {
+        let mut world = unread_world();
+        world.resident.deliver(&percent_delivery(1, pending_long()));
+        world.rounds().await;
+        assert!(world.placed().is_empty(), "nothing is known yet");
+        set_last(&world, last);
+        world.load_balance().await;
+        assert_eq!(world.placed().len(), stops, "{last}");
+        // the settings still say pending, and the price recovers: the verdict stands
+        set_last(&world, 60_000.0);
+        for revision in 2..4 {
+            world
+                .resident
+                .deliver(&percent_delivery(revision, pending_long()));
+            world.rounds().await;
+        }
+        assert_eq!(world.placed().len(), stops, "{last}: {:?}", world.writes());
+        assert_eq!(world.writes().len(), stops);
+        // a page judged it within: its word wins over the resident's
+        world.resident.deliver(&percent_delivery(4, json!({})));
+        world.rounds().await;
+        assert_eq!(world.placed().len(), 1, "{last}");
+    }
+}
+
+// TEAL-1043: "not known" is never "within its max loss"
+#[tokio::test]
+async fn a_pending_side_is_not_judged_before_its_price_arrives() {
+    let mut world = unread_world();
+    let ticker = world
+        .venue
+        .store
+        .borrow_mut()
+        .tickers
+        .remove(SYMBOL)
+        .unwrap();
+    world.resident.deliver(&percent_delivery(1, pending_long()));
+    world.rounds().await;
+    world.load_balance().await;
+    assert!(world.placed().is_empty());
+    assert!(world.long_is_pending(), "no price, so no verdict");
     world
         .venue
         .store
         .borrow_mut()
-        .loaded
-        .as_mut()
-        .unwrap()
-        .balance = false;
-    world.venue.store.borrow_mut().balance = None;
-    world.resident.deliver(&percent_delivery(1, pending));
-    world.rounds().await;
-    world.load_balance().await;
-    assert!(world.placed().is_empty(), "loaded, but not judged");
-    // the page judged it within its max loss, or past it
-    world.resident.deliver(&percent_delivery(
-        2,
-        serde_json::json!({ACCOUNT: {SYMBOL: {"long": true}}}),
-    ));
-    world.rounds().await;
-    assert!(world.placed().is_empty(), "excluded");
-    world.resident.deliver(&percent_delivery(3, json!({})));
+        .tickers
+        .insert(SYMBOL.into(), ticker);
+    let priced = Change {
+        tickers: true,
+        ..Change::default()
+    };
+    assert!(world.resident.wakes(&priced), "the price wakes it");
     world.rounds().await;
     assert_eq!(world.placed().len(), 1);
 }
 
-/// Auto SL turned on with the long's balance unread, which has loaded since.
+// TEAL-1043: a page may judge the side past its max loss after the resident took it over, as the price
+// moved between. The stop then stays as it is and is the trader's: cancelling it would leave none.
+#[tokio::test]
+async fn a_pages_exclusion_after_the_stop_leaves_it_resting() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    world.resident.deliver(&percent_delivery(1, pending_long()));
+    world.rounds().await;
+    assert_eq!(world.writes(), vec!["place"]);
+    let trigger = world.placed()[0].trigger_price.unwrap();
+    world
+        .venue
+        .store
+        .borrow_mut()
+        .orders
+        .push(full_stop_at("auto-1", trigger));
+    clock.set(1_060_000.0);
+    world.rounds().await;
+    // the max loss doubles as well, which would move a stop that was still auto stop loss's
+    let mut excluded = percent_delivery(2, json!({ACCOUNT: {SYMBOL: {"long": true}}}));
+    excluded.mode["maxLoss"]["value"] = json!(2);
+    world.resident.deliver(&excluded);
+    for minute in 2..5 {
+        clock.set(1_000_000.0 + 60_000.0 * f64::from(minute));
+        world.rounds().await;
+    }
+    assert_eq!(world.writes(), vec!["place"], "neither moved nor cancelled");
+}
+
+fn unread_world() -> World {
+    let world = world();
+    {
+        let mut store = world.venue.store.borrow_mut();
+        store.loaded.as_mut().unwrap().balance = false;
+        store.balance = None;
+    }
+    world
+}
+
+fn set_last(world: &World, last: f64) {
+    let mut store = world.venue.store.borrow_mut();
+    store.tickers.get_mut(SYMBOL).unwrap().last = last;
+}
+
+/// The long was open when auto SL was turned on, with its balance unread.
 fn pending_long() -> Value {
     json!({ACCOUNT: {SYMBOL: {"long": "pending"}}})
 }
 
 impl World {
+    fn long_is_pending(&self) -> bool {
+        self.resident
+            .policy
+            .as_ref()
+            .unwrap()
+            .state
+            .is_auto_stop_exclusion_pending(ACCOUNT, SYMBOL, PositionSide::Long)
+    }
+
     /// The long closes, and the resident sees the side flat; it returns the row to open again.
     async fn close_long(&mut self) -> engine::Position {
         let long = self.venue.store.borrow_mut().positions.remove(0);
@@ -6674,13 +6758,14 @@ impl World {
     }
 }
 
-// TEAL-1039 (#4521 review A 1): the settings carry a mark until a page saves its end
+// TEAL-1039 (#4521 review A 1): the settings carry a mark until a page saves its end. The balance
+// stays unread, so only the side seen flat can have ended the mark.
 #[tokio::test]
-async fn a_new_trade_after_a_pending_side_closed_gets_its_stop_despite_a_redelivery() {
-    let mut world = world();
+async fn a_new_trade_after_a_pending_side_closed_is_not_pending_despite_a_redelivery() {
+    let mut world = unread_world();
     world.resident.deliver(&percent_delivery(1, pending_long()));
     world.rounds().await;
-    assert!(world.placed().is_empty(), "not judged");
+    assert!(world.long_is_pending());
     let long = world.close_long().await;
     // another setting changed, twice, with no page to save that the side was flat
     world.resident.deliver(&percent_delivery(2, pending_long()));
@@ -6688,26 +6773,25 @@ async fn a_new_trade_after_a_pending_side_closed_gets_its_stop_despite_a_redeliv
     world.resident.deliver(&percent_delivery(3, pending_long()));
     world.venue.store.borrow_mut().positions.push(long);
     world.rounds().await;
+    assert!(!world.long_is_pending());
+    world.load_balance().await;
     assert_eq!(world.placed().len(), 1, "{:?}", world.venue.sent.borrow());
 }
 
-// A box roll or an account rebuild keeps no memory of a side seen flat: it reads the settings anew.
+// A box roll or an account rebuild keeps no verdict: the new resident judges the open side anew, at
+// the price it finds, and leaves a stop already resting where it is.
 #[tokio::test]
-async fn a_rebuilt_resident_forgets_a_pending_mark_only_where_it_sees_the_side_flat() {
-    // the side is flat when it starts: seen flat again, so the next trade gets its stop
-    let mut flat = world();
-    let long = flat.venue.store.borrow_mut().positions.remove(0);
-    flat.resident.deliver(&percent_delivery(1, pending_long()));
-    flat.rounds().await;
-    flat.venue.store.borrow_mut().positions.push(long);
-    flat.rounds().await;
-    assert_eq!(flat.placed().len(), 1);
-
-    // the next trade is already open: nothing tells it from the one marked, so it is left alone
-    let mut open = world();
-    open.resident.deliver(&percent_delivery(1, pending_long()));
-    open.rounds().await;
-    assert!(open.placed().is_empty());
+async fn a_rebuilt_resident_judges_a_pending_side_anew() {
+    for (last, stops) in [(60_000.0, 1), (58_000.0, 0)] {
+        let mut rebuilt = world();
+        set_last(&rebuilt, last);
+        rebuilt
+            .resident
+            .deliver(&percent_delivery(1, pending_long()));
+        rebuilt.rounds().await;
+        assert_eq!(rebuilt.writes().len(), stops, "{last}");
+        assert!(!rebuilt.long_is_pending());
+    }
 }
 
 // A loaded balance of 0 or below is a reading, as in NX #12235: a max loss of 0. At entry the trade is past it, and in profit the stop goes about breakeven.
