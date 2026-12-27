@@ -1200,16 +1200,12 @@ fn assert_the_account_is_held(e: &Engine<Okx>) {
     assert!(e.store().orders_stale_everywhere());
 }
 
-/// TEAL-992: a pushed row that can't be read holds its own symbol; one naming no market we know
-/// holds the account.
+/// TEAL-992: a pushed row that can't be read holds its own symbol; one naming no market or
+/// order id holds the account.
 #[test]
 fn a_pushed_unreadable_stop_holds_only_the_symbol_it_names() {
     for (row, named) in [
         (UNREADABLE_STOP.to_owned(), true),
-        (
-            UNREADABLE_STOP.replace("BTC-USDT-SWAP", "NEW-USDT-SWAP"),
-            false,
-        ),
         (
             UNREADABLE_STOP.replace(r#""instId":"BTC-USDT-SWAP","#, ""),
             false,

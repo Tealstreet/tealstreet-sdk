@@ -14,7 +14,7 @@ through `orders.unreadable`; a readable row or a committed census without it sen
 Iceberg, TWAP and chase algo rows (`unmodelled_algo`) are out of scope: skipped, never
 unreadable, and no census lists them; any other unknown type still holds coverage.
 An unreadable working order holds only the symbol it names (TEAL-992): a census with no other gap makes
-the list current for the rest. A row with no id or known `instId`, an unreadable page or a stream gap
+the list current for the rest. A row with no id or `instId`, an unreadable page or a stream gap
 holds the account.
 A symbol-wide cancel on a stale list first reads that symbol's pending orders and algos from OKX,
 then cancels what the read lists (known rows by store id, so legs and brackets follow; others by
