@@ -7,6 +7,17 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — backpack ceiling for #4785 from CI's measurement on master `2134e1ec85`
+
+After merging master `2134e1ec85` into #4785 (`0fbfb53d63`), CI measured the backpack venue module at 2469767 B for both
+targets, 903 B over its 2468864 B cap. The cap is rule 17 on CI's figure: plus the 10240 B reserve, rounded up to a KiB.
+The combined module measured 22999662 B in the same run, under its 23003136 B cap, so it and every other cap are
+unchanged.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| backpack | [2469767](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52171429387/job/161327783284) | 2468864 | 2480128 |
+
 ## 2026-12-27 — four venue ceilings for #4785 from CI's measurement on master `7b9fdd36a8`
 
 After merging master `7b9fdd36a8` into #4785 (`1bba65b9a0`), CI measured four venue modules over their caps, each the same
