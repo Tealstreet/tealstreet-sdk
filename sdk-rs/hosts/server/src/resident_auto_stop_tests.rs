@@ -8877,18 +8877,23 @@ async fn keeps_its_whole_stop_as_phemex_lists_it_beside_the_traders_sized_one() 
 /// TEAL-935 review of c8f98082: telling or clearing a pause never moves the hold's recorded time.
 /// The resident held `slot-1` at 1000 and the trader took it at 2000; a pause told (or told and
 /// cleared) a minute into a stale list, then a hand-off: the successor must still read the stop as
-/// the trader's and leave it alone. Control: a claim older than the hold leaves it the resident's.
+/// the trader's and leave it alone. So must a claim that looks older than the hold: it wins whenever it
+/// was made (TEAL-931). Control: with no claim the stop is the resident's, and it moves it.
 #[tokio::test]
 async fn a_pause_never_dates_a_hold_after_the_trader_took_its_stop() {
     for (cleared, disowned, moved) in [
-        (false, 2_000.0, false),
-        (true, 2_000.0, false),
-        (false, 500.0, true),
+        (false, Some(2_000.0), false),
+        (true, Some(2_000.0), false),
+        (false, Some(500.0), false),
+        (false, None, true),
     ] {
         let clock = ClockGuard::at(1_000_000.0);
         let mut first = world();
         first.venue.store.borrow_mut().orders = vec![full_stop_at("slot-1", 57_000.0)];
-        let held = held_and_disowned(&first, 1_000.0, disowned);
+        let mut held = held_and_disowned(&first, 1_000.0, disowned.unwrap_or_default());
+        if disowned.is_none() {
+            held["disowned"] = json!({});
+        }
         first.resident.deliver(&delivery_with(&held));
         set_loaded(&first, |loaded| loaded.orders_stale = true);
         first.resident.round(true).await;
@@ -8922,7 +8927,7 @@ async fn a_pause_never_dates_a_hold_after_the_trader_took_its_stop() {
             .any(|command| matches!(command, Command::AmendOrder { id, .. } if id == "slot-1"));
         assert_eq!(
             amended, moved,
-            "cleared {cleared}, disowned at {disowned}: {sent:?}"
+            "cleared {cleared}, disowned at {disowned:?}: {sent:?}"
         );
     }
 }
