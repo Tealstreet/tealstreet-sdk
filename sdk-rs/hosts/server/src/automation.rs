@@ -430,11 +430,9 @@ pub fn risk_gate(reported: Option<(u64, bool)>, newest: u64) -> Result<(), Reaso
 }
 
 /// The resident's reported policy, `(revision, enforced risk on)`.
-///
-/// Placeholder until TEAL-656 row 1 (SDK #4425) lands `Running::automation_risk_policy`:
-/// no report reaches a resident yet, so every automated opening refuses `riskPolicyStale`.
-pub fn reported_risk_policy(_account: &crate::accounts::Account) -> Option<(u64, bool)> {
-    None
+/// None until a client reports one, so an automated opening is refused `riskPolicyStale`.
+pub fn reported_risk_policy(account: &crate::accounts::Account) -> Option<(u64, bool)> {
+    account.running.automation_risk_policy()
 }
 
 /// §14: a governed opening reads the trader's farthest-bracket record under every label the box

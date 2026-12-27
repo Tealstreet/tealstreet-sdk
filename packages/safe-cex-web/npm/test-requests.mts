@@ -24,7 +24,9 @@ const takeAction = (list: any[]) => {
 };
 
 // Any other session: straight to the venue.
-let client = openClient(() => 'token');
+const routes: boolean[] = [];
+const onOrderRoute = (open: boolean) => routes.push(open);
+let client = openClient(() => 'token', { onOrderRoute });
 for (const [exchangeName, why] of [
   ['hyperliquidspot', /enableSpotMarkets: true/],
   ['bybit', /does not offer bybit/],
@@ -45,6 +47,8 @@ for (const [name, choice] of Object.entries(choices)) {
   assert.deepEqual(action.builder, DEFAULT_BUILDER, `${name} changed the builder`);
 }
 assert.deepEqual(tunnel.tokens, [], 'the page opened the tunnel for another session');
+assert.equal(client.orderRouteOpen, undefined);
+assert.deepEqual(routes, []);
 client.close();
 
 // A Flowstack session: every order request goes through the tunnel, and nothing else does.
@@ -54,7 +58,7 @@ const flowstackToken = () => {
   const part = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
   return `${part({ alg: 'RS256' })}.${part({ iss: 'https://api.flowstack.build', exp })}.signature`;
 };
-client = openClient(flowstackToken);
+client = openClient(flowstackToken, { onOrderRoute });
 const exchange = await trader(client, 'Flowstack');
 const outcome = (sent: Promise<unknown>) =>
   sent.then(
@@ -77,11 +81,15 @@ assert.match(sentAction().type, /modify/i);
 await exchange.cancelOrders([restingOrder]);
 assert.match(sentAction().type, /cancel/);
 assert.equal(tunnel.tokens.length, 1);
+assert.equal(client.orderRouteOpen, true);
 
-// Asked to renew, it signs in again with a new token on the same socket.
+// Asked to renew, it signs in again with a new token on the same socket, before any order needs it.
 const { socket } = tunnel;
 socket!.receive({ type: 'rpc.auth', error: 'ExpiredSignature' });
 await new Promise((resolve) => setTimeout(resolve, 50));
+assert.equal(new Set(tunnel.tokens).size, 2, 'the renewal waited for an order');
+assert.deepEqual(tunnel.requests, []);
+assert.deepEqual(routes, [true], 'the renewal changed what the page is told');
 await exchange.placeOrder({ ...limitBuy, price: 50_001 });
 sentAction();
 assert.equal(tunnel.socket, socket);
@@ -110,11 +118,15 @@ sentAction();
 // Out of reach, it fails unsent, and no order goes round the tunnel.
 tunnel.handle = undefined;
 const [third, fourth] = await Promise.all(['Early', 'Late'].map((name) => trader(client, name)));
+// The connection cut off above comes back after a random delay, and has sent nothing until the next order.
+while (tunnel.open.size === 0) await new Promise((resolve) => setTimeout(resolve, 100));
+assert.equal(tunnel.open.size, 1, 'the accounts do not share one connection');
 tunnel.unreachable = true;
-tunnel.socket!.close(1006);
+for (const connection of tunnel.open) connection.close(1006);
 const early = outcome(third.placeOrder(limitBuy));
 while (tunnel.failed.length < 4) await new Promise((resolve) => setTimeout(resolve, 100));
 assert.deepEqual(tunnel.failed, ['8443', '8443', '', '']);
+assert.equal(client.orderRouteOpen, false);
 // Known to be out of reach by now, the tunnel is still the only way out.
 assert.deepEqual(await Promise.all([early, outcome(fourth.placeOrder(limitBuy))]), ['notSent', 'notSent']);
 assert.deepEqual(tunnel.requests, []);

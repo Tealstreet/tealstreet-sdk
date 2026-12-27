@@ -11,3 +11,6 @@ approval read to skip.
 A history read refused with -1000 "No agent found" fails as `AuthInvalid` with venue code -1000
 (`trading::read_refusal`), like the write path's table, so a background ingestion read cannot
 surface an unregistered API agent as an untyped error (TEALSTREET-NEXT-F8E).
+
+**The first balance is a full `/account` read's (TEAL-1133).** `ACCOUNT_UPDATE` and the legacy balance event carry
+only what changed. Until `loaded.balance`, they publish no total; the read they made stale is asked again in 1 s.

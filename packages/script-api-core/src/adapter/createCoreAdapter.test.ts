@@ -135,8 +135,9 @@ describe('createCoreAdapter', () => {
       });
   });
 
-  it('keeps the raw size on a reduce-only market order that rounds to zero', async () => {
-    const { host, placeOrder } = fakeHost();
+  it('keeps the raw size of a reduce-only market order that closes a whole leftover under one lot', async () => {
+    const store = { markets: [market()], tickers: [], positions: [position({ contracts: 0.04 })], orders: [] };
+    const { host, placeOrder } = fakeHost({ getStore: () => store as never });
     await createCoreAdapter(host).placeOrder(
       { symbol: 'BTCUSDT', side: 'sell', type: OrderType.Market, amount: 0.04, reduceOnly: true } as never,
       'main',
@@ -165,6 +166,24 @@ describe('createCoreAdapter', () => {
     expect(writes).toHaveLength(1);
     expect(writes[0]).toMatchObject({ method: 'placeOrder', ok: false });
     expect(writes[0].error).toMatch(/unknown market/);
+  });
+
+  it('says the markets have not loaded, not that the market is unknown, while the list is empty (TEAL-1250)', async () => {
+    const { host, placeOrder } = fakeHost();
+    const store = host.getStore('main');
+    const loading = {
+      ...host,
+      findMarket: undefined,
+      readMarkets: undefined,
+      getStore: () => ({ ...store, markets: [] }),
+    };
+    await expect(
+      createCoreAdapter(loading as never).placeOrder(
+        { symbol: 'BTCUSDT', side: 'buy', type: OrderType.Market, amount: 1 } as never,
+        'main',
+      ),
+    ).rejects.toThrow('Markets have not loaded yet, so an order on BTCUSDT cannot be checked; try again in a moment');
+    expect(placeOrder).not.toHaveBeenCalled();
   });
 
   describe('partial batch failures', () => {
@@ -473,9 +492,9 @@ describe('createCoreAdapter', () => {
     });
 
     it('still sums to itself when named, or when it is the only account on', () => {
-      expect(createCoreAdapter(withAccounts([REAL, DEMO]).host).getCombinedBalance({ accounts: ['Practice'] })).toMatchObject(
-        { totalEquity: 10_000 },
-      );
+      expect(
+        createCoreAdapter(withAccounts([REAL, DEMO]).host).getCombinedBalance({ accounts: ['Practice'] }),
+      ).toMatchObject({ totalEquity: 10_000 });
       const { host } = withAccounts([{ ...REAL, active: false }, DEMO], ['Practice']);
       expect(createCoreAdapter(host).getCombinedBalance({})).toMatchObject({ totalEquity: 10_000 });
     });

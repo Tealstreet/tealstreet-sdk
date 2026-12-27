@@ -187,8 +187,10 @@ cascade").
 **The link.** A single-lot bracket shares one client ID stem: `tslk` and 32
 lowercase hex characters. The entry's `clientOrderId` adds `e` and a mark naming
 the legs it was placed with (`b` both, `s` stop-loss, `t` take-profit); each leg's
-adds `s` or `t`. Generated plain IDs are 24 characters, so none has this shape,
-and a caller client ID starting with `tslk` is refused before any write.
+adds `s` or `t`. A caller client ID starting with `tslk` and 32 hex digits is
+refused before any write, whatever follows. The prefix alone reserves nothing: a
+plain `ts` ID starts with `tslk` by chance once in 961 mints (TEAL-1272), and it is
+at most 23 characters, so none has the full shape.
 
 BingX documents `clientOrderId` for LIMIT and MARKET orders only (Place Order),
 so a TRIGGER_MARKET leg never answers to its link. TEALSTREET-NEXT-ET2: reading
