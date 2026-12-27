@@ -1649,6 +1649,9 @@ undecided order is always named in `partialOrderIds` and never leaves the outcom
 The send itself first waits up to 3 s for the order stream to connect (`orders.stream_live`). MEXC
 and BloFin show a refused order as open first, so an unfilled order must stay open for the venue's
 hold time before it counts.
+On Paradex a Local or Cosigned page always waits, using the decisions its worker or exchange server
+relays (`confirmsOnPage`). `RefusalNotices` drops the source's own error for a refusal the placement
+already reports, so it is told once; other orders' refusals are still shown. DELEGATED does not wait.
 Venue side: `sdk-rs/README.md`, "Orders decided after the placement answer".
 
 ## Automatic retries are for reads only

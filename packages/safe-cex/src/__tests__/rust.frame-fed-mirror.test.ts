@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
 import { SECTION } from '@tealstreet/safe-cex-wasm/wire';
 import visibleCancelOrder from '../../../../sdk-rs/engine/tests/fixtures/visible-cancel-order.json';
+import { serializeCommandError } from '../commandOutcome';
 import {
   PAGE_MARKETS_LOADING,
   PAGE_MARKETS_MISSING,
@@ -163,6 +164,7 @@ const mirrorWith = (fake: Fake, failure?: Record<string, unknown>, results: Reco
       key: 'k',
       secret: 's',
       ...(fake.venue.startsWith('bitget') ? { passphrase: 'fixture' } : {}),
+      ...(fake.venue === 'paradex' ? { paradexAddress: '0x1', subkeyAddress: '0x2' } : {}),
       workerMirror: true,
       publicDataOnly: false,
     },
@@ -250,6 +252,85 @@ describe('frame-fed main-thread mirror', () => {
     expect(mirror.calls).not.toContain('setLeverage');
     expect(mirror.calls).not.toContain('cancelSymbolOrders');
     expect(mirror.calls).not.toContain('updateOrder');
+  });
+
+  describe('a placement Paradex decides after its answer (TEAL-1283)', () => {
+    afterEach(() => vi.useRealTimers());
+
+    const refusal = {
+      code: 'order.rejected',
+      level: 'error',
+      message: 'Paradex order rejected: NOT_ENOUGH_MARGIN',
+      fields: { orderId: 'placed-1', orderType: 'limit' },
+    };
+    const acceptance = { code: 'order.accepted', level: 'info', message: '', fields: { orderId: 'placed-1' } };
+    const place = async (venue: ExchangeName = 'paradex') => {
+      const fake = fakeEngine({ venue });
+      const page = mirrorWith(fake).exchange;
+      exchange = page;
+      await page.frameFedReady;
+      vi.useFakeTimers();
+      const shown: unknown[] = [];
+      page.on('error', (message: unknown) => shown.push(message));
+      let settled = false;
+      const result = page.placeOrder(order).then(
+        (ids) => ({ ids }),
+        (error: unknown) => ({ error: serializeCommandError(error) }),
+      );
+      void result.then(() => (settled = true));
+      // As the worker and the exchange server relay their engine's refusal: the event, then its error.
+      const source = (event: object, error?: string) => {
+        page.emitter.emit('engine-event', event, 'source');
+        if (error) page.emitter.emit('error', error);
+      };
+      const sent = () => fake.commands.filter(({ op }) => op === 'placeOrders').length;
+      await vi.advanceTimersByTimeAsync(1);
+      return { result, shown, source, sent, isSettled: () => settled };
+    };
+
+    it('is placed once the source engine reports it accepted', async () => {
+      const page = await place();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(page.isSettled()).toBe(false);
+      page.source(acceptance);
+      expect(await page.result).toEqual({ ids: ['placed-1'] });
+      expect(page.sent()).toBe(1);
+    });
+
+    // The exchange server relays the bare message; the worker's error has a prefix.
+    it.each(['', 'Exchange Error: '])('is refused with the reason, told once (source error "%s…")', async (prefix) => {
+      const page = await place();
+      page.source(refusal, `${prefix}${refusal.message}`);
+      expect(await page.result).toMatchObject({ error: { message: refusal.message, outcome: 'rejected' } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(page.shown).toEqual([refusal.message]);
+    });
+
+    it('still shows the refusal of an order this page did not place', async () => {
+      const page = await place();
+      page.source({ ...refusal, fields: { ...refusal.fields, orderId: 'other' } }, refusal.message);
+      page.source({ code: 'request.failed', level: 'error', message: 'read failed' }, 'read failed');
+      expect(page.shown).toEqual(['read failed']);
+      page.source(acceptance);
+      expect(await page.result).toEqual({ ids: ['placed-1'] });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(page.shown).toEqual(['read failed', refusal.message]);
+      page.source(refusal, refusal.message);
+      expect(page.shown).toHaveLength(3);
+    });
+
+    it('is unknown after 5 s without a decision, and is never sent again', async () => {
+      const page = await place();
+      await vi.advanceTimersByTimeAsync(4_900);
+      expect(page.isSettled()).toBe(false);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(await page.result).toMatchObject({ error: { outcome: 'unknown', partialOrderIds: ['placed-1'] } });
+      expect(page.sent()).toBe(1);
+    });
+
+    it('leaves a venue that is not confirmed on the page as it was', async () => {
+      expect(await (await place('mexc')).result).toEqual({ ids: ['placed-1'] });
+    });
   });
 
   describe('a placement clicked while the page engine loads', () => {

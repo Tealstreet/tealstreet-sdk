@@ -139,4 +139,40 @@ describe('placementFailure', () => {
     const partly = await decide(['a'], [{ ...named, fields: { ...named.fields, filled: 1 } }] as never);
     expect(placementFailure('Venue', [market], ['a'], partly)).toBeUndefined();
   });
+
+  // TEAL-1283: the same shape was once called placed on Lighter.
+  it('never calls a stop placed when the venue closed it after part of it filled', async () => {
+    const stop = refused('s', 'closed by the venue', 'stop_market');
+    const closed = { ...stop, fields: { ...stop.fields, filled: 0.4 } };
+    const bracket = watchOn('paradex', [{ ...market, stopLoss: 90 }]);
+    bracket.receiveEvent(accepted('a'));
+    bracket.receiveFill({ orderId: 's' } as Parameters<PlacementWatch['receiveFill']>[0]);
+    const settled = bracket.settle(['a', 's']);
+    await vi.advanceTimersByTimeAsync(50);
+    bracket.receiveEvent(closed);
+    const error = placementFailure('Venue', [{ ...market, stopLoss: 90 }], ['a', 's'], await settled);
+    expect(error?.message).toBe(
+      'closed by the venue. Part of the stop loss had already filled. Your position is open and has no stop loss from this order. Placed: ID a.',
+    );
+    expect(error?.outcome).toBeUndefined();
+    expect(error?.partialOrderIds).toEqual(['a', 's']);
+
+    const alone = { ...market, type: OrderType.StopLoss, price: 90 };
+    const watch = watchOn('paradex', [alone]);
+    watch.receiveEvent(closed);
+    const single = placementFailure('Venue', [alone], ['s'], await watch.settle(['s']));
+    expect(single?.message).toContain('closed by the venue');
+    expect(single?.outcome).toBeUndefined();
+    expect(single?.partialOrderIds).toEqual(['s']);
+  });
+
+  it('keeps an entry that filled in part and says its stop was refused', async () => {
+    const entry = refused('a', 'no liquidity');
+    const decisions = await decide(
+      ['a', 's'],
+      [{ ...entry, fields: { ...entry.fields, filled: 1 } } as never, refused('s', 'too large', 'stop_market')],
+    );
+    const error = placementFailure('Venue', [{ ...market, stopLoss: 90 }], ['a', 's'], decisions);
+    expect(error?.message).toBe('too large. Your position is open and has no stop loss from this order. Placed: ID a.');
+  });
 });
