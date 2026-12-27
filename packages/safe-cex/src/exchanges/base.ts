@@ -330,7 +330,8 @@ export const enforcesReduceOnly = (capabilities: Partial<EngineCapabilities> | u
 
 /**
  * Whether a limit order that may rest is refused, unsent, when it carries a stop-loss or take-profit
- * (TEAL-1181). Send it without one and place the stop after the fill. Unknown and older engines read false.
+ * (TEAL-1181). Without `enforcesReduceOnly` an IOC or FOK limit is refused too, so read both (TEAL-1285).
+ * Send it without one and place the stop after the fill. Unknown and older engines read false.
  */
 export const refusesRestingEntryLegs = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
   capabilities?.refusesRestingEntryLegs === true;

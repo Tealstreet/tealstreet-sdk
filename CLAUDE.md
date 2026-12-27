@@ -63,8 +63,9 @@ every `placeOrder`/`placeOrders` with `reduceOnlyWithAttachedLegs`.
 
 The capability `refusesRestingEntryLegs` (TEAL-1181, extension word bit 1) says the venue cannot tie
 a stop-loss or take-profit to a limit that may rest. The engine refuses such an order whole, `NotSent`,
-on that flag alone, so forms and the refusal cannot disagree. Binance Spot and Kraken Spot report it
-too (TEAL-1285); without `enforcesReduceOnly` an IOC or FOK limit is refused as well. Unknown or older records read `false`.
+before any venue sees it. Binance Spot and Kraken Spot report it too (TEAL-1285); without
+`enforcesReduceOnly` an IOC or FOK limit is refused as well, so a form that mirrors the refusal reads
+both flags. Unknown or older records read `false`.
 A host that adds its own stop to entries must read it and place that stop after the fill.
 
 The capability `enforcesReduceOnly` (`Capabilities::enforces_reduce_only`, flag bit 31, TEAL-486) says
