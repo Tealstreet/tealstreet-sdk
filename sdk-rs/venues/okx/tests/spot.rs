@@ -335,7 +335,7 @@ fn account_wide_fills_reach_the_venue_and_keep_every_cash_market() {
         order_id: None,
         from_ms: None,
         to_ms: None,
-        limit: Some(2),
+        limit: Some(3),
     };
     engine.handle(3.0, Event::Command(Command::Query { command: 1, query }));
     let read = take_http(&mut prepared(&mut engine, 3.0));
@@ -346,10 +346,14 @@ fn account_wide_fills_reach_the_venue_and_keep_every_cash_market() {
     let other = row
         .replace("BTC-USDT", "ETH-USDT")
         .replace("\"billId\":\"8\"", "\"billId\":\"6\"");
+    // OKX keeps the fills of a pair it no longer lists.
+    let delisted = row
+        .replace("BTC-USDT", "OLD-USDT")
+        .replace("\"billId\":\"8\"", "\"billId\":\"5\"");
     reply(
         &mut engine,
         &read,
-        &envelope(&format!("{row},{other},{row}")),
+        &envelope(&format!("{row},{other},{delisted},{row}")),
         4.0,
     );
     let body = actions(&mut engine)
@@ -369,7 +373,11 @@ fn account_wide_fills_reach_the_venue_and_keep_every_cash_market() {
     symbols.sort_by_key(|(symbol, _)| *symbol);
     assert_eq!(
         symbols,
-        [("BTCUSDT", Some(0.001)), ("ETHUSDT", Some(0.001))]
+        [
+            ("BTCUSDT", Some(0.001)),
+            ("ETHUSDT", Some(0.001)),
+            ("OLDUSDT", Some(0.001))
+        ]
     );
 }
 
@@ -517,6 +525,52 @@ fn a_coin_without_a_price_yet_joins_the_total_when_its_price_arrives() {
         r#"{"arg":{"channel":"tickers","instId":"ETH-USDT"},"data":[{"instId":"ETH-USDT","last":"3000","open24h":"3000","bidPx":"2999","askPx":"3001"}]}"#,
     );
     assert_eq!(engine.store().balance().total, 6180.0);
+}
+
+#[test]
+fn a_listed_coin_okx_values_at_zero_is_revalued_by_its_first_price() {
+    let (mut engine, [private, public], early) = stream_ready_during_the_balance_read();
+    reply(&mut engine, &early, &envelope(BALANCE), 4.0);
+    push_account(
+        &mut engine,
+        private,
+        r#"{"ccy":"ETH","cashBal":"2","availBal":"2","eq":"2","eqUsd":"0"}"#,
+    );
+    assert_eq!(engine.store().balance().total, 180.0);
+    ws(
+        &mut engine,
+        public,
+        r#"{"arg":{"channel":"tickers","instId":"ETH-USDT"},"data":[{"instId":"ETH-USDT","last":"3000","open24h":"3000","bidPx":"2999","askPx":"3001"}]}"#,
+    );
+    assert_eq!(engine.store().balance().total, 6180.0);
+}
+
+#[test]
+fn a_push_before_the_first_balance_read_does_not_start_a_partial_total() {
+    let (mut engine, [private, _], early) = stream_ready_during_the_balance_read();
+    push_account(
+        &mut engine,
+        private,
+        r#"{"ccy":"USDT","cashBal":"60","availBal":"60","eq":"60","eqUsd":"60"}"#,
+    );
+    assert!(!engine.store().loaded().balance);
+    reply(&mut engine, &early, &envelope(BALANCE), 5.0);
+    assert!(engine.store().loaded().balance);
+    // The newer pushed USDT is kept beside the BTC only the read named.
+    assert_eq!(engine.store().balance().total, 140.0);
+}
+
+#[test]
+fn a_balance_read_with_an_unreadable_item_replaces_nothing() {
+    let (mut engine, _, early) = stream_ready_during_the_balance_read();
+    let unreadable = r#"{"details":[{"ccy":"BTC","cashBal":"","availBal":""}]}"#;
+    reply(
+        &mut engine,
+        &early,
+        &envelope(&format!("{unreadable},{BALANCE}")),
+        4.0,
+    );
+    assert!(!engine.store().loaded().balance);
 }
 
 #[test]

@@ -24,6 +24,10 @@ impl Okx {
     }
 }
 
+pub(super) fn symbol(inst_id: &str) -> String {
+    inst_id.replace('-', "")
+}
+
 pub(super) fn market(row: &wire::Instrument<'_>) -> Option<(Market, Product)> {
     let positive = |text: &str| {
         text.parse::<f64>()
@@ -38,7 +42,7 @@ pub(super) fn market(row: &wire::Instrument<'_>) -> Option<(Market, Product)> {
     Some((
         Market {
             id: row.inst_id.into(),
-            symbol: row.inst_id.replace('-', ""),
+            symbol: symbol(row.inst_id),
             base: row.base_ccy.to_uppercase(),
             quote: row.quote_ccy.to_uppercase(),
             active: row.state == "live",
@@ -76,8 +80,10 @@ pub(super) struct SpotBalances {
     pub in_flight: bool,
     /// A refresh asked for while a read was out, which may predate its cause: read again after it.
     pub reread: bool,
-    /// Some nonzero currency has no known USD rate, so the stored total predates these rows.
+    /// Some nonzero currency still waits for a public price, which must revalue the total.
     pub unvalued: bool,
+    /// A full balance read has landed. Pushes before it may name only some currencies.
+    pub seeded: bool,
     rows: BalanceRows,
     updated: HashSet<String>,
 }
@@ -164,6 +170,7 @@ impl SpotBalances {
         );
         self.updated.clear();
         self.rows = rows;
+        self.seeded = true;
     }
 
     pub(super) fn update(&mut self, rows: BalanceRows) {
@@ -191,17 +198,18 @@ impl SpotBalances {
     pub(super) fn publish_aggregate(&mut self, store: &mut safe_cex_engine::Store) {
         self.unvalued = true;
         let mut aggregate = Balance::default();
+        let mut awaiting_price = false;
         for (row, rate) in &self.rows {
             let balance = &row.balance;
             if balance.total == 0.0 && balance.free == 0.0 {
                 continue;
             }
-            // OKX values a coin with no market at zero; that answer stands only without a public price.
-            let rate = rate
+            let priced = rate
                 .filter(|rate| *rate > 0.0)
-                .or_else(|| Okx::public_currency_rate(store, &row.currency))
-                .or(*rate);
-            let Some(rate) = rate else { return };
+                .or_else(|| Okx::public_currency_rate(store, &row.currency));
+            // OKX values a coin with no market at zero; that answer stands only without a public price.
+            let Some(rate) = priced.or(*rate) else { return };
+            awaiting_price |= priced.is_none() && Okx::has_usd_market(store, &row.currency);
             aggregate.total += balance.total * rate;
             aggregate.free += balance.free * rate;
             aggregate.used += balance.used * rate;
@@ -211,7 +219,7 @@ impl SpotBalances {
             .all(|n| n.is_finite())
         {
             store.set_balance(aggregate);
-            self.unvalued = false;
+            self.unvalued = awaiting_price;
         }
     }
 }

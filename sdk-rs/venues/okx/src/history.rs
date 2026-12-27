@@ -997,12 +997,20 @@ impl Okx {
                 if self.is_spot() && !matches!(row.inst_type, "" | "SPOT") {
                     return;
                 }
-                let Some(m) = cx
+                let market = cx
                     .store
                     .market_by_id(row.inst_id)
-                    .or_else(|| r.symbol.as_ref().and_then(|symbol| cx.store.market(symbol)))
-                else {
-                    return;
+                    .or_else(|| r.symbol.as_ref().and_then(|symbol| cx.store.market(symbol)));
+                // A delisted Spot pair needs no contract data: its fill sizes are base units.
+                let symbol = match market {
+                    Some(market) => market.symbol.clone(),
+                    None if self.is_spot()
+                        && row.inst_type == "SPOT"
+                        && !row.inst_id.is_empty() =>
+                    {
+                        crate::spot::symbol(row.inst_id)
+                    }
+                    None => return,
                 };
                 let order_id = first(&[row.ord_id, row.order_id]);
                 let (Some(price), Some(size), Some(time)) = (
@@ -1017,7 +1025,7 @@ impl Okx {
                 } else {
                     time * 1000.0
                 };
-                if r.symbol.as_deref().is_some_and(|symbol| symbol != m.symbol)
+                if r.symbol.as_deref().is_some_and(|wanted| wanted != symbol)
                     || !matches!(row.side, "buy" | "sell")
                     || !r.within(time_ms)
                     || r.order_id
@@ -1026,7 +1034,7 @@ impl Okx {
                 {
                     return;
                 }
-                let qty = self.contracts_to_base(cx, m, size, price);
+                let qty = market.map_or(size, |m| self.contracts_to_base(cx, m, size, price));
                 if !qty.is_finite() || qty <= 0.0 {
                     return;
                 }
@@ -1047,7 +1055,7 @@ impl Okx {
                 let execution = Execution {
                     id,
                     timestamp,
-                    symbol: m.symbol.clone(),
+                    symbol,
                     order_id: text(order_id),
                     price,
                     qty,

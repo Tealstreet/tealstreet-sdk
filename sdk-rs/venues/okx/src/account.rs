@@ -349,6 +349,12 @@ impl AccountState {
 /// How soon `readPositions` tries again after a read a stream frame overrode.
 const FRESH_POSITIONS_RETRY_MS: f64 = 500.0;
 
+fn stable(coin: &str) -> bool {
+    ["USD", "USDT", "USDC"]
+        .iter()
+        .any(|stable| coin.eq_ignore_ascii_case(stable))
+}
+
 impl Okx {
     pub(crate) fn account_after_uncertain_write(&mut self, cx: &mut Cx<'_, Pending>) {
         // A frame-fed engine's data source reports the outcome in its frames.
@@ -791,7 +797,7 @@ impl Okx {
                     *invalid = true;
                 } else {
                     *rows = crate::spot::balance_rows(item);
-                    *invalid = rows.is_none();
+                    *invalid |= rows.is_none();
                 }
             }
             Request::Balance {
@@ -2092,15 +2098,18 @@ impl Okx {
         }
     }
 
+    /// Whether a listed market could still give this currency a public USD rate.
+    pub(super) fn has_usd_market(store: &safe_cex_engine::Store, currency: &str) -> bool {
+        store
+            .markets()
+            .iter()
+            .any(|market| market.base.eq_ignore_ascii_case(currency) && stable(&market.quote))
+    }
+
     pub(super) fn public_currency_rate(
         store: &safe_cex_engine::Store,
         currency: &str,
     ) -> Option<f64> {
-        let stable = |coin: &str| {
-            ["USD", "USDT", "USDC"]
-                .iter()
-                .any(|stable| coin.eq_ignore_ascii_case(stable))
-        };
         if stable(currency) {
             return Some(1.0);
         }
@@ -2534,6 +2543,10 @@ impl Okx {
                     && let Some(rows) = crate::spot::balance_rows(item.get())
                 {
                     spot.update(rows);
+                    // OKX may split its first push, so only a full read can start the total.
+                    if !spot.seeded {
+                        return;
+                    }
                     spot.publish(cx.store);
                     let loaded = cx.store.loaded();
                     self.account.ready = loaded.orders && loaded.balance && loaded.positions;
