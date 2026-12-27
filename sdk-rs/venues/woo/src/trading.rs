@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 mod cascade;
+mod swap;
 
 #[derive(Clone)]
 enum Accepted {
@@ -24,7 +25,6 @@ enum Accepted {
     Ids(Vec<String>),
     /// A trailing stop's in-place edit: only WOO's `EDIT_SENT` proves it (TEAL-249).
     TrailingEdit(String),
-    Canceled(String),
     CancelAll,
     Leverage {
         symbol: String,
@@ -66,6 +66,8 @@ enum Step {
     Cascade(cascade::Call),
     /// A trailing stop's fresh read before its price edit (TEAL-249).
     TrailingRead(Box<TrailingRead>),
+    /// One leg joining or leaving a side's whole-position algo.
+    Swap(Box<swap::Swap>),
 }
 #[derive(Clone)]
 struct TrailingRead {
@@ -466,41 +468,30 @@ impl Woo {
         let m = cx.store.market(&o.symbol).unwrap();
         let symbol = native(m);
         let pside = position_side(cx.store.hedged(), o.side, true);
-        let mut children = Vec::new();
+        let mut legs = Vec::new();
         for (kind, price, source) in [
-            ("STOP_LOSS", sl, sl_trigger),
-            ("TAKE_PROFIT", tp, tp_trigger),
+            (OrderType::StopLoss, sl, sl_trigger),
+            (OrderType::TakeProfit, tp, tp_trigger),
         ] {
             if let Some(price) = price.filter(|v| *v > 0.0) {
-                children.push(AlgoChild {
-                    algo_type: kind,
-                    kind: "CLOSE_POSITION",
-                    trigger_price_type: trigger(source)?,
-                    side: side(o.side),
-                    trigger_price: num::format(num::adjust(price, m.precision.price)),
-                    reduce_only: true,
-                    position_side: pside,
+                legs.push(swap::Leg {
+                    kind,
+                    price: num::adjust(price, m.precision.price),
+                    source: trigger(source)?,
                 });
             }
         }
-        if children.is_empty() {
+        if legs.is_empty() {
             return Err("WOO positional protection requires a trigger".into());
         }
-        let body = json(&Algo {
-            symbol: &symbol,
-            kind: None,
-            algo_type: "POSITIONAL_TP_SL",
-            side: None,
-            quantity: None,
-            trigger_price: None,
-            trigger_price_type: None,
-            callback_value: None,
-            reduce_only: true,
-            position_side: pside,
-            child_orders: Some(children),
-            broker_id: self.broker(),
-            client_order_id: link.map(cascade::leg_id),
-        })?;
+        let body = swap::positional_body(
+            &symbol,
+            o.side,
+            pside,
+            self.broker(),
+            link.map(cascade::leg_id),
+            &legs,
+        )?;
         Ok(write(
             Method::Post,
             "/v3/algo/order",
@@ -713,19 +704,14 @@ impl Woo {
                     ));
                 }
             } else {
-                let mut sl = if o.kind == OrderType::StopLoss {
-                    o.price
+                let stop = o.kind == OrderType::StopLoss;
+                let source = if stop {
+                    o.sl_trigger_type
                 } else {
-                    None
-                };
-                let mut tp = if o.kind == OrderType::TakeProfit {
-                    o.price
-                } else {
-                    None
-                };
-                let mut sl_trigger = o.sl_trigger_type.or(o.trigger_type);
-                let mut tp_trigger = o.tp_trigger_type.or(o.trigger_type);
-                if let Some(sibling) = cx.store.orders().iter().find(|p| {
+                    o.tp_trigger_type
+                }
+                .or(o.trigger_type);
+                let other = cx.store.orders().iter().find(|p| {
                     p.symbol == o.symbol
                         && p.side == o.side
                         && p.status == OrderStatus::Open
@@ -735,39 +721,134 @@ impl Woo {
                             (OrderType::StopLoss, OrderType::TakeProfit)
                                 | (OrderType::TakeProfit, OrderType::StopLoss)
                         )
-                }) {
-                    if sibling.kind == OrderType::StopLoss {
-                        sl = Some(sibling.price);
-                        sl_trigger = sibling
-                            .extra
-                            .as_ref()
-                            .and_then(|e| e.sl_trigger_type)
-                            .or(sibling.trigger_type);
+                });
+                steps.push_back(if let Some(other) = other {
+                    let leg = swap::Leg {
+                        kind: o.kind,
+                        price: num::adjust(o.price.unwrap(), m.precision.price),
+                        source: trigger(source)?,
+                    };
+                    self.join_leg(cx, other, leg)?
+                } else {
+                    let (sl, tp) = if stop {
+                        (o.price, None)
                     } else {
-                        tp = Some(sibling.price);
-                        tp_trigger = sibling
-                            .extra
-                            .as_ref()
-                            .and_then(|e| e.tp_trigger_type)
-                            .or(sibling.trigger_type);
-                    }
-                    steps.push_back(write(
-                        Method::Delete,
-                        format!(
-                            "/v3/algo/order/{}",
-                            sibling.parent_id.as_ref().unwrap_or(&sibling.id)
-                        ),
-                        vec![],
-                        None,
-                        Accepted::Canceled(
-                            sibling.parent_id.as_ref().unwrap_or(&sibling.id).clone(),
-                        ),
-                    ));
-                }
-                steps.push_back(self.positional(cx, &o, sl, tp, sl_trigger, tp_trigger, None)?);
+                        (None, o.price)
+                    };
+                    self.positional(cx, &o, sl, tp, source, source, None)?
+                });
             }
         }
         Ok(steps)
+    }
+    /// The open legs of the whole-position algo `root`, by row id.
+    fn positional_legs(
+        &self,
+        cx: &Cx<'_, Pending>,
+        root: &str,
+    ) -> Result<Vec<(String, swap::Leg)>, String> {
+        cx.store
+            .orders()
+            .iter()
+            .filter(|p| {
+                p.parent_id.as_deref() == Some(root)
+                    && p.status == OrderStatus::Open
+                    && matches!(p.kind, OrderType::StopLoss | OrderType::TakeProfit)
+                    && self.account_algo_positional(&p.id)
+            })
+            .map(|p| {
+                let extra = p.extra.as_ref();
+                let source = if p.kind == OrderType::StopLoss {
+                    extra.and_then(|e| e.sl_trigger_type)
+                } else {
+                    extra.and_then(|e| e.tp_trigger_type)
+                };
+                Ok((
+                    p.id.clone(),
+                    swap::Leg {
+                        kind: p.kind,
+                        price: p.price,
+                        source: trigger(source.or(p.trigger_type))?,
+                    },
+                ))
+            })
+            .collect()
+    }
+    fn swap(
+        &self,
+        cx: &Cx<'_, Pending>,
+        row: &Order,
+        old: Vec<swap::Leg>,
+        change: swap::Change,
+    ) -> Result<Step, String> {
+        let m = cx.store.market(&row.symbol).ok_or("WOO market not found")?;
+        Ok(Step::Swap(Box::new(swap::Swap {
+            symbol: row.symbol.clone(),
+            native: native(m),
+            side: row.side,
+            position_side: position_side(cx.store.hedged(), row.side, true),
+            broker: self.broker(),
+            root: row.parent_id.clone().unwrap_or_else(|| row.id.clone()),
+            old,
+            change,
+            phase: swap::Phase::Cancel,
+        })))
+    }
+    /// Edits one leg of a whole-position algo in place.
+    fn edit_leg(
+        &self,
+        root: &str,
+        id: &str,
+        trigger_price: Option<String>,
+        quantity: Option<String>,
+    ) -> Result<Step, String> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Edit<'a> {
+            child_orders: [ChildEdit<'a>; 1],
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ChildEdit<'a> {
+            algo_order_id: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            trigger_price: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            quantity: Option<String>,
+        }
+        let body = json(&Edit {
+            child_orders: [ChildEdit {
+                algo_order_id: id,
+                trigger_price,
+                quantity,
+            }],
+        })?;
+        Ok(write(
+            Method::Put,
+            format!("/v3/algo/order/{root}"),
+            vec![],
+            Some(body),
+            Accepted::Ids(vec![id.into()]),
+        ))
+    }
+    /// Adds `leg` beside the resting `other`. A pair that already has such a leg on the same
+    /// price source is edited in place, which cancels nothing.
+    fn join_leg(
+        &self,
+        cx: &Cx<'_, Pending>,
+        other: &Order,
+        leg: swap::Leg,
+    ) -> Result<Step, String> {
+        let root = other.parent_id.as_deref().unwrap_or(&other.id);
+        let rows = self.positional_legs(cx, root)?;
+        if let Some((id, _)) = rows
+            .iter()
+            .find(|(_, old)| old.kind == leg.kind && old.source == leg.source)
+        {
+            return self.edit_leg(root, id, Some(num::format(leg.price)), None);
+        }
+        let old = rows.into_iter().map(|(_, old)| old).collect();
+        self.swap(cx, other, old, swap::Change::Add(leg))
     }
     fn plan_amend(
         &self,
@@ -812,17 +893,6 @@ impl Woo {
             quantity: Option<String>,
             #[serde(skip_serializing_if = "Option::is_none")]
             trigger_price: Option<String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            child_orders: Option<Vec<ChildEdit<'a>>>,
-        }
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct ChildEdit<'a> {
-            algo_order_id: &'a str,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            trigger_price: Option<String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            quantity: Option<String>,
         }
         let mut body = Amendment {
             order_id: None,
@@ -830,7 +900,6 @@ impl Woo {
             callback_value: None,
             quantity: None,
             trigger_price: None,
-            child_orders: None,
         };
         let path = if !algo(order.kind) {
             let quantity = amount.unwrap_or(order.amount);
@@ -879,20 +948,13 @@ impl Woo {
         } else {
             let p = price.map(|v| num::format(num::adjust(v, m.precision.price)));
             let quantity = amount.map(|v| num::format(num::adjust(v, m.precision.amount)));
+            let root = order.parent_id.as_deref().unwrap_or(id);
             if self.account_algo_positional(id) {
-                body.child_orders = Some(vec![ChildEdit {
-                    algo_order_id: id,
-                    trigger_price: p,
-                    quantity,
-                }]);
-            } else {
-                body.trigger_price = p;
-                body.quantity = quantity;
+                return Ok(VecDeque::from([self.edit_leg(root, id, p, quantity)?]));
             }
-            format!(
-                "/v3/algo/order/{}",
-                order.parent_id.as_deref().unwrap_or(id)
-            )
+            body.trigger_price = p;
+            body.quantity = quantity;
+            format!("/v3/algo/order/{root}")
         };
         let accepted = if order.kind == OrderType::TrailingStopLoss {
             Accepted::TrailingEdit(id.into())
@@ -1031,6 +1093,7 @@ impl Woo {
     ) -> Result<VecDeque<Step>, String> {
         let mut steps = VecDeque::new();
         let mut seen = HashSet::new();
+        let named: HashSet<String> = ids.iter().cloned().collect();
         for id in ids {
             let order = cx
                 .store
@@ -1039,6 +1102,16 @@ impl Woo {
             if algo(order.kind) {
                 let parent = order.parent_id.as_ref().unwrap_or(&id);
                 if seen.insert(format!("a{parent}")) {
+                    // WOO cancels the whole algo, so a leg the caller keeps goes back.
+                    let legs = self.positional_legs(cx, parent)?;
+                    if legs.iter().any(|(leg, _)| *leg == id)
+                        && legs.iter().any(|(leg, _)| !named.contains(leg))
+                    {
+                        let old = legs.into_iter().map(|(_, leg)| leg).collect();
+                        let change = swap::Change::Drop(order.kind);
+                        steps.push_back(self.swap(cx, order, old, change)?);
+                        continue;
+                    }
                     steps.push_back(write(
                         Method::Delete,
                         format!("/v3/algo/order/{parent}"),
@@ -1432,15 +1505,17 @@ impl Woo {
                         Ok(steps) => {
                             let elements = steps
                                 .iter()
-                                .filter_map(|step| match step {
-                                    Step::Write { accepted, .. } => Some(match accepted {
+                                .flat_map(|step| match step {
+                                    Step::Write { accepted, .. } => vec![match accepted {
                                         Accepted::Regular(receipt, role, _) => {
                                             (receipt.as_ref().map(|r| r.identity.clone()), *role)
                                         }
                                         Accepted::Algo(role) => (None, *role),
                                         _ => (None, None),
-                                    }),
-                                    _ => None,
+                                    }],
+                                    // Its cancel and its placement.
+                                    Step::Swap(_) => vec![(None, None); 2],
+                                    _ => vec![],
                                 })
                                 .enumerate()
                                 .map(|(index, (client_order_id, role))| {
@@ -1583,6 +1658,50 @@ impl Woo {
                         self.trading.next_write = cx.now + 100.0;
                     }
                 }
+                Step::Swap(ref swap) => {
+                    let write = swap.write();
+                    let algo = matches!(swap.phase, swap::Phase::Place | swap::Phase::PutBack(_));
+                    let ready = match (write, algo) {
+                        (true, true) => self.trading.next_write.max(self.trading.next_algo),
+                        (true, false) => self.trading.next_write,
+                        _ => 0.0,
+                    };
+                    if cx.now < ready {
+                        self.trading.active.as_mut().unwrap().steps.push_front(step);
+                        self.trading.timer = Some(cx.set_timer(ready - cx.now));
+                        return;
+                    }
+                    let sent = swap.http().and_then(|(method, path, body)| {
+                        let pending = Pending::Trade(Request {
+                            command,
+                            step: step.clone(),
+                        });
+                        self.signed(cx, method, &path, vec![], body, pending)
+                    });
+                    let request = match sent {
+                        Ok(request) => request,
+                        Err(error) => {
+                            let unsent = swap::Answer::Unsent(VenueError::new(error));
+                            self.swap_answer(cx, swap.clone(), unsent);
+                            if self.trading.timer.is_some() {
+                                return;
+                            }
+                            continue;
+                        }
+                    };
+                    if write {
+                        let job = self.trading.active.as_mut().unwrap();
+                        job.telemetry_write = Some((request, None));
+                        if let Some(report) = job.split_report.as_mut() {
+                            report.request_id = Some(request);
+                            report.status = None;
+                        }
+                        self.trading.next_write = cx.now + 100.0;
+                    }
+                    if algo {
+                        self.trading.next_algo = cx.now + 500.0;
+                    }
+                }
                 Step::Leverage { ref symbol, .. } => {
                     let Some(m) = cx.store.market(symbol) else {
                         self.trade_abort(cx, not_sent("WOO market disappeared"));
@@ -1664,6 +1783,7 @@ impl Woo {
             }
             if let Some(report) = job.split_report.as_mut() {
                 if error.outcome == Some(Outcome::Unknown)
+                    && !error.presents
                     && !error
                         .message
                         .contains(safe_cex_engine::UNKNOWN_OUTCOME_TEXT)
@@ -1840,6 +1960,20 @@ impl Woo {
             self.trade_pump(cx);
             return;
         }
+        if let Step::Swap(swap) = request.step {
+            if swap.write() {
+                let job = self.trading.active.as_mut().unwrap();
+                if let Some((_, status)) = &mut job.telemetry_write {
+                    *status = Some(response.status);
+                }
+                if let Some(report) = job.split_report.as_mut() {
+                    report.status = Some(response.status);
+                }
+            }
+            self.swap_answer(cx, swap, swap::Answer::Reply(&response));
+            self.trade_pump(cx);
+            return;
+        }
         if let Step::Touch { ref symbol, side } = request.step {
             #[derive(Deserialize)]
             struct Touch {
@@ -1986,7 +2120,7 @@ impl Woo {
                                 .ids
                                 .extend(rows.rows.into_iter().map(|r| r.order_id));
                         }
-                        Accepted::CancelAll | Accepted::Canceled(_) => (),
+                        Accepted::CancelAll => (),
                         Accepted::TrailingEdit(id) => {
                             #[derive(Deserialize)]
                             struct Edit {
@@ -2115,15 +2249,12 @@ impl Woo {
         })();
         match outcome {
             Ok(()) => {
-                if let Step::Write { accepted, .. } = &request.step
+                if let Step::Write { .. } = &request.step
                     && let Some(job) = self.trading.active.as_mut()
                 {
                     job.effective = true;
                     if let Some(report) = job.split_report.as_mut() {
-                        match accepted {
-                            Accepted::Canceled(target) => report.canceled(target),
-                            _ => report.placed(&job.ids[accepted_ids..]),
-                        }
+                        report.placed(&job.ids[accepted_ids..]);
                     }
                 }
             }
@@ -2150,6 +2281,19 @@ impl Woo {
         request: Request,
         mut error: VenueError,
     ) {
+        if let Step::Swap(swap) = request.step {
+            if self
+                .trading
+                .active
+                .as_ref()
+                .is_some_and(|job| job.command == request.command)
+            {
+                self.trading.waiting = false;
+                self.swap_answer(cx, swap, swap::Answer::Unsent(error));
+                self.trade_pump(cx);
+            }
+            return;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if !matches!(request.step, Step::Write { .. })
             && error.kind == Some(ErrorKind::RateLimited)
@@ -2265,6 +2409,10 @@ impl Woo {
             Step::Touch { .. } => self.trade_pump(cx),
             Step::Cascade(call) => {
                 self.cascade_answer(cx, call, Err(error));
+                self.trade_pump(cx);
+            }
+            Step::Swap(swap) => {
+                self.swap_answer(cx, swap, swap::Answer::Lost(error));
                 self.trade_pump(cx);
             }
             Step::TrailingRead(_) => {

@@ -21,8 +21,8 @@ An uncertain lot retains accepted native IDs, marks the untouched suffix as
 unsent, and reports `We couldn’t confirm this change. Check your open orders before trying again.` in the failure
 and one command diagnostic, together with one `order.outcome_unknown` event.
 The command stops after that lot without retrying or sending the suffix.
-An accepted protective-parent cancellation records its cancel effect and target
-parent ID in the journal before any replacement outcome.
+A whole-position pair's proven cancellation records its cancel effect and target
+parent ID in the journal before any replacement outcome (see below).
 
 ## Stop-entry brackets (AGT-115)
 
@@ -106,6 +106,34 @@ With this change, a DOGE bracket placed by one process and cancelled from a
 fresh one removed the algo, confirmed by independent REST reads. With a 0.0001
 BTC position open, cancelling an entry kept the positional algo and the command
 said why. The account was left flat.
+
+## Changing one leg of a whole-position pair
+
+WOO keeps a side's whole-position stop and take profit in one `POSITIONAL_TP_SL` algo,
+refuses a second one, and cancels both legs together. Its docs show edits only of legs that
+already exist. So (`src/trading/swap.rs`):
+
+- **Both legs rest, same trigger source:** the replaced leg is edited in place
+  (`PUT /v3/algo/order/{root}`). Nothing is cancelled.
+- **Anything else** (a leg joins, one leg alone is cancelled, or the trigger source changes):
+  the algo is cancelled, `GET /v3/algo/order/{root}` must say `CANCELLED` with nothing
+  triggered, then the wanted legs are placed. Legs are taken from that read, not from our rows.
+  `CANCEL_SENT` and a missing row prove nothing. Up to 8 reads, 250 ms apart.
+- **Placement refused:** the old legs go back once and are read back (`protection: restored`).
+  If that is refused too, the message says there is no stop (`unprotected`).
+- **Unknown answer** (WOO's general `-1000`, `-1011` and `-1012` included): never resent. The
+  message says the stop was cancelled and its replacement isn't confirmed.
+- **Cancellation not proven:** nothing is placed, and the message says the position may be
+  unprotected. **Stop triggered meanwhile:** nothing is placed or put back.
+- **Refused because there is no position:** nothing is put back.
+
+Legs put back or kept have a new root and new IDs, and no link to an entry: a reused client ID
+might be refused, which would cost the stop. An entry's cancel then warns that its TP/SL may
+still be open. Auto SL reads such a stop as the trader's, so a trader's stop stays theirs; one
+of Auto SL's own keeps protecting, but Auto SL no longer moves it after a refusal or a cancel.
+
+**Evidence.** The cancelled read shape is from real cancelled pairs (read only, 2026-12-27).
+Placing, putting back and the refusal codes have not been tried live.
 
 ## Trailing-stop amends (TEAL-249)
 
