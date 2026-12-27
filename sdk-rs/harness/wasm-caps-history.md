@@ -7,6 +7,16 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — combined ceiling for #4778 from CI's measurement on master `7b9fdd36a8`
+
+After merging master `7b9fdd36a8` (#4588, #4705, #4779, #4803, #4805) into #4778 (`b8e5a47393`), CI measured the combined
+module at 22996287 B, 3391 B over its 22992896 B cap. The cap is rule 17 on CI's figure: plus the 10240 B reserve, rounded up
+to a KiB. Every family cap is unchanged.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [22996287](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52166109328/job/161310432941) | 22992896 | 23007232 |
+
 ## 2026-12-27 — combined module for #4715 on master with #4489
 
 CI measured `112218919192` on master `7aebf06472` (#4361, #4489) at 22975724 B. Web and Node modules are
