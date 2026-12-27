@@ -137,12 +137,13 @@ async function select(sdk, nx, sdkBase, head) {
   const plan = await planWasm(nx);
   const found = plan.mode === 'candidate' ? publicSource({ sdk, nx, sdkBase, head }) : null;
   const source = plan.mode === 'published' ? 'published' : found ? 'shared' : 'private';
+  // Only the shared build needs the inputs hash and the families.
   const { fingerprint } = plan.inputs;
-  const line = `NX beta WASM: ${source}, inputs ${fingerprint}${found ? `, public SDK ${head} on ${found.onto}` : ''}`;
+  const line = `NX beta WASM: ${source}${found ? `, inputs ${fingerprint}, public SDK ${head} on ${found.onto}` : ''}`;
   console.log(line);
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${line}\n`);
-  const outputs = { source, bindgen: plan.bindgen, fingerprint, onto: found?.onto ?? '', ancestor: found?.ancestor ?? '',
-    groups: JSON.stringify(familyGroups(plan.families)) };
+  const outputs = { source, bindgen: plan.bindgen, ...(found && { fingerprint, onto: found.onto, ancestor: found.ancestor,
+    groups: JSON.stringify(familyGroups(plan.families)) }) };
   appendFileSync(process.env.GITHUB_OUTPUT, Object.entries(outputs).map(([name, value]) => `${name}=${value}\n`).join(''));
 }
 

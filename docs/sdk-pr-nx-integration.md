@@ -41,6 +41,8 @@ checks every file's hash. If no public commits match (an NX-side Rust edit), not
 families itself. NX's dependencies are not cached, since the cache would publish its dependency list; NX jobs only read the
 Yarn cache SDK CI saved from the public lockfile.
 
+After a day the shared files are gone, so "Re-run failed jobs" cannot repeat the web build. Push, or re-run all jobs.
+
 ## NX baseline
 
 NX master lags SDK master while an import waits on `copybara/sdk-import-ready`

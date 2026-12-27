@@ -64,6 +64,9 @@ export function pinReady(nx, pin = '', readyRef = READY_REF) {
   if (pin === 'none') run(nx, ['update-ref', '-d', readyRef]);
   else if (pin) {
     if (!isSha(pin)) throw new Error('Expected an immutable staged import SHA');
+    // The branch may have been replaced since, which leaves the pinned commit out of this checkout.
+    const moved = !answer(nx, ['show-ref', '--verify', '--quiet', readyRef]) || run(nx, ['rev-parse', readyRef]) !== pin;
+    if (moved) run(nx, ['fetch', '--quiet', '--no-tags', 'origin', pin]);
     run(nx, ['update-ref', readyRef, run(nx, ['rev-parse', '--verify', `${pin}^{commit}`])]);
   }
   return answer(nx, ['show-ref', '--verify', '--quiet', readyRef]) ? run(nx, ['rev-parse', '--verify', `${readyRef}^{commit}`]) : 'none';

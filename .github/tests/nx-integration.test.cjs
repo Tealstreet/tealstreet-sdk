@@ -844,13 +844,14 @@ test('later jobs pinned to the base job choose the same NX tree after the staged
   put(f.nx, 'apps/web/caller.ts', 'newer NX caller\n');
   const master = commit(f.nx);
   const later = join(f.nx, '../later');
-  git(join(f.nx, '..'), 'clone', '-q', f.nx, later);
+  git(join(f.nx, '..'), 'clone', '-q', '--no-local', f.nx, later);
   assert.equal(pinReady(f.nx), f.ready);
   selectNxBase(f);
   const tree = git(f.nx, 'rev-parse', 'HEAD^{tree}');
-  // the later job sees a staged branch that moved on
-  git(later, 'fetch', '-q', f.nx, 'refs/remotes/origin/copybara/sdk-import-ready');
+  // the staged branch was replaced, so the later job's checkout never got the pinned commit
+  git(f.nx, 'update-ref', '-d', 'refs/remotes/origin/copybara/sdk-import-ready');
   git(later, 'update-ref', 'refs/remotes/origin/copybara/sdk-import-ready', master);
+  assert.throws(() => git(later, 'cat-file', '-e', `${f.ready}^{commit}`));
   assert.equal(pinReady(later, f.ready), f.ready);
   assert.equal(selectNxBase({ sdk: f.sdk, nx: later, prBase: f.prBase }).kind, 'import-ready+master');
   assert.equal(git(later, 'rev-parse', 'HEAD^{tree}'), tree);
@@ -982,5 +983,6 @@ test('the select command names the public commits, the groups and the exact inpu
   assert.deepEqual(select(), { source: 'shared', bindgen: '0.2.129', fingerprint: 'candidate', onto: base, ancestor: base, groups: '["alpha","beta"]' });
   put(f.nx, 'sdk-rs/private.rs', 'NX-only\n');
   commit(f.nx);
-  assert.deepEqual(select(), { source: 'private', bindgen: '0.2.129', fingerprint: 'candidate', onto: '', ancestor: '', groups: '["alpha","beta"]' });
+  assert.deepEqual(select(), { source: 'private', bindgen: '0.2.129' });
+  assert.equal(readFileSync(join(root, 'summary'), 'utf8').trim().split('\n').at(-1), 'NX beta WASM: private');
 });
