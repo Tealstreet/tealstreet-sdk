@@ -566,6 +566,7 @@ fn a_plan_cancel_proven_gone_reports_nothing() {
         200,
         r#"{"code":"00000","data":{"entrustedList":[],"endId":null}}"#,
     );
+    answer_history(&mut h, "cancelled");
     assert!(result(&h).is_ok());
     assert!(unknown_events(&h).is_empty(), "{:?}", h.events);
 }

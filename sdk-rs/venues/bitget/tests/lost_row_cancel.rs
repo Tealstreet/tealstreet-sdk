@@ -704,9 +704,8 @@ fn a_dropped_entry_named_with_its_legs_is_cancelled_once() {
         let request = take_entry_cancel(&mut h);
         h.reply(request, 200, reply);
         if reply == GONE {
-            for _ in PRESET_TREE {
-                h.answer_gone("1", "canceled", "0");
-            }
+            // The entry's one row settles both legs.
+            h.answer_gone("1", "canceled", "0");
         }
         assert!(
             h.done.iter().any(|(id, r)| *id == 7 && r.is_ok()),

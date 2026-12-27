@@ -938,12 +938,13 @@ fn positive(value: f64, label: &str) -> Result<(), String> {
     }
 }
 impl Job {
+    /// An order found gone is not one of these: the engine reads how it ended (TEAL-1262).
     fn has_unknown(&self) -> bool {
         self.writes.as_ref().is_some_and(|writes| {
-            writes
-                .outcomes()
-                .iter()
-                .any(|row| matches!(row.result, ElementResult::Unknown { .. }))
+            writes.outcomes().iter().any(|row| {
+                matches!(&row.result, ElementResult::Unknown { error }
+                    if !error.message.contains(GONE_ORDER_TEXT))
+            })
         })
     }
     fn settle_applied(&mut self, request: &Request) -> Result<(), VenueError> {

@@ -4190,11 +4190,15 @@ fn a_gone_order_whose_status_cannot_be_read_is_unknown() {
             a.extend(reply(&mut e, now, read, 200, body));
             continue;
         }
-        let next = a.iter().find_map(|x| match x {
-            Action::SetTimer { timer, at_ms } if *at_ms <= 7_000. => Some((*timer, *at_ms)),
-            _ => None,
-        });
+        let next = a
+            .iter()
+            .filter_map(|x| match x {
+                Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+                _ => None,
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
         let (timer, wake) = next.expect("the wait is bounded");
+        assert!(wake <= 7_000., "the wait is bounded: {wake}");
         a.retain(|x| !matches!(x, Action::SetTimer { timer: t, .. } if *t == timer));
         now = now.max(wake);
         a.extend(at(&mut e, now, Event::TimerFired { timer }));
@@ -4329,6 +4333,8 @@ fn a_batch_gone_row_with_null_identity_resolves_by_position() {
         pending_cancel_ack(ids[0])
     );
     let a = raw(&mut e, r, &body);
+    let read = gone_read(&a, ids[1]);
+    let a = respond(&mut e, &read, gone_order(ids[1], "Canceled", "0"));
     assert!(done(&a).is_ok());
     assert_eq!(
         e.store().order(ids[0]).unwrap().status,

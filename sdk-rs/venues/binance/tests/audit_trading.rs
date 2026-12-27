@@ -411,9 +411,9 @@ fn pm_reused_client_id_is_not_changed_by_an_old_incarnations_cancel_ack() {
             if unknown && !amend_order {
                 h.answer_gone(
                     "/papi/v1/um/order?",
-                    "orderId=3&",
+                    "orderId=12&",
                     "BTCUSDT",
-                    ("3", "maker"),
+                    ("12", "maker"),
                     "CANCELED",
                 );
                 assert!(h.result(91).unwrap().is_ok(), "{:?}", h.result(91));

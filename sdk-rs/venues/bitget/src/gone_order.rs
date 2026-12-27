@@ -23,7 +23,7 @@ pub(crate) enum Book {
     Strategy,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Target {
     pub(crate) native: String,
     /// `native` is the client id: Bitget's own never arrived.
@@ -33,7 +33,7 @@ pub(crate) struct Target {
 }
 
 #[derive(Default)]
-pub(crate) struct GoneTargets(VecDeque<(String, Target)>);
+pub(crate) struct GoneTargets(VecDeque<(String, CommandId, Target)>);
 
 pub struct Read {
     context: Context,
@@ -53,19 +53,19 @@ impl BitgetFutures {
         target: Option<Target>,
     ) {
         let kept = &mut self.trading.gone.0;
-        kept.retain(|(held, _)| held != id);
+        kept.retain(|(held, ..)| held != id);
         if let Some(target) = target {
             if kept.len() == KEPT {
                 kept.pop_front();
             }
-            kept.push_back((id.to_owned(), target));
+            kept.push_back((id.to_owned(), command, target));
         }
         cx.cancel_found_gone(command, id, None);
     }
 
     pub(crate) fn gone_order_get(&mut self, cx: &mut Cx<'_, Pending>, read: GoneRead) {
-        let kept = self.trading.gone.0.iter().find(|(id, _)| *id == read.id);
-        let Some(target) = kept.map(|(_, target)| target.clone()) else {
+        let kept = self.trading.gone.0.iter().find(|(id, ..)| *id == read.id);
+        let Some(target) = kept.map(|(.., target)| target.clone()) else {
             return cx.gone_order_read(read.token, None);
         };
         // Bitget asked for silence; the engine asks again while its bound allows.
@@ -133,13 +133,23 @@ impl BitgetFutures {
         if let Some(response) = response {
             self.observe_rest_pause(cx.now, response);
         }
-        // An entry's preset leg goes with its cancelled entry, but the entry's fill arms it.
-        let preset = read.target.book == Book::Regular && read.id != read.target.native;
         let end = response
             .filter(|response| delivered && response.status == 200)
-            .and_then(|response| order_end(response.body, &read.target))
-            .filter(|end| !preset || *end == OrderEnd::Cancelled);
-        cx.gone_order_read(read.token, end);
+            .and_then(|response| order_end(response.body, &read.target));
+        if end == Some(OrderEnd::Cancelled) {
+            // An entry's preset legs go with it, so its one row settles them too.
+            for (id, command, target) in &self.trading.gone.0 {
+                if *target == read.target {
+                    cx.cancel_found_gone(*command, id, end);
+                }
+            }
+        }
+        // The entry's fill arms its preset leg.
+        let preset = read.target.book == Book::Regular && read.id != read.target.native;
+        cx.gone_order_read(
+            read.token,
+            end.filter(|end| !preset || *end == OrderEnd::Cancelled),
+        );
     }
 }
 

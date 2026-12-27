@@ -15,7 +15,7 @@ const KEPT: usize = 256;
 #[derive(Default)]
 pub(crate) struct GoneTargets(VecDeque<(CancelTarget, bool)>);
 
-pub(crate) struct Request {
+pub struct Request {
     token: u64,
     target: CancelTarget,
     algo: bool,
