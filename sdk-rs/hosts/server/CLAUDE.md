@@ -67,7 +67,7 @@ ownership, retry or resend authority; it is not forwarded to Sentry.
 
 Session command audit lines carry `stages_us` (µs offsets for received, admitted,
 queued, sent, responded, replied); `/health` `typedOutcomes` counts settled and
-unknown typed receipts. Contract and the `scripts/audit-latency.sh` report are in
+unknown typed receipts, and algo dispatches apart from unknown (TEAL-1265). Contract and the `scripts/audit-latency.sh` report are in
 `DESIGN.md` under "Order audit stage timings". The audit line is written after the
 reply is handed to the socket, so `replied` is real; keep that order. Add only
 numeric stages here, never identifiers, and never estimate a stage not observed.
@@ -464,7 +464,7 @@ ready records name their actual probe and Session test sources. The server build
 validates all declarations and derives runtime readiness and shared fixture
 cohorts. There is no shared list to edit when a venue proof lands. Follow
 `src/delegated/cosigned-proof-catalog.md` for the record schema and migration.
-The helper/production census is 41 / 40 / 33; disabled metadata remains visible
+The declared/helper/production census is 43 / 41 / 36; disabled metadata remains visible
 in accounting. Cargo signing features are only a family cross-check. The catalog
 changes no DELEGATED eligibility, client fallback or signing/origin policy.
 Partially-ready `asterdex.json` requires the closed `excludedShapes: ["v3"]` field;

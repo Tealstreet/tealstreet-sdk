@@ -1483,7 +1483,7 @@ impl Session {
                 );
                 out.send(envelope::error(name, "not sent: invalid order frame"));
             }
-            Log::warn("invalid envelope");
+            Log::warn(&format!("invalid envelope: {}", envelope::frame_kind(text)));
             return Ok(());
         };
         let authenticated = self.identity.user.is_some();
