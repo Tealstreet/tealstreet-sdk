@@ -14,8 +14,8 @@
 `testnet` does not change these origins, and custom endpoints are refused.
 Paper sends no broker header and uses single create/cancel routes. Its catalogue
 contains only trading USDT perpetuals. It has no identity, income or closed-PnL
-reads. Hosted modes and mobile remain outside this LOCAL-only integration
-(TEAL-594). Chase is offered on it (TEAL-593); additional order features belong
+reads. It runs in LOCAL, COSIGNED and DELEGATED; the hosted rules are in
+`sdk-rs/hosts/server/DESIGN.md` under Hosted method scope (TEAL-594). Chase is offered on it (TEAL-593); additional order features belong
 to TEAL-596 and the other algos to TEAL-592.
 
 `tests/paper_variant.rs` drives private authentication, subscriptions, signed
@@ -411,6 +411,23 @@ the SDK, and the worker posts `{ op: 'ws-diagnostic', data: [event] }`.
 Account UX, consuming that event in the web Requests Log, and the beta user
 document belong to the NX web workstream. Production promotion requires separate
 approval after reachability and that smoke pass are accepted.
+
+## Closed-history lifecycle evidence
+
+Transaction-log rows with an execution reference retain optional native decimal
+strings `positionAfter` and `executionQuantity` beside `tradeId`. They preserve
+signed post-event position size and exact execution quantity. Missing, empty or
+invalid evidence is omitted, never converted to flat. A source event whose
+explicit cash flow and fee are zero (an opening maker fill with no fee, for
+example) retains one balance-neutral `other` record, income 0 and `tranId`
+suffix `:position`, so its position evidence is not lost. Existing financial components, signs
+and identities are unchanged.
+
+The SDK joins these facts to executions, validates their quantities using decimal
+arithmetic, and independently establishes the initial position size. This keeps
+an add and partial close of a pre-window position from becoming a round trip.
+Income history retains its existing read-only cursor, owner and pacing path.
+The source contract is [Bybit's transaction log](https://bybit-exchange.github.io/docs/v5/account/transaction-log).
 
 ## Order-history terminal retention
 
