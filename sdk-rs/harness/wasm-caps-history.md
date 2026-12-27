@@ -5915,6 +5915,17 @@ This raise includes, from master `e0567c26253` at 3,178,415 B:
 | --- | ---: | ---: | ---: | ---: | --- |
 | bitget | 3203357 | 3200000 | 3214336 | 10979 | `83f1f85455fbbb67b896a01903d353f1a32d4e8330e475d23607412f7e43029c` |
 
+## 2026-12-24 — Bitget ticker interest (#4620)
+
+Bitget streams only the tickers a host names and reads the other rows in bulk (TEAL-943). With #4628 merged in
+it is 30,153 B over its cap. Measured by CI at `96b2777ae72`: Rust SDK run 51654510183, job 159669457893
+(`Rust / wasm family (bitget)`); the replay outputs are identical. Rule 17 adds the 10,240 B reserve and
+rounds up to a KiB. #4652 is not included. Other families are unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3244489 | 3214336 | 3255296 | 10807 | `1c8e36f7988915e3697ca803650b8269c8873dc48381723c0a71b75cada22f81` |
+
 ## 2026-12-24 — Bitget whole-position stops (#4652)
 
 A full stop on a unified account is sent as Bitget's whole-position type and keeps the other leg (TEAL-1189).
@@ -5954,6 +5965,23 @@ Other families and the combined cap are unchanged.
 | bitget | 3214381 | 3214336 | 3225600 | 11219 | `77b022a3c74e59ddf3aa159bc1ec01b709f86f8edd4b829708a8ba20c55fb274` |
 | bitunix | 2362332 | 2360320 | 2372608 | 10276 | `1fa836f9388eca632d07e86daa3473d5bfeb5b3eba5f7be5a3bad4c8939219bb` |
 | coinbase | 2634971 | 2634752 | 2646016 | 11045 | `e78a32e571cc9612b6ca0574b85eb1df67c4e1ab665423779abdc505459e9f8e` |
+
+## 2026-12-24 — Bitget ticker interest merged with master (#4620)
+
+With #4659's exchange cancel events merged in, Bitget is 235 B over the cap this PR set. Measured by CI at
+`dd2705603c`: Rust SDK run 51673225689, job 159731268206 (`Rust / wasm family (bitget)`); the replay outputs are
+identical. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. #4652 is not included.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3255531 | 3255296 | 3266560 | 11029 | `6b5bd76a6c81a8b5ec35d275a08763974793b873fc5e9241cf2c969ac069551e` |
+
+The combined module is 6,966 B over its cap in the same run (job 159731267496, `Rust / replay combined consumers`);
+job 159731267444 measures the same bytes.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | 20085558 | 20078592 | 20096000 | 10442 | `cbbb6b0f175001f82dd6f8e75d54bf542b6091a9cae7a09848beabfa87dff077` |
 
 ## 2026-12-24 — Bitget whole-position stops merged with master (#4652)
 
@@ -6095,3 +6123,16 @@ no hash.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | paradex | [2660490](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52001036129/job/160781809385) | 2660352 | 2671616 | 11126 | n/a |
+
+## 2026-12-27 — Bitget ticker interest on top of whole-position stops (#4620)
+
+First build with both #4620 and #4652: 28,771 B over the cap. Measured by CI at `2e7aa5d2d26`: Rust SDK run
+52045164474, job 160924297106 (`Rust / wasm family (bitget)`). Master with #4652 alone measures 3,254,025 B
+(run 52044618095, job 160921815802), so #4620 adds 41,306 B, about what it added before #4652 (41,132 B).
+The family now turns on `ticker-interest`, which compiles the shared engine and algo code Bybit already uses, plus
+Bitget's own reads. The combined build already had that shared code: it grows 3,284 B to 20,140,391 B, under its
+unchanged cap. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3295331 | 3266560 | 3306496 | 11165 | `d9598f44b9a7c4244223743bfa91907515fbcfac2a6b331610dbab28b4122488` |
