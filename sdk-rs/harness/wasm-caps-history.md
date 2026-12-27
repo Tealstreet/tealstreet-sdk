@@ -7,6 +7,16 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — #4791 Bitunix family ceiling from CI's measurement
+
+An already-gone cancel no longer blocks new orders (TEAL-1279). CI measured head `483149e119` at 2382103 B for the
+Bitunix family, 279 B over its cap and 1272 B more than master's 2380831 B. The cap is rule 17 on CI's figure: plus the
+10240 B reserve, rounded up to a KiB. No other family or combined cap changes here.
+
+| module | PR B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitunix | [2382103](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52139316271/job/161224661597) | 2381824 | 2393088 | 10985 | `423aaa75c6438f4e0ff5ba07a7b214daa8a97a06d65191d61e59ba27cf87ed2b` |
+
 ## 2026-12-27 — #4361 combined ceiling from CI's measurement
 
 After merging master into #4361 (3eba0edc), CI measured the combined wasm at 22932278 B, 2870 B over the projected
