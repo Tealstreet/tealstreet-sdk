@@ -58,6 +58,10 @@ Usage is in [`README.md`](README.md).
   Refuse only on an answer that settles it; anything else adds the account with `keyUnchecked`. The
   account's own wallet key is refused, because it can withdraw. Each read (two with `vault`) weighs 60 of
   the 1200 a minute that Hyperliquid allows an address, outside the engine's own count.
+- **`orderRouteOpen` / `onOrderRoute` report the trade tunnel's own connection** (`orderRoute.ts`): open and
+  signed in. They inform the page and must never gate an order. Only a request signs that connection in,
+  so the route signs in again by itself whenever it reopens. It is `undefined`, not `false`, until a first
+  attempt ends and for sessions that have no tunnel.
 - A browser sees an HTTP 401 on a WebSocket as a plain failure to open. Refused is therefore known only
   from a 1008 close, a failed dial with a JWT past its own expiry, or `getToken` throwing
   `TokenRefusedError`. A 1008 on a connection the server had answered is a token running out: it

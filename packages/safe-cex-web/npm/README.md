@@ -17,7 +17,13 @@ You also need the address of an exchange server and an access token it accepts.
 Connect a Hyperliquid account and place a limit order:
 
 ```ts
-import { type BaseExchange, createCosignedClient, OrderSide, OrderType } from '@tealstreet/cosigned-client';
+import {
+  type BaseExchange,
+  createCosignedClient,
+  OrderSide,
+  OrderType,
+  type PartialFill,
+} from '@tealstreet/cosigned-client';
 import { hyperliquid } from '@tealstreet/cosigned-client/hyperliquid';
 
 export async function connect(server: {
@@ -32,6 +38,7 @@ export async function connect(server: {
     getToken: server.getToken,
     venues: [hyperliquid],
     onConnection: (connected, problem) => console.log(connected ? 'connected' : (problem?.message ?? 'reconnecting')),
+    onOrderRoute: (open) => console.log(open ? 'orders can get through' : 'orders are blocked'),
     onSignIssue: ({ reason }) => console.warn('signing problem:', reason),
   });
   const { exchange, ready, keyUnchecked } = await client.addAccount({
@@ -42,6 +49,10 @@ export async function connect(server: {
   });
   if (keyUnchecked) console.warn(keyUnchecked);
   exchange.on('error', (message: string) => console.error(message));
+  exchange.on('warning', (message: string, partialFill?: PartialFill) => {
+    if (partialFill) console.warn(`${partialFill.symbol}: ${partialFill.filled} of ${partialFill.amount} filled`);
+    else console.warn(message);
+  });
   await ready; // the server's first snapshot is in exchange.store
   return { client, exchange };
 }
@@ -81,6 +92,25 @@ export async function buyLimit(exchange: BaseExchange, symbol: string, amount: n
   the report says `unknown`, and those orders may still rest too.
 - The newest client to register an account signs for it.
 
+## When an order fills only partly
+
+A market order fills what it can within 5% of the current price, and Hyperliquid cancels the rest. The
+`warning` event then has a second argument, `partialFill`, beside its message:
+
+| Field     | Value                                |
+| --------- | ------------------------------------ |
+| `orderId` | the order's id, as in `placeOrder`   |
+| `symbol`  | the market                           |
+| `side`    | `'buy'` or `'sell'`                  |
+| `amount`  | the size asked for                   |
+| `filled`  | the part of `amount` that was filled |
+
+- Read these instead of the message, whose wording may change.
+- Every other warning is its message alone, so `partialFill` is absent. Show the message then.
+- The warning comes before `placeOrder` resolves, so its `orderId` can be one your code hasn't been
+  given yet.
+- Orders of an algo that the server runs are reported the same way.
+
 ## When it can't connect
 
 `onConnection(false, problem)` says why, with a `message` to show. The client keeps trying in both
@@ -116,6 +146,26 @@ While it is `true`, `exchange.store` holds the positions and orders as read on t
 - Removing the account, with its `dispose()` or the client's `close()`, turns it `false` for good.
 - A connection that dies silently is noticed only after up to about 30 seconds; `current` can't
   change before that.
+
+## Whether orders can get through
+
+With a Flowstack token, orders have a connection of their own, to the trade tunnel. The client opens it
+and signs it in as soon as it connects, before any order. `client.orderRouteOpen` says how it is, and
+`onOrderRoute(open)` is called each time that changes:
+
+| `orderRouteOpen` | Meaning                                                                                                   |
+| ---------------- | --------------------------------------------------------------------------------------------------------- |
+| `undefined`      | the first attempt to connect hasn't ended, or orders go straight to Hyperliquid (no token of Flowstack's) |
+| `true`           | open and signed in; renewing the token doesn't change it                                                  |
+| `false`          | it couldn't open, was lost, or its token was refused                                                      |
+
+- It informs only. An order is tried either way, and fails with `outcome: 'notSent'` after 20 seconds if
+  the connection doesn't come back.
+- A lost connection is opened and signed in again without an order, and the callback says when it is back.
+- It is separate from `onConnection`, which is about the exchange server: either can be down alone.
+- `true` is no promise that Hyperliquid accepts an order. A connection that dies silently is noticed only
+  after up to about 30 seconds.
+- `close()` turns a `true` to `false`, once. Nothing is reported after it.
 
 ## Hyperliquid keys
 

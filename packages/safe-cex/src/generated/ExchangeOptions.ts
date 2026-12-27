@@ -113,6 +113,10 @@ export type ExchangeOptions = {
     readonly localSigner?: LocalSignerMetadata;
     readonly hyperliquidFastBook?: boolean;
     readonly callerReportsPlacementFailures?: boolean;
+    /**
+     * Placements wait for the venue's own decision where its answer to one is provisional.
+     */
+    readonly confirmPlacements?: boolean;
     readonly workerMirror?: boolean;
     readonly engine?: "rust";
     readonly publicFeed?: RustPublicFeedPolicy;
