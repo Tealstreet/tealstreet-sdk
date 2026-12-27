@@ -2,7 +2,9 @@
 //! Trading contracts against documented request/response wire shapes.
 mod support;
 use safe_cex_engine::model::{OrderSide, OrderType, PlaceOrderOpts, TimeInForce};
-use safe_cex_engine::{Action, Command, Event, Method, OrderIdentityKind, OrderIdentityReceipt};
+use safe_cex_engine::{
+    Action, Command, Event, HttpRequest, Method, OrderIdentityKind, OrderIdentityReceipt,
+};
 use safe_cex_venue_paradex::Options;
 use serde::Deserialize;
 use support::*;
@@ -4964,58 +4966,151 @@ fn private_socket(h: &Harness) -> safe_cex_engine::SocketId {
 #[test]
 fn a_moved_stop_paradex_refuses_is_told_once_and_its_order_still_has_its_own_result() {
     for when in ["before the answer", "before the read", "after the read"] {
-        let mut h = with_untriggered_stop();
+        let (mut h, place, client) = moved_stop_sent();
         let socket = private_socket(&h);
-        amend_stop(&mut h, 13);
-        let cancel = take_method(&mut h, Method::Delete, "/orders/123");
-        h.respond(cancel, 204, "");
-        confirm_stop_cancel(&mut h);
-        let place = h.take("/orders");
-        let payload: Payload = serde_json::from_str(place.body.as_deref().unwrap()).unwrap();
-        let client = payload.client_id.unwrap();
-        let row = placed_row("124", "INVALID_TPSL_TRIGGER_PRICE").replacen(
-            '{',
-            &format!(r#"{{"client_id":"{client}","#),
-            1,
-        );
-        let update = format!(
-            r#"{{"jsonrpc":"2.0","method":"subscription","params":{{"channel":"orders.ALL","data":{row}}}}}"#
-        );
-        let stream = |h: &mut Harness| {
-            h.e.handle(
-                h.now,
-                Event::WsMessage {
-                    socket,
-                    text: &update,
-                },
-            );
-            h.collect();
-        };
         if when == "before the answer" {
-            stream(&mut h);
+            stream_refuses(&mut h, socket, "124", &client);
         }
-        h.respond(
-            place,
-            201,
-            &format!(r#"{{"id":"124","client_id":"{client}"}}"#),
-        );
+        placement_answered(&mut h, place, "124", &client);
         if when == "before the read" {
-            stream(&mut h);
+            stream_refuses(&mut h, socket, "124", &client);
         }
-        let read = take_method(&mut h, Method::Get, "/orders/124");
-        h.respond(read, 200, &row);
+        read_placed(&mut h, "124", "INVALID_TPSL_TRIGGER_PRICE");
         if when == "after the read" {
-            stream(&mut h);
+            stream_refuses(&mut h, socket, "124", &client);
         }
-        accept_stop(&mut h, "125");
-        placed_stop_rests(&mut h, "125");
-        assert_eq!(
-            shown_errors(&h),
-            [
-                "Your BTC-USD-PERP stop is unchanged: its replacement was refused (its price is already past the market), so the old stop was put back as a new order"
-            ],
-            "{when}"
-        );
-        assert_eq!(rejections_of(&h, "124"), 1, "{when}");
+        assert_put_back_and_told_once(h);
     }
+}
+
+/// An older stop's move, up to its replacement's placement and the client id that carries.
+fn moved_stop_sent() -> (Harness, HttpRequest, String) {
+    let mut h = with_untriggered_stop();
+    amend_stop(&mut h, 13);
+    let cancel = take_method(&mut h, Method::Delete, "/orders/123");
+    h.respond(cancel, 204, "");
+    confirm_stop_cancel(&mut h);
+    let (place, client) = sent_stop(&mut h);
+    (h, place, client)
+}
+fn sent_stop(h: &mut Harness) -> (HttpRequest, String) {
+    let place = h.take("/orders");
+    let payload: Payload = serde_json::from_str(place.body.as_deref().unwrap()).unwrap();
+    (place, payload.client_id.unwrap())
+}
+fn stream_refuses(h: &mut Harness, socket: safe_cex_engine::SocketId, id: &str, client: &str) {
+    let row = placed_row(id, "INVALID_TPSL_TRIGGER_PRICE").replacen(
+        '{',
+        &format!(r#"{{"client_id":"{client}","#),
+        1,
+    );
+    let text = format!(
+        r#"{{"jsonrpc":"2.0","method":"subscription","params":{{"channel":"orders.ALL","data":{row}}}}}"#
+    );
+    h.e.handle(
+        h.now,
+        Event::WsMessage {
+            socket,
+            text: &text,
+        },
+    );
+    h.collect();
+}
+fn placement_answered(h: &mut Harness, place: HttpRequest, id: &str, client: &str) {
+    let body = format!(r#"{{"id":"{id}","client_id":"{client}"}}"#);
+    h.respond(place, 201, &body);
+}
+/// Answers each read-back of `id` the same way until the move has what it needs.
+fn answer_reads(h: &mut Harness, id: &str, status: u16, body: &str) {
+    for read in 0..3 {
+        if read > 0 {
+            next_stop_read(h);
+        }
+        let read = take_method(h, Method::Get, &format!("/orders/{id}"));
+        h.respond(read, status, body);
+        if !h
+            .pending
+            .iter()
+            .any(|r| r.method == Method::Get && r.url.contains("/orders/"))
+            && (order_posts(h) > 0 || !shown_errors(h).is_empty() || command_done(h, 13))
+        {
+            return;
+        }
+    }
+}
+fn command_done(h: &Harness, id: u32) -> bool {
+    h.actions.iter().any(|a| {
+        matches!(a, Action::Notice(safe_cex_engine::Notice::CommandDone { command, .. })
+            if *command == id)
+    })
+}
+const PUT_BACK: &str = "Your BTC-USD-PERP stop is unchanged: its replacement was refused (its price is already past the market), so the old stop was put back as a new order";
+fn assert_put_back_and_told_once(mut h: Harness) {
+    accept_stop(&mut h, "125");
+    placed_stop_rests(&mut h, "125");
+    assert_eq!(shown_errors(&h), [PUT_BACK]);
+    assert_eq!(rejections_of(&h, "124"), 1);
+    assert_eq!(
+        h.failures.last().unwrap().protection,
+        Some(safe_cex_engine::error::Protection::Restored)
+    );
+    assert_eq!(order_posts(&h), 0);
+}
+
+#[test]
+fn a_refusal_on_the_stream_wins_over_a_lost_placement_answer() {
+    let (mut h, place, client) = moved_stop_sent();
+    let socket = private_socket(&h);
+    stream_refuses(&mut h, socket, "124", &client);
+    h.e.handle(
+        h.now,
+        Event::HttpFailed {
+            request: place.id,
+            error: "connection reset",
+        },
+    );
+    h.collect();
+    assert_put_back_and_told_once(h);
+}
+
+#[test]
+fn a_refusal_on_the_stream_wins_over_reads_that_all_fail() {
+    let (mut h, place, client) = moved_stop_sent();
+    let socket = private_socket(&h);
+    placement_answered(&mut h, place, "124", &client);
+    stream_refuses(&mut h, socket, "124", &client);
+    answer_reads(&mut h, "124", 503, "");
+    assert_put_back_and_told_once(h);
+}
+
+#[test]
+fn a_refusal_on_the_stream_wins_over_reads_that_still_show_the_stop_open() {
+    let (mut h, place, client) = moved_stop_sent();
+    let socket = private_socket(&h);
+    placement_answered(&mut h, place, "124", &client);
+    stream_refuses(&mut h, socket, "124", &client);
+    answer_reads(&mut h, "124", 200, &placed_row("124", ""));
+    assert_put_back_and_told_once(h);
+}
+
+#[test]
+fn a_refused_put_back_is_told_once_as_no_stop_whatever_its_reads_show() {
+    let (mut h, place, client) = moved_stop_sent();
+    let socket = private_socket(&h);
+    placement_answered(&mut h, place, "124", &client);
+    stream_refuses(&mut h, socket, "124", &client);
+    answer_reads(&mut h, "124", 503, "");
+    let (restore, client) = sent_stop(&mut h);
+    placement_answered(&mut h, restore, "125", &client);
+    stream_refuses(&mut h, socket, "125", &client);
+    answer_reads(&mut h, "125", 200, &placed_row("125", ""));
+    let shown = shown_errors(&h);
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert!(shown[0].contains("no stop"), "{shown:?}");
+    assert_eq!(rejections_of(&h, "125"), 1);
+    assert_eq!(
+        h.failures.last().unwrap().protection,
+        Some(safe_cex_engine::error::Protection::Unprotected)
+    );
+    assert_eq!(order_posts(&h), 0);
 }
