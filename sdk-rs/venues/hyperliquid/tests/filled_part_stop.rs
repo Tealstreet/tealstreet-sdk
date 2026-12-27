@@ -643,3 +643,46 @@ fn a_failed_cancel_of_the_others_is_the_reason_an_unread_entry_stays() {
     assert!(!error.message.contains(CANCEL_HELD), "{}", error.message);
     assert!(writes(&actions).is_empty());
 }
+
+/// A stop under $10 is listed and then rejected when it fires, unless it closes the whole position
+/// (live 2026-12-27).
+#[test]
+fn a_stop_too_small_to_fire_neither_counts_nor_is_placed() {
+    // $8 beside a larger position: cancelled and told, nothing placed.
+    let mut run = started();
+    let actions = run.cancel(&["9"]);
+    let mut rows = part(&legs());
+    rows.push(stop(12, "80", "1.9", TRADERS));
+    let actions = run.judge(&actions, &rows, "2");
+    assert_eq!(cancelled_ids(&writes(&actions)[0]), [9]);
+    let told = said(&actions);
+    assert!(told.contains("The 0.1 that filled is too small"), "{told}");
+
+    // The same $8 as the whole position fires, so it is placed.
+    let mut run = started();
+    let actions = run.cancel(&["9"]);
+    let actions = run.judge(&actions, &part(&legs()), "0.1");
+    run.separate(&actions, "0.1");
+
+    // A standing stop that small protects nothing.
+    let mut run = started();
+    let actions = run.cancel(&["9"]);
+    let mut rows = part(&legs());
+    rows.push(stop(12, "85", "0.1", TRADERS));
+    let actions = run.judge(&actions, &rows, "1");
+    run.separate(&actions, "1");
+}
+
+#[test]
+fn late_fills_too_small_for_a_stop_are_told() {
+    let mut run = started();
+    let cancel = run.covered(&part(&legs()));
+    let actions = run.answer(&cancel, CANCELLED);
+    let last = read(&actions, "orderStatus").unwrap();
+    let actions = run.answer(&last, &ended("canceled", "1.9"));
+    assert!(writes(&actions).is_empty());
+    let told = said(&actions);
+    assert!(told.contains("filled 0.1 more"), "{told}");
+    assert!(told.contains("does not run stops this small"), "{told}");
+    assert!(done(&actions), "{actions:?}");
+}

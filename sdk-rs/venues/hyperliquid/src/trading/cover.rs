@@ -15,6 +15,9 @@ const READ_EVERY: u32 = 10;
 const FINAL_RETRY_MS: f64 = 200.0;
 /// Auto stop loss's own client ID namespace.
 const AUTO_STOP_TAG: &str = "0x74736173";
+/// Hyperliquid lists a stop under $10 and rejects it when it fires (`minTradeNtlRejected`, live
+/// 2026-12-27) unless it closes the whole position. The margin allows for a price past the trigger.
+const LEAST_STOP: f64 = MIN_ORDER_VALUE * 1.1;
 const TOO_SMALL: &str = "Order must have minimum value of $10.";
 
 /// What a cancel reads before and after it is sent.
@@ -129,7 +132,7 @@ impl Hyperliquid {
         }
         let cover = (!entries.is_empty()).then(|| {
             Box::new(Cover {
-                plan: engine_cover::Cover::new("Hyperliquid", entries, named),
+                plan: engine_cover::Cover::new("Hyperliquid", LEAST_STOP, entries, named),
                 dexes,
                 ended: None,
                 wait: None,

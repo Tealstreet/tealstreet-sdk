@@ -71,7 +71,7 @@ impl Cover {
         }
         let (orders, targets): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
         Self {
-            plan: engine_cover::Cover::new("BloFin", orders, named.iter().cloned().collect()),
+            plan: engine_cover::Cover::new("BloFin", 0., orders, named.iter().cloned().collect()),
             targets: targets.into_iter().map(|t| (t.id.clone(), t)).collect(),
             reads,
             rows: Vec::new(),

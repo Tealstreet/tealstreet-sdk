@@ -100,7 +100,10 @@ Mainnet 2026-12-27 (XRP, team account), ended flat with no orders:
   with no stop at all.
 - The list shows the attached stop as `open` from placement on, so a listing cannot tell the two
   states apart.
-- A separate reduce-only stop worth less than $10 was accepted and listed (seen twice).
+- A separate reduce-only stop worth less than $10 is accepted and listed, but **rejected when it fires**
+  (`minTradeNtlRejected`) unless it closes the whole position: three of $4 closed nothing, $10.50 beside
+  $3.20 left the $3.20 open, and one of $8 for the whole position filled. An extra stop beyond the position
+  is cancelled (`reduceOnlyCanceled`), and all are when the position closes.
 
 The capability `attachedStopStartsWhenWhole` says so to hosts, and a cancel gives the filled part a
 stop of its own first (`sdk-rs/venues/hyperliquid/README.md`, "Cancelling a partly filled entry").
@@ -111,6 +114,8 @@ Mainnet 2026-12-27 (thin perps, team account, through the Tealstreet proxy), end
 
 - Partly filled, the entry's row still shows its stop price but the stop list is empty (3 entries, up to
   about a minute). Cancelling the rest left the filled part with no stop (3 entries).
+- Three reduce-only stops of $1.70 firing together all filled; a fourth beyond the position was cancelled and
+  nothing reversed. Closing the position by hand cancels them all.
 - After a whole fill BloFin lists one stop for the entry's size, as a new order naming its entry.
 
 BloFin carries the same capability, and its cancels run the same engine code

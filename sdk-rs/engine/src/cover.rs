@@ -42,8 +42,8 @@ pub struct Part {
     pub tag: Option<String>,
     pub take_profit: bool,
     pub filled: f64,
-    /// Sized stops at least as near that already stand on this side.
-    pub standing: f64,
+    /// Sized stops at least as near on this side, by size and price.
+    guards: Vec<(f64, f64)>,
     pub size: f64,
     /// The separate stop's client ID, once it is sent.
     pub placed: Option<String>,
@@ -126,6 +126,8 @@ pub struct Proof {
 #[derive(Clone)]
 pub struct Cover {
     venue: &'static str,
+    /// The venue rejects a stop worth less when it fires, unless it closes the whole position.
+    least: f64,
     pub stage: Stage,
     /// Entries not judged yet.
     pub entries: Vec<Order>,
@@ -177,9 +179,16 @@ pub fn lot_floor(amount: f64, step: f64) -> f64 {
 }
 
 impl Cover {
-    pub fn new(venue: &'static str, entries: Vec<Order>, named: HashSet<String>) -> Self {
+    /// `least`: the smallest stop value that works at this venue, 0 where any size does.
+    pub fn new(
+        venue: &'static str,
+        least: f64,
+        entries: Vec<Order>,
+        named: HashSet<String>,
+    ) -> Self {
         Self {
             venue,
+            least,
             stage: Stage::Judging,
             entries,
             named,
@@ -282,7 +291,7 @@ impl Cover {
             self.plain.push(entry);
             return;
         };
-        let mut standing = 0.;
+        let mut standing = Vec::new();
         for guard in guards {
             let near = guard.price.is_some_and(|px| match entry.side {
                 OrderSide::Buy => px >= stop.price,
@@ -293,7 +302,7 @@ impl Cover {
                 self.plain.push(entry);
                 return;
             } else if near {
-                standing += guard.size;
+                standing.push((guard.size, guard.price.unwrap_or(stop.price)));
             }
         }
         self.judged.push(Part {
@@ -303,7 +312,7 @@ impl Cover {
             take_profit: stop.take_profit,
             entry,
             filled,
-            standing,
+            guards: standing,
             size: 0.,
             placed: None,
         });
@@ -312,12 +321,33 @@ impl Cover {
     /// Either view may trail the fill: a position one of them shows is one to protect.
     pub fn measure(&mut self, mut part: Part, read: f64, store: &Store, step: f64) {
         let held = read.max(stored_position(store, &part.entry.symbol, part.entry.side));
-        part.size = lot_floor(part.filled.min(held - part.standing).max(0.), step);
-        if part.size > 0. {
+        let standing: f64 = part
+            .guards
+            .iter()
+            .filter(|(size, price)| self.works(*size, *price, held))
+            .map(|(size, _)| size)
+            .sum();
+        part.size = lot_floor(part.filled.min(held - standing).max(0.), step);
+        if part.size <= 0. {
+            self.plain.push(part.entry);
+        } else if self.works(part.size, part.stop, held) {
             self.parts.push_back(part);
         } else {
+            self.warn(self.too_small(&part));
             self.plain.push(part.entry);
         }
+    }
+    /// Whether a listed stop this size would really close when it fires.
+    fn works(&self, size: f64, price: f64, held: f64) -> bool {
+        size * price >= self.least || size >= held * (1. - 1e-9)
+    }
+    fn too_small(&self, part: &Part) -> String {
+        format!(
+            "Cancelling your {}. The {} that filled is too small for a stop on {}, so it has no stop.",
+            part.named(),
+            part.size,
+            self.venue
+        )
     }
     /// Judging is over: these can be cancelled at once.
     pub fn end_judging(&mut self) -> Vec<Order> {
@@ -387,6 +417,13 @@ impl Cover {
         self.stage = Stage::Next;
         let mut next = Closed::Next;
         let missed = lot_floor((total - part.filled).max(0.), step);
+        // Beside what already filled, neither closes the whole position by itself any more.
+        let least = part.size.min(missed) * part.stop;
+        if missed > 0. && least < self.least {
+            self.said
+                .push((Level::Warn, late_fill_small(part, missed, self.venue)));
+            return Closed::Next;
+        }
         if missed > 0. {
             match mint(part.tag.as_deref()) {
                 Ok(id) => {
@@ -507,12 +544,7 @@ impl Cover {
                 };
                 self.stage = Stage::Next;
                 if proof.too_small {
-                    self.warn(format!(
-                        "Cancelling your {}. The {} that filled is too small for a stop on {}, so it has no stop.",
-                        part.named(),
-                        part.filled,
-                        self.venue
-                    ));
+                    self.warn(self.too_small(&part));
                     let live = store.and_then(|store| store.order(&part.entry.id));
                     return Failed::Cancel(Box::new(live.unwrap_or(&part.entry).to_owned()));
                 }
@@ -578,6 +610,13 @@ fn both_stops(part: &Part) -> String {
 fn late_fill_bare(part: &Part, size: f64) -> String {
     format!(
         "Your {} filled {size} more while it was being cancelled, and a stop for that part was not confirmed. Check your position and its stop.",
+        part.named()
+    )
+}
+
+fn late_fill_small(part: &Part, size: f64, venue: &str) -> String {
+    format!(
+        "Your {} filled {size} more while it was being cancelled. {venue} does not run stops this small, so part or all of what filled has no working stop. Check your position and its stop.",
         part.named()
     )
 }
