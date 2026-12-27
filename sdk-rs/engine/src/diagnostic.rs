@@ -15,6 +15,8 @@ const SENSITIVE_KEYS: &[&str] = &[
     "signing-key",
     "access-key",
     "access_key",
+    "access-sign",
+    "access_sign",
     "secondary_key",
     "apikey",
     "api_key",

@@ -29,6 +29,15 @@ fn credential_fields_never_reach_error_formatting() {
 }
 
 #[test]
+fn a_signature_header_loses_its_value() {
+    let said = "refused ACCESS-SIGN=made/up+value= for this order";
+    assert_eq!(
+        safe_cex_engine::diagnostic::scrub_text(said),
+        "refused ACCESS-SIGN=[redacted] for this order"
+    );
+}
+
+#[test]
 fn credential_fields_with_quotes_or_nested_values_are_redacted() {
     let secret = concat!("fixture-", "quoted afterspace");
     for message in [

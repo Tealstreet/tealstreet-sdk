@@ -1,6 +1,6 @@
 //! V5 API-key identity: a signed command Read on the engine's managed
 //! authority, with the read key when configured.
-use crate::{BybitLinear, Pending, Rest, Then, sign::Query};
+use crate::{BybitLinear, Pending, Rest, Then, sign::Query, signing_rejection};
 use safe_cex_engine::request_context::Context;
 use safe_cex_engine::{Cx, ErrorKind, Outcome, Response, VenueError};
 use serde::{Deserialize, Serialize};
@@ -57,7 +57,7 @@ fn parse(response: Response<'_>) -> Result<Identity, String> {
         return Err(if body.ret_msg.is_empty() {
             format!("Bybit account identity code {}", body.ret_code)
         } else {
-            body.ret_msg
+            signing_rejection(body.ret_code, &body.ret_msg).unwrap_or(body.ret_msg)
         });
     }
     let data = body

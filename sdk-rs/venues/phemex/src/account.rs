@@ -215,13 +215,14 @@ pub(crate) fn key_refusal(response: &Response<'_>) -> Option<safe_cex_engine::Ve
         return None;
     }
     // Phemex answers a key bound to another IP in plain text: 401 Request IP mismatch.
-    let detail = evidence
-        .as_ref()
-        .map_or_else(|| response.body.to_owned(), |e| e.msg.to_string());
+    let detail = evidence.as_ref().map_or_else(
+        || safe_cex_engine::diagnostic::scrub_text(response.body),
+        |e| e.msg.to_string(),
+    );
     let error = safe_cex_engine::VenueError::new(format!("Phemex refused the API key: {detail}"))
         .kind(safe_cex_engine::ErrorKind::AuthInvalid)
         .venue_message(detail.clone());
-    Some(if detail.contains("IP mismatch") {
+    Some(if response.body.contains("IP mismatch") {
         error.ip_whitelist_refused()
     } else {
         error
