@@ -7,6 +7,21 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-26 — TEAL-1214 raises Backpack, GRVT, KuCoin, WEEX and the combined ceiling
+
+`readPositions` on WEEX, Backpack, KuCoin, MEXC and GRVT adds each venue's numbered read, its waiters
+and its proof of a complete list. Measured locally at `a690b8c3ba3` with the pinned wasm-opt 132, web
+and Node equal; CI measures the pull request itself. The caps are rule 17 on that: plus the 10240 B
+reserve, rounded up to a KiB. MEXC measured 2267948 B and keeps its cap.
+
+| module | PR B (local) | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 20141985 | 20114432 | 20152320 |
+| backpack | 2468023 | 2459648 | 2479104 |
+| grvt | 2453951 | 2433024 | 2464768 |
+| kucoin | 2201348 | 2188288 | 2211840 |
+| weex | 2334060 | 2331648 | 2344960 |
+
 ## 2026-12-26 — #4682 raises the combined ceiling
 
 The long scaled order fix (TEAL-1219) on a master already 10847 B under the combined cap. CI measured

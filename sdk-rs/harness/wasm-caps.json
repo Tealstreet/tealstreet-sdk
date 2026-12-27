@@ -1,11 +1,11 @@
 {
   "schema": 1,
   "reserveBytes": 10240,
-  "combined": 20114432,
+  "combined": 20152320,
   "families": {
     "apexomni": 2436096,
     "asterdex": 2634752,
-    "backpack": 2459648,
+    "backpack": 2479104,
     "binance": 2778112,
     "bingx": 2646016,
     "bitget": 3225600,
@@ -16,10 +16,10 @@
     "coinbase": 2646016,
     "cryptocom": 2138112,
     "derive": 2276352,
-    "grvt": 2433024,
+    "grvt": 2464768,
     "hyperliquid": 2718720,
     "kraken": 2587648,
-    "kucoin": 2188288,
+    "kucoin": 2211840,
     "kucoinspot": 2916352,
     "lighter": 2625536,
     "mexc": 2274304,
@@ -29,7 +29,7 @@
     "phemex": 2469888,
     "polymarket": 1941504,
     "txflow": 2460672,
-    "weex": 2331648,
+    "weex": 2344960,
     "woo": 3185664
   }
 }
