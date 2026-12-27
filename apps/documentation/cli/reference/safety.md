@@ -351,6 +351,9 @@ so two devices never place a stop for the same position:
 - **Right after you start the CLI, an opening order waits for Auto SL.** It
   waits up to 5 seconds for Auto SL to be ready, then goes as above. If Auto SL
   is not ready by then, the order is refused and the message says why.
+- **Auto SL's stops trigger on mark price where the exchange offers it.** On
+  KuCoin they trigger on last price. Your own stop, or a planned stop sent with
+  your order, keeps the trigger price you chose.
 - **`breakeven` makes the stop yours.** Auto SL no longer moves a stop you set
   with `breakeven` or with `stop` for the whole position. `move` and `bump` do
   not do this: Auto SL moves its own stop back.

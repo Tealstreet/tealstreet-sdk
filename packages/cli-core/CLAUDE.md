@@ -330,6 +330,10 @@ wasm package from cli-core source (the web worker shares it): the standalone CLI
   the unsplit order. The CLI's one-shot commands have a host too, which admits without a tighten; without `autoStop` every opening is
   admitted synchronously. `updating` settings refuse an opening (`refuseUpdating`) except one deferred to that host,
   which waits for the read itself.
+- **Only Auto SL's own stop picks its trigger source (TEAL-1163, web #11740).** `autoStopTriggers` applies where the
+  admission names an `autoStopLeg`: mark where the venue offers it, KuCoin last (or its take profit's source, since it
+  sends one for both). The trader's own stop, and a planned stop the crate attaches, keep the source the order names.
+  Choosing it is the host's; the crate's `cli_gate` answers no source.
 - Auto SL ownership (TEAL-645, as web's settle): an admission whose order carries Auto SL's own stop returns
   `autoStopLeg`; its answer (ids, a journal's placed entry legs, or none; a batch's only where it answered exactly
   one id per order, in order; a failed batch's only by the entry element carrying the order's own client id, since a

@@ -341,29 +341,47 @@ describe('the host sends the store as data and applies the answer', () => {
   });
 });
 
-describe("the host sends the crate's stop on the venue's protective trigger (TEAL-755)", () => {
+describe("only Auto SL's own stop picks its trigger source (TEAL-755, TEAL-1163)", () => {
+  const { LastPrice, MarkPrice } = OrderStopTriggerType;
   const stopped = () => admitting(0.01, { stopLoss: 59_000 });
+  const autoStopped = () => admitting(0.01, { stopLoss: 59_000, autoStopLeg: { trigger: 59_000, restless: true } });
   const venue = (name: string, extra: Record<string, unknown> = {}) =>
     ({ ...exchangeWith(), name, ...extra }) as unknown as ExchangeLike;
 
-  it('overrides an explicit Last stop for a governed opening and preserves it outside enforced risk', () => {
+  it.each(['binance', 'bybit', 'okx', 'kucoin'])("keeps the source of the trader's own stop on %s", (name) => {
     admit = stopped();
-    const order = marketBuy(0.01, { stopLoss: 59_000, slTriggerType: OrderStopTriggerType.LastPrice });
-    expect(prepareCliOrder(exchangeWith(), order).slTriggerType).toBe(OrderStopTriggerType.MarkPrice);
-    setCliEnforcedRiskHost(undefined);
-    expect(prepareCliOrder(exchangeWith(), order).slTriggerType).toBe(OrderStopTriggerType.LastPrice);
+    for (const slTriggerType of [LastPrice, MarkPrice]) {
+      const sent = prepareCliOrder(venue(name), marketBuy(0.01, { stopLoss: 59_000, slTriggerType }));
+      expect(sent).toMatchObject({ stopLoss: 59_000, slTriggerType });
+    }
+    // none named: the venue's default, as outside enforced risk
+    expect(prepareCliOrder(venue(name), marketBuy(0.01, { stopLoss: 59_000 }))).not.toHaveProperty('slTriggerType');
   });
 
+  it.each([['binance'], ['bybit'], ['okx'], ['kucoin'], ['bitget', 'uta'], ['bitget', 'classic']])(
+    'keeps the source on a planned stop the crate attaches on %s %s',
+    (name, bitgetAccountMode) => {
+      admit = stopped();
+      const sent = prepareCliOrder(venue(name, { bitgetAccountMode }), marketBuy(0.01, { slTriggerType: LastPrice }));
+      expect(sent).toMatchObject({ stopLoss: 59_000, slTriggerType: LastPrice });
+    },
+  );
+
   it.each([
-    ['uta', OrderStopTriggerType.MarkPrice],
-    ['classic', OrderStopTriggerType.LastPrice],
-    [undefined, OrderStopTriggerType.LastPrice],
-  ] as const)('selects the supported Bitget %s entry stop trigger', (bitgetAccountMode, expected) => {
-    admit = stopped();
-    const sent = prepareCliOrder(
-      venue('bitget', { bitgetAccountMode }),
-      marketBuy(0.01, { slTriggerType: OrderStopTriggerType.LastPrice }),
-    );
+    ['bybit', undefined, MarkPrice],
+    ['okx', undefined, MarkPrice],
+    ['bitget', 'uta', MarkPrice],
+    // no source of ours where the venue lists none for an entry: the order's own stays
+    ['bitget', 'classic', LastPrice],
+    ['bitget', undefined, LastPrice],
+    ['hyperliquid', undefined, LastPrice],
+    ['apexomni', undefined, OrderStopTriggerType.IndexPrice],
+    // a mark stop there cannot be moved without an open book (the crate's `MARK_UNMAINTAINABLE`)
+    ['kucoin', undefined, LastPrice],
+  ] as const)("picks the source of Auto SL's own stop on %s (%s): %s", (name, bitgetAccountMode, expected) => {
+    admit = autoStopped();
+    const slTriggerType = name === 'kucoin' ? MarkPrice : LastPrice;
+    const sent = prepareCliOrder(venue(name, { bitgetAccountMode }), marketBuy(0.01, { slTriggerType }));
     expect(sent).toMatchObject({ stopLoss: 59_000, slTriggerType: expected });
   });
 
@@ -384,8 +402,9 @@ describe("the host sends the crate's stop on the venue's protective trigger (TEA
 
   it.each([
     [undefined, undefined],
-    [OrderStopTriggerType.LastPrice, OrderStopTriggerType.LastPrice],
-  ])("leaves a governed KuCoin bracket on the caller's TP/SL sources (%s, %s)", (slTriggerType, tpTriggerType) => {
+    [LastPrice, LastPrice],
+    [MarkPrice, MarkPrice],
+  ])("leaves a trader's KuCoin bracket on their TP/SL sources (%s, %s)", (slTriggerType, tpTriggerType) => {
     admit = stopped();
     const sent = prepareCliOrder(
       venue('kucoin'),
@@ -396,13 +415,34 @@ describe("the host sends the crate's stop on the venue's protective trigger (TEA
     expect(sent.tpTriggerType).toBe(tpTriggerType);
   });
 
-  it('uses Mark for a governed KuCoin stop without a TP, dropping a stray TP source', () => {
-    // KuCoin sends one shared source, the TP's when one is set, so a stray TP source would override Mark
-    admit = stopped();
-    const sent = prepareCliOrder(venue('kucoin'), marketBuy(0.01, { tpTriggerType: OrderStopTriggerType.LastPrice }));
-    expect(sent.slTriggerType).toBe(OrderStopTriggerType.MarkPrice);
-    expect(sent.tpTriggerType).toBeUndefined();
+  it.each([
+    [undefined, LastPrice],
+    [LastPrice, LastPrice],
+    [MarkPrice, MarkPrice],
+  ])("puts Auto SL's stop on KuCoin on the take profit's source (%s): %s", (tpTriggerType, expected) => {
+    // KuCoin sends one source for both attached legs and refuses two different ones
+    admit = autoStopped();
+    const order = marketBuy(0.01, {
+      takeProfit: 62_000,
+      tpTriggerType,
+      slTriggerType: OrderStopTriggerType.IndexPrice,
+    });
+    expect(prepareCliOrder(venue('kucoin'), order)).toMatchObject({ tpTriggerType: expected, slTriggerType: expected });
   });
+
+  it.each([
+    ["the trader's", stopped, MarkPrice],
+    ["Auto SL's", autoStopped, LastPrice],
+  ] as const)(
+    'drops a stray KuCoin TP source beside %s stop with no TP, which it would override',
+    (_, answer, expected) => {
+      admit = answer();
+      const order = marketBuy(0.01, { slTriggerType: MarkPrice, tpTriggerType: OrderStopTriggerType.IndexPrice });
+      const sent = prepareCliOrder(venue('kucoin'), order);
+      expect(sent.slTriggerType).toBe(expected);
+      expect(sent.tpTriggerType).toBeUndefined();
+    },
+  );
 
   it.each(['binance', 'kucoin'])("keeps the caller's sources on a %s buy the crate sends reduce-only", (name) => {
     admit = admitting(0.01, { reduceOnly: true });
