@@ -205,21 +205,30 @@ const sleeper = (t, r) => {
 };
 const answering = () => ({ bind: () => ({ ready: () => true, dispatch: () => Promise.resolve({ status: 200, body: new Uint8Array() }) }) });
 
-test('an order the device slept on before it was sent is refused, not sent late', async (t) => {
-  for (const [slept, sent] of [[60_000, false], [0, true]]) {
-    await t.test(`${slept} ms`, async (t) => {
-      const r = rig(answering);
+test('an order not yet sent loses the time the clock left out, and is refused when none remains', async (t) => {
+  // The packet allows 1000 ms.
+  for (const [missed, left] of [[0, 1000], [300, 700], [999, 1], [1000, undefined], [60_000, undefined]]) {
+    await t.test(`${missed} ms`, async (t) => {
+      const allowed = [];
+      const r = rig(({ timeoutMs }) => { allowed.push(timeoutMs); return answering(); });
       const { asleep } = sleeper(t, r);
       let command;
       r.host.engine.command = (json) => { command = JSON.parse(json).command; return ''; };
       r.host.engine.httpCommandOwner = () => command;
-      const result = r.host.command({ op: 'placeOrders', orders: [] }).catch((error) => error);
-      asleep(slept);
+      const result = r.host.command({ op: 'placeOrders', orders: [] });
+      asleep(missed);
       r.host.execute({ ...prepare, requestClass: 2 });
       await tick();
-      assert.equal(r.events.some(([kind]) => kind === 'claim'), sent);
-      r.host.execute({ op: 'done', command, ...(sent ? { result: '[]' } : { error: 'failed', detail: { message: 'failed', outcome: 'notSent' } }) });
-      if (!sent) assert.deepEqual([(await result).outcome, (await result).kind], ['notSent', 'timeout']);
+      assert.deepEqual(allowed, left === undefined ? [] : [left]);
+      assert.deepEqual(r.events.filter(([kind]) => kind === 'failed'), left === undefined ? [['failed', token, 'timedOut']] : []);
+      // What follows a write already out, like the stop of an entry, keeps all of its time.
+      if (left !== undefined) {
+        asleep(60_000);
+        r.host.execute({ ...prepare, requestClass: 2 });
+        await tick();
+        assert.deepEqual(allowed, [left, 1000]);
+      }
+      r.host.execute({ op: 'done', command, result: '[]' });
       await result;
       r.host.dispose();
     });
@@ -244,17 +253,26 @@ test('the clock is told of a sent write until its answer is in, and never of a r
 });
 
 test('an older-style request is covered the same way, whatever ends it', async (t) => {
-  for (const [method, ending, expected] of [['POST', 'answer', 1], ['DELETE', 'failure', 1], ['GET', 'answer', 0]]) {
-    await t.test(`${method} ${ending}`, async (t) => {
+  const order = 'https://venue.test/order';
+  for (const [method, ending, expected, url] of [
+    ['POST', 'answer', 1, order], ['DELETE', 'failure', 1, order], ['GET', 'answer', 0, order],
+    ['POST', 'answer', 0, 'https://api.kraken.com/0/private/OpenOrders'], ['POST', 'answer', 1, 'https://api.kraken.com/0/private/AddOrder'],
+    ['POST', 'answer', 0, 'https://trades.grvt.io/full/v1/positions'], ['POST', 'answer', 1, 'https://trades.grvt.io/full/v1/create_order'],
+    ['POST', 'answer', 1, 'https://trades.grvt.io/full/v1/set_initial_leverage'], ['POST', 'answer', 1, 'https://api-evm.orderly.org/v1/order'],
+  ]) {
+    await t.test(`${method} ${url} ${ending}`, async (t) => {
       let settle;
       const r = rig(answering);
       const { waiting } = sleeper(t, r);
-      r.host.transport.request = () => new Promise((resolve, reject) => {
+      let asked;
+      r.host.transport.request = (packet) => new Promise((resolve, reject) => {
+        asked = packet;
         settle = () => (ending === 'answer' ? resolve({ status: 200, body: new Uint8Array() }) : reject(new Error('cut off')));
       });
-      r.host.execute({ op: 'http', request: 9, method, url: 'https://venue.test/order', headers: [], body: '{}' });
+      r.host.execute({ op: 'http', request: 9, method, url, headers: [], body: '{}' });
       await tick();
       assert.equal(waiting.size, expected);
+      assert.equal(asked.requestClass, method === 'POST' && !expected ? 'read' : undefined);
       settle();
       await tick();
       assert.equal(waiting.size, 0);

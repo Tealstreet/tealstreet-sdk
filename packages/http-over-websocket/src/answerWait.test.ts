@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
-import { ANSWER_GRACE_MS, startAnswerWait } from './answerWait';
+import { ANSWER_GRACE_MS, LATE_MS, startAnswerWait } from './answerWait';
 
 beforeEach(() => void vi.useFakeTimers());
 afterEach(() => void vi.useRealTimers());
 
-/** The device sleeps: its clock moves on, and its overdue timers run on waking. */
-const sleep = (ms: number) => {
-  vi.setSystemTime(Date.now() + ms);
+/** The device sleeps until `late` after the next timer was due, and runs it on waking. */
+const sleep = (late: number) => {
+  vi.setSystemTime(Date.now() + late);
   vi.advanceTimersToNextTimer();
 };
 
@@ -17,6 +17,19 @@ it('ends on time when the device is awake', () => {
   vi.advanceTimersByTime(19_999);
   expect(expire).not.toHaveBeenCalled();
   vi.advanceTimersByTime(1);
+  expect(expire).toHaveBeenCalledOnce();
+});
+
+it.each([
+  ['a sleep that ends 8 s after the limit', 28_000, false],
+  ['just over the threshold', 20_000 + LATE_MS + 1, false],
+  ['just under the threshold', 20_000 + LATE_MS, true],
+])('%s', (_, wokeAfter, ends) => {
+  const expire = vi.fn();
+  startAnswerWait(20_000, expire, () => true);
+  sleep(wokeAfter - 20_000);
+  expect(expire).toHaveBeenCalledTimes(ends ? 1 : 0);
+  vi.advanceTimersByTime(ANSWER_GRACE_MS);
   expect(expire).toHaveBeenCalledOnce();
 });
 

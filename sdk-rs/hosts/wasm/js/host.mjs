@@ -146,9 +146,9 @@ const UNANSWERED_OPS = new Set([
 const CHUNK_BYTES = 16 * 1024;
 const MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
-/** An order write's time limit in the engine. */
-const UNSENT_WRITE_LIMIT_MS = 20_000;
-const SLEEP_GAP_MS = 10_000;
+/** Reads that Kraken Spot, KuCoin and GRVT take as a POST. Any other older-style POST counts as a write. */
+const POSTED_READ = new RegExp('^https://[^/]+(?:/0/private/(?:Balance|OpenOrders|GetWebSocketsToken)|/api/v1/bullet-(?:private|public)'
+  + '|/(?:full|lite)/v1/(?:positions|order|open_orders|[a-z_]+_(?:history|summary)|get_[a-z_]+|all_instruments|book|mini|kline))$');
 const COMMAND_WAIT_ORDERS = 32;
 const COMMAND_WAIT_PER_ORDER_MS = 2_000;
 const MAX_COMMAND_WAIT_MS = 2_147_483_647;
@@ -756,8 +756,11 @@ export class EngineHost {
         receiptKey: `${this.receiptSession ??= receiptSession(this.entropy)}:${reply}`, commandId: reply, orderIdentities: [] };
     } catch (error) { return Promise.reject(error); }
     if (reply !== undefined && assertCurrent) this.commandAdmissions.set(reply, assertCurrent);
-    const sendCheck = WRITE_COMMANDS.has(command.op) ? this.unsentLimit(beforeSend) : beforeSend;
-    if (reply !== undefined && sendCheck) this.commandSendChecks.set(reply, { check: sendCheck, wrote: false });
+    const timed = this.transport.awaitAnswer && WRITE_COMMANDS.has(command.op) && typeof this.engine.httpCommandOwner === 'function';
+    if (reply !== undefined && (beforeSend || timed)) {
+      this.commandSendChecks.set(reply, { check: beforeSend, wrote: false,
+        ...(timed ? { wall: Date.now(), startedAt: this.transport.now() } : {}) });
+    }
     const promise = reply === undefined
       ? Promise.resolve()
       : new Promise((resolve, reject) => this.commands.set(reply, { resolve, reject, identity, onEvent, onStage,
@@ -843,28 +846,20 @@ export class EngineHost {
     }
   }
 
-  /** How long a timer that just fired still has to run, when a sleep was left out of the engine's time. */
+  /** How long a timer that just fired still has to run, when the engine's time left something out. */
   sleptBefore(at) {
     if (!this.transport.awaitAnswer) return 0;
     const early = at - this.transport.now();
-    return early > 1_000 ? early : 0;
+    // A browser's own timer may run a fraction of a millisecond early.
+    return early > 1 ? early : 0;
   }
 
   /**
-   * `check`, plus a write's own limit: an order the device slept on before anything of it was sent must
-   * not go out late. The engine's time leaves the sleep out, so it cannot tell.
+   * What the engine's time left out since `send`'s command began. An order still unsent does not get it:
+   * the engine cannot tell, so it would let the order go out that much late.
    */
-  unsentLimit(check) {
-    if (!this.transport.awaitAnswer || typeof this.engine.httpCommandOwner !== 'function') return check;
-    const wall = Date.now();
-    const startedAt = this.transport.now();
-    return () => {
-      const elapsed = Date.now() - wall;
-      if (elapsed >= UNSENT_WRITE_LIMIT_MS && elapsed - (this.transport.now() - startedAt) > SLEEP_GAP_MS) {
-        throw new ExchangeError('Request timed out', { kind: 'timeout', outcome: 'notSent' });
-      }
-      return check?.();
-    };
+  leftOut(send) {
+    return Math.max(0, Date.now() - send.wall - (this.transport.now() - send.startedAt));
   }
 
   /** A response arrived for a request `owner` owns. */
@@ -1343,7 +1338,8 @@ export class EngineHost {
         signal: controller.signal,
       };
       let response;
-      if (packet.method !== 'GET') answered = this.transport.awaitAnswer?.();
+      if (packet.method !== 'GET' && POSTED_READ.test(packet.url)) packet.requestClass = 'read';
+      else if (packet.method !== 'GET') answered = this.transport.awaitAnswer?.();
       if (action.deadlineMs === undefined) {
         response = await this.transport.request(packet);
       } else {

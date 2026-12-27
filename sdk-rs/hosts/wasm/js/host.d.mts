@@ -165,7 +165,7 @@ export interface Transport {
   /** Upgrade headers must be supported without dropping authentication. */
   webSocketHeaders?: boolean;
   now(): number;
-  /** A write went out: until the returned call, `now` leaves out any time the device sleeps. */
+  /** A write is going out: until the returned call, `now` leaves out any time the page does not run. */
   awaitAnswer?(): () => void;
   connect(
     url: string,

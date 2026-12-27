@@ -39,7 +39,7 @@ const sleep = (ms: number) => {
   }
 };
 
-const { actions, limitBuy, openClient, trader, tunnel, venue } = await import('./test-page.mjs');
+const { actions, limitBuy, openClient, server, trader, tunnel, venue } = await import('./test-page.mjs');
 later(() => {
   console.error('Timed out');
   process.exit(1);
@@ -88,7 +88,6 @@ let tunnelled: { socket: any; nonce: string } | undefined;
 for (const [index, { token, sent, hold, answer, grace }] of routes.entries()) {
   const client = openClient(token);
   let exchange = await trader(client, `Trader ${index}`);
-  hold();
   let result: Promise<string> | undefined;
   const start = async () => {
     const before = sent.length;
@@ -96,11 +95,21 @@ for (const [index, { token, sent, hold, answer, grace }] of routes.entries()) {
     while (sent.length === before) await wait(10);
     await wait();
   };
-  await start();
-  sleep(60_000);
-  await wait();
-  answer();
-  assert.equal(await result, 'accepted', `route ${index}: an answer that arrived was thrown away`);
+  // The limit is 20 s. Waking soon after it counts as much as a long sleep, and a busy page is no sleep.
+  for (const ms of [3_000, 21_500, 25_000, 28_000, 60_000]) {
+    hold();
+    await start();
+    const connection = tunnel.socket;
+    const hosted = server.inits.at(-1)!.socket;
+    sleep(ms);
+    await wait();
+    answer();
+    assert.equal(await result, 'accepted', `route ${index}: an answer that arrived was thrown away after ${ms} ms`);
+    if (ms > 10_000) continue;
+    await wait(200);
+    assert.equal(server.inits.at(-1)!.socket, hosted, `route ${index}: a busy page opened a new connection`);
+    assert.equal(tunnel.socket, connection);
+  }
 
   // The guarantee: once the time runs out, the order is unknown and nothing is ever sent again.
   const staysUnknown = async (count: number) => {

@@ -1,12 +1,16 @@
-/** Longer than this between two moments that should be close together means the device slept. */
-export const SLEEP_GAP_MS = 10_000;
+/**
+ * A timer this late means the page did not run: it slept, was busy, or is a slowed background tab. Use
+ * it only to give a sent write more time. Dropping a connection or distrusting data needs a longer gap
+ * (`cosigned/pulse.ts`), or a busy page would count as a sleep.
+ */
+export const LATE_MS = 1_000;
 /** What a write that was already sent still gets for its answer when its time ran out during a sleep. */
 export const ANSWER_GRACE_MS = 5_000;
-// A hidden tab's timers can run a minute late each time, which looks like a new sleep.
-const MAX_GRACES = 3;
+/** A hidden tab's timers can run a minute late each time, so extra time ends here. */
+export const MAX_GRACES = 3;
 
 /**
- * Runs `expire` after `ms`; returns the cancel. A timer that ran out while the device slept fires on
+ * Runs `expire` after `ms`; returns the cancel. A timer that ran out while the page did not run fires on
  * waking, before an answer that already arrived is read, so a sent write waits a little longer.
  */
 export const startAnswerWait = (ms: number, expire: () => void, isSentWrite: () => boolean): (() => void) => {
@@ -15,7 +19,7 @@ export const startAnswerWait = (ms: number, expire: () => void, isSentWrite: () 
   const arm = (wait: number) => {
     const dueAt = Date.now() + wait;
     timer = setTimeout(() => {
-      if (graces < MAX_GRACES && Date.now() - dueAt > SLEEP_GAP_MS && isSentWrite()) {
+      if (graces < MAX_GRACES && Date.now() - dueAt > LATE_MS && isSentWrite()) {
         graces++;
         arm(ANSWER_GRACE_MS);
       } else expire();

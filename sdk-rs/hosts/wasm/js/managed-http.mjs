@@ -115,7 +115,7 @@ export class ManagedHttp {
     this.assertCurrent(resource);
     const send = resource.sendCheck;
     // A command that has begun must finish: its next request may be the stop of an entry already placed.
-    if (!send || send.wrote) return;
+    if (!send?.check || send.wrote) return;
     try {
       if (send.check() !== undefined) throw new Error('Invalid send check');
     } catch (error) {
@@ -272,7 +272,11 @@ export class ManagedHttp {
       const classCode = action.requestClass;
       const requestClass = Number.isInteger(classCode) ? requestClasses[classCode] : undefined;
       if (requestClass) resource.requestClass = requestClass;
-      const prepared = await host.transport.prepareHttp({ ...action.packet, readClass, headers: Object.fromEntries(action.packet.headers), intent: action.intent, onPreparationStage: (stage, route) => this.notePreparation(token, resource, stage, route), ...(requestClass ? { requestClass } : {}), signal: resource.controller.signal });
+      const send = resource.sendCheck;
+      const leftOut = send?.wall !== undefined && !send.wrote && resource.requestClass === 'orderWrite' ? host.leftOut(send) : 0;
+      const timeoutMs = action.packet.timeoutMs - leftOut;
+      if (timeoutMs <= 0) { this.fail(token, resource, 'timedOut'); return; }
+      const prepared = await host.transport.prepareHttp({ ...action.packet, ...(leftOut ? { timeoutMs } : {}), readClass, headers: Object.fromEntries(action.packet.headers), intent: action.intent, onPreparationStage: (stage, route) => this.notePreparation(token, resource, stage, route), ...(requestClass ? { requestClass } : {}), signal: resource.controller.signal });
       if (!this.live(token, resource) || !host.invoke(host.engine.httpPreparationPending, token)) {
         prepared?.cancel?.();
         if (this.live(token, resource)) this.cancel(token);

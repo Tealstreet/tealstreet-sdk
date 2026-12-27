@@ -22,17 +22,24 @@ cannot reenter Rust during a clock read or physical HTTP handoff.
 Some devices' monotonic clock keeps running in suspend. There every limit on a write used to pass
 before its answer was read, and an accepted order was reported unknown. While a write is unanswered
 (`Transport.awaitAnswer`, called by the host for managed and older-style requests alike) the default
-transport reads its clock every 2 s and leaves a gap of more than 10 s out of `now()`, so such a sleep
-looks to the engine like one on a device whose clock stops: UTC is corrected as described below, and
-a host timer that wakes early is set again.
+transport reads its clock every 0.5 s (`awakeClock.ts`). A read more than 1 s overdue means the page did
+not run, and the overdue time is left out of `now()`. To the engine that looks like a sleep on a device
+whose clock stops: UTC is corrected as described below, and a host timer that wakes early is set again.
 
-- **An answer that arrived always wins.** A limit that passed during the sleep gives a sent write 5 s
+- **An answer that arrived always wins.** A limit that ran more than 1 s late gives a sent write 5 s
   more, once per sleep and at most three times (`startAnswerWait`, `http-over-websocket`). Time that
   was left is kept. The trade tunnel's old socket closes after 2 s, as new orders wait for the next one.
 - **No answer stays unknown** and is never resent.
-- **A write that was not sent gets no extra time**: the host refuses it `notSent` once 20 s of wall
-  time have passed, unless an earlier request of its command is already out.
-- Reads get nothing extra, so old account data is not taken for new.
+- **A write that was not sent gets no extra time**: the host takes what the clock left out off its limit,
+  and refuses it `notSent` when nothing remains, unless an earlier request of its command is already out.
+  Older-style requests rely on the wall-clock checks of `prepareFetch` and the tunnel's `dispatch`.
+- **A busy page or a slowed background tab counts as late too.** That only gives a sent write more time.
+  A tab hidden for minutes runs its timers once a minute, so the engine's time nearly stops while a write
+  is unanswered; the clock leaves time out at most three times after a write goes out, as its limit does. `LATE_MS` must not decide anything else:
+  dropping a connection or distrusting data takes the 10 s of `cosigned/pulse.ts`. The tunnel's silence
+  timer needs no threshold: it reconnects either way, up to 2 s later while a request waits.
+- Reads get nothing extra, so old account data is not taken for new. Older-style requests carry no class:
+  the host knows the reads that a venue takes as a POST (`POSTED_READ`).
 - **Only HTTP writes are covered.** No venue sends orders over a WebSocket today; one that does needs its
   own handling, because nothing there tells the clock that an order is unanswered.
 
