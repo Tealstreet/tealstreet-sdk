@@ -370,6 +370,7 @@ fn a_new_trade_never_waits_out_the_last_ones_failed_moves() {
                 true,
                 true,
                 false,
+                false,
                 &|_, _| false,
                 world.now,
             );
@@ -1684,6 +1685,7 @@ fn round_and_pass(world: &mut World) {
         world.positions_complete,
         true,
         world.orders_stale,
+        world.positions_stale,
         &|_, _| false,
         world.now,
     );
@@ -2121,6 +2123,44 @@ fn an_excluded_side_is_untouched_until_seen_flat() {
     assert!(!world.amends().is_empty());
 }
 
+// TEAL-1099: a side missing from an out-of-date positions list, or shown at zero there, may still be open, however
+// long that lasts. Its exclusion, judged or pending, ends on the first current list without it
+#[test]
+fn an_out_of_date_positions_list_never_ends_an_exclusion() {
+    for mark in ["pending", "excluded"] {
+        for rows in [vec![], vec![long(0.0)]] {
+            let mut world = World::new();
+            if mark == "pending" {
+                let pending = json!({ACCOUNT: {SYMBOL: {"long": "pending"}}});
+                world.state.set_auto_stop_excluded(&pending);
+            } else {
+                world
+                    .state
+                    .set_auto_stop_exclusions(&[crate::host::state::SideRef {
+                        account: ACCOUNT.into(),
+                        symbol: SYMBOL.into(),
+                        side: PositionSide::Long,
+                    }]);
+            }
+            let left_alone = |world: &World| {
+                let (state, side) = (&world.state, PositionSide::Long);
+                state.is_auto_stop_excluded(ACCOUNT, SYMBOL, side)
+                    || state.is_auto_stop_exclusion_pending(ACCOUNT, SYMBOL, side)
+            };
+            world.positions = rows;
+            world.positions_stale = true;
+            for _ in 0..3 {
+                world.pass();
+                assert!(left_alone(&world), "{mark}");
+                world.advance(60_000.0);
+            }
+            world.positions_stale = false;
+            world.pass();
+            assert!(!left_alone(&world), "{mark}");
+        }
+    }
+}
+
 // TS: "does no maintenance or tightening with auto SL off"
 #[test]
 fn does_nothing_with_auto_stop_loss_off() {
@@ -2477,6 +2517,27 @@ fn a_tighten_moves_only_looser_own_stops() {
         .collect();
     assert_eq!(ids, vec!["loose".to_owned()]);
     assert!(!tighten_lacks_full(Some(&plan)));
+}
+
+// TEAL-1099: an own leg is still known as ours after a list that is out of date missed its position
+#[test]
+fn an_out_of_date_positions_list_never_ends_a_side_seen_open() {
+    let mut world = World::new();
+    world.pass();
+    *world.pricing.answer.borrow_mut() = Some(Box::new(|_: &Book| {
+        AutoStopOrRefused::None(crate::types::AutoStopNone {
+            reason: AutoStopNoneReason::Flat,
+            blocked_by: None,
+            min_stop_distance_percent: None,
+        })
+    }));
+    world.positions = Vec::new();
+    for stale in [true, false] {
+        world.positions_stale = stale;
+        world.pass();
+        let seen = &world.maintainer.sides_seen_open;
+        assert_eq!(seen.is_empty(), !stale, "stale: {stale}");
+    }
 }
 
 // TS: forgetSideTrigger on a flat side ("nothing on the side: its next trade starts with no memory of this
@@ -3185,6 +3246,25 @@ fn bitunix_waits_for_the_traders_stop_to_be_put_back() {
     assert_eq!(world.placed(), vec![(58_000.0, 0.0)]);
 }
 
+// TEAL-1099: a side missing from an out-of-date positions list keeps its wait for the stop's return
+#[test]
+fn an_out_of_date_positions_list_never_ends_the_wait_for_a_put_back() {
+    for (stale, placed) in [(true, 0), (false, 1)] {
+        let mut world = World::new();
+        world.exchange = "bitunix".into();
+        world.set_orders(vec![untagged(stop("77__9__sl", 55_000.0))]);
+        world.pass();
+        world.set_orders(Vec::new());
+        world.positions_stale = stale;
+        let position = std::mem::take(&mut world.positions);
+        world.pass();
+        world.positions = position;
+        world.clear();
+        world.pass();
+        assert_eq!(world.placed().len(), placed, "stale: {stale}");
+    }
+}
+
 // TS: "counts from when the old stop is gone, and waits 20 seconds at most" (TEAL-939)
 #[test]
 fn bitunix_counts_the_put_back_from_the_old_stop_gone_and_waits_20_s_at_most() {
@@ -3752,8 +3832,8 @@ fn a_symbol_left_with_nothing_ends_its_window_and_is_forgotten() {
     world.venue = Box::new(refused_by_venue);
     world.pass();
     world.clear();
-    // an incomplete list proves nothing: the window stays open
-    let round = |world: &mut World, complete: bool| {
+    // an incomplete list proves nothing, nor does an out-of-date one (TEAL-1099): the window stays open
+    let round = |world: &mut World, complete: bool, stale: bool| {
         world.maintainer.begin_account_round(
             &mut world.state,
             ACCOUNT,
@@ -3764,14 +3844,20 @@ fn a_symbol_left_with_nothing_ends_its_window_and_is_forgotten() {
             complete,
             true,
             false,
+            stale,
             &|_, _| false,
             world.now + 1_000.0,
         );
         world.events.extend(world.maintainer.take_events());
     };
-    round(&mut world, false);
-    assert!(world.records().is_empty());
-    round(&mut world, true);
+    assert!(!world.maintainer.sides_seen_open.is_empty());
+    for (complete, stale) in [(false, false), (true, true)] {
+        round(&mut world, complete, stale);
+        assert!(world.records().is_empty(), "{complete} {stale}");
+        assert!(!world.maintainer.sides_seen_open.is_empty());
+    }
+    round(&mut world, true, false);
+    assert!(world.maintainer.sides_seen_open.is_empty());
     let records = world.records();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0]["endReason"], "flat");

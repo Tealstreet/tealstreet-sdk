@@ -65,6 +65,7 @@ import type {
 import type { BaseWebSocket } from '../base.ws';
 import type { ClientOrderIdRule, ClientOrderLookup } from '../clientOrderId';
 import type { LighterAccountTier } from '../lighter/lighter.account-tier';
+import type { AccountDataSource } from './accountDataGate';
 import type { ChaseEnd } from './algoControlWatch';
 import type { AsterDEXPublicSetup } from './asterdexSignerSetup';
 import type { PageCandleLease } from './pageCandleSources';
@@ -161,6 +162,7 @@ import { parseLighterApiKeyIndex } from '../lighter/lighter.utils';
 import { BROKER_ID as OKX_BROKER_ID } from '../okx/okx.types';
 import { BROKER_ID as PHEMEX_BROKER_ID } from '../phemex/phemex.types';
 import { txflowClientOrderIdRule } from '../txflow/txflow.client-id';
+import { captureAccountData } from './accountDataGate';
 import { AlgoControlWatch, tabSeenEnds } from './algoControlWatch';
 import { mapAsterDEXSignerSetup } from './asterdexSignerSetup';
 import { assertBetaAccount, assertBetaVenue, BETA_VENUES, isBetaVenue } from './betaVenues';
@@ -753,6 +755,13 @@ export class RustEngineExchange extends BaseExchange {
   setWorkerOwner = (source: () => { ownerId: string; generation: number } | undefined): void => {
     if (typeof source !== 'function') throw new TypeError('Worker owner source must be a function');
     this.workerOwnerSource = source;
+  };
+
+  private accountDataSource?: AccountDataSource;
+
+  /** For a host whose connection can go silent: writes priced or sized from old data are refused `notSent`. */
+  setAccountDataSource = (source: AccountDataSource): void => {
+    this.accountDataSource = source;
   };
 
   // A per-account OKX sub-broker code prefixes minted IDs as the engine's `tag` does.
@@ -2660,6 +2669,28 @@ export class RustEngineExchange extends BaseExchange {
     };
   };
 
+  private finishing = false;
+
+  /**
+   * Sends a write that completes one already begun, such as the stop of an entry that was placed: it goes
+   * out even while the account data is old. `part` must call the exchange before it awaits.
+   */
+  finishWrite = <T>(part: () => T): T => {
+    const outer = this.finishing;
+    this.finishing = true;
+    try {
+      return part();
+    } finally {
+      this.finishing = outer;
+    }
+  };
+
+  /** Asked at admission, after each wait and before each send, never of an answer: a pause can fall anywhere. */
+  private captureCurrentData = (method: string, args: unknown[]): (() => void) | undefined => {
+    const source = this.finishing ? undefined : this.accountDataSource;
+    return source && captureAccountData(source, method, args);
+  };
+
   private capturePageWriteAdmission = (method: string, args: unknown[]): (() => void) => {
     const admitted = this.isWorkerMirror ? this.captureWorkerAdmission() : undefined;
     const assertCurrent = () => admitted?.(method, args);
@@ -2745,6 +2776,9 @@ export class RustEngineExchange extends BaseExchange {
     if (bulkCancel) this.pageBulkCancels += 1;
     try {
       if (this.isDelegatedMirror) throw this.pageWriterUnavailable(method);
+      const { finishing } = this;
+      const assertCurrentData = this.captureCurrentData(method, args);
+      assertCurrentData?.();
       const admitted = this.captureWorkerAdmission();
       if (!this.frameFedSettled) await this.untilFrameFedSettled(method);
       admitted?.(method, args);
@@ -2774,7 +2808,8 @@ export class RustEngineExchange extends BaseExchange {
       admitted?.(method, args);
       if (this.isDisposed) throw this.workerOwnerChanged(method, args);
       if (this.isDelegatedMirror) throw this.pageWriterUnavailable(method);
-      return await send();
+      assertCurrentData?.();
+      return await (finishing ? this.finishWrite(send) : send());
     } catch (error) {
       const callerReports =
         (this.options.callerReportsPlacementFailures || isOrderFenced(error)) &&
@@ -3777,12 +3812,14 @@ export class RustEngineExchange extends BaseExchange {
       timing,
       timeoutMs,
       assertCurrent,
+      beforeSend,
       cancelRequestId,
     }: {
       report?: boolean;
       timing?: WriteTiming;
       timeoutMs?: number;
       assertCurrent?: () => void;
+      beforeSend?: () => void;
       cancelRequestId?: string;
     } = {},
   ): Promise<T> => {
@@ -3806,6 +3843,7 @@ export class RustEngineExchange extends BaseExchange {
       }
       const options = {
         ...(assertCurrent ? { assertCurrent } : {}),
+        ...(beforeSend ? { beforeSend } : {}),
         ...(timing ? { onStage: timing.mark } : {}),
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       };
@@ -3914,12 +3952,18 @@ export class RustEngineExchange extends BaseExchange {
     command: { op: string; [field: string]: unknown },
     assertCurrent?: () => void,
     cancelRequestId?: string,
+    beforeSend?: () => void,
   ): Promise<T> => {
     try {
       if (command.op === 'placeOrders' || command.op === 'amendOrder' || command.op === 'amendOrderWithSymbol') {
         this.assertAcceptingNewOrders();
       }
-      const result = await this.command<T>(command, { timing: claimed.timing, assertCurrent, cancelRequestId });
+      const result = await this.command<T>(command, {
+        timing: claimed.timing,
+        assertCurrent,
+        beforeSend,
+        cancelRequestId,
+      });
       if (claimed.owned) emitWriteTiming(this, claimed.timing, 'ok');
       return result;
     } catch (error) {
@@ -3937,7 +3981,12 @@ export class RustEngineExchange extends BaseExchange {
 
   placeOrders = async (orders: AsterDEXPlaceOrderOpts[]) => {
     this.assertAcceptingNewOrders();
-    const assertCurrent = this.capturePageWriteAdmission('placeOrders', [orders]);
+    const assertOwner = this.capturePageWriteAdmission('placeOrders', [orders]);
+    const assertCurrentData = this.captureCurrentData('placeOrders', [orders]);
+    const assertCurrent = () => {
+      assertOwner();
+      assertCurrentData?.();
+    };
     const timing = claimWriteTiming('placeOrders');
     const ready = this.writeCapabilitiesFor('placeOrders');
     const capabilities = ready instanceof Promise ? await ready : ready;
@@ -3996,7 +4045,8 @@ export class RustEngineExchange extends BaseExchange {
     if (capabilities.stpControls) for (const order of orders) this.validateAsterStp(order.stpMode);
     for (const order of orders) this.attemptedPlacementSymbols.add(order.symbol);
     assertCurrent();
-    const send = () => this.writeCommand<string[]>(timing, { op: 'placeOrders', orders });
+    const send = () =>
+      this.writeCommand<string[]>(timing, { op: 'placeOrders', orders }, undefined, undefined, assertCurrentData);
     return this.options.confirmPlacements && decidesAfterAnswer(this.name)
       ? this.confirmPlaced(orders, send, assertCurrent)
       : send();
@@ -4056,8 +4106,10 @@ export class RustEngineExchange extends BaseExchange {
 
   updateOrder = async (options: UpdateOrderOpts) => {
     const admitted = this.isWorkerMirror ? this.captureWorkerAdmission() : undefined;
+    const assertCurrentData = this.captureCurrentData('updateOrder', [options]);
     const assertCurrent = admitted && (() => admitted('updateOrder', [options]));
     assertCurrent?.();
+    assertCurrentData?.();
     const { order, update } = options;
     const timing = claimWriteTiming('amendOrder');
     const price = 'price' in update ? update.price : undefined;
@@ -4077,6 +4129,8 @@ export class RustEngineExchange extends BaseExchange {
         ...('amount' in update ? { amount: update.amount } : {}),
       },
       assertCurrent,
+      undefined,
+      assertCurrentData,
     );
     return Array.isArray(result) ? result : withReplacementClientOrderId(result.orderIds, result.clientOrderId);
   };
@@ -4336,9 +4390,11 @@ export class RustEngineExchange extends BaseExchange {
           continue;
         }
         try {
-          if (order) {
+          const close = order;
+          if (close) {
             attempted = true;
-            await this.placeOrders([order]);
+            // Algos are stopped and orders cancelled by now: a close-all that has begun must finish.
+            await this.finishWrite(() => this.placeOrders([close]));
           }
         } catch (error) {
           failures.set(key, { symbol: position.symbol, error });
@@ -4499,12 +4555,12 @@ export class RustEngineExchange extends BaseExchange {
       for (const position of positions) {
         assertCurrent();
         if (this.isDisposed) return;
-        await this.setLeverage(position.symbol, leverage, position.side);
+        await this.finishWrite(() => this.setLeverage(position.symbol, leverage, position.side));
       }
       for (const symbol of flatSymbols) {
         assertCurrent();
         if (this.isDisposed) return;
-        await this.setLeverage(symbol, leverage);
+        await this.finishWrite(() => this.setLeverage(symbol, leverage));
       }
     }
   };
