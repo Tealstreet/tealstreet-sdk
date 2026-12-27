@@ -7,6 +7,15 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — #4709 raises the combined ceiling
+
+#4709 CI measured `bce8a0ed3f` at the size below. Each cap is rule 17 on that: plus the
+10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [20267632](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52102058557/job/161106261864) | 20242432 | 20278272 |
+
 ## 2026-12-26 — TEAL-1214 raises the Backpack, GRVT, KuCoin and WEEX ceilings
 
 `readPositions` on WEEX, Backpack, KuCoin, MEXC and GRVT adds each venue's numbered read, its waiters
