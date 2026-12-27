@@ -9,12 +9,25 @@ measurement tables, so new rows here are only needed for a hand-approved ceiling
 
 ## 2026-12-27 — combined module for #4715 on master with #4489
 
-CI measured `112218919192` on master `7aebf06472` (#4361, #4489) at 22975724 B, 14572 B over the cap. Web and Node modules are
-byte-identical. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. No family cap changes.
+CI measured `112218919192` on master `7aebf06472` (#4361, #4489) at 22975724 B. Web and Node modules are
+byte-identical. Master's own raise to 22976512 (#4790) landed first and changed no Rust, so this measurement stands; it
+leaves only 788 B under that cap, less than the reserve. Rule 17 adds the 10,240 B reserve and rounds up to a KiB. No
+family cap changes.
 
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| combined | [22975724](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52138197858/job/161221182404) | 22961152 | 22986752 | 11028 | `63abbad1886661479df80f27b1461d1618cdeb88ed18626c7c2712125542470f` |
+| combined | [22975724](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52138197858/job/161221182404) | 22976512 | 22986752 | 11028 | `63abbad1886661479df80f27b1461d1618cdeb88ed18626c7c2712125542470f` |
+
+## 2026-12-27 — master `7aebf06472`: combined ceiling from CI's measurement
+
+Master went over its own combined cap once #4667 and #4489 merged side by side, each within its own raise. CI measured
+`7aebf06472` at 22966033 B for both targets, SHA-256 `1b882eb08c920ac65ba818b4c408595b84cdcd393f9bd6800f6107983c64e220`,
+23313 B over the cap. `b21cff8a73` (#4784) changes no Rust. The cap is rule 17 on CI's figure: plus the 10240 B
+reserve, rounded up to a KiB. Every family cap is unchanged.
+
+| module | master B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [22966033](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52136952161/job/161217067298) | 22942720 | 22976512 |
 
 ## 2026-12-27 — #4361 combined ceiling from CI's measurement
 
@@ -25,16 +38,6 @@ After merging master into #4361 (3eba0edc), CI measured the combined wasm at 229
 | module | PR B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | [22932278](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52125268304/job/161179992294) | 22929408 | 22942720 |
-
-## 2026-12-27 — combined module for the saved max loss currency rule (#4715)
-
-CI measured `4bd8cb32570a` on master `e3eebb617c` at 22914357 B, 7477 B over the cap. The enforced-risk crate is in this
-module since #4355, and #4715 adds its currency rule. Web and Node modules are byte-identical. Rule 17 adds the 10,240 B
-reserve and rounds up to a KiB. No family cap changes: no family build has the crate.
-
-| module | measured B | cap before | cap after | reserve B | SHA-256 |
-| --- | ---: | ---: | ---: | ---: | --- |
-| combined | [22914357](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52126918134/job/161184962610) | 22906880 | 22925312 | 10955 | `ee88927018942cbe0f834bb2e112cd800613a053b56be8cc38bfd4c2e6abc33b` |
 
 ## 2026-12-27 — #4355 merged with master `fc71f36e73`: combined ceiling
 
