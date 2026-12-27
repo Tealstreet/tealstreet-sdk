@@ -109,7 +109,8 @@ test('private tape generators retain OKX inverse/EEA native startup surface', ()
       const tape = new Tape([], venueOf(name));
       for (const record of records.filter((record) => record.type === 'ws')) {
         const message = JSON.parse(record.text);
-        if (!message.arg) continue;
+        // Subscription acknowledgements (TEAL-935) name a topic but push no rows.
+        if (!message.arg || message.event) continue;
         const { channel } = message.arg;
         const topics = channel === 'account' ? [{ channel }]
           : record.url.endsWith('/public') ? rows.map((row) => ({ channel, instId: row.instId }))
