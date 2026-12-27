@@ -13,7 +13,8 @@
 //! may, `count_may_be_low` keeps the side's stop from moving farther. Time alone never ends that.
 //!
 //! **An out-of-date positions list settles nothing (TEAL-1099)**, however long it lasts and though it still reads
-//! complete: a move on it may be a missed fill's. The first current list proves what showed before it was asked for.
+//! complete: a move on it may be a missed fill's. No count goes down and `count_may_be_low` holds every side until the
+//! first current list, which proves what showed before it was asked for.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -546,9 +547,14 @@ impl LandedFills {
         for ((of, _), leg) in &mut self.legs {
             if of == symbol {
                 for (id, seen) in &mut leg.orders {
-                    seen.resting = rows.iter().any(|row| {
+                    let rests = rows.iter().any(|row| {
                         row.order.id == *id && WORKING_ENTRY.contains(&row.order.status)
                     });
+                    if loaded.positions_stale && seen.resting && !rests {
+                        // it leaves with what it filled still counting: only a current list may end that
+                        seen.matched = seen.matched.min(seen.landed);
+                    }
+                    seen.resting = rests;
                 }
             }
         }
@@ -665,15 +671,16 @@ impl LandedFills {
     }
 
     /// TS: countMayBeLow. The side's count may leave out an order the exchange holds: its stop may move nearer,
-    /// never farther.
+    /// never farther. So it is on every side while the positions list is out of date: an order gone from the rows may
+    /// have filled unheard.
     pub fn count_may_be_low(&self, symbol: &str, side: PositionSide) -> bool {
         let long = side == PositionSide::Long;
         self.legs.iter().any(|((of, key), leg)| {
             of == symbol
                 && match key {
-                    LegKey::Net => leg.low == Some(if long { 1.0 } else { -1.0 }),
-                    LegKey::Long => long && leg.low == Some(1.0),
-                    LegKey::Short => !long && leg.low == Some(1.0),
+                    LegKey::Net => leg.gap || leg.low == Some(if long { 1.0 } else { -1.0 }),
+                    LegKey::Long => long && (leg.gap || leg.low == Some(1.0)),
+                    LegKey::Short => !long && (leg.gap || leg.low == Some(1.0)),
                 }
         })
     }
@@ -727,7 +734,7 @@ impl LandedFills {
     }
 
     #[allow(clippy::type_complexity)] // compared, never read
-    fn proven(&self) -> Vec<(Option<f64>, Vec<(String, f64, f64)>)> {
+    fn proven(&self) -> Vec<(bool, Option<f64>, Vec<(String, f64, f64)>)> {
         self.legs
             .values()
             .map(|leg| {
@@ -735,7 +742,7 @@ impl LandedFills {
                     .orders
                     .iter()
                     .map(|(id, seen)| (id.clone(), seen.landed + seen.credit, seen.waiting()));
-                (leg.low, orders.collect())
+                (leg.gap, leg.low, orders.collect())
             })
             .collect()
     }

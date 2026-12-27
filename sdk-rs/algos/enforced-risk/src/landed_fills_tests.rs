@@ -485,10 +485,12 @@ impl Host {
                 PositionSide::Short
             }
         };
+        // an out-of-date list holds both sides of a one-way position
         assert!(
-            !self
-                .landed
-                .count_may_be_low(SYMBOL, side(!self.direction.long))
+            self.landed.out_of_date()
+                || !self
+                    .landed
+                    .count_may_be_low(SYMBOL, side(!self.direction.long))
         );
         self.landed
             .count_may_be_low(SYMBOL, side(self.direction.long))
@@ -682,7 +684,6 @@ fn an_out_of_date_position_settles_no_order_that_left() {
                 host.clock += 20_000.0;
                 host.observe(&[]);
                 host.assert_counts(HELD + 1.0, "out of date");
-                assert!(!host.low());
             }
             host.list_again(HELD + 1.0);
             host.assert_counts(HELD + 1.0, "current");
@@ -768,5 +769,104 @@ fn an_out_of_date_list_takes_nothing_back_and_ends_no_doubt() {
         assert!(doubt.low(), "nor does it show a close");
         doubt.list_again(HELD + 2.0);
         assert!(!doubt.low());
+    }
+}
+
+/// How an order leaves the list while the positions list is out of date.
+#[derive(Clone, Copy, Debug)]
+enum Leaves {
+    Cancelled { unfilled: bool },
+    FilledOut,
+}
+
+/// TEAL-1099: whatever leaves the list while the positions are out of date, what it filled keeps counting and the stop
+/// may not move farther, until a current list settles both. After an undated one the hold may last until the next dated
+/// read. The first fill was matched to nothing in 15 s, so while its order rested it still counted.
+#[test]
+fn an_order_that_leaves_on_an_out_of_date_list_loosens_nothing() {
+    let leaves = [
+        Leaves::Cancelled { unfilled: true },
+        Leaves::Cancelled { unfilled: false },
+        Leaves::FilledOut,
+    ];
+    for direction in DIRECTIONS {
+        for leave in leaves {
+            for dated in [true, false] {
+                let case = format!("{} {leave:?}, dated {dated}", direction.name);
+                let filled = if matches!(leave, Leaves::Cancelled { unfilled: true }) {
+                    0.0
+                } else {
+                    1.0
+                };
+                let mut host = Host::new(direction, HELD);
+                host.row("a", 59_900.0, 2.0, filled);
+                let fill = (filled > 0.0).then(|| host.fill("a", 59_900.0, filled));
+                host.observe(fill.as_slice());
+                host.clock += 20_000.0;
+                host.observe(&[]);
+                host.assert_counts(HELD + 2.0, &case);
+                assert!(!host.low(), "{case}");
+                host.drop_stream();
+
+                let whole = if matches!(leave, Leaves::FilledOut) {
+                    host.row("a", 59_900.0, 2.0, 2.0);
+                    let rest = host.fill("a", 59_900.0, 1.0);
+                    host.observe(&[rest]);
+                    2.0
+                } else {
+                    host.store.orders.clear();
+                    host.observe(&[]);
+                    filled
+                };
+                for _ in 0..5 {
+                    host.assert_counts(HELD + whole, &case);
+                    assert!(host.low(), "{case}");
+                    host.clock += 20_000.0;
+                    host.observe(&[]);
+                }
+
+                if dated {
+                    host.store.positions_requested_at = Some(host.clock);
+                }
+                host.hold(HELD + whole);
+                host.stale(false);
+                assert!(host.observe(&[]), "{case}: the stop may move again");
+                host.assert_counts(HELD + whole, &case);
+                if !dated && host.low() {
+                    // an undated list does not say what it holds, so the exchange is asked for one that does
+                    assert!(host.landed.ask_due().is_some(), "{case}");
+                    host.store.positions_requested_at = Some(host.clock);
+                    host.observe(&[]);
+                    host.assert_counts(HELD + whole, &case);
+                }
+                assert!(!host.low(), "{case}");
+            }
+        }
+    }
+}
+
+/// TEAL-1099: a list that is current but undated, and does not hold what the order filled, proves nothing of it: the
+/// order stops counting, so the stop stays held.
+#[test]
+fn a_current_list_without_a_fill_keeps_the_hold() {
+    for direction in DIRECTIONS {
+        let mut host = Host::new(direction, HELD);
+        host.row("a", 59_900.0, 1.0, 0.0);
+        host.observe(&[]);
+        host.drop_stream();
+        host.row("a", 59_900.0, 1.0, 1.0);
+        let fill = host.fill("a", 59_900.0, 1.0);
+        host.observe(&[fill]);
+        host.stale(false);
+        host.observe(&[]);
+        assert!(
+            host.low() || host.counted() > HELD + 0.9,
+            "{}",
+            direction.name
+        );
+        host.hold(HELD + 1.0);
+        host.observe(&[]);
+        assert!(!host.low(), "{}", direction.name);
+        host.assert_counts(HELD + 1.0, "shown");
     }
 }
