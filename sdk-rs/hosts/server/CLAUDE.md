@@ -32,6 +32,13 @@ The key that verified a token decides its user's namespace (`fs:` for Flowstack)
 a claim, and `auth::is_flowstack_user` is the only test for it. Contract: `DESIGN.md`
 Authentication.
 
+## Partner session addresses
+
+The heartbeat reply's `openAddresses` (`src/accounts/partner_accounts.rs`, TEAL-1244) lists the
+Hyperliquid accounts a partner session has open. It is observation only: never let a session,
+trading or lease decision wait for it or read it, and never put a user id beside it or log an
+address. Contract: `DESIGN.md` "Open addresses of partner sessions".
+
 ## Builder-fee exemption
 
 `builderFeeExempt` comes only from the verified proxy-token claim, per building session,

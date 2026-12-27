@@ -59,6 +59,9 @@ before `placeOrder` on:
 
 Reduce-only orders are skipped — closing a position cannot blow it up.
 
+The limit is read in full or refused, like every [number you type](./sizing-and-prices.md#numbers):
+`fatfinger 87,500` is refused and the old limit stays.
+
 | Form                    | Effect                     |
 | ----------------------- | -------------------------- |
 | `fatfinger`             | List all configured limits |

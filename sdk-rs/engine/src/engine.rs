@@ -5496,9 +5496,17 @@ pub trait Venue {
         None
     }
     /// Restore [`Venue::export_restart_state`]'s payload, already checked to
-    /// belong to this engine's account. `false` when unreadable: nothing applied.
-    fn restore_restart_state(&mut self, _store: &crate::store::Store, _state: &[u8]) -> bool {
-        false
+    /// belong to this engine's account. A refusal applies nothing.
+    fn restore_restart_state(
+        &mut self,
+        _store: &crate::store::Store,
+        _state: &[u8],
+    ) -> Result<(), crate::restart_state::Refusal> {
+        Err(crate::restart_state::Refusal::Malformed)
+    }
+    /// How many restart links this engine holds now, for diagnostics only.
+    fn restart_link_count(&self) -> Option<u32> {
+        None
     }
     /// Host scheduling reply for an unissued background intent; zero negotiates support.
     fn on_background_read_admission(
@@ -6740,10 +6748,19 @@ impl<V: Venue> Engine<V> {
     }
 
     /// Restore a record [`Engine::export_restart_state`] sealed for this same
-    /// `scope`. Any other scope, version or a malformed record applies nothing.
-    pub fn restore_restart_state(&mut self, scope: &str, record: &[u8]) -> bool {
-        crate::restart_state::open(scope, record)
-            .is_some_and(|payload| self.venue.restore_restart_state(&self.store, payload))
+    /// `scope`. A refusal (another scope, version, a malformed record) applies nothing.
+    pub fn restore_restart_state(
+        &mut self,
+        scope: &str,
+        record: &[u8],
+    ) -> Result<(), crate::restart_state::Refusal> {
+        let payload = crate::restart_state::open(scope, record)?;
+        self.venue.restore_restart_state(&self.store, payload)
+    }
+
+    /// [`Venue::restart_link_count`].
+    pub fn restart_link_count(&self) -> Option<u32> {
+        self.venue.restart_link_count()
     }
 
     pub fn store(&self) -> &Store {

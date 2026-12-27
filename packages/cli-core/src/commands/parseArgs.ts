@@ -1,3 +1,4 @@
+import { commaNumberHint } from '../order/orderNumber';
 import type { ParsedArgs } from './Command';
 
 /**
@@ -57,6 +58,8 @@ export function parseArgs(input: string): ParsedArgs {
         // Unless last char has a value following
         for (let j = 0; j < chars.length; j++) {
           const char = chars[j];
+          // `_` holds the positionals: `-1_000` must not overwrite them and turn the line into a no-op.
+          if (char === '_') continue;
           if (j === chars.length - 1) {
             // Last char might have a value
             const next = tokens[i + 1];
@@ -109,16 +112,23 @@ export function isDashToken(token: string): boolean {
   return token.length > 1 && token.startsWith('-');
 }
 
+/** Their first argument may be a comma list of order ids, which are often all digits. */
+const ORDER_ID_COMMANDS = new Set(['cancel', 'move']);
+
 const BUMP_SIDE_FLAGS = new Set(['--buys', '-b', '--sells', '-s']);
 
 /**
  * parseArgs drops a dash token and the token after it, so a command that can
  * change an order refuses them rather than acting on what is left. Same forms
- * as the Rust exec router.
+ * as the Rust exec router. An unclear comma number is refused here too, so every
+ * slot says what to type; each parser refuses it on its own as well.
  */
 export function refusedOrderToken(commandName: string, input: string): string | undefined {
   if (!ORDER_COMMANDS.has(commandName)) return undefined;
   const tokens = tokenize(input);
+  const numbers = ORDER_ID_COMMANDS.has(commandName) ? tokens.slice(2) : tokens.slice(1);
+  const hint = numbers.map(commaNumberHint).find((text) => text !== undefined);
+  if (hint !== undefined) return `${commandName}: ${hint}. Nothing was sent.`;
   const refused = tokens.find(
     (token, index) =>
       isDashToken(token) && !(commandName === 'bump' && index === tokens.length - 1 && BUMP_SIDE_FLAGS.has(token)),
