@@ -2826,6 +2826,8 @@ enum Stage {
         stop: Rc<Order>,
         /// What its entry showed as the move was sent.
         entry: Option<EntryStanding>,
+        /// That entry's id, where it was Auto SL's own: a venue may answer the move with a new entry.
+        own_entry: Option<String>,
         after: After,
     },
     AwaitReplacement {
@@ -3773,7 +3775,21 @@ impl SidePass {
                 SendResult::Failed { message, .. } => Err(PassError::Move(Param::Text(message))),
                 _ => Ok(after),
             },
-            Stage::AwaitEntryStopAmend { stop, entry, after } => {
+            Stage::AwaitEntryStopAmend {
+                stop,
+                entry,
+                own_entry,
+                after,
+            } => {
+                // TS submitOrderAmend: without this the new entry's stop reads as the trader's
+                if let (SendResult::Done { ids }, Some(old)) = (&result, own_entry) {
+                    let mut entries = ids.clone();
+                    entries.retain(|id| *id != old && *id != stop.id);
+                    if !entries.is_empty() {
+                        ctx.state
+                            .remember_own_auto_stop_entries(&entries, &self.account, now);
+                    }
+                }
                 if let SendResult::Failed {
                     message,
                     may_have_taken_effect,
@@ -4796,9 +4812,18 @@ impl SidePass {
         self.note_asking(ctx, &stop.id, Some(price));
         let after = After::Stop(index + 1);
         self.stage = if of_entry {
+            let parent = ctx
+                .view
+                .orders
+                .iter()
+                .find(|o| Some(&o.id) == stop.parent_id.as_ref());
+            let own_entry = parent
+                .filter(|o| ctx.state.is_own_entry(o, &self.account))
+                .map(|o| o.id.clone());
             Stage::AwaitEntryStopAmend {
                 stop: Rc::clone(&stop),
                 entry,
+                own_entry,
                 after,
             }
         } else {
