@@ -304,8 +304,10 @@ own recheck, then sent again. A refusal that teaches a nearer band
 backoff and re-plans the same `SidePass`, at most `MAX_REPRICES_PER_PASS` (4)
 times, recording `repricedToBand`. The band lives in `AutoStopState` per
 account, symbol and side and rides every book through `with_frozen_max_loss`, so
-the gate prices inside it too. It is memory only, forgotten when a pass finds the
-side flat or Auto SL stops managing it. The web maintainer family answers some writes
+the gate prices inside it too. It is memory only. The band, the refused prices and the
+last sent price are forgotten when a pass finds the side flat, when Auto SL stops
+managing it, or when its symbol holds nothing on complete positions and current orders
+lists, since a filled stop leaves no side for a pass to see flat. The web maintainer family answers some writes
 with distance refusals, so the two hosts are held together.
 
 ### A resting entry's max loss

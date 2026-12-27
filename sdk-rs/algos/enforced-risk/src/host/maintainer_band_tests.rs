@@ -317,3 +317,92 @@ fn the_learned_band_rides_the_book() {
         })
     );
 }
+
+/// The host's round over the account, which visits no side of a symbol that holds nothing.
+fn account_round(world: &mut World) {
+    let orders = world.orders.clone();
+    world.maintainer.begin_account_round(
+        &mut world.state,
+        ACCOUNT,
+        &world.exchange,
+        &orders,
+        &world.positions,
+        true,
+        world.positions_complete,
+        true,
+        world.orders_stale,
+        &|_, _| false,
+        world.now,
+    );
+}
+
+/// TEAL-971 (review B of #4489): the stop fills and takes the position along in one frame, so no
+/// pass sees the side flat. Lists that prove nothing keep the band.
+#[test]
+fn a_filled_stop_takes_its_trades_band_along_once_the_lists_prove_it() {
+    let open = |world: &mut World| {
+        world.positions = vec![long(1.0)];
+        world.set_orders(Vec::new());
+        world.advance(60_000.0);
+        world.pass();
+    };
+    for (complete, stale, forgets) in [
+        (true, false, true),
+        (false, false, false),
+        (true, true, false),
+    ] {
+        let mut world = okx();
+        world.venue = Box::new(refuses_below_40k);
+        world.pass();
+        assert_eq!(band(&world), Some(2_500.0));
+        account_round(&mut world);
+        assert_eq!(band(&world), Some(2_500.0), "the trade is open");
+
+        world.positions = Vec::new();
+        world.set_orders(Vec::new());
+        world.positions_complete = complete;
+        world.orders_stale = stale;
+        for _ in 0..3 {
+            // past every wait there is: time alone proves nothing
+            world.advance(200_000.0);
+            account_round(&mut world);
+        }
+        assert_eq!(band(&world).is_none(), forgets, "{complete} {stale}");
+        assert_eq!(world.maintainer.refused_prices.is_empty(), forgets);
+        assert_eq!(world.maintainer.last_sent_price.is_empty(), forgets);
+
+        world.positions_complete = true;
+        world.orders_stale = false;
+        world.sent.clear();
+        open(&mut world);
+        let first = sent_prices(&world)[0];
+        assert_eq!(first, if forgets { 15_000.0 } else { 45_000.0 });
+    }
+}
+
+/// A venue that refuses every price and names a nearer band each time: the round stops at the cap,
+/// and the last refused price waits as any other.
+#[test]
+fn a_round_reprices_at_most_as_often_as_the_cap() {
+    let mut world = okx();
+    let mut away = 80;
+    world.venue = Box::new(move |_, _| {
+        away -= 10;
+        refuse(&format!(
+            "Order price cannot be more than {away}% away from the reference price"
+        ))
+    });
+    world.pass();
+    // the first send and one per band: 90% of 70, 60, 50 and 40; the 30% one is not learned
+    let sent = [15_000.0, 22_200.0, 27_600.0, 33_000.0, 38_400.0];
+    assert_eq!(sent.len(), 1 + MAX_REPRICES_PER_PASS as usize);
+    assert_eq!(sent_prices(&world), sent);
+    assert_eq!(band(&world), Some(3_600.0));
+    assert_eq!(world.warnings().len(), 1);
+    world.advance(5_000.0);
+    world.pass();
+    assert_eq!(sent_prices(&world), sent, "the last one waits");
+    world.advance(6_000.0);
+    world.pass();
+    assert_eq!(sent_prices(&world)[5], 38_400.0, "then it is sent again");
+}

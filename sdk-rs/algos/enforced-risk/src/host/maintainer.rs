@@ -2120,6 +2120,13 @@ impl MaintainerState {
                 state.forget_own_auto_stop_legs(account, exchange_name, &parts[2], side, now);
             }
         }
+        // TEAL-971: a filled stop takes its position along, so no pass sees the side flat. Its trade's
+        // band and refused prices are no part of the next one; a list still out of date proves nothing
+        if orders_loaded && !orders_stale && positions_proven {
+            state.forget_learned_bands_beyond(account, &symbols);
+            self.refused_prices.retain(|k, _| !gone(k, 1));
+            self.last_sent_price.retain(|k, _| !gone(k, 1));
+        }
         self.first_stop_refusals.retain(|m, _| !gone(m, 2));
         self.part_refusals.retain(|m, _| !gone(m, 2));
         let consolidating: Vec<String> = self

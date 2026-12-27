@@ -2245,6 +2245,17 @@ impl AutoStopState {
         self.learned_bands.remove(&band_key(account, symbol, side));
     }
 
+    /// TS: forgetLearnedAutoStopBandsBeyond. The bands of `account`'s symbols not in `live`.
+    pub fn forget_learned_bands_beyond(&mut self, account: &str, live: &[String]) {
+        self.learned_bands.retain(|key, _| {
+            let mut parts = key.split('\u{0}');
+            parts.next() != Some(account)
+                || parts
+                    .next()
+                    .is_none_or(|symbol| live.iter().any(|held| held == symbol))
+        });
+    }
+
     /// TS: withLearnedAutoStopBand. The book with each side's learned band, if any.
     fn with_learned_auto_stop_band(&self, book: Book, account: &str, symbol: &str) -> Book {
         let long = self.learned_auto_stop_band(account, symbol, PositionSide::Long);
