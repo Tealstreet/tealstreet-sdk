@@ -105,7 +105,8 @@ the stream is kept until they end or read, then refreshed once; a 15-minute back
 refreshes it once in case their end is never delivered. Each such order is told once through
 the engine's `orders.unreadable` notice and cleared by `orders.readable` (TEAL-935). It holds its
 own symbol only (TEAL-992): a snapshot whose one gap is such orders is taken as current for every
-other symbol, and keeps the held symbols' stored rows it neither lists nor ends. An order on a
+other symbol. It names every working order, so a stored row it leaves out is gone on a held symbol
+too; only the orders it names but can't read keep their last known rows. An order on a
 market it does not know, or any other gap, holds the account.
 Keep the stream open while a stop replacement still needs it for the cancel.
 

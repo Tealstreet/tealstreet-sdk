@@ -156,11 +156,12 @@ fn stale_lists_are_optional_and_absent_from_an_older_source() {
 
 #[test]
 fn stale_symbols_are_optional_and_round_trip() {
-    let old = json!({"balance":true,"orders":true,"markets":true,"tickers":true,"positions":true,"ordersStale":true});
-    let loaded: StoreDataLoaded = serde_json::from_value(old.clone()).unwrap();
-    assert_eq!(loaded.orders_stale_symbols, None, "the whole account");
+    let old = serde_json::to_value(initial_store_data()).unwrap();
+    assert!(old.get("ordersStaleSymbols").is_none());
+    let store: StoreData = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(store.orders_stale_symbols, None, "the whole account");
     let mut value = old;
     value["ordersStaleSymbols"] = json!(["BTCUSDT"]);
-    let loaded: StoreDataLoaded = serde_json::from_value(value.clone()).unwrap();
-    assert_eq!(serde_json::to_value(&loaded).unwrap(), value);
+    let store: StoreData = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&store).unwrap(), value);
 }

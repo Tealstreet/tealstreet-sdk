@@ -117,6 +117,9 @@ export class FrameStore {
   get loaded(): StoreData['loaded'] {
     return this.state.loaded;
   }
+  get ordersStaleSymbols(): StoreData['ordersStaleSymbols'] {
+    return this.state.ordersStaleSymbols;
+  }
   get options(): StoreData['options'] {
     return this.state.options;
   }
@@ -213,6 +216,7 @@ export class FrameStore {
   /** The source venue's own VENUE_STATE bytes; undefined until a frame carries them. */
   private venueState?: Uint8Array;
   private statusLoaded = initialStoreData.loaded;
+  private statusStaleSymbols: StoreData['ordersStaleSymbols'];
   private managedOrders: NonNullable<ReturnType<Frame['managedOrders']>> = {};
   /** Decoded order rows kept across frames; unchanged rows keep their identity (TEAL-388). */
   private readonly orderRows = new OrderFrameReader();
@@ -482,6 +486,7 @@ export class FrameStore {
       this.clearBookBaselines();
       this.appliedSections = 0;
       this.statusLoaded = initialStoreData.loaded;
+      this.statusStaleSymbols = undefined;
       this.managedOrders = {};
       this.marketSymbols = [];
       this.marketIds = [];
@@ -504,6 +509,7 @@ export class FrameStore {
     this.needsSnapshot = false;
     this.appliedSections = 0;
     this.statusLoaded = initialStoreData.loaded;
+    this.statusStaleSymbols = undefined;
     this.managedOrders = {};
     this.orderRows.clear();
     this.marketSymbols = [];
@@ -772,11 +778,8 @@ export class FrameStore {
       const status = frame.status();
       if (status) {
         const statusUpdate = readStoreStatus(status);
-        this.statusLoaded = {
-          ...this.statusLoaded,
-          ...statusUpdate.loaded,
-          ordersStaleSymbols: frame.ordersStaleSymbols?.(),
-        };
+        this.statusLoaded = { ...this.statusLoaded, ...statusUpdate.loaded };
+        this.statusStaleSymbols = frame.ordersStaleSymbols?.();
         update.latency = statusUpdate.latency;
         update.options = { ...this.options, ...statusUpdate.options };
         statusRead = true;
@@ -856,15 +859,13 @@ export class FrameStore {
         ? { positionsComplete: true }
         : {}),
       ...(this.statusLoaded.orders && this.statusLoaded.ordersStale === true && this.hasAccountState
-        ? {
-            ordersStale: true,
-            ...(this.statusLoaded.ordersStaleSymbols && { ordersStaleSymbols: this.statusLoaded.ordersStaleSymbols }),
-          }
+        ? { ordersStale: true }
         : {}),
       ...(this.statusLoaded.positions && this.statusLoaded.positionsStale === true && this.hasAccountState
         ? { positionsStale: true }
         : {}),
     };
+    update.ordersStaleSymbols = update.loaded.ordersStale ? this.statusStaleSymbols : undefined;
 
     let changed = false;
     for (const _key in update) {

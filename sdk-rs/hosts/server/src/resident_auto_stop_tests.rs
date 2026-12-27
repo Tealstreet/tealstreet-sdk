@@ -8978,6 +8978,78 @@ async fn an_unreadable_order_pauses_only_its_symbol() {
     assert!(world.resident.waiting_symbols.is_empty());
 }
 
+/// TEAL-992: a stop cancelled while disconnected is missing from the next list. Its symbol, first
+/// held by an order the SDK can't read, gets a new stop once released, while the other stays held.
+#[tokio::test]
+async fn a_released_symbol_gets_a_new_stop_for_one_cancelled_while_disconnected() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    with_other_long(&world);
+    let stop_on = |id: &str, symbol: &str| engine::Order {
+        symbol: symbol.into(),
+        ..full_stop_at(id, 59_500.0)
+    };
+    let (kept, cancelled) = (stop_on("btc-stop", SYMBOL), stop_on("eth-stop", OTHER));
+    rest(&world, vec![kept.clone(), cancelled]);
+    world.resident.deliver(&delivery(1, true));
+    world.round(true).await;
+    assert!(world.placed().is_empty(), "both are protected");
+
+    set_loaded(&world, |loaded| loaded.orders_stale = true);
+    clock.set(1_020_000.0);
+    world.round(true).await;
+    // the reconnect's list: the stop is gone, and each symbol has an order it can't read
+    unread_on_symbol(&world);
+    world
+        .venue
+        .store
+        .borrow_mut()
+        .orders_stale_symbols
+        .push(OTHER.into());
+    rest(&world, vec![kept]);
+    clock.set(1_040_000.0);
+    world.round(true).await;
+    assert!(world.placed().is_empty(), "both are held");
+
+    unread_on_symbol(&world);
+    assert!(world.resident.symbol_current_again(), "wakes a round");
+    clock.set(1_060_000.0);
+    world.round(true).await;
+    assert_eq!(placed_symbols(&world), [OTHER]);
+    assert!(world.resident.waiting_symbols.contains_key(SYMBOL));
+}
+
+/// TEAL-992: the known stop of a held symbol is neither moved nor cancelled, and a gap that
+/// follows pauses every symbol again.
+#[tokio::test]
+async fn a_held_symbols_stop_is_left_alone_and_a_later_gap_pauses_the_account() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let (mut world, trigger) = placed_auto_1("phemex").await;
+    rest(&world, vec![full_stop_at("auto-1", trigger)]);
+    unread_on_symbol(&world);
+    {
+        let mut store = world.venue.store.borrow_mut();
+        store.positions[0].contracts = 0.2;
+        store.positions[0].notional = 12_000.0;
+    }
+    clock.set(1_100_000.0);
+    world.round(true).await;
+    assert_eq!(world.writes(), ["place"], "held: left as it is");
+
+    with_other_long(&world);
+    world.venue.store.borrow_mut().orders_stale_symbols.clear();
+    clock.set(1_110_000.0);
+    world.round(true).await;
+    assert_eq!(world.writes(), ["place"], "a gap is everyone's");
+    assert!(world.resident.waiting_for_orders.is_some());
+
+    all_read(&world);
+    clock.set(1_200_000.0);
+    world.round(true).await;
+    assert!(world.writes().contains(&"amend"), "{:?}", world.writes());
+    assert!(placed_symbols(&world).contains(&OTHER.to_owned()));
+}
+
 /// TEAL-992: with no symbol named, the whole account waits, as before.
 #[tokio::test]
 async fn an_unreadable_order_of_an_unknown_symbol_pauses_the_account() {

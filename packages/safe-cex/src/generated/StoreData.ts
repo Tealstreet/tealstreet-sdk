@@ -39,6 +39,11 @@ export type StoreData = {
     readonly activeChasers: ActiveChaser[];
     readonly activeTWAPs: ActiveTWAP[];
     readonly loaded: StoreDataLoaded;
+    /**
+     * The only symbols `loaded.ordersStale` is true for, each with a working order the SDK can't
+     * read. Absent while the list is stale means the whole account (TEAL-992).
+     */
+    readonly ordersStaleSymbols?: Array<string>;
     readonly options: StoreOptions;
     readonly updateIds: StoreUpdateIds;
     readonly messageHandlerStats?: Partial<Record<MessageHandlerStatsType, MessageHandlersStats>>;

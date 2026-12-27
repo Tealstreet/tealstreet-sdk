@@ -1891,9 +1891,7 @@ impl PhemexPerpetuals {
                         .order_replacements
                         .remove(row.order_id.as_ref());
                 }
-                if !snapshot {
-                    cx.order_readable(&row.order_id);
-                }
+                let was_unreadable = !snapshot && cx.order_readable(&row.order_id);
                 if native_version > 0 {
                     self.account
                         .order_versions
@@ -1911,13 +1909,18 @@ impl PhemexPerpetuals {
                 if safe_snapshot {
                     staged.extend(mapped.into_iter().filter(|o| o.status == OrderStatus::Open));
                 } else {
+                    let named: Vec<String> = mapped.iter().map(|o| o.id.clone()).collect();
                     for order in mapped {
                         cx.store.upsert_order(order);
                     }
                     // A terminal row may not repeat its TP/SL; the legs do not outlive it anyway.
-                    if row.terminal() {
+                    // Nor does a leg kept while its order was unreadable, once a row leaves it out.
+                    if row.terminal() || was_unreadable {
                         for suffix in ["__stop_loss", "__take_profit"] {
                             let leg = format!("{}{suffix}", row.order_id);
+                            if !row.terminal() && named.contains(&leg) {
+                                continue;
+                            }
                             if cx
                                 .store
                                 .order(&leg)
@@ -1940,20 +1943,21 @@ impl PhemexPerpetuals {
                 });
                 staged.reverse();
                 self.note_unconfirmed_snapshot_rows(cx, &staged);
-                // A held symbol's rows are not proven gone by a list that cannot be read for it,
-                // unless the list shows that order, or its end.
-                let native = |order: &Order| order.id.split("__").next().map(str::to_owned);
-                let listed: HashSet<_> = staged.iter().filter_map(native).collect();
+                // It names every working order, so a stored one it leaves out is gone, on a held
+                // symbol too. Only the orders it names but cannot read keep their last known rows.
+                let unread = |id: &str| {
+                    let native = id.split("__").next().unwrap_or(id);
+                    !self.account.terminals.contains_key(native)
+                        && unreadable.iter().any(|(unread, _)| unread == native)
+                };
                 let kept: Vec<Order> = cx
                     .store
                     .orders()
                     .iter()
                     .filter(|order| {
-                        held.contains(&order.symbol)
-                            && !matches!(order.status, OrderStatus::Canceled | OrderStatus::Closed)
-                            && native(order).is_some_and(|id| {
-                                !listed.contains(&id) && !self.account.terminals.contains_key(&id)
-                            })
+                        !matches!(order.status, OrderStatus::Canceled | OrderStatus::Closed)
+                            && unread(&order.id)
+                            && !staged.iter().any(|row| row.id == order.id)
                     })
                     .cloned()
                     .collect();
@@ -1973,7 +1977,7 @@ impl PhemexPerpetuals {
                 self.account.snapshot_retry_attempt = 0;
                 self.account
                     .uncertain_fills
-                    .retain(|_, (symbol, _)| held.contains(&symbol.to_ascii_uppercase()));
+                    .retain(|id, _| unreadable.iter().any(|(unread, _)| unread == id));
                 self.account.uncertainty_overflow &= !held.is_empty();
             }
             // An order the frame reports finished, a snapshot then dropping it, is not lost.

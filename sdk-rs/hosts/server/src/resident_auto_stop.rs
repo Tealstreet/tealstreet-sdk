@@ -634,15 +634,10 @@ fn follow_closed_trades(
         positions_loaded: loaded.positions,
         positions_complete: loaded.positions_complete,
         balance_loaded: loaded.balance,
-        live: lists_live(
-            private_live,
-            store.orders_stale_everywhere(),
-            loaded.positions_stale,
-        ),
+        live: lists_live(private_live, loaded.orders_stale, loaded.positions_stale),
         positions_requested_at: store.positions_requested_at,
         positions_undated: store.positions_undated,
-        // a symbol whose own orders cannot be read proves no trade of it closed (TEAL-992)
-        has_market: &|symbol| store.markets.contains_key(symbol) && !store.orders_stale_for(symbol),
+        has_market: &|symbol| store.markets.contains_key(symbol),
     };
     state.follow_closed_trades(account, None, &view, executor::now_ms())
 }

@@ -47,13 +47,14 @@ it('names the symbols a stale order list is about, and none once it is stale for
   const stale = { markets: true, tickers: true, balance: true, orders: true, positions: true, ordersStale: true };
   const store = new FrameStore();
   store.ingest(frame(fixtures.ready), { snapshot: true });
-  store.apply(nativeFixture({ loaded: { ...stale, ordersStaleSymbols: ['BTCUSDT'] } }));
-  expect(store.loaded).toEqual({ ...stale, ordersStaleSymbols: ['BTCUSDT'] });
+  store.apply(nativeFixture({ loaded: stale, ordersStaleSymbols: ['BTCUSDT'] }));
+  expect(store.loaded).toEqual(stale);
+  expect(store.ordersStaleSymbols).toEqual(['BTCUSDT']);
   store.apply(nativeFixture({ loaded: stale }));
   expect(store.loaded).toEqual(stale);
-  expect(store.loaded).not.toHaveProperty('ordersStaleSymbols');
-  store.apply(nativeFixture({ loaded: { ...stale, ordersStale: false, ordersStaleSymbols: ['BTCUSDT'] } }));
-  expect(store.loaded).not.toHaveProperty('ordersStaleSymbols');
+  expect(store.ordersStaleSymbols).toBeUndefined();
+  store.apply(nativeFixture({ loaded: { ...stale, ordersStale: false }, ordersStaleSymbols: ['BTCUSDT'] }));
+  expect(store.ordersStaleSymbols).toBeUndefined();
 });
 
 describe('native position notional', () => {

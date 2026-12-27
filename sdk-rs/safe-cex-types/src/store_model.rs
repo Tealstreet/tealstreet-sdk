@@ -197,14 +197,6 @@ pub struct StoreDataLoaded {
         skip_serializing_if = "Option::is_none"
     )]
     pub orders_stale: Option<bool>,
-    /// The only symbols `orders_stale` is true for, each with a working order the SDK can't read.
-    /// Absent while the list is stale means the whole account (TEAL-992).
-    #[serde(
-        default,
-        deserialize_with = "deserialize_present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub orders_stale_symbols: Option<Vec<String>>,
     #[serde(
         default,
         deserialize_with = "deserialize_present",
@@ -365,6 +357,15 @@ pub struct StoreData {
     #[ts(type = "ActiveTWAP[]")]
     pub active_twaps: Vec<ActiveTWAP>,
     pub loaded: StoreDataLoaded,
+    /// The only symbols `loaded.ordersStale` is true for, each with a working order the SDK can't
+    /// read. Absent while the list is stale means the whole account (TEAL-992).
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[serde(rename = "ordersStaleSymbols")]
+    pub orders_stale_symbols: Option<Vec<String>>,
     pub options: StoreOptions,
     #[serde(rename = "updateIds")]
     pub update_ids: StoreUpdateIds,
@@ -440,9 +441,9 @@ pub fn initial_store_data() -> StoreData {
             positions: false,
             positions_complete: None,
             orders_stale: None,
-            orders_stale_symbols: None,
             positions_stale: None,
         },
+        orders_stale_symbols: None,
         options: StoreOptions { is_hedged: false },
         update_ids: StoreUpdateIds {
             positions: 0.0,
@@ -515,12 +516,6 @@ mod strict_codecs {
             skip_serializing_if = "Option::is_none"
         )]
         orders_stale: Option<bool>,
-        #[serde(
-            default,
-            deserialize_with = "deserialize_present",
-            skip_serializing_if = "Option::is_none"
-        )]
-        orders_stale_symbols: Option<Vec<String>>,
         #[serde(
             default,
             deserialize_with = "deserialize_present",
@@ -1214,6 +1209,13 @@ mod strict_codecs {
         #[serde(rename = "activeTWAPs")]
         active_twaps: Vec<ActiveTWAP>,
         loaded: StoreDataLoaded,
+        #[serde(
+            default,
+            deserialize_with = "crate::deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[serde(rename = "ordersStaleSymbols")]
+        orders_stale_symbols: Option<Vec<String>>,
         options: StoreOptions,
         #[serde(rename = "updateIds")]
         update_ids: StoreUpdateIds,

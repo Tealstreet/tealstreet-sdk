@@ -7,10 +7,5 @@ export type StoreDataLoaded = {
     readonly positions: boolean;
     readonly positionsComplete?: boolean;
     readonly ordersStale?: boolean;
-    /**
-     * The only symbols `orders_stale` is true for, each with a working order the SDK can't read.
-     * Absent while the list is stale means the whole account (TEAL-992).
-     */
-    readonly ordersStaleSymbols?: Array<string>;
     readonly positionsStale?: boolean;
 };

@@ -4205,13 +4205,15 @@ impl<P> Cx<'_, P> {
         self.event(event.level, event.code, event.message, event.fields);
     }
 
-    /// `id` ended or became readable: clears its `orders.unreadable` notice.
-    pub fn order_readable(&mut self, id: &str) {
+    /// `id` ended or became readable: clears its `orders.unreadable` notice; true when it had one.
+    pub fn order_readable(&mut self, id: &str) -> bool {
         let known = &mut self.io.core.unreadable_orders;
-        if let Some(index) = known.iter().position(|(known, _)| known == id) {
-            let (id, symbol) = known.remove(index);
-            self.orders_readable_notice(&id, &symbol);
-        }
+        let Some(index) = known.iter().position(|(known, _)| known == id) else {
+            return false;
+        };
+        let (id, symbol) = known.remove(index);
+        self.orders_readable_notice(&id, &symbol);
+        true
     }
 
     /// A complete listing of the account's orders: every told order not in `still` is gone.

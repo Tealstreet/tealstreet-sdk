@@ -68,7 +68,7 @@ not at all after a failed read. An older source never sends the bit.
 
 A working order the SDK can't read, on a venue that says so (OKX, Phemex), stales only its own
 symbol (TEAL-992). `loaded.ordersStale` is still set, exactly as for a gap, and
-`loaded.ordersStaleSymbols` (section 38 `ORDERS_STALE_SYMBOLS`, sent after STATUS) names the only
+the store's `ordersStaleSymbols`, beside `loaded` (section 38 `ORDERS_STALE_SYMBOLS`, sent after STATUS) names the only
 symbols it is about. Absent beside a set flag means the whole account: a gap, a failed read, an
 unreadable order on no known market, or an older source.
 

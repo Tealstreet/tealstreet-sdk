@@ -454,8 +454,8 @@ fn an_unrecognized_working_order_keeps_the_snapshot_stale_until_a_retry() {
         "an unreadable stop can still rest"
     );
     assert!(
-        h.e.store().order("one").is_some(),
-        "the old rows are still the last known coverage"
+        h.e.store().order("one").is_none(),
+        "the snapshot names every working order, and not this one"
     );
 
     // TEAL-935: a new snapshot would list the same unreadable stop, so the stream is kept.
@@ -1503,7 +1503,7 @@ fn review_socket_retries_never_mark_an_incomplete_snapshot_current() {
             "no refresh while only the unreadable row holds it"
         );
         assert!(h.e.store().loaded().orders_stale);
-        assert!(review_open(&h), "last covered rows kept");
+        assert!(!review_open(&h), "the snapshot left it out: gone");
     }
     let readable = at_version(ORDER, 2).replace("one", "unread-stop");
     h.message(&format!(
@@ -1854,15 +1854,16 @@ fn a_pushed_unreadable_order_holds_only_the_symbol_it_names() {
 }
 
 /// TEAL-992: the snapshot after a reconnect ends the account's gap for every symbol but the one
-/// with an order it can't read, whose own rows it proves nothing about.
+/// with an order it can't read. That order keeps its last known rows; one it leaves out is gone.
 #[test]
 fn a_reconnect_snapshot_covers_every_symbol_but_the_unreadable_one() {
     let mut h = Harness::new();
     h.open();
     h.message(AUTHED);
     let (gone, kept) = (on_eth(ORDER, "eth-gone"), on_eth(ORDER, "eth-kept"));
+    let known = ORDER.replace("one", "unread-stop");
     h.message(&format!(
-        r#"{{"type":"snapshot","sequence":1,"orders_p":[{ORDER},{gone},{kept}]}}"#
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{ORDER},{known},{gone},{kept}]}}"#
     ));
     assert!(!h.e.store().loaded().orders_stale);
     h.event(Event::WsClosed {
@@ -1885,8 +1886,12 @@ fn a_reconnect_snapshot_covers_every_symbol_but_the_unreadable_one() {
     assert!(store.order("eth-gone").is_none(), "proven gone");
     assert!(store.order("eth-kept").is_some());
     assert!(
-        store.order("one").is_some(),
-        "not proven gone: still counted"
+        store.order("one").is_none(),
+        "gone from the held symbol too"
+    );
+    assert!(
+        store.order("unread-stop").is_some(),
+        "still working: its last known row still counts"
     );
 }
 
@@ -1912,4 +1917,82 @@ fn an_ended_unreadable_order_releases_its_symbol_while_another_is_held() {
         r#"{{"type":"incremental","sequence":3,"orders_p":[{ended}]}}"#
     ));
     assert_only_btc_is_held(&h);
+}
+
+/// TEAL-992: an ETH stop cancelled while disconnected must not come back as current. The snapshot
+/// holds both symbols, then ETH's unreadable order ends while BTC stays held.
+#[test]
+fn a_released_symbol_keeps_no_order_cancelled_during_the_disconnect() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    let stop = on_eth(ORDER, "eth-stop")
+        .replace("Limit", "Stop")
+        .replace("New", "Untriggered");
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{stop}]}}"#
+    ));
+    assert!(h.e.store().order("eth-stop").is_some());
+    h.event(Event::WsClosed {
+        socket: h.socket(),
+        code: 1006,
+    });
+    h.advance(h.now + 10_000.);
+    h.open();
+    h.message(AUTHED);
+    let btc = unreadable_working(2);
+    let eth = on_eth(&at_version(ORDER, 2), "eth-unread")
+        .replace("Limit", "Stop")
+        .replace("New", "UntriggeredV2");
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{btc},{eth}]}}"#
+    ));
+    assert_eq!(h.e.store().orders_stale_symbols().len(), 2);
+    let ended = on_eth(&at_version(ORDER, 3), "eth-unread")
+        .replace(r#""ordStatus":"New""#, r#""ordStatus":"Canceled""#);
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":2,"orders_p":[{ended}]}}"#
+    ));
+    assert_only_btc_is_held(&h);
+    assert!(
+        h.e.store().order("eth-stop").is_none(),
+        "a current list must not show a stop that is gone"
+    );
+}
+
+/// TEAL-992: a kept order read again ends the attached legs its new row leaves out, so its symbol
+/// is not released with a stop removed while it could not be read.
+#[test]
+fn an_order_read_again_ends_the_legs_it_no_longer_has() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    let with_stop = ORDER.replace(r#""priceRp""#, r#""stopLossRp":"60000","priceRp""#);
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{with_stop}]}}"#
+    ));
+    let open_leg = |h: &Harness| {
+        let leg = h.e.store().order("one__stop_loss");
+        leg.is_some_and(|leg| leg.status == OrderStatus::Open)
+    };
+    assert!(open_leg(&h));
+    h.event(Event::WsClosed {
+        socket: h.socket(),
+        code: 1006,
+    });
+    h.advance(h.now + 10_000.);
+    h.open();
+    h.message(AUTHED);
+    let unread = at_version(ORDER, 2).replace("New", "NewV2");
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{unread}]}}"#
+    ));
+    assert_only_btc_is_held(&h);
+    assert!(open_leg(&h), "kept with its order while it can't be read");
+    let read = at_version(ORDER, 3);
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":2,"orders_p":[{read}]}}"#
+    ));
+    assert!(h.e.store().order("one").is_some());
+    assert!(!open_leg(&h));
 }
