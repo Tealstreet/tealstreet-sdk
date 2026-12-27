@@ -44,6 +44,14 @@ CI's figure: plus the 10240 B reserve, rounded up to a KiB.
 | woo | [3213324](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52132214208/job/161201863473) | 3197952 | 3224576 |
 | combined | [22923611](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52132214208/job/161201862617) | 22906880 | 22934528 |
 
+After merging master `f696c9db4e` (#4790, which raised master's combined cap to 22976512), CI measured this PR's
+combined module at `4ca2af9b79` over that cap. Rule 17 on CI's figure: plus the 10240 B reserve, rounded up to a KiB.
+The WOO cap is unchanged.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | [22982494](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52143989875/job/161239617193) | 22976512 | 22992896 | 10402 | `7146ad2ce98b96adb7b82b751181a5820f33c99c5ef948bd4e4dd72f4bd5be03` |
+
 ## 2026-12-27 — #4355 merged with master `fc71f36e73`: combined ceiling
 
 Base `1df925b677` combined cap 20242432; #4355 22871040 (+2628608, the enforced-risk crate); master 20278272 (+35840,
