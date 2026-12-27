@@ -2478,6 +2478,8 @@ struct IoCore {
     accepted_orders: std::collections::VecDeque<String>,
     /// Working orders reported `orders.unreadable` and not yet cleared: (id, symbol).
     unreadable_orders: Vec<(String, String)>,
+    /// More were reported than `UNREADABLE_ORDERS_TOLD`, so `unreadable_orders` misses some.
+    unreadable_orders_cut: bool,
     exchange_cancels: crate::exchange_cancel::Reported,
     #[cfg(feature = "managed-sockets")]
     socket_driver: crate::socket_driver::Driver,
@@ -2769,6 +2771,7 @@ impl Default for IoCore {
             retried_failures: HashMap::new(),
             accepted_orders: Default::default(),
             unreadable_orders: Vec::new(),
+            unreadable_orders_cut: false,
             exchange_cancels: Default::default(),
             #[cfg(feature = "managed-sockets")]
             socket_driver: Default::default(),
@@ -4197,7 +4200,11 @@ impl<P> Cx<'_, P> {
     /// stays stale while it rests, so the user is told once, naming it (TEAL-935).
     pub fn order_unreadable(&mut self, id: &str, symbol: &str) {
         let known = &mut self.io.core.unreadable_orders;
-        if known.iter().any(|(known, _)| known == id) || known.len() >= UNREADABLE_ORDERS_TOLD {
+        if known.iter().any(|(known, _)| known == id) {
+            return;
+        }
+        if known.len() >= UNREADABLE_ORDERS_TOLD {
+            self.io.core.unreadable_orders_cut = true;
             return;
         }
         known.push((id.to_owned(), symbol.to_owned()));
@@ -4226,6 +4233,9 @@ impl<P> Cx<'_, P> {
                 self.orders_readable_notice(&id, &symbol);
             }
         }
+        let known = &self.io.core.unreadable_orders;
+        let untold = |id: &&str| !known.iter().any(|(known, _)| known == id);
+        self.io.core.unreadable_orders_cut = still.iter().any(untold);
     }
 
     /// Whether an `orders.unreadable` order is still outstanding.
@@ -4270,10 +4280,10 @@ impl<P> Cx<'_, P> {
     }
 
     /// On a stream with no gap since: a symbol none of whose told orders is still unreadable is
-    /// current again. Does nothing while more are held than were told.
+    /// current again. Does nothing from when one went untold until a listing shows none did.
     pub fn release_readable_symbols(&mut self) {
         let told = &self.io.core.unreadable_orders;
-        if told.len() < UNREADABLE_ORDERS_TOLD {
+        if !self.io.core.unreadable_orders_cut {
             self.store
                 .retain_orders_stale_symbols(|symbol| told.iter().any(|(_, held)| held == symbol));
         }

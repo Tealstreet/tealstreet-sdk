@@ -1996,3 +1996,46 @@ fn an_order_read_again_ends_the_legs_it_no_longer_has() {
     assert!(h.e.store().order("one").is_some());
     assert!(!open_leg(&h));
 }
+
+/// TEAL-992: only 32 unreadable orders are told. The 33rd, alone on its symbol, still holds it
+/// once one of the others ends, until a snapshot leaves it out.
+#[test]
+fn an_unreadable_order_past_the_told_limit_still_holds_its_symbol() {
+    let mut h = Harness::new();
+    h.open();
+    h.message(AUTHED);
+    let mut rows: Vec<String> = (0..32)
+        .map(|n| unreadable_working(2).replace("unread-stop", &format!("btc-{n}")))
+        .collect();
+    let eth = on_eth(&at_version(ORDER, 2), "eth-unread")
+        .replace("Limit", "Stop")
+        .replace("New", "UntriggeredV2");
+    rows.push(eth);
+    let rows = rows.join(",");
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{rows}]}}"#
+    ));
+    assert_eq!(h.unreadable.len(), 32);
+    let ended = at_version(ORDER, 3)
+        .replace("one", "btc-0")
+        .replace(r#""ordStatus":"New""#, r#""ordStatus":"Canceled""#);
+    h.message(&format!(
+        r#"{{"type":"incremental","sequence":2,"orders_p":[{ended}]}}"#
+    ));
+    assert!(
+        h.e.store().orders_stale_for("ETHUSDT"),
+        "its order still rests, told or not"
+    );
+    h.event(Event::WsClosed {
+        socket: h.socket(),
+        code: 1006,
+    });
+    h.advance(h.now + 10_000.);
+    h.open();
+    h.message(AUTHED);
+    let btc = unreadable_working(4).replace("unread-stop", "btc-1");
+    h.message(&format!(
+        r#"{{"type":"snapshot","sequence":1,"orders_p":[{btc}]}}"#
+    ));
+    assert_only_btc_is_held(&h);
+}
