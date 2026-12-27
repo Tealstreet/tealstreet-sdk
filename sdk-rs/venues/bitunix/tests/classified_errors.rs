@@ -417,6 +417,7 @@ fn mixed_cancel_unknown_first_preserves_caller_index_and_journal_order() {
 fn partial_cancel_is_effective_before_its_rejection_is_reported() {
     for ordinary in ["one", "one__tp"] {
         let (mut e, socket) = startup();
+        list_entry_unfilled(&mut e);
         event(&mut e, socket, TPSL_SIZED);
         e.handle(
             1.0,
@@ -429,7 +430,13 @@ fn partial_cancel_is_effective_before_its_rejection_is_reported() {
         reply(
             &mut e,
             first.id,
-            r#"{"code":0,"data":{"successList":[{"orderId":"protect"}],"failureList":[]}}"#,
+            r#"{"code":0,"data":{"orderId":null,"clientId":null}}"#,
+        );
+        let read = requests(&mut e).remove(0);
+        reply(
+            &mut e,
+            read.id,
+            r#"{"code":0,"data":[{"symbol":"BTCUSDT","id":"protect","positionId":"position-1","tpPrice":null,"slPrice":"100000"}]}"#,
         );
         let second = requests(&mut e).remove(0);
         reply(
@@ -437,15 +444,6 @@ fn partial_cancel_is_effective_before_its_rejection_is_reported() {
             second.id,
             r#"{"code":20003,"msg":"Insufficient balance"}"#,
         );
-        let kept = requests(&mut e)
-            .into_iter()
-            .find(|request| request.method == safe_cex_engine::Method::Post)
-            .expect("later kept-leg write follows resolved native refusal");
-        assert!(
-            kept.url.ends_with("/tpsl/position/place_order")
-                || kept.url.ends_with("/tpsl/place_order")
-        );
-        reply(&mut e, kept.id, r#"{"code":0,"data":{"orderId":"kept"}}"#);
         let actions = safe_cex_engine::test_support::prepared_now(&mut e);
         assert!(actions.iter().all(|action| !matches!(action, Action::Http(request)
             if request.url.ends_with("get_order_detail") || request.method == safe_cex_engine::Method::Post)));
@@ -464,6 +462,10 @@ fn partial_cancel_is_effective_before_its_rejection_is_reported() {
         assert_eq!(
             e.store().order("protect__position-1__tp").unwrap().status,
             OrderStatus::Canceled
+        );
+        assert_eq!(
+            e.store().order("protect__position-1__sl").unwrap().status,
+            OrderStatus::Open
         );
     }
 }
@@ -629,6 +631,7 @@ fn malformed_cancel_peer_preserves_confirmed_cancellation_and_blocks_replacement
         r#"{"successList":[{"orderId":"one"}],"failureList":[{"orderId":"other","errorCode":"bad"}]}"#,
     ] {
         let (mut e, _) = startup();
+        list_entry_unfilled(&mut e);
         e.handle(
             1.0,
             Event::Command(Command::CancelOrders {

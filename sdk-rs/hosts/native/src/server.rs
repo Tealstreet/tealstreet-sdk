@@ -24,6 +24,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 /// How often one notice code of one account reaches stderr while clients are attached.
 const MIRROR_EVERY: Duration = Duration::from_secs(60);
 const START_FAILED_CODE: &str = "hosted.start_failed";
+pub const RESIDENT_ORDER_VIEW_CHANGED: &str = "The order list changed before Auto SL could send.";
 
 /// Notices the journal gets at any level, unthrottled: each subscription repair's outcome,
 /// and the per-account subscription counts a box sums against a venue's per-IP cap.
@@ -435,13 +436,18 @@ pub struct AccountHandle {
     disposal: Arc<OnceLock<DisposalCause>>,
     config: ServerConfig,
     capabilities: safe_cex_engine::Capabilities,
+    reports_unreadable_orders: bool,
     /// `Venue::fences_command_writes`: only then does `command_with_authority` take an authority.
     fences_command_writes: bool,
     events: crate::Events,
     sockets: Arc<std::sync::Mutex<crate::SocketHealth>>,
     store_inputs: Arc<std::sync::Mutex<safe_cex_store_frames::Inputs>>,
     placements: crate::own_placements::Placements,
+    managed_orders: ManagedOrders,
 }
+
+/// Orders this account's algos watch themselves, written by the algo host before it sends.
+type ManagedOrders = Arc<std::sync::Mutex<safe_cex_engine::exchange_cancel::ManagedOrders>>;
 
 /// The first disposal request or unrequested actor termination owns this cause.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -492,6 +498,7 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
         }
     }
     let capabilities = host.engine.capabilities();
+    let reports_unreadable_orders = host.engine.reports_unreadable_orders();
     let events = host.event_sender();
     let sockets = host.socket_health.cell();
     let (commands, inbox) = mpsc::channel(256);
@@ -501,6 +508,7 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
     let disposal = actor.disposal.clone();
     let store_inputs = actor.store_inputs.clone();
     let placements = actor.placements.clone();
+    let managed_orders = actor.managed_orders.clone();
     let task = tokio::task::spawn_local(async move {
         #[cfg(not(feature = "address-nonce"))]
         {
@@ -516,11 +524,13 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
         disposal,
         config,
         capabilities,
+        reports_unreadable_orders,
         fences_command_writes: V::fences_command_writes(),
         events,
         sockets,
         store_inputs,
         placements,
+        managed_orders,
     };
     Ok((handle, task))
 }
@@ -603,10 +613,25 @@ pub struct InputRefused {
     pub notice: Arc<str>,
 }
 
+/// Poison-safe: it only decides whether a notice is shown.
+fn managed(
+    orders: &ManagedOrders,
+) -> std::sync::MutexGuard<'_, safe_cex_engine::exchange_cancel::ManagedOrders> {
+    orders
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl AccountHandle {
     /// The order identities this account's own clients placed (AGT-196).
     pub fn placements(&self) -> crate::own_placements::Placements {
         self.placements.clone()
+    }
+
+    /// `command`, about to be sent as `client`, places or amends orders its algo watches itself:
+    /// the user is not told when the exchange cancels one.
+    pub fn manage_orders(&self, client: u64, command: &Command) {
+        managed(&self.managed_orders).manage(client, command);
     }
 
     /// Configure account labels for the native UI sections before clients join.
@@ -791,6 +816,38 @@ impl AccountHandle {
             .is_ok()
     }
 
+    /// Sends a resident write only if its orders still match the native account, under its send
+    /// authority (TEAL-872) and fence (TEAL-930) when it carries them.
+    pub fn command_from_order_view(
+        &self,
+        client: u64,
+        command: Command,
+        view: OrderView,
+        authority: Option<safe_cex_engine::CommandAuthority>,
+        fence: Option<CommandFence>,
+    ) -> bool {
+        self.commands
+            .try_send(Control::ResidentCommand {
+                client,
+                command,
+                view,
+                authority,
+                fence,
+            })
+            .is_ok()
+    }
+
+    /// Whether the venue tells every order that keeps its list stale (TEAL-935): only then does
+    /// a resident wait for a current order view.
+    pub fn reports_unreadable_orders(&self) -> bool {
+        self.reports_unreadable_orders
+    }
+
+    /// Confirms what the resident's order view could establish at the time of this read.
+    pub async fn confirms_order_view(&self, view: OrderView) -> bool {
+        self.read(move |store| has_order_view(store, view)).await == Some(true)
+    }
+
     /// The current levels of `symbols`' books; unknown symbols are omitted.
     pub async fn books(&self, symbols: Vec<String>) -> Option<Vec<BookLevels>> {
         let (reply, result) = oneshot::channel();
@@ -855,6 +912,27 @@ impl Outgoing {
 
 pub type CommandFence = Arc<dyn Fn() -> Result<(), &'static str> + Send + Sync>;
 
+/// The order rows a projection read, and the freshness generation they were current under.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OrderView {
+    revision: u64,
+    freshness: u64,
+}
+
+impl OrderView {
+    pub fn of(store: &safe_cex_engine::Store) -> Self {
+        OrderView {
+            revision: store.orders_revision(),
+            freshness: store.orders_freshness(),
+        }
+    }
+}
+
+fn has_order_view(store: &safe_cex_engine::Store, view: OrderView) -> bool {
+    let loaded = store.loaded();
+    loaded.orders && !loaded.orders_stale && OrderView::of(store) == view
+}
+
 enum Control {
     FlushStore(oneshot::Sender<()>),
     Join {
@@ -868,6 +946,13 @@ enum Control {
         client: u64,
         command: Command,
         /// TEAL-872: the host's send authority for this command, if any.
+        authority: Option<safe_cex_engine::CommandAuthority>,
+        fence: Option<CommandFence>,
+    },
+    ResidentCommand {
+        client: u64,
+        command: Command,
+        view: OrderView,
         authority: Option<safe_cex_engine::CommandAuthority>,
         fence: Option<CommandFence>,
     },
@@ -1011,6 +1096,7 @@ struct Account<V: Venue, T: Transport> {
     store_inputs: Arc<std::sync::Mutex<safe_cex_store_frames::Inputs>>,
     store_frames: safe_cex_store_frames::Emitter,
     placements: crate::own_placements::Placements,
+    managed_orders: ManagedOrders,
     /// The store's order revision `observe_legs` last looked at.
     legs_revision: Option<u64>,
 }
@@ -1039,6 +1125,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             store_inputs: Arc::default(),
             store_frames: Default::default(),
             placements: Arc::default(),
+            managed_orders: Arc::default(),
         }
     }
 
@@ -1116,6 +1203,9 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     }
                     Some(Control::Command { client, command, authority, fence }) => {
                         self.command_guarded(client, command, authority, fence);
+                    }
+                    Some(Control::ResidentCommand { client, command, view, authority, fence }) => {
+                        self.command_from_order_view(client, command, view, authority, fence);
                     }
                     Some(Control::NetworkRestored) => {
                         self.host.turn(|host| {
@@ -1211,6 +1301,16 @@ impl<V: Venue, T: Transport> Account<V, T> {
         if let Some(failure) = &self.startup_failure {
             let _ = outgoing.try_send(Outgoing::Text(failure.notice.clone()));
         }
+        // Told once live; a client joining later still learns which orders hold the list stale.
+        for event in self.host.engine.unreadable_order_events() {
+            let text = encode_notice(ServerNotice::Event {
+                level: event.level.as_str(),
+                code: event.code,
+                message: &event.message,
+                fields: NoticeFields(&event.fields),
+            });
+            let _ = outgoing.try_send(Outgoing::Text(text));
+        }
         self.peers.insert(
             client,
             Peer {
@@ -1263,6 +1363,9 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     if let Some(pending) = pending
                         && let Some(client) = pending.client
                     {
+                        managed(&self.managed_orders).settled(client, pending.original, || {
+                            crate::own_placements::result_ids(&result)
+                        });
                         let text = encode_notice(ServerNotice::Done {
                             command: pending.original,
                             result: Some(&result),
@@ -1306,6 +1409,13 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     if let Some(pending) = pending
                         && let Some(client) = pending.client
                     {
+                        managed(&self.managed_orders).settled(client, pending.original, || {
+                            error
+                                .partial
+                                .as_ref()
+                                .map(|partial| partial.order_ids.clone())
+                                .unwrap_or_default()
+                        });
                         let text = encode_notice(ServerNotice::Done {
                             command: pending.original,
                             result: None,
@@ -1336,6 +1446,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     if let Some(pending) = self.pending.get(&command)
                         && let Some(client) = pending.client
                     {
+                        managed(&self.managed_orders).progress(client, pending.original, &receipts);
                         let text = encode_notice(ServerNotice::CommandProgress {
                             command: pending.original,
                             receipts: &receipts,
@@ -1512,6 +1623,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                         }
                         None
                     };
+                    managed(&self.managed_orders).quiet(&mut event);
                     let level = event.level.as_str();
                     self.route_log(
                         owner,
@@ -1774,6 +1886,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
         input.socket_health(&serde_json::json!({
             "publicHealthy": summary.public_healthy, "privateHealthy": summary.private_healthy,
             "publicInitialized": summary.public_initialized, "privateInitialized": summary.private_initialized,
+            "businessInitialized": summary.business_initialized, "businessDisconnectCount": summary.business_disconnect_count,
             "publicLastMessage": summary.public_last_message, "privateLastMessage": summary.private_last_message,
             "publicCloseCode": summary.public.close_code, "privateCloseCode": summary.private.close_code,
             "publicCloseCountTotal": summary.public.close_count_total, "privateCloseCountTotal": summary.private.close_count_total,
@@ -1986,6 +2099,31 @@ impl<V: Venue, T: Transport> Account<V, T> {
     #[cfg(test)]
     fn command(&mut self, client: u64, command: Command) {
         self.command_guarded(client, command, None, None);
+    }
+
+    fn command_from_order_view(
+        &mut self,
+        client: u64,
+        command: Command,
+        view: OrderView,
+        authority: Option<safe_cex_engine::CommandAuthority>,
+        fence: Option<CommandFence>,
+    ) {
+        if self.host.terminal.is_none() && !has_order_view(self.host.engine.store(), view) {
+            if let Some(command) = command.completion_id() {
+                let error = VenueError::new(RESIDENT_ORDER_VIEW_CHANGED)
+                    .outcome(safe_cex_engine::error::Outcome::NotSent);
+                let text = encode_notice(ServerNotice::Done {
+                    command,
+                    result: None,
+                    error: Some(error.legacy_text().into()),
+                    detail: Some(&error),
+                });
+                self.send(client, Outgoing::Text(self.bounded_done(command, text)));
+            }
+            return;
+        }
+        self.command_guarded(client, command, authority, fence);
     }
 
     fn command_guarded(
@@ -2839,6 +2977,7 @@ mod tests {
             positions,
             positions_complete: false,
             orders_stale: false,
+            positions_stale: false,
         };
         assert_eq!(
             first_unloaded(Loaded::default(), true, true),
@@ -3014,6 +3153,10 @@ mod tests {
             cx.done(command, "[]".into());
         }
         fn on_message(&mut self, cx: &mut Cx<'_, ()>, _: SocketId, text: &str) {
+            if text == "order stream gap" {
+                cx.hold_order_coverage();
+                return;
+            }
             if text == "auth" {
                 let request = cx.request(
                     safe_cex_engine::Method::Get,
@@ -3060,6 +3203,19 @@ mod tests {
             if let Some(command) = text.strip_prefix("error:") {
                 let command = command.parse().expect("error command");
                 cx.command_error(command, "placement rejected");
+                return;
+            }
+            if let Some(id) = text.strip_prefix("cancelled:") {
+                cx.event(
+                    Level::Error,
+                    safe_cex_engine::log::code::ORDER_REJECTED,
+                    "cancelled",
+                    vec![
+                        ("exchangeCancel", "postOnly".into()),
+                        ("orderType", "limit".into()),
+                        ("clientOrderId", id.into()),
+                    ],
+                );
                 return;
             }
             if let Some(command) = text.strip_prefix("placed:") {
@@ -3416,6 +3572,44 @@ mod tests {
         assert_eq!(done["detail"]["outcome"], "unknown");
         assert!(actor.pending.is_empty());
         assert_eq!(*sent.borrow(), [safe_cex_engine::Method::Post]);
+    }
+
+    // TEAL-1190: a chase re-prices after its own post-only bounce, so clients hear of it as
+    // info; the same cancel of an order a user placed stays an error.
+    #[test]
+    fn an_exchange_cancel_of_an_algos_order_is_info() {
+        let (mut actor, mut receivers) = event_actor(4096);
+        while receivers[0].try_recv().is_ok() {}
+        let mut place = |command, managed: bool| {
+            let placed = Command::PlaceOrders {
+                command,
+                orders: Vec::new(),
+            };
+            if managed {
+                super::managed(&actor.managed_orders).manage(1, &placed);
+            }
+            actor.command(1, placed);
+            let internal = actor.next_command;
+            let mut heard = Vec::new();
+            for text in [internal.to_string(), format!("cancelled:native-{internal}")] {
+                let now = (actor.host.clock)();
+                actor.host.engine.handle(
+                    now,
+                    Event::WsMessage {
+                        socket: SocketId(1),
+                        text: &text,
+                    },
+                );
+                actor.execute();
+            }
+            while let Ok(Outgoing::Text(text)) = receivers[0].try_recv() {
+                heard.push(serde_json::from_str::<serde_json::Value>(&text).unwrap());
+            }
+            let event = heard.iter().find(|notice| notice["type"] == "event");
+            event.expect("the event is still sent")["level"].clone()
+        };
+        assert_eq!(place(71, true), "info");
+        assert_eq!(place(72, false), "error");
     }
 
     // TEAL-872: a command taken off the account's queue after its authority ended is answered
@@ -4249,6 +4443,163 @@ mod tests {
     }
 
     #[test]
+    fn resident_command_waits_for_native_orders_even_before_the_next_frame() {
+        let mut actor = stub_account(8192);
+        let (mut outgoing, _) = peer(&mut actor, 1);
+        actor.host.engine.store_mut().set_orders(vec![]);
+        let observed = OrderView::of(actor.host.engine.store());
+        assert!(!actor.host.engine.store().loaded().orders_stale);
+        actor.host.engine.handle(
+            1.,
+            Event::WsMessage {
+                socket: SocketId(0),
+                text: "order stream gap",
+            },
+        );
+        assert!(actor.host.engine.store().loaded().orders_stale);
+        let order: safe_cex_engine::model::PlaceOrderOpts =
+            serde_json::from_value(serde_json::json!({
+                "symbol": "BTC-USD", "type": "stop_market", "side": "sell", "amount": 1.0,
+                "price": 2.0, "triggerPrice": 2.0, "reduceOnly": true
+            }))
+            .unwrap();
+        actor.command_from_order_view(
+            1,
+            Command::PlaceOrders {
+                command: 40,
+                orders: vec![order.clone()],
+            },
+            observed,
+            None,
+            None,
+        );
+        assert!(actor.host.engine.venue().0.borrow().is_empty());
+        let Outgoing::Text(text) = outgoing.try_recv().unwrap() else {
+            panic!("expected resident refusal");
+        };
+        let notice: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(notice["command"], 40);
+        assert_eq!(notice["detail"]["outcome"], "notSent");
+
+        actor.host.engine.store_mut().set_orders(vec![]);
+        let current = OrderView::of(actor.host.engine.store());
+        actor.command_from_order_view(
+            1,
+            Command::PlaceOrders {
+                command: 41,
+                orders: vec![order.clone()],
+            },
+            observed,
+            None,
+            None,
+        );
+        assert!(
+            actor.host.engine.venue().0.borrow().is_empty(),
+            "current orders cannot authorize an old projection"
+        );
+        actor.command_from_order_view(
+            1,
+            Command::PlaceOrders {
+                command: 42,
+                orders: vec![order],
+            },
+            current,
+            None,
+            None,
+        );
+        assert_eq!(actor.host.engine.venue().0.borrow().len(), 1);
+    }
+
+    /// Review D1 (PR #4482): a gap opens and is read over with IDENTICAL rows, so the order
+    /// revision never moves. A view confirmed before the gap must not authorize a resident write
+    /// or confirm a hold release after it.
+    #[test]
+    fn review_a_gap_read_over_with_identical_rows_spoils_a_pre_gap_view() {
+        let mut actor = stub_account(8192);
+        let (mut outgoing, _) = peer(&mut actor, 1);
+        actor.host.engine.store_mut().set_orders(vec![]);
+        let before = OrderView::of(actor.host.engine.store());
+        let revision = actor.host.engine.store().orders_revision();
+        actor.host.engine.handle(
+            1.,
+            Event::WsMessage {
+                socket: SocketId(0),
+                text: "order stream gap",
+            },
+        );
+        assert!(actor.host.engine.store().loaded().orders_stale);
+        {
+            let store = actor.host.engine.store_mut();
+            let mark = safe_cex_engine::order_read_cover::OrderReadMark {
+                seq: store.order_read_sequence(),
+                sent: 2.,
+                epoch: 0,
+            };
+            let scope = safe_cex_engine::order_read_cover::OrderReadScope::Account {
+                key: "all",
+                account: &["all"],
+            };
+            store.commit_orders_read(mark, scope, |_| true, Vec::new(), &[]);
+        }
+        let store = actor.host.engine.store();
+        assert!(
+            store.loaded().orders && !store.loaded().orders_stale,
+            "the gap was read over"
+        );
+        assert_eq!(
+            store.orders_revision(),
+            revision,
+            "identical rows: revision unchanged"
+        );
+        assert!(
+            !has_order_view(store, before),
+            "a pre-gap view cannot confirm a hold release"
+        );
+        let order: safe_cex_engine::model::PlaceOrderOpts =
+            serde_json::from_value(serde_json::json!({
+                "symbol": "BTC-USD", "type": "stop_market", "side": "sell", "amount": 1.0,
+                "price": 2.0, "triggerPrice": 2.0, "reduceOnly": true
+            }))
+            .unwrap();
+        actor.command_from_order_view(
+            1,
+            Command::PlaceOrders {
+                command: 70,
+                orders: vec![order.clone()],
+            },
+            before,
+            None,
+            None,
+        );
+        assert!(
+            actor.host.engine.venue().0.borrow().is_empty(),
+            "pre-gap view placed a stop"
+        );
+        let Outgoing::Text(text) = outgoing.try_recv().unwrap() else {
+            panic!("refusal")
+        };
+        let notice: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(notice["detail"]["outcome"], "notSent");
+        let after = OrderView::of(actor.host.engine.store());
+        assert!(has_order_view(actor.host.engine.store(), after));
+        actor.command_from_order_view(
+            1,
+            Command::PlaceOrders {
+                command: 71,
+                orders: vec![order],
+            },
+            after,
+            None,
+            None,
+        );
+        assert_eq!(
+            actor.host.engine.venue().0.borrow().len(),
+            1,
+            "a post-gap view may write"
+        );
+    }
+
+    #[test]
     fn one_oversized_frame_reaches_every_peer_in_segments_without_disconnecting() {
         let frame = sectioned_frame(&[400, 400, 400]);
         let mut actor = stub_account(frame.len() - 100);
@@ -4736,6 +5087,61 @@ mod tests {
         assert_eq!(
             text.as_ref(),
             r#"{"type":"startupFailed","detail":{"message":"key rejected","kind":"authInvalid"}}"#
+        );
+    }
+
+    struct TellsUnreadable;
+    impl Venue for TellsUnreadable {
+        type Pending = ();
+        fn start(&mut self, cx: &mut Cx<'_, ()>) {
+            cx.order_unreadable("stop-1", "BTCUSDT");
+            cx.order_unreadable("stop-2", "ETHUSDT");
+            cx.order_readable("stop-2");
+        }
+        fn on_open(&mut self, _: &mut Cx<'_, ()>, _: SocketId) {}
+        fn on_message(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: &str) {}
+        fn on_close(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: u16) {}
+        fn on_response(&mut self, _: &mut Cx<'_, ()>, _: (), _: Response<'_>) {}
+        fn on_request_failed(&mut self, _: &mut Cx<'_, ()>, _: (), _: &str) {}
+        fn on_timer(&mut self, _: &mut Cx<'_, ()>, _: TimerId) {}
+        fn on_command(&mut self, _: &mut Cx<'_, ()>, _: Command) {}
+        fn book(&self, _: &str) -> Option<&Book> {
+            None
+        }
+        fn books(&self) -> Box<dyn Iterator<Item = (&str, &Book)> + '_> {
+            Box::new(std::iter::empty())
+        }
+    }
+
+    /// TEAL-935 (reviewers A and B, #4482): an order told unreadable before a client joins is
+    /// still named to that client, and one already cleared is not.
+    #[tokio::test]
+    async fn an_outstanding_unreadable_order_reaches_clients_that_join_later() {
+        let mut actor = Account::new(
+            Host::new(
+                safe_cex_engine::test_support::seeded_engine(TellsUnreadable),
+                NoTransport,
+            ),
+            ServerConfig::default(),
+        );
+        let now = (actor.host.clock)();
+        actor.host.engine.start(now);
+        actor.execute();
+        let (outgoing, mut messages) = mpsc::channel(8);
+        actor
+            .join(7, outgoing, watch::channel(false).0, false)
+            .unwrap();
+        assert!(matches!(messages.recv().await, Some(Outgoing::Frame(_))));
+        let Some(Outgoing::Text(text)) = messages.recv().await else {
+            panic!("the outstanding unreadable order was not replayed");
+        };
+        let notice: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(notice["code"], "orders.unreadable", "{notice}");
+        assert_eq!(notice["fields"]["orderId"], "stop-1", "{notice}");
+        assert_eq!(notice["fields"]["symbol"], "BTCUSDT", "{notice}");
+        assert!(
+            messages.try_recv().is_err(),
+            "the cleared order is not replayed"
         );
     }
 

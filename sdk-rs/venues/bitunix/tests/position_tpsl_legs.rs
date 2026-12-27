@@ -700,27 +700,74 @@ fn of_two_unproven_tpsls_at_one_size_the_older_is_listed_whole() {
     }
 }
 
-/// A whole placement or a put-back would copy or resize a leg of an order that may not be the
-/// position's own, so neither is sent while two could be.
+/// Cancelling one leg names its order too, so the other order keeps both its legs.
 #[test]
-fn two_unproven_tpsls_take_no_whole_placement_or_put_back() {
-    let sent = |command: Command| {
+fn one_leg_of_two_unproven_tpsls_is_removed_by_its_orders_id() {
+    for (id, size, stop) in [("edited", "0.4", "0.5733"), ("whole", "0.5", "0.6264")] {
         let ((mut e, _), _) = reloaded_with(&two_unproven(), LIVE_POSITION, XRP_PAIRS, LIVE_FILLS);
         prepared_now(&mut e);
-        e.handle(200.0, Event::Command(command));
-        let actions = prepared_now(&mut e);
-        drive(&mut e, actions, &two_unproven())
+        e.handle(
+            200.0,
+            Event::Command(Command::CancelOrders {
+                command: 9,
+                ids: vec![format!("{id}__position-1__tp")],
+            }),
+        );
+        let write = requests(&mut e)
             .into_iter()
-            .map(|r| r.url)
-            .collect::<Vec<_>>()
-    };
-    for id in ["edited", "whole"] {
-        let urls = sent(Command::CancelOrders {
-            command: 9,
-            ids: vec![format!("{id}__position-1__tp")],
-        });
-        assert!(urls.is_empty(), "{urls:?}");
+            .find(|r| r.method == Method::Post)
+            .unwrap();
+        assert!(write.url.ends_with("/futures/tpsl/modify_order"));
+        let p: serde_json::Value = serde_json::from_str(write.body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            (&p["orderId"], &p["slPrice"], &p["slQty"]),
+            (&id.into(), &stop.into(), &size.into())
+        );
+        assert!(p.get("tpPrice").is_none() && p.get("positionId").is_none());
     }
+}
+
+/// A new whole stop would copy the take profit of an order that may not be the position's own.
+#[test]
+fn a_whole_stop_is_refused_while_two_tpsls_could_be_the_positions() {
+    let two = two_unproven();
+    let ((mut e, _), _) = reloaded_with(&two, LIVE_POSITION, XRP_PAIRS, LIVE_FILLS);
+    prepared_now(&mut e);
+    let mut stop = protection(OrderType::StopLoss, 0.6);
+    (stop.symbol, stop.side) = ("XRPUSDT".into(), OrderSide::Sell);
+    e.handle(
+        200.0,
+        Event::Command(Command::PlaceOrders {
+            command: 9,
+            orders: vec![stop],
+        }),
+    );
+    for _ in 0..10 {
+        for action in prepared_now(&mut e) {
+            match action {
+                Action::Http(r) => {
+                    assert_eq!(r.method, Method::Get, "{}", r.url);
+                    let body = if r.url.contains("get_pending_positions") {
+                        LIVE_POSITION
+                    } else if r.url.contains("/tpsl/") {
+                        &two
+                    } else if r.url.contains("get_pending_orders") {
+                        r#"{"code":0,"data":{"orderList":[]}}"#
+                    } else {
+                        ACCOUNT
+                    };
+                    reply(&mut e, r.id, body);
+                }
+                Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 9, error }) => {
+                    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+                    assert!(error.message.contains("covers the whole position"));
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+    panic!("no answer");
 }
 
 /// Once one of them is proven, the other is the only one that can be whole.
@@ -1100,7 +1147,7 @@ fn pending_sibling_cancel_blocks_other_full_position_attribution() {
             assert!(
                 cancels
                     .iter()
-                    .any(|request| request.url.contains("/tpsl/cancel_order")),
+                    .any(|request| request.url.contains("/tpsl/position/modify_order")),
                 "{:?}",
                 cancels
                     .iter()
@@ -1648,7 +1695,7 @@ fn retired_private_socket_cannot_prove_typeless_readback() {
 }
 
 #[test]
-fn unconfirmed_cancel_does_not_replace_the_kept_sibling() {
+fn an_unconfirmed_two_leg_cancel_leaves_both_legs_listed() {
     // A matching receipt reads TP/SL history first (protection_cancel_confirmation.rs).
     for (status, body) in [
         (
@@ -1693,7 +1740,6 @@ fn unconfirmed_cancel_does_not_replace_the_kept_sibling() {
             r#"{"code":0,"data":{"failureList":[{"orderId":"pos-tpsl","errorCode":20003}]}}"#,
         ),
         (200, r#"{"code":20003,"msg":"business refusal"}"#),
-        (200, r#"{"code":20007,"msg":"Order not found"}"#),
         (503, r#"{"code":20007,"msg":"Order not found"}"#),
     ] {
         let (mut e, socket) = startup();
@@ -1704,7 +1750,10 @@ fn unconfirmed_cancel_does_not_replace_the_kept_sibling() {
             101.0,
             Event::Command(Command::CancelOrders {
                 command: 120,
-                ids: vec!["pos-tpsl__position-1__tp".into()],
+                ids: vec![
+                    "pos-tpsl__position-1__tp".into(),
+                    "pos-tpsl__position-1__sl".into(),
+                ],
             }),
         );
         let actions = prepared_now(&mut e);
@@ -1747,7 +1796,6 @@ fn unconfirmed_cancel_does_not_replace_the_kept_sibling() {
             })
             .unwrap();
         let rejected = body.contains(r#""code":20003"#)
-            || (status == 200 && body.contains(r#""code":20007"#))
             || body
                 == r#"{"code":0,"data":{"failureList":[{"orderId":"pos-tpsl","errorCode":20003}]}}"#;
         assert_eq!(
@@ -1956,70 +2004,264 @@ fn null_id_readback_is_one_bounded_read_and_its_failure_stays_unknown() {
     }
 }
 
-#[test]
-fn kept_sibling_is_replaced_only_after_history_proves_the_cancel() {
-    for (history_status, proven) in [("CANCELED", true), ("NEW", false)] {
-        let (mut e, socket) = startup();
-        event(&mut e, socket, &WS_BOTH.replace("UPDATE", "CREATE"));
-        let actions = prepared_now(&mut e);
-        drive(&mut e, actions, BOTH);
+/// Live capture 2026-12-24 (TEAL-1144), ids replaced and prices scaled: moving a whole-position
+/// stop or take profit answers null ids, and the stop's push leaves out a MARK `slStopType`.
+fn live_whole_row(tp: Option<&str>, sl: Option<&str>) -> String {
+    let price = |p: Option<&str>| p.map_or("null".to_owned(), |p| format!(r#""{p}""#));
+    let basis = |p: Option<&str>| p.map_or("LAST_PRICE", |_| "MARK_PRICE");
+    format!(
+        r#"{{"code":0,"data":[{{"id":"whole","positionId":"position-1","symbol":"BTCUSDT","base":"BTC","quote":"USDT","tpPrice":{},"tpStopType":"{}","slPrice":{},"slStopType":"{}","tpOrderType":null,"tpOrderPrice":null,"slOrderType":null,"slOrderPrice":null,"tpQty":"0.01","slQty":"0.01"}}],"msg":"Success"}}"#,
+        price(tp),
+        basis(tp),
+        price(sl),
+        basis(sl)
+    )
+}
+fn live_whole_push(legs: &str) -> String {
+    format!(
+        r#"{{"ch":"tpsl","ts":1,"data":{{"event":"UPDATE","symbol":"BTCUSDT","orderId":"whole","positionId":"position-1","leverage":"20","side":"Buy","positionMode":"HEDGE","status":"NEW","ctime":"2026-12-24T00:00:00.000000000Z","type":"POSITION_TPSL",{legs}}}}}"#
+    )
+}
+const LIVE_SL_MOVE: &str =
+    r#""slQty":"0","slPrice":"101000","slOrderType":"Market","slOrderPrice":"0""#;
+const LIVE_TP_MOVE: &str = r#""tpQty":"0","tpStopType":"Mark","tpPrice":"89000","tpOrderType":"Market","tpOrderPrice":"0","slStopType":"Mark""#;
+
+/// Moves the whole order listed as `before` through `edit` or a new placement. The venue answers
+/// null ids, pushes `push`, then lists `after`. Returns the outcome of command 140.
+fn live_move(
+    edit: bool,
+    kind: OrderType,
+    price: f64,
+    before: &str,
+    push: &str,
+    after: &str,
+) -> (TestEngine, Vec<Action>) {
+    let (mut e, socket) = reloaded(before);
+    let write = if edit {
+        let id = e
+            .store()
+            .orders()
+            .iter()
+            .find(|row| row.kind == kind)
+            .unwrap()
+            .id
+            .clone();
         e.handle(
             101.0,
-            Event::Command(Command::CancelOrders {
-                command: 121,
-                ids: vec!["pos-tpsl__position-1__tp".into()],
+            Event::Command(Command::AmendOrder {
+                command: 140,
+                id,
+                price: Some(price),
+                amount: None,
             }),
         );
         let actions = prepared_now(&mut e);
-        let cancel = drive(&mut e, actions, BOTH)
+        drive(&mut e, actions, before)
             .into_iter()
-            .find(|r| r.url.ends_with("/tpsl/cancel_order"))
-            .unwrap();
-        reply(
-            &mut e,
-            cancel.id,
-            r#"{"code":0,"data":{"orderId":"pos-tpsl","clientId":null},"msg":"Success"}"#,
-        );
-        let read = requests(&mut e)
-            .into_iter()
-            .find(|r| r.url.contains("/tpsl/get_history_orders?"))
-            .expect("TP/SL history read");
-        reply(
-            &mut e,
-            read.id,
-            &format!(
-                r#"{{"code":0,"data":{{"total":"1","orderList":[{{"id":"pos-tpsl","positionId":"position-1","symbol":"BTCUSDT","status":"{history_status}"}}]}},"msg":"Success"}}"#
+            .find(|r| r.url.ends_with("/tpsl/position/modify_order"))
+            .expect("whole TP/SL edit")
+    } else {
+        let mut o = protection(kind, price);
+        o.sl_trigger_type = Some(StopTriggerType::MarkPrice);
+        o.tp_trigger_type = Some(StopTriggerType::MarkPrice);
+        place(&mut e, 140, o, before)
+    };
+    reply(&mut e, write.id, NULL_ID_ACK);
+    let actions = prepared_now(&mut e);
+    event(&mut e, socket, push);
+    let read = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.contains("/tpsl/get_pending_orders?") => Some(r.id),
+            _ => None,
+        })
+        .expect("pending TP/SL read after null IDs");
+    reply(&mut e, read, after);
+    let actions = prepared_now(&mut e);
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.method == Method::Post)),
+        "a move is never sent twice: {actions:?}"
+    );
+    (e, actions)
+}
+
+#[test]
+fn a_live_whole_position_move_is_confirmed() {
+    let (sl, tp) = (OrderType::StopLoss, OrderType::TakeProfit);
+    let both = r#""tpQty":"0","slQty":"0","tpStopType":"Mark","tpPrice":"90000","tpOrderType":"Market","tpOrderPrice":"0","slStopType":"Mark","slPrice":"101000","slOrderType":"Market","slOrderPrice":"0""#;
+    for edit in [true, false] {
+        for (kind, price, before, legs, after) in [
+            (
+                sl,
+                101000.0,
+                live_whole_row(None, Some("100000")),
+                LIVE_SL_MOVE,
+                live_whole_row(None, Some("101000")),
             ),
-        );
-        let actions = prepared_now(&mut e);
-        let replaced = actions.iter().any(|a| {
-            matches!(a, Action::Http(r) if r.method == Method::Post && r.url.ends_with("place_order"))
-        });
-        assert_eq!(replaced, proven, "{history_status}: {actions:?}");
-        if proven {
-            let kept = actions
-                .iter()
-                .find_map(|a| match a {
-                    Action::Http(r) if r.method == Method::Post => Some(r),
-                    _ => None,
-                })
-                .unwrap();
-            // Back for the whole position, not at the size REST listed.
-            assert!(kept.url.ends_with("/tpsl/position/place_order"), "{kept:?}");
-            let body: serde_json::Value =
-                serde_json::from_str(kept.body.as_deref().unwrap()).unwrap();
-            assert_eq!(body["slPrice"], "100000", "{body}");
-            assert!(body.get("slQty").is_none(), "{body}");
-        } else {
-            assert!(actions.iter().any(|a| matches!(
-                a,
-                Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 121, error })
-                    if error.outcome == Some(safe_cex_engine::Outcome::Unknown)
-            )));
-            assert_eq!(
-                e.store().order("pos-tpsl__position-1__sl").unwrap().status,
-                OrderStatus::Open
-            );
+            (
+                tp,
+                89000.0,
+                live_whole_row(Some("90000"), None),
+                LIVE_TP_MOVE,
+                live_whole_row(Some("89000"), None),
+            ),
+        ] {
+            let (e, actions) =
+                live_move(edit, kind, price, &before, &live_whole_push(legs), &after);
+            assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandDone { command: 140, result }) if result == r#"["whole"]"#)), "edit={edit} {kind:?}: {actions:?}");
+            let row = e.store().order("whole").unwrap();
+            assert_eq!((row.price, row.amount), (price, 0.0));
+            assert_eq!(row.trigger_type, Some(StopTriggerType::MarkPrice));
         }
+    }
+    // Both legs share the order; the push then names both trigger types.
+    let (mut e, socket) = reloaded(&live_whole_row(None, Some("100000")));
+    let write = place(
+        &mut e,
+        141,
+        PlaceOrderOpts {
+            tp_trigger_type: Some(StopTriggerType::MarkPrice),
+            ..protection(tp, 90000.0)
+        },
+        &live_whole_row(None, Some("100000")),
+    );
+    reply(&mut e, write.id, NULL_ID_ACK);
+    let read = requests(&mut e)
+        .into_iter()
+        .find(|r| r.url.contains("/tpsl/get_pending_orders?"))
+        .unwrap();
+    event(
+        &mut e,
+        socket,
+        &live_whole_push(&both.replace("101000", "100000")),
+    );
+    reply(
+        &mut e,
+        read.id,
+        &live_whole_row(Some("90000"), Some("100000")),
+    );
+    let actions = prepared_now(&mut e);
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            Action::Notice(safe_cex_engine::Notice::CommandDone { command: 141, .. })
+        )),
+        "{actions:?}"
+    );
+}
+
+/// The omitted `slStopType` is only not stated: everything else must still prove the move.
+#[test]
+fn a_live_stop_move_stays_unknown_without_full_proof() {
+    let push = live_whole_push(LIVE_SL_MOVE);
+    let moved = live_whole_row(None, Some("101000"));
+    let swap = |text: &str, from: &str, to: &str| {
+        let changed = text.replace(from, to);
+        assert_ne!(changed, text, "{from}");
+        changed
+    };
+    for edit in [true, false] {
+        for (why, push, after) in [
+            (
+                "old price listed",
+                push.clone(),
+                live_whole_row(None, Some("100000")),
+            ),
+            (
+                "old price pushed",
+                swap(&push, "101000", "100000"),
+                moved.clone(),
+            ),
+            (
+                "other trigger listed",
+                push.clone(),
+                swap(&moved, "MARK_PRICE", "LAST_PRICE"),
+            ),
+            (
+                "no trigger listed",
+                push.clone(),
+                swap(&moved, r#""slStopType":"MARK_PRICE","#, ""),
+            ),
+            (
+                "other trigger pushed",
+                swap(&push, r#""slPrice""#, r#""slStopType":"Last","slPrice""#),
+                moved.clone(),
+            ),
+            (
+                "sized order pushed",
+                swap(&push, "POSITION_TPSL", "TPSL"),
+                moved.clone(),
+            ),
+            (
+                "other side pushed",
+                swap(&push, r#""Buy""#, r#""Sell""#),
+                moved.clone(),
+            ),
+            (
+                "other symbol pushed",
+                swap(&push, "BTCUSDT", "ETHUSDT"),
+                moved.clone(),
+            ),
+            (
+                "other symbol listed",
+                push.clone(),
+                swap(&moved, "BTCUSDT", "ETHUSDT"),
+            ),
+            (
+                "other position listed",
+                push.clone(),
+                swap(&moved, "position-1", "position-2"),
+            ),
+            (
+                "stop pushed as a take profit",
+                swap(&push, "slPrice", "tpPrice"),
+                moved.clone(),
+            ),
+            ("nothing listed", push.clone(), NO_TPSL.to_owned()),
+            (
+                "nothing pushed",
+                r#"{"op":"ping"}"#.to_owned(),
+                moved.clone(),
+            ),
+        ] {
+            let (_, actions) = live_move(
+                edit,
+                OrderType::StopLoss,
+                101000.0,
+                &live_whole_row(None, Some("100000")),
+                &push,
+                &after,
+            );
+            assert!(unknown(&actions, 140), "edit={edit} {why}: {actions:?}");
+        }
+    }
+}
+
+/// A stop on the last price always states its trigger, so a push without one is not its proof.
+#[test]
+fn a_last_price_stop_move_needs_its_trigger_on_the_push() {
+    let last = |price| live_whole_row(None, Some(price)).replace("MARK_PRICE", "LAST_PRICE");
+    let silent = live_whole_push(LIVE_SL_MOVE);
+    let stated = silent.replace(r#""slPrice""#, r#""slStopType":"Last","slPrice""#);
+    for (push, confirmed) in [(stated, true), (silent, false)] {
+        let (_, actions) = live_move(
+            true,
+            OrderType::StopLoss,
+            101000.0,
+            &last("100000"),
+            &push,
+            &last("101000"),
+        );
+        assert_eq!(unknown(&actions, 140), !confirmed, "{push}: {actions:?}");
+        assert_eq!(
+            actions.iter().any(|a| matches!(
+                a,
+                Action::Notice(safe_cex_engine::Notice::CommandDone { command: 140, .. })
+            )),
+            confirmed,
+            "{push}: {actions:?}"
+        );
     }
 }

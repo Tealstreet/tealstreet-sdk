@@ -10,7 +10,7 @@ const enums = {
   leverageQuery: ['settings', 'onRead', 'onMetadata', 'onReadAndMetadata'],
   maxLeverage: ['market', 'query', 'rails', 'unsupported'],
   quantityUnits: ['base', 'nativePlacement', 'inverseNative', 'contractCount', 'inverseContractSized'],
-  positionHistory: ['unsupported', 'fillsAccount', 'fillsSymbol', 'bybit', 'okx', 'blofin', 'wooOrders', 'bitunix'],
+  positionHistory: ['unsupported', 'fillsAccount', 'fillsSymbol', 'bybit', 'okx', 'blofin', 'wooOrders', 'bitunix', 'bybitLifecycles'],
   closedPositionFormat: ['unsupported', 'bybit', 'okx', 'blofin', 'bitunix'],
   fillHistoryTime: ['asProvided', 'secondsOrMilliseconds', 'nonnegativeSecondsOrMilliseconds'],
 };
@@ -51,6 +51,7 @@ const conditional = {
   scheduleCancel: () => [{ op: 'scheduleCancel', time: 5000 }, { op: 'scheduleCancel', time: null }],
   freshPositions: () => [{ op: 'readPositions' }],
   nukeAccountCancel: () => [{ op: 'cancelAccountOrders' }],
+  referrer: () => [{ op: 'ensureReferrer' }],
 };
 // Option order detail: an object exactly when `options` is true, null otherwise; adds no op.
 const records = new Set(['optionCapabilities']);
@@ -230,7 +231,8 @@ export function checkAdvertisedCommands(create, label) {
 
 // Construction data only; this does not say which capabilities any venue has.
 export function constructionProfiles(venue) {
-  const base = { publicDataOnly: true, testnet: true };
+  // OKX Spot refuses `testnet`: its simulated venue is the separate okxdemospot name.
+  const base = { publicDataOnly: true, testnet: venue !== 'okxspot' };
   // TxFlow and Derive classify public-only trading as Unsupported. Reach private
   // command ingress with a valid testnet setup, never a refusal exemption.
   // A 0x01-prefixed scalar is nonzero and below the secp256k1 order. This key

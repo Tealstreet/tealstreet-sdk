@@ -95,11 +95,11 @@ otherwise overlap a first still waiting on the exchange.
 ```json
 { "intentId", "triggerId", "outcome": "placed" | "applied" | "started" | "refused" | "unknown",
   "venueOrderId", "clientOrderId", "jobId", "symbolInput", "market": { "symbol", "step" } | null,
-  "error": { "message", "outcome", "reason"?, "revision"? } | null, "orders"? }
+  "error": { "message", "outcome", "reason"?, "revision"?, "choices"? } | null, "orders"? }
 ```
 
 - `symbolInput` is the symbol token as written, `market` the market it named
-  (`exact`, `tradingView`, `canonical` or `baseQuote`), `null` on `noMarket`, on an account refusal
+  (`exact`, `tradingView`, `canonical` or `baseQuote`), `null` when it named none, on an account refusal
   or on a global close.
 - One order's receipt is built by the socket's own builder (`intent_receipt`, split from
   `settle_intent`), so `placed`, `refused` and `unknown` mean what they mean on the socket.
@@ -113,7 +113,9 @@ otherwise overlap a first still waiting on the exchange.
   the intent unknown, as it does every algo dispatch.
 
 Refusals carry `error.outcome: "notSent"` and a closed `error.reason`: `noSession` (no DELEGATED
-resident for the owner), `accountNotFound` (residents, none with that digest on that `venue`), `noMarket`,
+resident for the owner), `accountNotFound` (residents, none with that digest on that `venue`), `noMarket`
+(with `choices`, the closest markets, when there are any), `noStockMarket`,
+`ambiguousSymbol` and `contractMultiplier` (with `choices`, at most five of the account's markets),
 `symbolNotAllowed`, `overSizeCap`, `sizeUnavailable`, `invalidSize`, `invalidPrice`,
 `noPosition`, `ambiguousClose`, `notLoaded`, `riskPolicyStale` (with `revision`, the DO's),
 `enforcedRiskOn`, `bracketUnacknowledged` (a governed opening's farthest-bracket fold, TEAL-837:
@@ -132,13 +134,15 @@ round trip), `draining`, `fenced`, `busy`, `unavailable`.
 3. The size cap, on the rounded order's USD notional (inverse: contracts × contract size), every
    close leg included. A buy is measured at its own price, or the last price for a market order; a
    sell at the higher of its limit and the current bid, or the last price without a bid. With neither
-   it is `sizeUnavailable`. An action that opens and names no `maxOrderUsd` is `overSizeCap`. It applies to each order by itself, never to their sum. It refuses the whole action; it never
+   it is `sizeUnavailable`. An action that opens and names no `maxOrderUsd` is `overSizeCap`: on spot every
+   buy opens, reduce-only or not, and no sell does; elsewhere every order or chase opens unless it is
+   reduce-only and the venue enforces that itself (`Capabilities::reduce_only_enforced`). A close
+   never opens. The cap applies to each order by itself, never to their sum. It refuses the whole action; it never
    shrinks, so a position larger than the cap is not closed by the automation. A linear
    market quoted in anything but a USD quote (`safe_cex_symbols::USD_QUOTES`) cannot be compared
    with it and refuses `sizeUnavailable` when a cap is set.
-4. The enforced-risk interim (§14), for openings only. A close passes; a reduce-only order or chase
-   passes where the venue enforces reduce-only itself (`Capabilities::reduce_only_enforced`) and is an
-   opening elsewhere. Spot is outside enforced risk, as for hand-placed orders. A
+4. The enforced-risk interim (§14), for the openings of step 3 outside spot. Closes pass, and so does
+   every spot order, reduce-only or not, as when placed by hand. A
    missing or older reported revision refuses `riskPolicyStale`; enforced risk on refuses
    `enforcedRiskOn`.
 5. A governed order opening (not yet reachable: step 4 refuses it) asks the farthest-bracket record
@@ -152,33 +156,54 @@ round trip), `draining`, `fenced`, `busy`, `unavailable`.
    if an earlier leg was sent. On a venue that fences its writes (`fences_command_writes`) each
    command also carries both as its send authority, so a leg queued past either is not signed.
    Every order leg and chase start also passes the user's own drain check, as hand-placed ones do
-   (`draining`), and a chase start rechecks the deadline, the resident key and the account's owner.
+   (`draining`).
+   A shutdown waits for an order already sent, within its own limit, and reports the result; a later
+   close leg is `refused`/`notSent`, and an action the host never started is `draining`. A chase start rechecks the deadline, the resident key and the account's owner.
    A chase is capped at its planning quote; it then reprices a fixed size, so its notional
    follows the market.
 
-**Interim placeholder.** The resident's reported policy comes from TEAL-656 checkbox 1 (SDK
-#4425, `Running::automation_risk_policy`). Until that lands, `reported_risk_policy` returns
-none, so every automated opening outside spot refuses `riskPolicyStale`; closes and reduce-only orders run.
+**The reported policy** is the highest `risk.policy` a client sent (`Running::automation_risk_policy`).
+Until one arrives, every automated opening outside spot refuses `riskPolicyStale`. Closes, spot orders and reduce-only
+orders the venue itself enforces run; a reduce-only order it does not enforce is an opening and is refused.
 
-## The exact market
+## The market a symbol means
 
-A symbol opens or closes only the market it names. Nobody is there to correct a guess, so this is
-stricter than the CLI's `resolve_market`, which aims for a match:
+A symbol is matched whenever its meaning on this account is clear (Sam, TEAL-566). It is refused only
+when nothing fits or several markets fit equally well. Another asset with the same letters does not fit. A
+refusal names the markets the user can write instead, because nobody is there to correct a guess: this
+is where it differs from the CLI's `resolve_market`, which picks one by volume.
 
 - The account's own symbol or id always names its market, and is the only way to name a dated one.
-- A Hyperliquid builder market is listed as `XYZ|TSLA-PERP`. `action.symbol` may hold that `|`, so a
-  mapped builder market arrives as the account lists it. A written `PREFIX:` may name only the builder
-  DEXes in `safe_cex_symbols::HYPERLIQUID_BUILDERS`, the router's own list; any other is `noMarket`,
-  and its markets need their exact symbol. `tests/data/automation-symbols.json` is the
-  router's own list of symbols and what each names, copied unchanged and checked by a Rust test.
-- A written quote must be the market's quote: `BTCUSDT` never lands on a USDC market.
-- `.P`, `-PERP`, `-SWAP` and a ccxt settle coin name a perp. This exchange's TradingView prefix with
-  a plain pair (`BYBIT:BTCUSDT`) names the spot pair, as it does on the chart.
-- An `EXCHANGE:` prefix must be the account's own exchange. The router maps other exchanges'
-  symbols before it signs; one that arrives unmapped is refused.
-- Text that fits several markets names none. A bare base (`BTC`) works only with one listing.
+- A crypto exchange's prefix is only a hint. People chart one exchange and trade another, so
+  `BINANCE:BTCUSDT.P` on a Bybit account is Bybit's `BTCUSDT` perp.
+- **A stock, forex, index or commodity exchange's prefix** (`safe_cex_symbols`' `listing_of`) means only
+  markets the venue marks as that kind, or a Hyperliquid builder DEX's market of something the core does not
+  list. `NYSE:W` is Wayfair, so it is `noStockMarket` where the account lists only the coin W. A stock's
+  country counts where the venue gives one. Only Bybit's labels reach the box today; on another
+  exchange a stock needs its own symbol.
+- **A prefix nobody knows** is a hint when the symbol names its quote (`XYZ:BTCUSDT`). A bare ticker behind
+  one is `noMarket`, naming the closest markets.
+- `.P`, `-PERP`, `-SWAP` and a ccxt settle coin always name a perp. An exchange's plain pair
+  (`BINANCE:BTCUSDT`) is the spot pair, as on the chart, or the perp when the account trades only perps.
+- The written quote wins. Where the account does not list it, another USD quote stands in
+  (`USD_QUOTES`): `BTCUSDT` on Hyperliquid is `BTC-PERP`.
+- **An inverse contract must be named**: by the account's own symbol, id or TradingView ticker, by `.PI`, `PI_`
+  or a coin as ccxt settle, or as another exchange's inverse perp (`BYBIT:BTCUSD.P`, `BITMEX:XBTUSD`,
+  `BTC-USD-SWAP`). Any other USD chart (`COINBASE:BTCUSD`) is the linear market, although OKX quotes its
+  inverse swaps in plain `USD`. When only an inverse one is left it is `noMarket`, naming it.
+- A Hyperliquid builder market is listed as `XYZ|TSLA-PERP`, and `action.symbol` may hold that `|`. A
+  prefix that names a DEX in `safe_cex_symbols::HYPERLIQUID_BUILDERS` (`xyz:TSLA`) is part of the name,
+  so another DEX's market is not it. `HIP3NEWDEX:` and `NEWDEX|` name a DEX even when that list does not have it
+  yet, on any exchange: that DEX's own market, else `noMarket`. Without one, a builder market counts only when no core market fits.
+  Any other DEX's markets need one of those forms, since anyone may open a DEX called `nasdaq`.
+- **A contract multiple is never crossed.** `PEPEUSDT` where the account lists `1000PEPEUSDT` is
+  `contractMultiplier`, naming that market, because size and price would be a thousand times off. The
+  same multiple in another spelling matches (`1000SHIB` / `SHIB1000`, and Hyperliquid's `KPEPE` / `1000PEPE`).
+- Several that fit are `ambiguousSymbol`, naming them: `BTC` on an account with USDT and USDC perps.
 
-Anything else is `noMarket`, never the closest match.
+The user's own mapping in the router is applied before the envelope is signed, so it overrides all of
+this. The receipt and the order audit carry the written symbol and the market or the choices.
+`tests/data/automation-symbols.json` holds the cases, the same rows as the router's copy.
 
 ## Obligations
 

@@ -64,7 +64,7 @@ export class SwarmCommand extends TradingBaseCommand {
     let i = 2;
     let symbol = ctx.symbol;
     let explicitSymbol = false;
-    if (args[i]?.includes(',')) return this.error('swarm supports only one symbol per command');
+    if (args[i]?.includes(',') && !this.tokenLooksLikeNonSymbol(args[i])) return this.error('swarm supports only one symbol per command');
     const leading = this.validateSymbols(exchange, args[i] ? [args[i]] : []);
     if (leading.length > 0) {
       symbol = leading[0];
@@ -109,7 +109,7 @@ export class SwarmCommand extends TradingBaseCommand {
         symbol = trailing[0];
         continue;
       }
-      return this.error(this.unknownOrderArgument(a));
+      return this.error(this.unknownOrderArgument(ctx, a));
     }
 
     if (isOptionMarket(exchange.store?.markets?.find((market) => market.symbol === symbol))) {
@@ -134,7 +134,7 @@ export class SwarmCommand extends TradingBaseCommand {
         symbol,
         sizeArg,
         true,
-        undefined,
+        this.sizingSide(exchange, symbol, side, reduceOnly),
         reduceOnly ? 'position' : 'balance',
       );
     } catch (e) {
@@ -196,7 +196,7 @@ export class SwarmCommand extends TradingBaseCommand {
         let sending = false;
         try {
           // prepare before reading `placeOrder`: enforced risk mode wraps it on its first reservation
-          const prepared = prepareCliOrder(exchange, o);
+          const prepared = prepareCliOrder(exchange, o, this.cutNotice(ctx));
           sending = true;
           return await exchange.placeOrder!(prepared);
         } catch (error) {

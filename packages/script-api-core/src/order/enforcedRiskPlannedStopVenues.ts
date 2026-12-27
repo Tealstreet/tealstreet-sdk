@@ -12,7 +12,7 @@ type RestingKinds = { readonly limit: boolean; readonly trigger: boolean };
 /**
  * Venue and resting kind where the stop the gate names rides the entry: atomic with it and scoped to it, measured live
  * on single entries (TEAL-478). Only Hyperliquid was also run through a partial fill and a flatten. No trigger kind is
- * listed: no venue was measured with a stop on a stop entry.
+ * listed (TEAL-1286, measured 2026-12-27): none is proven to cover a part fill. The doc above has each venue's reason.
  */
 const ATTACHED_STOP_ON_RESTING: Readonly<Partial<Record<ExchangeName, RestingKinds>>> = {
   // 2026-12-09: DOGE 260@0.043846 + 240@0.045721 (`normalTpsl`) left two Stop Market children, `isPositionTpsl`

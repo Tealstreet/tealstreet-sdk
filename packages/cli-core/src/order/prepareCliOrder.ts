@@ -4,10 +4,12 @@ import type { ExchangeName, Order, PlaceOrderOpts } from '@tealstreet/safe-cex/s
 import { tradfiPreflightMessage } from '@tealstreet/safe-cex/src/instrument-class/describe';
 import { classifyMarket } from '@tealstreet/safe-cex/src/instrument-class/resolve';
 import { assertMinimumPrice, roundOrderPrice } from '@tealstreet/script-api-core/src/order/orderPricing';
+import { cutText } from '@tealstreet/script-api-core/src/order/downSizeReduceOrder';
 import { nativePositionSize, type NativeSizeInputs } from '@tealstreet/script-api-core/src/order/positionSizing';
 import { clampReduceOnlyOrder, prepareOrder } from '@tealstreet/script-api-core/src/order/prepareOrder';
 import { ScriptValidationError } from '@tealstreet/script-api-core/src/order/ScriptValidationError';
 import { gateCliOrder, releaseUnsentCliOrders } from './enforcedRisk/gate';
+import { requireCliMarket } from './requireCliMarket';
 
 /**
  * The CLI's door onto the shared order policy.
@@ -34,11 +36,12 @@ import { gateCliOrder, releaseUnsentCliOrders } from './enforcedRisk/gate';
 export const prepareCliOrder = <T extends { symbol: string; type: PlaceOrderOpts['type']; amount: number }>(
   exchange: ExchangeLike,
   opts: T,
-  // Orders this one replaces: cancelled first, so they reserve no position size.
+  // Shown to the user: a cut order must never read as the whole one.
+  notice: (cut: string) => void,
+  // Orders this one replaces, so they reserve no position size. `be` keeps them open until this one is listed.
   replacing: readonly Order[] = [],
 ): PlaceOrderOpts => {
-  const market = exchange.store?.markets?.find((m) => m.symbol === opts.symbol);
-  if (!market) throw new ScriptValidationError(`Market not found for ${opts.symbol}`);
+  const market = requireCliMarket(exchange, opts.symbol);
 
   // `ExchangeLike.name` is a plain string; every venue check downstream treats
   // an unrecognised one as "not this venue" and fails closed.
@@ -60,12 +63,14 @@ export const prepareCliOrder = <T extends { symbol: string; type: PlaceOrderOpts
     market,
     exchangeName,
     positions: exchange.store?.positions ?? [],
+    loaded: exchange.store?.loaded,
     restingOrders: (exchange.store?.orders ?? []).filter((order) => !replacing.some(({ id }) => id === order.id)),
     ticker: exchange.store?.tickers?.find((t) => t.symbol === opts.symbol),
     bitgetAccountMode: exchange.bitgetAccountMode,
+    onCut: (cut) => notice(cutText(cut, market.precision?.amount)),
   });
 
-  // Enforced risk mode (TEAL-471): last, on the rounded size, so the cap is never rounded back up. The core caps
+  // Enforced risk mode (TEAL-471): last, on the rounded size, so the cap is never rounded back up. The crate caps
   // in whole lots, so the sent size needs no second rounding.
   return gateCliOrder(exchange, market, clamped);
 };
@@ -82,10 +87,11 @@ export const prepareCliOrder = <T extends { symbol: string; type: PlaceOrderOpts
 export const prepareCliOrders = <T extends { symbol: string; type: PlaceOrderOpts['type']; amount: number }>(
   exchange: ExchangeLike,
   orders: readonly T[],
+  notice: (cut: string) => void,
 ): PlaceOrderOpts[] => {
   const prepared: PlaceOrderOpts[] = [];
   try {
-    for (const order of orders) prepared.push(prepareCliOrder(exchange, order));
+    for (const order of orders) prepared.push(prepareCliOrder(exchange, order, notice));
   } catch (error) {
     // the batch will not go, so the rungs already admitted hold nothing
     releaseUnsentCliOrders(prepared);
@@ -103,8 +109,7 @@ export const prepareCliOrders = <T extends { symbol: string; type: PlaceOrderOpt
  * caller to round a size with the placement rule by accident.
  */
 export const prepareCliAmendPrice = (exchange: ExchangeLike, symbol: string, price: number): number => {
-  const market = exchange.store?.markets?.find((m) => m.symbol === symbol);
-  if (!market) throw new ScriptValidationError(`Market not found for ${symbol}`);
+  const market = requireCliMarket(exchange, symbol);
   const rounded = roundOrderPrice(price, market);
   // Rounding itself can produce zero, so a caller's pre-rounding `price > 0`
   // check does not cover this. `bump`/`move` validate the shifted price before
@@ -144,8 +149,7 @@ export const prepareCliAmendPrice = (exchange: ExchangeLike, symbol: string, pri
  * and stays: there IS a market there, and one-to-one is the rule.
  */
 export const nativeCloseSize = (exchange: ExchangeLike, position: NativeSizeInputs & { symbol: string }): number => {
-  const market = exchange.store?.markets?.find((m) => m.symbol === position.symbol);
-  if (!market) throw new ScriptValidationError(`Market not found for ${position.symbol}`);
+  const market = requireCliMarket(exchange, position.symbol);
   const amount = nativePositionSize(position, market);
   if (amount === null)
     throw new ScriptValidationError(

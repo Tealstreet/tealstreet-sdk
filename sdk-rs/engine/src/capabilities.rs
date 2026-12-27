@@ -86,6 +86,9 @@ pub struct Capabilities {
     /// the entry and refuses it while flat. The engine refuses such an order whole, unsent
     /// (TEAL-1181); market, IOC and FOK entries still carry legs. Unknown venues read `false`.
     pub refuses_resting_entry_legs: bool,
+    /// The `EnsureReferrer` venue action (Hyperliquid). Not in frames: only the
+    /// engine that reads and signs for the account sends it, never a mirror.
+    pub referrer: bool,
 }
 
 /// What a venue accepts on an option market. The engine refuses any other shape
@@ -221,6 +224,8 @@ pub enum PositionHistory {
     Blofin,
     WooOrders,
     Bitunix,
+    /// Bybit rows whose execution and ledger evidence joins them into lifecycles.
+    BybitLifecycles,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -345,6 +350,7 @@ impl Capabilities {
         enforces_reduce_only: false,
         reduce_only_market: false,
         refuses_resting_entry_legs: false,
+        referrer: false,
     };
 
     /// No history axis: fills, orders and income are all unavailable.
@@ -775,6 +781,7 @@ mod tests {
         let (_, payload) = sections(&frame).next().unwrap();
         // Existing discriminants keep their wire values; Bitunix appends to each.
         assert_eq!(PositionHistory::WooOrders as u32, 6);
+        assert_eq!(PositionHistory::BybitLifecycles as u32, 8);
         assert_eq!(ClosedPositionFormat::Blofin as u32, 3);
         let enums = u32::from_le_bytes(payload[4..8].try_into().unwrap());
         assert_eq!((enums >> 20) & 0xf, 7);

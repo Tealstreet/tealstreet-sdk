@@ -40,6 +40,7 @@ export const SECTION = {
   PUBLIC_MESSAGE_HANDLER_STATS: 34,
   REQUEST_STATS: 35,
   ORDERS_READ_TOKEN: 36,
+  OPTION_TICKERS: 37,
 };
 
 export const NONE = 0xffffffff;
@@ -94,7 +95,7 @@ const CAPABILITY_ENUMS = [
   ['leverageQuery', ['settings', 'onRead', 'onMetadata', 'onReadAndMetadata']],
   ['maxLeverage', ['market', 'query', 'rails', 'unsupported']],
   ['quantityUnits', QUANTITY_UNITS],
-  ['positionHistory', ['unsupported', 'fillsAccount', 'fillsSymbol', 'bybit', 'okx', 'blofin', 'wooOrders', 'bitunix']],
+  ['positionHistory', ['unsupported', 'fillsAccount', 'fillsSymbol', 'bybit', 'okx', 'blofin', 'wooOrders', 'bitunix', 'bybitLifecycles']],
   ['closedPositionFormat', ['unsupported', 'bybit', 'okx', 'blofin', 'bitunix']],
   ['fillHistoryTime', ['asProvided', 'secondsOrMilliseconds', 'nonnegativeSecondsOrMilliseconds']],
 ];
@@ -115,7 +116,7 @@ const optionCapabilities = (word) => {
   if (record.rfq === undefined) throw new Error('unknown capability optionCapabilities.rfq');
   return record;
 };
-export const LOADED_FLAG = { BALANCE: 1, ORDERS: 2, MARKETS: 4, TICKERS: 8, POSITIONS: 16, POSITIONS_COMPLETE: 32, ORDERS_STALE: 64 };
+export const LOADED_FLAG = { BALANCE: 1, ORDERS: 2, MARKETS: 4, TICKERS: 8, POSITIONS: 16, POSITIONS_COMPLETE: 32, ORDERS_STALE: 64, POSITIONS_STALE: 128 };
 export const STATUS_FLAG = { HEDGED: 1, LATENCY_MEASURED: 2 };
 
 export const ORDER_COLUMNS = ['price', 'amount', 'filled', 'remaining', 'lastUpdate', 'takeProfit', 'stopLoss'];
@@ -999,6 +1000,37 @@ export class Frame {
     return values;
   }
 
+  /** Sparse Ticker.option rows, on the same baseline as ticker deltas. */
+  optionTickers() {
+    const section = this.first(SECTION.OPTION_TICKERS);
+    if (!section || section.revision !== 0) return undefined;
+    const rowSize = 128;
+    if (section.length % rowSize) throw new Error('invalid option ticker length');
+    const rows = [];
+    for (let offset = section.offset; offset < section.offset + section.length; offset += rowSize) {
+      const row = this.view.getUint32(offset, true);
+      const code = this.view.getUint32(offset + 4, true);
+      const units = this.view.getUint32(offset + 8, true);
+      const value = (index) => {
+        const number = this.view.getFloat64(offset + 16 + index * 8, true);
+        if (Number.isNaN(number)) return null;
+        if (!Number.isFinite(number)) throw new Error('invalid option ticker value');
+        return number;
+      };
+      rows.push([row, {
+        markIv: value(0), bidIv: value(1), askIv: value(2), bidSize: value(3),
+        askSize: value(4), underlyingPrice: value(5), forwardPrice: value(6),
+        minPrice: value(7), maxPrice: value(8),
+        greeks: code === NONE ? null : {
+          delta: value(9), gamma: value(10), theta: value(11), vega: value(12), rho: value(13),
+          convention: GREEK_CONVENTIONS[code] ?? 'unmeasured',
+          units: requiredString(this, units),
+        },
+      }]);
+    }
+    return rows;
+  }
+
   /** Full books: `bids`/`asks` are rows of `[price, amount, total]`. */
   books() {
     return this.bookSections(SECTION.BOOK, 3);
@@ -1188,6 +1220,8 @@ export class Frame {
     const extra = section.length >= 16 ? this.view.getUint32(section.offset + 12, true) : 0;
     record.reduceOnlyMarket = (extra & 1) !== 0;
     record.refusesRestingEntryLegs = (extra & 2) !== 0;
+    // Never framed: a mirror never asks for the referral code, only the engine that signs does.
+    record.referrer = false;
     return record;
   }
 

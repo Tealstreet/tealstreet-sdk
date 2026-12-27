@@ -4,9 +4,9 @@ use safe_cex_algos::projection::{self, Snapshot};
 use safe_cex_algos::{AccountPort, AlgoCx, AlgoStore, Change, CommandFuture, Registry, Scope};
 use safe_cex_chaser::ActiveChaser;
 use safe_cex_engine::engine::{Command, CommandId, Fill, VenueAction};
-use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome, VenueError};
+use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome, Protection, VenueError};
 use safe_cex_engine::model::{OrderStatus, OrderType};
-use safe_cex_native::{AccountHandle, Outgoing};
+use safe_cex_native::{AccountHandle, OrderView, Outgoing};
 use serde_json::Value;
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -74,6 +74,9 @@ pub enum AlgoInput {
         /// user drain): each running chase and TWAP gets an `algoStopped`, and
         /// this is sent once they are queued.
         server_stopped: Option<oneshot::Sender<()>>,
+        /// A signer that kept failing stops the account: its epoch's end lists
+        /// the jobs the host found when it took the stop (§7).
+        signer_failed: bool,
     },
 }
 
@@ -181,6 +184,8 @@ pub struct Running {
     ended: Arc<tokio::sync::watch::Sender<u64>>,
     user: OnceLock<Arc<crate::user_drain::User>>,
     work: Mutex<(Vec<crate::user_drain::Job>, usize)>,
+    /// Automations with an order handed off and no answer to their route yet (`AutomationSent`).
+    automations: AtomicUsize,
     lease: OnceLock<crate::router_lease::Permit>,
     lease_parked: AtomicBool,
     restores: OnceLock<crate::interruption::RestoreGuard>,
@@ -193,9 +198,25 @@ pub struct Running {
     /// The newest risk policy revision delivered to the account (TEAL-835), published before
     /// the algo host reads it, so a resident round on an older one yields before its next write.
     risk_revision: std::sync::atomic::AtomicU64,
+    automation_risk_policy: Mutex<Option<(u64, bool)>>,
+    /// Cloned into each delivery on its way to the resident, which drops it once applied.
+    risk_transit: Arc<()>,
+    /// Holds the resident (DELEGATED) signer for one background write; None while the
+    /// browser signs, so a COSIGNED browser is never asked to sign the referral code.
+    resident_signer: OnceLock<ResidentSigner>,
+    /// The resident's send authority (TEAL-872) for that write, ended by a change of signer.
+    resident_authority: OnceLock<ResidentAuthority>,
     #[cfg(all(test, feature = "delegated-order-frames"))]
     nuke_read_pause: Mutex<Option<NukeReadPause>>,
 }
+
+/// `AccountSigner::hold_resident` for one account, without keeping its signer alive.
+pub(crate) type ResidentSigner =
+    Arc<dyn Fn() -> Option<crate::resident_auto_stop::WriteHold> + Send + Sync>;
+
+/// `AccountSigner::resident_authority` for one account, without keeping its signer alive.
+pub(crate) type ResidentAuthority =
+    Arc<dyn Fn() -> Option<safe_cex_engine::CommandAuthority> + Send + Sync>;
 
 impl Running {
     pub fn new(ended: Arc<tokio::sync::watch::Sender<u64>>) -> Self {
@@ -206,6 +227,7 @@ impl Running {
             ended,
             user: OnceLock::new(),
             work: Mutex::default(),
+            automations: AtomicUsize::new(0),
             lease: OnceLock::new(),
             lease_parked: AtomicBool::new(false),
             restores: OnceLock::new(),
@@ -214,9 +236,52 @@ impl Running {
             release_marked: Mutex::new(None),
             unheard_budget: &UNHEARD,
             risk_revision: std::sync::atomic::AtomicU64::new(0),
+            automation_risk_policy: Mutex::new(None),
+            risk_transit: Arc::new(()),
+            resident_signer: OnceLock::new(),
+            resident_authority: OnceLock::new(),
             #[cfg(all(test, feature = "delegated-order-frames"))]
             nuke_read_pause: Mutex::default(),
         }
+    }
+
+    /// Keeps the highest report for dispatch; an older one is still forwarded to the algo host,
+    /// whose resident restores each delivery's ownership record (TEAL-873).
+    pub(crate) fn report_risk_policy(&self, revision: u64, enforced: bool) {
+        self.note_risk_revision(revision);
+        let mut stored = self.automation_risk_policy.lock().unwrap();
+        if stored.is_none_or(|(previous, _)| previous < revision) {
+            *stored = Some((revision, enforced));
+        }
+    }
+
+    /// Latest report for dispatch admission: revision and whether enforced risk governs this account.
+    pub fn automation_risk_policy(&self) -> Option<(u64, bool)> {
+        *self.automation_risk_policy.lock().unwrap()
+    }
+
+    pub(crate) fn risk_transit(&self) -> Arc<()> {
+        self.risk_transit.clone()
+    }
+
+    /// Whether a delivery waits for the resident, which writes nothing until it has applied it.
+    pub(crate) fn risk_policy_in_transit(&self) -> bool {
+        Arc::strong_count(&self.risk_transit) > 1
+    }
+
+    pub(crate) fn set_resident_signer(&self, hold: ResidentSigner, authority: ResidentAuthority) {
+        let _ = self.resident_signer.set(hold);
+        let _ = self.resident_authority.set(authority);
+    }
+
+    fn hold_resident_signer(&self) -> Option<crate::resident_auto_stop::WriteHold> {
+        self.resident_signer.get().and_then(|hold| hold())
+    }
+
+    fn resident_authority(&self) -> Option<safe_cex_engine::CommandAuthority> {
+        self.resident_authority
+            .get()
+            .and_then(|authority| authority())
     }
 
     pub(crate) fn note_risk_revision(&self, revision: u64) {
@@ -344,7 +409,23 @@ impl Running {
     }
 
     pub(crate) fn jobs(&self) -> (Vec<crate::user_drain::Job>, usize) {
-        self.work.lock().unwrap().clone()
+        let (jobs, pending) = self.work.lock().unwrap().clone();
+        (jobs, pending + self.automations.load(Ordering::Acquire))
+    }
+
+    /// Whether this user or the box is draining, so no new order or job may start.
+    fn draining(&self) -> bool {
+        self.user.get().is_some_and(|user| user.admit().is_err())
+    }
+
+    /// Waits until every automation order already handed off is answered.
+    async fn automations_settled(&self) {
+        let mut ended = self.ended.subscribe();
+        while self.automations.load(Ordering::Acquire) > 0 {
+            if ended.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     pub(crate) fn refresh(&self, chases: &[ActiveChaser], twaps: &[Value], pending: usize) {
@@ -903,15 +984,18 @@ pub const OPS: [&str; 12] = [
     "exec",
 ];
 
-struct Port {
+pub(crate) struct Port {
     handle: AccountHandle,
     /// Changes when the feed rejoins after the account dropped it.
     client: Cell<u64>,
     store: RefCell<AlgoStore>,
+    /// The native order view the store was last projected from.
+    order_view: Cell<OrderView>,
     subscribers: RefCell<Vec<mpsc::UnboundedSender<Change>>>,
     next: Cell<CommandId>,
     pending: RefCell<HashMap<CommandId, PendingAlgoCommand>>,
-    /// Resident Auto SL also retains native write evidence and pre-dispatch refusals.
+    /// Commands whose pre-dispatch refusal settles them `NotSent`: Resident Auto SL writes (which
+    /// also retain native write evidence) and the host's own venue reads (`venue_answer`).
     resident_commands: RefCell<std::collections::HashSet<CommandId>>,
     /// The resident Auto SL's inputs, where the account runs one.
     resident: std::cell::OnceCell<mpsc::UnboundedSender<crate::resident_auto_stop::Input>>,
@@ -931,6 +1015,8 @@ struct Port {
     running: Arc<Running>,
     /// AGT-37 host notifications; `None` when the lane is off.
     tap: Option<Rc<crate::algo_notify::Tap>>,
+    #[cfg(test)]
+    dispatched_authorities: RefCell<Vec<safe_cex_engine::CommandAuthority>>,
     /// The algos' own orders a stop has yet to see cancelled.
     own_orders: stop::OwnOrders,
 }
@@ -994,6 +1080,9 @@ impl AccountPort for GuardedActionPort {
     fn next_command_id(&self) -> CommandId {
         self.port.next_command_id()
     }
+    fn manages(&self, command: &Command) {
+        self.port.manages(command)
+    }
     fn command(&self, command: Command) -> CommandFuture {
         if let Err(message) = self.guard.check() {
             return Box::pin(
@@ -1051,6 +1140,9 @@ impl AccountPort for Port {
         self.next.set(id);
         id
     }
+    fn manages(&self, command: &Command) {
+        self.handle.manage_orders(self.client.get(), command)
+    }
     fn command(&self, command: Command) -> CommandFuture {
         self.dispatch_command(command, false, None, None)
     }
@@ -1095,7 +1187,26 @@ impl AccountPort for Port {
     }
 }
 
-/// `automation::Run`'s send gates, carried to its order legs.
+/// Counts an automation as pending work from its first order's hand-off until its route is
+/// answered, so a drain waits for it.
+struct AutomationSent(Arc<Running>);
+
+impl AutomationSent {
+    fn new(running: &Arc<Running>) -> Self {
+        running.automations.fetch_add(1, Ordering::AcqRel);
+        Self(running.clone())
+    }
+}
+
+impl Drop for AutomationSent {
+    fn drop(&mut self) {
+        self.0.automations.fetch_sub(1, Ordering::AcqRel);
+        self.0
+            .ended
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+}
+
 /// Why `may_start` said no.
 fn not_started(deadline_ms: u64) -> crate::automation::Reason {
     if crate::accounts::now_ms() >= deadline_ms {
@@ -1105,10 +1216,12 @@ fn not_started(deadline_ms: u64) -> crate::automation::Reason {
     }
 }
 
+/// `automation::Run`'s send gates, carried to its order legs.
 struct AutomationGates {
     deadline_ms: u64,
     may_start: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
     authority: Option<safe_cex_engine::CommandAuthority>,
+    started: Arc<AtomicBool>,
     running: Arc<Running>,
     /// The account's automation turn, let go when the last leg settles or the task is dropped.
     _turn: std::sync::Arc<crate::automation_lanes::Turn>,
@@ -1130,36 +1243,17 @@ async fn run_automation_orders(
         deadline_ms,
         may_start,
         authority,
+        started,
         running,
         _turn,
     } = gates;
+    let mut pending = None;
     let single = orders.len() == 1;
     let intent = Value::String(intent_id.clone());
     let mut receipts = Vec::with_capacity(orders.len());
     for mut order in orders {
         let not_sent =
             |message: &str| Err(serde_json::json!({"message": message, "outcome": "notSent"}));
-        // A leg starting past the envelope's life, or once the resident key stopped signing,
-        // is not sent; earlier legs keep their outcome.
-        if !may_start() {
-            let reason = not_started(deadline_ms);
-            let message = if reason == crate::automation::Reason::Expired {
-                "not sent: the automation expired"
-            } else {
-                "not sent: the account is no longer Delegated"
-            };
-            if receipts.is_empty() {
-                let _ = reply.send(crate::automation::RunResult::Refused(reason));
-                return;
-            }
-            receipts.push(crate::session::delegated_intent_receipt(
-                &intent,
-                None,
-                0,
-                not_sent(message),
-            ));
-            continue;
-        }
         let Some(params) = order.as_object_mut() else {
             receipts.push(crate::session::delegated_intent_receipt(
                 &intent,
@@ -1227,13 +1321,19 @@ async fn run_automation_orders(
             ));
             continue;
         };
-        // Held only through the hand-off, like every hand-placed start.
+        // Every check and the hand-off run under one admission.
+        // A leg starting past the envelope's life, or once the resident key stopped signing,
+        // is not sent; earlier legs keep their outcome.
         let sent = {
             let admission = running.user.get().map(|user| user.admit());
             if matches!(admission, Some(Err(_))) {
-                None
+                Err(crate::automation::Reason::Draining)
+            } else if !may_start() {
+                Err(not_started(deadline_ms))
             } else {
-                Some(port.dispatch(
+                started.store(true, Ordering::Release);
+                pending.get_or_insert_with(|| AutomationSent::new(&running));
+                Ok(port.dispatch(
                     typed,
                     false,
                     authority.clone(),
@@ -1243,20 +1343,27 @@ async fn run_automation_orders(
                 ))
             }
         };
-        let Some(sent) = sent else {
-            if receipts.is_empty() {
-                let _ = reply.send(crate::automation::RunResult::Refused(
-                    crate::automation::Reason::Draining,
+        let sent = match sent {
+            Ok(sent) => sent,
+            Err(reason) => {
+                if receipts.is_empty() {
+                    let _ = reply.send(crate::automation::RunResult::Refused(reason));
+                    return;
+                }
+                receipts.push(crate::session::delegated_intent_receipt(
+                    &intent,
+                    None,
+                    0,
+                    not_sent(match reason {
+                        crate::automation::Reason::Draining => {
+                            "not sent: the cloud server is moving this account"
+                        }
+                        crate::automation::Reason::Expired => "not sent: the automation expired",
+                        _ => "not sent: the account is no longer Delegated",
+                    }),
                 ));
-                return;
+                continue;
             }
-            receipts.push(crate::session::delegated_intent_receipt(
-                &intent,
-                None,
-                0,
-                not_sent("not sent: the cloud server is moving this account"),
-            ));
-            continue;
         };
         let answer = match sent.await {
             Ok(text) => serde_json::from_str(&text).map_err(|_| {
@@ -1275,7 +1382,63 @@ async fn run_automation_orders(
     let _ = reply.send(crate::automation::RunResult::Orders(receipts));
 }
 
+#[cfg(test)]
 impl Port {
+    /// The algo host's port on `account`, as `run` builds it, with no tab attached.
+    pub(crate) fn on(account: &crate::accounts::Account) -> Self {
+        Self {
+            handle: account.handle.clone(),
+            client: Cell::new(5),
+            store: RefCell::default(),
+            order_view: Cell::default(),
+            subscribers: RefCell::default(),
+            next: Cell::new(0),
+            pending: RefCell::default(),
+            resident_commands: RefCell::default(),
+            resident: Default::default(),
+            name: "main".into(),
+            who: crate::audit::Who {
+                user: "A".into(),
+                account: "main".into(),
+                venue: "bybit".into(),
+            },
+            emit: Box::new(|_| {}),
+            broadcast: Box::new(|_| Holding::default()),
+            placed: account.placed.clone(),
+            unheard: RefCell::default(),
+            devices: RefCell::default(),
+            errors: Cell::new(0),
+            running: account.running.clone(),
+            page_signs: false,
+            tap: None,
+            dispatched_authorities: RefCell::default(),
+            own_orders: stop::OwnOrders::default(),
+        }
+    }
+
+    pub(crate) fn is_waiting(&self) -> bool {
+        !self.pending.borrow().is_empty()
+    }
+
+    /// The authorities commands were handed to the engine under, in order.
+    pub(crate) fn dispatched_authorities(&self) -> Vec<safe_cex_engine::CommandAuthority> {
+        self.dispatched_authorities.borrow().clone()
+    }
+}
+
+impl Port {
+    /// A feed that rejoined sent its commands' completions to the dropped client: each
+    /// still awaited ends unknown.
+    pub(crate) fn interrupt_pending(&self) {
+        for (_, waiter) in self.pending.borrow_mut().drain() {
+            let mut error = VenueError::new(
+                "The account connection was interrupted. Check your open orders before trying again.",
+            );
+            error.outcome = Some(Outcome::Unknown);
+            let _ = waiter.sender.send(Err(error));
+        }
+    }
+
     /// A command over the account handle; `authority` fences every request it owns (TEAL-872)
     /// and `fence` stops its unsent writes at the caller's deadline (TEAL-930).
     fn dispatch_command(
@@ -1345,7 +1508,17 @@ impl Port {
             }
             _ => None,
         };
+        #[cfg(test)]
+        if let Some(authority) = &authority {
+            self.dispatched_authorities
+                .borrow_mut()
+                .push(authority.clone());
+        }
         let id = command.completion_id();
+        // TEAL-935: on a venue that tells its unreadable orders, a resident write is sent only on
+        // the order view it was planned from
+        let resident = id.is_some_and(|id| self.resident_commands.borrow().contains(&id))
+            && self.handle.reports_unreadable_orders();
         let (tx, rx) = oneshot::channel();
         if let Some(id) = id {
             self.pending.borrow_mut().insert(
@@ -1356,9 +1529,18 @@ impl Port {
                 },
             );
         }
-        let sent = self
-            .handle
-            .command_guarded(self.client.get(), command, authority, fence);
+        let sent = if resident {
+            self.handle.command_from_order_view(
+                self.client.get(),
+                command,
+                self.order_view.get(),
+                authority,
+                fence,
+            )
+        } else {
+            self.handle
+                .command_guarded(self.client.get(), command, authority, fence)
+        };
         if !sent && let Some(id) = id {
             self.pending.borrow_mut().remove(&id);
         }
@@ -1692,15 +1874,26 @@ impl Port {
         replay
     }
 
-    /// What changed in the engine store since this port's last applied read.
-    async fn read_engine(&self, handle: &AccountHandle) -> Option<Snapshot> {
+    /// What changed in the engine store since this port's last applied read, with the order view
+    /// it was read from (TEAL-935).
+    async fn read_engine(&self, handle: &AccountHandle) -> Option<(Snapshot, OrderView)> {
         let since = self.store.borrow().engine_read;
         handle
-            .read_with_minimum(move |store, minimum| projection::project(store, minimum, since))
+            .read_with_minimum(move |store, minimum| {
+                (
+                    projection::project(store, minimum, since),
+                    OrderView::of(store),
+                )
+            })
             .await
     }
 
-    fn apply(&self, snapshot: Snapshot, fills: Vec<Fill>, rejoined: bool) -> Change {
+    fn apply(
+        &self,
+        (snapshot, order_view): (Snapshot, OrderView),
+        fills: Vec<Fill>,
+        rejoined: bool,
+    ) -> Change {
         // A rejoin's batch can carry fresh executions; a replayed one overwrites its own key.
         self.running
             .algo_snapshots
@@ -1709,6 +1902,7 @@ impl Port {
             .note_fills(&fills);
         let catalogue = snapshot.catalogue.is_some();
         let change = projection::apply(&mut self.store.borrow_mut(), snapshot, fills, rejoined);
+        self.order_view.set(order_view);
         if catalogue {
             self.placed.sync_markets(self.store.borrow().markets.keys());
         }
@@ -1975,14 +2169,48 @@ const BALANCE_INFO_RESEND_TICKS: u32 = 15;
 /// One read through the account port: its JSON result, or nothing on failure
 /// (the engine reports read failures itself; the last payload stays).
 async fn venue_read(port: &Port, action: VenueAction) -> Option<Value> {
+    venue_answer(port, action, None).await.ok().flatten()
+}
+
+/// Marked so a refusal before dispatch settles it `NotSent` at once, and bounded past the
+/// engine's own command wait, so a lost answer cannot hold the caller (or its signer hold) forever.
+async fn venue_answer(
+    port: &Port,
+    action: VenueAction,
+    authority: Option<safe_cex_engine::CommandAuthority>,
+) -> Result<Option<Value>, VenueError> {
+    let id = port.next_command_id();
+    port.resident_commands.borrow_mut().insert(id);
+    let _mark = ReadMark(port, id);
     let command = Command::Venue {
-        command: port.next_command_id(),
+        command: id,
         action,
     };
-    let text = port.command(command).await.ok()?;
-    serde_json::from_str::<Value>(&text)
+    let command = match authority {
+        Some(authority) => port.command_with_authority(command, authority),
+        None => port.command(command),
+    };
+    let reply = tokio::time::timeout(VENUE_READ_LIMIT, command).await;
+    let Ok(reply) = reply else {
+        port.pending.borrow_mut().remove(&id);
+        return Err(VenueError::new("the venue read was not answered").outcome(Outcome::Unknown));
+    };
+    Ok(serde_json::from_str::<Value>(&reply?)
         .ok()
-        .filter(|value| !value.is_null())
+        .filter(|value| !value.is_null()))
+}
+
+/// The engine answers every command it accepted within its own wait; this is only the backstop.
+const VENUE_READ_LIMIT: Duration =
+    Duration::from_millis(safe_cex_engine::DEFAULT_COMMAND_WAIT_MS as u64 + 10_000);
+
+/// Unmarks a venue read once it is over, so its id never stays marked for a later command.
+struct ReadMark<'a>(&'a Port, CommandId);
+
+impl Drop for ReadMark<'_> {
+    fn drop(&mut self) {
+        self.0.resident_commands.borrow_mut().remove(&self.1);
+    }
 }
 
 /// `balance.info` as the browser engine composes it: the venue payload, with
@@ -2002,6 +2230,53 @@ pub fn balance_info(payload: Option<&Value>, tier: Option<&Value>) -> Option<Val
     }
     info
 }
+
+/// How often, and for how many ticks in all, the referral code is asked for while the
+/// venue answers `"pending"` (its read is out, or trading is not yet quiet).
+#[cfg(not(test))]
+const REFERRER_EVERY: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const REFERRER_EVERY: Duration = Duration::from_millis(400);
+const REFERRER_TRIES: u32 = 30;
+
+/// DELEGATED only: each ask holds the resident signer until it settles, so a return to
+/// COSIGNED waits for it, and is sent under the resident's authority (TEAL-872), so one
+/// still outstanding after its answer was lost (a feed rejoin) signs and sends nothing once
+/// the account returns. `None` while the browser signs.
+pub(crate) async fn ask_referrer(port: &Port) -> Option<Result<Option<Value>, VenueError>> {
+    let _hold = port.running.hold_resident_signer()?;
+    let authority = port.running.resident_authority()?;
+    Some(venue_answer(port, VenueAction::EnsureReferrer, Some(authority)).await)
+}
+
+/// Only asks count toward the tries, so a COSIGNED account upgraded in place later is
+/// still asked. The venue sends at most one `setReferrer` per engine; nothing is reported.
+async fn ensure_referrer(port: Rc<Port>) {
+    let mut every = tokio::time::interval(REFERRER_EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut asked = 0;
+    while asked < REFERRER_TRIES {
+        every.tick().await;
+        if !port.store().loaded.is_some_and(|loaded| loaded.balance) {
+            continue;
+        }
+        let Some(answer) = ask_referrer(&port).await else {
+            continue;
+        };
+        asked += 1;
+        match answer {
+            Ok(answer) if answer.as_ref().and_then(Value::as_str) == Some("pending") => {}
+            // Proven never sent (the account was busy): ask again, within the same tries.
+            Err(error) if error.outcome == Some(Outcome::NotSent) => {}
+            _ => return,
+        }
+    }
+    crate::state::Log::info(REFERRER_GAVE_UP);
+}
+
+/// Logged once when every ask answered `pending`; names no account, address or key.
+const REFERRER_GAVE_UP: &str =
+    "Hyperliquid referral code not set: the account was never quiet long enough to send it";
 
 /// Engine cache reads (Bybit's last wallet poll, Lighter's last limits read): no
 /// venue request, so no egress weight. Still skipped while no live socket holds
@@ -2108,7 +2383,7 @@ pub(crate) async fn run_with_identity(
     };
     let name = who.account.clone();
     handle.configure_store_frames(&name, &who.venue);
-    // TEAL-984: the resident's `risk.*` events go out on the same lane as its notifications
+    // TEAL-984: the resident's `risk.*` events go out in the same outbox as its notifications
     let risk_events = notify.clone();
     let tap =
         notify.map(|notify| Rc::new(crate::algo_notify::Tap::new(notify, handle.placements())));
@@ -2119,6 +2394,7 @@ pub(crate) async fn run_with_identity(
             venue: who.venue.clone(),
             ..AlgoStore::default()
         }),
+        order_view: Cell::default(),
         subscribers: RefCell::default(),
         next: Cell::new(0),
         pending: RefCell::default(),
@@ -2135,6 +2411,8 @@ pub(crate) async fn run_with_identity(
         page_signs: link_signer.is_some(),
         running: running.clone(),
         tap: tap.clone(),
+        #[cfg(test)]
+        dispatched_authorities: RefCell::default(),
         own_orders: stop::OwnOrders::default(),
     });
     let scope = Scope::new();
@@ -2152,7 +2430,8 @@ pub(crate) async fn run_with_identity(
         };
         AlgoCx::new(port, scope.clone())
     };
-    let chasers = safe_cex_chaser::ChaserFactory::new(tapped(crate::host_notify::Algo::Chase));
+    let chasers =
+        safe_cex_chaser::ChaserFactory::new(tapped(tealstreet_events::v1::AlgoType::Chase));
     let book = chasers.book();
     if let Some(tap) = &tap {
         let book = Rc::downgrade(&book);
@@ -2179,7 +2458,7 @@ pub(crate) async fn run_with_identity(
     let factory = if identity.is_some() {
         safe_cex_algo_twap::factory::TwapFactory::new_with_owner(
             &name,
-            tapped(crate::host_notify::Algo::Twap),
+            tapped(tealstreet_events::v1::AlgoType::Twap),
             Rc::new(book.clone()),
             twap_owner.snapshot(),
         )
@@ -2187,7 +2466,7 @@ pub(crate) async fn run_with_identity(
         safe_cex_algo_twap::factory::TwapFactory::with_owner(
             &name,
             twap_owner.snapshot(),
-            tapped(crate::host_notify::Algo::Twap),
+            tapped(tealstreet_events::v1::AlgoType::Twap),
             Rc::new(book.clone()),
         )
     };
@@ -2218,17 +2497,22 @@ pub(crate) async fn run_with_identity(
     // chases count until their cleanup ends: it may still need a signature.
     {
         let (book, twap, exec, name) = (book.clone(), twap.clone(), exec.clone(), name.clone());
-        let running = running.clone();
+        let (running, tap) = (running.clone(), tap.clone());
         cx.spawn(async move {
             let mut every = tokio::time::interval(RECOUNT_EVERY);
             every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 every.tick().await;
+                let (chasers, twaps) = (book.active_chasers(), twap.active_twaps(&name));
                 running.refresh(
-                    &book.active_chasers(),
-                    &twap.active_twaps(&name),
+                    &chasers,
+                    &twaps,
                     exec.pending_operations() + twap.pending_placements(),
                 );
+                // Starts the resident's epoch, and lists its jobs on every change (§7).
+                if let Some(tap) = &tap {
+                    tap.list(crate::algo_notify::epoch_jobs(&chasers, &twaps));
+                }
             }
         });
     }
@@ -2262,9 +2546,12 @@ pub(crate) async fn run_with_identity(
             }),
             resident_stopped.clone(),
             resident_marker(&port),
+            port.handle
+                .reports_unreadable_orders()
+                .then(|| resident_order_check(&port)),
             Box::new(move |body| {
                 if let Some(notify) = &risk_events {
-                    notify.push_event(tealstreet_events::v1::Source::AutoStop, body);
+                    notify.push_risk(tealstreet_events::v1::Source::AutoStop, body);
                 }
             }),
             {
@@ -2359,6 +2646,9 @@ pub(crate) async fn run_with_identity(
             capabilities.account_tier,
         ));
     }
+    if capabilities.referrer {
+        cx.spawn(ensure_referrer(port.clone()));
+    }
     // True only when the account itself is going away; a failed algo feed ends
     // the algos and leaves the account running.
     let ended = loop {
@@ -2371,12 +2661,7 @@ pub(crate) async fn run_with_identity(
                 if batch.rejoined {
                     crate::state::Log::warn(&format!("{name}: algo feed was dropped; rejoined with a fresh snapshot"));
                     port.client.set(feed.client());
-                    // Their completions went to the dropped client: the outcome is unknown.
-                    for (_, waiter) in port.pending.borrow_mut().drain() {
-                        let mut error = VenueError::new("The account connection was interrupted. Check your open orders before trying again.");
-                        error.outcome = Some(Outcome::Unknown);
-                        let _ = waiter.sender.send(Err(error));
-                    }
+                    port.interrupt_pending();
                 }
                 // One store read per batch, carrying every coalesced frame's fills.
                 if (batch.frames > 0 || batch.rejoined)
@@ -2406,6 +2691,8 @@ pub(crate) async fn run_with_identity(
                     let _ = reply.send(answer);
                 }
                 Some(AlgoInput::RouterFence { stopped }) => {
+                    // What the fence stops or pauses, read before it acts (§7).
+                    let listed = crate::algo_notify::epoch_jobs(&book.active_chasers(), &twap.active_twaps(&name));
                     if let Some(tap) = &tap { tap.end(); tap.flush_fills(&port.store(), true); }
                     // The fence settles nothing: every live row's outcome is unknown from here.
                     running.algo_snapshots.lock().unwrap().invalidate();
@@ -2437,6 +2724,9 @@ pub(crate) async fn run_with_identity(
                     handle.flush_store_frames().await;
                     stopped(kept);
                     running.refresh(&[], &paused, 0);
+                    if let Some(tap) = &tap {
+                        tap.epoch_end(tealstreet_events::v1::EpochEnd::Fence, listed);
+                    }
                     handle.dispose();
                     if let Some(signer) = &link_signer { signer.mark_unavailable(); }
                     return;
@@ -2571,6 +2861,8 @@ pub(crate) async fn run_with_identity(
                             || is_option_start_refusal(&op, &data, error) => Some(error.clone()),
                         _ => None,
                     };
+                    // Only a job actually handed off counts as dispatched; a refusal or unhandled op stays unknown.
+                    let handed_off = matches!(dispatched, Some(Ok(())));
                     crate::audit::log(&who, &origin, &crate::audit::algo_op(&op, &data), result);
                     if let Some(Err(error)) = dispatched {
                         port.emit("error", Value::String(error).to_string());
@@ -2584,12 +2876,15 @@ pub(crate) async fn run_with_identity(
                         }
                         // Dispatch admission is not proof that an asynchronous job or
                         // its venue writes completed. Ordinary algo events reconcile it.
-                        receipt.finish(Err(serde_json::json!({"message":"Your automated-order request was sent. Check its status before trying again.","outcome":"unknown"})));
+                        // `dispatched` stays internal: /health counts this apart from real unknowns (TEAL-1265).
+                        let mut reply = serde_json::json!({"message":"Your automated-order request was sent. Check its status before trying again.","outcome":"unknown"});
+                        if handed_off { reply["dispatched"] = Value::Bool(true); }
+                        receipt.finish(Err(reply));
                     }
                 }
                 Some(AlgoInput::Automation(run)) => {
                     use crate::automation::{Reason, RunResult, Work};
-                    let crate::automation::Run { work, intent_id, deadline_ms, may_start, authority, audit, owner, turn, reply } = *run;
+                    let crate::automation::Run { work, intent_id, deadline_ms, may_start, authority, started, audit, owner, turn, reply } = *run;
                     if !running.io_allowed() {
                         let _ = reply.send(RunResult::Refused(Reason::Fenced));
                         continue;
@@ -2614,6 +2909,7 @@ pub(crate) async fn run_with_identity(
                                 let _ = reply.send(RunResult::Refused(reason));
                                 continue;
                             }
+                            started.store(true, Ordering::Release);
                             let started = serde_json::from_value::<safe_cex_chaser::ChaserOptions>(options)
                                 .map_err(|_| "The chase wasn't started".to_owned())
                                 .and_then(|options| book.start(options));
@@ -2632,7 +2928,7 @@ pub(crate) async fn run_with_identity(
                             });
                         }
                         Work::Orders(orders) => {
-                            cx.spawn(run_automation_orders(port.clone(), who.venue.clone(), orders, intent_id, AutomationGates { deadline_ms, may_start, authority, running: running.clone(), _turn: turn }, audit, reply));
+                            cx.spawn(run_automation_orders(port.clone(), who.venue.clone(), orders, intent_id, AutomationGates { deadline_ms, may_start, authority, started, running: running.clone(), _turn: turn }, audit, reply));
                         }
                         Work::Nothing => {
                             let _ = reply.send(RunResult::Orders(Vec::new()));
@@ -2657,9 +2953,9 @@ pub(crate) async fn run_with_identity(
                     }
                     // The engine may have loaded ahead of this store's frames: read it
                     // now, so the nuke never acts on rows older than what was checked.
-                    let seen = port.read_engine(&handle).await.map(|snapshot| {
+                    let seen = port.read_engine(&handle).await.map(|(snapshot, view)| {
                         let loaded = (snapshot.loaded.markets, snapshot.loaded.positions, snapshot.loaded.orders);
-                        let change = port.apply(snapshot, Vec::new(), false);
+                        let change = port.apply((snapshot, view), Vec::new(), false);
                         port.subscribers.borrow_mut().retain(|tx| tx.send(change.clone()).is_ok());
                         loaded
                     });
@@ -2797,10 +3093,10 @@ pub(crate) async fn run_with_identity(
                         crate::state::Log::info(&format!("algo notice replayed {name}: {frame}"));
                     }
                 }
-                Some(AlgoInput::Dispose { reason, stopped, server_stopped }) => {
-                    break Some((reason, stopped, server_stopped));
+                Some(AlgoInput::Dispose { reason, stopped, server_stopped, signer_failed }) => {
+                    break Some((reason, stopped, server_stopped, signer_failed));
                 }
-                None => break Some(("account disposed".to_owned(), None, None)),
+                None => break Some(("account disposed".to_owned(), None, None, false)),
             },
         }
     };
@@ -2812,12 +3108,25 @@ pub(crate) async fn run_with_identity(
     // Completions emitted while settling below still refine these rows; progress cannot revive them.
     running.algo_snapshots.lock().unwrap().invalidate();
     // Disposal contract: stop TWAPs, let chaser cancels settle, then the scope, then the engine.
-    let (disposing, reason, stopped, server_stopped) = match ended {
-        Some((reason, stopped, server_stopped)) => (true, reason, stopped, server_stopped),
-        None => (false, "algo feed ended".to_owned(), None, None),
+    let (disposing, reason, stopped, server_stopped, signer_failed) = match ended {
+        Some((reason, stopped, server_stopped, signer_failed)) => {
+            (true, reason, stopped, server_stopped, signer_failed)
+        }
+        None => (false, "algo feed ended".to_owned(), None, None, false),
     };
     let reason = reason.as_str();
     let (chasers, twaps) = (book.active_chasers(), twap.active_twaps(&name));
+    // The epoch's end lists what was running where the host took the stop (§7).
+    let epoch_end = (
+        if server_stopped.is_some() {
+            tealstreet_events::v1::EpochEnd::ServerStop
+        } else if signer_failed {
+            tealstreet_events::v1::EpochEnd::SignerFailure
+        } else {
+            tealstreet_events::v1::EpochEnd::Stop
+        },
+        crate::algo_notify::epoch_jobs(&chasers, &twaps),
+    );
     running.record_released_twaps(&twaps);
     let leaving = disposing.then(|| running.take_leaving()).flatten();
     if leaving.is_some() {
@@ -2828,6 +3137,9 @@ pub(crate) async fn run_with_identity(
             tap.server_stopped(&chasers, &twaps);
         }
         let _ = queued.send(());
+    }
+    if !disposing && let Some(tap) = &tap {
+        tap.feed_failed(&chasers, &twaps);
     }
     let stop_notices = |may_rest| stop_notices(&chasers, &twaps, &port.store(), reason, may_rest);
     let (stopped_notices, unsettled_notices) = (stop_notices(false), stop_notices(true));
@@ -2855,6 +3167,9 @@ pub(crate) async fn run_with_identity(
     let settling = async {
         twap.placements_settled().await;
         book.shutdown(reason).await;
+        if running.draining() {
+            running.automations_settled().await;
+        }
         if leaving.is_some() {
             port.own_orders.cancels_answered().await;
         }
@@ -2878,12 +3193,7 @@ pub(crate) async fn run_with_identity(
                     }
                     if batch.rejoined {
                         port.client.set(feed.client());
-                        for (_, waiter) in port.pending.borrow_mut().drain() {
-                            let mut error =
-                                VenueError::new("The account connection was interrupted. Check your open orders before trying again.");
-                            error.outcome = Some(Outcome::Unknown);
-                            let _ = waiter.sender.send(Err(error));
-                        }
+                        port.interrupt_pending();
                     }
                     if (batch.frames > 0 || batch.rejoined)
                         && let Some(snapshot) = port.read_engine(&handle).await
@@ -2904,9 +3214,14 @@ pub(crate) async fn run_with_identity(
     let deadline_passed = tokio::time::timeout(SHUTDOWN_DEADLINE, pumped)
         .await
         .is_err();
-    // The debounce task dies with the scope: send what it was holding now.
+    // The debounce task dies with the scope: send what it was holding now,
+    // then the epoch's end, which follows its last transitions.
     if let Some(tap) = &tap {
         tap.flush_fills(&port.store(), true);
+        if disposing {
+            let (end, jobs) = epoch_end;
+            tap.epoch_end(end, jobs);
+        }
     }
     if deadline_passed {
         crate::state::Log::error(
@@ -3001,6 +3316,12 @@ fn completion(notice: &Value) -> Result<String, VenueError> {
                 Some("notSent") => Some(Outcome::NotSent),
                 _ => None,
             };
+            // `be` tells whether the old stop was put back.
+            error.protection = match notice["detail"]["protection"].as_str() {
+                Some("restored") => Some(Protection::Restored),
+                Some("unprotected") => Some(Protection::Unprotected),
+                _ => None,
+            };
             if error.kind == Some(ErrorKind::RateLimited)
                 && error.outcome == Some(Outcome::NotSent)
                 && notice["detail"]["causeCode"].as_str() == Some("PHEMEX_TRADING_CAPACITY")
@@ -3051,6 +3372,17 @@ impl Drop for Unmark {
             port.resident_commands.borrow_mut().remove(&self.1);
         }
     }
+}
+
+fn resident_order_check(port: &Rc<Port>) -> crate::resident_auto_stop::OrderViewCheck {
+    let port = port.clone();
+    Box::new(move || {
+        let port = port.clone();
+        let view = port.order_view.get();
+        Box::pin(async move {
+            port.handle.confirms_order_view(view).await && port.order_view.get() == view
+        })
+    })
 }
 
 /// What a nuke's audit line records: `ok`, or the scrubbed text of what went wrong.
@@ -3120,32 +3452,7 @@ mod tests {
 
     /// The algo host's port on `account`, as `run` builds it, with no tab attached.
     fn test_port(account: &crate::accounts::Account) -> Port {
-        Port {
-            own_orders: stop::OwnOrders::default(),
-            page_signs: false,
-            handle: account.handle.clone(),
-            client: Cell::new(5),
-            store: RefCell::default(),
-            subscribers: RefCell::default(),
-            next: Cell::new(0),
-            pending: RefCell::default(),
-            resident_commands: RefCell::default(),
-            resident: Default::default(),
-            name: "main".into(),
-            who: crate::audit::Who {
-                user: "A".into(),
-                account: "main".into(),
-                venue: "bybit".into(),
-            },
-            emit: Box::new(|_| {}),
-            broadcast: Box::new(|_| Holding::default()),
-            placed: account.placed.clone(),
-            unheard: RefCell::default(),
-            devices: RefCell::default(),
-            errors: Cell::new(0),
-            running: account.running.clone(),
-            tap: None,
-        }
+        Port::on(account)
     }
 
     /// Codex r5 5, Claude r5 (#4417): a resident write goes through the marker the algo host
@@ -3191,24 +3498,50 @@ mod tests {
                         Box::new(|_| {}),
                         Rc::new(Cell::new(false)),
                         resident_marker(&port),
+                        Some(resident_order_check(&port)),
                         Box::new(|_| {}),
                         Box::new(|| safe_cex_enforced_risk::host::maintainer::Connection {
                             connected: true,
                             closes: 0,
                         }),
                     );
+                    // the orders read a first stop waits on (TEAL-1002) is the port's first command
+                    let cover = resident.first_read_cover();
                     let (tx, rx) = mpsc::unbounded_channel();
                     tokio::task::spawn_local(resident.run(rx));
                     tx.send(Input::Deliver(Box::new(
                         crate::resident_auto_stop::tests::delivery(1, true),
                     )))
                     .unwrap();
-                    let id = loop {
+                    let mut id = None;
+                    for _ in 0..10_000 {
                         tokio::task::yield_now().await;
-                        if let Some(id) = port.pending.borrow().keys().next().copied() {
-                            break id;
+                        let next = port.pending.borrow().keys().next().copied();
+                        match next {
+                            Some(1) => {
+                                // a read refused before dispatch settles too, leaving nothing pending
+                                port.settle(&answer(1));
+                                assert!(port.pending.borrow().is_empty());
+                                port.store
+                                    .borrow_mut()
+                                    .orders_read_covers
+                                    .push(cover.clone());
+                                let read = Change {
+                                    orders_read: true,
+                                    ..Change::default()
+                                };
+                                for tx in port.subscribers.borrow().iter() {
+                                    tx.send(read.clone()).unwrap();
+                                }
+                            }
+                            Some(_) => {
+                                id = next;
+                                break;
+                            }
+                            None => {}
                         }
-                    };
+                    }
+                    let id = id.expect("the stop reaches the port");
                     assert_eq!(holds.lock().unwrap().len(), 1, "held while it is queued");
                     port.settle(&answer(id));
                     for _ in 0..8 {
@@ -3231,6 +3564,49 @@ mod tests {
         }
     }
 
+    /// Review of #4501 (CodeRabbit r5037905122): the host's own venue reads (the referral ask,
+    /// balance info) are refused before dispatch when the account is at its pending limit. The
+    /// read settles `NotSent` at once, never waits forever holding the resident signer, and an
+    /// unanswered read ends at its limit with its pending entry gone.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_venue_read_refused_before_dispatch_or_never_answered_ends() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (account, _inbox) = test_account();
+                let port = Rc::new(test_port(&account));
+                let asked = |port: &Rc<Port>| {
+                    let port = port.clone();
+                    tokio::task::spawn_local(async move {
+                        venue_answer(&port, VenueAction::EnsureReferrer, None).await
+                    })
+                };
+                let sent = |port: &Rc<Port>| loop {
+                    if let Some(id) = port.pending.borrow().keys().next().copied() {
+                        break id;
+                    }
+                };
+                let read = asked(&port);
+                tokio::task::yield_now().await;
+                let id = sent(&port);
+                port.settle(&json!({"type": "error", "command": id, "error": "pending command limit reached"}));
+                let refused = tokio::time::timeout(Duration::from_secs(1), read)
+                    .await
+                    .expect("a refused read settles at once")
+                    .unwrap()
+                    .unwrap_err();
+                assert_eq!(refused.outcome, Some(Outcome::NotSent));
+                assert!(port.resident_commands.borrow().is_empty());
+                let read = asked(&port);
+                tokio::task::yield_now().await;
+                sent(&port);
+                let unanswered = read.await.unwrap().unwrap_err();
+                assert_ne!(unanswered.outcome, Some(Outcome::NotSent), "never proven unsent");
+                assert!(port.pending.borrow().is_empty(), "no pending entry is left behind");
+                assert!(port.resident_commands.borrow().is_empty());
+            })
+            .await;
+    }
+
     /// TEAL-898 (round-6 review of #4417): a resident command's mark lasts only as long as the
     /// write the resident awaits: answered, refused before the port queued it, timed out or
     /// drained on a rejoin, it is unmarked, so the id never stays marked for a later chaser, TWAP
@@ -3250,6 +3626,141 @@ mod tests {
                 assert!(!marked.contains(&6), "{marked:?}");
                 drop(held);
                 assert!(port.resident_commands.borrow().is_empty());
+            })
+            .await;
+    }
+
+    /// Loads an empty order list; every venue action opens a native order gap.
+    struct OrderGap;
+    impl safe_cex_engine::Venue for OrderGap {
+        type Pending = ();
+        fn start(&mut self, cx: &mut safe_cex_engine::Cx<'_, ()>) {
+            cx.store.set_orders(Vec::new());
+        }
+        fn on_open(&mut self, _: &mut safe_cex_engine::Cx<'_, ()>, _: safe_cex_engine::SocketId) {}
+        fn on_message(
+            &mut self,
+            _: &mut safe_cex_engine::Cx<'_, ()>,
+            _: safe_cex_engine::SocketId,
+            _: &str,
+        ) {
+        }
+        fn on_close(
+            &mut self,
+            _: &mut safe_cex_engine::Cx<'_, ()>,
+            _: safe_cex_engine::SocketId,
+            _: u16,
+        ) {
+        }
+        fn on_response(
+            &mut self,
+            _: &mut safe_cex_engine::Cx<'_, ()>,
+            _: (),
+            _: safe_cex_engine::Response<'_>,
+        ) {
+        }
+        fn on_request_failed(&mut self, _: &mut safe_cex_engine::Cx<'_, ()>, _: (), _: &str) {}
+        fn on_command(&mut self, _: &mut safe_cex_engine::Cx<'_, ()>, _: Command) {}
+        fn on_venue_action(
+            &mut self,
+            cx: &mut safe_cex_engine::Cx<'_, ()>,
+            _: CommandId,
+            _: safe_cex_engine::VenueAction,
+        ) {
+            cx.hold_order_coverage();
+        }
+        fn on_timer(&mut self, _: &mut safe_cex_engine::Cx<'_, ()>, _: safe_cex_engine::TimerId) {}
+        fn book(&self, _: &str) -> Option<&safe_cex_engine::book::Book> {
+            None
+        }
+        fn books(&self) -> Box<dyn Iterator<Item = (&str, &safe_cex_engine::book::Book)> + '_> {
+            Box::new(std::iter::empty())
+        }
+    }
+
+    /// TEAL-935: the native read confirms the resident's view, then the actor opens an order gap
+    /// and the port applies it before the resident resumes. The gap moves no order revision, so
+    /// only a freshness generation can tell the confirmed view from the stale one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_gap_after_the_native_confirmation_spoils_the_hold_release() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (account, _inbox) = crate::accounts::testing::account_on(
+                    OrderGap,
+                    ("A", "main", "bybit"),
+                    None,
+                    "fingerprint".into(),
+                    Arc::new(Running::new(Arc::new(tokio::sync::watch::channel(0).0))),
+                );
+                let port = Rc::new(test_port(&account));
+                let _client = account.handle.join(5, false).await.unwrap();
+                let current = port.read_engine(&account.handle).await.unwrap();
+                assert!(current.0.loaded.orders && !current.0.loaded.orders_stale);
+                port.apply(current, Vec::new(), false);
+                let mut check = resident_order_check(&port)();
+                assert!(
+                    std::future::poll_fn(|cx| std::task::Poll::Ready(check.as_mut().poll(cx)))
+                        .await
+                        .is_pending(),
+                    "the native read is out"
+                );
+                assert!(account.handle.command(
+                    5,
+                    Command::Venue {
+                        command: 1,
+                        action: safe_cex_engine::VenueAction::CancelAccountOrders,
+                    },
+                ));
+                let gap = port.read_engine(&account.handle).await.unwrap();
+                assert!(gap.0.loaded.orders_stale);
+                port.apply(gap, Vec::new(), false);
+                assert!(
+                    !check.await,
+                    "a confirmation from before the gap cannot release a hold after it"
+                );
+            })
+            .await;
+    }
+
+    /// Review D2 (PR #4482): the native gap opens BEFORE the resident's confirmation read
+    /// starts, and the port has not yet projected it (it still shows a current list). The check
+    /// must fail, and a resident write planned on that projection must be refused unsent.
+    #[tokio::test(flavor = "current_thread")]
+    async fn review_a_gap_the_projection_has_not_seen_blocks_release_and_writes() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (account, _inbox) = crate::accounts::testing::account_on(
+                    OrderGap,
+                    ("A", "main", "bybit"),
+                    None,
+                    "fingerprint".into(),
+                    Arc::new(Running::new(Arc::new(tokio::sync::watch::channel(0).0))),
+                );
+                let port = Rc::new(test_port(&account));
+                let _client = account.handle.join(5, false).await.unwrap();
+                let current = port.read_engine(&account.handle).await.unwrap();
+                assert!(current.0.loaded.orders && !current.0.loaded.orders_stale);
+                port.apply(current, Vec::new(), false);
+                assert!(account.handle.command(
+                    5,
+                    Command::Venue {
+                        command: 1,
+                        action: safe_cex_engine::VenueAction::CancelAccountOrders,
+                    },
+                ));
+                // The port still projects the pre-gap current list.
+                assert!(
+                    port.store
+                        .borrow()
+                        .loaded
+                        .is_some_and(|l| l.orders && !l.orders_stale)
+                );
+                assert!(
+                    !resident_order_check(&port)().await,
+                    "a hold was confirmed on a projection that predates the native gap"
+                );
+                let view = port.order_view.get();
+                assert!(!account.handle.confirms_order_view(view).await);
             })
             .await;
     }
@@ -3486,6 +3997,7 @@ mod tests {
                     next: Cell::new(0),
                     pending: RefCell::default(),
                     resident_commands: RefCell::default(),
+                    order_view: Cell::default(),
                     resident: Default::default(),
                     name: "main".into(),
                     who: crate::audit::Who {
@@ -3502,6 +4014,7 @@ mod tests {
                     page_signs: false,
                     running: account.running.clone(),
                     tap: None,
+                    dispatched_authorities: RefCell::default(),
                     own_orders: stop::OwnOrders::default(),
                 };
                 let place = |command| Command::PlaceOrders {
@@ -4644,6 +5157,19 @@ mod tests {
             ErrorKind::Internal,
         ] {
             assert_eq!(error_kind(kind.as_str()), Some(kind));
+        }
+    }
+
+    #[test]
+    fn a_refused_stop_edit_keeps_whether_the_old_stop_was_put_back() {
+        for (sent, kept) in [
+            (json!("restored"), Some(Protection::Restored)),
+            (json!("unprotected"), Some(Protection::Unprotected)),
+            (Value::Null, None),
+        ] {
+            let notice = json!({"type":"done","command":7,"error":"refused",
+                "detail":{"outcome":"rejected","protection":sent}});
+            assert_eq!(completion(&notice).unwrap_err().protection, kept);
         }
     }
 
