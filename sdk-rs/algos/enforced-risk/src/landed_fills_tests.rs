@@ -632,3 +632,141 @@ fn a_close_whose_position_beats_its_fill_holds_nothing() {
         }
     }
 }
+
+impl Host {
+    /// The private stream dropped: rows and `positions_complete` stay as they were (TEAL-1099).
+    fn drop_stream(&mut self) {
+        self.stale(true);
+        self.observe(&[]);
+    }
+
+    fn stale(&mut self, stale: bool) {
+        self.store.loaded.as_mut().unwrap().positions_stale = stale;
+    }
+
+    /// The list read after the drop: asked for just now, and current.
+    fn list_again(&mut self, held: f64) {
+        self.store.positions_requested_at = Some(self.clock);
+        self.hold(held);
+        self.stale(false);
+        self.observe(&[]);
+    }
+
+    fn assert_counts(&self, expected: f64, when: &str) {
+        let counted = self.counted();
+        assert!(
+            (counted - expected).abs() < 1e-9,
+            "{}, {when}: counts {counted} of {expected}",
+            self.direction.name
+        );
+    }
+}
+
+/// TEAL-1099: an order that filled keeps counting beside an old position until a current list settles it, however
+/// long that takes. Heard just before the drop or just after.
+#[test]
+fn an_out_of_date_position_settles_no_order_that_left() {
+    for direction in DIRECTIONS {
+        for heard_first in [true, false] {
+            let mut host = Host::new(direction, HELD);
+            host.row("a", 59_900.0, 1.0, 0.0);
+            host.observe(&[]);
+            if !heard_first {
+                host.drop_stream();
+            }
+            host.row("a", 59_900.0, 1.0, 1.0);
+            let fill = host.fill("a", 59_900.0, 1.0);
+            host.observe(&[fill]);
+            host.stale(true);
+            for _ in 0..5 {
+                host.clock += 20_000.0;
+                host.observe(&[]);
+                host.assert_counts(HELD + 1.0, "out of date");
+                assert!(!host.low());
+            }
+            host.list_again(HELD + 1.0);
+            host.assert_counts(HELD + 1.0, "current");
+            assert!(!host.low() && host.landed.heard_lots(SYMBOL).is_empty());
+        }
+    }
+}
+
+/// TEAL-1099: flat on an old list, with a position opened since. A row that shows before the next list may be from a
+/// fill that was missed, so it proves nothing of the order heard.
+#[test]
+fn an_out_of_date_flat_list_is_no_known_start() {
+    for direction in DIRECTIONS {
+        let mut host = Host::new(direction, 0.0);
+        host.row("a", 59_900.0, 1.0, 0.0);
+        host.observe(&[]);
+        host.drop_stream();
+        host.row("a", 59_900.0, 1.0, 0.4);
+        let fill = host.fill("a", 59_900.0, 0.4);
+        host.observe(&[fill]);
+        host.hold(0.4);
+        host.observe(&[]);
+        host.assert_counts(1.4, "out of date");
+        host.clock += 20_000.0;
+        host.observe(&[]);
+        host.assert_counts(1.4, "out of date for long");
+        // the list holds the missed fill and ours
+        host.list_again(0.8);
+        host.assert_counts(1.4, "current");
+        assert!((host.landed.landed("a") - 0.4).abs() < 1e-9);
+    }
+}
+
+/// TEAL-1099: the jump from an old position to the next list holds whatever was missed. It is matched to no fill that
+/// showed after that list was asked for.
+#[test]
+fn the_first_list_after_a_drop_proves_only_what_showed_before_it_was_asked_for() {
+    for direction in DIRECTIONS {
+        for held in [0.0, HELD] {
+            let mut host = Host::new(direction, held);
+            host.row("a", 59_900.0, 1.0, 0.0);
+            host.observe(&[]);
+            host.drop_stream();
+            host.clock += 20_000.0;
+            host.store.positions_requested_at = Some(host.clock);
+            host.row("a", 59_900.0, 1.0, 0.4);
+            let fill = host.fill("a", 59_900.0, 0.4);
+            host.observe(&[fill]);
+            // another order's fill was missed
+            host.hold(held + 0.4);
+            host.stale(false);
+            host.observe(&[]);
+            assert_eq!(host.landed.landed("a"), 0.0, "{} {held}", direction.name);
+            host.assert_counts(held + 1.4, "current");
+            // our own position update
+            host.hold(held + 0.8);
+            host.observe(&[]);
+            host.assert_counts(held + 1.4, "ours shown");
+        }
+    }
+}
+
+/// TEAL-1099: what a move proved before the drop stays proven, and a count that may be low stays so through it.
+#[test]
+fn an_out_of_date_list_takes_nothing_back_and_ends_no_doubt() {
+    for direction in DIRECTIONS {
+        let mut host = Host::new(direction, HELD);
+        host.row("a", 59_900.0, 1.0, 0.4);
+        host.hold(HELD + 0.4);
+        host.observe(&[]);
+        host.drop_stream();
+        host.clock += 20_000.0;
+        host.observe(&[]);
+        host.assert_counts(HELD + 1.0, "proven before");
+
+        let mut doubt = Host::misread(direction);
+        doubt.drop_stream();
+        doubt.hold(HELD + 2.0);
+        doubt.observe(&[]);
+        assert!(doubt.low(), "a move on an old list may be a missed fill's");
+        doubt.hold(0.0);
+        doubt.observe(&[]);
+        assert!(doubt.low(), "nor does it show a close");
+        doubt.list_again(HELD + 2.0);
+        assert!(!doubt.low());
+    }
+}

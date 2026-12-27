@@ -11,6 +11,9 @@
 //! are credited first, then the resting ones that lose least, so what still counts is the worst it could be.
 //! As in the reservation ledger, an order whose row and fills have not been heard can hide a like move: while one
 //! may, `count_may_be_low` keeps the side's stop from moving farther. Time alone never ends that.
+//!
+//! **An out-of-date positions list settles nothing (TEAL-1099)**, however long it lasts and though it still reads
+//! complete: a move on it may be a missed fill's. The first current list proves what showed before it was asked for.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -131,6 +134,8 @@ struct Leg {
     low: Option<f64>,
     /// The leg showed a position while the count was low, so a flat one is a close.
     open: bool,
+    /// The positions list went out of date since `start`, so the way from there to the next list proves nothing.
+    gap: bool,
 }
 
 impl Leg {
@@ -305,6 +310,7 @@ pub struct LandedFills {
     legs: BTreeMap<(String, LegKey), Leg>,
     /// The last positions seen were complete: a leg absent from them was flat.
     complete: bool,
+    out_of_date: bool,
     asked: Option<f64>,
     /// When to ask the exchange what it holds, and how often it was asked, while a count may be low.
     ask: Option<(f64, usize)>,
@@ -363,7 +369,8 @@ impl LandedFills {
     pub fn observe(&mut self, store: &AlgoStore, fills: &[Fill], now: f64) -> bool {
         let before = self.proven();
         let loaded = store.loaded.unwrap_or_default();
-        let complete = loaded.positions && loaded.positions_complete;
+        let stale = loaded.positions_stale;
+        let complete = loaded.positions && loaded.positions_complete && !stale;
         let asked = store
             .positions_requested_at
             .filter(|at| self.asked != Some(*at));
@@ -385,8 +392,16 @@ impl LandedFills {
             }
         }
         for ((_, key), leg) in &mut self.legs {
-            if leg.position.is_none() {
+            leg.gap |= stale;
+            if stale || leg.position.is_none() {
                 continue;
+            }
+            if std::mem::take(&mut leg.gap) {
+                leg.start = None;
+                leg.changed_at = now;
+                if let Some(asked) = asked {
+                    leg.read(asked);
+                }
             }
             if leg.start.is_none() {
                 leg.restart();
@@ -414,6 +429,7 @@ impl LandedFills {
         } else if self.ask.is_none() {
             self.ask = Some((now + ASK_AFTER_MS[0], 0));
         }
+        self.out_of_date = stale;
         self.legs.retain(|_, leg| {
             !(complete
                 && leg.position == Some(0.0)
@@ -424,10 +440,16 @@ impl LandedFills {
         if loaded.positions {
             self.complete = complete;
         }
-        if asked.is_some() {
+        if asked.is_some() && !stale {
             self.asked = asked;
         }
         before != self.proven()
+    }
+
+    /// Whether the positions list last seen was out of date. That can change with no row changed, and a gap no
+    /// `observe` saw is taken for a move: call it then too.
+    pub fn out_of_date(&self) -> bool {
+        self.out_of_date
     }
 
     /// The private feed was down: fills may have been missed, so moves prove nothing about what shows now.
@@ -466,9 +488,9 @@ impl LandedFills {
                 return None;
             }
             let mut rows = positions.iter().filter(|p| p.side == side).peekable();
-            // a missing row is flat only on a complete list
+            // a missing row is flat only on a complete list that is current
             if rows.peek().is_none()
-                && !loaded.positions_complete
+                && (!loaded.positions_complete || loaded.positions_stale)
                 && (hedged || positions.is_empty())
             {
                 return None;
@@ -632,6 +654,7 @@ impl LandedFills {
                     .or_insert_with(|| Leg {
                         start,
                         changed_at: old.changed_at,
+                        gap: old.gap,
                         ..Leg::default()
                     });
                 leg.lots

@@ -2225,7 +2225,9 @@ impl Resident {
             self.landed.missed_fills();
         }
         let moved = change.orders || change.positions || change.orders_read || change.resync;
-        (moved || !change.fills.is_empty())
+        let loaded = self.port.store().loaded.unwrap_or_default();
+        let dated = loaded.positions_stale != self.landed.out_of_date();
+        (moved || dated || !change.fills.is_empty())
             && self
                 .landed
                 .observe(&self.port.store(), &change.fills, executor::now_ms())
