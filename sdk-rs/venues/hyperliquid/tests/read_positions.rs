@@ -50,9 +50,10 @@ impl H {
             }
         }
     }
+    /// Sent after startup's own instant, which listed the markets.
     fn read(&mut self, command: u32) {
         self.e.handle(
-            1000.0,
+            1001.0,
             Event::Command(Command::Venue {
                 command,
                 action: VenueAction::ReadPositions,
@@ -272,10 +273,15 @@ fn hidden_row(size: &str) -> String {
 #[test]
 fn an_owned_row_on_a_hidden_coin_is_named_and_a_flat_one_is_not() {
     let mut h = H::new(ready_with_hip3_meta(HIDDEN_META));
-    h.read(70);
-    h.answer(FLAT);
-    let other = h.take(true);
-    h.reply(&other, 200, &hidden_row("2"));
+    let mut read = |command| {
+        h.read(command);
+        h.answer(FLAT);
+        let other = h.take(true);
+        h.reply(&other, 200, &hidden_row("2"));
+    };
+    // Startup's own reads went out before the markets were listed, and count with the first list.
+    read(69);
+    read(70);
     assert_eq!(
         h.result(70)
             .map(|r| r.as_deref().map_err(|e| e.message.as_str())),
