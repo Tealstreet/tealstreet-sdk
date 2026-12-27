@@ -7,6 +7,16 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — #4361 combined ceiling from CI's measurement
+
+After merging master into #4361 (3eba0edc), CI measured the combined wasm at 22932278 B, 2870 B over the projected
+22929408. The cap is rule 17 on CI's number: plus the 10240 B reserve, rounded up to a KiB. Master's combined cap is still
+22906880, so no other change shares this raise.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [22932278](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52125268304/job/161179992294) | 22929408 | 22942720 |
+
 ## 2026-12-27 — #4355 merged with master `fc71f36e73`: combined ceiling
 
 Base `1df925b677` combined cap 20242432; #4355 22871040 (+2628608, the enforced-risk crate); master 20278272 (+35840,
