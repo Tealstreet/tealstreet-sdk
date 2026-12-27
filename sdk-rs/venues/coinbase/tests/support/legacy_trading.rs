@@ -3504,6 +3504,73 @@ fn a_host_learns_when_the_list_that_shows_its_new_stop_was_asked_for() {
     assert!(s.e.store().order("old-stop").is_none());
 }
 
+// TEAL-1122: what a list leaves out is taken as gone, so a row it skipped must not be one of ours that nobody holds
+#[test]
+fn a_skipped_row_keeps_a_list_from_counting_only_where_it_may_be_ours() {
+    let row = |id: &str, client: &str, product: &str, configuration: &str| {
+        format!(
+            r#"{{"order_id":"{id}","client_order_id":"{client}","product_id":"{product}","side":"BUY","status":"OPEN","filled_size":"0","order_type":"STOP_LIMIT","order_configuration":{{{configuration}}}}}"#
+        )
+    };
+    let bracket =
+        r#""trigger_bracket_gtc":{"base_size":"1","limit_price":"90","stop_trigger_price":"120"}"#;
+    let stop =
+        r#""stop_limit_stop_limit_gtc":{"base_size":"2","limit_price":"111.1","stop_price":"110"}"#;
+    let bad_stop =
+        r#""stop_limit_stop_limit_gtc":{"base_size":"2","limit_price":"111.1","stop_price":"x"}"#;
+    let last_pages = |s: &Session| {
+        let last = |r: &&HttpRequest| {
+            r.url.contains("order_status=EDIT_QUEUED") && !r.url.contains("=FUTURE")
+        };
+        s.requests.iter().filter(last).count()
+    };
+    let known = row("old-stop", "tealstreet-ro-1", "BTC-CDE", stop);
+    for (skipped, counts) in [
+        // the trader's: a bracket, and an order on a product this engine does not list
+        (row("theirs", "made-on-coinbase", "BTC-CDE", bracket), true),
+        (row("theirs", "made-on-coinbase", "OLD-CDE", stop), true),
+        // ours, by its id or as a kind this SDK places, and in no store
+        (row("lost", "tealstreet-ro-2", "BTC-CDE", bracket), false),
+        (row("lost", "tealstreet-ro-2", "OLD-CDE", stop), false),
+        (row("lost", "a-callers-own", "BTC-CDE", bad_stop), false),
+        // no id: it could be any order
+        (row("", "", "BTC-CDE", bracket), false),
+    ] {
+        let mut s = with_resting_auto_stop();
+        s.now += 1_000.0;
+        let asked = s.now;
+        s.open_orders = format!("{known},{skipped}");
+        let before = last_pages(&s);
+        s.command(Command::Venue {
+            command: 1132,
+            action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+        });
+        // its last page is spot's EDIT_QUEUED one
+        lists_until(&mut s, |s| last_pages(s) > before);
+        let listed = s.e.store().account_orders_listed_at();
+        assert_eq!(listed.is_some_and(|at| at >= asked), counts, "{skipped}");
+        assert!(s.e.store().order("old-stop").is_some());
+    }
+}
+
+#[test]
+fn our_own_row_that_a_list_skips_is_still_there() {
+    let mut s = with_resting_auto_stop();
+    s.now += 1_000.0;
+    let asked = s.now;
+    s.open_orders = r#"{"order_id":"old-stop","client_order_id":"tealstreet-ro-1","product_id":"BTC-CDE","side":"BUY","status":"OPEN","filled_size":"0","order_type":"STOP_LIMIT","order_configuration":{"stop_limit_stop_limit_gtc":{"base_size":"2","limit_price":"111.1","stop_price":"x"}}}"#.into();
+    s.command(Command::Venue {
+        command: 1133,
+        action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+    });
+    lists_until(&mut s, |s| {
+        s.e.store()
+            .account_orders_listed_at()
+            .is_some_and(|at| at >= asked)
+    });
+    assert!(s.e.store().order("old-stop").is_some());
+}
+
 // TEAL-1122: a whole list is ten reads or more, so one begun before a stop was accepted is not waited for
 #[test]
 fn an_older_list_read_gives_way_to_a_hosts_ask_once() {

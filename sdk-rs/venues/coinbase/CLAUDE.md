@@ -143,7 +143,9 @@ normal refusal. The web cancels the old stop once the new one is accepted, the r
 then either one can open a reverse position. **A stored row does not show that an order rests:** `apply_trade_response`
 stores one as its placement is accepted. `Store::account_orders_listed_at` is when the last list was asked for whose rows are
 all Coinbase's own, and `refresh_uncovered_orders` reads one now (futures and spot accounts; perpetuals have their own path).
-It is not a read cover and grants a client nothing. A batch may name only one stop: no cancel fits between two placements, so the second would be refused halfway.
+It is not a read cover and grants a client nothing. **A row the engine cannot map, such as the trader's own bracket, does not
+stop a list from counting**: while it rests it is in every list, and Auto SL would never let a stop go. One the store holds
+stays there; one that may be ours (`may_be_ours`) and is not held does stop it, as does a row with no ID. A batch may name only one stop: no cancel fits between two placements, so the second would be refused halfway.
 This check is only ours: create has no reduce-only field, and Coinbase's docs name no limit on resting stops. Whether a second stop needs more margin is untested live.
 Auto SL stops placed before TEAL-955 keep plain IDs, still read as attached,
 and are neither recognised nor consolidated; cancel them by hand.

@@ -58,6 +58,8 @@ pub struct Orders {
     proofs: HashMap<String, Editable>,
     fill_values: HashMap<String, f64>,
     skipped: HashMap<String, Option<String>>,
+    /// Skipped rows that may be orders this SDK placed (`may_be_ours`).
+    skipped_own: HashSet<String>,
     /// A row without an id: no current order may be removed by its absence.
     unidentified: bool,
     invalid: bool,
@@ -286,6 +288,27 @@ fn skipped_row(store: &safe_cex_engine::Store, text: &str) -> Option<(String, Op
             .unwrap_or_default()
     });
     Some((row.order_id.into_owned(), symbol))
+}
+/// Whether a skipped row may be an order this SDK placed: it carries an id the SDK mints, or it is a kind the SDK
+/// places on a loaded market, as under a caller's own id. A bracket made on Coinbase is neither.
+#[cfg(not(target_arch = "wasm32"))]
+fn may_be_ours(text: &str, symbol: Option<&str>) -> bool {
+    let Ok(row) = serde_json::from_str::<SkippedKind<'_>>(text) else {
+        return true;
+    };
+    row.client_order_id.starts_with("tealstreet-")
+        || symbol != Some("")
+            && row
+                .order_configuration
+                .is_none_or(|c| configuration_unit(&c).is_ok())
+}
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(serde::Deserialize)]
+struct SkippedKind<'a> {
+    #[serde(default, borrow)]
+    client_order_id: std::borrow::Cow<'a, str>,
+    #[serde(default, borrow)]
+    order_configuration: Option<wire::Configuration<'a>>,
 }
 fn multiplier(m: &Market) -> Result<f64, String> {
     if m.is_expiring == Some(true) {
@@ -1191,6 +1214,7 @@ impl Coinbase {
                     proofs: HashMap::new(),
                     fill_values: HashMap::new(),
                     skipped: HashMap::new(),
+                    skipped_own: HashSet::new(),
                     unidentified: false,
                     invalid: false,
                     revision: self.account.revision,
@@ -1366,6 +1390,10 @@ impl Coinbase {
                             let level =
                                 skip_level(order_kept(cx.store, &self.account.terminal, &id));
                             logged.report(cx, format!("order:{id}"), level, message);
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if may_be_ours(text, symbol.as_deref()) {
+                                s.skipped_own.insert(id.clone());
+                            }
                             s.skipped.insert(id, symbol);
                             return Ok(());
                         }
@@ -2087,7 +2115,7 @@ impl Coinbase {
             s.rows.keys().map(String::as_str),
         );
         // the engine lists an order as its placement is accepted, so a row it kept proves nothing here
-        let mut listed_by_venue = s.skipped.is_empty() && !s.unidentified;
+        let mut listed_by_venue = true;
         for o in cx.store.orders() {
             if self
                 .account
@@ -2111,6 +2139,8 @@ impl Coinbase {
                 s.rows.insert(o.id.clone(), o.clone());
             }
         }
+        // a skipped row is listed: one the store holds stays, one that may be ours and is not held would look gone
+        listed_by_venue &= !unmapped && s.skipped_own.iter().all(|id| s.rows.contains_key(id));
         s.rows
             .retain(|id, o| !self.account.terminal.contains(id) || o.status != OrderStatus::Open);
         self.account.foreign = s
@@ -2423,6 +2453,7 @@ impl Coinbase {
                 proofs: s.proofs,
                 fill_values: s.fill_values,
                 skipped: s.skipped,
+                skipped_own: HashSet::new(),
                 unidentified: false,
                 invalid: false,
                 revision,
