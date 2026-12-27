@@ -2244,11 +2244,41 @@ async fn a_stale_order_list_wakes_the_resident_when_its_wait_ends() {
             clock.0.set(due);
             world.resident.rechecks.clear();
             world.round(true).await;
-            assert!(!kept(&world), "the wait is over");
+            assert!(kept(&world), "no wait proves the entry gone (TEAL-1099)");
             assert!(world.resident.rechecks.is_empty(), "it wakes once");
         }
     }
     set_current(previous);
+}
+
+// TEAL-1099: a list can come up to date with no row changed, and what waited for it goes then, not at the next entry
+#[tokio::test]
+async fn a_list_back_up_to_date_wakes_the_resident_to_drop_a_resting_record() {
+    let _clock = ClockGuard::at(1_000_000.0);
+    for (orders_stale, positions_stale) in [(true, false), (false, true)] {
+        let mut world = world();
+        let set = |world: &World, orders_stale, positions_stale| {
+            let mut store = world.venue.store.borrow_mut();
+            store.positions.clear();
+            let loaded = store.loaded.as_mut().unwrap();
+            (loaded.orders_stale, loaded.positions_stale) = (orders_stale, positions_stale);
+        };
+        set(&world, orders_stale, positions_stale);
+        let mut resting = frozen_long(1);
+        resting.frozen[ACCOUNT][SYMBOL]["long"]["resting"] = json!(true);
+        world.resident.deliver(&resting);
+        world.round(true).await;
+        assert_eq!(frozen_value(&world.resident), Some(25.0));
+        assert!(
+            !world.resident.wakes(&Change::default()),
+            "still out of date"
+        );
+        set(&world, false, false);
+        assert!(world.resident.wakes(&Change::default()));
+        world.round(true).await;
+        assert_eq!(frozen_value(&world.resident), None);
+        assert!(!world.resident.wakes(&Change::default()), "it wakes once");
+    }
 }
 
 // TS staleOrdersWaited: the list asked for on a reconnect gets its own wait, and with no row to wake it
@@ -4413,7 +4443,14 @@ async fn a_fill_ends_a_hold_only_on_a_side_proven_flat() {
         price: 57_000.0,
         amount: 0.01,
     };
-    let unproven: [(&str, StoreEdit<'_>); 2] = [
+    let unproven: [(&str, StoreEdit<'_>); 3] = [
+        (
+            "an out-of-date empty read (TEAL-1099)",
+            Box::new(|world: &World| {
+                world.venue.store.borrow_mut().positions.clear();
+                set_loaded(world, |loaded| loaded.positions_stale = true);
+            }),
+        ),
         (
             "an incomplete empty read",
             Box::new(|world: &World| {
@@ -4438,7 +4475,9 @@ async fn a_fill_ends_a_hold_only_on_a_side_proven_flat() {
         // the rest of the position comes back: still one stop
         world.venue.store.borrow_mut().positions = long_store().positions;
         world.venue.store.borrow_mut().positions[0].contracts = 0.09;
-        set_loaded(&world, |loaded| loaded.positions_complete = true);
+        set_loaded(&world, |loaded| {
+            (loaded.positions_complete, loaded.positions_stale) = (true, false);
+        });
         clock.set(1_200_000.0);
         world.round(true).await;
         assert_eq!(world.placed().len(), 1, "{case}");
@@ -6854,27 +6893,32 @@ async fn an_unproven_flat_read_does_not_arm_a_failed_side_again() {
     world.resident.deliver(&delivery(1, true));
     world.round(true).await;
     assert_eq!(auto_stop_failures(&world).len(), 1);
-    let loaded = |world: &World, positions: bool, complete: bool| {
+    let loaded = |world: &World, positions: bool, complete: bool, stale: bool| {
         let mut store = world.venue.store.borrow_mut();
         let mut flags = store.loaded.unwrap();
         flags.positions = positions;
         flags.positions_complete = complete;
+        flags.positions_stale = stale;
         store.loaded = Some(flags);
     };
     let mut at = 1_000_000.0;
-    for (positions, complete) in [(false, false), (true, false)] {
+    for (positions, complete, stale) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
         let position = world.venue.store.borrow_mut().positions.remove(0);
-        loaded(&world, positions, complete);
+        loaded(&world, positions, complete, stale);
         world.round(true).await;
         world.venue.store.borrow_mut().positions.push(position);
-        loaded(&world, true, true);
+        loaded(&world, true, true, false);
         at += 200_000.0;
         clock.0.set(at);
         world.round(true).await;
         assert_eq!(
             auto_stop_failures(&world).len(),
             1,
-            "loaded={positions} complete={complete} proves nothing"
+            "loaded={positions} complete={complete} stale={stale} proves nothing"
         );
     }
     assert!(
@@ -6882,6 +6926,68 @@ async fn an_unproven_flat_read_does_not_arm_a_failed_side_again() {
         "the control: each retry was refused"
     );
     set_current(previous);
+}
+
+// TEAL-1099: the positions list comes up to date with no row changed while a client writes. The side is armed again
+// then, before its next position shows
+#[tokio::test]
+async fn a_list_back_up_to_date_arms_a_failed_side_again_while_a_client_writes() {
+    let _clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    *world.venue.answer.borrow_mut() =
+        Some(Box::new(|_| Err(refusal(Some(Outcome::Rejected), &[]))));
+    world.resident.deliver(&delivery(1, true));
+    world.round(true).await;
+    assert!(!world.resident.failed.is_empty());
+    world.held.set(true);
+    world.resident.take_input(Input::Joined);
+    world.venue.store.borrow_mut().positions.clear();
+    set_loaded(&world, |loaded| loaded.positions_stale = true);
+    world.round(true).await;
+    assert!(!world.resident.failed.is_empty(), "out of date");
+    assert!(!world.resident.wakes(&Change::default()));
+    set_loaded(&world, |loaded| loaded.positions_stale = false);
+    assert!(world.resident.wakes(&Change::default()));
+    world.round(true).await;
+    assert!(world.resident.failed.is_empty());
+    assert_eq!(world.placed().len(), 1, "the control: the client writes");
+}
+
+// TEAL-1099 with TEAL-935: the round asks the native account before it settles a hold, and the lists can go out of
+// date meanwhile. The round that waits for them still comes.
+#[tokio::test]
+async fn a_list_out_of_date_while_the_native_account_is_asked_wakes_the_resident_when_current() {
+    let _clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    world.held.set(true);
+    world.resident.deliver(&delivery(1, true));
+    let side = engine::OrderSide::Sell;
+    world.resident.hold(
+        side_key(SYMBOL, side),
+        1,
+        Unresolved::restored(SYMBOL, side, BTreeSet::new(), 1_000_000.0),
+    );
+    let venue = world.venue.clone();
+    world.resident.check_order_view = Some(Box::new(move || {
+        let venue = venue.clone();
+        Box::pin(async move {
+            venue
+                .store
+                .borrow_mut()
+                .loaded
+                .as_mut()
+                .unwrap()
+                .positions_stale = true;
+            true
+        })
+    }));
+    world.resident.round(false).await;
+    assert!(
+        !world.resident.wakes(&Change::default()),
+        "still out of date"
+    );
+    set_loaded(&world, |loaded| loaded.positions_stale = false);
+    assert!(world.resident.wakes(&Change::default()));
 }
 
 /// A client holds the account (it maintains Auto SL), the resident yields, and the client goes.
@@ -9170,6 +9276,66 @@ async fn keeps_its_whole_stop_as_phemex_lists_it_beside_the_traders_sized_one() 
         clock.set(1_250_000.0 + step as f64 * 100_000.0);
         world.round(true).await;
         assert_eq!(world.writes().len(), step + 2, "settled at its new price");
+    }
+}
+
+/// A percentage delivery whose open trade's max loss was saved as `value`, in `currency` or in none.
+fn saved_delivery(revision: u64, value: f64, currency: Option<&str>) -> Delivery {
+    let mut delivery = percent_delivery(revision, json!({}));
+    let mut record = json!({ "value": value, "from": delivery.mode["maxLoss"].clone() });
+    if let Some(currency) = currency {
+        record["currency"] = json!(currency);
+    }
+    delivery.frozen = json!({ ACCOUNT: { INVERSE: { "long": record } } });
+    delivery
+}
+
+// TEAL-1162: $100 saved while the coin had no balance row was read as 100 BTC once it arrived, a stop near 15,000.
+// 1% of 0.5 BTC is lost at 57,143, and 0.002 BTC at 58,824.
+#[tokio::test]
+async fn a_saved_max_loss_is_never_read_in_another_currency() {
+    for (value, currency, at) in [
+        (100.0, Some("USD"), 57_143.0),
+        (100.0, None, 57_143.0),
+        (0.002, Some("BTC"), 58_824.0),
+        (0.002, None, 58_824.0),
+    ] {
+        let mut world = inverse_world("okx");
+        if currency != Some("USD") {
+            set_balances(&world, 10_000.0, &[("USDT", 10_000.0)]);
+            world.resident.deliver(&saved_delivery(1, value, currency));
+            world.rounds().await;
+            assert!(world.placed().is_empty(), "{value} {currency:?}: no row");
+        }
+        set_balances(&world, 10_000.0, &[("USDT", 10_000.0), ("BTC", 0.5)]);
+        if currency == Some("USD") {
+            world.resident.deliver(&saved_delivery(1, value, currency));
+        } else {
+            assert!(world.resident.wakes(&balance_frame()), "BTC reads");
+        }
+        world.rounds().await;
+        let trigger = world.placed()[0].trigger_price.unwrap();
+        assert!(
+            (at - 1.0..at + 150.0).contains(&trigger),
+            "{value} {currency:?}: {trigger}"
+        );
+    }
+}
+
+// TEAL-1162: a fixed max loss waits for no balance, but one saved with no currency is read once the coin's is
+#[tokio::test]
+async fn a_fixed_max_loss_saved_without_its_currency_wakes_for_the_coins_row() {
+    for (currency, waits) in [(None, true), (Some("BTC"), false)] {
+        let mut world = inverse_world("okx");
+        set_balances(&world, 10_000.0, &[("USDT", 10_000.0)]);
+        let mut fixed = saved_delivery(1, 0.002, currency);
+        fixed.mode["maxLoss"] = json!({"kind": "amount", "value": 100});
+        fixed.frozen[ACCOUNT][INVERSE]["long"]["from"] = fixed.mode["maxLoss"].clone();
+        world.resident.deliver(&fixed);
+        world.rounds().await;
+        assert_eq!(world.resident.balances.all_read(), !waits, "{currency:?}");
+        set_balances(&world, 10_000.0, &[("USDT", 10_000.0), ("BTC", 0.5)]);
+        assert_eq!(world.resident.wakes(&balance_frame()), waits);
     }
 }
 

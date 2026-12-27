@@ -141,6 +141,9 @@ yarn test           # Vitest
   sleep. Each actual open resets clock/token readiness. Bind/ready reject stale
   resources with `HTTP_PREPARATION_STALE` before claim, so the engine re-prepares
   and re-signs within the original deadline; no post-send failure is replayed.
+- An adapter's `reconnect()` replaces only the sockets it owns, for a page that slept and can't tell a dead
+  one. The old socket takes nothing new and gets up to 2 s to deliver answers to requests it already took;
+  one still unanswered fails and is not replayed. The shared module sockets are untouched.
 - `requestBudget.ts` is the TS/Rust HTTP budget reference: discovery/catalogue
   60 s, history pages 30 s, order reads and writes 20 s, other reads 20 s.
   GETs accept closed `requestClass` hints or use exact path components, never

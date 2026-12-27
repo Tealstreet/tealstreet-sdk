@@ -81,7 +81,7 @@ function claimGroup(manager, group) {
     if (!beforeClaim) {
       try {
         claimNow = host.transport.now();
-        for (const entry of group.entries) manager.assertCurrent(entry.resource);
+        for (const entry of group.entries) manager.assertSendable(entry.resource);
       }
       catch { beforeClaim = 'invalid'; }
     }
@@ -100,6 +100,7 @@ function claimGroup(manager, group) {
             const sendBefore = bounds[i];
             if (!Number.isFinite(rawNow) || !Number.isFinite(sendBefore) || rawNow >= sendBefore) entry.failed = true;
             else {
+              manager.noteReleased(entry.resource);
               // Before dispatch: a dispatch that throws may already have handed the request off.
               try { host.noteSend('http', entry.resource.owner); } catch { /* Evidence cannot change the claim. */ }
               entry.response = observeResponse(entry.resource.bound.dispatch());
