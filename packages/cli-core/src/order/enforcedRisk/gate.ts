@@ -131,6 +131,25 @@ const gateFor = (exchange: ExchangeLike, opening: boolean, algo?: 'chase' | 'TWA
   return { host, account: host.accountOf(exchange) || undefined, read };
 };
 
+/**
+ * The order's market. Missing, nothing can be checked: with the mode on an opening refuses (fail closed) rather than
+ * pass as ungoverned. Undefined: not governed here (a close, no host, or the mode off).
+ */
+const gatedMarket = (
+  exchange: ExchangeLike,
+  symbol: string,
+  opening: boolean,
+  algo?: 'chase' | 'TWAP',
+): Market | undefined => {
+  const market = exchange.store?.markets?.find((m) => m.symbol === symbol);
+  if (market || !opening) return market;
+  const gate = gateFor(exchange, true, algo);
+  if (!gate) return undefined;
+  refuseUpdating(gate, algo);
+  if (!gate.read.settings.enabled) return undefined;
+  return refuse(unavailable(`the market for ${symbol} has not loaded; try again in a moment`, algo));
+};
+
 let sendSeq = 0;
 
 /** Feed the evidence the store already holds to the account's ledger before a gate reads it. */
@@ -518,7 +537,7 @@ export const admitCliOpeningOrders = (
   };
   try {
     for (const order of orders) {
-      const market = exchange.store?.markets?.find((m) => m.symbol === order.symbol);
+      const market = gatedMarket(exchange, order.symbol, !(order.reduceOnly || order.close));
       admitted.push(market ? admitGated(exchange, market, order) : undefined);
     }
   } catch (error) {
@@ -932,7 +951,7 @@ export const noteCliEnforcedRiskFill = (exchange: ExchangeLike, fill: OrderFillE
  * the command returns, holds the reservation the crate took until the manager shows it.
  */
 export const gateCliAlgoStart = (exchange: ExchangeLike, input: CliAlgoStartInput): number => {
-  const market = exchange.store?.markets?.find((m) => m.symbol === input.symbol);
+  const market = gatedMarket(exchange, input.symbol, !input.reduceOnly, input.kind);
   if (!market) return input.nativeSize;
   const gate = gateFor(exchange, !input.reduceOnly, input.kind);
   if (!gate) return input.nativeSize;

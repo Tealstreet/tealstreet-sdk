@@ -958,7 +958,7 @@ export const restingSendId = (account: string, symbol: string, venueOrderId: str
  */
 export const reserveRestingEntries = (
   state: EnforcedRiskReservations,
-  book: EnforcedRiskBook,
+  book: Pick<EnforcedRiskBook, 'orders' | 'nativeRemaining' | 'legOf' | 'referencePrice'>,
   account: string,
   symbol: string,
   options: { readonly at: number; readonly hedged: boolean },

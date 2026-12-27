@@ -12,10 +12,12 @@ use serde::{Deserialize, Serialize};
 use crate::attached_legs::fold_attached_legs;
 use crate::core::decide::enforce_opening_risk;
 use crate::currency::{RiskCurrencyContext, native_position_size, risk_currency_of};
+use crate::host::maintainer::CorePricing;
 use crate::host::messages as host_messages;
 use crate::host::opening::{
     OpeningDecision, OpeningOptions, auto_stop_worded, decide_enforced_risk_opening,
 };
+use crate::host::saved_max_loss::SavedMaxLoss;
 use crate::host::state::{
     AutoStopState, HostPosition, is_full_stop, keeps_full_stop_on, stop_trigger_of,
 };
@@ -162,9 +164,8 @@ pub fn fill_event_units(exchange_name: &str) -> Option<FillEventUnits> {
         | "hyperliquidspot" | "grvt" | "asterdex" | "weex" | "backpack" | "paradex" => {
             Some(FillEventUnits::Native)
         }
-        "okx" | "okxeu" | "okxdemo" | "okxeudemo" | "kucoin" | "blofin" | "mexc" => {
-            Some(FillEventUnits::Base)
-        }
+        "okx" | "okxeu" | "okxdemo" | "okxeudemo" | "okxspot" | "okxdemospot" | "kucoin"
+        | "blofin" | "mexc" => Some(FillEventUnits::Base),
         _ => None,
     }
 }
@@ -678,6 +679,24 @@ fn read_book(scene: &CliScene, governed: &Governed, ledger: &CliLedger, at: f64)
     )
 }
 
+/// The book with rows the store no longer lists, their sizes native: reserved from it, each counts on its own terms.
+fn with_unlisted(book: &Book, rows: Vec<Rc<Order>>) -> Book {
+    let mut listed = book.clone();
+    if rows.is_empty() {
+        return listed;
+    }
+    listed.orders.extend(rows.iter().cloned());
+    let native_remaining = Rc::clone(&book.native_remaining);
+    listed.native_remaining = Rc::new(move |order: &Rc<Order>| {
+        if rows.iter().any(|row| Rc::ptr_eq(row, order)) {
+            order.remaining
+        } else {
+            native_remaining(order)
+        }
+    });
+    listed
+}
+
 /// The book of a host that knows only the account's store and its running algos: the
 /// resident's Auto SL maintainer's (TEAL-835). Every resting opening order is reserved on a fresh
 /// ledger stamped `at`. What a row shows filled counts beside the position but for the part
@@ -740,7 +759,8 @@ fn reserved_book(
     );
     let hedged = is_hedged_trade(&trade.positions, symbol, state, trade.account_hedged);
     let options = RestingOptions { at, hedged };
-    let mut state = reserve_resting_entries(state, &base, account, symbol, &options);
+    let listed = with_unlisted(&base, landed.map_or_else(Vec::new, |l| l.unlisted(symbol)));
+    let mut state = reserve_resting_entries(state, &listed, account, symbol, &options);
     if let Some(landed) = landed {
         for send in &mut state.sends {
             let held: f64 = send
@@ -910,14 +930,14 @@ pub struct AlgoStarted {
 /// ordinary order would be. No stop can ride an algo's children, so a planned stop does not count.
 /// `scene` is `None` while the market is not listed. With `twap_send_id`, an admitted TWAP holds a
 /// reservation under it until its manager shows it; `at` is the host clock. With `auto_stop` (the
-/// maintainer's state) a side Auto SL runs is priced at its frozen max loss, as a direct order is.
+/// maintainer's state, and the symbol's rows) a side Auto SL runs is priced at its frozen max loss, as a direct order is.
 pub fn cli_algo_start(
     scene: Option<&CliScene>,
     host: Option<&CliHost>,
     ledger: &CliLedger,
     input: &CliAlgoStartInput,
     twap_send_id: Option<&str>,
-    auto_stop: Option<&AutoStopState>,
+    auto_stop: Option<(&AutoStopState, &[HostPosition])>,
     at: f64,
 ) -> Gated<AlgoStarted> {
     let started = |start: AlgoStart| AlgoStarted {
@@ -943,7 +963,7 @@ pub fn cli_algo_start(
     };
     let mut read = read_book(scene, &governed, ledger, at);
     let market = &scene.trade.market;
-    if let Some(state) = auto_stop.filter(|state| {
+    if let Some((state, positions)) = auto_stop.filter(|(state, _)| {
         state.auto_stop_active_for_side(
             governed.account,
             Some(market),
@@ -951,7 +971,14 @@ pub fn cli_algo_start(
             position_side(input.side),
         )
     }) {
-        read.book = state.with_frozen_max_loss(&read.book, governed.account, &market.symbol, false);
+        let saved = SavedMaxLoss {
+            pricing: &CorePricing,
+            account: governed.account,
+            symbol: &market.symbol,
+            positions,
+            now: at,
+        };
+        read.book = state.with_frozen_max_loss(&read.book, saved, false);
     }
     let decided = algo_decision(scene, &read.book, input);
     let start = |outcome: AlgoStarted, ledger: Reservations| Gated {
@@ -1556,9 +1583,14 @@ fn auto_order_decision(
     let symbol = trade.market.symbol.as_str();
     let account = governed.account;
     let own_stop_under_auto = own.is_some();
-    let frozen = auto
-        .state
-        .with_frozen_max_loss(book, account, symbol, false);
+    let saved = SavedMaxLoss {
+        pricing: &CorePricing,
+        account,
+        symbol,
+        positions: auto.positions,
+        now: auto.now,
+    };
+    let frozen = auto.state.with_frozen_max_loss(book, saved, false);
     let candidate = Candidate {
         side: order.side,
         legs: vec![leg.clone()],

@@ -9,6 +9,7 @@ use safe_cex_engine::model as engine;
 pub use safe_cex_num::sizing::get_margin_currency;
 use serde_json::Value;
 
+use crate::currency::is_dollar_currency;
 use crate::types::{
     Market, Order, OrderExtra, OrderHook, OrderSide, OrderStatus, OrderStopScope, OrderType,
     Position, PositionExtra, PositionMode, PositionSide, Precision,
@@ -220,7 +221,7 @@ pub fn balance_slice(
 pub fn lacks_margin_row(extras: &StoreExtras, market: &Market) -> bool {
     let currency = get_margin_currency(Some(market), "");
     !currency.is_empty()
-        && !currency.contains("USD")
+        && !is_dollar_currency(currency)
         && extras
             .currency_balances
             .as_ref()

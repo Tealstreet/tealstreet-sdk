@@ -9,7 +9,7 @@ import { decodeTradeTunnelMessage } from './tradeTunnelBinaryFrame';
 import { noteTunnelDialFailed, noteTunnelDialOpened, tunnelDialUrl } from './tunnelEndpoints';
 import { ConnectionDiagnostics, HiddenTimerLateness } from './connectionDiagnostics';
 
-import { HOWWebSocketAuthState, LatencyEntry } from './types';
+import { type HOWConnectionState, HOWWebSocketAuthState, LatencyEntry } from './types';
 
 // Import ws package for Node.js/Bun - needed because Bun's native WebSocket
 // doesn't support ALPNProtocols which is required to force HTTP/1.1
@@ -44,6 +44,8 @@ const WAITING_REDIAL_INTERVAL_MS = 5_000;
 // The tunnel asks this long before a token ends, so a token asked about sooner lasts no longer than this.
 const RENEWAL_LEAD_MS = 30_000;
 const CONNECT_TIMEOUT_MS = 4_000;
+/** How long a slept socket is kept for the answers to requests it already took. */
+const ANSWER_GRACE_MS = 2_000;
 const CONNECT_AUDIT_MARGIN_MS = 2_000;
 const CONNECT_CHECK_TICK_MS = 1_000;
 
@@ -80,6 +82,8 @@ export class HOWWebSocket {
   /** Renews with the token lookup that signed this session in. */
   renew?: () => void;
   private lastPromptedRenewalAt = 0;
+  onState?: (state: HOWConnectionState) => void;
+  private reportedState: HOWConnectionState = 'closed';
 
   lastGoodPong = +new Date();
   lastMessageTimeout?: NodeJS.Timeout;
@@ -219,6 +223,21 @@ export class HOWWebSocket {
     return this.renewal === 'due';
   }
 
+  /** A renewal leaves the session `ready` for as long as the token it replaces still works. */
+  private get state(): HOWConnectionState {
+    if (!this.isOpen) return 'closed';
+    const renewing = this.renewal === 'due' && this.acceptedToken !== '' && !isTokenExpired(this.acceptedToken);
+    if (this.authState === HOWWebSocketAuthState.Good || renewing) return this.isTimeSynced ? 'ready' : 'open';
+    return this.authState === HOWWebSocketAuthState.Bad ? 'refused' : 'open';
+  }
+
+  reportState() {
+    const { state } = this;
+    if (this.isDisposed || (state === this.reportedState && state !== 'closed')) return;
+    this.reportedState = state;
+    this.onState?.(state);
+  }
+
   private clearAcceptedToken() {
     this.acceptedToken = '';
     this.sentToken = '';
@@ -230,6 +249,7 @@ export class HOWWebSocket {
     this.epoch++;
     this.authState = HOWWebSocketAuthState.Bad;
     console.error(`[HOW] Tunnel auth failed: ${error}`);
+    this.reportState();
   }
 
   private reportReconnectFailures() {
@@ -312,6 +332,28 @@ export class HOWWebSocket {
     this.lastWaitingRedialAt = Date.now();
     this.ws.reconnect();
     return true;
+  };
+
+  /**
+   * For a page that slept: this socket may be dead, so nothing new is sent on it. An answer that came
+   * back before the page could read it still counts, so requests already sent get a moment first.
+   */
+  replaceSocket = (): void => {
+    const socket = this.ws;
+    if (this.isDisposed || !socket || socket.loopState.phase !== 'connected') {
+      if (!this.isDisposed) socket?.reconnect();
+      return;
+    }
+    const until = Date.now() + ANSWER_GRACE_MS;
+    this.epoch++;
+    this.isOpen = false;
+    this.reportState();
+    const replace = () => {
+      if (this.isDisposed || this.ws !== socket || this.isOpen || socket.loopState.phase !== 'connected') return;
+      if (this._activeEventHandlers.size && Date.now() < until) setTimeout(replace, 25);
+      else socket.reconnect();
+    };
+    replace();
   };
 
   /** Timer delivery is not a deadline: check elapsed wall time whenever JS runs. */
@@ -407,6 +449,9 @@ export class HOWWebSocket {
 
       // Start latency checks after a short delay to let connection stabilize
       this.startLatencyChecks();
+      // A frozen page can open a new connection without having heard the old one close.
+      this.reportedState = 'closed';
+      this.reportState();
     }
   };
 
@@ -503,6 +548,7 @@ export class HOWWebSocket {
         if (json?.type === 'rpc.latency') {
           this.handleLatencyResponse(json);
         }
+        this.reportState();
       } catch {}
     }
   };
@@ -545,6 +591,7 @@ export class HOWWebSocket {
     // Stop latency checks
     this.stopLatencyChecks();
     if (!this.isDisposed) this.scheduleConnectCheck();
+    this.reportState();
   };
 
   // ==================== Latency Tracking ====================

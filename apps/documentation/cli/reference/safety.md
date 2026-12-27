@@ -226,7 +226,9 @@ Kraken Spot, Paradex, Polymarket and Lighter. Give the stop an explicit size
 there.
 
 An order for a symbol whose market has not loaded yet is also refused rather
-than sent unrounded. On a global `close`, that refusal is per position — one
+than sent unrounded, and a `chase` does not start: `Markets have not loaded yet,
+so an order on BTCUSDT cannot be checked; try again in a moment`. A script's
+orders are refused the same way. On a global `close`, that refusal is per position — one
 symbol that is not ready does not stop the rest of the sweep.
 
 See [Sizing and prices](./sizing-and-prices.md#every-price-and-size-is-rounded-to-the-venue-before-it-is-sent)
@@ -324,6 +326,7 @@ account) and planned stops are matched by the account's name, so give the
 account the same name in the CLI as in the web app. Amending an order
 (`move`, `bump`) is not checked. Cross-trade copies (`cross-trade run`) are
 exempt, as in the web app: sizing a copy down would desync it from its leader.
+`cross-trade run` says so when it starts with the mode on.
 Spot and options are never governed. The last read setting is kept in `enforced-risk.json` (see
 [Config files](../operations/config-files.md#files)).
 

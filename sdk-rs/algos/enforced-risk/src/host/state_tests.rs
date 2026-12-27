@@ -7,6 +7,7 @@ use serde_json::json;
 
 use super::*;
 use crate::host::fixtures::*;
+use crate::host::maintainer::CorePricing;
 use crate::settings::{AccountOverride, MaxLoss};
 use crate::types::{BracketEntry, Literal, OrderExtra};
 
@@ -193,19 +194,20 @@ fn freezes_on_open_and_keeps_it_through_every_other_state() {
             &max_loss,
             Some(resolved),
             false,
+            "USD",
         )
     };
     note(&mut state, AutoStopTradeState::Open, 100.0);
     assert_eq!(
         state
-            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false)
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false, None)
             .long,
         Some(100.0)
     );
     note(&mut state, AutoStopTradeState::Open, 140.0);
     assert_eq!(
         state
-            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false)
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false, None)
             .long,
         Some(100.0)
     );
@@ -218,7 +220,7 @@ fn freezes_on_open_and_keeps_it_through_every_other_state() {
         note(&mut state, trade, 140.0);
         assert_eq!(
             state
-                .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false)
+                .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false, None)
                 .long,
             Some(100.0),
             "{trade:?}"
@@ -247,11 +249,12 @@ fn refreezes_when_the_setting_changes() {
         &percent(1.0),
         Some(100.0),
         false,
+        "USD",
     );
     let raised = percent(2.0);
     assert_eq!(
         state
-            .frozen_max_loss_of(ACCOUNT, SYMBOL, &raised, false)
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &raised, false, None)
             .long,
         None
     );
@@ -263,10 +266,11 @@ fn refreezes_when_the_setting_changes() {
         &raised,
         Some(200.0),
         false,
+        "USD",
     );
     assert_eq!(
         state
-            .frozen_max_loss_of(ACCOUNT, SYMBOL, &raised, false)
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &raised, false, None)
             .long,
         Some(200.0)
     );
@@ -285,19 +289,20 @@ fn applies_the_frozen_max_loss_only_while_auto_stop_loss_is_on() {
         &max_loss,
         Some(100.0),
         false,
+        "USD",
     );
     let mut live = book(&[], max_loss);
     live.positions = vec![long(0.1).position];
     state.mode.auto_stop_loss = false;
     assert_eq!(
         state
-            .with_frozen_max_loss(&live, ACCOUNT, SYMBOL, false)
+            .with_frozen_max_loss(&live, saved_on(&CorePricing), false)
             .frozen_max_loss,
         None
     );
     state.mode.auto_stop_loss = true;
     let frozen = state
-        .with_frozen_max_loss(&live, ACCOUNT, SYMBOL, false)
+        .with_frozen_max_loss(&live, saved_on(&CorePricing), false)
         .frozen_max_loss;
     assert_eq!(
         frozen,
@@ -323,25 +328,26 @@ fn a_resting_record_prices_only_entry_stops_and_is_replaced_at_the_fill() {
             &max_loss,
             resolved,
             renew,
+            "USD",
         )
     };
     note(&mut state, AutoStopTradeState::Resting, Some(100.0), false);
     assert_eq!(
         state
-            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, true)
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, true, None)
             .long,
         Some(100.0)
     );
     assert_eq!(
         state
-            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false)
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false, None)
             .long,
         None
     );
     note(&mut state, AutoStopTradeState::Resting, Some(120.0), false);
     assert_eq!(
         state
-            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, true)
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, true, None)
             .long,
         Some(100.0)
     );
@@ -349,14 +355,14 @@ fn a_resting_record_prices_only_entry_stops_and_is_replaced_at_the_fill() {
     note(&mut state, AutoStopTradeState::Resting, Some(130.0), true);
     assert_eq!(
         state
-            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, true)
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, true, None)
             .long,
         Some(130.0)
     );
     note(&mut state, AutoStopTradeState::Open, Some(150.0), false);
     assert_eq!(
         state
-            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false)
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false, None)
             .long,
         Some(150.0)
     );
@@ -369,10 +375,11 @@ fn a_resting_record_prices_only_entry_stops_and_is_replaced_at_the_fill() {
         &max_loss,
         Some(1.0),
         false,
+        "USD",
     );
     assert_eq!(
         state
-            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false)
+            .frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, false, None)
             .long,
         Some(150.0)
     );
@@ -400,13 +407,14 @@ fn forgets_only_resting_records_outside_the_live_set() {
                 &max_loss,
                 Some(value),
                 false,
+                "USD",
             );
         }
         let live = live.then(|| SYMBOL.to_owned()).into_iter().collect();
         state.forget_frozen_max_loss_beyond(ACCOUNT, &live, &|_, side| {
             keeps_short && side == PositionSide::Short
         });
-        let left = state.frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, true);
+        let left = state.frozen_max_loss_of(ACCOUNT, SYMBOL, &max_loss, true, None);
         assert_eq!((left.long, left.short), (Some(100.0), short));
     }
 }
@@ -991,6 +999,33 @@ fn a_residents_scoped_stops_read_back_for_its_successor() {
         successor.remember_own_auto_stop_on(&stop.id, ACCOUNT, &stop.symbol, stop.side, stop.at);
     }
     assert!(successor.owns_auto_stop(&own, &[], ACCOUNT, T0));
+}
+
+// Rust only (TEAL-656): a held stop reads back at the time it was held, and one the trader took
+// does not read back at all, whatever time their clock gave it (TEAL-931). The control was never held.
+#[test]
+fn a_resident_stop_reads_back_as_held_until_the_trader_takes_it() {
+    let mut resident = state().resident();
+    let scope = (SYMBOL, PositionSide::Long);
+    resident.remember_own_auto_stop_on("auto-1", ACCOUNT, SYMBOL, PositionSide::Long, T0);
+    let times = |state: &AutoStopState| -> Vec<f64> {
+        state
+            .scoped_own_stops(ACCOUNT)
+            .map(|stop| stop.at)
+            .collect()
+    };
+    assert_eq!(times(&resident), [T0]);
+    resident.disown_auto_stops(&["auto-1".into()], ACCOUNT, T0 - 10.0);
+    assert_eq!(times(&resident), [T0], "control: an older disown");
+    resident.reconcile_held_auto_stop("auto-1", ACCOUNT, scope, T0);
+    assert!(times(&resident).is_empty(), "read back from a hold");
+    for claimed in [T0 - 10.0, T0 + 30.0] {
+        let mut resident = state().resident();
+        resident.reconcile_held_auto_stop("auto-1", ACCOUNT, scope, T0);
+        assert_eq!(times(&resident), [T0]);
+        resident.disown_auto_stops(&["auto-1".into()], ACCOUNT, claimed);
+        assert!(times(&resident).is_empty(), "claimed at {claimed}");
+    }
 }
 
 // Rust only (#4464 review A6): a resident stop still resting keeps its scope however many ids the

@@ -16,7 +16,7 @@ use crate::cli_gate::{
     AutoStopHost, CliOrder, RunningChase, RunningTwap, build_cli_enforced_risk_book,
     is_hedged_trade, leg_of, messages as cli_messages, proven_legs, running_cli_algo_entries,
 };
-use crate::host::closed_trade::{SideAsk, SidePosition, TradesView};
+use crate::host::closed_trade::{SideAsk, SidePosition, TradesView, lists_live};
 use crate::host::maintainer::{
     Action, AmountLimits, Connection, CorePricing, Event, MaintainerState, OrdersRead, PassContext,
     PassStep, SendResult, SentSideStop, SidePass, SidePlan, SideStopAnswer, StoreView,
@@ -669,7 +669,12 @@ impl Maintainer {
     /// frozen max loss, as `admitOrder` prices a direct order.
     pub fn algo_start(&self, input: &str) -> Res<String> {
         let input = Wire::parse(input)?;
-        Ok(super::cli::algo_start(&input, Some(&self.state))?.to_text())
+        let trade = input.opt("trade").filter(|trade| !trade.is_null());
+        let positions = match trade {
+            Some(trade) => host_positions(trade.get("positions"))?,
+            None => Vec::new(),
+        };
+        Ok(super::cli::algo_start(&input, Some((&self.state, &positions)))?.to_text())
     }
 
     /// `{account, exchangeName, symbol, side, entryIds, trigger, restless, mayBePlaced, now}`: an
@@ -804,8 +809,9 @@ impl Maintainer {
                 positions: &data.positions,
                 positions_loaded: data.positions_loaded,
                 positions_complete: data.positions_complete,
+                positions_stale: data.positions_stale,
                 balance_loaded: data.balance_loaded,
-                live: data.private_live && !data.orders_stale,
+                live: lists_live(data.private_live, data.orders_stale, data.positions_stale),
                 positions_requested_at: data.positions_requested_at,
                 positions_undated: data.positions_undated,
                 has_market: &|symbol| listed.contains(symbol),
@@ -908,6 +914,7 @@ impl Maintainer {
             data.positions_complete,
             data.orders_read,
             data.orders_stale,
+            data.positions_stale,
             &|symbol, side| {
                 data.books
                     .get(symbol)
