@@ -664,7 +664,8 @@ See `docs/plans/callers/delegated-action-frames.md` and the shared synthetic
 existing DELEGATED resident, found by owner and account digest; it never builds or revives one.
 Access is not enough: verify the Ed25519 envelope first. The envelope and the action fingerprint
 carry `venue`; an account on another exchange is `accountNotFound` before anything runs. Markets
-come from `named_account_market`, never the closest-match `resolve_account_market`. Market,
+come from `named_account_market` with the store's instrument labels (they tell a stock from the coin with
+its ticker), which refuses a tie, another contract multiple or a near miss with the `choices` it names; never `resolve_account_market`, which picks one by volume. Market,
 allowlist, size, cap, then the enforced-risk interim, in that order; placements use the socket's translator and its receipt
 builder (`intent_receipt`). Contract: `docs/plans/callers/teal-656-automation-dispatch.md`.
 One dispatch runs at a time per account, in arrival order (`src/automation_lanes.rs`). Keep the
@@ -1043,6 +1044,8 @@ ownership record's `holds` map, which clients are to save from `auto-stop-owned`
 A failed stop placement sends `risk.autoStop.failed` once per side through the event link's
 outbox (TEAL-984; DESIGN "Resident Auto SL" -> Risk events); build risk events only
 through `host_notify::risk_event`, never a second envelope.
+A first stop waits about 3 s for a causal orders read that shows the side empty, then goes without
+one (a break in the watch stretches that, never for good; TEAL-1002, TEAL-1006): never make that wait unbounded, a position must not sit with no stop.
 Its decisions are the crate's; change policy in the crate (TS
 parity), never here. It is inert until TEAL-656 delivers a risk policy. **Do not ship TEAL-656**
 before the auto stop caller-id tag on every venue (it is sent only where the adapter keeps it on
