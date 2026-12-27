@@ -102,9 +102,13 @@ describe('WatchMode keys and scrolling (TEAL-53)', () => {
       return true;
     });
     vi.spyOn(process.stdin, 'resume').mockReturnValue(process.stdin);
+    vi.stubEnv('TMUX', '');
+    vi.stubEnv('STY', '');
+    vi.stubEnv('TERM', 'xterm-256color');
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
     if (tty) Object.defineProperty(process.stdout, 'isTTY', tty);
     else Reflect.deleteProperty(process.stdout, 'isTTY');
@@ -194,6 +198,17 @@ describe('WatchMode keys and scrolling (TEAL-53)', () => {
     expect(exit).toHaveBeenCalledWith(143);
     watch.exit();
     expect(process.listeners('SIGTERM')).toHaveLength(before);
+  });
+
+  it('exits through the restore on SIGINT while the alternate screen shows', () => {
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    const before = process.listeners('SIGINT').length;
+    const watch = new WatchMode({ mode: 'repl' });
+    watch.enter();
+    process.listeners('SIGINT').at(-1)!.call(process, 'SIGINT');
+    expect(exit).toHaveBeenCalledWith(130);
+    watch.exit();
+    expect(process.listeners('SIGINT')).toHaveLength(before);
   });
 
   it('prints the kept watch messages after leaving the alternate screen on a mid-watch exit', () => {
