@@ -6095,3 +6095,17 @@ no hash.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | paradex | [2660490](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52001036129/job/160781809385) | 2660352 | 2671616 | 11126 | n/a |
+
+## 2026-12-27 — list places kept across updates (#4740)
+
+At `8756e7c3` the engine's `keep_places` (positions and orders keep their place in the list) grows every
+venue module. Four families and the combined build go over their caps. Rule 17 adds the 10,240 B reserve to each
+measurement and rounds up to a KiB.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | [3270804](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52067641164/job/160995401865) | 3264512 | 3281920 | 11116 | n/a |
+| bybit | [3065229](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52067641164/job/160995401903) | 3059712 | 3076096 | 10867 | n/a |
+| kucoinspot | [2928828](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52067641164/job/160995402086) | 2924544 | 2939904 | 11076 | n/a |
+| woo | [3197070](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52067641164/job/160995402129) | 3193856 | 3208192 | 11122 | n/a |
+| combined | [20168347](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52067641164/job/160995401355) | 20148224 | 20178944 | 10597 | n/a |
