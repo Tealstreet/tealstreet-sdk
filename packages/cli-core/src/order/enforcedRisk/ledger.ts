@@ -4,7 +4,7 @@ import type { EnforcedRiskReservations, ReservationLeg, ReservationOp, SentBrack
 
 import { fillEventUnits } from '@tealstreet/safe-cex/src/exchanges/fillEventUnits';
 import { OrderSide, OrderType } from '@tealstreet/safe-cex/src/types';
-import { EMPTY_RESERVATIONS, isWorkingOpeningRow, legPositions, reservationOp } from './policy';
+import { EMPTY_RESERVATIONS, isHedgedTrade, isWorkingOpeningRow, legPositions, reservationOp } from './policy';
 
 /**
  * The CLI's reservation ledger, one per account (TEAL-471; web's `enforcedRiskReservations.ts`). The state and
@@ -134,11 +134,11 @@ export const releaseCliSend = (account: string, sendId: string): void => {
 
 /** `legPositions` of the store, null where it proves nothing: not loaded, or a leg missing from an incomplete list. */
 const provenLegs = (exchange: ExchangeLike, symbol: string, market: Market): ReturnType<typeof legPositions> => {
-  const { hedged, legs } = legPositions(exchange.store?.positions ?? [], symbol, market);
+  const { legs } = legPositions(exchange.store?.positions ?? [], symbol, market);
   const { positions, positionsComplete } = exchange.store?.loaded ?? {};
   const proven = (size: number | null) =>
     positions !== true || (size === 0 && positionsComplete !== true) ? null : size;
-  return { hedged, legs: { long: proven(legs.long), short: proven(legs.short), net: proven(legs.net) } };
+  return { legs: { long: proven(legs.long), short: proven(legs.short), net: proven(legs.net) } };
 };
 
 const marketOf = (exchange: ExchangeLike, symbol: string) => exchange.store?.markets?.find((m) => m.symbol === symbol);
@@ -181,7 +181,13 @@ export const noteCliFill = (account: string, exchange: ExchangeLike, fill: Order
   const nativeSize =
     units === 'native' ? fill.amount : (market.isInverse ? fill.amount * fill.price : fill.amount) / contractSize;
   if (!Number.isFinite(nativeSize) || nativeSize <= 0) return;
-  const { hedged, legs } = provenLegs(exchange, fill.symbol, market);
+  const { legs } = provenLegs(exchange, fill.symbol, market);
+  const hedged = isHedgedTrade({
+    positions: (exchange.store?.positions ?? []).filter((p) => p.symbol === fill.symbol),
+    symbol: fill.symbol,
+    ledger: heldCliLedger(account),
+    accountHedged: exchange.store?.options?.isHedged === true,
+  });
   let leg: ReservationLeg = 'net';
   if (hedged) {
     // a hedge fill moves the leg its order targets: an opening buy the long, a closing buy the short

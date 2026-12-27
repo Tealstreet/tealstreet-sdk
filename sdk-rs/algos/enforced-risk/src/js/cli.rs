@@ -413,8 +413,13 @@ fn order_case(case: &Wire) -> Res<Wire> {
     let (store, extras) = store_of(name, exchange.get("store"))?;
     let order = case.get("order");
     let symbol = order.get("symbol").str()?;
-    let trade =
+    let mut trade =
         read_trade(&store, &extras, symbol).ok_or_else(|| format!("{symbol} is not listed"))?;
+    trade.account_hedged = exchange
+        .get("store")
+        .get("options")
+        .get("isHedged")
+        .is_true();
     let chases = chases_of(case)?;
     let twaps = twaps_of(case)?;
     let host = case.opt("host").filter(|host| !host.is_null());

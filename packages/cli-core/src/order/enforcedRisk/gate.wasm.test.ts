@@ -21,6 +21,7 @@ import { setCliEnforcedRiskHost } from './host';
 import { cliLedgerOf, noteCliPositions } from './ledger';
 import { cliClassifyExposure, setEnforcedRiskPolicy, withEnforcedRiskDefaults } from './policy';
 import { classifyExposure } from '@tealstreet/script-api-core/src/order/enforcedRisk';
+import { withReservations } from '@tealstreet/script-api-core/src/order/enforcedRiskReservations';
 import { attachedStopHeldBy } from '@tealstreet/script-api-core/src/order/enforcedRiskPlannedStopVenues';
 
 /**
@@ -441,6 +442,119 @@ describe('reservations price the next order beside the last', () => {
     });
     prepareCliOrder(exchange, marketBuy(0.01));
     expect(cliLedgerOf(ACCOUNT).sends.some((r) => r.venueOrderIds.includes('web-entry'))).toBe(true);
+  });
+});
+
+type Arrival = 'answer' | 'fill' | 'position';
+const ARRIVALS: Arrival[][] = [
+  ['answer', 'fill', 'position'],
+  ['answer', 'position', 'fill'],
+  ['fill', 'answer', 'position'],
+  ['fill', 'position', 'answer'],
+  ['position', 'answer', 'fill'],
+  ['position', 'fill', 'answer'],
+];
+
+/**
+ * TEAL-1266 (web TEAL-1252): a flat hedge-mode account may list no row to read the mode from. The order went on the
+ * one-way leg and its fill on the hedge leg once a row showed, so the entry counted beside itself and its position.
+ */
+describe('the first entry of a flat account counts once, whatever arrives first (TEAL-1266)', () => {
+  const SIZE = 0.05;
+
+  const firstEntry = (side: PositionSide, { listed, reported }: { listed: PositionMode; reported?: boolean }) => {
+    vi.useFakeTimers();
+    settings = {
+      status: 'known',
+      settings: ENABLED,
+      plannedStops: { [ACCOUNT]: { [MARKET.symbol]: { long: 59_000, short: 61_000 } } },
+    };
+    let answer!: (ids: string[]) => void;
+    const answered = new Promise<string[]>((resolve) => (answer = resolve));
+    const exchange = exchangeWith({ placeOrder: vi.fn(() => answered) });
+    Object.assign(exchange, {
+      capabilities: { freshPositions: true },
+      refreshAccountOrders: vi.fn(async () => undefined),
+      readPositions: vi.fn(async () => ({ open: [], skipped: [] })),
+    });
+    const store = exchange.store!;
+    Object.assign(store.loaded!, { positionsComplete: true });
+    if (reported !== undefined) store.options = { isHedged: reported };
+    const entry = side === PositionSide.Long ? OrderSide.Buy : OrderSide.Sell;
+
+    const show = (size: number) => {
+      store.positions = [{ ...openPosition(side, size, 60_000), positionMode: listed }];
+    };
+    const hear = (orderId: string) =>
+      noteCliEnforcedRiskFill(exchange, {
+        symbol: MARKET.symbol,
+        side: entry,
+        price: 60_000,
+        amount: SIZE,
+        orderId,
+      } as OrderFillEvent);
+    /** What the max loss is checked against: the position and everything the ledger holds beside it. */
+    const counted = () => {
+      noteCliPositions(ACCOUNT, exchange, MARKET.symbol);
+      const bare = { orders: [], extraEntries: [] } as never;
+      const book = withReservations(bare, cliLedgerOf(ACCOUNT) as never, ACCOUNT, MARKET.symbol);
+      const beside = (book.extraEntries ?? []).reduce((sum, e) => sum + e.nativeSize, 0);
+      const held = store.positions!.reduce((sum, p) => sum + p.contracts, 0);
+      return Number((held + beside).toFixed(9));
+    };
+    const sent = prepareCliOrder(exchange, { ...marketBuy(SIZE), side: entry });
+    expect(sent.amount).toBe(SIZE);
+    const placed = exchange.placeOrder!(sent);
+    const arrive = async (what: Arrival) => {
+      if (what === 'position') show(SIZE);
+      else if (what === 'fill') hear('venue-1');
+      else {
+        answer(['venue-1']);
+        await placed;
+      }
+      return counted();
+    };
+    return { arrive, counted, hear, show };
+  };
+
+  const SIDES = [PositionSide.Long, PositionSide.Short];
+  const cases = SIDES.flatMap((side) => ARRIVALS.map((order) => ({ side, order })));
+
+  it.each(cases)('hedge mode: $side $order', async ({ side, order }) => {
+    const { arrive } = firstEntry(side, { listed: PositionMode.Hedged, reported: true });
+    const counts: number[] = [];
+    for (const what of order) counts.push(await arrive(what));
+    expect(Math.min(...counts)).toBeGreaterThanOrEqual(SIZE);
+    expect(counts.at(-1)).toBe(SIZE);
+  });
+
+  it.each(cases)('one-way, where the account reports hedge mode: $side $order', async ({ side, order }) => {
+    const { arrive } = firstEntry(side, { listed: PositionMode.OneWay, reported: true });
+    const counts: number[] = [];
+    for (const what of order) counts.push(await arrive(what));
+    expect(Math.min(...counts)).toBeGreaterThanOrEqual(SIZE);
+    expect(counts.at(-1)).toBe(SIZE);
+  });
+
+  it.each(cases)(
+    'hedge mode not reported is never under one count, and right after a read: $side $order',
+    async (c) => {
+      const { arrive, counted } = firstEntry(c.side, { listed: PositionMode.Hedged });
+      const counts: number[] = [];
+      for (const what of c.order) counts.push(await arrive(what));
+      expect(Math.min(...counts)).toBeGreaterThanOrEqual(SIZE);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(counted()).toBe(SIZE);
+    },
+  );
+
+  it.each(SIDES)('counts an order from elsewhere beside it: %s', async (side) => {
+    const { arrive, counted, hear, show } = firstEntry(side, { listed: PositionMode.Hedged, reported: true });
+    for (const what of ['position', 'answer', 'fill'] as const) await arrive(what);
+    hear('elsewhere');
+    expect(counted()).toBe(2 * SIZE);
+    show(2 * SIZE);
+    expect(counted()).toBe(2 * SIZE);
   });
 });
 

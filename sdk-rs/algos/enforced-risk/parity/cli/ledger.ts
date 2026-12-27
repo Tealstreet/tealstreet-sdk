@@ -127,6 +127,19 @@ export const releaseCliSend = (account: string, sendId: string): void => {
   writeCliLedger(account, releaseNotSent(cliLedgerOf(account), sendId));
 };
 
+/**
+ * Web's `isHedgedTrade` (TEAL-1252, TEAL-1266): the one rule for the leg an order is held on and the leg its fill is
+ * booked on. A listed hedge row, else what the ledger holds on the symbol, else a one-way row, else the account's mode.
+ */
+export const isHedgedTrade = (account: string, exchange: ExchangeLike, symbol: string): boolean => {
+  const rows = (exchange.store?.positions ?? []).filter((p) => p.symbol === symbol);
+  if (rows.some((p) => p.positionMode === PositionMode.Hedged)) return true;
+  const { sends, journals } = cliLedgerOf(account);
+  const held = [...sends, ...journals].find((item) => item.symbol === symbol);
+  if (held) return held.leg !== 'net';
+  return rows.length === 0 && exchange.store?.options?.isHedged === true;
+};
+
 /** The store's native size per leg for one symbol; null where a row's size cannot be read. */
 export const legPositions = (positions: readonly Position[], symbol: string, market: Market) => {
   const rows = positions.filter((p) => p.symbol === symbol);
@@ -142,7 +155,6 @@ export const legPositions = (positions: readonly Position[], symbol: string, mar
   const long = sizeOf(PositionSide.Long);
   const short = sizeOf(PositionSide.Short);
   return {
-    hedged: rows.some((p) => p.positionMode === PositionMode.Hedged),
     legs: { long, short, net: long === null || short === null ? null : long - short } as Record<
       ReservationLeg,
       number | null
@@ -152,11 +164,11 @@ export const legPositions = (positions: readonly Position[], symbol: string, mar
 
 /** `legPositions` of the store, null where it proves nothing: not loaded, or a leg missing from an incomplete list. */
 const provenLegs = (exchange: ExchangeLike, symbol: string, market: Market): ReturnType<typeof legPositions> => {
-  const { hedged, legs } = legPositions(exchange.store?.positions ?? [], symbol, market);
+  const { legs } = legPositions(exchange.store?.positions ?? [], symbol, market);
   const { positions, positionsComplete } = exchange.store?.loaded ?? {};
   const proven = (size: number | null) =>
     positions !== true || (size === 0 && positionsComplete !== true) ? null : size;
-  return { hedged, legs: { long: proven(legs.long), short: proven(legs.short), net: proven(legs.net) } };
+  return { legs: { long: proven(legs.long), short: proven(legs.short), net: proven(legs.net) } };
 };
 
 const marketOf = (exchange: ExchangeLike, symbol: string) => exchange.store?.markets?.find((m) => m.symbol === symbol);
@@ -173,7 +185,8 @@ export const noteCliFill = (account: string, exchange: ExchangeLike, fill: Order
   const nativeSize =
     units === 'native' ? fill.amount : (market.isInverse ? fill.amount * fill.price : fill.amount) / contractSize;
   if (!Number.isFinite(nativeSize) || nativeSize <= 0) return;
-  const { hedged, legs } = provenLegs(exchange, fill.symbol, market);
+  const { legs } = provenLegs(exchange, fill.symbol, market);
+  const hedged = isHedgedTrade(account, exchange, fill.symbol);
   let leg: ReservationLeg = 'net';
   if (hedged) {
     // a hedge fill moves the leg its order targets: an opening buy the long, a closing buy the short

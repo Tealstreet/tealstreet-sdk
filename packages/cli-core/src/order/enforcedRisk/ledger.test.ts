@@ -8,10 +8,11 @@ import { noteCliFill, onCliCountsProven, resetCliLedgers, trackCliExchange, unpr
 
 vi.mock('./policy', () => ({
   EMPTY_RESERVATIONS: { sends: [], journals: [] },
+  isHedgedTrade: () => false,
   isWorkingOpeningRow: () => false,
   legPositions: (positions: readonly Position[]) => {
     const net = positions.reduce((sum, p) => sum + p.contracts, 0);
-    return { hedged: false, legs: { net, long: net, short: 0 } };
+    return { legs: { net, long: net, short: 0 } };
   },
   reservationOp: () => ({ sends: [], journals: [] }),
 }));

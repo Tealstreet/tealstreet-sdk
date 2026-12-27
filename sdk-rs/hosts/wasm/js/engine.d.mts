@@ -116,8 +116,11 @@ export function resolveConstruction(venue: string, optionsJson: string): string;
  *   `{op:'releaseNotSent', id}`, `{op:'clearReservation', sendId, at}`, `{op:'reserveAmend', amend}`,
  *   `{op:'recordFill', event, positionBefore}`, `{op:'absorbFills', account, symbol, positions}`,
  *   `{op:'applyVenueRead', account, symbol, read}`. Output `{state}` | `{error: {code, message}}`.
- * - `legPositions` — `{positions, symbol, market}` → `{hedged, legs: {long, short, net}}`, a leg
- *   `null` where a row's size cannot be read.
+ * - `legPositions` — `{positions, symbol, market}` → `{legs: {long, short, net}}`, a leg `null` where
+ *   a row's size cannot be read.
+ * - `isHedgedTrade` — `{positions, symbol, ledger: Reservations | null, accountHedged}` → boolean: the
+ *   one rule for the leg an order is held on and the leg its fill is booked on. A listed hedge row,
+ *   else the leg the ledger holds on the symbol, else a listed one-way row, else `accountHedged`.
  * - `isWorkingOpeningRow` — `{order, side, orders}` → boolean.
  * - `withEnforcedRiskDefaults` — the raw stored `trade.enforcedRiskMode` (any JSON) → ModeSettings.
  * - `tagAutoStopClientOrderId` — `{minted}` (the venue's `mintClientOrderId`) → the auto stop
@@ -125,7 +128,7 @@ export function resolveConstruction(venue: string, optionsJson: string): string;
  *
  * `TradeSpec`: one trade as the host's store shows it: `{exchangeName, market, minimumAmount,
  * reduceOnlyMarket, balanceInQuote, adjustedBalance, positions, positionsLoaded,
- * positionsComplete (`=== true`), orders, nativeRemaining: {[orderId]: number}, referencePrice?, lotStep?, bid?, ask?, btcPrice?}`, where
+ * positionsComplete (`=== true`), accountHedged (`store.options.isHedged === true`), orders, nativeRemaining: {[orderId]: number}, referencePrice?, lotStep?, bid?, ask?, btcPrice?}`, where
  * `adjustedBalance` is the margin-currency slice plus its uPnL (NaN unloaded), `referencePrice` the
  * ticker's positive last, `lotStep` `cliNativeLotStep`, and `bid`/`ask` the raw ticker touch.
  * `RunningChase`: `{id, symbol, side, reduceOnly, twapId?, isStopped, remainingSize}`;

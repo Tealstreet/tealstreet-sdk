@@ -99,6 +99,8 @@ export interface CliTradeSpec {
   readonly positionsLoaded: boolean;
   /** The list is known to hold every open position: only then is a missing one proof of none. */
   readonly positionsComplete: boolean;
+  /** The account reports hedge mode: read where a flat trade lists no row and the ledger holds nothing. */
+  readonly accountHedged: boolean;
   /** The symbol's rows in store order, attached legs not folded. */
   readonly orders: readonly Order[];
   readonly nativeRemaining: Readonly<Record<string, number>>;
@@ -314,8 +316,18 @@ export const legPositions = (
   positions: readonly Position[],
   symbol: string,
   market: Market,
-): { hedged: boolean; legs: Record<ReservationLeg, number | null> } =>
-  callEnforcedRisk('legPositions', { positions, symbol, market });
+): { legs: Record<ReservationLeg, number | null> } => callEnforcedRisk('legPositions', { positions, symbol, market });
+
+/**
+ * Whether the symbol trades in hedge mode: the crate's one rule for the leg an order is held on (its gate reads the
+ * same) and the leg its fill is booked on. They must agree, or the order counts again beside itself (TEAL-1266).
+ */
+export const isHedgedTrade = (input: {
+  readonly positions: readonly Position[];
+  readonly symbol: string;
+  readonly ledger: EnforcedRiskReservations | null;
+  readonly accountHedged: boolean;
+}): boolean => callEnforcedRisk('isHedgedTrade', input);
 
 /** A row that may still fill as an opening on `side`: attached legs belong to their entry. */
 export const isWorkingOpeningRow = (order: Order, side: OrderSide, orders: readonly Order[]): boolean =>

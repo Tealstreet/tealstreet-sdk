@@ -56,7 +56,7 @@ fn host_ops_answer_in_the_ts_shapes() {
     );
     assert_eq!(
         legs,
-        json!({ "hedged": false, "legs": { "long": 1.0, "short": 0.0, "net": 1.0 } })
+        json!({ "legs": { "long": 1.0, "short": 0.0, "net": 1.0 } })
     );
 
     let tagged = ok(
@@ -1278,4 +1278,120 @@ fn a_filled_entry_the_position_holds_counts_once_in_the_live_book() {
         Some(auto_price()),
         "{first}"
     );
+}
+
+/// TEAL-1266 (web `isHedgedTrade`, TEAL-1252): a listed hedge row, else the leg the ledger holds on the symbol, else a
+/// listed one-way row, else the mode the account reports.
+#[test]
+fn the_leg_of_a_trade_is_read_in_one_order() {
+    let row = |mode: &str, symbol: &str| {
+        let mut row = position(1.0);
+        row["positionMode"] = json!(mode);
+        row["symbol"] = json!(symbol);
+        row
+    };
+    let ledger = |leg: &str, symbol: &str| {
+        let send = json!({
+            "sendId": "s1", "clientIds": [], "account": "main", "symbol": symbol, "side": "buy", "leg": leg,
+            "price": 60_000.0, "nativeSize": 0.1, "marketFilled": true,
+        });
+        ok(
+            "reservationOp",
+            json!({ "state": null, "op": { "op": "reserveSend", "send": send } }),
+        )["state"]
+            .clone()
+    };
+    let hedged = |rows: Vec<Value>, ledger: Value, reported: bool| {
+        ok(
+            "isHedgedTrade",
+            json!({
+                "positions": rows, "symbol": "BTCUSDT", "ledger": ledger, "accountHedged": reported,
+            }),
+        )
+    };
+    let none = Value::Null;
+    assert_eq!(hedged(vec![], none.clone(), true), true);
+    assert_eq!(hedged(vec![], none.clone(), false), false);
+    assert_eq!(
+        hedged(vec![row("oneway", "BTCUSDT")], none.clone(), true),
+        false
+    );
+    assert_eq!(
+        hedged(vec![row("hedged", "BTCUSDT")], none.clone(), false),
+        true
+    );
+    // what is held outranks a one-way row and the report, never a hedge row
+    let (net, long) = (ledger("net", "BTCUSDT"), ledger("long", "BTCUSDT"));
+    assert_eq!(
+        hedged(vec![row("oneway", "BTCUSDT")], long.clone(), false),
+        true
+    );
+    assert_eq!(hedged(vec![], long, false), true);
+    assert_eq!(hedged(vec![], net.clone(), true), false);
+    assert_eq!(hedged(vec![row("hedged", "BTCUSDT")], net, false), true);
+    // another symbol's row or send says nothing
+    assert_eq!(hedged(vec![row("hedged", "ETHUSDT")], none, false), false);
+    assert_eq!(hedged(vec![], ledger("net", "ETHUSDT"), true), true);
+}
+
+/// The order's leg is that same rule's.
+#[test]
+fn a_flat_hedge_accounts_order_is_held_on_its_hedge_leg() {
+    let leg = |side: &str, reported: bool| {
+        let mut input = admit_input(
+            json!({ "symbol": "BTCUSDT", "side": side, "type": "market", "amount": 0.1 }),
+            vec![],
+        );
+        input["trade"]["positions"] = json!([]);
+        input["trade"]["accountHedged"] = json!(reported);
+        let admitted: Value =
+            serde_json::from_str(&maintainer().admit_order(&input.to_string()).unwrap()).unwrap();
+        assert_eq!(admitted["kind"], "admitted", "{admitted}");
+        admitted["ledger"]["sends"][0]["leg"].clone()
+    };
+    assert_eq!(leg("buy", true), "long");
+    assert_eq!(leg("sell", true), "short");
+    assert_eq!(leg("buy", false), "net");
+}
+
+/// The maintainer's live book reads a resting entry with the leg the gate would give it.
+#[test]
+fn a_flat_hedge_accounts_entry_counts_once_in_the_live_book() {
+    let mut send = json!({
+        "sendId": "cli-send:1", "clientIds": [], "account": "main", "symbol": "BTCUSDT", "side": "buy",
+        "leg": "long", "price": 60_000.0, "nativeSize": 1.0, "marketFilled": true, "bracketStop": null,
+    });
+    let price = |send: &Value| {
+        let step = |state: Value, op: Value| {
+            ok("reservationOp", json!({ "state": state, "op": op }))["state"].clone()
+        };
+        let leg = send["leg"].clone();
+        let state = step(Value::Null, json!({ "op": "reserveSend", "send": send }));
+        let state = step(
+            state,
+            json!({ "op": "openFillJournal", "baseline": {
+                "account": "main", "symbol": "BTCUSDT", "leg": leg, "position": 0.0, "at": T0,
+            } }),
+        );
+        let state = step(
+            state,
+            json!({ "op": "acknowledgeSend", "id": "cli-send:1", "ack": { "venueOrderIds": ["v1"], "readAfter": T0 } }),
+        );
+        let ledger = step(
+            state,
+            json!({ "op": "recordFill", "positionBefore": 1.0, "event": {
+                "account": "main", "symbol": "BTCUSDT", "leg": "long", "side": "buy", "nativeSize": 1.0,
+                "price": 60_000.0, "orderId": "v1", "heardAt": T0 + 1.0,
+            } }),
+        );
+        let mut held = position(1.0);
+        held["positionMode"] = json!("hedged");
+        let mut scene = view("okx", vec![], vec![held]);
+        scene["ledger"] = ledger;
+        begin(&mut maintainer(), scene, T0 + 2.0)["send"]["price"].as_f64()
+    };
+    assert_eq!(price(&send), Some(auto_price()));
+    // on two legs neither explains the other, so the stop comes nearer: the bug this pins
+    send["leg"] = json!("net");
+    assert!(price(&send).unwrap() > auto_price());
 }

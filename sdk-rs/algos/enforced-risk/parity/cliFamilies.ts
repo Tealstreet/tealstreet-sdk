@@ -60,6 +60,8 @@ interface StoreSpec {
   readonly orders: Order[];
   readonly balance?: Record<string, unknown>;
   readonly loaded: { readonly positions: boolean; readonly positionsComplete: boolean };
+  /** The account's reported mode; the algo family leaves it out (its answer shows no leg). */
+  readonly options?: { readonly isHedged: boolean };
 }
 
 interface AlgoStartCase {
@@ -438,10 +440,13 @@ export const CLI_FAMILIES: Record<string, Family> = {
       const held = store.positions.find((p) => p.symbol === market.symbol);
       const adds = held && (kept || rng.chance(0.6));
       const side = adds ? (held.side === PositionSide.Long ? OrderSide.Buy : OrderSide.Sell) : sideOf(rng);
-      const hedged = store.positions.some((p) => p.symbol === market.symbol && p.positionMode === 'hedged');
+      const rows = store.positions.filter((p) => p.symbol === market.symbol);
+      // sent while flat, an order may be held on the leg of the reported mode, whatever the row shows since (TEAL-1266)
+      const hedged = rows.length > 0 && rng.chance(0.85) ? rows[0].positionMode === 'hedged' : rng.chance(0.5);
+      const options = { isHedged: rng.chance(0.5) };
       const bracket = (sign: number) => center * (1 + (sign * rng.range(0.3, 6)) / 100);
       return {
-        exchange: { name, store, freshPositionsRead: rng.chance(0.5) },
+        exchange: { name, store: { ...store, options }, freshPositionsRead: rng.chance(0.5) },
         chases: genChases(rng, market.symbol, lot),
         twaps: genTwaps(rng, market.symbol, lot),
         host:

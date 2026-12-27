@@ -584,7 +584,7 @@ describe('SwarmCommand under enforced risk mode (TEAL-471)', () => {
       );
       return encodeWire({ ok: { state: { ...state, sends } } });
     }
-    if (op === 'legPositions') return encodeWire({ ok: { hedged: false, legs: { net: 0, long: 0, short: 0 } } });
+    if (op === 'legPositions') return encodeWire({ ok: { legs: { net: 0, long: 0, short: 0 } } });
     return encodeWire({ error: `unknown op ${op}` });
   };
 

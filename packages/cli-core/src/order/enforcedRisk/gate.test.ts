@@ -90,7 +90,9 @@ const fakeCall = (op: string, text: string): string => {
     case 'cliGovernedAccount':
       return ok(governed ? { kind: 'governed', account: governed } : { kind: 'ungoverned' });
     case 'legPositions':
-      return ok({ hedged: false, legs: { net: 0, long: 0, short: 0 } });
+      return ok({ legs: { net: 0, long: 0, short: 0 } });
+    case 'isHedgedTrade':
+      return ok(input.accountHedged);
     case 'isWorkingOpeningRow':
       return ok(false);
     case 'classifyExposure':
@@ -586,6 +588,24 @@ describe('settlement releases a reservation only on evidence', () => {
     noteCliEnforcedRiskFill(exchangeWith(), fill as never);
     const recorded = calls.find((c) => c.op === 'reservationOp' && (c.input.op as { op: string }).op === 'recordFill');
     expect(recorded?.input.op).toMatchObject({ event: { account: ACCOUNT, leg: 'net', nativeSize: 0.1 } });
+  });
+
+  it("asks the crate for the trade's mode with the ledger and the account's report, for the order and its fill", () => {
+    governed = ACCOUNT;
+    admit = admitting(0.1);
+    const exchange = exchangeWith();
+    exchange.store!.options = { isHedged: true };
+    prepareCliOrder(exchange, marketBuy(0.1));
+    expect(calls.find((c) => c.op === 'cliAdmitOrder')?.input.trade).toMatchObject({ accountHedged: true });
+    const fill = { symbol: MARKET.symbol, side: OrderSide.Buy, amount: 0.1, price: 60_000, orderId: 'venue-1' };
+    noteCliEnforcedRiskFill(exchange, fill as never);
+    expect(calls.find((c) => c.op === 'isHedgedTrade')?.input).toMatchObject({
+      symbol: MARKET.symbol,
+      accountHedged: true,
+      ledger: { sends: [{ symbol: MARKET.symbol }] },
+    });
+    const recorded = calls.find((c) => c.op === 'reservationOp' && (c.input.op as { op: string }).op === 'recordFill');
+    expect(recorded?.input.op).toMatchObject({ event: { leg: 'long' } });
   });
 });
 

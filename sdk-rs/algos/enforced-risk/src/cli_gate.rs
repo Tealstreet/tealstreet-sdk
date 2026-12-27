@@ -425,10 +425,26 @@ fn native_minimum_of(trade: &TradeRead, exchange_name: &str) -> f64 {
     }
 }
 
-fn is_hedged(book: &Book) -> bool {
-    book.positions
-        .iter()
-        .any(|p| p.position_mode == Some(PositionMode::Hedged))
+/// TS (web): isHedgedTrade. Whether the symbol trades in hedge mode: the one rule for the leg an order is held on and
+/// the leg its fill is booked on, which must agree or the order counts again beside itself (TEAL-1266). A flat account
+/// may list no row, so what the ledger holds answers next, then the account-wide report, which a one-way row outranks.
+pub fn is_hedged_trade(
+    positions: &[Position],
+    symbol: &str,
+    state: &Reservations,
+    account_hedged: bool,
+) -> bool {
+    let mut rows = positions.iter().filter(|p| p.symbol == symbol).peekable();
+    let listed = rows.peek().is_some();
+    if rows.any(|p| p.position_mode == Some(PositionMode::Hedged)) {
+        return true;
+    }
+    let sends = state.sends.iter().map(|r| (&r.symbol, r.leg));
+    let journals = state.journals.iter().map(|j| (&j.symbol, j.leg));
+    match sends.chain(journals).find(|(held, _)| *held == symbol) {
+        Some((_, leg)) => leg != ReservationLeg::Net,
+        None => !listed && account_hedged,
+    }
 }
 
 fn algo_entry(side: OrderSide, id: &str, price: f64, native_size: f64) -> WorkingEntry {
@@ -575,7 +591,11 @@ pub fn build_cli_enforced_risk_book(
 }
 
 /// TS: legPositions. The trade's native size per leg; `None` where a row's size cannot be read.
-pub fn leg_positions(positions: &[Position], symbol: &str, market: &Market) -> LegPositions {
+pub fn leg_positions(
+    positions: &[Position],
+    symbol: &str,
+    market: &Market,
+) -> ReservationLegPositions {
     let rows: Vec<&Position> = positions.iter().filter(|p| p.symbol == symbol).collect();
     let size_of = |side: PositionSide| {
         let mut total = 0.0;
@@ -586,29 +606,17 @@ pub fn leg_positions(positions: &[Position], symbol: &str, market: &Market) -> L
     };
     let long = size_of(PositionSide::Long);
     let short = size_of(PositionSide::Short);
-    LegPositions {
-        hedged: rows
-            .iter()
-            .any(|p| p.position_mode == Some(PositionMode::Hedged)),
-        legs: ReservationLegPositions {
-            long,
-            short,
-            net: long.zip(short).map(|(long, short)| long - short),
-        },
+    ReservationLegPositions {
+        long,
+        short,
+        net: long.zip(short).map(|(long, short)| long - short),
     }
-}
-
-/// What `legPositions` answers.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LegPositions {
-    pub hedged: bool,
-    pub legs: ReservationLegPositions,
 }
 
 /// TS: provenLegs. The legs the store proves: `None` before a table, and for a leg missing from a
 /// list that may be incomplete.
 pub(crate) fn proven_legs(trade: &TradeRead) -> ReservationLegPositions {
-    let legs = leg_positions(&trade.positions, &trade.market.symbol, &trade.market).legs;
+    let legs = leg_positions(&trade.positions, &trade.market.symbol, &trade.market);
     let proven = |size: Option<f64>| {
         size.filter(|size| trade.positions_loaded && (*size != 0.0 || trade.positions_complete))
     };
@@ -729,7 +737,7 @@ fn reserved_book(
         sent_brackets,
         extra_entries,
     );
-    let hedged = is_hedged(&base);
+    let hedged = is_hedged_trade(&trade.positions, symbol, state, trade.account_hedged);
     let options = RestingOptions { at, hedged };
     let mut state = reserve_resting_entries(state, &base, account, symbol, &options);
     if let Some(landed) = landed {

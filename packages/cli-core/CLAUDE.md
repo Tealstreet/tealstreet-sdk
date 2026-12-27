@@ -314,6 +314,10 @@ wasm package from cli-core source (the web worker shares it): the standalone CLI
   stand-in also expires after 15 s). The proof is `readPositions` (fresh, only where `capabilities.freshPositions`);
   `refreshAccountOrders` is only a reconcile ask. `fetchPositions` is never evidence. A timed-out send needs a read
   issued 10 s past its timeout. The CLI has no Clear: a restart drops the ledger.
+- **An order and its fill must be on the same leg (TEAL-1266, web TEAL-1252).** The crate's `isHedgedTrade` is the one
+  rule for both: a listed hedge row, else the leg the ledger holds on the symbol, else a listed one-way row, else the
+  account's reported mode (`store.options.isHedged`, the trade spec's `accountHedged`). A flat hedge account may list no
+  row: its first entry was held on `net`, its fill booked on `long`, and it counted up to three times.
 - A send's fill journal starts at the position the store proves (`positionsComplete`; the crate opens it with the
   reservation). Every fill is also held in `ledger.ts` as unproven until the position moves by it, a read asked for after
   it lands, or the leg is flat; Auto SL moves no stop on that symbol farther meanwhile (TEAL-1150).

@@ -13,8 +13,8 @@ use serde::Deserialize;
 use super::trade::trade_of;
 use super::wire::{Res, Wire, obj};
 use crate::cli_gate::{
-    AutoStopHost, CliOrder, RunningChase, RunningTwap, build_cli_enforced_risk_book, leg_of,
-    messages as cli_messages, proven_legs, running_cli_algo_entries,
+    AutoStopHost, CliOrder, RunningChase, RunningTwap, build_cli_enforced_risk_book,
+    is_hedged_trade, leg_of, messages as cli_messages, proven_legs, running_cli_algo_entries,
 };
 use crate::host::closed_trade::{SideAsk, SidePosition, TradesView};
 use crate::host::maintainer::{
@@ -34,8 +34,7 @@ use crate::reservations::{
 };
 use crate::settings::{AccountPolicy, PlannedStops, resolve_enforced_risk_account};
 use crate::types::{
-    AutoStopOrRefused, Book, Leg, Market, Order, OrderSide, PerSide, Position, PositionMode,
-    PositionSide,
+    AutoStopOrRefused, Book, Leg, Market, Order, OrderSide, PerSide, Position, PositionSide,
 };
 use crate::venues::attached_stop_held_by;
 
@@ -117,14 +116,11 @@ fn live_book(
             .unwrap_or_default(),
         running_cli_algo_entries(&extras.chases, &extras.twaps, symbol, trade.reference_price),
     );
-    let hedged = base
-        .positions
-        .iter()
-        .any(|p| p.position_mode == Some(PositionMode::Hedged));
     let ledger = match &extras.ledger {
         Some(ledger) => absorb_fills(ledger, account, symbol, &proven_legs(trade)),
         None => no_reservations(),
     };
+    let hedged = is_hedged_trade(&trade.positions, symbol, &ledger, trade.account_hedged);
     let ledger = reserve_resting_entries(
         &ledger,
         &base,
