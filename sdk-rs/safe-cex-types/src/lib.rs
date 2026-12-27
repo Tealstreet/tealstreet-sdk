@@ -1222,6 +1222,14 @@ pub struct PublicExchangeOptions {
         skip_serializing_if = "Option::is_none"
     )]
     pub caller_reports_placement_failures: Option<bool>,
+    /// Placements wait for the venue's own decision where its answer to one is provisional.
+    #[serde(
+        rename = "confirmPlacements",
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub confirm_placements: Option<bool>,
     #[serde(
         rename = "workerMirror",
         default,
@@ -2816,6 +2824,13 @@ mod strict_codecs {
             skip_serializing_if = "Option::is_none"
         )]
         caller_reports_placement_failures: Option<bool>,
+        #[serde(
+            rename = "confirmPlacements",
+            default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        confirm_placements: Option<bool>,
         #[serde(
             rename = "workerMirror",
             default,
