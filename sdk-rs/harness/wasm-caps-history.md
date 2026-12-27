@@ -7,6 +7,16 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — #4714 merged with master `e3eebb617c`: combined ceiling
+
+Measured on a local combined build of `b247516a1305` (binaryen 132): the enforced-risk crate gains the venue stop rule
+(TEAL-1038), and master's cap was derived rather than measured. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
+Families are unchanged. CI's combined measurement supersedes this if it differs.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| combined | 22910442 | 22906880 | 22921216 | 10774 | `a416bb043a42c921fde6a13db9cd6333c5e2b8087574c24e0dba5c09c8ea0276` |
+
 ## 2026-12-27 — #4355 merged with master `fc71f36e73`: combined ceiling
 
 Base `1df925b677` combined cap 20242432; #4355 22871040 (+2628608, the enforced-risk crate); master 20278272 (+35840,
