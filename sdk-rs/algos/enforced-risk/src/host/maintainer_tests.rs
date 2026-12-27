@@ -3721,6 +3721,32 @@ fn a_whole_stop_replacing_a_sized_one_waits_once_for_its_read() {
     }
 }
 
+// an old whole stop the side no longer needs still shows beside its sized one: it neither ends the
+// wait nor starts it over, so a read that never covers still costs 3 s once
+#[test]
+fn a_showing_unneeded_stop_does_not_start_the_read_over() {
+    for venue in ["woo", "blofin"] {
+        let orders = vec![sized("own", 0.001, 58_000.0), stop("late", 56_000.0)];
+        let mut world = world_on(venue, 0.002, orders);
+        world.maintainer = MaintainerState::default().reading_before_first_stop();
+        let late = side_entry(K, "late");
+        world.maintainer.set_unneeded(&late, Unneeded::default());
+        let waited = wait_for_the_stop(&mut world, FIRST_STOP_LOOK_MS + 100.0);
+        assert!(
+            (FIRST_STOP_READ_WAIT_MS..FIRST_STOP_READ_WAIT_MS + 700.0).contains(&waited),
+            "{venue}: {waited}"
+        );
+        assert!(world.maintainer.is_unneeded(&late), "{venue}");
+        assert_eq!(reads(&world), [1, 1], "{venue}: one read, asked twice");
+        assert_eq!(world.placed(), vec![(58_000.0, 0.0)], "{venue}");
+        let waits = world.events.iter().filter_map(|event| match event {
+            Event::FirstStopUnproven { read, waited, .. } => Some((*read, *waited)),
+            _ => None,
+        });
+        assert_eq!(waits.collect::<Vec<_>>(), [(1, true)], "{venue}");
+    }
+}
+
 // TEAL-959: a refused whole stop does not hold the side once a sized one is what it needs
 #[test]
 fn blofin_ends_its_slot_hold_for_a_sized_stop() {
