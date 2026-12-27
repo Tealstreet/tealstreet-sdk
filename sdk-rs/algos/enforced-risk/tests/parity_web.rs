@@ -49,7 +49,7 @@ const ACCOUNT: &str = "main";
 const SYMBOL: &str = "SYM";
 const T0: f64 = 1_765_800_000_000.0;
 /// Every family the oracle prints; one printed by only one side fails.
-const FAMILIES: [&str; 19] = [
+const FAMILIES: [&str; 20] = [
     "web.ownedRecord",
     "web.ownership",
     "web.autoStopOptionsOf",
