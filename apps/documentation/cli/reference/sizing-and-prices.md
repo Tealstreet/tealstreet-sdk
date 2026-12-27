@@ -15,6 +15,24 @@ numbers refuse the command before a write. For entry brackets, use
 `stop PRICE` and `tp PRICE` use the price forms below; `sl=PRICE` and
 `tp=PRICE` are refused with a hint.
 
+## Numbers
+
+Every number you type, whether a size, price, offset, percentage, trigger, leverage,
+slice count or other setting, is read **in full or refused**. Nothing is sent from a
+number the CLI could only partly read.
+
+| You type                                | Result                                                                |
+| --------------------------------------- | --------------------------------------------------------------------- |
+| `1000`, `0.5`                           | Read as typed. A dot is the only decimal mark                         |
+| `1,000,000`, `1,234.56`                 | Read as 1000000 and 1234.56: the commas can only be grouping          |
+| `87,500`                                | Refused: `87,500 is unclear: type 87500 or 87.500`                    |
+| `1,5`, `0,5`                            | Refused: `Type 1.5 instead of 1,5`                                    |
+| `1.234,5`                               | Refused: `Type 1234.5 instead of 1.234,5`                             |
+| `0.5abc`, `1.2.3`, `1e5`, `0x10`        | Refused: not a plain number                                           |
+
+The same rules apply in the terminal, in the web app's CLI tab, and to numbers held in
+[variables](./aliases-and-vars.md).
+
 ## Size
 
 | Form     | Meaning                                                |
@@ -118,7 +136,7 @@ Source: `TradingBaseCommand.ts`, `BaseBuySellCommand.ts`.
 ### `tokenLooksLikeNonSymbol` filter
 
 Tokens that already parse as size or percent (`$100`, `100$`, `50%`) are
-**filtered out** of fuzzy symbol matching before the parser ever tries to
+**filtered out** of symbol resolution before the parser ever tries to
 resolve a market. This stops `1000$` from being absorbed when an exchange
 happens to have a base symbol of `"1000"` (some Binance memecoin pairs).
 
