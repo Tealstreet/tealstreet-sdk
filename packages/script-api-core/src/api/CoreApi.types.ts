@@ -418,7 +418,8 @@ export interface CoreStorage {
 export interface CoreExchange {
   placeOrder(opts: PlaceOrderOptions): Promise<PlaceOrderResult>;
   placeOrders(opts: readonly PlaceOrderOptions[]): Promise<PlaceOrdersResult>;
-  /** On Hyperliquid, resolves only once the order is proven cancelled: one that filled just before the cancel
+  /** On AsterDEX, BingX, Bybit, Hyperliquid, Kraken futures, OKX and Paradex, resolves only once the order is
+   *  proven cancelled: one that filled just before the cancel
    *  rejects (`causeCode: 'ORDER_GONE'`), and one whose end the venue cannot confirm rejects with an unknown
    *  outcome (TEAL-1262). Other venues may still resolve for an order that had filled. Part of a cancelled order
    *  may have filled first, so read its fills before placing it again. */
