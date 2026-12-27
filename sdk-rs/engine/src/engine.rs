@@ -1306,6 +1306,9 @@ struct TimerContext {
 struct PendingHttp<P> {
     #[cfg(not(target_arch = "wasm32"))]
     budget_write_owned: bool,
+    /// When it was made, for a venue whose reads carry no `OrderReadMark`.
+    #[cfg(not(feature = "order-locks"))]
+    asked: f64,
     startup: crate::startup::Sections,
     value: P,
     auth: Option<ReadAuth>,
@@ -3293,6 +3296,8 @@ impl<P> Cx<'_, P> {
             PendingHttp {
                 #[cfg(not(target_arch = "wasm32"))]
                 budget_write_owned: self.io.core.budget_write_owned(),
+                #[cfg(not(feature = "order-locks"))]
+                asked: self.now,
                 startup,
                 value: pending,
                 auth: None,
@@ -4106,8 +4111,10 @@ impl<P> Cx<'_, P> {
 
     /// Orders are delivered again from now. A venue whose order topics come back only after its
     /// socket opens says so, or a list read in between would end the stream gap too early.
+    /// Positions still stale from the same gap come back with them.
     pub fn orders_stream_resumed(&mut self) {
         self.io.core.sockets.orders_stale = true;
+        self.io.core.sockets.positions_stale |= self.store.loaded().positions_stale;
     }
 
     /// `commit_orders_read` for rows drawn from several independent reads: the
@@ -5402,9 +5409,17 @@ pub trait Venue {
         None
     }
     /// Restore [`Venue::export_restart_state`]'s payload, already checked to
-    /// belong to this engine's account. `false` when unreadable: nothing applied.
-    fn restore_restart_state(&mut self, _store: &crate::store::Store, _state: &[u8]) -> bool {
-        false
+    /// belong to this engine's account. A refusal applies nothing.
+    fn restore_restart_state(
+        &mut self,
+        _store: &crate::store::Store,
+        _state: &[u8],
+    ) -> Result<(), crate::restart_state::Refusal> {
+        Err(crate::restart_state::Refusal::Malformed)
+    }
+    /// How many restart links this engine holds now, for diagnostics only.
+    fn restart_link_count(&self) -> Option<u32> {
+        None
     }
     /// Host scheduling reply for an unissued background intent; zero negotiates support.
     fn on_background_read_admission(
@@ -6635,10 +6650,19 @@ impl<V: Venue> Engine<V> {
     }
 
     /// Restore a record [`Engine::export_restart_state`] sealed for this same
-    /// `scope`. Any other scope, version or a malformed record applies nothing.
-    pub fn restore_restart_state(&mut self, scope: &str, record: &[u8]) -> bool {
-        crate::restart_state::open(scope, record)
-            .is_some_and(|payload| self.venue.restore_restart_state(&self.store, payload))
+    /// `scope`. A refusal (another scope, version, a malformed record) applies nothing.
+    pub fn restore_restart_state(
+        &mut self,
+        scope: &str,
+        record: &[u8],
+    ) -> Result<(), crate::restart_state::Refusal> {
+        let payload = crate::restart_state::open(scope, record)?;
+        self.venue.restore_restart_state(&self.store, payload)
+    }
+
+    /// [`Venue::restart_link_count`].
+    pub fn restart_link_count(&self) -> Option<u32> {
+        self.venue.restart_link_count()
     }
 
     pub fn store(&self) -> &Store {
@@ -6875,12 +6899,16 @@ impl<V: Venue> Engine<V> {
     fn settle_store(&mut self) {
         self.store
             .retain_visible_cancels(&self.io.core.visible_cancel_commands);
-        self.settle_orders_gap();
+        self.settle_stream_gap();
     }
 
-    fn settle_orders_gap(&mut self) {
+    fn settle_stream_gap(&mut self) {
         if std::mem::take(&mut self.io.core.sockets.orders_stale) {
             self.store.mark_orders_stale(self.io.core.dispatch_now);
+        }
+        // Frame-fed, the source's STATUS says it, whatever this engine's own sockets do.
+        if std::mem::take(&mut self.io.core.sockets.positions_stale) && !self.io.core.frame_fed {
+            self.store.mark_positions_stale(self.io.core.dispatch_now);
         }
     }
 
@@ -8119,9 +8147,8 @@ impl<V: Venue> Engine<V> {
         {
             self.io.core.order_response_token = None;
             self.io.core.order_response_read = None;
-            #[cfg(not(target_arch = "wasm32"))]
-            self.store.note_read_landing(None);
         }
+        self.store.note_read_landing(None);
         self.io.core.auth_failure_counted = false;
     }
 
@@ -8430,7 +8457,6 @@ impl<V: Venue> Engine<V> {
             let read = self.io.core.order_read_tokens.remove(&request);
             self.io.core.order_response_token = read.map(|(epoch, _)| epoch);
             self.io.core.order_response_read = read;
-            #[cfg(not(target_arch = "wasm32"))]
             self.store
                 .note_read_landing(read.map(|(_, read)| read.sent));
         }
@@ -8440,6 +8466,8 @@ impl<V: Venue> Engine<V> {
         ) else {
             return;
         };
+        #[cfg(not(feature = "order-locks"))]
+        self.store.note_read_landing(Some(pending.asked));
         self.count_http_status(incoming.status);
         if incoming.status >= 400 {
             let kind = match incoming.status {
@@ -9314,7 +9342,7 @@ impl<V: Venue> Engine<V> {
         }
         self.flush_preflight_readiness(self.io.core.dispatch_now);
         // Draining can itself retire a socket.
-        self.settle_orders_gap();
+        self.settle_stream_gap();
         if self.store.take_rejected_empty_catalogue() {
             push_event(
                 &mut self.io.core.actions,
@@ -9927,6 +9955,8 @@ struct SocketRoles {
     gaps: [u32; 3],
     /// The store has yet to be told its orders may miss what a gap hid.
     orders_stale: bool,
+    /// The same of its positions, which only a Private socket carries.
+    positions_stale: bool,
 }
 
 impl SocketRoles {
@@ -9956,7 +9986,7 @@ impl SocketRoles {
     }
 
     /// A list read while the stream was down misses what changed before it came back, so the
-    /// reopened stream marks the orders stale again.
+    /// reopened stream marks the lists stale again.
     fn end_gap(&mut self, socket: SocketId) {
         if let Some(role) = self.role_of(socket)
             && self.carries_orders(role)
@@ -9964,6 +9994,7 @@ impl SocketRoles {
         {
             self.gaps[role as usize] -= 1;
             self.orders_stale = true;
+            self.positions_stale |= role == 1;
         }
     }
 
@@ -10001,6 +10032,7 @@ impl SocketRoles {
         if self.carries_orders(role) {
             self.gaps[role as usize] = self.gaps[role as usize].saturating_add(1);
             self.orders_stale = true;
+            self.positions_stale |= role == 1;
         }
         true
     }

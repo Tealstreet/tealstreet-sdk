@@ -245,7 +245,10 @@ Unknown replies stop without another write. Background missing-trigger-source
 repair continues its separate legacy cancel/re-place behavior.
 
 Account leverage is global. Position mode is fixed hedged, and margin mode is
-fixed cross; requests for another mode return an error. Private reconciliation
+fixed cross; requests for another mode return an error. A streamed position has no
+leverage field, so its leverage is `1 / f` (initial margin fraction) to two
+decimals: 0.4 is 2.5x. PARITY-EXCEPTION (TEAL-1251): legacy TS rounds it to a whole
+number, so 2.5x read as 3x until the next account read. Private reconciliation
 runs every ten seconds. Failed reads preserve prior state; stream revisions
 protect newer data from delayed snapshots. Execution IDs suppress duplicate
 fills. Missing trigger sources on existing protection orders are repaired by

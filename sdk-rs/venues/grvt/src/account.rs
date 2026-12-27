@@ -26,8 +26,8 @@ const AUTH: &str = "/auth/api_key/login";
 const SUMMARY: &str = "/lite/v1/aggregated_account_summary";
 const POSITIONS: &str = "/lite/v1/positions";
 const ORDERS: &str = "/lite/v1/open_orders";
-/// The retry of a failed order list while `loaded.orders_stale`.
-const ORDERS_RELIST_MS: f64 = 5_000.0;
+/// The retry of a list that failed, or was asked for before the gap, while the loaded one is stale.
+const RELIST_MS: f64 = 5_000.0;
 const LEVERAGE: &str = "/lite/v1/get_all_initial_leverage";
 const BUILDERS: &str = "/full/v1/get_authorized_builders";
 const RECENT_LIMIT: usize = 1000;
@@ -1769,6 +1769,13 @@ impl Grvt {
             }),
         );
     }
+    /// Nothing else lists positions after a stream gap.
+    fn relist_stale_positions(&mut self, cx: &mut Cx<'_, Pending>) {
+        if cx.store.loaded().positions_stale && self.account.positions_timer.is_none() {
+            self.account.positions_timer = Some(cx.set_timer(RELIST_MS));
+        }
+    }
+
     pub(crate) fn refresh_positions(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.account.positions_pending || self.account.session.is_none() {
             return;
@@ -2382,12 +2389,15 @@ impl Grvt {
                     }
                     cx.store.set_positions(accepted);
                     cx.store.reconcile_positions(complete);
+                    self.relist_stale_positions(cx);
                     self.sync_balance_upnl(cx);
                 } else {
                     cx.store.set_positions(cx.store.positions().to_vec());
-                    if self.account.positions_timer.is_none() {
-                        self.account.positions_timer = Some(cx.set_timer(500.));
+                    // A relist's longer wait must not hold up whoever asked.
+                    if let Some(relist) = self.account.positions_timer.take() {
+                        cx.clear_timer(relist);
                     }
+                    self.account.positions_timer = Some(cx.set_timer(500.));
                 }
                 self.positions_ended(cx, read, fresh);
             }
@@ -2709,6 +2719,7 @@ impl Grvt {
                     self.refresh_positions(cx);
                 }
                 cx.store.set_positions(cx.store.positions().to_vec());
+                self.relist_stale_positions(cx);
                 self.positions_ended(cx, read, Err(error));
             }
             Request::Orders { .. } => {
@@ -2721,7 +2732,7 @@ impl Grvt {
                 cx.store.set_orders_part(cx.store.orders().to_vec(), None);
                 // Nothing else lists orders after a stream gap.
                 if cx.store.loaded().orders_stale && self.account.orders_timer.is_none() {
-                    self.account.orders_timer = Some(cx.set_timer(ORDERS_RELIST_MS));
+                    self.account.orders_timer = Some(cx.set_timer(RELIST_MS));
                 }
             }
             Request::Leverage { command, .. } => {
