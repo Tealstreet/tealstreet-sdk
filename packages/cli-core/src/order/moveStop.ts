@@ -3,7 +3,7 @@ import type { CommandOutcome, SerializedCommandError } from '@tealstreet/safe-ce
 import type { Order, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 
 import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
-import { answered, provePositions } from './positionProof';
+import { answered, provePositions } from '@tealstreet/script-api-core/src/order/positionProof';
 import { hasOnlySizedMarketStops } from './wholeStop';
 import { attachedLegEntry } from '@tealstreet/script-api-core/src/order/attachedLegs';
 

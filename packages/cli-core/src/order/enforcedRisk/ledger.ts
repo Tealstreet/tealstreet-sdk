@@ -20,6 +20,7 @@ import {
   releaseNotSent,
   reserveSend,
 } from '@tealstreet/script-api-core/src/order/enforcedRiskReservations';
+import { currentPositions, hasFreshPositionsRead } from '@tealstreet/script-api-core/src/order/positionProof';
 
 /**
  * The CLI's reservation ledger, one per account (TEAL-471; web's `enforcedRiskReservations.ts`). The state and
@@ -31,11 +32,6 @@ import {
 /** The fresh reads the release loop needs; the Rust engine exchange implements both. */
 export type ReadableExchange = ExchangeLike & {
   refreshAccountOrders?: (symbols?: string[]) => Promise<void>;
-};
-
-/** The venue can prove its positions with a read issued now (the engine refuses `readPositions` otherwise). */
-export const hasFreshPositionsRead = (exchange: ExchangeLike): boolean => {
-  return typeof exchange.readPositions === 'function' && exchange.capabilities?.freshPositions === true;
 };
 
 interface Flight {
@@ -231,15 +227,14 @@ const readableSymbols = (account: string, orders: readonly Order[]) => {
  */
 const runVenueRead = async (account: string, symbol: string): Promise<void> => {
   const exchange = exchanges.get(account);
-  if (!exchange || !hasFreshPositionsRead(exchange) || !exchange.refreshAccountOrders || !exchange.readPositions)
-    return;
+  if (!exchange || !hasFreshPositionsRead(exchange) || !exchange.refreshAccountOrders) return;
   const market = marketOf(exchange, symbol);
   if (!market) return;
   const issuedAt = now();
   await exchange.refreshAccountOrders([symbol]);
-  await exchange.readPositions();
-  if (exchanges.get(account) !== exchange) return;
-  exchange.syncAccountState?.();
+  const read = await currentPositions(exchange, false);
+  // a row the read could not keep says nothing of its symbol
+  if (!read || read.skipped.includes(symbol) || exchanges.get(account) !== exchange) return;
   const orders = exchange.store?.orders ?? [];
   const { legs } = legPositions(exchange.store?.positions ?? [], symbol, market);
   if (legs.long === null || legs.short === null) return;

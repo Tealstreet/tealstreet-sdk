@@ -24,13 +24,13 @@ import {
 } from '@tealstreet/script-api-core/src/order/enforcedRiskReservations';
 import { resolveEnforcedRiskAccount } from '@tealstreet/script-api-core/src/order/enforcedRiskSettings';
 import { riskCurrencyOf } from '@tealstreet/script-api-core/src/order/riskCurrency';
+import { hasFreshPositionsRead } from '@tealstreet/script-api-core/src/order/positionProof';
 import { ScriptValidationError } from '@tealstreet/script-api-core/src/order/ScriptValidationError';
 import { buildCliEnforcedRiskBook } from './book';
 import { cliEnforcedRiskHost } from './host';
 import {
   answerCliSend,
   cliLedgerOf,
-  hasFreshPositionsRead,
   noteCliFill,
   noteCliPositions,
   noteSentBracket,

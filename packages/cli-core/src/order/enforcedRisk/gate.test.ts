@@ -450,6 +450,26 @@ describe('reservations price the next order beside the last', () => {
     expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
   });
 
+  it('releases nothing on a fresh read that could not keep the symbol, or was unreadable', async () => {
+    vi.useFakeTimers();
+    let answer: unknown = { skipped: [MARKET.symbol], open: [] };
+    const exchange = Object.assign(timingOut(), {
+      capabilities: { freshPositions: true },
+      refreshAccountOrders: vi.fn(async () => {}),
+      readPositions: vi.fn(async () => answer as { skipped: []; open: [] }),
+    });
+    const sent = prepareCliOrder(exchange, marketBuy(0.05));
+    await expect(exchange.placeOrder!(sent)).rejects.toThrow('timeout');
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(1);
+    answer = { open: [] };
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(1);
+    answer = { skipped: [], open: [] };
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+  });
+
   it("never releases on the engine's own copy, nor reads where the venue has no fresh positions read", async () => {
     vi.useFakeTimers();
     const exchange = Object.assign(timingOut(), {
