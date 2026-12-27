@@ -1964,11 +1964,11 @@ async fn a_positions_list_back_up_to_date_wakes_the_resident_once_beside_a_stale
     set_loaded(&world, |loaded| {
         (loaded.orders_stale, loaded.positions_stale) = (true, true);
     });
-    world.resident.round(true).await;
+    world.round(true).await;
     assert!(!world.resident.wakes(&Change::default()));
     set_loaded(&world, |loaded| loaded.positions_stale = false);
     assert!(world.resident.wakes(&Change::default()));
-    world.resident.round(true).await;
+    world.round(true).await;
     assert!(!world.resident.wakes(&Change::default()), "it wakes once");
 }
 

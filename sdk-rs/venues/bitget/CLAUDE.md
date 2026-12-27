@@ -1,5 +1,24 @@
 # Bitget agent notes
 
+**Tickers stream by interest once a host names one** (TEAL-943, `src/ticker_interest.rs`,
+`SetTickerInterest`). Until then every ticker streams. Contract:
+[`docs/plans/callers/ticker-interest.md`](../../../docs/plans/callers/ticker-interest.md).
+What differs from Bybit, measured live 2026-12-24:
+
+- Bitget pushes a full row about 9 times a second for every subscribed symbol, quiet or busy:
+  0.32 MB a minute each. So `All` never streams every market once a host named one. It streams
+  the symbols named beside it and reads the bulk tickers every 2 s instead of 5 s.
+- Every frame is a whole row, so a symbol needs no anchor, no fresh snapshot and no repair. A
+  socket with no topic stays open on pings alone.
+- About 30 messages a second closes a socket (`30006`); 6 a second was fine. Topic changes go
+  out at most every 250 ms, as one difference per socket.
+- Market `i` always streams on socket `i % 3`; a refused ticker topic is retried there.
+- Bulk rows go in through `Store::show_ticker` and never count as fresh. An algo's
+  `ReadTicker` and a trailing stop, measured from the last price, read the one-symbol
+  endpoint first when nothing streams the symbol, and refuse `notSent` if it has no answer.
+- A public engine that names no symbol at all has no reader (the page's candle source, the
+  CLI's book recorder): it reads nothing either.
+
 Bitget login-only timestamp-expiry recovery samples a bounded public clock and
 re-signs on the current socket at dispatch. See `sdk-rs/venues/bitget/README.md`.
 

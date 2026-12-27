@@ -9,6 +9,8 @@ use support::{Harness, INSTRUMENTS, Options, PRELAUNCH, TICKERS};
 
 /// Startup discovery's bound (the engine's discovery timeout plus readiness allowance).
 const WINDOW: Option<u32> = Some(90_000);
+/// A full Trading page with pages to shrink gives way early (TEAL-119, slow_start.rs).
+const FULL_PAGE_WINDOW: Option<u32> = Some(45_000);
 const DISCOVERY: [&str; 2] = ["/v5/market/instruments-info", "/v5/market/tickers"];
 
 fn public(variant: Variant, rest: &str) -> Options {
@@ -33,7 +35,11 @@ fn assert_managed(h: &Harness, variant: Variant) {
         .collect();
     assert!(!pending.is_empty(), "discovery is outstanding");
     for request in pending {
-        assert_eq!(request.timeout_ms, WINDOW, "{} is managed", request.url);
+        let paged = !variant.is_spot()
+            && request.url.contains(DISCOVERY[0])
+            && !request.url.contains("status=PreLaunch");
+        let window = if paged { FULL_PAGE_WINDOW } else { WINDOW };
+        assert_eq!(request.timeout_ms, window, "{} is managed", request.url);
         // Bybit's broker header stays on every Bybit alias. Hyro no longer sends
         // it: its CORS allowlist omits X-Referer, so browsers refused these
         // reads (TEAL-22, fix/hyro-omit-broker-referer).
@@ -106,8 +112,8 @@ fn an_expired_discovery_window_retries_like_transport_loss() {
     let mut h = Harness::started(public(Variant::Linear, ""));
     h.respond("status=PreLaunch", 200, PRELAUNCH);
     let read = h.take("/v5/market/instruments-info");
-    assert_eq!(read.timeout_ms, WINDOW);
-    h.advance(90_001.);
+    assert_eq!(read.timeout_ms, FULL_PAGE_WINDOW);
+    h.advance(45_001.);
     assert!(!h.has_request("/v5/market/instruments-info"));
     h.advance(1_000.);
     assert!(h.has_request("/v5/market/instruments-info"));
