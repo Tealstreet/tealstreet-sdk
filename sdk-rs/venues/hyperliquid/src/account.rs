@@ -350,6 +350,9 @@ pub struct Account {
     pub native_linked_orders: HashSet<String>,
     /// The entries among `native_linked_orders`, each seen with its own `children`.
     pub native_linked_parents: HashSet<String>,
+    /// Live orders some row or placement showed to be a stop or target. Once triggered, a
+    /// stop-limit reads as a plain limit order.
+    pub(crate) stops: HashSet<String>,
     inflight: HashSet<String>,
     orders_refresh_due: HashSet<String>,
     pub suppressed: HashMap<String, f64>,
@@ -2202,6 +2205,7 @@ impl Hyperliquid {
                     let id = row.oid.to_string();
                     // Linkage remains relevant even when a cancelled financial row is suppressed.
                     self.observe_order_links(&row);
+                    self.remember_stop(cx, &row, &id);
                     self.present_linked_amend(cx);
                     if !seen.insert(id.clone()) {
                         coverage.reject(Some(id));
@@ -3728,6 +3732,10 @@ impl Hyperliquid {
     }
     fn order_event(&mut self, cx: &mut Cx<'_, Pending>, update: OrderUpdate<'_>) {
         let id = update.order.oid.to_string();
+        self.remember_stop(cx, &update.order, &id);
+        if update.status == "triggered" {
+            self.account.stops.insert(id.clone());
+        }
         self.note_exchange_cancel(cx, &update, &id);
         let row = update.order;
         let Some(symbol) = self.symbol(&row.coin).map(str::to_owned) else {
@@ -3772,6 +3780,7 @@ impl Hyperliquid {
             // an older order, and must not release a newer placement that reused the cloid.
             // A suppression since (our own cancel ack) is this order's (TEAL-48).
             let suppressed_at = self.account.suppressed.insert(id.clone(), cx.now);
+            self.account.stops.remove(&id);
             cx.store.remove_orders(&[&id]);
             if let Some(c) = row.cloid
                 && self.account.records.get(c.as_ref()).is_none_or(|record| {
