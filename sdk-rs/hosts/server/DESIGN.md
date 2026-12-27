@@ -1946,7 +1946,11 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   `{autoStopOwned: {holds}}`; the client merges it into its ownership record and saves it.
   A delivered policy's `owned` is merged into the box's record (the box's own later releases win,
   so a stale copy never revives a hold) and every side it holds that the box does not is held
-  again. What copies may carry is bounded: they never take the account past 200 held
+  again. The resident merges its account's ownership on every delivery, including repeated and
+  older policy revisions.
+  The policy settings, planned stops, frozen loss and exclusions still require a newer revision.
+  TEAL-656 must forward ownership updates through ingress even when the policy revision is repeated.
+  What copies may carry is bounded: they never take the account past 200 held
   sides, a side with over 16 ids is held without them, and a time ahead of this box's clock counts
   as now. A restored hold reconciles like any other, and also ends once its
   write is past `WRITE_ANSWER` and an authoritative orders read shows no live protective stop of
@@ -1954,9 +1958,14 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   own that another box released ends the same way. Until then it is recorded held after that
   release, so a saved copy keeps it, and without ids, which at the new time could claim a stop the
   trader took before it. Where another box later held a different placement of the side, either may
-  rest, so the side is held without ids and ends only on that evidence. Any hold found resting, restored or this box's own,
-  claims its ids as the resident's own only where the trader has not taken them (`disowned`)
-  since it was held.
+  rest, so the side is held without ids and ends only on that evidence. A trader claim (`disowned`)
+  takes precedence over any hold found resting, restored or this box's own, whichever of the two
+  arrives first: the browser's clock and the server's cannot order them. This can leave a reused
+  slot with the trader while its old claim is still recorded. The claim ends once a delivered copy
+  holds a newer own record of the id beside it: that client took it back, as a page does when the
+  exchange refuses the trader's stop. Only times in one copy are compared. Which ids came from a
+  hold is kept in memory and across a rebuild on this box; after a box restart or a move to another
+  box, a saved acknowledgement and a claim are again ordered by their times.
   An account whose last hold ended loses its release times with the registry entry, so a stale
   copy can hold a side again after a rebuild; that fails closed and ends as above.
   **The gap:** the record reaches

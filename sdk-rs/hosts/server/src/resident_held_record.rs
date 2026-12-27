@@ -134,7 +134,7 @@ fn join(own: &mut Unresolved, entry: &mut Entry, held_at: f64) -> bool {
             own.tag = None;
             own.restored = Some(entry.at);
         } else {
-            // the same placement: the first time it was held bounds what its ids may claim
+            // the same placement: its original write determines the answer window
             own.restored.get_or_insert(held_at);
         }
         return false;
@@ -150,8 +150,8 @@ fn join(own: &mut Unresolved, entry: &mut Entry, held_at: f64) -> bool {
     } else {
         own.restored.get_or_insert(held_at);
     }
-    // Recorded past `entry`, or every saved copy would lose this hold to it, and without ids: at
-    // the new time they could claim a stop the trader took before it.
+    // Keep the hold past `entry` without passing its old IDs to a box that may not yet
+    // have the trader's claim.
     *entry = Entry {
         at: entry.at + 1.0,
         held: true,
@@ -806,7 +806,15 @@ mod tests {
         let live = json!(["LIVE", "sell"]).to_string();
         many.insert(live, json!({ "at": 1, "held": true, "ids": ["1"] }));
         let sides = restarted(&json!({ "holds": { "main": many } }));
-        assert!(sides.contains_key(&side_key("LIVE", SELL)));
+        assert_eq!(sides.len(), 1);
+        assert_eq!(sides[&side_key("LIVE", SELL)].ids, ids(&["1"]));
+        assert_eq!(sides.record.len(), MAX_SIDES);
+        assert!(
+            sides
+                .record
+                .contains_key(&(format!("S{}", 2 * MAX_SIDES - 1), "sell"))
+        );
+        assert!(!sides.record.contains_key(&("S0".into(), "sell")));
     }
 
     // many small copies cannot add up past the cap, and the box's own placements still hold
