@@ -17,6 +17,12 @@ The owner wallet arrives as `applicationId`, which is NX's "main wallet address"
 address. The registry's local signer setup must leave `key` in the options; only `secret`
 (the session key) goes to the provider.
 
+An empty position list proves flat only through `reconcile_positions` in `commit_snapshot`; every
+other end of a snapshot goes through `snapshot_ended`, which withdraws the proof. Any sign that a
+position changed sets `positions_moved` and asks for a snapshot. A lost or HTTP 5xx write reply
+never reaches the venue, so `trade_owner_retired` sets it. The list rules are in the port doc's
+"Snapshot".
+
 Order bodies are signed at dispatch: the nonce and expiry exist only once the engine
 releases the request, so tests and tapes compute them from the dispatch clock. The engine
 allows a single Sign operation per step only under a result-header policy, so the order

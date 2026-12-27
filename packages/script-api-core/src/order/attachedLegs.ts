@@ -1,6 +1,6 @@
 import type { Order } from '@tealstreet/safe-cex/src/types';
 
-import { OrderStopScope, OrderType } from '@tealstreet/safe-cex/src/types';
+import { OrderStatus, OrderStopScope, OrderType } from '@tealstreet/safe-cex/src/types';
 
 /**
  * Bybit reports an entry's attached stop or take profit as its own row (`<entry>__stop_loss`), cloned from the
@@ -33,3 +33,36 @@ export const attachedLegEntry = <T extends Order>(order: Order, orders: readonly
 /** The stop loss attached to `entry` in `orders`, or undefined when it carries none. */
 export const attachedStopLegOf = <T extends Order>(entry: Order, orders: readonly T[]): T | undefined =>
   orders.find((row) => row.type === OrderType.StopLoss && attachedLegEntry(row, orders)?.id === entry.id);
+
+const RESTING_ENTRY_STATUSES = new Set<string>([OrderStatus.Open, OrderStatus.Creating, OrderStatus.Updating]);
+
+/** Bitunix (`<entry>__sl`) and KuCoin (`<entry>__stop_loss`) name a leg's entry only in the leg's id. */
+const entryIdOf = (order: Order): string | undefined => {
+  if (isChildRow(order)) return order.parentId;
+  const end = order.id.lastIndexOf('__');
+  return end > 0 ? order.id.slice(0, end) : undefined;
+};
+
+/**
+ * The stop or take profit of an entry still waiting in `orders`: it protects that entry, not the open position, so
+ * replacing the position's stop must leave it (TEAL-1183). A venue's own child order that is not reduce-only may
+ * already guard a partly filled entry, so only the SDK's copy of the entry's fields stays without that flag. The web
+ * host's close cleanup in `createMarketOrder.ts` and the Rust exec's `resting_entry_leg` follow this same rule.
+ */
+export const isRestingEntryLeg = (order: Order, orders: readonly Order[]): boolean => {
+  if (!LEG_TYPES.has(order.type)) return false;
+  const entryId = entryIdOf(order);
+  if (entryId === undefined) return false;
+  const entryCopy = order.id === `${entryId}__stop_loss` || order.id === `${entryId}__take_profit`;
+  if (!order.reduceOnly && !entryCopy) return false;
+  const entry = orders.find((row) => row.id === entryId);
+  return (
+    entry !== undefined &&
+    !isChildRow(entry) &&
+    RESTING_ENTRY_STATUSES.has(entry.status) &&
+    entry.symbol === order.symbol &&
+    entry.side !== order.side &&
+    !entry.reduceOnly &&
+    entry.close !== true
+  );
+};

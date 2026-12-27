@@ -286,6 +286,28 @@ fn envelope(t: &str, d: Value) -> String {
     format!(r#"{{"t":"{t}","d":{d}}}"#)
 }
 
+/// A dropped frame's `t`, for the log only: a short `[A-Za-z.-]` name, or a fixed label.
+/// Nothing else from the frame is ever read for it (TEAL-1264).
+pub(crate) fn frame_kind(text: &str) -> String {
+    let Ok(frame) = serde_json::from_str::<Value>(text) else {
+        return "unparsable".into();
+    };
+    let Some(kind) = frame.get("t") else {
+        return "untyped".into();
+    };
+    match kind.as_str() {
+        Some(kind)
+            if (1..=32).contains(&kind.len())
+                && kind
+                    .bytes()
+                    .all(|b| b.is_ascii_alphabetic() || b == b'.' || b == b'-') =>
+        {
+            kind.into()
+        }
+        _ => "unnamed".into(),
+    }
+}
+
 pub(crate) fn account_name(text: &str) -> Option<String> {
     let frame: Value = serde_json::from_str(text).ok()?;
     frame["d"]["accountName"].as_str().map(str::to_owned)
@@ -720,12 +742,12 @@ pub fn delegated_released(account_name: &str) -> String {
 pub(crate) const DELEGATED_NOT_OFFERED: &str =
     "Delegated is not available for this account. Connect it in Cosigned mode.";
 
-pub(crate) fn delegated_not_offered(account_name: &str) -> String {
+pub(crate) fn delegated_not_offered(account_name: &str, message: &str) -> String {
     msg(
         account_name,
         "error",
         json!([
-            DELEGATED_NOT_OFFERED,
+            message,
             {
                 "forceToast": true,
                 "initRefused": true,
@@ -839,7 +861,7 @@ impl InitRefusalReasonClass {
                         "bybit" | "bybitinverse" | "bybitspot" | "bybitdemo",
                         Some(10003 | 10010)
                     ) | (
-                        "okx" | "okxeu" | "okxdemo" | "okxeudemo",
+                        "okx" | "okxeu" | "okxdemo" | "okxeudemo" | "okxspot" | "okxdemospot",
                         Some(50110 | 50111)
                     )
                 );
@@ -1087,6 +1109,27 @@ pub fn pong(accounts: &[String]) -> String {
 mod tests {
     use super::*;
 
+    /// The dropped-frame warning names only a short, plain `t` (TEAL-1264).
+    #[test]
+    fn frame_kind_names_only_a_plain_short_type() {
+        let long = format!(r#"{{"t":"{}"}}"#, "a".repeat(33));
+        for (text, kind) in [
+            (
+                r#"{"t":"risk.policy","d":{"accountName":"secret-label"}}"#,
+                "risk.policy",
+            ),
+            (r#"{"t":"sign-res","d":{}}"#, "sign-res"),
+            (r#"{"t":"a b","d":{}}"#, "unnamed"),
+            (r#"{"t":"x/\"secret\"","d":{}}"#, "unnamed"),
+            (long.as_str(), "unnamed"),
+            (r#"{"t":7}"#, "unnamed"),
+            (r#"{"d":{}}"#, "untyped"),
+            ("not json", "unparsable"),
+        ] {
+            assert_eq!(frame_kind(text), kind, "{text}");
+        }
+    }
+
     #[test]
     fn refusal_reason_class_is_a_closed_wire_enum() {
         for (class, name) in [
@@ -1141,7 +1184,14 @@ mod tests {
                 &[10003, 10010][..],
             ),
             (
-                &["okx", "okxeu", "okxdemo", "okxeudemo"][..],
+                &[
+                    "okx",
+                    "okxeu",
+                    "okxdemo",
+                    "okxeudemo",
+                    "okxspot",
+                    "okxdemospot",
+                ][..],
                 &[50110, 50111][..],
             ),
         ] {
