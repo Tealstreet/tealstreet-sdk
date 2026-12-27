@@ -7,7 +7,8 @@ use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
 use safe_cex_engine::request_context::{Operation, Policy, RetryPolicy};
 use safe_cex_engine::{
-    Command, CommandId, CommandWait, Cx, ErrorKind, Method, Outcome, Response, VenueError, num,
+    Command, CommandId, CommandWait, Cx, ErrorKind, Method, OrderTurn, Outcome, Response,
+    VenueError, num,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
@@ -98,11 +99,21 @@ struct Job {
     superseded: bool,
     /// A write took effect, so a later failure cannot mean nothing happened.
     effective: bool,
+    ladder: bool,
+    /// How many requests were not sent, and why.
+    unsent: Option<(usize, &'static str)>,
+}
+/// A command that waits for its turn, and when its caller stops waiting.
+struct Queued {
+    command: Command,
+    deadline: Option<f64>,
 }
 #[derive(Default)]
 pub struct Trading {
     active: Option<Job>,
-    queue: VecDeque<Command>,
+    /// A long placement that lets a queued command run between two of its orders.
+    paused: Option<Job>,
+    queue: VecDeque<Queued>,
     detached: Vec<(Waiting, HashSet<String>)>,
     /// O1 interim: a managed account delivery cannot complete a legacy trading
     /// command, so its reconcile runs from this zero-delay timer (O2 deletes it).
@@ -1023,6 +1034,8 @@ impl Orderly {
             scopes,
             superseded: false,
             effective: false,
+            ladder: cx.is_ladder(id),
+            unsent: None,
         })
     }
     pub(crate) fn trade_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
@@ -1048,7 +1061,7 @@ impl Orderly {
         if let Command::CancelSymbolOrders { symbol, .. } = &command {
             let mut keep = VecDeque::new();
             for queued in self.trading.queue.drain(..) {
-                let affected = match &queued {
+                let affected = match &queued.command {
                     Command::PlaceOrders { orders, .. } => orders
                         .iter()
                         .any(|o| symbol.is_empty() || o.symbol == *symbol),
@@ -1074,7 +1087,7 @@ impl Orderly {
                 };
                 if affected {
                     cx.fail(
-                        trade_id(&queued).unwrap(),
+                        trade_id(&queued.command).unwrap(),
                         not_sent(
                             "Orderly queued order mutation was superseded by bulk cancellation",
                         ),
@@ -1098,11 +1111,15 @@ impl Orderly {
                 } else {
                     None
                 };
-                self.trading.queue.push_front(command);
+                let deadline = cx.command_deadline(id);
+                self.trading.queue.push_front(Queued { command, deadline });
+                let between_orders = self.trading.turn.is_some() && !affected;
                 if let Some(wait) = waiting {
                     cx.clear_timer(wait.timer);
                     let scopes = self.trading.active.as_ref().unwrap().scopes.clone();
                     self.trading.detached.push((wait, scopes));
+                    self.trade_next(cx);
+                } else if between_orders && self.trading.active.as_ref().is_some_and(|j| j.ladder) {
                     self.trade_next(cx);
                 }
                 return;
@@ -1112,8 +1129,16 @@ impl Orderly {
             cx.fail(id, not_sent("Orderly trading queue is full"));
             return;
         }
-        if self.trading.active.is_some() {
-            self.trading.queue.push_back(command);
+        if let Command::CancelOrders { ids, .. } = &command {
+            self.stop_cancelled_ladder(ids);
+        }
+        if let Some(active) = &self.trading.active {
+            let between_orders = active.ladder && self.trading.turn.is_some();
+            let deadline = cx.command_deadline(id);
+            self.trading.queue.push_back(Queued { command, deadline });
+            if between_orders {
+                self.trade_next(cx);
+            }
             return;
         }
         match self.plan_trade(cx, command) {
@@ -1128,27 +1153,100 @@ impl Orderly {
             }
         }
     }
+    /// Runs the next queued command; a long placement goes on only when nothing else waits.
     fn trade_queued(&mut self, cx: &mut Cx<'_, Pending>) {
-        if let Some(command) = self.trading.queue.pop_front() {
-            self.trade_command(cx, command);
+        self.refuse_overdue(cx);
+        let short = self.next_short(cx);
+        if short.is_none()
+            && let Some(ladder) = self.trading.paused.take()
+        {
+            self.trading.active = Some(ladder);
+            self.trade_next(cx);
+        } else if let Some(queued) = self.trading.queue.remove(short.unwrap_or(0)) {
+            self.trade_command(cx, queued.command);
+            // Refused at entry, it left nothing running to wake the next one.
+            if self.trading.active.is_none() {
+                self.trade_queued(cx);
+            }
+        }
+    }
+    fn next_short(&self, cx: &Cx<'_, Pending>) -> Option<usize> {
+        let is_short = |queued: &Queued| {
+            trade_id(&queued.command).is_some_and(|command| !cx.is_ladder(command))
+        };
+        self.trading.queue.iter().position(is_short)
+    }
+    /// Refuses the queued commands whose caller stopped waiting, and the long placements a
+    /// cancel covers.
+    fn refuse_overdue(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.trading.queue.retain(|queued| {
+            let id = trade_id(&queued.command).expect("a queued trade");
+            let error = if queued.deadline.is_some_and(|at| cx.now >= at) {
+                not_sent("This wasn’t sent because time ran out.").kind(ErrorKind::Timeout)
+            } else if let Some(reason) = cx.placement_over(id)
+                && let Command::PlaceOrders { orders, .. } = &queued.command
+            {
+                safe_cex_engine::stopped_early(0, orders.len(), orders.len(), reason)
+            } else {
+                return true;
+            };
+            cx.fail(id, error);
+            false
+        });
+    }
+    /// A cancel of one of a long placement's orders ends it.
+    fn stop_cancelled_ladder(&mut self, cancelled: &[String]) {
+        let mut jobs = [&mut self.trading.active, &mut self.trading.paused].into_iter();
+        let Some(job) = jobs
+            .find_map(|job| job.as_mut().filter(|job| job.ladder))
+            .filter(|job| job.ids.iter().any(|id| cancelled.contains(id)))
+        else {
+            return;
+        };
+        Self::stop_ladder(job, "you cancelled the orders");
+    }
+    /// Drops the unsent orders. A stop and target already being replaced still go out.
+    fn stop_ladder(job: &mut Job, reason: &'static str) {
+        let is_entry = |step: &Step| matches!(step.effect, Effect::Place(_));
+        if let Some(keep) = job.steps.iter().position(is_entry) {
+            job.unsent = Some((job.steps.len() - keep, reason));
+            job.steps.truncate(keep);
         }
     }
     fn trade_next(&mut self, cx: &mut Cx<'_, Pending>) {
         let Some(job) = self.trading.active.as_mut() else {
             return;
         };
-        if self.trading.turn.is_some() {
+        let at_entry =
+            (job.steps.front()).is_some_and(|step| matches!(step.effect, Effect::Place(_)));
+        if job.ladder && job.waiting.is_none() && at_entry {
+            self.refuse_overdue(cx);
+            if self.next_short(cx).is_some() {
+                self.trading.paused = self.trading.active.take();
+                self.trade_queued(cx);
+                return;
+            }
+        }
+        let job = self.trading.active.as_mut().expect("the active job");
+        if job.ladder && self.trading.turn.is_some() {
             return;
         }
-        if !job.steps.is_empty()
-            && let Some(wait) = cx.order_turn(job.command)
-        {
-            self.trading.turn = Some(cx.set_timer(wait));
-            return;
+        if !job.steps.is_empty() {
+            match cx.order_turn(job.command) {
+                OrderTurn::Go => {}
+                OrderTurn::Wait(ms) => {
+                    self.trading.turn = Some(cx.set_timer(ms));
+                    return;
+                }
+                OrderTurn::Stop(reason) => Self::stop_ladder(job, reason),
+            }
         }
         let Some(mut step) = job.steps.pop_front() else {
             let job = self.trading.active.take().unwrap();
-            if let Some(mut error) = job.error {
+            let stopped = job.unsent.map(|(unsent, reason)| {
+                safe_cex_engine::stopped_early(job.ids.len(), job.total, unsent, reason)
+            });
+            if let Some(mut error) = job.error.or(stopped) {
                 if (job.effective || !job.ids.is_empty())
                     && matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent))
                 {
@@ -1785,7 +1883,10 @@ impl Orderly {
     ) -> bool {
         if self.trading.turn == Some(timer) {
             self.trading.turn = None;
-            self.trade_next(cx);
+            // A command running between two orders goes on by its own answer.
+            if self.trading.active.as_ref().is_some_and(|job| job.ladder) {
+                self.trade_next(cx);
+            }
             return true;
         }
         if self.trading.deferred == Some(timer) {

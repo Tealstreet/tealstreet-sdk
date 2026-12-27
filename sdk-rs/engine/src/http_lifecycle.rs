@@ -3607,7 +3607,17 @@ impl crate::engine::IoCore {
         let context = managed.lifecycle.context();
         let wait = match self.http_pacing.check(context.pacing(), now) {
             Ok(None) if context.operation() == Operation::Mutation => match context.owner() {
-                Owner::Command { id, .. } => Ok(self.order_pace.take_turn(id, now)),
+                Owner::Command { id, .. } => match self.order_pace.take_turn(id, now) {
+                    crate::OrderTurn::Go => Ok(None),
+                    crate::OrderTurn::Wait(ms) => Ok(Some(now + ms)),
+                    crate::OrderTurn::Stop(reason) => {
+                        let mut error = VenueError::new(format!(
+                            "The remaining orders weren’t sent because {reason}."
+                        ));
+                        error.presents = true;
+                        return Err(Box::new((Error::Revoked, error)));
+                    }
+                },
                 _ => Ok(None),
             },
             wait => wait,

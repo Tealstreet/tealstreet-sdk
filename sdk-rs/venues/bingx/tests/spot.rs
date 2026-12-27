@@ -985,3 +985,40 @@ fn a_scaled_order_reads_the_account_once_after_its_last_leg() {
         assert_eq!(read_after, [legs], "{legs} {refused:?}");
     }
 }
+
+/// TEAL-1219: a symbol's cancel ends a long scaled order, and only its leg in flight goes first.
+#[test]
+fn a_symbol_cancel_ends_a_long_spot_scaled_order_within_a_turn() {
+    use safe_cex_engine::test_support::{LADDER, interrupted};
+    let (mut e, _) = seed(true);
+    let order: safe_cex_engine::model::PlaceOrderOpts = serde_json::from_value(json!({
+        "symbol":"BTCUSDT","type":"limit","side":"sell","amount":0.002,"price":41000,
+    }))
+    .unwrap();
+    let orders = vec![order; 200];
+    let cancel = safe_cex_engine::Command::CancelSymbolOrders {
+        command: 2,
+        symbol: "BTCUSDT".into(),
+    };
+    let run = interrupted(&mut e, NOW, orders, vec![(50, cancel)], |r, n| {
+        if r.url.contains("cancelOpenOrders") {
+            return Some(r#"{"code":0,"data":{"orders":[]}}"#.into());
+        }
+        r.url.contains("/spot/v1/trade/order").then(|| format!(
+            r#"{{"code":0,"data":{{"orderId":{},"symbol":"BTC-USDT","side":"SELL","type":"LIMIT","status":"PENDING"}}}}"#,
+            n + 1
+        ))
+    });
+    let (placed, words) = run.stopped(LADDER);
+    assert_eq!(placed, 50, "{words}");
+    assert!(
+        words.contains("weren’t sent because you cancelled the orders"),
+        "{words}"
+    );
+    let outcome = run.result(LADDER).as_ref().unwrap_err().outcome;
+    assert_ne!(outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert_eq!(run.count("/trade/order"), 50);
+    let cancelled = run.at("cancelOpenOrders");
+    assert!(cancelled > run.sent[49].0 && cancelled - run.sent[49].0 <= 200.);
+    assert!(run.result(2).is_ok(), "{:?}", run.result(2));
+}

@@ -1030,55 +1030,105 @@ impl Ladder {
     }
 }
 
-/// Places `orders` at `now` against an exchange that answers each one 1 ms later with what
-/// `answer` gives for it; a request it gives nothing for is no order and stays unanswered.
-pub fn ladder<V: Venue>(
+/// The placement `ladder` and `interrupted` drive.
+pub const LADDER: crate::CommandId = 9_001;
+
+/// What `interrupted` saw.
+#[derive(Default)]
+pub struct Interrupted {
+    /// Each answered request: when it left, its method, URL and body.
+    pub sent: Vec<(f64, String)>,
+    /// How each command ended, and when.
+    pub ended: Vec<(crate::CommandId, f64, Result<String, crate::VenueError>)>,
+    /// The most requests that waited for an answer together.
+    pub at_once: usize,
+}
+impl Interrupted {
+    /// When the first request whose method, URL or body holds `part` left.
+    pub fn at(&self, part: &str) -> f64 {
+        let found = self.sent.iter().find(|(_, sent)| sent.contains(part));
+        found
+            .unwrap_or_else(|| panic!("{part} was never sent: {:?}", self.ended))
+            .0
+    }
+    pub fn count(&self, part: &str) -> usize {
+        let holds = |sent: &&(f64, String)| sent.1.contains(part);
+        self.sent.iter().filter(holds).count()
+    }
+    pub fn result(&self, command: crate::CommandId) -> &Result<String, crate::VenueError> {
+        let ended = self.ended.iter().find(|(id, ..)| *id == command);
+        &ended.unwrap_or_else(|| panic!("{command} never ended")).2
+    }
+    /// The ids a part-sent placement reports placed, and its words.
+    pub fn stopped(&self, command: crate::CommandId) -> (usize, &str) {
+        let error = self.result(command).as_ref().expect_err("it was stopped");
+        let placed = error.partial.as_ref().map_or(0, |p| p.order_ids.len());
+        (placed, &error.message)
+    }
+}
+
+/// Places `orders` as `LADDER` at `now` and gives the engine each of `commands` while the request
+/// that is its number is unanswered. Answers come 1 ms after a request, as `answer` gives them;
+/// a request it gives nothing for is not counted and stays unanswered. Runs until all have ended.
+pub fn interrupted<V: Venue>(
     engine: &mut Engine<V>,
     mut now: f64,
     orders: Vec<crate::model::PlaceOrderOpts>,
+    mut commands: Vec<(usize, Command)>,
     mut answer: impl FnMut(&HttpRequest, usize) -> Option<String>,
-) -> Ladder {
-    const COMMAND: crate::CommandId = 9_001;
-    let mut sent = Vec::new();
+) -> Interrupted {
+    let mut seen = Interrupted::default();
     let mut timers: Vec<(crate::TimerId, f64)> = Vec::new();
     let mut routes = Routes::new();
-    let place = crate::Command::PlaceOrders {
-        command: COMMAND,
+    let mut replies = std::collections::VecDeque::new();
+    let place = Command::PlaceOrders {
+        command: LADDER,
         orders,
     };
+    let mut open = vec![LADDER];
+    open.extend(commands.iter().filter_map(|(_, c)| c.completion_id()));
+    engine.space_orders(true);
+    let limit = now + 3_600_000.;
     engine.handle(now, Event::Command(place));
     loop {
-        let (mut reply, mut ended) = (None, None);
+        assert!(now < limit, "{open:?} never ended: {:?}", seen.ended);
         for action in spaced_actions(engine, now, &mut routes) {
             match action {
-                Action::SetTimer { timer, at_ms } => timers.push((timer, at_ms)),
+                Action::SetTimer { timer, at_ms } => {
+                    timers.retain(|(held, _)| *held != timer);
+                    timers.push((timer, at_ms));
+                }
                 Action::ClearTimer { timer } => timers.retain(|(held, _)| *held != timer),
                 Action::Http(request) | Action::BoundedHttp { request, .. } => {
-                    if let Some(body) = answer(&request, sent.len()) {
-                        sent.push(now);
-                        assert!(reply.replace((request.id, body)).is_none(), "one at a time");
+                    if let Some(body) = answer(&request, seen.sent.len()) {
+                        let sent = request.body.as_deref().unwrap_or_default();
+                        let line = format!("{:?} {} {sent}", request.method, request.url);
+                        seen.sent.push((now, line));
+                        replies.push_back((request.id, body));
+                        seen.at_once = seen.at_once.max(replies.len());
                     }
                 }
-                Action::Notice(crate::Notice::CommandDone {
-                    command: COMMAND,
-                    result,
-                }) => {
-                    let ids: Vec<serde::de::IgnoredAny> = serde_json::from_str(&result).unwrap();
-                    ended = Some(Ok(ids.len()));
+                Action::Notice(crate::Notice::CommandDone { command, result }) => {
+                    open.retain(|id| *id != command);
+                    seen.ended.push((command, now, Ok(result)));
                 }
-                Action::Notice(crate::Notice::CommandFailed {
-                    command: COMMAND,
-                    error,
-                }) => {
-                    ended = Some(Err(error));
+                Action::Notice(crate::Notice::CommandFailed { command, error }) => {
+                    open.retain(|id| *id != command);
+                    seen.ended.push((command, now, Err(error)));
                 }
                 _ => {}
             }
         }
-        if let Some(result) = ended {
-            return Ladder { sent, result };
+        if open.is_empty() {
+            return seen;
         }
-        if let Some((request, body)) = reply {
+        if commands
+            .first()
+            .is_some_and(|(at, _)| *at <= seen.sent.len())
+        {
+            let (_, command) = commands.remove(0);
+            engine.handle(now, Event::Command(command));
+        } else if let Some((request, body)) = replies.pop_front() {
             now += 1.;
             let response = crate::Response {
                 status: 200,
@@ -1090,10 +1140,30 @@ pub fn ladder<V: Venue>(
             let next = (timers.iter().enumerate())
                 .min_by(|a, b| a.1.1.total_cmp(&b.1.1))
                 .map(|(index, _)| index)
-                .expect("the placement stalled");
+                .unwrap_or_else(|| panic!("{open:?} stalled: {:?}", seen.ended));
             let (timer, at) = timers.swap_remove(next);
             now = now.max(at);
             engine.handle(now, Event::TimerFired { timer });
         }
+    }
+}
+
+/// `interrupted` with nothing in its way: one order at a time.
+pub fn ladder<V: Venue>(
+    engine: &mut Engine<V>,
+    now: f64,
+    orders: Vec<crate::model::PlaceOrderOpts>,
+    answer: impl FnMut(&HttpRequest, usize) -> Option<String>,
+) -> Ladder {
+    let mut seen = interrupted(engine, now, orders, Vec::new(), answer);
+    assert!(seen.at_once <= 1, "one at a time");
+    let (.., result) = seen.ended.pop().expect("the placement ended");
+    let count = |ids: String| {
+        let ids: Vec<serde::de::IgnoredAny> = serde_json::from_str(&ids).unwrap();
+        ids.len()
+    };
+    Ladder {
+        sent: seen.sent.into_iter().map(|(at, _)| at).collect(),
+        result: result.map(count),
     }
 }

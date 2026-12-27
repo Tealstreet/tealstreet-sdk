@@ -89,7 +89,7 @@ pub fn engine(options: Options) -> Engine<PhemexPerpetuals> {
 /// Immediate native fixtures use real routes at their most recent ingress time.
 /// Managed-boundary tests keep the raw Engine and control each host transition.
 pub struct PreparedEngine<V: safe_cex_engine::Venue> {
-    inner: Engine<V>,
+    pub inner: Engine<V>,
     now: f64,
     /// Set to space a placement's orders as in production.
     pub spaced: Option<safe_cex_engine::test_support::Routes>,

@@ -23,11 +23,26 @@ const IMMEDIATE_LIFETIME_SEC: u64 = 300;
 const TRIGGER_LIFETIME_SEC: u64 = 60 * 86_400;
 const MAX_LABEL_BYTES: usize = 64;
 
+/// Jobs that run one at a time.
 #[derive(Default)]
-pub struct Trading {
+struct Lane {
     queue: VecDeque<Job>,
     active: Option<Job>,
     inflight: bool,
+}
+impl Lane {
+    fn holds(&self, command: CommandId) -> bool {
+        let mut jobs = self.active.iter().chain(&self.queue);
+        jobs.any(|job| job.command == command)
+    }
+}
+
+#[derive(Default)]
+pub struct Trading {
+    /// The lane the current callback works on.
+    lane: Lane,
+    /// Long placements, so that nothing else waits minutes for one (TEAL-1219).
+    ladders: Lane,
 }
 
 struct Job {
@@ -37,6 +52,7 @@ struct Job {
     ids: Vec<String>,
     /// A write took effect, so a later failure cannot mean nothing happened.
     effective: bool,
+    deadline: Option<f64>,
 }
 
 struct Custody {
@@ -105,6 +121,34 @@ fn call() -> SerialCall {
 }
 
 impl Derive {
+    /// Runs `work` on the long placements' lane when it holds `command`, else on the other.
+    fn on_lane_of<R>(&mut self, command: CommandId, work: impl FnOnce(&mut Self) -> R) -> R {
+        let ladder = self.trading.ladders.holds(command);
+        self.on_lane(ladder, work)
+    }
+
+    fn on_lane<R>(&mut self, ladder: bool, work: impl FnOnce(&mut Self) -> R) -> R {
+        let trading = &mut self.trading;
+        if ladder {
+            std::mem::swap(&mut trading.lane, &mut trading.ladders);
+        }
+        let result = work(self);
+        let trading = &mut self.trading;
+        if ladder {
+            std::mem::swap(&mut trading.lane, &mut trading.ladders);
+        }
+        result
+    }
+
+    /// A cancel of one of a long placement's orders ends it.
+    fn stop_cancelled_ladder(&self, cx: &mut Cx<'_, Pending>, cancelled: &[String]) {
+        if let Some(job) = &self.trading.ladders.active
+            && job.ids.iter().any(|id| cancelled.contains(id))
+        {
+            cx.stop_ladder(job.command);
+        }
+    }
+
     fn trade_slots(cx: &Cx<'_, Pending>) -> Slots<safe_cex_engine::signing::Identity> {
         Slots::new(
             cx.address_nonce_identities().primary.clone(),
@@ -196,17 +240,28 @@ impl Derive {
         match built {
             Err(error) => cx.refuse_command(Operation::Mutation, not_sent(error)),
             Ok(steps) => {
-                let Some(custody) = self.admit_trade(cx) else {
-                    return;
-                };
-                self.trading.queue.push_back(Job {
-                    command: id,
-                    custody,
-                    steps,
-                    ids: vec![],
-                    effective: false,
+                let cancelled: Vec<_> = (steps.iter())
+                    .filter_map(|step| match &step.effect {
+                        Effect::Cancel(id) => Some(id.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                self.stop_cancelled_ladder(cx, &cancelled);
+                let ladder = cx.is_ladder(id);
+                self.on_lane(ladder, |derive| {
+                    let Some(custody) = derive.admit_trade(cx) else {
+                        return;
+                    };
+                    derive.trading.lane.queue.push_back(Job {
+                        command: id,
+                        custody,
+                        steps,
+                        ids: vec![],
+                        effective: false,
+                        deadline: cx.command_deadline(id),
+                    });
+                    derive.pump_trades(cx);
                 });
-                self.pump_trades(cx);
             }
         }
     }
@@ -598,7 +653,7 @@ impl Derive {
     }
 
     fn admit_trade(&self, cx: &mut Cx<'_, Pending>) -> Option<Custody> {
-        if self.trading.queue.len() >= 256 {
+        if self.trading.lane.queue.len() >= 256 {
             cx.refuse_command(
                 Operation::Mutation,
                 not_sent("Derive command queue is full"),
@@ -626,7 +681,7 @@ impl Derive {
                 write_credential: Some(authority),
             })
             .ok()?;
-        let ready = self.trading.active.is_none() && self.trading.queue.is_empty();
+        let ready = self.trading.lane.active.is_none() && self.trading.lane.queue.is_empty();
         if !ready && let Err(reason) = cx.park_preflight_for(&preflight, None) {
             let _ = cx.fail_preflight(&preflight, not_sent(reason.venue_error().message));
             return None;
@@ -640,14 +695,32 @@ impl Derive {
         })
     }
 
+    /// Refuses the queued jobs whose caller stopped waiting, and the long placements a cancel
+    /// covers.
+    fn refuse_overdue(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.trading.lane.queue.retain(|job| {
+            let error = if job.deadline.is_some_and(|at| cx.now >= at) {
+                not_sent("This wasn’t sent because time ran out.").kind(ErrorKind::Timeout)
+            } else if let Some(reason) = cx.placement_over(job.command) {
+                let orders = job.steps.len();
+                safe_cex_engine::stopped_early(0, orders, orders, reason)
+            } else {
+                return true;
+            };
+            let _ = cx.fail_preflight(&job.custody.preflight, error);
+            false
+        });
+    }
+
     fn pump_trades(&mut self, cx: &mut Cx<'_, Pending>) {
-        if self.trading.inflight {
+        if self.trading.lane.inflight {
             return;
         }
-        if self.trading.active.is_none() {
-            self.trading.active = self.trading.queue.pop_front();
+        self.refuse_overdue(cx);
+        if self.trading.lane.active.is_none() {
+            self.trading.lane.active = self.trading.lane.queue.pop_front();
         }
-        let Some(job) = self.trading.active.as_mut() else {
+        let Some(job) = self.trading.lane.active.as_mut() else {
             return;
         };
         let custody = &mut job.custody;
@@ -659,7 +732,7 @@ impl Derive {
             self.finish_trade(cx, Ok(()));
             return;
         };
-        self.trading.inflight = true;
+        self.trading.lane.inflight = true;
         if let Err(error) = self.submit_trade(cx, step) {
             self.finish_trade(cx, Err(error));
         }
@@ -697,7 +770,7 @@ impl Derive {
                     "order"
                 };
                 let url = format!("{rest}/private/{method}");
-                if let Some(job) = &self.trading.active {
+                if let Some(job) = &self.trading.lane.active {
                     cx.command_progress(
                         job.command,
                         params
@@ -792,6 +865,7 @@ impl Derive {
         let authority = selection.authority(identity);
         let job = self
             .trading
+            .lane
             .active
             .as_mut()
             .ok_or_else(|| not_sent("Derive active trade is missing"))?;
@@ -873,8 +947,20 @@ impl Derive {
         request: Request,
         response: Result<Response<'_>, &str>,
     ) {
+        self.on_lane_of(request.command, |derive| {
+            derive.lane_response(cx, request, response)
+        })
+    }
+
+    fn lane_response(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        response: Result<Response<'_>, &str>,
+    ) {
         if self
             .trading
+            .lane
             .active
             .as_ref()
             .is_none_or(|job| job.command != request.command)
@@ -884,7 +970,7 @@ impl Derive {
         {
             return;
         }
-        self.trading.inflight = false;
+        self.trading.lane.inflight = false;
         let reply = response
             .map_err(|error| Box::new((unknown(error).kind(ErrorKind::Network), None)))
             .and_then(parse_reply);
@@ -1020,7 +1106,7 @@ impl Derive {
             return;
         }
         self.request_snapshot(cx);
-        let Some(job) = self.trading.active.as_mut() else {
+        let Some(job) = self.trading.lane.active.as_mut() else {
             return;
         };
         job.effective = true;
@@ -1051,19 +1137,32 @@ impl Derive {
         &mut self,
         retired: &safe_cex_engine::request_context::HttpOwnerRetirement,
     ) -> Option<Preflight> {
+        let ladders = &self.trading.ladders;
+        let mut jobs = ladders.active.iter().chain(&ladders.queue);
+        let ladder = jobs.any(|job| retired.matches_preflight(&job.custody.preflight));
+        self.on_lane(ladder, |derive| derive.lane_owner_retired(retired))
+    }
+
+    fn lane_owner_retired(
+        &mut self,
+        retired: &safe_cex_engine::request_context::HttpOwnerRetirement,
+    ) -> Option<Preflight> {
         self.trading
+            .lane
             .queue
             .retain(|job| !retired.matches_preflight(&job.custody.preflight));
         if self
             .trading
+            .lane
             .active
             .as_ref()
             .is_some_and(|job| retired.matches_preflight(&job.custody.preflight))
         {
-            self.trading.active = self.trading.queue.pop_front();
-            self.trading.inflight = false;
+            self.trading.lane.active = self.trading.lane.queue.pop_front();
+            self.trading.lane.inflight = false;
         }
         self.trading
+            .lane
             .active
             .as_ref()
             .filter(|job| job.custody.plan.is_none())
@@ -1071,7 +1170,13 @@ impl Derive {
     }
 
     pub(crate) fn trade_preflight_ready(&mut self, cx: &mut Cx<'_, Pending>, owner: &Preflight) {
-        if let Some(job) = &mut self.trading.active
+        let ladder = (self.trading.ladders.active.as_ref())
+            .is_some_and(|job| job.custody.preflight.owner() == owner.owner());
+        self.on_lane(ladder, |derive| derive.lane_preflight_ready(cx, owner))
+    }
+
+    fn lane_preflight_ready(&mut self, cx: &mut Cx<'_, Pending>, owner: &Preflight) {
+        if let Some(job) = &mut self.trading.lane.active
             && job.custody.preflight.owner() == owner.owner()
         {
             job.custody.ready = true;
@@ -1080,7 +1185,14 @@ impl Derive {
     }
 
     pub(crate) fn trade_plan_ready(&mut self, cx: &mut Cx<'_, Pending>, owner: &Plan) {
-        let Some(job) = &mut self.trading.active else {
+        let ladder = (self.trading.ladders.active.as_ref())
+            .and_then(|job| job.custody.plan.as_ref())
+            .is_some_and(|plan| plan.owner() == owner.owner());
+        self.on_lane(ladder, |derive| derive.lane_plan_ready(cx, owner))
+    }
+
+    fn lane_plan_ready(&mut self, cx: &mut Cx<'_, Pending>, owner: &Plan) {
+        let Some(job) = &mut self.trading.lane.active else {
             return;
         };
         if job
@@ -1116,8 +1228,8 @@ impl Derive {
     }
 
     fn finish_trade(&mut self, cx: &mut Cx<'_, Pending>, result: Result<(), VenueError>) {
-        self.trading.inflight = false;
-        if let Some(job) = self.trading.active.take() {
+        self.trading.lane.inflight = false;
+        if let Some(job) = self.trading.lane.active.take() {
             let result = match result {
                 Err(mut error) => {
                     // Once one leg took effect, a later refusal is not "nothing happened".

@@ -937,6 +937,9 @@ impl KrakenSpot {
             cx.notice_error(Level::Warn, code::REQUEST_FAILED, &error);
             return;
         };
+        if self.sweep_goes_on(cx, &error) {
+            return;
+        }
         cx.notice(Level::Warn, code::ORDER_REJECTED, &error.message);
         self.trade_failed(cx, error);
     }

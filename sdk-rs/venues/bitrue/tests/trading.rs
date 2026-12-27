@@ -1575,3 +1575,72 @@ fn a_long_scaled_order_stays_inside_the_order_limit() {
         );
     }
 }
+
+use safe_cex_engine::test_support::LADDER;
+const TURN_MS: f64 = 100.;
+fn long_ladder(
+    legs: usize,
+    commands: Vec<(usize, Command)>,
+) -> safe_cex_engine::test_support::Interrupted {
+    let mut h = Harness::new();
+    h.order(0.0);
+    let order: PlaceOrderOpts = serde_json::from_str(
+        r#"{"symbol":"E-BTC-USDT","type":"limit","side":"buy","amount":0.003,"price":2000}"#,
+    )
+    .unwrap();
+    let orders = vec![order; legs];
+    let now = h.now;
+    safe_cex_engine::test_support::interrupted(&mut h.e, now, orders, commands, |r, n| {
+        (r.method == Method::Post && r.url.contains("/fapi/v2/"))
+            .then(|| format!(r#"{{"code":"0","data":{{"orderId":{}}}}}"#, n + 1))
+    })
+}
+
+/// TEAL-1219: a cancel that covers a long scaled order ends it, and does not wait for it.
+#[test]
+fn a_cancel_ends_a_long_scaled_order_within_a_turn() {
+    for (cancel, cancelled) in [
+        (
+            Command::CancelOrders {
+                command: 2,
+                ids: vec!["3".into()],
+            },
+            1,
+        ),
+        (
+            Command::CancelSymbolOrders {
+                command: 2,
+                symbol: "E-BTC-USDT".into(),
+            },
+            // The leg in flight when it came, and the order that already rested, too.
+            51,
+        ),
+    ] {
+        let run = long_ladder(200, vec![(50, cancel)]);
+        assert_eq!(run.count("/fapi/v2/order"), 50, "{:?}", run.ended);
+        assert_eq!(run.count("/fapi/v2/cancel"), cancelled);
+        assert!(run.at("/fapi/v2/cancel") - run.sent[49].0 <= TURN_MS);
+        let (placed, words) = run.stopped(LADDER);
+        assert_eq!(placed, 50);
+        assert!(
+            words.contains("weren’t sent because you cancelled the orders"),
+            "{words}"
+        );
+        let outcome = run.result(LADDER).as_ref().unwrap_err().outcome;
+        assert_ne!(outcome, Some(safe_cex_engine::Outcome::Unknown));
+        assert!(run.result(2).is_ok(), "{:?}", run.result(2));
+    }
+}
+
+#[test]
+fn an_unrelated_cancel_does_not_wait_for_a_long_scaled_order() {
+    let cancel = Command::CancelOrders {
+        command: 2,
+        ids: vec!["2334151155877155281".into()],
+    };
+    let run = long_ladder(200, vec![(50, cancel)]);
+    assert!(run.at("/fapi/v2/cancel") - run.sent[49].0 <= TURN_MS);
+    assert!(run.result(2).is_ok(), "{:?}", run.result(2));
+    assert_eq!(run.count("/fapi/v2/order"), 200);
+    assert!(run.result(LADDER).is_ok());
+}

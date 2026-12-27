@@ -1153,3 +1153,34 @@ fn a_long_spot_scaled_order_stays_inside_the_order_limit() {
         );
     }
 }
+
+/// TEAL-1219: a symbol's cancel ends a long scaled order, and only its leg in flight goes first.
+#[test]
+fn a_symbol_cancel_ends_a_long_spot_scaled_order_within_a_turn() {
+    use safe_cex_engine::test_support::{LADDER, interrupted};
+    let mut h = ready(Variant::Spot);
+    let now = h.now;
+    let orders = vec![order(Variant::Spot, r#""postOnly":false"#); 200];
+    let cancel = safe_cex_engine::Command::CancelSymbolOrders {
+        command: 2,
+        symbol: "BTCUSDT".into(),
+    };
+    let run = interrupted(&mut h.engine, now, orders, vec![(50, cancel)], |r, n| {
+        if r.method == safe_cex_engine::Method::Delete {
+            return Some("[]".into());
+        }
+        (r.url.contains("/api/v3/order")).then(|| format!(r#"{{"orderId":{}}}"#, n + 1))
+    });
+    let (placed, words) = run.stopped(LADDER);
+    assert_eq!(placed, 50, "{words}");
+    assert!(
+        words.contains("weren’t sent because you cancelled the orders"),
+        "{words}"
+    );
+    let outcome = run.result(LADDER).as_ref().unwrap_err().outcome;
+    assert_ne!(outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert_eq!(run.count("Post"), 50);
+    let cancelled = run.at("Delete");
+    assert!(cancelled > run.sent[49].0 && cancelled - run.sent[49].0 <= 200.);
+    assert!(run.result(2).is_ok(), "{:?}", run.result(2));
+}

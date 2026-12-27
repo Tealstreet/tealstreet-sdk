@@ -883,3 +883,95 @@ fn a_long_scaled_order_stays_inside_the_order_limit() {
         assert!(ladder.most_in(5_000.) <= 5, "{}", ladder.most_in(5_000.));
     }
 }
+
+const TURN_MS: f64 = 1_700.;
+/// Nonces are shared by key across this process, so each run signs with its own.
+fn long_ladder(
+    key: &str,
+    legs: usize,
+    commands: Vec<(usize, Command)>,
+) -> safe_cex_engine::test_support::Interrupted {
+    let mut h = Harness::seeded(Harness::booted_as(WALLET, signer_from(key)));
+    let order = opts(serde_json::json!({
+        "symbol":"ETHUSDC","type":"limit","side":"buy","amount":0.5,"price":2900.5,
+    }));
+    let orders = vec![order; legs];
+    safe_cex_engine::test_support::interrupted(&mut h.e, NOW, orders, commands, |r, n| {
+        match r.url.rsplit('/').next().unwrap() {
+            "order" => Some(PLACED.replace("o-7", &format!("o-{n}"))),
+            "replace" => Some(PLACED.replace("o-7", "r-1")),
+            "cancel" => Some(PLACED.replace(r#""open""#, r#""cancelled""#)),
+            "cancel_by_instrument" => Some(r#"{"result":0}"#.into()),
+            _ => None,
+        }
+    })
+}
+use safe_cex_engine::test_support::LADDER;
+
+/// TEAL-1219: a cancel that covers a long scaled order ends it, and does not wait for it.
+#[test]
+fn a_cancel_ends_a_long_scaled_order_within_a_turn() {
+    for (key, cancel) in [
+        (
+            "a1",
+            Command::CancelOrders {
+                command: 2,
+                ids: vec!["o-3".into()],
+            },
+        ),
+        (
+            "a2",
+            Command::CancelSymbolOrders {
+                command: 2,
+                symbol: "ETHUSDC".into(),
+            },
+        ),
+    ] {
+        let run = long_ladder(key, 100, vec![(20, cancel)]);
+        assert_eq!(run.count("/private/order"), 20, "{:?}", run.ended);
+        assert!(run.at("/private/cancel") - run.sent[19].0 <= TURN_MS);
+        let (placed, words) = run.stopped(LADDER);
+        assert_eq!(placed, 20);
+        assert!(
+            words.contains("weren’t sent because you cancelled the orders"),
+            "{words}"
+        );
+        let outcome = run.result(LADDER).as_ref().unwrap_err().outcome;
+        assert_ne!(outcome, Some(safe_cex_engine::Outcome::Unknown));
+        assert!(run.result(2).is_ok(), "{:?}", run.result(2));
+    }
+}
+
+#[test]
+fn an_unrelated_amend_runs_between_two_legs() {
+    let amend = Command::AmendOrder {
+        command: 2,
+        id: "o-1".into(),
+        price: Some(2_901.),
+        amount: None,
+    };
+    let run = long_ladder("a3", 100, vec![(20, amend)]);
+    assert!(run.at("/private/replace") - run.sent[19].0 <= TURN_MS);
+    assert!(run.result(2).is_ok(), "{:?}", run.result(2));
+    assert_eq!(run.count("/private/order"), 100);
+    assert!(run.result(LADDER).is_ok(), "{:?}", run.result(LADDER));
+}
+
+#[test]
+fn a_placement_queued_past_its_deadline_is_never_sent() {
+    let second = Command::PlaceOrders {
+        command: 2,
+        orders: vec![
+            opts(serde_json::json!({
+                "symbol":"ETHUSDC","type":"limit","side":"buy","amount":0.5,"price":2800,
+            }));
+            2
+        ],
+    };
+    let run = long_ladder("a4", 100, vec![(1, second)]);
+    assert!(run.result(LADDER).is_ok());
+    assert_eq!(run.count("/private/order"), 100);
+    let refused = run.result(2).as_ref().unwrap_err();
+    assert_eq!(refused.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert_eq!(refused.message, "This wasn’t sent because time ran out.");
+}

@@ -4494,3 +4494,34 @@ fn a_long_scaled_order_stays_inside_the_order_limit() {
         assert!(ladder.most_in(1_000.) <= 10, "{}", ladder.most_in(1_000.));
     }
 }
+
+/// TEAL-1219: a symbol's cancel ends a long scaled order, and only its leg in flight goes first.
+#[test]
+fn a_symbol_cancel_ends_a_long_scaled_order_within_a_turn() {
+    use safe_cex_engine::test_support::{LADDER, interrupted};
+    let mut h = Harness::new(None);
+    let orders = vec![opts(); 200];
+    let cancel = safe_cex_engine::Command::CancelSymbolOrders {
+        command: 2,
+        symbol: "BTCUSDT".into(),
+    };
+    let run = interrupted(&mut h.engine, 1_000., orders, vec![(50, cancel)], |r, n| {
+        if r.method == safe_cex_engine::Method::Delete {
+            return Some(r#"{"code":0,"data":{"success":[],"failed":[]}}"#.into());
+        }
+        (r.url.contains("/trade/order"))
+            .then(|| format!(r#"{{"code":0,"data":{{"orderId":{}}}}}"#, n + 1))
+    });
+    let (placed, words) = run.stopped(LADDER);
+    assert_eq!(placed, 50, "{words}");
+    assert!(
+        words.contains("weren’t sent because you cancelled the orders"),
+        "{words}"
+    );
+    let outcome = run.result(LADDER).as_ref().unwrap_err().outcome;
+    assert_ne!(outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert_eq!(run.count("Post"), 50);
+    let cancelled = run.at("Delete");
+    assert!(cancelled > run.sent[49].0 && cancelled - run.sent[49].0 <= 200.);
+    assert!(run.result(2).is_ok(), "{:?}", run.result(2));
+}

@@ -2,8 +2,38 @@
 //! A venue with no batch call sends each order on its own, and past the limit the rest are
 //! refused or left unconfirmed. Single orders, cancels and reads never wait here, but a single
 //! order the venue has to split into many lots does.
+//!
+//! A cancel of everything on a symbol ends such a placement first: its unsent orders are never
+//! sent, the one in flight is answered, and only then does the cancel run, so it covers that one.
 
-use crate::CommandId;
+use crate::model::{OrderType, PlaceOrderOpts};
+use crate::{Command, CommandId, Outcome, VenueError};
+
+/// Why a stopped placement's remaining orders were not sent, ending "weren’t sent because".
+pub(crate) const CANCELLED: &str = "you cancelled the orders";
+pub(crate) const OUT_OF_TIME: &str = "time ran out";
+
+/// Whether a placement's next order may go.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OrderTurn {
+    Go,
+    /// Ask again after this many ms.
+    Wait(f64),
+    /// None of its remaining orders may be sent, and why.
+    Stop(&'static str),
+}
+
+/// Ends a part-sent placement: `placed` of `orders` went in and `unsent` never left.
+pub fn stopped_early(placed: usize, orders: usize, unsent: usize, reason: &str) -> VenueError {
+    let mut error = VenueError::new(format!(
+        "Placed {placed} of {orders} orders. {unsent} weren’t sent because {reason}."
+    ));
+    error.presents = true;
+    if placed == 0 {
+        error = error.outcome(Outcome::NotSent);
+    }
+    error
+}
 
 /// How fast one exchange takes a placement's orders: `free` at once, then one per `gap_ms`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -47,43 +77,145 @@ pub fn too_many_orders(venue: &str, most: usize, orders: usize) -> Option<String
     })
 }
 
+struct Placement {
+    command: CommandId,
+    /// How many more requests it may send without a turn.
+    at_once: u32,
+    /// Several orders, at least one of which can rest.
+    ladder: bool,
+    symbols: Vec<String>,
+    deadline: Option<f64>,
+    stopped: bool,
+}
+impl Placement {
+    fn over(&self, now: f64) -> Option<&'static str> {
+        if self.stopped {
+            return Some(CANCELLED);
+        }
+        (self.deadline.is_some_and(|at| now >= at)).then_some(OUT_OF_TIME)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct OrderPace {
     pub(crate) limit: Option<OrderLimit>,
-    /// Live placements, each with how many more requests it may send without a turn.
-    commands: Vec<(CommandId, u32)>,
+    /// Live placements.
+    commands: Vec<Placement>,
     /// When every order sent so far, `gap_ms` apart, would have gone out.
     paced_to: f64,
+    /// Cancels waiting for the placements they stopped, with the caller-wait receipt each carries.
+    held: Vec<(Command, Option<u64>, Vec<CommandId>)>,
 }
 impl OrderPace {
-    /// Notes a placement of `orders` orders; `live` says which noted commands still run.
+    /// Notes a placement; `live` says which noted commands still run.
     pub(crate) fn note(
         &mut self,
         command: CommandId,
-        orders: usize,
+        orders: &[PlaceOrderOpts],
+        deadline: Option<f64>,
         live: impl Fn(CommandId) -> bool,
     ) {
         self.commands
-            .retain(|(held, _)| *held != command && live(*held));
-        let at_once = if orders > 1 { 0 } else { ONE_ORDER_REQUESTS };
-        self.commands.push((command, at_once));
+            .retain(|held| held.command != command && live(held.command));
+        let several = orders.len() > 1;
+        let mut symbols: Vec<String> = Vec::new();
+        for order in orders {
+            if !symbols.contains(&order.symbol) {
+                symbols.push(order.symbol.clone());
+            }
+        }
+        self.commands.push(Placement {
+            command,
+            at_once: if several { 0 } else { ONE_ORDER_REQUESTS },
+            ladder: several && orders.iter().any(|order| order.kind != OrderType::Market),
+            symbols,
+            deadline,
+            stopped: false,
+        });
     }
 
-    /// Takes `command`'s next turn, or says when to ask again.
-    pub(crate) fn take_turn(&mut self, command: CommandId, now: f64) -> Option<f64> {
-        let limit = self.limit?;
-        let (_, at_once) = (self.commands.iter_mut()).find(|(held, _)| *held == command)?;
-        if *at_once > 0 {
-            *at_once -= 1;
-            return None;
+    /// Takes `command`'s next turn, or says when to ask again or that it is over.
+    pub(crate) fn take_turn(&mut self, command: CommandId, now: f64) -> OrderTurn {
+        let Some(limit) = self.limit else {
+            return OrderTurn::Go;
+        };
+        let Some(own) = (self.commands.iter_mut()).find(|held| held.command == command) else {
+            return OrderTurn::Go;
+        };
+        if let Some(reason) = own.over(now) {
+            return OrderTurn::Stop(reason);
+        }
+        if own.at_once > 0 {
+            own.at_once -= 1;
+            return OrderTurn::Go;
         }
         let paced_to = self.paced_to.max(now) + limit.gap_ms;
         let turn = paced_to - (f64::from(limit.free) + 1.) * limit.gap_ms;
         if turn >= now + 1. {
-            return Some(turn);
+            return OrderTurn::Wait(turn - now);
         }
         self.paced_to = paced_to;
-        None
+        OrderTurn::Go
+    }
+
+    /// Whether `command` is a spaced placement of several orders, which others must not wait for.
+    pub(crate) fn is_ladder(&self, command: CommandId) -> bool {
+        self.limit.is_some()
+            && (self.commands.iter()).any(|held| held.command == command && held.ladder)
+    }
+
+    /// Why `command` may send nothing more, without taking its turn.
+    pub(crate) fn over(&self, command: CommandId, now: f64) -> Option<&'static str> {
+        self.limit?;
+        let mut own = self.commands.iter().filter(|held| held.command == command);
+        own.next()?.over(now)
+    }
+
+    /// `command`'s unsent orders are never sent.
+    pub(crate) fn stop(&mut self, command: CommandId) {
+        for held in &mut self.commands {
+            held.stopped |= held.command == command;
+        }
+    }
+
+    /// Stops the placements a cancel of `symbol` (empty: every symbol) covers and names the live
+    /// ones. One order with its stop and target runs on: a market close must still go out.
+    pub(crate) fn stop_covered(
+        &mut self,
+        symbol: &str,
+        live: impl Fn(CommandId) -> bool,
+    ) -> Vec<CommandId> {
+        if self.limit.is_none() {
+            return Vec::new();
+        }
+        (self.commands.iter_mut())
+            .filter(|held| held.ladder && live(held.command))
+            .filter(|held| symbol.is_empty() || held.symbols.iter().any(|own| own == symbol))
+            .map(|held| {
+                held.stopped = true;
+                held.command
+            })
+            .collect()
+    }
+
+    pub(crate) fn hold(&mut self, cancel: Command, receipt: Option<u64>, behind: Vec<CommandId>) {
+        self.held.push((cancel, receipt, behind));
+    }
+
+    /// Whether a waiting cancel carries this caller-wait receipt.
+    pub(crate) fn carries(&self, receipt: u64) -> bool {
+        self.held.iter().any(|(_, held, _)| *held == Some(receipt))
+    }
+
+    /// The cancels whose placements have all ended, in arrival order.
+    pub(crate) fn ready(
+        &mut self,
+        live: impl Fn(CommandId) -> bool,
+    ) -> Vec<(Command, Option<u64>)> {
+        self.held
+            .extract_if(.., |(_, _, behind)| !behind.iter().any(|id| live(*id)))
+            .map(|(cancel, receipt, _)| (cancel, receipt))
+            .collect()
     }
 }
 
@@ -91,19 +223,37 @@ impl OrderPace {
 mod tests {
     use super::*;
 
-    /// When each of `orders` goes out if every answer is instant.
-    fn sent(limit: OrderLimit, orders: usize) -> Vec<f64> {
-        let mut pace = OrderPace {
+    fn orders(kind: OrderType, symbols: &[&str]) -> Vec<PlaceOrderOpts> {
+        (symbols.iter())
+            .map(|symbol| {
+                let order = r#"{"symbol":"","type":"limit","side":"buy","amount":1,"price":1}"#;
+                let mut order: PlaceOrderOpts = serde_json::from_str(order).unwrap();
+                order.kind = kind;
+                order.symbol = (*symbol).into();
+                order
+            })
+            .collect()
+    }
+    fn limits(count: usize) -> Vec<PlaceOrderOpts> {
+        orders(OrderType::Limit, &vec!["A"; count])
+    }
+    fn paced(limit: OrderLimit) -> OrderPace {
+        OrderPace {
             limit: Some(limit),
             ..OrderPace::default()
-        };
-        pace.note(1, orders, |_| true);
+        }
+    }
+
+    /// When each of `orders` goes out if every answer is instant.
+    fn sent(limit: OrderLimit, orders: usize) -> Vec<f64> {
+        let mut pace = paced(limit);
+        pace.note(1, &limits(orders), None, |_| true);
         let mut now = 1_000.;
         (0..orders)
             .map(|_| {
-                while let Some(at) = pace.take_turn(1, now) {
-                    assert!(at > now);
-                    now = at;
+                while let OrderTurn::Wait(ms) = pace.take_turn(1, now) {
+                    assert!(ms > 0.);
+                    now += ms;
                 }
                 now
             })
@@ -142,21 +292,60 @@ mod tests {
 
     #[test]
     fn only_several_orders_or_one_in_many_lots_wait() {
-        let mut pace = OrderPace {
-            limit: Some(OrderLimit::per(5, 5_000)),
-            ..OrderPace::default()
-        };
-        pace.note(1, 1, |_| true);
-        pace.note(2, 3, |_| true);
-        assert!(pace.take_turn(2, 0.).is_none());
-        assert!(pace.take_turn(2, 0.).is_some());
+        let mut pace = paced(OrderLimit::per(5, 5_000));
+        pace.note(1, &limits(1), None, |_| true);
+        pace.note(2, &limits(3), None, |_| true);
+        let waits = |turn| matches!(turn, OrderTurn::Wait(_));
+        assert_eq!(pace.take_turn(2, 0.), OrderTurn::Go);
+        assert!(waits(pace.take_turn(2, 0.)));
         assert!(
-            (0..3).all(|_| pace.take_turn(1, 0.).is_none()),
+            (0..3).all(|_| pace.take_turn(1, 0.) == OrderTurn::Go),
             "one order, its stop-loss and its take-profit"
         );
-        assert!(pace.take_turn(1, 0.).is_some(), "one order's further lots");
-        assert!(pace.take_turn(3, 0.).is_none(), "another command");
-        pace.note(4, 2, |held| held != 2);
-        assert_eq!(pace.commands, [(1, 0), (4, 0)]);
+        assert!(waits(pace.take_turn(1, 0.)), "one order's further lots");
+        assert_eq!(pace.take_turn(3, 0.), OrderTurn::Go, "another command");
+        assert!(pace.is_ladder(2) && !pace.is_ladder(1) && !pace.is_ladder(3));
+        pace.note(4, &limits(2), None, |held| held != 2);
+        let noted: Vec<_> = pace.commands.iter().map(|held| held.command).collect();
+        assert_eq!(noted, [1, 4]);
+    }
+
+    #[test]
+    fn a_cancel_stops_only_the_ladders_it_covers() {
+        let mut pace = paced(OrderLimit::per(5, 5_000));
+        pace.note(1, &limits(2), None, |_| true);
+        pace.note(2, &orders(OrderType::Limit, &["B", "B"]), None, |_| true);
+        pace.note(3, &limits(1), None, |_| true);
+        let closes = orders(OrderType::Market, &["A", "A"]);
+        pace.note(4, &closes, None, |_| true);
+        assert_eq!(pace.stop_covered("A", |_| true), [1]);
+        assert_eq!(pace.take_turn(1, 0.), OrderTurn::Stop(CANCELLED));
+        assert_eq!(pace.take_turn(2, 0.), OrderTurn::Go);
+        assert_eq!(pace.stop_covered("", |id| id != 1), [2]);
+        assert_eq!(pace.take_turn(3, 0.), OrderTurn::Go);
+        pace.limit = None;
+        assert!(pace.stop_covered("", |_| true).is_empty());
+    }
+
+    #[test]
+    fn a_held_cancel_goes_once_every_placement_it_stopped_has_ended() {
+        let mut pace = OrderPace::default();
+        let cancel = Command::CancelSymbolOrders {
+            command: 9,
+            symbol: "A".into(),
+        };
+        pace.hold(cancel, Some(5), vec![1, 2]);
+        assert!(pace.carries(5) && !pace.carries(6));
+        assert!(pace.ready(|id| id == 2).is_empty());
+        assert_eq!(pace.ready(|_| false).len(), 1);
+        assert!(!pace.carries(5));
+    }
+
+    #[test]
+    fn a_placement_past_its_callers_deadline_sends_nothing_more() {
+        let mut pace = paced(OrderLimit::per(10, 1_000));
+        pace.note(1, &limits(2), Some(100.), |_| true);
+        assert_eq!(pace.take_turn(1, 99.), OrderTurn::Go);
+        assert_eq!(pace.take_turn(1, 100.), OrderTurn::Stop(OUT_OF_TIME));
     }
 }

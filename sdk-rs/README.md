@@ -367,6 +367,16 @@ itself (Orderly, Kraken Spot). Do not add a second pace inside a venue, and do n
 after each leg: read once, after the last. `test_support::ladder` drives a long placement in tests;
 `prepared_actions` does not space orders. The TS reference's copy is `reference/ladderPace.ts`.
 
+A cancel of a whole symbol or account ends the spaced placements of several orders it covers: the
+engine marks them stopped, holds the cancel until the leg in flight is answered, then runs it, so it
+covers that leg too. Unsent legs are never sent ("Placed N of M orders. K weren’t sent because …").
+A placement of market orders only, or one order with its stop and target, runs on. A placement past
+its caller's deadline stops the same way. Managed legs are refused at `prepare_http_signing`; a venue
+that asks `Cx::order_turn` gets `OrderTurn::Stop`. A venue that runs one job at a time (Kraken Spot,
+Orderly, Derive, Bitrue) must also let every other command run between two legs (`Cx::is_ladder`),
+end the ladder when one of its orders is cancelled by id (`Cx::stop_ladder`), and refuse a queued job
+whose `Cx::command_deadline` has passed. `test_support::interrupted` drives all of this in tests.
+
 A command whose plan is reserved whole (Backpack, Binance, ApeX with room for one resend each) holds
 at most `MAX_PLANNED_ORDERS`; past it `too_many_orders` refuses the whole command `NotSent`.
 
