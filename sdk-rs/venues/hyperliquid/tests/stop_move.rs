@@ -340,6 +340,11 @@ fn a_closed_position_is_cleaned_up_only_on_a_fresh_read() {
                 _ => None,
             })
             .expect("a fresh position read");
+        // TEAL-797: the move waits on it, so background reads cannot hold it back.
+        assert_eq!(
+            m.e.http_read_class(read.id),
+            safe_cex_engine::HttpReadClass::Critical
+        );
         let body = state(3100., still_open).to_string();
         let actions = m.answer(&read, &body);
         m.clock.0.extend(actions);
@@ -580,7 +585,7 @@ fn refusing_cancels(m: &mut Moving, until: f64, mut refuse: usize) -> Vec<Action
     }
 }
 
-// TEAL-797: a cancel refused before it was sent left the old stop open: say so plainly. It is
+// TEAL-797: a cancel refused before it was sent was not cancelled: say so plainly. It is
 // not tried again: the engine seals a command with a failed write as failed.
 #[test]
 fn a_cancel_that_never_leaves_says_the_old_stop_is_still_open() {
@@ -590,12 +595,8 @@ fn a_cancel_that_never_leaves_says_the_old_stop_is_still_open() {
     let actions = refusing_cancels(&mut m, 5000., 1);
     assert!(writes(&actions).is_empty(), "{actions:?}");
     let error = failure(&actions).expect("told");
-    let told = "The new BTC-PERP stop at 75 is open, and the old one at 80 is still open too";
+    // "may still be open" keeps NX's order-risk toast on screen.
+    let told = "The new BTC-PERP stop at 75 is open, and the old one at 80 was not cancelled, so it may still be open too";
     assert!(error.message.contains(told), "{}", show_error(error));
-    assert!(
-        !error.message.contains("may still be open"),
-        "{}",
-        show_error(error)
-    );
     assert_eq!(m.e.store().order("9").unwrap().status, OrderStatus::Open);
 }

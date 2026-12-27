@@ -1487,8 +1487,8 @@ impl Hyperliquid {
             );
         }
     }
-    /// An order write waits on this list: a fence read, critical and unstaged, so it never
-    /// waits behind background reads or history (TEAL-797).
+    /// An order write waits on this list. On perps it is a fence read, critical and unstaged, so
+    /// it never waits behind background reads or history (TEAL-797); spot keeps its own refresh.
     pub(crate) fn read_orders_for_write(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.spot {
             self.schedule_orders(cx);
@@ -2489,10 +2489,23 @@ impl Hyperliquid {
             .get(dex)
             .is_some_and(|committed| *committed >= read)
     }
-    /// Reads `symbol`'s dex unless a read of it is already out.
+    /// Reads `symbol`'s dex unless a read of it is already out. A stop move waits on it, so it
+    /// is a fence read and a queued one is promoted: never behind background reads (TEAL-797).
     pub(crate) fn read_state_of(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
         let dex = self.dex_of(cx, symbol).to_owned();
+        if self.account.inflight.contains(&format!("state:{dex}")) {
+            if let Some(read) = self.account.reads.iter_mut().find(|read| {
+                matches!(&read.continuation,
+                    ReadContinuation::Account(Request::State { dex: queued, .. }) if queued == &dex)
+            }) {
+                read.priority = ReadPriority::Foreground;
+                self.pump_reads(cx);
+            }
+            return;
+        }
+        self.account.fence_read = true;
         self.refresh_state(cx, &dex);
+        self.account.fence_read = false;
     }
     fn dex_key(&self, dex: &str) -> u8 {
         self.dex_names

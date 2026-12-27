@@ -98,11 +98,12 @@ impl StopMove {
             Stage::Clearing if unsent && self.listed(store).is_none() => {
                 return Some(format!("The old {symbol} stop at {from} was kept."));
             }
-            // The cancel never left, so the old stop is still open: say so, not "may be".
+            // The cancel never left: say so plainly. "may still be open" keeps NX's order-risk toast
+            // up, and stays true if the old stop fired meanwhile.
             Stage::Clearing if unsent => {
                 let to = self.to;
                 return Some(format!(
-                    "The new {symbol} stop at {to} is open, and the old one at {from} is still open too. Cancel the old one from your open orders."
+                    "The new {symbol} stop at {to} is open, and the old one at {from} was not cancelled, so it may still be open too. Cancel it from your open orders."
                 ));
             }
             _ => {}
