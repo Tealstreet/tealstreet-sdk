@@ -510,7 +510,7 @@ fn twap_ends_are_seen_when_they_leave_the_state_map() {
 struct Venue {
     store: RefCell<AlgoStore>,
     outcome: Cell<Option<Outcome>>,
-    /// Commands that arrived carrying a host authority.
+    /// Commands that arrived carrying a host authority, or as an algo's own placement.
     authorized: Cell<usize>,
 }
 
@@ -531,6 +531,11 @@ impl AccountPort for Venue {
             error.outcome = outcome;
             Err(error)
         })
+    }
+    /// As a venue that answers first and refuses afterwards (TEAL-1287).
+    fn place(&self, command: Command) -> CommandFuture {
+        self.authorized.set(self.authorized.get() + 1);
+        self.command(command)
     }
     fn command_with_authority(
         &self,
@@ -1406,4 +1411,24 @@ fn a_risk_event_outlives_a_full_queue_of_fills() {
         queued[0].body,
         AccountBody::RiskAutoStopFailed { .. }
     ));
+}
+
+/// TEAL-1287: an algo's placement goes through the port that waits for the venue's decision, and
+/// its late refusal is reported like any other.
+#[tokio::test(start_paused = true)]
+async fn a_late_refusal_of_an_algos_placement_is_reported() {
+    let (tap, notifier) = tap(true, false);
+    let venue = Rc::new(Venue {
+        store: RefCell::new(store(Vec::new())),
+        outcome: Cell::new(Some(Outcome::Rejected)),
+        authorized: Cell::new(0),
+    });
+    let port = RejectTap {
+        port: venue.clone(),
+        tap,
+        algo: AlgoType::Twap,
+    };
+    assert!(port.place(place()).await.is_err());
+    assert_eq!(venue.authorized.get(), 1, "through the port's own place");
+    assert_eq!(sent(&notifier).len(), 1);
 }

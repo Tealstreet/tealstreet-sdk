@@ -570,7 +570,8 @@ async fn a_negotiated_pump_patches_native_sections_against_its_own_last_send() {
                 Arc::default(),
                 None,
                 rate_rx,
-            ));
+LateDecisions::new("testvenue"),
+));
             let rows = |pnl: f64| {
                 encode(&json!([{"id": "p1", "symbol": "BTCUSDT", "pnl": pnl}, {"id": "p2", "symbol": "ETHUSDT", "pnl": 0.0}]))
             };
@@ -641,6 +642,7 @@ async fn saturated_pump(change_interval: bool) {
         Arc::default(),
         None,
         rate_rx,
+        LateDecisions::new("testvenue"),
     ));
     input
         .send(Outgoing::Frame(bytes(&snapshot).into()))

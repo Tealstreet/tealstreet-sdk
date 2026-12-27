@@ -562,6 +562,15 @@ in that file lists the venues this is on for: Paradex. It needs no host option a
 request. The source must be a build that emits `order.accepted`: with an older exchange server
 every good placement reads as unknown after 5 seconds, so roll the servers before the page.
 
+TWAP slices, chase orders and DELEGATED placements are sent from Rust, where that file cannot
+run, so `safe_cex_algos::decisions` holds them by the same rules and the same 5 seconds
+(TEAL-1287), on Paradex. An algo places through `AlgoCx::place`; a DELEGATED client's answer is
+held in the server's `session/late_decisions.rs`, which also drops the separate error for a
+refusal the receipt tells. A slice refused late counts as not traded, one never decided halts the
+TWAP as unknown, and a chase stops with the venue's reason or prices a post-only refusal again.
+Exec's own orders and Auto SL's writes do not wait. Change both files together. The Cargo feature
+`late-decisions` keeps the code out of every other venue's WASM.
+
 It applies only to venues in that file's list: Paradex, ApeX, KuCoin, MEXC, BloFin and
 Lighter. Add one only when its stream is known to decide every order: elsewhere a good
 placement would read as unknown.

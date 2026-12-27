@@ -21,6 +21,10 @@ thread_local! {
 #[path = "algo_ticker_read_tests.rs"]
 mod ticker_reads;
 
+#[cfg(feature = "paradex")]
+#[path = "algo_late_decision_tests.rs"]
+mod late_decisions;
+
 struct TestVenue {
     commands: Rc<RefCell<Vec<Command>>>,
     next_order: u32,
@@ -39,6 +43,10 @@ impl Venue for TestVenue {
             order.id = id.into();
             let error = VenueError::post_only_refused("cancelled", "post_only");
             cx.exchange_cancelled(&order, CancelReason::PostOnly, &error);
+            return;
+        }
+        #[cfg(feature = "paradex")]
+        if late_decisions::message(cx, text) {
             return;
         }
         if let Some(bid) = text.strip_prefix("ticker ") {

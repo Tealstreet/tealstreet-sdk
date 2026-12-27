@@ -1,5 +1,6 @@
 //! Server-side algos (chaser, TWAP, exec) for one private account: an
 //! `AccountPort` over `AccountHandle`, run on an engine thread's `LocalSet`.
+use safe_cex_algos::decisions::decides_after_answer;
 use safe_cex_algos::projection::{self, Snapshot};
 use safe_cex_algos::{AccountPort, AlgoCx, AlgoStore, Change, CommandFuture, Registry, Scope};
 use safe_cex_chaser::ActiveChaser;
@@ -990,6 +991,8 @@ pub(crate) struct Port {
     dispatched_authorities: RefCell<Vec<safe_cex_engine::CommandAuthority>>,
     /// The algos' own orders a stop has yet to see cancelled.
     own_orders: stop::OwnOrders,
+    /// What the venue has decided on recent orders, for a placement that waits for it.
+    decisions: Rc<safe_cex_algos::decisions::Decisions>,
 }
 
 #[path = "algo_stop.rs"]
@@ -1304,14 +1307,14 @@ async fn run_automation_orders(
             } else {
                 started.store(true, Ordering::Release);
                 pending.get_or_insert_with(|| AutomationSent::new(&running));
-                Ok(port.dispatch(
+                Ok(port.once_decided(port.dispatch(
                     typed,
                     false,
                     authority.clone(),
                     None,
                     AUTOMATION_ORIGIN,
                     audit.clone(),
-                ))
+                )))
             }
         };
         let sent = match sent {
@@ -1384,6 +1387,7 @@ impl Port {
             tap: None,
             dispatched_authorities: RefCell::default(),
             own_orders: stop::OwnOrders::default(),
+            decisions: Default::default(),
         }
     }
 
@@ -1880,7 +1884,24 @@ impl Port {
         change
     }
 
+    /// `sent`, a placement, once this venue has taken or refused its orders (TEAL-1287).
+    fn once_decided(&self, sent: CommandFuture) -> CommandFuture {
+        if !decides_after_answer(&self.who.venue) {
+            return sent;
+        }
+        let decisions = self.decisions.clone();
+        Box::pin(async move { decisions.decided(sent).await })
+    }
+
     fn settle(&self, notice: &Value) {
+        if notice["type"] == "event" && decides_after_answer(&self.who.venue) {
+            self.decisions.note(
+                notice["code"].as_str().unwrap_or(""),
+                notice["message"].as_str().unwrap_or(""),
+                |field| event_field(notice, field),
+            );
+            return;
+        }
         let Some(id) = notice["command"]
             .as_u64()
             .and_then(|id| u32::try_from(id).ok())
@@ -1909,6 +1930,15 @@ impl Port {
         };
         self.resident_commands.borrow_mut().remove(&id);
         let _ = waiter.sender.send(settled);
+    }
+}
+
+/// An engine event's field as text.
+pub(crate) fn event_field(notice: &Value, field: &str) -> Option<String> {
+    match notice["fields"].get(field)? {
+        Value::Null => None,
+        Value::String(text) => Some(text.clone()),
+        other => Some(other.to_string()),
     }
 }
 
@@ -2385,6 +2415,7 @@ pub(crate) async fn run_with_identity(
         #[cfg(test)]
         dispatched_authorities: RefCell::default(),
         own_orders: stop::OwnOrders::default(),
+        decisions: Default::default(),
     });
     let scope = Scope::new();
     let cx = AlgoCx::new(port.clone(), scope.clone());
@@ -3426,6 +3457,46 @@ mod tests {
         Port::on(account)
     }
 
+    /// TEAL-1287: a placement waits for Paradex's decision, heard on the algo feed before or after
+    /// its answer; another venue's answer stands at once.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_placement_waits_for_the_venues_decision_heard_on_the_feed() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (account, _inbox) = test_account();
+                let answered =
+                    || -> CommandFuture { Box::pin(async { Ok(r#"["o1"]"#.to_owned()) }) };
+                let refusal = json!({"type": "event", "level": "error", "code": "order.rejected",
+            "message": "Paradex order rejected: X",
+            "fields": {"orderId": "o1", "orderType": "limit"}});
+                for (venue, refused_first) in
+                    [("paradex", true), ("paradex", false), ("bybit", true)]
+                {
+                    let mut port = test_port(&account);
+                    port.who.venue = venue.into();
+                    if refused_first {
+                        port.settle(&refusal);
+                    }
+                    let placed = port.once_decided(answered());
+                    tokio::pin!(placed);
+                    if !refused_first {
+                        let early = tokio::time::timeout(Duration::from_secs(1), &mut placed).await;
+                        assert!(early.is_err(), "no decision yet");
+                        port.settle(&refusal);
+                    }
+                    let result = placed.await;
+                    if venue == "bybit" {
+                        assert_eq!(result.unwrap(), r#"["o1"]"#);
+                    } else {
+                        let error = result.unwrap_err();
+                        assert_eq!(error.message, "Paradex order rejected: X");
+                        assert_eq!(error.outcome, Some(Outcome::Rejected));
+                    }
+                }
+            })
+            .await;
+    }
+
     /// Codex r5 5, Claude r5 (#4417): a resident write goes through the marker the algo host
     /// gives the resident, so the real port reads the account's answer as the resident's. A
     /// pre-dispatch refusal (its pending limit) settles it `notSent` and its side is free at once;
@@ -3987,6 +4058,7 @@ mod tests {
                     tap: None,
                     dispatched_authorities: RefCell::default(),
                     own_orders: stop::OwnOrders::default(),
+            decisions: Default::default(),
                 };
                 let place = |command| Command::PlaceOrders {
                     command,

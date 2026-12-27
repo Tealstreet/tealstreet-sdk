@@ -91,6 +91,9 @@ impl AccountPort for OwnOrdersPort {
     ) -> CommandFuture {
         self.0.command_with_authority(command, authority)
     }
+    fn place(&self, command: Command) -> CommandFuture {
+        self.0.once_decided(self.command(command))
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         self.0.capabilities()
     }

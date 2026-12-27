@@ -2,6 +2,7 @@
 //! Every account op resolves through (this socket's user, accounts it joined).
 use crate::accounts::now_ms;
 use crate::accounts::{Account, Disposal, PUBLIC_ACCOUNT, PUBLIC_EXCHANGE, Registry};
+use crate::algos::event_field;
 use crate::delegated::probe::{ProbeRefusal, RefusalStage};
 use crate::envelope::{self, AccountMsg, Inbound, InitPayload};
 use crate::methods::{self, Plan};
@@ -20,6 +21,7 @@ use tokio::task::JoinHandle;
 
 pub(crate) mod bounds;
 mod history_completeness;
+mod late_decisions;
 mod order_actions;
 pub(crate) mod order_frames;
 mod settings;
@@ -27,6 +29,7 @@ mod settings;
 use bounds::EARLY_TOPICS;
 use bounds::{SESSION_LABELS, SESSION_NAME_BYTES};
 use history_completeness::HistoryCompleteness;
+use late_decisions::LateDecisions;
 pub(crate) use order_frames::{delegated_intent_receipt, strip_roles};
 
 #[cfg(test)]
@@ -2178,6 +2181,7 @@ impl Session {
             draining.clone(),
             hold,
             publish_rx,
+            LateDecisions::new(&account.venue),
         ));
         Ok(Client {
             id,
@@ -3991,6 +3995,7 @@ async fn pump(
     draining: Arc<AtomicBool>,
     mut hold: Option<Hold>,
     mut publication: tokio::sync::watch::Receiver<Preferences>,
+    mut late: LateDecisions,
 ) {
     // Set while frames are withheld: when holding began.
     let mut held: Option<std::time::Instant> = None;
@@ -4051,6 +4056,13 @@ async fn pump(
             _ = async { match deadline { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending::<()>().await } }, if !draining.load(Ordering::Relaxed) => {
                 continue;
             }
+            _ = async { match late.deadline() { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await } } => {
+                late.settle(&out, &name, &pending);
+                if draining.load(Ordering::Relaxed) && pending.lock().unwrap().is_empty() {
+                    break;
+                }
+                continue;
+            }
             _ = hold_tick.tick(), if held.is_some() && hold.is_some() => {
                 release_hold(&handle, &name, &mut hold, held.expect("holding")).await;
                 continue;
@@ -4100,7 +4112,7 @@ async fn pump(
                 let Ok(notice) = serde_json::from_str::<Value>(&text) else {
                     continue;
                 };
-                notice_to_msg(&out, &name, &notice, &pending);
+                late.receive(&out, &name, notice, &pending);
                 if draining.load(Ordering::Relaxed) && pending.lock().unwrap().is_empty() {
                     break;
                 }
@@ -4137,13 +4149,30 @@ fn startup_waiting_line(name: &str, notice: &Value) -> Option<String> {
     })
 }
 
+fn refusal_is_shown(notice: &Value) -> bool {
+    notice["code"] == "order.rejected" && notice["level"] == "error"
+}
+
+/// The text a page shows for an order the exchange refused or cancelled.
+fn relay_refusal(out: &Out, name: &str, notice: &Value) {
+    use safe_cex_engine::exchange_cancel::EXCHANGE_CANCEL;
+    // An exchange cancel is on the event with its order (TEAL-1190). The text still goes
+    // out for apps that predate that, marked so an app that reads the event drops it.
+    let marked = notice["fields"].get(EXCHANGE_CANCEL).is_some();
+    let data = if marked {
+        json!([notice["message"], { EXCHANGE_CANCEL: true }])
+    } else {
+        json!([notice["message"]])
+    };
+    let _ = out.send(envelope::msg(name, "error", data));
+}
+
 fn notice_to_msg(
     out: &Out,
     name: &str,
     notice: &Value,
     pending: &Arc<Mutex<HashMap<u32, Pending>>>,
 ) {
-    use safe_cex_engine::exchange_cancel::EXCHANGE_CANCEL;
     let kind = notice["type"].as_str().unwrap_or("");
     // As the SDK bridge: a partial history read is answered with its rows and a
     // positive `completeness` marker, never as complete.
@@ -4221,16 +4250,8 @@ fn notice_to_msg(
                 Log::warn(&line);
             }
             let _ = out.send(envelope::msg(name, "engine-event", notice.clone()));
-            if notice["code"] == "order.rejected" && notice["level"] == "error" {
-                // An exchange cancel is on the event with its order (TEAL-1190). The text still goes
-                // out for apps that predate that, marked so an app that reads the event drops it.
-                let marked = notice["fields"].get(EXCHANGE_CANCEL).is_some();
-                let data = if marked {
-                    json!([notice["message"], { EXCHANGE_CANCEL: true }])
-                } else {
-                    json!([notice["message"]])
-                };
-                let _ = out.send(envelope::msg(name, "error", data));
+            if refusal_is_shown(notice) {
+                relay_refusal(out, name, notice);
             } else if notice["code"] == "order.partially_filled" {
                 // Only the fill's own notice has numbers; the others with this code are text alone.
                 let fields = &notice["fields"];
@@ -7304,6 +7325,7 @@ mod tests {
                     Arc::default(),
                     Some(Hold { client: 1, loaded }),
                     tokio::sync::watch::channel(Preferences::default()).1,
+                    LateDecisions::new("testvenue"),
                 ));
                 let mut accepted = 0;
                 for _ in 0..100 {
@@ -7561,6 +7583,7 @@ mod tests {
                 Arc::default(),
                 Some(Hold { client, loaded }),
                 tokio::sync::watch::channel(Preferences::default()).1,
+                LateDecisions::new("testvenue"),
             ));
             (sent, task)
         }
@@ -7815,6 +7838,7 @@ mod tests {
                         Arc::default(),
                         Some(Hold { client: 1, loaded }),
                         tokio::sync::watch::channel(Preferences::default()).1,
+                        LateDecisions::new("testvenue"),
                     ));
                     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                     while let Ok(text) = sent.try_recv() {

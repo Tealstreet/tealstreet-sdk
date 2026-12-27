@@ -199,6 +199,15 @@ fn settled_refusal(error: &VenueError) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// A venue's refusal of an order it had already answered (TEAL-1287). It names no kind, and no new
+/// price fixes it; a post-only one has a kind and is priced again.
+#[cfg(feature = "late-decisions")]
+fn late_refusal(venue: &str, error: &VenueError) -> bool {
+    safe_cex_algos::decisions::decides_after_answer(venue)
+        && error.outcome == Some(Outcome::Rejected)
+        && error.kind.is_none()
+}
+
 fn post_only_reject(order: &Order) -> bool {
     order.status == OrderStatus::Canceled
         && order.extra.as_ref().and_then(|extra| extra.reject_reason)
@@ -890,6 +899,15 @@ impl ChaserBook {
         let command = build(id);
         self.cx.port.manages(&command);
         self.cx.port.command(command).await
+    }
+
+    async fn place(&self, order: PlaceOrderOpts) -> Result<String, VenueError> {
+        let command = Command::PlaceOrders {
+            command: self.cx.port.next_command_id(),
+            orders: vec![order],
+        };
+        self.cx.port.manages(&command);
+        self.cx.place(command).await
     }
 
     /// The refusal of each cancel command that failed, with its ids. A row the store
@@ -1739,12 +1757,7 @@ impl ChaserBook {
                     return Vec::new();
                 }
             };
-            let placed = self
-                .command(|command| Command::PlaceOrders {
-                    command,
-                    orders: vec![order],
-                })
-                .await;
+            let placed = self.place(order).await;
             // An accepted placement whose ids cannot be read may be live:
             // treat it as an unknown outcome, never as a refusal to retry.
             let (mut ids, lost) = match &placed {
@@ -1773,6 +1786,16 @@ impl ChaserBook {
                         ));
                         self.check_and_mark_if_complete(chase);
                     }
+                    return Vec::new();
+                }
+                #[cfg(feature = "late-decisions")]
+                if ids.is_empty() && !lost && late_refusal(&self.store().venue, error) {
+                    self.error(&format!(
+                        "Chaser for {} stopped: {}",
+                        chase.options.symbol, error.message
+                    ));
+                    chase.mark_complete(&error.message);
+                    self.check_and_mark_if_complete(chase);
                     return Vec::new();
                 }
                 if let Some((reason, refused)) = settled_refusal(error)
