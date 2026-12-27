@@ -5414,6 +5414,10 @@ pub trait Venue {
     fn restart_link_count(&self) -> Option<u32> {
         None
     }
+    /// How many restart links were dropped for room while maybe still in use.
+    fn restart_links_dropped(&self) -> Option<u32> {
+        None
+    }
     /// Host scheduling reply for an unissued background intent; zero negotiates support.
     fn on_background_read_admission(
         &mut self,
@@ -6338,6 +6342,7 @@ impl<V: Venue> Engine<V> {
             if read_covers {
                 let read = applied.orders_read.as_ref()?;
                 Some(crate::ingest::ReadCovers {
+                    from_reads: true,
                     account: read.account.map(host_time),
                     symbols: (read.symbols.iter())
                         .map(|(symbol, sent)| (symbol.clone(), host_time(*sent)))
@@ -6346,6 +6351,7 @@ impl<V: Venue> Engine<V> {
             } else {
                 let stamp = f64::from_le_bytes(frame[8..16].try_into().expect("parsed header"));
                 Some(crate::ingest::ReadCovers {
+                    from_reads: false,
                     account: Some(host_time(stamp)),
                     symbols: Vec::new(),
                 })
@@ -6642,8 +6648,9 @@ impl<V: Venue> Engine<V> {
         crate::restart_state::seal(scope, &payload)
     }
 
-    /// Restore a record [`Engine::export_restart_state`] sealed for this same
-    /// `scope`. A refusal (another scope, version, a malformed record) applies nothing.
+    /// Merge in a record [`Engine::export_restart_state`] sealed for this same
+    /// `scope`, by an earlier engine or another tab's. A refusal (another scope,
+    /// version, a malformed record) applies nothing.
     pub fn restore_restart_state(
         &mut self,
         scope: &str,
@@ -6656,6 +6663,11 @@ impl<V: Venue> Engine<V> {
     /// [`Venue::restart_link_count`].
     pub fn restart_link_count(&self) -> Option<u32> {
         self.venue.restart_link_count()
+    }
+
+    /// [`Venue::restart_links_dropped`].
+    pub fn restart_links_dropped(&self) -> Option<u32> {
+        self.venue.restart_links_dropped()
     }
 
     pub fn store(&self) -> &Store {

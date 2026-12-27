@@ -2,33 +2,35 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
 
 /**
- * Venue state a page engine keeps across its own restart (sleep-wake rebuild,
- * re-registration, reload) in this tab's sessionStorage, TEAL-501. Only BingX
- * keeps any: its bracket entry→TP/SL leg order IDs, so cancelling an entry
- * placed before the restart still cancels its legs by their exact IDs.
+ * Venue state an account's page engines keep in this browser's localStorage
+ * (TEAL-501), across restarts, tabs and a closed browser. Only BingX keeps any:
+ * its bracket entry→TP/SL leg order IDs, so cancelling an entry another engine
+ * placed still cancels its legs by their exact IDs.
  *
- * Per tab, so another tab's engine never overwrites this tab's links. Within a
- * tab one engine keeps each scope's record and others give it theirs. The
- * scope binds the record to one venue account (a hash of its API key, never
- * the key); the engine refuses a record sealed for any other scope.
+ * Tabs share one record per account. An engine merges what is stored before it
+ * writes, bracket by bracket, and a removed bracket stays removed. The scope
+ * binds the record to one venue account (a hash of its API key, never the key);
+ * the engine refuses a record sealed for any other scope.
  */
 const RESTART_STATE_VENUES: ReadonlySet<string> = new Set(['bingx']);
 const STORAGE_PREFIX = 'tealstreet.restartState\n';
+const DAY_MS = 24 * 60 * 60 * 1000;
+/** The last resort: a record no engine of its account has used for this long goes. */
+const UNUSED_MS = 30 * DAY_MS;
 
 type RestartStateHost = {
   exportRestartState(scope: string): Uint8Array | undefined;
   restoreRestartState(scope: string, record: Uint8Array): boolean;
-  /** Absent on an engine build that reports neither. */
-  restartLinks?(): { held: number; refusal?: string } | undefined;
+  /** `droppedOpen` is absent on an engine build that cannot share its record between tabs. */
+  restartLinks?(): { held: number; droppedOpen?: number; refusal?: string } | undefined;
 };
 
-/** The engine that keeps each scope's record: the newest one still live. Two can overlap, as
- * when a reload's old engine lives on to sign its stops. */
-const keepers = new Map<string, RestartStateHost>();
+/** When each engine took its record in: an account removed since then is not written back. */
+const startedAt = new WeakMap<RestartStateHost, number>();
 
-const storage = (): Storage | undefined => {
+const area = (name: 'localStorage' | 'sessionStorage'): Storage | undefined => {
   try {
-    return typeof sessionStorage === 'undefined' ? undefined : sessionStorage;
+    return typeof globalThis[name] === 'undefined' ? undefined : globalThis[name];
   } catch {
     return undefined;
   }
@@ -43,6 +45,37 @@ const toBase64 = (bytes: Uint8Array): string => {
 
 const fromBase64 = (text: string): Uint8Array => Uint8Array.from(atob(text), (char) => char.charCodeAt(0));
 
+/** A stored value: when it was last used, and the record, empty once the account was removed. */
+type Stored = { used: number; record: string };
+const format = (record: string): string => `${Date.now()}\n${record}`;
+const parse = (value: string | null): Stored | undefined => {
+  const [, used, record] = /^(\d+)\n(.*)$/.exec(value ?? '') ?? [];
+  return used === undefined ? undefined : { used: Number(used), record };
+};
+
+const sharesLinks = (host: RestartStateHost): boolean => host.restartLinks?.()?.droppedOpen !== undefined;
+
+/** Merge `text` into the engine; its refusal otherwise. */
+const take = (host: RestartStateHost, scope: string, text: string): { refusal?: string } | undefined => {
+  let record: Uint8Array;
+  try {
+    record = fromBase64(text);
+  } catch {
+    return { refusal: 'malformed' };
+  }
+  if (host.restoreRestartState(scope, record)) return undefined;
+  return { refusal: host.restartLinks?.()?.refusal };
+};
+
+const dropUnused = (store: Storage): void => {
+  const keys = Array.from({ length: store.length }, (_, index) => store.key(index));
+  for (const key of keys) {
+    if (!key?.startsWith(STORAGE_PREFIX)) continue;
+    const stored = parse(store.getItem(key));
+    if (!stored || Date.now() - stored.used > UNUSED_MS) store.removeItem(key);
+  }
+};
+
 /** The account scope for `venue` in its live or test environment, or undefined when it keeps
  * no restart state or has no key. */
 export const restartStateScope = (venue: string, key: unknown, testnet = false): string | undefined => {
@@ -52,9 +85,9 @@ export const restartStateScope = (venue: string, key: unknown, testnet = false):
 };
 
 /**
- * What a new engine got from this tab (TEALSTREET-NEXT-F5X): `restored` a record, `none`
- * stored (as for brackets placed in another tab), one it `refused` (dropped), or `unavailable`
- * storage. `restored` counts legs with a known order ID; `refusal` is the engine's reason, if any.
+ * What a new engine got from this browser (TEALSTREET-NEXT-F5X): `restored` a record, `none`
+ * stored (as for brackets placed on another device), one it `refused`, or `unavailable` storage.
+ * `restored` counts legs with a known order ID; `refusal` is the engine's reason, if any.
  */
 export type RestartRestore = {
   outcome: 'restored' | 'none' | 'refused' | 'unavailable';
@@ -62,75 +95,82 @@ export type RestartRestore = {
   refusal?: string;
 };
 
-/** The restore, and what the engine holds now, for a failed cancel's report. No IDs. */
-export type BracketLinkFacts = RestartRestore & { held?: number; engineAgeSeconds?: number };
+/** The restore, and what the engine holds and has dropped by now, for a failed cancel's
+ * report. `droppedOpen` counts brackets dropped for room that may still be open. No IDs. */
+export type BracketLinkFacts = RestartRestore & { held?: number; droppedOpen?: number; engineAgeSeconds?: number };
 
-/** Give a new engine what this tab's earlier engine for the same account kept.
- * A record the engine refuses (another account, unreadable, older format) is dropped. */
+/** Give a new engine what this account's engines kept. A record it refuses is dropped,
+ * unless a newer build wrote it. */
 export const restoreRestartState = (host: RestartStateHost, scope: string): RestartRestore => {
-  keepers.set(scope, host);
-  const store = storage();
-  if (!store) return { outcome: 'unavailable', restored: 0 };
+  startedAt.set(host, Date.now());
+  const store = area('localStorage');
+  if (!store || !sharesLinks(host)) return { outcome: 'unavailable', restored: 0 };
   const key = STORAGE_PREFIX + scope;
-  let stored: string | null | undefined;
+  let stored: Stored | undefined;
+  let earlier: string | null | undefined;
+  const session = area('sessionStorage');
   try {
-    stored = store.getItem(key);
+    dropUnused(store);
+    stored = parse(store.getItem(key));
+    // The tab's own record, from before tabs shared one, moves over once.
+    earlier = session?.getItem(key);
   } catch {
     return { outcome: 'unavailable', restored: 0 };
   }
-  if (!stored) return { outcome: 'none', restored: 0 };
-  let restored = false;
-  let refusal: string | undefined = 'malformed';
+  // An account removed and added again starts with nothing.
+  const removed = stored?.record === '';
+  const records = removed ? [] : [stored?.record, earlier].filter((text): text is string => Boolean(text));
+  const refused = records.map((text) => take(host, scope, text)).filter((result) => result !== undefined);
   try {
-    const record = fromBase64(stored);
-    restored = host.restoreRestartState(scope, record);
-    refusal = host.restartLinks?.()?.refusal;
+    if (stored?.record && refused.some(({ refusal }) => refusal !== 'version')) store.removeItem(key);
+    if (earlier) {
+      if (!removed) saveRestartState(host, scope);
+      session?.removeItem(key);
+    }
   } catch {
-    restored = false;
+    /* Storage is full or refused: the tab's record stays for the next engine. */
   }
-  if (restored) return { outcome: 'restored', restored: host.restartLinks?.()?.held ?? 0 };
-  try {
-    store.removeItem(key);
-  } catch {
-    /* Storage refused; the engine already applied nothing. */
-  }
-  return { outcome: 'refused', restored: 0, ...(refusal ? { refusal } : {}) };
+  if (records.length > refused.length) return { outcome: 'restored', restored: host.restartLinks?.()?.held ?? 0 };
+  if (!refused.length) return { outcome: 'none', restored: 0 };
+  return { outcome: 'refused', restored: 0, ...refused[0] };
 };
 
 /**
- * Keep the engine's restart state; returns the exported text, so an unchanged export is not
- * rewritten. A dead engine leaves the last record, as a reload does: its links still cancel only
- * by exact ID. A failed write leaves no older record behind. Throws when storage fails.
+ * Merge what other engines stored into this one, then store the union. `seen` is the value this
+ * engine last stored or merged, and so is the result. A dead engine, one whose account was
+ * removed, or one older than the stored record writes nothing. Throws when storage fails.
  */
-export const saveRestartState = (host: RestartStateHost, scope: string, previous?: string): string | undefined => {
-  const store = storage();
-  if (!store) return previous;
-  let record = host.exportRestartState(scope);
-  if (!record) return previous;
+export const saveRestartState = (host: RestartStateHost, scope: string, seen?: string): string | undefined => {
+  const store = area('localStorage');
+  if (!store || !sharesLinks(host)) return seen;
+  const key = STORAGE_PREFIX + scope;
+  const value = store.getItem(key);
+  const stored = parse(value);
+  if (stored?.record === '' && stored.used >= (startedAt.get(host) ?? 0)) return seen;
+  if (stored?.record && value !== seen && take(host, scope, stored.record)?.refusal === 'version') return seen;
+  const record = host.exportRestartState(scope);
+  if (!record) return seen;
   const text = toBase64(record);
-  if (text === previous) return text;
-  const keeper = keepers.get(scope);
-  if (keeper !== host) {
-    // Written over, the other engine's own links would be lost: the keeper takes these in and keeps both.
-    if (keeper?.restoreRestartState(scope, record)) record = keeper.exportRestartState(scope) ?? record;
-    else {
-      const stored = store.getItem(STORAGE_PREFIX + scope);
-      if (stored && host.restoreRestartState(scope, fromBase64(stored)))
-        record = host.exportRestartState(scope) ?? record;
-      keepers.set(scope, host);
-    }
-  }
-  try {
-    store.setItem(STORAGE_PREFIX + scope, toBase64(record));
-  } catch (error) {
-    // A full store must not leave an older record that lacks a newer fence.
-    store.removeItem(STORAGE_PREFIX + scope);
-    throw error;
-  }
-  return text;
+  if (value !== null && text === stored?.record && Math.abs(Date.now() - stored.used) < DAY_MS) return value;
+  const next = format(text);
+  store.setItem(key, next);
+  return next;
 };
 
-/** The engine is going; a later save by another engine for the scope takes over. */
-export const releaseRestartState = (host: RestartStateHost, scope: string): void => {
-  if (keepers.get(scope) === host) keepers.delete(scope);
+/**
+ * Remove an account's record when its user removes the account from this browser. What stays is
+ * an empty, dated marker, so an engine still running in any tab does not write the record back.
+ */
+export const forgetRestartState = (venue: string, apiKey: unknown, testnet = false): void => {
+  const scope = restartStateScope(venue, apiKey, testnet);
+  if (!scope) return;
+  const key = STORAGE_PREFIX + scope;
+  try {
+    area('sessionStorage')?.removeItem(key);
+    const store = area('localStorage');
+    store?.removeItem(key);
+    store?.setItem(key, format(''));
+  } catch {
+    /* Without storage there is no record to keep. */
+  }
 };

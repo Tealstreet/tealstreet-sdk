@@ -28,10 +28,10 @@ Exact native leg IDs still cascade under lost-lineage uncertainty, but never
 override explicit pending legs or the transported pending-overflow bit.
 
 Placement links also survive an engine restart (TEAL-501): the engine exports them as
-scoped restart state and the web page engine restores them per account from the tab's
-sessionStorage. Other scopes and unreadable records apply nothing; closed brackets are
-pruned. A dead engine leaves the last record, and overlapping page engines merge into
-one. A failed cancel's error and report carry the restore result and leg counts, never IDs. See README "Bracket links across an engine restart".
+scoped restart state and the web page engine keeps them per account in localStorage, one
+record all its tabs merge into. Other scopes and unreadable records apply nothing; a bracket
+leaves only once its entry and legs are known closed, and stays removed. A dead engine leaves
+the last record. A failed cancel's error and report carry the restore result and leg counts, never IDs. See README "Bracket links across an engine restart".
 
 BingX sent cancel/amend invalid-input diagnostics carry only closed request shape;
 its bounds and replacement-provenance semantics live in `sdk-rs/venues/bingx/README.md`.

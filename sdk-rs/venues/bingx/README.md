@@ -361,28 +361,36 @@ a re-registration or a reload starts a new engine with none, so cancelling an
 entry placed before it could only name its legs (TEALSTREET-NEXT-F5X).
 The engine now also exports its links as restart state
 (`Engine::export_restart_state`, `safe_cex_engine::restart_state`) sealed for an
-account scope the host chooses. The web page engine keeps it in the tab's
-sessionStorage under `bingx:` and a SHA-256 of the environment and API key (never the key) and
-gives it to the next page engine for that account
-(`packages/safe-cex/src/exchanges/rust/restartState.ts`). It is saved after
-every order write and every source frame the page engine applies, since a
-reload runs no dispose. An engine that died exports nothing and leaves the last
-record, as a reload does. Two page engines for one account can overlap in a tab:
-the newest keeps the record and takes in the links an older one still saves, so
-neither drops the other's. Restored links go
+account scope the host chooses. The web page engine keeps it in the browser's
+localStorage under `bingx:` and a SHA-256 of the environment and API key (never the key)
+(`packages/safe-cex/src/exchanges/rust/restartState.ts`), so it outlives a reload, a
+closed tab and a closed browser. It is saved before, as and after every order write goes
+out and with every source frame the page engine applies, since a reload runs no dispose.
+An engine that died exports nothing and leaves the last record. Restored links go
 through the handoff import above, so a leg is still cancelled only by the exact
 order ID it was placed with, after the checks of step 3. The ruling stands:
 legs are never matched by price, size or order-ID adjacency.
 
+- **One record, several tabs** (`src/trading/cascade/shared_links.rs`). A tab merges the
+  stored record in before it writes, per bracket. Output is sorted, so tabs that know the
+  same links write the same bytes and stop. A leg that settles, or becomes pending, wins by
+  its revision; a tie stays pending.
 - **One account.** A record sealed for another scope is refused before any of
-  it is read; the host drops a record the engine refuses.
+  it is read; the host drops a record the engine refuses, but leaves a newer build's.
 - **Fail closed.** Another version, malformed JSON, links outside the 768-row
   bounds or an invalid link applies nothing, and the account behaves as before.
-- **Bounded.** Besides those bounds, once the store's orders are loaded an
-  order this engine saw open and the store now shows closed or cancelled (or no
-  longer holds even a lost copy of) leaves the record, and a closed linked entry
-  takes its whole bracket (legs, pending placements, scopes, proofs). An entry
-  not yet seen open, omitted from a snapshot, or mid-create, -amend or -cancel stays.
+- **Removed only when closed.** A bracket leaves once its entry and every leg the entry
+  names are known filled or cancelled, with no leg placement pending. An order is known
+  closed by its own terminal status, or by its absence from a complete, current account
+  order list requested after a frame that found this engine knowing the order. No timer
+  removes one.
+- **Removed stays removed.** A removal is kept as a mark (the 1,024 newest), so an older
+  tab writing later cannot bring the bracket back.
+- **Full.** Past 768 rows (256 full brackets) closed brackets go first, then the oldest.
+  Dropping one not known closed is counted in `droppedOpen` below.
+- **Account removed.** `forgetRestartState(exchange, key, testnet)` empties the record and
+  leaves a dated marker, so an engine still running for the account cannot write it back.
+  Records of accounts not used for 30 days are dropped when any account's is next read.
 - **Pending legs stay pending.** A leg placement never confirmed still names its
   leg "may still be open" after the restart instead of settling on an empty read.
 - **Lost pending evidence keeps nothing.** A session whose pending-placement
@@ -395,15 +403,16 @@ Each new page engine logs `bingx bracket links on restart: restored | none | ref
 unavailable`, and a failed order cancel carries the same on its error and Sentry report,
 since the log scrolls out of a busy page's breadcrumbs: tags `bracket_links_restore` and
 `bracket_links_refusal` (`account`, `version`, `malformed`, `tooLarge` or `lostEvidence`),
-and extra `bracketLinks` with the legs `restored`, the legs `held` now and
-`engineAgeSeconds`. Counts are legs whose exact order ID is known; no IDs. So an "order IDs
-aren’t known here" warning shows whether this tab had a record (TEALSTREET-NEXT-F5X
+and extra `bracketLinks` with the legs `restored`, the legs `held` now, the brackets
+`droppedOpen` for room and `engineAgeSeconds`. Leg counts are of known exact order IDs; no IDs. So an "order IDs
+aren’t known here" warning shows whether this browser had a record (TEALSTREET-NEXT-F5X
 recurred on 2026-12-16 with `none`: its ladder was placed before restart links shipped).
-Residuals: past 256 brackets the oldest links are dropped even if still open; the tab's sessionStorage does not reach a new tab or another device,
+Residuals: localStorage has no lock, so of two tabs writing at the same instant one is
+overwritten until its next frame or order write; links do not reach another browser or device,
 which still name their legs; a hosted (DELEGATED) engine keeps its own links in
 memory and is unaffected. Live check: not yet run, for want of a team BingX key;
 `tests/trading/entry_cancel_cascade.rs` covers a bracket placed before a restart,
-a closed entry, a stale restored leg, a pending leg, lost pending evidence,
+closed brackets, two tabs, a late old tab, a stale restored leg, a pending leg, lost pending evidence,
 another account's record and corrupt records.
 
 ## Attachment omissions during amendment (EYJ, F06, DZG)

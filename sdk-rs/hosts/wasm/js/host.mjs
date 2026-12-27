@@ -922,7 +922,7 @@ export class EngineHost {
     return rules ? { step: rules[0], minimum: rules[1], contracts: rules[2] === 1 } : undefined;
   }
 
-  /** Restore what an earlier engine for the same `scope` exported. `false`, applying
+  /** Merge in what another engine for the same `scope` exported. `false`, applying
    * nothing, for another account's record, an unreadable one, or an older build. */
   restoreRestartState(scope, record) {
     this.assertHttpHandoffIdle();
@@ -934,13 +934,18 @@ export class EngineHost {
     return refused === 0 || refused === true;
   }
 
-  /** Diagnostics only: how many restart links the engine holds now, and why it refused the
-   * last record given to it, if it did. `undefined` without restart state or an engine. */
+  /** Diagnostics only: how many restart links the engine holds now, how many brackets it dropped
+   * for room while maybe still open, and why it refused the last record given to it, if it did. `undefined` without restart state or an engine. */
   restartLinks() {
     if (this.disposed || typeof this.engine.restartLinkCount !== 'function') return undefined;
     const held = this.invoke(this.engine.restartLinkCount);
     if (held === undefined) return undefined;
-    return { held, ...(this.restartRefusal ? { refusal: this.restartRefusal } : {}) };
+    const droppedOpen = this.engine.restartLinksDropped ? this.invoke(this.engine.restartLinksDropped) : undefined;
+    return {
+      held,
+      ...(droppedOpen === undefined ? {} : { droppedOpen }),
+      ...(this.restartRefusal ? { refusal: this.restartRefusal } : {}),
+    };
   }
 
   /** The whole current state as one frame (an ArrayBuffer), for a consumer

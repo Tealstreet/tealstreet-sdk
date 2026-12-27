@@ -25,12 +25,14 @@ type Fake = {
   /** The next placement leaves an uncertain write, held as its engine names it. */
   holdOrders?: { symbols: string; liftAfterMs: number };
   offsets: Array<number | undefined>;
+  /** Commands already sent at each export of the account's bracket links. */
+  exports: number[];
 };
 
 let lastModule: WasmEngineModule | undefined;
 
 const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as ExchangeName } = {}): Fake => {
-  const fake: Fake = { commands: [], applied: [], started: 0, constructed: 0, offsets: [] };
+  const fake: Fake = { commands: [], applied: [], started: 0, constructed: 0, offsets: [], exports: [] };
   const idle = () => '[]';
   const frame = () =>
     new Uint8Array(
@@ -94,6 +96,13 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
     },
     snapshotFrame: frame,
     takeFrame: frame,
+    exportRestartState: () => {
+      fake.exports.push(fake.commands.length);
+      return new Uint8Array([fake.commands.length]);
+    },
+    restoreRestartState: () => 0,
+    restartLinkCount: () => 2,
+    restartLinksDropped: () => 1,
   };
   const construct = function () {
     fake.constructed += 1;
@@ -180,7 +189,7 @@ describe('manual page writes never fall back to the hosted RPC', () => {
 
   it('reports a failed BingX cancel with what its bracket links were restored from (TEAL-501)', async () => {
     vi.useFakeTimers();
-    vi.stubGlobal('sessionStorage', { getItem: () => null, setItem: () => {}, removeItem: () => {} });
+    vi.stubGlobal('localStorage', { length: 0, getItem: () => null, setItem: () => {}, removeItem: () => {} });
     const captureException = vi.fn();
     setTelemetrySink({ captureException });
     const fake = fakeEngine({ venue: 'bingx' });
@@ -191,9 +200,13 @@ describe('manual page writes never fall back to the hosted RPC', () => {
     await expect(exchange.frameFedReady).resolves.toBe(true);
     // Past the bounded wait for a source orders frame, which this fixture never sends.
     await vi.advanceTimersByTimeAsync(80_000);
+    fake.exports.length = 0;
+    const sent = fake.commands.length;
     const cancelled = await exchange.cancelOrders([]).catch((error: unknown) => error);
-    const bracketLinks = { outcome: 'none', restored: 0, engineAgeSeconds: 80 };
+    const bracketLinks = { outcome: 'none', restored: 0, held: 2, droppedOpen: 1, engineAgeSeconds: 80 };
     expect(cancelled).toMatchObject({ message: 'leg may still be open', bracketLinks });
+    // Shared with other tabs before the command, once it is under way, and when it ends.
+    expect(fake.exports).toEqual([sent, sent + 1, sent + 1]);
     expect(captureException).toHaveBeenCalledTimes(1);
     expect(captureException.mock.calls[0][1].extra).toMatchObject({ bracketLinks });
     expect(captureException.mock.calls[0][1].tags).toMatchObject({ bracket_links_restore: 'none' });

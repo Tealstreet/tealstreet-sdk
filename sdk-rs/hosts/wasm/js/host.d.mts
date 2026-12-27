@@ -630,6 +630,8 @@ export interface WasmEngineLike {
   restoreRestartState?(scope: string, record: Uint8Array): number;
   /** How many restart links the engine holds now. */
   restartLinkCount?(): number | undefined;
+  /** Brackets dropped for room without being known closed; absent on a build that cannot share its record. */
+  restartLinksDropped?(): number | undefined;
   /** `[step, minimum, contracts]` for each slice now, in order units; absent on older builds. */
   sliceMinimum?(symbol: string, marketOrder: boolean, reduceOnly: boolean, slices: number): Float64Array | undefined;
   takeFrame(now: number, marketOnly: boolean): Uint8Array | undefined;
@@ -719,8 +721,8 @@ export class EngineHost {
   exportRestartState(scope: string): Uint8Array | undefined;
   /** Restore an earlier engine's export for the same scope; false applies nothing. */
   restoreRestartState(scope: string, record: ArrayBuffer | Uint8Array): boolean;
-  /** Diagnostics: links held now, and why the last record given was refused. */
-  restartLinks(): { held: number; refusal?: RestartRefusal } | undefined;
+  /** Diagnostics: links held now, open brackets dropped for room, and why the last record given was refused. */
+  restartLinks(): { held: number; droppedOpen?: number; refusal?: RestartRefusal } | undefined;
   /** The step and smallest order the venue takes now, as a TWAP start is gated on them, and
    * whether they count contracts (`Market.contractSize` coin each) rather than coin. */
   sliceMinimum(

@@ -204,6 +204,10 @@ trait AnyEngine {
     fn restart_link_count(&self) -> Option<u32> {
         None
     }
+    /// `Engine::restart_links_dropped`, for diagnostics.
+    fn restart_links_dropped(&self) -> Option<u32> {
+        None
+    }
     /// A data source's frame into a frame-fed engine (`Engine::apply_frame`).
     fn apply_frame(&mut self, _now: f64, _frame: &[u8], _snapshot: bool) -> Result<(), String> {
         Err("frame ingest requires a frameFed engine".into())
@@ -415,6 +419,9 @@ impl<V: Venue> AnyEngine for Engine<V> {
     }
     fn restart_link_count(&self) -> Option<u32> {
         Engine::restart_link_count(self)
+    }
+    fn restart_links_dropped(&self) -> Option<u32> {
+        Engine::restart_links_dropped(self)
     }
     fn handle(&mut self, now: f64, event: Event<'_>) {
         Engine::handle(self, now, event);
@@ -1555,6 +1562,12 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = restartLinkCount)]
     pub fn restart_link_count(&self) -> Option<u32> {
         self.inner.restart_link_count()
+    }
+
+    /// How many brackets were dropped for room without being known closed.
+    #[wasm_bindgen(js_name = restartLinksDropped)]
+    pub fn restart_links_dropped(&self) -> Option<u32> {
+        self.inner.restart_links_dropped()
     }
 
     #[wasm_bindgen(js_name = applyFrame)]

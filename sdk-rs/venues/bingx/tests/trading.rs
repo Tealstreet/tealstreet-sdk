@@ -57,7 +57,7 @@ impl Venue for TestVenue {
     }
     // As `Bingx`: the bracket links outlive an engine restart (TEAL-501).
     fn export_restart_state(&mut self, store: &safe_cex_engine::Store) -> Option<Vec<u8>> {
-        Some(self.trading.export_restart_links(store))
+        self.trading.export_restart_links(store)
     }
     fn restore_restart_state(
         &mut self,
@@ -68,6 +68,9 @@ impl Venue for TestVenue {
     }
     fn restart_link_count(&self) -> Option<u32> {
         Some(self.trading.restart_link_count())
+    }
+    fn restart_links_dropped(&self) -> Option<u32> {
+        Some(self.trading.restart_links_dropped())
     }
     // As `Bingx`: its native trigger kind decides and it checks the trigger itself.
     fn judges_protective_amend(
@@ -125,6 +128,12 @@ impl Venue for TestVenue {
         if let Some(state) = text.strip_prefix("venue-state:") {
             let state: Vec<u8> = serde_json::from_str(state).unwrap();
             assert!(self.trading.apply_venue_state(&state, cx.store));
+            return;
+        }
+        // As `Bingx::on_frame_ingested`, with a complete order read sent then.
+        if let Some(sent) = text.strip_prefix("orders-read:") {
+            let sent = sent.parse().unwrap();
+            self.trading.observe_restart_links(cx.store, Some(sent));
             return;
         }
         let quotes: Vec<Option<f64>> = serde_json::from_str(text).unwrap();

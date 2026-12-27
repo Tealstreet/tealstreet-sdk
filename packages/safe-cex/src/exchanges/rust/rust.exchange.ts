@@ -182,7 +182,7 @@ import {
   rustPublicFeedIdentity,
   serveInProcessPublicData,
 } from './publicFeed';
-import { releaseRestartState, restartStateScope, restoreRestartState, saveRestartState } from './restartState';
+import { restartStateScope, restoreRestartState, saveRestartState } from './restartState';
 import { RUST_SOCKET_STALE_MS, RustSocketHandle } from './rustSockets';
 import { failedPrivateReadKind, startupDiagnosticTags } from './startupDiagnostics';
 
@@ -3732,9 +3732,13 @@ export class RustEngineExchange extends BaseExchange {
         this.receiveEngineFailure(error);
         throw error;
       }
-      return (await (Object.keys(options).length
-        ? this.host.command(command, options)
-        : this.host.command(command))) as T;
+      const linked = RESTART_STATE_OPS.has(command.op);
+      // Another tab may have placed the bracket this command is about.
+      if (linked) this.saveRestartState();
+      const sent = Object.keys(options).length ? this.host.command(command, options) : this.host.command(command);
+      // A leg being moved is pending from here, so no other tab takes its cancelled order for a closed leg.
+      if (linked) this.saveRestartState();
+      return (await sent) as T;
     } catch (error) {
       if (command.op === 'cancelOrders' || command.op === 'cancelOrdersWithSymbols') this.noteBracketLinks(error);
       // The web's placement failure names the order; a second raw report would only repeat it.
@@ -3774,21 +3778,22 @@ export class RustEngineExchange extends BaseExchange {
     const restore = this.restartRestore;
     if (!restore || !(error instanceof Error) || !Object.isExtensible(error)) return;
     const { at, ...facts } = restore;
-    let held: number | undefined;
+    let links: { held?: number; droppedOpen?: number } | undefined;
     try {
-      held = this.host?.restartLinks?.()?.held;
+      links = this.host?.restartLinks?.();
     } catch {
       /* A dead engine still reports its restore. */
     }
     const bracketLinks: BracketLinkFacts = {
       ...facts,
-      ...(held !== undefined ? { held } : {}),
+      ...(links?.held !== undefined ? { held: links.held } : {}),
+      ...(links?.droppedOpen !== undefined ? { droppedOpen: links.droppedOpen } : {}),
       engineAgeSeconds: Math.round((this.engineNow() - at) / 1000),
     };
     Object.assign(error, { bracketLinks });
   }
 
-  /** Keep this page engine's restart state for the next engine on this account. */
+  /** Share this page engine's restart state with the account's other and later engines. */
   private saveRestartState() {
     const host = this.host;
     const scope = this.restartScope;
@@ -5260,7 +5265,6 @@ export class RustEngineExchange extends BaseExchange {
     this.flushTimers = [];
     this.saveRestartState();
     const host = this.host;
-    if (host && this.restartScope) releaseRestartState(host, this.restartScope);
     this.host = undefined;
     // Running chases cancel their resting orders first (bounded by the engine).
     if (host?.algosRunning) {
