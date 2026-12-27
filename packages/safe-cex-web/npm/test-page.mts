@@ -46,6 +46,16 @@ const RESTING = {
 export const hosts = new Set<string>();
 export const actions: any[] = [];
 
+/** Who approved each API wallet, by its lower-case address. */
+export const approvals = new Map<string, string>();
+/** What Hyperliquid answers when asked about an address, unless a test changes that. */
+export const venue = {
+  userRole(user: string): object {
+    const owner = approvals.get(user.toLowerCase());
+    return owner ? { role: 'agent', data: { user: owner } } : { role: 'missing' };
+  },
+};
+
 /** The venue's answers: it accepts every order, and its clock is this machine's. */
 function answer(url: URL, body: any): unknown {
   if (url.pathname === '/exchange') {
@@ -56,6 +66,7 @@ function answer(url: URL, body: any): unknown {
     return { status: 'ok', response: { type: 'order', data: { statuses } } };
   }
   if (body.type === 'exchangeStatus') return { time: Date.now(), specialStatuses: null };
+  if (body.type === 'userRole') return venue.userRole(body.user);
   if (body.type === 'maxBuilderFee') return DEFAULT_BUILDER.f;
   if (body.type === 'metaAndAssetCtxs') return [{ universe: [UNIVERSE], marginTables: [] }, [CONTEXT]];
   if (body.type === 'perpDexs') return [null];
@@ -132,15 +143,33 @@ const ticker = {
   ...{ percentage: 0, fundingRate: 0, volume: 0, quoteVolume: 0, openInterest: 0 },
 } as Ticker;
 
-/** The hosted server: one snapshot for each account. */
+const account = { orders: [restingOrder], positions: [], balance: { used: 0, free: 1, total: 1, upnl: 0 } };
+const LOADED = { markets: true, tickers: true, balance: true, orders: true, positions: true, positionsComplete: true };
+
+/** The hosted server: every account it was sent, and what it knows of each when asked for a snapshot. */
+export const server = {
+  loaded: LOADED as object,
+  inits: [] as { socket: Socket; accountName: string; instanceId: string; seq: number }[],
+  /** Sends the latest registration a frame that says how complete the account's data is. */
+  frame(loaded: object, { snapshot = false, skip = 0 } = {}) {
+    const to = this.inits.at(-1)!;
+    to.seq += 1 + skip;
+    const facts = { ...(snapshot && { markets: [market], tickers: [ticker] }), ...account, loaded };
+    const symbols = [market.symbol];
+    const data = Buffer.from(consumerFrame(facts as never, undefined, false, symbols)).toString('base64');
+    const { accountName, instanceId, seq } = to;
+    to.socket.receive({ t: 'msg', d: { op: 'frame', accountName, instanceId, seq, snapshot, data } });
+  },
+  /** False leaves an account waiting for its snapshot. */
+  answers: true,
+};
+
 function serve(socket: Socket, { t, d }: any) {
   assert.equal(new URL(socket.url).host, 'server.test');
   if (t !== 'init') return;
   assert.equal(d.hyperliquidBuilder, undefined, 'the page sent the server another builder');
-  const facts = { markets: [market], tickers: [ticker], orders: [restingOrder] };
-  const data = Buffer.from(consumerFrame(facts)).toString('base64');
-  const { accountName, instanceId } = d;
-  socket.receive({ t: 'msg', d: { op: 'frame', accountName, instanceId, seq: 1, snapshot: true, data } });
+  server.inits.push({ socket, accountName: d.accountName, instanceId: d.instanceId, seq: 0 });
+  if (server.answers) server.frame(server.loaded, { snapshot: true });
 }
 
 /** The trade tunnel: it accepts every token and passes orders on, unless a test changes that. */
@@ -179,14 +208,20 @@ const { hyperliquid } = await import(pathToFileURL(path.join(PACKAGE, 'hyperliqu
 export const openClient = (getToken: () => string) =>
   createCosignedClient({ url: 'wss://server.test/account', getToken, venues: [hyperliquid] });
 
+/** The options of a made-up account, with an API wallet it has approved. */
+export function approvedAccount() {
+  const agent = ethers.Wallet.createRandom();
+  const applicationId = ethers.Wallet.createRandom().address;
+  approvals.set(agent.address.toLowerCase(), applicationId.toLowerCase());
+  return { key: agent.address, secret: agent.privateKey, applicationId };
+}
+
 /** Adds an account and waits until it can trade. */
 export async function trader(client: ReturnType<typeof openClient>, accountName: string, choice: object = {}) {
-  const agent = ethers.Wallet.createRandom();
-  const options = { key: agent.address, secret: agent.privateKey, applicationId: ethers.Wallet.createRandom().address };
   const { exchange, ready } = await client.addAccount({
     accountName,
     exchangeName: 'hyperliquid',
-    options: { ...options, ...choice },
+    options: { ...approvedAccount(), ...choice },
   });
   await ready;
   return exchange;
