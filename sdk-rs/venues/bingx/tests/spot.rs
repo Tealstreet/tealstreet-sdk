@@ -658,7 +658,7 @@ fn unsupported_spot_capability_refuses_the_batch_before_io() {
     let (mut e, _) = seed(true);
     let orders=serde_json::from_value(json!([
         {"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.002,"price":41000,"clientOrderId":"spot_1"},
-        {"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.002,"price":41000,"clientOrderId":"spot_2","reduceOnly":true}
+        {"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.002,"price":41000,"clientOrderId":"spot_2","stopLoss":40000}
     ])).unwrap();
     e.handle(
         NOW,
@@ -673,6 +673,36 @@ fn unsupported_spot_capability_refuses_the_batch_before_io() {
             .any(|a| matches!(a,Action::Http(r)if r.method==Method::Post))
     );
     assert!(a.iter().any(|a|matches!(a,Action::Notice(Notice::CommandFailed{command:60,error})if error.outcome==Some(Outcome::NotSent))));
+}
+
+#[test]
+fn a_reduce_only_or_close_buy_is_refused_and_the_sell_goes_out_plain() {
+    for flag in ["reduceOnly", "close"] {
+        for kind in ["limit", "market"] {
+            let order = |side: &str| {
+                let mut order = batch_order(0.002, 41000., "spot_flag");
+                order["type"] = kind.into();
+                order["side"] = side.into();
+                order[flag] = true.into();
+                order
+            };
+            let post = |a: &Action| matches!(a, Action::Http(r) if r.method == Method::Post);
+            let (mut e, _) = seed(true);
+            let refused = submit_batch(&mut e, vec![order("buy")]);
+            assert!(!refused.iter().any(post), "{flag} {kind}");
+            assert!(refused.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 70, error })
+                if error.outcome == Some(Outcome::NotSent) && error.message.contains("on a Spot buy"))));
+
+            let sent = submit_batch(&mut e, vec![order("sell")]);
+            let request = request(&sent, "/spot/v1/trade/order");
+            let body = request.body.as_deref().unwrap();
+            assert!(body.contains("SELL"), "{body}");
+            assert!(
+                !body.contains("reduceOnly") && !body.contains("close"),
+                "{body}"
+            );
+        }
+    }
 }
 
 fn batch_order(amount: f64, price: f64, client: &str) -> Value {
