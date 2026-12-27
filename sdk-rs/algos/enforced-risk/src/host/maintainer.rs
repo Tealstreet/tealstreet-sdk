@@ -711,6 +711,17 @@ fn has_whole_position_tpsl(view: StoreView<'_>, symbol: &str, side: PositionSide
     })
 }
 
+/// Both lists are read and neither is out of date: only then does a missing row prove anything about an entry
+/// that rested (TEAL-1099).
+pub fn both_lists_current(
+    orders_loaded: bool,
+    orders_stale: bool,
+    positions_loaded: bool,
+    positions_stale: bool,
+) -> bool {
+    orders_loaded && !orders_stale && positions_loaded && !positions_stale
+}
+
 /// TS: sideOpen. Open, flat or unproven, from the store rows.
 pub fn side_open(view: &StoreView<'_>, symbol: &str, side: PositionSide) -> Option<bool> {
     if !view.positions_loaded {
@@ -863,15 +874,20 @@ pub fn plan_side(
     // a sent entry holds the max loss it was placed at until its row shows
     let entering = entry_working || opening_on_its_way(live, symbol, side) || opening;
     // some accounts never prove a side flat (a Bybit position in an unlisted market), so their entries
-    // freeze too; an unread order list proves no entry gone
+    // freeze too; an unread or out-of-date list proves no entry gone or filled (TEAL-1099)
+    let current = both_lists_current(
+        view.orders_loaded,
+        view.orders_stale,
+        view.positions_loaded,
+        view.positions_stale,
+    );
     let trade = match open {
         Some(true) => Some(AutoStopTradeState::Open),
         Some(false) if entering => Some(AutoStopTradeState::Resting),
-        Some(false) => Some(AutoStopTradeState::Flat),
         None if entering => Some(AutoStopTradeState::RestingUnproven),
-        None => {
-            (view.orders_loaded && !view.orders_stale).then_some(AutoStopTradeState::IdleUnproven)
-        }
+        _ if !current => None,
+        Some(false) => Some(AutoStopTradeState::Flat),
+        None => Some(AutoStopTradeState::IdleUnproven),
     };
     // always the current max loss: a close must not hand the frozen value on to an add
     let resolved = if open == Some(true) || entering {
@@ -1995,6 +2011,7 @@ impl MaintainerState {
         positions_complete: bool,
         orders_loaded: bool,
         orders_stale: bool,
+        positions_stale: bool,
         on_its_way: &dyn Fn(&str, PositionSide) -> bool,
         now: f64,
     ) -> Vec<String> {
@@ -2023,7 +2040,13 @@ impl MaintainerState {
         // an out-of-date list can miss an order on the symbol; past the wait it is all there is
         let orders_read = self.stale_orders_settled(account, orders_stale, now) && orders_loaded;
         let positions_proven = positions_loaded && positions_complete;
-        if orders_read {
+        // whatever the wait: only current lists prove a resting entry gone (TEAL-1099)
+        if both_lists_current(
+            orders_loaded,
+            orders_stale,
+            positions_loaded,
+            positions_stale,
+        ) {
             let live: BTreeSet<String> = symbols.iter().cloned().collect();
             state.forget_frozen_max_loss_beyond(account, &live, on_its_way);
         }

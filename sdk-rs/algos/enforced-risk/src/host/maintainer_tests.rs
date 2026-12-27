@@ -367,6 +367,7 @@ fn a_new_trade_never_waits_out_the_last_ones_failed_moves() {
                 true,
                 true,
                 false,
+                false,
                 &|_, _| false,
                 world.now,
             );
@@ -3341,6 +3342,7 @@ fn a_symbol_left_with_nothing_ends_its_window_and_is_forgotten() {
             true,
             complete,
             true,
+            false,
             false,
             &|_, _| false,
             world.now + 1_000.0,

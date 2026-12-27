@@ -301,10 +301,15 @@ move never amends them (TEAL-633). The rule and its cases are the web's (NX `app
 a side not proven flat freezes too without touching an open trade's record, a percentage max loss is read
 without the walk when the walk cannot price the entries, and an opening the live book holds, in its
 `extra_entries` or its own rows, counts as an entry until the venue's list shows it.
+The record is dropped only once the order list and the positions list are both loaded and up to date and show
+neither the entry nor a position: never while either is out of date, and never because time passed (TEAL-1099). An
+entry such a list missed is then still at its own stop when it shows again. A list can come up to date
+with no row changed, so a host that wakes only on rows runs a round then too (`both_lists_current`). The web still drops the record once
+the order list has been out of date for 15 s, and does not look at `positionsStale` here.
 `host/flat_side_tests.rs` holds the cases; the web parity never moves the balance or drops
 `positionsComplete`, so it does not.
 
-The wait on an out-of-date order list is the web's (`staleOrdersWaited`): 15 s, counted apart while the
+The wait on an out-of-date order list, for everything but that record, is the web's (`staleOrdersWaited`): 15 s, counted apart while the
 private connection is up and down, and started over once by an outage that long or by a drop after a
 steady minute. The host tells the connection with `note_connection`; without it the wait runs on the
 clock alone. A host that runs no round on every frame runs one when the wait ends

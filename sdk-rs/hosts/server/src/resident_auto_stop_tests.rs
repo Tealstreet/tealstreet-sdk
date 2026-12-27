@@ -1826,11 +1826,41 @@ async fn a_stale_order_list_wakes_the_resident_when_its_wait_ends() {
             clock.0.set(due);
             world.resident.rechecks.clear();
             world.resident.round(true).await;
-            assert!(!kept(&world), "the wait is over");
+            assert!(kept(&world), "no wait proves the entry gone (TEAL-1099)");
             assert!(world.resident.rechecks.is_empty(), "it wakes once");
         }
     }
     set_current(previous);
+}
+
+// TEAL-1099: a list can come up to date with no row changed, and what waited for it goes then, not at the next entry
+#[tokio::test]
+async fn a_list_back_up_to_date_wakes_the_resident_to_drop_a_resting_record() {
+    let _clock = ClockGuard::at(1_000_000.0);
+    for (orders_stale, positions_stale) in [(true, false), (false, true)] {
+        let mut world = world();
+        let set = |world: &World, orders_stale, positions_stale| {
+            let mut store = world.venue.store.borrow_mut();
+            store.positions.clear();
+            let loaded = store.loaded.as_mut().unwrap();
+            (loaded.orders_stale, loaded.positions_stale) = (orders_stale, positions_stale);
+        };
+        set(&world, orders_stale, positions_stale);
+        let mut resting = frozen_long(1);
+        resting.frozen[ACCOUNT][SYMBOL]["long"]["resting"] = json!(true);
+        world.resident.deliver(&resting);
+        world.resident.round(true).await;
+        assert_eq!(frozen_value(&world.resident), Some(25.0));
+        assert!(
+            !world.resident.wakes(&Change::default()),
+            "still out of date"
+        );
+        set(&world, false, false);
+        assert!(world.resident.wakes(&Change::default()));
+        world.resident.round(true).await;
+        assert_eq!(frozen_value(&world.resident), None);
+        assert!(!world.resident.wakes(&Change::default()), "it wakes once");
+    }
 }
 
 // TS staleOrdersWaited: the list asked for on a reconnect gets its own wait, and with no row to wake it

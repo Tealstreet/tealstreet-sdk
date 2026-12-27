@@ -27,7 +27,7 @@ use safe_cex_enforced_risk::host::closed_trade::{SideAsk, SidePosition, TradesVi
 use safe_cex_enforced_risk::host::maintainer::{
     Action, AmountLimits, Connection, CorePricing, Event, MAX_UNSEEN_REPLACEMENTS,
     MOVE_DEADLINE_MS, MaintainerState, PassContext, PassStep, SendResult, SidePass, StoreView,
-    WHOLE_PENDING_MS, side_open,
+    WHOLE_PENDING_MS, both_lists_current, side_open,
 };
 use safe_cex_enforced_risk::host::state::{
     AutoStopState, HostPosition, ScopedStop, is_loss_stop_for, pairs_by_replacement,
@@ -726,6 +726,8 @@ pub(crate) struct Resident {
     /// The balance as the last round read it: while it is no reading, the frame that changes that
     /// wakes the next (TEAL-1039).
     balance: BalanceRead,
+    /// The last round ran without `both_lists_current`, so what waits for them needs another.
+    awaits_lists: bool,
     writer: Writer,
     /// Who the last round acted as: `writer` can change between rounds, when a joiner is answered.
     acting: Writer,
@@ -1123,6 +1125,17 @@ impl Unresolved {
     }
 }
 
+fn store_lists_current(store: &AlgoStore) -> bool {
+    store.loaded.is_some_and(|loaded| {
+        both_lists_current(
+            loaded.orders,
+            loaded.orders_stale,
+            loaded.positions,
+            loaded.positions_stale,
+        )
+    })
+}
+
 /// A positions read proves `side` of `symbol` flat, by the risk crate's `side_open`: an unloaded
 /// read, an incomplete one with no row of it, or a row of zero contracts with notional left,
 /// proves nothing.
@@ -1322,6 +1335,7 @@ impl Resident {
             planned_held: BTreeSet::new(),
             unpriced: BTreeSet::new(),
             balance: BalanceRead::Read,
+            awaits_lists: false,
             writer: Writer::Client,
             acting: Writer::Client,
             client_may_write: false,
@@ -1795,14 +1809,18 @@ impl Resident {
         !queued.is_empty()
     }
 
-    /// Rows wake the maintainer; tickers only once they first price a held symbol, and the
-    /// balance only while the last round had no reading of it.
+    /// Rows wake the maintainer, and so do lists up to date again; tickers only once they first
+    /// price a held symbol, and the balance only while the last round had no reading of it.
     fn wakes(&self, change: &Change) -> bool {
         if change.orders
             || change.positions
             || change.resync
             || (change.orders_read && self.maintainer.has_blofin_stop_slot_hold())
         {
+            return true;
+        }
+        // a list coming back up to date may change no row
+        if self.awaits_lists && store_lists_current(&self.port.store()) {
             return true;
         }
         // a balance changes no row, so it is looked at only while the last round had no reading
@@ -2076,6 +2094,7 @@ impl Resident {
         };
         let all = self.snapshot(policy, None, now);
         self.note_balance();
+        self.awaits_lists = !store_lists_current(&self.port.store());
         let symbols = self.maintainer.begin_account_round(
             &mut policy.state,
             &self.account,
@@ -2086,6 +2105,7 @@ impl Resident {
             all.positions_complete,
             all.orders_loaded,
             all.orders_stale,
+            all.positions_stale,
             // the resident's book is the store alone, so it holds no send on its way (DESIGN)
             &|_, _| false,
             now,
