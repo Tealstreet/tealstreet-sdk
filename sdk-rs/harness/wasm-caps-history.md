@@ -9,6 +9,15 @@ measurement tables, so new rows here are only needed for a hand-approved ceiling
 
 ## 2026-12-27 — #4573 raises the combined ceiling
 
+TEAL-1108 on master. CI measured `87ba8c2abd` at the size below. Each cap is rule 17 on that: plus the
+10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [20237462](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52080566929/job/161036713799) | 20234240 | 20248576 |
+
+## 2026-12-27 — #4573 raises the combined ceiling
+
 The same change as the family entry below. It adds 5949 B to the combined build, and master had 3357 B left
 under the cap. Sizes are from the same two runs; the cap is rule 17 on the PR's size.
 
