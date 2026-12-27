@@ -40,6 +40,14 @@ const REPORTS_PER_ID: usize = 2;
 pub(crate) const BUILDER_MAINNET: &str = "0xee8f3559f298fffa79b8253437969d15b5dccff3";
 pub(crate) const BUILDER_TESTNET: &str = "0xb0108ae4c07218ce320e5e22dd911a01c2042162";
 
+/// One row of a positions read.
+pub(crate) enum PositionRead {
+    Kept(PositionRecord),
+    /// Its instrument is outside the catalogue.
+    Unlisted(String),
+    /// It did not map: the list proves nothing for whoever asked.
+    Unreadable,
+}
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BuilderState {
     #[default]
@@ -570,14 +578,9 @@ pub(crate) enum Request {
     Positions {
         revision: u64,
         issued_at: f64,
-        rows: Vec<PositionRecord>,
+        rows: Vec<PositionRead>,
         /// Rejections only; accepted rows are pushed once the response passes its fence.
         positions: SnapshotBuilder<String, Position>,
-        read: u32,
-        /// Instruments outside the catalogue whose rows this read could not keep.
-        unlisted: Vec<String>,
-        /// Another row that did not map: the list proves nothing for whoever asked.
-        malformed: bool,
     },
     Orders {
         revision: u64,
@@ -612,16 +615,10 @@ impl Request {
     pub(crate) fn reset(&mut self) {
         match self {
             Self::Positions {
-                rows,
-                positions,
-                unlisted,
-                malformed,
-                ..
+                rows, positions, ..
             } => {
                 rows.clear();
                 *positions = SnapshotBuilder::default();
-                unlisted.clear();
-                *malformed = false;
             }
             Self::Orders { rows, orders, .. } => {
                 rows.clear();
@@ -1792,9 +1789,6 @@ impl Grvt {
                 issued_at: cx.now,
                 rows: vec![],
                 positions: SnapshotBuilder::default(),
-                read: self.account.positions_read,
-                unlisted: vec![],
-                malformed: false,
             }),
         );
     }
@@ -1905,15 +1899,11 @@ impl Grvt {
     ) {
         match request {
             Request::Positions {
-                rows,
-                positions,
-                unlisted,
-                malformed,
-                ..
+                rows, positions, ..
             } => {
                 cx.store.invalidate_positions();
                 match position(item, cx.store, cx.now, true) {
-                    Ok(p) => rows.push(p),
+                    Ok(p) => rows.push(PositionRead::Kept(p)),
                     Err(_) => {
                         let listed =
                             serde_json::from_str::<RowInstrument<'_>>(item)
@@ -1938,10 +1928,10 @@ impl Grvt {
                         };
                         let level = skip_level(stored);
                         log_skip(cx, &mut self.account.skip_logged, key, level, message);
-                        match listed {
-                            Some((instrument, false)) => unlisted.push(instrument),
-                            _ => *malformed = true,
-                        }
+                        rows.push(match listed {
+                            Some((instrument, false)) => PositionRead::Unlisted(instrument),
+                            _ => PositionRead::Unreadable,
+                        });
                         positions.reject(symbol);
                     }
                 }
@@ -2304,13 +2294,20 @@ impl Grvt {
             Request::Positions {
                 revision,
                 issued_at,
-                rows,
+                rows: read_rows,
                 mut positions,
-                read,
-                unlisted,
-                malformed,
             } => {
-                let fresh = if malformed {
+                // One read is out at a time; a refresh below numbers the next.
+                let read = self.account.positions_read;
+                let (mut rows, mut unlisted, mut unreadable) = (vec![], vec![], false);
+                for row in read_rows {
+                    match row {
+                        PositionRead::Kept(record) => rows.push(record),
+                        PositionRead::Unlisted(instrument) => unlisted.push(instrument),
+                        PositionRead::Unreadable => unreadable = true,
+                    }
+                }
+                let fresh = if unreadable {
                     Err(VenueError::new("GRVT positions: a row could not be read"))
                 } else {
                     Ok((revision == self.account.positions_revision).then_some(unlisted))
@@ -2705,7 +2702,8 @@ impl Grvt {
                     self.account.tick = Some(cx.set_poll_timer(60_000.));
                 }
             }
-            Request::Positions { read, .. } => {
+            Request::Positions { .. } => {
+                let read = self.account.positions_read;
                 self.account.positions_pending = false;
                 if std::mem::take(&mut self.account.positions_again) {
                     self.refresh_positions(cx);

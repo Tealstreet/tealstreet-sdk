@@ -1069,13 +1069,13 @@ impl MexcFutures {
         }
         // Initial mode and plan-list credential refusals cannot recover by polling.
         let read_key = self.options.identities.secondary.is_some();
-        let initial_plan = if let Request::Snapshot(snapshot) = request {
-            snapshot.scope == Scope::Plan && !cx.store.loaded().orders
-        } else {
-            false
+        let startup_read = match request {
+            Request::Mode => !self.account.mode_ready,
+            Request::Snapshot(snapshot) => {
+                snapshot.scope == Scope::Plan && !cx.store.loaded().orders
+            }
+            _ => false,
         };
-        let startup_read =
-            (matches!(request, Request::Mode) && !self.account.mode_ready) || initial_plan;
         if startup_read && let Some(error) = auth_rejection(response.body, read_key) {
             self.account.auth_rejected = true;
             self.account.in_flight.clear();
