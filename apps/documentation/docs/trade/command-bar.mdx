@@ -114,6 +114,9 @@ close btc short
   `reduce only` or `10x`, the bar names it and does not open the card. If you ask
   for a limit but give no price, it asks for the price instead of sending a
   market order.
+- To reduce a position, type the percentage to sell, with its `%`: `reduce btc by 30%`.
+  `by 30` is refused, because it could mean coins. `to 30%` is refused too, because it
+  says how much to keep, not how much to sell.
 - If a limit price would fill straight away, the card says so and shows how far
   it is from the last price.
 
@@ -126,7 +129,7 @@ exactly what will be sent. Hover a size or price to change it before you send;
 if anything changed, you get the new numbers to review instead of an order.
 
 The account is the one shown in the slot — your focused module's account
-unless you type `account=` to choose another.
+unless you name another, as in `buy 0.5 btc on main` or `account=main`.
 
 The order commands are:
 
