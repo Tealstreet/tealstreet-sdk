@@ -5214,11 +5214,15 @@ fn removal_read(response: &Response<'_>, leg: &RemovedLeg) -> Result<(bool, bool
         #[serde(default, deserialize_with = "safe_cex_engine::de::number_or_zero")]
         sl_trigger_price: f64,
     }
-    if !(200..300).contains(&response.status) || check(response).is_err() {
-        return Err(format!("the read answered HTTP {}", response.status));
-    }
-    let reply = serde_json::from_str::<Data<OneOrMany<Row<'_>>>>(response.body)
-        .map_err(|_| "the read was not understood".to_owned())?;
+    let misread = || "the read was not understood".to_owned();
+    // BloFin answers most errors as HTTP 200 with its code in the body.
+    check(response).map_err(|why| {
+        let answered = !(200..300).contains(&response.status)
+            || serde_json::from_str::<crate::wire::Envelope<'_>>(response.body).is_ok();
+        if answered { why } else { misread() }
+    })?;
+    let reply =
+        serde_json::from_str::<Data<OneOrMany<Row<'_>>>>(response.body).map_err(|_| misread())?;
     let rows = match &reply.data {
         OneOrMany::One(row) => std::slice::from_ref(row),
         OneOrMany::Many(rows) => rows.as_slice(),

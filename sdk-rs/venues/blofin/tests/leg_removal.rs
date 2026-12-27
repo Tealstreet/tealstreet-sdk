@@ -153,12 +153,22 @@ fn a_leg_that_stays_listed_is_reported_and_stays_open() {
 /// A read that fails says nothing about the kept stop, so it is never cancelled for one.
 #[test]
 fn a_failed_read_never_cancels_the_kept_stop() {
-    for (code, body) in [
-        (503, String::new()),
-        (200, r#"{"code":"500","msg":"busy","data":null}"#.to_owned()),
-        (200, "not json".to_owned()),
-        (200, listed("65000", "55000").replace("65000", "bad")),
-        (200, listed("", "55000").replace("55000", "bad")),
+    let misread = "(the read was not understood)";
+    for (code, body, cause) in [
+        (503, String::new(), "503"),
+        (429, String::new(), "429"),
+        (
+            200,
+            r#"{"code":"500","msg":"busy","data":null}"#.to_owned(),
+            "(BloFin 500: busy)",
+        ),
+        (200, "not json".to_owned(), misread),
+        (
+            200,
+            listed("65000", "55000").replace("65000", "bad"),
+            misread,
+        ),
+        (200, listed("", "55000").replace("55000", "bad"), misread),
     ] {
         // Bounded reads that never answer leave the stop resting.
         let mut h = removal(TP);
@@ -171,8 +181,10 @@ fn a_failed_read_never_cancels_the_kept_stop() {
         }
         let error = h.failures.last().expect("the removal is unconfirmed");
         assert!(
-            error.message.contains("could not be read back"),
-            "{}",
+            error.message.contains("could not be read back")
+                && error.message.contains(cause)
+                && !error.message.contains("HTTP 200"),
+            "{cause}: {}",
             error.message
         );
         assert_eq!(writes(&h), ["amend-tpsl"], "{code} {body}");

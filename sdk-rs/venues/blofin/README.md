@@ -170,11 +170,13 @@ overshoot: amount 6 with those bounds yields `[3,3,1]`.
 The existing native amendment fast path retains its cancel/re-place fallback
 for a surviving TP/SL sibling after a definite refusal, or a read-back that answers
 without the kept leg. Accepting a leg removal does not prove it (TEAL-868): only a
-read-back listing the kept leg without the removed one ends the removed row and drops
-that leg from the kept leg's source, which the next edit's read-back compares against. A
-read that still lists the leg, fails, or carries a malformed trigger is repeated up to
-twice, 500 ms apart; the cancel then fails as unconfirmed, both rows go back to what they
-were, a census is requested, and the kept leg is never cancelled for it. A frame sent
+read-back without the removed leg ends its row and drops that leg from the kept leg's
+source, which the next edit's read-back compares against. When that read shows neither
+leg, the removed row still closes and the cancel/re-place fallback then runs. An HTTP
+answer that still lists both legs, is an error, or carries a malformed trigger is read
+again up to twice, 500 ms apart; the cancel then fails as unconfirmed and names the
+cause, both rows go back to what they were, a census is requested, and the kept
+leg is never cancelled for it. A read lost without an HTTP answer is not repeated. A frame sent
 before a proven removal does not bring the leg back, and a frame moving the leg after
 the removal was planned is newer than the proof.
 A cancel that removes a TP/SL leg it puts back (a sibling of a cancelled leg, or
