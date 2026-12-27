@@ -2317,6 +2317,14 @@ server by its `callMethod` name, using the same list as LOCAL
   probe and resident; client endpoint JSON and browser overrides are never used.
   Native Bybit-shaped private HMAC startup proves the exact `hyrotrader` name.
   Testnet remains unsupported, with no Bybit origin fallback or network I/O.
+- Tealstreet Demo (`paper`, TEAL-594) runs COSIGNED and DELEGATED like any Bybit-shaped
+  account. Its REST and private socket origins are compiled into the venue
+  (`Variant::Paper`), so a demo key reaches only the paper service, and no other venue
+  resolves to that origin. `routing_plan` ignores the account's saved proxy, tunnel and
+  relay flags, and a testnet flag refuses. It sends no broker header and reads no
+  identity, income or closed-PnL. Its credential scope is its own, apart from Bybit's.
+  A stop or attached leg sends no caller ID, as on Bybit (`bybit_protection`).
+  Its native private startup proves the exact `paper` name.
 
 ## Not in v1 (after cutover)
 
