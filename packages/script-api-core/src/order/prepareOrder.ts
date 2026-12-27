@@ -1,7 +1,7 @@
 import type { ExchangeName, Market, Order, PlaceOrderOpts, Position, Ticker } from '@tealstreet/safe-cex/src/types';
 
 import { OrderType } from '@tealstreet/safe-cex/src/types';
-import { downSizeReduceOrder } from './downSizeReduceOrder';
+import { downSizeReduceOrder, type ReduceOrderLock } from './downSizeReduceOrder';
 import {
   assertCloseLikeOrderAmount,
   assertMinimumPrice,
@@ -51,6 +51,10 @@ export interface ReduceOnlyClampContext extends OrderPolicyContext {
   readonly positions: readonly Position[];
   readonly restingOrders: readonly Order[];
   readonly ticker?: Ticker;
+  /** The exchange's detected mode, which decides whether sized stops hold position size. */
+  readonly bitgetAccountMode?: 'classic' | 'uta';
+  /** Told when resting orders cut the order. A cut nobody shows reads as a full close (TEAL-1174). */
+  readonly onCut: (cut: ReduceOrderLock) => void;
 }
 
 /**
@@ -120,7 +124,7 @@ export const prepareOrder = <T extends { symbol: string; type: OrderType; amount
  */
 export const clampReduceOnlyOrder = (
   order: PlaceOrderOpts,
-  { market, exchangeName, positions, restingOrders, ticker }: ReduceOnlyClampContext,
+  { market, exchangeName, positions, restingOrders, ticker, bitgetAccountMode, onCut }: ReduceOnlyClampContext,
 ): PlaceOrderOpts => {
   if (!order.reduceOnly || !exchangeName) return order;
   if (!venueAutoDownsizesReduceOrders(exchangeName)) return order;
@@ -129,5 +133,7 @@ export const clampReduceOnlyOrder = (
   return downSizeReduceOrder(market, order, positions, restingOrders, price, {
     exchangeName,
     locksPositionSize: venueReduceOrdersLockPositionSize(exchangeName),
+    bitgetAccountMode,
+    onLocked: onCut,
   });
 };

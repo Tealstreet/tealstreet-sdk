@@ -1,5 +1,7 @@
 import { substituteTokens, whitespaceTokenize } from './substitute';
+import { isMathToken } from './math';
 import type { PreprocessContext } from './types';
+import { ORDER_NUMBER, commaNumberHint, parseSubstitutedNumber } from '../order/orderNumber';
 
 /**
  * Reactive variables (`sets @<name> <source>`) re-evaluate their value on
@@ -83,10 +85,11 @@ export function evaluateLiveVarSource(
     );
   }
   const valueStr = substituted[0];
-  const value = parseFloat(valueStr);
+  const value = parseSubstitutedNumber(valueStr);
   if (!Number.isFinite(value)) {
+    const hint = commaNumberHint(valueStr);
     throw new Error(
-      `live var @${name} source '${source}': result '${valueStr}' is not numeric`,
+      `live var @${name} source '${source}': result '${valueStr}' is not numeric${hint ? `. ${hint}` : ''}`,
     );
   }
   return value;
@@ -120,26 +123,22 @@ export function validateLiveVarSource(source: string): string | null {
   const tokens = whitespaceTokenize(trimmed);
   for (const tok of tokens) {
     if (!isSourceTokenShape(tok)) {
-      return `unrecognised source token '${tok}'`;
+      const hint = commaNumberHint(tok);
+      return `unrecognised source token '${tok}'${hint ? `. ${hint}` : ''}`;
     }
   }
   return null;
 }
 
-const NUMERIC_LITERAL_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)%?$/;
+const NUMERIC_LITERAL_RE = new RegExp(String.raw`^[+-]?(?:${ORDER_NUMBER}|\.\d+)%?$`);
 const DOLLAR_NAME_RE = /^\$[a-zA-Z][\w]*$/;
 const AT_NAME_RE = /^@[a-zA-Z][\w]*$/;
-// Same shape MATH_TOKEN_RE uses in math.ts. Duplicated here to avoid
-// an import cycle and because the math module deliberately keeps its
-// regex private. If we ever need to share, refactor it into a shared
-// `tokenShapes.ts`.
-const MATH_TOKEN_SHAPE_RE = /^(-?(?:\d+(?:\.\d+)?|\.\d+|\$[a-zA-Z][\w]*|@[a-zA-Z][\w]*))(?:[+\-*/](?:\d+(?:\.\d+)?|\.\d+|\$[a-zA-Z][\w]*|@[a-zA-Z][\w]*))+$/;
 
 function isSourceTokenShape(tok: string): boolean {
   return (
     NUMERIC_LITERAL_RE.test(tok) ||
     DOLLAR_NAME_RE.test(tok) ||
     AT_NAME_RE.test(tok) ||
-    MATH_TOKEN_SHAPE_RE.test(tok)
+    isMathToken(tok)
   );
 }

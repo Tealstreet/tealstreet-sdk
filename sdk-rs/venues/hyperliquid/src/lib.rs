@@ -1516,6 +1516,7 @@ impl Venue for Hyperliquid {
                 // reduceOnlyCanceled (gitbook api/info-endpoint, TEAL-486). Spot has no positions.
                 enforces_reduce_only: true,
                 reduce_only_market: true,
+                referrer: true,
                 ..safe_cex_engine::Capabilities::BASE
             }
         }
@@ -1594,6 +1595,8 @@ impl Venue for Hyperliquid {
     fn http_read_class(&self, pending: &Pending) -> safe_cex_engine::HttpReadClass {
         match pending {
             Pending::ManagedInfo(read) => read.read_class,
+            // The client-ID lookup settles a lost placement: order work (TEAL-797).
+            Pending::History(read) if !read.streamed() => safe_cex_engine::HttpReadClass::Critical,
             Pending::ManagedCandles(_) | Pending::History(_) => {
                 safe_cex_engine::HttpReadClass::Bulk
             }
@@ -1744,7 +1747,7 @@ impl Venue for Hyperliquid {
             Some(symbol) => self.refresh_uncertain_settings(cx, symbol),
             None => self.refresh_account(cx),
         }
-        self.check_builder(cx);
+        self.check_builder(cx, false);
     }
     fn on_public_feed(&mut self, cx: &mut Cx<'_, Pending>) {
         // Public prices cannot establish a private snapshot or mark it loaded.
@@ -2281,6 +2284,7 @@ impl Venue for Hyperliquid {
         self.account.fresh_positions.retired(owner);
     }
     fn finish_deferred_commands(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.referrer_sealed(cx);
         self.resume_candle_reads(cx);
     }
     fn on_sign_error(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: VenueError) {
@@ -2339,6 +2343,7 @@ impl Venue for Hyperliquid {
             safe_cex_engine::VenueAction::ScheduleCancel { time_ms } => {
                 self.schedule_cancel(cx, command, time_ms)
             }
+            safe_cex_engine::VenueAction::EnsureReferrer => self.ensure_referrer(cx, command),
             _ => safe_cex_engine::unsupported_venue_action(cx, command),
         }
     }

@@ -66,6 +66,26 @@ not at all after a failed read. An older source never sends the bit.
 - A list read while the socket is still down clears the flag until the socket
   reopens.
 
+`loaded.positionsStale` (STATUS loaded bit 7, TEAL-1099) says the same of positions: the
+Private socket closed or reopened, and the account's positions have not been listed since.
+The last rows stay visible, and `positionsComplete` keeps what the last list proved, so
+neither flag stands in for the other. An older source never sends the bit.
+
+- `reconcile_positions` ends the gap, true or false: the list was read, whatever rows it
+  could not map. `set_positions` and row updates never do. A venue that commits a whole
+  list must call it, or the flag stays set.
+- Only a list asked for at or after the gap counts, or one a stream sent. A list built from
+  several reads is as old as the oldest that landed since that part's last list, before the
+  gap or after it, so any older read can keep the flag for one more list.
+- A venue that lists the account in parts calls `reconcile_positions_part`; every part must
+  be listed since the gap (Hyperliquid dexes, Phemex currencies, Bybit categories). A part
+  whose read keeps failing keeps the whole list marked out of date, on purpose.
+- A venue must list positions again while the flag is set. OKX and GRVT ask 5 s later,
+  Binance through its 10 s repair throttle, and Bybit and Bitget on their account poll.
+- A private spot account holds no positions: `set_no_positions` keeps the flag off.
+- A read sent after the socket opens but before its position topic is confirmed clears the
+  flag early. The first private open after a start counts as a reopen.
+
 ## Crates
 
 ### Hosted account stop diagnostics
@@ -240,7 +260,9 @@ replaced ticker table is read whole. Every Store change to a ticker or market mu
 therefore advance its revision, and `Venue::order_minimum` may read venue state only if
 that state changes together with `set_markets`, or the venue calls
 `Store::order_minimums_changed` (Bybit's refresh, which skips unchanged rows). Orders,
-positions and balances are still read whole. `cargo run --release -p safe-cex-algos --example projection_profile` times it.
+positions and balances are still read whole. So is the list of symbols whose price may be
+old (`Venue::stale_tickers`, TEAL-943): a price grows old without a write, so an unchanged
+row is never proof of a fresh one. `cargo run --release -p safe-cex-algos --example projection_profile` times it.
 
 ## Ticker reference seen-times across table replacement
 
@@ -530,6 +552,29 @@ serialization, and the public error-event classification. Background
 exports `OrderRefusalCause`; TS command classification accepts only those two
 values. Unknown codes remain untyped, even if their messages contain those words.
 The UI chooses warning colour; SDK error levels and write authority stay unchanged.
+
+### An order the exchange ended by itself (TEAL-1190)
+
+`Cx::exchange_cancelled` (`engine/src/exchange_cancel.rs`) is the one way a venue reports it, once
+per order. The event stays `order.rejected` at `error` with its usual message, and adds
+`fields.exchangeCancel` (a `CancelReason` word), `orderId`, `clientOrderId`, `symbol`, `side`,
+`orderType`, `price`, `amount`, `filled` and `remaining`; `amount`, `filled` and `remaining` share
+one unit, and a market order has no `price`. Apps build their own text from the fields and show the venue's (`venueCode`,
+`venueMessage`) when the word is `other` or unknown to them.
+
+- The venue crate decides what counts, in its own `exchange_cancel.rs` where it has one: never a
+  cancel somebody asked for, an IOC or FOK ending as its terms say, or a stop, target or reduce-only
+  order that ended with its position or partner. A row that disappears without a terminal status
+  (reconnect, fresh list) proves nothing and raises nothing.
+- A feed can replay an old terminal row. A venue that feeds `observe_protocol_time` drops it with
+  `Cx::is_fresh`, which reads the calibrated clock; never compare venue time with `cx.now`, which
+  is wrong on a computer with a wrong clock. A venue that does not calibrate asks its own store
+  instead: tell only an order still open there.
+- An order a chase or TWAP placed is lowered to `info` by both hosts (`ManagedOrders`): the algo
+  tells the port through `AccountPort::manages` before it sends. A stop is never lowered.
+- The hosted server still sends the message as an `error` op for apps that predate the fields, with
+  `{ "exchangeCancel": true }` beside it, so an app that reads the event drops the repeat. Neither
+  side has to ship first.
 
 No-position command mappings cover OKX 51169, Bitget Classic 22002/31008 and UTA
 25227/25601, BingX 101205, Bitunix 30004/30018, GRVT's captured 2400,
