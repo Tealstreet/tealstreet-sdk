@@ -1317,8 +1317,16 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
           stats.heard++;
         }
         const gated = (on = book()) => withReservations(on, state, ACCOUNT, SYMBOL);
+        // walkVenue is pure, and most steps ask it about an unchanged world: walk each world once.
+        const walked = new Map<string, number>();
+        const walkOnce = (world: Parameters<typeof walkVenue>[0]) => {
+          const key = JSON.stringify(world);
+          let loss = walked.get(key);
+          if (loss === undefined) walked.set(key, (loss = walkVenue(world).loss));
+          return loss;
+        };
         const truthWith = (dropOnFlat: 'brackets' | 'all', opening?: { price: number; size: number; stop: number }) =>
-          walkVenue({
+          walkOnce({
             isLong,
             fee,
             buffer,
@@ -1350,7 +1358,7 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
               bracket: entry.stop,
               ...(entry.orderScoped ? { scope: 'order' as const } : {}),
             })),
-          }).loss;
+          });
         // neither drop world bounds the other: a surviving per-order bracket can cause a later flat (review A of #4302)
         const truth = (opening?: { price: number; size: number; stop: number }) =>
           Math.max(...(['brackets', 'all'] as const).map((dropOnFlat) => truthWith(dropOnFlat, opening)));
@@ -1370,7 +1378,8 @@ describe('TEAL-479: confirmed replacements resolve unread entry stops', () => {
           );
         const checkCount = () => {
           const budget = readEnforcedRiskBudget(gated(), side);
-          if (!budget) return;
+          // An unbounded or unreadable count is never below the venue, so the oracle need not walk.
+          if (!budget || !(budget.committedLoss < Infinity)) return;
           const actual = truth();
           if (budget.committedLoss < actual - 1e-5 * (1 + entries.length))
             throw fail(`count ${budget.committedLoss}, venue ${actual}`);
@@ -4900,10 +4909,12 @@ describe('reservations: every admitted opening send (§4.4)', () => {
     expect(counted(half)).toBeCloseTo(tiny, 20);
   });
 
-  it.each([1, 20_000_001])(
-    'never undercounts concurrent opening sends, over random fills, closes, amends, cancels, reads and evidence order (seed %i)',
+  // Each seed's runs are split between two cases, alternate runs each, so every case is a sample of the whole.
+  const ledgerCensus = new Map<number, { parts: Set<number>; stats: Record<string, number> }>();
+  it.each([1, 20_000_001].flatMap((seed) => [0, 1].map((part) => [seed, part + 1] as const)))(
+    'never undercounts concurrent opening sends, over random fills, closes, amends, cancels, reads and evidence order (seed %i, part %i of 2)',
     { timeout: 600_000, meta: { testBudget: { runsEnv: 'RISK_LEDGER_RUNS', reason: 'Full concurrent reservation-ledger sweep.' } } },
-    (seed) => {
+    (seed, part) => {
       // A venue simulator in one-way or hedge mode: 2-5 overlapping opening sends on either side, each placed,
       // refused or silently lost. Placed ones fill in random chunks and may be cancelled or amended (several
       // amends in flight, by venue id before the ack included). Reduce-only closes and stop or take-profit
@@ -4919,9 +4930,10 @@ describe('reservations: every admitted opening send (§4.4)', () => {
       // ledger with another account resting the same venue ids. After every step, on each side, the book the gate
       // reads must cover what the venue may still put on the trade, in size and in committed loss, and no
       // reservation leaves (other than by a Clear) while its order may still fill or before the store holds its fills.
-      // Previously 40_000 runs took 105–110 s per seed in SDK checks (48968043239).
-      // Keep routine CI below about 60 s; RISK_LEDGER_RUNS=40000 retains the full sweep.
+      // Previously 40_000 runs took 105–110 s per seed in SDK checks (48968043239), and 20_000 took
+      // 107–130 s per seed (160933252401), hence the split. RISK_LEDGER_RUNS=40000 retains the full sweep.
       const RUNS = Number(process.env.RISK_LEDGER_RUNS ?? 20_000);
+      const PARTS = 2;
       const STOP_LONG = stopOrder(LONG, 59_000, 0, { id: 'stop-long' });
       const STOP_SHORT = stopOrder(SHORT, 61_000, 0, { id: 'stop-short' });
       const RECORD = { long: 59_000, short: 61_000 };
@@ -4963,7 +4975,7 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         unconfirmedEntryStops: 0,
         refusedEntryStops: 0,
       };
-      for (let run = 0; run < RUNS; run++) {
+      for (let run = part - 1; run < RUNS; run += PARTS) {
         // Use bin midpoints across the original 40k seeds to retain broad census coverage.
         const sample = RUNS < 40_000 ? Math.floor(((run + 0.5) * 40_000) / RUNS) : run;
         const random = seededRandom(sample + seed);
@@ -5829,39 +5841,48 @@ describe('reservations: every admitted opening send (§4.4)', () => {
         check('final read');
         expect(ours(state), `run ${run} (sample ${sample}): ${JSON.stringify({ state, executions, clock })}`).toEqual(NO_RESERVATIONS);
       }
-      expect(stats.maxSends).toBe(5);
+      // The census covers the whole seed, so it is checked on both parts' totals once the second has run.
+      const census = ledgerCensus.get(seed) ?? { parts: new Set<number>(), stats: { ...stats } };
+      if (census.parts.size > 0)
+        for (const key of Object.keys(stats) as (keyof typeof stats)[])
+          census.stats[key] = key === 'maxSends' ? Math.max(census.stats[key], stats[key]) : census.stats[key] + stats[key];
+      census.parts.add(part);
+      ledgerCensus.set(seed, census);
+      if (census.parts.size < PARTS) return;
+      const total = census.stats;
+      expect(total.maxSends).toBe(5);
       // both modes, both sides, tiny lots, closes while nothing is held, amends of every kind, older orders
-      expect(stats.hedgeRuns).toBeGreaterThan(RUNS / 5);
-      expect(stats.tinyRuns).toBeGreaterThan(RUNS / 10);
-      expect(stats.sellSends).toBeGreaterThan(RUNS);
-      expect(stats.idleCloses).toBeGreaterThan(RUNS / 10);
-      expect(stats.amendsOverlapping).toBeGreaterThan(RUNS / 4);
-      expect(stats.amendsBeforeAck).toBeGreaterThan(100);
-      expect(stats.amendsCreated).toBeGreaterThan(RUNS / 20);
-      expect(stats.amendsReverted).toBeGreaterThan(RUNS / 20);
-      expect(stats.amendsLowering).toBeGreaterThan(RUNS / 4);
-      expect(stats.preexisting).toBeGreaterThan(RUNS / 4);
-      expect(stats.preexistingAhead).toBeGreaterThan(RUNS / 20);
+      expect(total.hedgeRuns).toBeGreaterThan(RUNS / 5);
+      expect(total.tinyRuns).toBeGreaterThan(RUNS / 10);
+      expect(total.sellSends).toBeGreaterThan(RUNS);
+      expect(total.idleCloses).toBeGreaterThan(RUNS / 10);
+      expect(total.amendsOverlapping).toBeGreaterThan(RUNS / 4);
+      expect(total.amendsBeforeAck).toBeGreaterThan(100);
+      expect(total.amendsCreated).toBeGreaterThan(RUNS / 20);
+      expect(total.amendsReverted).toBeGreaterThan(RUNS / 20);
+      expect(total.amendsLowering).toBeGreaterThan(RUNS / 4);
+      expect(total.preexisting).toBeGreaterThan(RUNS / 4);
+      expect(total.preexistingAhead).toBeGreaterThan(RUNS / 20);
       // trigger entries dragged past the stop, stalls, unsized closes heard or not, and a shared ledger
-      expect(stats.conditional).toBeGreaterThan(RUNS / 2);
-      expect(stats.pastStop).toBeGreaterThan(RUNS / 50);
-      expect(stats.stalledRuns).toBeGreaterThan(RUNS / 5);
-      expect(stats.unsizedCloses).toBeGreaterThan(RUNS / 4);
-      expect(stats.unsizedUnheard).toBeGreaterThan(RUNS / 40);
-      expect(stats.decoyRuns).toBeGreaterThan(RUNS / 5);
-      expect(stats.releases).toBeGreaterThan(RUNS * 2);
-      expect(stats.steps).toBeGreaterThan(RUNS * 15);
-      expect(stats.lossChecks).toBeGreaterThan(RUNS * 3);
+      expect(total.conditional).toBeGreaterThan(RUNS / 2);
+      expect(total.pastStop).toBeGreaterThan(RUNS / 50);
+      expect(total.stalledRuns).toBeGreaterThan(RUNS / 5);
+      expect(total.unsizedCloses).toBeGreaterThan(RUNS / 4);
+      expect(total.unsizedUnheard).toBeGreaterThan(RUNS / 40);
+      expect(total.decoyRuns).toBeGreaterThan(RUNS / 5);
+      expect(total.releases).toBeGreaterThan(RUNS * 2);
+      expect(total.steps).toBeGreaterThan(RUNS * 15);
+      expect(total.lossChecks).toBeGreaterThan(RUNS * 3);
       // every release path is exercised, and fills release sends while others are still held
-      expect(stats.absorbed).toBeGreaterThan(RUNS / 8);
-      expect(stats.absorbedBesideHeld).toBeGreaterThan(RUNS / 20);
-      expect(stats.read).toBeGreaterThan(RUNS * 2);
-      expect(stats.notSent).toBeGreaterThan(RUNS / 12);
-      expect(stats.cleared).toBeGreaterThan(RUNS / 5);
-      expect(stats.entryStopAmends).toBeGreaterThan(RUNS / 10);
-      expect(stats.confirmedEntryStops).toBeGreaterThan(RUNS / 100);
-      expect(stats.unconfirmedEntryStops).toBeGreaterThan(RUNS / 100);
-      expect(stats.refusedEntryStops).toBeGreaterThan(RUNS / 100);
+      expect(total.absorbed).toBeGreaterThan(RUNS / 8);
+      expect(total.absorbedBesideHeld).toBeGreaterThan(RUNS / 20);
+      expect(total.read).toBeGreaterThan(RUNS * 2);
+      expect(total.notSent).toBeGreaterThan(RUNS / 12);
+      expect(total.cleared).toBeGreaterThan(RUNS / 5);
+      expect(total.entryStopAmends).toBeGreaterThan(RUNS / 10);
+      expect(total.confirmedEntryStops).toBeGreaterThan(RUNS / 100);
+      expect(total.unconfirmedEntryStops).toBeGreaterThan(RUNS / 100);
+      expect(total.refusedEntryStops).toBeGreaterThan(RUNS / 100);
     },
   );
 

@@ -5,6 +5,7 @@ import { createExchange } from '@tealstreet/safe-cex/src';
 import { consumerFrame } from '@tealstreet/safe-cex/src/__tests__/cutover/consumerFrame';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { TokenRefusedError } from './accessTokens';
 import { createCosignedClient, type CosignedClient } from './cosignedClient';
 import { createMockMarket } from './testMarket.fixture';
 
@@ -135,7 +136,12 @@ afterEach(() => {
 describe('attaching an account', () => {
   it('builds an engine the server feeds, and sends the key but never the secret', async () => {
     const account = await connected();
-    expect(createExchange).toHaveBeenCalledExactlyOnceWith('bybit', { key: 'k', secret: SECRET, workerMirror: true });
+    expect(createExchange).toHaveBeenCalledExactlyOnceWith('bybit', {
+      key: 'k',
+      secret: SECRET,
+      workerMirror: true,
+      transport: expect.objectContaining({ restAdapter: expect.any(Function) }),
+    });
     expect(engine.start).not.toHaveBeenCalled();
     expect(new URL(latest().url).search).toBe('?proxyToken=token&resumable=1');
     expect(latest().of('init')).toMatchObject([{ accountName: 'Main', exchangeName: 'bybit', key: 'k' }]);
@@ -729,4 +735,138 @@ describe('reconnecting', () => {
     expect(latest()).toBe(busy);
     expect(busy.of('echo-res')).toHaveLength(12);
   });
+});
+
+describe('a connection that cannot open', () => {
+  const onConnection = vi.fn();
+  const getToken = vi.fn<() => Promise<string>>();
+  const jwt = (exp: number, n = 0) => `h.${btoa(JSON.stringify({ exp, n }))}.s`;
+  const expired = (n = 0) => jwt(Date.now() / 1000 - 60, n);
+  const problems = () => onConnection.mock.calls.map(([up, problem]) => (up ? 'connected' : problem?.reason));
+
+  beforeEach(() => {
+    client.close();
+    FakeSocket.all = [];
+    onConnection.mockClear();
+    getToken.mockReset().mockResolvedValue('token');
+    client = createCosignedClient({ url: 'wss://host/account', getToken, onConnection });
+  });
+
+  it('keeps asking for a token while getToken fails, and says why once', async () => {
+    getToken.mockRejectedValue(new Error('HTTP 503'));
+    const account = await add();
+    const settled = vi.fn();
+    account.ready.then(settled, settled);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(getToken.mock.calls.length).toBeGreaterThan(3);
+    expect(onConnection).toHaveBeenCalledExactlyOnceWith(false, {
+      reason: 'unavailable',
+      message: 'Could not get an access token: HTTP 503',
+    });
+    expect(settled).not.toHaveBeenCalled();
+    expect(FakeSocket.all).toEqual([]);
+
+    getToken.mockResolvedValue('token');
+    await redial();
+    snapshot();
+    await account.ready;
+    expect(problems()).toEqual(['unavailable', 'connected']);
+  });
+
+  it('treats a missing token as a failure, never as a public connection', async () => {
+    getToken.mockResolvedValue('');
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(FakeSocket.all).toEqual([]);
+    expect(problems()).toEqual(['unavailable']);
+  });
+
+  it('keeps retrying a server it cannot reach, with the same token', async () => {
+    const account = await add();
+    const settled = vi.fn();
+    account.ready.then(settled, settled);
+    await flush();
+    latest().close(1006);
+    await nextDial();
+    latest().close(1006);
+    await nextDial();
+    expect(problems()).toEqual(['unavailable']);
+    expect(settled).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      'closes the new connection for its token',
+      'token',
+      () => {
+        latest().open();
+        latest().close(1008);
+      },
+    ],
+    ['turns down a token past its own expiry', expired(), () => latest().close(1006)],
+  ])('rejects `ready` when the server %s, and never sends that token again', async (_, token, refuse) => {
+    getToken.mockResolvedValue(token);
+    const account = await add();
+    await flush();
+    refuse();
+    await expect(account.ready).rejects.toBeInstanceOf(TokenRefusedError);
+    expect(problems().at(-1)).toBe('tokenRefused');
+    const calls = onConnection.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(FakeSocket.all).toHaveLength(1);
+    expect(onConnection).toHaveBeenCalledTimes(calls);
+    await expect((await add({ accountName: 'Late' })).ready).rejects.toBeInstanceOf(TokenRefusedError);
+
+    // Another token brings both accounts up on the same client.
+    getToken.mockResolvedValue('renewed');
+    await redial();
+    expect(new URL(latest().url).searchParams.get('proxyToken')).toBe('renewed');
+    expect(latest().of('init')).toHaveLength(2);
+    expect(problems().at(-1)).toBe('connected');
+  });
+
+  it('rejects `ready` when every new token is refused too', async () => {
+    let n = 0;
+    getToken.mockImplementation(async () => expired(++n));
+    const account = await add();
+    await flush();
+    latest().close(1006);
+    await expect(account.ready).rejects.toThrow('refused the access token');
+    await nextDial();
+    latest().close(1006);
+    expect(problems()).toEqual(['tokenRefused']);
+  });
+
+  it('lets getToken say that no token will come', async () => {
+    getToken.mockRejectedValue(new TokenRefusedError('Signed out'));
+    const account = await add();
+    await flush();
+    await expect(account.ready).rejects.toThrow('Signed out');
+    expect(onConnection).toHaveBeenCalledExactlyOnceWith(false, { reason: 'tokenRefused', message: 'Signed out' });
+  });
+
+  it('keeps a ready account through a drop, a refused token and the reconnect', async () => {
+    const account = await add();
+    await redialNow();
+    snapshot();
+    await account.ready;
+    const first = instanceId();
+    // The token ran out on a working connection: not an error until no other one comes.
+    latest().close(1008);
+    expect(problems()).toEqual(['connected', undefined]);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(problems()).toEqual(['connected', undefined, 'tokenRefused']);
+    expect(FakeSocket.all).toHaveLength(1);
+    await expect(account.ready).resolves.toBeUndefined();
+    expect(engine.dispose).not.toHaveBeenCalled();
+
+    getToken.mockResolvedValue('renewed');
+    await redial();
+    expect(instanceId()).toBe(first);
+    expect(createExchange).toHaveBeenCalledOnce();
+  });
+
+  async function redialNow() {
+    await flush();
+    latest().open();
+  }
 });
