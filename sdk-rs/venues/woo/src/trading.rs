@@ -754,6 +754,7 @@ impl Woo {
                 p.parent_id.as_deref() == Some(root)
                     && p.status == OrderStatus::Open
                     && matches!(p.kind, OrderType::StopLoss | OrderType::TakeProfit)
+                    && positive(p.price)
                     && self.account_algo_positional(&p.id)
             })
             .map(|p| {
@@ -780,6 +781,7 @@ impl Woo {
         row: &Order,
         mut old: Vec<swap::Leg>,
         change: swap::Change,
+        phase: swap::Phase,
     ) -> Result<Step, String> {
         let m = cx.store.market(&row.symbol).ok_or("WOO market not found")?;
         swap::stop_first(&mut old);
@@ -792,48 +794,11 @@ impl Woo {
             root: row.parent_id.clone().unwrap_or_else(|| row.id.clone()),
             old,
             change,
-            phase: swap::Phase::Cancel,
+            phase,
         })))
     }
-    /// Edits one leg of a whole-position algo in place.
-    fn edit_leg(
-        &self,
-        root: &str,
-        id: &str,
-        trigger_price: Option<String>,
-        quantity: Option<String>,
-    ) -> Result<Step, String> {
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Edit<'a> {
-            child_orders: [ChildEdit<'a>; 1],
-        }
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct ChildEdit<'a> {
-            algo_order_id: &'a str,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            trigger_price: Option<String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            quantity: Option<String>,
-        }
-        let body = json(&Edit {
-            child_orders: [ChildEdit {
-                algo_order_id: id,
-                trigger_price,
-                quantity,
-            }],
-        })?;
-        Ok(write(
-            Method::Put,
-            format!("/v3/algo/order/{root}"),
-            vec![],
-            Some(body),
-            Accepted::Ids(vec![id.into()]),
-        ))
-    }
-    /// Adds `leg` beside the resting `other`. A pair that already has such a leg on the same
-    /// price source is edited in place, which cancels nothing.
+    /// Adds `leg` beside the resting `other` in place, or moves the leg already there. Only
+    /// another trigger source for a resting leg still cancels the pair and places it again.
     fn join_leg(
         &self,
         cx: &Cx<'_, Pending>,
@@ -842,14 +807,16 @@ impl Woo {
     ) -> Result<Step, String> {
         let root = other.parent_id.as_deref().unwrap_or(&other.id);
         let rows = self.positional_legs(cx, root)?;
-        if let Some((id, _)) = rows
-            .iter()
-            .find(|(_, old)| old.kind == leg.kind && old.source == leg.source)
-        {
-            return self.edit_leg(root, id, Some(num::format(leg.price)), None);
-        }
+        let phase = match rows.iter().find(|(_, old)| old.kind == leg.kind) {
+            None => swap::Phase::Find(0),
+            Some((id, old)) if old.source == leg.source => {
+                let price = Some(num::format(leg.price));
+                return edit_leg(root, id, price, Some(leg.source), None);
+            }
+            Some(_) => swap::Phase::Cancel,
+        };
         let old = rows.into_iter().map(|(_, old)| old).collect();
-        self.swap(cx, other, old, swap::Change::Add(leg))
+        self.swap(cx, other, old, swap::Change::Add(leg), phase)
     }
     fn plan_amend(
         &self,
@@ -951,7 +918,7 @@ impl Woo {
             let quantity = amount.map(|v| num::format(num::adjust(v, m.precision.amount)));
             let root = order.parent_id.as_deref().unwrap_or(id);
             if self.account_algo_positional(id) {
-                return Ok(VecDeque::from([self.edit_leg(root, id, p, quantity)?]));
+                return Ok(VecDeque::from([edit_leg(root, id, p, None, quantity)?]));
             }
             body.trigger_price = p;
             body.quantity = quantity;
@@ -1110,7 +1077,7 @@ impl Woo {
                     {
                         let old = legs.into_iter().map(|(_, leg)| leg).collect();
                         let change = swap::Change::Drop(order.kind);
-                        steps.push_back(self.swap(cx, order, old, change)?);
+                        steps.push_back(self.swap(cx, order, old, change, swap::Phase::Cancel)?);
                         continue;
                     }
                     steps.push_back(write(
@@ -1514,8 +1481,7 @@ impl Woo {
                                         Accepted::Algo(role) => (None, *role),
                                         _ => (None, None),
                                     }],
-                                    // Its cancel and its placement.
-                                    Step::Swap(_) => vec![(None, None); 2],
+                                    Step::Swap(swap) => vec![(None, None); swap.elements()],
                                     _ => vec![],
                                 })
                                 .enumerate()
@@ -2411,7 +2377,7 @@ impl Woo {
     }
 }
 
-/// Refused before any request was sent.
+/// WOO answered, and the answer says no.
 const NOT_ACCEPTED: &str = "WOO mutation was not accepted";
 fn accepted<'a>(response: &Response<'a>) -> Result<Envelope<'a>, String> {
     let envelope = Envelope::checked(response.body)?;
@@ -2422,6 +2388,53 @@ fn accepted<'a>(response: &Response<'a>) -> Result<Envelope<'a>, String> {
         ));
     }
     Ok(envelope)
+}
+/// The body that edits one leg of a whole-position algo in place.
+fn leg_edit(
+    id: &str,
+    trigger_price: Option<String>,
+    trigger_price_type: Option<&'static str>,
+    quantity: Option<String>,
+) -> Result<String, String> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Edit<'a> {
+        child_orders: [ChildEdit<'a>; 1],
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ChildEdit<'a> {
+        algo_order_id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        trigger_price: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        trigger_price_type: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        quantity: Option<String>,
+    }
+    json(&Edit {
+        child_orders: [ChildEdit {
+            algo_order_id: id,
+            trigger_price,
+            trigger_price_type,
+            quantity,
+        }],
+    })
+}
+fn edit_leg(
+    root: &str,
+    id: &str,
+    trigger_price: Option<String>,
+    trigger_price_type: Option<&'static str>,
+    quantity: Option<String>,
+) -> Result<Step, String> {
+    Ok(write(
+        Method::Put,
+        format!("/v3/algo/order/{root}"),
+        vec![],
+        Some(leg_edit(id, trigger_price, trigger_price_type, quantity)?),
+        Accepted::Ids(vec![id.into()]),
+    ))
 }
 /// A successful envelope can still hold a result that says no.
 fn nested_refusal(envelope: &Envelope<'_>) -> bool {
@@ -2447,14 +2460,13 @@ fn algo_receipts(data: &str) -> Result<Vec<AlgoReceipt>, String> {
     struct Rows {
         rows: Vec<AlgoReceipt>,
     }
-    let rows = serde_json::from_str::<Rows>(data)
-        .map_err(|e| e.to_string())?
-        .rows;
+    let rows = serde_json::from_str::<Rows>(data).map_or_else(|_| vec![], |r| r.rows);
     if rows.is_empty() || rows.iter().any(|r| !native_id(&r.order_id)) {
         return Err("WOO algo placement returned no valid native IDs".into());
     }
     Ok(rows)
 }
+/// Refused before any request was sent.
 fn not_sent(message: impl Into<String>) -> VenueError {
     VenueError::new(message).outcome(Outcome::NotSent)
 }
@@ -2486,6 +2498,14 @@ fn reduce_only_refusal(response: &Response<'_>) -> Option<VenueError> {
     coded_refusal(response)
         .filter(|r| (r.code, r.error_code) == (-1012, REDUCE_ONLY_ERROR_CODE))
         .map(|r| VenueError::reduce_only_refused(r.message).venue_code("-1012"))
+}
+
+/// WOO already holds a whole-position order on this side (captured live, 2026-12-27).
+fn second_positional(response: &Response<'_>) -> bool {
+    coded_refusal(response).is_some_and(|r| {
+        (r.code, r.error_code) == (-1012, 90_000)
+            && r.message.contains("at most one positional TP/SL order")
+    })
 }
 
 fn trailing_value_refusal(response: &Response<'_>, message: &str) -> Option<VenueError> {
@@ -2520,6 +2540,9 @@ pub(crate) fn answer_failure(response: &Response<'_>, message: String) -> VenueE
         Some(code) => error.venue_code(code.to_string()),
         None => error,
     };
+    if second_positional(response) {
+        return rejected(error, ErrorKind::Rejected);
+    }
     match (response.status, code) {
         (429, _) | (_, Some(-1003)) => error.kind(ErrorKind::RateLimited).outcome(Outcome::Unknown),
         (408 | 500.., _) => error.outcome(Outcome::Unknown),

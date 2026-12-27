@@ -1,6 +1,7 @@
 //! WOO keeps a side's whole-position stop and take profit in one algo. Adding or cancelling one
 //! leg must never leave the position without the other, or say nothing when it does.
-//! Read-back rows have the shape WOO's `GET /v3/algo/order/{root}` returned on 2026-12-27.
+//! Rows and answers have the shapes WOO gave live on 2026-12-27
+//! (`fixtures/whole-position-edit.json`).
 mod support;
 use safe_cex_engine::error::{Protection, carries_guidance, stop_gone_text};
 use safe_cex_engine::model::*;
@@ -14,18 +15,36 @@ const SL: (&str, &str, f64, &str) = ("101", "STOP_LOSS", 58000.0, "MARK_PRICE");
 const TP: (&str, &str, f64, &str) = ("102", "TAKE_PROFIT", 65000.0, "MARKET_PRICE");
 type Child = (&'static str, &'static str, f64, &'static str);
 
+/// WOO lists the leg a lone one lacks too: its own ID, inactive, no trigger price.
 fn root_row(root: &str, status: &str, children: &[Child], triggered: bool) -> String {
-    let children: Vec<_> = children
-        .iter()
+    let row = |id: &str, kind: &str, active: bool, price: String, source: &str| {
+        let triggered = triggered && active;
+        format!(
+            r#"{{"algoOrderId":{id},"clientOrderId":0,"rootAlgoOrderId":{root},"parentAlgoOrderId":{root},"symbol":"PERP_BTC_USDT","algoType":"{kind}","side":"SELL","quantity":0,"isTriggered":{triggered}{price},"triggerStatus":"USELESS","type":"CLOSE_POSITION","rootAlgoStatus":"{status}","algoStatus":"{status}","triggerPriceType":"{source}","totalExecutedQuantity":0,"reduceOnly":true,"isActivated":{active},"positionSide":"BOTH"}}"#
+        )
+    };
+    let mut rows: Vec<_> = (children.iter())
         .map(|(id, kind, price, source)| {
-            format!(
-                r#"{{"algoOrderId":{id},"rootAlgoOrderId":{root},"parentAlgoOrderId":{root},"symbol":"PERP_BTC_USDT","algoType":"{kind}","side":"SELL","quantity":0,"isTriggered":{triggered},"triggerPrice":{price},"triggerStatus":"USELESS","type":"CLOSE_POSITION","rootAlgoStatus":"{status}","algoStatus":"{status}","triggerPriceType":"{source}","totalExecutedQuantity":0,"reduceOnly":true,"positionSide":"BOTH"}}"#
+            row(
+                id,
+                kind,
+                true,
+                format!(r#","triggerPrice":{price}"#),
+                source,
             )
         })
         .collect();
+    if let [(_, kind, ..)] = children {
+        let (id, kind) = if *kind == "STOP_LOSS" {
+            ("102", "TAKE_PROFIT")
+        } else {
+            ("101", "STOP_LOSS")
+        };
+        rows.push(row(id, kind, false, String::new(), "MARKET_PRICE"));
+    }
     format!(
-        r#"{{"algoOrderId":{root},"rootAlgoOrderId":{root},"parentAlgoOrderId":0,"symbol":"PERP_BTC_USDT","algoType":"POSITIONAL_TP_SL","side":"SELL","quantity":0,"isTriggered":false,"rootAlgoStatus":"{status}","algoStatus":"{status}","triggerPriceType":"USELESS","totalExecutedQuantity":0,"reduceOnly":true,"childOrders":[{}]}}"#,
-        children.join(",")
+        r#"{{"algoOrderId":{root},"rootAlgoOrderId":{root},"parentAlgoOrderId":0,"symbol":"PERP_BTC_USDT","algoType":"POSITIONAL_TP_SL","side":"SELL","quantity":0,"isTriggered":false,"rootAlgoStatus":"{status}","algoStatus":"{status}","triggerPriceType":"USELESS","totalExecutedQuantity":0,"reduceOnly":true,"isActivated":true,"childOrders":[{}]}}"#,
+        rows.join(",")
     )
 }
 fn read(root: &str, status: &str, children: &[Child]) -> String {
@@ -153,10 +172,13 @@ const VAGUE: (u16, &str) = (
     400,
     r#"{"success":false,"code":-1012,"message":"RPC failed"}"#,
 );
-const FLAT: (u16, &str) = (
-    400,
-    r#"{"success":false,"code":-1012,"errorCode":302138,"message":"Insufficient position for reduce only order."}"#,
+const EDIT: &str = "PUT /v3/algo/order/100";
+const EDITED: (u16, &str) = (
+    200,
+    r#"{"success":true,"data":{"success":true,"status":"EDIT_SENT"}}"#,
 );
+/// The take profit `add_tp` asks for, once WOO holds it.
+const NEW_TP: Child = ("102", "TAKE_PROFIT", 66000.0, "MARK_PRICE");
 /// Status 0: the answer is lost.
 const LOST: (u16, &str) = (0, "");
 
@@ -259,10 +281,267 @@ fn no_stop(unknown: bool) -> String {
 }
 
 #[test]
-fn a_take_profit_joins_a_resting_stop_only_once_its_cancel_is_proven() {
-    let (new, gone) = (read("100", "NEW", &[SL]), read("100", "CANCELLED", &[SL]));
+fn a_missing_leg_is_added_in_place_and_confirmed_by_a_read() {
+    let tp = TP;
+    let new_sl: Child = ("101", "STOP_LOSS", 57000.0, "MARK_PRICE");
+    let add_sl = || Command::PlaceOrders {
+        command: 1,
+        orders: vec![whole(OrderType::StopLoss, 57000.0)],
+    };
+    for (rests, command, added) in [(SL, add_tp(), NEW_TP), (tp, add_sl(), new_sl)] {
+        let (alone, both) = (
+            read("100", "NEW", &[rests]),
+            read("100", "NEW", &[rests, added]),
+        );
+        let ran = run(
+            &mut engine(&[rests]),
+            command,
+            &[(200, &alone), EDITED, (200, &alone), (200, &both)],
+        );
+        assert_eq!(ran.calls(), [PROOF, EDIT, PROOF, PROOF]);
+        // Without `triggerPriceType` WOO uses the last price.
+        assert_eq!(
+            ran.calls[1].1,
+            format!(
+                r#"{{"childOrders":[{{"algoOrderId":"{}","triggerPrice":"{}","triggerPriceType":"MARK_PRICE"}}]}}"#,
+                added.0, added.2
+            )
+        );
+        assert_eq!(ran.result.unwrap(), format!(r#"["{}"]"#, added.0));
+    }
+}
+
+#[test]
+fn a_refused_edit_says_the_stop_is_still_there_and_sends_nothing_else() {
+    let alone = read("100", "NEW", &[SL]);
+    // Past the mark, as WOO refused it live.
+    let past = r#"{"success":false,"code":-1103,"errorCode":317078,"message":"wrong side"}"#;
     let ran = run(
         &mut engine(&[SL]),
+        add_tp(),
+        &[(200, &alone), (400, past), (200, &alone)],
+    );
+    assert_eq!(ran.calls(), [PROOF, EDIT]);
+    let error = ran.error();
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(
+        error.message,
+        "Your BTCUSDT take profit wasn’t placed, and your stop is still in place: WOO request failed: wrong side"
+    );
+    assert!(error.elements.is_none() && error.partial.is_none());
+}
+
+#[test]
+fn an_edit_of_unknown_outcome_is_settled_by_reading_and_never_resent_or_cancelled() {
+    let alone = read("100", "NEW", &[SL]);
+    let both = read("100", "NEW", &[SL, NEW_TP]);
+    for unknown in [LOST, VAGUE] {
+        let ran = run(
+            &mut engine(&[SL]),
+            add_tp(),
+            &[(200, &alone), unknown, (200, &both)],
+        );
+        assert_eq!(ran.calls(), [PROOF, EDIT, PROOF]);
+        assert_eq!(ran.result.unwrap(), r#"["102"]"#);
+    }
+    // No read shows the leg, or only on another price source.
+    let last: Child = ("102", "TAKE_PROFIT", 66000.0, "MARKET_PRICE");
+    let other = read("100", "NEW", &[SL, last]);
+    for (answer, shown, text) in [
+        (
+            EDITED,
+            (200, alone.as_str()),
+            "Your BTCUSDT long position may have no take profit: its take profit wasn’t confirmed, but its stop is still in place. Check your open orders before adding protection.",
+        ),
+        (
+            EDITED,
+            (200, other.as_str()),
+            "Your BTCUSDT long position may have no take profit: its take profit wasn’t confirmed, but its stop is still in place. Check your open orders before adding protection.",
+        ),
+        (
+            LOST,
+            (200, alone.as_str()),
+            "Your BTCUSDT long position may have no take profit: its take profit wasn’t confirmed, but its stop is still in place: connection lost. Check your open orders before adding protection.",
+        ),
+        (
+            EDITED,
+            LOST,
+            "Your BTCUSDT long position may be unprotected: its take profit wasn’t confirmed, and WOO didn’t show its stop. Check your open orders before adding protection.",
+        ),
+    ] {
+        let ran = run(
+            &mut engine(&[SL]),
+            add_tp(),
+            &[(200, &alone), answer, shown],
+        );
+        assert_eq!(ran.calls()[..2], [PROOF, EDIT]);
+        assert!(ran.calls()[2..].iter().all(|call| *call == PROOF));
+        assert!(ran.took_ms < 3_000.0, "{}", ran.took_ms);
+        assert_eq!(ran.error().message, text);
+        assert_eq!(ran.error().outcome, Some(Outcome::Unknown));
+        assert_eq!(ran.unknown_events, 1);
+    }
+}
+
+#[test]
+fn a_missing_leg_waits_for_a_read_that_shows_where_it_goes() {
+    let closed = read("100", "CANCELLED", &[SL]);
+    let fired = read("100", "FILLED", &[SL]);
+    let alone = read("100", "NEW", &[SL]);
+    let mut bare: serde_json::Value = serde_json::from_str(&alone).unwrap();
+    bare["data"]["childOrders"].as_array_mut().unwrap().pop();
+    let bare = bare.to_string();
+    let unfound = "Your BTCUSDT take profit wasn’t placed: WOO didn’t show where it goes beside your stop. Nothing was changed, so you can try again.";
+    for (shown, outcome, text) in [
+        (LOST, Some(Outcome::NotSent), unfound),
+        ((200, bare.as_str()), Some(Outcome::NotSent), unfound),
+        (
+            (200, closed.as_str()),
+            Some(Outcome::NotSent),
+            "Your BTCUSDT stop is no longer open, so your take profit wasn’t placed. Check your open orders and positions before trying again.",
+        ),
+        (
+            (200, fired.as_str()),
+            Some(Outcome::NotSent),
+            "Your BTCUSDT stop triggered while it was being changed, so nothing was placed. Check your open orders and positions before trying again.",
+        ),
+    ] {
+        let ran = run(&mut engine(&[SL]), add_tp(), &[shown]);
+        assert!(ran.calls().iter().all(|call| *call == PROOF));
+        assert_eq!(ran.error().message, text);
+        assert_eq!(ran.error().outcome, outcome);
+    }
+}
+
+#[test]
+fn a_leg_that_ends_right_after_its_edit_is_reported_as_it_ended() {
+    let alone = read("100", "NEW", &[SL]);
+    let end = |status: &str, fired: usize| {
+        let row = root_row("100", status, &[SL, NEW_TP], false);
+        let mut root: serde_json::Value = serde_json::from_str(&row).unwrap();
+        for (index, leg) in (root["childOrders"].as_array_mut().unwrap().iter_mut()).enumerate() {
+            leg["isTriggered"] = (index == fired).into();
+            if index != fired {
+                leg["algoStatus"] = "CANCELLED".into();
+            }
+        }
+        serde_json::json!({"success": true, "data": root}).to_string()
+    };
+    // The new take profit filled at once: it was placed.
+    let ran = run(
+        &mut engine(&[SL]),
+        add_tp(),
+        &[(200, &alone), EDITED, (200, &end("FILLED", 1))],
+    );
+    assert_eq!(ran.result.unwrap(), r#"["102"]"#);
+    for (shown, text) in [
+        (
+            end("FILLED", 0),
+            "Your BTCUSDT stop triggered while it was being changed, so nothing was placed. Check your open orders and positions before trying again.",
+        ),
+        (
+            end("CANCELLED", 9),
+            "Your BTCUSDT stop is no longer open, so your take profit wasn’t placed. Check your open orders and positions before trying again.",
+        ),
+    ] {
+        let ran = run(
+            &mut engine(&[SL]),
+            add_tp(),
+            &[(200, &alone), EDITED, (200, &shown)],
+        );
+        assert_eq!(ran.calls(), [PROOF, EDIT, PROOF]);
+        assert_eq!(ran.error().message, text);
+    }
+}
+
+#[test]
+fn a_leg_added_with_other_orders_reports_one_write() {
+    let alone = read("100", "NEW", &[SL]);
+    let mut sized = whole(OrderType::TakeProfit, 67000.0);
+    sized.amount = 0.01;
+    let command = Command::PlaceOrders {
+        command: 1,
+        orders: vec![whole(OrderType::TakeProfit, 66000.0), sized],
+    };
+    let ran = run(&mut engine(&[SL]), command, &[(200, &alone), REFUSED]);
+    assert_eq!(ran.calls(), [PROOF, EDIT]);
+    let rows = ran.error().elements.as_ref().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|row| matches!(row.result, ElementResult::NotSent { .. }))
+    );
+}
+
+#[test]
+fn the_leg_a_lone_stop_lacks_is_no_order_and_no_malformed_row() {
+    let e = engine(&[SL]);
+    let ids: Vec<_> = e.store().orders().iter().map(|o| o.id.clone()).collect();
+    assert_eq!(ids, ["101"]);
+}
+
+/// The answers WOO gave live on 2026-12-27, with ids, prices and sizes replaced.
+#[test]
+fn the_live_answers_read_as_they_were() {
+    let live: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/whole-position-edit.json")).unwrap();
+    let body = |row: &str| serde_json::json!({"success": true, "data": live[row]}).to_string();
+    // The captured cancelled lone stop: its inactive take profit is not put back with it.
+    let ran = run(
+        &mut engine(&[SL, TP]),
+        add_tp(),
+        &[SENT, (200, &body("cancelledLoneStop")), PAIR],
+    );
+    assert_eq!(legs(ran.posts()[0]).len(), 2);
+    assert_eq!(
+        legs(ran.posts()[0])[0],
+        leg("STOP_LOSS", "58000", "MARK_PRICE")
+    );
+    // The captured pair whose added take profit filled.
+    let ran = run(
+        &mut engine(&[SL]),
+        add_tp(),
+        &[
+            (200, &read("100", "NEW", &[SL])),
+            EDITED,
+            (200, &body("addedTakeProfitFilled")),
+        ],
+    );
+    assert_eq!(ran.result.unwrap(), r#"["102"]"#);
+    // A second whole-position order is refused, which is proven: nothing rests from it.
+    let second = &live["secondWholeOrder"];
+    let ran = run(
+        &mut engine(&[]),
+        add_tp(),
+        &[(
+            second["status"].as_u64().unwrap() as u16,
+            &second["body"].to_string(),
+        )],
+    );
+    assert_eq!(ran.calls(), [PLACE]);
+    assert_eq!(ran.error().outcome, Some(Outcome::Rejected));
+    // In a replacement it means another one rests, so the stop isn't called gone.
+    let ran = run(
+        &mut engine(&[SL, TP]),
+        cancel(&["102"]),
+        &[
+            SENT,
+            (200, &read("100", "CANCELLED", &[SL, TP])),
+            (400, &second["body"].to_string()),
+        ],
+    );
+    assert_eq!(ran.calls(), [CANCEL, PROOF, PLACE]);
+    assert_eq!(ran.error().outcome, Some(Outcome::Unknown));
+}
+
+#[test]
+fn another_trigger_source_is_placed_only_once_the_pairs_cancel_is_proven() {
+    let (new, gone) = (
+        read("100", "NEW", &[SL, TP]),
+        read("100", "CANCELLED", &[SL, TP]),
+    );
+    let ran = run(
+        &mut engine(&[SL, TP]),
         add_tp(),
         &[SENT, (200, &new), (200, &gone), PAIR],
     );
@@ -278,27 +557,30 @@ fn a_take_profit_joins_a_resting_stop_only_once_its_cancel_is_proven() {
 }
 
 #[test]
-fn a_refused_take_profit_puts_the_stop_back_and_reads_it_back() {
+fn a_refused_replacement_puts_the_pair_back_and_reads_it_back() {
     let (gone, back) = (
-        read("100", "CANCELLED", &[SL]),
-        read("300", "NEW", &[("301", SL.1, SL.2, SL.3)]),
+        read("100", "CANCELLED", &[SL, TP]),
+        read("300", "NEW", &[SL, TP]),
     );
     let ran = run(
-        &mut engine(&[SL]),
+        &mut engine(&[SL, TP]),
         add_tp(),
         &[SENT, (200, &gone), REFUSED, ALONE, (200, &back)],
     );
     assert_eq!(ran.calls(), [CANCEL, PROOF, PLACE, PLACE, BACK]);
     assert_eq!(
         legs(ran.posts()[1]),
-        [leg("STOP_LOSS", "58000", "MARK_PRICE")]
+        [
+            leg("STOP_LOSS", "58000", "MARK_PRICE"),
+            leg("TAKE_PROFIT", "65000", "MARKET_PRICE")
+        ]
     );
     let error = ran.error();
     assert_eq!(error.protection, Some(Protection::Restored));
     assert_eq!(error.outcome, None);
     assert_eq!(
         error.message,
-        "Your BTCUSDT take profit wasn’t placed, and your stop is back in place unchanged: WOO request failed: trigger price must be less than 60000"
+        "Your BTCUSDT take profit wasn’t placed, and your stop and take profit are back in place unchanged: WOO request failed: trigger price must be less than 60000"
     );
     // Its words and `protection` say it all; a journal would read "1 change applied".
     assert!(error.elements.is_none() && error.partial.is_none());
@@ -309,25 +591,25 @@ fn the_put_back_uses_what_the_venue_held_not_a_stale_row() {
     // The stop was moved elsewhere since our last row.
     let moved: Child = ("101", "STOP_LOSS", 59000.0, "MARKET_PRICE");
     let (gone, back) = (
-        read("100", "CANCELLED", &[moved]),
-        read("300", "NEW", &[moved]),
+        read("100", "CANCELLED", &[moved, TP]),
+        read("300", "NEW", &[moved, TP]),
     );
     let ran = run(
-        &mut engine(&[SL]),
+        &mut engine(&[SL, TP]),
         add_tp(),
         &[SENT, (200, &gone), REFUSED, ALONE, (200, &back)],
     );
     let stop = leg("STOP_LOSS", "59000", "MARKET_PRICE");
     assert_eq!(legs(ran.posts()[0])[0], stop);
-    assert_eq!(legs(ran.posts()[1]), [stop]);
+    assert_eq!(legs(ran.posts()[1])[0], stop);
     assert_eq!(ran.error().protection, Some(Protection::Restored));
 }
 
 #[test]
 fn a_refused_put_back_says_the_position_has_no_stop() {
-    let gone = read("100", "CANCELLED", &[SL]);
+    let gone = read("100", "CANCELLED", &[SL, TP]);
     let ran = run(
-        &mut engine(&[SL]),
+        &mut engine(&[SL, TP]),
         add_tp(),
         &[SENT, (200, &gone), REFUSED, REFUSED],
     );
@@ -346,10 +628,10 @@ fn a_refused_put_back_says_the_position_has_no_stop() {
 
 #[test]
 fn an_unknown_replacement_or_put_back_is_never_resent_and_names_the_stop() {
-    let gone = read("100", "CANCELLED", &[SL]);
+    let gone = read("100", "CANCELLED", &[SL, TP]);
     for unknown in [VAGUE, LOST, (200, r#"{"success":true,"data":{}}"#)] {
         let ran = run(
-            &mut engine(&[SL]),
+            &mut engine(&[SL, TP]),
             add_tp(),
             &[SENT, (200, &gone), unknown, unknown],
         );
@@ -369,7 +651,7 @@ fn an_unknown_replacement_or_put_back_is_never_resent_and_names_the_stop() {
         assert!(matches!(rows[1].result, ElementResult::Unknown { .. }));
 
         let ran = run(
-            &mut engine(&[SL]),
+            &mut engine(&[SL, TP]),
             add_tp(),
             &[SENT, (200, &gone), REFUSED, unknown, unknown],
         );
@@ -392,14 +674,18 @@ fn an_unknown_replacement_or_put_back_is_never_resent_and_names_the_stop() {
 
 #[test]
 fn a_put_back_that_never_shows_as_working_is_unconfirmed() {
-    let gone = read("100", "CANCELLED", &[SL]);
+    let gone = read("100", "CANCELLED", &[SL, TP]);
     for shown in [
-        read("300", "CANCELLED", &[SL]),
-        read("300", "NEW", &[("301", "STOP_LOSS", 57000.0, "MARK_PRICE")]),
-        read("999", "NEW", &[SL]),
+        read("300", "CANCELLED", &[SL, TP]),
+        read(
+            "300",
+            "NEW",
+            &[("301", "STOP_LOSS", 57000.0, "MARK_PRICE"), TP],
+        ),
+        read("999", "NEW", &[SL, TP]),
     ] {
         let ran = run(
-            &mut engine(&[SL]),
+            &mut engine(&[SL, TP]),
             add_tp(),
             &[SENT, (200, &gone), REFUSED, ALONE, (200, &shown)],
         );
@@ -412,10 +698,10 @@ fn a_put_back_that_never_shows_as_working_is_unconfirmed() {
 
 #[test]
 fn an_unproven_cancel_places_nothing_and_warns_about_the_stop() {
-    let still = read("100", "NEW", &[SL]);
-    let other = read("999", "CANCELLED", &[SL]);
+    let still = read("100", "NEW", &[SL, TP]);
+    let other = read("999", "CANCELLED", &[SL, TP]);
     for proof in [(200, still.as_str()), (200, other.as_str()), LOST, VAGUE] {
-        let ran = run(&mut engine(&[SL]), add_tp(), &[SENT, proof]);
+        let ran = run(&mut engine(&[SL, TP]), add_tp(), &[SENT, proof]);
         assert!(ran.posts().is_empty(), "{proof:?}");
         assert_eq!(
             ran.calls().iter().filter(|c| **c == CANCEL).count(),
@@ -443,9 +729,13 @@ fn an_unproven_cancel_places_nothing_and_warns_about_the_stop() {
 
 #[test]
 fn a_cancel_of_unknown_outcome_is_settled_by_reading_never_by_resending() {
-    let gone = read("100", "CANCELLED", &[SL]);
+    let gone = read("100", "CANCELLED", &[SL, TP]);
     for unknown in [LOST, VAGUE] {
-        let ran = run(&mut engine(&[SL]), add_tp(), &[unknown, (200, &gone), PAIR]);
+        let ran = run(
+            &mut engine(&[SL, TP]),
+            add_tp(),
+            &[unknown, (200, &gone), PAIR],
+        );
         assert_eq!(ran.calls(), [CANCEL, PROOF, PLACE]);
         assert!(ran.result.is_ok());
     }
@@ -453,7 +743,7 @@ fn a_cancel_of_unknown_outcome_is_settled_by_reading_never_by_resending() {
 
 #[test]
 fn a_refused_cancel_changes_nothing() {
-    let ran = run(&mut engine(&[SL]), add_tp(), &[REFUSED]);
+    let ran = run(&mut engine(&[SL, TP]), add_tp(), &[REFUSED]);
     assert_eq!(ran.calls(), [CANCEL]);
     assert_eq!(ran.error().outcome, Some(Outcome::Rejected));
 }
@@ -462,15 +752,15 @@ fn a_refused_cancel_changes_nothing() {
 fn a_stop_that_fired_during_the_cancel_is_not_put_back() {
     let fired = format!(
         r#"{{"success":true,"data":{}}}"#,
-        root_row("100", "CANCELLED", &[SL], true)
+        root_row("100", "CANCELLED", &[SL, TP], true)
     );
-    let filled = read("100", "FILLED", &[SL]);
+    let filled = read("100", "FILLED", &[SL, TP]);
     for proof in [fired, filled] {
-        let ran = run(&mut engine(&[SL]), add_tp(), &[SENT, (200, &proof)]);
+        let ran = run(&mut engine(&[SL, TP]), add_tp(), &[SENT, (200, &proof)]);
         assert_eq!(ran.calls(), [CANCEL, PROOF]);
         assert_eq!(
             ran.error().message,
-            "Your BTCUSDT stop triggered while it was being changed, so nothing was placed. Check your open orders and positions before trying again."
+            "Your BTCUSDT stop or take profit triggered while it was being changed, so nothing was placed. Check your open orders and positions before trying again."
         );
     }
 }
@@ -510,27 +800,10 @@ fn a_leg_that_fired_is_named_and_an_unclear_one_is_not_guessed() {
 }
 
 #[test]
-fn a_flat_position_gets_nothing_put_back() {
-    let gone = read("100", "CANCELLED", &[SL]);
-    let ran = run(
-        &mut engine(&[SL]),
-        add_tp(),
-        &[SENT, (200, &gone), FLAT, ALONE],
-    );
-    assert_eq!(ran.calls(), [CANCEL, PROOF, PLACE]);
-    assert!(
-        (ran.error().message).ends_with(safe_cex_engine::error::REDUCE_ONLY_REFUSED),
-        "{}",
-        ran.error().message
-    );
-    assert_eq!(ran.error().protection, None);
-}
-
-#[test]
 fn replacing_one_leg_of_a_pair_edits_it_in_place() {
-    for (kind, price, id) in [
-        (OrderType::StopLoss, 58500.0, "101"),
-        (OrderType::TakeProfit, 66000.0, "102"),
+    for (kind, price, id, source) in [
+        (OrderType::StopLoss, 58500.0, "101", "MARK_PRICE"),
+        (OrderType::TakeProfit, 66000.0, "102", "MARKET_PRICE"),
     ] {
         let mut o = whole(kind, price);
         o.trigger_type = Some(if kind == OrderType::StopLoss {
@@ -542,41 +815,16 @@ fn replacing_one_leg_of_a_pair_edits_it_in_place() {
             command: 1,
             orders: vec![o],
         };
-        let ran = run(
-            &mut engine(&[SL, TP]),
-            place,
-            &[(200, r#"{"success":true,"data":{"status":"EDIT_SENT"}}"#)],
-        );
-        assert_eq!(ran.calls(), ["PUT /v3/algo/order/100"]);
+        let ran = run(&mut engine(&[SL, TP]), place, &[EDITED]);
+        assert_eq!(ran.calls(), [EDIT]);
         assert_eq!(
             ran.calls[0].1,
-            format!(r#"{{"childOrders":[{{"algoOrderId":"{id}","triggerPrice":"{price}"}}]}}"#)
+            format!(
+                r#"{{"childOrders":[{{"algoOrderId":"{id}","triggerPrice":"{price}","triggerPriceType":"{source}"}}]}}"#
+            )
         );
         assert_eq!(ran.result.unwrap(), format!(r#"["{id}"]"#));
     }
-}
-
-#[test]
-fn another_trigger_source_cannot_be_edited_so_the_pair_is_replaced_and_put_back_whole() {
-    let gone = read("100", "CANCELLED", &[SL, TP]);
-    let back = read("300", "NEW", &[SL, TP]);
-    // TP rests on the last price; this one asks for the default, mark.
-    let ran = run(
-        &mut engine(&[SL, TP]),
-        add_tp(),
-        &[SENT, (200, &gone), REFUSED, ALONE, (200, &back)],
-    );
-    assert_eq!(
-        legs(ran.posts()[1]),
-        [
-            leg("STOP_LOSS", "58000", "MARK_PRICE"),
-            leg("TAKE_PROFIT", "65000", "MARKET_PRICE")
-        ]
-    );
-    assert!(
-        (ran.error().message)
-            .starts_with("Your BTCUSDT take profit wasn’t placed, and your stop and take profit are back in place unchanged")
-    );
 }
 
 #[test]
@@ -640,11 +888,4 @@ fn a_kept_stop_refused_after_the_cancel_brings_the_pair_back_or_says_there_is_no
     );
     assert_eq!(ran.error().outcome, Some(Outcome::Unknown));
     assert!(carries_guidance(&ran.error().message, &no_stop(true)));
-    // Nothing left to protect: the cancel the user asked for is done.
-    let ran = run(
-        &mut engine(&[SL, TP]),
-        cancel(&["102"]),
-        &[SENT, (200, &gone), FLAT],
-    );
-    assert_eq!(ran.result.unwrap(), "[]");
 }

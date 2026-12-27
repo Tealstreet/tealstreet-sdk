@@ -282,6 +282,8 @@ pub(super) struct OrderRow<'a> {
     pub(super) algo_type: Str<'a>,
     #[serde(rename = "isTriggered")]
     pub(super) is_triggered: Option<bool>,
+    #[serde(rename = "isActivated")]
+    is_activated: Option<bool>,
     #[serde(deserialize_with = "optional_number")]
     quantity: Option<f64>,
     #[serde(deserialize_with = "optional_number", alias = "orderQuantity")]
@@ -317,6 +319,12 @@ pub(super) struct OrderRow<'a> {
     trade_id: String,
     #[serde(borrow, rename = "childOrders")]
     pub(super) children: Option<Vec<OrderRow<'a>>>,
+}
+impl OrderRow<'_> {
+    /// The leg a whole-position algo lists but doesn't have: an ID and no trigger price.
+    pub(super) fn inactive(&self) -> bool {
+        self.is_activated == Some(false) && self.trigger_price.is_none_or(|p| p <= 0.0)
+    }
 }
 #[derive(Deserialize, Default)]
 struct Page {
@@ -371,7 +379,7 @@ fn side(s: &str) -> Option<OrderSide> {
         _ => None,
     }
 }
-fn terminal(s: &str) -> Option<OrderStatus> {
+pub(super) fn terminal(s: &str) -> Option<OrderStatus> {
     match s {
         "FILLED" => Some(OrderStatus::Closed),
         "CANCELLED" | "CANCELED" | "REJECTED" | "EXPIRED" => Some(OrderStatus::Canceled),
@@ -1134,7 +1142,7 @@ impl Woo {
                             leaf.algo_type.as_ref(),
                             "STOP" | "STOP_LOSS" | "TAKE_PROFIT" | "TRAILING_STOP"
                         );
-                    if !relevant {
+                    if !relevant || *algo && leaf.inactive() {
                         continue;
                     }
                     if *algo
@@ -1803,6 +1811,9 @@ impl Woo {
         algo: bool,
         parent: Option<&OrderRow<'_>>,
     ) {
+        if algo && r.inactive() {
+            return;
+        }
         let status = leaf_status(r, algo, parent);
         let mapped = self.account_map_order(cx, r, algo, parent);
         if let Some(order) = &mapped

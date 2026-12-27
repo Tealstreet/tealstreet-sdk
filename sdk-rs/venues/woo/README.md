@@ -110,30 +110,44 @@ said why. The account was left flat.
 ## Changing one leg of a whole-position pair
 
 WOO keeps a side's whole-position stop and take profit in one `POSITIONAL_TP_SL` algo,
-refuses a second one, and cancels both legs together. Its docs show edits only of legs that
-already exist. So (`src/trading/swap.rs`):
+refuses a second one, and cancels both legs together. A lone leg's algo already lists the other
+leg, inactive: its own ID, `isActivated: false`, no `triggerPrice`. It is not an order, so
+snapshots and the stream leave it out without a skipped-row warning. So (`src/trading/swap.rs`):
 
-- **Both legs rest, same trigger source:** the replaced leg is edited in place
-  (`PUT /v3/algo/order/{root}`). Nothing is cancelled.
-- **Anything else** (a leg joins, one leg alone is cancelled, or the trigger source changes):
-  the algo is cancelled, `GET /v3/algo/order/{root}` must say `CANCELLED` with nothing
-  triggered, then the wanted legs are placed. Legs are taken from that read, not from our rows.
-  `CANCEL_SENT` and a missing row prove nothing. Up to 8 reads, 250 ms apart.
-- **Placement refused:** the old legs go back once and are read back (`protection: restored`).
-  If that is refused too, the message says there is no stop (`unprotected`).
-- **Unknown answer** (WOO's general `-1000`, `-1011` and `-1012` included): never resent. The
-  message says the stop was cancelled and its replacement isn't confirmed.
-- **Cancellation not proven:** nothing is placed, and the message says the position may be
-  unprotected. **Stop triggered meanwhile:** nothing is placed or put back.
-- **Refused because there is no position:** nothing is put back.
+- **A leg joins a lone one:** `GET /v3/algo/order/{root}` gives the inactive leg's ID, one
+  `PUT /v3/algo/order/{root}` sets its `triggerPrice` and `triggerPriceType` (without the type WOO
+  uses the last price), and fresh reads must show it beside the other. Nothing is cancelled.
+  - Edit refused: the other leg is still in place, the message says so, nothing else is sent.
+  - Edit unknown: settled by reading, never resent, never cancelled.
+  - The leg never shows: `Unknown`, and the message says whether the other leg was still seen.
+  - The first read shows no such leg: refused `NotSent`, never replaced by cancelling.
+- **A resting leg moves, same trigger source:** the same edit, without the reads.
+- **Cancel and place again** only where no edit is known to do it: one leg of a pair is
+  cancelled alone, or a resting leg changes its trigger source (untried live). The algo is
+  cancelled, `GET /v3/algo/order/{root}` must say `CANCELLED` with nothing triggered, then the
+  wanted legs are placed. Legs are taken from that read, not from our rows. `CANCEL_SENT` and a
+  missing row prove nothing. Reads go up to 8, 250 ms apart, here and above.
+  - Placement refused: the old legs go back once and are read back (`protection: restored`). If
+    that is refused too, the message says there is no stop (`unprotected`).
+  - Unknown answer (WOO's general `-1000`, `-1011` and `-1012` included): never resent. The
+    message says the stop was cancelled and its replacement isn't confirmed.
+  - Cancellation not proven: nothing is placed, and the message says the position may be
+    unprotected. Stop triggered meanwhile: nothing is placed or put back.
 
-Legs put back or kept have a new root and new IDs, and no link to an entry: a reused client ID
-might be refused, which would cost the stop. An entry's cancel then warns that its TP/SL may
-still be open. Auto SL reads such a stop as the trader's, so a trader's stop stays theirs; one
-of Auto SL's own keeps protecting, but Auto SL no longer moves it after a refusal or a cancel.
+Legs put back or kept after a cancel have a new root and new IDs, and no link to an entry: a reused
+client ID might be refused, which would cost the stop. An entry's cancel then warns that its TP/SL
+may still be open. Auto SL reads such a stop as the trader's, so a trader's stop stays theirs; one
+of Auto SL's own keeps protecting, but Auto SL no longer moves it after a refusal or a cancel. An
+edit keeps every ID.
 
-**Evidence.** The cancelled read shape is from real cancelled pairs (read only, 2026-12-27).
-Placing, putting back and the refusal codes have not been tried live.
+**Evidence (live, 2026-12-27, a linear perp at minimum size;** `tests/fixtures/whole-position-edit.json`**).**
+Adding a take profit to a lone stop, and a stop to a lone take profit, answered `EDIT_SENT`; a read
+about 200 ms later showed both with the first unchanged. The added take profit filled, closed the
+position, and the stop went to `CANCELLED`. Refused: a child without its ID (`-1005`, 317134), a
+second whole-position order (`-1012`, 90000, classified as a proven refusal only with its message),
+a take profit already past the mark (`-1103`, 317078). After a cancel the first read already said
+`CANCELLED`. A whole-position stop is accepted while flat, so no refusal (302138 included) is read
+as "no position" here. Putting legs back after a refusal has not been tried live.
 
 ## Trailing-stop amends (TEAL-249)
 

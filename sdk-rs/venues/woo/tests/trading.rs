@@ -1133,7 +1133,9 @@ fn full_position_stop_replacement_edits_its_leg_and_leaves_the_sibling_alone() {
     let r = req(&a, Method::Put, "/v3/algo/order/100");
     assert_eq!(
         r.body.as_deref(),
-        Some(r#"{"childOrders":[{"algoOrderId":"101","triggerPrice":"58500"}]}"#)
+        Some(
+            r#"{"childOrders":[{"algoOrderId":"101","triggerPrice":"58500","triggerPriceType":"MARK_PRICE"}]}"#
+        )
     );
 }
 #[test]
