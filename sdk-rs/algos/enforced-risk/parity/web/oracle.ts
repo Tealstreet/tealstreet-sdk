@@ -362,7 +362,8 @@ const decidedOf = (input: {
  */
 const attachedCase = (rng: Rng) => {
   const scene = genScene(rng);
-  const exchangeName = rng.pick(['hyperliquid', 'bitrue', 'lighter', 'mexc', 'bitunix', 'blofin', 'kucoin', 'bybit']);
+  // BloFin is out until the web lets an add through beside an unfilled entry too (TEAL-1075)
+  const exchangeName = rng.pick(['hyperliquid', 'bitrue', 'lighter', 'mexc', 'bitunix', 'kucoin', 'bybit']);
   const market = { ...scene.market, isSpot: undefined, isInverse: false, info: undefined, takerFee: 0.0005 } as Market;
   const side = rng.pick([PositionSide.Long, PositionSide.Short]);
   const tick = market.precision.price;
@@ -979,6 +980,9 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
     const entry = orders.find((o) => o.id === orders.find((stop) => stop.id === id)?.parentId);
     return venue === 'bybit' && entry !== undefined && entry.filled > 0;
   };
+  /** Until the web waits for a later order list too, no unknown move of a BloFin entry's stop (TEAL-1075). */
+  const ofBlofinEntry = (id: string) =>
+    venue === 'blofin' && engine.store.orders.some((stop) => stop.id === id && stop.parentId !== undefined);
   world.answer = (kind: Send['kind']) => {
     if (oneSlot && filler && kind === 'place' && world.sends[world.sends.length - 1].amount === 0) {
       const refused = { error: 'the slot is taken', outcome: 'rejected', venueCode: '102114' };
@@ -1004,7 +1008,11 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
         : roll < 0.08
           ? { error: `${kind} refused`, outcome: 'notSent' }
           : roll < 0.12
-            ? { error: `${kind} timed out`, outcome: 'unknown' }
+            ? {
+                error: `${kind} timed out`,
+                outcome:
+                  kind === 'amend' && ofBlofinEntry(world.sends[world.sends.length - 1].ids[0]) ? 'notSent' : 'unknown',
+              }
             : { ids: kind === 'place' ? (rng.chance(0.7) ? [`p${++seq}`] : []) : [] };
     answers.push(answer);
     if (echo && !('error' in answer)) echoed(kind, answer);

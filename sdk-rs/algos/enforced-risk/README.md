@@ -184,6 +184,13 @@ An add that needs a resting entry's attached stop moved is refused where no pass
 order would be out before its stop could follow. `venues::attached_stop_held_by` is script-api-core's `attachedStopHeldBy`, which
 carries each venue's reason; the `venues` and `web.attachedStopVenues` parity families fail if a copy differs.
 
+BloFin stays on that list, but moves an unfilled entry's stop (`venues::moves_unfilled_entry_stop`, TEAL-1075). There an add goes
+out first and the stops follow, as TEAL-1049 has it elsewhere, only while the host says its lists are current
+(`OpeningOptions::lists_current`), auto stop loss's own whole-position stop rests on the open side, and every entry whose stop must
+move is a resting limit nothing has filled. Otherwise the add is refused as before. A refused move keeps the old stop, warns and
+waits longer each time. One whose answer never came is not sent again, at any price, before an order list asked for after that
+answer (`StoreView::account_orders_read_at`), even once the position has grown or was closed and opened again.
+
 **Coinbase refuses every stop amend, and its US futures do not enforce reduce-only** (`venues::cannot_amend_stops`, TEAL-1103,
 the web's TEAL-1074). The side's own sized stops count as one (`own_parts`). Grown: one more stop for the missing size, before any
 price move. Shrunk or moved: a new stop, then the old one's cancel. Closed: its own stops are cancelled, only on a side this host

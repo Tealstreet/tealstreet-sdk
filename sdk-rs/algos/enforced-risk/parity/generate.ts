@@ -193,7 +193,8 @@ const genOrders = (rng: Rng, scene: Scene, side: PositionSide, anchor: number): 
                 ? priceAt(scene, anchor, rng.range(1, 12), lossSign(side))
                 : entry.stopLoss,
             amount,
-            reduceOnly: false,
+            // BloFin lists one reduce-only (TEAL-1075)
+            reduceOnly: rng.chance(0.2),
             status: rng.chance(0.15) ? rng.pick(STATUSES) : OrderStatus.Open,
             ...(rng.chance(0.05) ? { symbol: 'OTHER' } : {}),
           }),

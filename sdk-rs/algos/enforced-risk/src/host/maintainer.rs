@@ -36,7 +36,7 @@ use crate::types::{
 };
 use crate::venues::{
     AutoStopKind, AutoStopVenueSupport, auto_stop_places_before_cancel, auto_stop_venue_support,
-    cannot_amend_stops, is_coinbase_drb_perp, leaves_entry_stops,
+    cannot_amend_stops, is_coinbase_drb_perp, leaves_entry_stops, moves_unfilled_entry_stop,
 };
 use crate::{auto_stop_opening, auto_stop_price, read_enforced_risk_budget};
 
@@ -475,6 +475,8 @@ struct RefusedMove {
     /// The side's position when it was asked, where it was read.
     position: Option<f64>,
     error: Param,
+    /// When its unknown answer came: not sent again before an order list asked for later (TEAL-1075).
+    unread_since: Option<f64>,
 }
 
 /// How long a refused move waits, doubling while that same move stays refused.
@@ -1236,7 +1238,9 @@ impl MaintainerState {
     /// holds it back.
     fn forget_move_retry(&mut self, k: &str) {
         let of_side = format!("{k}:");
-        self.move_holds.retain(|key, _| !key.starts_with(&of_side));
+        // a new trade proves nothing of a move whose answer never came
+        self.move_holds
+            .retain(|key, held| !key.starts_with(&of_side) || held.refused.unread_since.is_some());
         if self.move_retries.remove(k).is_some() {
             self.events.push(Event::CancelRetry { k: k.to_owned() });
         }
@@ -4555,10 +4559,14 @@ impl SidePass {
             ctx.maintainer.move_holds.remove(&key);
             return;
         }
+        let unread = *may_have_taken_effect
+            && matches!(self.stage, Stage::AwaitEntryStopAmend { .. })
+            && moves_unfilled_entry_stop(ctx.view.exchange_name);
         let refused = RefusedMove {
             price,
             position,
             error: Param::Text(message.clone()),
+            unread_since: unread.then_some(ctx.now),
         };
         self.refused_moves.push((key, refused));
     }
@@ -4596,16 +4604,26 @@ impl SidePass {
     /// Whether a refused move or resize still waits (TEAL-1176). A held one keeps the side's warning
     /// and its growing wait. An opening's tighten is not held: its answer decides that opening.
     fn move_held(&mut self, ctx: &mut PassContext<'_, '_>, id: &str, price: Option<f64>) -> bool {
-        if self.tighten.is_some() || self.outgrew_refusal(ctx, id, price) {
+        let key = move_key(&self.k, id, price);
+        let read_at = ctx.view.account_orders_read_at;
+        let unread = ctx.maintainer.move_holds.get_mut(&key).is_some_and(|held| {
+            let since = held.refused.unread_since;
+            held.refused.unread_since =
+                since.filter(|since| read_at.is_none_or(|read| read <= *since));
+            held.refused.unread_since.is_some()
+        });
+        if !unread && (self.tighten.is_some() || self.outgrew_refusal(ctx, id, price)) {
             return false;
         }
-        let key = move_key(&self.k, id, price);
         let Some(held) = ctx.maintainer.move_holds.get(&key) else {
             return false;
         };
-        let left = held.retry_at - ctx.now;
+        let mut left = held.retry_at - ctx.now;
         if left <= 0.0 {
-            return false;
+            if !unread {
+                return false;
+            }
+            left = held.delay;
         }
         let error = &held.refused.error;
         self.held_error.get_or_insert_with(|| error.clone());

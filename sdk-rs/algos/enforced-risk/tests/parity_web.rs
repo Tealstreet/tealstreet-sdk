@@ -308,6 +308,7 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
             let options = OpeningOptions {
                 account: ACCOUNT,
                 exchange_name: input.get("withExchange").is_true().then_some(name.as_str()),
+                lists_current: true,
             };
             let positions = positions_of(input.get("book").get("positions"));
             match decide_enforced_risk_opening(

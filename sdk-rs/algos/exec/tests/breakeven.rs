@@ -760,7 +760,7 @@ fn an_attached_leg_is_told_apart_by_the_auto_stop_rule() {
     leg.parent_id = Some("e".into());
     leg.reduce_only = false;
     type Change = fn(&mut Order, &mut Order);
-    let cases: [(bool, Change); 11] = [
+    let cases: [(bool, Change); 14] = [
         (true, |_, _| {}),
         (true, |leg, _| leg.kind = OrderType::TakeProfit),
         (true, |_, entry| entry.parent_id = Some("e".into())),
@@ -768,6 +768,17 @@ fn an_attached_leg_is_told_apart_by_the_auto_stop_rule() {
         (false, |leg, _| leg.parent_id = None),
         (false, |leg, _| leg.parent_id = Some("leg".into())),
         (false, |leg, _| leg.reduce_only = true),
+        // BloFin's reduce-only leg names its entry in its own id too (TEAL-1075)
+        (true, |leg, _| {
+            (leg.reduce_only, leg.id) = (true, "e__stop_loss".into());
+        }),
+        (true, |leg, _| {
+            (leg.reduce_only, leg.id) = (true, "e__take_profit".into());
+            leg.kind = OrderType::TakeProfit;
+        }),
+        (false, |leg, _| {
+            (leg.reduce_only, leg.id) = (true, "other__stop_loss".into());
+        }),
         (false, |leg, _| leg.close = Some(true)),
         (false, |leg, _| leg.amount = 1.),
         (false, |leg, _| leg.symbol = "ETHUSDT".into()),

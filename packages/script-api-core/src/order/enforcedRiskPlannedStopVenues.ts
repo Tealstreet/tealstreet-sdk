@@ -70,8 +70,9 @@ const ATTACHED_STOP_HELD: Readonly<Partial<Record<ExchangeName, AttachedStopHeld
   mexc: 'attachedStopUnread',
   // the stop's row names neither its entry nor an owner
   bitunix: 'attachedStopUnread',
-  // the stop's row is reduce-only, so it is not read as the entry's
+  // moved in place only while nothing has filled the entry: `movesUnfilledEntryStop` says where an add is let through
   blofin: 'attachedStopUnread',
+  // its futures have no order edit: the engine cancels the entry and places it again
   kucoin: 'attachedStopUnread',
 };
 
@@ -80,6 +81,14 @@ export const attachedStopHeldBy = (exchangeName: string | undefined): AttachedSt
   exchangeName !== undefined && Object.hasOwn(ATTACHED_STOP_HELD, exchangeName)
     ? ATTACHED_STOP_HELD[exchangeName as ExchangeName]
     : undefined;
+
+/**
+ * A held venue that still moves the stop of its own resting entry in place while nothing has filled that entry
+ * (TEAL-1075). It stays held above, so a host that does not check the rest keeps refusing: an add may go out only with
+ * current order and position lists, the side's own whole-position stop resting, and each entry whose stop must move an
+ * open, unfilled limit that shows its stop. The crate's `decide_enforced_risk_opening` is the reference.
+ */
+export const movesUnfilledEntryStop = (exchangeName: string | undefined): boolean => exchangeName === 'blofin';
 
 /**
  * Venues proven to keep a real full-position stop while the side is flat (design Q8). The bar: the stop still shows
