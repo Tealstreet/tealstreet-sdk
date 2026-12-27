@@ -500,6 +500,8 @@ struct BalanceReads {
     /// with nothing to price from: a coin the venue lists no row for yet (`lacks_margin_row`), or no
     /// row of their own beside a total that is no finite number.
     missing: BTreeSet<String>,
+    /// Of the same markets, those with no row of their own that are priced from the account's total.
+    from_total: BTreeSet<String>,
 }
 
 impl BalanceReads {
@@ -508,6 +510,7 @@ impl BalanceReads {
             account: BalanceRead::of(store),
             not_finite: BTreeSet::new(),
             missing: BTreeSet::new(),
+            from_total: BTreeSet::new(),
         };
         let Some(state) = policy.map(|policy| &policy.state) else {
             return reads;
@@ -520,7 +523,7 @@ impl BalanceReads {
         if reads.account == BalanceRead::Unread {
             return reads;
         }
-        // read on every change while a currency is bad, so without the option symbols a venue may list
+        // read on every balance change while a currency is bad, so without the option symbols a venue may list
         let extras = StoreExtras {
             currency_balances: store.currency_balances.clone(),
             ..StoreExtras::default()
@@ -548,12 +551,13 @@ impl BalanceReads {
             }
             let slice = balance_slice(store.balance.as_ref(), &extras, &market);
             let total_bad = reads.account == BalanceRead::NotFinite;
-            let currencies = if lacks_margin_row(&extras, &market)
-                || (total_bad && !has_margin_row(&extras, &market))
-            {
+            let own_row = has_margin_row(&extras, &market);
+            let currencies = if lacks_margin_row(&extras, &market) || (total_bad && !own_row) {
                 &mut reads.missing
             } else if slice.is_some_and(|slice| !(slice.total + slice.upnl).is_finite()) {
                 &mut reads.not_finite
+            } else if !own_row {
+                &mut reads.from_total
             } else {
                 continue;
             };
@@ -873,6 +877,9 @@ pub(crate) struct Resident {
     /// The balances as the last round read them: while one is no reading, the frame that changes
     /// that wakes the next (TEAL-1039).
     balances: BalanceReads,
+    /// Per currency, whether a round last saw the venue list it; false once the journal said its
+    /// markets are priced from the account's total.
+    margin_rows: BTreeMap<String, bool>,
     writer: Writer,
     /// Who the last round acted as: `writer` can change between rounds, when a joiner is answered.
     acting: Writer,
@@ -1502,7 +1509,9 @@ impl Resident {
                 account: BalanceRead::Read,
                 not_finite: BTreeSet::new(),
                 missing: BTreeSet::new(),
+                from_total: BTreeSet::new(),
             },
+            margin_rows: BTreeMap::new(),
             writer: Writer::Client,
             acting: Writer::Client,
             client_may_write: false,
@@ -1998,8 +2007,10 @@ impl Resident {
         {
             return true;
         }
-        // a balance changes no row, so it is looked at only while the last round had no reading
-        if !self.balances.all_read()
+        // a balance changes no row, so it is looked at only while the last round had no reading, and
+        // not on tickers alone: that would cost a read of every held market per tick
+        if change.balance
+            && !self.balances.all_read()
             && BalanceReads::of(&self.port.store(), &self.account, self.policy.as_ref())
                 != self.balances
         {
@@ -2369,6 +2380,7 @@ impl Resident {
                 self.account
             ));
         }
+        self.tell_priced_from_total();
         match self.balances.account {
             BalanceRead::Unread if changed => crate::state::Log::warn(&format!(
                 "{}: resident auto stop: balance not loaded, sides whose max loss needs it wait",
@@ -2388,6 +2400,27 @@ impl Resident {
                 );
             }
             _ => {}
+        }
+    }
+
+    /// One journal line when a currency's markets are first priced from the account's total though the
+    /// venue lists currencies, or did list this one; again only after a row of it was seen.
+    fn tell_priced_from_total(&mut self) {
+        let store = self.port.store();
+        let rows = store.currency_balances.as_deref().unwrap_or_default();
+        for row in rows {
+            self.margin_rows.insert(row.currency.clone(), true);
+        }
+        for currency in &self.balances.from_total {
+            let had_row = self.margin_rows.get(currency).copied();
+            if had_row == Some(true) || (had_row.is_none() && !rows.is_empty()) {
+                self.margin_rows.insert(currency.clone(), false);
+                crate::state::Log::warn(&format!(
+                    "{}: resident auto stop: no {currency} balance listed, its markets are priced \
+                     from the account total",
+                    self.account
+                ));
+            }
         }
     }
 

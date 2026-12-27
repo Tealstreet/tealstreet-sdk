@@ -144,6 +144,8 @@ pub fn apply(
     #[cfg(not(target_arch = "wasm32"))]
     let orders_read = orders_read || store.orders_read_covers != snapshot.orders_read_covers;
     let positions = store.positions != snapshot.positions;
+    #[cfg(not(target_arch = "wasm32"))]
+    let balance = balance_changed(store, &snapshot);
     let mut unequal_tickers = store.engine_read.map_or(0, |read| read.unequal_tickers);
     #[cfg_attr(not(feature = "ticker-interest"), allow(unused_mut))]
     let mut tickers = apply_tickers(
@@ -200,10 +202,31 @@ pub fn apply(
         orders_read,
         positions: positions || rejoined,
         tickers,
+        #[cfg(not(target_arch = "wasm32"))]
+        balance,
         fills,
         // Set by the port on a feed rejoin (fe7lgm).
         resync: rejoined,
     }
+}
+
+/// By bits: a NaN equals itself here, or a balance that holds one would change on every read.
+#[cfg(not(target_arch = "wasm32"))]
+fn balance_changed(store: &AlgoStore, snapshot: &Snapshot) -> bool {
+    let bits = |b: &Balance| [b.used, b.free, b.total, b.upnl].map(f64::to_bits);
+    let same_rows = match (&store.currency_balances, &snapshot.currency_balances) {
+        (Some(held), Some(read)) => {
+            held.len() == read.len()
+                && held.iter().zip(read).all(|(held, read)| {
+                    held.currency == read.currency && bits(&held.balance) == bits(&read.balance)
+                })
+        }
+        (held, read) => held.is_none() && read.is_none(),
+    };
+    let loaded = snapshot.loaded.balance;
+    !same_rows
+        || store.loaded.is_some_and(|held| held.balance) != loaded
+        || (loaded && store.balance.as_ref().map(bits) != Some(bits(&snapshot.balance)))
 }
 
 /// Whether any ticker differs from the last read. `all`: `rows` are the whole table.
@@ -304,7 +327,7 @@ mod tests {
         change
     }
 
-    fn ticker(symbol: &str, last: f64) -> Ticker {
+    pub(super) fn ticker(symbol: &str, last: f64) -> Ticker {
         Ticker {
             symbol: symbol.into(),
             last,
@@ -724,6 +747,40 @@ mod review_b {
         assert!(store.is_option("BTC-27DEC26-100000-C"));
         assert!(store.is_option("BTC-27DEC26-90000-P"));
         assert!(!store.is_option("BTC-27DEC26") && !store.is_option("BTCUSDT"));
+    }
+
+    /// TEAL-1091: tickers alone are no balance change, even beside a NaN, which equals nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn only_a_changed_balance_is_a_balance_change() {
+        use safe_cex_engine::model::CurrencyBalance;
+        let mut engine = safe_cex_engine::Store::default();
+        let mut store = AlgoStore::default();
+        let raw = |market: &Market, _| OrderMinimum::of_market(market);
+        let of = |total: f64| Balance {
+            total,
+            ..Balance::default()
+        };
+        let row = |total: f64| CurrencyBalance {
+            currency: "USDC".into(),
+            balance: of(total),
+        };
+        engine.set_tickers(vec![super::tests::ticker("BTCUSDT", 1.)]);
+        assert!(!read(&mut store, &engine, &raw).balance, "none loaded");
+        engine.set_balance(of(f64::NAN));
+        assert!(read(&mut store, &engine, &raw).balance, "loaded");
+        engine.set_currency_balances(vec![row(f64::NAN)]);
+        assert!(read(&mut store, &engine, &raw).balance, "listed");
+        engine.update_ticker("BTCUSDT", |t| t.last = 2.);
+        let change = read(&mut store, &engine, &raw);
+        assert!(change.tickers && !change.balance);
+        engine.set_currency_balances(vec![row(5.)]);
+        assert!(read(&mut store, &engine, &raw).balance, "a row");
+        engine.set_balance(of(5.));
+        assert!(read(&mut store, &engine, &raw).balance, "the total");
+        engine.set_currency_balances(vec![]);
+        assert!(read(&mut store, &engine, &raw).balance, "a dropped row");
+        assert!(!read(&mut store, &engine, &raw).balance, "a quiet read");
     }
 
     #[test]

@@ -69,6 +69,37 @@ node --import tsx npm/test-consumer.mts [--chrome <path>]     # installs it outs
   a real browser: neither the type check nor the build notices a stub that is called.
 - `check-pack.mjs` refuses unexpected files, source maps, credentials, private hosts and any
   dependency.
-- **`"private": true` stays in `npm/package.json`,** and the pack check requires it. Publishing, the
-  name and the licence are Sam's call; the release step is in `README.md`, and there is no publish job.
-  When it is approved, follow the tag release in `packages/exchange-mcp/CLAUDE.md`.
+- **`"private": true` stays in `npm/package.json`,** and the pack check requires it. Only
+  `build.mjs --release <x.y.z>` drops it, in the built manifest.
+
+### Releasing to npm
+
+**Publishing is a public act that can't be undone: npm never lets a version be reused. It needs
+an explicit yes from the owner each time.** `cosigned-client-release.yml` runs when a
+`cosigned-client-vX.Y.Z` tag is pushed. It builds that version, tests the tarball outside the repo,
+then publishes that same file with provenance through npm trusted publishing. There is no npm token.
+
+1. Pick a commit on `master` that has a `rust-beta-wasm-*` release for its engine sources. This
+   prints the release, or fails: `GH_TOKEN=$(gh auth token) node npm/build.mjs --release X.Y.Z`.
+   Delete `npm/dist` afterwards: that tarball is publishable.
+2. `git tag cosigned-client-vX.Y.Z <commit> && git push origin cosigned-client-vX.Y.Z`
+
+A run that failed before publishing can be re-run. If its commit was wrong, use the next version.
+
+**First release only:** npm accepts a trusted publisher only for a package that already exists, and
+`exchange-mcp`'s publisher covers only that package. So publish an empty `0.0.1` to reserve the name,
+then add the publisher. Do it once `cosigned-client-release.yml` is on `master`: npm drops a new
+publisher that has not published within 2 days. It needs npm 11.15 or later, which the dry run checks
+first, and an account with 2FA that may publish in the `@tealstreet` scope:
+
+```bash
+cd "$(mktemp -d)" && export NPM_CONFIG_USERCONFIG="$PWD/npmrc"
+trust() { npm trust github @tealstreet/cosigned-client --repo Tealstreet/tealstreet-sdk --file cosigned-client-release.yml --allow-publish --yes "$@"; }
+echo '{"name":"@tealstreet/cosigned-client","version":"0.0.1","description":"Reserves the name. Use 0.1.0 or later.","repository":{"type":"git","url":"git+https://github.com/Tealstreet/tealstreet-sdk.git"},"license":"MIT"}' > package.json
+trust --dry-run && npm login && npm publish --access public && trust && npm logout
+```
+
+npm prints one link to sign in, then one to approve the publish. On the second, tick the box that
+skips 2FA for 5 minutes, or `npm trust` prints a third. An agent can run this in a terminal (npm
+only waits for a link inside a TTY) and pass the links on. The sign-in stays in the temporary
+directory. `latest` moves to the first real version when that is published.

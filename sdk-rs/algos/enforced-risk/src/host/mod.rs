@@ -8,6 +8,7 @@ mod closed_trade_tests;
 mod fixtures;
 #[cfg(test)]
 mod flat_side_tests;
+pub mod lease_key;
 pub mod maintainer;
 pub mod messages;
 pub mod opening;
