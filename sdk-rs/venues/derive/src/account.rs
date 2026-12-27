@@ -985,6 +985,8 @@ impl Derive {
         let total = row.subaccount_value.0;
         let free = row.initial_margin.0.max(0.);
         cx.store.set_positions(positions);
+        // The whole account, though an option among it shows no row: listed, never proven complete.
+        cx.store.reconcile_positions(false);
         cx.store.set_balance(Balance {
             used: (total - free).max(0.),
             free,

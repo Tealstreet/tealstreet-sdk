@@ -31,7 +31,7 @@ export async function connect(server: {
     url: server.url,
     getToken: server.getToken,
     venues: [hyperliquid],
-    onConnection: (connected) => console.log(connected ? 'connected' : 'reconnecting'),
+    onConnection: (connected, problem) => console.log(connected ? 'connected' : (problem?.message ?? 'reconnecting')),
     onSignIssue: ({ reason }) => console.warn('signing problem:', reason),
   });
   const { exchange, ready } = await client.addAccount({
@@ -59,11 +59,44 @@ export async function buyLimit(exchange: BaseExchange, symbol: string, amount: n
 - `exchange.store` holds `markets`, `tickers`, `balance`, `positions` and `orders`. Call
   `exchange.store.subscribe(listener)` to hear about changes. Never call `exchange.start()`: the
   server owns the streams.
+- `side`, `type` and the other enum fields of an order also take their plain strings: `'buy'`, `'limit'`.
 - `ready` rejects if the server refuses the account. The same message arrives as an `error` event.
+- Orders always carry Tealstreet's builder code and its default fee. The account options have no
+  setting for a builder, broker or fee, and one passed anyway is dropped.
+- With a Flowstack token, orders, edits and cancels go to Hyperliquid through Tealstreet's trade
+  tunnel; reads go direct. If the tunnel can't be reached, the order fails after 20 seconds with
+  `outcome: 'notSent'`. An order interrupted after it was sent fails with `outcome: 'unknown'` and is
+  never sent again: check the open orders first.
+- `getToken` is asked for each connection and renewal, of the server and of the tunnel. Always return
+  a current token.
 - One client per page. Add every account to it; `close()` ends their sessions on the server.
-- A dropped connection resumes the same session if it returns within 60 seconds. After that the
-  server disposes of the account and stops its algos; the client registers it again on reconnect.
+- A dropped connection resumes the same session if it returns within 60 seconds of the server
+  noticing the drop, which can itself take about 30 seconds. After that the server disposes of the
+  account and stops its algos; the client registers it again on reconnect.
+- `addAccount` also returns `dispose()`, which removes that account. If the server was running a
+  chaser or TWAP for it, pass `onRemovedAlgos` to `createCosignedClient` and tell the user about
+  every order in the report's `open`: it may still rest on the exchange. Removed while disconnected,
+  the report says `unknown`, and those orders may still rest too.
 - The newest client to register an account signs for it.
+
+## When it can't connect
+
+`onConnection(false, problem)` says why, with a `message` to show. The client keeps trying in both
+cases, at most 10 seconds apart:
+
+| `problem.reason` | Meaning                                                         | `ready`                            |
+| ---------------- | --------------------------------------------------------------- | ---------------------------------- |
+| `unavailable`    | `getToken` failed, or the server can't be reached               | stays pending                      |
+| `tokenRefused`   | the token was refused or has run out, so only another one helps | rejects with a `TokenRefusedError` |
+
+- `problem` is absent when a working connection has only just dropped.
+- After `tokenRefused` the client asks `getToken` again, but never sends the refused token twice. Once
+  another token works, the accounts connect without being added again, and `onConnection(true)` says so.
+- Throw a `TokenRefusedError` from `getToken` when no token will come, e.g. because the user signed
+  out. Any other error counts as `unavailable`.
+- A browser can't see why a server turned a connection away. If the server only answers it with HTTP
+  401, a token that hasn't run out yet is reported as `unavailable`, and the message names both causes.
+- An account that was ready keeps its data while disconnected, and its `ready` stays resolved.
 
 ## Hyperliquid keys
 
@@ -89,13 +122,19 @@ To trade a vault or sub-account through the same API wallet, add its address as 
 Each venue is a separate import with its own WebAssembly engine, so your build contains only the
 ones you import. This package has:
 
-| Import                                    | `exchangeName`                   |
-| ----------------------------------------- | -------------------------------- |
-| `@tealstreet/cosigned-client/hyperliquid` | `hyperliquid`, `hyperliquidspot` |
+| Import                                    | `exchangeName` |
+| ----------------------------------------- | -------------- |
+| `@tealstreet/cosigned-client/hyperliquid` | `hyperliquid`  |
+
+One `hyperliquid` account trades perpetuals and spot. To get the spot markets too, add
+`enableSpotMarkets: true` to its `options`; there is no separate spot exchange.
 
 The engine is fetched when the first account is added. A Content Security Policy needs
-`'wasm-unsafe-eval'` in `script-src`, plus the exchange server and `https://api.hyperliquid.xyz` in
-`connect-src`.
+`'wasm-unsafe-eval'` in `script-src`, and in `connect-src` the exchange server,
+`https://api.hyperliquid.xyz`, and for Flowstack sessions `wss://fsjnpy143pbz-tyo.tealstreet.io` and
+`wss://fsjnpy143pbz-tyo.tealstreet.io:8443`. The page contacts nothing else. Hyperliquid also supplies
+the time, once every 15 minutes, because orders and edits need an exact clock and a device's own can be
+wrong.
 
 ## Bundlers
 
@@ -117,4 +156,5 @@ page.
 
 ## Licence
 
-MIT. Bundled packages and their licences are in `THIRD_PARTY_LICENSES.md`.
+MIT, in `LICENSE`. The bundled third-party packages keep their own licences, which are in
+`THIRD_PARTY_LICENSES.md`.

@@ -2134,7 +2134,8 @@ open a socket (relay, or routing headers). Factories get their tunnel adapter fr
 `installTransportAdapter`; one-off calls (coinbase/woo absolute URLs, builder
 approvals, the public CORS proxy for clocks, UDF and lighter, the secondary-key and
 public-server proxies) use `proxyPrefix` / `privateProxy` / `withPublicCorsProxy` /
-`serverProxyUrl`. A method returning nothing means "go direct". Tealstreet's pools,
+`serverProxyUrl`. A method returning nothing means "go direct". An adapter with
+`carries(request)` takes only the engine requests it accepts; `rest()` routes the others. Tealstreet's pools,
 tunnel and passthroughs are `transport/tealstreet/tealstreetTransport.ts`.
 
 **Engine hosts use the same provider.** `RustEngineExchange` wraps its raw host

@@ -983,11 +983,11 @@ impl Hyperliquid {
         if !resolving
             && (self.spot || !self.core_discovery_incomplete || self.options.public_data_only)
         {
-            cx.store.set_positions(Vec::new());
-            // A private spot account holds no perp positions: its empty table is complete.
-            cx.store.reconcile_positions(
-                self.spot && self.user().is_some() && !self.options.public_data_only,
-            );
+            if self.spot && self.user().is_some() && !self.options.public_data_only {
+                cx.store.set_no_positions();
+            } else {
+                cx.store.set_positions(Vec::new());
+            }
         }
         if self.options.public_data_only {
             cx.store.set_balance(Balance::default());
@@ -2969,17 +2969,19 @@ impl Hyperliquid {
             })
             .map(|row| row.position.coin.to_string())
             .collect();
-        if unlisted.is_empty() && (authoritative || complete || !dex.is_empty()) {
-            self.account.position_clean_dexes.insert(dex.to_owned());
-        }
-        cx.store.reconcile_positions(
-            self.discovery_settled()
-                && self.account.position_clean_dexes.contains("")
-                && self
-                    .dex_names
+        // Any other frame may leave positions out: it stays unproven, and lists nothing.
+        if authoritative || complete || !dex.is_empty() {
+            if unlisted.is_empty() {
+                self.account.position_clean_dexes.insert(dex.to_owned());
+            }
+            let dexes = self.every_dex();
+            let clean = self.discovery_settled()
+                && dexes
                     .iter()
-                    .all(|dex| self.account.position_clean_dexes.contains(dex)),
-        );
+                    .all(|dex| self.account.position_clean_dexes.contains(dex));
+            let dexes: Vec<&str> = dexes.iter().map(String::as_str).collect();
+            cx.store.reconcile_positions_part(clean, dex, &dexes);
+        }
         StateApplied::Committed(unlisted)
     }
     pub(crate) fn account_prices(&mut self, cx: &mut Cx<'_, Pending>) {
