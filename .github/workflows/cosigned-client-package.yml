@@ -9,6 +9,7 @@ on:
       - packages/exchange-mcp/scripts/**
       - packages/safe-cex/src/**
       - packages/service-telemetry/**
+      - packages/http-over-websocket/**
       - sdk-rs/hosts/wasm/js/**
       - thirdparty/reconnecting-websocket/**
       - yarn.lock
@@ -51,6 +52,8 @@ jobs:
         run: node --import tsx packages/safe-cex-web/npm/test-requests.mts
       - name: Check what it says about an account and its key
         run: node --import tsx packages/safe-cex-web/npm/test-accounts.mts
+      - name: Check what an order reports when the device sleeps before its answer is read
+        run: node --import tsx packages/safe-cex-web/npm/test-sleep.mts
       - uses: actions/upload-artifact@v4
         with:
           name: cosigned-client-package

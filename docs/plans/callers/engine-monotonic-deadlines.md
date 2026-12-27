@@ -17,6 +17,23 @@ clock. Concurrent resyncs in a realm share the clock's in-flight request.
 The resync starts in a microtask so even synchronous Node clock notifications
 cannot reenter Rust during a clock read or physical HTTP handoff.
 
+## A sleep before a sent write is answered (TEAL-1280)
+
+Some devices' monotonic clock keeps running in suspend. There every limit on a write used to pass
+before its answer was read, and an accepted order was reported unknown. While a write is unanswered
+(`Transport.awaitAnswer`, called by the host for managed and older-style requests alike) the default
+transport reads its clock every 2 s and leaves a gap of more than 10 s out of `now()`, so such a sleep
+looks to the engine like one on a device whose clock stops: UTC is corrected as described below, and
+a host timer that wakes early is set again.
+
+- **An answer that arrived always wins.** A limit that passed during the sleep gives a sent write 5 s
+  more, once per sleep and at most three times (`startAnswerWait`, `http-over-websocket`). Time that
+  was left is kept. The trade tunnel's old socket closes after 2 s, as new orders wait for the next one.
+- **No answer stays unknown** and is never resent.
+- **A write that was not sent gets no extra time**: the host refuses it `notSent` once 20 s of wall
+  time have passed, unless an earlier request of its command is already out.
+- Reads get nothing extra, so old account data is not taken for new.
+
 Host time pushes call `Engine::sync_host_time(raw_now, utc_now)` through the
 WASM host. This updates only the per-engine protocol-clock fallback and signing
 revision. Small host updates preserve a venue's own `observe_protocol_time`
