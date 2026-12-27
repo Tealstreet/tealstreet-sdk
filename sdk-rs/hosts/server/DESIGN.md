@@ -2196,8 +2196,8 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   read yet: its coin-margined markets wait, with a journal line and no Sentry event, and the row wakes a round.
   NX waits too (`lacksMarginRow`, TEAL-1132): the account's total is other currencies' money.
   **A dollar currency with no row** there (its name contains `USD`) is priced from the account's total, as in NX, and so
-  is every market of a venue that lists none. The fallback is one journal line per account and currency, naming both the
-  currency and the total, when a round first prices from it; again only after a round saw a row of that currency
+  is every market of a venue that lists none. The fallback is one journal line per account and currency, naming the
+  currency and saying it reads the account's total (no amounts), when a round first prices from it; again only after a round saw a row of that currency
   and it went. A venue that never listed any says nothing. Only markets Auto SL manages, under a percentage
   max loss, are waited for or reported.
   **While one is bad or missing** the balances are read again only on a frame that changed a balance
