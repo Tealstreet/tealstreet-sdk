@@ -291,6 +291,15 @@ impl Harness {
         }
     }
     pub fn take(&mut self, path: &str) -> HttpRequest {
+        // A cancel that may take a stop along reads its entry first (`filled_part_stop.rs`):
+        // these suites' entries have nothing filled there.
+        let covered = |r: &HttpRequest| r.url.contains("orders-pending?instId=");
+        if path == "cancel-batch-orders"
+            && let Some(index) = self.pending.iter().position(covered)
+        {
+            let read = self.pending.remove(index);
+            self.respond(read, r#"{"code":"0","data":[]}"#);
+        }
         let i = self
             .pending
             .iter()

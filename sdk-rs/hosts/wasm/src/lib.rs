@@ -2968,7 +2968,7 @@ mod tests {
                     venue,
                 ) || any(&OKX, venue),
                 refuses_resting_entry_legs: venue == "paradex",
-                attached_stop_starts_when_whole: venue == "hyperliquid",
+                attached_stop_starts_when_whole: any(&["blofin", "hyperliquid"], venue),
                 reduce_only_market: any(
                     &[
                         "bingx",

@@ -2660,7 +2660,7 @@ impl Hyperliquid {
             }
             if job.fills.is_some() {
                 let market = cx.store.market(&opts.symbol).ok_or("Market not found")?;
-                opts.amount = partial_fill::lot_floor(opts.amount, market.precision.amount);
+                opts.amount = safe_cex_engine::cover::lot_floor(opts.amount, market.precision.amount);
                 if opts.amount <= 0. {
                     return Err("Hyperliquid replacement remainder is below the lot minimum; the order was not changed".into());
                 }

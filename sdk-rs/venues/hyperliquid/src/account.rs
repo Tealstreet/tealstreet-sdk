@@ -3799,40 +3799,14 @@ impl Hyperliquid {
         let other = self.account.cut.remove(pair);
         let entry = if cut.filled.is_some() { cut } else { other };
         let filled = entry.filled.unwrap_or(0.0);
-        let covered = cx
-            .store
-            .orders()
-            .iter()
-            .filter(|order| {
-                order.id != id
-                    && order.kind == OrderType::StopLoss
-                    && order.symbol == symbol
-                    && order.side != entry.side
-                    && order.status == OrderStatus::Open
-            })
-            .map(|order| {
-                if order.amount == 0.0 {
-                    f64::INFINITY
-                } else {
-                    order.amount
-                }
-            })
-            .sum::<f64>();
-        let long = entry.side == OrderSide::Buy;
-        let held = cx.store.positions().iter().any(|position| {
-            position.symbol == symbol
-                && position.contracts > 0.0
-                && (position.side == PositionSide::Long) == long
-        });
-        if held && covered < filled {
-            cx.notice(
-                Level::Warn,
-                code::ORDER_PARTIALLY_FILLED,
-                format!(
-                    "Your {symbol} order was cancelled after {filled} of {} filled, and its stop was cancelled with it. The filled part has no stop. Add one now.",
-                    entry.size
-                ),
-            );
+        if let Some(text) = safe_cex_engine::cover::bare_after_cut(
+            cx.store,
+            id,
+            symbol,
+            entry.side,
+            (filled, entry.size),
+        ) {
+            cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, text);
         }
     }
     fn trailing_orders_snapshot(&mut self, cx: &mut Cx<'_, Pending>, raw: &str) {

@@ -720,6 +720,7 @@ impl Venue for Blofin {
             symbol_cancel_misses_unseen: true,
             // Every census commits its covers and answers a refresh ask.
             order_read_covers: true,
+            attached_stop_starts_when_whole: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

@@ -1211,7 +1211,7 @@ impl Blofin {
             }
         }
     }
-    fn source(o: &OrderRow<'_>) -> Source {
+    pub(crate) fn source(o: &OrderRow<'_>) -> Source {
         let attached = o.attach_algo_orders.first();
         let (tp, sl, tp_order_price, sl_order_price, tp_type, sl_type) =
             attached.map_or((0.0, 0.0, 0.0, 0.0, "", ""), |a| {
@@ -1271,7 +1271,11 @@ impl Blofin {
             carried: [false; 2],
         }
     }
-    fn map_position(&self, cx: &Cx<'_, Pending>, p: &PositionRow<'_>) -> Option<Position> {
+    pub(crate) fn map_position(
+        &self,
+        cx: &Cx<'_, Pending>,
+        p: &PositionRow<'_>,
+    ) -> Option<Position> {
         if !p.inst_type.is_empty() && !p.inst_type.eq_ignore_ascii_case("SWAP") {
             return None;
         }
@@ -2300,6 +2304,7 @@ impl Blofin {
                         if let Some(qty) = filled {
                             row.filled_size = qty;
                         }
+                        self.note_cut_entry(cx, &row);
                         let mut orders = self.map_orders(cx, &row);
                         if filled.is_some_and(|qty| qty.0 == 0.0)
                             && let Some(order) = orders.first()
