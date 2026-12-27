@@ -22,7 +22,11 @@ export {
   disposeHOWWebSockets,
 } from '@tealstreet/http-over-websocket/src/axiosHttpOverWebsocketAdapter';
 
-export type { HOWRegion, CreateAxiosHttpOverWebsocketAdapterOptions } from '@tealstreet/http-over-websocket/src/types';
+export type {
+  HOWConnectionState,
+  HOWRegion,
+  CreateAxiosHttpOverWebsocketAdapterOptions,
+} from '@tealstreet/http-over-websocket/src/types';
 export { HOWWebSocketAuthState } from '@tealstreet/http-over-websocket/src/types';
 export type { LatencyEntry } from '@tealstreet/http-over-websocket/src/types';
 

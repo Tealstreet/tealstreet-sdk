@@ -755,6 +755,30 @@ pub enum VenueAction {
 
 /// The shared rejection for a venue action the venue does not implement.
 const UNSUPPORTED_VENUE_ACTION: &str = "This action is not supported on this venue";
+/// Unreadable orders told at once; more are still held stale, just not named again.
+const UNREADABLE_ORDERS_TOLD: usize = 32;
+
+/// The `orders.unreadable` event for one working order the venue reports but the SDK can't read.
+/// Auto SL and risk checks wait on the account's order list until it ends or reads.
+fn unreadable_order_event(id: &str, symbol: &str) -> LogEvent {
+    let market = if symbol.is_empty() {
+        "an unknown market"
+    } else {
+        symbol
+    };
+    LogEvent {
+        level: Level::Warn,
+        code: log_code::ORDERS_UNREADABLE,
+        message: format!(
+            "Tealstreet can't read order {id} on {market}, so this account's open orders can't be \
+             confirmed. Check that order on the exchange."
+        ),
+        fields: vec![
+            ("orderId", Value::from(id)),
+            ("symbol", Value::from(symbol)),
+        ],
+    }
+}
 /// A repair on a feed that has carried no data this long reconnects it instead.
 /// Venue data-silence windows that a repair should agree with use this value.
 #[cfg(feature = "managed-sockets")]
@@ -1306,6 +1330,9 @@ struct TimerContext {
 struct PendingHttp<P> {
     #[cfg(not(target_arch = "wasm32"))]
     budget_write_owned: bool,
+    /// When it was made, for a venue whose reads carry no `OrderReadMark`.
+    #[cfg(not(feature = "order-locks"))]
+    asked: f64,
     startup: crate::startup::Sections,
     value: P,
     auth: Option<ReadAuth>,
@@ -2447,6 +2474,10 @@ struct IoCore {
     delivered_slot: Option<CredentialSlot>,
     /// Each retried read's latest Error time and digit-normalised text, by call site.
     retried_failures: HashMap<&'static str, (f64, String)>,
+    /// Orders last reported by `Cx::order_accepted`, newest last.
+    accepted_orders: std::collections::VecDeque<String>,
+    /// Working orders reported `orders.unreadable` and not yet cleared: (id, symbol).
+    unreadable_orders: Vec<(String, String)>,
     exchange_cancels: crate::exchange_cancel::Reported,
     #[cfg(feature = "managed-sockets")]
     socket_driver: crate::socket_driver::Driver,
@@ -2736,6 +2767,8 @@ impl Default for IoCore {
             socket_backoffs: Vec::new(),
             delivered_slot: None,
             retried_failures: HashMap::new(),
+            accepted_orders: Default::default(),
+            unreadable_orders: Vec::new(),
             exchange_cancels: Default::default(),
             #[cfg(feature = "managed-sockets")]
             socket_driver: Default::default(),
@@ -3293,6 +3326,8 @@ impl<P> Cx<'_, P> {
             PendingHttp {
                 #[cfg(not(target_arch = "wasm32"))]
                 budget_write_owned: self.io.core.budget_write_owned(),
+                #[cfg(not(feature = "order-locks"))]
+                asked: self.now,
                 startup,
                 value: pending,
                 auth: None,
@@ -3608,6 +3643,52 @@ impl<P> Cx<'_, P> {
     #[inline]
     pub fn notice_error(&mut self, level: Level, code: &'static str, error: &VenueError) {
         self.core().notice_error(level, code, error)
+    }
+
+    /// The venue took this acknowledged order. A venue that decides after its placement
+    /// answer reports each order's decision here or through [`Self::order_rejected`], so a
+    /// host can wait for it; an undecided row is reported through neither. Call it for every
+    /// decided row: only an order's first one is reported.
+    pub fn order_accepted(&mut self, id: &str) {
+        const KEPT: usize = 64;
+        let accepted = &mut self.io.core.accepted_orders;
+        if accepted.iter().any(|known| known == id) {
+            return;
+        }
+        accepted.push_back(id.into());
+        if accepted.len() > KEPT {
+            accepted.pop_front();
+        }
+        self.event(
+            Level::Info,
+            log_code::ORDER_ACCEPTED,
+            "Order accepted",
+            vec![("orderId", id.into())],
+        );
+    }
+
+    /// The account's order stream is subscribed: decisions on orders sent from here on arrive.
+    pub fn order_stream_live(&mut self) {
+        self.event(
+            Level::Info,
+            log_code::ORDER_STREAM_LIVE,
+            "Order updates connected",
+            Vec::new(),
+        );
+    }
+
+    /// The venue refused this acknowledged order after its placement answer. `filled` tells a
+    /// host that part of it had already executed.
+    pub fn order_rejected(&mut self, order: &crate::model::Order, error: &VenueError) {
+        let mut fields = vec![
+            ("orderId", order.id.as_str().into()),
+            ("orderType", order.kind.as_str().into()),
+        ];
+        if order.filled > 0.0 {
+            fields.push(("filled", order.filled.into()));
+        }
+        self.core()
+            .notice_error_with(Level::Error, log_code::ORDER_REJECTED, error, fields)
     }
 
     #[inline]
@@ -4106,8 +4187,65 @@ impl<P> Cx<'_, P> {
 
     /// Orders are delivered again from now. A venue whose order topics come back only after its
     /// socket opens says so, or a list read in between would end the stream gap too early.
+    /// Positions still stale from the same gap come back with them.
     pub fn orders_stream_resumed(&mut self) {
         self.io.core.sockets.orders_stale = true;
+        self.io.core.sockets.positions_stale |= self.store.loaded().positions_stale;
+    }
+
+    /// A working order the venue reported but the SDK cannot read: the account's order list
+    /// stays stale while it rests, so the user is told once, naming it (TEAL-935).
+    pub fn order_unreadable(&mut self, id: &str, symbol: &str) {
+        let known = &mut self.io.core.unreadable_orders;
+        if known.iter().any(|(known, _)| known == id) || known.len() >= UNREADABLE_ORDERS_TOLD {
+            return;
+        }
+        known.push((id.to_owned(), symbol.to_owned()));
+        let event = unreadable_order_event(id, symbol);
+        self.event(event.level, event.code, event.message, event.fields);
+    }
+
+    /// `id` ended or became readable: clears its `orders.unreadable` notice.
+    pub fn order_readable(&mut self, id: &str) {
+        let known = &mut self.io.core.unreadable_orders;
+        if let Some(index) = known.iter().position(|(known, _)| known == id) {
+            let (id, symbol) = known.remove(index);
+            self.orders_readable_notice(&id, &symbol);
+        }
+    }
+
+    /// A complete listing of the account's orders: every told order not in `still` is gone.
+    pub fn unreadable_orders_listed(&mut self, still: &[&str]) {
+        let known = std::mem::take(&mut self.io.core.unreadable_orders);
+        for (id, symbol) in known {
+            if still.contains(&id.as_str()) {
+                self.io.core.unreadable_orders.push((id, symbol));
+            } else {
+                self.orders_readable_notice(&id, &symbol);
+            }
+        }
+    }
+
+    /// Whether an `orders.unreadable` order is still outstanding.
+    pub fn has_unreadable_orders(&self) -> bool {
+        !self.io.core.unreadable_orders.is_empty()
+    }
+
+    fn orders_readable_notice(&mut self, id: &str, symbol: &str) {
+        self.event(
+            Level::Info,
+            log_code::ORDERS_READABLE,
+            format!("Tealstreet can read this account's order {id} again."),
+            vec![
+                ("orderId", Value::from(id)),
+                ("symbol", Value::from(symbol)),
+            ],
+        );
+    }
+
+    /// Retain the order freshness marker after a venue publishes an incomplete list.
+    pub fn hold_order_coverage(&mut self) {
+        self.store.mark_orders_stale(self.now);
     }
 
     /// `commit_orders_read` for rows drawn from several independent reads: the
@@ -5170,6 +5308,18 @@ pub trait Venue {
         false
     }
 
+    /// Whether every working order this venue reports but cannot read reaches the user as
+    /// `orders.unreadable` while it keeps the order list stale (`Cx::order_unreadable`, TEAL-935).
+    /// Only such a venue's stale list holds the hosted resident Auto SL: elsewhere it would wait
+    /// silently, so it keeps reading a loaded list until per-symbol coverage lands (TEAL-992).
+    #[inline]
+    fn reports_unreadable_orders() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
     /// Whether this venue may open HTTP Preflights (and so Plans). Engine<V> reads
     /// it statically: a venue declaring false compiles the per-event Plan sweeps
     /// out and cannot open a Preflight. Plan adopters keep the default.
@@ -5402,9 +5552,17 @@ pub trait Venue {
         None
     }
     /// Restore [`Venue::export_restart_state`]'s payload, already checked to
-    /// belong to this engine's account. `false` when unreadable: nothing applied.
-    fn restore_restart_state(&mut self, _store: &crate::store::Store, _state: &[u8]) -> bool {
-        false
+    /// belong to this engine's account. A refusal applies nothing.
+    fn restore_restart_state(
+        &mut self,
+        _store: &crate::store::Store,
+        _state: &[u8],
+    ) -> Result<(), crate::restart_state::Refusal> {
+        Err(crate::restart_state::Refusal::Malformed)
+    }
+    /// How many restart links this engine holds now, for diagnostics only.
+    fn restart_link_count(&self) -> Option<u32> {
+        None
     }
     /// Host scheduling reply for an unissued background intent; zero negotiates support.
     fn on_background_read_admission(
@@ -6598,6 +6756,17 @@ impl<V: Venue> Engine<V> {
         &self.io.core.health
     }
 
+    /// The `orders.unreadable` notices still outstanding, for a host to replay to a client that
+    /// joins after they were told: the live event is told once, the state outlasts it.
+    pub fn unreadable_order_events(&self) -> Vec<LogEvent> {
+        self.io
+            .core
+            .unreadable_orders
+            .iter()
+            .map(|(id, symbol)| unreadable_order_event(id, symbol))
+            .collect()
+    }
+
     /// Native hosts surface a rejected trusted-provider update as an ordinary notice.
     pub fn report_public_feed_error(&mut self, error: &str) {
         push_event(
@@ -6635,10 +6804,19 @@ impl<V: Venue> Engine<V> {
     }
 
     /// Restore a record [`Engine::export_restart_state`] sealed for this same
-    /// `scope`. Any other scope, version or a malformed record applies nothing.
-    pub fn restore_restart_state(&mut self, scope: &str, record: &[u8]) -> bool {
-        crate::restart_state::open(scope, record)
-            .is_some_and(|payload| self.venue.restore_restart_state(&self.store, payload))
+    /// `scope`. A refusal (another scope, version, a malformed record) applies nothing.
+    pub fn restore_restart_state(
+        &mut self,
+        scope: &str,
+        record: &[u8],
+    ) -> Result<(), crate::restart_state::Refusal> {
+        let payload = crate::restart_state::open(scope, record)?;
+        self.venue.restore_restart_state(&self.store, payload)
+    }
+
+    /// [`Venue::restart_link_count`].
+    pub fn restart_link_count(&self) -> Option<u32> {
+        self.venue.restart_link_count()
     }
 
     pub fn store(&self) -> &Store {
@@ -6690,6 +6868,11 @@ impl<V: Venue> Engine<V> {
     #[cfg(feature = "command-tracking")]
     pub fn has_received_commands(&self) -> bool {
         self.commands_received
+    }
+
+    /// `Venue::reports_unreadable_orders` (TEAL-935).
+    pub fn reports_unreadable_orders(&self) -> bool {
+        V::reports_unreadable_orders()
     }
 
     pub fn capabilities(&self) -> Capabilities {
@@ -6875,12 +7058,16 @@ impl<V: Venue> Engine<V> {
     fn settle_store(&mut self) {
         self.store
             .retain_visible_cancels(&self.io.core.visible_cancel_commands);
-        self.settle_orders_gap();
+        self.settle_stream_gap();
     }
 
-    fn settle_orders_gap(&mut self) {
+    fn settle_stream_gap(&mut self) {
         if std::mem::take(&mut self.io.core.sockets.orders_stale) {
             self.store.mark_orders_stale(self.io.core.dispatch_now);
+        }
+        // Frame-fed, the source's STATUS says it, whatever this engine's own sockets do.
+        if std::mem::take(&mut self.io.core.sockets.positions_stale) && !self.io.core.frame_fed {
+            self.store.mark_positions_stale(self.io.core.dispatch_now);
         }
     }
 
@@ -8119,9 +8306,8 @@ impl<V: Venue> Engine<V> {
         {
             self.io.core.order_response_token = None;
             self.io.core.order_response_read = None;
-            #[cfg(not(target_arch = "wasm32"))]
-            self.store.note_read_landing(None);
         }
+        self.store.note_read_landing(None);
         self.io.core.auth_failure_counted = false;
     }
 
@@ -8430,7 +8616,6 @@ impl<V: Venue> Engine<V> {
             let read = self.io.core.order_read_tokens.remove(&request);
             self.io.core.order_response_token = read.map(|(epoch, _)| epoch);
             self.io.core.order_response_read = read;
-            #[cfg(not(target_arch = "wasm32"))]
             self.store
                 .note_read_landing(read.map(|(_, read)| read.sent));
         }
@@ -8440,6 +8625,8 @@ impl<V: Venue> Engine<V> {
         ) else {
             return;
         };
+        #[cfg(not(feature = "order-locks"))]
+        self.store.note_read_landing(Some(pending.asked));
         self.count_http_status(incoming.status);
         if incoming.status >= 400 {
             let kind = match incoming.status {
@@ -9314,7 +9501,7 @@ impl<V: Venue> Engine<V> {
         }
         self.flush_preflight_readiness(self.io.core.dispatch_now);
         // Draining can itself retire a socket.
-        self.settle_orders_gap();
+        self.settle_stream_gap();
         if self.store.take_rejected_empty_catalogue() {
             push_event(
                 &mut self.io.core.actions,
@@ -9927,6 +10114,8 @@ struct SocketRoles {
     gaps: [u32; 3],
     /// The store has yet to be told its orders may miss what a gap hid.
     orders_stale: bool,
+    /// The same of its positions, which only a Private socket carries.
+    positions_stale: bool,
 }
 
 impl SocketRoles {
@@ -9956,7 +10145,7 @@ impl SocketRoles {
     }
 
     /// A list read while the stream was down misses what changed before it came back, so the
-    /// reopened stream marks the orders stale again.
+    /// reopened stream marks the lists stale again.
     fn end_gap(&mut self, socket: SocketId) {
         if let Some(role) = self.role_of(socket)
             && self.carries_orders(role)
@@ -9964,6 +10153,7 @@ impl SocketRoles {
         {
             self.gaps[role as usize] -= 1;
             self.orders_stale = true;
+            self.positions_stale |= role == 1;
         }
     }
 
@@ -10001,6 +10191,7 @@ impl SocketRoles {
         if self.carries_orders(role) {
             self.gaps[role as usize] = self.gaps[role as usize].saturating_add(1);
             self.orders_stale = true;
+            self.positions_stale |= role == 1;
         }
         true
     }

@@ -55,6 +55,7 @@ pub enum Pending {
         context: Context,
         rows: Vec<Market>,
         market_maxima: HashMap<String, f64>,
+        minima: HashMap<String, f64>,
         invalid: bool,
     },
     Tickers {
@@ -163,6 +164,8 @@ pub struct BitunixFutures {
     funding_times: HashMap<String, f64>,
     /// `maxMarketOrderVolume` by symbol; absent or zero falls back to the limit maximum.
     market_maxima: HashMap<String, f64>,
+    /// `minTradeVolume` per symbol, for the rest of an entry placed again (TEAL-1166).
+    minima: HashMap<String, f64>,
 }
 impl BitunixFutures {
     pub fn new(options: Options) -> Self {
@@ -187,6 +190,7 @@ impl BitunixFutures {
             discovery: PublicRetries::default(),
             funding_times: HashMap::new(),
             market_maxima: HashMap::new(),
+            minima: HashMap::new(),
         }
     }
     fn read_policy() -> Policy {
@@ -231,6 +235,7 @@ impl BitunixFutures {
                     context: context.clone(),
                     rows: Vec::new(),
                     market_maxima: HashMap::new(),
+                    minima: HashMap::new(),
                     invalid: false,
                 },
             ),
@@ -712,6 +717,7 @@ impl Venue for BitunixFutures {
             Pending::Markets {
                 rows,
                 market_maxima,
+                minima,
                 invalid,
                 ..
             } => match serde_json::from_str::<Pair<'_>>(item) {
@@ -722,6 +728,9 @@ impl Venue for BitunixFutures {
                     {
                         if let Some(max) = m.max_market_order_volume.filter(|max| max.0 > 0.0) {
                             market_maxima.insert(m.symbol.to_string(), max.0);
+                        }
+                        if let Some(min) = m.min_trade_volume.filter(|min| min.0 > 0.0) {
+                            minima.insert(m.symbol.to_string(), min.0);
                         }
                         rows.push(Market {
                             id: format!("{}/{}", m.base, m.quote),
@@ -883,11 +892,13 @@ impl Venue for BitunixFutures {
                 context,
                 mut rows,
                 market_maxima,
+                minima,
                 ..
             } if !rows.is_empty() => {
                 rows.shrink_to_fit();
                 cx.store.set_markets(rows);
                 self.market_maxima = market_maxima;
+                self.minima = minima;
                 if cx.finish_http_context(&context).is_err() {
                     return;
                 }

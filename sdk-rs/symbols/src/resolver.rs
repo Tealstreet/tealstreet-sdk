@@ -273,6 +273,7 @@ pub fn tradingview_venue(venue: &str) -> Result<TradingViewVenue, TradingViewUnm
         "coinbasespot" => tv_spot("COINBASE"),
         "krakenspot" => tv_spot("KRAKEN"),
         "kucoinspot" => tv_spot("KUCOIN"),
+        "okxspot" | "okxdemospot" => tv_spot("OKX"),
         "woo" => tv_perp("WOONETWORK", USDT),
         "kucoin" => tv_perp("KUCOIN", USDT),
         "mexc" => tv_perp("MEXC", None),

@@ -1222,7 +1222,8 @@ test('capabilities decode the words engine/src/capabilities.rs pins', () => {
   const bitunix = capabilities(0, (7 << 20) | (4 << 24));
   assert.equal(bitunix.positionHistory, 'bitunix');
   assert.equal(bitunix.closedPositionFormat, 'bitunix');
-  assert.throws(() => capabilities(0, 8 << 20), /unknown capability positionHistory/);
+  assert.equal(capabilities(0, 8 << 20).positionHistory, 'bybitLifecycles');
+  assert.throws(() => capabilities(0, 9 << 20), /unknown capability positionHistory/);
   assert.throws(() => capabilities(0, 5 << 24), /unknown capability closedPositionFormat/);
   assert.throws(() => capabilities(0, 3 << 28), /unknown capability fillHistoryTime/);
   assert.throws(() => capabilities(0, 4 << 8), /unknown capability leverageQuery/);
@@ -1712,4 +1713,27 @@ test('VENUE_STATE reads as a copy of its bytes, and as absent when malformed or 
   assert.equal(venueStateFrame([2, 3], { length: 3 }).venueState(), undefined);
   assert.equal(venueStateFrame([2, 3], { revision: 1 }).venueState(), undefined);
   assert.equal(stringFrame(['x']).venueState(), undefined);
+});
+
+test('sparse option tickers decode zero Greeks and missing sides without changing ticker columns', () => {
+  const bytes = new Uint8Array(128);
+  const row = new DataView(bytes.buffer);
+  row.setUint32(0, 4, true);
+  row.setUint32(4, 1, true);
+  row.setUint32(8, 0, true);
+  const values = [0.8, 0.75, NaN, 1.2, NaN, 1300, 1310, 0, 18, 0, 0.003, -2, 0.17, 0.5];
+  values.forEach((value, index) => row.setFloat64(16 + index * 8, value, true));
+  const frame = numericFrame([{
+    kind: SECTION.OPTION_TICKERS,
+    length: bytes.length,
+    write(view, offset) { new Uint8Array(view.buffer, offset, bytes.length).set(bytes); },
+  }]);
+  frame.strings = stringFrame(['USDC Greeks']).strings;
+  assert.deepEqual(frame.optionTickers(), [[4, {
+    markIv: 0.8, bidIv: 0.75, askIv: null, bidSize: 1.2, askSize: null,
+    underlyingPrice: 1300, forwardPrice: 1310, minPrice: 0, maxPrice: 18,
+    greeks: { delta: 0, gamma: 0.003, theta: -2, vega: 0.17, rho: 0.5,
+      convention: 'bsQuote', units: 'USDC Greeks' },
+  }]]);
+  assert.equal(frame.tickerDeltas(), undefined);
 });

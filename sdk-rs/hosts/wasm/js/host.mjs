@@ -136,6 +136,13 @@ const socketStats = () => ({
   open: 0, initialized: 0, lastReceived: 0, lastCloseCode: undefined, lastCloseAt: 0, closes: 0, closeStreak: 0,
 });
 
+/** Commands the engine takes without an id, so it can never answer them: waiting for one only times out.
+ * `the_host_waits_only_for_commands_the_engine_can_answer` (engine) compares this with every command. */
+const UNANSWERED_OPS = new Set([
+  'publicFeedUpdate', 'setPollScale', 'networkRestored', 'setTickerSymbols', 'setTickerInterest', 'subscribeOrderBook',
+  'unsubscribeOrderBook', 'subscribeCandles', 'unsubscribeCandles', 'repairSubscription',
+]);
+
 const CHUNK_BYTES = 16 * 1024;
 const MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
@@ -512,6 +519,9 @@ const engineUnusable = (error) => !(error instanceof Error)
   || error instanceof RangeError || error.name === 'InternalError'
   || BORROW_GUARD.test(error.message);
 
+/** By number, as `safe_cex_engine::restart_state::Refusal`. */
+const RESTART_REFUSALS = [undefined, 'account', 'version', 'malformed', 'tooLarge', 'lostEvidence'];
+
 export class EngineHost {
   constructor(engine, transport, handlers = {}, options = {}) {
     this.commandTimeoutMs = commandTimeout(options.commandTimeoutMs === undefined ? DEFAULT_COMMAND_TIMEOUT_MS : options.commandTimeoutMs);
@@ -726,8 +736,7 @@ export class EngineHost {
         }
       }
     } catch (error) { return Promise.reject(error); }
-    const reply = command.op === 'publicFeedUpdate' || command.op === 'setTickerSymbols' || command.op === 'setPollScale' || command.op === 'networkRestored' || command.op === 'subscribeOrderBook' || command.op === 'unsubscribeOrderBook'
-      || command.op === 'subscribeCandles' || command.op === 'unsubscribeCandles' || command.op === 'repairSubscription'
+    const reply = UNANSWERED_OPS.has(command.op)
       ? undefined
       : this.nextCommand++;
     const clientOrderIds = reply !== undefined && Array.isArray(command.orders)
@@ -925,7 +934,19 @@ export class EngineHost {
     this.assertHttpHandoffIdle();
     if (this.disposed || typeof this.engine.restoreRestartState !== 'function') return false;
     const bytes = record instanceof Uint8Array ? record : new Uint8Array(record);
-    return this.invoke(this.engine.restoreRestartState, scope, bytes) === true;
+    const refused = this.invoke(this.engine.restoreRestartState, scope, bytes);
+    this.restartRefusal = RESTART_REFUSALS[-refused];
+    // An engine built before refusals had reasons answers true or false.
+    return refused === 0 || refused === true;
+  }
+
+  /** Diagnostics only: how many restart links the engine holds now, and why it refused the
+   * last record given to it, if it did. `undefined` without restart state or an engine. */
+  restartLinks() {
+    if (this.disposed || typeof this.engine.restartLinkCount !== 'function') return undefined;
+    const held = this.invoke(this.engine.restartLinkCount);
+    if (held === undefined) return undefined;
+    return { held, ...(this.restartRefusal ? { refusal: this.restartRefusal } : {}) };
   }
 
   /** The whole current state as one frame (an ArrayBuffer), for a consumer
