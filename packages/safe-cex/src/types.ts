@@ -302,6 +302,20 @@ export { LogSeverity } from '@tealstreet/logging/src/LogSeverity';
 
 
 
+/**
+ * Second argument of an exchange's `warning` event when an immediate order filled only partly and the
+ * exchange cancelled the rest. Every other warning is its text alone.
+ */
+export type PartialFill = {
+  readonly orderId: string;
+  readonly symbol: string;
+  readonly side: OrderSide;
+  /** The size that was asked for. */
+  readonly amount: number;
+  /** The part of `amount` that filled. */
+  readonly filled: number;
+};
+
 export type ActiveChaser = {
   id: string;
   symbol: string;

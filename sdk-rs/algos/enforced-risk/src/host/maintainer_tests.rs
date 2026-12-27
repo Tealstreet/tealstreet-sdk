@@ -1801,6 +1801,32 @@ fn holds_loosening_after_this_sessions_tighten() {
     assert_eq!(world.amends().len(), 1);
 }
 
+// TEAL-1150: no time ends it, only the proof; a nearer stop and a first one never wait for it.
+#[test]
+fn never_loosens_while_the_count_may_be_low() {
+    let mut world = World::new();
+    world.count_may_be_low = true;
+    world.set_orders(vec![stop("a", 59_000.0)]);
+    world.pass();
+    world.advance(600_000.0);
+    world.pass();
+    assert!(world.amends().is_empty());
+    world.count_may_be_low = false;
+    world.pass();
+    assert_eq!(world.amends(), vec![("a".into(), Some(58_000.0), None)]);
+
+    let mut nearer = World::new();
+    nearer.count_may_be_low = true;
+    nearer.set_orders(vec![stop("a", 57_000.0)]);
+    nearer.pass();
+    assert_eq!(nearer.amends(), vec![("a".into(), Some(58_000.0), None)]);
+
+    let mut bare = World::new();
+    bare.count_may_be_low = true;
+    bare.pass();
+    assert!(!bare.sent.is_empty());
+}
+
 // TS: "sees a tighten behind a nearer stop on the side, and holds loosening for it"
 #[test]
 fn sees_a_tighten_behind_a_nearer_stop() {
@@ -2163,6 +2189,7 @@ fn view_of<'a>(
         amount_limits: AmountLimits::default(),
         live_book: None,
         remaining_native,
+        count_may_be_low: false,
     }
 }
 
@@ -2396,6 +2423,7 @@ fn a_tighten_moves_only_looser_own_stops() {
         amount_limits: AmountLimits::default(),
         live_book: Some(&book),
         remaining_native: &remaining_native,
+        count_may_be_low: false,
     };
     let legs = [Leg {
         price: 60_000.0,
@@ -3167,6 +3195,114 @@ fn bitunix_counts_the_put_back_from_the_old_stop_gone_and_waits_20_s_at_most() {
     assert_eq!(world.placed().len(), 1);
 }
 
+/// An Orderly positional stop as the venue lists it: untagged, under its pair's group id.
+fn orderly_slot_stop(id: &str, group: &str, price: f64) -> Order {
+    Order {
+        parent_id: Some(group.into()),
+        extra: Some(OrderExtra {
+            stop_scope: Some(crate::types::OrderStopScope::Standalone),
+            conditional_order_price: None,
+            filled_in_placement_units: None,
+        }),
+        ..untagged(stop(id, price))
+    }
+}
+
+/// Auto SL places its whole stop on Orderly and sees it rest under group `g1`.
+fn orderly_with_own_stop() -> World {
+    orderly_with_own_stop_in(state())
+}
+
+fn orderly_with_own_stop_in(state: AutoStopState) -> World {
+    let mut world = World::new();
+    world.state = state;
+    world.exchange = "woofi".into();
+    world.state.mark_auto_stop_ownership_fresh();
+    world.set_orders(Vec::new());
+    world.pass();
+    assert_eq!(world.placed(), vec![(58_000.0, 0.0)]);
+    world.set_orders(vec![orderly_slot_stop("stop", "g1", 58_000.0)]);
+    world.advance(1_000.0);
+    world.pass();
+    world.sent.clear();
+    world
+}
+
+// TEAL-956 hold: the trader replacing or cancelling a take profit makes Orderly rebuild the pair,
+// so Auto SL's stop returns under a new id. Its trigger, recorded per symbol and side, keeps it own.
+#[test]
+fn orderly_keeps_its_stop_rebuilt_under_a_new_id_at_its_price() {
+    let mut world = orderly_with_own_stop();
+    let rebuilt = orderly_slot_stop("rebuilt", "g2", 58_000.0);
+    world.set_orders(vec![rebuilt.clone()]);
+    world.advance(1_000.0);
+    world.pass();
+    assert!(world.sent.is_empty(), "no second stop: {:?}", world.sent);
+    assert!(
+        world
+            .state
+            .owns_auto_stop(&rebuilt, &world.orders, ACCOUNT, world.now)
+    );
+
+    // and it keeps moving it: a tighter auto price amends the rebuilt stop
+    world.pricing.price.set(58_500.0);
+    world.advance(1_000.0);
+    world.pass();
+    assert_eq!(
+        world.amends(),
+        vec![("rebuilt".into(), Some(58_500.0), None)]
+    );
+}
+
+// The control: a stop the rebuild left at another price, or on the other side, is the trader's.
+#[test]
+fn orderly_takes_no_rebuilt_stop_at_another_price_or_side() {
+    let mut world = orderly_with_own_stop();
+    let elsewhere = orderly_slot_stop("theirs", "g2", 57_500.0);
+    world.set_orders(vec![elsewhere.clone()]);
+    world.advance(1_000.0);
+    world.pass();
+    assert!(
+        !world
+            .state
+            .owns_auto_stop(&elsewhere, &world.orders, ACCOUNT, world.now)
+    );
+    assert!(world.amends().is_empty() && world.placed().is_empty());
+
+    let short_side = Order {
+        side: OrderSide::Buy,
+        ..orderly_slot_stop("short", "g3", 58_000.0)
+    };
+    assert!(!world.state.owns_auto_stop(
+        &short_side,
+        &[Rc::new(short_side.clone())],
+        ACCOUNT,
+        world.now
+    ));
+}
+
+// TEAL-871 keeps the resident from adopting any stop by price, so the stop Orderly rebuilds under a
+// new id reads as the trader's there: the resident neither places a second stop nor moves it.
+#[test]
+fn orderly_resident_stands_aside_on_its_rebuilt_stop() {
+    let mut world = orderly_with_own_stop_in(state().resident());
+    let rebuilt = orderly_slot_stop("rebuilt", "g2", 58_000.0);
+    world.set_orders(vec![rebuilt.clone()]);
+    world.pricing.price.set(58_500.0);
+    world.advance(31_000.0);
+    world.pass();
+    assert!(
+        world.sent.is_empty(),
+        "the resident stands aside: {:?}",
+        world.sent
+    );
+    assert!(
+        !world
+            .state
+            .owns_auto_stop(&rebuilt, &world.orders, ACCOUNT, world.now)
+    );
+}
+
 /// The numbers of the orders reads a world's passes asked for.
 fn reads(world: &World) -> Vec<u64> {
     world
@@ -3520,6 +3656,7 @@ fn a_failed_pre_entry_tighten_records_the_gate_refusal_behind_it() {
             amount_limits: AmountLimits::default(),
             live_book: Some(&book),
             remaining_native: &remaining_native,
+            count_may_be_low: false,
         };
         plan_side(
             &world.pricing,

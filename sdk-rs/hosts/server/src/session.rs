@@ -4232,7 +4232,14 @@ fn notice_to_msg(
                 };
                 let _ = out.send(envelope::msg(name, "error", data));
             } else if notice["code"] == "order.partially_filled" {
-                let _ = out.send(envelope::msg(name, "warning", json!([notice["message"]])));
+                // Only the fill's own notice has numbers; the others with this code are text alone.
+                let fields = &notice["fields"];
+                let data = if fields.get("filled").is_some() {
+                    json!([notice["message"], fields])
+                } else {
+                    json!([notice["message"]])
+                };
+                let _ = out.send(envelope::msg(name, "warning", data));
             }
         }
         ("deactivate", _) => {
@@ -7930,6 +7937,16 @@ mod tests {
         let warning: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert_eq!(warning["d"]["op"], "warning");
         assert_eq!(warning["d"]["data"], json!(["m"]));
+
+        // Its numbers go beside the text, when the engine gave them.
+        let fill =
+            json!({"orderId":"1","symbol":"BTC-PERP","side":"sell","amount":2.0,"filled":0.5});
+        let mut detailed = partial.clone();
+        detailed["fields"] = fill.clone();
+        notice_to_msg(&out, "acct", &detailed, &pending);
+        sent.try_recv().unwrap();
+        let warning: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(warning["d"]["data"], json!(["m", fill]));
 
         // Any other warning or code stays on `engine-event` only.
         for event in [
