@@ -312,6 +312,10 @@ pub enum LifecycleEvent {
     Resized,
     StopGone,
     Warning,
+    /// Rust only (TEAL-1099): an out-of-date positions list shows a position with no live stop. No window opens for it.
+    NoStopOnStaleList,
+    /// Rust only: the positions list is current again after `NoStopOnStaleList`.
+    PositionsCurrent,
 }
 
 /// Why an open side has no live stop.
@@ -482,6 +486,7 @@ impl AutoStopRecord {
         match &self.body {
             RecordBody::Unprotected { .. } | RecordBody::GateRefusal { .. } => true,
             RecordBody::Write { error, .. } => error.is_some(),
+            RecordBody::Lifecycle { event, .. } => *event == LifecycleEvent::NoStopOnStaleList,
             _ => false,
         }
     }

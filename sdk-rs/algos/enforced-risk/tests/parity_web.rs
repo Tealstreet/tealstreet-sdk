@@ -670,6 +670,7 @@ impl Replay {
             positions: &positions,
             positions_loaded: self.loads.positions,
             positions_complete: self.loads.positions_complete,
+            positions_stale: self.loads.positions_stale,
             balance_loaded: self.loads.balance,
             live: lists_live(
                 self.loads.live,

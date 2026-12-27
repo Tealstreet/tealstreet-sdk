@@ -543,6 +543,8 @@ pub struct MaintainerState {
     tighten_seen_at: BTreeMap<String, f64>,
     own_writes: BTreeMap<String, Vec<OwnWrite>>,
     sides_seen_open: BTreeSet<String>,
+    /// Sides logged as a position with no stop on an out-of-date positions list, until it is current again.
+    bare_on_stale_list: BTreeSet<String>,
     whole_pending_until: BTreeMap<String, f64>,
     replaced_pending_cancel: BTreeSet<String>,
     cancel_accepted: BTreeSet<String>,
@@ -1389,17 +1391,26 @@ impl MaintainerState {
         let Some(side) = AutoStopWhere::of_key(k, view.exchange_name) else {
             return;
         };
+        let live = view.orders.iter().any(|o| {
+            !state.is_resting_entry_stop(o, view.orders, &side.account)
+                && is_working(o)
+                && is_loss_stop_for(o, &side.symbol, side.side)
+        });
         match side_open(view, &side.symbol, side.side) {
-            None => {} // unproven: neither starts nor ends a window
+            // unproven: neither starts nor ends a window. What an out-of-date list shows is only logged, once
+            None => {
+                if view.positions_stale
+                    && !live
+                    && side_shown(view, &side.symbol, side.side)
+                    && self.bare_on_stale_list.insert(k.to_owned())
+                {
+                    self.log_positions_list(k, &side, LifecycleEvent::NoStopOnStaleList, now);
+                }
+            }
             Some(false) => self
                 .telemetry
                 .protected(k, WindowEnd::Flat, now, &mut self.events),
             Some(true) => {
-                let live = view.orders.iter().any(|o| {
-                    !state.is_resting_entry_stop(o, view.orders, &side.account)
-                        && is_working(o)
-                        && is_loss_stop_for(o, &side.symbol, side.side)
-                });
                 if live {
                     return self
                         .telemetry
@@ -1416,6 +1427,28 @@ impl MaintainerState {
                     .unprotected(k, &side, reason, now, &mut self.events);
             }
         }
+    }
+
+    /// Rust only (TEAL-1099): one log line, no notice and no window.
+    fn log_positions_list(
+        &mut self,
+        k: &str,
+        side: &AutoStopWhere,
+        event: LifecycleEvent,
+        now: f64,
+    ) {
+        self.telemetry.lifecycle(
+            k,
+            side,
+            event,
+            None,
+            None,
+            None,
+            None,
+            None,
+            now,
+            &mut self.events,
+        );
     }
 
     fn record_window_end(&mut self, k: &str, end: WindowEnd, now: f64) {
@@ -1455,6 +1488,7 @@ impl MaintainerState {
         for k in past {
             self.forget_past_max_loss(&k);
         }
+        self.bare_on_stale_list.retain(|k| !of_account(&k));
         self.telemetry
             .end_windows(account, end, None, now, &mut self.events);
     }
@@ -2075,6 +2109,19 @@ impl MaintainerState {
         // an out-of-date list can miss an order on the symbol; past the wait it is all there is
         let orders_read = self.stale_orders_settled(account, orders_stale, now) && orders_loaded;
         let positions_proven = positions_loaded && positions_complete && !positions_stale;
+        if positions_loaded && !positions_stale {
+            let sides = std::mem::take(&mut self.bare_on_stale_list);
+            let (ours, others): (BTreeSet<String>, BTreeSet<String>) = sides
+                .into_iter()
+                .partition(|k| k.split('\u{0}').nth(1) == Some(account));
+            self.bare_on_stale_list = others;
+            for (k, side) in ours
+                .iter()
+                .filter_map(|k| Some((k, AutoStopWhere::of_key(k, exchange_name)?)))
+            {
+                self.log_positions_list(k, &side, LifecycleEvent::PositionsCurrent, now);
+            }
+        }
         // whatever the wait: only current lists prove a resting entry gone (TEAL-1099)
         if both_lists_current(
             orders_loaded,
@@ -4412,6 +4459,11 @@ impl SidePass {
             }
             self.landed = landed;
         }
+        let at = stop_trigger_of(&stop);
+        // an entry's leg too, which `held_stop_price` leaves alone: it may already protect what filled (TEAL-1099)
+        if plan.loosens_none && loosens(self.side, at, price) {
+            return Ok(None);
+        }
         // one that never showed is only looked for: the stop is judged as it rests
         let unseen = ctx.maintainer.unseen_replacements.get(&pending_key);
         if ctx
@@ -4427,7 +4479,6 @@ impl SidePass {
         {
             return self.replace(ctx, stop, price, &plan, None, After::Stop(index + 1));
         }
-        let at = stop_trigger_of(&stop);
         let clamped = matches!(&plan.result, AutoStopOrRefused::Price(at)
             if at.clamped_by_liquidation || at.clamped_by_venue_band);
         if same_price(at, price, &plan.market)
@@ -4686,9 +4737,15 @@ impl SidePass {
             Some(unseen) if !unseen.missed => unseen.sends.last().map_or(0.0, |sent| sent.size),
             _ if is_full_stop(stop) => 0.0,
             // the position may have changed while the replacement was looked for
-            Some(_) if plan.whole.as_ref().is_some_and(|whole| whole.id == stop.id) => self
-                .position_size(&ctx.view, &plan.market)
-                .unwrap_or_else(|| ctx.view.remaining_of(stop)),
+            Some(_) if plan.whole.as_ref().is_some_and(|whole| whole.id == stop.id) => {
+                let rests = ctx.view.remaining_of(stop);
+                match self.position_size(&ctx.view, &plan.market) {
+                    Some(size) if plan.open == Some(true) => size,
+                    // only an out-of-date list shows that size: it may grow the stop, never shrink it (TEAL-1099)
+                    Some(size) => math_max(size, rests),
+                    None => rests,
+                }
+            }
             _ => ctx.view.remaining_of(stop),
         }
     }
@@ -4966,6 +5023,15 @@ impl SidePass {
             ctx.maintainer.recheck_after(&self.k, WHOLE_PENDING_MS);
             return self.continue_after(after);
         }
+        // nor is a stop cancelled for a smaller one because an out-of-date positions list shows less (TEAL-1099)
+        if ctx.view.positions_stale
+            && !cannot_amend_stops(ctx.view.exchange_name)
+            && !self.covers_size_of(ctx, &stop)
+        {
+            self.landed = false;
+            ctx.maintainer.recheck_after(&self.k, WHOLE_PENDING_MS);
+            return self.continue_after(after);
+        }
         if ctx.maintainer.arrivals_by_id
             && !self.fresh(ctx).is_some_and(|(plan, planned)| {
                 // never let go of a nearer stop for the closed trade's price (TEAL-1071)
@@ -4980,6 +5046,15 @@ impl SidePass {
             after,
         };
         Ok(Some(Action::Cancel { orders: vec![stop] }))
+    }
+
+    /// Whether what replaced `stop` rests for at least its size.
+    fn covers_size_of(&self, ctx: &PassContext<'_, '_>, stop: &Order) -> bool {
+        let new = self.replacements_of(ctx, stop);
+        new.iter().any(|o| is_full_stop(o))
+            || (!is_full_stop(stop)
+                && !new.is_empty()
+                && size_of(&ctx.view, &new) >= ctx.view.remaining_of(stop) * (1.0 - 1e-9))
     }
 
     /// Whether `o` rests at `price`, where `stop` is being moved to, or nearer, or at least as near

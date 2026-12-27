@@ -511,6 +511,7 @@ fn follow_closed_trades(
         positions: &positions_of(store),
         positions_loaded: loaded.positions,
         positions_complete: loaded.positions_complete,
+        positions_stale: loaded.positions_stale,
         balance_loaded: loaded.balance,
         live: lists_live(private_live, loaded.orders_stale, loaded.positions_stale),
         positions_requested_at: store.positions_requested_at,
@@ -728,6 +729,8 @@ pub(crate) struct Resident {
     balance: BalanceRead,
     /// The last round ran without `both_lists_current`, so what waits for them needs another.
     awaits_lists: bool,
+    /// The same for the positions alone: what waits on them does not also wait for the orders (TEAL-1099).
+    awaits_positions: bool,
     writer: Writer,
     /// Who the last round acted as: `writer` can change between rounds, when a joiner is answered.
     acting: Writer,
@@ -1136,6 +1139,12 @@ fn store_lists_current(store: &AlgoStore) -> bool {
     })
 }
 
+fn store_positions_current(store: &AlgoStore) -> bool {
+    store
+        .loaded
+        .is_some_and(|loaded| loaded.positions && !loaded.positions_stale)
+}
+
 /// A positions read proves `side` of `symbol` flat, by the risk crate's `side_open`: an unloaded
 /// read, an out-of-date one, an incomplete one with no row of it, or a row of zero contracts with
 /// notional left, proves nothing.
@@ -1336,6 +1345,7 @@ impl Resident {
             unpriced: BTreeSet::new(),
             balance: BalanceRead::Read,
             awaits_lists: false,
+            awaits_positions: false,
             writer: Writer::Client,
             acting: Writer::Client,
             client_may_write: false,
@@ -1820,7 +1830,9 @@ impl Resident {
             return true;
         }
         // a list coming back up to date may change no row
-        if self.awaits_lists && store_lists_current(&self.port.store()) {
+        if (self.awaits_lists && store_lists_current(&self.port.store()))
+            || (self.awaits_positions && store_positions_current(&self.port.store()))
+        {
             return true;
         }
         // a balance changes no row, so it is looked at only while the last round had no reading
@@ -1842,6 +1854,7 @@ impl Resident {
     async fn round(&mut self, woken: bool) {
         // also when not the writer: a side can be proven flat with no row changed (TEAL-1099)
         self.awaits_lists = !store_lists_current(&self.port.store());
+        self.awaits_positions = !store_positions_current(&self.port.store());
         let mut settled = Settled::default();
         if let Some(mut policy) = self.policy.take() {
             settled = settle_shown(
