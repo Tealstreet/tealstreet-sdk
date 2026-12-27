@@ -630,21 +630,20 @@ fn follow_closed_trades(
     state.follow_closed_trades(account, None, &view, executor::now_ms())
 }
 
-/// TS readSidePosition: one side of a `readPositions` answer. None where the venue has no such read, it
-/// failed, or the answer is malformed: none of those says anything about the side.
-fn side_position(read: Option<&FreshRead>, ask: &SideAsk) -> Option<SidePosition> {
-    let read = read?;
-    if read.skipped.contains(&ask.symbol) {
-        return Some(SidePosition::Unlisted);
+/// TS readSidePosition: one side of a `readPositions` answer.
+fn side_position(read: &FreshRead, symbol: &str, side: PositionSide) -> SidePosition {
+    if read.skipped.iter().any(|skipped| skipped == symbol) {
+        return SidePosition::Unlisted;
     }
-    let open = read.open.iter().any(|row| {
-        row.symbol == ask.symbol && row.side == side_name(ask.side) && row.contracts != 0.0
-    });
-    Some(if open {
+    let open = read
+        .open
+        .iter()
+        .any(|row| row.symbol == symbol && row.side == side_name(side) && row.contracts != 0.0);
+    if open {
         SidePosition::Open
     } else {
         SidePosition::Flat
-    })
+    }
 }
 
 /// The positions tables and row changes counted, what the store had loaded, and whether the private
@@ -657,8 +656,8 @@ type Followed = (
     bool,
 );
 
-/// A positions read on its way, with the sides it was asked for.
-type SideRead = std::pin::Pin<Box<dyn Future<Output = (Vec<SideAsk>, Option<FreshRead>)>>>;
+/// A positions read on its way, with the sides it was asked for and when.
+type SideRead = std::pin::Pin<Box<dyn Future<Output = (Vec<SideAsk>, f64, Option<FreshRead>)>>>;
 
 impl Snapshot {
     fn read(
@@ -1662,8 +1661,11 @@ impl Resident {
             };
             // the maintainer runs as the web's does: on rows, a delivery or a due recheck
             let mut woken = tokio::select! {
-                Some((asked, read)) = self.side_reads.next(), if !self.side_reads.is_empty() => {
+                Some((asked, asked_at, read)) = self.side_reads.next(), if !self.side_reads.is_empty() => {
                     let answered = self.note_side_answers(&asked, read.as_ref());
+                    if let Some(read) = &read {
+                        self.landed.note_read(asked_at, &|symbol, side| side_position(read, symbol, side));
+                    }
                     let landed = self
                         .landed
                         .observe(&self.port.store(), &[], executor::now_ms());
@@ -1801,10 +1803,9 @@ impl Resident {
         let Some(policy) = &mut self.policy else {
             return;
         };
-        let asks = policy
-            .state
-            .take_side_asks(&self.account, executor::now_ms());
-        let counts = self.landed.take_ask(executor::now_ms());
+        let asked_at = executor::now_ms();
+        let asks = policy.state.take_side_asks(&self.account, asked_at);
+        let counts = self.landed.take_ask(asked_at);
         if asks.is_empty() && !counts {
             return;
         }
@@ -1827,7 +1828,7 @@ impl Resident {
                     "{account}: resident auto stop: positions read failed: {cause}"
                 ));
             }
-            (asks, read.ok())
+            (asks, asked_at, read.ok())
         }));
     }
 
@@ -1837,7 +1838,9 @@ impl Resident {
         };
         let mut dropped = false;
         for ask in asked {
-            if let Some(answer) = side_position(read, ask) {
+            // no such read, a failed one or a malformed answer says nothing about the side
+            if let Some(read) = read {
+                let answer = side_position(read, &ask.symbol, ask.side);
                 dropped |= policy.state.note_side_answer(&self.account, ask, answer);
             }
         }

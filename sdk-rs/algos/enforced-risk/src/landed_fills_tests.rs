@@ -7,6 +7,7 @@ use safe_cex_engine::model as engine;
 
 use super::LandedFills;
 use crate::cli_gate::read_store_book;
+use crate::host::closed_trade::SidePosition;
 use crate::port::tests::{engine_market, engine_order, engine_position};
 use crate::port::{StoreExtras, read_trade};
 use crate::settings::AccountPolicy;
@@ -975,5 +976,109 @@ fn an_order_that_vanished_counts_once_whatever_comes_of_it() {
         reset.assert_counts(HELD + 2.0, "reset");
         reset.list_again(HELD + 0.5);
         reset.assert_counts(HELD + 0.5, "listed again");
+    }
+}
+
+impl Host {
+    /// The next lists are current but never marked complete: a missing row says nothing.
+    fn list_incomplete(&mut self) {
+        self.store.loaded.as_mut().unwrap().positions_complete = false;
+        self.stale(false);
+    }
+
+    /// An order of 2, `filled` of it held, whose row goes while the positions are out of date.
+    fn vanished(direction: Direction, held: f64, filled: f64) -> Host {
+        let mut host = Host::new(direction, held);
+        host.row("a", 59_900.0, 2.0, filled);
+        if filled > 0.0 {
+            let fill = host.fill("a", 59_900.0, filled);
+            host.observe(&[fill]);
+            host.hold(held + filled);
+        }
+        host.observe(&[]);
+        host.drop_stream();
+        host.store.orders.clear();
+        host.observe(&[]);
+        host
+    }
+}
+
+/// TEAL-1099: the order's own row in a current list proves its leg, whatever the other side of a hedged account shows.
+#[test]
+fn a_vanished_order_ends_with_its_own_leg_on_an_incomplete_list() {
+    for direction in DIRECTIONS {
+        for filled in [0.0, 0.5] {
+            let mut host = Host::vanished(direction, HELD, filled);
+            host.assert_counts(HELD + 2.0, "vanished");
+            // well past the 15 s a filled order is remembered for, before and after the list
+            host.clock += 40_000.0;
+            host.observe(&[]);
+            host.assert_counts(HELD + 2.0, "out of date");
+            host.list_incomplete();
+            for _ in 0..4 {
+                host.observe(&[]);
+                host.assert_counts(HELD + filled, "current");
+                // the other side of a hedged account is not listed: only that one is still held
+                let side = if direction.long {
+                    PositionSide::Long
+                } else {
+                    PositionSide::Short
+                };
+                assert!(
+                    !host.landed.count_may_be_low(SYMBOL, side),
+                    "{}",
+                    direction.name
+                );
+                assert_eq!(host.landed.ask_due(), None, "{}", direction.name);
+                host.clock += 20_000.0;
+            }
+        }
+    }
+}
+
+/// TEAL-1099: with no row of its own on an incomplete list, an order that vanished counts on, its filled part once, and
+/// the exchange is asked. Only a read asked for since the list was current says the side is flat.
+#[test]
+fn a_vanished_order_whose_side_is_not_listed_waits_for_a_read() {
+    for direction in DIRECTIONS {
+        for (held, filled) in [(HELD, 0.0), (HELD, 0.5), (0.0, 0.0), (0.0, 0.5)] {
+            let case = format!("{}, held {held}, filled {filled}", direction.name);
+            let mut host = Host::vanished(direction, held, filled);
+            let before = host.clock;
+            host.hold(0.0);
+            host.list_incomplete();
+            let mut asked = 0;
+            for _ in 0..5 {
+                host.observe(&[]);
+                host.assert_counts(2.0 - filled, &case);
+                assert!(host.landed.ask_due().is_some(), "{case}: asks");
+                asked += usize::from(host.landed.take_ask(host.clock));
+                host.clock += 20_000.0;
+            }
+            assert!(asked >= 3, "{case}: asks again");
+
+            host.landed.note_read(before, &|_, _| SidePosition::Flat);
+            host.observe(&[]);
+            host.assert_counts(2.0 - filled, &case);
+            for answer in [SidePosition::Unlisted, SidePosition::Open] {
+                host.landed.note_read(host.clock, &|_, _| answer);
+                host.observe(&[]);
+                host.assert_counts(2.0 - filled, &case);
+            }
+            host.landed
+                .note_read(host.clock, &|_, _| SidePosition::Flat);
+            host.observe(&[]);
+            host.assert_counts(0.0, &case);
+            assert_eq!(host.landed.ask_due(), None, "{case}");
+
+            // or its row shows
+            let mut shown = Host::vanished(direction, held, filled);
+            shown.hold(0.0);
+            shown.list_incomplete();
+            shown.observe(&[]);
+            shown.hold(1.0);
+            shown.observe(&[]);
+            shown.assert_counts(1.0, &case);
+        }
     }
 }
