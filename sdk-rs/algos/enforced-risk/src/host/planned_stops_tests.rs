@@ -2,6 +2,7 @@
 //! the setting's storage or the gate's book), plus TEAL-465 phase 2's rules; each test names the TS test it ports.
 
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use super::*;
 use PlannedStopEffect::*;
@@ -54,75 +55,36 @@ fn open_unreadable(reducing_stop_rests: bool) -> PlannedStopObservation {
 // TS: "goes to the venue when the side is open, or not proven flat"
 #[test]
 fn holds_only_on_a_side_proven_flat() {
-    assert_eq!(
-        decide_hold("bybit", Some(false), false, true),
-        HoldDecision::Hold
-    );
-    assert_eq!(
-        decide_hold("bybit", Some(true), false, true),
-        HoldDecision::Send
-    );
-    assert_eq!(decide_hold("bybit", None, false, true), HoldDecision::Send);
+    assert_eq!(decide_hold(Some(false), false, true), HoldDecision::Hold);
+    assert_eq!(decide_hold(Some(true), false, true), HoldDecision::Send);
+    assert_eq!(decide_hold(None, false, true), HoldDecision::Send);
 }
 
 // TS: "goes to the venue while this device's entry on that side may be filling (its own protective stop)"
 #[test]
 fn sends_while_this_device_may_be_opening_the_side() {
-    assert_eq!(
-        decide_hold("bybit", Some(false), true, true),
-        HoldDecision::Send
-    );
+    assert_eq!(decide_hold(Some(false), true, true), HoldDecision::Send);
 }
 
 // TS: "refuses a planned stop on the wrong side of the price"
 #[test]
 fn refuses_a_held_stop_on_the_wrong_side() {
     assert_eq!(
-        decide_hold("bybit", Some(false), false, false),
+        decide_hold(Some(false), false, false),
         HoldDecision::RefuseWrongSide
     );
     // a stop that goes to the venue is the venue's to judge, not the plan's
-    assert_eq!(
-        decide_hold("bybit", Some(true), false, false),
-        HoldDecision::Send
-    );
-}
-
-// Phase 2: `holdStopAsPlanned` asks `placesRealStopWhileFlat`. No venue has met the bar, so every venue holds.
-#[test]
-fn every_venue_holds_while_none_keeps_a_real_stop_while_flat() {
-    for venue in [
-        "bybit",
-        "bybitinverse",
-        "hyperliquid",
-        "bitunix",
-        "blofin",
-        "kucoin",
-        "mexc",
-        "lighter",
-        "bitget",
-        "not-a-venue",
-    ] {
-        assert!(!places_real_stop_while_flat(venue), "{venue}");
-        assert_eq!(
-            decide_hold(venue, Some(false), false, true),
-            HoldDecision::Hold,
-            "{venue}"
-        );
-    }
+    assert_eq!(decide_hold(Some(true), false, false), HoldDecision::Send);
 }
 
 // TS: "retires once the venue stops fully cover the open position"
 #[test]
 fn retires_once_venue_stops_fully_cover_the_open_position() {
     let mut tracker = PlannedStopTracker::new();
-    assert_eq!(
-        tracker.reconcile(&long(), &open_covered(false)),
-        vec![DismissHeldWarning]
-    );
+    assert_eq!(tracker.reconcile(&long(), &open_covered(false)), vec![]);
     assert_eq!(
         tracker.reconcile(&long(), &open_covered(true)),
-        vec![RetirePlannedStop, DismissHeldWarning]
+        vec![RetirePlannedStop]
     );
 }
 
@@ -132,10 +94,7 @@ fn retires_when_a_side_seen_open_ends_and_never_on_one_never_seen_open() {
     let mut tracker = PlannedStopTracker::new();
     assert_eq!(tracker.reconcile(&long(), &flat()), vec![]);
     assert_eq!(tracker.reconcile(&long(), &open_uncovered()), vec![]);
-    assert_eq!(
-        tracker.reconcile(&long(), &flat()),
-        vec![RetirePlannedStop, DismissHeldWarning]
-    );
+    assert_eq!(tracker.reconcile(&long(), &flat()), vec![RetirePlannedStop]);
     // the trade's end is seen once
     assert_eq!(tracker.reconcile(&long(), &flat()), vec![]);
 }
@@ -266,7 +225,7 @@ fn a_latch_closes_the_side_until_a_venue_stop_covers_the_position() {
     assert!(tracker.is_latched(&long()));
     assert_eq!(
         tracker.reconcile(&long(), &open_covered(false)),
-        vec![DismissHeldWarning, ReleaseLatch]
+        vec![ReleaseLatch]
     );
     assert!(!tracker.is_latched(&long()));
 }
@@ -303,4 +262,311 @@ fn forget_drops_every_page_memory() {
     assert_eq!(tracker.held(&long()), None);
     // the side was forgotten as seen open, so a flat frame is not the trade ending
     assert_eq!(tracker.reconcile(&long(), &flat()), vec![]);
+}
+
+/// A tracker whose held-stop warning is up on the long side.
+fn warned() -> PlannedStopTracker {
+    let mut tracker = PlannedStopTracker::new();
+    tracker.note_stop_held(long(), 41_000.0);
+    assert_eq!(
+        tracker.reconcile(&long(), &open_uncovered()),
+        vec![WarnHeldNotPlaced { held: 41_000.0 }]
+    );
+    tracker
+}
+
+// TS: "the held-stop warning goes on %s after the setting lost the planned stop elsewhere"
+#[test]
+fn a_side_with_its_held_warning_up_is_still_visited_until_it_goes() {
+    for (clearing, effects) in [
+        (open_covered(false), vec![DismissHeldWarning]),
+        (flat(), vec![RetirePlannedStop, DismissHeldWarning]),
+    ] {
+        let mut tracker = warned();
+        assert_eq!(
+            tracker.held_warned_sides(ACCOUNT),
+            vec![(SYMBOL.to_owned(), PlannedStopSide::Long)]
+        );
+        assert!(tracker.held_warned_sides("other").is_empty());
+        assert_eq!(tracker.reconcile(&long(), &open_uncovered()), vec![]);
+        assert_eq!(tracker.reconcile(&long(), &clearing), effects);
+        assert!(tracker.held_warned_sides(ACCOUNT).is_empty());
+        assert!(
+            !tracker
+                .reconcile(&long(), &clearing)
+                .contains(&DismissHeldWarning)
+        );
+    }
+}
+
+// TS: "the held-stop warning goes once a working loss stop shows, though the budget stays unreadable"
+#[test]
+fn an_unreadable_budget_clears_the_held_warning_on_a_loss_stop_the_orders_show() {
+    let mut tracker = warned();
+    assert_eq!(tracker.reconcile(&long(), &open_unreadable(true)), vec![]);
+    let shown = PlannedStopObservation {
+        loss_stop_shown: true,
+        ..open_unreadable(true)
+    };
+    assert_eq!(tracker.reconcile(&long(), &shown), vec![DismissHeldWarning]);
+    // a readable budget decides alone
+    let mut tracker = warned();
+    let uncovered = PlannedStopObservation {
+        loss_stop_shown: true,
+        ..open_uncovered()
+    };
+    assert_eq!(tracker.reconcile(&long(), &uncovered), vec![]);
+}
+
+// TS: "a stop on an out-of-date order list reopens the side and retires the planned stop; only the warning waits"
+#[test]
+fn only_the_held_warning_waits_for_a_current_order_list() {
+    let mut tracker = warned();
+    tracker.latch_unconfirmed_stop(long(), "send-1");
+    let stale = PlannedStopObservation {
+        cover_known: false,
+        ..open_covered(true)
+    };
+    assert_eq!(
+        tracker.reconcile(&long(), &stale),
+        vec![RetirePlannedStop, ReleaseLatch]
+    );
+    assert_eq!(
+        tracker.reconcile(&long(), &open_covered(true)),
+        vec![RetirePlannedStop, DismissHeldWarning]
+    );
+}
+
+// TS: "refuses orders no longer once stops cover the position shown, and keeps the planned stop" (TEAL-1099)
+#[test]
+fn an_unproven_side_releases_a_latch_on_cover_and_ends_nothing_else() {
+    let mut tracker = warned();
+    tracker.latch_unconfirmed_stop(long(), "send-1");
+    let unproven = PlannedStopObservation::default();
+    assert_eq!(tracker.reconcile(&long(), &unproven), vec![]);
+    let covered = PlannedStopObservation {
+        open: None,
+        ..open_covered(true)
+    };
+    assert_eq!(tracker.reconcile(&long(), &covered), vec![ReleaseLatch]);
+    assert_eq!(tracker.reconcile(&long(), &covered), vec![]);
+    assert_eq!(tracker.held_warned_sides(ACCOUNT).len(), 1);
+    // the trade it was seen in still ends on the next proof
+    assert_eq!(
+        tracker.reconcile(&long(), &flat()),
+        vec![RetirePlannedStop, DismissHeldWarning]
+    );
+}
+
+// TS: "go, with what they remember, when the account is forgotten, another account keeping its own"
+#[test]
+fn forgetting_an_account_drops_its_held_stops_latches_and_warnings_alone() {
+    let mut tracker = warned();
+    let other = SideKey::new("other", SYMBOL, PlannedStopSide::Long);
+    tracker.latch_unconfirmed_stop(long(), "send-1");
+    tracker.latch_unconfirmed_stop(other.clone(), "send-2");
+    tracker.note_stop_held(short(), 62_000.0);
+    assert_eq!(
+        tracker.forget_account(ACCOUNT),
+        vec![(long(), DismissHeldWarning), (long(), ReleaseLatch)]
+    );
+    assert!(!tracker.is_latched(&long()));
+    assert!(tracker.is_latched(&other));
+    assert_eq!(tracker.held(&short()), None);
+    assert!(tracker.held_warned_sides(ACCOUNT).is_empty());
+    assert_eq!(tracker.forget_account(ACCOUNT), vec![]);
+}
+
+mod lists {
+    use super::super::super::fixtures::{entry, leg, long as long_row, state, stop};
+    use super::*;
+    use crate::host::maintainer::{AmountLimits, OrdersRead};
+    use crate::host::state::HostPosition;
+    use crate::types::{Order, OrderSide, OrderStatus};
+
+    /// Current, complete lists; each test takes one thing away.
+    struct Lists {
+        positions: Vec<HostPosition>,
+        orders: Vec<Order>,
+        positions_stale: bool,
+        orders_loaded: bool,
+        orders_stale: bool,
+    }
+
+    fn lists(positions: Vec<HostPosition>, orders: Vec<Order>) -> Lists {
+        Lists {
+            positions,
+            orders,
+            positions_stale: false,
+            orders_loaded: true,
+            orders_stale: false,
+        }
+    }
+
+    impl Lists {
+        fn observe(&self, stop_state: Option<StopState>) -> PlannedStopObservation {
+            let orders: Vec<_> = self.orders.iter().cloned().map(Rc::new).collect();
+            let symbol = &long_row(1.0).position.symbol;
+            let view = StoreView {
+                exchange_name: "bybit",
+                orders: &orders,
+                positions: &self.positions,
+                positions_loaded: true,
+                balance_loaded: true,
+                positions_complete: true,
+                positions_requested_at: None,
+                positions_undated: 0,
+                private_live: true,
+                orders_loaded: self.orders_loaded,
+                orders_stale: self.orders_stale,
+                positions_stale: self.positions_stale,
+                account_orders_read_at: None,
+                orders_read: &|_| OrdersRead::Pending,
+                market: None,
+                amount_limits: AmountLimits::default(),
+                live_book: None,
+                remaining_native: &|_| None,
+                count_may_be_low: false,
+            };
+            let key = SideKey::new(ACCOUNT, symbol, PlannedStopSide::Long);
+            PlannedStopObservation::of_lists(&view, &state(), &key, stop_state)
+        }
+    }
+
+    fn zero_row() -> HostPosition {
+        let mut row = long_row(0.0);
+        row.position.notional = Some(0.0);
+        row
+    }
+
+    // TEAL-1099. TS: "while the positions list is out of date"
+    #[test]
+    fn an_out_of_date_positions_list_proves_a_side_neither_open_nor_flat() {
+        for rows in [vec![], vec![zero_row()]] {
+            let mut lists = lists(rows, vec![]);
+            assert_eq!(lists.observe(None).open, Some(false));
+            lists.positions_stale = true;
+            assert_eq!(lists.observe(None), PlannedStopObservation::default());
+        }
+        let mut lists = lists(vec![long_row(1.0)], vec![stop("s1", 90.0)]);
+        assert_eq!(lists.observe(None).open, Some(true));
+        lists.positions_stale = true;
+        let seen = lists.observe(Some(StopState::Fully));
+        assert_eq!(seen.open, None);
+        assert!(seen.covered, "cover of the position it shows still counts");
+        assert!(!seen.reducing_stop_rests && !seen.loss_stop_shown);
+    }
+
+    // The chain a host runs: what an out-of-date list does to a planned stop, a latch and the warning.
+    #[test]
+    fn an_out_of_date_positions_list_ends_no_planned_stop_latch_or_warning() {
+        let key = SideKey::new(
+            ACCOUNT,
+            &long_row(1.0).position.symbol,
+            PlannedStopSide::Long,
+        );
+        for rows in [vec![], vec![zero_row()]] {
+            let mut tracker = PlannedStopTracker::new();
+            tracker.note_stop_held(key.clone(), 90.0);
+            let open = lists(vec![long_row(1.0)], vec![]).observe(Some(StopState::None));
+            assert_eq!(
+                tracker.reconcile(&key, &open),
+                vec![WarnHeldNotPlaced { held: 90.0 }]
+            );
+            tracker.latch_unconfirmed_stop(key.clone(), "gone");
+            let mut gap = lists(rows, vec![]);
+            gap.positions_stale = true;
+            assert_eq!(tracker.reconcile(&key, &gap.observe(None)), vec![]);
+            assert!(tracker.is_latched(&key));
+            assert_eq!(
+                decide_hold(gap.observe(None).open, false, true),
+                HoldDecision::Send
+            );
+            gap.positions_stale = false;
+            assert_eq!(
+                tracker.reconcile(&key, &gap.observe(None)),
+                vec![RetirePlannedStop, DismissHeldWarning, ReleaseLatch]
+            );
+        }
+    }
+
+    // TS: "refuses orders no longer once stops cover the position shown, and keeps the planned stop"
+    #[test]
+    fn cover_of_a_position_an_out_of_date_list_shows_releases_the_latch_alone() {
+        let mut gap = lists(vec![long_row(1.0)], vec![stop("s1", 90.0)]);
+        gap.positions_stale = true;
+        let key = SideKey::new(
+            ACCOUNT,
+            &long_row(1.0).position.symbol,
+            PlannedStopSide::Long,
+        );
+        let mut tracker = PlannedStopTracker::new();
+        tracker.latch_unconfirmed_stop(key.clone(), "gone");
+        let uncovered = gap.observe(Some(StopState::Partially));
+        assert_eq!(tracker.reconcile(&key, &uncovered), vec![]);
+        let covered = gap.observe(Some(StopState::Fully));
+        assert_eq!(tracker.reconcile(&key, &covered), vec![ReleaseLatch]);
+    }
+
+    #[test]
+    fn cover_is_read_from_the_budget_and_known_only_on_a_current_order_list() {
+        let mut lists = lists(vec![long_row(1.0)], vec![]);
+        for (state, fully, covered) in [
+            (StopState::Fully, true, true),
+            (StopState::SizedLadder, false, true),
+            (StopState::Partially, false, false),
+            (StopState::None, false, false),
+        ] {
+            let seen = lists.observe(Some(state));
+            assert_eq!(
+                (seen.fully_stopped, seen.covered, seen.cover_known),
+                (fully, covered, true),
+                "{state:?}"
+            );
+        }
+        assert!(!lists.observe(None).cover_known);
+        for (loaded, stale) in [(false, false), (true, true)] {
+            lists.orders_loaded = loaded;
+            lists.orders_stale = stale;
+            let seen = lists.observe(Some(StopState::Fully));
+            assert!(seen.fully_stopped && seen.covered && !seen.cover_known);
+            assert!(seen.reducing_stop_rests, "an unread list may hide a stop");
+            assert!(!seen.loss_stop_shown);
+        }
+    }
+
+    // A flat side has no position for the budget to cover.
+    #[test]
+    fn a_side_with_no_position_shown_has_no_cover() {
+        let seen = lists(vec![], vec![stop("s1", 90.0)]).observe(Some(StopState::Fully));
+        assert_eq!(
+            seen,
+            PlannedStopObservation {
+                open: Some(false),
+                ..Default::default()
+            }
+        );
+    }
+
+    // TS: "the held-stop warning stays with an unreadable budget while %s"
+    #[test]
+    fn a_shown_loss_stop_is_the_positions_and_at_the_venue() {
+        let with = |change: fn(&mut Order)| {
+            let mut order = stop("s1", 90.0);
+            change(&mut order);
+            let seen = lists(vec![long_row(1.0)], vec![order]).observe(None);
+            (seen.reducing_stop_rests, seen.loss_stop_shown)
+        };
+        assert_eq!(with(|_| ()), (true, true));
+        assert_eq!(with(|o| o.status = OrderStatus::Updating), (true, true));
+        assert_eq!(with(|o| o.status = OrderStatus::Creating), (true, false));
+        assert_eq!(with(|o| o.status = OrderStatus::Canceling), (false, false));
+        assert_eq!(with(|o| o.side = OrderSide::Buy), (false, false));
+        let resting = lists(
+            vec![long_row(1.0)],
+            vec![entry("e1", None), leg("l1", "e1", 90.0)],
+        )
+        .observe(None);
+        assert!(resting.reducing_stop_rests && !resting.loss_stop_shown);
+    }
 }

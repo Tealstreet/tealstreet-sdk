@@ -9,3 +9,5 @@ export const setReadBinding = (): void => undefined;
 export const ledgerOf = () => world.ledger;
 /** The web asks this before it loosens a stop (NX #12454). No fill is heard here, so no count leaves one out (TEAL-1150). */
 export const countMayBeLow = (): boolean => false;
+/** The gate's own book asks this. No send of a case is an unanswered one with a row, so none is left out. */
+export const withoutUnansweredSendRows = <T>(_account: string, _symbol: string, rows: T): T => rows;

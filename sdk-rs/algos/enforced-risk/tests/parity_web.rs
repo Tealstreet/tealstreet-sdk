@@ -13,7 +13,7 @@ use parity::legacy;
 use safe_cex_enforced_risk::host::closed_trade::{SideAsk, SidePosition, TradesView, lists_live};
 use safe_cex_enforced_risk::host::maintainer::{
     Action, AmountLimits, CorePricing, Event, MaintainerState, OrdersRead, PassContext, PassStep,
-    SendResult, SidePass, StoreView, opening_on_its_way, placement_amount_of,
+    SendResult, SidePass, StoreView, opening_on_its_way, placement_amount_of, side_open,
 };
 use safe_cex_enforced_risk::host::messages::{self, RuntimeMessage};
 use safe_cex_enforced_risk::host::opening::{
@@ -22,8 +22,8 @@ use safe_cex_enforced_risk::host::opening::{
 };
 use safe_cex_enforced_risk::host::owned_record::{merge_auto_stop_owned, read_auto_stop_owned};
 use safe_cex_enforced_risk::host::planned_stops::{
-    HoldDecision, PlannedStopEffect, PlannedStopObservation, PlannedStopTracker, SideKey,
-    decide_hold,
+    HoldDecision, PlannedStopEffect, PlannedStopObservation, PlannedStopSide, PlannedStopTracker,
+    SideKey, decide_hold,
 };
 use safe_cex_enforced_risk::host::state::{
     AutoStopState, HostPosition, is_full_slot_stop, is_full_stop, is_loss_stop_for, stop_row_id,
@@ -34,8 +34,8 @@ use safe_cex_enforced_risk::js::book;
 use safe_cex_enforced_risk::js::wire::Wire;
 use safe_cex_enforced_risk::settings::with_enforced_risk_defaults;
 use safe_cex_enforced_risk::types::{
-    AutoStopOpening, BracketEntry, Candidate, GateMode, Market, Order, Position, PositionSide,
-    WorkingEntry,
+    AutoStopOpening, BracketEntry, Candidate, GateMode, Market, Order, OrderSide, Position,
+    PositionSide, WorkingEntry,
 };
 use safe_cex_enforced_risk::venues::{
     attached_stop_held_by, attaches_stop_on_resting, cannot_amend_stops, is_coinbase_drb_perp,
@@ -415,7 +415,7 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
         "web.closedTrade" | "web.savedMaxLoss" => {
             Replay::new(input).run_closed_trade(input.get("notes"))
         }
-        "web.plannedStops" => planned_stops(input.get("commands")),
+        "web.plannedStops" => planned_stops(input),
         _ => return None,
     })
 }
@@ -430,7 +430,8 @@ struct ShownSide {
 
 /// The oracle's commands on the crate's tracker, with its effects applied as a host does. It goes with the web's
 /// TypeScript when the web gate moves to the crate (TEAL-657).
-fn planned_stops(commands: &Wire) -> Wire {
+fn planned_stops(input: &Wire) -> Wire {
+    let state = state_of(input);
     let mut tracker = PlannedStopTracker::new();
     // in the oracle's order, which is not the keys' own
     let sides: Vec<SideKey> = [ACCOUNT, "other"]
@@ -446,21 +447,50 @@ fn planned_stops(commands: &Wire) -> Wire {
         .map(|key| (key.clone(), ShownSide::default()))
         .collect();
     let step = |command: &Wire| {
-        let key: SideKey = command.read();
-        let price = command.get("price").num();
-        let side = shown.get_mut(&key).expect("a drawn side");
+        let key: SideKey = command.read().unwrap();
+        let price = command.get("price").num().unwrap();
+        let store = command.get("store");
+        let orders = orders_of(store.get("orders"));
+        let positions = positions_of(store.get("positions"));
+        let loaded = |name: &str| store.get("loaded").get(name).is_true();
+        let view = StoreView {
+            exchange_name: command.get("venue").str().unwrap(),
+            orders: &orders,
+            positions: &positions,
+            positions_loaded: loaded("positions"),
+            balance_loaded: true,
+            positions_complete: loaded("positionsComplete"),
+            positions_requested_at: None,
+            positions_undated: 0,
+            private_live: true,
+            orders_loaded: loaded("orders"),
+            orders_stale: loaded("ordersStale"),
+            positions_stale: loaded("positionsStale"),
+            account_orders_read_at: None,
+            orders_read: &|_| OrdersRead::Pending,
+            market: None,
+            amount_limits: AmountLimits::default(),
+            live_book: None,
+            remaining_native: &|_| None,
+            count_may_be_low: false,
+        };
         let mut result = Wire::Null;
         let mut warned = Vec::new();
-        let effects = match command.get("kind").str() {
+        let alone = |effects: Vec<PlannedStopEffect>| -> Vec<(SideKey, PlannedStopEffect)> {
+            effects
+                .into_iter()
+                .map(|effect| (key.clone(), effect))
+                .collect()
+        };
+        let effects = match command.get("kind").str().unwrap() {
             "hold" => {
                 let decision = decide_hold(
-                    command.get("venue").str(),
-                    command.maybe("sideOpen"),
+                    side_open(&view, &key.symbol, key.side.into()),
                     tracker.is_latched(&key) || command.get("opening").is_true(),
                     command.get("onStopSide").is_true(),
                 );
                 if decision == HoldDecision::Hold {
-                    side.planned = Some(price);
+                    shown.get_mut(&key).unwrap().planned = Some(price);
                     tracker.note_stop_held(key.clone(), price);
                 }
                 result = Wire::of(&decision);
@@ -471,31 +501,41 @@ fn planned_stops(commands: &Wire) -> Wire {
                 Vec::new()
             }
             "clear" => {
-                side.planned = None;
-                tracker.planned_stop_cleared(&key)
+                shown.get_mut(&key).unwrap().planned = None;
+                alone(tracker.planned_stop_cleared(&key))
             }
             "latch" => {
-                tracker.latch_unconfirmed_stop(key.clone(), command.get("sendId").str());
-                side.latch_warning = true;
+                tracker.latch_unconfirmed_stop(key.clone(), command.get("sendId").str().unwrap());
+                shown.get_mut(&key).unwrap().latch_warning = true;
                 Vec::new()
             }
-            "reconcile" => tracker.reconcile(
-                &key,
-                &command.get("observation").read::<PlannedStopObservation>(),
-            ),
+            "lose" => {
+                shown.values_mut().for_each(|side| side.planned = None);
+                Vec::new()
+            }
+            "forget" | "exempt" => tracker.forget_account(&key.account),
+            "frame" => {
+                planned_stops_frame(&mut tracker, &state, &view, command, &key.account, &shown)
+            }
+            "reconcile" => {
+                let seen = command.get("observation").read::<PlannedStopObservation>();
+                alone(tracker.reconcile(&key, &seen.unwrap()))
+            }
             other => panic!("unknown command {other}"),
         };
-        for effect in effects {
+        for (key, effect) in effects {
+            let side = shown.get_mut(&key).expect("a drawn side");
             match effect {
                 PlannedStopEffect::RetirePlannedStop => side.planned = None,
                 PlannedStopEffect::WarnHeldNotPlaced { held } => {
                     side.held_warning = true;
-                    warned.push(Wire::of(&held));
+                    warned.push(held);
                 }
                 PlannedStopEffect::DismissHeldWarning => side.held_warning = false,
                 PlannedStopEffect::ReleaseLatch => side.latch_warning = false,
             }
         }
+        warned.sort_by(f64::total_cmp);
         let latched: BTreeSet<SideKey> = [ACCOUNT, "other"]
             .into_iter()
             .flat_map(|account| {
@@ -526,11 +566,68 @@ fn planned_stops(commands: &Wire) -> Wire {
             .collect();
         object(vec![
             ("result", result),
-            ("warned", Wire::Arr(warned)),
+            ("warned", Wire::of(&warned)),
             ("sides", Wire::Arr(after)),
         ])
     };
-    Wire::Arr(commands.arr().iter().map(step).collect())
+    let commands = input.get("commands").arr().unwrap();
+    Wire::Arr(commands.iter().map(step).collect())
+}
+
+/// TS: reconcileEnforcedRiskPlannedStops. One account's frame, over the sides the web looks at.
+fn planned_stops_frame(
+    tracker: &mut PlannedStopTracker,
+    state: &AutoStopState,
+    view: &StoreView<'_>,
+    command: &Wire,
+    account: &str,
+    shown: &BTreeMap<SideKey, ShownSide>,
+) -> Vec<(SideKey, PlannedStopEffect)> {
+    let mut visited: BTreeSet<SideKey> = shown
+        .iter()
+        .filter(|(key, side)| key.account == account && side.planned.is_some())
+        .map(|(key, _)| key.clone())
+        .collect();
+    let kept = [
+        tracker.latched_sides(account),
+        tracker.held_warned_sides(account),
+    ];
+    visited.extend(kept.into_iter().flatten().map(|(symbol, side)| SideKey {
+        account: account.to_string(),
+        symbol,
+        side,
+    }));
+    let sends = command.get("sends").arr().unwrap();
+    let states = command.get("stopStates").arr().unwrap();
+    let mut effects = Vec::new();
+    for key in visited {
+        let stop_state = states
+            .iter()
+            .find(|row| {
+                row.get("symbol").str().unwrap() == key.symbol
+                    && row.get("side").read::<PlannedStopSide>().unwrap() == key.side
+            })
+            .and_then(|row| row.maybe("stopState").unwrap());
+        let entry = match key.side {
+            PlannedStopSide::Long => OrderSide::Buy,
+            PlannedStopSide::Short => OrderSide::Sell,
+        };
+        let seen = PlannedStopObservation {
+            sending: sends.iter().any(|send| {
+                send.get("symbol").str().unwrap() == key.symbol
+                    && send.get("side").read::<OrderSide>().unwrap() == entry
+            }),
+            held_sends: sends
+                .iter()
+                .map(|send| send.get("sendId").str().unwrap().to_owned())
+                .collect(),
+            ..PlannedStopObservation::of_lists(view, state, &key, stop_state)
+        };
+        for effect in tracker.reconcile(&key, &seen) {
+            effects.push((key.clone(), effect));
+        }
+    }
+    effects
 }
 
 fn placement_amount(input: &Wire) -> Wire {

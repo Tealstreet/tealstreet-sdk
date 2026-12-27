@@ -7,8 +7,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::types::PositionSide;
-use crate::venues::places_real_stop_while_flat;
+use super::maintainer::{StoreView, side_open, side_shown};
+use super::state::{AutoStopState, is_loss_stop_for, is_working_leg};
+use crate::types::{OrderStatus, PositionSide, StopState};
 
 /// TS: PlannedStopSide.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -23,6 +24,15 @@ impl From<PositionSide> for PlannedStopSide {
         match side {
             PositionSide::Long => PlannedStopSide::Long,
             PositionSide::Short => PlannedStopSide::Short,
+        }
+    }
+}
+
+impl From<PlannedStopSide> for PositionSide {
+    fn from(side: PlannedStopSide) -> Self {
+        match side {
+            PlannedStopSide::Long => PositionSide::Long,
+            PlannedStopSide::Short => PositionSide::Short,
         }
     }
 }
@@ -59,15 +69,13 @@ pub enum HoldDecision {
 
 /// TS: holdStopAsPlanned's checks, in order. `side_open` is the positions read for the side the stop guards
 /// (`None` when it proves nothing). Only a side PROVEN flat with nothing this device may be opening there is
-/// held: holding the stop of a position that is in fact open would leave it unprotected. A venue proven to keep
-/// a real full-position stop while flat (design Q8) gets the real order instead.
+/// held: holding the stop of a position that is in fact open would leave it unprotected.
 pub fn decide_hold(
-    exchange_name: &str,
     side_open: Option<bool>,
     may_be_opening: bool,
     on_stop_side: bool,
 ) -> HoldDecision {
-    if side_open != Some(false) || may_be_opening || places_real_stop_while_flat(exchange_name) {
+    if side_open != Some(false) || may_be_opening {
         return HoldDecision::Send;
     }
     if !on_stop_side {
@@ -84,18 +92,59 @@ pub struct PlannedStopObservation {
     pub open: Option<bool>,
     /// Open, the venue's own stops cover the whole position (the budget read without the planned stop).
     pub fully_stopped: bool,
-    /// Open, the venue's stops cover the position held, fully or as a sized ladder.
+    /// The venue's stops cover the position held, or shown by an out-of-date list, fully or as a sized ladder.
     pub covered: bool,
-    /// The budget answered, so `covered` is evidence either way.
+    /// The budget answered from a current order list, so `covered` is evidence either way for the held-stop
+    /// warning. `fully_stopped` and `covered` do not wait for it, or a side could stay closed without limit.
     pub cover_known: bool,
-    /// A reducing stop rests on the side at the venue, whatever the budget says (TEAL-465 phase 2).
+    /// A reducing stop may rest on the side at the venue, whatever the budget says.
     pub reducing_stop_rests: bool,
+    /// A current order list shows a loss stop at the venue for the position.
+    pub loss_stop_shown: bool,
     /// This page has an opening send on the side still in its ledger: its stop may yet be attaching.
     pub sending: bool,
     /// Auto stop loss manages the side: it places the stop, so a held stop is never handed back to the trader.
     pub auto_stop: bool,
     /// The opening sends the ledger still holds (`holdsSend`'s set).
     pub held_sends: BTreeSet<String>,
+}
+
+impl PlannedStopObservation {
+    /// TS: what `reconcileEnforcedRiskPlannedStops` reads of a side. `stop_state` is the budget's, read without the
+    /// planned stop. `view.orders_loaded` must mean read, not merely "not known to be unread". The host adds what
+    /// its ledger and settings say: `sending`, `auto_stop` and `held_sends`.
+    pub fn of_lists(
+        view: &StoreView<'_>,
+        state: &AutoStopState,
+        key: &SideKey,
+        stop_state: Option<StopState>,
+    ) -> Self {
+        let side = key.side.into();
+        let open = side_open(view, &key.symbol, side);
+        // on an out-of-date list `open` is unknown, but cover of the position it shows still releases a latch (TEAL-1099)
+        let stop_state = stop_state.filter(|_| side_shown(view, &key.symbol, side));
+        // for the held-stop warning alone: a latch or a planned stop never waits for this list (TEAL-1049)
+        let orders_current = view.orders_loaded && !view.orders_stale;
+        let mut stops = view
+            .orders
+            .iter()
+            .filter(|o| is_working_leg(o) && is_loss_stop_for(o, &key.symbol, side));
+        let is_open = open == Some(true);
+        PlannedStopObservation {
+            open,
+            fully_stopped: stop_state == Some(StopState::Fully),
+            covered: matches!(stop_state, Some(StopState::Fully | StopState::SizedLadder)),
+            cover_known: stop_state.is_some() && orders_current,
+            reducing_stop_rests: is_open && (!orders_current || stops.clone().next().is_some()),
+            loss_stop_shown: is_open
+                && orders_current
+                && stops.any(|o| {
+                    o.status != OrderStatus::Creating
+                        && !state.is_resting_entry_stop(o, view.orders, &key.account)
+                }),
+            ..Default::default()
+        }
+    }
 }
 
 /// What the host applies after a reconcile or a removal. Toast ids are the host's (`heldToastId`/`latchToastId`).
@@ -117,13 +166,23 @@ struct Latch {
     send_ids: BTreeSet<String>,
 }
 
-/// TS: the module's `latches`, `seenOpen` and `heldUnsent`. Page memory: a reload, another tab or device does not
+/// TS: the module's `latches`, `seenOpen`, `heldUnsent` and `heldWarned`. Page memory: a reload, another tab or device does not
 /// hold it, which is why every release needs evidence from the venue.
 #[derive(Clone, Debug, Default)]
 pub struct PlannedStopTracker {
     latches: BTreeMap<SideKey, Latch>,
     seen_open: BTreeSet<SideKey>,
     held_unsent: BTreeMap<SideKey, f64>,
+    held_warned: BTreeSet<SideKey>,
+}
+
+fn sides_of<'a>(
+    keys: impl Iterator<Item = &'a SideKey>,
+    account: &str,
+) -> Vec<(String, PlannedStopSide)> {
+    keys.filter(|key| key.account == account)
+        .map(|key| (key.symbol.clone(), key.side))
+        .collect()
 }
 
 impl PlannedStopTracker {
@@ -141,10 +200,10 @@ impl PlannedStopTracker {
         self.held_unsent.remove(key);
     }
 
-    /// TS: clearPlannedStop's page half. The trader removed the planned stop, or evidence retired it: the held
-    /// stop is no longer this page's to warn about, so its warning goes too (TEAL-465 phase 2).
+    /// TS: clearPlannedStop's page half. The trader removed the planned stop, so its warning goes too.
     pub fn planned_stop_cleared(&mut self, key: &SideKey) -> Vec<PlannedStopEffect> {
         self.held_unsent.remove(key);
+        self.held_warned.remove(key);
         vec![PlannedStopEffect::DismissHeldWarning]
     }
 
@@ -165,11 +224,34 @@ impl PlannedStopTracker {
 
     /// TS: latchedSides. A frame must look at these even after their planned stop is gone.
     pub fn latched_sides(&self, account: &str) -> Vec<(String, PlannedStopSide)> {
-        self.latches
-            .keys()
-            .filter(|key| key.account == account)
-            .map(|key| (key.symbol.clone(), key.side))
-            .collect()
+        sides_of(self.latches.keys(), account)
+    }
+
+    /// TS: heldWarnedSides. A frame must look at these too: another device may have removed the planned stop.
+    pub fn held_warned_sides(&self, account: &str) -> Vec<(String, PlannedStopSide)> {
+        sides_of(self.held_warned.iter(), account)
+    }
+
+    /// TS: forgetPlannedStopWarnings. The account left the host, or the mode no longer governs it, so no frame would
+    /// clear them. The planned stops stay in the setting.
+    pub fn forget_account(&mut self, account: &str) -> Vec<(SideKey, PlannedStopEffect)> {
+        self.held_unsent.retain(|key, _| key.account != account);
+        let mut effects = Vec::new();
+        self.held_warned.retain(|key| {
+            let mine = key.account == account;
+            if mine {
+                effects.push((key.clone(), PlannedStopEffect::DismissHeldWarning));
+            }
+            !mine
+        });
+        self.latches.retain(|key, _| {
+            let mine = key.account == account;
+            if mine {
+                effects.push((key.clone(), PlannedStopEffect::ReleaseLatch));
+            }
+            !mine
+        });
+        effects
     }
 
     /// TS: the price this page held on the side, if any.
@@ -179,7 +261,7 @@ impl PlannedStopTracker {
 
     /// TS: reconcilePlannedStop. The planned stop retires once venue stops fully cover the position, or when a
     /// side seen open is confirmed flat (the trade ended). A held stop warns once the side shows open with no
-    /// venue cover, and that warning is dismissed once the cover shows or the trade ends. The latch releases
+    /// venue cover, and the warning goes on the same evidence reversed, or when the trade ends. The latch releases
     /// once venue stops cover the position, or the side is confirmed flat and the ledger holds none of its sends.
     pub fn reconcile(
         &mut self,
@@ -188,6 +270,10 @@ impl PlannedStopTracker {
     ) -> Vec<PlannedStopEffect> {
         let mut effects = Vec::new();
         let Some(open) = obs.open else {
+            // a latch refuses orders: cover of the position an out-of-date list shows ends it, and nothing else
+            if obs.covered && self.latches.remove(key).is_some() {
+                effects.push(PlannedStopEffect::ReleaseLatch);
+            }
             return effects;
         };
         let ended = !open && self.seen_open.remove(key);
@@ -195,30 +281,35 @@ impl PlannedStopTracker {
             self.seen_open.insert(key.clone());
         }
         if (open && obs.fully_stopped) || ended {
+            // a warning already up keeps its own evidence
+            self.held_unsent.remove(key);
             effects.push(PlannedStopEffect::RetirePlannedStop);
-            effects.extend(self.planned_stop_cleared(key));
         }
+        // an unreadable budget proves nothing about cover, but no reducing stop at all proves there is none
+        let uncovered = if obs.cover_known {
+            Some(!obs.covered)
+        } else {
+            (!obs.reducing_stop_rests).then_some(true)
+        };
         // open: only once this page's own entry has settled (its confirm or latch resolves the record)
         if let Some(held) = self.held(key)
             && open
             && !obs.sending
+            && let Some(uncovered) = uncovered
         {
-            // an unreadable budget proves nothing about cover, but no reducing stop at all proves no cover
-            let uncovered = if obs.cover_known {
-                Some(!obs.covered)
-            } else if !obs.reducing_stop_rests {
-                Some(true)
-            } else {
-                None
-            };
-            if let Some(uncovered) = uncovered {
-                self.held_unsent.remove(key);
-                if uncovered && !obs.auto_stop {
-                    effects.push(PlannedStopEffect::WarnHeldNotPlaced { held });
-                }
+            self.held_unsent.remove(key);
+            if uncovered && !obs.auto_stop {
+                self.held_warned.insert(key.clone());
+                effects.push(PlannedStopEffect::WarnHeldNotPlaced { held });
             }
         }
-        if open && obs.covered && !effects.contains(&PlannedStopEffect::DismissHeldWarning) {
+        // a readable budget decides, else the orders do
+        let stop_found = if obs.cover_known {
+            obs.covered
+        } else {
+            obs.loss_stop_shown
+        };
+        if (!open || stop_found) && self.held_warned.remove(key) {
             effects.push(PlannedStopEffect::DismissHeldWarning);
         }
         let release = self.latches.get(key).is_some_and(|latch| {
@@ -236,6 +327,7 @@ impl PlannedStopTracker {
         self.latches.clear();
         self.seen_open.clear();
         self.held_unsent.clear();
+        self.held_warned.clear();
     }
 }
 
