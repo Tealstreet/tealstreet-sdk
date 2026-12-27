@@ -25,6 +25,27 @@ export const ENTER_ALT_SCREEN = '\x1b[?1049h';
 export const EXIT_ALT_SCREEN = '\x1b[?1049l';
 export const CURSOR_HOME = '\x1b[H';
 export const CLEAR_SCREEN = '\x1b[2J';
+const CLEAR_BELOW = '\x1b[J';
+
+/**
+ * Terminals that may ignore the alternate-screen switch (pure, for tests): the Linux console
+ * before it gained one, GNU screen without `altscreen on`, tmux with `alternate-screen off`.
+ */
+export function mayLackAltScreen(env: NodeJS.ProcessEnv = process.env): boolean {
+  return Boolean(env.TMUX || env.STY) || /^(linux|screen|tmux)/.test(env.TERM ?? '');
+}
+
+/**
+ * Bytes that open a view. Where the switch may be ignored, the screen is first scrolled up by its
+ * own height, so a view drawn on the main screen erases nothing (TEAL-1241). On a real alternate
+ * screen those line feeds only move blank rows.
+ */
+export const openViewBytes = (rows: number, env?: NodeJS.ProcessEnv): string =>
+  ENTER_ALT_SCREEN + (mayLackAltScreen(env) ? `\x1b[${rows};1H${'\n'.repeat(rows)}` : '');
+
+/** Bytes that close a view, wiping it first where it may have been drawn on the main screen. */
+export const closeViewBytes = (env?: NodeJS.ProcessEnv): string =>
+  (mayLackAltScreen(env) ? CURSOR_HOME + CLEAR_BELOW : '') + EXIT_ALT_SCREEN;
 
 // Keys that scroll a frame taller than the terminal (TEAL-53). Most Linux
 // terminals also send Up/Down for the mouse wheel inside the alternate screen.
@@ -151,10 +172,11 @@ export class WatchMode {
   // messages kept during the watch, the error among them (TEAL-53).
   private readonly restoreMainScreen = (): void => {
     if (process.stdin.isTTY) process.stdin.setRawMode(false);
-    process.stdout.write(EXIT_ALT_SCREEN + terminalText(this.config.exitTranscript?.() ?? ''));
+    process.stdout.write(closeViewBytes() + terminalText(this.config.exitTranscript?.() ?? ''));
   };
   // A signal's default action skips 'exit'; exiting on it runs the restore above.
   private readonly exitOnSigterm = (): void => process.exit(143);
+  private readonly exitOnSigint = (): void => process.exit(130);
 
   constructor(config: WatchModeConfig) {
     this.config = {
@@ -213,9 +235,11 @@ export class WatchMode {
   }
 
   /**
-   * Enter watch mode - sets up raw stdin and optional alt screen
+   * Enter watch mode - sets up raw stdin and optional alt screen, then draws `firstFrame`.
+   * If that throws, the view closes before the error reaches the caller, so it prints above
+   * the prompt instead of on a screen that is about to be discarded.
    */
-  enter(): void {
+  enter(firstFrame?: () => void): void {
     if (this._isActive) {
       throw new Error('WatchMode already active');
     }
@@ -228,10 +252,11 @@ export class WatchMode {
       // buffer takes over; resumed on exit below.
       suspendStatusLine();
       suspendFooter();
-      process.stdout.write(ENTER_ALT_SCREEN);
+      process.stdout.write(openViewBytes(process.stdout.rows || 24));
       altScreenWatches += 1;
       process.on('exit', this.restoreMainScreen);
       process.on('SIGTERM', this.exitOnSigterm);
+      process.on('SIGINT', this.exitOnSigint);
     }
 
     this.scrollOffset = 0;
@@ -264,6 +289,13 @@ export class WatchMode {
     }
     process.stdin.resume();
     process.stdin.on('data', this.onRawKey);
+
+    try {
+      firstFrame?.();
+    } catch (error) {
+      this.exit();
+      throw error;
+    }
   }
 
   /**
@@ -294,8 +326,9 @@ export class WatchMode {
     if (this.config.useAltScreen) {
       process.off('exit', this.restoreMainScreen);
       process.off('SIGTERM', this.exitOnSigterm);
+      process.off('SIGINT', this.exitOnSigint);
       altScreenWatches -= 1;
-      process.stdout.write(EXIT_ALT_SCREEN);
+      process.stdout.write(closeViewBytes());
       // Re-pin the alert bar + footer after returning to the main buffer.
       resumeStatusLine();
       resumeFooter();

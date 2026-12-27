@@ -2129,7 +2129,7 @@ export class BaseExchange implements Exchange {
     });
   };
 
-  protected workerCommandTimeoutMs = (_method: CallableMethodsInWorker) => 5000;
+  protected workerCommandTimeoutMs = (_method: CallableMethodsInWorker, _args: unknown[]) => 5000;
 
   protected workerCommandTimeoutError = (_method: CallableMethodsInWorker, _args: unknown[]): Error =>
     new Error('Timeout callMethodInWorker');
@@ -2170,7 +2170,7 @@ export class BaseExchange implements Exchange {
         this.emitter.off('callMethod:done', handleDone);
         if (timing) emitWriteTiming(this, timing, 'error');
         reject(this.workerCommandTimeoutError(method, args));
-      }, this.workerCommandTimeoutMs(method));
+      }, this.workerCommandTimeoutMs(method, args));
       const handleDone = (event: any) => {
         if (event.requestId === requestId) {
           clearTimeout(timeout);

@@ -6765,8 +6765,7 @@ impl<V: Venue> Engine<V> {
         if let Event::Command(command) = &event
             && let Some(id) = command.completion_id()
         {
-            let deadline =
-                command_entry::wait_deadline(now, command_entry::DEFAULT_COMMAND_WAIT_MS);
+            let deadline = command_entry::wait_deadline(now, command_entry::default_wait(command));
             self.io.receive_command_wait(id, deadline, now);
         }
         match &event {
@@ -6802,7 +6801,7 @@ impl<V: Venue> Engine<V> {
         command: Command,
         wait_ms: Option<u32>,
     ) -> Result<(), crate::request_context::Error> {
-        let wait_ms = wait_ms.unwrap_or(command_entry::DEFAULT_COMMAND_WAIT_MS);
+        let wait_ms = wait_ms.unwrap_or_else(|| command_entry::default_wait(&command));
         if !(1..=command_entry::MAX_COMMAND_WAIT_MS).contains(&wait_ms) {
             return Err(crate::request_context::Error::Invalid);
         }

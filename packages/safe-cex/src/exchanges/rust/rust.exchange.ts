@@ -69,7 +69,13 @@ import type { PageCandleLease } from './pageCandleSources';
 import type { RustPublicFeedPort } from './publicFeed';
 import type { FailedPrivateReadKind } from './startupDiagnostics';
 
-import { DEFAULT_COMMAND_TIMEOUT_MS, EngineHost, ExchangeError, nativeTransport } from '@tealstreet/safe-cex-wasm/host';
+import {
+  commandWaitMs,
+  DEFAULT_COMMAND_TIMEOUT_MS,
+  EngineHost,
+  ExchangeError,
+  nativeTransport,
+} from '@tealstreet/safe-cex-wasm/host';
 import { Frame, LOADED_FLAG, TICKER_FIELDS } from '@tealstreet/safe-cex-wasm/wire';
 import {
   classifiedError,
@@ -129,6 +135,7 @@ import {
   HYROTRADER_SIMULATOR_WS_URL,
 } from '../bybit/bybit.types';
 import {
+  bitgetClientOrderIdRule,
   bitrueClientOrderIdRule,
   decodeWorkerOrderIds,
   isRegularClientOrderShape,
@@ -223,10 +230,6 @@ const REFERRER_TRIES = 30;
 const REFERRER_GAVE_UP = 'Hyperliquid referral code not set: the account was never quiet long enough to send it';
 // ApeX and KuCoin Spot retain their existing getAccount command aliases below.
 const orderlyClientOrderIdRule = patternClientOrderIdRule('Orderly', /^(?!-)[\x00-\x09\x0b\x0c\x0e-\x7f]{1,36}$/);
-const bitgetClientOrderIdRule = patternClientOrderIdRule('Bitget', /^[.A-Z:/a-z0-9_-]{1,32}$/, {
-  mint: () => mintTsClientOrderId(32),
-  isHonorableShape: isStandaloneStopClientOrderShape,
-});
 // Coinbase stores no reduce-only flag, so the engine reads it back from this prefix (TEAL-955).
 // The engine refuses a caller ID on a close and mints its own.
 const coinbaseClientOrderIdRule = patternClientOrderIdRule('Coinbase', /^\S{1,128}$/u, {
@@ -2486,11 +2489,16 @@ export class RustEngineExchange extends BaseExchange {
   };
 
   // Nuke and cancel-all run several engine commands in sequence on the worker.
-  protected override workerCommandTimeoutMs = (method: CallableMethodsInWorker) =>
-    Math.min(
-      (MULTI_COMMAND_WORKER_METHODS.has(method) ? MULTI_COMMAND_WAIT_FACTOR : 1) * this.commandTimeoutMs + 1000,
+  // A placement gets the host's own wait for its order count, so the page never gives up first.
+  protected override workerCommandTimeoutMs = (method: CallableMethodsInWorker, args: unknown[]) => {
+    const orders = method === 'placeOrders' && Array.isArray(args[0]) ? args[0].length : 0;
+    return Math.min(
+      (MULTI_COMMAND_WORKER_METHODS.has(method) ? MULTI_COMMAND_WAIT_FACTOR : 1) *
+        commandWaitMs(this.commandTimeoutMs, orders) +
+        1000,
       this.isWorkerReadDuringLoad(method) ? STARTUP_READ_WAIT_MS : 2_147_483_647,
     );
+  };
 
   private isWorkerReadDuringLoad(method: CallableMethodsInWorker) {
     if (WORKER_WRITE_METHODS.has(method) || MULTI_COMMAND_WORKER_METHODS.has(method)) return false;
