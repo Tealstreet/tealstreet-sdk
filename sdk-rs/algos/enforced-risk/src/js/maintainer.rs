@@ -674,7 +674,12 @@ impl Maintainer {
     /// frozen max loss, as `admitOrder` prices a direct order.
     pub fn algo_start(&self, input: &str) -> Res<String> {
         let input = Wire::parse(input)?;
-        Ok(super::cli::algo_start(&input, Some(&self.state))?.to_text())
+        let trade = input.opt("trade").filter(|trade| !trade.is_null());
+        let positions = match trade {
+            Some(trade) => host_positions(trade.get("positions"))?,
+            None => Vec::new(),
+        };
+        Ok(super::cli::algo_start(&input, Some((&self.state, &positions)))?.to_text())
     }
 
     /// `{account, exchangeName, symbol, side, entryIds, trigger, restless, mayBePlaced, now}`: an

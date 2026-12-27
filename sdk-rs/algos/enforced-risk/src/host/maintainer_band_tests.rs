@@ -311,7 +311,7 @@ fn the_learned_band_rides_the_book() {
     let live = book(&[], crate::settings::MaxLoss::Amount { value: 100.0 });
     let stamped = world
         .state
-        .with_frozen_max_loss(&live, ACCOUNT, SYMBOL, false);
+        .with_frozen_max_loss(&live, saved_on(&CorePricing), false);
     assert_eq!(
         stamped.auto_stop_max_adverse_move_bps,
         Some(PerSide {
