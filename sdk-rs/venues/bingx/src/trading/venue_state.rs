@@ -12,6 +12,7 @@
 //! Versions 1 and 2 cannot prove absence; v1 also omits typed native originals.
 use super::{LINKED_DURING, Observation, Trading, UNKNOWN_DURING, cascade, protection};
 use safe_cex_engine::model::OrderStatus;
+use safe_cex_engine::restart_state::Refusal;
 
 const VERSION: u8 = 6;
 const MODE_KNOWN: u8 = 1;
@@ -171,17 +172,28 @@ impl Trading {
         out
     }
 
-    /// Restore [`Trading::export_restart_links`]; `false`, applying nothing,
+    /// Restore [`Trading::export_restart_links`]; refused, applying nothing,
     /// for another version, malformed JSON, links outside their bounds or a
     /// record claiming lost pending evidence.
-    pub(crate) fn restore_restart_links(&mut self, bytes: &[u8]) -> bool {
-        let Some((&RESTART_VERSION, json)) = bytes.split_first() else {
-            return false;
-        };
-        let Ok(links) = serde_json::from_slice::<cascade::LinkState>(json) else {
-            return false;
-        };
-        links.valid() && self.links.restore(links)
+    pub(crate) fn restore_restart_links(&mut self, bytes: &[u8]) -> Result<(), Refusal> {
+        let (&version, json) = bytes.split_first().ok_or(Refusal::Malformed)?;
+        if version != RESTART_VERSION {
+            return Err(Refusal::Version);
+        }
+        let links =
+            serde_json::from_slice::<cascade::LinkState>(json).map_err(|_| Refusal::Malformed)?;
+        if !links.bounded() {
+            return Err(Refusal::TooLarge);
+        }
+        if !links.valid() {
+            return Err(Refusal::Malformed);
+        }
+        self.links.restore(links)
+    }
+
+    /// Bracket legs whose exact order ID this engine holds.
+    pub(crate) fn restart_link_count(&self) -> u32 {
+        self.links.leg_count()
     }
 
     /// Replace the observations with a data source's; `false` leaves them as

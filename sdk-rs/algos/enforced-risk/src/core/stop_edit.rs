@@ -437,14 +437,17 @@ fn exact_key(world: &ExactWorld, common: &[String]) -> String {
         .map(|(entry, scope)| {
             let scope = match scope {
                 ExactScope::PerOrder => serde_json::Value::String("perOrder".into()),
-                ExactScope::Replaces(ids) => {
-                    let mut ids: Vec<_> = ids
+                ExactScope::Full {
+                    replaces,
+                    keeps_partials,
+                } => {
+                    let mut ids: Vec<_> = replaces
                         .iter()
                         .filter(|id| common.contains(id))
                         .cloned()
                         .collect();
                     ids.sort();
-                    serde_json::json!(ids)
+                    serde_json::json!([keeps_partials, ids])
                 }
             };
             serde_json::json!([entry, scope])
@@ -463,6 +466,8 @@ fn exact_key(world: &ExactWorld, common: &[String]) -> String {
     .to_string()
 }
 
+/// TS `exactlyAdmits`. A bounded world past the max loss passes where each outcome after is matched by some outcome of
+/// the same world before that loses at least as much over its own fills; different outcomes may match different ones.
 fn exactly_admits(book: &Book, side: PositionSide, edit: &StopEdit, budget: &ExactBudget) -> bool {
     let AccountPolicy::Enforced(policy) = &book.policy else {
         return false;
@@ -553,15 +558,18 @@ fn exactly_admits(book: &Book, side: PositionSide, edit: &StopEdit, budget: &Exa
             }
             return paired.iter().all(|old| {
                 old.loss == f64::INFINITY
-                    || old.leaves.iter().any(|was| {
-                        world.leaves.iter().all(|leaf| {
-                            affine_most(
-                                &leaf
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(c, value)| value - was[c])
-                                    .collect::<Vec<_>>(),
-                            ) <= LOSS_EPSILON
+                    || world.leaves.iter().all(|leaf| {
+                        old.leaves.iter().any(|was| {
+                            (was.fills.is_none() || was.fills == leaf.fills)
+                                && affine_most(
+                                    &leaf
+                                        .total
+                                        .iter()
+                                        .zip(&was.total)
+                                        .map(|(value, was)| value - was)
+                                        .collect::<Vec<_>>(),
+                                    leaf.fills.as_deref(),
+                                ) <= LOSS_EPSILON
                         })
                     })
             });

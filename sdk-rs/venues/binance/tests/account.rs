@@ -85,6 +85,7 @@ fn limit(side: OrderSide, amount: f64, price: f64) -> PlaceOrderOpts {
         close: None,
         stp_mode: None,
         attached_stop_scope: None,
+        replaces_order_id: None,
     }
 }
 
@@ -1498,10 +1499,15 @@ fn advance_with_account_replies(h: &mut Harness, ms: f64) {
     }
 }
 
+/// The silent stream reconnects during the wait and asks for the positions again each time.
 fn advance_to_position_read(h: &mut Harness, rows: &str) {
-    advance_with_account_replies(h, 75_000.0);
-    h.respond("/fapi/v3/positionRisk", 200, rows);
-    h.respond("/fapi/v1/symbolConfig", 200, SYMBOL_CONFIG);
+    for _ in 0..75 {
+        advance_with_account_replies(h, 1_000.0);
+        while h.has_request("/fapi/v3/positionRisk") {
+            h.respond("/fapi/v3/positionRisk", 200, rows);
+            h.respond("/fapi/v1/symbolConfig", 200, SYMBOL_CONFIG);
+        }
+    }
 }
 
 #[test]

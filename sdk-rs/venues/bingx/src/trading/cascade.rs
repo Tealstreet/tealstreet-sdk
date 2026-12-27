@@ -4,10 +4,11 @@
 //! BingX keeps `clientOrderId` on LIMIT and MARKET orders only (ET2), so a leg is
 //! found by the order ID it was placed with, or else by the symbol's open orders.
 use super::*;
+use safe_cex_engine::restart_state::Refusal;
 
-/// Every link starts here. Generated plain IDs are 24 characters and caller IDs
-/// starting with it are refused, so only bracket links carry its full shape.
-pub(super) const LINK_PREFIX: &str = "tslk";
+/// Every link starts here, and so can a plain `ts…` ID by chance (TEAL-1272): only
+/// a full stem marks a link. Generated plain IDs are at most 23 characters.
+const LINK_PREFIX: &str = "tslk";
 /// `tslk` and 32 lowercase hex digits.
 const STEM_LEN: usize = 36;
 /// Current All Open Orders, conditional orders included.
@@ -61,35 +62,34 @@ fn leg_name(kind: OrderType) -> &'static str {
         "take-profit"
     }
 }
+pub(super) const RESERVED_TEXT: &str =
+    "BingX client order ids starting with tslk and 32 hex digits are reserved for TP/SL links";
+/// The stem and what follows it.
+fn split_stem(id: &str) -> Option<(&str, &str)> {
+    let (stem, tail) = id.split_at_checked(STEM_LEN)?;
+    stem.strip_prefix(LINK_PREFIX)?
+        .bytes()
+        .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        .then_some((stem, tail))
+}
+/// A full stem, whatever follows: a link with a damaged mark is still no plain ID.
 pub(super) fn reserved(id: &str) -> bool {
-    id.starts_with(LINK_PREFIX)
+    split_stem(id).is_some()
 }
 /// A leg's link: the stem and its own mark.
 fn leg_link(id: &str) -> bool {
-    id.len() == STEM_LEN + 1
-        && reserved(id)
-        && id.as_bytes()[LINK_PREFIX.len()..STEM_LEN]
-            .iter()
-            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
-        && matches!(id.as_bytes()[STEM_LEN], b's' | b't')
+    matches!(split_stem(id), Some((_, "s" | "t")))
 }
 /// A linked entry's stem and the legs it names.
 fn entry_link(client: Option<&str>) -> Option<(&str, &'static [OrderType])> {
-    let id = client.filter(|id| id.len() == STEM_LEN + 2 && reserved(id))?;
-    if !id.as_bytes()[LINK_PREFIX.len()..STEM_LEN]
-        .iter()
-        .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
-        || id.as_bytes()[STEM_LEN] != b'e'
-    {
-        return None;
-    }
-    let legs: &'static [OrderType] = match id.as_bytes()[STEM_LEN + 1] {
-        b's' => &[OrderType::StopLoss],
-        b't' => &[OrderType::TakeProfit],
-        b'b' => &[OrderType::StopLoss, OrderType::TakeProfit],
+    let (stem, mark) = split_stem(client?)?;
+    let legs: &'static [OrderType] = match mark {
+        "es" => &[OrderType::StopLoss],
+        "et" => &[OrderType::TakeProfit],
+        "eb" => &[OrderType::StopLoss, OrderType::TakeProfit],
         _ => return None,
     };
-    Some((&id[..STEM_LEN], legs))
+    Some((stem, legs))
 }
 /// The links this client placed, by native ID: a store row whose update omitted
 /// the client ID still finds its legs, and each leg is found by its native ID,
@@ -130,11 +130,14 @@ impl LinkState {
         self.scopes.clear();
         self.superseded.clear();
     }
-    pub(super) fn valid(&self) -> bool {
+    pub(super) fn bounded(&self) -> bool {
         self.placed.len() <= Links::CAP
             && self.pending.len() <= Links::CAP
             && self.scopes.len() <= Links::CAP
             && self.superseded.len() <= Links::CAP
+    }
+    pub(super) fn valid(&self) -> bool {
+        self.bounded()
             && self.scopes.iter().all(|(client, market)| {
                 leg_link(client)
                     && market.as_deref().is_none_or(|market| {
@@ -629,13 +632,19 @@ impl Links {
     /// A restarted engine restores the links its predecessor for this same
     /// account exported, through the same merge a handoff uses. A record
     /// claiming lost pending evidence is never exported, so it is refused.
-    pub(super) fn restore(&mut self, mut state: LinkState) -> bool {
+    pub(super) fn restore(&mut self, mut state: LinkState) -> Result<(), Refusal> {
         if state.pending_incomplete {
-            return false;
+            return Err(Refusal::LostEvidence);
         }
         state.incomplete = false;
         self.import(state);
-        true
+        Ok(())
+    }
+    pub(super) fn leg_count(&self) -> u32 {
+        self.placed
+            .iter()
+            .filter(|(_, client)| client.as_deref().is_some_and(leg_link))
+            .count() as u32
     }
     pub(super) fn import(&mut self, state: LinkState) {
         self.incomplete |= state.incomplete;
@@ -1778,7 +1787,7 @@ fn linked_entry(order: &Order, links: &Links) -> Option<(String, &'static [Order
         .find_map(|id| entry_link(Some(&id)).map(|(stem, legs)| (stem.to_owned(), legs)))
 }
 /// A client ID that rules a link out: non-blank and outside the reserved
-/// namespace. A malformed `tslk…` id (caller ids there are refused) proves nothing.
+/// namespace. A full stem with a damaged mark (caller ids there are refused) proves nothing.
 fn plain_id(id: &str) -> bool {
     let id = id.trim().to_ascii_lowercase();
     !id.is_empty() && !reserved(&id)

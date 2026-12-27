@@ -54,15 +54,16 @@ fn amend_trace_failure(
     Vec<safe_cex_engine::log::LogEvent>,
     safe_cex_engine::Engine<safe_cex_venue_hyperliquid::Hyperliquid>,
 ) {
+    // A whole stop places its replacement first (`stop_move.rs`); a whole take profit does not.
     let source = if protective {
-        json!({"coin":"BTC","oid":9,"side":"A","limitPx":"70","triggerPx":"80",
-            "origSz":"0","sz":"0","reduceOnly":true,"children":[],"orderType":"Stop Market",
+        json!({"coin":"BTC","oid":9,"side":"A","limitPx":"70","triggerPx":"120",
+            "origSz":"0","sz":"0","reduceOnly":true,"children":[],"orderType":"Take Profit Market",
             "isTrigger":true,"isPositionTpsl":true,"cloid":"0x11111111111111111111111111111111"})
     } else {
         json!({"coin":"BTC","oid":9,"side":"B","limitPx":"100","origSz":"3","sz":"3",
             "reduceOnly":false,"children":[],"orderType":"Limit"})
     };
-    let price = if protective { 75. } else { 110. };
+    let price = if protective { 125. } else { 110. };
     amend_source_trace_failure(
         source,
         price,

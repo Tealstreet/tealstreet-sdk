@@ -1210,7 +1210,8 @@ HyroTrader validates its configured mode/network URLs before loading WASM and
 reports a missing configuration through the normal error event as
 `invalidInput/notSent`. No venue or simulator address is inferred.
 
-Rust command waits default to 120 seconds. `extra.rustCommandTimeoutMs` sets a
+Rust command waits default to 120 seconds, plus 2 seconds for each order past 32 in one
+`placeOrders` (`commandWaitMs`, TEAL-1219). `extra.rustCommandTimeoutMs` sets a
 positive integer deadline up to 2147482647 ms; long paginated queries may need
 a larger value. The Rust worker RPC allows one additional second for delivery;
 TS worker RPCs retain their five-second wait. Expiry does not cancel the venue
@@ -1311,6 +1312,37 @@ incomplete source still refuses the fold; a small target window cannot hide
 a saturated lookback. Other venues retain their existing read shape and limits.
 
 ## Rust incomplete history
+
+Canonical Bybit closed positions (`journal/bybit.evidence.ts`, TEAL-1127) join closed-PnL rows,
+order legs, fills and the transaction log's `positionAfter`/`executionQuantity` by native id. Entry
+price and time gaps never establish identity. The engine's `positionHistory: 'bybitLifecycles'`
+selects this path; variants and older engines report `'bybit'` and keep the closed-PnL aggregate.
+
+- **Lookback is adaptive.** Only the window is read, unless a close in it belongs to a position
+  (`positionAfter` shows it was already open) or a resting order that began earlier. Then that symbol
+  is read back one 7-day span at a time until flat, a permanent refusal, or 729 days. Settled whole
+  spans are cached per session (32).
+- **Every reported close is represented.** A proven position is one record, keyed
+  `bybit-lifecycle-v2` plus account, symbol, leg and native opening/closing execution ids. Any other
+  closed-PnL row is its own record, keyed `bybit-closing-order` plus account, symbol, order id and
+  `createdTime`; the leg stays out of that key so finding it later updates the row. Both carry `closingOrderIds`, by
+  which a store retires the per-order rows once the position is proven.
+- **Bybit is not proven to write one closed-PnL row per order or one per partial close; both work.**
+  Rows with one order id and one `createdTime` are versions of one close: the newest stays. Different
+  `createdTime`s are separate closes and all stay, unless together they exceed the row's own `qty`
+  (the order's size); then only the newest stays and it is logged once per engine. That check sees only
+  the rows read together, so two such rows in separate windows are not caught.
+- A leg not found after a complete search is published as `positionSide: 'both'`; `side` is Bybit's.
+- One closing order may close two positions: each is valued from its own fills (`provenance: 'derived'`).
+- **A window is incomplete only for something a retry can change**: a failed read, a leg search cut
+  short, or a close under an hour old whose fills have not all arrived. Permanent gaps publish
+  per-order records and complete.
+
+`historical_positions` in NX is keyed `(user_id, exchange, account, venue_id)` and `venue_id` is this
+record key, so old aggregates and new records for one close are different rows. **Ship order: the NX SQL
+(`closing_order_ids`, `superseded_by`, and `fn_historical_positions_read` with the other readers
+skipping replaced rows), the NX release, then this projection.** Nothing is deleted or replayed.
+Raw closing events stay available through `fetchClosedPositions`.
 
 A successful partial Rust history read returns the available rows with a
 command-attributed `history.incomplete` notice. The JS host marks
@@ -1606,6 +1638,18 @@ and fences further placement; the preflight never grants replay or restoration.
 Ordinary peer orders may omit or null their irrelevant `triggerBy`; the captured
 protective target must still carry its exact known trigger source before cancel
 and in fresh terminal proof. Peer lineage and completeness checks remain required.
+
+## Confirmed placements (`confirmPlacements`)
+
+`ExchangeOptions.confirmPlacements` (the CLI sets it) makes `placeOrders` wait for the venue's
+accept or refuse of each acknowledged order, on venues whose answer comes before that decision
+(`exchanges/rust/placementConfirmation.ts`). A refusal rejects with the venue's words; a live or
+undecided order is always named in `partialOrderIds` and never leaves the outcome `rejected` or
+`notSent`; no decision within 5 s is `unknown`. Nothing is resent. Other venues ignore the option.
+The send itself first waits up to 3 s for the order stream to connect (`orders.stream_live`). MEXC
+and BloFin show a refused order as open first, so an unfilled order must stay open for the venue's
+hold time before it counts.
+Venue side: `sdk-rs/README.md`, "Orders decided after the placement answer".
 
 ## Automatic retries are for reads only
 
@@ -2108,6 +2152,10 @@ rejection are unchanged, and an Unknown outcome never carries it.
 carries `cause_code: STALE_NONCE`** (Lighter `21104`, TEALSTREET-NEXT-FC5). It was not
 accepted and its text asks the user to try again; the same Rejected-only rule applies.
 
+**A failed `findOrderByClientOrderId` is not reported** (TEAL-797): the lookup settles a send
+whose answer was lost, and its caller (NX's lost-send resolver, a TWAP restore) owns that
+unknown outcome. A raw "HTTP admission deadline expired" toast beside it read as the order failing.
+
 **A rate-limited candle read is not reported at all** (TEALSTREET-NEXT-ECD): a `fetchCandles`
 failure classified `rateLimited` rejects to its caller, is marked reported and leaves one
 `candle read rate limited` warning breadcrumb. The caller owns the pacing (the venue's local
@@ -2129,7 +2177,8 @@ open a socket (relay, or routing headers). Factories get their tunnel adapter fr
 `installTransportAdapter`; one-off calls (coinbase/woo absolute URLs, builder
 approvals, the public CORS proxy for clocks, UDF and lighter, the secondary-key and
 public-server proxies) use `proxyPrefix` / `privateProxy` / `withPublicCorsProxy` /
-`serverProxyUrl`. A method returning nothing means "go direct". Tealstreet's pools,
+`serverProxyUrl`. A method returning nothing means "go direct". An adapter with
+`carries(request)` takes only the engine requests it accepts; `rest()` routes the others. Tealstreet's pools,
 tunnel and passthroughs are `transport/tealstreet/tealstreetTransport.ts`.
 
 **Engine hosts use the same provider.** `RustEngineExchange` wraps its raw host
@@ -2437,8 +2486,8 @@ truthiness checks so unknown legacy exchange names fail closed.
 
 The certified mobile set is locked by `exchangeMetadata.test.ts`: Binance
 (`binance`, `binancepm`, `binancespot`), Bitget, BloFin, Bybit (`bybit`,
-`bybitdemo`, `bybitspot`, `bybitinverse`), Hyperliquid, Kraken, Lighter, and
-OKX. Spread variants not in that list must pin `supportedOnMobile: false` so
+`bybitdemo`, `bybitspot`, `bybitinverse`), Hyperliquid, Kraken, Lighter, OKX
+and the demo account (`paper`). Spread variants not in that list must pin `supportedOnMobile: false` so
 they do not inherit mobile availability accidentally.
 
 `supportsSpotToggle` drives `ExchangeAccountConfig.enableSpotMarkets` →
@@ -2454,7 +2503,15 @@ options account gets its own exchange name instead. Option markets carry
 `fetchOptionChains`, `fetchOptionChain` and `fetchAccountGreeks`; check them with
 `exchange.capabilities` (`optionChains`, `optionChain`, `accountGreeks`).
 
-**Option tickers stream only by interest; the perp ticker path is unchanged** (TEAL-429).
+**`setTickerInterest(symbols | 'all', visible?)` names the tickers a host reads** (TEAL-943; worker:
+`ui:state` with `tickerInterest` and `visibleTickers`, which a page mirror emits itself). Never called, every
+ticker streams. The engine adds positions, live orders and open books; the wrapper adds
+running chasers and TWAPs. Only Bybit and Bitget are narrowed (`helpers.tickerInterest`); every
+other venue keeps the set `setActiveTickerSymbols` gives it, because only those two read an old
+price again before trading on it. Bitget never streams a whole list: under `'all'` it streams
+`visible` and reads the rest every 2 s. Contract: `docs/plans/callers/ticker-interest.md`.
+
+**Option tickers stream only by interest** (TEAL-429), which `setTickerInterest` never touches.
 A chain is about 1,000 options per underlying, so an option ticker enters the store's
 ticker table only for an option the account holds or has a live order on (the engine
 adds these itself: `safe_cex_engine::option_interest`), one with an open book or candles,
@@ -2567,7 +2624,7 @@ Is requiresCors true?
   satisfy the recent-fetch throttle, an arrival race, or a failed-refresh fallback.
   A custom callback's result that reads expired locally triggers one shared,
   rate-limited server-time measurement (`syncClientServerTime({ afterClockStep:
-  true })`, never the local clock) and is handed on only if the measured offset
+true })`, never the local clock) and is handed on only if the measured offset
   makes it fresh (TEAL-558); skew is never tolerated beyond what was measured, and
   a Node/Bun host measures none. Empty/throwing callbacks still cannot reuse a
   cache in the refresh window.
@@ -2960,12 +3017,13 @@ reconciliation, then normal ancillary reads and bulk caller history/candles in b
 admission layers. Account State/Orders, reconnect snapshots and Role/Mode/Spot
 use the reconciliation class; its 1,000-weight ceiling shares the critical reserve,
 while explicit fence/amend reads retain first rank. The three-slot financial bound
-stays in place. Startup fees/builder are queued until financial reads settle; a live
-placement can release its queued builder check with its ordinary class and bound. The 1,000-weight
+stays in place. Startup fees/builder are queued until financial reads settle; a settings
+check releases a queued builder read with its ordinary class, while an opening amend's
+approval read is critical and slot-free (TEAL-797). The 1,000-weight
 bucket refills at 1,000/min; noncritical work can occupy 800, reserving 200 for
 critical reads. Native refill is continuous. Pending native metadata supplies the
-closed class through the Hyperliquid-only WASM `httpReadClass` export; a caller
-orderStatus lookup stays bulk. Classes never enter HTTP bytes or grant authority.
+closed class through the Hyperliquid-only WASM `httpReadClass` export; the client-ID
+orderStatus lookup is critical, other caller history bulk (TEAL-797). Classes never enter HTTP bytes or grant authority.
 Weight-blocked preparations keep their leased FIFO position through dispatch.
 Candles retain their original 20 s native bound, capped by a shorter caller wait;
 queued expiry cannot turn into a late send. See `docs/plans/callers/hl-critical-read-priority.md`.
@@ -3112,7 +3170,6 @@ without transport/runtime jargon; unconfirmed orders still say to check open
 orders before trying again. Locale summary fragments retain check-before-retry guidance for consumers
 that show them directly. Presenters with a shared footer avoid repeating it. Cross Trade holds recognize both the previous and current wording
 while server, WASM and retained notices move through the rollout.
-
 
 Expected native order refusals retain `causeCode` through worker serialization
 and public error-event classification: `REDUCE_ONLY_NO_POSITION` or

@@ -21,6 +21,8 @@ export const BETA_VENUES = Object.freeze([
   'hyrotrader',
   'paper',
   'okx',
+  'okxspot',
+  'okxdemospot',
   'okxdemo',
   'okxeu',
   'okxeudemo',

@@ -14,11 +14,11 @@ import {
   type Balance,
 } from '@tealstreet/safe-cex/src/types';
 import type { ExchangeLike } from '../../types';
-import { LINEAR_BTCUSDT } from '@tealstreet/script-api-core/src/order/enforcedRisk.fixtures';
-import { DEFAULT_ENFORCED_RISK_MODE } from '@tealstreet/script-api-core/src/order/enforcedRiskSettings';
+import type { EnforcedRiskReservations } from '../../order/enforcedRisk/policy';
 import { resetCliEnforcedRiskLedgers } from '../../order/enforcedRisk/gate';
 import { setCliEnforcedRiskHost } from '../../order/enforcedRisk/host';
 import { cliLedgerOf } from '../../order/enforcedRisk/ledger';
+import { decodeWire, encodeWire, setEnforcedRiskPolicy } from '../../order/enforcedRisk/policy';
 
 function pos(p: Partial<Position> = {}): Position {
   return {
@@ -54,8 +54,8 @@ function makeExchange(opts: { positions?: Position[]; balance?: Balance } = {}):
     name: 'binance',
     store: {
       markets: [
-        { symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
-        { symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
+        { id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
+        { id: 'ETHUSDT', symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
       ],
       tickers: [
         { symbol: 'BTCUSDT', last: 50000 },
@@ -136,6 +136,7 @@ describe('MEXC native swarm quantities', () => {
     );
     expect(result.success).toBe(true);
     expect(placedOrders(ex).map((order) => order.amount)).toEqual([65, 65]);
+    for (const order of placedOrders(ex)) expect(order).not.toHaveProperty('timeInForce');
   });
   it('refuses an off-step total before distribution can round it away', async () => {
     const ex = exchange();
@@ -242,6 +243,41 @@ describe('SwarmCommand — slice distribution', () => {
     expect(orders.every((o) => o.reduceOnly === true)).toBe(true);
     // 50% of 1 contract = 0.5, /5 = 0.1 each
     expect(orders.every((o) => o.amount === 0.1)).toBe(true);
+  });
+
+  // TEAL-1175: with both legs open, the first one listed set the size.
+  it.each([
+    ['buy', PositionSide.Short, 0.2],
+    ['sell', PositionSide.Long, 1],
+  ] as const)('sizes a reducing %s from the side it closes', async (side, closes, held) => {
+    const legs = [
+      pos({ id: 'l', side: PositionSide.Long, contracts: 1, positionMode: PositionMode.Hedge }),
+      pos({ id: 's', side: PositionSide.Short, contracts: 0.2, positionMode: PositionMode.Hedge }),
+    ];
+    for (const positions of [legs, [...legs].reverse()]) {
+      const ex = makeExchange({ positions });
+      await cmd.execute(ctx(['swarm', side, '50%', 'into', '2', 'reduce'], ex));
+      expect(placedOrders(ex).map((o) => o.amount)).toEqual([held / 4, held / 4]);
+    }
+    const other = makeExchange({ positions: legs.filter((leg) => leg.side !== closes) });
+    const refused = await cmd.execute(ctx(['swarm', side, '50%', 'into', '2', 'reduce'], other));
+    expect(refused).toMatchObject({
+      success: false,
+      error: expect.stringMatching(new RegExp(`No ${closes} position`)),
+    });
+  });
+
+  it('sizes an entry from its own side, or from the only position there is', async () => {
+    const long = pos({ id: 'l', side: PositionSide.Long, contracts: 1, leverage: 2 });
+    const short = pos({ id: 's', side: PositionSide.Short, contracts: 0.2, leverage: 10 });
+    const amounts = async (positions: Position[], size: string) => {
+      const ex = makeExchange({ positions, balance: bal({ free: 10_000 }) });
+      await cmd.execute(ctx(['swarm', 'sell', size, 'into', '2'], ex));
+      return placedOrders(ex).map((o) => o.amount);
+    };
+    expect(await amounts([long, short], '50%pos')).toEqual([0.05, 0.05]);
+    expect(await amounts([long, short], '10%bal')).toEqual([0.1, 0.1]);
+    expect(await amounts([long], '50%pos')).toEqual([0.25, 0.25]);
   });
 
   it('uses balance-scoped % for non-reduce entries', async () => {
@@ -356,7 +392,7 @@ describe('SwarmCommand — suffix-USD size regression', () => {
     const ex = makeExchange();
     ex.store!.markets = [
       ...(ex.store!.markets ?? []),
-      { symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
+      { id: '1000USDT', symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
     ];
     ex.store!.tickers = [...(ex.store!.tickers ?? []), { symbol: '1000USDT', last: 0.5 } as never];
     await cmd.execute(ctx(['swarm', 'buy', '1000$', 'into', '5'], ex));
@@ -516,21 +552,52 @@ describe('SwarmCommand — options (TEAL-426)', () => {
 });
 
 describe('SwarmCommand under enforced risk mode (TEAL-471)', () => {
+  /** A crate stand-in admitting every rung with the planned stop, reserved under the id the host minted. */
+  const admitAll = (op: string, text: string): string => {
+    const input = decodeWire<unknown>(text);
+    if (op === 'cliAdmitOrder') {
+      const { ledger, sendId, order } = input as {
+        ledger: EnforcedRiskReservations | null;
+        sendId: string;
+        order: { amount: number };
+      };
+      const row = { sendId, symbol: 'BTCUSDT', side: OrderSide.Buy, venueOrderIds: [], clientIds: [] };
+      return encodeWire({
+        ok: {
+          kind: 'admitted',
+          amount: order.amount,
+          stopLoss: 59_000,
+          ledger: { sends: [...(ledger?.sends ?? []), row], journals: ledger?.journals ?? [] },
+          reserved: true,
+          sentBrackets: { long: 59_000 },
+        },
+      });
+    }
+    if (op === 'reservationOp') {
+      const { state, op: step } = input as {
+        state: EnforcedRiskReservations;
+        op: { op: string; id: string; ack: { venueOrderIds?: string[] } };
+      };
+      if (step.op !== 'acknowledgeSend') return encodeWire({ ok: { state } });
+      const sends = state.sends.map((r) =>
+        r.sendId === step.id ? { ...r, venueOrderIds: step.ack.venueOrderIds ?? r.venueOrderIds } : r,
+      );
+      return encodeWire({ ok: { state: { ...state, sends } } });
+    }
+    if (op === 'legPositions') return encodeWire({ ok: { hedged: false, legs: { net: 0, long: 0, short: 0 } } });
+    return encodeWire({ error: `unknown op ${op}` });
+  };
+
   it('settles every gated rung by the venue answer: it prepares before reading placeOrder', async () => {
     resetCliEnforcedRiskLedgers();
+    setEnforcedRiskPolicy(admitAll);
     setCliEnforcedRiskHost({
-      readSettings: () => ({
-        status: 'known',
-        settings: { ...DEFAULT_ENFORCED_RISK_MODE, enabled: true },
-        plannedStops: { main: { BTCUSDT: { long: 59_000 } } },
-      }),
+      readSettings: () => ({ status: 'known', settings: { enabled: true }, plannedStops: {} }),
       accountOf: () => 'main',
       report: vi.fn(),
     });
     try {
       const ex = makeExchange();
-      ex.store.markets = [{ ...LINEAR_BTCUSDT, reduceOnlyMarket: true }];
-      ex.store.loaded = { positions: true } as never;
       ex.store.tickers = [{ symbol: 'BTCUSDT', last: 60_000, bid: 60_000, ask: 60_000 } as never];
       const venue = ex.placeOrder as ReturnType<typeof vi.fn>;
       const r = await new SwarmCommand().execute(ctx(['swarm', 'buy', '$300', 'into', '3'], ex));
@@ -541,6 +608,7 @@ describe('SwarmCommand under enforced risk mode (TEAL-471)', () => {
       expect(cliLedgerOf('main').sends.map((r) => r.venueOrderIds)).toEqual([['order-1'], ['order-1'], ['order-1']]);
     } finally {
       setCliEnforcedRiskHost(undefined);
+      setEnforcedRiskPolicy(undefined);
       resetCliEnforcedRiskLedgers();
     }
   });

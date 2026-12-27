@@ -9,7 +9,8 @@
     "typecheck:ts7": "node ../../scripts/tsc-ts7.mjs --noEmit",
     "lint": "eslint . --ext .ts,.tsx,.js,.jsx,.cjs,.mjs --cache --cache-location ../../.cache/eslint/cli-core.eslintcache",
     "test": "vitest",
-    "test-ci": "vitest run"
+    "test-ci": "vitest run",
+    "test-wasm": "SAFE_CEX_WASM_TESTS=1 vitest run .wasm.test.ts --maxWorkers=2"
   },
   "dependencies": {
     "@tealstreet/math": "*",
