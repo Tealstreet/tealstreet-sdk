@@ -17,12 +17,20 @@ export interface ConnectionProblem {
   message: string;
 }
 
-/** Whether `token` is a JWT whose own expiry has passed. Any other token is for the server to judge. */
-export function isPastExpiry(token: string): boolean {
+/** A JWT's own claims, unverified; none for any other token. */
+function claims(token: string): { exp?: unknown; iss?: unknown } {
   try {
-    const { exp } = JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
-    return typeof exp === 'number' && exp * 1000 <= virtualClock.getCurrentTimeMs();
+    return JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))) ?? {};
   } catch {
-    return false;
+    return {};
   }
 }
+
+/** Whether `token` is a JWT whose own expiry has passed. Any other token is for the server to judge. */
+export function isPastExpiry(token: string): boolean {
+  const { exp } = claims(token);
+  return typeof exp === 'number' && exp * 1000 <= virtualClock.getCurrentTimeMs();
+}
+
+/** Whether Flowstack issued `token`: its `iss`, as the exchange server and the trade tunnel require it. */
+export const isFlowstackToken = (token: string): boolean => claims(token).iss === 'https://api.flowstack.build';
