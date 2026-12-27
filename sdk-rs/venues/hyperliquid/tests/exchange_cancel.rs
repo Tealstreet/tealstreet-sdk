@@ -108,18 +108,97 @@ fn an_order_nothing_here_knows_is_silent() {
     assert!(cancelled(&mut e, s, "marginCanceled", 3000.).is_empty());
 }
 
+/// Reconnects and answers the open-orders read that follows with `orders`.
+fn read_orders(e: &mut Exchange, socket: SocketId, orders: &str) -> SocketId {
+    // `reconnect` looks for its own timer among the undrained actions.
+    e.drain_actions().for_each(drop);
+    let (socket, _) = reconnect(e, socket, 2100.);
+    let read = prepared_now(e).into_iter().find_map(|action| match action {
+        Action::Http(request) if kind(&request) == "frontendOpenOrders" => Some(request),
+        _ => None,
+    });
+    reply(e, &read.expect("orders read"), 200, orders);
+    e.drain_actions().for_each(drop);
+    socket
+}
+
+const PLACED: &str = r#","sz":"304","triggerPx":"95","orderType":"Stop Limit","isTrigger":true"#;
+const TRIGGERED: &str =
+    r#""sz":"304","orderType":"Stop Limit","tif":"Gtc","isTrigger":false,"triggerPx":"0.0""#;
+const UNTYPED: &str = r#","sz":"304""#;
+
+fn read_row(more: &str) -> String {
+    format!(
+        r#"[{{"coin":"BTC","oid":9,"side":"B","limitPx":"90","origSz":"304","timestamp":2000,{more}}}]"#
+    )
+}
+
 #[test]
-fn a_triggered_stop_limit_is_silent() {
+fn a_triggered_stop_limit_is_silent_however_its_last_row_reads() {
+    for typed in [true, false] {
+        for read in [true, false] {
+            for trigger_row in [true, false] {
+                let (mut e, mut s) = ready("disabled");
+                message(&mut e, s, 2000., &row(9, PLACED, "open", 2000.));
+                if trigger_row {
+                    message(&mut e, s, 2050., &row(9, UNTYPED, "triggered", 2050.));
+                }
+                if read {
+                    s = read_orders(&mut e, s, &read_row(TRIGGERED));
+                    // The read keeps no trace of the stop on the stored order.
+                    let stored = e.store().order("9").expect("listed");
+                    assert_eq!(stored.kind, safe_cex_engine::model::OrderType::Limit);
+                }
+                let last = if typed {
+                    r#","sz":"304","orderType":"Stop Limit","isTrigger":false"#
+                } else {
+                    UNTYPED
+                };
+                let end = row(9, last, "reduceOnlyCanceled", 30_000.);
+                message(&mut e, s, 30_000., &end);
+                message(&mut e, s, 30_000., &end);
+                assert!(told(&mut e).is_empty(), "{typed} {read} {trigger_row}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_stop_limit_first_seen_after_its_trigger_is_silent() {
+    let end = row(9, UNTYPED, "reduceOnlyCanceled", 30_000.);
     let (mut e, s) = ready("disabled");
-    message(
-        &mut e,
-        s,
-        2000.,
-        &row(9, &format!(r#","sz":"304"{LIMIT}"#), "open", 2000.),
-    );
-    let end = r#","sz":"304","orderType":"Stop Limit","isTrigger":false"#;
-    message(&mut e, s, 3000., &row(9, end, "reduceOnlyCanceled", 3000.));
+    let s = read_orders(&mut e, s, &read_row(TRIGGERED));
+    message(&mut e, s, 30_000., &end);
     assert!(told(&mut e).is_empty());
+
+    let (mut e, s) = ready("disabled");
+    message(&mut e, s, 2000., &row(9, UNTYPED, "triggered", 2000.));
+    assert!(e.store().order("9").is_some());
+    message(&mut e, s, 3000., &end);
+    assert!(told(&mut e).is_empty());
+}
+
+#[test]
+fn a_plain_limit_read_from_the_open_orders_is_still_told_once() {
+    let (mut e, s) = ready("disabled");
+    message(&mut e, s, 2000., &row(9, UNTYPED, "open", 2000.));
+    let limit = r#""sz":"304","orderType":"Limit","tif":"Gtc","reduceOnly":false,"isTrigger":false,"triggerPx":"0.0""#;
+    let s = read_orders(&mut e, s, &read_row(limit));
+    let end = row(9, UNTYPED, "marginCanceled", 30_000.);
+    message(&mut e, s, 30_000., &end);
+    message(&mut e, s, 30_000., &end);
+    assert_eq!(told(&mut e).len(), 1);
+}
+
+/// Another device's limit order, cancelled before any row named its type.
+#[test]
+fn an_order_only_ever_seen_as_an_untyped_open_row_is_told_once() {
+    let (mut e, s) = ready("disabled");
+    message(&mut e, s, 2000., &row(9, UNTYPED, "open", 2000.));
+    let end = row(9, UNTYPED, "marginCanceled", 3000.);
+    message(&mut e, s, 3000., &end);
+    message(&mut e, s, 3000., &end);
+    assert_eq!(told(&mut e).len(), 1);
 }
 
 #[test]
@@ -180,8 +259,8 @@ fn an_order_known_only_by_the_client_id_it_was_sent_with_is_told_once() {
     );
     reply(&mut e, &write.expect("sent"), 200, &answer);
     // An open-orders read that no longer lists the order drops it before its cancel arrives.
-    e.store_mut().remove_orders(&["9"]);
-    e.drain_actions().for_each(drop);
+    let s = read_orders(&mut e, s, "[]");
+    assert!(e.store().order("9").is_none());
     let end = row(
         9,
         &format!(r#","sz":"304","cloid":"{CLOID}""#),
