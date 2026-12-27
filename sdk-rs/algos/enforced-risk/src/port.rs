@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use safe_cex_algos::AlgoStore;
 use safe_cex_engine::model as engine;
-use safe_cex_num::sizing::get_margin_currency;
+pub use safe_cex_num::sizing::get_margin_currency;
 use serde_json::Value;
 
 use crate::types::{
@@ -17,8 +17,8 @@ use crate::types::{
 /// safe-cex `DEFAULT_AMOUNT_PRECISION`: the lot step of a market that publishes none.
 const DEFAULT_AMOUNT_PRECISION: f64 = 0.000_000_01;
 
-/// What a book reads that the [`AlgoStore`] does not project yet; the host reads it from the engine
-/// store (the TS frame store carries all four).
+/// What a book reads beside the [`AlgoStore`]'s own rows, given by the host (the TS frame store
+/// carries all four). A native [`AlgoStore`] projects the currency balances and option symbols.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StoreExtras {
     /// `Store::currency_balances` (TS `balance.currencies`); `None` until a frame carries them.
@@ -44,6 +44,8 @@ pub struct TradeRead {
     pub adjusted_balance: f64,
     pub positions: Vec<Position>,
     pub positions_loaded: bool,
+    /// The list is known to hold every open position (TS `loaded.positionsComplete`).
+    pub positions_complete: bool,
     /// The symbol's rows in store order, attached legs not folded.
     pub orders: Vec<Rc<Order>>,
     pub native_remaining: OrderHook<f64>,
@@ -53,6 +55,8 @@ pub struct TradeRead {
     /// The ticker's raw bid and ask, `None` without a ticker.
     pub bid: Option<f64>,
     pub ask: Option<f64>,
+    /// A quanto market's BTC price (TS `btcPriceOf`); the engine lists no quanto market.
+    pub btc_price: Option<f64>,
 }
 
 fn positive(value: f64) -> bool {
@@ -133,6 +137,7 @@ pub fn order_of(order: &engine::Order) -> Order {
                 engine::StopScope::Standalone => OrderStopScope::Standalone,
             }),
             conditional_order_price: extra.conditional_order_price,
+            filled_in_placement_units: extra.filled_in_placement_units,
         }),
     }
 }
@@ -203,6 +208,21 @@ pub fn balance_slice(
         return Some(engine::Balance::default());
     }
     Some(balance.clone())
+}
+
+/// TS: lacksMarginRow. Currencies are listed, but not the coin `market` is margined in: its balance
+/// is not read yet, and the account's total is other money. A missing dollar currency still reads
+/// the total, and Binance COIN-M's missing coin is a real 0.
+pub fn lacks_margin_row(extras: &StoreExtras, market: &Market) -> bool {
+    let currency = get_margin_currency(Some(market), "");
+    !currency.is_empty()
+        && !currency.contains("USD")
+        && extras
+            .currency_balances
+            .as_ref()
+            .is_some_and(|rows| !rows.is_empty())
+        && currency_balance(extras, currency).is_none()
+        && !(market.is_inverse == Some(true) && truthy(info_field(extras, "coinMargined")))
 }
 
 /// TS: cliBalanceInQuote. Bybit inverse on a unified account, and venues that report only a USD
@@ -305,12 +325,14 @@ pub fn read_trade(store: &AlgoStore, extras: &StoreExtras, symbol: &str) -> Opti
         adjusted_balance,
         positions,
         positions_loaded: store.loaded.is_some_and(|loaded| loaded.positions),
+        positions_complete: store.loaded.is_some_and(|loaded| loaded.positions_complete),
         orders: rows.iter().map(|row| Rc::new(order_of(row))).collect(),
         native_remaining: native_remaining_of(&rows),
         reference_price: ticker_last(store, symbol),
         lot_step: native_lot_step(&market, &store.venue),
         bid: ticker.map(|t| t.bid),
         ask: ticker.map(|t| t.ask),
+        btc_price: None,
         market,
     })
 }
@@ -430,6 +452,7 @@ pub(crate) mod tests {
             stop_scope: Some(engine::StopScope::Position),
             conditional_order_price: Some(58_900.0),
             remaining_native: Some(0.25),
+            filled_in_placement_units: Some(0.75),
             ..Default::default()
         });
         let order = order_of(&row);
@@ -442,6 +465,7 @@ pub(crate) mod tests {
             Some(OrderExtra {
                 stop_scope: Some(OrderStopScope::Position),
                 conditional_order_price: Some(58_900.0),
+                filled_in_placement_units: Some(0.75),
             })
         );
         assert!(order_of(&engine_order("o2", "BTCUSDT")).extra.is_none());

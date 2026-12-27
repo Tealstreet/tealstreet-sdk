@@ -73,7 +73,7 @@ fn hosted_identity_covers_each_declared_remote_venue() {
         checked += 1;
     }
     // Derive enabled remote signing in the wallet list; its identity test is below.
-    assert_eq!(checked, 32);
+    assert_eq!(checked, 33);
 }
 
 #[test]
@@ -217,6 +217,7 @@ fn hosted_identity_scopes_related_markets_and_separates_sites_and_demo() {
     }
     for (main, other) in [
         ("bybit", "bybitdemo"),
+        ("bybit", "paper"),
         ("okx", "okxeu"),
         ("okx", "okxdemo"),
         ("okxeu", "okxeudemo"),

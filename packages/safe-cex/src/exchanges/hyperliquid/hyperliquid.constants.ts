@@ -103,14 +103,10 @@ export type HyperliquidBuilderConfig = {
  * the venue record 10, the check demand 30, and the approval prompt reappear
  * forever with no way out.
  *
- * **Only exact on whole basis points, i.e. multiples of 10.** 10/30/50 format
- * to `0.01%`/`0.03%`/`0.05%` precisely, but 7 gives
- * `0.006999999999999999%` — this is IEEE-754, not a bug to route around. The
- * string is SIGNED by the user and compared by the venue, so a tier that is not
- * a whole basis point would have the artifact baked into a signature. Keep the
- * ladder in whole bp.
+ * One division, so every tenth of a basis point prints exactly (7 -> `0.007%`). Dividing by 10
+ * and then by 100 rounded twice and put `0.006999999999999999%` into a signed string (TEAL-927).
  */
-export const builderFeeRateFromTenthsBps = (feeTenthsBps: number): string => `${feeTenthsBps / 10 / 100}%`;
+export const builderFeeRateFromTenthsBps = (feeTenthsBps: number): string => `${feeTenthsBps / 1000}%`;
 
 /**
  * The builder for an account, defaulting to the historical single wallet at

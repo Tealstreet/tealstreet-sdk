@@ -207,9 +207,16 @@ before editing:
   Distinct child placement intents retain the caller's timestamp across the wait,
   and account replacement withholds openings without losing earlier close receipts.
   The existing admission's optional `beforeSend` also selects partial dispatch:
-  its shared hook runs once for openings, never before closes. Its shared reservation
+  its shared hook runs once for openings, never before closes, with the opening
+  legs as split (`HostOpeningLeg`: the host prices those, not the unsplit order).
+  A `beforeSend` (either contract) may answer the terms admitted at the send
+  (`HostAdmittedOpening`); the body checks them (same symbol, side and type,
+  never larger, already rounded) and sends them, so an admission decided only at
+  the send (the CLI's Auto SL) cuts size or adds its stop before the order freezes. Its shared reservation
   stays uncertain for mixed/split or multi-ID native receipts until fresh venue evidence;
-  only one ID per original opening proves the shared mapping. Empty receipts stay unknown. The
+  only one ID per original opening proves the shared mapping. Empty receipts stay unknown. The settlement also
+  carries `results` (`HostAdmissionOutcome`: every original order's parts), so a host can settle each opening on its
+  own receipt (the CLI does). The
   per-opening policy supplies independent settlement. Without either acknowledgement
   contract, native payloads, dispatch timing and receipts remain unchanged.
   Cancels never consult the policy. Hosts without the mode (mobile) omit it. The standalone CLI's commands gate
@@ -2116,12 +2123,22 @@ zero with a visible size/step error; 100% keeps the full native size. CoreAdapte
 and CLI share the rule, and MCP delegates its close tool to CoreAdapter. Explicit
 amounts and amendments keep preserve-or-refuse; unknown native sizes refuse.
 
+**A reduce-only market size under one lot goes out raw only when it is the whole position (TEAL-1044).**
+`assertWholeSubLotClose` refuses any other as too small. On a store marked `positionsStale` nothing proves
+the whole position, so it is refused as out of date until the list is current: read first, or say it was not
+sent. Pass a store's `positions` and `loaded` together. The Rust `prepare_order_and_cut`
+(`sdk-rs/algos/exec/src/placement.rs`, hosted and web terminal closes) does not have this rule yet.
+
 ## Combined exposure requires complete valuation
 
 `getCombinedBalance` refuses when any included position has null or nonfinite
 notional, or exposure overflows. Its numeric summary never substitutes zero
 or publishes a partial sum. Position reads preserve unknown valuation; native
 close sizing continues through the SDK sizing helper.
+
+Demo money never adds to real money: the sum leaves out `demoNamesOutsideTotal`
+(`safe-cex/src/accounts/demoTotals.ts`), judged on the accounts named, or on the saved
+active ones when none are. A demo account alone, or named alone, still sums to itself.
 
 ## Caller action identity
 

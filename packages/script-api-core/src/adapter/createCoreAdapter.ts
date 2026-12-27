@@ -39,7 +39,8 @@ import type {
 import { dispatchAcknowledgedOrders } from './dispatchAcknowledgedOrders';
 import { ownerChangedBeforeSend, ScriptOwnerChangedError } from './ScriptOwnerChangedError';
 
-import { OrderStatus } from '@tealstreet/safe-cex/src/types';
+import { demoNamesOutsideTotal } from '@tealstreet/safe-cex/src/accounts/demoTotals';
+import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 
 import { cutText, type ReduceOrderLock } from '../order/downSizeReduceOrder';
 import { clampReduceOnlyOrder, prepareOrder } from '../order/prepareOrder';
@@ -47,6 +48,7 @@ import {
   assertCloseLikeOrderAmount,
   assertMinimumPrice,
   assertSendableOrderSize,
+  assertWholeSubLotClose,
   roundMarketCloseSize,
   roundPercentageCloseSize,
   roundOrderPrice,
@@ -150,13 +152,16 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
   ): PlaceOrderOpts => {
     const exchange = host.getExchange(account);
     let cut: ReduceOrderLock | undefined;
+    // `getStore` first: the CLI's exchange handle and a mobile bridge do not
+    // both carry a `store`, and an empty position list clamps to nothing at
+    // all rather than failing loudly.
+    const store = host.getStore(account);
+    const listed = store?.positions ? store : exchange?.store;
     const clamped = clampReduceOnlyOrder(order, {
       market,
       exchangeName: exchange?.name,
-      // `getStore` first: the CLI's exchange handle and a mobile bridge do not
-      // both carry a `store`, and an empty position list clamps to nothing at
-      // all rather than failing loudly.
-      positions: host.getStore(account)?.positions ?? exchange?.store?.positions ?? EMPTY,
+      positions: listed?.positions ?? EMPTY,
+      loaded: listed?.loaded,
       // A binding because web holds OPTIMISTIC in-progress rows that exist
       // nowhere else. A host without it clamps against the store, which is
       // correct — just less current.
@@ -205,6 +210,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         },
       },
       ...(batchAdmission ? { batchAdmission } : {}),
+      ...(host.classifyExposure ? { classify: host.classifyExposure } : {}),
       market: (symbol) => requireMarket(symbol, account),
       positions: (symbol) =>
         (host.getStore(account)?.positions ?? exchange.store?.positions ?? EMPTY).filter(
@@ -300,6 +306,14 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
     // explicitly empty list means "no accounts", not "all of them". The three
     // old copies disagreed on exactly this.
     const names = accounts ?? host.readStreamingAccounts();
+    const saved = host.readAllAccounts();
+    // Judged on the saved accounts, not the connected ones: while a real account reconnects, the demo
+    // must not become the total a script sizes a real order from.
+    const outside = demoNamesOutsideTotal(
+      accounts
+        ? accounts.map((name) => ({ name, exchange: saved.find((account) => account.name === name)?.exchange }))
+        : saved.filter((account) => account.active !== false),
+    );
     let totalEquity = 0;
     let totalAvailable = 0;
     let totalUsed = 0;
@@ -307,6 +321,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
     let longExposure = 0;
     let shortExposure = 0;
     for (const name of names) {
+      if (outside.has(name)) continue;
       const store = host.getStore(name);
       if (!store) continue;
       const balance = store.balance;
@@ -751,15 +766,17 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
           if (!Number.isFinite(closeAmount) || closeAmount <= 0) {
             throw new ScriptValidationError(`closePosition: non-positive size for '${opts.symbol}'`);
           }
+          const side = position.side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy;
+          const close = { symbol: opts.symbol, side, type: OrderType.Market };
+          const { loaded } = host.getStore(account) ?? {};
+          assertWholeSubLotClose(closeAmount, close, market, { positions: [position], loaded }, exchange.name);
           const placeOrder = requireMethod(exchange, 'placeOrder', account);
           const child = intent
             ? placementLegIntent(intent, JSON.stringify([position.symbol, position.side, position.id]))
             : undefined;
           const ids = await runWithPlacementIntent(child?.id, () =>
             placeOrder({
-              symbol: opts.symbol,
-              side: position.side === 'long' ? 'sell' : 'buy',
-              type: 'market',
+              ...close,
               amount: closeAmount,
               reduceOnly: true,
             } as PlaceOrderOpts),

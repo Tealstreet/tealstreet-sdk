@@ -2,13 +2,14 @@
 //! account `main`, BTCUSDT at a 0.1 tick, a long of 1, and the core's price mocked where TS mocks it.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use serde_json::{Value, json};
 
 use super::maintainer::{
-    Action, AmountLimits, Connection, Event, MaintainerState, PassContext, PassStep, Pricing,
-    SendResult, SidePass, StoreView,
+    Action, AmountLimits, Connection, Event, MaintainerState, OrdersRead, PassContext, PassStep,
+    Pricing, SendResult, SidePass, StoreView,
 };
 use super::state::{AutoStopState, HostPosition};
 use crate::currency::RiskCurrencyContext;
@@ -98,6 +99,7 @@ pub fn partial(id: &str, size: f64, price: f64) -> Order {
         extra: Some(OrderExtra {
             stop_scope: Some(OrderStopScope::Position),
             conditional_order_price: None,
+            filled_in_placement_units: None,
         }),
         ..stop(id, price)
     }
@@ -110,6 +112,7 @@ pub fn full(id: &str, price: f64) -> Order {
         extra: Some(OrderExtra {
             stop_scope: Some(OrderStopScope::Position),
             conditional_order_price: None,
+            filled_in_placement_units: None,
         }),
         ..untagged(stop(id, price))
     }
@@ -276,6 +279,8 @@ pub struct World {
     pub maintainer: MaintainerState,
     pub exchange: String,
     pub orders: Vec<Rc<Order>>,
+    /// Venue-native leaves by order id, as the resident's snapshot keeps them.
+    pub native: BTreeMap<String, f64>,
     pub positions: Vec<HostPosition>,
     pub positions_complete: bool,
     pub balance_loaded: bool,
@@ -291,6 +296,8 @@ pub struct World {
     pub now: f64,
     pub sent: Vec<Action>,
     pub events: Vec<Event>,
+    /// Where each orders read stands.
+    pub orders_read: Box<dyn Fn(u64) -> OrdersRead>,
     /// The venue's answer to each write; `Done { ids: ["stop"] }` for a placement by default.
     pub venue: VenueAnswer,
 }
@@ -312,6 +319,7 @@ impl World {
             maintainer: MaintainerState::default(),
             exchange: "bybit".into(),
             orders: vec![Rc::new(stop("a", 57_000.0)), Rc::new(stop("b", 57_000.0))],
+            native: BTreeMap::new(),
             positions: vec![long(1.0)],
             positions_complete: true,
             balance_loaded: true,
@@ -332,6 +340,7 @@ impl World {
             now: T0,
             sent: Vec::new(),
             events: Vec::new(),
+            orders_read: Box::new(|_| OrdersRead::Pending),
             venue: Box::new(ok_venue),
         }
     }
@@ -362,7 +371,7 @@ impl World {
     ) -> PassStep {
         let mut book = book(&self.orders, MaxLoss::Amount { value: 100.0 });
         book.adjusted_balance = self.adjusted_balance;
-        let remaining_native = |_: &Order| None;
+        let remaining_native = |order: &Order| self.native.get(&order.id).copied();
         let view = StoreView {
             exchange_name: &self.exchange,
             orders: &self.orders,
@@ -375,7 +384,9 @@ impl World {
             private_live: true,
             orders_loaded: true,
             orders_stale: self.orders_stale,
+            positions_stale: false,
             account_orders_read_at: self.orders_read_at,
+            orders_read: &|read| (self.orders_read)(read),
             market: Some(&self.market),
             amount_limits: self.amount_limits,
             live_book: Some(&book),

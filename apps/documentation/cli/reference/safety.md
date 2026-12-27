@@ -20,6 +20,7 @@ All of these are state that lives in the CLI, not the exchange.
 | [Budget](#budget)                         | Cumulative notional cap on new exposure       | Cap persistent; spend per-session |
 | [Whitelist](#whitelist)                   | Symbols that survive `close longs/shorts/all` | Persistent                        |
 | [Enforced risk mode](#enforced-risk-mode) | Opening orders on perps and futures           | Your web app setting, synced      |
+| [Auto SL](#auto-sl)                       | A stop at your max loss on every open side    | Your web app setting, synced      |
 
 ---
 
@@ -59,6 +60,9 @@ before `placeOrder` on:
 
 Reduce-only orders are skipped — closing a position cannot blow it up.
 
+The limit is read in full or refused, like every [number you type](./sizing-and-prices.md#numbers):
+`fatfinger 87,500` is refused and the old limit stays.
+
 | Form                    | Effect                     |
 | ----------------------- | -------------------------- |
 | `fatfinger`             | List all configured limits |
@@ -67,8 +71,24 @@ Reduce-only orders are skipped — closing a position cannot blow it up.
 | `unfatfinger <symbol>`  | Remove for one symbol      |
 | `unfatfinger all`       | Remove every limit         |
 
-Persisted to `~/.tealstreet/fatfingers.json`. Source: `FatfingerCommand.ts`,
-`TradingBaseCommand.ts:enforceFatfinger`.
+Limits are shared by every account, so a symbol is stored as the focused
+account's market only when it names that market on this account alone: its
+own symbol or id, a bare base such as `btc`, or a TradingView ticker prefixed
+with this venue (`BYBIT:BTCUSDC.P` on Bybit). `fatfinger 0.5 btc` caps
+`BTCUSDT` on Bybit. Text that reads as a market here only by translation
+(another venue's spelling or ticker, a stand-in quote, `BTC/USDT:USDT`) is
+refused and nothing is stored: stored as typed it would cap nothing on this
+account, and stored as the market it might be meant for another account. The
+refusal prints the command that guards the market it reads as here; to guard
+another account's market, focus that account first. Text no market here
+matches is stored as typed, for the account that lists it.
+
+**Connect and let markets load before adding a limit.** Before that,
+`fatfinger 0.5 btc` stores `BTC` as typed. It is not converted later, so it does
+not cap `BTCUSDT`. Run `fatfinger` to check the stored name.
+
+Persisted to `~/.tealstreet/fatfingers.json`.
+Source: `FatfingerCommand.ts`, `TradingBaseCommand.ts:enforceFatfinger`.
 
 ---
 
@@ -132,10 +152,16 @@ whitelist — the guard is only for the global variants.
 | Form                  | Effect                        |
 | --------------------- | ----------------------------- |
 | `whitelist`           | List                          |
-| `whitelist BTCUSDT`   | Add (uppercased before store) |
+| `whitelist btc`       | Add the market it names       |
 | `unwhitelist BTCUSDT` | Remove                        |
 | `unwhitelist all`     | Remove every entry            |
 
+The whitelist is shared by every account and reads symbols as fatfinger does:
+`whitelist btc` keeps the focused account's `BTCUSDT` out of `close all`, and
+another venue's spelling (`whitelist BTC-PERP` on a Bybit focus) is refused the
+same way. `unwhitelist` and `unfatfinger` remove an entry named exactly before the
+market the text names on the focused account. As with fatfinger, add entries
+only once markets have loaded, then run `whitelist` to check the stored name.
 Persisted to `~/.tealstreet/whitelist.json`. Source: `WhitelistCommand.ts`.
 
 ---
@@ -161,19 +187,24 @@ close longs              # touches every long except BTCUSDT
 
 ## Symbol resolution fails closed
 
-`buy` / `sell` reject an explicit symbol token that doesn't resolve to a
-market on the connected exchange instead of silently routing the order to
-the focused symbol:
+`buy` / `sell` reject an explicit symbol token that doesn't name a market on
+the connected exchange instead of silently routing the order to the focused
+symbol:
 
 ```text
-buy $100 XBTUSD          # error: Unknown symbol "XBTUSD" (on an exchange with no XBTUSD)
+buy $100 NOPEUSDT        # error: Unknown symbol "NOPEUSDT"
+buy $100 BTCUSDX         # error: Unknown symbol "BTCUSDX" (a typo is never rounded to BTCUSDT)
 buy $100                 # OK — no symbol given, uses the focused symbol
 buy $100 BTCUSDT         # OK — explicit, resolvable symbol
 ```
 
-This catches typos like trading the wrong contract on a multi-variant
-exchange (e.g. `XBTUSD` vs `XBTUSDT`). Omitting the symbol entirely still
-falls back to the focused symbol by design. Source: `BaseBuySellCommand.ts`.
+Resolution never takes a prefix, so a typo cannot land on a nearby market. It
+does read other spellings of the same market ([Symbols](../reference/commands.md#symbols)):
+`XBT/USDT` trades `BTCUSDT`. A quote, venue or product the account does not
+list is refused with the markets you can type instead, so `XBTUSD` on a
+USDT-only account and `BINANCE:BTCUSDT.P` on a Bybit account send nothing. Omitting the
+symbol entirely still falls back to the focused symbol by design. Source:
+`BaseBuySellCommand.ts`.
 
 ---
 
@@ -270,6 +301,18 @@ does not publish the setting to the CLI yet), the mode is not enforced and the
 CLI warns once:
 `Enforced risk mode setting could not be read (...); it is not enforced until a read succeeds.`
 
+**The interactive CLI reads the setting again when it connects or reconnects to
+Tealstreet, and when you change it on another device.** Until that read lands (usually well under a
+second, longer while the settings service is down):
+
+- With the mode **on** in the last read, opening orders are refused with
+  `Not sent. ... your enforced risk settings are updating; try again in a moment`,
+  or with why the read failed. Closes and reduce-only orders still go.
+- With the mode **off** in the last read, nothing is held up: orders go as usual.
+- If the setting has **never been read** for your login, opening orders are
+  refused, since the mode may be on, and the message says it has not been read.
+  (A one-shot command does not wait like this: it only prints the warning above.)
+
 An order whose outcome is not known (the venue did not answer) keeps counting
 toward your max loss until a fresh read from the venue shows it never landed,
 or until you restart the CLI. On a venue the CLI cannot read fresh positions
@@ -283,6 +326,87 @@ account the same name in the CLI as in the web app. Amending an order
 exempt, as in the web app: sizing a copy down would desync it from its leader.
 Spot and options are never governed. The last read setting is kept in `enforced-risk.json` (see
 [Config files](../operations/config-files.md#files)).
+
+`risk status` prints the settings the CLI is applying and how old its read is.
+The rules themselves come from the same engine the web app uses, so the CLI
+never applies a different version of them.
+
+---
+
+## Auto SL {#auto-sl}
+
+Auto SL (automatic stop loss) is part of enforced risk mode: while it is on,
+every open position on a governed account keeps a reduce-only stop at the
+price where it would lose your max loss, and the stop moves when the position
+changes. Enable it in Enforced Risk settings in the web or mobile app, where
+positions that are already past their max loss are excluded. The setting syncs
+across devices. Use `autosl status` to check it or `autosl off` to turn it off
+on every device.
+
+**The interactive CLI maintains Auto SL, one device at a time.** Each account
+is maintained by exactly one of your devices, chosen by the server (a lease),
+so two devices never place a stop for the same position:
+
+- **An open web app tab takes over from the CLI at once.** The CLI asks for
+  the lease as a background device; a browser tab you are looking at takes it
+  from the CLI, and from then on the CLI places and moves no stop on that
+  account, not even one it was in the middle of. A device that already holds
+  the lease keeps it while it is open. When it closes, the CLI takes over at
+  once, or within about 10 seconds if it closed without saying so.
+- **The CLI maintains stops only while it holds the lease.** While another
+  device holds it, while the CLI is waiting for an answer, or while its
+  connection to the server is down, the CLI does no maintenance: it never falls
+  back to maintaining on its own. The one write it makes without the lease is
+  moving the stop for an order you send from it (below).
+- **It stands down when it cannot see the account.** If no update from the
+  account's private stream (orders, positions, fills) reaches the CLI for 10
+  seconds, it releases the lease so a device that can see the account takes
+  over, and asks for it again when updates resume.
+- **It writes nothing on out-of-date settings.** A settings change on another
+  device reaches the CLI within seconds; until the CLI has read the new
+  settings, and whenever its last read is more than a minute old, it places
+  and moves nothing.
+- **It runs only in the interactive CLI.** One-shot commands
+  (`tealstreet buy ...`, `tealstreet exec ...`) never maintain Auto SL: see
+  [one-shot commands](#auto-sl-one-shot).
+- **An opening order tightens the stop first, from the CLI that sends it.**
+  When an order you type in the interactive CLI adds to a side Auto SL
+  protects, the CLI moves that side's stop to the price that holds with the
+  order included before it sends the order, even while another device
+  maintains the account, as the web app does. If the stop cannot be moved, or
+  the settings are out of date, the order is refused and nothing is sent.
+- **Right after you start the CLI, an opening order waits for Auto SL.** It
+  waits up to 5 seconds for Auto SL to be ready, then goes as above. If Auto SL
+  is not ready by then, the order is refused and the message says why.
+- **`breakeven` makes the stop yours.** Auto SL no longer moves a stop you set
+  with `breakeven` or with `stop` for the whole position. `move` and `bump` do
+  not do this: Auto SL moves its own stop back.
+- **It never loosens a stop on a guess.** After a fill, a stop moves farther
+  from the market only once the position is seen to include that fill. It can
+  still move closer at once.
+
+Leaving the CLI (`exit`, Ctrl+D), turning Auto SL off, removing the account or
+logging out releases the lease, so another device takes over at once. Auto SL
+warnings (a stop that could not be placed, a position near liquidation) print
+once above the prompt and on the alert bar.
+
+### One-shot commands {#auto-sl-one-shot}
+
+A one-shot command ends as soon as its order is placed, so it cannot move a
+stop. With Auto SL on:
+
+- **A new position gets Auto SL's stop with the order.** The CLI saves that the
+  stop is Auto SL's before the command ends, so your other devices maintain it.
+  If that cannot be saved, the command prints a warning.
+- **An add is priced on the max loss saved when the position opened**, not on
+  one worked out again from your balance now. (If you changed the max loss
+  setting since, the new setting applies, as everywhere.) It goes when the whole position, with the stops in
+  place now and the add's own stop, stays within that max loss. Otherwise it is
+  refused; send it from the interactive CLI, where Auto SL moves the stop first.
+- **If the saved max loss cannot be read, the order is refused** and the message
+  says why.
+- **An opening `chase` or `twap` is refused.** The stop has to move as it fills,
+  which only the interactive CLI does. Closing ones start as usual.
 
 ---
 
