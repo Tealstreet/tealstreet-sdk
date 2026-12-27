@@ -90,12 +90,18 @@ its `Market` implements `safe_cex_num::sizing::SizingMarket` for the latter.
 
 `tests/parity.rs` spawns `node --import tsx parity/oracle.ts` from the repo
 root. The oracle draws each family's cases from a fixed seed, runs the real
-TypeScript on them and prints one JSON line per case. The test runs every case
+TypeScript on them and prints one JSON line per case. The tests run every case
 through `js::call` (what the wasm export runs) and fails on any divergence, or
 on a family that one side runs and the other does not. No case or expected value
 is stored anywhere: add a family to `parity/*Families.ts` and give it a runner
 arm in `src/js/*.rs`, and never copy an expected value by hand. The tests hold
 only the oracle spawn and the comparison (`tests/parity/diff.rs`).
+
+The families are split over several tests by `parity!`, each with its own oracle
+run, because CI stops a test after 120 s. Add a new family to one of them, and give
+a slow one a test to itself. `every_family_is_compared` fails for a family the crate
+runs that is in no test or in two, and `the_oracle_draws_every_family` for one the
+oracle draws that the crate does not run.
 
 The CLI gate's TypeScript is gone from cli-core (TEAL-751), so `parity/cli/` keeps
 it as it shipped, as the oracle of `cliFamilies.ts` only. Change it only together
