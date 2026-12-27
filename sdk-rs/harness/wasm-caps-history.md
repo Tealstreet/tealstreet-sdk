@@ -6105,3 +6105,16 @@ no hash.
 | module | measured B | cap before | cap after | reserve B | SHA-256 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | paradex | [2660490](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52001036129/job/160781809385) | 2660352 | 2671616 | 11126 | n/a |
+
+## 2026-12-27 — Bitget ticker interest on top of whole-position stops (#4620)
+
+First build with both #4620 and #4652: 28,771 B over the cap. Measured by CI at `2e7aa5d2d26`: Rust SDK run
+52045164474, job 160924297106 (`Rust / wasm family (bitget)`). Master with #4652 alone measures 3,254,025 B
+(run 52044618095, job 160921815802), so #4620 adds 41,306 B, about what it added before #4652 (41,132 B).
+The family now turns on `ticker-interest`, which compiles the shared engine and algo code Bybit already uses, plus
+Bitget's own reads. The combined build already had that shared code: it grows 3,284 B to 20,140,391 B, under its
+unchanged cap. Rule 17 adds the 10,240 B reserve and rounds up to a KiB.
+
+| module | measured B | cap before | cap after | reserve B | SHA-256 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| bitget | 3295331 | 3266560 | 3306496 | 11165 | `d9598f44b9a7c4244223743bfa91907515fbcfac2a6b331610dbab28b4122488` |
