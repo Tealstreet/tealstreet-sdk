@@ -119,6 +119,8 @@ struct Pending {
     group: Option<(u64, usize)>,
     current_place: bool,
     native_summary: bool,
+    /// The method's own error speaks for every call it made.
+    whole_outcome: bool,
     /// A failure is also an `error` event: a macro button reads no reply.
     notify_failure: bool,
 }
@@ -678,6 +680,7 @@ impl Exec {
                         group: None,
                         current_place: false,
                         native_summary: false,
+                        whole_outcome: false,
                         notify_failure: false,
                     };
                     self.chains.insert(id, chain);
@@ -751,6 +754,7 @@ impl Exec {
                             group: Some((group, index)),
                             current_place: false,
                             native_summary: false,
+                            whole_outcome: false,
                             notify_failure: false,
                         };
                         self.issue(pending, "placeOrder", json!([order]), host);
@@ -776,6 +780,7 @@ impl Exec {
                         group: None,
                         current_place: false,
                         native_summary: false,
+                        whole_outcome: false,
                         notify_failure: false,
                     };
                     self.chains.insert(id, chain);
@@ -816,6 +821,7 @@ impl Exec {
                         group: None,
                         current_place: false,
                         native_summary: false,
+                        whole_outcome: false,
                         notify_failure: false,
                     };
                     self.chains.insert(id, chain);
@@ -862,6 +868,7 @@ impl Exec {
                                 method,
                                 "nuke" | "fetchOHLCV" | MOVE_STOP | CLOSE_POSITIONS
                             ),
+                            whole_outcome: method == CLOSE_POSITIONS,
                             notify_failure: matches!(method, MOVE_STOP | CLOSE_POSITIONS),
                         },
                     );

@@ -13,7 +13,7 @@ import {
 import { assertCloseLikeOrderAmount } from '@tealstreet/script-api-core/src/order/orderPricing';
 import { serializeCommandError, type SerializedCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
 import { closeSelectorOf, isSizeToken } from '../../order/orderTokens';
-import { positionsStale, provePositions } from '../../order/positionProof';
+import { closeNeedsRead, positionsStale, provePositions, readPositionsNow } from '../../order/positionProof';
 import type { PositionList } from '../../types';
 
 type Exchange = NonNullable<CommandContext['exchange']>;
@@ -166,9 +166,14 @@ export class CloseCommand extends TradingBaseCommand {
     };
 
     const prove = provePositions(exchange);
+    const waiting = possibleSymbols.flatMap(openOn).filter((p) => closeNeedsRead(exchange, p.symbol));
     // A second leg makes a partial close ambiguous, and an old size makes it wrong, so those look first. A full close
-    // sends what it sees at once.
-    let leftOut = sizeArg && unsure.length > 0 ? await prove() : undefined;
+    // sends what it sees at once, unless it is a plain order.
+    let leftOut: readonly string[] | undefined;
+    if (waiting.length > 0) {
+      leftOut = await this.readFirst(exchange, waiting, closes, side);
+      if (closes.refused.length > 0) return this.failed(closes.refused[0], '');
+    } else if (sizeArg && unsure.length > 0) leftOut = await prove();
     const ambiguous = sizeArg && possibleSymbols.find((symbol) => openOn(symbol).length > 1);
     if (ambiguous) {
       return this.error(
@@ -182,7 +187,7 @@ export class CloseCommand extends TradingBaseCommand {
       if (sizeArg && refused?.outcome === 'notSent') return this.failed(refused, '');
       throw e;
     }
-    if (!sizeArg && unsure.length > 0) {
+    if (!sizeArg && waiting.length === 0 && unsure.length > 0) {
       leftOut = await prove();
       await closeListed(unsure);
     }
@@ -237,6 +242,39 @@ export class CloseCommand extends TradingBaseCommand {
       const error = serializeCommandError(e);
       closes.refused.push({ ...error, outcome: sending ? (error.outcome ?? 'unknown') : 'notSent' });
       return e as Error;
+    }
+  }
+
+  /**
+   * Asks the exchange before closes that an old size could turn into an opening order. Refuses each leg the answer
+   * doesn't give, or shows on the other side by now. Resolves with the symbols the list leaves out.
+   */
+  private async readFirst(
+    exchange: Exchange,
+    waiting: readonly Position[],
+    closes: Closes,
+    side?: PositionSide,
+  ): Promise<readonly string[] | undefined> {
+    const refuse = (leg: Position, message: string) => {
+      if (closes.attempted.has(legOf(leg))) return;
+      closes.attempted.add(legOf(leg));
+      closes.refused.push({ message, outcome: 'notSent' });
+    };
+    try {
+      const { skipped } = await readPositionsNow(exchange);
+      const known = new Set(waiting.map(legOf));
+      for (const { symbol, side: was } of waiting) {
+        const now = this.openPositions(exchange, side).filter((p) => p.symbol === symbol);
+        const flipped = now.find((p) => !known.has(legOf(p)));
+        if (flipped && now.every((p) => p.side !== was))
+          refuse(flipped, `Your ${symbol} position is now ${flipped.side}, so the close wasn’t sent.`);
+      }
+      return skipped;
+    } catch (e) {
+      const cause = serializeCommandError(e).message.replace(/\.$/, '');
+      for (const leg of waiting)
+        refuse(leg, `Couldn’t read your ${leg.symbol} position, so the close wasn’t sent: ${cause}.`);
+      return undefined;
     }
   }
 
@@ -364,7 +402,18 @@ export class CloseCommand extends TradingBaseCommand {
 
     const prove = provePositions(exchange);
     let leftOut: readonly string[] | undefined;
-    if (sizeArg && positionsStale(exchange)) {
+    const waiting = this.openPositions(exchange, side).filter(
+      (p) => !whitelisted(p.symbol) && closeNeedsRead(exchange, p.symbol),
+    );
+    if (waiting.length > 0) {
+      leftOut = await this.readFirst(exchange, waiting, closes, side);
+      const refusals = closes.refused.map(({ message }) => message);
+      await closeListed();
+      const nothingSent = closes.placed === 0 && closes.refused.every(({ outcome }) => outcome === 'notSent');
+      if (refusals.length > 0 && nothingSent && !leftOut?.length)
+        return this.failed({ message: closes.refused.map(({ message }) => message).join(' '), outcome: 'notSent' }, '');
+      refusals.forEach((message) => this.printError(ctx, message));
+    } else if (sizeArg && positionsStale(exchange)) {
       // An out-of-date size makes a partial close wrong, so it looks first.
       leftOut = await prove();
       await closeListed();

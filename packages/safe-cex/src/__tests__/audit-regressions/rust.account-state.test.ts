@@ -586,6 +586,49 @@ describe('Rust native current-account reads', () => {
     expect(logs.join()).toContain('Open positions: unknown');
   });
 
+  // Coinbase takes no reduce-only order here: past the position's size the close opens the other side.
+  describe('a nuke from an out-of-date table where a close is a plain order', () => {
+    const stale = async (name: ExchangeName = 'coinbase') => {
+      const r = fixture(name, { ...loaded, positionsStale: true });
+      await r.start();
+      r.update({ positions: [position()] });
+      const nuke = async () => {
+        const nuking = r.exchange.nukePositions().catch((error: Error) => error.message);
+        await vi.advanceTimersByTimeAsync(20_000);
+        return nuking;
+      };
+      return { ...r, nuke, closes: () => r.commands.filter((c) => c.op === 'placeOrders') };
+    };
+
+    it('closes the size a read gives', async () => {
+      const r = await stale();
+      const read = r.exchange.readPositions;
+      vi.spyOn(r.exchange, 'readPositions').mockImplementationOnce(async () => {
+        expect(r.closes()).toEqual([]);
+        r.update({ positions: [{ ...position(), contracts: 1 }] });
+        return read();
+      });
+      expect(await r.nuke()).toBeTypeOf('object');
+      expect(r.closes()).toHaveLength(1);
+      const full = await stale('mexc');
+      await full.nuke();
+      const amount = (sent: ReturnType<typeof r.closes>) => sent[0].orders![0].amount;
+      expect(amount(r.closes())).toBe(amount(full.closes()) / 2);
+    });
+
+    it.each([
+      ['fails', () => Promise.reject(new Error('down')), 'down'],
+      ['hangs', () => new Promise<never>(() => undefined), 'the exchange didn’t answer in time'],
+    ])('sends no close when the read %s', async (_, read, cause) => {
+      const r = await stale();
+      r.exchange.readPositions = read;
+      expect(await r.nuke()).toBe(
+        `Nuke couldn’t confirm all positions were closed: BTCUSDT close: not sent, ${cause}`,
+      );
+      expect(r.closes()).toEqual([]);
+    });
+  });
+
   it('confirms the nuke once the table is listed again', async () => {
     const r = fixture('mexc', { ...loaded, positionsStale: true });
     await r.start();

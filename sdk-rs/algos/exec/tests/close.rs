@@ -69,7 +69,7 @@ fn market(symbol: &str) -> Market {
         is_perpetual: None,
         is_read_only: None,
         isolated_only: None,
-        reduce_only_market: false,
+        reduce_only_market: true,
         taker_fee: None,
         maker_fee: None,
     }
@@ -194,12 +194,16 @@ impl AccountPort for Port {
         let venue = self.0.clone();
         let Command::PlaceOrders { orders, .. } = command else {
             venue.reads.set(venue.reads.get() + 1);
-            if venue.lists {
-                let truth = venue.truth.borrow();
-                let open = truth.iter().filter(|(_, size)| *size > 0.);
-                let rows = open.map(|(symbol, size)| Position {
-                    contracts: *size,
-                    ..long(symbol)
+            let answer = venue.answer();
+            if venue.lists && matches!(venue.read, Read::Answers) {
+                let read: Value = serde_json::from_str(&answer).unwrap();
+                let rows = read["open"].as_array().unwrap().iter().map(|row| Position {
+                    contracts: row["contracts"].as_f64().unwrap(),
+                    side: match row["side"].as_str() {
+                        Some("short") => PositionSide::Short,
+                        _ => PositionSide::Long,
+                    },
+                    ..long(row["symbol"].as_str().unwrap())
                 });
                 venue.store.borrow_mut().positions = rows.collect();
             }
@@ -207,7 +211,7 @@ impl AccountPort for Port {
                 match venue.read {
                     Read::Fails => Err(VenueError::new("down")),
                     Read::Hangs => std::future::pending().await,
-                    _ => Ok(venue.answer()),
+                    _ => Ok(answer),
                 }
             });
         };
@@ -842,4 +846,169 @@ async fn an_expired_action_does_not_wait_for_a_read() {
             assert_eq!(venue.sent.borrow().len(), 1);
         })
         .await;
+}
+
+/// Coinbase US futures: a close there is a plain order, so past the position's size it opens the other side.
+fn plain_closes(symbols: &[&str], read: Read) -> Venue {
+    let mut venue = out_of_date(symbols, read);
+    venue.lists = true;
+    let mut store = venue.store.borrow_mut();
+    let markets = store.markets.values_mut();
+    markets.for_each(|market| market.reduce_only_market = false);
+    drop(store);
+    venue
+}
+fn held(venue: &Venue, size: f64) {
+    venue.truth.borrow_mut()[0].1 = size;
+}
+fn answers(venue: &Venue, side: &str, size: f64) {
+    let row = json!({"symbol":"XLMUSDT","side":side,"contracts":size});
+    *venue.answers.borrow_mut() = vec![json!({"skipped":[],"open":[row]})];
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plain_close_from_an_out_of_date_list_is_sized_from_a_read_first() {
+    for command in [
+        "close",
+        "close long",
+        "close 100%",
+        "close all",
+        "close longs",
+    ] {
+        let venue = plain_closes(&["XLMUSDT"], Read::Answers);
+        held(&venue, 40.);
+        let (venue, result) = run(venue, command).await;
+        assert_eq!(result["success"], true, "{command}: {result}");
+        assert_eq!(*venue.sent.borrow(), [("XLMUSDT".into(), 40.)], "{command}");
+    }
+    let venue = plain_closes(&["XLMUSDT"], Read::Answers);
+    held(&venue, 40.);
+    let (venue, _) = run(venue, "close 50%").await;
+    assert_eq!(*venue.sent.borrow(), [("XLMUSDT".into(), 20.)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plain_close_sends_nothing_once_the_side_is_closed_or_flipped() {
+    for (command, text) in [
+        ("close", "No open position on XLMUSDT"),
+        ("close all", "No open positions"),
+    ] {
+        let venue = plain_closes(&["XLMUSDT"], Read::Answers);
+        held(&venue, 0.);
+        let (venue, result) = run(venue, command).await;
+        assert_eq!(result["success"], true, "{command}: {result}");
+        assert_eq!(said(&venue), text);
+        assert!(venue.sent.borrow().is_empty());
+    }
+    for command in ["close", "close all", "close 50%", "close all 50%"] {
+        let venue = plain_closes(&["XLMUSDT"], Read::Answers);
+        answers(&venue, "short", 30.);
+        let (venue, result) = run(venue, command).await;
+        failed_with(&result, "Your XLMUSDT position is now short", "notSent");
+        assert!(venue.sent.borrow().is_empty(), "{command}");
+    }
+    let venue = plain_closes(&["XLMUSDT"], Read::Answers);
+    held(&venue, 0.);
+    let (venue, _) = run(venue, "close long").await;
+    assert_eq!(said(&venue), "No open long position on XLMUSDT");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plain_close_whose_read_fails_or_hangs_is_not_sent_and_says_why() {
+    for command in [
+        "close",
+        "close long",
+        "close all",
+        "close 50%",
+        "close all 50%",
+    ] {
+        for (read, cause) in [
+            (Read::Fails, "the close wasn’t sent: down."),
+            (Read::Hangs, "the exchange didn’t answer in time."),
+            (Read::OtherShape, "Invalid positions read result."),
+        ] {
+            let (venue, result) = run(plain_closes(&["XLMUSDT"], read), command).await;
+            failed_with(&result, cause, "notSent");
+            assert!(venue.sent.borrow().is_empty(), "{command}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plain_close_waits_only_until_the_actions_deadline() {
+    let venue = Rc::new(plain_closes(&["XLMUSDT"], Read::Hangs));
+    LocalSet::new()
+        .run_until(async {
+            let _cx = start(&venue, "close");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            venue.expired.set(true);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let result = result(&venue).expect("answered at the deadline");
+            assert_eq!(result["success"], false);
+            assert_eq!(result["errorDetails"]["outcome"], "notSent", "{result}");
+            assert!(venue.sent.borrow().is_empty());
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_plain_close_from_an_out_of_date_list_waits() {
+    // A real reduce-only flag: sent at once, even with the read down.
+    let (venue, _) = run(out_of_date(&["XLMUSDT"], Read::Fails), "close").await;
+    assert_eq!(venue.sent.borrow().len(), 1);
+    // A current list, and a venue with nothing to ask.
+    let venue = plain_closes(&["XLMUSDT"], Read::Fails);
+    let current = Loaded {
+        positions: true,
+        positions_complete: true,
+        ..Default::default()
+    };
+    venue.store.borrow_mut().loaded = Some(current);
+    let (venue, _) = run(venue, "close").await;
+    assert_eq!(venue.sent.borrow().len(), 1);
+    let (venue, _) = run(plain_closes(&["XLMUSDT"], Read::None), "close").await;
+    assert_eq!(venue.sent.borrow().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn nuke_never_succeeds_from_an_out_of_date_list() {
+    let (venue, result) = run(out_of_date(&["XLMUSDT"], Read::None), "nuke pos").await;
+    assert_eq!(venue.sent.borrow().len(), 1);
+    assert_eq!(result["success"], false, "{result}");
+    let error = result["error"].as_str().unwrap();
+    assert!(
+        error.contains("couldn’t confirm all positions were closed"),
+        "{error}"
+    );
+    let (_, result) = run(Venue::new(&["XLMUSDT"]), "nuke pos").await;
+    assert_eq!(result["success"], true, "{result}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn nuke_reads_before_a_plain_close_from_an_out_of_date_list() {
+    let venue = plain_closes(&["XLMUSDT"], Read::Answers);
+    held(&venue, 40.);
+    let (venue, result) = run(venue, "nuke pos").await;
+    assert_eq!(result["success"], true, "{result}");
+    assert_eq!(*venue.sent.borrow(), [("XLMUSDT".into(), 40.)]);
+    let venue = plain_closes(&["XLMUSDT"], Read::Answers);
+    held(&venue, 0.);
+    let (venue, result) = run(venue, "nuke pos").await;
+    assert_eq!(result["success"], true, "{result}");
+    assert!(venue.sent.borrow().is_empty());
+    for (read, cause) in [
+        (Read::Fails, "down"),
+        (Read::Hangs, "didn’t answer in time"),
+    ] {
+        let (venue, result) = run(plain_closes(&["XLMUSDT"], read), "nuke pos").await;
+        assert_eq!(result["success"], false, "{result}");
+        assert!(venue.sent.borrow().is_empty());
+        let leg = &result["errorDetails"]["failedLegs"][1];
+        assert_eq!(leg["outcome"], "notSent", "{result}");
+        let text = leg["message"].as_str().unwrap();
+        assert!(
+            text.starts_with("XLMUSDT close: not sent, ") && text.contains(cause),
+            "{text}"
+        );
+    }
 }

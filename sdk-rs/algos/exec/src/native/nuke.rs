@@ -113,6 +113,10 @@ impl Adapter {
             let fresh_read = self.cx.port.capabilities().fresh_positions;
             let mut skipped = Vec::new();
             let mut positions = self.open_closable();
+            // Closed from the answer of the read below, never from an out-of-date list.
+            let waiting: Vec<Value> = positions
+                .extract_if(.., |position| self.needs_list(position))
+                .collect();
             for attempt in 0..=NUKE_CLOSE_RETRIES {
                 let mut failed = Vec::new();
                 let close_attempted = !positions.is_empty();
@@ -166,7 +170,12 @@ impl Adapter {
                             json!({"message":"Nuke was interrupted when the account closed. Check your orders and positions before trying again.","outcome":"unknown","partialOrderIds":ids}),
                         );
                     }
-                    let read = self.read_fresh_positions().await;
+                    let unread = attempt == 0 && !waiting.is_empty();
+                    let read = if unread {
+                        self.fresh_read(super::close::READ_LIMIT_MS).await
+                    } else {
+                        self.read_fresh_positions().await
+                    };
                     let store_open = self.open_closable();
                     let open = match read {
                         Ok(answer) => {
@@ -181,6 +190,11 @@ impl Adapter {
                         Err(error) => {
                             close_failures = still_open_failures(failed, &store_open);
                             let cause = error["message"].as_str().unwrap_or("read failed");
+                            for position in waiting.iter().filter(|_| unread) {
+                                let symbol = position["symbol"].as_str().unwrap_or("unknown");
+                                let error = json!({"message":format!("not sent, {cause}"),"outcome":"notSent"});
+                                close_failures.push(named(error, "close", symbol));
+                            }
                             let named = describe_open(&store_open);
                             let left = if named.is_empty() {
                                 String::new()
@@ -248,7 +262,7 @@ impl Adapter {
                     break;
                 }
             }
-            if !fresh_read && self.snapshot()["loaded"]["positionsComplete"] != true {
+            if !fresh_read && !self.list_complete() {
                 failures.push(json!({"message": NUKE_NOT_CONFIRMED}));
             }
             failures.append(&mut close_failures);
