@@ -1691,12 +1691,15 @@ impl Lighter {
                     return;
                 }
                 // Neither name it carries is a market the store lists.
-                let missing = [symbol, self.symbol_for_id(market_id)]
+                let unlisted = [symbol, self.symbol_for_id(market_id)]
                     .into_iter()
                     .flatten()
-                    .all(|symbol| cx.store.market(symbol).is_none())
-                    .then(|| symbol.unwrap_or(market_id).to_owned())
-                    .unwrap_or_default();
+                    .all(|symbol| cx.store.market(symbol).is_none());
+                let missing = if unlisted {
+                    symbol.unwrap_or(market_id).to_owned()
+                } else {
+                    String::new()
+                };
                 let known = margin(row.margin_mode.as_ref()).is_some()
                     && (row.leverage.as_ref().is_some_and(|n| n.0 > 0.0)
                         || row
