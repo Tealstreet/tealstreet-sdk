@@ -820,6 +820,43 @@ fn a_read_that_never_answers_or_is_rate_limited_withdraws_the_proof() {
         assert_eq!(held(&mut h), (0, false), "{needle}");
     }
 }
+/// Listing the option gives it a market, but still no row in the table.
+#[test]
+fn a_held_option_is_not_complete_once_the_option_list_has_loaded() {
+    use serde_json::{Value, json};
+    const OPTION: &str = "ETH-20261218-1200-C";
+    let option = LONG
+        .replace("ETH-PERP", OPTION)
+        .replace(r#""perp""#, r#""option""#);
+    let mut h = Harness::build(Some(9), None, false, true);
+    h.seed_public();
+    let mut account: Value = serde_json::from_str(&snapshot("", &option)).unwrap();
+    account["result"]["risk_universe_id"] = json!(1);
+    h.reply("/private/get_trigger_orders", NO_STOPS);
+    h.reply("/private/get_subaccount", &account.to_string());
+    assert_eq!(held(&mut h), (0, false), "option not listed yet");
+    let tape: Value = serde_json::from_str(include_str!("fixtures/mainnet-options.json")).unwrap();
+    let page = json!({
+        "result": {
+            "instruments": tape["instruments"],
+            "pagination": { "count": 5, "num_pages": 1 },
+        },
+    });
+    h.reply("/public/get_all_instruments", &page.to_string());
+    assert!(h.e.store().market_by_id(OPTION).is_some());
+    assert_eq!(held(&mut h), (0, false), "listing it proves nothing");
+    for (positions, expected) in [
+        (option.clone(), (0, false)),
+        (format!("{LONG},{option}"), (1, false)),
+        (LONG.to_string(), (1, true)),
+        (String::new(), (0, true)),
+    ] {
+        refresh(&mut h);
+        h.reply("/private/get_trigger_orders", NO_STOPS);
+        h.reply("/private/get_subaccount", &snapshot("", &positions));
+        assert_eq!(held(&mut h), expected, "{positions}");
+    }
+}
 /// The trigger list says nothing about positions.
 #[test]
 fn a_failed_trigger_list_does_not_withhold_the_position_proof() {
