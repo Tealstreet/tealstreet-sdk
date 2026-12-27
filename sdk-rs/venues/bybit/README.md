@@ -223,6 +223,21 @@ restart of the account or the shared public feed:
   options but no other rows still lists options. A
   `refreshMarkets` arriving mid-walk supersedes it and lists every category.
 
+## Market list on a slow link (TEAL-119)
+
+Startup keeps every finished Trading page of the instrument list. A page with no answer
+(timeout, cut connection, 5xx, rate limit) is asked for again from the last good cursor by
+the same engine; other product types and account reads are unaffected. A page unanswered
+for 45 s or more is asked for with a quarter of the rows, down to 50.
+
+Pages read at different times are published only if the paging proves one list: each page
+has rows, its cursor moves on, and it repeats no symbol already held. A resumed page that
+fails this, or a refused cursor, drops every page and starts the list over. Until the last
+page arrives nothing is published, so a partial list is never reported as complete.
+
+Bybit's docs do not say whether a cursor survives a change of `limit`; that is unverified
+live, and the check above is what makes it safe.
+
 ## Balance between wallet events
 
 Bybit's `wallet` and `position` topics push on fills, fees and transfers, never on
