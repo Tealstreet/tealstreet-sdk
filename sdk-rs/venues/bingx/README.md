@@ -366,7 +366,10 @@ sessionStorage under `bingx:` and a SHA-256 of the environment and API key (neve
 gives it to the next page engine for that account
 (`packages/safe-cex/src/exchanges/rust/restartState.ts`). It is saved after
 every order write and every source frame the page engine applies, since a
-reload runs no dispose, and an engine that exports nothing removes it. Restored links go
+reload runs no dispose. An engine that died exports nothing and leaves the last
+record, as a reload does. Two page engines for one account can overlap in a tab:
+the newest keeps the record and takes in the links an older one still saves, so
+neither drops the other's. Restored links go
 through the handoff import above, so a leg is still cancelled only by the exact
 order ID it was placed with, after the checks of step 3. The ruling stands:
 legs are never matched by price, size or order-ID adjacency.
@@ -389,9 +392,14 @@ legs are never matched by price, size or order-ID adjacency.
   engine starts without it, as every restarted engine did before.
 
 Each new page engine logs `bingx bracket links on restart: restored | none | refused |
-unavailable`, so an "order IDs aren’t known here" warning shows whether this tab had a
-record (TEALSTREET-NEXT-F5X recurred on 2026-12-16 with `none`: its ladder was placed
-before restart links shipped). Residuals: the tab's sessionStorage does not reach a new tab or another device,
+unavailable`, and a failed order cancel carries the same on its error and Sentry report,
+since the log scrolls out of a busy page's breadcrumbs: tags `bracket_links_restore` and
+`bracket_links_refusal` (`account`, `version`, `malformed`, `tooLarge` or `lostEvidence`),
+and extra `bracketLinks` with the legs `restored`, the legs `held` now and
+`engineAgeSeconds`. Counts are legs whose exact order ID is known; no IDs. So an "order IDs
+aren’t known here" warning shows whether this tab had a record (TEALSTREET-NEXT-F5X
+recurred on 2026-12-16 with `none`: its ladder was placed before restart links shipped).
+Residuals: past 256 brackets the oldest links are dropped even if still open; the tab's sessionStorage does not reach a new tab or another device,
 which still name their legs; a hosted (DELEGATED) engine keeps its own links in
 memory and is unaffected. Live check: not yet run, for want of a team BingX key;
 `tests/trading/entry_cancel_cascade.rs` covers a bracket placed before a restart,
