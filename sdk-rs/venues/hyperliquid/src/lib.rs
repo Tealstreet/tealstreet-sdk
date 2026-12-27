@@ -1482,6 +1482,9 @@ impl Venue for Hyperliquid {
     fn guard_order_mutations(&self) -> bool {
         true
     }
+    fn legs_lock_apart(&self) -> bool {
+        true
+    }
 
     fn fence_uncertain_placements(&self) -> bool {
         true

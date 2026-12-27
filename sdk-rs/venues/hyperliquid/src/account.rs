@@ -362,6 +362,8 @@ pub struct Account {
     pub cut: Vec<Cut>,
     /// The entries among `native_linked_orders`, each seen with its own `children`.
     pub native_linked_parents: HashSet<String>,
+    /// Each listed child's entry, by order ID.
+    pub entry_of: HashMap<String, String>,
     inflight: HashSet<String>,
     orders_refresh_due: HashSet<String>,
     pub suppressed: HashMap<String, f64>,
@@ -2154,6 +2156,11 @@ impl Hyperliquid {
                         merged.push(order);
                     }
                 }
+                for index in 0..merged.len() {
+                    if let Some(entry) = self.shown_entry(&merged[index].id, &merged) {
+                        merged[index].parent_id = entry;
+                    }
+                }
                 // This dex's rows and the cover its read proves, together. The
                 // account is every dex, and no account cover is proved before
                 // discovery has named them all.
@@ -3558,13 +3565,45 @@ impl Hyperliquid {
             struct Child {
                 oid: u64,
             }
+            // A late read can still list an entry an amend has replaced.
+            let replaced = self.account.suppressed.contains_key(&row.oid.to_string());
             for child in children {
                 if let Ok(child) = serde_json::from_str::<Child>(child.get()) {
+                    if !replaced {
+                        self.account
+                            .entry_of
+                            .insert(child.oid.to_string(), row.oid.to_string());
+                    }
                     self.account
                         .native_linked_orders
                         .insert(child.oid.to_string());
                 }
             }
+        }
+    }
+    /// The `parent_id` a listed child shows: its entry, while that can still fill. `None` for an
+    /// order no entry was seen to list.
+    fn shown_entry(&self, id: &str, rows: &[Order]) -> Option<Option<String>> {
+        let entry = self.account.entry_of.get(id)?;
+        let working = rows.iter().any(|row| {
+            row.id == *entry
+                && row.remaining > 0.0
+                && !matches!(row.status, OrderStatus::Closed | OrderStatus::Canceled)
+        });
+        Some(working.then(|| entry.clone()))
+    }
+    /// Brings stored children in line after their entry came, went or was replaced.
+    pub(crate) fn publish_entries(&self, cx: &mut Cx<'_, Pending>) {
+        let rows = cx.store.orders();
+        let changed: Vec<_> = rows
+            .iter()
+            .filter_map(|row| {
+                let entry = self.shown_entry(&row.id, rows)?;
+                (entry != row.parent_id).then(|| (row.id.clone(), entry))
+            })
+            .collect();
+        for (id, entry) in changed {
+            cx.store.update_order(&id, |row| row.parent_id = entry);
         }
     }
     pub(crate) fn map_order(
@@ -3965,6 +4004,7 @@ impl Hyperliquid {
             // A suppression since (our own cancel ack) is this order's (TEAL-48).
             let suppressed_at = self.account.suppressed.insert(id.clone(), cx.now);
             cx.store.remove_orders(&[&id]);
+            self.publish_entries(cx);
             if let Some(c) = row.cloid
                 && self.account.records.get(c.as_ref()).is_none_or(|record| {
                     // No oid yet, or an oid-less trigger whose pending id is its cloid.
@@ -4054,6 +4094,7 @@ impl Hyperliquid {
             self.schedule_orders(cx);
         }
         cx.store.upsert_order(order);
+        self.publish_entries(cx);
     }
     fn match_preplacement(
         &mut self,

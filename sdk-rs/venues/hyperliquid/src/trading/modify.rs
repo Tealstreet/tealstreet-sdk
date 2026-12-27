@@ -342,10 +342,16 @@ impl Hyperliquid {
             if job.linked_entry {
                 self.account.native_linked_orders.insert(id.clone());
                 self.account.native_linked_parents.insert(id.clone());
+                for entry in self.account.entry_of.values_mut() {
+                    if *entry == source.id {
+                        entry.clone_from(&id);
+                    }
+                }
             }
             job.ids.push(id);
             job.effective = true;
         }
+        self.publish_entries(cx);
         if self.spot {
             self.refresh_account(cx);
         }

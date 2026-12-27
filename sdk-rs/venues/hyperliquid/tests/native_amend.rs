@@ -1435,6 +1435,31 @@ fn fresh_rest_protection_metadata_fences_sparse_stream_amends() {
     }
 }
 
+/// The stop keeps naming its entry through the entry's new oid (TEAL-1267).
+#[test]
+fn an_attached_stop_follows_its_entry_to_the_new_oid() {
+    let (mut e, socket) = ready("disabled");
+    let stop = json!({"coin":"BTC","oid":10,"side":"A","limitPx":"70","triggerPx":"80","origSz":"1",
+        "sz":"1","reduceOnly":true,"orderType":"Stop Market","children":[],"isTrigger":true,"isPositionTpsl":false});
+    let mut source = limit("B", "90", "1", "1", "Gtc");
+    source["children"] = json!([stop]);
+    resting(&mut e, socket, source.clone());
+    resting(&mut e, socket, stop);
+    let entry_of = |e: &Engine<Hyperliquid>| e.store().order("10").unwrap().parent_id.clone();
+    assert_eq!(entry_of(&e).as_deref(), Some("9"));
+    amend(&mut e, 85.0, None);
+    let issued = fire_timers(&mut e);
+    let read = order_status_read(&issued).unwrap();
+    let open = json!({"status":"order","order":{"order":source,"status":"open"}});
+    reply(&mut e, &read, 200, &open.to_string());
+    let request = action_write(&fire_timers(&mut e));
+    let accepted = statuses(json!([{"resting":{"oid":12}}]));
+    reply(&mut e, &request, 200, &accepted);
+    prepared_now(&mut e);
+    assert!(e.store().order("12").is_some());
+    assert_eq!(entry_of(&e).as_deref(), Some("12"));
+}
+
 #[test]
 fn incomplete_rest_protection_evidence_refuses_before_write() {
     for field in ["children", "reduceOnly", "orderType"] {

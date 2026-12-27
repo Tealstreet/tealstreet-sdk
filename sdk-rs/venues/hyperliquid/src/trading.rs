@@ -2175,6 +2175,7 @@ impl Hyperliquid {
                         .retain(|p| p.order.symbol != o.symbol || p.order.side != o.side);
                     self.account.pending.remove(&o.id);
                 }
+                self.publish_entries(cx);
             }
             Effect::Leverage {
                 symbol,
