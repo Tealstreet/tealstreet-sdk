@@ -74,6 +74,9 @@ first places a separate reduce-only stop for the filled part and is sent only on
 (`trading/cover.rs`); anything else holds the cancel with `CANCEL_HELD`. Never cancel an entry on a
 stop's accepted answer alone, and never resend an unconfirmed one. README "Cancelling a partly filled entry".
 
+An attached stop's `parent_id` comes only from the entry's own `children`, never from a matching price or
+size, and is cleared once the entry cannot fill. README "Attached stops name their entry".
+
 **Reads an order waits on are critical (TEAL-797).** The client-ID lookup that settles a
 lost placement, and an opening amend's approval read, are critical and slot-free. Under many
 accounts' reconciliation debt a normal or bulk read is never admitted. Do not move them back to

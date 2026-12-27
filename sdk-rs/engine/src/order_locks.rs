@@ -17,6 +17,8 @@ pub(crate) struct OrderLocks {
     /// The venue reconciles an Unknown placement at once, so a later placement
     /// or amend on its symbol may wait for that read (`fence_uncertain_placements`).
     fence_placements: bool,
+    /// `Venue::legs_lock_apart`.
+    legs_apart: bool,
     /// Admitted placements and amends with their symbols (`None`: unknown), so
     /// an Unknown outcome fences them whether or not a lock scope holds them.
     marks: Vec<(CommandId, Option<Vec<String>>)>,
@@ -62,7 +64,7 @@ fn mutates(scope: &Scope) -> bool {
 }
 
 /// The lock scope a placement, amend or cancel would hold.
-fn scope_of(command: &Command, store: &Store) -> Option<(CommandId, Scope)> {
+fn scope_of(command: &Command, store: &Store, legs_apart: bool) -> Option<(CommandId, Scope)> {
     let mut scope = Scope {
         ids: Vec::new(),
         symbols: Vec::new(),
@@ -128,7 +130,8 @@ fn scope_of(command: &Command, store: &Store) -> Option<(CommandId, Scope)> {
             .or_else(|| store.order_by_client_id(id));
         if let Some(order) = order {
             scope.symbols.push(order.symbol.clone());
-            *id = native(order.parent_id.as_deref().unwrap_or(&order.id)).to_owned();
+            let entry = order.parent_id.as_deref().filter(|_| !legs_apart);
+            *id = native(entry.unwrap_or(&order.id)).to_owned();
         } else {
             let routed = matches!(input, Command::CancelOrdersWithSymbols { orders, .. }
                     if orders.iter().any(|order| &order.id == id && !order.symbol.is_empty()))
@@ -191,6 +194,11 @@ impl OrderLocks {
         }
     }
 
+    pub fn legs_apart(mut self, apart: bool) -> Self {
+        self.legs_apart = apart;
+        self
+    }
+
     /// The fresh read an opted-in fence still waits for: `None` when nothing is
     /// fenced, `Some(None)` for every symbol, else the uncertain symbols.
     pub fn fence_reread(&self) -> Option<Option<Vec<String>>> {
@@ -219,7 +227,7 @@ impl OrderLocks {
         fence_cancel_all: bool,
         enforced_close: bool,
     ) -> Result<(), CommandId> {
-        let Some((command, scope)) = scope_of(command, store) else {
+        let Some((command, scope)) = scope_of(command, store, self.legs_apart) else {
             return Ok(());
         };
         let cancel_all = |symbol: &String| fence_cancel_all && self.uncertain(symbol);
@@ -303,7 +311,7 @@ impl OrderLocks {
         fence_uncertain: bool,
         enforced_close: bool,
     ) -> Result<(), Refusal> {
-        let Some((command, scope)) = scope_of(command, store) else {
+        let Some((command, scope)) = scope_of(command, store, self.legs_apart) else {
             return Ok(());
         };
         let overlaps_symbol = |all: &str, other: &Scope| {
@@ -929,6 +937,55 @@ mod managed_tests {
         locks.note_write();
         locks.finish(7, true);
         assert!(locks.uncertain(""));
+    }
+}
+
+#[cfg(test)]
+mod leg_lock_tests {
+    use super::*;
+    use crate::model::{Order, OrderSide, OrderStatus, OrderType};
+
+    /// TEAL-1267: a leg that is its own order never excludes its sibling or its entry.
+    #[test]
+    fn a_leg_locks_its_entry_unless_the_venue_keeps_legs_apart() {
+        let row = |id: &str, parent: Option<&str>| Order {
+            id: id.into(),
+            parent_id: parent.map(str::to_owned),
+            status: OrderStatus::Open,
+            symbol: "S".into(),
+            kind: OrderType::StopLoss,
+            side: OrderSide::Sell,
+            price: 1.,
+            amount: 1.,
+            filled: 0.,
+            remaining: 1.,
+            reduce_only: true,
+            close: None,
+            client_order_id: None,
+            time_in_force: None,
+            last_update: 0.,
+            trigger_type: None,
+            take_profit: None,
+            stop_loss: None,
+            extra: None,
+        };
+        let mut store = Store::default();
+        store.set_orders(vec![
+            row("9", None),
+            row("10", Some("9")),
+            row("11", Some("9")),
+        ]);
+        for apart in [false, true] {
+            let mut locks = OrderLocks::default().legs_apart(apart);
+            let mut cancel = |command, id: &str| {
+                let ids = vec![id.into()];
+                locks.acquire(&Command::CancelOrders { command, ids }, &store, false)
+            };
+            assert_eq!(cancel(1, "10"), Ok(()));
+            assert_eq!(cancel(2, "11").is_ok(), apart);
+            assert_eq!(cancel(3, "9").is_ok(), apart);
+            assert_eq!(cancel(4, "10"), Err(Refusal::Conflict(4)));
+        }
     }
 }
 

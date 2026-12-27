@@ -1502,3 +1502,44 @@ fn a_residents_verdict_on_a_pending_side_outlives_redeliveries() {
         assert_eq!(mark(&state), None);
     }
 }
+
+/// TEAL-1267: Hyperliquid's attached stop names its entry while that entry rests. Whose stop it is
+/// and which stop is the side's own stay as they were without the name.
+#[test]
+fn naming_its_entry_leaves_a_hyperliquid_stops_owner_as_it_was() {
+    const OURS: &str = "0x74736173aaaaaaaaaaaaaaaaaaaaaaaa";
+    const THEIRS: &str = "0x11111111111111111111111111111111";
+    let state = state();
+    let sized = |cloid: Option<&str>, parent: Option<&str>| Order {
+        amount: 0.001,
+        remaining: 0.001,
+        client_order_id: cloid.map(str::to_owned),
+        parent_id: parent.map(str::to_owned),
+        ..stop("10", 58_000.0)
+    };
+    let whole = Order {
+        client_order_id: Some("0x74736173bbbbbbbbbbbbbbbbbbbbbbbb".into()),
+        ..stop("20", 57_000.0)
+    };
+    // (the entry's client ID, the stop's, whether auto stop loss owns the stop)
+    for (entry_id, stop_id, ours) in [
+        (Some(OURS), Some(OURS), true),
+        (Some(THEIRS), Some(THEIRS), false),
+        (None, None, false),
+    ] {
+        for parent in [None, Some("9")] {
+            let orders = rcs(vec![
+                entry("9", entry_id),
+                sized(stop_id, parent),
+                whole.clone(),
+            ]);
+            let owned = state.owns_auto_stop(&orders[1], &orders, ACCOUNT, T0);
+            assert_eq!(owned, ours, "{entry_id:?} {parent:?}");
+            let side =
+                state.whole_stop_of(ACCOUNT, &orders, &orders, SYMBOL, PositionSide::Long, T0);
+            assert_eq!(side.map(|o| o.id.clone()).as_deref(), Some("20"));
+            // It never counts as an opening order, nor folds into the entry's own risk.
+            assert!(crate::attached_legs::attached_leg_entry(&orders[1], &orders).is_none());
+        }
+    }
+}

@@ -5570,6 +5570,11 @@ pub trait Venue {
     fn judges_protective_amend(&self, _store: &Store, _order: &crate::model::Order) -> bool {
         false
     }
+    /// A leg that names its entry (`parent_id`) is still an order of its own here, so commands on
+    /// it and on its entry or sibling do not exclude each other.
+    fn legs_lock_apart(&self) -> bool {
+        false
+    }
     /// Refuse cancel-all while a placement outcome is unknown. A venue that opts
     /// out must itself cancel any late-landing order once its fresh read proves it.
     fn fence_uncertain_cancel_all(&self) -> bool {
@@ -6032,6 +6037,8 @@ struct CoreSpec<'a> {
     nonce_unscheduled: bool,
     #[cfg(feature = "order-locks")]
     fence_uncertain_placements: bool,
+    #[cfg(feature = "order-locks")]
+    legs_lock_apart: bool,
     #[cfg(feature = "release-domains")]
     release_domain: Option<crate::request_context::ReleaseDomain>,
     #[cfg(feature = "dispatch-nonce")]
@@ -6063,7 +6070,8 @@ fn new_core(
             })?;
     #[cfg(feature = "order-locks")]
     let order_locks =
-        crate::order_locks::OrderLocks::fencing_placements(spec.fence_uncertain_placements);
+        crate::order_locks::OrderLocks::fencing_placements(spec.fence_uncertain_placements)
+            .legs_apart(spec.legs_lock_apart);
     #[cfg(feature = "release-domains")]
     let release_domain = spec.release_domain;
     #[cfg(feature = "release-domains")]
@@ -6124,6 +6132,8 @@ impl<V: Venue> Engine<V> {
                 nonce_unscheduled: matches!(http_release, HttpRelease::NonceUnscheduled(_)),
                 #[cfg(feature = "order-locks")]
                 fence_uncertain_placements: venue.fence_uncertain_placements(),
+                #[cfg(feature = "order-locks")]
+                legs_lock_apart: venue.legs_lock_apart(),
                 #[cfg(feature = "release-domains")]
                 release_domain: V::http_release_domain(),
                 #[cfg(feature = "dispatch-nonce")]

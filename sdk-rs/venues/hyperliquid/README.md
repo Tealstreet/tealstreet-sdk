@@ -461,6 +461,18 @@ the stop itself. A take profit cancelled with the entry is named in the notice, 
 
 A resting, partly filled entry that nobody cancels still has no working stop for the filled part.
 
+## Attached stops name their entry (TEAL-1267)
+
+An attached stop or take profit carries `parent_id`, its entry's order ID, while that entry is listed
+and can still fill. The only source is the entry's own `children` (`frontendOpenOrders`,
+`orderStatus`); a stop that merely matches an entry's market, side or size names none. The link is kept
+by order ID (`Account::entry_of`), because stream rows carry no `children`, and moves to the new ID when
+a native modify replaces the entry. Between a placement and its first order read the stop names none.
+
+Once the entry has filled whole, or is gone for any reason, the stop names none again: it is then
+the position's, exactly as before this field existed. A linked stop is still an order of its own, so
+`Venue::legs_lock_apart` keeps commands on it, its sibling and its entry from excluding each other.
+
 ## Protective-edit mark freshness
 
 A protective cancel-then-place is vetoed at the cancel's release unless the mark
