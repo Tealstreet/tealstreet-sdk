@@ -152,6 +152,9 @@ pub struct Ack {
     pub enforcing: bool,
     pub grace_until: Option<u64>,
     pub boot_id: &'static str,
+    /// A partner session's open addresses; never evidence about the lease.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub open_addresses: Vec<String>,
 }
 
 struct Grace {
@@ -617,6 +620,7 @@ impl Users {
             enforcing: policy.enforce && grace_until.is_none(),
             grace_until,
             boot_id: self.boot_id,
+            open_addresses: Vec::new(),
         })
     }
     #[cfg(test)]
