@@ -66,6 +66,8 @@ pub mod section {
     pub const REQUEST_STATS: u16 = 35;
     /// Repeatable ORDERS companion: token string ref, account flag, count, symbol refs.
     pub const ORDERS_READ_TOKEN: u16 = 36;
+    /// Sparse option fields keyed by the same ticker row as TICKER_DELTAS.
+    pub const OPTION_TICKERS: u16 = 37;
 }
 
 pub mod status_flag {
