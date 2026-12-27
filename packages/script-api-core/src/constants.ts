@@ -58,6 +58,8 @@ const EXCHANGE_NAMES = [
   'lighter-robinhood',
   'mexc',
   'okx',
+  'okxspot',
+  'okxdemospot',
   'okxdemo',
   'okxeu',
   'okxeudemo',
