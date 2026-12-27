@@ -11,7 +11,7 @@ mod parity {
 
 use parity::book;
 use parity::wire::{Wire, diff};
-use safe_cex_enforced_risk::host::closed_trade::{SideAsk, SidePosition, TradesView};
+use safe_cex_enforced_risk::host::closed_trade::{SideAsk, SidePosition, TradesView, lists_live};
 use safe_cex_enforced_risk::host::maintainer::{
     Action, AmountLimits, CorePricing, Event, MaintainerState, OrdersRead, PassContext, PassStep,
     SendResult, SidePass, StoreView, opening_on_its_way, placement_amount_of,
@@ -45,7 +45,7 @@ const ACCOUNT: &str = "main";
 const SYMBOL: &str = "SYM";
 const T0: f64 = 1_765_800_000_000.0;
 /// Every family the oracle prints; one printed by only one side fails.
-const FAMILIES: [&str; 19] = [
+const FAMILIES: [&str; 20] = [
     "web.ownedRecord",
     "web.ownership",
     "web.autoStopOptionsOf",
@@ -60,6 +60,7 @@ const FAMILIES: [&str; 19] = [
     "web.closedTrade",
     "web.savedMaxLoss",
     "web.restingEntryStop",
+    "web.restingMaxLoss",
     "web.coinbase",
     "web.maintainerBooks",
     "web.blofinSlot",
@@ -385,6 +386,7 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
         "web.placementAmountOf" => placement_amount(input),
         "web.maintainer"
         | "web.restingEntryStop"
+        | "web.restingMaxLoss"
         | "web.maintainerBooks"
         | "web.blofinSlot"
         | "web.lateReplacement"
@@ -417,6 +419,7 @@ fn placement_amount(input: &Wire) -> Wire {
         private_live: true,
         orders_loaded: true,
         orders_stale: false,
+        positions_stale: false,
         account_orders_read_at: None,
         orders_read: &|_| OrdersRead::Pending,
         market: None,
@@ -448,12 +451,14 @@ enum Timer {
     Note,
 }
 
-/// The store beside its rows, as an event of `web.closedTrade` set it; `web.maintainer` never changes it.
+/// The store beside its rows, as an event of `web.closedTrade` or `web.restingMaxLoss` set it; `web.maintainer` never
+/// changes it.
 #[derive(Clone, Copy)]
 struct Loads {
     positions: bool,
     positions_complete: bool,
     orders_stale: bool,
+    positions_stale: bool,
     balance: bool,
     /// When the positions list was asked for; None until one is known.
     asked_at: Option<f64>,
@@ -551,6 +556,7 @@ impl Replay {
                 positions: true,
                 positions_complete: true,
                 orders_stale: false,
+                positions_stale: false,
                 balance: true,
                 asked_at: None,
                 tables: 0,
@@ -640,6 +646,7 @@ impl Replay {
                 self.follow();
             } else {
                 self.loads.positions_complete = !event.opt("incomplete").is_some_and(Wire::is_true);
+                self.loads.orders_stale = event.opt("stale").is_some_and(Wire::is_true);
             }
             self.schedule();
         }
@@ -652,6 +659,7 @@ impl Replay {
             positions: loaded.get("positions").is_true(),
             positions_complete: loaded.get("positionsComplete").is_true(),
             orders_stale: loaded.get("ordersStale").is_true(),
+            positions_stale: loaded.get("positionsStale").is_true(),
             balance: loaded.get("balance").is_true(),
             asked_at: Some(T0 + store.get("askedAt").num()),
             tables: store.get("table").num() as u64,
@@ -676,7 +684,11 @@ impl Replay {
             positions_loaded: self.loads.positions,
             positions_complete: self.loads.positions_complete,
             balance_loaded: self.loads.balance,
-            live: self.loads.live && !self.loads.orders_stale,
+            live: lists_live(
+                self.loads.live,
+                self.loads.orders_stale,
+                self.loads.positions_stale,
+            ),
             positions_requested_at: self.loads.asked_at,
             positions_undated: self.loads.tables,
             has_market: &|symbol| symbol == SYMBOL,
@@ -892,6 +904,7 @@ impl Replay {
                 private_live: self.loads.live,
                 orders_loaded: true,
                 orders_stale: self.loads.orders_stale,
+                positions_stale: self.loads.positions_stale,
                 account_orders_read_at: self.orders_read_at,
                 orders_read: &|_| OrdersRead::Pending,
                 market: Some(&self.market),
@@ -930,9 +943,12 @@ impl Replay {
                     }
                 }
                 Event::RetryAfter { k, delay_ms } => {
+                    let due = self.now + delay_ms + 100.0;
                     let retry = Timer::Retry(k);
-                    if !self.timers.iter().any(|(_, _, timer)| *timer == retry) {
-                        self.add_timer(self.now + delay_ms + 100.0, retry);
+                    let sooner = |(at, _, timer): &(f64, u64, Timer)| *timer == retry && *at <= due;
+                    if !self.timers.iter().any(sooner) {
+                        self.timers.retain(|(_, _, timer)| *timer != retry);
+                        self.add_timer(due, retry);
                     }
                 }
                 Event::CancelRetry { k } => self
@@ -1097,6 +1113,18 @@ fn warnings_by_time(output: &Wire) -> Wire {
     Wire::Obj(fields)
 }
 
+/// The changes of a resting entry the web moved its stop for in one `web.restingMaxLoss` case.
+fn resting_moves(input: &Wire, expected: &Wire) -> BTreeSet<String> {
+    let at = |row: &Wire| row.get("at").num();
+    let events = input.get("events").arr();
+    let sends = expected.get("sends").arr().iter();
+    sends
+        .filter(|send| send.get("kind").str() == "amend")
+        .filter_map(|send| events.iter().rev().find(|event| at(event) < at(send)))
+        .map(|event| event.get("kind").str().to_owned())
+        .collect()
+}
+
 /// What the web did in one `web.coinbase` case: each kind of write, and the short keys of its warnings.
 fn coinbase_reached(input: &Wire, expected: &Wire) -> BTreeSet<String> {
     let mut reached = BTreeSet::new();
@@ -1219,6 +1247,9 @@ fn check_oracle(label: &str, env: &[(&str, &str)]) -> Checked {
                     checked.reached.insert(format!("{venue} {said}"));
                 }
             }
+        }
+        if family == "web.restingMaxLoss" && expected.opt("$error").is_none() {
+            checked.reached.extend(resting_moves(input, expected));
         }
         if family == "web.coinbase" && expected.opt("$error").is_none() {
             checked.reached.extend(coinbase_reached(input, expected));
@@ -1409,6 +1440,15 @@ fn check_family(family: &str, shard: Option<(usize, usize)>) {
             );
         }
     }
+    if family == "web.restingMaxLoss" {
+        for wanted in ["entry", "resizeUp", "resizeDown", "moveEntry"] {
+            assert!(
+                checked.reached.contains(wanted),
+                "the draws no longer move a stop on {wanted}: {:?}",
+                checked.reached
+            );
+        }
+    }
     if family == "web.coinbase" {
         // a shard draws fewer cases, and still reaches each
         for wanted in [
@@ -1476,6 +1516,8 @@ web_family! {
     web_saved_max_loss_0 => "web.savedMaxLoss", shard 0 of 2;
     web_saved_max_loss_1 => "web.savedMaxLoss", shard 1 of 2;
     web_resting_entry_stop => "web.restingEntryStop";
+    web_resting_max_loss_0 => "web.restingMaxLoss", shard 0 of 2;
+    web_resting_max_loss_1 => "web.restingMaxLoss", shard 1 of 2;
     web_coinbase_0 => "web.coinbase", shard 0 of 4;
     web_coinbase_1 => "web.coinbase", shard 1 of 4;
     web_coinbase_2 => "web.coinbase", shard 2 of 4;

@@ -463,6 +463,7 @@ mod tests {
                 positions: true,
                 positions_complete: true,
                 orders_stale: false,
+                positions_stale: false,
             },
             coins: None,
             #[cfg(not(target_arch = "wasm32"))]

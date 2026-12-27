@@ -72,7 +72,12 @@ pub use safe_cex_venue_lighter::registration as lighter_registration;
 mod paradex_setup;
 #[cfg(feature = "txflow")]
 mod txflow_setup;
-#[cfg(any(feature = "phemex", feature = "okx", feature = "bybit"))]
+#[cfg(any(
+    feature = "phemex",
+    feature = "okx",
+    feature = "bybit",
+    feature = "bitget"
+))]
 pub use construction::HelperCapabilities;
 pub use construction::{
     BridgeConstruction, PublicMode, SetupMapping, remote_signing_policy, signer_setup_mapping,
@@ -1911,6 +1916,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                 credentials: identities.primary.clone(),
                 session_key: options.key.take().filter(|key| !key.is_empty()),
                 subaccount_id,
+                enable_option_markets: options.enable_option_markets,
             };
             config.validate().map_err(|error| invalid(&error))?;
             let mut engine = Engine::boxed(safe_cex_venue_derive::Derive::new(config), entropy)?;
@@ -3001,7 +3007,7 @@ pub struct EngineOptions {
     #[cfg(feature = "bybit")]
     #[serde(default)]
     pub enable_inverse_markets: bool,
-    #[cfg(feature = "bybit")]
+    #[cfg(any(feature = "bybit", feature = "derive"))]
     #[serde(default)]
     pub enable_option_markets: bool,
     #[cfg(feature = "coinbase")]
@@ -3312,6 +3318,20 @@ pub struct EndpointOptions {
 pub struct HyperliquidBuilder {
     pub address: String,
     pub fee_tenths_bps: u32,
+}
+
+/// Whether naming this `hyperliquidBuilder` builds the engine that naming none does.
+pub fn is_default_hyperliquid_builder(testnet: bool, address: &str, fee_tenths_bps: u64) -> bool {
+    #[cfg(feature = "hyperliquid")]
+    {
+        let default = Builder::default_for(testnet);
+        address.eq_ignore_ascii_case(&default.b) && fee_tenths_bps == u64::from(default.f)
+    }
+    #[cfg(not(feature = "hyperliquid"))]
+    {
+        let _ = (testnet, address, fee_tenths_bps);
+        false
+    }
 }
 
 #[cfg(feature = "lighter")]

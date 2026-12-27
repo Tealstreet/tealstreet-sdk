@@ -17,6 +17,14 @@ happen in later TEAL-657 rows.
 | `cli_gate.rs`, `port.rs`                                                                | `packages/cli-core/src/order/enforcedRisk/` (`gateCliAlgoStart` and its book)                            |
 | `host/`                                                                                 | the web host's `apps/web/src/order/enforcedRisk{Opening,AutoStop,AutoStopState,AutoStopExclusion}.ts`    |
 
+`spike/` is not a port: spike triggers (TEAL-750, `docs/plans/SPIKE_TRIGGERS_v1.md` in the monorepo)
+have no TypeScript, so its functional tests are the spec and the parity oracle does not cover it.
+`SpikeEngine` is a step machine every host drives (the page and the CLI through the wasm, the
+DELEGATED resident natively): it watches last prices, claims a firing (`Step::Record`) and sends
+nothing until the host reports the claim landed, then plans one order at a time for the host's own
+gated write path. A `close` after a market order waits until the position the host shows has moved.
+Nothing hosts it yet; the wasm export and the resident's `SpikeFactory` are later phases.
+
 `host::lease_key` derives the key a venue account's automation lease is held under (TEAL-750), byte
 for byte what the web's `autoStopLeaseKey` returns, so a page, the CLI and the resident contend for
 one key. Its tests pin keys the TypeScript produced. The TypeScript copy goes when the web calls this.
@@ -107,7 +115,7 @@ CI runs it on every SDK PR in `.github/workflows/nx-integration.yml`, against NX
 overlaid, through `harness/run-all-checks.mjs` like every CI cargo test. Elsewhere its checks are `#[ignore]`d,
 and run without `ENFORCED_RISK_NX_ROOT` they fail rather than pass. There is one test per family, and the
 maintainer family runs as four shards (`ENFORCED_RISK_PARITY_SHARD=k/n` in the oracle) so each stays under the
-120 s per-test cap. `web.restingEntryStop` is the same maintainer drawn around resting entries. `web.coinbase` is the maintainer on Coinbase alone, whose venue refuses half the cancels; each of its shards must still move, shrink, clear and take back a stop. `web_families_match` holds the oracle's family list to `FAMILIES` in both directions. The
+120 s per-test cap. `web.restingEntryStop` is the same maintainer drawn around resting entries, and `web.restingMaxLoss` around one on a flat side whose balance moves. `web.coinbase` is the maintainer on Coinbase alone, whose venue refuses half the cancels; each of its shards must still move, shrink, clear and take back a stop. `web_families_match` holds the oracle's family list to `FAMILIES` in both directions. The
 oracle's stderr and the full divergent cases go to files under `target/tmp/enforced-risk-web-parity/`, never to
 the log, because CI runs in a public mirror's job and the oracle is private NX code. The log
 lists every divergent case with where and how it first differs, never the values, so two runs can be compared. The shared core resolves
@@ -155,6 +163,12 @@ closed and reopened too fast to be seen flat still keeps the old wait (TEAL-1063
 stop). Once a move lands its warning goes, and a stop still refused is warned about in its own words,
 kept on its backoff. A replacement with
 no answer warns `auto_move_unanswered` and keeps the warning until the stop rests or the side is flat.
+
+**Every pass waits for a refused move, not only the retry** (`move_holds`, TEAL-1176; the web's `moveRetries.held`). The
+stop whose move or resize was refused is left as it is until that move's own wait ends, while its warning stays; the side's
+other stops are still moved, and none stretches another's wait. A stop's price moves and resizes are held apart (`move_key`):
+a refused resize never holds back a price move. Hosts run a side's earliest `Event::RetryAfter`. A side with no stop is still sent one at once, and so is a tighter price, or a bigger size, once the
+position has grown since the refused one was asked. An opening's tighten never waits.
 
 **A side has one recheck, and its earliest wait wins** (`Event::RecheckAfter`, TEAL-1086). A host never lets a later one put off a
 nearer one, and nothing cancels it, since another wait may rest on it. In turn every pass, as it ends, asks again for the waits it may
@@ -316,14 +330,15 @@ move never amends them (TEAL-633). The rule and its cases are the web's (NX `app
 a side not proven flat freezes too without touching an open trade's record, a percentage max loss is read
 without the walk when the walk cannot price the entries, and an opening the live book holds, in its
 `extra_entries` or its own rows, counts as an entry until the venue's list shows it.
-`host/flat_side_tests.rs` holds the cases; the web parity never moves the balance or drops
-`positionsComplete`, so it does not.
+`host/flat_side_tests.rs` holds the cases, and `web.restingMaxLoss` replays them against the web: the balance
+moves, the entry is resized and repriced, positions go incomplete and the order list goes out of date (TEAL-1011).
 
 The wait on an out-of-date order list is the web's (`staleOrdersWaited`): 15 s, counted apart while the
 private connection is up and down, and started over once by an outage that long or by a drop after a
 steady minute. The host tells the connection with `note_connection`; without it the wait runs on the
 clock alone. A host that runs no round on every frame runs one when the wait ends
-(`stale_orders_wait_ends`).
+(`stale_orders_wait_ends`). It never holds BloFin's `102114` over to the next trade: that refusal ends with
+its position, once a complete positions list shows the side closed, however old the order list is (TEAL-1011).
 
 ### A closed trade's max loss
 
@@ -336,7 +351,8 @@ another balance. The rule is the web's (`host/closed_trade.rs`, NX `autoStopClos
 - The exchange answers that the side is flat (`take_side_asks`, `note_side_answer`). It counts for the record it was
   asked about, though a row shows by the time it arrives. `Open`, `Unlisted` and a failed read keep the record; the
   host asks again after 15 s, doubling to 5 min.
-- A complete list without the side, on a live connection. A record held before this engine read its first list ends with
+- A complete list without the side, on a live connection: the private one is up and neither `ordersStale` nor
+  `positionsStale` is set, since a list read across a gap can miss a trade (TEAL-1099). A record held before this engine read its first list ends with
   the first one asked for since, as after a restart. One that came later needs a list that lands 2 s or more after the
   side was first seen empty, since an exchange can lag a trade that just opened, and that was asked for after the record
   came or the row was last seen (`positions_requested_at`). A stream's list has no such date (`positions_undated`).

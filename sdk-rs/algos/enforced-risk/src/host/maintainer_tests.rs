@@ -302,6 +302,7 @@ fn a_failed_move_is_retried_with_a_doubling_wait_until_it_lands() {
     for _ in 0..7 {
         world.pass();
         waits.extend(retries(&mut world));
+        world.advance(60_000.0);
     }
     assert_eq!(
         waits,
@@ -334,6 +335,8 @@ fn after_failed_moves(orders: Vec<Order>, size: Option<f64>) -> World {
     world.venue = Box::new(|_, _| fail("amend refused"));
     for _ in 0..6 {
         world.pass();
+        // a refused move is sent again only once its wait ends (TEAL-1176)
+        world.advance(60_000.0);
     }
     assert_eq!(retries(&mut world).last(), Some(&60_000.0));
     world
@@ -413,6 +416,8 @@ fn a_landed_move_leaves_the_refused_first_stops_warning() {
     ]);
     world.venue = Box::new(|_, _| fail("amend refused"));
     world.pass();
+    // the move's wait ends well before the first stop's
+    world.advance(4_000.0);
     world.venue = listing_venue();
     world.pass();
     let said: Vec<String> = world.warnings().into_iter().map(|w| w.text).collect();
@@ -502,6 +507,7 @@ fn a_failure_with_positions_unread_keeps_the_wait() {
     for complete in [true, true, false, true] {
         world.positions_complete = complete;
         world.pass();
+        world.advance(60_000.0);
     }
     assert_eq!(
         retries(&mut world),
@@ -1666,6 +1672,86 @@ fn blofin_duplicate_stop_ignores_a_cancellation_in_a_stale_view() {
     );
 }
 
+/// One look of the host at the account: its round, then the side's pass where the symbol still holds something.
+fn round_and_pass(world: &mut World) {
+    let symbols = world.maintainer.begin_account_round(
+        &mut world.state,
+        ACCOUNT,
+        &world.exchange,
+        &world.orders,
+        &world.positions,
+        true,
+        world.positions_complete,
+        true,
+        world.orders_stale,
+        &|_, _| false,
+        world.now,
+    );
+    if symbols.iter().any(|symbol| symbol == SYMBOL) {
+        world.pass();
+    }
+}
+
+// TEAL-1011: BloFin's refusal says that position's slot was taken, and the slot goes with the position. An
+// out-of-date order list says nothing of the next one, so its first stop is not held for it.
+#[test]
+fn blofin_a_new_position_gets_its_stop_at_once_on_a_stale_list() {
+    // the old trade seen closed while the list is stale, and the list stale or current again when the next one opens
+    for current_again in [false, true] {
+        let mut world = blofin_refusing_duplicate_stops();
+        world.orders_stale = true;
+        world.advance(1_000.0);
+        round_and_pass(&mut world);
+        assert_eq!(world.placed().len(), 1, "the refused trade is held");
+        world.positions = Vec::new();
+        round_and_pass(&mut world);
+        assert!(!world.maintainer.has_blofin_stop_slot_hold());
+        world.advance(1_000.0);
+        world.positions = vec![long(1.0)];
+        world.orders_stale = !current_again;
+        world.venue = Box::new(ok_venue);
+        round_and_pass(&mut world);
+        assert_eq!(world.placed().len(), 2, "current again: {current_again}");
+        assert!(world.cancelled().is_empty());
+    }
+}
+
+// TEAL-1011: refused on the stale list, the new position has a stop: it is looked for again, not sent again.
+#[test]
+fn blofin_a_new_position_refused_on_a_stale_list_waits_for_the_next_read() {
+    let mut world = blofin_refusing_duplicate_stops();
+    world.orders_stale = true;
+    world.positions = Vec::new();
+    round_and_pass(&mut world);
+    world.positions = vec![long(1.0)];
+    for _ in 0..30 {
+        round_and_pass(&mut world);
+        world.advance(10_000.0);
+    }
+    assert_eq!(world.placed().len(), 2, "one send, refused once");
+    // the read lists the stop the venue spoke of: nothing joins it, and nothing cancels it
+    world.orders_stale = false;
+    world.orders_read_at = Some(world.now);
+    world.set_orders(vec![full("trader", 57_000.0)]);
+    round_and_pass(&mut world);
+    world.advance(FIRST_STOP_MAX_BACKOFF_MS);
+    round_and_pass(&mut world);
+    assert_eq!(world.sent.len(), 2);
+}
+
+// TEAL-1011: a missing row on a list not proven complete ends no trade, so its refusal still stands.
+#[test]
+fn blofin_a_position_not_proven_closed_keeps_its_refusal_on_a_stale_list() {
+    let mut world = blofin_refusing_duplicate_stops();
+    world.orders_stale = true;
+    world.positions_complete = false;
+    world.positions = Vec::new();
+    round_and_pass(&mut world);
+    world.positions = vec![long(1.0)];
+    round_and_pass(&mut world);
+    assert_eq!(world.placed().len(), 1);
+}
+
 // TS: "does not loosen a stop another session has just tightened for an add it cannot see"
 #[test]
 fn holds_loosening_after_another_session_tightens() {
@@ -2070,6 +2156,7 @@ fn view_of<'a>(
         private_live: true,
         orders_loaded: true,
         orders_stale: false,
+        positions_stale: false,
         account_orders_read_at: None,
         orders_read: &|_| OrdersRead::Pending,
         market: Some(market),
@@ -2300,6 +2387,7 @@ fn a_tighten_moves_only_looser_own_stops() {
         private_live: true,
         orders_loaded: true,
         orders_stale: false,
+        positions_stale: false,
         account_orders_read_at: None,
         orders_read: &|_| OrdersRead::Pending,
         market: Some(&world.market),
@@ -3423,6 +3511,7 @@ fn a_failed_pre_entry_tighten_records_the_gate_refusal_behind_it() {
             private_live: true,
             orders_loaded: true,
             orders_stale: false,
+            positions_stale: false,
             account_orders_read_at: None,
             orders_read: &|_| OrdersRead::Pending,
             market: Some(&world.market),
@@ -4497,6 +4586,9 @@ fn another_refusal_of_an_entrys_stop_is_sent_again() {
     let limited = || fail("Too many visits. Exceeded the API Rate Limit.");
     for mut world in [part_filled_entry(limited), part_filled_entry(unknown)] {
         world.pass();
+        world.pass();
+        assert_eq!(moves_of(&world, "e1__stop_loss"), 1, "held");
+        world.advance(60_000.0);
         world.pass();
         assert_eq!(moves_of(&world, "e1__stop_loss"), 2);
     }

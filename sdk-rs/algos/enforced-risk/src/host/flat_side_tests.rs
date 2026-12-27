@@ -37,6 +37,7 @@ pub(super) struct Scene {
     pub(super) private_live: bool,
     pub(super) orders_loaded: bool,
     pub(super) orders_stale: bool,
+    pub(super) positions_stale: bool,
     pub(super) balance: f64,
     /// The market's price.
     pub(super) last: f64,
@@ -75,6 +76,7 @@ impl Scene {
             private_live: true,
             orders_loaded: true,
             orders_stale: false,
+            positions_stale: false,
             balance: 10_000.0,
             last: 60_000.0,
             max_loss: percent(1.0),
@@ -154,6 +156,7 @@ impl Scene {
             private_live: self.private_live,
             orders_loaded: self.orders_loaded,
             orders_stale: self.orders_stale,
+            positions_stale: self.positions_stale,
             account_orders_read_at: None,
             orders_read: &|_| OrdersRead::Pending,
             market: Some(&market),
@@ -637,6 +640,37 @@ fn a_moved_entry_moves_its_stop_and_keeps_its_max_loss() {
     // the same 100 of loss from an entry 1,000 lower; 50 would land about 5,000 nearer
     assert!((moves[0] - (before - 1_000.0)).abs() < 100.0);
     assert_eq!(scene.frozen(true), Some(100.0));
+}
+
+// TEAL-1011: the record is a loss, not a price, so a resized entry's stop still moves, by the size alone.
+#[test]
+fn a_resized_entry_moves_its_stop_and_keeps_its_max_loss() {
+    for positions_complete in [true, false] {
+        for (size, distance) in [(0.02, 5_000.0), (0.005, 20_000.0)] {
+            let mut scene = Scene::new();
+            scene.positions_complete = positions_complete;
+            scene.round();
+            // the balance moves too: only the entry's size may move the stop
+            scene.balance = 5_000.0;
+            for row in &mut scene.orders {
+                *row = Rc::new(Order {
+                    amount: size,
+                    remaining: size,
+                    ..Order::clone(row)
+                });
+            }
+            let moves = scene.round();
+            assert_eq!(moves.len(), 1, "size {size}");
+            // 100 of loss from 59,000, less the fees; at 1% of the new balance it would be half as far
+            let from = 59_000.0 - moves[0];
+            assert!(
+                from < distance && from > distance * 0.95 - 100.0,
+                "size {size}: {from}"
+            );
+            assert_eq!(scene.frozen(true), Some(100.0));
+            assert_eq!(scene.round(), Vec::<f64>::new(), "it then holds");
+        }
+    }
 }
 
 // Rust only: TEAL-1039's wait for a balance leaves a resting entry's stop and record as they are.

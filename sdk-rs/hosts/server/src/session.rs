@@ -1483,7 +1483,7 @@ impl Session {
                 );
                 out.send(envelope::error(name, "not sent: invalid order frame"));
             }
-            Log::warn("invalid envelope");
+            Log::warn(&format!("invalid envelope: {}", envelope::frame_kind(text)));
             return Ok(());
         };
         let authenticated = self.identity.user.is_some();
@@ -4849,7 +4849,13 @@ mod tests {
             public_only: Some(true),
             ..init
         };
+        let standalone_spot = || InitPayload {
+            exchange_name: "hyperliquidspot".into(),
+            ..hyperliquid_init()
+        };
         for init in [
+            standalone_spot(),
+            public(standalone_spot()),
             acct_init(),
             public(acct_init()),
             InitPayload {
@@ -4866,7 +4872,14 @@ mod tests {
             assert!(flowstack.pending_verifications.is_empty(), "no proof began");
         }
         assert_eq!(registry.account_count(), 0);
-        flowstack.init(public(hyperliquid_init())).await.unwrap();
+        // Spot opens inside the one Hyperliquid account.
+        let with_spot = flowstack.permitted_settings(InitPayload {
+            enable_spot_markets: Some(true),
+            ..hyperliquid_init()
+        });
+        let options = crate::accounts::engine_options(&with_spot, false);
+        assert_eq!(options["enableSpotMarkets"], true);
+        flowstack.init(public(with_spot)).await.unwrap();
         assert_eq!(delegated_answer(&mut sent).0, None);
         assert_eq!(registry.account_count(), 1);
         // Moving that account to another exchange is refused, and leaves it running.

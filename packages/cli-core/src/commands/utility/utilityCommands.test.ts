@@ -23,7 +23,7 @@ import { BudgetCommand } from './BudgetCommand';
 import { SimulationCommand } from './SimulationCommand';
 import { MemoryPreprocessStore } from '../../preprocess/memoryStore';
 import type { CommandContext } from '../Command';
-import type { CLIPlatformAdapter } from '../../types';
+import type { CLIPlatformAdapter, ExchangeLike } from '../../types';
 
 function makeAdapter(): CLIPlatformAdapter {
   return {
@@ -909,6 +909,87 @@ describe('ClearCommand', () => {
 });
 
 // ─── WhitelistCommand / UnwhitelistCommand ───────────────────────────
+
+/** A connected Bybit account, so typed symbols resolve through safe-cex (TEAL-582). */
+const onBybit = (args: string[], store: MemoryPreprocessStore, adapter?: CLIPlatformAdapter): CommandContext => ({
+  ...ctx(args, store, adapter),
+  exchange: {
+    name: 'bybit',
+    store: {
+      markets: [
+        { id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', active: true },
+        { id: 'BTCPERP', symbol: 'BTCPERP', base: 'BTC', quote: 'USDC', active: true },
+      ],
+      tickers: [],
+    },
+  } as unknown as ExchangeLike,
+});
+
+describe('whitelist and fatfinger read symbols the way orders do', () => {
+  it('stores the market a typed symbol resolves to, which is what close and orders check', async () => {
+    const store = new MemoryPreprocessStore();
+    await new WhitelistCommand().execute(onBybit(['whitelist', 'btc'], store));
+    await new FatfingerCommand().execute(onBybit(['fatfinger', '0.5', 'BYBIT:BTCUSDC.P'], store));
+    expect(store.getWhitelist()).toEqual(['BTCUSDT']);
+    expect(store.getFatfingers()).toEqual({ BTCPERP: 0.5 });
+  });
+
+  it('refuses text that reads as another market here, so no entry caps nothing or the wrong market', async () => {
+    // The lists are shared by every account: BTC-PERP typed on a Bybit focus may mean Hyperliquid's,
+    // and stored as typed it would cap nothing on Bybit, where `buy BTC-PERP` trades BTCUSDT.
+    const store = new MemoryPreprocessStore();
+    store.setFatfinger('BTCPERP', 0.5);
+    const attempts: [FatfingerCommand | WhitelistCommand, string[]][] = [
+      [new FatfingerCommand(), ['fatfinger', '10', 'BTC-PERP']],
+      [new FatfingerCommand(), ['fatfinger', '10', 'HYPERLIQUID:BTCUSDC.P']],
+      [new FatfingerCommand(), ['fatfinger', '0.01', 'BTC/USDT:USDT']],
+      [new WhitelistCommand(), ['whitelist', 'BTC-USDT']],
+    ];
+    for (const [cmd, args] of attempts) {
+      const r = await cmd.execute(onBybit(args, store));
+      expect(r.success, args.join(' ')).toBe(false);
+    }
+    expect(store.getFatfingers()).toEqual({ BTCPERP: 0.5 });
+    expect(store.getWhitelist()).toEqual([]);
+    const r = await new FatfingerCommand().execute(onBybit(['fatfinger', '10', 'HYPERLIQUID:BTCUSDC.P'], store));
+    expect(r.error).toBe(
+      "HYPERLIQUID:BTCUSDC.P reads as BTCPERP on bybit, so nothing was stored. To guard BTCPERP, run: fatfinger 10 BTCPERP. To guard another account's HYPERLIQUID:BTCUSDC.P, focus that account first.",
+    );
+  });
+
+  it('keeps text no market here matches as typed, for the account that lists it', async () => {
+    const store = new MemoryPreprocessStore();
+    await new WhitelistCommand().execute(onBybit(['whitelist', 'nope'], store));
+    expect(store.getWhitelist()).toEqual(['NOPE']);
+  });
+
+  it('removes the entry named exactly before the one the focused account resolves to', async () => {
+    const store = new MemoryPreprocessStore();
+    store.addToWhitelist('BTCUSDT');
+    store.addToWhitelist('BTC-PERP');
+    store.setFatfinger('BTCUSDT', 1);
+    store.setFatfinger('BTC-PERP', 2);
+    await new UnwhitelistCommand().execute(onBybit(['unwhitelist', 'BTC-PERP'], store));
+    await new UnfatfingerCommand().execute(onBybit(['unfatfinger', 'BTC-PERP'], store));
+    expect(store.getWhitelist()).toEqual(['BTCUSDT']);
+    expect(store.getFatfingers()).toEqual({ BTCUSDT: 1 });
+  });
+
+  it('removes by the resolved market, or by an entry stored as typed before symbols resolved', async () => {
+    const store = new MemoryPreprocessStore();
+    store.addToWhitelist('BTCUSDT');
+    store.addToWhitelist('ETH');
+    store.setFatfinger('BTC', 1);
+    const adapter = makeAdapter();
+    await new UnwhitelistCommand().execute(onBybit(['unwhitelist', 'btc'], store, adapter));
+    await new UnwhitelistCommand().execute(onBybit(['unwhitelist', 'eth'], store, adapter));
+    await new UnfatfingerCommand().execute(onBybit(['unfatfinger', 'btc'], store, adapter));
+    expect(store.getWhitelist()).toEqual([]);
+    expect(store.getFatfingers()).toEqual({});
+    expect(adapter.printSuccess).toHaveBeenCalledWith('Removed ETH from whitelist');
+    expect(adapter.printSuccess).toHaveBeenCalledWith('Removed fatfinger on BTC');
+  });
+});
 
 describe('WhitelistCommand', () => {
   let cmd: WhitelistCommand;

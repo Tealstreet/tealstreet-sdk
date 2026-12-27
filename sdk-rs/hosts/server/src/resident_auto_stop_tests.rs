@@ -275,6 +275,7 @@ pub(crate) fn long_store() -> AlgoStore {
         positions: true,
         positions_complete: true,
         orders_stale: false,
+        positions_stale: false,
     });
     store
 }
@@ -1292,6 +1293,7 @@ async fn a_turn_off_taken_with_its_turn_on_forgets_the_moves_wait() {
         world.resident.rechecks.clear();
         world.round(true).await;
         assert_eq!(wait(&world), expected);
+        clock.0.set(clock.0.get() + expected);
     }
     for (revision, on) in [(2, false), (3, true)] {
         world
@@ -1342,6 +1344,22 @@ async fn a_long_recheck_never_holds_back_a_moves_retry() {
         assert_eq!(world.resident.rechecks.get("k"), Some(&180_100.0));
     }
     assert_eq!(due, vec![2_100.0, 2_100.0]);
+}
+
+// Each refused move has its own wait, so a side's nearest retry is the one that counts (TEAL-1176)
+#[tokio::test]
+async fn a_later_retry_never_puts_off_a_nearer_one() {
+    let mut world = world();
+    for delays in [[2_000.0, 60_000.0], [60_000.0, 2_000.0]] {
+        world.resident.rechecks.clear();
+        for delay_ms in delays {
+            let k = "k".to_owned();
+            let retry = Event::RetryAfter { k, delay_ms };
+            world.resident.on_event(retry, 0.0);
+        }
+        let due: Vec<f64> = world.resident.rechecks.values().copied().collect();
+        assert_eq!(due, vec![2_100.0]);
+    }
 }
 
 // TS recheckAfter: a side's earliest wait wins, whichever was asked for last (TEAL-1086)
@@ -1645,6 +1663,40 @@ async fn the_first_complete_list_after_a_restart_ends_an_unseen_trade_where_ther
         world.resident.follow_trades(false),
         "the connection wakes it"
     );
+    assert_eq!(frozen_value(&world.resident), None);
+}
+
+// TEAL-1099: a list the private stream missed changes to is no proof that the trade is over.
+#[tokio::test]
+async fn an_out_of_date_list_ends_no_unseen_trade() {
+    let _clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    // held before the engine has read a list, as after a restart
+    world.venue.store.borrow_mut().positions.clear();
+    world
+        .venue
+        .store
+        .borrow_mut()
+        .loaded
+        .as_mut()
+        .unwrap()
+        .positions = false;
+    world.resident.deliver(&frozen_long(1));
+    assert!(!world.resident.follow_trades(true));
+    let show = |world: &World, orders_stale, positions_stale| {
+        let mut store = world.venue.store.borrow_mut();
+        store.positions_requested_at = Some(1_000_001.0);
+        let loaded = store.loaded.as_mut().unwrap();
+        loaded.positions = true;
+        (loaded.orders_stale, loaded.positions_stale) = (orders_stale, positions_stale);
+    };
+    for (orders_stale, positions_stale) in [(false, true), (true, false)] {
+        show(&world, orders_stale, positions_stale);
+        assert!(!world.resident.follow_trades(true));
+        assert_eq!(frozen_value(&world.resident), Some(25.0));
+    }
+    show(&world, false, false);
+    assert!(world.resident.follow_trades(true));
     assert_eq!(frozen_value(&world.resident), None);
 }
 
@@ -5620,6 +5672,7 @@ async fn a_client_joining_during_a_write_hears_client_after_the_hold_then_settle
 async fn places_the_auto_stop_on_mark_where_the_venue_offers_it() {
     for (venue, source) in [
         ("bybit", Some(engine::StopTriggerType::MarkPrice)),
+        ("paper", Some(engine::StopTriggerType::MarkPrice)),
         ("blofin", Some(engine::StopTriggerType::MarkPrice)),
         ("apexomni", None),
         ("hyperliquid", None),
@@ -6470,12 +6523,12 @@ async fn the_traders_whole_stop_sent_with_a_take_profit_stays_the_traders() {
 /// account's resident too, unless the send is proven to have done nothing.
 #[tokio::test]
 async fn the_traders_whole_stop_takes_the_slot_unless_it_is_refused() {
-    for venue in ["bybit", "woo", "blofin", "okx"] {
+    for venue in ["bybit", "paper", "woo", "blofin", "okx"] {
         for (refused, rebuilt) in [(false, false), (true, false), (false, true), (true, true)] {
             let clock = ClockGuard::at(1_000_000.0);
             let holds = Holds::default();
             let (mut world, trigger) = with_own_stop(venue, holds.clone()).await;
-            if venue == "bybit" {
+            if matches!(venue, "bybit" | "paper") {
                 world.venue.store.borrow_mut().orders[0]
                     .extra
                     .get_or_insert_default()

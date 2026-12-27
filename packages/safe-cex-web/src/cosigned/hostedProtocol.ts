@@ -29,6 +29,9 @@ const ECHO_FRAME_PREFIX = '{"t":"echo"';
 /** The server is moving its clients elsewhere: the session is released, not parked. */
 export const DRAINING_CLOSE_CODE = 4100;
 
+/** The server does not accept this socket's access token, or it has run out. */
+export const TOKEN_REFUSED_CLOSE_CODE = 1008;
+
 export const PING_INTERVAL_MS = 5_000;
 // Any inbound frame counts as life and the server echoes every 2s, so this much
 // total silence is a dead socket, not TCP retransmit backoff on a bad link,
