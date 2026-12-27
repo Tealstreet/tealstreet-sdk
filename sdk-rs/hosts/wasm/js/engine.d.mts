@@ -142,7 +142,7 @@ export function enforcedRiskCall(op: string, input: string): string;
  * {liquidationPrice?})[], positionsLoaded, positionsComplete, balanceLoaded? (`!== false`),
  * positionsUndated? (complete lists seen so far, counted), positionsRequestedAt?, privateLive?
  * (initialized and healthy, each `!== false`), ordersLoaded? (`!== false`), ordersRead?
- * (`=== true`), ordersStale?, accountOrdersReadAt? (`store.ordersReadCover('')`), nativeRemaining?,
+ * (`=== true`), ordersStale?, positionsStale?, accountOrdersReadAt? (`store.ordersReadCover('')`), nativeRemaining?,
  * trades: {[symbol]: TradeSpec (positions and orders may be left out: the view's are used)},
  * plannedStops?, sentBrackets?: {[symbol]: {long?, short?}}, ledger?, chases?, twaps?,
  * unprovenFills?: string[] (symbols with fills the position is not yet seen to hold: a stop there

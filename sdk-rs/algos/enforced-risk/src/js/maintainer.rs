@@ -57,6 +57,7 @@ struct ViewData {
     /// `store.loaded.orders === true`, where `orders_loaded` is `!== false`.
     orders_read: bool,
     orders_stale: bool,
+    positions_stale: bool,
     account_orders_read_at: Option<f64>,
     native: BTreeMap<String, f64>,
     markets: BTreeMap<String, Market>,
@@ -188,6 +189,7 @@ fn view_of(view: &Wire, state: &AutoStopState, account: &str, now: f64) -> Res<V
             .opt("ordersRead")
             .map_or(orders_loaded, |read| read.is_true()),
         orders_stale: view.get("ordersStale").is_true(),
+        positions_stale: view.get("positionsStale").is_true(),
         account_orders_read_at: view.maybe("accountOrdersReadAt")?,
         native: view.maybe("nativeRemaining")?.unwrap_or_default(),
         markets,
@@ -215,6 +217,7 @@ impl ViewData {
             private_live: self.private_live,
             orders_loaded: self.orders_loaded,
             orders_stale: self.orders_stale,
+            positions_stale: self.positions_stale,
             account_orders_read_at: self.account_orders_read_at,
             // the CLI never waits on a causal read before a first stop (`reads_first` is the resident's)
             orders_read: &|_| OrdersRead::Unprovable,

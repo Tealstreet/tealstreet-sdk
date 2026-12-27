@@ -59,7 +59,7 @@ pub struct TradesView<'a> {
     pub positions_loaded: bool,
     pub positions_complete: bool,
     pub balance_loaded: bool,
-    /// The private connection is up and the order list is not out of date.
+    /// [`lists_live`].
     pub live: bool,
     /// When the read that last proved the list complete was asked for, or earlier.
     pub positions_requested_at: Option<f64>,
@@ -67,6 +67,11 @@ pub struct TradesView<'a> {
     pub positions_undated: u64,
     /// A market gone from the list says nothing of its positions.
     pub has_market: &'a dyn Fn(&str) -> bool,
+}
+
+/// The private connection is up and neither list is out of date.
+pub fn lists_live(private_live: bool, orders_stale: bool, positions_stale: bool) -> bool {
+    private_live && !orders_stale && !positions_stale
 }
 
 /// One side whose position the exchange itself must be asked for.
@@ -323,7 +328,7 @@ impl AutoStopState {
             positions_loaded: view.positions_loaded,
             positions_complete: view.positions_complete,
             balance_loaded: view.balance_loaded,
-            live: view.private_live && !view.orders_stale,
+            live: lists_live(view.private_live, view.orders_stale, view.positions_stale),
             positions_requested_at: view.positions_requested_at,
             positions_undated: view.positions_undated,
             has_market: &|_| view.market.is_some(),

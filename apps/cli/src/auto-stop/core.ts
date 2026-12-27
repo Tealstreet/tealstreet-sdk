@@ -36,6 +36,8 @@ export interface AutoStopStoreView {
   /** `loaded.orders === true`, where `ordersLoaded` is `!== false`. */
   readonly ordersRead: boolean;
   readonly ordersStale: boolean;
+  /** `loaded.positionsStale`: a private stream gap may have outdated the positions list. */
+  readonly positionsStale: boolean;
   /** When the account's whole order list now shown was asked for. */
   readonly accountOrdersReadAt?: number;
   readonly nativeRemaining: Readonly<Record<string, number>>;

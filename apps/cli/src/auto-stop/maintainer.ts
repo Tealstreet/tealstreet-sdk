@@ -439,6 +439,7 @@ const accountRowsOf = (exchange: ExchangeLike) => {
     ordersLoaded: store.loaded?.orders !== false,
     ordersRead: store.loaded?.orders === true,
     ordersStale: store.loaded?.ordersStale === true,
+    positionsStale: store.loaded?.positionsStale === true,
     ...(readAt !== undefined ? { accountOrdersReadAt: readAt } : {}),
     nativeRemaining: Object.fromEntries(orders.map((o) => [o.id, o.extra?.remainingNative ?? o.remaining])),
   };
@@ -1451,6 +1452,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       loaded?.balance,
       loaded?.orders,
       loaded?.ordersStale,
+      loaded?.positionsStale,
       socketHealth?.privateInitialized,
       socketHealth?.privateHealthy,
       socketHealth?.privateCloseCountTotal,
