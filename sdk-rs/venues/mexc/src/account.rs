@@ -5,12 +5,16 @@ use safe_cex_engine::ControlFrame;
 use safe_cex_engine::Level;
 use safe_cex_engine::coverage::{RowReports, SnapshotBuilder};
 use safe_cex_engine::error::{ErrorKind, VenueError};
+use safe_cex_engine::fresh_positions::{self, FreshPositions};
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
 use safe_cex_engine::socket::{Config, Supervisor, Tick};
 use safe_cex_engine::{Cx, Fill, FillFinancials, Method, Response, SocketId, TimerId};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+/// How soon `readPositions` tries again after a newer stream row overtook a read.
+const FRESH_POSITIONS_RETRY_MS: f64 = 500.0;
 
 #[derive(Clone, Copy, Default)]
 pub struct Rails {
@@ -74,6 +78,10 @@ pub struct Snapshot {
     pub assets: SnapshotBuilder<String, (String, Balance)>,
     pub full: bool,
     pub native_ids: Vec<(String, String)>,
+    /// Owned positions on markets outside the catalogue.
+    pub unlisted: Vec<String>,
+    /// A position row could not be read.
+    pub unreadable: bool,
 }
 #[derive(Default)]
 pub struct Account {
@@ -107,6 +115,10 @@ pub struct Account {
     pub auth_rejected: bool,
     pub fills: HashMap<String, f64>,
     pub paused_until: f64,
+    /// Numbers every positions read, so `readPositions` can name one it may trust.
+    positions_read: u32,
+    pub(crate) fresh_positions: FreshPositions,
+    fresh_positions_timer: Option<TimerId>,
     /// `coin:`/`position:`/`order:` + identity (empty when unreadable) of skips already logged.
     skip_logged: RowReports<String>,
 }
@@ -209,6 +221,9 @@ impl MexcFutures {
             return;
         }
         self.account.in_flight.insert(scope);
+        if scope == Scope::Positions {
+            self.account.positions_read += 1;
+        }
         let snapshot = Box::new(Snapshot {
             symbol,
             scope,
@@ -221,6 +236,8 @@ impl MexcFutures {
             assets: SnapshotBuilder::default(),
             full,
             native_ids: vec![],
+            unlisted: vec![],
+            unreadable: false,
         });
         self.snapshot_page(cx, snapshot);
     }
@@ -898,6 +915,7 @@ impl MexcFutures {
                         ] {
                             snapshot.positions.reject(Some(id));
                         }
+                        snapshot.unlisted.push(symbol.clone());
                         if self.malformed_markets.contains(&symbol) {
                             snapshot.bad = true;
                             cx.notice(Level::Warn, code::SNAPSHOT_DISCARDED, "MEXC owned position market unavailable; preserving previous snapshot");
@@ -917,6 +935,7 @@ impl MexcFutures {
                 }
                 // An unreadable position keeps its stored legs.
                 Err(_) => {
+                    snapshot.unreadable = true;
                     cx.store.invalidate_positions();
                     let symbol = serde_json::from_str::<RowIdentity<'_>>(item)
                         .ok()
@@ -1060,6 +1079,7 @@ impl MexcFutures {
         if startup_read && let Some(error) = auth_rejection(response.body, read_key) {
             self.account.auth_rejected = true;
             self.account.in_flight.clear();
+            self.account.fresh_positions.failed(cx, 0, u32::MAX, &error);
             self.account.staged.clear();
             self.account.stage_mask = 0;
             self.account.full_failed = true;
@@ -1283,8 +1303,8 @@ impl MexcFutures {
                         }
                     }
                     Scope::Positions => {
-                        let complete = s.positions.rejected() == 0
-                            && s.revision >= self.account.position_revision;
+                        let current = s.revision >= self.account.position_revision;
+                        let complete = s.positions.rejected() == 0 && current;
                         let mapped = mapped_ids(&s.positions, |p| &p.symbol);
                         self.rearm_skips("position:", s.positions.rejected() == 0, mapped);
                         // Rejected rows keep their stored legs; newer stream rows still win.
@@ -1337,6 +1357,16 @@ impl MexcFutures {
                         rows.retain(|p| p.contracts != 0.0 || p.notional != 0.0);
                         cx.store.set_positions(rows);
                         cx.store.reconcile_positions(complete);
+                        let read = self.account.positions_read;
+                        if s.unreadable {
+                            let error = VenueError::new("MEXC positions: a row could not be read");
+                            self.account.fresh_positions.failed(cx, 0, read, &error);
+                        } else if current {
+                            self.account
+                                .fresh_positions
+                                .committed(cx, 0, read, &s.unlisted);
+                        }
+                        self.read_fresh_positions_again(cx);
                     }
                     scope => {
                         let mapped = mapped_ids(&s.orders, |o| &o.id);
@@ -1468,6 +1498,51 @@ impl MexcFutures {
             self.snapshot_orders(cx, scope, true, Some(symbol.clone()));
         }
     }
+    /// `readPositions`: wait on the next read. One already out may predate the
+    /// close, so it is followed by a new read and never answers.
+    pub(crate) fn read_positions(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.auth_rejected || !cx.store.loaded().positions {
+            let error = VenueError::new("MEXC account is not loaded").kind(ErrorKind::InvalidInput);
+            fresh_positions::refuse(cx, error);
+            return;
+        }
+        if let Some(error) = self.positions_paused(cx) {
+            fresh_positions::refuse(cx, error);
+            return;
+        }
+        let need = self.account.positions_read + 1;
+        if self.account.fresh_positions.admit(cx, vec![(0, need)]) {
+            self.snapshot_account(cx, Scope::Positions, false);
+        }
+    }
+    fn positions_paused(&self, cx: &Cx<'_, Pending>) -> Option<VenueError> {
+        let wait = self.account.paused_until - cx.now;
+        (wait > 0.0)
+            .then(|| fresh_positions::rate_limited("MEXC account reads are rate limited", wait))
+    }
+    fn read_owed_positions(&mut self, cx: &mut Cx<'_, Pending>) {
+        if !self.account.fresh_positions.owed(0) {
+            return;
+        }
+        if let Some(error) = self.positions_paused(cx) {
+            self.account.fresh_positions.failed(cx, 0, u32::MAX, &error);
+        } else {
+            self.snapshot_account(cx, Scope::Positions, false);
+        }
+    }
+    /// Once a read ends: at once for a waiter it predates, else soon for one a newer
+    /// stream row held.
+    fn read_fresh_positions_again(&mut self, cx: &mut Cx<'_, Pending>) {
+        if !self.account.fresh_positions.owed(0) {
+            return;
+        }
+        let read = self.account.positions_read;
+        if self.account.fresh_positions.predates(0, read) || self.positions_paused(cx).is_some() {
+            self.read_owed_positions(cx);
+        } else if self.account.fresh_positions_timer.is_none() {
+            self.account.fresh_positions_timer = Some(cx.set_timer(FRESH_POSITIONS_RETRY_MS));
+        }
+    }
     pub fn refresh_account(&mut self, cx: &mut Cx<'_, Pending>, full: bool) {
         if self.account.auth_rejected {
             return;
@@ -1507,7 +1582,7 @@ impl MexcFutures {
             return;
         }
         if let Request::Leverage { .. } = &request {
-            self.private_fail(cx, error, true);
+            self.private_fail(cx, error.clone(), true);
         } else {
             cx.retried_failure_error("mexc.account:1339", &error);
         }
@@ -1518,6 +1593,12 @@ impl MexcFutures {
                 self.account.full_failed = true;
                 self.account.needs_full = true;
                 self.account.staged.clear();
+            }
+            if s.scope == Scope::Positions {
+                let read = self.account.positions_read;
+                let error = self.positions_paused(cx).unwrap_or(error);
+                self.account.fresh_positions.failed(cx, 0, read, &error);
+                self.read_fresh_positions_again(cx);
             }
         }
         if !self.account.auth_rejected && self.account.poll.is_none() {
@@ -1548,6 +1629,10 @@ impl MexcFutures {
                 .retain(|_, (_, at)| cx.now - *at < 30_000.0);
             self.account.fills.retain(|_, at| cx.now - *at < 300_000.0);
             self.account.placed.retain(|_, at| cx.now - *at < 20_000.0);
+        }
+        if self.account.fresh_positions_timer == Some(timer) {
+            self.account.fresh_positions_timer = None;
+            self.read_owed_positions(cx);
         }
         if self.account.asset_refresh == Some(timer) {
             self.account.asset_refresh = None;
@@ -1769,6 +1854,8 @@ mod auth_envelopes {
             assets: SnapshotBuilder::default(),
             full: true,
             native_ids: vec![],
+            unlisted: vec![],
+            unreadable: false,
         };
         if rejected_rows {
             snapshot.orders.reject(None);

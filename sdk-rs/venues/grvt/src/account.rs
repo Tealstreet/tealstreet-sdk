@@ -4,6 +4,7 @@ use crate::{Grvt, Job, Pending};
 use safe_cex_engine::ControlFrame;
 use safe_cex_engine::Level;
 use safe_cex_engine::coverage::{RowReports, SnapshotBuilder};
+use safe_cex_engine::fresh_positions::{self, FreshPositions};
 use safe_cex_engine::json::{self, ArrayAt};
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
@@ -69,6 +70,9 @@ pub(crate) struct Account {
     pub native_ids: HashMap<String, String>,
     pub orders_revision: u64,
     pub positions_revision: u64,
+    /// Numbers every positions read, so `readPositions` can name one it may trust.
+    positions_read: u32,
+    pub(crate) fresh_positions: FreshPositions,
     pub settings_revision: u64,
     pub execution_revision: u64,
     progress: HashMap<String, OrderProgress>,
@@ -569,6 +573,11 @@ pub(crate) enum Request {
         rows: Vec<PositionRecord>,
         /// Rejections only; accepted rows are pushed once the response passes its fence.
         positions: SnapshotBuilder<String, Position>,
+        read: u32,
+        /// Instruments outside the catalogue whose rows this read could not keep.
+        unlisted: Vec<String>,
+        /// Another row that did not map: the list proves nothing for whoever asked.
+        malformed: bool,
     },
     Orders {
         revision: u64,
@@ -603,10 +612,16 @@ impl Request {
     pub(crate) fn reset(&mut self) {
         match self {
             Self::Positions {
-                rows, positions, ..
+                rows,
+                positions,
+                unlisted,
+                malformed,
+                ..
             } => {
                 rows.clear();
                 *positions = SnapshotBuilder::default();
+                unlisted.clear();
+                *malformed = false;
             }
             Self::Orders { rows, orders, .. } => {
                 rows.clear();
@@ -1765,6 +1780,7 @@ impl Grvt {
             return;
         };
         self.account.positions_pending = true;
+        self.account.positions_read += 1;
         let body = serde_json::to_string(&SubaccountRequest { sa: subaccount })
             .expect("serialize account");
         self.request(
@@ -1776,8 +1792,60 @@ impl Grvt {
                 issued_at: cx.now,
                 rows: vec![],
                 positions: SnapshotBuilder::default(),
+                read: self.account.positions_read,
+                unlisted: vec![],
+                malformed: false,
             }),
         );
+    }
+    /// `readPositions`: wait on the next positions read. One already out may predate the
+    /// close, so it is followed by a new read and never answers.
+    pub(crate) fn read_positions(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.session.is_none()
+            || self.account.trading_account_id.is_none()
+            || !cx.store.loaded().positions
+        {
+            let error = VenueError::new("GRVT account is not loaded")
+                .kind(safe_cex_engine::ErrorKind::InvalidInput);
+            fresh_positions::refuse(cx, error);
+            return;
+        }
+        let need = self.account.positions_read + 1;
+        if self.account.fresh_positions.admit(cx, vec![(0, need)]) {
+            self.read_owed_positions(cx);
+        }
+    }
+    fn read_owed_positions(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.refresh_positions(cx);
+        if !self.account.positions_pending && self.account.fresh_positions.owed(0) {
+            let error = VenueError::new("GRVT positions could not be read: no session");
+            self.account.fresh_positions.failed(cx, 0, u32::MAX, &error);
+        }
+    }
+    /// Read `read` ended and answers who waited on it: `Some` names the unlisted instruments
+    /// of a committed list, `None` is a list a newer update overtook, which the timer repeats.
+    fn positions_ended(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: u32,
+        result: Result<Option<Vec<String>>, VenueError>,
+    ) {
+        match result {
+            Ok(Some(unlisted)) => self
+                .account
+                .fresh_positions
+                .committed(cx, 0, read, &unlisted),
+            Ok(None) => {}
+            Err(error) => {
+                // A refused rate must not be answered by another request at once.
+                let limited = error.kind == Some(safe_cex_engine::ErrorKind::RateLimited);
+                let through = if limited { u32::MAX } else { read };
+                self.account.fresh_positions.failed(cx, 0, through, &error);
+            }
+        }
+        if self.account.fresh_positions.predates(0, read) {
+            self.read_owed_positions(cx);
+        }
     }
     pub(crate) fn refresh_leverage(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.account.leverage_pending {
@@ -1837,7 +1905,11 @@ impl Grvt {
     ) {
         match request {
             Request::Positions {
-                rows, positions, ..
+                rows,
+                positions,
+                unlisted,
+                malformed,
+                ..
             } => {
                 cx.store.invalidate_positions();
                 match position(item, cx.store, cx.now, true) {
@@ -1866,6 +1938,10 @@ impl Grvt {
                         };
                         let level = skip_level(stored);
                         log_skip(cx, &mut self.account.skip_logged, key, level, message);
+                        match listed {
+                            Some((instrument, false)) => unlisted.push(instrument),
+                            _ => *malformed = true,
+                        }
                         positions.reject(symbol);
                     }
                 }
@@ -2230,7 +2306,15 @@ impl Grvt {
                 issued_at,
                 rows,
                 mut positions,
+                read,
+                unlisted,
+                malformed,
             } => {
+                let fresh = if malformed {
+                    Err(VenueError::new("GRVT positions: a row could not be read"))
+                } else {
+                    Ok((revision == self.account.positions_revision).then_some(unlisted))
+                };
                 self.account.positions_pending = false;
                 if std::mem::take(&mut self.account.positions_again) {
                     self.refresh_positions(cx);
@@ -2308,6 +2392,7 @@ impl Grvt {
                         self.account.positions_timer = Some(cx.set_timer(500.));
                     }
                 }
+                self.positions_ended(cx, read, fresh);
             }
             Request::Orders {
                 revision,
@@ -2620,12 +2705,13 @@ impl Grvt {
                     self.account.tick = Some(cx.set_poll_timer(60_000.));
                 }
             }
-            Request::Positions { .. } => {
+            Request::Positions { read, .. } => {
                 self.account.positions_pending = false;
                 if std::mem::take(&mut self.account.positions_again) {
                     self.refresh_positions(cx);
                 }
                 cx.store.set_positions(cx.store.positions().to_vec());
+                self.positions_ended(cx, read, Err(error));
             }
             Request::Orders { .. } => {
                 self.account.orders_pending = false;
@@ -3003,7 +3089,7 @@ impl Grvt {
             self.refresh_orders(cx);
         } else if self.account.positions_timer == Some(timer) {
             self.account.positions_timer = None;
-            self.refresh_positions(cx);
+            self.read_owed_positions(cx);
         } else {
             return false;
         }

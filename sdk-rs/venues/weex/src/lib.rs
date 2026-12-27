@@ -830,7 +830,19 @@ impl Venue for WeexFutures {
             account: safe_cex_engine::AccountLookup::Query,
             order_book_query: true,
             leverage_query: safe_cex_engine::LeverageQuery::OnReadAndMetadata,
+            fresh_positions: true,
             ..safe_cex_engine::Capabilities::BASE
+        }
+    }
+    fn on_venue_action(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: safe_cex_engine::CommandId,
+        action: safe_cex_engine::VenueAction,
+    ) {
+        match action {
+            safe_cex_engine::VenueAction::ReadPositions => self.read_positions(cx),
+            _ => safe_cex_engine::unsupported_venue_action(cx, command),
         }
     }
     fn account_auth_outcome(
@@ -1352,6 +1364,7 @@ impl Venue for WeexFutures {
         }
     }
     fn read_root_retired(&mut self, owner: Owner, _pending: Vec<Pending>) {
+        self.account.fresh_positions.retired(owner);
         self.retire_history(owner);
         self.deferred_gets.retain(|deferred| match &deferred.task {
             Task::BookQuery(query) => query.owner() != owner,
