@@ -95,6 +95,8 @@ export function createOrderRoute(
       ended = true;
       clearTimeout(retry);
     },
+    /** For a page that slept: the open socket may be dead. An order still waiting for its answer ends unknown. */
+    reconnect: tunnel.reconnect,
     dispose: tunnel.dispose,
   };
 }

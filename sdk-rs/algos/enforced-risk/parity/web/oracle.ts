@@ -680,9 +680,11 @@ const FAMILIES: Record<string, Family> = {
   'web.coinbaseEntryStop': { cases: 60, run: (rng) => maintainerCase(rng, ['coinbase'], COINBASE_ENTRY_KINDS) },
   'web.closedTrade': {
     cases: 400,
-    sample: { first: 140, keep: [150, 171, 244] },
+    sample: { first: 140, keep: [147, 150, 171, 244, 296, 328, 367] },
     run: (rng) => closedTradeCase(rng),
   },
+  // the same trade margined in a coin, its saved max loss in dollars, in the coin or in no currency (TEAL-1135)
+  'web.savedMaxLoss': { cases: 300, sample: { first: 140, keep: [] }, run: (rng) => closedTradeCase(rng, true) },
   // a replacement that shows late, in parts, too small, or goes again, beside a cancel often refused (TEAL-1087)
   'web.lateReplacement': {
     cases: 400,
@@ -717,6 +719,12 @@ const MAINTAINER_VENUES = [
 ];
 const PAIRED_VENUES = ['woo', 'blofin'];
 const STEPS = [300, 1_000, 2_500, 5_000, 9_000, 12_500, 14_000, 15_500, 16_000, 31_000];
+
+/** Venue refusals of a stop's distance: one naming no bound, one naming its band. */
+const DISTANCE_REFUSALS = [
+  'Order price is not within the price limit',
+  'Order price cannot be more than 50% away from the reference price',
+];
 
 /** Where a pass leaves a resting entry's stop alone, and two where it moves one. */
 const ENTRY_STOP_VENUES = ['hyperliquid', 'kucoin', 'bitrue', 'bybit', 'blofin'];
@@ -1031,7 +1039,10 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
           ? { error: `${kind} refused`, outcome: 'notSent' }
           : roll < 0.12
             ? { error: `${kind} timed out`, outcome: 'unknown' }
-            : { ids: kind === 'place' ? (rng.chance(0.7) ? [`p${++seq}`] : []) : [] };
+            : roll < 0.18 && kind !== 'cancel'
+              ? // a refusal of the stop's distance, generic or naming its band: both hosts re-price (TEAL-643, TEAL-971)
+                { error: rng.pick(DISTANCE_REFUSALS), outcome: 'notSent' }
+              : { ids: kind === 'place' ? (rng.chance(0.7) ? [`p${++seq}`] : []) : [] };
     answers.push(answer);
     if (echo && !('error' in answer)) echoed(kind, answer);
     return answer;
@@ -1533,6 +1544,24 @@ const SCRIPTS = {
 };
 /** These list a resting entry's stop with no `parentId`. */
 const UNNAMED_STOP_VENUES = ['kucoin', 'hyperliquid'];
+/**
+ * A coin's balance goes missing, comes back or is dollars again, the price moves until no stop fits, and the side's own
+ * stop goes: the next is no farther than the last price written (TEAL-1162).
+ */
+const SAVED_MAX_LOSS_KINDS = [
+  'frame',
+  'balance',
+  'balance',
+  'coinRow',
+  'coinRow',
+  'price',
+  'price',
+  'price',
+  'openNear',
+  'openBare',
+  'openBare',
+  'addEntry',
+];
 const CLOSED_TRADE_STEPS = [300, 1_000, 1_900, 2_100, 5_000, 15_500, 31_000, 61_000, 310_000];
 
 /**
@@ -1540,11 +1569,12 @@ const CLOSED_TRADE_STEPS = [300, 1_000, 1_900, 2_100, 5_000, 15_500, 31_000, 61_
  * seen open here: on lists never proven complete, across balance moves, and with `readPositions` answering late, flat,
  * open, unlisted or not at all. Compared: each write, each question to the exchange, and the frozen record throughout.
  */
-const closedTradeCase = async (rng: Rng) => {
+const closedTradeCase = async (rng: Rng, saved = false) => {
   const scene = genScene(rng);
-  const market = { ...scene.market, isSpot: undefined, takerFee: 0.0005 } as Market;
+  const coinMargined = { base: 'BTC', quote: 'USD', isInverse: true, info: undefined };
+  const market = { ...scene.market, isSpot: undefined, takerFee: 0.0005, ...(saved ? coinMargined : {}) } as Market;
   const side = rng.pick([PositionSide.Long, PositionSide.Short]);
-  const script = rng.chance(0.5)
+  const script = !saved && rng.chance(0.5)
     ? rng.pick(['nextTrade', 'firstList', 'firstStop', 'entryStop', 'entryStop', 'unreadBalance'] as const)
     : undefined;
   const venue = rng.pick(script === 'entryStop' ? UNNAMED_STOP_VENUES : ['bybit', 'mexc', 'kraken', 'kucoin', 'hyperliquid']);
@@ -1605,21 +1635,38 @@ const closedTradeCase = async (rng: Rng) => {
   };
   const maxLoss = mode.maxLoss as { kind: string; value: number };
   const now = maxLoss.kind === 'amount' ? maxLoss.value : (base * maxLoss.value) / 100;
-  const synced = script !== undefined || rng.chance(0.75);
-  const passes = script !== undefined || rng.chance(0.6);
-  const kinds = passes ? CLOSED_TRADE_KINDS : [...CLOSED_TRADE_KINDS, ...FOLLOWER_ONLY_KINDS];
+  const synced = saved || script !== undefined || rng.chance(0.75);
+  const passes = saved || script !== undefined || rng.chance(0.6);
+  const kinds = saved
+    ? SAVED_MAX_LOSS_KINDS
+    : passes
+      ? CLOSED_TRADE_KINDS
+      : [...CLOSED_TRADE_KINDS, ...FOLLOWER_ONLY_KINDS];
   const frozen = synced
     ? { [ACCOUNT]: { [SYMBOL]: { [sideName(side)]: { value: now * (script && script !== 'firstStop' ? 2 : rng.pick([0.5, 1, 2])), from: mode.maxLoss } } } }
     : {};
+  if (saved) {
+    const coins = rng.pick([1e-9, base / 1_000, base / 100, base / 20]);
+    const record = (frozen as any)[ACCOUNT][SYMBOL][sideName(side)];
+    record.value = rng.chance(0.5) ? coins : coins * scene.center;
+    const currency = rng.pick([undefined, undefined, undefined, 'BTC', 'USD', 'USDT']);
+    if (currency) record.currency = currency;
+  }
   settle(mode, undefined, T0, frozen);
   const loaded = {
-    positions: script === 'firstList' ? false : script !== undefined || rng.chance(0.8),
+    positions: script === 'firstList' ? false : saved || script !== undefined || rng.chance(0.8),
     positionsComplete: script === 'firstList' || (script === undefined && rng.chance(0.4)),
     orders: true,
     ordersStale: false,
     balance: true,
   };
   let balance = base;
+  /** The coin's own balance row, no row for it beside another's, or no currency listed: the total in dollars. */
+  let coin = saved ? rng.pick(['row', 'missing', 'total']) : undefined;
+  let reference = scene.center;
+  const adjusted = () => (coin === 'missing' ? NaN : coin === 'total' ? balance * scene.center : balance);
+  const ctx = () => (coin === undefined ? spec.ctx : { ...spec.ctx, balanceInQuote: coin !== 'row' });
+  const answers: { ids?: string[] }[] = [];
   let table = 0;
   let live = true;
   const asks: number[] = [];
@@ -1645,11 +1692,18 @@ const closedTradeCase = async (rng: Rng) => {
       });
     },
   };
+  const slice = (total: number) => ({ total, free: total, used: 0, upnl: 0 });
+  const listed = () => {
+    const total = balance * scene.center;
+    const currencies =
+      coin === 'row' ? { BTC: slice(balance) } : coin === 'missing' ? { USDT: slice(total) } : undefined;
+    return { ...slice(total), ...(currencies ? { currencies } : {}) };
+  };
   const publish = () =>
     Object.assign(engine.store, {
       loaded: { ...loaded },
       // the web takes a loaded flag with no balance as not read (NX #12353)
-      balance: { total: balance, free: balance, used: 0, upnl: 0 },
+      balance: saved ? listed() : slice(balance),
       observationIds: { orders: 0, positions: table },
       socketHealth: { privateInitialized: true, privateHealthy: live },
     });
@@ -1660,7 +1714,9 @@ const closedTradeCase = async (rng: Rng) => {
     bookAsRead: (state.withFrozenMaxLoss as (book: unknown, account: string, symbol: string) => unknown)(
       buildBook({
         ...spec,
-        adjustedBalance: balance,
+        ctx: ctx(),
+        referencePrice: reference,
+        adjustedBalance: adjusted(),
         positionsLoaded: loaded.positions,
         positions: engine.store.positions,
         orders: engine.store.orders,
@@ -1681,7 +1737,22 @@ const closedTradeCase = async (rng: Rng) => {
         o.id === sent.ids[0] ? ({ ...o, ...(sent.price !== undefined ? { price: sent.price } : {}) } as Order) : o,
       );
     if (kind === 'cancel') store.orders = store.orders.filter((o) => !sent.ids.includes(o.id));
-    return { ids: [] };
+    if (!saved) return { ids: [] };
+    // the stop shows at once, so a side with one is never without
+    const ids = kind === 'place' ? [`p${++seq}`] : [];
+    answers.push({ ids });
+    for (const id of ids)
+      store.orders = [
+        ...store.orders,
+        order({
+          id: (state.stopRowId as (...a: unknown[]) => string)(venue, id),
+          price: sent.price,
+          amount: sent.amount,
+          remaining: sent.amount,
+          clientOrderId: ownTag(venue, id),
+        }),
+      ];
+    return { ids };
   };
   // the records held now are ones every list of this engine is newer than
   let askedAt = -1;
@@ -1742,7 +1813,16 @@ const closedTradeCase = async (rng: Rng) => {
         engine.store.orders = [];
         break;
       case 'balance':
-        balance = base * rng.pick([0.5, 1, 2]);
+        balance = base * rng.pick(saved ? [1e-6, 0.01, 0.5, 1, 2] : [0.5, 1, 2]);
+        break;
+      case 'coinRow':
+        coin = rng.pick(['row', 'missing', 'total']);
+        break;
+      case 'price':
+        reference = Math.max(tick, Math.round((scene.center * (1 + rng.range(-0.03, 0.03))) / tick) * tick);
+        break;
+      case 'addEntry':
+        engine.store.orders = [...engine.store.orders, ...restingEntry()];
         break;
       case 'complete':
         loaded.positionsComplete = !loaded.positionsComplete;
@@ -1787,7 +1867,7 @@ const closedTradeCase = async (rng: Rng) => {
   if (synced && rng.chance(0.6)) askFor();
   const steps = script ? SCRIPTS[script].length : rng.int(4, 12);
   for (let i = 0; i < steps; i += 1) {
-    const first = synced ? rng.pick(['frame', 'entry']) : 'open';
+    const first = saved ? 'open' : synced ? rng.pick(['frame', 'entry']) : 'open';
     // the follower sees a trade that opened before it can close, and a new engine reads its list
     const next = previous === 'open' ? 'frame' : previous === 'rebuild' ? 'positionsLoaded' : rng.pick(kinds);
     const kind = script ? SCRIPTS[script][i] : i === 0 ? first : next;
@@ -1795,7 +1875,7 @@ const closedTradeCase = async (rng: Rng) => {
     mutate(kind);
     publish();
     const { orders, positions } = engine.store;
-    events.push({ at: Date.now() - T0, kind, orders, positions, store: { loaded: { ...loaded }, balance, askedAt, table, live } });
+    events.push({ at: Date.now() - T0, kind, orders, positions, store: { loaded: { ...loaded }, balance: adjusted(), askedAt, table, live, ...(saved ? { ctx: ctx(), reference } : {}) } });
     follow();
     schedule();
     await clock.tickAsync(rng.pick(CLOSED_TRADE_STEPS));
@@ -1817,7 +1897,7 @@ const closedTradeCase = async (rng: Rng) => {
       reads,
       notes: held.map((note) => note.at),
       end: Date.now() - T0,
-      answers: [],
+      answers,
     }),
     output: drawn({ sends: world.sends.map((s) => ({ ...s, at: s.at - T0 })), asks, held }),
   };
