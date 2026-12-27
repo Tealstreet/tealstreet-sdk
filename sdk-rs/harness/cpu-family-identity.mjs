@@ -17,18 +17,18 @@ const issued = new WeakSet(), certificates = new WeakSet();
 const files = ['safe_cex_wasm_bg.wasm', 'safe_cex_wasm.js', 'package.json'];
 
 export async function familyComparisonAuthority(options) {
-  const suite = requireCpuRemeasureSuite(options.suite);
+  const suite = requireCpuRemeasureSuite(options.suite), { attempt = 1 } = options;
   const { run, pull, landing, job, checkoutSha, checkoutTree, mergeTree } = await selectCpuComparison({ ...options,
     jobName: `Rust / replay measurement (${suite})` });
-  insist(run.repository?.full_name === 'Tealstreet/tealstreet-sdk' && run.run_attempt === 1 &&
-    job.run_id === run.id && job.run_attempt === 1 && job.head_sha === run.head_sha &&
+  insist(run.repository?.full_name === 'Tealstreet/tealstreet-sdk' && run.run_attempt === attempt &&
+    job.run_id === run.id && job.run_attempt === attempt && job.head_sha === run.head_sha &&
     Number.isSafeInteger(job.id) && job.id > 0 && Number.isSafeInteger(job.runner_id) && job.runner_id > 0 &&
     checkoutTree === mergeTree && /^[a-f0-9]{40}$/.test(checkoutSha), 'invalid original source/producer');
   const baseline = landing ? landing.parents?.[0]?.sha : pull?.base?.sha;
   insist(/^[a-f0-9]{40}$/.test(baseline ?? '') && /^[a-f0-9]{40}$/.test(checkoutTree) &&
     (landing ? landing.sha === run.head_sha && checkoutSha === landing.sha && landing.tree?.sha === checkoutTree
       : pull.head.sha === run.head_sha), 'baseline/candidate differs from authenticated composition');
-  const value = Object.freeze({ schema: 1, suite, family: venueFamily(suite), runId: String(run.id), attempt: 1,
+  const value = Object.freeze({ schema: 1, suite, family: venueFamily(suite), runId: String(run.id), attempt,
     jobId: String(job.id), runnerId: String(job.runner_id), candidate: checkoutSha, candidateTree: checkoutTree,
     baseline });
   issued.add(value);

@@ -294,7 +294,12 @@ describe('enforced risk: a flat cancels position-tied stops (TEAL-575, TEAL-587)
      * stop-limit works: with the first buy cancelled or part filled it flattens the trade, and a position-tied far stop
      * goes with it, leaving the second buy nothing to close it (the repro of #4290's review, then admitted).
      */
-    const madeSmaller = (scope: OrderStopScope, without: readonly string[] = [], maxLoss = 200) => {
+    const madeSmaller = (
+      scope: OrderStopScope,
+      without: readonly string[] = [],
+      maxLoss = 200,
+      more: readonly Order[] = [],
+    ) => {
       const at60 = (value: number) => (isLong ? value : 120_000 - value);
       const book = {
         ...enforcedRiskBook({
@@ -311,6 +316,7 @@ describe('enforced risk: a flat cancels position-tied stops (TEAL-575, TEAL-587)
             stopOrder(side, at60(57_627), 0, { id: 'far', extra: { stopScope: scope } }),
             limitEntry(side, at60(59_470.5), 0.004, { id: 'bareNear' }),
             limitEntry(side, at60(57_709.5), 0.005, { id: 'bareFar' }),
+            ...more,
           ].filter((order) => !without.includes(order.id)),
         }),
         bracketStopOf: knownStopless,
@@ -329,7 +335,8 @@ describe('enforced risk: a flat cancels position-tied stops (TEAL-575, TEAL-587)
     it(`${side}: a stop made smaller so a flat strands a later entry names that entry to cancel, never snapped (TEAL-1089)`, () => {
       const [entrySide, price] = isLong ? [OrderSide.Buy, 57_709.5] : [OrderSide.Sell, 62_290.5];
       const entries = [{ orderId: 'bareFar', side: entrySide, price, nativeSize: 0.005 }];
-      for (const decision of madeSmaller(OrderStopScope.Position))
+      // at a max loss of 5 too: with that buy cancelled the edit lowers the worst loss from 42.97 to 19.08 (TEAL-559)
+      for (const decision of [200, 5].flatMap((maxLoss) => madeSmaller(OrderStopScope.Position, [], maxLoss)))
         expect(decision).toEqual({
           kind: 'refuse',
           reason: 'beyondLastStop',
@@ -344,9 +351,12 @@ describe('enforced risk: a flat cancels position-tied stops (TEAL-575, TEAL-587)
     });
 
     it(`${side}: a smaller stop names no entry where cancelling it would not help or strands nothing (TEAL-1089)`, () => {
-      // past the max loss with the stranded buy cancelled too
-      for (const decision of madeSmaller(OrderStopScope.Position, [], 5))
+      // a buy past every stop leaves the trade unbounded with the stranded one cancelled too
+      const past = limitEntry(side, isLong ? 57_000 : 63_000, 0.001, { id: 'barePast' });
+      for (const decision of madeSmaller(OrderStopScope.Position, [], 200, [past])) {
         expect(decision).toMatchObject({ kind: 'refuse', reason: 'overRisked' });
+        expect(decision).not.toHaveProperty('unknownBracketEntries');
+      }
       // no farther stop: the edit itself leaves size unstopped once the near buy fills, before any flat
       const [refused, snapped] = madeSmaller(OrderStopScope.Position, ['far', 'bareFar']);
       expect(refused).toMatchObject({ kind: 'refuse', reason: 'exceedsMaxLoss' });

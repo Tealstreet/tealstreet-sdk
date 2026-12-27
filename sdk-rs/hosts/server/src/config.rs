@@ -56,7 +56,7 @@ impl Default for FlowstackLimits {
             per_box: 20,
             per_app: 5,
             per_user: 2,
-            exchanges: vec!["hyperliquid".into(), "hyperliquidspot".into()],
+            exchanges: vec!["hyperliquid".into()],
         }
     }
 }
@@ -366,10 +366,8 @@ mod tests {
         };
         for unset in [None, Some("")] {
             let limits = parsed(unset).unwrap();
-            for allowed in ["hyperliquid", "hyperliquidspot"] {
-                assert_eq!(limits.exchange_refusal(allowed), None);
-            }
-            for refused in ["bybit", "okx", "Hyperliquid", ""] {
+            assert_eq!(limits.exchange_refusal("hyperliquid"), None);
+            for refused in ["hyperliquidspot", "bybit", "okx", "Hyperliquid", ""] {
                 assert_eq!(
                     limits.exchange_refusal(refused).as_deref(),
                     Some("This app supports Hyperliquid only")
@@ -382,6 +380,10 @@ mod tests {
             limits.exchange_refusal("okx").as_deref(),
             Some("This app supports Hyperliquid, bybit only")
         );
+        let limits = parsed(Some("hyperliquid,hyperliquidspot")).unwrap();
+        for allowed in ["hyperliquid", "hyperliquidspot"] {
+            assert_eq!(limits.exchange_refusal(allowed), None);
+        }
         for invalid in ["hyperliquid,", "nowhere", ","] {
             assert!(parsed(Some(invalid)).is_err(), "{invalid}");
         }
