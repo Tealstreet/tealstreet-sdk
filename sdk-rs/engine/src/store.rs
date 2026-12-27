@@ -4124,8 +4124,8 @@ mod tests {
         let frame = writer.finish();
         let rows: Vec<u32> = crate::wire::sections(&frame)
             .filter(|(kind, _)| *kind == section::TICKER_RECEIPTS)
-            .flat_map(|(_, bytes)| bytes.chunks_exact(4))
-            .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+            .flat_map(|(_, bytes)| bytes.as_chunks::<4>().0)
+            .map(|word| u32::from_le_bytes(*word))
             .collect();
         assert_eq!(rows, [0, 3, 1, 0]);
     }

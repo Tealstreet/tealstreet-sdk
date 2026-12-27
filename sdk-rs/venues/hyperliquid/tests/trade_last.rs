@@ -143,7 +143,7 @@ fn receipts(e: &mut Engine<Hyperliquid>) -> Vec<(u32, u32)> {
     };
     safe_cex_engine::wire::sections(frame)
         .filter(|(kind, _)| *kind == safe_cex_engine::wire::section::TICKER_RECEIPTS)
-        .flat_map(|(_, bytes)| bytes.chunks_exact(8))
+        .flat_map(|(_, bytes)| bytes.as_chunks::<8>().0)
         .map(|row| {
             let word = |at: usize| u32::from_le_bytes(row[at..at + 4].try_into().unwrap());
             (word(0), word(4))
