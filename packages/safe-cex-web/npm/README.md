@@ -131,6 +131,9 @@ While it is `true`, `exchange.store` holds the positions and orders as read on t
 
 - It turns `false` as soon as the connection drops, before `onConnection(false)`. The old rows stay in
   the store.
+- It also shows whether the prices are up to date. While the connection is down they stay as they were. A
+  market order still goes out then, so that a position can be closed during an outage, with a limit 5% from
+  the last known price. It fills within that limit or not at all. Only after a sleep is it refused.
 - It turns `true` only when the server has sent both the positions and the orders again, complete.
   `onConnection(true)` alone doesn't mean that, and neither does a change in the store.
 - It can also be `false` while connected: when the server is still reading the account, has itself
