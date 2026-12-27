@@ -7851,6 +7851,16 @@ mod tests {
         assert_eq!(warning["d"]["op"], "warning");
         assert_eq!(warning["d"]["data"], json!(["m"]));
 
+        // Its numbers go beside the text, when the engine gave them.
+        let fill =
+            json!({"orderId":"1","symbol":"BTC-PERP","side":"sell","amount":2.0,"filled":0.5});
+        let mut detailed = partial.clone();
+        detailed["fields"] = fill.clone();
+        notice_to_msg(&out, "acct", &detailed, &pending);
+        sent.try_recv().unwrap();
+        let warning: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(warning["d"]["data"], json!(["m", fill]));
+
         // Any other warning or code stays on `engine-event` only.
         for event in [
             json!({"type":"event","level":"warn","code":"order.rejected","message":"m"}),
