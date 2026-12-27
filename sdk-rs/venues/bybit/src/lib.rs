@@ -94,6 +94,15 @@ const TOPICS_PER_SUBSCRIBE: usize = 10;
 const HYRO_TOPICS_PER_CONNECTION: usize = 32;
 const SUBSCRIBE_PACE_MS: f64 = 10.0;
 const MARKETS_PAGE_LIMIT: u32 = 1000;
+/// The smallest page a slow link is brought down to, a quarter at a time (TEAL-119).
+const MARKETS_PAGE_LIMIT_FLOOR: u32 = 50;
+/// A full page gives way early, so that one smaller page also fits in the 120 s without a
+/// finished read after which the worker starts over. Together with the retry pause: 111 s.
+const FULL_PAGE_TIMEOUT_MS: u32 = 45_000;
+const SMALLER_PAGE_TIMEOUT_MS: u32 = 65_000;
+/// A page with no answer for this long was too big for the link, not merely cut off. Below
+/// the shortest timeout, as a host's timer may fire a moment before the engine's.
+const SLOW_PAGE_MS: f64 = 40_000.0;
 const PRELAUNCH_STARTUP_GRACE_MS: f64 = 1_500.0;
 const MARKETS_PATH: &[&str] = &["result", "list"];
 /// Diagnostics must not leave a definitive startup rejection waiting on another host.
@@ -165,6 +174,8 @@ pub enum Then {
         prelaunch: bool,
         markets: Vec<Market>,
         rejected: bool,
+        /// Rows Bybit sent, kept by us or not.
+        rows: usize,
     },
     Fees(HashMap<String, (f64, f64)>),
     RefreshMarkets(refresh::Page),
@@ -300,14 +311,63 @@ struct BookState {
     opened: u64,
 }
 
+/// The Trading list while its pages come in. A page that gets no answer leaves the finished
+/// ones and the cursor in place, so the next try asks only for what is missing (TEAL-119).
+struct TradingPages {
+    markets: Vec<Market>,
+    rejected: bool,
+    cursor: Option<String>,
+    limit: u32,
+    asked_at: f64,
+    /// Pages were read either side of a failure: each later page must prove it carries on.
+    resumed: bool,
+}
+impl Default for TradingPages {
+    fn default() -> Self {
+        Self {
+            markets: Vec::new(),
+            rejected: false,
+            cursor: None,
+            limit: MARKETS_PAGE_LIMIT,
+            asked_at: 0.0,
+            resumed: false,
+        }
+    }
+}
+impl TradingPages {
+    /// Forget the rows, not what the link can carry.
+    fn start_over(&mut self) {
+        *self = Self {
+            limit: self.limit,
+            asked_at: self.asked_at,
+            ..Self::default()
+        };
+    }
+
+    fn unanswered(&mut self, now: f64) {
+        self.resumed = self.cursor.is_some();
+        if now - self.asked_at >= SLOW_PAGE_MS {
+            self.limit = (self.limit / 4).max(MARKETS_PAGE_LIMIT_FLOOR);
+        }
+    }
+
+    /// Whether a page continues the held ones. Bybit's cursor names the last symbol sent, so a
+    /// true continuation has rows, repeats none and moves the cursor on.
+    fn continued_by(&self, page: &[Market], rows: usize, next: Option<&str>) -> bool {
+        let held: HashSet<&str> = self.markets.iter().map(|m| m.symbol.as_str()).collect();
+        rows > 0
+            && (next.is_none() || next != self.cursor.as_deref())
+            && !page.iter().any(|m| held.contains(m.symbol.as_str()))
+    }
+}
+
 /// The lists startup waits for before markets and tickers go into the store.
 #[derive(Default)]
 struct Startup {
     trading: Option<Vec<Market>>,
     prelaunch: Option<Vec<Market>>,
+    trading_pages: TradingPages,
     /// Pages of a list whose later pages are still in flight.
-    trading_pages: Vec<Market>,
-    trading_rejected: bool,
     prelaunch_pages: Vec<Market>,
     fees: Option<HashMap<String, (f64, f64)>>,
     tickers: Option<Vec<Ticker>>,
@@ -972,6 +1032,16 @@ impl BybitLinear {
                     );
                 }
                 remaining.min(policy::read_policy().timeout_ms)
+            }
+            // Spot has no pages to shrink, so its one read keeps the discovery window.
+            Then::Markets {
+                prelaunch: false, ..
+            } if !self.variant.is_spot() => {
+                if self.startup.trading_pages.limit == MARKETS_PAGE_LIMIT {
+                    FULL_PAGE_TIMEOUT_MS
+                } else {
+                    SMALLER_PAGE_TIMEOUT_MS
+                }
             }
             _ => policy::read_policy().timeout_ms,
         };
@@ -1779,9 +1849,15 @@ impl BybitLinear {
         if self.category == Category::Option {
             query = query.str("baseCoin", "All");
         }
+        let limit = if prelaunch {
+            MARKETS_PAGE_LIMIT
+        } else {
+            self.startup.trading_pages.asked_at = cx.now;
+            self.startup.trading_pages.limit
+        };
         if !self.variant.is_spot() {
             query = query
-                .num("limit", f64::from(MARKETS_PAGE_LIMIT))
+                .num("limit", f64::from(limit))
                 .opt_str("status", prelaunch.then_some("PreLaunch"))
                 .opt_str("cursor", cursor);
         }
@@ -1793,6 +1869,7 @@ impl BybitLinear {
                 prelaunch,
                 markets,
                 rejected: false,
+                rows: 0,
             },
         );
     }
@@ -1803,7 +1880,8 @@ impl BybitLinear {
             && !self.startup.trading_in_flight
         {
             self.startup.trading_in_flight = true;
-            self.request_markets(cx, false, None);
+            let cursor = self.startup.trading_pages.cursor.clone();
+            self.request_markets(cx, false, cursor.as_deref());
         }
         if !self.startup.markets_loaded
             && self.startup.prelaunch.is_none()
@@ -2009,6 +2087,7 @@ impl BybitLinear {
         prelaunch: bool,
         mut markets: Vec<Market>,
         rejected: bool,
+        rows: usize,
         response: Result<Response<'_>, &str>,
     ) {
         if self.market_refresh.retired_startup {
@@ -2017,10 +2096,37 @@ impl BybitLinear {
         if prelaunch && (self.startup.markets_loaded || self.startup.prelaunch.is_some()) {
             return;
         }
-        let body = match response.map(|r| (venue_error(&r), r.body)) {
-            Ok((None, body)) => body,
-            Ok((Some((_, message)), _)) => return self.markets_failed(cx, prelaunch, &message),
-            Err(error) => return self.markets_failed(cx, prelaunch, error),
+        let body = match response {
+            Ok(response) => match venue_error(&response) {
+                None => response.body,
+                Some((_, message)) => {
+                    // Busy or rate limited says nothing about the pages; any other refusal may be
+                    // of the cursor itself.
+                    let passing = read_refusal(&response, "").is_some_and(|error| {
+                        matches!(
+                            error.kind,
+                            Some(
+                                ErrorKind::RateLimited
+                                    | ErrorKind::VenueUnavailable
+                                    | ErrorKind::Timeout
+                                    | ErrorKind::Network
+                            )
+                        )
+                    });
+                    if !prelaunch && passing {
+                        self.startup.trading_pages.unanswered(cx.now);
+                    } else if !prelaunch {
+                        self.startup.trading_pages.start_over();
+                    }
+                    return self.markets_failed(cx, prelaunch, &message);
+                }
+            },
+            Err(error) => {
+                if !prelaunch {
+                    self.startup.trading_pages.unanswered(cx.now);
+                }
+                return self.markets_failed(cx, prelaunch, error);
+            }
         };
         let cursor = serde_json::from_str::<PageEnvelope>(body)
             .ok()
@@ -2028,23 +2134,40 @@ impl BybitLinear {
             .and_then(|result| result.next_page_cursor)
             .filter(|cursor| !cursor.is_empty())
             .map(|cursor| cursor.into_owned());
-        if !prelaunch {
-            self.startup.trading_rejected |= rejected;
+        if !prelaunch
+            && self.startup.trading_pages.resumed
+            && !self
+                .startup
+                .trading_pages
+                .continued_by(&markets, rows, cursor.as_deref())
+        {
+            // A list stitched across a failure is whole only if its paging shows it.
+            self.startup.trading_pages.start_over();
+            self.markets_failed(cx, false, "a resumed page did not carry on the list");
+            return;
         }
         let pages = if prelaunch {
             &mut self.startup.prelaunch_pages
         } else {
-            &mut self.startup.trading_pages
+            self.startup.trading_pages.rejected |= rejected;
+            &mut self.startup.trading_pages.markets
         };
         pages.append(&mut markets);
         if let Some(cursor) = cursor.filter(|_| !self.variant.is_spot()) {
+            if !prelaunch {
+                self.startup.trading_pages.cursor = Some(cursor.clone());
+            }
             self.request_markets(cx, prelaunch, Some(&cursor));
             return;
         }
         let list = std::mem::take(pages);
-        if !prelaunch && list.is_empty() && self.startup.trading_rejected {
-            self.markets_failed(cx, false, "Trading catalogue has no usable markets");
-            return;
+        if !prelaunch {
+            let rejected = self.startup.trading_pages.rejected;
+            self.startup.trading_pages.start_over();
+            if list.is_empty() && rejected {
+                self.markets_failed(cx, false, "Trading catalogue has no usable markets");
+                return;
+            }
         }
         if prelaunch {
             if let Some(timer) = self.startup.prelaunch_grace.take() {
@@ -2082,8 +2205,6 @@ impl BybitLinear {
             self.try_load_markets(cx);
         } else {
             self.startup.trading_in_flight = false;
-            self.startup.trading_pages.clear();
-            self.startup.trading_rejected = false;
             self.retry_startup(cx, "Trading markets", error);
         }
     }
@@ -2749,8 +2870,12 @@ fn on_item_public(
         let refresh = matches!(then, Then::TickerRefresh(_));
         match then {
             Then::Markets {
-                markets, rejected, ..
+                markets,
+                rejected,
+                rows,
+                ..
             } => {
+                *rows += 1;
                 let Ok(m) = decode_instrument(item) else {
                     *rejected = true;
                     safe_cex_engine::startup::skipped_row(cx);
@@ -2855,7 +2980,8 @@ impl BybitLinear {
                 prelaunch,
                 markets,
                 rejected,
-            } => self.on_markets(cx, prelaunch, markets, rejected, response),
+                rows,
+            } => self.on_markets(cx, prelaunch, markets, rejected, rows, response),
             Then::Fees(fees) => {
                 self.startup.fees_in_flight = false;
                 let rejected = response
@@ -3955,6 +4081,21 @@ impl Venue for BybitLinear {
             ) {
                 return self.on_response(cx, pending, response);
             }
+        }
+        // A whole answer without a list is about the request, so its cursor may be dead: a
+        // refusal is classified, and a success drops the pages (TEAL-119).
+        if matches!(
+            pending.then,
+            Then::Markets {
+                prelaunch: false,
+                ..
+            }
+        ) {
+            if venue_error(&response).is_some() {
+                return self.on_response(cx, pending, response);
+            }
+            self.select_category(pending.category);
+            self.startup.trading_pages.start_over();
         }
         // Fee, refresh and discovery-limit failures can carry `result: {}`.
         // Preserve typed limit evidence and headers; successful discovery still

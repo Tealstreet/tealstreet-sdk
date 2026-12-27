@@ -1115,6 +1115,7 @@ fn auto_stop_book_with(
         extra: Some(OrderExtra {
             stop_scope: Some(OrderStopScope::Position),
             conditional_order_price: None,
+            filled_in_placement_units: None,
         }),
     });
     let mut orders = tightened.orders.clone();

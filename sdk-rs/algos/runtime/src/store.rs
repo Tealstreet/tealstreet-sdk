@@ -37,10 +37,17 @@ pub struct AlgoStore {
     pub private_socket: PrivateSocketHealth,
     /// Per-coin holdings (TS `balance.coins`); `None` until a frame carries them.
     pub coins: Option<Vec<CoinBalance>>,
+    /// Per-currency balances (TS `balance.currencies`); `None` until the venue reports them. Only
+    /// the native server's Auto SL resident reads them here (TEAL-1091).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub currency_balances: Option<Vec<safe_cex_engine::model::CurrencyBalance>>,
     /// The frame status section's loaded flags; `None` until one arrives.
     pub loaded: Option<Loaded>,
     /// Account-wide order read coverage, on the engine's wall clock.
     pub account_orders_read_at: Option<f64>,
+    /// The causal order reads `orders` hold the cover of (`Store::orders_read_covers`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub orders_read_covers: Vec<safe_cex_engine::model::OrdersReadCover>,
     /// Native instrument labels by symbol (TS `market.info` classification),
     /// for the TradFi placement guard. `None` until the venue sends the
     /// section; a symbol absent from a present map has no labels.
