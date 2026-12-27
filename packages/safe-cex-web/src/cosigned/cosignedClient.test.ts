@@ -136,7 +136,12 @@ afterEach(() => {
 describe('attaching an account', () => {
   it('builds an engine the server feeds, and sends the key but never the secret', async () => {
     const account = await connected();
-    expect(createExchange).toHaveBeenCalledExactlyOnceWith('bybit', { key: 'k', secret: SECRET, workerMirror: true });
+    expect(createExchange).toHaveBeenCalledExactlyOnceWith('bybit', {
+      key: 'k',
+      secret: SECRET,
+      workerMirror: true,
+      transport: expect.objectContaining({ restAdapter: expect.any(Function) }),
+    });
     expect(engine.start).not.toHaveBeenCalled();
     expect(new URL(latest().url).search).toBe('?proxyToken=token&resumable=1');
     expect(latest().of('init')).toMatchObject([{ accountName: 'Main', exchangeName: 'bybit', key: 'k' }]);

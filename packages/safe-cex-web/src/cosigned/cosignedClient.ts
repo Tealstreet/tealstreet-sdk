@@ -11,7 +11,7 @@ import type { HostSignRefusalReport } from './signRefusal';
 import { ReconnectingWebSocket } from '@tealstreet/reconnecting-websocket/src/ReconnectingWebsocket';
 import { createExchange } from '@tealstreet/safe-cex/src';
 
-import { isPastExpiry, TokenRefusedError } from './accessTokens';
+import { isFlowstackToken, isPastExpiry, TokenRefusedError } from './accessTokens';
 import { frameFedReady, ingestSourceFrame } from './frameFed';
 import {
   acceptFrameAccountSnapshot,
@@ -39,6 +39,7 @@ import {
 import { refusesCosignedInit } from './hostedVenues';
 import { hyperliquidSignerAddress } from './hyperliquidSigner';
 import { respondToJoinProof } from './joinProofTransport';
+import { createOrderRoute } from './orderRoute';
 import { createOwedRemovals } from './owedRemovals';
 import { forgetSigningAccount, isSignRequestFrame, keepSignerForStop, registerSigningExchange } from './signingHost';
 import { algosRunning, createSentAlgoStarts, createSigningStops, type AlgoStopReport } from './signingStops';
@@ -84,8 +85,9 @@ export interface CosignedClientOptions {
   /** The hosted account socket, e.g. `wss://host/account`. */
   url: string;
   /**
-   * A current access token for that server; asked for on every connection attempt. An error it
-   * throws counts as temporary, except a `TokenRefusedError`.
+   * A current access token for that server; asked for on every connection attempt, and for a
+   * Flowstack session also when the order route signs in or renews. An error it throws counts as
+   * temporary, except a `TokenRefusedError`.
    */
   getToken: () => string | Promise<string>;
   /**
@@ -173,6 +175,8 @@ export function createCosignedClient({
   /** The server spoke on this connection, so it had accepted the token. */
   let served = false;
   let problem: ConnectionProblem | undefined;
+
+  const orders = createOrderRoute(getToken, () => isFlowstackToken(dialedToken));
 
   function reportProblem(reason: ConnectionProblem['reason'], message: string): void {
     if (closing) return;
@@ -329,6 +333,7 @@ export function createCosignedClient({
     connected = true;
     served = false;
     problem = undefined;
+    orders.warmUp();
     lastInboundAt = Date.now();
     // Always the first frame of a resumed session.
     if (presentedProof) send({ t: 'resume', d: { resumeProof: presentedProof } });
@@ -425,7 +430,7 @@ export function createCosignedClient({
     let exchange: BaseExchange;
     try {
       // `workerMirror`: the server owns the streams, so this engine is fed frames and never `start()`ed.
-      exchange = await createExchange(exchangeName, { ...options, workerMirror: true });
+      exchange = await createExchange(exchangeName, { ...options, workerMirror: true, transport: orders.transport });
       // The page's engine must be able to sign before the server is asked to run the account.
       const canSign = await frameFedReady(exchange);
       if (closing || !canSign) {
@@ -537,6 +542,7 @@ export function createCosignedClient({
         closed = true;
         clearTimeout(pingTimer);
         ws.close();
+        orders.dispose();
       });
     },
   };
