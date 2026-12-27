@@ -136,10 +136,15 @@ the move `notSent`. The final Claim of the first destructive write (the
 on any re-sign. It uses the release time and current receipts, with no I/O, so a
 reference that moved or aged after admission still refuses `notSent`.
 
-A reply with a successful `cancelResult` and no accepted replacement says the
-order was cancelled, and is Unknown. That statement stays when the order's TP/SL also
-became unconfirmed, as when the stream drops its row before the reply; the TP/SL warning
-is added to it (FG0/FFZ). `cancelMsg`/`replaceMsg` are kept as the venue's reason. BingX's
+A reply with a successful `cancelResult` whose `newOrderResult`/`replaceResult` says
+the new order failed, with nothing beside it that contradicts that, is a refusal: the
+cancel is reported as applied, the replacement as `Rejected` with BingX's reason, and the
+command is not Unknown. A successful cancel with a missing, unread or contradictory result,
+or a duplicate client ID, says the order was cancelled and is Unknown.
+`cancelReplace` is sent only for an order proven free of TP/SL, so a failure that placed
+nothing names TP/SL only when they, or an open row that could not rule them out, were seen
+during the move. The stream dropping the cancelled row before the reply is neither
+(FG0/FFZ). `cancelMsg`/`replaceMsg` are kept as the venue's reason. BingX's
 limit on open orders is not checked first, so it can still cost the original. Every other non-gateway refusal of the whole
 request says the order may have been cancelled. It is also Unknown, so the orders
 are re-read, even when the code table lists the code as a definite refusal.

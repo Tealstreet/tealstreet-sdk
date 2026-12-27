@@ -5,8 +5,9 @@ alongside `invalidInput` / `notSent` so callers can warn based on the typed refu
 
 BingX swap LIMIT price moves use `cancelReplace`, which has no mode that keeps the original
 when the new order is refused. Quantity bounds and `tradeMinUSDT` are refused `notSent` first;
-a reply that cancelled without a replacement says so, and other backend refusals say the order
-may have been cancelled and end Unknown, so the orders are re-read (TEAL-32). See `sdk-rs/venues/bingx/README.md`.
+a reply that cancelled and names the new order failed is a refusal, not Unknown, and other
+backend refusals say the order may have been cancelled and end Unknown, so the orders are
+re-read (TEAL-32). See `sdk-rs/venues/bingx/README.md`.
 
 Cancelling an unfilled single-lot BingX bracket entry also cancels its linked TP/SL legs
 (TEAL-179), as on OKX; a partly filled entry keeps them. BingX keeps `clientOrderId` on

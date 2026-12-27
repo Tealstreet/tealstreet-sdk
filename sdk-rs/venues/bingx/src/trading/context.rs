@@ -184,6 +184,19 @@ pub(super) const DUPLICATE_TABLE: CodeTable = CodeTable {
     status: &[],
 };
 
+/// A cancelReplace whose reply names the new order failed, whatever its code: the caller
+/// has already checked that nothing in the reply says an order was placed.
+pub(super) const DECLINED_TABLE: CodeTable = CodeTable {
+    rows: &[Row {
+        key: Key::Range(i64::MIN, i64::MAX),
+        verdict: Verdict::Refused(ErrorKind::Rejected),
+        only: None,
+    }],
+    success: &[],
+    unlisted: Verdict::Unknown(None),
+    status: &[],
+};
+
 /// 109400 or 100421 naming the timestamp: the request aged out of BingX's window
 /// before any processing, so its one engine-granted resend, freshly stamped,
 /// cannot double-place.
