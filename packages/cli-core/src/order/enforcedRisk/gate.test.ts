@@ -1,3 +1,4 @@
+import type { CommandContext } from '../../commands/Command';
 import type { ExchangeLike } from '../../types';
 import type { Market, Order, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 import type { CliEnforcedRiskHost, CliEnforcedRiskSettingsRead } from './host';
@@ -7,6 +8,8 @@ import type { CliAdmitOutcome, CliAlgoStartOutcome, EnforcedRiskReservation, Enf
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { OrderSide, OrderStopTriggerType, OrderType } from '@tealstreet/safe-cex/src/types';
+import { StopCommand } from '../../commands/trading/StopCommand';
+import { MemoryPreprocessStore } from '../../preprocess/memoryStore';
 import { prepareCliOrder } from '../prepareCliOrder';
 import {
   admitCliOpeningOrders,
@@ -575,6 +578,31 @@ describe('settlement releases a reservation only on evidence', () => {
     admit = (input) =>
       ++n === 1 ? admitting(0.5)(input) : { kind: 'refused', message: 'Not sent. Over the max loss.' };
     expect(() => admitCliOpeningOrders(exchangeWith(), [marketBuy(1), marketBuy(1)])).toThrow('Over the max loss');
+    expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
+  });
+
+  // The crate leaves Spot ungoverned today; the command must still give back whatever a gate admitted (TEAL-1255).
+  it.each(['fatfinger', 'budget'])('releases a spot stop buy the %s limit refused', async (limit) => {
+    admit = admitting(0.5);
+    const exchange = exchangeWith();
+    exchange.store!.markets = [{ ...MARKET, isSpot: true }];
+    const placeOrder = exchange.placeOrder;
+    const preprocessStore = new MemoryPreprocessStore();
+    if (limit === 'fatfinger') preprocessStore.setFatfinger(MARKET.symbol, 0.001);
+    else preprocessStore.setBudget(10);
+    const args = ['stop', 'buy', '$30000', 'at', '61000'];
+    const run = new StopCommand().execute({
+      raw: args.join(' '),
+      args: { _: args },
+      symbol: MARKET.symbol,
+      accountName: ACCOUNT,
+      exchange,
+      preprocessStore,
+      adapter: { printSuccess: vi.fn(), printError: vi.fn(), printWarning: vi.fn(), print: vi.fn() },
+    } as unknown as CommandContext);
+    await expect(run).rejects.toThrow(limit);
+    expect(calls.some((c) => c.op === 'cliAdmitOrder')).toBe(true);
+    expect(placeOrder).not.toHaveBeenCalled();
     expect(cliLedgerOf(ACCOUNT).sends).toHaveLength(0);
   });
 

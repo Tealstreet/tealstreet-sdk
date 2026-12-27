@@ -670,6 +670,13 @@ describe('StopCommand — spot markets (TEAL-1255)', () => {
     expect(ex.placeOrder).not.toHaveBeenCalled();
   });
 
+  it('refuses the same buy when the side comes from a listed short', async () => {
+    const ex = spot([pos({ side: PositionSide.Short })]);
+    const r = await new StopCommand().execute(ctx(['stop', 'at', '51000'], ex));
+    expect(r.error).toMatch(/no position for a stop buy to close/);
+    expect(ex.placeOrder).not.toHaveBeenCalled();
+  });
+
   it('keeps a stop sell reduce-only', async () => {
     const ex = spot([pos()]);
     const r = await new StopCommand().execute(ctx(['stop', 'sell', '$500', 'at', '49000'], ex));
@@ -687,11 +694,48 @@ describe('StopCommand — spot markets (TEAL-1255)', () => {
     expect(ex.placeOrder).not.toHaveBeenCalled();
   });
 
+  it('holds a stop buy to the session budget, and charges it only once accepted', async () => {
+    const run = async (size: string, placeOrder = vi.fn().mockResolvedValue(['stop-1'])) => {
+      const ex = { ...spot(), placeOrder } as unknown as ExchangeLike;
+      const context = ctx(['stop', 'buy', size, 'at', '50000.01'], ex);
+      const store = new MemoryPreprocessStore();
+      store.setBudget(1_000);
+      context.preprocessStore = store;
+      const error = await new StopCommand().execute(context).then(
+        () => undefined,
+        (e: Error) => e.message,
+      );
+      return { error, placeOrder, spent: store.getBudgetSpent() };
+    };
+    const over = await run('$5000');
+    expect(over.error).toMatch(/budget: .*exceeds the \$1000\.00 cap/);
+    expect(over.placeOrder).not.toHaveBeenCalled();
+    expect(over.spent).toBe(0);
+
+    const placed = await run('$500');
+    expect(placed.error).toBeUndefined();
+    expect(placed.spent).toBeCloseTo(500, 1);
+
+    const rejected = await run('$500', vi.fn().mockRejectedValue(new Error('venue said no')));
+    expect(rejected.error).toMatch(/venue said no/);
+    expect(rejected.spent).toBe(0);
+  });
+
+  it('leaves a stop sell out of the budget', async () => {
+    const ex = spot([pos()]);
+    const context = ctx(['stop', 'sell', '$5000', 'at', '49000'], ex);
+    const store = new MemoryPreprocessStore();
+    store.setBudget(1_000);
+    context.preprocessStore = store;
+    expect((await new StopCommand().execute(context)).success).toBe(true);
+    expect(store.getBudgetSpent()).toBe(0);
+  });
+
   it('refuses a stop buy while the account data is stale, but still sends a stop sell', async () => {
     const ex = spot([pos()]);
     ex.store!.socketHealth = { privateInitialized: true, privateHealthy: false } as never;
-    const buy = await new StopCommand().execute(ctx(['stop', 'buy', '$500', 'at', '51000'], ex));
-    expect(buy.success).toBe(false);
+    const buy = new StopCommand().execute(ctx(['stop', 'buy', '$500', 'at', '51000'], ex));
+    await expect(buy).rejects.toThrow(/degraded/);
     expect(ex.placeOrder).not.toHaveBeenCalled();
     const sell = await new StopCommand().execute(ctx(['stop', 'sell', '$500', 'at', '49000'], ex));
     expect(sell.success).toBe(true);

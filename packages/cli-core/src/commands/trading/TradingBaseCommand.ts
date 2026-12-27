@@ -7,8 +7,10 @@ import { roundToNearestMultipleDown } from '@tealstreet/math/src/roundToNearestM
 import { amountPrecisionOf } from '../../utils/marketPrecision';
 import { resolveMarketSymbol } from '../../utils/resolveMarketSymbol';
 import { baseToNativeContracts } from '@tealstreet/safe-cex/src/utils/baseToNativeContracts';
+import { deserializeCommandError, serializeCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
+import { releaseUnsentCliOrders } from '../../order/enforcedRisk/gate';
 import { nativeCloseSize, prepareCliAmendPrice } from '../../order/prepareCliOrder';
-import type { Market } from '@tealstreet/safe-cex/src/types';
+import type { Market, PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 import { nativeAmountRules } from '@tealstreet/script-api-core/src/order/nativeAmountRules';
 import { roundPercentageCloseSize } from '@tealstreet/script-api-core/src/order/orderPricing';
 import {
@@ -558,5 +560,64 @@ export abstract class TradingBaseCommand extends BaseCommand {
       );
     }
     return notional;
+  }
+
+  /**
+   * Send orders `prepareCliOrder(s)` made, in turn. Each one that adds exposure first passes the health, fatfinger and
+   * budget checks, and is charged to the budget once accepted. A refusal releases what the unsent orders reserved.
+   */
+  protected async submitPreparedOrders(ctx: CommandContext, prepared: PlaceOrderOpts[]): Promise<string[]> {
+    const exchange = ctx.exchange;
+    if (!exchange) throw new Error('Not connected to exchange');
+    if (typeof exchange.placeOrder !== 'function') throw new Error('Exchange does not support placing orders');
+    // read after preparing: enforced risk mode wraps the method to settle what its gate admitted
+    const placeOrder = exchange.placeOrder;
+    const notionals = new Map<PlaceOrderOpts, number>();
+    let pendingNotional = 0;
+    try {
+      for (const order of prepared) {
+        if (order.reduceOnly) continue;
+        const blocked = this.healthGate(ctx);
+        if (blocked) throw new Error(blocked);
+        this.enforceFatfinger(ctx, order.symbol, order.amount);
+        const notional = this.checkBudget(ctx, exchange, order.symbol, order.amount, order.price, pendingNotional);
+        notionals.set(order, notional);
+        pendingNotional += notional;
+      }
+    } catch (error) {
+      // nothing was sent: the enforced-risk reservations these orders took hold nothing
+      releaseUnsentCliOrders(prepared);
+      throw error;
+    }
+
+    const ids: string[] = [];
+    let accepted = 0;
+    for (const order of prepared) {
+      try {
+        if (!order.reduceOnly) {
+          const blocked = this.healthGate(ctx);
+          if (blocked) throw new Error(blocked);
+        }
+        ids.push(...((await placeOrder.call(exchange, order)) ?? []));
+      } catch (error) {
+        // the orders after this one are never sent; a dispatched order is settled by its own answer
+        releaseUnsentCliOrders(prepared);
+        if (accepted === 0) throw error;
+        const details = serializeCommandError(error);
+        // Keep native Unknown/client-ID attribution and any inner partial batch.
+        // Earlier accepted legs also forbid retrying this whole command.
+        throw deserializeCommandError({
+          ...details,
+          partialOrderIds: [...ids, ...(details.partialOrderIds ?? [])],
+          partialOrderCount:
+            Math.max(accepted, ids.length) +
+            Math.max(details.partialOrderCount ?? 0, details.partialOrderIds?.length ?? 0),
+        });
+      }
+      accepted++;
+      const notional = notionals.get(order) ?? 0;
+      if (notional > 0) ctx.preprocessStore?.addBudgetSpent(notional);
+    }
+    return ids;
   }
 }

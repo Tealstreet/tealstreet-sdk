@@ -143,11 +143,8 @@ export class StopCommand extends TradingBaseCommand {
 
       const hasExplicitSize = sizePosition !== -1 && sizePosition < args.length;
       const targetMarket = exchange.store?.markets?.find((market) => market.symbol === targetSymbol);
-      if (side && isSpotBuy(targetMarket, side) && !hasExplicitSize) {
-        return this.error(
-          `stop: ${targetSymbol} is a spot market, so there is no position for a stop buy to close. Give it a size, e.g. \`stop buy $500 at 1%\`; nothing was placed`,
-        );
-      }
+      const unsizedSpotBuy = `stop: ${targetSymbol} is a spot market, so there is no position for a stop buy to close. Give it a size, e.g. \`stop buy $500 at 1%\`; nothing was placed`;
+      if (side && isSpotBuy(targetMarket, side) && !hasExplicitSize) return this.error(unsizedSpotBuy);
       const positionSides: { side: PositionSide; contracts?: number }[] = [];
       if (side) {
         const closes = side === OrderSide.Buy ? PositionSide.Short : PositionSide.Long;
@@ -188,6 +185,7 @@ export class StopCommand extends TradingBaseCommand {
       for (const { side, contracts = 0 } of positionSides) {
         const isLong = side === PositionSide.Long;
         const reduceOnly = !isSpotBuy(targetMarket, isLong ? OrderSide.Sell : OrderSide.Buy);
+        if (!reduceOnly && !hasExplicitSize) return this.error(unsizedSpotBuy);
         const amount = hasExplicitSize ? explicitAmount : wholeStopAmount(exchange, { contracts });
         // TP vs SL is decided by trigger vs mark — that's when the
         // order fires, regardless of what limit price it routes to.
@@ -207,14 +205,8 @@ export class StopCommand extends TradingBaseCommand {
           triggerPrice,
           amount,
         };
-        // read `placeOrder` after preparing: a size-less stop installs the wrapper that hands Auto SL's Full slot over
-        if (!reduceOnly) {
-          const blocked = this.healthGate(ctx);
-          if (blocked) return this.error(blocked);
-        }
         const prepared = prepareCliOrder(exchange, stopOrder, this.cutNotice(ctx));
-        if (!reduceOnly) this.enforceFatfinger(ctx, targetSymbol, prepared.amount);
-        await exchange.placeOrder(prepared);
+        await this.submitPreparedOrders(ctx, [prepared]);
         const kind = triggerIdx !== -1 ? 'limit ' : '';
         const note = hasExplicitSize ? '' : sizedStopNote(prepared.amount);
         const message =
