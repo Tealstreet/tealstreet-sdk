@@ -2443,8 +2443,8 @@ truthiness checks so unknown legacy exchange names fail closed.
 
 The certified mobile set is locked by `exchangeMetadata.test.ts`: Binance
 (`binance`, `binancepm`, `binancespot`), Bitget, BloFin, Bybit (`bybit`,
-`bybitdemo`, `bybitspot`, `bybitinverse`), Hyperliquid, Kraken, Lighter, and
-OKX. Spread variants not in that list must pin `supportedOnMobile: false` so
+`bybitdemo`, `bybitspot`, `bybitinverse`), Hyperliquid, Kraken, Lighter, OKX
+and the demo account (`paper`). Spread variants not in that list must pin `supportedOnMobile: false` so
 they do not inherit mobile availability accidentally.
 
 `supportsSpotToggle` drives `ExchangeAccountConfig.enableSpotMarkets` →
