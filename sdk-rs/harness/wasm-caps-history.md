@@ -7,6 +7,16 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — #4687 raises the Bitget and combined ceilings
+
+Showing the exchange's own reason when an order's outcome is unknown (TEAL-1221), merged with master. CI measured `8704b679` at the sizes below. Each cap is rule 17 on that: plus the
+10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitget | [3285231](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52047740769/job/160931895086) | 3262464 | 3296256 |
+| combined | [20158498](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52047740769/job/160931894690) | 20145152 | 20169728 |
+
 ## 2026-12-27 — Phemex and the combined module for the named unknown-outcome reason (#4687)
 
 CI measured `49b26b092e`, the branch merged with master's #4682, over both caps. Rule 17 adds the 10,240 B
