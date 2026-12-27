@@ -11,7 +11,7 @@ mod parity {
 
 use parity::book;
 use parity::wire::{Wire, diff};
-use safe_cex_enforced_risk::host::closed_trade::{SideAsk, SidePosition, TradesView};
+use safe_cex_enforced_risk::host::closed_trade::{SideAsk, SidePosition, TradesView, lists_live};
 use safe_cex_enforced_risk::host::maintainer::{
     Action, AmountLimits, CorePricing, Event, MaintainerState, OrdersRead, PassContext, PassStep,
     SendResult, SidePass, StoreView, opening_on_its_way, placement_amount_of,
@@ -416,6 +416,7 @@ fn placement_amount(input: &Wire) -> Wire {
         private_live: true,
         orders_loaded: true,
         orders_stale: false,
+        positions_stale: false,
         account_orders_read_at: None,
         orders_read: &|_| OrdersRead::Pending,
         market: None,
@@ -454,6 +455,7 @@ struct Loads {
     positions: bool,
     positions_complete: bool,
     orders_stale: bool,
+    positions_stale: bool,
     balance: bool,
     /// When the positions list was asked for; None until one is known.
     asked_at: Option<f64>,
@@ -551,6 +553,7 @@ impl Replay {
                 positions: true,
                 positions_complete: true,
                 orders_stale: false,
+                positions_stale: false,
                 balance: true,
                 asked_at: None,
                 tables: 0,
@@ -653,6 +656,7 @@ impl Replay {
             positions: loaded.get("positions").is_true(),
             positions_complete: loaded.get("positionsComplete").is_true(),
             orders_stale: loaded.get("ordersStale").is_true(),
+            positions_stale: loaded.get("positionsStale").is_true(),
             balance: loaded.get("balance").is_true(),
             asked_at: Some(T0 + store.get("askedAt").num()),
             tables: store.get("table").num() as u64,
@@ -672,7 +676,11 @@ impl Replay {
             positions_loaded: self.loads.positions,
             positions_complete: self.loads.positions_complete,
             balance_loaded: self.loads.balance,
-            live: self.loads.live && !self.loads.orders_stale,
+            live: lists_live(
+                self.loads.live,
+                self.loads.orders_stale,
+                self.loads.positions_stale,
+            ),
             positions_requested_at: self.loads.asked_at,
             positions_undated: self.loads.tables,
             has_market: &|symbol| symbol == SYMBOL,
@@ -888,6 +896,7 @@ impl Replay {
                 private_live: self.loads.live,
                 orders_loaded: true,
                 orders_stale: self.loads.orders_stale,
+                positions_stale: self.loads.positions_stale,
                 account_orders_read_at: self.orders_read_at,
                 orders_read: &|_| OrdersRead::Pending,
                 market: Some(&self.market),
