@@ -3,6 +3,7 @@ import { CommandCategory, type CommandContext, type CommandResult } from '../Com
 import { prepareCliAmendPrice, prepareCliOrder } from '../../order/prepareCliOrder';
 import { hasOnlySizedMarketStops, sizedStopNote, wholeStopAmount } from '../../order/wholeStop';
 import { OrderSide, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
+import { isSpotBuy } from '@tealstreet/script-api-core/src/order/spotBuy';
 
 /**
  * Stop command - creates stop orders
@@ -141,9 +142,8 @@ export class StopCommand extends TradingBaseCommand {
       const mark = ticker?.mark ?? currentPrice;
 
       const hasExplicitSize = sizePosition !== -1 && sizePosition < args.length;
-      // Spot holds no short, so a stop buy there is an ordinary buy and never reduce-only (TEAL-1255).
-      const isSpot = exchange.store?.markets?.find((market) => market.symbol === targetSymbol)?.isSpot === true;
-      if (isSpot && side === OrderSide.Buy && !hasExplicitSize) {
+      const targetMarket = exchange.store?.markets?.find((market) => market.symbol === targetSymbol);
+      if (side && isSpotBuy(targetMarket, side) && !hasExplicitSize) {
         return this.error(
           `stop: ${targetSymbol} is a spot market, so there is no position for a stop buy to close. Give it a size, e.g. \`stop buy $500 at 1%\`; nothing was placed`,
         );
@@ -187,7 +187,7 @@ export class StopCommand extends TradingBaseCommand {
       const placed: string[] = [];
       for (const { side, contracts = 0 } of positionSides) {
         const isLong = side === PositionSide.Long;
-        const reduceOnly = isLong || !isSpot;
+        const reduceOnly = !isSpotBuy(targetMarket, isLong ? OrderSide.Sell : OrderSide.Buy);
         const amount = hasExplicitSize ? explicitAmount : wholeStopAmount(exchange, { contracts });
         // TP vs SL is decided by trigger vs mark — that's when the
         // order fires, regardless of what limit price it routes to.

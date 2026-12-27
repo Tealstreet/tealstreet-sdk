@@ -308,7 +308,9 @@ it by throwing from inside the order path, so without it here an over-size
 order looks fine on the confirm card and then fails mid-batch. The exemptions
 have to match the host's exactly — reduce-only and stop/take-profit are exempt
 there, and refusing a close because the position is large would be the
-protection working backwards.
+protection working backwards. The one stricter case is a stop BUY on Spot
+(TEAL-1255): it is an ordinary buy, so `place_stop_loss` sends it without
+`reduceOnly` and holds it to the size limits and fat-finger like `place_order`.
 
 **An opening order with no price reference is REFUSED, not waved through.** A
 linear notional needs a price; one with no limit price and no `lastPrice` used
