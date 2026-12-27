@@ -31,6 +31,7 @@ to the server registry (the native server already does this). Integration tests 
 scope and typed engine commands. Network and venue execution are not exercised.
 Payload bounds and bare-chain failure behavior are specified in the caller
 fragment, including the intentional cross-symbol ID-suffix cancellation rule.
+A final `anyway` on a filtered or ID cancel sends `withoutStop: true` (TEAL-1267), as cli-core does.
 
 Buy/sell sizes accept USD prefix/suffix or balance/position percentages and
 convert into native contracts. Price, lot rounding, protective stop, reduce-only

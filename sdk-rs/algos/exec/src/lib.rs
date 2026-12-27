@@ -1156,7 +1156,30 @@ fn evaluate(
     }
 }
 
+/// A final `anyway` also cancels an order kept because its filled part could not get a stop of its
+/// own (TEAL-1267). Alone it is no filter, so it never reads as "every order".
 fn cancel(symbol: &str, args: &[String], store: &Value) -> Evaluation {
+    let Some((_, rest)) = args
+        .split_last()
+        .filter(|(last, rest)| rest.len() > 1 && last.eq_ignore_ascii_case("anyway"))
+    else {
+        return cancel_selected(symbol, args, store);
+    };
+    match cancel_selected(symbol, rest, store) {
+        Evaluation::Call {
+            method: "cancelOrders",
+            args,
+            success,
+        } => Evaluation::Call {
+            method: "cancelOrders",
+            args: json!([args[0], null, {"withoutStop": true}]),
+            success,
+        },
+        other => other,
+    }
+}
+
+fn cancel_selected(symbol: &str, args: &[String], store: &Value) -> Evaluation {
     if let Some(result) = order_tools::advanced_cancel(symbol, args, store) {
         return result;
     }
