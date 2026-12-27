@@ -16,6 +16,7 @@ The exact proof-ready venue names are:
 | `bybitinverse` | Native inverse private startup, HMAC valid/wrong-key/replay controls and Brazil-site session suite |
 | `bybitdemo`, `bybitspot` | Native demo/spot private startup and shared HMAC/session negatives; exact origin and category checks |
 | `hyrotrader` | Native challenge-site private startup and shared HMAC/session negatives; server-owned canonical REST/WS map, no Bybit fallback or testnet |
+| `paper` | Native private startup on Tealstreet's own demo service and shared HMAC/session negatives; REST and private socket origins compiled in, no testnet, no saved proxy route |
 | `binance` | Native private startup and shared HMAC suite |
 | `binancepm`, `binanceinverse`, `binancespot` | Native PAPI/DAPI/spot private startup and shared HMAC/session negatives; exact product routes |
 | `binanceoptions` | Native EAPI margin-account/position/open-order startup, HMAC key/replay and Session retirement controls; mainnet only |
