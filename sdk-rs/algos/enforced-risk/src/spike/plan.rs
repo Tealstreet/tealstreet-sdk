@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::rules::{CloseSide, Execution, Side, SpikeActionSpec};
 use crate::currency::native_position_size;
+use crate::port::native_lot_step;
 use crate::types::{Market, OrderSide, Position, PositionMode, PositionSide};
 
 /// What planning reads: the account's markets (every one: `configure` refuses a rule whose symbol
@@ -14,6 +15,8 @@ use crate::types::{Market, OrderSide, Position, PositionMode, PositionSide};
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountView {
+    /// The exchange id. Required: MEXC's lot step reads in other units than its order sizes.
+    pub venue: String,
     #[serde(default)]
     pub markets: Vec<Market>,
     #[serde(default)]
@@ -40,6 +43,11 @@ pub struct LockedLeg {
 impl AccountView {
     pub fn market(&self, symbol: &str) -> Option<&Market> {
         self.markets.iter().find(|market| market.symbol == symbol)
+    }
+
+    /// The market's lot in the unit order sizes are sent in, which `precision.amount` is not on MEXC.
+    pub(crate) fn lot_step(&self, market: &Market) -> Option<f64> {
+        native_lot_step(market, &self.venue)
     }
 
     pub(crate) fn is_locked(&self, symbol: &str, side: PositionSide) -> bool {
@@ -267,10 +275,7 @@ pub fn plan(
     if market.is_spot == Some(true) {
         return Err(PlanSkip::Spot);
     }
-    let lot = market.precision.amount;
-    if !step_ok(lot) {
-        return Err(PlanSkip::BadMarket);
-    }
+    let lot = view.lot_step(market).ok_or(PlanSkip::BadMarket)?;
     if let SpikeActionSpec::Open { execution, .. } = spec {
         if matches!(execution, Execution::Chase {}) {
             return Err(PlanSkip::OpeningChase);
@@ -425,6 +430,7 @@ pub(crate) mod fixtures {
 
     pub fn btc_view(long: f64) -> AccountView {
         AccountView {
+            venue: "binance".into(),
             markets: vec![market("BTCUSDT", 0.001, 0.1, None)],
             positions: if long > 0.0 {
                 vec![position("BTCUSDT", PositionSide::Long, long)]
@@ -473,6 +479,49 @@ mod tests {
                 execution: PlannedExecution::Market,
             }]
         );
+    }
+
+    /// MEXC: sizes are contracts of 100 DOGE while `precision.amount` is 100 DOGE, so a lot is 1.
+    /// Its position rows count DOGE.
+    fn mexc_view(contracts: f64) -> AccountView {
+        AccountView {
+            venue: "mexc".into(),
+            markets: vec![market("DOGE_USDT", 100.0, 0.00001, Some(100.0))],
+            positions: vec![position("DOGE_USDT", PositionSide::Long, contracts * 100.0)],
+            auto_stop_labels: vec!["Main".into()],
+            ..Default::default()
+        }
+    }
+
+    fn mexc_size(spec: &SpikeActionSpec, view: &AccountView) -> Result<f64, PlanSkip> {
+        plan(spec, "Main", "DOGE_USDT", 0.2, 60_000.0, view).map(|orders| orders[0].size())
+    }
+
+    #[test]
+    fn mexc_sizes_round_to_whole_contracts_not_to_the_base_step() {
+        let view = mexc_view(130.0);
+        let half = close(50.0, CloseSide::Any, Execution::Market {});
+        assert_eq!(mexc_size(&half, &view), Ok(65.0));
+        let open = SpikeActionSpec::Open {
+            side: Side::Buy,
+            size: 5_050.0,
+            execution: Execution::Market {},
+        };
+        assert_eq!(mexc_size(&open, &view), Ok(50.0));
+        let reduce = SpikeActionSpec::ReduceOnly {
+            side: Side::Sell,
+            size: 5_050.0,
+            execution: Execution::Market {},
+        };
+        assert_eq!(mexc_size(&reduce, &view), Ok(51.0));
+    }
+
+    #[test]
+    fn a_mexc_market_without_a_contract_size_is_refused() {
+        let mut view = mexc_view(130.0);
+        view.markets[0].contract_size = None;
+        let half = close(50.0, CloseSide::Any, Execution::Market {});
+        assert_eq!(mexc_size(&half, &view), Err(PlanSkip::BadMarket));
     }
 
     #[test]
@@ -555,6 +604,7 @@ mod tests {
     #[test]
     fn base_sizes_convert_through_the_contract_size() {
         let view = AccountView {
+            venue: "binance".into(),
             markets: vec![market("BTCUSDT", 1.0, 0.1, Some(0.001))],
             positions: vec![],
             locked: vec![],
@@ -586,6 +636,7 @@ mod tests {
         let mut inverse = market("BTCUSD", 1.0, 0.5, Some(100.0));
         inverse.is_inverse = Some(true);
         let view = AccountView {
+            venue: "binance".into(),
             markets: vec![inverse],
             positions: vec![],
             locked: vec![],

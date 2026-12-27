@@ -92,13 +92,15 @@ pub struct Firing {
 #[serde(rename_all = "camelCase")]
 pub enum RecordResult {
     Landed,
-    /// Another host claimed this spike first.
+    /// The rule already has a firing on record: this arming's, or one still cooling down. It may
+    /// have sent nothing.
     ClaimedElsewhere,
     /// The stored rule is no longer armed, or was edited since this host read it.
     RuleChanged,
     /// The critical settings moved since the revision this host planned on (a lock elsewhere):
     /// nothing is spent; the host reads them again and the crossing is claimed once more.
     SettingsMoved,
+    /// Known not to be recorded. A lost or unclear answer is not this: leave it to the timeout.
     Failed,
 }
 
@@ -226,6 +228,8 @@ pub enum NotFiredReason {
     RuleChanged,
     /// A claim said the stored rule changed, and no newer copy has been read yet.
     AwaitingRule,
+    /// Live prices were interrupted after the crossing, before it could act.
+    PricesLost,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -320,8 +324,9 @@ struct ActiveFiring {
     firing: Firing,
     /// The rule's last firing before this one, restored when this claim sends nothing.
     previous_fired_at: Option<f64>,
-    /// The lease was lost while the claim was out: if it lands, the firing stops there.
-    lost_lease: bool,
+    /// The lease or live prices were lost while the claim was out: if it lands, the firing stops
+    /// there. A lost lease outranks lost prices, since another host then reports.
+    lost: Option<StopReason>,
     /// This claim repeats one the server answered `settingsMoved`: a second move ends it.
     after_move: bool,
     stage: FiringStage,
@@ -339,6 +344,9 @@ struct ActiveFiring {
     /// What every accepted market order so far should leave, until the view shows it: a
     /// following `close` is sized only after that.
     expected: Option<Expected>,
+    /// Stopped by lost prices: orders already out keep their own deadlines instead of being
+    /// cancelled, since they were placed on prices that were live.
+    keeps_orders: bool,
     /// Settings went stale mid-firing: the next order waits for them until this time.
     settings_wait_until: Option<f64>,
 }
@@ -561,8 +569,19 @@ fn crossing_of(rule: &SpikeRule, moves: &Moves) -> Option<Crossing> {
         Threshold::Absolute { value } => (moves.up, moves.down, value),
         Threshold::Percent { value } => (moves.up_percent, moves.down_percent, value),
     };
-    let up_crosses = up >= value && rule.trigger.direction != Direction::Down;
-    let down_crosses = down >= value && rule.trigger.direction != Direction::Up;
+    // subtracting two prices is off by an ulp of the larger one (3.3 - 3 is under 0.3): a few of
+    // those are forgiven, in the threshold's unit, which is far below any tick
+    let ulps = |price: f64, base: f64| {
+        let error = 4.0 * f64::EPSILON * price;
+        match rule.trigger.threshold {
+            Threshold::Absolute { .. } => error,
+            Threshold::Percent { .. } => error / base * 100.0,
+        }
+    };
+    let up_crosses =
+        up + ulps(moves.last, moves.min) >= value && rule.trigger.direction != Direction::Down;
+    let down_crosses =
+        down + ulps(moves.max, moves.max) >= value && rule.trigger.direction != Direction::Up;
     let up_crossing = Crossing {
         direction: Direction::Up,
         moved: up,
@@ -656,7 +675,7 @@ impl SpikeEngine {
         self.revision = revision;
         let current = match self.moved_at_revision {
             // the re-read has not landed yet: a fresh clock does not make it current
-            Some(moved) if moved == revision => false,
+            Some(moved) if revision <= moved => false,
             _ => {
                 self.moved_at_revision = None;
                 current
@@ -714,7 +733,7 @@ impl SpikeEngine {
                 match state.firing.as_mut() {
                     // a claim already out is kept: if it lands, the firing stops there and says so
                     Some(firing) if matches!(firing.stage, FiringStage::Claiming { .. }) => {
-                        firing.lost_lease = true;
+                        firing.lost = Some(StopReason::LostLease);
                     }
                     Some(_) => Self::stop_firing(state, StopReason::LostLease, now, &mut steps),
                     None => {}
@@ -951,6 +970,7 @@ impl SpikeEngine {
             *firing = None;
             return;
         }
+        active.keeps_orders = false;
         stop(rule, active, reason, steps);
         cancel_running(active, now, steps);
         finish_if_done(state, steps);
@@ -1031,8 +1051,12 @@ impl SpikeEngine {
     }
 
     /// Trade provenance for `symbol` was lost (a reconnect, a fall back to the mid): its windows
-    /// start over, and the next trade is a new baseline (§3).
-    pub fn reset_symbol(&mut self, symbol: &str, now: f64) {
+    /// start over, and the next trade is a new baseline (§3). Nothing that crossed before it sends
+    /// again: a held crossing is dropped, a claim still out stops if it lands, and a running firing
+    /// sends no more. Orders already out are left to report how they end.
+    pub fn reset_symbol(&mut self, symbol: &str, now: f64) -> Vec<Step> {
+        let mut steps = Vec::new();
+        self.expire(now, &mut steps);
         for (key, window) in self.windows.iter_mut().filter(|(key, _)| key.0 == symbol) {
             *window = PriceWindow::new(window.window_ms());
             if let Some(watch) = self.watches.get_mut(key) {
@@ -1048,7 +1072,22 @@ impl SpikeEngine {
             .filter(|state| state.rule.symbol == symbol)
         {
             state.crossed = false;
+            drop_held(state, NotFiredReason::PricesLost, &mut steps);
+            let RuleState { rule, firing, .. } = &mut *state;
+            let Some(active) = firing.as_mut() else {
+                continue;
+            };
+            if matches!(active.stage, FiringStage::Claiming { .. }) {
+                active.lost.get_or_insert(StopReason::PricesLost);
+            } else if !active.stopped
+                && (active.next_action < rule.actions.len() || !active.queued.is_empty())
+            {
+                active.keeps_orders = true;
+                stop(rule, active, StopReason::PricesLost, &mut steps);
+                finish_if_done(state, &mut steps);
+            }
         }
+        steps
     }
 
     fn eligibility(&self, state: &RuleState, now: f64) -> Result<(), NotFiredReason> {
@@ -1139,7 +1178,7 @@ impl SpikeEngine {
         state.firing = Some(ActiveFiring {
             firing,
             previous_fired_at,
-            lost_lease: false,
+            lost: None,
             after_move,
             stage: FiringStage::Claiming {
                 deadline: now + CLAIM_TIMEOUT_MS,
@@ -1151,6 +1190,7 @@ impl SpikeEngine {
             stopped: false,
             in_flight: None,
             expected: None,
+            keeps_orders: false,
             settings_wait_until: None,
         });
     }
@@ -1193,9 +1233,9 @@ impl SpikeEngine {
                 event.firing_id = Some(firing.firing.id.clone());
                 event.crossing = Some(crossing);
                 steps.push(Step::Event(event));
-                if firing.lost_lease {
-                    // spent on the server, but this host gave up the account while it was out
-                    Self::stop_firing(state, StopReason::LostLease, now, &mut steps);
+                if let Some(reason) = firing.lost {
+                    // spent on the server, but the lease or live prices were lost while it was out
+                    Self::stop_firing(state, reason, now, &mut steps);
                 }
                 self.advance_all(view, now, &mut steps);
             }
@@ -1220,7 +1260,7 @@ impl SpikeEngine {
                     messages::not_fired(&state.rule.symbol, reason),
                 );
                 // the account moved to another host while the claim was out: that host reports
-                event.feed = !firing.lost_lease;
+                event.feed = firing.lost != Some(StopReason::LostLease);
                 event.rule_id = Some(state.rule.id.clone());
                 event.firing_id = Some(firing.firing.id);
                 event.crossing = Some(firing.firing.crossing);
@@ -1232,28 +1272,23 @@ impl SpikeEngine {
                 let firing = state.firing.take().expect("claiming");
                 // nothing was claimed: no cooldown
                 state.last_fired_at = firing.previous_fired_at;
-                if firing.lost_lease {
-                    // the account moved to another host while the claim was out
+                let give_up = match firing.lost {
+                    Some(StopReason::LostLease) => Some((NotFiredReason::Standby, false)),
+                    Some(_) => Some((NotFiredReason::PricesLost, true)),
+                    // the settings moved again under the second claim
+                    None if firing.after_move => Some((NotFiredReason::StaleSettings, true)),
+                    None => None,
+                };
+                if let Some((reason, feed)) = give_up {
                     let mut event = SpikeEvent::new(
                         SpikeEventKind::NotFired,
-                        messages::not_fired(&state.rule.symbol, NotFiredReason::Standby),
+                        messages::not_fired(&state.rule.symbol, reason),
                     );
-                    event.feed = false;
+                    event.feed = feed;
                     event.rule_id = Some(state.rule.id.clone());
                     event.firing_id = Some(firing.firing.id);
                     event.crossing = Some(firing.firing.crossing);
-                    event.not_fired = Some(NotFiredReason::Standby);
-                    steps.push(Step::Event(event));
-                } else if firing.after_move {
-                    // the settings moved again under the second claim: give the crossing up
-                    let mut event = SpikeEvent::new(
-                        SpikeEventKind::NotFired,
-                        messages::not_fired(&state.rule.symbol, NotFiredReason::StaleSettings),
-                    );
-                    event.rule_id = Some(state.rule.id.clone());
-                    event.firing_id = Some(firing.firing.id);
-                    event.crossing = Some(firing.firing.crossing);
-                    event.not_fired = Some(NotFiredReason::StaleSettings);
+                    event.not_fired = Some(reason);
                     steps.push(Step::Event(event));
                 } else {
                     // the crossing waits for the re-read, then is claimed once more
@@ -1269,7 +1304,9 @@ impl SpikeEngine {
                         }),
                 );
             }
-            RecordResult::Failed => self.claim_failed(index, &mut steps),
+            RecordResult::Failed => {
+                self.claim_failed(index, messages::record_failed(), &mut steps);
+            }
         }
         steps
     }
@@ -1283,12 +1320,12 @@ impl SpikeEngine {
         })
     }
 
-    fn claim_failed(&mut self, index: usize, steps: &mut Vec<Step>) {
+    fn claim_failed(&mut self, index: usize, message: RuntimeMessage, steps: &mut Vec<Step>) {
         let state = &mut self.rules[index];
         let firing = state.firing.take().expect("claiming");
         // nothing was sent, so the rule may fire on a later crossing
         state.last_fired_at = firing.previous_fired_at;
-        let mut event = SpikeEvent::new(SpikeEventKind::RecordFailed, messages::record_failed());
+        let mut event = SpikeEvent::new(SpikeEventKind::RecordFailed, message);
         event.rule_id = Some(state.rule.id.clone());
         event.firing_id = Some(firing.firing.id);
         event.crossing = Some(firing.firing.crossing);
@@ -1309,7 +1346,8 @@ impl SpikeEngine {
             if let Some(expected) = active.expected {
                 let lot = view
                     .market(&rule.symbol)
-                    .map_or(0.0, |m| m.precision.amount);
+                    .and_then(|market| view.lot_step(market))
+                    .unwrap_or(0.0);
                 if expected
                     .legs
                     .is_some_and(|legs| legs_match(legs_of(view, &rule.symbol), legs, lot))
@@ -1733,7 +1771,7 @@ impl SpikeEngine {
                 done = !matches!(order.pending, Pending::Resting { .. } | Pending::Chasing);
             }
         }
-        if stopped && !done {
+        if stopped && !firing.keeps_orders && !done {
             // stopped while this order was being placed: it goes the way the others went
             cancel_order(order, now, &mut steps);
         }
@@ -1846,7 +1884,7 @@ impl SpikeEngine {
             }
             if let FiringStage::Claiming { deadline } = firing.stage {
                 if now >= deadline {
-                    self.claim_failed(index, steps);
+                    self.claim_failed(index, messages::record_unconfirmed(), steps);
                 }
                 continue;
             }
@@ -2045,8 +2083,8 @@ fn same_run(a: &SpikeRule, b: &SpikeRule) -> bool {
         && a.actions == b.actions
 }
 
-/// A held crossing that will not be claimed: never silently lost. It reaches the feed only when
-/// no host can act on the account (§7).
+/// A held crossing that will not be claimed: never silently lost. It reaches the feed when
+/// no host can act on the account, or prices were lost (§7).
 fn drop_held(state: &mut RuleState, reason: NotFiredReason, steps: &mut Vec<Step>) {
     state.held_after_move = false;
     let Some((crossing, _)) = state.held.take() else {
@@ -2059,7 +2097,8 @@ fn drop_held(state: &mut RuleState, reason: NotFiredReason, steps: &mut Vec<Step
     event.feed = matches!(
         reason,
         NotFiredReason::Fallback | NotFiredReason::NoElection
-    ) && !std::mem::replace(&mut state.standing_reported, true);
+    ) && !std::mem::replace(&mut state.standing_reported, true)
+        || reason == NotFiredReason::PricesLost;
     event.rule_id = Some(state.rule.id.clone());
     event.crossing = Some(crossing);
     event.not_fired = Some(reason);

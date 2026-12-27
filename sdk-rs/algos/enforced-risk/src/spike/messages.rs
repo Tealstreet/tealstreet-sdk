@@ -325,6 +325,8 @@ pub enum StopReason {
     LostLease,
     StaleSettings,
     PositionLate,
+    /// Live prices were interrupted: the crossing was measured before the break.
+    PricesLost,
     Unconfirmed,
 }
 
@@ -344,6 +346,10 @@ fn stop_reason(reason: StopReason) -> RuntimeMessage {
         StopReason::PositionLate => (
             "trade.spike-trigger-stop-position-late",
             "the position did not update in time",
+        ),
+        StopReason::PricesLost => (
+            "trade.spike-trigger-stop-prices-lost",
+            "live prices were interrupted",
         ),
         StopReason::Unconfirmed => (
             "trade.spike-trigger-stop-unconfirmed",
@@ -412,7 +418,7 @@ fn not_fired_reason(reason: NotFiredReason) -> RuntimeMessage {
         ),
         NotFiredReason::ClaimedElsewhere => (
             "trade.spike-trigger-not-fired-claimed-elsewhere",
-            "another device already acted on this spike",
+            "the trigger was already claimed, and no order is confirmed",
         ),
         NotFiredReason::RuleChanged => (
             "trade.spike-trigger-not-fired-rule-changed",
@@ -421,6 +427,10 @@ fn not_fired_reason(reason: NotFiredReason) -> RuntimeMessage {
         NotFiredReason::AwaitingRule => (
             "trade.spike-trigger-not-fired-awaiting-rule",
             "the rule changed on another device and is being read again",
+        ),
+        NotFiredReason::PricesLost => (
+            "trade.spike-trigger-not-fired-prices-lost",
+            "live prices were interrupted",
         ),
     };
     runtime(key, text, [])
@@ -442,6 +452,15 @@ pub fn prices_stalled(symbol: &str) -> RuntimeMessage {
         "trade.spike-trigger-prices-stalled",
         "Spike rules on {{symbol}} are not running: no price has arrived for it",
         [("symbol", text(symbol))],
+    )
+}
+
+/// The claim was not answered in time: it may still land, which would spend a `once` rule.
+pub fn record_unconfirmed() -> RuntimeMessage {
+    runtime(
+        "trade.spike-trigger-record-unconfirmed",
+        "A spike rule crossed, but we couldn't confirm the trigger was recorded. It may count as used, and no order was sent",
+        [],
     )
 }
 

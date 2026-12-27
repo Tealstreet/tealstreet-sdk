@@ -886,6 +886,7 @@ fn a_hedged_close_any_sends_one_order_per_leg_in_turn() {
     );
     let mut host = Host::new(&[rule], 0.0);
     host.view = AccountView {
+        venue: "binance".into(),
         markets: vec![market("BTCUSDT", 0.001, 0.1, None)],
         positions: vec![
             position("BTCUSDT", PositionSide::Long, 2.0),
@@ -1046,6 +1047,7 @@ fn hedged_view() -> AccountView {
     long.position_mode = Some(crate::types::PositionMode::Hedged);
     short.position_mode = Some(crate::types::PositionMode::Hedged);
     AccountView {
+        venue: "binance".into(),
         markets: vec![market("BTCUSDT", 0.001, 0.1, None)],
         positions: vec![long, short],
         locked: vec![],
@@ -1779,6 +1781,7 @@ fn sends_cancels_and_events_serialize_in_the_hosts_shape() {
 #[test]
 fn the_hosts_inputs_deserialize() {
     let view: AccountView = serde_json::from_value(json!({
+        "venue": "binance",
         "markets": [],
         "positions": [],
         "locked": [{ "symbol": "BTCUSDT", "side": "long" }],
@@ -2689,4 +2692,230 @@ fn a_stall_due_when_the_lease_arrives_is_reported() {
     host.price(0.0, 42_000.0);
     let steps = host.engine.set_standing(Standing::Holder, false, 20_000.0);
     assert_eq!(kinds(&steps), vec![SpikeEventKind::PricesStalled]);
+}
+
+#[test]
+fn a_held_crossing_never_fires_after_prices_were_lost() {
+    let mut host = Host::new(&[up_rule()], 1.0);
+    host.engine.set_settings_current(false, 0, &host.view, 0.0);
+    host.price(0.0, 42_000.0);
+    host.price(1_000.0, 42_400.0);
+    let steps = host.engine.reset_symbol("BTCUSDT", 1_500.0);
+    assert_eq!(not_fired(&steps), vec![NotFiredReason::PricesLost]);
+    assert!(events(&steps)[0].feed);
+    let steps = host
+        .engine
+        .set_settings_current(true, 1, &host.view, 2_000.0);
+    assert!(steps.is_empty(), "{steps:?}");
+}
+
+#[test]
+fn a_claim_out_when_prices_were_lost_is_not_claimed_again() {
+    let mut host = Host::new(&[up_rule()], 1.0);
+    host.engine.set_settings_current(true, 7, &host.view, 0.0);
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0)).remove(0);
+    host.engine.reset_symbol("BTCUSDT", 1_100.0);
+    let steps =
+        host.engine
+            .record_result(&claim.id, RecordResult::SettingsMoved, &host.view, 1_200.0);
+    assert_eq!(not_fired(&steps), vec![NotFiredReason::PricesLost]);
+    let steps = host
+        .engine
+        .set_settings_current(true, 8, &host.view, 1_300.0);
+    assert!(steps.is_empty(), "{steps:?}");
+    // nothing was spent: a spike measured after the break fires
+    host.price(2_000.0, 42_400.0);
+    assert_eq!(records(&host.price(3_000.0, 42_800.0)).len(), 1);
+}
+
+#[test]
+fn a_claim_that_lands_after_prices_were_lost_sends_nothing() {
+    let mut host = Host::new(&[up_rule()], 1.0);
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0)).remove(0);
+    host.engine.reset_symbol("BTCUSDT", 1_100.0);
+    let steps = host.land(&claim.id);
+    assert!(sends(&steps).is_empty());
+    assert_eq!(stop_reasons(&steps), vec![StopReason::PricesLost]);
+    assert!(!host.engine.busy());
+}
+
+#[test]
+fn a_running_firing_sends_nothing_more_after_prices_were_lost() {
+    for (answer, kind) in [
+        (
+            ActionResult::Placed {
+                order_ids: vec!["o1".into()],
+                sent: 0.5,
+                filled: Some(0.5),
+            },
+            SpikeEventKind::Placed,
+        ),
+        (
+            ActionResult::Unknown { reason: None },
+            SpikeEventKind::Unknown,
+        ),
+    ] {
+        let (mut host, close, _) = fired_host(up_rule(), 1.0);
+        let steps = host.engine.reset_symbol("BTCUSDT", 1_500.0);
+        assert_eq!(stop_reasons(&steps), vec![StopReason::PricesLost]);
+        // the order already out still reports how it ended, and is never sent again
+        let steps = host.resolve(close, answer);
+        assert_eq!(kinds(&steps), vec![kind]);
+        assert!(sends(&steps).is_empty());
+        assert!(!host.engine.busy());
+    }
+}
+
+#[test]
+fn limits_already_out_keep_their_rest_when_prices_are_lost() {
+    let limit = json!({ "kind": "reduceOnly", "side": "sell", "size": 0.5, "execution": { "style": "limit" } });
+    let market = json!({ "kind": "reduceOnly", "side": "sell", "size": 0.1, "execution": { "style": "market" } });
+    let mut rule = rule_with(json!([limit, market]), json!({ "mode": "once" }));
+    rule["trigger"]["direction"] = json!("up");
+    let (mut host, id, _) = fired_host(rule.clone(), 1.0);
+    host.engine.reset_symbol("BTCUSDT", 1_500.0);
+    host.now = 1_600.0;
+    let steps = host.placed(id, 0.5);
+    assert!(sends(&steps).is_empty() && cancels(&steps).is_empty());
+    let steps = host.engine.tick(&host.view, 61_600.0);
+    assert_eq!(cancels(&steps).len(), 1, "cancelled at its own deadline");
+
+    // a disarm after the reset still cancels it, even while it is being placed
+    let (mut host, id, _) = fired_host(rule.clone(), 1.0);
+    host.engine.reset_symbol("BTCUSDT", 1_500.0);
+    disarm(&mut host, &rule, 1_600.0);
+    assert_eq!(cancels(&host.placed(id, 0.5)).len(), 1);
+}
+
+#[test]
+fn a_mexc_position_that_has_not_moved_does_not_size_the_next_close() {
+    let half = json!({ "kind": "close", "percent": 50, "side": "any", "execution": { "style": "market" } });
+    let mut rule = rule_with(json!([half, half]), json!({ "mode": "once" }));
+    rule["symbol"] = json!("DOGE_USDT");
+    rule["trigger"]["threshold"]["value"] = json!(0.01);
+    let view = AccountView {
+        venue: "mexc".into(),
+        markets: vec![market("DOGE_USDT", 100.0, 0.00001, Some(100.0))],
+        positions: vec![position("DOGE_USDT", PositionSide::Long, 9_000.0)],
+        ..Default::default()
+    };
+    let mut engine = SpikeEngine::new("web-1", "Main", Some("key-main"));
+    engine.set_settings_current(true, 0, &view, 0.0);
+    engine.set_standing(Standing::Holder, false, 0.0);
+    engine.configure(&[rule], &Firings::new(), &view, 0.0);
+    let mut host = Host {
+        engine,
+        view,
+        now: 1_000.0,
+    };
+    host.engine.observe("DOGE_USDT", Some(0.2), &host.view, 0.0);
+    let claim = records(
+        &host
+            .engine
+            .observe("DOGE_USDT", Some(0.22), &host.view, 1_000.0),
+    )
+    .remove(0);
+    let (close, action) = one_send(&host.land(&claim.id));
+    assert_eq!(side_size(&action), sell(45.0));
+    // the view still shows 90 contracts (9,000 DOGE): 45 lots away, not within half a lot
+    assert!(sends(&host.placed(close, 45.0)).is_empty());
+    host.view.positions[0] = position("DOGE_USDT", PositionSide::Long, 4_500.0);
+    let (_, action) = one_send(&host.engine.on_account(&host.view, 1_100.0));
+    assert_eq!(side_size(&action), sell(23.0));
+}
+
+#[test]
+fn an_older_settings_revision_never_releases_the_latch() {
+    let mut host = Host::new(&[up_rule()], 1.0);
+    host.engine.set_settings_current(true, 7, &host.view, 0.0);
+    host.price(0.0, 42_000.0);
+    let claim = records(&host.price(1_000.0, 42_400.0)).remove(0);
+    host.engine
+        .record_result(&claim.id, RecordResult::SettingsMoved, &host.view, 1_100.0);
+    for (revision, claims) in [(6, 0), (7, 0), (8, 1)] {
+        let steps = host
+            .engine
+            .set_settings_current(true, revision, &host.view, 1_200.0);
+        assert_eq!(records(&steps).len(), claims, "revision {revision}");
+    }
+}
+
+#[test]
+fn a_move_of_exactly_the_threshold_fires_and_one_tick_less_does_not() {
+    // (kind, threshold, from, to, fires); the first of each pair is under the threshold in floats
+    for (kind, value, from, to, fires) in [
+        ("absolute", 0.3, 3.0, 3.3, true),
+        ("absolute", 0.3, 3.0, 3.299_999, false),
+        ("absolute", 0.3, 3.3, 3.0, true),
+        ("absolute", 0.3, 64_000.1, 64_000.4, true),
+        ("absolute", 0.3, 64_000.1, 64_000.399_999, false),
+        ("percent", 10.0, 3.0, 3.3, true),
+        ("percent", 10.0, 3.0, 3.299_999, false),
+    ] {
+        let mut rule = sams_rule();
+        rule["trigger"]["threshold"] = json!({ "kind": kind, "value": value });
+        let mut host = Host::new(&[rule], 1.0);
+        host.price(0.0, from);
+        assert_eq!(
+            records(&host.price(1_000.0, to)).len(),
+            usize::from(fires),
+            "{kind} {value}: {from} to {to}"
+        );
+    }
+}
+
+#[test]
+fn a_claim_timeout_does_not_say_the_firing_went_unrecorded() {
+    // the claim times out here but lands on the server, which spends the rule with nothing sent
+    let mut host = Host::new(&[up_rule()], 1.0);
+    host.price(0.0, 42_000.0);
+    host.price(1_000.0, 42_400.0);
+    let steps = host.engine.tick(&host.view, 1_000.0 + CLAIM_TIMEOUT_MS);
+    assert_eq!(kinds(&steps), vec![SpikeEventKind::RecordFailed]);
+    assert_eq!(
+        events(&steps)[0].message.text,
+        "A spike rule crossed, but we couldn't confirm the trigger was recorded. It may count as used, and no order was sent"
+    );
+    // the next spike is refused for that same claim of ours: no other device is named
+    host.price(6_500.0, 42_000.0);
+    let claim = records(&host.price(7_000.0, 42_400.0)).remove(0);
+    let steps = host.engine.record_result(
+        &claim.id,
+        RecordResult::ClaimedElsewhere,
+        &host.view,
+        7_100.0,
+    );
+    assert_eq!(
+        events(&steps)[0].message.text,
+        "BTCUSDT crossed a spike rule, but this device did not act (the trigger was already claimed, and no order is confirmed)"
+    );
+}
+
+#[test]
+fn a_new_lease_holder_does_not_say_another_device_acted() {
+    // the old holder's claim lands after it lost the lease, so it sends nothing
+    let mut old = Host::new(&[up_rule()], 1.0);
+    old.price(0.0, 42_000.0);
+    let claim = records(&old.price(1_000.0, 42_400.0)).remove(0);
+    old.engine.set_standing(Standing::Standby, false, 1_100.0);
+    assert!(sends(&old.land(&claim.id)).is_empty());
+
+    let mut new = Host::new(&[up_rule()], 1.0);
+    new.engine.set_standing(Standing::Holder, true, 0.0);
+    new.price(3_000.0, 42_000.0);
+    let claim = records(&new.price(4_000.0, 42_400.0)).remove(0);
+    let steps = new.engine.record_result(
+        &claim.id,
+        RecordResult::ClaimedElsewhere,
+        &new.view,
+        4_100.0,
+    );
+    let event = events(&steps)[0];
+    assert!(event.feed);
+    assert_eq!(
+        event.message.text,
+        "BTCUSDT crossed a spike rule, but this device did not act (the trigger was already claimed, and no order is confirmed)"
+    );
 }
