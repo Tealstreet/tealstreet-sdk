@@ -11,6 +11,7 @@ use super::maintainer::{
     Action, AmountLimits, Connection, Event, MaintainerState, OrdersRead, PassContext, PassStep,
     Pricing, SendResult, SidePass, StoreView,
 };
+use super::saved_max_loss::SavedMaxLoss;
 use super::state::{AutoStopState, HostPosition};
 use crate::currency::RiskCurrencyContext;
 use crate::settings::{
@@ -55,6 +56,17 @@ pub fn mode() -> ModeSettings {
     mode.enabled = true;
     mode.auto_stop_loss = true;
     mode
+}
+
+/// The fixtures' account and symbol, with no row to read a liquidation price from.
+pub fn saved_on(pricing: &dyn Pricing) -> SavedMaxLoss<'_> {
+    SavedMaxLoss {
+        pricing,
+        account: ACCOUNT,
+        symbol: SYMBOL,
+        positions: &[],
+        now: T0,
+    }
 }
 
 pub fn state() -> AutoStopState {
@@ -283,6 +295,7 @@ pub struct World {
     pub native: BTreeMap<String, f64>,
     pub positions: Vec<HostPosition>,
     pub positions_complete: bool,
+    pub positions_stale: bool,
     pub balance_loaded: bool,
     pub adjusted_balance: f64,
     pub market: Market,
@@ -322,6 +335,7 @@ impl World {
             native: BTreeMap::new(),
             positions: vec![long(1.0)],
             positions_complete: true,
+            positions_stale: false,
             balance_loaded: true,
             adjusted_balance: 10_000.0,
             market: market(),
@@ -369,8 +383,9 @@ impl World {
         run: impl FnOnce(&mut SidePass, &mut PassContext<'_, '_>) -> PassStep,
         pass: &mut SidePass,
     ) -> PassStep {
-        let mut book = book(&self.orders, MaxLoss::Amount { value: 100.0 });
+        let mut book = book(&self.orders, self.state.mode.max_loss.clone());
         book.adjusted_balance = self.adjusted_balance;
+        book.positions = self.positions.iter().map(|p| p.position.clone()).collect();
         let remaining_native = |order: &Order| self.native.get(&order.id).copied();
         let view = StoreView {
             exchange_name: &self.exchange,
@@ -384,7 +399,7 @@ impl World {
             private_live: true,
             orders_loaded: true,
             orders_stale: self.orders_stale,
-            positions_stale: false,
+            positions_stale: self.positions_stale,
             account_orders_read_at: self.orders_read_at,
             orders_read: &|read| (self.orders_read)(read),
             market: Some(&self.market),
