@@ -18,6 +18,20 @@ end (the span rule below). A role in the text before a JSON record drops the who
 record, even when that role's own value is already a `[REDACTED]` marker; a marker
 is a label's complete value only when no record is glued to it.
 
+**What must stay readable.** Traders and live listeners read these copies. An order id
+named as one stays: after `order`, `orders`, `order id` or `orderId=` in text, and in a
+field or list whose name ends in `orderId(s)`, `orderLinkId(s)` or `algoId(s)`. Its shape is
+bounded to `0x` plus at most 64 hex characters, or at most 40 word characters with a digit;
+the same run anywhere else, or a longer one, is redacted. A V8, Safari or Firefox frame with
+a source coordinate (`stack`, or a lone `frame`) is judged per path segment, so a chunk path
+survives. Error copies keep their `cause`. Snake-case field names are names at any length,
+`parameterNames` is a list of names, and `receiptKey` keeps the host's
+`<uuid>:<instance>:<command>` form. A record after a `[venue]` tag is parsed like any other.
+
+A passphrase or password named in prose loses the quoted value after it, or a next word that
+holds a digit or an inner symbol; plain words (`Passphrase error`) stay. A `bg_` name of 16 or
+more characters after the prefix is redacted.
+
 Absolute and scheme-relative URL userinfo and credential query values are
 scrubbed. Safe query context survives outside Sentry breadcrumb/exception and
 request/Axios-context roles, which retain master's query-free route projection.

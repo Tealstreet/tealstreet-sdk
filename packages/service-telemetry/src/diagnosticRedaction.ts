@@ -81,10 +81,16 @@ const entropy = (value: string): number => {
   }, 0);
 };
 
+// A passphrase named in prose: quoted, or a next word that holds a digit or an inner symbol.
+const namedPassphrase =
+  /\b(pass(?:phrase|word)\s+)(?!(?:error|code|invalid|incorrect)\b)("[^"]+"|'[^']+'|(?=\S*(?:\d|[!@#$%^&*~+=?]\S))[^\s("'[]\S{3,})/gi;
+
 // Value roles catch compact/unknown field names. UUIDs, short IDs and numeric
 // prices remain context; long proof-shaped runs are never useful log payloads.
-const redactValueShapes = (value: string): string =>
+const redactRunShapes = (value: string): string =>
   value
+    .replace(namedPassphrase, '$1[REDACTED]')
+    .replace(/\bbg_[a-z0-9]{16,}\b/gi, '[REDACTED]')
     .replace(/-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/g, '[REDACTED]')
     .replace(/[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, '[REDACTED]')
     .replace(/0x[a-f0-9]{40,}/gi, '[REDACTED]')
@@ -93,8 +99,39 @@ const redactValueShapes = (value: string): string =>
       /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(run) || entropy(run) < 3 ? run : '[REDACTED]',
     );
 
+// Traders act on order ids, so one named as an order stays readable. The bounds are
+// the longest native id (a 32-byte 0x hash) and client id; no HMAC key or signature fits.
+const orderId = String.raw`(?:0x[\da-f]{1,64}|(?=[\w-]*\d)[\w-]{1,40})`;
+const orderIds = String.raw`${orderId}(?:(?:\s*,\s*|\s+and\s+)${orderId})*`;
+const namedOrderIds = new RegExp(
+  String.raw`(?<![A-Za-z0-9])(?:[a-z]+_?)?orders?(?:[ _-]?(?:link[_-]?)?ids?)?(?:\s*[:=]\s*|\s+)${orderIds}(?!\.?[\w+/=-])`,
+  'gi',
+);
+const onlyOrderIds = new RegExp(`^${orderIds}$`, 'i');
+const isOrderIdKey = (key: string | undefined): boolean =>
+  key !== undefined && /(?:order|orderlink|algo)ids?$/i.test(key.replace(/[^a-z0-9]/gi, ''));
+
+const redactOutsideOrderIds = (value: string, redact: (rest: string) => string): string => {
+  let output = '';
+  let cursor = 0;
+  for (const match of value.matchAll(namedOrderIds)) {
+    output += redact(value.slice(cursor, match.index)) + match[0];
+    cursor = match.index + match[0].length;
+  }
+  return output + redact(value.slice(cursor));
+};
+
+const redactValueShapes = (value: string): string => redactOutsideOrderIds(value, redactRunShapes);
+
+// Snake-case words, so a long field name is not mistaken for a long value.
+const plainFieldName = /^[a-z]{1,15}(?:_[a-z]{1,15})+$/;
+
 const isAuthOperation = (value: unknown): boolean =>
   typeof value === 'string' && /(?:^|[._:/-])(?:auth(?:ent\w*)?|login)(?:$|[._:/-])/i.test(value);
+
+// V8 (`at fn (url:1:2)`) and Firefox/Safari (`fn@url:1:2`) frames, without a query.
+const sourceCoordinate =
+  /^\s*(?:at (?:async )?(?:(?:[A-Za-z0-9_$.[\]<>]+ )+\()?|[A-Za-z0-9_$.[\]<>/*]*@)(?:(?:file|https?):\/\/)?[A-Za-z0-9_./@:~-]+\.[cm]?[jt]sx?:\d+(?::\d+)?\)?$/;
 
 type CredentialRole = { start: number; label: string };
 
@@ -134,6 +171,9 @@ const containsCredentialRoles = (value: string): boolean => findCredentialRole(v
 
 // Bound work across nested base64/base64url tokens, including tokens inside JSON.
 const redactEncodedCredentials = (value: string, depth = 0, budget = { remaining: 64 }): string =>
+  redactOutsideOrderIds(value, (rest) => redactEncodedRuns(rest, depth, budget));
+
+const redactEncodedRuns = (value: string, depth: number, budget: { remaining: number }): string =>
   value.replace(/[A-Za-z0-9+/_-]{14,}={0,2}/g, (token) => {
     if (token.length < 16) return token;
     if (token.length > 4096 || budget.remaining-- <= 0 || depth >= 4 || typeof atob !== 'function') return '[REDACTED]';
@@ -340,6 +380,12 @@ export function redactDiagnosticDataWithOutcome<T>(input: T): DiagnosticRedactio
   };
   const sanitizeText = (value: string): string =>
     scrubUrlUserinfo(value).replace(/\beyJ[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*)*/g, '[REDACTED]');
+  // Path segments are judged one by one, so a long chunk path keeps its frame.
+  const coordinateText = (line: string): string =>
+    sanitizeText(line)
+      .split('/')
+      .map((segment) => redactValueShapes(redactEncodedCredentials(segment)))
+      .join('/');
   // Keep the text before a credential role; drop the role's value and everything after it.
   const scrubCredentialTail = (safe: string, beforeRecord = false): string | undefined => {
     const role = findCredentialRole(safe, beforeRecord);
@@ -352,25 +398,28 @@ export function redactDiagnosticDataWithOutcome<T>(input: T): DiagnosticRedactio
     if (isParserProjection(value)) return '[REDACTED]';
     // Parse before decoding escapes so nested serialized frames keep their boundaries.
     for (const candidate of [value, sanitizeText(value)]) {
-      const start = candidate.search(/[\[{]/);
-      if (start < 0) continue;
-      try {
-        const parsed: unknown = JSON.parse(candidate.slice(start));
-        if (parsed && typeof parsed === 'object') {
-          inspectParsers(parsed);
-          const rawPrefix = candidate.slice(0, start);
-          const prefix = sanitizeText(rawPrefix);
-          if (isParserProjection(value) || isParserProjection(prefix)) return '[REDACTED]';
-          // A role in the prefix drops the record, even one the URL pass already scrubbed.
-          const scrubbedPrefix = scrubCredentialTail(prefix, true);
-          if (scrubbedPrefix !== undefined) return scrubbedPrefix;
-          // Any change the inner pass made is a cut too, so an erased label cannot hide one;
-          // an unchanged prefix's labels were already found just above.
-          if (prefix !== rawPrefix) return '[REDACTED]';
-          return redactValueShapes(redactEncodedCredentials(prefix)) + JSON.stringify(visit(parsed));
+      let attempts = 0;
+      // A `[venue]` tag may come before the record; bound the probes it costs.
+      for (const { index: start } of candidate.matchAll(/[\[{]/g)) {
+        if (++attempts > 16) break;
+        try {
+          const parsed: unknown = JSON.parse(candidate.slice(start));
+          if (parsed && typeof parsed === 'object') {
+            inspectParsers(parsed);
+            const rawPrefix = candidate.slice(0, start);
+            const prefix = sanitizeText(rawPrefix);
+            if (isParserProjection(value) || isParserProjection(prefix)) return '[REDACTED]';
+            // A role in the prefix drops the record, even one the URL pass already scrubbed.
+            const scrubbedPrefix = scrubCredentialTail(prefix, true);
+            if (scrubbedPrefix !== undefined) return scrubbedPrefix;
+            // Any change the inner pass made is a cut too, so an erased label cannot hide one;
+            // an unchanged prefix's labels were already found just above.
+            if (prefix !== rawPrefix) return '[REDACTED]';
+            return redactValueShapes(redactEncodedCredentials(prefix)) + JSON.stringify(visit(parsed));
+          }
+        } catch {
+          // Non-JSON console text still crosses the conservative text boundary below.
         }
-      } catch {
-        // Non-JSON console text still crosses the conservative text boundary below.
       }
     }
     const safe = sanitizeText(value);
@@ -390,12 +439,14 @@ export function redactDiagnosticDataWithOutcome<T>(input: T): DiagnosticRedactio
       if (path.at(-1) === 'stack') {
         return value.split('\n').map((line) =>
           // A validated source coordinate is a code-location role, not a field label.
-          !isParserProjection(line) &&
-          /^\s*at (?:[A-Za-z0-9_$.[\]<>]+\s+\()?(?:file:\/\/)?[A-Za-z0-9_./@-]+\.[cm]?[jt]sx?:\d+(?::\d+)?\)?$/.test(line)
-            ? redactValueShapes(redactEncodedCredentials(sanitizeText(line)))
-            : text(line),
+          !isParserProjection(line) && sourceCoordinate.test(line) ? coordinateText(line) : text(line),
         ).join('\n');
       }
+      // A single host frame carries no `at`.
+      if (path.at(-1) === 'frame' && !isParserProjection(value) && sourceCoordinate.test(`at ${value}`))
+        return coordinateText(value);
+      const idRole = /^\d+$/.test(path.at(-1) ?? '') ? path.at(-2) : path.at(-1);
+      if (isOrderIdKey(idRole) && onlyOrderIds.test(value) && !isParserProjection(value)) return value;
       return text(value);
     }
     if (!value || typeof value !== 'object') return value;
@@ -421,7 +472,15 @@ export function redactDiagnosticDataWithOutcome<T>(input: T): DiagnosticRedactio
       return output;
     }
     const entries = Object.entries(
-      value instanceof Error ? { ...value, name: value.name, message: value.message, stack: value.stack } : value,
+      value instanceof Error
+        ? {
+            ...value,
+            name: value.name,
+            message: value.message,
+            stack: value.stack,
+            ...(value.cause === undefined ? {} : { cause: value.cause }),
+          }
+        : value,
     );
     // Validate the same snapshot we copy: getters must not swap in uninspected values.
     const signRefusalFingerprint = path.length === 1 && path[0] === 'fingerprint' &&
@@ -439,17 +498,22 @@ export function redactDiagnosticDataWithOutcome<T>(input: T): DiagnosticRedactio
         typeof child === 'number' &&
         Number.isSafeInteger(child) &&
         child >= 0;
-      const correlationRole = path.at(-1) === 'stream' && path.includes('streams') && key === 'sessionKey';
+      const correlationRole =
+        (path.at(-1) === 'stream' && path.includes('streams') && key === 'sessionKey') ||
+        // The host's own `<uuid>:<instance>:<command>` receipt name.
+        (key === 'receiptKey' && typeof child === 'string' && /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}(?::\d{1,10}){1,3}$/i.test(child));
       const shapeRole = path.length === 1 && path[0] === 'tags' && safeSentryShapeTag(key, child);
       // Diagnostic argument vectors may prepend context before a header/value pair.
       const previous = Array.isArray(value) ? value[Number(key) - 1] : undefined;
-      const positionalCredential = !signRefusalFingerprint && typeof previous === 'string' && isCredentialKey(previous);
-      const headerCredential = !signRefusalFingerprint && header && key === '1';
+      // `parameterNames` lists field names, so no entry is the value of the one before it.
+      const positional = !signRefusalFingerprint && path.at(-1) !== 'parameterNames';
+      const positionalCredential = positional && typeof previous === 'string' && isCredentialKey(previous);
+      const headerCredential = positional && header && key === '1';
       const credential =
         isCredentialKey(key) || ((authTiming || path.at(-1) === 'headers') && isDiagnosticSecretKey(key, true));
       // Omit changed credential-shaped keys entirely: renaming several keys to
       // the same marker would collide and could retain misleading map entries.
-      const safeKey = text(key);
+      const safeKey = plainFieldName.test(key) ? key : text(key);
       if (safeKey !== key && (safeKey.includes('[REDACTED]') || isCredentialKey(safeKey))) continue;
       Object.defineProperty(output, safeKey, {
         value:
@@ -500,4 +564,5 @@ export const diagnosticConsole = {
   warn: (...args: unknown[]) => globalThis.console.warn(...redactDiagnosticData(args)),
   error: (...args: unknown[]) => globalThis.console.error(...redactDiagnosticData(args)),
   debug: (...args: unknown[]) => globalThis.console.log(...redactDiagnosticData(args)),
+  trace: (...args: unknown[]) => globalThis.console.trace(...redactDiagnosticData(args)),
 };

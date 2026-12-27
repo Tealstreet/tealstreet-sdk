@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { diagnosticText, redactDiagnosticData } from '../../utils/diagnosticRedaction';
+import { redactWorkerError } from '../../webworker/workerErrorSerialization';
 
 const sentinel = 'synthetic-worker-diagnostic-material';
 
@@ -39,13 +40,23 @@ describe('auth text and diagnostic argument boundaries', () => {
         classified: { category: 'auth', terminal: true },
         sentryData: { tags: { worker_error_phase: 'startup', worker_error_family: 'auth' } },
       };
-      const args = [message, metadata];
-      const result = redactDiagnosticData(args);
-      expect(result).toEqual(args);
-      expect(result).not.toBe(args);
-      expect(result[1]).not.toBe(metadata);
+      const result = redactWorkerError({ op: 'error', data: [message, metadata] });
+      expect(result).toEqual({ op: 'error', data: [message, metadata] });
+      expect(result.data[1]).not.toBe(metadata);
     },
   );
+
+  it('still tells the user something failed when the report cannot be copied', () => {
+    const options = {
+      get sentryData() {
+        throw new Error('unreadable');
+      },
+    };
+    expect(redactWorkerError({ op: 'error', data: ['Order failed', options] })).toEqual({
+      op: 'error',
+      data: ['[unserializable diagnostic]', {}],
+    });
+  });
 
   it.each(['Authorization', 'X-MBX-APIKEY', 'jwt', 'Authent'])('still redacts credential header tuple %s', (key) => {
     const tuple = [key, sentinel];
