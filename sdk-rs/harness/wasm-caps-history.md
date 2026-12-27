@@ -7,6 +7,19 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — #4616 BingX and combined ceilings
+
+BingX now reads the account's position mode before it places, closes or amends (TEAL-1164). CI measured the venue
+module at 2658571 B at `0bcab8aa36`, 2315 B over its cap; master `7a11a9ab59` measured 2650053 B, so this PR adds
+8518 B. The combined figure is a projection, not a measurement: master's 22993500 B plus the same 8518 B, which would
+leave 1118 B under the old cap before any later master growth. Both caps are rule 17: plus the 10240 B reserve,
+rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bingx | [2658571](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52180721185/job/161360094180) | 2656256 | 2669568 |
+| combined | 23002018 (projected) | 23003136 | 23012352 |
+
 ## 2026-12-27 — combined ceiling for #4789 from CI's measurement on master
 
 CI measured the combined module at 22992259 B at `514e976c74`, this PR merged with master `774cb20944` (which
