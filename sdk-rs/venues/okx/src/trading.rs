@@ -204,8 +204,7 @@ struct Step {
     body: String,
     expected: usize,
     collect_ids: bool,
-    /// Reporting only: each receipt's row in the command's outcomes, empty when untracked.
-    write_rows: Vec<usize>,
+    write_index: Option<usize>,
     /// Reporting only: the row whose native acknowledgement is unproven.
     unknown_row: Option<usize>,
     /// An amend-algos call that cancels one leg of a two-leg algo; it settles
@@ -315,12 +314,6 @@ fn gone_code(path: &str, code: &str) -> bool {
     }
 }
 
-struct RefusedOrder {
-    /// Its position in the caller's batch.
-    index: usize,
-    client_order_id: Option<String>,
-    error: VenueError,
-}
 struct Job {
     /// An amend that cancels a stop before placing its replacement.
     replacing_stop: Option<(String, OrderSide, OrderType)>,
@@ -332,9 +325,7 @@ struct Job {
     plan: Option<Plan>,
     steps: VecDeque<Step>,
     writes: Option<WritePlan>,
-    pending_write: Option<Vec<usize>>,
-    /// Orders this command refused itself, reported beside the ones it sent.
-    refused: Vec<RefusedOrder>,
+    pending_write: Option<usize>,
     ids: Vec<String>,
     finish: Finish,
     optimistic: Vec<(String, OrderStatus)>,
@@ -806,31 +797,13 @@ impl Job {
         if !matches!(self.finish, Finish::Ids) || self.trailing.is_some() || self.lookup.is_some() {
             return;
         }
-        if self
-            .steps
-            .iter()
-            .any(|step| !step.collect_ids || step.receipts.is_empty())
-        {
-            return;
-        }
-        // Hosts read these rows by position, so a refused order keeps its own.
-        let mut refused = self.refused.iter().peekable();
-        let mut elements: Vec<Element> = Vec::new();
-        let mut unsent = Vec::new();
-        let mut keep = |order: &RefusedOrder, elements: &mut Vec<Element>| {
-            unsent.push((elements.len(), order.error.clone()));
-            elements.push(Element {
-                index: elements.len(),
-                client_order_id: order.client_order_id.clone(),
-                role: None,
-            });
-        };
+        let mut elements = Vec::new();
         for step in &mut self.steps {
+            if !step.collect_ids || step.receipts.is_empty() {
+                return;
+            }
+            step.write_index = Some(elements.len());
             for (row, receipt) in step.receipts.iter().enumerate() {
-                while let Some(order) = refused.next_if(|order| order.index == elements.len()) {
-                    keep(order, &mut elements);
-                }
-                step.write_rows.push(elements.len());
                 elements.push(Element {
                     index: elements.len(),
                     client_order_id: Some(receipt.identity.clone()),
@@ -838,15 +811,7 @@ impl Job {
                 });
             }
         }
-        for order in refused {
-            keep(order, &mut elements);
-        }
-        let mut writes = WritePlan::new(elements);
-        for (row, error) in unsent {
-            let error = Some(Box::new(error));
-            let _ = writes.record(row, ElementResult::NotSent { error });
-        }
-        self.writes = Some(writes);
+        self.writes = Some(WritePlan::new(elements));
     }
 }
 
@@ -1278,27 +1243,12 @@ impl Okx {
         cx: &Cx<'_, Pending>,
         mut orders: Vec<PlaceOrderOpts>,
     ) -> Result<Job, String> {
-        let mut refused = Vec::new();
         if self.is_spot() {
-            let batch = std::mem::take(&mut orders);
-            for (index, mut order) in batch.into_iter().enumerate() {
-                if let Some(reason) = crate::spot::position_only_buy(&order) {
-                    refused.push(RefusedOrder {
-                        index,
-                        client_order_id: order.client_order_id,
-                        error: not_sent(reason).kind(ErrorKind::InvalidInput),
-                    });
-                    continue;
-                }
-                // A sell only ever spends held coins (OKX refuses more, 51008), so it needs no flag.
+            // The engine refuses a buy with either flag. A sell only ever spends held coins
+            // (OKX refuses more, 51008), so it needs neither.
+            for order in &mut orders {
                 order.reduce_only = None;
                 order.close = None;
-                orders.push(order);
-            }
-            if orders.is_empty()
-                && let Some(first) = refused.first()
-            {
-                return Err(first.error.message.clone());
             }
         }
         if orders.iter().any(|order| {
@@ -1488,9 +1438,7 @@ impl Okx {
                 AlgoWrite::Join(amend) => step("/api/v5/trade/amend-algos", &amend, 1, true)?,
             });
         }
-        let mut job = job(steps, Finish::Ids);
-        job.refused = refused;
-        Ok(job)
+        Ok(job(steps, Finish::Ids))
     }
 
     /// Writes into each linked entry and its legs how many writes can follow the
@@ -2471,19 +2419,18 @@ impl Okx {
         };
         let step = job.steps.front().expect("issued step");
         if job.pending_write.is_none()
-            && !step.write_rows.is_empty()
-            && let Some(writes) = &mut job.writes
+            && let (Some(expected), Some(writes)) = (step.write_index, &mut job.writes)
         {
-            let recorded = step.write_rows.iter().try_for_each(|row| {
+            let recorded = (0..step.receipts.len()).try_for_each(|offset| {
                 writes.record(
-                    *row,
+                    expected + offset,
                     ElementResult::Unknown {
                         error: Box::new(unknown_outcome(VenueError::new(UNKNOWN_OUTCOME_TEXT))),
                     },
                 )
             });
             if recorded.is_ok() {
-                job.pending_write = Some(step.write_rows.clone());
+                job.pending_write = Some(expected);
             } else {
                 job.writes = None;
                 cx.notice(
@@ -2570,16 +2517,6 @@ impl Okx {
     }
 
     fn finish(&mut self, cx: &mut Cx<'_, Pending>, request: Request) {
-        // The rest of the batch was placed: report that beside the orders refused here.
-        if let Some(refused) = self
-            .trading
-            .jobs
-            .get(&request.command)
-            .and_then(|job| job.refused.first())
-        {
-            let error = refused.error.clone();
-            return self.end(cx, request.command, Some(&request), error, false);
-        }
         let Some(mut job) = self.trading.jobs.remove(&request.command) else {
             return;
         };
@@ -3390,14 +3327,15 @@ impl Okx {
                     && ack.ord_id.is_empty()
                     && ack.algo_id.is_empty())
         });
-        if acks.len() == step.expected
-            && let (Some(writes), Some(rows)) = (&mut job.writes, &job.pending_write)
+        if let (Some(writes), Some(index)) = (&mut job.writes, job.pending_write)
+            && acks.len() == step.expected
         {
             let recorded = placement_results(cx, &request.context, &acks, step.creates()).and_then(
                 |results| {
-                    rows.iter()
-                        .zip(results)
-                        .try_for_each(|(row, result)| writes.record(*row, result))
+                    results
+                        .into_iter()
+                        .enumerate()
+                        .try_for_each(|(offset, result)| writes.record(index + offset, result))
                         .map_err(|error| VenueError::new(error.to_string()))
                 },
             );
@@ -4100,31 +4038,32 @@ impl Okx {
             );
             error.presents = true;
         }
-        if let (Some(writes), Some(rows)) = (&mut job.writes, job.pending_write.take()) {
+        if let (Some(writes), Some(index)) = (&mut job.writes, job.pending_write.take()) {
             let classified = if uncertain {
                 error.clone().outcome(Outcome::Unknown)
             } else {
                 error.clone()
             };
-            let recorded = rows.iter().try_for_each(|row| {
-                let result = if matches!(
-                    classified.outcome,
-                    Some(Outcome::NotSent | Outcome::Rejected)
-                ) && !classified
-                    .partial
-                    .as_ref()
-                    .is_some_and(|partial| !partial.order_ids.is_empty())
-                {
-                    ElementResult::NotSent {
-                        error: Some(Box::new(classified.clone())),
-                    }
-                } else {
-                    ElementResult::Unknown {
-                        error: Box::new(unknown_outcome(classified.clone())),
-                    }
-                };
-                writes.record(*row, result)
-            });
+            let recorded = (0..job.steps.front().map_or(0, |step| step.receipts.len()))
+                .try_for_each(|offset| {
+                    let result = if matches!(
+                        classified.outcome,
+                        Some(Outcome::NotSent | Outcome::Rejected)
+                    ) && !classified
+                        .partial
+                        .as_ref()
+                        .is_some_and(|partial| !partial.order_ids.is_empty())
+                    {
+                        ElementResult::NotSent {
+                            error: Some(Box::new(classified.clone())),
+                        }
+                    } else {
+                        ElementResult::Unknown {
+                            error: Box::new(unknown_outcome(classified.clone())),
+                        }
+                    };
+                    writes.record(index + offset, result)
+                });
             if recorded.is_err() {
                 job.writes = None;
                 cx.notice(
@@ -4247,14 +4186,6 @@ impl Okx {
                     },
                 );
             }
-        }
-        if let Some(refused) = job.refused.first()
-            && !uncertain
-        {
-            if error.message != refused.error.message {
-                error.message = format!("{}; {}", error.message, refused.error.message);
-            }
-            error.presents = true;
         }
         if let Some(writes) = &job.writes {
             error = writes.attach(error);
@@ -4592,7 +4523,7 @@ fn step<T: Serialize + ?Sized>(
         body: serde_json::to_string(body).map_err(|e| e.to_string())?,
         expected,
         collect_ids,
-        write_rows: Vec::new(),
+        write_index: None,
         unknown_row: None,
         leg_delete: false,
         roles: Vec::new(),
@@ -4913,7 +4844,6 @@ fn job(steps: Vec<Step>, finish: Finish) -> Job {
         steps: steps.into(),
         writes: None,
         pending_write: None,
-        refused: Vec::new(),
         ids: Vec::new(),
         finish,
         optimistic: Vec::new(),
