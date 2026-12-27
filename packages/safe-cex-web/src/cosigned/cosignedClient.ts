@@ -100,6 +100,12 @@ export interface CosignedClientOptions {
   /** A signing request this page refused, or one that is running slowly. */
   onSignIssue?: (report: HostSignRefusalReport) => void;
   /**
+   * Whether orders can get through, each time `orderRouteOpen` changes: true once their connection is
+   * open and signed in, false when it is lost, refused or cannot open, and when the client is closed.
+   * Never called for a session whose orders go straight to the exchange.
+   */
+  onOrderRoute?: (open: boolean) => void;
+  /**
    * Once per account removed while an algo ran for it, within 15 s. Tell the user about every
    * order in `open`: it may still rest on the exchange.
    */
@@ -174,6 +180,7 @@ export function createCosignedClient({
   onConnection,
   onSignIssue,
   onRemovedAlgos,
+  onOrderRoute,
 }: CosignedClientOptions) {
   if (pageHasClient) throw new Error('This page already has a COSIGNED client; add the account to it');
   pageHasClient = true;
@@ -202,7 +209,18 @@ export function createCosignedClient({
   let served = false;
   let problem: ConnectionProblem | undefined;
 
-  const orders = createOrderRoute(getToken, () => isFlowstackToken(dialedToken));
+  const orders = createOrderRoute(
+    getToken,
+    () => isFlowstackToken(dialedToken),
+    (open) => {
+      try {
+        onOrderRoute?.(open);
+      } catch (error) {
+        // The host's own handler failed; the connection must still finish what it was doing.
+        console.error('[cosigned] onOrderRoute failed', error);
+      }
+    },
+  );
 
   function reportProblem(reason: ConnectionProblem['reason'], message: string): void {
     if (closing) return;
@@ -659,6 +677,14 @@ export function createCosignedClient({
   return {
     addAccount,
     /**
+     * Whether an order sent now would find its connection open and signed in. It informs only: an order
+     * is tried either way. Undefined until the first attempt to connect ends, and for a session whose
+     * orders go straight to the exchange.
+     */
+    get orderRouteOpen(): boolean | undefined {
+      return orders.open;
+    },
+    /**
      * Stops every account's session on the server, then closes the socket: at once, or when the
      * algos of the accounts it removed have stopped.
      */
@@ -666,6 +692,7 @@ export function createCosignedClient({
       if (closing) return;
       closing = true;
       for (const entry of [...accounts.values()]) entry.dispose();
+      orders.end();
       pageHasClient = false;
       stops.whenIdle(() => {
         closed = true;

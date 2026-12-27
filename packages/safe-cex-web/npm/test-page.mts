@@ -219,8 +219,8 @@ page.WebSocket = Socket;
 const { createCosignedClient } = await import(pathToFileURL(path.join(PACKAGE, 'index.js')).href);
 const { hyperliquid } = await import(pathToFileURL(path.join(PACKAGE, 'hyperliquid.js')).href);
 
-export const openClient = (getToken: () => string) =>
-  createCosignedClient({ url: 'wss://server.test/account', getToken, venues: [hyperliquid] });
+export const openClient = (getToken: () => string, options = {}) =>
+  createCosignedClient({ url: 'wss://server.test/account', getToken, venues: [hyperliquid], ...options });
 
 /** The options of a made-up account, with an API wallet it has approved. */
 export function approvedAccount() {

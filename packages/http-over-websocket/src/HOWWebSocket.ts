@@ -9,7 +9,7 @@ import { decodeTradeTunnelMessage } from './tradeTunnelBinaryFrame';
 import { noteTunnelDialFailed, noteTunnelDialOpened, tunnelDialUrl } from './tunnelEndpoints';
 import { ConnectionDiagnostics, HiddenTimerLateness } from './connectionDiagnostics';
 
-import { HOWWebSocketAuthState, LatencyEntry } from './types';
+import { type HOWConnectionState, HOWWebSocketAuthState, LatencyEntry } from './types';
 
 // Import ws package for Node.js/Bun - needed because Bun's native WebSocket
 // doesn't support ALPNProtocols which is required to force HTTP/1.1
@@ -82,6 +82,8 @@ export class HOWWebSocket {
   /** Renews with the token lookup that signed this session in. */
   renew?: () => void;
   private lastPromptedRenewalAt = 0;
+  onState?: (state: HOWConnectionState) => void;
+  private reportedState: HOWConnectionState = 'closed';
 
   lastGoodPong = +new Date();
   lastMessageTimeout?: NodeJS.Timeout;
@@ -221,6 +223,21 @@ export class HOWWebSocket {
     return this.renewal === 'due';
   }
 
+  /** A renewal leaves the session `ready` for as long as the token it replaces still works. */
+  private get state(): HOWConnectionState {
+    if (!this.isOpen) return 'closed';
+    const renewing = this.renewal === 'due' && this.acceptedToken !== '' && !isTokenExpired(this.acceptedToken);
+    if (this.authState === HOWWebSocketAuthState.Good || renewing) return this.isTimeSynced ? 'ready' : 'open';
+    return this.authState === HOWWebSocketAuthState.Bad ? 'refused' : 'open';
+  }
+
+  reportState() {
+    const { state } = this;
+    if (this.isDisposed || (state === this.reportedState && state !== 'closed')) return;
+    this.reportedState = state;
+    this.onState?.(state);
+  }
+
   private clearAcceptedToken() {
     this.acceptedToken = '';
     this.sentToken = '';
@@ -232,6 +249,7 @@ export class HOWWebSocket {
     this.epoch++;
     this.authState = HOWWebSocketAuthState.Bad;
     console.error(`[HOW] Tunnel auth failed: ${error}`);
+    this.reportState();
   }
 
   private reportReconnectFailures() {
@@ -430,6 +448,9 @@ export class HOWWebSocket {
 
       // Start latency checks after a short delay to let connection stabilize
       this.startLatencyChecks();
+      // A frozen page can open a new connection without having heard the old one close.
+      this.reportedState = 'closed';
+      this.reportState();
     }
   };
 
@@ -526,6 +547,7 @@ export class HOWWebSocket {
         if (json?.type === 'rpc.latency') {
           this.handleLatencyResponse(json);
         }
+        this.reportState();
       } catch {}
     }
   };
@@ -568,6 +590,7 @@ export class HOWWebSocket {
     // Stop latency checks
     this.stopLatencyChecks();
     if (!this.isDisposed) this.scheduleConnectCheck();
+    this.reportState();
   };
 
   // ==================== Latency Tracking ====================

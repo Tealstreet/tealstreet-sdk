@@ -186,6 +186,60 @@ describe('acknowledged program dispatch', () => {
     expect(beforeSend).toHaveBeenCalledOnce();
   });
 
+  // review of #4355: the hook admits the opening leg it is about to send, not the unsplit order, and the terms it
+  // admits at the send (a size cut, the stop it priced) are the ones that go
+  it('hands the existing hook each opening leg after its close, and sends the terms it admits', async () => {
+    const f = fixture();
+    const admittedSizing = {
+      symbol,
+      requestedSize: 5,
+      sentSize: 3,
+      maxLoss: 100,
+      currency: 'USDT',
+      reason: 'Sized down from 5 to 3.',
+    };
+    const legs: unknown[] = [];
+    f.host.admitOpeningOrders = (_account, orders) => ({
+      orders,
+      reserve: () => vi.fn(),
+      beforeSend: async (opening) => {
+        legs.push(...opening);
+        return opening.map((leg) => ({ order: { ...leg.order, amount: 3, stopLoss: 110 }, sizing: admittedSizing }));
+      },
+    });
+    const sell: PlaceOrderOpts = { symbol, type: OrderType.Market, side: OrderSide.Sell, amount: 15 };
+    const result = await f.adapter.placeOrders([sell], 'main');
+    expect(legs).toEqual([{ index: 0, order: { ...sell, amount: 5 } }]);
+    expect(f.sent).toEqual([[close(10)], [{ ...sell, amount: 3, stopLoss: 110 }]]);
+    expect(result.results?.[0].parts).toEqual([
+      part('closing', 10, 'accepted', ['venue-1']),
+      { ...part('opening', 3, 'accepted', ['venue-2']), sizing: admittedSizing },
+    ]);
+  });
+
+  it('sends a flat opening with the stop admitted at the send, and withholds one admitted larger', async () => {
+    const f = fixture();
+    f.host.admitOpeningOrders = (_account, orders) => ({
+      orders,
+      reserve: () => vi.fn(),
+      beforeSend: async (opening) => opening.map((leg) => ({ order: { ...leg.order, stopLoss: 90 } })),
+    });
+    await f.adapter.placeOrders([limit()], 'main');
+    expect(f.sent).toEqual([[{ ...limit(), stopLoss: 90 }]]);
+
+    const grown = fixture();
+    grown.host.admitOpeningOrders = (_account, orders) => ({
+      orders,
+      reserve: () => vi.fn(),
+      beforeSend: async (opening) => opening.map((leg) => ({ order: { ...leg.order, amount: 5 } })),
+    });
+    const result = await grown.adapter.placeOrders([limit()], 'main');
+    expect(grown.sent).toEqual([]);
+    expect(result.results?.[0].parts).toEqual([
+      { ...part('opening', 2, 'notSent'), error: 'Opening admission changed the order identity or increased its size' },
+    ]);
+  });
+
   it('a refusal through the existing hook returns per-order results beside the accepted close', async () => {
     const settle = vi.fn();
     const f = fixture();
@@ -200,7 +254,9 @@ describe('acknowledged program dispatch', () => {
     expect(f.sent).toEqual([[close()]]);
     expect(result.results?.[0].parts[0]).toMatchObject({ outcome: 'notSent', error: 'Shared fold refused' });
     expect(result.results?.[1].parts[0].outcome).toBe('accepted');
-    expect(settle).toHaveBeenCalledExactlyOnceWith({ error: expect.objectContaining({ outcome: 'unknown' }) });
+    expect(settle).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ error: expect.objectContaining({ outcome: 'unknown' }) }),
+    );
   });
 
   it('settles an existing admission for an all-closing batch without awaiting its hook', async () => {
@@ -215,7 +271,9 @@ describe('acknowledged program dispatch', () => {
     expect(result.results?.[0].parts[0]).toEqual(part('closing', 2, 'accepted', ['venue-1']));
     expect(beforeSend).not.toHaveBeenCalled();
     expect(reserve).toHaveBeenCalledOnce();
-    expect(settle).toHaveBeenCalledExactlyOnceWith({ error: expect.objectContaining({ outcome: 'unknown' }) });
+    expect(settle).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ error: expect.objectContaining({ outcome: 'unknown' }) }),
+    );
   });
 
   it.each([
@@ -229,15 +287,19 @@ describe('acknowledged program dispatch', () => {
     const result = await f.adapter.placeOrders([limit(), limit(3)], 'main');
     expect(result.results?.[0].parts[0].outcome).toBe(a.length ? 'accepted' : 'unknown');
     expect(result.results?.[1].parts[0]).toEqual(part('opening', 3, 'accepted', b));
-    expect(settle).toHaveBeenCalledExactlyOnceWith({ error: expect.objectContaining({ outcome: 'unknown' }) });
+    expect(settle).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ error: expect.objectContaining({ outcome: 'unknown' }) }),
+    );
   });
 
   it('settles a shared reservation with proven one-ID-per-original-opening receipts', async () => {
     const settle = vi.fn();
     const f = fixture();
     f.host.admitOpeningOrders = (_account, orders) => ({ orders, reserve: () => settle, beforeSend: async () => {} });
-    await f.adapter.placeOrders([limit(), limit(3)], 'main');
-    expect(settle).toHaveBeenCalledExactlyOnceWith({ ids: ['venue-1', 'venue-2'] });
+    const result = await f.adapter.placeOrders([limit(), limit(3)], 'main');
+    expect(settle).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ids: ['venue-1', 'venue-2'] }));
+    // each original order's own receipt travels with the shared answer
+    expect(settle.mock.calls[0][0].results).toEqual(result.results);
   });
 
   it('keeps an empty individual native receipt unknown and retains its reservation', async () => {
@@ -250,7 +312,9 @@ describe('acknowledged program dispatch', () => {
       orderIds: [],
       error: 'No order receipt returned; order may still be open',
     });
-    expect(settle).toHaveBeenCalledExactlyOnceWith({ error: expect.objectContaining({ outcome: 'unknown' }) });
+    expect(settle).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ error: expect.objectContaining({ outcome: 'unknown' }) }),
+    );
   });
 
   it('a synchronous existing admission refusal cannot hold a mixed close or a flip close', async () => {
@@ -398,7 +462,9 @@ describe('acknowledged program dispatch', () => {
     ack.resolve();
     await Promise.resolve();
     expect(f.sent).toEqual([[close()]]);
-    expect(settle).toHaveBeenCalledExactlyOnceWith({ error: expect.objectContaining({ outcome: 'notSent' }) });
+    expect(settle).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ error: expect.objectContaining({ outcome: 'notSent' }) }),
+    );
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -647,6 +713,73 @@ describe('acknowledged program dispatch', () => {
     expect(result.results?.[1].parts[0].outcome).toBe('accepted');
     expect(result.results?.[2].parts[0].outcome).toBe('accepted');
     expect(f.sent).toEqual([[close()], [limit(3)]]);
+  });
+
+  // review of #4355 at 29b47fe9: a host's lot arithmetic leaves float noise, and the close has already gone
+  it('sends a host size that differs from its part only by float noise, rounded', async () => {
+    const f = fixture(policy((orders) => orders.map((order) => allowed({ ...order, amount: 3 * 0.1 }))));
+    const result = await f.adapter.placeOrders([limit(0.3), close()], 'main');
+    expect(result.results?.[0].parts[0].outcome).toBe('accepted');
+    expect(f.sent).toEqual([[close()], [limit(0.3)]]);
+  });
+
+  // review of #4355 at f5f80306: subtracting a large close from its order leaves far more than float noise
+  it('opens exactly the part a batch admission left at its size, beside a large close', async () => {
+    const f = fixture();
+    f.host.admitOpeningOrders = (_account, orders) => ({ orders, reserve: () => () => {}, beforeSend: async () => {} });
+    // 1e9 + 0.1 - 1e9 is 0.10000002384185791
+    f.host.classifyExposure = () => ({
+      reducingSize: 1_000_000_000,
+      openingSize: 0.1,
+      openingSide: 'long',
+      unknown: false,
+    });
+    const result = await f.adapter.placeOrders([limit(1_000_000_000.1)], 'main');
+    expect(result.results?.[0].parts.map((p) => [p.kind, p.outcome])).toEqual([
+      ['closing', 'accepted'],
+      ['opening', 'accepted'],
+    ]);
+  });
+
+  // review of #4355 at f8d62d42: one more lot is an increase at any size, noise in a split part is not
+  it('refuses one more lot however large the order, and sends a noisy split part as its lot', async () => {
+    const grown = fixture(policy((orders) => orders.map((order) => allowed({ ...order, amount: order.amount + 0.1 }))));
+    const refused = await grown.adapter.placeOrders([limit(1_000_000_000)], 'main');
+    expect(refused.results?.[0].parts[0]).toMatchObject({ outcome: 'notSent' });
+    expect(grown.sent).toEqual([]);
+    // review of eac8974b: a sliver above the part is no noise either, whatever the order's size
+    const sliver = fixture(
+      policy((orders) => orders.map((order) => allowed({ ...order, amount: order.amount + 1e-8 }))),
+    );
+    const refusedSliver = await sliver.adapter.placeOrders([limit(20_000)], 'main');
+    expect(refusedSliver.results?.[0].parts[0]).toMatchObject({ outcome: 'notSent' });
+    expect(sliver.sent).toEqual([]);
+
+    const f = fixture();
+    f.host.admitOpeningOrders = (_account, orders) => ({ orders, reserve: () => () => {}, beforeSend: async () => {} });
+    f.host.classifyExposure = () => ({
+      reducingSize: 10_000_000,
+      openingSize: 0.09999999962747097,
+      openingSide: 'long',
+      unknown: false,
+    });
+    const result = await f.adapter.placeOrders([limit(10_000_000.1)], 'main');
+    expect(result.results?.[0].parts.map((p) => [p.kind, p.outcome, p.amount])).toEqual([
+      ['closing', 'accepted', 10_000_000],
+      ['opening', 'accepted', 0.1],
+    ]);
+  });
+
+  // review of #4355 at 19d7d6a2: a fraction of a lot is not noise, and is never rounded up
+  it('withholds an opening whose split part is off the lot rather than rounding it up', async () => {
+    const f = fixture();
+    f.host.admitOpeningOrders = (_account, orders) => ({ orders, reserve: () => () => {}, beforeSend: async () => {} });
+    f.host.classifyExposure = () => ({ reducingSize: 0.35, openingSize: 1.65, openingSide: 'long', unknown: false });
+    const result = await f.adapter.placeOrders([limit(2)], 'main');
+    expect(result.results?.[0].parts.map((p) => [p.kind, p.outcome])).toEqual([
+      ['closing', 'accepted'],
+      ['opening', 'notSent'],
+    ]);
   });
 
   it('retains an accepted receipt and settles once if its reservation publication throws', async () => {

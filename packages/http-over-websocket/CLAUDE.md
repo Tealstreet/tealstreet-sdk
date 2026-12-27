@@ -206,6 +206,9 @@ yarn test           # Vitest
   is sent again), the old token keeps serving. Once it ends, the next request takes the Bad path
   above. `RelayWebSocket` and the native relay ignore such a push once signed in, because a relay
   cannot renew.
+- **`onState` tells an adapter's owner how its own socket is** (`HOWWebSocket.reportState`): `ready` is open,
+  time-synced and signed in, and lasts through a renewal while the old token works; `open` is not signed in,
+  `refused` was turned down. `closed` repeats for each failed dial.
 - TradeTunnel can auto-authenticate backend-whitelisted client IPs by sending an
   unsolicited successful `rpc.auth` frame after connect. The Axios adapter must
   honor an already-`Good` socket before fetching a JWT; otherwise trusted
