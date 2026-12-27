@@ -117,6 +117,29 @@ While it is `true`, `exchange.store` holds the positions and orders as read on t
 - A connection that dies silently is noticed only after up to about 30 seconds; `current` can't
   change before that.
 
+## After a phone sleeps
+
+A phone that wakes can hold a connection that looks open and is dead, with prices from before. When the
+page hasn't run for more than 10 seconds, the client drops its connections and opens new ones at once.
+`current` turns `false`, and `onConnection` reports a drop and then the new connection.
+
+Until the server has sent the account's prices, positions and orders again:
+
+| Call                                                                                 | Result                               |
+| ------------------------------------------------------------------------------------ | ------------------------------------ |
+| a market, stop or take-profit order, and a limit with a stop or take-profit attached | refused with `outcome: 'notSent'`    |
+| an edit, `nuke`, `nukePositions`, and changes of leverage or margin                  | refused with `outcome: 'notSent'`    |
+| starting a chaser or TWAP                                                            | refused with `outcome: 'notSent'`    |
+| a limit order with its own `price` and `amount`                                      | sent: it can't fill at a worse price |
+| `cancelOrders` and `cancelSymbolOrders`                                              | sent: a cancel only removes risk     |
+
+- **The client can't see how you worked out an `amount`.** If a limit order's size comes from the balance or
+  the position, check `current` first.
+- An order that was about to go out when the page slept is refused too, even if the data is fresh again.
+- An order already sent is never sent again. If its answer was lost it fails with `outcome: 'unknown'`:
+  check the open orders.
+- A clock set forward by more than 10 seconds looks the same and costs one reconnect.
+
 ## Hyperliquid keys
 
 | Option          | Value                                                               |

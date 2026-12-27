@@ -141,7 +141,7 @@ export const restingOrder = {
   ...{ id: '100', symbol: 'BTC-PERP', side: 'buy', type: 'limit', status: 'open' },
   ...{ price: 50_000, amount: 0.01, filled: 0, remaining: 0.01, reduceOnly: false },
 } as Order;
-const ticker = {
+export const ticker = {
   ...{ id: 'BTC', symbol: 'BTC-PERP', bid: 60_000, ask: 60_001, last: 60_000, mark: 60_000, index: 60_000 },
   ...{ percentage: 0, fundingRate: 0, volume: 0, quoteVolume: 0, openInterest: 0 },
 } as Ticker;

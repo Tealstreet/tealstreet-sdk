@@ -63,6 +63,7 @@ import type {
 import type { BaseWebSocket } from '../base.ws';
 import type { ClientOrderIdRule, ClientOrderLookup } from '../clientOrderId';
 import type { LighterAccountTier } from '../lighter/lighter.account-tier';
+import type { AccountDataSource } from './accountDataGate';
 import type { ChaseEnd } from './algoControlWatch';
 import type { AsterDEXPublicSetup } from './asterdexSignerSetup';
 import type { PageCandleLease } from './pageCandleSources';
@@ -152,6 +153,7 @@ import { parseLighterApiKeyIndex } from '../lighter/lighter.utils';
 import { BROKER_ID as OKX_BROKER_ID } from '../okx/okx.types';
 import { BROKER_ID as PHEMEX_BROKER_ID } from '../phemex/phemex.types';
 import { txflowClientOrderIdRule } from '../txflow/txflow.client-id';
+import { captureAccountData } from './accountDataGate';
 import { AlgoControlWatch, tabSeenEnds } from './algoControlWatch';
 import { mapAsterDEXSignerSetup } from './asterdexSignerSetup';
 import { assertBetaAccount, assertBetaVenue, BETA_VENUES, isBetaVenue } from './betaVenues';
@@ -705,6 +707,13 @@ export class RustEngineExchange extends BaseExchange {
   setWorkerOwner = (source: () => { ownerId: string; generation: number } | undefined): void => {
     if (typeof source !== 'function') throw new TypeError('Worker owner source must be a function');
     this.workerOwnerSource = source;
+  };
+
+  private accountDataSource?: AccountDataSource;
+
+  /** For a host whose connection can go silent: writes priced or sized from old data are refused `notSent`. */
+  setAccountDataSource = (source: AccountDataSource): void => {
+    this.accountDataSource = source;
   };
 
   // A per-account OKX sub-broker code prefixes minted IDs as the engine's `tag` does.
@@ -2606,6 +2615,12 @@ export class RustEngineExchange extends BaseExchange {
     };
   };
 
+  /** Asked at admission, after each wait and as the request goes out: a pause can fall anywhere between. */
+  private captureCurrentData = (method: string, args: unknown[]): (() => void) | undefined => {
+    const source = this.accountDataSource;
+    return source && captureAccountData(source, method, args);
+  };
+
   private capturePageWriteAdmission = (method: string, args: unknown[]): (() => void) => {
     const admitted = this.isWorkerMirror ? this.captureWorkerAdmission() : undefined;
     const assertCurrent = () => admitted?.(method, args);
@@ -2691,6 +2706,8 @@ export class RustEngineExchange extends BaseExchange {
     if (bulkCancel) this.pageBulkCancels += 1;
     try {
       if (this.isDelegatedMirror) throw this.pageWriterUnavailable(method);
+      const assertCurrentData = this.captureCurrentData(method, args);
+      assertCurrentData?.();
       const admitted = this.captureWorkerAdmission();
       if (!this.frameFedSettled) await this.untilFrameFedSettled(method);
       admitted?.(method, args);
@@ -2720,6 +2737,7 @@ export class RustEngineExchange extends BaseExchange {
       admitted?.(method, args);
       if (this.isDisposed) throw this.workerOwnerChanged(method, args);
       if (this.isDelegatedMirror) throw this.pageWriterUnavailable(method);
+      assertCurrentData?.();
       return await send();
     } catch (error) {
       const callerReports =
@@ -3875,7 +3893,12 @@ export class RustEngineExchange extends BaseExchange {
 
   placeOrders = async (orders: AsterDEXPlaceOrderOpts[]) => {
     this.assertAcceptingNewOrders();
-    const assertCurrent = this.capturePageWriteAdmission('placeOrders', [orders]);
+    const assertOwner = this.capturePageWriteAdmission('placeOrders', [orders]);
+    const assertCurrentData = this.captureCurrentData('placeOrders', [orders]);
+    const assertCurrent = () => {
+      assertOwner();
+      assertCurrentData?.();
+    };
     const timing = claimWriteTiming('placeOrders');
     const ready = this.writeCapabilitiesFor('placeOrders');
     const capabilities = ready instanceof Promise ? await ready : ready;
@@ -3934,7 +3957,7 @@ export class RustEngineExchange extends BaseExchange {
     if (capabilities.stpControls) for (const order of orders) this.validateAsterStp(order.stpMode);
     for (const order of orders) this.attemptedPlacementSymbols.add(order.symbol);
     assertCurrent();
-    return this.writeCommand<string[]>(timing, { op: 'placeOrders', orders });
+    return this.writeCommand<string[]>(timing, { op: 'placeOrders', orders }, assertCurrentData);
   };
 
   placeOrder = async (opts: AsterDEXPlaceOrderOpts) => {
@@ -3944,7 +3967,14 @@ export class RustEngineExchange extends BaseExchange {
 
   updateOrder = async (options: UpdateOrderOpts) => {
     const admitted = this.isWorkerMirror ? this.captureWorkerAdmission() : undefined;
-    const assertCurrent = admitted && (() => admitted('updateOrder', [options]));
+    const assertCurrentData = this.captureCurrentData('updateOrder', [options]);
+    const assertCurrent =
+      admitted || assertCurrentData
+        ? () => {
+            admitted?.('updateOrder', [options]);
+            assertCurrentData?.();
+          }
+        : undefined;
     assertCurrent?.();
     const { order, update } = options;
     const timing = claimWriteTiming('amendOrder');

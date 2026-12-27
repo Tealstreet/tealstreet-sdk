@@ -256,6 +256,23 @@ describe('HOWWebSocket reconnect recovery (real socket stack, fake tunnel)', () 
     expect(FakeTunnelSocket.latest().sent.filter((frame) => frame.type === 'rpc.http')).toHaveLength(1);
   });
 
+  it('replaces a socket that slept: a request in flight fails and is never sent again', async () => {
+    FakeTunnelSocket.nextModes = [{ holdHttp: true }];
+    const inFlight = track(adapter({ ...instrumentsInfo(), method: 'POST', data: '{}' }));
+    await advance(3_000);
+    const slept = FakeTunnelSocket.latest();
+    expect(slept.sent.filter((frame) => frame.type === 'rpc.http')).toHaveLength(1);
+    adapter.reconnect();
+    await advance(1);
+    expect(inFlight.state()).toBe('rejected');
+    await advance(3_000);
+    const replacement = FakeTunnelSocket.latest();
+    expect(replacement).not.toBe(slept);
+    expect(replacement.sent.filter((frame) => frame.type === 'rpc.http')).toEqual([]);
+    await expectOk(track(adapter(instrumentsInfo())));
+    expect(replacement.sent.filter((frame) => frame.type === 'rpc.http')).toHaveLength(1);
+  });
+
   it('stale native state waits under the original deadline and never sends expired work', async () => {
     const current = captureHOW();
     await expectOk(track(adapter(instrumentsInfo())));

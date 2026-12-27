@@ -52,7 +52,17 @@ Usage is in [`README.md`](README.md).
 - **`current` is the only word on whether an account's data is fresh** (`updateCurrent`, TEAL-1245): the
   store's own `positionsComplete` and `ordersStale`, on a snapshot of this connection with no frame
   missed or refused since. Removing the account turns it false for good, and `onCurrent` hears that too.
-  Never add a timer or a second definition: after a drop the store still calls its old rows complete.
+  Never add a second definition: after a drop the store still calls its old rows complete.
+- **A page that slept trusts nothing old** (`pulse.ts`, `noticeSleep`). A phone wakes with a socket that
+  still looks open. A gap is more than 10 s in which neither the client's 5 s tick nor a message ran, on
+  either clock; messages count, because a browser may run a hidden page's timers once a minute. Every
+  entry point asks first: tick, message, visibility, a call to the server, an order. Both sockets are then
+  replaced, and `slept` stays until a frame of the new connection has prices, positions and orders. That is
+  less than `current` on purpose: a list the server can't complete must not keep a position from being closed.
+- **`RustEngineExchange.setAccountDataSource` refuses writes priced or sized from old data**
+  (`accountDataGate.ts` in safe-cex): only cancels and plain limits pass. It is asked again as the request
+  goes out, with a number that changes at each sleep, so an order prepared before one never follows it.
+  The source must not reconnect or call the host itself there. New order fields count as not plain.
 - **A Hyperliquid key is checked with `userRole` before the engine is built** (`hyperliquidKeyCheck.ts`).
   The account checked is the one orders act for, `vault` before `applicationId`, as the engine picks it.
   Refuse only on an answer that settles it; anything else adds the account with `keyUnchecked`. The

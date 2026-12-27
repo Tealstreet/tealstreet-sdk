@@ -4,7 +4,17 @@
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
 
-import { actions, approvals, approvedAccount, openClient, server, venue } from './test-page.mjs';
+import {
+  actions,
+  approvals,
+  approvedAccount,
+  limitBuy,
+  openClient,
+  restingOrder,
+  server,
+  ticker,
+  venue,
+} from './test-page.mjs';
 
 const timer = setTimeout(() => {
   console.error('Timed out');
@@ -108,6 +118,37 @@ await settle();
 assert.equal(account.current, true);
 assert.deepEqual(changes, [true, false, true, false, true]);
 
+// The phone sleeps for a minute while the price falls: the connection still looks open. A market order
+// must not be made from the old price, while a cancel and a limit with its own price go out.
+assert.deepEqual(actions, []);
+const { exchange } = account;
+const sent = (): any => actions.pop();
+const marketBuy = { ...limitBuy, type: 'market', price: undefined };
+const { socket: silent } = server.inits.at(-1)!;
+server.answers = false;
+const clock = Date.now;
+// One was on its way through the engine when the phone fell asleep.
+const caught = exchange.placeOrder(marketBuy);
+Date.now = () => clock() + 60_000;
+await assert.rejects(caught, { outcome: 'notSent' });
+await assert.rejects(exchange.placeOrder(marketBuy), { message: /may be old/, outcome: 'notSent' });
+assert.deepEqual(actions, []);
+await exchange.cancelOrders([restingOrder]);
+assert.match(sent().type, /cancel/);
+await exchange.placeOrder(limitBuy);
+assert.equal(sent().orders[0].p, '50000');
+assert.equal(account.current, false);
+while (server.inits.at(-1)!.socket === silent) await settle();
+await assert.rejects(exchange.placeOrder(marketBuy), { outcome: 'notSent' });
+Object.assign(ticker, { bid: 40_000, ask: 40_001, last: 40_000, mark: 40_000, index: 40_000 });
+server.frame(COMPLETE, { snapshot: true });
+await settle();
+assert.equal(account.current, true);
+await exchange.placeOrder(marketBuy);
+assert.equal(actions.length, 1);
+assert(Number(sent().orders[0].p) <= 42_001, 'a market order used the price from before the sleep');
+assert.deepEqual(changes.splice(-2), [false, true]);
+
 // Removing it says so once.
 account.dispose();
 assert.equal(account.current, false);
@@ -117,5 +158,7 @@ assert.deepEqual(changes, [true, false, true, false, true, false]);
 assert.deepEqual(actions, [], 'something was sent to the exchange');
 clearTimeout(timer);
 client.close();
-console.log('An account says when its data is current, and a key that is not approved is refused');
+console.log(
+  'An account says when its data is current, trades on nothing old after a sleep, and a key that is not approved is refused',
+);
 process.exit(0);

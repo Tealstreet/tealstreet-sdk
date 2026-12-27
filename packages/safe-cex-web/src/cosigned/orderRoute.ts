@@ -47,6 +47,8 @@ export function createOrderRoute(getToken: () => string | Promise<string>, isFlo
         () => undefined,
       );
     },
+    /** For a page that slept: the open socket may be dead. An order still waiting for its answer ends unknown. */
+    reconnect: tunnel.reconnect,
     dispose: tunnel.dispose,
   };
 }

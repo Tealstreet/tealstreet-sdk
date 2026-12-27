@@ -56,6 +56,7 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
     httpChunk: idle,
     httpEnd: idle,
     httpFailed: idle,
+    httpCommandOwner: () => undefined,
     timer: idle,
     command: (json: string) => {
       const command = JSON.parse(json) as { op: string; command?: number };
@@ -358,6 +359,26 @@ describe('manual page writes never fall back to the hosted RPC', () => {
       await expect(placed).rejects.toMatchObject({ outcome: 'notSent' });
       expect(sent(fake)).toEqual([]);
     });
+  });
+
+  it('asks about the account data again as a waiting order goes out, never for a plain limit', async () => {
+    const fake = fakeEngine();
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    let data = 1;
+    exchange.setAccountDataSource(() => data);
+    const { host } = exchange as unknown as { host: { command: (...args: unknown[]) => Promise<unknown> } };
+    const command = vi.spyOn(host, 'command').mockResolvedValue(['placed-1']);
+    await exchange.placeOrder({ ...order, type: OrderType.Market });
+    await exchange.placeOrder(order);
+    const [market, limit] = command.mock.calls
+      .filter(([sent]) => (sent as { op: string }).op === 'placeOrders')
+      .map(([, options]) => (options as { assertCurrent?(): void }).assertCurrent);
+    // The engine host calls this right before the request leaves.
+    expect(market!()).toBeUndefined();
+    data = 2;
+    expect(market).toThrow('may be old');
+    expect(limit).toBeUndefined();
   });
 
   it('times out locally and never sends after late readiness', async () => {

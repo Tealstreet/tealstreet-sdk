@@ -881,12 +881,12 @@ describe('whether the account data is current', () => {
 
 describe('a page that did not run for a while', () => {
   const FRESH = { tickers: true, orders: true, positions: true };
-  const fresh = (loaded: object = FRESH) => {
+  const fresh = (loaded: object = FRESH, over: object = {}) => {
     engine.ingestSourceFrame.mockImplementationOnce(() => {
       engine.store.loaded = loaded;
       return true;
     });
-    snapshot();
+    snapshot(over);
   };
   /** What the exchange is told of its data: undefined while it is too old to price or size an order. */
   const data = () => engine.setAccountDataSource.mock.calls[0][0]();
@@ -913,9 +913,10 @@ describe('a page that did not run for a while', () => {
     latest().open();
     await flush();
     expect(data()).toBeUndefined();
+    // A server that had let the account go sends what it has first, and the rest as it reads it.
     fresh({ ...FRESH, positions: false });
     expect(data()).toBeUndefined();
-    fresh();
+    fresh(FRESH, { seq: 2, snapshot: false });
     expect(data()).toBeDefined();
     // An order sized before the gap must not go out on the new data.
     expect(data()).not.toBe(before);
@@ -938,8 +939,24 @@ describe('a page that did not run for a while', () => {
     fresh();
     const second = latest();
     sleep(60_000);
-    await vi.advanceTimersByTimeAsync(5_000);
+    await vi.advanceTimersByTimeAsync(5_001);
     expect(latest()).not.toBe(second);
+  });
+
+  it('counts a socket the browser closed without saying so yet as lost', async () => {
+    const onCurrent = vi.fn();
+    await flush();
+    latest().open();
+    const account = await add({ onCurrent });
+    fresh({ ...FRESH, positionsComplete: true });
+    expect(account.current).toBe(true);
+    latest().readyState = FakeSocket.CLOSED;
+    sleep(60_000);
+    await vi.advanceTimersByTimeAsync(5_001);
+    expect(account.current).toBe(false);
+    expect(onCurrent.mock.calls).toEqual([[true], [false]]);
+    latest().open();
+    expect(latest().of('init')).toHaveLength(1);
   });
 
   it('drops what the old connection still delivers after the wake', async () => {
@@ -973,6 +990,24 @@ describe('a page that did not run for a while', () => {
     expect(FakeSocket.all).toHaveLength(dialed);
   });
 
+  it('replaces the order connection of a Flowstack session too', async () => {
+    client.close();
+    FakeSocket.all = [];
+    const claims = { iss: 'https://api.flowstack.build', exp: Date.now() / 1000 + 7200 };
+    const token = `h.${btoa(JSON.stringify(claims))}.s`;
+    client = createCosignedClient({ url: 'wss://host/account', getToken: async () => token });
+    await flush();
+    latest().open();
+    await vi.advanceTimersByTimeAsync(100);
+    const asleep = [...FakeSocket.all];
+    expect(asleep).toHaveLength(2);
+    asleep[1].open();
+    sleep(60_000);
+    // A message, so that no other timer has run yet.
+    asleep[0].receive('echo', { id: 1 });
+    expect(asleep.map(({ readyState }) => readyState)).toEqual([FakeSocket.CLOSED, FakeSocket.CLOSED]);
+  });
+
   it('does nothing after a pause under 10 s', async () => {
     await running();
     const socket = latest();
@@ -1004,13 +1039,13 @@ describe('a page that did not run for a while', () => {
     await vi.advanceTimersByTimeAsync(5_000);
     expect(latest()).toBe(socket);
     // The clock no longer hides the silence either.
-    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.advanceTimersByTimeAsync(30_001);
     expect(latest()).not.toBe(socket);
     latest().open();
     fresh();
     const dialed = FakeSocket.all.length;
     sleep(3_600_000);
-    await vi.advanceTimersByTimeAsync(5_000);
+    await vi.advanceTimersByTimeAsync(5_001);
     expect(FakeSocket.all).toHaveLength(dialed + 1);
     latest().open();
     fresh();
@@ -1026,7 +1061,7 @@ describe('a page that did not run for a while', () => {
     await flush();
     const dialing = latest();
     sleep(60_000);
-    await vi.advanceTimersByTimeAsync(5_000);
+    await vi.advanceTimersByTimeAsync(5_001);
     expect(latest()).not.toBe(dialing);
     expect(onConnection).not.toHaveBeenCalled();
     latest().open();

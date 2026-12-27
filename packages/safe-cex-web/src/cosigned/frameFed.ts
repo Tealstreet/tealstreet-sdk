@@ -16,3 +16,9 @@ export const ingestSourceFrame = (exchange: Exchange, buffer: ArrayBuffer, snaps
     return false;
   return exchange.ingestSourceFrame(buffer, snapshot) !== false;
 };
+
+/** The exchange asks `source` before it prices or sizes an order: undefined means its data is too old. */
+export const setAccountDataSource = (exchange: Exchange, source: () => number | undefined): void => {
+  if ('setAccountDataSource' in exchange && typeof exchange.setAccountDataSource === 'function')
+    exchange.setAccountDataSource(source);
+};
