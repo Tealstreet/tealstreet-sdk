@@ -633,6 +633,7 @@ fn follow_closed_trades(
         positions: &positions_of(store),
         positions_loaded: loaded.positions,
         positions_complete: loaded.positions_complete,
+        positions_stale: loaded.positions_stale,
         balance_loaded: loaded.balance,
         live: lists_live(private_live, loaded.orders_stale, loaded.positions_stale),
         positions_requested_at: store.positions_requested_at,

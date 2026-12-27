@@ -421,7 +421,10 @@ own balance (TEAL-1071), also on an account whose positions are never proven com
 it**: never time, what was sent from here, or a failed read. Dropping an open trade's record would freeze it again at
 another balance. The rule is the web's (`host/closed_trade.rs`, NX `autoStopClosedTrade.ts`). The proofs:
 
-- A position this host saw leaves a loaded list, whatever the order list says.
+- A position this host saw leaves a current positions list, whatever the order list says. If the list was out of date at
+  any point since the position last showed (`Watch::gap`), its leaving alone proves nothing: it takes a complete current
+  list, a row at zero on a current one, or the exchange's answer, which is asked for again at once when the list is
+  current (TEAL-1099).
 - The exchange answers that the side is flat (`take_side_asks`, `note_side_answer`). It counts for the record it was
   asked about, though a row shows by the time it arrives. `Open`, `Unlisted` and a failed read keep the record; the
   host asks again after 15 s, doubling to 5 min.

@@ -16,7 +16,7 @@ use crate::cli_gate::{
     AutoStopHost, CliOrder, RunningChase, RunningTwap, build_cli_enforced_risk_book, leg_of,
     messages as cli_messages, proven_legs, running_cli_algo_entries,
 };
-use crate::host::closed_trade::{SideAsk, SidePosition, TradesView};
+use crate::host::closed_trade::{SideAsk, SidePosition, TradesView, lists_live};
 use crate::host::maintainer::{
     Action, AmountLimits, Connection, CorePricing, Event, MaintainerState, OrdersRead, PassContext,
     PassStep, SendResult, SentSideStop, SidePass, SidePlan, SideStopAnswer, StoreView,
@@ -808,8 +808,9 @@ impl Maintainer {
                 positions: &data.positions,
                 positions_loaded: data.positions_loaded,
                 positions_complete: data.positions_complete,
+                positions_stale: data.positions_stale,
                 balance_loaded: data.balance_loaded,
-                live: data.private_live && !data.orders_stale,
+                live: lists_live(data.private_live, data.orders_stale, data.positions_stale),
                 positions_requested_at: data.positions_requested_at,
                 positions_undated: data.positions_undated,
                 has_market: &|symbol| listed.contains(symbol),
