@@ -66,6 +66,8 @@ pub enum Request {
         revision: u64,
         rows: Vec<Position>,
         skipped: Skipped,
+        /// Symbols of rows on no listed market; "" is any other one skipped.
+        missing: Vec<String>,
         bad: bool,
     },
     Orders {
@@ -611,6 +613,7 @@ impl Woo {
             revision: self.account.revision,
             rows: vec![],
             skipped: Skipped::default(),
+            missing: vec![],
             bad: false,
         };
         match self.signed(
@@ -967,7 +970,11 @@ impl Woo {
         }
         match req {
             Request::Positions {
-                rows, skipped, bad, ..
+                rows,
+                skipped,
+                missing,
+                bad,
+                ..
             } => {
                 let Ok(r) = serde_json::from_str::<PositionRow<'_>>(item) else {
                     match serde_json::from_str::<RowIds<'_>>(item) {
@@ -979,6 +986,7 @@ impl Woo {
                             }
                             if cx.store.market(&symbol).is_none() {
                                 skipped.add(Some(&symbol));
+                                missing.push(ids.symbol.to_string());
                                 if self.catalogue_may_list(&ids.symbol) {
                                     *bad = true;
                                 }
@@ -990,8 +998,12 @@ impl Woo {
                                 |h| position_id(&symbol, holding_side(h), cx.store.hedged()),
                             );
                             skipped.add(Some(&key));
+                            missing.push(String::new());
                         }
-                        _ => skipped.add(None),
+                        _ => {
+                            skipped.add(None);
+                            missing.push(String::new());
+                        }
                     }
                     return;
                 };
@@ -1001,6 +1013,7 @@ impl Woo {
                 }
                 if cx.store.market(&symbol).is_none() {
                     skipped.add(Some(&symbol));
+                    missing.push(r.symbol.to_string());
                     // Only exposure that may sit on a skipped catalogue row is ambiguous.
                     if self.catalogue_may_list(&r.symbol) {
                         *bad = true;
@@ -1018,6 +1031,7 @@ impl Woo {
                 let hedged = cx.store.hedged();
                 if r.average_open_price <= 0.0 || r.leverage <= 0.0 {
                     skipped.add(Some(&position_id(&symbol, side, hedged)));
+                    missing.push(String::new());
                     return;
                 }
                 // The private response publishes its own mark. Public startup may
@@ -1284,6 +1298,7 @@ impl Woo {
                 revision,
                 mut rows,
                 skipped,
+                missing,
                 bad,
             } => {
                 self.account.positions_pending = false;
@@ -1396,12 +1411,8 @@ impl Woo {
                 }
                 cx.store.set_positions(rows);
                 // A retained optimistic fill is not a venue-confirmed population.
-                cx.store.reconcile_positions(
-                    !skipped.anonymous()
-                        && skipped.ids().is_empty()
-                        && current
-                        && retry_symbols.is_empty(),
-                );
+                cx.store
+                    .reconcile_positions_except(current && retry_symbols.is_empty(), &missing);
                 self.account_balance_pnl(cx);
                 self.account_metadata(cx);
                 if !retry_symbols.is_empty() {

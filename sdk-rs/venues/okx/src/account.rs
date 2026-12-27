@@ -1575,7 +1575,7 @@ impl Okx {
         cx.store.set_positions(positions);
         let held = self.account.revision != join.position_version;
         cx.store
-            .reconcile_positions(!rejected && !held && join.unlisted.is_empty());
+            .reconcile_positions_except(!rejected && !held, &join.unlisted);
         if held {
             self.reread_positions(cx);
         }
@@ -1629,12 +1629,26 @@ impl Okx {
         }
     }
 
-    /// A push whose every row can be stored leaves the list as complete as it was.
+    /// A push whose every row can be stored, or is still open on a market the list already
+    /// misses, leaves the list as complete as it was.
     pub(crate) fn positions_readable(&self, cx: &Cx<'_, Pending>, rows: &str) -> bool {
         let mut readable = true;
-        json::each::<PositionRow<'_>>(rows, |row| readable &= self.position(cx, &row).is_some())
-            .is_ok()
+        let missing = cx.store.positions_complete_except();
+        json::each::<PositionRow<'_>>(rows, |row| {
+            let open = |size: f64| size.is_finite() && size != 0.0;
+            readable &= self.position(cx, &row).is_some()
+                || missing.iter().any(|name| **name == *row.inst_id)
+                    && row.pos.parse::<f64>().is_ok_and(open);
+        })
+        .is_ok()
             && readable
+    }
+
+    /// The list says nothing of absence, not even for the listed markets.
+    pub(crate) fn positions_unproven(&self, cx: &Cx<'_, Pending>) -> bool {
+        cx.store.loaded().positions
+            && !cx.store.positions_complete()
+            && cx.store.positions_complete_except().is_empty()
     }
 
     /// Until a list lands with no frame meanwhile, a missing row proves nothing (TEAL-1258).
@@ -1966,7 +1980,7 @@ impl Okx {
     pub(crate) fn account_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
         if self.account.positions_reread == Some(timer) {
             self.account.positions_reread = None;
-            if !cx.store.positions_complete() {
+            if self.positions_unproven(cx) {
                 self.reconcile(cx, false);
             }
             return true;

@@ -53,6 +53,9 @@ impl PositionNativeExtras {
     }
 }
 
+/// Most symbols a position list may miss and still say so by name: they travel with every STATUS.
+const MAX_POSITIONS_EXCEPT: usize = 64;
+
 /// When the reads behind the positions list were asked for. A venue may build one list from several reads and commit
 /// it as another lands, so a proof is as old as the oldest request that landed since the last one.
 #[derive(Debug)]
@@ -195,6 +198,8 @@ pub struct Store {
     position_native_extras: Vec<PositionNativeExtras>,
     position_ids: bool,
     positions_asked: PositionsAsked,
+    /// `positions_complete_except`: the venue's names, sorted, none of them a listed market.
+    positions_except: Vec<Box<str>>,
     positions_gap: Option<PositionsGap>,
     /// `set_no_positions`: a gap hides nothing.
     no_positions: bool,
@@ -426,6 +431,14 @@ impl Store {
                 .iter()
                 .zip(&markets)
                 .any(|(old, new)| old.symbol != new.symbol || old.id != new.id);
+        // The missing position may be on a market listed only now, whatever name it went by.
+        if !self.positions_except.is_empty()
+            && markets
+                .iter()
+                .any(|market| !self.market_by_symbol.contains_key(&*market.symbol))
+        {
+            self.invalidate_positions();
+        }
         self.market_by_symbol = markets
             .iter()
             .enumerate()
@@ -1420,6 +1433,7 @@ impl Store {
         self.loaded.orders_stale = false;
         self.loaded.positions = false;
         self.loaded.positions_complete = false;
+        self.positions_except.clear();
         self.loaded.positions_stale = false;
         self.positions_gap = None;
         #[cfg(not(target_arch = "wasm32"))]
@@ -1583,8 +1597,33 @@ impl Store {
         self.loaded.positions && self.loaded.positions_complete
     }
 
+    /// The symbols, as the venue names them, of the only positions a list that is otherwise whole
+    /// could not show: each on a market the SDK does not list. Empty while the list is complete,
+    /// and while it is incomplete in any other way (TEAL-1258).
+    pub fn positions_complete_except(&self) -> &[Box<str>] {
+        if self.loaded.positions && !self.loaded.positions_complete {
+            &self.positions_except
+        } else {
+            &[]
+        }
+    }
+
+    /// Whether `symbol` with no row holds no position. `loaded.positions_stale` still says
+    /// whether the list is current; a symbol the SDK does not list needs the whole list.
+    pub fn positions_complete_for(&self, symbol: &str) -> bool {
+        self.positions_complete()
+            || !self.positions_complete_except().is_empty()
+                && self.market(symbol).is_some_and(|market| {
+                    !self
+                        .positions_except
+                        .iter()
+                        .any(|name| **name == *market.symbol || **name == *market.id)
+                })
+    }
+
     /// A rejected/dropped row invalidates absence until a clean account census.
     pub fn invalidate_positions(&mut self) {
+        self.set_positions_except(Vec::new());
         if self.loaded.positions_complete {
             self.loaded.positions_complete = false;
             self.changes.status = true;
@@ -1617,19 +1656,45 @@ impl Store {
     /// Call only after reconciling every account scope without rejected rows.
     /// Incremental updates and retained/recovery tables cannot establish this.
     pub fn reconcile_positions(&mut self, complete: bool) {
-        self.reconcile_positions_part(complete, "", &[""]);
+        self.reconcile_positions_except(complete, &[]);
     }
 
-    /// `reconcile_positions` for a list read in parts: the whole of `part` landed now, `account`
-    /// names every part, and `complete` is true while each one's last list was clean, however old.
-    pub fn reconcile_positions_part(&mut self, complete: bool, part: &str, account: &[&str]) {
-        let complete = complete
+    /// `reconcile_positions` for a list whose every row was read but for those in `missing`, as
+    /// the venue names them. One naming no symbol (""), or a listed market, leaves the list
+    /// plainly incomplete.
+    pub fn reconcile_positions_except(&mut self, read: bool, missing: &[String]) {
+        self.reconcile_positions_part(read, missing, "", &[""]);
+    }
+
+    /// `reconcile_positions_except` for a list read in parts: the whole of `part` landed now,
+    /// `account` names every part, `read` is true while each one's last list was, however old,
+    /// and `missing` holds what each of those could not show.
+    pub fn reconcile_positions_part(
+        &mut self,
+        read: bool,
+        missing: &[String],
+        part: &str,
+        account: &[&str],
+    ) {
+        let named = read
             && self.loaded.positions
             && self.positions.iter().all(|p| {
                 p.contracts.is_finite()
                     && p.notional.is_finite()
                     && (p.contracts != 0.0 || p.notional == 0.0)
-            });
+            })
+            && missing.len() <= MAX_POSITIONS_EXCEPT
+            && missing
+                .iter()
+                .all(|name| !name.is_empty() && !self.lists_market(name));
+        let complete = named && missing.is_empty();
+        let mut except: Vec<Box<str>> = Vec::new();
+        if named {
+            except.extend(missing.iter().map(|name| name.as_str().into()));
+            except.sort_unstable();
+            except.dedup();
+        }
+        self.set_positions_except(except);
         if self.loaded.positions_complete != complete {
             self.loaded.positions_complete = complete;
             self.changes.status = true;
@@ -1649,8 +1714,20 @@ impl Store {
                 .any(|part| !gap.listed.iter().any(|known| **known == **part));
             self.set_loaded(|loaded| loaded.positions_stale = loaded.positions && stale);
         }
-        if complete {
+        if named {
             self.positions_asked.proved();
+        }
+    }
+
+    fn lists_market(&self, name: &str) -> bool {
+        self.market(name).is_some() || self.market_by_id(name).is_some()
+    }
+
+    /// From a list, or from the frame of a source that read one.
+    pub(crate) fn set_positions_except(&mut self, names: Vec<Box<str>>) {
+        if self.positions_except != names {
+            self.positions_except = names;
+            self.changes.status = true;
         }
     }
 
@@ -1678,9 +1755,14 @@ impl Store {
         native_extras: Vec<[Option<f64>; 2]>,
     ) {
         assert_eq!(positions.len(), native_extras.len());
-        let complete = self.positions_complete();
+        let missing: Vec<String> = self
+            .positions_complete_except()
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        let read = self.positions_complete() || !missing.is_empty();
         self.set_positions(positions);
-        self.reconcile_positions(complete);
+        self.reconcile_positions_except(read, &missing);
         self.position_native_extras = native_extras
             .into_iter()
             .map(|values| PositionNativeExtras {
@@ -2382,6 +2464,16 @@ impl Store {
             w.u32s([loaded, flags]);
             w.f64(self.latency.unwrap_or(0.0));
             w.end();
+            let except = self.positions_complete_except();
+            if !except.is_empty() {
+                w.begin(section::POSITIONS_COMPLETE_EXCEPT);
+                w.u32(except.len() as u32);
+                for name in except {
+                    let name = w.string(name);
+                    w.u32(name);
+                }
+                w.end();
+            }
         }
         if changes.status {
             if let Some(stats) = &self.public_message_stats {
@@ -4935,7 +5027,7 @@ mod tests {
         store.mark_positions_stale(10.);
         let mut land = |sent: f64, part: &str| {
             store.note_read_landing(Some(sent));
-            store.reconcile_positions_part(true, part, ACCOUNT);
+            store.reconcile_positions_part(true, &[], part, ACCOUNT);
             store.note_read_landing(None);
             store.loaded().positions_stale
         };
@@ -4954,7 +5046,7 @@ mod tests {
         store.set_positions(Vec::new());
         let list = |store: &mut Store, sent: f64, part: &str| {
             store.note_read_landing(Some(sent));
-            store.reconcile_positions_part(true, part, ACCOUNT);
+            store.reconcile_positions_part(true, &[], part, ACCOUNT);
             store.note_read_landing(None);
             store.loaded().positions_stale
         };
@@ -5023,6 +5115,90 @@ mod tests {
         store.reconcile_positions(true);
         store.reset_account();
         assert!(!store.positions_complete());
+    }
+
+    /// TEAL-1258: one position on a market the SDK does not list says nothing of the others.
+    #[test]
+    fn a_position_on_an_unlisted_market_leaves_the_others_proven() {
+        let mut store = market_position_store();
+        let (symbol, id) = {
+            let market = &store.markets()[0];
+            (market.symbol.clone(), market.id.clone())
+        };
+        let names =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };
+        let unlisted = names(&["NEW-PERP", "ANEW-PERP", "NEW-PERP"]);
+        store.reconcile_positions_except(true, &unlisted);
+        assert!(!store.positions_complete(), "something is missing");
+        let except: Vec<&str> = store
+            .positions_complete_except()
+            .iter()
+            .map(|n| &**n)
+            .collect();
+        assert_eq!(except, ["ANEW-PERP", "NEW-PERP"]);
+        assert!(store.positions_complete_for(&symbol));
+        for unknown in ["NEW-PERP", "ANEW-PERP", "OTHER-PERP"] {
+            assert!(!store.positions_complete_for(unknown));
+        }
+
+        // a sound update keeps it, as it keeps a complete list
+        let row = store.positions()[0].clone();
+        store.upsert_position(row.clone());
+        assert!(store.positions_complete_for(&symbol));
+
+        // a row naming nothing, a listed market, or a read that did not hold
+        for (read, missing) in [
+            (true, names(&["NEW-PERP", ""])),
+            (true, names(&["NEW-PERP", &symbol])),
+            (true, names(&["NEW-PERP", &id])),
+            (false, names(&["NEW-PERP"])),
+        ] {
+            store.reconcile_positions_except(true, &unlisted);
+            store.reconcile_positions_except(read, &missing);
+            assert!(store.positions_complete_except().is_empty(), "{missing:?}");
+            assert!(!store.positions_complete_for(&symbol), "{missing:?}");
+        }
+        let many: Vec<String> = (0..=MAX_POSITIONS_EXCEPT)
+            .map(|n| format!("P{n}"))
+            .collect();
+        store.reconcile_positions_except(true, &many[1..]);
+        assert!(store.positions_complete_for(&symbol));
+        store.reconcile_positions_except(true, &many);
+        assert!(!store.positions_complete_for(&symbol), "too many to name");
+        store.reconcile_positions_except(true, &unlisted);
+        store.reconcile_positions(true);
+        assert!(store.positions_complete() && store.positions_complete_except().is_empty());
+
+        // rows alone, an unreadable row and a reset each take it away
+        let clears: [fn(&mut Store); 3] = [
+            |store| store.set_positions(Vec::new()),
+            |store| store.invalidate_positions(),
+            |store| store.reset_account(),
+        ];
+        for clear in clears {
+            store.set_positions(vec![row.clone()]);
+            store.reconcile_positions_except(true, &unlisted);
+            assert!(store.positions_complete_for(&symbol));
+            clear(&mut store);
+            assert!(store.positions_complete_except().is_empty());
+            assert!(!store.positions_complete_for(&symbol));
+        }
+    }
+
+    /// TEAL-1258: once its market is listed the missing position can be shown, so it is no exception.
+    #[test]
+    fn listing_the_missing_market_ends_the_exception() {
+        let mut store = market_position_store();
+        store.reconcile_positions_except(true, &["NEW-PERP".to_owned()]);
+        let mut markets = store.markets().to_vec();
+        store.set_markets(markets.clone());
+        assert_eq!(store.positions_complete_except().len(), 1);
+        let mut listed = markets[0].clone();
+        listed.symbol = "NEWUSD".into();
+        listed.id = "NEW-PERP".into();
+        markets.push(listed);
+        store.set_markets(markets);
+        assert!(store.positions_complete_except().is_empty() && !store.positions_complete());
     }
 
     /// TEAL-1071: a list built from several reads is as old as the first of them that was asked for.

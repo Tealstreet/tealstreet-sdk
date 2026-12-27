@@ -1005,6 +1005,10 @@ fn owned_position_outside_the_catalogue_is_skipped_and_values_the_balance_only_w
         let (e, _) = ready_with(ORDER, "[]", &body);
         assert!(e.store().loaded().positions);
         assert!(e.store().positions().is_empty());
+        assert_eq!(
+            e.store().positions_complete_except().join(","),
+            "PERP_MISSING_USDC"
+        );
         assert_eq!(e.store().loaded().balance, marked);
         if marked {
             let balance = e.store().balance();

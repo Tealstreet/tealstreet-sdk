@@ -355,7 +355,8 @@ pub struct Account {
     pub suppressed: HashMap<String, f64>,
     /// The read epoch of each dex's last clean order census, "" the main one.
     pub clean_dexes: HashMap<String, u64>,
-    position_clean_dexes: HashSet<String>,
+    /// Each dex whose last position list was whole, with the coins it could not show.
+    position_clean_dexes: HashMap<String, Vec<String>>,
     position_rejection: u64,
     seen_fills: HashSet<u64>,
     fill_queue: VecDeque<u64>,
@@ -2952,16 +2953,23 @@ impl Hyperliquid {
             .collect();
         // Any other frame may leave positions out: it stays unproven, and lists nothing.
         if authoritative || complete || !dex.is_empty() {
-            if unlisted.is_empty() {
-                self.account.position_clean_dexes.insert(dex.to_owned());
-            }
+            self.account
+                .position_clean_dexes
+                .insert(dex.to_owned(), unlisted.clone());
             let dexes = self.every_dex();
             let clean = self.discovery_settled()
                 && dexes
                     .iter()
-                    .all(|dex| self.account.position_clean_dexes.contains(dex));
+                    .all(|dex| self.account.position_clean_dexes.contains_key(dex));
+            let missing: Vec<String> = dexes
+                .iter()
+                .filter_map(|dex| self.account.position_clean_dexes.get(dex))
+                .flatten()
+                .cloned()
+                .collect();
             let dexes: Vec<&str> = dexes.iter().map(String::as_str).collect();
-            cx.store.reconcile_positions_part(clean, dex, &dexes);
+            cx.store
+                .reconcile_positions_part(clean, &missing, dex, &dexes);
         }
         StateApplied::Committed(unlisted)
     }

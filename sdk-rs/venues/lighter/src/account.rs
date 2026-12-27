@@ -1690,6 +1690,13 @@ impl Lighter {
                     invalid_limits = true;
                     return;
                 }
+                // Neither name it carries is a market the store lists.
+                let missing = [symbol, self.symbol_for_id(market_id)]
+                    .into_iter()
+                    .flatten()
+                    .all(|symbol| cx.store.market(symbol).is_none())
+                    .then(|| symbol.unwrap_or(market_id).to_owned())
+                    .unwrap_or_default();
                 let known = margin(row.margin_mode.as_ref()).is_some()
                     && (row.leverage.as_ref().is_some_and(|n| n.0 > 0.0)
                         || row
@@ -1721,7 +1728,7 @@ impl Lighter {
                         },
                     );
                     snapshot.skipped.push((identity.clone(), pnl));
-                    snapshot.coverage.reject(identity);
+                    snapshot.coverage.reject_in(identity, &missing);
                 }
             })?;
             if invalid_limits {
@@ -2160,11 +2167,9 @@ impl Lighter {
             .collect::<Vec<_>>();
         positions.extend(kept);
         cx.store.set_positions(positions);
-        cx.store.reconcile_positions(
-            !rejected
-                && !held
-                && snapshot.unconfirmed_positions.is_empty()
-                && revision == self.account.revision,
+        cx.store.reconcile_positions_except(
+            !held && snapshot.unconfirmed_positions.is_empty() && revision == self.account.revision,
+            snapshot.coverage.unproven(),
         );
         let mut settings = snapshot
             .settings
@@ -2508,7 +2513,7 @@ impl Lighter {
                     let read = serial as u32;
                     if rejected {
                         let error = VenueError::new("Lighter positions: a row could not be mapped");
-                        self.account.fresh_positions.failed(cx, 0, read, &error);
+                        self.account.fresh_positions.unmapped(cx, 0, read, &error);
                     } else if !held {
                         self.account.fresh_positions.committed(cx, 0, read, &[]);
                     }

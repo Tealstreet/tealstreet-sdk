@@ -281,6 +281,11 @@ fn an_owned_row_on_a_hidden_coin_is_named_and_a_flat_one_is_not() {
             .map(|r| r.as_deref().map_err(|e| e.message.as_str())),
         Some(Ok(r#"{"skipped":["xyz:OLD"],"open":[]}"#))
     );
+    assert_eq!(
+        h.e.store().positions_complete_except().join(","),
+        "xyz:OLD",
+        "one dex misses it, both are read"
+    );
 
     let mut h = H::new(ready_with_hip3_meta(HIDDEN_META));
     h.read(71);

@@ -396,6 +396,11 @@ fn an_owned_row_outside_the_catalogue_is_named_and_a_flat_one_is_not() {
             "{name}"
         );
         assert_eq!(h.open(), 0.0, "{name}: the store is unchanged");
+        assert_eq!(
+            h.e.store().positions_complete_except().join(","),
+            "DOGE-USDT-SWAP",
+            "{name}"
+        );
 
         let flat = unlisted.replace("\"pos\":\"5\"", "\"pos\":\"0\"");
         let mut h = started(options());
@@ -403,4 +408,30 @@ fn an_owned_row_outside_the_catalogue_is_named_and_a_flat_one_is_not() {
         h.read_all(&flat);
         assert!(h.succeeded(71), "{name}: {:?}", h.done);
     }
+}
+
+/// TEAL-1258: a position the list already misses is pushed all day; only its end needs a new list.
+#[test]
+fn a_push_of_a_position_the_list_misses_keeps_what_it_proves() {
+    const GONE: &str = r#"{"instId":"NOT-LISTED-SWAP","pos":"1"}"#;
+    let (mut h, private) = streaming();
+    push(&mut h, private, "positions", GONE);
+    h.advance(h.now + 500.0);
+    h.read_all(&format!("{POSITION},{GONE}"));
+    let missing = |h: &H| h.e.store().positions_complete_except().join(",");
+    assert_eq!(missing(&h), "NOT-LISTED-SWAP");
+    push(&mut h, private, "positions", &format!("{POSITION},{GONE}"));
+    assert_eq!(missing(&h), "NOT-LISTED-SWAP");
+    h.advance(h.now + 1_000.0);
+    assert!(!h.has(POSITIONS), "nothing to read again");
+    push(
+        &mut h,
+        private,
+        "positions",
+        &GONE.replace(r#""1""#, r#""0""#),
+    );
+    assert!(missing(&h).is_empty() && !h.e.store().positions_complete());
+    h.advance(h.now + 500.0);
+    h.read_all(POSITION);
+    assert!(h.e.store().positions_complete());
 }

@@ -55,6 +55,8 @@ pub struct Request {
 struct Skipped {
     ids: Vec<String>,
     unidentified: bool,
+    /// Symbols of position rows on no listed market; "" is any other one skipped.
+    missing: Vec<String>,
 }
 /// WEEX's documented key refusals, on a read answer.
 pub(crate) fn key_refusal(body: &str) -> Option<safe_cex_engine::VenueError> {
@@ -89,6 +91,7 @@ impl Skipped {
     fn extend(&mut self, other: Skipped) {
         self.ids.extend(other.ids);
         self.unidentified |= other.unidentified;
+        self.missing.extend(other.missing);
     }
     fn is_empty(&self) -> bool {
         !self.unidentified && self.ids.is_empty()
@@ -267,6 +270,19 @@ impl State {
                 .is_none_or(|id| !self.tombstones.contains_key(id)))
         .then_some(order)
     }
+}
+/// The symbol of a position row on no listed market, else "".
+fn missing_position(item: &str, store: &Store) -> String {
+    #[derive(Deserialize)]
+    struct Row<'a> {
+        #[serde(borrow)]
+        symbol: crate::wire::Str<'a>,
+    }
+    serde_json::from_str::<Row<'_>>(item)
+        .ok()
+        .filter(|row| store.market(&row.symbol).is_none())
+        .map(|row| row.symbol.into_owned())
+        .unwrap_or_default()
 }
 /// The store ID a malformed row would have produced, when it can be known.
 fn row_identity(kind: Kind, item: &str, account: &State, store: &Store) -> Option<String> {
@@ -614,6 +630,10 @@ impl WeexFutures {
             Kind::Metadata => return false,
         };
         if parsed.is_none() {
+            if matches!(request.kind, Kind::Positions) {
+                let missing = missing_position(item, cx.store);
+                request.skipped.missing.push(missing);
+            }
             // Balance and config rows need no identity: a malformed USDT row
             // fails the read, and a skipped config keeps its previous entry.
             match (
@@ -908,7 +928,7 @@ impl WeexFutures {
                 );
                 cx.store.set_positions(positions);
                 cx.store
-                    .reconcile_positions(skipped.is_empty() && !self.account.failed);
+                    .reconcile_positions_except(!self.account.failed, &skipped.missing);
             }
             if self.account.failed {
                 self.account.failures += 1;

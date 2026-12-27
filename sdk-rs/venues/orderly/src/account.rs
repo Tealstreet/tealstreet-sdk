@@ -1281,7 +1281,7 @@ impl Orderly {
                     ..
                 } => {
                     cx.store.invalidate_positions();
-                    let (symbol, pnl) = match serde_json::from_str::<PositionRow<'_>>(item) {
+                    let (native, pnl) = match serde_json::from_str::<PositionRow<'_>>(item) {
                         Ok(r) => match self.position(cx, &r) {
                             Ok(Some(p)) => {
                                 stamps.insert(p.id.clone(), (r.seq, r.timestamp.unwrap_or(0)));
@@ -1292,7 +1292,7 @@ impl Orderly {
                             Ok(None) => return Ok(()),
                             Err(_) if r.position_qty == 0.0 => return Ok(()),
                             Err(_) => (
-                                Some(position_key(&r.symbol)),
+                                Some(r.symbol.to_string()),
                                 Some(r.mark_price)
                                     .filter(|price| price.is_finite() && *price > 0.0)
                                     .map(|mark| {
@@ -1320,18 +1320,24 @@ impl Orderly {
                                 if flat {
                                     return Ok(());
                                 }
-                                (Some(position_key(&r.symbol)), None)
+                                (Some(r.symbol.into_owned()), None)
                             } else {
                                 (None, None)
                             }
                         }
                     };
+                    let symbol = native.as_deref().map(position_key);
+                    let missing = native.filter(|_| {
+                        let listed = |symbol| cx.store.market(symbol).is_some();
+                        !symbol.as_deref().is_some_and(listed)
+                    });
                     skipped.push((symbol.clone(), pnl));
                     let message = match &symbol {
                         Some(symbol) => format!("Orderly skipped unmappable position {symbol}"),
                         None => "Orderly skipped unmappable position without a symbol".into(),
                     };
-                    coverage.skip(cx, symbol, Level::Warn, message);
+                    let missing = missing.as_deref().unwrap_or_default();
+                    coverage.skip_in(cx, symbol, missing, Level::Warn, message);
                 }
                 Request::Orders {
                     algo,
@@ -1568,7 +1574,7 @@ impl Orderly {
                     .collect();
                 cx.store.set_positions(rows);
                 cx.store
-                    .reconcile_positions(coverage.rejected() == 0 && skipped.is_empty());
+                    .reconcile_positions_except(true, coverage.unproven());
                 #[cfg(not(target_arch = "wasm32"))]
                 if cx.store.positions_complete()
                     && let Some(at) = rest

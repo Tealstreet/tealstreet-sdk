@@ -43,6 +43,21 @@ it.each([
   expect(store.loaded).toEqual(loaded);
 });
 
+it('names the only symbols a position list misses, and none once it proves nothing', () => {
+  const loaded = { markets: true, tickers: true, balance: true, orders: true, positions: true };
+  const store = new FrameStore();
+  store.ingest(frame(fixtures.ready), { snapshot: true });
+  store.apply(nativeFixture({ loaded, positions: [], positionsCompleteExcept: ['NEW-PERP'] }));
+  expect(store.loaded).toEqual(loaded);
+  expect(store.positionsCompleteExcept).toEqual(['NEW-PERP']);
+  store.apply(nativeFixture({ loaded }));
+  expect(store.positionsCompleteExcept).toBeUndefined();
+  store.apply(nativeFixture({ loaded: { ...loaded, positionsComplete: true }, positionsCompleteExcept: ['NEW-PERP'] }));
+  expect(store.positionsCompleteExcept).toBeUndefined();
+  store.apply(nativeFixture({ loaded: { ...loaded, positions: false }, positionsCompleteExcept: ['NEW-PERP'] }));
+  expect(store.positionsCompleteExcept).toBeUndefined();
+});
+
 describe('native position notional', () => {
   const positionFrame = (notional: number | null) =>
     nativeFixture({

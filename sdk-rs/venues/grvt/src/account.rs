@@ -1769,6 +1769,15 @@ impl Grvt {
             }),
         );
     }
+    /// A position on a market listed only now has no row yet.
+    pub(crate) fn relist_unproven_positions(&mut self, cx: &mut Cx<'_, Pending>) {
+        if cx.store.loaded().positions
+            && !cx.store.positions_complete()
+            && cx.store.positions_complete_except().is_empty()
+        {
+            self.relist_positions_in(cx, 500.);
+        }
+    }
     /// Nothing polls positions, so whatever takes the list's proof away asks for it again.
     fn relist_positions_in(&mut self, cx: &mut Cx<'_, Pending>, delay_ms: f64) {
         if self.account.positions_timer.is_none() {
@@ -1885,7 +1894,12 @@ impl Grvt {
                         };
                         let level = skip_level(stored);
                         log_skip(cx, &mut self.account.skip_logged, key, level, message);
-                        positions.reject(symbol);
+                        match listed {
+                            Some((instrument, false)) => {
+                                positions.reject_in(Some(instrument.clone()), &instrument)
+                            }
+                            _ => positions.reject(symbol),
+                        }
                     }
                 }
             }
@@ -2305,7 +2319,7 @@ impl Grvt {
                             }
                         }
                     }
-                    let complete = positions.rejected() == 0;
+                    let missing = positions.unproven().to_vec();
                     let accepted =
                         positions.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                     seen.extend(accepted.iter().map(|p| p.id.clone()));
@@ -2320,7 +2334,7 @@ impl Grvt {
                         }
                     }
                     cx.store.set_positions(accepted);
-                    cx.store.reconcile_positions(complete);
+                    cx.store.reconcile_positions_except(true, &missing);
                     if cx.store.loaded().positions_stale {
                         self.relist_positions_in(cx, RELIST_MS);
                     }

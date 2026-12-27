@@ -44,6 +44,8 @@ const SOCKET: Config = Config {
 #[derive(Default)]
 struct Slice {
     positions_clean: bool,
+    /// While clean, what its list could not show, by `RowAdmission::unproven`.
+    positions_missing: Vec<String>,
     balance: Balance,
     revision: u64,
     last_timestamp: u64,
@@ -69,6 +71,7 @@ impl Request {
         logged: &mut RowReports<String>,
         symbol: &str,
         size: f64,
+        missing: &str,
         message: String,
     ) {
         let stored = cx.store.positions().iter().any(|p| p.symbol == symbol);
@@ -84,7 +87,7 @@ impl Request {
             format!("{symbol}:long"),
             format!("{symbol}:short"),
         ] {
-            self.positions.reject(Some(id));
+            self.positions.reject_in(Some(id), missing);
         }
     }
 }
@@ -988,6 +991,7 @@ impl PhemexPerpetuals {
                     &mut self.account.skip_logged,
                     &symbol,
                     row.size,
+                    &row.symbol,
                     message,
                 );
             } else if row.size != 0.0 {
@@ -1009,6 +1013,7 @@ impl PhemexPerpetuals {
                 &mut self.account.skip_logged,
                 &symbol,
                 row.size,
+                "",
                 message,
             );
             return;
@@ -1025,6 +1030,7 @@ impl PhemexPerpetuals {
                 &mut self.account.skip_logged,
                 &symbol,
                 row.size,
+                "",
                 message,
             );
             return;
@@ -1170,15 +1176,23 @@ impl PhemexPerpetuals {
                     .filter(|p| request.positions.allows_absence(&p.id))
                     .map(|p| p.symbol.as_str()),
             );
+            self.account.slices[currency].positions_missing = request.positions.unproven().to_vec();
             positions.extend(request.positions.commit(slice, |p| p.id.clone()));
             cx.store.set_positions(positions);
             self.account.slices[currency].positions_clean =
-                !rejected && request.position_observation == self.account.position_observation;
+                request.position_observation == self.account.position_observation;
+            let missing: Vec<String> = self
+                .account
+                .slices
+                .iter()
+                .flat_map(|slice| slice.positions_missing.iter().cloned())
+                .collect();
             cx.store.reconcile_positions_part(
                 self.account
                     .slices
                     .iter()
                     .all(|slice| slice.positions_clean),
+                &missing,
                 CURRENCIES[currency],
                 &CURRENCIES,
             );
@@ -1200,7 +1214,7 @@ impl PhemexPerpetuals {
             if rejected {
                 let error =
                     safe_cex_engine::VenueError::new("Phemex positions: a row could not be mapped");
-                self.account.fresh_positions.failed(cx, key, read, &error);
+                self.account.fresh_positions.unmapped(cx, key, read, &error);
             } else {
                 self.account.fresh_positions.committed(cx, key, read, &[]);
             }

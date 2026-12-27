@@ -1350,6 +1350,7 @@ impl Venue for Grvt {
                     .collect();
                 self.metadata = metadata;
                 cx.store.set_markets(rows);
+                self.relist_unproven_positions(cx);
                 cx.store.set_tickers(tickers);
                 self.connect(cx);
                 if first {

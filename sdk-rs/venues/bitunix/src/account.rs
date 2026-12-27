@@ -220,9 +220,14 @@ impl Read {
             .ok()
             .filter(|v| !v.symbol.is_empty())
             .map(|v| v.symbol.into_owned());
-        self.position_rejected.skip(
+        let missing = key
+            .clone()
+            .filter(|symbol| cx.store.market(symbol).is_none())
+            .unwrap_or_default();
+        self.position_rejected.skip_in(
             cx,
             key,
+            &missing,
             Level::Warn,
             "Bitunix malformed position row; keeping its cached scope",
         );
@@ -1568,8 +1573,9 @@ impl BitunixFutures {
                 self.account.position_ids = identities;
                 held.extend(read.positions);
                 cx.store.set_positions(held);
-                cx.store.reconcile_positions(
-                    !rejected && read.generation == self.account.generations[1],
+                cx.store.reconcile_positions_except(
+                    read.generation == self.account.generations[1],
+                    read.position_rejected.unproven(),
                 );
                 if !rejected {
                     self.account.fresh_positions.committed(cx, 0, serial, &[]);

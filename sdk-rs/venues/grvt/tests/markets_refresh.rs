@@ -383,3 +383,31 @@ fn refresh_with_a_malformed_row_for_a_held_market_keeps_the_market_and_position(
         assert_eq!(e.store().positions().len(), 1, "{bad_tick}");
     }
 }
+/// TEAL-1258: nothing polls positions, so the refresh that lists the missing market reads them again.
+#[test]
+fn listing_the_market_of_a_missing_position_reads_the_list_again() {
+    let eth = r#"{"r":[{"i":"ETH_USDT_Perp","s":"1","ep":"100","ep1":"100","n":"100","l":"10","el":"10","up":"0","mt":"CROSS","et":"1700000000000000900"}]}"#;
+    let (mut e, timer, _) = boot_with(eth);
+    let missing = |e: &Engine<Grvt>| e.store().positions_complete_except().join(",");
+    assert_eq!(missing(&e), "ETH_USDT_Perp");
+    let actions = refresh(&mut e, timer, REFRESH);
+    assert!(missing(&e).is_empty() && !e.store().positions_complete());
+    let mut request = None;
+    for action in actions {
+        let Action::SetTimer { timer, at_ms } = action else {
+            continue;
+        };
+        e.handle(at_ms, Event::TimerFired { timer });
+        request = request.or(
+            safe_cex_engine::test_support::prepared_actions(&mut e, at_ms)
+                .into_iter()
+                .find_map(|a| match a {
+                    Action::Http(r) if r.url.ends_with("/positions") => Some(r),
+                    _ => None,
+                }),
+        );
+    }
+    respond(&mut e, &request.expect("a new positions read"), eth, "");
+    assert!(e.store().positions_complete());
+    assert_eq!(e.store().positions()[0].symbol, "ETH_USDT_PERP");
+}

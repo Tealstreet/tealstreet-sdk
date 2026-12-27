@@ -1140,7 +1140,7 @@ impl Account {
                                 code::ROW_SKIPPED,
                                 format!("Skipping BingX position on uncatalogued market {symbol}"),
                             );
-                            unlisted.push(symbol);
+                            unlisted.push(row.symbol.to_string());
                         }
                     }
                     return;
@@ -1485,6 +1485,8 @@ impl Account {
                 if revision == self.positions_revision {
                     let rejected = !skipped.is_empty();
                     let unidentified = skipped.iter().any(String::is_empty);
+                    let native = unlisted;
+                    let unlisted: Vec<_> = native.iter().map(|id| id.replace('-', "")).collect();
                     // A malformed row never closes the known position it names
                     // (by id, or by symbol when its side is unreadable).
                     let kept: Vec<_> = cx
@@ -1506,8 +1508,7 @@ impl Account {
                     });
                     rows.extend(kept);
                     cx.store.set_positions(rows);
-                    cx.store
-                        .reconcile_positions(!rejected && unlisted.is_empty());
+                    cx.store.reconcile_positions_except(!rejected, &native);
                     if !settings.is_empty() {
                         self.settings_changed();
                     }

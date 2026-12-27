@@ -1343,6 +1343,7 @@ fn one_unmappable_position_row_neither_freezes_nor_drops_the_rest() {
             if message.contains("WOO positions: skipped 2")
     )));
     assert!(!e.store().positions_complete());
+    assert_eq!(e.store().positions_complete_except().join(","), "");
 }
 #[test]
 fn unidentified_position_row_keeps_every_stored_position() {
@@ -1904,6 +1905,10 @@ fn an_anonymous_catalogue_row_never_holds_exposure_on_other_unlisted_markets() {
     assert!(loaded.balance && loaded.positions && loaded.orders);
     assert_eq!(e.store().positions().len(), 1);
     assert_eq!(e.store().positions()[0].symbol, "BTCUSDT");
+    assert_eq!(
+        e.store().positions_complete_except().join(","),
+        "PERP_ETH_USDT"
+    );
     assert!(e.store().order("9007199254740993").is_none());
     assert!(e.store().orders().iter().all(|o| o.symbol == "BTCUSDT"));
     assert!(!e.store().orders().is_empty());

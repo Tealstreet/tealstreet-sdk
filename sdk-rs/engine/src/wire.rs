@@ -68,6 +68,9 @@ pub mod section {
     pub const ORDERS_READ_TOKEN: u16 = 36;
     /// Sparse option fields keyed by the same ticker row as TICKER_DELTAS.
     pub const OPTION_TICKERS: u16 = 37;
+    /// Directly after a STATUS without POSITIONS_COMPLETE: u32 count, then count u32 string refs,
+    /// the venue's names for the only symbols the position list is not whole for (TEAL-1258).
+    pub const POSITIONS_COMPLETE_EXCEPT: u16 = 39;
 }
 
 pub mod status_flag {
