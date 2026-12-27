@@ -1145,6 +1145,14 @@ fn an_algo_start_under_auto_stop_loss_uses_the_sides_frozen_max_loss() {
     );
 }
 
+fn two_stop_tighten(stops: Vec<Value>) -> Value {
+    json!({
+        "account": "main", "symbol": "BTCUSDT", "side": "long", "now": T0, "settingsCurrent": true,
+        "legs": [{ "price": 60_001.0, "nativeSize": 0.5, "marketFilled": true }],
+        "view": view("okx", stops, vec![position(1.0)]),
+    })
+}
+
 /// TEAL-1099: an out-of-date positions list proves no trade closed, whether or not its row was seen here first.
 #[test]
 fn an_out_of_date_positions_list_closes_no_trade() {
@@ -1189,14 +1197,6 @@ fn an_out_of_date_positions_list_closes_no_trade() {
         look(&mut m, vec![], false, at + 5_000.0);
         assert_eq!(held(&m), None, "current, seen {seen}");
     }
-}
-
-fn two_stop_tighten(stops: Vec<Value>) -> Value {
-    json!({
-        "account": "main", "symbol": "BTCUSDT", "side": "long", "now": T0, "settingsCurrent": true,
-        "legs": [{ "price": 60_001.0, "nativeSize": 0.5, "marketFilled": true }],
-        "view": view("okx", stops, vec![position(1.0)]),
-    })
 }
 
 /// S6: between two amends, the second stop moved nearer by the trader, or disowned by a fresh read, is left as is.
