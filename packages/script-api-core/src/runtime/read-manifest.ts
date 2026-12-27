@@ -196,7 +196,7 @@ export const CORE_READ_MANIFEST: readonly ReadManifestEntry[] = [
   {
     "method": "getCombinedBalance",
     "path": "api.getCombinedBalance",
-    "summary": "Balances summed across accounts.",
+    "summary": "Balances summed across accounts. The demo account is left out beside a real one.",
     "params": {
       "type": "object",
       "properties": {

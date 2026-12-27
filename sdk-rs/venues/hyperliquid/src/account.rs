@@ -143,7 +143,8 @@ impl Request {
             Self::Fees | Self::Referral | Self::Builder { startup: true } => {
                 (ReadPriority::Background, true)
             }
-            // A placement waits on this approval read; it must not queue behind staging.
+            // A settings check's live approval read skips staging. An amend issues its own,
+            // Foreground through `fence_read`, or raises a queued startup read (TEAL-797).
             Self::Builder { startup: false } => (ReadPriority::Background, false),
             Self::Asset { .. }
             | Self::AmendSource { .. }
@@ -546,12 +547,19 @@ impl Hyperliquid {
     ) {
         let streamed = request.streamed();
         let weight = if streamed { 120 } else { 2 };
+        // The client-ID lookup settles a write whose answer was lost (TEAL-797): it is order
+        // work, not history, and must not wait behind every account's reconciliation debt.
+        let priority = if streamed {
+            ReadPriority::Bulk
+        } else {
+            ReadPriority::Foreground
+        };
         self.account.reads.push_back(QueuedRead {
             body,
             continuation: ReadContinuation::History(Box::new(request)),
             streamed,
             weight,
-            priority: ReadPriority::Bulk,
+            priority,
         });
         self.pump_reads(cx);
     }
@@ -975,11 +983,11 @@ impl Hyperliquid {
         if !resolving
             && (self.spot || !self.core_discovery_incomplete || self.options.public_data_only)
         {
-            cx.store.set_positions(Vec::new());
-            // A private spot account holds no perp positions: its empty table is complete.
-            cx.store.reconcile_positions(
-                self.spot && self.user().is_some() && !self.options.public_data_only,
-            );
+            if self.spot && self.user().is_some() && !self.options.public_data_only {
+                cx.store.set_no_positions();
+            } else {
+                cx.store.set_positions(Vec::new());
+            }
         }
         if self.options.public_data_only {
             cx.store.set_balance(Balance::default());
@@ -1083,7 +1091,7 @@ impl Hyperliquid {
         self.send_mode(cx);
         self.refresh_account(cx);
         self.account_read(cx, "userFees", None, Request::Fees, false);
-        self.request_builder(cx, true);
+        self.request_builder(cx, true, false);
         if !self.dex_names.is_empty() {
             self.account.sync_timer = Some(cx.set_poll_timer_with_bounds(
                 120_000.0,
@@ -1095,7 +1103,9 @@ impl Hyperliquid {
         }
     }
     /// Re-reads the approval; false when no read could be issued (no account address).
-    pub(crate) fn check_builder(&mut self, cx: &mut Cx<'_, Pending>) -> bool {
+    /// `critical`: an amend waits on this answer, so it must not queue behind routine
+    /// reads, their account slots or the noncritical budget (TEAL-797).
+    pub(crate) fn check_builder(&mut self, cx: &mut Cx<'_, Pending>, critical: bool) -> bool {
         if let Some(read) = self.account.reads.iter_mut().find(|read| {
             matches!(
                 &read.continuation,
@@ -1106,10 +1116,13 @@ impl Hyperliquid {
             {
                 *startup = false;
             }
+            if critical {
+                read.priority = ReadPriority::Foreground;
+            }
             self.pump_reads(cx);
             return true;
         }
-        self.request_builder(cx, false)
+        self.request_builder(cx, false, critical)
     }
     /// Follows the fee read, so startup never holds more than two ancillary reads:
     /// a third would take the last background slot a fence's order read needs.
@@ -1121,7 +1134,7 @@ impl Hyperliquid {
             self.account.referral = crate::trading::Referral::Deferred;
         }
     }
-    fn request_builder(&mut self, cx: &mut Cx<'_, Pending>, startup: bool) -> bool {
+    fn request_builder(&mut self, cx: &mut Cx<'_, Pending>, startup: bool, critical: bool) -> bool {
         let user = self.options.application_id.as_deref();
         let Some(user) = user.filter(|_| !self.options.skip_builder_fee) else {
             self.account.builder_approved = Some(false);
@@ -1134,6 +1147,7 @@ impl Hyperliquid {
             builder: &'a str,
         }
         let b = self.builder();
+        self.account.fence_read = critical;
         self.read_body(
             cx,
             serde_json::to_string(&Read {
@@ -2933,17 +2947,19 @@ impl Hyperliquid {
             })
             .map(|row| row.position.coin.to_string())
             .collect();
-        if unlisted.is_empty() && (authoritative || complete || !dex.is_empty()) {
-            self.account.position_clean_dexes.insert(dex.to_owned());
-        }
-        cx.store.reconcile_positions(
-            self.discovery_settled()
-                && self.account.position_clean_dexes.contains("")
-                && self
-                    .dex_names
+        // Any other frame may leave positions out: it stays unproven, and lists nothing.
+        if authoritative || complete || !dex.is_empty() {
+            if unlisted.is_empty() {
+                self.account.position_clean_dexes.insert(dex.to_owned());
+            }
+            let dexes = self.every_dex();
+            let clean = self.discovery_settled()
+                && dexes
                     .iter()
-                    .all(|dex| self.account.position_clean_dexes.contains(dex)),
-        );
+                    .all(|dex| self.account.position_clean_dexes.contains(dex));
+            let dexes: Vec<&str> = dexes.iter().map(String::as_str).collect();
+            cx.store.reconcile_positions_part(clean, dex, &dexes);
+        }
         StateApplied::Committed(unlisted)
     }
     pub(crate) fn account_prices(&mut self, cx: &mut Cx<'_, Pending>) {
