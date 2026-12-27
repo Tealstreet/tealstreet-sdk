@@ -980,7 +980,8 @@ fn closing_limit_replacement_carries_the_native_snapshot_flags() {
     cancel_limit(&mut h);
     let wire: serde_json::Value = serde_json::from_str(h.body()).unwrap();
     assert_eq!(wire["positionId"].as_u64(), Some(8389765519993909001));
-    assert_eq!(wire["priceProtect"], true);
+    // BingX types the flag as a string and refuses a JSON boolean.
+    assert_eq!(wire["priceProtect"], "true");
     // EK1: a disabled guarantee is BingX's default and is no longer replayed.
     assert!(wire.get("stopGuaranteed").is_none(), "{wire}");
     assert_eq!(wire["price"], 96.0);
@@ -988,9 +989,19 @@ fn closing_limit_replacement_carries_the_native_snapshot_flags() {
 
 #[test]
 fn closing_limit_with_an_uncarriable_native_flag_is_refused_before_cancelling() {
+    for flags in [
+        serde_json::json!({"positionId":1.5}),
+        serde_json::json!({"priceProtect":1}),
+        serde_json::json!({"stopGuaranteed":1}),
+    ] {
+        uncarriable_flag_is_refused(flags);
+    }
+}
+
+fn uncarriable_flag_is_refused(flags: serde_json::Value) {
     let mut o = order();
     o.reduce_only = true;
-    let original = limit_original(serde_json::json!({"positionId":1.5}));
+    let original = limit_original(flags);
     let mut h = Harness::with_original(Some((o, "LIMIT")), "NEW", Some(original));
     let mut p = position();
     p.side = PositionSide::Short;
@@ -3750,6 +3761,67 @@ fn an_unknown_placement_after_a_confirmed_cancel_is_unknown_and_never_resent() {
             Some(safe_cex_engine::Outcome::Unknown),
             "{status}: {:?}",
             h.failures
+        );
+    }
+}
+
+/// A rate limit is no proof that BingX refused the replacement: nothing goes back.
+#[test]
+fn a_rate_limited_replacement_is_unknown_and_puts_nothing_back() {
+    for (status, body) in [
+        (429, r#"{"code":110411,"msg":"would immediately trigger"}"#),
+        (429, ""),
+        (200, r#"{"code":100410,"msg":"rate limited"}"#),
+    ] {
+        let mut h = guarded_stop(true);
+        edit_stop(&mut h);
+        cancel_stop(&mut h);
+        h.reply_status(status, body);
+        assert!(h.requests.is_empty(), "{status}/{body}: no put-back");
+        let error = &h.failures[0];
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "{status}/{body}: {error:?}"
+        );
+        assert_eq!(error.protection, None, "{status}/{body}: {error:?}");
+    }
+}
+
+/// The put-back may be resting after an unclear answer: it is never resent, and the
+/// result claims neither that it landed nor that the position is unprotected.
+#[test]
+fn an_unclear_put_back_is_unknown_and_never_resent() {
+    for (status, body) in [
+        (Some(500), r#"{"msg":"upstream"}"#),
+        (Some(408), ""),
+        (Some(429), ""),
+        (Some(200), r#"{"code":0,"data":{}}"#),
+        (None, ""),
+    ] {
+        let mut h = guarded_stop(true);
+        edit_stop(&mut h);
+        cancel_stop(&mut h);
+        h.reply(r#"{"code":110411,"msg":"would immediately trigger"}"#);
+        assert_eq!(h.requests.len(), 1, "one put-back");
+        assert!(h.body().contains("\"stopPrice\":90"), "{}", h.body());
+        match status {
+            Some(status) => h.reply_status(status, body),
+            None => h.failed(),
+        }
+        assert!(h.requests.is_empty(), "{status:?}/{body}: never resent");
+        let error = &h.failures[0];
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "{status:?}/{body}: {error:?}"
+        );
+        assert_eq!(error.protection, None, "{status:?}/{body}: {error:?}");
+        assert!(
+            error.message.contains("check protection")
+                && !error.message.contains("putting it back failed")
+                && !error.message.contains("was put back"),
+            "{status:?}/{body}: {error:?}"
         );
     }
 }

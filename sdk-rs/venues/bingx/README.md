@@ -155,8 +155,12 @@ A put-back that is refused too ends Unprotected; an unclear replacement, or one 
 several parts (Unprotected if refused), puts nothing back. A TP/SL link seen during the move
 stops the put-back until it is sent, and after that keeps the "check TP/SL" warning. The
 stream dropping the cancelled row is no such link: one read of that order settles it, before
-the put-back if the row was already gone. A disabled `stopGuaranteed`/`priceProtect` is BingX's
-default and is not replayed: its JSON `false` drew 109400 after the cancel had landed.
+the put-back if the row was already gone. BingX types `stopGuaranteed` and `priceProtect` as
+strings; the replay sent `stopGuaranteed` as the JSON boolean its row carried, the only
+difference from placement's set, and drew 109400 after the cancel had landed. An enabled flag
+now goes out as a string, a disabled one (BingX's default) is left out as placement does, and a
+numeric one refuses the edit before the cancel. The TypeScript reference does neither half: it
+re-places with placement's own parameters, replays no native flag and puts nothing back.
 The cancel reply alone must prove the id, terminal status and zero fill. A local
 row that changed or filled contradicts it; a row an orders snapshot dropped after
 the cancel was sent does not (TEALSTREET-NEXT-EM6).

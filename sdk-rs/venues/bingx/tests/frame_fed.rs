@@ -784,6 +784,25 @@ fn a_rest_read_full_position_stop_can_move() {
     assert_eq!(reads, 1);
 }
 
+/// A sent JSON body without the two fields signing adds, so an extra or missing
+/// parameter fails the comparison.
+fn unsigned_body(request: &HttpRequest) -> serde_json::Value {
+    let mut body: serde_json::Value =
+        serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    let fields = body.as_object_mut().unwrap();
+    assert!(fields.remove("timestamp").is_some());
+    assert!(fields.remove("signature").is_some());
+    body
+}
+
+fn take_profit_body(stop_price: u32) -> serde_json::Value {
+    serde_json::json!({
+        "closePosition":"true", "positionSide":"LONG", "quantity":0.1, "side":"SELL",
+        "stopPrice":stop_price, "symbol":"BTC-USDT", "type":"TAKE_PROFIT_MARKET",
+        "workingType":"MARK_PRICE",
+    })
+}
+
 /// TEALSTREET-NEXT-EK1: a full-position take profit read over REST with BingX's
 /// `stopGuaranteed: false` moved by cancel then place. The replacement sends only
 /// what placement sends (no disabled guarantee flag), and a definite refusal of it
@@ -835,16 +854,8 @@ fn a_refused_take_profit_replacement_restores_the_original() {
         });
         assert!(h.failed.is_empty(), "{:?}", h.failed);
         let place = h.take("/trade/order");
-        let sent = place.body.clone().unwrap_or_default();
-        // EK1's set: closePosition, positionSide, quantity, side, stopPrice, symbol,
-        // type, workingType, and no disabled guarantee flag placement never sends.
-        assert!(
-            sent.contains(r#""closePosition":"true""#)
-                && sent.contains(r#""quantity":0.1"#)
-                && sent.contains("66000"),
-            "{sent}"
-        );
-        assert!(!sent.contains("stopGuaranteed"), "{sent}");
+        // Exactly placement's set, and no disabled guarantee flag.
+        assert_eq!(unsigned_body(&place), take_profit_body(66000));
         h.event(Event::HttpResponse {
             request: place.id,
             response: Response {
@@ -859,14 +870,7 @@ fn a_refused_take_profit_replacement_restores_the_original() {
             h.failed
         );
         let restore = h.take("/trade/order");
-        let sent = restore.body.clone().unwrap_or_default();
-        assert!(
-            sent.contains(r#""closePosition":"true""#)
-                && sent.contains("65000")
-                && !sent.contains("66000")
-                && sent.contains("TAKE_PROFIT_MARKET"),
-            "{sent}"
-        );
+        assert_eq!(unsigned_body(&restore), take_profit_body(65000));
         h.event(Event::HttpResponse {
             request: restore.id,
             response: Response {

@@ -60,14 +60,10 @@ impl NativeScalar {
     fn add(&self, params: Params, key: &str) -> Option<Params> {
         Some(match self {
             Self::Text(s) => params.str(key, s),
-            Self::Boolean(b) => params.boolean(key, *b),
-            Self::Number(n) => match n.as_u64() {
-                Some(n) => params.integer(key, n),
-                None if key != "positionId" => {
-                    params.num(key, n.as_f64().filter(|v| v.is_finite())?)
-                }
-                None => return None,
-            },
+            // BingX types these flags as strings and refuses a JSON boolean (EK1).
+            Self::Boolean(b) => params.str(key, if *b { "true" } else { "false" }),
+            Self::Number(n) if key == "positionId" => params.integer(key, n.as_u64()?),
+            Self::Number(_) => return None,
         })
     }
 }
@@ -146,8 +142,8 @@ impl Original {
     }
     /// The native flags a replacement must keep; `None` when one cannot be carried.
     /// A disabled guarantee or price protection is BingX's default and is left out, as
-    /// placement does: a replayed `false` or `""` drew 109400 after the cancel had
-    /// landed, leaving the position without its take profit (TEALSTREET-NEXT-EK1).
+    /// placement does; an enabled one goes out as a string. EK1's replay sent the JSON
+    /// boolean BingX's docs forbid and drew 109400 after the cancel had landed.
     pub(super) fn native_flags(&self, mut p: Params) -> Option<Params> {
         for (key, value) in [
             ("stopGuaranteed", &self.stop_guaranteed),

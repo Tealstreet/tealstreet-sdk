@@ -4620,7 +4620,8 @@ fn native_stop_snapshot_supplies_exact_replacement_parameters_and_frame_provenan
     assert_eq!(body["quantity"].as_f64(), Some(0.1));
     assert_eq!(body["positionId"].as_u64(), Some(8389765519993909001));
     assert_eq!(body["reduceOnly"], true);
-    assert_eq!(body["priceProtect"], true);
+    // BingX types both flags as strings and refuses a JSON boolean (EK1).
+    assert_eq!(body["priceProtect"], "true");
     // A disabled guarantee is BingX's default and placement never sends it; its replay
     // drew 109400 after the cancel landed (TEALSTREET-NEXT-EK1), so it is left out.
     assert!(body.get("stopGuaranteed").is_none(), "{body}");
@@ -4637,6 +4638,7 @@ fn native_stop_snapshot_supplies_exact_replacement_parameters_and_frame_provenan
     let body: serde_json::Value = serde_json::from_str(restore.body.as_deref().unwrap()).unwrap();
     assert_eq!(body["stopPrice"].as_f64(), Some(59000.));
     assert_eq!(body["positionId"].as_u64(), Some(8389765519993909001));
+    assert_eq!(body["priceProtect"], "true");
     h.reply(
         restore.id,
         200,
@@ -4680,7 +4682,7 @@ fn trigger_market_keeps_native_guarantee_flags_on_its_replacement() {
     let body: serde_json::Value =
         serde_json::from_str(replacement.body.as_deref().unwrap()).unwrap();
     assert_eq!(body["type"], "TRIGGER_MARKET");
-    assert_eq!(body["stopGuaranteed"], true);
+    assert_eq!(body["stopGuaranteed"], "true");
     assert_eq!(body["workingType"], "CONTRACT_PRICE");
     assert_eq!(body["reduceOnly"], true);
     h.reply(
@@ -4693,7 +4695,7 @@ fn trigger_market_keeps_native_guarantee_flags_on_its_replacement() {
     let restore = h.take("/trade/order");
     let body: serde_json::Value = serde_json::from_str(restore.body.as_deref().unwrap()).unwrap();
     assert_eq!(body["stopPrice"].as_f64(), Some(59000.));
-    assert_eq!(body["stopGuaranteed"], true);
+    assert_eq!(body["stopGuaranteed"], "true");
     h.reply(restore.id, 200, r#"{"code":110411,"msg":"would trigger"}"#);
     let error = &h.failures.iter().find(|(c, _)| *c == 303).unwrap().1;
     assert_eq!(
