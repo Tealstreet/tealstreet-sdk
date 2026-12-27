@@ -7,6 +7,16 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — combined ceiling for #4745 (TEAL-1036, TEAL-1005)
+
+CI measured the combined module at 23026907 B at `0df6a38670` (run 52175178010, job 161339948887), this PR merged with
+master `7a11a9ab5a`. Master alone measured 22994991 B, so the Auto SL record fixes and the Orderly stop follow add
+31916 B. Rule 17 adds the 10240 B reserve and rounds up to a KiB. No family cap changes.
+
+| module | measured B | cap before | cap after | SHA-256 |
+| --- | ---: | ---: | ---: | --- |
+| combined | 23026907 | 23003136 | 23037952 | `162c6468a6ae13b04806c29ec95f53e19939a3342d3b7d7093c078ddf284d49d` |
+
 ## 2026-12-27 — combined ceiling for #4789 from CI's measurement on master
 
 CI measured the combined module at 22992259 B at `514e976c74`, this PR merged with master `774cb20944` (which
