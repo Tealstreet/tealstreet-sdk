@@ -406,3 +406,29 @@ fn a_round_reprices_at_most_as_often_as_the_cap() {
     world.pass();
     assert_eq!(sent_prices(&world)[5], 38_400.0, "then it is sent again");
 }
+
+/// TEAL-1002: a host that reads before a first stop used that read up on the refused one, so each
+/// re-priced first stop waits on a read of its own, already inside the band.
+#[test]
+fn a_repriced_first_stop_waits_on_a_new_read() {
+    let mut world = okx();
+    world.maintainer = MaintainerState::default().reading_before_first_stop();
+    world.venue = Box::new(refuses_below_40k);
+    let steps: [(&[f64], Option<f64>); 3] = [
+        (&[15_000.0], Some(3_750.0)),
+        (&[15_000.0, 37_500.0], Some(2_500.0)),
+        (&[15_000.0, 37_500.0, 45_000.0], Some(2_500.0)),
+    ];
+    world.pass();
+    for (read, (sent, learned)) in (1..).zip(steps) {
+        assert_eq!(sent_prices(&world).len(), sent.len() - 1, "waits on {read}");
+        world.orders_read = Box::new(move |asked| match asked == read {
+            true => OrdersRead::Covers,
+            false => OrdersRead::Pending,
+        });
+        world.pass();
+        assert_eq!(sent_prices(&world), sent);
+        assert_eq!(band(&world), learned);
+    }
+    assert!(world.warnings().is_empty());
+}

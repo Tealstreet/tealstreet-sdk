@@ -112,7 +112,7 @@ fn uncertain_strategy_replacement_never_puts_back_a_second_stop() {
     for (status, code) in [(429, 429), (200, 429), (200, 25000), (200, 25001)] {
         let mut h = uta();
         strategy(&mut h, "0", true);
-        amend(&mut h, "stop", Some(85.0), None);
+        amend(&mut h, "stop", Some(85.0), Some(0.5));
         h.respond(
             "/cancel-strategy-order",
             200,
@@ -132,7 +132,7 @@ fn uncertain_strategy_replacement_never_puts_back_a_second_stop() {
 fn uncertain_put_back_does_not_claim_unprotected_or_try_again() {
     let mut h = uta();
     strategy(&mut h, "0", true);
-    amend(&mut h, "stop", Some(85.0), None);
+    amend(&mut h, "stop", Some(85.0), Some(0.5));
     h.respond(
         "/cancel-strategy-order",
         200,
@@ -258,18 +258,18 @@ fn strategy_size_edit_puts_back_original_venue_quantity_not_position_capacity() 
 }
 
 #[test]
-fn full_position_edit_and_put_back_keep_the_full_mode_sentinel() {
+fn a_sized_full_position_edit_puts_back_the_full_mode_original() {
     let mut h = uta();
     strategy(&mut h, "0", true);
-    amend(&mut h, "stop", Some(85.0), None);
+    amend(&mut h, "stop", Some(85.0), Some(0.5));
     h.respond(
         "/cancel-strategy-order",
         200,
         r#"{"code":"00000","data":null}"#,
     );
     let (replace, p) = body(&mut h, "/place-strategy-order");
-    assert_eq!(p["tpslMode"], "full");
-    assert!(p.get("qty").is_none());
+    assert_eq!(p["tpslMode"], "partial");
+    assert_eq!(p["qty"], "0.5");
     h.reply(
         replace,
         200,

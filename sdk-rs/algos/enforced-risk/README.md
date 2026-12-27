@@ -317,7 +317,8 @@ held, warned `autoMoveFailed`, for a backoff doubling from 10 s to 180 s with it
 own recheck, then sent again. A refusal that teaches a nearer band
 (`auto_stop_move_after_refusal`, bps from the reference) lifts the first-stop
 backoff and re-plans the same `SidePass`, at most `MAX_REPRICES_PER_PASS` (4)
-times, recording `repricedToBand`. The band lives in `AutoStopState` per
+times, recording `repricedToBand`. On a host that reads before a first stop (TEAL-1002),
+a re-priced first stop waits on a new orders read, as the refused one used its own up. The band lives in `AutoStopState` per
 account, symbol and side and rides every book through `with_frozen_max_loss`, so
 the gate prices inside it too. It is memory only. The band, the refused prices and the
 last sent price are forgotten when a pass finds the side flat, when Auto SL stops

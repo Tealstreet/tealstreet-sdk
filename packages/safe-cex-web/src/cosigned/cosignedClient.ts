@@ -5,11 +5,13 @@
  */
 import type { BaseExchange } from '@tealstreet/safe-cex/src/exchanges/base';
 import type { ExchangeName, ExchangeOptions } from '@tealstreet/safe-cex/src/types';
+import type { ConnectionProblem } from './accessTokens';
 import type { HostSignRefusalReport } from './signRefusal';
 
 import { ReconnectingWebSocket } from '@tealstreet/reconnecting-websocket/src/ReconnectingWebsocket';
 import { createExchange } from '@tealstreet/safe-cex/src';
 
+import { isPastExpiry, TokenRefusedError } from './accessTokens';
 import { frameFedReady, ingestSourceFrame } from './frameFed';
 import {
   acceptFrameAccountSnapshot,
@@ -31,6 +33,7 @@ import {
   PONG_TIMEOUT_MS,
   readSessionFrame,
   SESSION_FRAME_PREFIX,
+  TOKEN_REFUSED_CLOSE_CODE,
   withResumeParams,
 } from './hostedProtocol';
 import { refusesCosignedInit } from './hostedVenues';
@@ -80,9 +83,16 @@ export interface RemovedAlgosReport extends AlgoStopReport {
 export interface CosignedClientOptions {
   /** The hosted account socket, e.g. `wss://host/account`. */
   url: string;
-  /** A current access token for that server; asked for on every connection attempt. */
+  /**
+   * A current access token for that server; asked for on every connection attempt. An error it
+   * throws counts as temporary, except a `TokenRefusedError`.
+   */
   getToken: () => string | Promise<string>;
-  onConnection?: (connected: boolean) => void;
+  /**
+   * On every connect and drop, and whenever the reason it can't connect changes. A drop has no
+   * `problem` until a new attempt fails.
+   */
+  onConnection?: (connected: boolean, problem?: ConnectionProblem) => void;
   /** A signing request this page refused, or one that is running slowly. */
   onSignIssue?: (report: HostSignRefusalReport) => void;
   /**
@@ -101,7 +111,10 @@ export interface CosignedAccountOptions {
 
 export interface CosignedAccount {
   exchange: BaseExchange;
-  /** Resolves with the server's first snapshot; rejects if the server refuses the account. */
+  /**
+   * Resolves with the server's first snapshot; rejects if the server refuses the account, or with a
+   * `TokenRefusedError` if the access token is refused first. A later drop never changes it.
+   */
   ready: Promise<void>;
   dispose(): void;
 }
@@ -120,6 +133,10 @@ interface Entry extends SignResponderAccount {
   refuse(error: Error): void;
   dispose(): void;
 }
+
+const TOKEN_REFUSED = 'The exchange server refused the access token';
+// A browser never learns why a WebSocket failed to open, so this names both causes.
+const UNREACHABLE = "Can't connect to the exchange server: it is out of reach, or it did not accept the access token";
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -150,18 +167,49 @@ export function createCosignedClient({
   let resumeProof: string | null = null;
   let lastInboundAt = 0;
   let pingTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The token of the latest dial, and the last one known to be refused: that one is never dialed again. */
+  let dialedToken = '';
+  let refusedToken: string | undefined;
+  /** The server spoke on this connection, so it had accepted the token. */
+  let served = false;
+  let problem: ConnectionProblem | undefined;
 
-  const ws = new ReconnectingWebSocket(
-    async () => withResumeParams(appendQueryParam(url, 'proxyToken', await getToken()), resumeId),
-    undefined,
-    {
-      minReconnectionDelay: 1000 + Math.random() * 2000,
-      maxReconnectionDelay: 10_000,
-      connectionTimeout: 10_000,
-      // Every open re-sends what the session needs, and a command must never reach a later connection.
-      maxEnqueuedMessages: 0,
-    },
-  );
+  function reportProblem(reason: ConnectionProblem['reason'], message: string): void {
+    if (closing) return;
+    const known = problem?.reason === reason && problem.message === message;
+    problem = { reason, message };
+    // A `ready` that already resolved ignores this: the account keeps its state and waits.
+    if (reason === 'tokenRefused') for (const entry of accounts.values()) entry.refuse(new TokenRefusedError(message));
+    if (!known) onConnection?.(false, problem);
+  }
+
+  /** The socket retries with backoff when this throws. */
+  async function nextUrl(): Promise<string> {
+    let token: string;
+    try {
+      token = await getToken();
+      if (!token) throw new Error('getToken returned no token');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (error instanceof TokenRefusedError) reportProblem('tokenRefused', message);
+      else reportProblem('unavailable', `Could not get an access token: ${message}`);
+      throw error;
+    }
+    if (token === refusedToken) {
+      reportProblem('tokenRefused', TOKEN_REFUSED);
+      throw new TokenRefusedError(TOKEN_REFUSED);
+    }
+    dialedToken = token;
+    return withResumeParams(appendQueryParam(url, 'proxyToken', token), resumeId);
+  }
+
+  const ws = new ReconnectingWebSocket(nextUrl, undefined, {
+    minReconnectionDelay: 1000 + Math.random() * 2000,
+    maxReconnectionDelay: 10_000,
+    connectionTimeout: 10_000,
+    // Every open re-sends what the session needs, and a command must never reach a later connection.
+    maxEnqueuedMessages: 0,
+  });
   const isOpen = () => !closed && ws.readyState === ws.OPEN;
   const send = (message: object): boolean => {
     if (!isOpen()) return false;
@@ -279,6 +327,8 @@ export function createCosignedClient({
     const presentedProof = resumeProof;
     connectionChanged();
     connected = true;
+    served = false;
+    problem = undefined;
     lastInboundAt = Date.now();
     // Always the first frame of a resumed session.
     if (presentedProof) send({ t: 'resume', d: { resumeProof: presentedProof } });
@@ -295,15 +345,21 @@ export function createCosignedClient({
       resumeId = null;
       resumeProof = null;
     }
-    if (!connected) return;
+    const dropped = connected;
     connected = false;
-    connectionChanged();
-    if (!closing) onConnection?.(false);
+    if (dropped) connectionChanged();
+    const refused = event.code === TOKEN_REFUSED_CLOSE_CODE || (!dropped && isPastExpiry(dialedToken));
+    if (refused) refusedToken = dialedToken;
+    // A token that worked until now has only run out: the next attempt asks for a fresh one.
+    if (refused && !(dropped && served)) reportProblem('tokenRefused', TOKEN_REFUSED);
+    else if (!dropped) reportProblem('unavailable', UNREACHABLE);
+    else if (!closing) onConnection?.(false);
   };
 
   ws.onmessage = (event: MessageEvent) => {
     const raw: unknown = event.data;
     if (closed || typeof raw !== 'string') return;
+    served = true;
     // Every frame shows the socket is alive, echoes included.
     lastInboundAt = Date.now();
     if (answerEcho(raw, send)) return;
@@ -461,6 +517,7 @@ export function createCosignedClient({
     registerFrameAccount(accountName, exchangeName, undefined);
     registerSigningExchange(accountName, exchange);
     accounts.set(accountName, entry);
+    if (problem?.reason === 'tokenRefused') refuse(new TokenRefusedError(problem.message));
     sendInit(entry);
     return { exchange, ready, dispose: entry.dispose };
   }
