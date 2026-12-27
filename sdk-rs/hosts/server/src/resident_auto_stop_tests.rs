@@ -8015,3 +8015,63 @@ async fn keeps_its_whole_stop_as_phemex_lists_it_beside_the_traders_sized_one() 
         assert_eq!(world.writes().len(), step + 2, "settled at its new price");
     }
 }
+
+/// A percentage delivery whose open trade's max loss was saved as `value`, in `currency` or in none.
+fn saved_delivery(revision: u64, value: f64, currency: Option<&str>) -> Delivery {
+    let mut delivery = percent_delivery(revision, json!({}));
+    let mut record = json!({ "value": value, "from": delivery.mode["maxLoss"].clone() });
+    if let Some(currency) = currency {
+        record["currency"] = json!(currency);
+    }
+    delivery.frozen = json!({ ACCOUNT: { INVERSE: { "long": record } } });
+    delivery
+}
+
+// TEAL-1162: $100 saved while the coin had no balance row was read as 100 BTC once it arrived, a stop near 15,000.
+// 1% of 0.5 BTC is lost at 57,143, and 0.002 BTC at 58,824.
+#[tokio::test]
+async fn a_saved_max_loss_is_never_read_in_another_currency() {
+    for (value, currency, at) in [
+        (100.0, Some("USD"), 57_143.0),
+        (100.0, None, 57_143.0),
+        (0.002, Some("BTC"), 58_824.0),
+        (0.002, None, 58_824.0),
+    ] {
+        let mut world = inverse_world("okx");
+        if currency != Some("USD") {
+            set_balances(&world, 10_000.0, &[("USDT", 10_000.0)]);
+            world.resident.deliver(&saved_delivery(1, value, currency));
+            world.rounds().await;
+            assert!(world.placed().is_empty(), "{value} {currency:?}: no row");
+        }
+        set_balances(&world, 10_000.0, &[("USDT", 10_000.0), ("BTC", 0.5)]);
+        if currency == Some("USD") {
+            world.resident.deliver(&saved_delivery(1, value, currency));
+        } else {
+            assert!(world.resident.wakes(&Change::default()), "BTC reads");
+        }
+        world.rounds().await;
+        let trigger = world.placed()[0].trigger_price.unwrap();
+        assert!(
+            (at - 1.0..at + 150.0).contains(&trigger),
+            "{value} {currency:?}: {trigger}"
+        );
+    }
+}
+
+// TEAL-1162: a fixed max loss waits for no balance, but one saved with no currency is read once the coin's is
+#[tokio::test]
+async fn a_fixed_max_loss_saved_without_its_currency_wakes_for_the_coins_row() {
+    for (currency, waits) in [(None, true), (Some("BTC"), false)] {
+        let mut world = inverse_world("okx");
+        set_balances(&world, 10_000.0, &[("USDT", 10_000.0)]);
+        let mut fixed = saved_delivery(1, 0.002, currency);
+        fixed.mode["maxLoss"] = json!({"kind": "amount", "value": 100});
+        fixed.frozen[ACCOUNT][INVERSE]["long"]["from"] = fixed.mode["maxLoss"].clone();
+        world.resident.deliver(&fixed);
+        world.rounds().await;
+        assert_eq!(world.resident.balances.all_read(), !waits, "{currency:?}");
+        set_balances(&world, 10_000.0, &[("USDT", 10_000.0), ("BTC", 0.5)]);
+        assert_eq!(world.resident.wakes(&Change::default()), waits);
+    }
+}

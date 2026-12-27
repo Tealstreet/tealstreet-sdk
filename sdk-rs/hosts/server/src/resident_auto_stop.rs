@@ -496,8 +496,9 @@ struct BalanceReads {
     /// Margin currencies no finite number, of the managed markets with a position or an opening
     /// order whose max loss is a share of the balance. Looked at only once a balance is loaded.
     not_finite: BTreeSet<String>,
-    /// Of the same markets, those with nothing to price from: a coin the venue lists no row for yet
-    /// (`lacks_margin_row`), or no row of their own beside a total that is no finite number.
+    /// Of the same markets, and those whose max loss was saved with no currency (TEAL-1162), the ones
+    /// with nothing to price from: a coin the venue lists no row for yet (`lacks_margin_row`), or no
+    /// row of their own beside a total that is no finite number.
     missing: BTreeSet<String>,
 }
 
@@ -516,7 +517,7 @@ impl BalanceReads {
             AccountPolicy::Enforced(enforced)
                 if matches!(enforced.max_loss, MaxLoss::PercentOfAdjustedBalance { .. })
         );
-        if reads.account == BalanceRead::Unread || !by_balance {
+        if reads.account == BalanceRead::Unread {
             return reads;
         }
         // read on every change while a currency is bad, so without the option symbols a venue may list
@@ -536,6 +537,13 @@ impl BalanceReads {
             };
             let market = market_of(listed, store.option_symbols.contains(symbol));
             if !state.auto_stop_active(account, Some(&market), &store.venue) {
+                continue;
+            }
+            // a fixed max loss needs no balance, but one saved without its currency is only read beside its coin's
+            if !by_balance
+                && !(state.saved_without_currency(account, symbol)
+                    && lacks_margin_row(&extras, &market))
+            {
                 continue;
             }
             let slice = balance_slice(store.balance.as_ref(), &extras, &market);
@@ -2357,7 +2365,7 @@ impl Resident {
         // an account update still on its way, not an adapter's fault: the journal alone
         for currency in self.balances.missing.difference(&before.missing) {
             crate::state::Log::warn(&format!(
-                "{}: resident auto stop: no {currency} balance to price from, its markets wait",
+                "{}: resident auto stop: no {currency} balance to price from yet",
                 self.account
             ));
         }

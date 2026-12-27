@@ -360,6 +360,31 @@ takes any positions update, one row's too, that lands 2 s after the side was fir
 record from a settings read sent before its engine asked for the list. A delivery does not say when its settings were
 read, so it counts from its arrival.
 
+### The currency of a saved max loss
+
+A trade's saved max loss is an amount of one currency (`host/saved_max_loss.rs`, the web's TEAL-1135). A market margined
+in a coin is priced in dollars while the venue lists no currencies and in the coin once it does, so the record also
+stores `currency` and a number is never read in another. There is no conversion. `with_frozen_max_loss` decides it on
+the book, so the maintainer, the opening decision and a pending side's verdict agree; never read the record itself.
+
+- **Another currency:** not used, and kept: it applies again once that currency is back. Dollar currencies are one.
+- **No currency, on a dollar market:** used as it is.
+- **No currency, margined in a coin, the coin's balance read:** the saved or the current max loss, whichever stop is nearer
+  the market, until the trade is proven closed.
+  - Where only the saved one has a stop, nothing is admitted on it: the book takes the smaller of the two. The maintainer
+    may place it or move a stop nearer to it, never farther, an entry's own stop included (`SidePlan::loosens_none`), and
+    still says that none fits (`current_refusal`).
+- **No currency, that balance not readable:** the saved number is not priced. A percentage waits (`waits_for_balance`); a
+  fixed max loss prices the side itself and loosens nothing.
+
+**Rust only until the web has it (TEAL-1162):** where only the saved number has a stop, none is placed farther than the
+last price auto stop loss wrote for that trade, though that stop was cancelled. With the market past that price none is placed, it is said,
+and the side is looked at again every 10 s. The price is kept with the trade's record (`Watch::last_stop`), so it ends with the trade and goes
+with `trade_memory` to a rebuilt engine. It is memory: a host that restarts with no stop resting has none to hold to.
+
+`web.savedMaxLoss` draws all of it but that last rule: a coin's row that goes and comes, records in each currency or
+none, and prices no stop fits.
+
 ### Auto SL resize amounts
 
 `host::maintainer::placement_amount_of` converts a sized stop's native target back to the amount

@@ -2197,6 +2197,9 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
   NX prices those from the account's total, which is other currencies' money. A venue that lists none, and a
   dollar currency with no row, still read the total, as in NX. Only markets Auto SL manages, under a percentage
   max loss, are waited for or reported.
+  **A saved max loss is never read in another currency (TEAL-1162),** as in NX #12403: the crate's README, "The currency
+  of a saved max loss". One saved with no currency is read only beside its coin's balance, so there a missing row is
+  watched for under a fixed max loss too. The resident reads Binance COIN-M's missing coin as missing, where NX has a 0.
   **A row of 0 is a reading,** a max loss of 0: no stop fits, and a pending side is judged past it and left to the
   trader, as in NX. An adapter must therefore never publish 0 for a currency it has not read. Phemex does, until each
   currency's first read, and is safe only while positions arrive with their own currency's balance (TEAL-1133).

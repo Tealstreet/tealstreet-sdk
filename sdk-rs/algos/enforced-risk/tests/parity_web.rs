@@ -45,7 +45,7 @@ const ACCOUNT: &str = "main";
 const SYMBOL: &str = "SYM";
 const T0: f64 = 1_765_800_000_000.0;
 /// Every family the oracle prints; one printed by only one side fails.
-const FAMILIES: [&str; 17] = [
+const FAMILIES: [&str; 18] = [
     "web.ownedRecord",
     "web.ownership",
     "web.autoStopOptionsOf",
@@ -57,6 +57,7 @@ const FAMILIES: [&str; 17] = [
     "web.pastMaxLossAlone",
     "web.maintainer",
     "web.closedTrade",
+    "web.savedMaxLoss",
     "web.restingEntryStop",
     "web.coinbase",
     "web.maintainerBooks",
@@ -387,7 +388,9 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
         | "web.lateReplacement"
         | "web.coinbase"
         | "web.coinbaseEntryStop" => Replay::new(input).run(),
-        "web.closedTrade" => Replay::new(input).run_closed_trade(input.get("notes")),
+        "web.closedTrade" | "web.savedMaxLoss" => {
+            Replay::new(input).run_closed_trade(input.get("notes"))
+        }
         _ => return None,
     })
 }
@@ -625,6 +628,11 @@ impl Replay {
         if let Wire::Obj(members) = &mut self.spec {
             members.insert("adjustedBalance".into(), store.get("balance").clone());
             members.insert("positionsLoaded".into(), loaded.get("positions").clone());
+            for (from, to) in [("ctx", "ctx"), ("reference", "referencePrice")] {
+                if let Some(value) = store.opt(from) {
+                    members.insert(to.into(), value.clone());
+                }
+            }
         }
     }
 
@@ -1432,6 +1440,8 @@ web_family! {
     web_maintainer_3 => "web.maintainer", shard 3 of 4;
     web_closed_trade_0 => "web.closedTrade", shard 0 of 2;
     web_closed_trade_1 => "web.closedTrade", shard 1 of 2;
+    web_saved_max_loss_0 => "web.savedMaxLoss", shard 0 of 2;
+    web_saved_max_loss_1 => "web.savedMaxLoss", shard 1 of 2;
     web_resting_entry_stop => "web.restingEntryStop";
     web_coinbase_0 => "web.coinbase", shard 0 of 4;
     web_coinbase_1 => "web.coinbase", shard 1 of 4;
