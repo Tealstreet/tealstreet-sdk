@@ -788,13 +788,17 @@ impl Backpack {
         let Request { read, data } = *pending;
         let next = data.next();
         if !(200..300).contains(&response.status) {
-            cx.startup_read_refused(&crate::trading::http_failure(
-                response.status,
-                format!("Backpack refused the API key ({})", response.body),
-            ));
+            let reason = crate::trading::refusal_text(response.body);
+            cx.startup_read_refused(
+                &crate::trading::http_failure(
+                    response.status,
+                    format!("Backpack refused the API key ({reason})"),
+                )
+                .venue_message(reason.clone()),
+            );
             cx.retried_failure(
                 "backpack.account:613",
-                format!("Backpack HTTP {}: {}", response.status, response.body),
+                format!("Backpack HTTP {}: {reason}", response.status),
             );
             if cx.finish_http_context(read.context()).is_ok() && cx.now.is_finite() {
                 self.next_account(cx, next);
