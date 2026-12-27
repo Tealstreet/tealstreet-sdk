@@ -55,9 +55,14 @@
  *         stop is refused; adding one is not supported.
  * 2.3.1 — `api.constants.ExchangeName` gains `paper`, matching the safe-cex
  *         ExchangeName union for the Tealstreet Demo account (TEAL-553).
- * 2.4.0 — `Position.option` gains `markIv`, `maintenanceMargin` (each
+ * 2.4.0 — `placeOrder` results may carry `cut` and `placeOrders` results `cuts`
+ *         (`ReducedOrderCut`): resting orders made a reduce-only order go out
+ *         smaller than asked, which used to be silent (TEAL-1174).
+ * 2.4.1 — `getCombinedBalance` leaves the demo account out beside a real one,
+ *         so a size taken from it is never based on demo money (TEAL-591).
+ * 2.5.0 — `Position.option` gains `markIv`, `maintenanceMargin` (each
  *         `number | null`) and `settlement`; its greeks may be absent. An
  *         option position's `notional` is its premium value, null when the
  *         mark is unknown (TEAL-430).
  */
-export const CORE_API_VERSION = '2.4.0';
+export const CORE_API_VERSION = '2.5.0';

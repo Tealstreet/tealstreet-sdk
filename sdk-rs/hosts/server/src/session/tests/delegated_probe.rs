@@ -1,3 +1,5 @@
+// The protected signer store is Linux-only, so tests that need it are Linux-only too.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 use super::*;
 use axum::{
     http::{HeaderMap, Uri},
@@ -220,6 +222,7 @@ async fn assert_rpc_expiry_completion(
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn delegated_rpc_expiry_completion_preserves_request_and_registration() {
     for instance_id in [None, Some("rpc-registration")] {
@@ -256,6 +259,7 @@ fn payload(session: &mut Session, id: Option<&str>) -> InitPayload {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn apply_settings_allows_verified_delegated_settings_reinitialization() {
     let f = fixture().await;
@@ -295,6 +299,7 @@ async fn apply_settings_allows_verified_delegated_settings_reinitialization() {
     session.close();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn apply_settings_retires_a_join_proof_deferred_before_the_reset() {
     let f = fixture().await;
@@ -368,6 +373,7 @@ async fn wait_reads(f: &Fixture) {
     .expect("actual Bybit private startup read");
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn verified_pair_starts_then_reuses_the_resident_account() {
     let f = fixture().await;
@@ -445,6 +451,7 @@ async fn verified_pair_starts_then_reuses_the_resident_account() {
     session.close();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn token_expiry_after_successful_probe_keeps_the_resident_registration() {
     let f = fixture().await;
@@ -477,6 +484,7 @@ async fn token_expiry_after_successful_probe_keeps_the_resident_registration() {
     session.close();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn classified_probe_refusals_keep_current_registration_and_metadata() {
     for (code, transient, reason_class) in [
@@ -679,6 +687,7 @@ async fn a_released_account_refuses_any_quiet_delegated_init_but_an_explicit_cho
 
 // Review B on #3844 (round 4): a bar met after the proof (a release during it) used to reach
 // the client as a generic transient refusal. It is the same `mode_released` as on arrival.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_release_during_the_proof_is_answered_mode_released() {
     let f = fixture().await;

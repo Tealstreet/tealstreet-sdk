@@ -2366,6 +2366,7 @@ fn independent_cleanup_survives_a_503_leg_cancel() {
 
 /// TEAL-501: the account scope a host seals restart state for.
 const SCOPE: &str = "bingx:account-a";
+use safe_cex_engine::restart_state::Refusal;
 
 fn restart_links(record: &[u8]) -> serde_json::Value {
     let payload = safe_cex_engine::restart_state::open(SCOPE, record).expect("own scope");
@@ -2410,7 +2411,7 @@ fn a_bracket_placed_before_an_engine_restart_cascades_after_it() {
     assert_open_orders_read(&control);
 
     let mut h = restarted(&stem);
-    assert!(h.engine.restore_restart_state(SCOPE, &record));
+    assert_eq!(h.engine.restore_restart_state(SCOPE, &record), Ok(()));
     cancel_restarted_entry(&mut h, &stem);
     for (mark, id) in [('s', 701), ('t', 702)] {
         assert_eq!(h.requests[0].method, safe_cex_engine::Method::Get);
@@ -2428,7 +2429,10 @@ fn a_bracket_placed_before_an_engine_restart_cascades_after_it() {
 
     // The restored engine exports the links again, so a second restart keeps them.
     let again = h.engine.export_restart_state(SCOPE).unwrap();
-    assert!(restarted(&stem).engine.restore_restart_state(SCOPE, &again));
+    let mut third = restarted(&stem);
+    assert_eq!(third.engine.restart_link_count(), Some(0));
+    assert_eq!(third.engine.restore_restart_state(SCOPE, &again), Ok(()));
+    assert_eq!(third.engine.restart_link_count(), Some(2));
 }
 
 /// A record from another account is refused before any link is read: the
@@ -2439,8 +2443,13 @@ fn restart_links_never_cross_accounts() {
     let record = placed.h.engine.export_restart_state(SCOPE).unwrap();
     let stem = placed.stem.clone();
     let mut h = restarted(&stem);
-    assert!(!h.engine.restore_restart_state("bingx:account-b", &record));
-    assert!(!h.engine.restore_restart_state("", &record));
+    for scope in ["bingx:account-b", ""] {
+        assert_eq!(
+            h.engine.restore_restart_state(scope, &record),
+            Err(Refusal::Account)
+        );
+    }
+    assert_eq!(h.engine.restart_link_count(), Some(0));
     cancel_restarted_entry(&mut h, &stem);
     assert_open_orders_read(&h);
     assert!(
@@ -2482,23 +2491,24 @@ fn a_corrupt_or_old_restart_record_fails_closed() {
             .unwrap(),
         )
         .collect::<Vec<_>>();
-    for (label, bytes) in [
-        ("other version", other_version),
-        ("truncated json", bad_json),
-        ("over the bound", oversized),
-        ("invalid link", invalid_client),
-        ("empty", Vec::new()),
+    for (refusal, bytes) in [
+        (Refusal::Version, other_version),
+        (Refusal::Malformed, bad_json),
+        (Refusal::TooLarge, oversized),
+        (Refusal::Malformed, invalid_client),
+        (Refusal::Malformed, Vec::new()),
     ] {
         let sealed = safe_cex_engine::restart_state::seal(SCOPE, &bytes).unwrap();
         let mut h = restarted(&stem);
-        assert!(!h.engine.restore_restart_state(SCOPE, &sealed), "{label}");
+        assert_eq!(h.engine.restore_restart_state(SCOPE, &sealed), Err(refusal));
         cancel_restarted_entry(&mut h, &stem);
         assert_open_orders_read(&h);
     }
     let mut h = restarted(&stem);
-    assert!(
-        !h.engine
-            .restore_restart_state(SCOPE, &record[..record.len() - 1])
+    assert_eq!(
+        h.engine
+            .restore_restart_state(SCOPE, &record[..record.len() - 1]),
+        Err(Refusal::Malformed)
     );
 }
 
@@ -2553,7 +2563,7 @@ fn a_stale_restored_leg_is_never_deleted() {
     let record = placed.h.engine.export_restart_state(SCOPE).unwrap();
     let stem = placed.stem.clone();
     let mut h = restarted(&stem);
-    assert!(h.engine.restore_restart_state(SCOPE, &record));
+    assert_eq!(h.engine.restore_restart_state(SCOPE, &record), Ok(()));
     cancel_restarted_entry(&mut h, &stem);
     while let Some(request) = h.requests.first() {
         assert_ne!(
@@ -2590,7 +2600,10 @@ fn a_session_that_lost_pending_evidence_keeps_no_restart_links() {
     let forged = safe_cex_engine::restart_state::seal(SCOPE, &payload).unwrap();
     let stem = placed.stem.clone();
     let mut h = restarted(&stem);
-    assert!(!h.engine.restore_restart_state(SCOPE, &forged));
+    assert_eq!(
+        h.engine.restore_restart_state(SCOPE, &forged),
+        Err(Refusal::LostEvidence)
+    );
     cancel_restarted_entry(&mut h, &stem);
     assert_open_orders_read(&h);
 
@@ -2643,7 +2656,7 @@ fn a_pending_leg_survives_a_restart_and_is_named() {
     assert!(control.done[0].is_ok(), "{:?}", control.done);
 
     let mut h = restarted(stem);
-    assert!(h.engine.restore_restart_state(SCOPE, &record));
+    assert_eq!(h.engine.restore_restart_state(SCOPE, &record), Ok(()));
     cancel_restarted_entry(&mut h, stem);
     // The unsent take-profit has no ID, so the symbol is read; the pending
     // stop-loss still keeps the warning when that read finds nothing.

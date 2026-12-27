@@ -14,8 +14,8 @@
 `testnet` does not change these origins, and custom endpoints are refused.
 Paper sends no broker header and uses single create/cancel routes. Its catalogue
 contains only trading USDT perpetuals. It has no identity, income or closed-PnL
-reads. Hosted modes and mobile remain outside this LOCAL-only integration
-(TEAL-594). Chase is offered on it (TEAL-593); additional order features belong
+reads. It runs in LOCAL, COSIGNED and DELEGATED; the hosted rules are in
+`sdk-rs/hosts/server/DESIGN.md` under Hosted method scope (TEAL-594). Chase is offered on it (TEAL-593); additional order features belong
 to TEAL-596 and the other algos to TEAL-592.
 
 `tests/paper_variant.rs` drives private authentication, subscriptions, signed
@@ -222,6 +222,28 @@ restart of the account or the shared public feed:
   even an already expired one, rather than expire every option. A catalogue with
   options but no other rows still lists options. A
   `refreshMarkets` arriving mid-walk supersedes it and lists every category.
+
+## Market list on a slow link (TEAL-119)
+
+Startup keeps every finished Trading page of the instrument list. A page with no answer
+(timeout, cut connection, 5xx, rate limit) is asked for again from the last good cursor by
+the same engine; other product types and account reads are unaffected. A full 1000-row
+page times out at 45 s and is asked for with a quarter of the rows, down to 50; those
+smaller pages get 65 s each. The two fit, with the retry pause, in the 120 s without a
+finished read after which the worker starts over (a new engine asks for 1000 rows again), so
+keep their sum below that. Spot sends no `limit` or cursor: its one read has nothing to
+shrink and keeps the 90 s discovery window.
+
+This differs from the TypeScript reference on purpose: `fetchTradingMarketsResponse` reads
+Trading as one 1000-row page, follows no cursor, keeps nothing and retries once.
+
+Pages read at different times are published only if the paging proves one list: each page
+has rows, its cursor moves on, and it repeats no symbol already held. A resumed page that
+fails this, or a refused cursor, drops every page and starts the list over. Until the last
+page arrives nothing is published, so a partial list is never reported as complete.
+
+Bybit's docs do not say whether a cursor survives a change of `limit`; that is unverified
+live, and the check above is what makes it safe.
 
 ## Balance between wallet events
 
@@ -534,6 +556,9 @@ Partial retains its sized quantity. `closeOnTrigger` supplies reduce-only intent
 not whole-position size; only Full mode or zero-quantity protection normalizes as `close`.
 Native standalone conditional stops are
 `standalone`. Virtual attached legs retain their parent's position lifetime.
+HyroTrader's private `order` push has no `tpslMode` or `createType`, though its REST rows do (live
+2026-12-23, TEAL-972). There `stopOrderType` names the mode: `StopLoss`/`TakeProfit` are Full and
+`PartialStopLoss`/`PartialTakeProfit` are Partial, so a whole stop stays at amount 0 on every push.
 A TP/SL row with a missing or unrecognized mode, or a HyroTrader row, leaves
 the scope unknown. The order frame preserves this field for the enforced-risk
 walk, so a position stop cannot protect an entry that fills after a sized stop
@@ -547,6 +572,28 @@ larger than the position flattened it, and in the same millisecond Bybit deactiv
 became, a Partial stop set through trading-stop and the Full `StopLoss`. A standalone
 reduce-only `Stop` survived, as did both resting limit buys, one of them still carrying its
 attached Partial stop: an unfilled entry's stop is an order attribute until it fills.
+
+## Partial position-mode switch
+
+The switch request always names linear USDT. `/v5/position/switch-mode`
+answers retCode 0 with "Partial symbols switched successfully, excluding
+symbols with open orders or positions." when some of those symbols kept their
+old mode. The reply names none, so the engine treats the linear USDT symbols
+it sees with a working order or a non-zero position as kept.
+
+- A frame-fed engine (LOCAL page, COSIGNED, DELEGATED) sets and holds the new
+  mode only on the symbols that moved. A kept symbol keeps the mode it had,
+  and its data source keeps speaking for it, so a later order or stop edit
+  there sends that symbol's own `positionIdx`. In TEALSTREET-NEXT-ETK a stop
+  amend sent `positionIdx` 1 to a one-way symbol and was refused with 10001.
+  An already-set reply (110025) leaves out the same symbols, because it proves
+  nothing about the ones Bybit would skip.
+- A keyed engine re-reads positions, and reads each flat symbol's mode before
+  its next write, as it does after any switch.
+- The command succeeds. Its command error names the kept symbols (the first
+  five, then a count) and why, in place of Bybit's own text
+  (TEALSTREET-NEXT-E5Z). A Warn notice would only reach the app's log, not a
+  toast.
 
 ## No stop-loss on an order (TEAL-963)
 

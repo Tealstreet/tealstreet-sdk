@@ -25,7 +25,8 @@ import { world } from './stubs/world';
 /**
  * NX tier of the parity suite (`tests/parity_web.rs`): the web host's real modules answer seeded cases, one JSON line
  * each, through `loader.ts` (`@/`, the shared core of this checkout, and `stubs/` where the web tests `vi.mock`).
- * Nothing is written to disk. Env: `ENFORCED_RISK_PARITY_SEED` (657), `_SCALE`, `_ONLY`, `_SHARD`.
+ * Nothing is written to disk. Env: `ENFORCED_RISK_PARITY_SEED` (657), `_SCALE`, `_ONLY`, `_SHARD`, and
+ * `ENFORCED_RISK_WEB_RUNS=600`, which runs every sampled family in full.
  */
 
 const NX = process.env.ENFORCED_RISK_NX_ROOT ?? '';
@@ -53,6 +54,9 @@ const VENUES = [
 
 const scale = Number(process.env.ENFORCED_RISK_PARITY_SCALE ?? '1');
 const seed = Number(process.env.ENFORCED_RISK_PARITY_SEED ?? '657');
+/** The first this many cases of each sampled family, instead of its default sample. */
+const runs = Number(process.env.ENFORCED_RISK_WEB_RUNS || '0');
+if (!Number.isInteger(runs) || runs < 0) throw new Error('ENFORCED_RISK_WEB_RUNS must be a positive integer');
 const only = process.env.ENFORCED_RISK_PARITY_ONLY?.split(',').filter(Boolean);
 /** `k/n`: only the cases whose id is k mod n, so one family can run as several tests under CI's per-test cap. */
 const [shard, shards] = (process.env.ENFORCED_RISK_PARITY_SHARD ?? '0/1').split('/').map(Number);
@@ -134,6 +138,32 @@ const dress = (rng: Rng, orders: readonly Order[]): Order[] =>
     return shared ? [dressed, { ...dressed, id: `${order.id}__${SYMBOL}__sl` } as Order] : [dressed];
   });
 
+/** A stop row as the venues write one: in one unit, in base or coin beside native fields, or with a field missing. */
+const resizeRow = (rng: Rng): Order => {
+  const left = rng.int(0, 40) / rng.pick([1, 10, 1000]);
+  const filled = rng.chance(0.4) ? 0 : rng.int(1, 40) / rng.pick([1, 10, 1000]);
+  const unit = rng.pick([1, 1, 0.01, 0.0001, 10]);
+  // OKX and the inverse venues keep `amount` native beside other units
+  const amountUnit = rng.chance(0.3) ? 1 : unit;
+  return {
+    id: 'stop',
+    status: OrderStatus.Open,
+    symbol: SYMBOL,
+    type: OrderType.StopLoss,
+    side: OrderSide.Sell,
+    price: 100,
+    amount: (left + filled) * amountUnit,
+    filled: rng.chance(0.05) ? Number.NaN : filled * unit,
+    remaining: left * unit,
+    reduceOnly: true,
+    lastUpdate: T0,
+    extra: {
+      ...(rng.chance(0.7) ? { remainingNative: left } : {}),
+      ...(rng.chance(0.6) ? { filledInPlacementUnits: rng.chance(0.05) ? Number.NaN : filled } : {}),
+    },
+  } as Order;
+};
+
 const times = (rng: Rng, ids: readonly string[]) =>
   rng.chance(0.15)
     ? ids.filter(() => rng.chance(0.5))
@@ -205,7 +235,11 @@ type Web = Record<string, (...args: never[]) => unknown>;
 const spoken = new Map<string, { key: string; params: Record<string, unknown> }>();
 const recorder = {
   t: (key: string, options: Record<string, unknown> = {}) => {
-    const { defaultValue, interpolation: _interpolation, ...params } = options;
+    const { defaultValue, interpolation: _interpolation, ...values } = options;
+    // only those the text uses: `spoken` is keyed by the text, so an unused one could be a later call's (TEAL-1074)
+    const params = Object.fromEntries(
+      Object.entries(values).filter(([name]) => String(defaultValue ?? key).includes(`{{${name}}}`)),
+    );
     const text = String(defaultValue ?? key).replace(/{{(\w+)}}/g, (_, name: string) => String(params[name]));
     spoken.set(text, { key, params });
     return text;
@@ -237,7 +271,9 @@ let opening: Web;
 let exclusion: Web;
 let record: Web;
 let maintainer: Web;
+let closedTrade: Web;
 let owner: Web;
+let marketEntry: Web;
 let settingsAtom: unknown;
 let diagnosticLogAtom: unknown;
 let createStore: () => { set: (atom: unknown, update: unknown) => void };
@@ -247,7 +283,7 @@ const clock = FakeTimers.install({
 });
 
 /** One case's settings, on a fresh store for the calls that take one and on the default store for those that do not. */
-const settle = (mode: unknown, owned: unknown, now: number) => {
+const settle = (mode: unknown, owned: unknown, now: number, frozen: unknown = {}) => {
   (maintainer.forgetAutoStopState as () => void)();
   spoken.clear();
   (state.setAutoStopOwnedReader as (reader: undefined) => void)(undefined);
@@ -257,7 +293,7 @@ const settle = (mode: unknown, owned: unknown, now: number) => {
   const trade = {
     enforcedRiskMode: mode,
     enforcedRiskAutoStopOwned: owned,
-    enforcedRiskAutoStopFrozen: {},
+    enforcedRiskAutoStopFrozen: frozen,
     enforcedRiskAutoStopExcluded: {},
   };
   const update = (settings: { trade?: object }) => ({ ...settings, trade: { ...settings.trade, ...trade } });
@@ -273,6 +309,8 @@ const settle = (mode: unknown, owned: unknown, now: number) => {
 
 interface Family {
   readonly cases: number;
+  /** A slow family's default run: its first cases, and later ones that showed a difference or catch a broken rule (TEAL-1213). */
+  readonly sample?: { readonly first: number; readonly keep: readonly number[] };
   /** The drawn input and the web modules' answer to it; `input` is what Rust reads. */
   readonly run: (rng: Rng) => Promise<{ input: unknown; output: unknown }> | { input: unknown; output: unknown };
 }
@@ -584,12 +622,19 @@ const FAMILIES: Record<string, Family> = {
   'web.attachedStopVenues': {
     cases: 400,
     run: (rng) => {
-      const input = { venue: rng.pick([...Object.keys(exchangeMetadata), 'notavenue']), conditional: rng.chance(0.3) };
+      const input = {
+        venue: rng.pick([...Object.keys(exchangeMetadata), 'notavenue']),
+        conditional: rng.chance(0.3),
+        symbol: rng.pick(['BTC-PERP-INTX', 'BTC_USDC-PERPETUAL', 'BTC-CDE', 'BTC-USD', 'BTCUSDT']),
+      };
       return {
         input,
         output: {
           attaches: (gate.attachesStopOnResting as (...a: unknown[]) => boolean)(input.venue, input.conditional),
           heldBy: (state.attachedStopHeldBy as (...a: unknown[]) => unknown)(input.venue) ?? null,
+          cannotAmend: (state.cannotAmendStops as (...a: unknown[]) => boolean)(input.venue),
+          // the web asks it of a Coinbase market only, by either name
+          drbPerp: (marketEntry.isCoinbaseDrbPerp as (...a: unknown[]) => boolean)({ id: input.symbol, symbol: '' }),
         },
       };
     },
@@ -604,15 +649,46 @@ const FAMILIES: Record<string, Family> = {
       };
     },
   },
-  'web.maintainer': { cases: 600, run: (rng) => maintainerCase(rng, MAINTAINER_VENUES) },
+  'web.placementAmountOf': {
+    cases: 800,
+    run: (rng) => {
+      const input = drawn({ order: resizeRow(rng), size: rng.pick([0, 1, 2, 7.5, 20, 0.1 + 0.2, -1, Number.NaN]) });
+      return { input, output: world.placementAmountOf(input.order as Order, input.size) ?? null };
+    },
+  },
+  'web.maintainer': {
+    cases: 600,
+    sample: { first: 300, keep: [309, 313, 333, 341, 357, 374, 410, 519, 578] },
+    run: (rng) => maintainerCase(rng, MAINTAINER_VENUES),
+  },
   // the same maintainer, drawn around an entry that rests, fills in parts or goes, beside the side's own stop (TEAL-1076)
   'web.restingEntryStop': { cases: 160, run: (rng) => maintainerCase(rng, ENTRY_STOP_VENUES, ENTRY_KINDS) },
+  // an own entry that rests while the balance moves, its size and price change, and the lists go incomplete or stale:
+  // its stop follows the entry and never the balance (TEAL-633, TEAL-1011)
+  'web.restingMaxLoss': { cases: 160, run: (rng) => maintainerCase(rng, RESTING_VENUES, RESTING_KINDS) },
+  // its venue refuses half the cancels, so the retry and the taking back of a new stop are reached too
+  'web.coinbase': { cases: 400, run: (rng) => maintainerCase(rng, ['coinbase'], COINBASE_KINDS) },
   // the account moves under the side: its balance, an opening sent and not yet listed, a position list that is not whole
   'web.maintainerBooks': { cases: 200, run: (rng) => maintainerCase(rng, MAINTAINER_VENUES, BOOK_KINDS) },
   // BloFin's one whole-position slot, which the trader's order fills whether or not the list shows it (TEAL-995)
-  'web.blofinSlot': { cases: 200, run: (rng) => maintainerCase(rng, ['blofin'], SLOT_KINDS) },
-  // Coinbase's first stop beside one resting entry's: how the web moves or resizes a stop there is not ported (TEAL-1074)
-  'web.coinbaseEntryStop': { cases: 60, run: (rng) => maintainerCase(rng, ['coinbase'], COINBASE_KINDS) },
+  'web.blofinSlot': {
+    cases: 200,
+    sample: { first: 100, keep: [113, 160] },
+    run: (rng) => maintainerCase(rng, ['blofin'], SLOT_KINDS),
+  },
+  // Coinbase's first stop beside one resting entry's
+  'web.coinbaseEntryStop': { cases: 60, run: (rng) => maintainerCase(rng, ['coinbase'], COINBASE_ENTRY_KINDS) },
+  'web.closedTrade': {
+    cases: 400,
+    sample: { first: 140, keep: [150, 171, 244] },
+    run: (rng) => closedTradeCase(rng),
+  },
+  // a replacement that shows late, in parts, too small, or goes again, beside a cancel often refused (TEAL-1087)
+  'web.lateReplacement': {
+    cases: 400,
+    sample: { first: 140, keep: [147, 194, 235, 330, 362, 378] },
+    run: (rng) => maintainerCase(rng, ['hyperliquid', 'bitrue'], LATE_KINDS),
+  },
 };
 
 // --- the maintainer: seeded events on a clock ----------------------------------------------------------------
@@ -659,8 +735,45 @@ const KINDS = [
   'dropTakeProfit',
 ];
 const ENTRY_KINDS = ['frame', 'entry', 'entryStatus', 'partFill', 'fill', 'cancelEntry', 'move', 'resize'];
-const COINBASE_KINDS = ['frame', 'entryStatus'];
+const RESTING_VENUES = ['bybit', 'blofin', 'okx', 'woo', 'mexc', 'kucoin', 'woofi'];
+const RESTING_KINDS = [
+  'frame',
+  'balance',
+  'balance',
+  'balance',
+  'resizeUp',
+  'resizeUp',
+  'resizeDown',
+  'resizeDown',
+  'moveEntry',
+  'entry',
+  'cancelResting',
+  'incomplete',
+  'missing',
+  'missing',
+  'send',
+  'fill',
+  'flat',
+];
+/** Coinbase, where every move and resize is a new stop and a cancel, and a closed side's stops are cleared (TEAL-1103). */
+const COINBASE_KINDS = ['frame', 'move', 'replace', 'entry', 'entryStatus', 'dropEntries', 'grow', 'resize', 'flat', 'reopen'];
+const COINBASE_ENTRY_KINDS = ['frame', 'entryStatus'];
 const BOOK_KINDS = [...KINDS, 'balance', 'balance', 'balance', 'send', 'send', 'incomplete', 'incomplete'];
+const LATE_KINDS = [
+  'frame',
+  'land',
+  'land',
+  'land',
+  'land',
+  'cancelled',
+  'cancelled',
+  'drop',
+  'move',
+  'grow',
+  'resize',
+  'flat',
+  'reopen',
+];
 const SLOT_KINDS = [
   'frame',
   'occupy',
@@ -675,6 +788,9 @@ const SLOT_KINDS = [
   'free',
   'flat',
   'reopen',
+  'resize',
+  'reopenUnseen',
+  'reopenUnseen',
 ];
 
 /** A take profit sent from Tealstreet: the orders it found and the ids its answer named. */
@@ -689,19 +805,30 @@ interface SentTakeProfit {
 const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readonly string[] = KINDS) => {
   const scene = genScene(rng);
   const step = scene.market.precision.amount;
+  const side = rng.pick([PositionSide.Long, PositionSide.Short]);
+  const venue = rng.pick(venues);
+  // Coinbase's perps enforce reduce-only and are told by their symbol
+  const perp = venue === 'coinbase' && rng.chance(0.25);
   const market = {
     ...scene.market,
     isSpot: undefined,
     takerFee: 0.0005,
     // an order size most positions here outgrow: WOO's own sized stops are then several parts of one (TEAL-961)
     ...(rng.chance(0.6) ? { limits: { ...scene.market.limits, amount: { min: step * 2, max: step * 15 } } } : {}),
+    ...(perp ? { symbol: `${SYMBOL}_USDC-PERPETUAL` } : {}),
   } as Market;
-  const side = rng.pick([PositionSide.Long, PositionSide.Short]);
-  const venue = rng.pick(venues);
   const oneSlot = kinds === SLOT_KINDS;
+  const resting = kinds === RESTING_KINDS;
   /** Bybit's API, the demo account's included: its slot rows carry `stopScope: 'position'`. */
   const bybitRows = venue.startsWith('bybit') || venue === 'paper';
-  const mode = { ...genMode(rng), enabled: true, autoStopLoss: true, accountOverrides: undefined };
+  const mode = {
+    ...genMode(rng),
+    enabled: true,
+    autoStopLoss: true,
+    accountOverrides: undefined,
+    // an amount of money follows no balance
+    ...(resting ? { maxLoss: { kind: 'percentOfAdjustedBalance', value: rng.pick([0.5, 1, 2]) } } : {}),
+  };
   const policy = resolveEnforcedRiskAccount(withEnforcedRiskDefaults(mode), ACCOUNT);
   const tick = market.precision.price;
   const lot = market.precision.amount;
@@ -784,9 +911,7 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
         return stopOrder(price, false, amount, { id: child, parentId: id, reduceOnly: false });
     }
   };
-  // a slot case reopens as it was: telling two trades apart by entry and size is TEAL-1063, whose web half is not in yet
-  const slotSize = oneSlot ? rng.int(1, 40) * lot : 0;
-  const size = () => slotSize || rng.int(1, 40) * lot;
+  const size = () => rng.int(1, 40) * lot;
   /** When the account list now shown was asked for, and the trader's order that fills BloFin's slot at the venue. */
   let ordersReadAt: number | undefined;
   let filler: Order | undefined;
@@ -797,9 +922,9 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
     store: {
       ...(oneSlot ? { ordersReadCover: (symbol: string) => (symbol === '' ? ordersReadAt : undefined) } : {}),
       orders: [] as Order[],
-      positions: [position(size())],
+      positions: resting ? [] : [position(size())],
       marketsBySymbol: { [SYMBOL]: market },
-      loaded: { positions: true, positionsComplete: true, orders: true },
+      loaded: { positions: true, positionsComplete: true, orders: true, ordersStale: false },
     },
   };
   // `readEnforcedRiskBookForEngine`'s field: NX #12045 renamed `book` to `bookAsRead`
@@ -820,8 +945,12 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
   };
   const owned = rng.chance(0.4) ? { fresh: true } : rng.chance(0.5) ? undefined : { ids: {}, fresh: true };
   settle(mode, owned, T0);
-  const sized = venue === 'kraken' || venue === 'bitrue' || venue === 'hyperliquid';
-  const echo = rng.chance(0.7);
+  const sized = ['kraken', 'bitrue', 'hyperliquid', 'coinbase'].includes(venue);
+  const late = kinds === LATE_KINDS;
+  const echo = !late && (resting || rng.chance(0.7));
+  /** The sends no list shows yet, each as the rows the venue's engine made of it, and the stops whose cancel it took. */
+  let unlisted: Order[][] = [];
+  let taken: string[] = [];
   const answers: Answer[] = [];
   world.engine = engine;
   world.book = book;
@@ -829,22 +958,68 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
   world.sends = [];
   world.warnings = [];
   world.infos = [];
+  // the engine proves one orders read just after a refused cancel, where the web may take a new stop back: the reads a
+  // first stop (TEAL-841), an unseen one and an unanswered move ask for have no Rust twin
+  const reader = engine as typeof engine & { requestOrdersRead?: () => Promise<string> };
+  const proves = venue === 'coinbase' && rng.chance(0.7);
+  const withdrawRead = () => {
+    reader.requestOrdersRead = undefined;
+  };
+  const offerRead = () => {
+    Object.assign(engine.store, { hasOrdersReadCover: () => true });
+    reader.requestOrdersRead = async () => {
+      withdrawRead();
+      return 'read';
+    };
+    setTimeout(withdrawRead, 1);
+  };
+  /** Bybit refuses to move a part-filled entry's stop until the entry changes (TEAL-1086). */
+  const ofPartFilledEntry = (id: string) => {
+    const orders = engine.store.orders;
+    const entry = orders.find((o) => o.id === orders.find((stop) => stop.id === id)?.parentId);
+    return venue === 'bybit' && entry !== undefined && entry.filled > 0;
+  };
   world.answer = (kind: Send['kind']) => {
     if (oneSlot && filler && kind === 'place' && world.sends[world.sends.length - 1].amount === 0) {
       const refused = { error: 'the slot is taken', outcome: 'rejected', venueCode: '102114' };
       answers.push(refused);
       return refused;
     }
-    const roll = rng.next();
+    const roll = kind === 'cancel' && (venue === 'coinbase' || late) ? rng.next() / 6 : rng.next();
+    if (late && kind === 'place' && roll >= 0.08) {
+      const rows = engineRows();
+      if (rng.chance(0.85)) unlisted.push(rows);
+      const answer: Answer =
+        roll < 0.12
+          ? { error: 'place timed out', outcome: 'unknown' }
+          : { ids: rng.chance(0.7) ? rows.map((o) => (venue === 'hyperliquid' ? String(o.clientOrderId) : o.id)) : [] };
+      answers.push(answer);
+      return answer;
+    }
+    if (late && kind === 'cancel' && roll >= 0.08) taken.push(...world.sends[world.sends.length - 1].ids);
+    if (proves && kind === 'cancel' && roll < 0.12) offerRead();
     const answer: Answer =
-      roll < 0.08
-        ? { error: `${kind} refused`, outcome: 'notSent' }
-        : roll < 0.12
-          ? { error: `${kind} timed out`, outcome: 'unknown' }
-          : { ids: kind === 'place' ? (rng.chance(0.7) ? [`p${++seq}`] : []) : [] };
+      kind === 'amend' && ofPartFilledEntry(world.sends[world.sends.length - 1].ids[0])
+        ? { error: 'you cannot modify StopLossX as this order in PartiallyFilled status', outcome: 'rejected' }
+        : roll < 0.08
+          ? { error: `${kind} refused`, outcome: 'notSent' }
+          : roll < 0.12
+            ? { error: `${kind} timed out`, outcome: 'unknown' }
+            : { ids: kind === 'place' ? (rng.chance(0.7) ? [`p${++seq}`] : []) : [] };
     answers.push(answer);
     if (echo && !('error' in answer)) echoed(kind, answer);
     return answer;
+  };
+  /** The last placement as the engine rests it: over the max lot Bitrue's makes several, rounded or short at times. */
+  const engineRows = (): Order[] => {
+    const { price = 0, amount = 0 } = world.sends[world.sends.length - 1];
+    const most = market.limits?.amount?.max ?? Infinity;
+    const lots = venue === 'bitrue' && amount > most ? Math.ceil(amount / most) : 1;
+    const each = Math.floor(amount / lots / lot + 1e-9) * lot;
+    const sizes = Array.from({ length: lots }, (_, i) => (i === 0 ? amount - each * (lots - 1) : each));
+    if (amount > 0 && rng.chance(0.15)) sizes[0] = Math.max(lot, sizes[0] - lot);
+    const tagged = rng.chance(venue === 'bitrue' ? 0.5 : 0.9);
+    return sizes.map((rests) => stopOrder(price, tagged || venue === 'hyperliquid', rests));
   };
   const echoed = (kind: Send['kind'], answer: Answer) => {
     const sent = world.sends[world.sends.length - 1];
@@ -873,7 +1048,7 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
 
   // the side's first stops, around the price the core gives it now
   const price0 = priced();
-  const first = kinds === COINBASE_KINDS || oneSlot ? 0 : rng.int(0, 3);
+  const first = kinds === COINBASE_ENTRY_KINDS || oneSlot || resting ? 0 : rng.int(0, 3);
   for (let i = 0; i < first; i += 1) {
     const own = rng.chance(0.7);
     engine.store.orders.push(
@@ -896,6 +1071,7 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
     balance?: number;
     pending?: typeof extraEntries;
     incomplete?: boolean;
+    stale?: boolean;
   }[] = [];
   let leg: { trigger: number; restless: boolean } | undefined;
   let entries: string[] | undefined;
@@ -903,6 +1079,21 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
   const besideTakeProfit: (string | null)[] = [];
   /** A Bitunix stop whose take profit alone was cancelled: the engine places it again under a new order. */
   let putBack: Order | undefined;
+  /** The rows an out-of-date order list left out. */
+  let unseen: Order[] | undefined;
+  /** The resting entry and its stop, at the entry's new size and price. */
+  const changeResting = (size: number, price = 0) => {
+    const entry = engine.store.orders.find((o) => o.type === OrderType.Limit);
+    if (!entry) return;
+    const amount = Math.max(lot, Math.round((entry.amount * size) / lot) * lot);
+    engine.store.orders = engine.store.orders.map((o) =>
+      o === entry
+        ? { ...o, amount, remaining: amount, price: at(o.price, price) }
+        : o.id === `${entry.id}__stop_loss`
+          ? { ...o, amount, remaining: amount }
+          : o,
+    );
+  };
   /** The positions an incomplete list left out. */
   let missing: Position[] | undefined;
   const mutate = (kind: string) => {
@@ -912,6 +1103,12 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
       store.orders = [...store.orders, { ...stop, id: `s${++seq}` } as Order];
     }
     putBack = undefined;
+    if (unseen) {
+      // the list is read again: what it missed still rests, or went meanwhile
+      if (rng.chance(0.7)) store.orders = unseen;
+      store.loaded = { ...store.loaded, ordersStale: false };
+      unseen = undefined;
+    }
     const stops = store.orders.filter((o) => o.type === OrderType.StopLoss && o.parentId === undefined);
     const any = () => rng.pick(stops);
     switch (kind) {
@@ -920,6 +1117,26 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
           const target = any();
           const moved = at(target.price, rng.pick([-1.5, -0.5, -0.05, 0.05, 0.5, 1.5]));
           store.orders = store.orders.map((o) => (o === target ? ({ ...o, price: moved } as Order) : o));
+        }
+        break;
+      case 'land': {
+        if (unlisted.length === 0) break;
+        const rows = rng.pick(unlisted);
+        // the parts of one send may not all show at once
+        const now = rng.chance(0.8) ? rows : rows.slice(0, rng.int(1, rows.length));
+        unlisted = unlisted.map((left) => (left === rows ? left.filter((o) => !now.includes(o)) : left));
+        unlisted = unlisted.filter((left) => left.length > 0);
+        store.orders = [...store.orders, ...now];
+        break;
+      }
+      case 'cancelled':
+        store.orders = store.orders.filter((o) => !taken.includes(o.id));
+        taken = [];
+        break;
+      case 'drop':
+        if (stops.length > 0) {
+          const gone = any();
+          store.orders = store.orders.filter((o) => o !== gone);
         }
         break;
       case 'replace':
@@ -937,7 +1154,7 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
       case 'entry': {
         const id = `e${++seq}`;
         const legPrice = at(priced(), rng.pick([-0.6, -0.2, 0.4]));
-        const ownEntry = rng.chance(0.6);
+        const ownEntry = resting || rng.chance(0.6);
         // Bybit clones an entry's attached leg at the entry's amount; a leg of another size is no leg there
         const amount = size();
         store.orders = [
@@ -1092,6 +1309,12 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
           store.orders = [...store.orders, { ...gone, status: OrderStatus.Canceled, lastUpdate: Date.now() }];
         break;
       }
+      case 'reopenUnseen': {
+        // closed and reopened between two frames, never seen flat (TEAL-1063)
+        const entryPrice = rng.chance(0.8) ? at(scene.center, rng.pick([-0.3, -0.1, 0.1, 0.3])) : scene.center;
+        store.positions = store.positions.length > 0 ? [{ ...position(size()), entryPrice } as Position] : [];
+        break;
+      }
       case 'relist':
         ordersReadAt = Date.now();
         break;
@@ -1108,9 +1331,35 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
         missing = store.loaded.positionsComplete || rng.chance(0.3) ? undefined : store.positions;
         if (missing) store.positions = [];
         break;
+      case 'resizeUp':
+        changeResting(rng.pick([1.5, 2, 4]));
+        break;
+      case 'resizeDown':
+        changeResting(rng.pick([0.25, 0.5, 0.75]));
+        break;
+      case 'moveEntry':
+        changeResting(1, rng.pick([-1, -0.3, 0.2]));
+        break;
+      case 'cancelResting': {
+        const entry = store.orders.find((o) => o.type === OrderType.Limit);
+        store.orders = store.orders.filter((o) => o !== entry && o.id !== `${entry?.id}__stop_loss`);
+        break;
+      }
+      case 'missing':
+        // no row is left to write to: the web's passes wait on such a list, and this crate leaves that wait to its host
+        unseen = store.orders;
+        store.orders = [];
+        store.positions = [];
+        store.loaded = { ...store.loaded, ordersStale: true };
+        break;
       case 'dropEntries':
         store.orders = store.orders.filter((o) => o.type !== OrderType.Limit && o.parentId === undefined);
         break;
+      case 'grow': {
+        const held = (store.positions[0]?.extra as { contractsNative?: number } | undefined)?.contractsNative ?? 0;
+        store.positions = [position(held + size())];
+        break;
+      }
       case 'resize':
         store.positions = [position(size())];
         break;
@@ -1119,6 +1368,9 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
         if (oneSlot || rng.chance(0.6)) store.orders = [];
         filler = undefined;
         break;
+      case 'closed':
+        store.positions = [];
+        break;
       case 'reopen':
         store.positions = [position(size())];
         break;
@@ -1126,16 +1378,18 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
         break;
     }
   };
-  const firstKind = oneSlot ? 'occupy' : kinds === KINDS || kinds === BOOK_KINDS ? 'frame' : 'entry';
+  const firstKind = oneSlot ? 'occupy' : kinds === KINDS || kinds === BOOK_KINDS || kinds === COINBASE_KINDS || late ? 'frame' : 'entry';
   // a list that keeps dropping and showing the trader's order, which rests all along
   const flickers = oneSlot && rng.chance(0.5);
   const drawKind = () => {
     if (!flickers || rng.chance(0.1)) return rng.pick(kinds);
     return filler && engine.store.orders.includes(filler) ? 'hide' : 'show';
   };
-  const steps = oneSlot ? rng.int(10, 24) : rng.int(4, 10);
+  const steps = oneSlot || late || resting ? rng.int(10, 24) : rng.int(4, 10);
   for (let i = 0; i < steps; i += 1) {
-    const kind = i > 0 ? drawKind() : firstKind;
+    // Coinbase starts closed at times: a leftover stop on a side never seen open is named, not cancelled
+    const closed = i === 0 && kinds === COINBASE_KINDS && rng.chance(0.15);
+    const kind = i > 0 ? drawKind() : closed ? 'closed' : firstKind;
     leg = undefined;
     entries = undefined;
     takeProfit = undefined;
@@ -1149,7 +1403,8 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
       ...(entries ? { entries } : {}),
       ...(takeProfit ? { takeProfit } : {}),
       ...(ordersReadAt === undefined ? {} : { ordersReadAt }),
-      ...(kinds === BOOK_KINDS
+      ...(resting ? { stale: engine.store.loaded.ordersStale } : {}),
+      ...(kinds === BOOK_KINDS || resting
         ? {
             balance: adjustedBalance,
             pending: extraEntries,
@@ -1171,6 +1426,7 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
       venue,
       side,
       echo,
+      proves,
       spec: { ...spec, positions: [], orders: [] },
       market,
       owner: ownerNow,
@@ -1187,13 +1443,347 @@ const maintainerCase = async (rng: Rng, venues: readonly string[], kinds: readon
   };
 };
 
+// --- a closed trade's frozen max loss (TEAL-1071) ---------------------------------------------------------------
+
+const CLOSED_TRADE_KINDS = [
+  'frame',
+  'table',
+  'table',
+  'open',
+  'close',
+  'close',
+  'zeroRow',
+  'unreadableRow',
+  'entry',
+  'besideEntry',
+  'dropOrders',
+  'balance',
+  'balance',
+  'privateSocket',
+  'complete',
+  'complete',
+  'positionsLoaded',
+  'rebuild',
+];
+/**
+ * Only where the follower runs alone. A web pass polls through an out-of-date order list, a wait this crate leaves to
+ * its host, and on an unread balance `noteAutoStopTrade` still drops an open record there, which the crate never does.
+ */
+const FOLLOWER_ONLY_KINDS = ['balanceLoaded', 'balanceLoaded', 'ordersStale', 'ordersStale'];
+/**
+ * The rules scripted, from a record of twice the max loss set now. The next trade is placed before anything proved the
+ * last one closed: its stop stays, through an unread list and a new engine too. And the first complete list this page
+ * asked for ends the record at once, where one it did not ask for says nothing until another lands 2 s on. And a next
+ * trade with no stop gets its first one at the smaller max loss, also when a stop of its own is cancelled. An add's own
+ * stop beside it is neither its first stop nor one it is held to, where the venue names no entry for it either (TEAL-1076).
+ * While the balance is unread, a percentage's first stop goes at the record's max loss alone.
+ */
+const SCRIPTS = {
+  nextTrade: ['frame', 'openNear', 'frame', 'positionsLoaded', 'positionsLoaded', 'rebuild', 'positionsLoaded', 'table', 'frame'],
+  firstList: ['frame', 'positionsLoaded', 'frame', 'frame', 'table', 'openNear', 'frame'],
+  firstStop: ['frame', 'openBare', 'frame', 'table', 'openNear', 'openBare', 'frame'],
+  entryStop: ['frame', 'besideEntry', 'frame', 'table', 'besideEntry', 'frame', 'frame'],
+  unreadBalance: ['frame', 'balanceLoaded', 'openBare', 'frame', 'table', 'balanceLoaded', 'frame'],
+};
+/** These list a resting entry's stop with no `parentId`. */
+const UNNAMED_STOP_VENUES = ['kucoin', 'hyperliquid'];
+const CLOSED_TRADE_STEPS = [300, 1_000, 1_900, 2_100, 5_000, 15_500, 31_000, 61_000, 310_000];
+
+/**
+ * The follower on every frame and the maintainer's passes together, from a record another session synced or a trade
+ * seen open here: on lists never proven complete, across balance moves, and with `readPositions` answering late, flat,
+ * open, unlisted or not at all. Compared: each write, each question to the exchange, and the frozen record throughout.
+ */
+const closedTradeCase = async (rng: Rng) => {
+  const scene = genScene(rng);
+  const market = { ...scene.market, isSpot: undefined, takerFee: 0.0005 } as Market;
+  const side = rng.pick([PositionSide.Long, PositionSide.Short]);
+  const script = rng.chance(0.5)
+    ? rng.pick(['nextTrade', 'firstList', 'firstStop', 'entryStop', 'entryStop', 'unreadBalance'] as const)
+    : undefined;
+  const venue = rng.pick(script === 'entryStop' ? UNNAMED_STOP_VENUES : ['bybit', 'mexc', 'kraken', 'kucoin', 'hyperliquid']);
+  const mode = { ...genMode(rng), enabled: true, autoStopLoss: true, accountOverrides: undefined };
+  const tick = market.precision.price;
+  const at = (pct: number) =>
+    Math.max(tick, Math.round((scene.center * (1 + (lossSign(side) * pct) / 100)) / tick) * tick);
+  const contractSize = market.contractSize ?? 1;
+  const base = rng.pick([1_000, 10_000, 50_000]) * (market.isInverse ? 1 / scene.center : 1);
+  const spec = {
+    ctx: { market, balanceInQuote: !market.isInverse && !market.info?.isQuanto, btcPrice: 60_000 },
+    policy: resolveEnforcedRiskAccount(withEnforcedRiskDefaults(mode), ACCOUNT),
+    adjustedBalance: base,
+    positionsLoaded: true,
+    referencePrice: scene.center,
+    lotStep: market.precision.amount,
+    farthestBrackets: {},
+    reduceOnlyMarket: false,
+    attachedStopOnResting: true,
+    hooks: { nativeRemaining: {} },
+  };
+  const size = () => rng.int(1, 40) * market.precision.amount;
+  const row = (size: number, fields: object = {}) =>
+    ({
+      id: `${SYMBOL}:${side}`,
+      symbol: SYMBOL,
+      side,
+      entryPrice: scene.center,
+      contracts: market.isInverse ? (size * contractSize) / scene.center : size * contractSize,
+      notional: market.isInverse ? size * contractSize : size * contractSize * scene.center,
+      leverage: 10,
+      positionMode: PositionMode.OneWay,
+      unrealizedPnl: 0,
+      realizedPnl: 0,
+      liquidationPrice: null,
+      lastUpdate: 0,
+      extra: { contractsNative: size },
+      ...fields,
+    }) as unknown as Position;
+  let seq = 0;
+  const order = (fields: Partial<Order>): Order => {
+    const id = `o${++seq}`;
+    return {
+      id,
+      status: OrderStatus.Open,
+      symbol: SYMBOL,
+      type: OrderType.StopLoss,
+      side: exitSide(side),
+      price: at(2),
+      amount: 0,
+      filled: 0,
+      remaining: 0,
+      reduceOnly: true,
+      lastUpdate: 0,
+      clientOrderId: ownTag(venue, id),
+      ...fields,
+    } as Order;
+  };
+  const maxLoss = mode.maxLoss as { kind: string; value: number };
+  const now = maxLoss.kind === 'amount' ? maxLoss.value : (base * maxLoss.value) / 100;
+  const synced = script !== undefined || rng.chance(0.75);
+  const passes = script !== undefined || rng.chance(0.6);
+  const kinds = passes ? CLOSED_TRADE_KINDS : [...CLOSED_TRADE_KINDS, ...FOLLOWER_ONLY_KINDS];
+  const frozen = synced
+    ? { [ACCOUNT]: { [SYMBOL]: { [sideName(side)]: { value: now * (script && script !== 'firstStop' ? 2 : rng.pick([0.5, 1, 2])), from: mode.maxLoss } } } }
+    : {};
+  settle(mode, undefined, T0, frozen);
+  const loaded = {
+    positions: script === 'firstList' ? false : script !== undefined || rng.chance(0.8),
+    positionsComplete: script === 'firstList' || (script === undefined && rng.chance(0.4)),
+    orders: true,
+    ordersStale: false,
+    balance: true,
+  };
+  let balance = base;
+  let table = 0;
+  let live = true;
+  const asks: number[] = [];
+  const reads: { answer: string; delay: number }[] = [];
+  const canRead = rng.chance(0.8);
+  let engine = {
+    name: venue,
+    store: { orders: [] as Order[], positions: [] as Position[], marketsBySymbol: { [SYMBOL]: market } },
+    callMethodInWorker: (method: string) => {
+      const read = {
+        answer: canRead && method === 'readPositions' ? rng.pick(['flat', 'open', 'unlisted', 'failed']) : 'failed',
+        // never on the same tick as a step
+        delay: rng.pick([1, 707, 4_007, 20_007]),
+      };
+      asks.push(Date.now() - T0);
+      reads.push(read);
+      const open = read.answer === 'open' ? [{ symbol: SYMBOL, side: sideName(side), contracts: 1 }] : [];
+      return new Promise((resolve, reject) => {
+        setTimeout(() => {
+          if (read.answer === 'failed') reject(new Error('no such read'));
+          else resolve({ skipped: read.answer === 'unlisted' ? [SYMBOL] : [], open });
+        }, read.delay);
+      });
+    },
+  };
+  const publish = () =>
+    Object.assign(engine.store, {
+      loaded: { ...loaded },
+      // the web takes a loaded flag with no balance as not read (NX #12353)
+      balance: { total: balance, free: balance, used: 0, upnl: 0 },
+      observationIds: { orders: 0, positions: table },
+      socketHealth: { privateInitialized: true, privateHealthy: live },
+    });
+  world.engine = engine;
+  world.book = () => ({
+    market,
+    // as the live reader: the wait for a balance asks whether a max loss is frozen
+    bookAsRead: (state.withFrozenMaxLoss as (book: unknown, account: string, symbol: string) => unknown)(
+      buildBook({
+        ...spec,
+        adjustedBalance: balance,
+        positionsLoaded: loaded.positions,
+        positions: engine.store.positions,
+        orders: engine.store.orders,
+      } as never),
+      ACCOUNT,
+      SYMBOL,
+    ),
+  });
+  world.current = true;
+  world.sends = [];
+  world.warnings = [];
+  world.infos = [];
+  world.answer = (kind: Send['kind']) => {
+    const sent = world.sends[world.sends.length - 1];
+    const { store } = engine;
+    if (kind === 'amend')
+      store.orders = store.orders.map((o) =>
+        o.id === sent.ids[0] ? ({ ...o, ...(sent.price !== undefined ? { price: sent.price } : {}) } as Order) : o,
+      );
+    if (kind === 'cancel') store.orders = store.orders.filter((o) => !sent.ids.includes(o.id));
+    return { ids: [] };
+  };
+  // the records held now are ones every list of this engine is newer than
+  let askedAt = -1;
+  const askFor = () => {
+    (closedTrade.noteListAskedFor as (account: string, engine: unknown) => void)(ACCOUNT, engine);
+    askedAt = Date.now() - T0 + 0.5;
+  };
+  const setRows = (positions: Position[]) => {
+    engine.store.positions = positions;
+    table += 1;
+  };
+  /** An own entry and its stop, as the venue lists it: Hyperliquid's id names nothing. */
+  const restingEntry = (): Order[] => {
+    const amount = size();
+    const fields = { type: OrderType.Limit, side: entrySide(side), price: at(0.5), reduceOnly: false };
+    const entry = order({ ...fields, amount, remaining: amount });
+    const stop = { price: at(rng.pick([0.3, 1, 3, 6])), amount, remaining: amount };
+    const id = `${entry.id}__stop_loss`;
+    if (!UNNAMED_STOP_VENUES.includes(venue))
+      return [entry, order({ id, parentId: entry.id, clientOrderId: undefined, reduceOnly: false, ...stop })];
+    return [entry, order({ ...(venue === 'kucoin' ? { id } : {}), clientOrderId: entry.clientOrderId, ...stop })];
+  };
+  const mutate = (kind: string) => {
+    switch (kind) {
+      case 'table':
+        table += 1;
+        break;
+      case 'openNear':
+        setRows([row(size())]);
+        engine.store.orders = [order({ price: at(0.5) })];
+        break;
+      case 'openBare':
+        setRows([row(size())]);
+        engine.store.orders = [];
+        break;
+      case 'open':
+        setRows([row(size())]);
+        if (rng.chance(0.7)) engine.store.orders = [order({ price: at(rng.pick([0.5, 2, 5])) })];
+        break;
+      case 'close':
+        setRows([]);
+        if (rng.chance(0.6)) engine.store.orders = [];
+        break;
+      case 'zeroRow':
+        setRows([row(0, { contracts: 0, notional: 0 })]);
+        break;
+      case 'unreadableRow':
+        setRows([row(0, { contracts: 0, notional: 5 })]);
+        break;
+      case 'entry':
+        engine.store.orders = restingEntry();
+        break;
+      case 'besideEntry':
+        setRows([row(size())]);
+        engine.store.orders = [...restingEntry(), ...(rng.chance(0.5) ? [order({ price: at(rng.pick([0.5, 2])) })] : [])];
+        break;
+      case 'dropOrders':
+        engine.store.orders = [];
+        break;
+      case 'balance':
+        balance = base * rng.pick([0.5, 1, 2]);
+        break;
+      case 'complete':
+        loaded.positionsComplete = !loaded.positionsComplete;
+        break;
+      case 'positionsLoaded':
+        loaded.positions = !loaded.positions;
+        break;
+      case 'balanceLoaded':
+        loaded.balance = !loaded.balance;
+        break;
+      case 'ordersStale':
+        loaded.ordersStale = !loaded.ordersStale;
+        break;
+      case 'privateSocket':
+        live = !live;
+        break;
+      case 'rebuild':
+        engine = { ...engine, store: { ...engine.store } };
+        world.engine = engine;
+        loaded.positions = false;
+        askFor();
+        break;
+      default:
+        break;
+    }
+  };
+  const schedule = () => {
+    if (passes) (maintainer.scheduleAutoStopMaintenance as (account: string) => void)(ACCOUNT);
+  };
+  // the maintainer's own `followClosed`, which only a frame reaches: that hook also elects a tab
+  const follow = () => {
+    const followed = closedTrade.followClosedTrades as (a: string, e: unknown, onAnswer: () => void) => boolean;
+    if (followed(ACCOUNT, engine, follow)) schedule();
+  };
+  const held: { at: number; frozen: unknown }[] = [];
+  const note = () => {
+    const settings = getDefaultStore().get(settingsAtom as never) as { trade: { enforcedRiskAutoStopFrozen: unknown } };
+    held.push({ at: Date.now() - T0, frozen: settings.trade.enforcedRiskAutoStopFrozen });
+  };
+  const events: object[] = [];
+  let previous = '';
+  if (synced && rng.chance(0.6)) askFor();
+  const steps = script ? SCRIPTS[script].length : rng.int(4, 12);
+  for (let i = 0; i < steps; i += 1) {
+    const first = synced ? rng.pick(['frame', 'entry']) : 'open';
+    // the follower sees a trade that opened before it can close, and a new engine reads its list
+    const next = previous === 'open' ? 'frame' : previous === 'rebuild' ? 'positionsLoaded' : rng.pick(kinds);
+    const kind = script ? SCRIPTS[script][i] : i === 0 ? first : next;
+    previous = kind;
+    mutate(kind);
+    publish();
+    const { orders, positions } = engine.store;
+    events.push({ at: Date.now() - T0, kind, orders, positions, store: { loaded: { ...loaded }, balance, askedAt, table, live } });
+    follow();
+    schedule();
+    await clock.tickAsync(rng.pick(CLOSED_TRADE_STEPS));
+    note();
+  }
+  return {
+    input: drawn({
+      mode,
+      frozen,
+      passes,
+      venue,
+      side,
+      echo: true,
+      spec: { ...spec, positions: [], orders: [] },
+      market,
+      owner: String((owner.captureAccountOwner as (o: object) => { owner: unknown })({ allowAnonymous: true }).owner),
+      lifetime: String((owner.getAccountOwnerLifetime as () => unknown)()),
+      events,
+      reads,
+      notes: held.map((note) => note.at),
+      end: Date.now() - T0,
+      answers: [],
+    }),
+    output: drawn({ sends: world.sends.map((s) => ({ ...s, at: s.at - T0 })), asks, held }),
+  };
+};
+
 // --- main ------------------------------------------------------------------------------------------------------
 
 const main = async () => {
   Object.defineProperty(globalThis.navigator, 'locks', { value: undefined, configurable: true });
   (i18nController as unknown as { getInstance: () => unknown }).getInstance = () => recorder;
   const load = (name: string) => import(join(ORDER_DIR, `${name}.ts`)) as Promise<Web>;
-  [state, gate, opening, exclusion, record, maintainer, owner] = await Promise.all(
+  [state, gate, opening, exclusion, record, maintainer, closedTrade, owner, marketEntry] = await Promise.all(
     [
       'enforcedRiskAutoStopState',
       'enforcedRiskGate',
@@ -1201,18 +1791,23 @@ const main = async () => {
       'enforcedRiskAutoStopExclusion',
       'autoStopOwnedRecord',
       'enforcedRiskAutoStop',
+      'autoStopClosedTrade',
       'ownerBinding',
+      'marketEntryStopSupport',
     ].map(load),
   );
   settingsAtom = ((await import(join(NX, 'apps/web/src/atoms/settings.atoms.ts'))) as { appSettingsAtom: unknown })
     .appSettingsAtom;
   diagnosticLogAtom = ((await import(join(NX, 'apps/web/src/atoms/dev.atoms.ts'))) as { diagnosticLogAtom: unknown })
     .diagnosticLogAtom;
+  world.placementAmountOf = gate.placementAmountOf as unknown as typeof world.placementAmountOf;
   createStore = createJotaiStore as unknown as typeof createStore;
-  for (const [family, { cases, run }] of Object.entries(FAMILIES)) {
+  for (const [family, { cases, sample, run }] of Object.entries(FAMILIES)) {
     if (only && !only.includes(family)) continue;
     const count = Math.max(1, Math.round(cases * scale));
+    const first = sample ? Math.max(1, runs || Math.round(sample.first * scale)) : count;
     for (let i = shard; i < count; i += shards) {
+      if (i >= first && !sample?.keep.includes(i)) continue;
       const rng = rngOf(hash(`${seed}:${family}:${i}`));
       let line: string;
       try {

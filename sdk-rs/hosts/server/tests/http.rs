@@ -127,6 +127,7 @@ async fn capability_discovery_is_scoped_to_the_requested_account_venue() {
         for (venue, supported) in [
             ("binance", true),
             ("hyrotrader", true),
+            ("paper", true),
             ("bitrue", true),
             ("weex", false),
             ("unknown", false),
@@ -152,14 +153,64 @@ async fn capability_discovery_is_scoped_to_the_requested_account_venue() {
 #[tokio::test]
 async fn invalid_tokens_are_refused_before_the_upgrade() {
     let address = server().await;
-    let error =
-        tokio_tungstenite::connect_async(format!("ws://{address}/account?proxyToken=not-a-jwt"))
-            .await
-            .unwrap_err();
-    let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
-        panic!("{error}")
-    };
-    assert_eq!(response.status(), 401);
+    let expired = safe_cex_exchange_server::auth::unsigned_token("synthetic-user", 1);
+    for token in ["not-a-jwt", &expired] {
+        assert_eq!(refused_upgrade(&address, token).await, 401);
+    }
+}
+
+async fn refused_upgrade(address: &str, token: &str) -> u16 {
+    let url = format!("ws://{address}/account?proxyToken={token}");
+    match tokio_tungstenite::connect_async(url).await.unwrap_err() {
+        tokio_tungstenite::tungstenite::Error::Http(response) => response.status().as_u16(),
+        error => panic!("{error}"),
+    }
+}
+
+/// Signed by no key, so every server refuses it.
+fn refused_flowstack_token() -> String {
+    use base64::Engine as _;
+    let claims = r#"{"iss":"https://api.flowstack.build","exp":9999999999}"#;
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims);
+    format!("e30.{payload}.unsigned")
+}
+
+#[tokio::test]
+async fn a_refused_flowstack_token_is_told_by_a_1008_close_and_opens_nothing() {
+    let (address, app) = server_app().await;
+    let token = refused_flowstack_token();
+    let url = format!("ws://{address}/account?proxyToken={token}&resumable=1");
+    // More than the Flowstack share: each one gives its place back.
+    for _ in 0..4 {
+        let (mut socket, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let _ = socket.send(Message::text(PUBLIC_INIT)).await;
+        let first = tokio::time::timeout(Duration::from_secs(5), socket.next()).await;
+        let Ok(Some(Ok(Message::Close(Some(frame))))) = first else {
+            panic!("the close must be the only frame: {first:?}")
+        };
+        assert_eq!(u16::from(frame.code), 1008);
+        assert_eq!(frame.reason, "Access token refused");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while app.metrics.snapshot().0 > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the connection is given back");
+    }
+    assert_eq!(app.metrics.snapshot(), (0, 0, 0));
+    assert_eq!(app.registry.account_count(), 0);
+}
+
+#[tokio::test]
+async fn refused_flowstack_sockets_are_limited_like_any_other() {
+    let mut config = support::config(Duration::from_secs(60));
+    // Too few connections for Flowstack to have a share.
+    config.max_connections = 7;
+    let app = support::app(config, Verifier::new(PROXY_PUBLIC_KEY).unwrap());
+    let address = support::serve(app).await;
+    let token = refused_flowstack_token();
+    assert_eq!(refused_upgrade(&address, &token).await, 503);
 }
 
 #[tokio::test]

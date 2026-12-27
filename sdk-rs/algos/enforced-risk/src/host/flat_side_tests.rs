@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use super::fixtures::*;
 use super::maintainer::{
-    Action, AmountLimits, Connection, CorePricing, MaintainerState, ORDERS_WAIT_MS, PassContext,
-    PassStep, SendResult, SidePass, StoreView, opening_on_its_way, plan_side,
+    Action, AmountLimits, Connection, CorePricing, MaintainerState, ORDERS_WAIT_MS, OrdersRead,
+    PassContext, PassStep, SendResult, SidePass, StoreView, opening_on_its_way, plan_side,
 };
 use super::state::{AutoStopState, AutoStopTradeState, HostPosition};
 use crate::attached_legs::fold_attached_legs;
@@ -18,34 +18,48 @@ use crate::types::{
 
 const FAR_STOP: f64 = 50_000.0;
 
-fn percent(value: f64) -> MaxLoss {
+pub(super) fn percent(value: f64) -> MaxLoss {
     MaxLoss::PercentOfAdjustedBalance { value }
 }
 
 /// The TS suite's module state: one account, a resting long of 0.01 at 59,000 and its attached stop.
-struct Scene {
-    state: AutoStopState,
-    maintainer: MaintainerState,
-    orders: Vec<Rc<Order>>,
-    positions: Vec<HostPosition>,
-    positions_loaded: bool,
-    balance_loaded: bool,
-    positions_complete: bool,
-    orders_loaded: bool,
-    orders_stale: bool,
-    balance: f64,
-    max_loss: MaxLoss,
+pub(super) struct Scene {
+    pub(super) state: AutoStopState,
+    pub(super) maintainer: MaintainerState,
+    pub(super) orders: Vec<Rc<Order>>,
+    pub(super) positions: Vec<HostPosition>,
+    pub(super) positions_loaded: bool,
+    pub(super) balance_loaded: bool,
+    pub(super) positions_complete: bool,
+    /// When the last list proven complete was asked for, and whether the private connection is up.
+    pub(super) positions_requested_at: Option<f64>,
+    pub(super) positions_undated: u64,
+    pub(super) private_live: bool,
+    pub(super) orders_loaded: bool,
+    pub(super) orders_stale: bool,
+    pub(super) positions_stale: bool,
+    pub(super) balance: f64,
+    /// The market's price.
+    pub(super) last: f64,
+    pub(super) max_loss: MaxLoss,
     /// An unread bracket makes the budget unreadable.
-    unread: bool,
+    pub(super) unread: bool,
     /// An opening order sent that no row shows yet.
-    sending: Vec<Rc<WorkingEntry>>,
+    pub(super) sending: Vec<Rc<WorkingEntry>>,
     /// Rows the live book holds before the venue's list does (a page's optimistic rows).
-    optimistic: Vec<Rc<Order>>,
-    now: f64,
+    pub(super) optimistic: Vec<Rc<Order>>,
+    pub(super) now: f64,
+    /// The prices of the stops the passes placed.
+    pub(super) placed: Vec<f64>,
+    pub(super) placed_amounts: Vec<f64>,
+    pub(super) cancels: usize,
+    /// The venue refuses every cancel.
+    pub(super) cancels_refused: bool,
+    pub(super) exchange: String,
 }
 
 impl Scene {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut scene = Scene {
             state: state(),
             maintainer: MaintainerState::default(),
@@ -54,14 +68,24 @@ impl Scene {
             positions_loaded: true,
             balance_loaded: true,
             positions_complete: true,
+            positions_requested_at: None,
+            positions_undated: 0,
+            private_live: true,
             orders_loaded: true,
             orders_stale: false,
+            positions_stale: false,
             balance: 10_000.0,
+            last: 60_000.0,
             max_loss: percent(1.0),
             unread: false,
             sending: Vec::new(),
             optimistic: Vec::new(),
             now: T0,
+            placed: Vec::new(),
+            placed_amounts: Vec::new(),
+            cancels: 0,
+            cancels_refused: false,
+            exchange: "bybit".into(),
         };
         scene.state.mode.max_loss = percent(1.0);
         scene.rest(FAR_STOP);
@@ -98,6 +122,7 @@ impl Scene {
             .collect();
         let mut book = book(&fold_attached_legs(&rows), self.max_loss.clone());
         book.adjusted_balance = self.balance;
+        book.reference_price = Some(self.last);
         book.positions = self.positions.iter().map(|p| p.position.clone()).collect();
         book.positions_loaded = self.positions_loaded;
         book.extra_entries = Some(self.sending.clone());
@@ -107,20 +132,26 @@ impl Scene {
         book
     }
 
-    fn view<T>(&mut self, run: impl FnOnce(&mut Self, StoreView<'_>) -> T) -> T {
+    pub(super) fn view<T>(&mut self, run: impl FnOnce(&mut Self, StoreView<'_>) -> T) -> T {
         let (book, market) = (self.book(), market());
         let (orders, positions) = (self.orders.clone(), self.positions.clone());
+        let exchange = self.exchange.clone();
         let remaining_native = |_: &Order| None;
         let view = StoreView {
-            exchange_name: "bybit",
+            exchange_name: &exchange,
             orders: &orders,
             positions: &positions,
             positions_loaded: self.positions_loaded,
             balance_loaded: self.balance_loaded,
             positions_complete: self.positions_complete,
+            positions_requested_at: self.positions_requested_at,
+            positions_undated: self.positions_undated,
+            private_live: self.private_live,
             orders_loaded: self.orders_loaded,
             orders_stale: self.orders_stale,
+            positions_stale: self.positions_stale,
             account_orders_read_at: None,
+            orders_read: &|_| OrdersRead::Pending,
             market: Some(&market),
             amount_limits: AmountLimits::default(),
             live_book: Some(&book),
@@ -134,7 +165,7 @@ impl Scene {
         self.maintainer.begin_account_round(
             &mut self.state,
             ACCOUNT,
-            "bybit",
+            &self.exchange,
             &self.orders,
             &self.positions,
             self.positions_loaded,
@@ -181,13 +212,26 @@ impl Scene {
             .collect()
     }
 
-    /// One account round; any amend lands on the leg, as the venue's next frame would show it.
     fn round(&mut self) -> Vec<f64> {
+        let moves = self.round_now();
+        // past every loosening hold and wait
+        self.now += 60_000.0;
+        moves
+    }
+
+    /// One account round; any amend lands on the leg, as the venue's next frame would show it.
+    pub(super) fn round_now(&mut self) -> Vec<f64> {
         let moves = Cell::new(Vec::new());
         for symbol in self.begin_round() {
             let mut pass = SidePass::new(ACCOUNT, &symbol, PositionSide::Long, K, M);
             let mut step = self.step(|ctx| pass.begin(ctx));
             while let PassStep::Send(action) = step {
+                if let Action::PlaceStop { price, amount, .. } = &action {
+                    self.placed.push(*price);
+                    self.placed_amounts.push(*amount);
+                }
+                let cancel = matches!(action, Action::Cancel { .. });
+                self.cancels += usize::from(cancel);
                 if let Action::Amend {
                     order,
                     price: Some(price),
@@ -199,15 +243,25 @@ impl Scene {
                     moves.set(sent);
                     self.land(&order.id, price);
                 }
-                step = self.step(|ctx| pass.resolve(ctx, SendResult::Done { ids: Vec::new() }));
+                let answer = if cancel && self.cancels_refused {
+                    SendResult::Failed {
+                        message: "cancel refused".into(),
+                        may_have_taken_effect: false,
+                        fields: Default::default(),
+                    }
+                } else {
+                    SendResult::Done { ids: Vec::new() }
+                };
+                step = self.step(|ctx| pass.resolve(ctx, answer));
             }
         }
-        // past every loosening hold and wait
-        self.now += 60_000.0;
         moves.into_inner()
     }
 
-    fn step(&mut self, run: impl FnOnce(&mut PassContext<'_, '_>) -> PassStep) -> PassStep {
+    pub(super) fn step(
+        &mut self,
+        run: impl FnOnce(&mut PassContext<'_, '_>) -> PassStep,
+    ) -> PassStep {
         self.view(|scene, view| {
             run(&mut PassContext {
                 pricing: &CorePricing,
@@ -221,7 +275,7 @@ impl Scene {
     }
 
     /// TS `tightenAutoStopBeforeOpening`'s plan: the opening is priced and its record renewed.
-    fn price_opening(&mut self, leg: &Leg) -> f64 {
+    pub(super) fn price_opening(&mut self, leg: &Leg) -> f64 {
         let plan = self.view(|scene, view| {
             plan_side(
                 &CorePricing,
@@ -240,7 +294,7 @@ impl Scene {
         }
     }
 
-    fn note_open(&mut self, resolved: f64) {
+    pub(super) fn note_open(&mut self, resolved: f64) {
         self.state.note_auto_stop_trade(
             ACCOUNT,
             SYMBOL,
@@ -252,10 +306,21 @@ impl Scene {
         );
     }
 
-    fn frozen(&self, include_resting: bool) -> Option<f64> {
+    pub(super) fn frozen(&self, include_resting: bool) -> Option<f64> {
         self.state
             .frozen_max_loss_of(ACCOUNT, SYMBOL, &self.max_loss, include_resting)
             .long
+    }
+
+    /// TS `openThenClose`: a trade this host saw open, whose row is gone from the list since.
+    fn open_then_close(&mut self) {
+        let orders = std::mem::take(&mut self.orders);
+        self.positions = vec![long(0.01)];
+        self.note_open(100.0);
+        self.round();
+        assert_eq!(self.frozen(false), Some(100.0));
+        self.positions.clear();
+        self.orders = orders;
     }
 
     #[track_caller]
@@ -543,7 +608,7 @@ fn an_open_trades_record_outlives_a_position_that_does_not_show() {
 #[test]
 fn an_unread_add_takes_its_own_max_loss_not_the_closed_trades() {
     let mut scene = Scene::new();
-    scene.note_open(100.0);
+    scene.open_then_close();
     scene.balance = 5_000.0;
     scene.unread = true;
     let moves = scene.round();
@@ -567,6 +632,37 @@ fn a_moved_entry_moves_its_stop_and_keeps_its_max_loss() {
     // the same 100 of loss from an entry 1,000 lower; 50 would land about 5,000 nearer
     assert!((moves[0] - (before - 1_000.0)).abs() < 100.0);
     assert_eq!(scene.frozen(true), Some(100.0));
+}
+
+// TEAL-1011: the record is a loss, not a price, so a resized entry's stop still moves, by the size alone.
+#[test]
+fn a_resized_entry_moves_its_stop_and_keeps_its_max_loss() {
+    for positions_complete in [true, false] {
+        for (size, distance) in [(0.02, 5_000.0), (0.005, 20_000.0)] {
+            let mut scene = Scene::new();
+            scene.positions_complete = positions_complete;
+            scene.round();
+            // the balance moves too: only the entry's size may move the stop
+            scene.balance = 5_000.0;
+            for row in &mut scene.orders {
+                *row = Rc::new(Order {
+                    amount: size,
+                    remaining: size,
+                    ..Order::clone(row)
+                });
+            }
+            let moves = scene.round();
+            assert_eq!(moves.len(), 1, "size {size}");
+            // 100 of loss from 59,000, less the fees; at 1% of the new balance it would be half as far
+            let from = 59_000.0 - moves[0];
+            assert!(
+                from < distance && from > distance * 0.95 - 100.0,
+                "size {size}: {from}"
+            );
+            assert_eq!(scene.frozen(true), Some(100.0));
+            assert_eq!(scene.round(), Vec::<f64>::new(), "it then holds");
+        }
+    }
 }
 
 // Rust only: TEAL-1039's wait for a balance leaves a resting entry's stop and record as they are.

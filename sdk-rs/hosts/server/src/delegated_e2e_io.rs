@@ -1,4 +1,5 @@
 //! In-memory venue I/O for the server's end-to-end tests. Not built in the server.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 use safe_cex_engine::{HttpRequest, Method, RequestId, SocketId};
 use safe_cex_native::{
     BoundHttp, Events, HostEvent, HttpPrepareError, HttpPrepareFuture, NetworkTransport,
@@ -28,6 +29,8 @@ pub(crate) struct MockVenue {
     registration: Option<Registration>,
     coinbase: Option<crate::delegated::probe::coinbase_tests::CoinbaseIo>,
     hyperliquid: bool,
+    /// Hyperliquid's `referral` read shows no referrer, so the resident sets one.
+    unreferred: bool,
     placement_fixture: bool,
     /// Simulated venue round trip before each REST answer.
     latency: Option<std::time::Duration>,
@@ -48,8 +51,17 @@ impl MockVenue {
             registration: None,
             coinbase: None,
             hyperliquid: false,
+            unreferred: false,
             placement_fixture: false,
             latency: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn unreferred(self) -> Self {
+        Self {
+            unreferred: true,
+            ..self
         }
     }
 
@@ -331,7 +343,8 @@ impl Transport for MockVenue {
         if self.hyperliquid {
             let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
             let reply = if request.url.ends_with("/exchange") {
-                assert_eq!(body["action"]["type"], "order");
+                let referral = body["action"]["type"] == "setReferrer";
+                assert!(referral && self.unreferred || body["action"]["type"] == "order");
                 assert!(body["nonce"].as_u64().is_some());
                 for part in ["r", "s"] {
                     let text = body["signature"][part].as_str().unwrap();
@@ -341,7 +354,11 @@ impl Transport for MockVenue {
                 }
                 assert!(matches!(body["signature"]["v"].as_u64(), Some(27 | 28)));
                 self.observed.lock().unwrap().writes.push(body);
-                json!({"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":77}}]}}})
+                if referral {
+                    json!({"status":"ok","response":{"type":"default"}})
+                } else {
+                    json!({"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":77}}]}}})
+                }
             } else {
                 assert!(request.url.ends_with("/info"));
                 self.observed.lock().unwrap().reads += 1;
@@ -360,6 +377,10 @@ impl Transport for MockVenue {
                     }
                     "spotClearinghouseState" => json!({"balances":[]}),
                     "frontendOpenOrders" => json!([]),
+                    "referral" if self.unreferred => json!({"referredBy":null}),
+                    "referral" => {
+                        json!({"referredBy":{"referrer":"0x0000000000000000000000000000000000000009","code":"TEALSTREET"}})
+                    }
                     other => panic!("unexpected Hyperliquid fixture read {other}"),
                 }
             };

@@ -210,6 +210,8 @@ export class FrameStore {
   private readonly invalidMarketFrames = new WeakSet<Frame>();
   private marketsNeedSnapshot = false;
   private appliedSections = 0;
+  /** The source venue's own VENUE_STATE bytes; undefined until a frame carries them. */
+  private venueState?: Uint8Array;
   private statusLoaded = initialStoreData.loaded;
   private managedOrders: NonNullable<ReturnType<Frame['managedOrders']>> = {};
   /** Decoded order rows kept across frames; unchanged rows keep their identity (TEAL-388). */
@@ -342,6 +344,16 @@ export class FrameStore {
   get snapshotRequired(): boolean {
     return this.needsSnapshot;
   }
+  /**
+   * Bitget's account mode from the source's VENUE_STATE (`[version, flags]`, `sdk-rs/venues/bitget/src/venue_state.rs`).
+   * Undefined until detected. Meaningful on a Bitget stream only: other venues encode their own bytes.
+   */
+  get bitgetAccountMode(): 'classic' | 'uta' | undefined {
+    const [version, flags = 0] = this.venueState ?? [];
+    if ((version !== 1 && version !== 2) || !(flags & 1)) return undefined;
+    return flags & 2 ? 'uta' : 'classic';
+  }
+
   version(section: FrameSection): number {
     return this.sectionVersions[section] ?? 0;
   }
@@ -485,6 +497,7 @@ export class FrameStore {
     this.ordersRead = undefined;
     this.causalOrdersRead = undefined;
     this.ordersProofNeedsSnapshot = false;
+    this.venueState = undefined;
     this.nativeSections.reset();
     this.sourceClockSamples.fill(Number.NaN);
     this.sequence = undefined;
@@ -578,6 +591,8 @@ export class FrameStore {
       this.needsSnapshot = false;
       this.nativeSections.reset();
     }
+    // A snapshot always carries it, so one without it is unknown again; a delta sends it only on change.
+    this.venueState = frame.venueState?.() ?? (snapshot ? undefined : this.venueState);
     const clockSample = frame.time - Date.now();
     if (frame.time > 0 && Number.isFinite(clockSample)) {
       this.sourceClockSamples[this.sourceClockNext] = clockSample;
@@ -679,6 +694,24 @@ export class FrameStore {
         }
         update.tickers = freshTickers = rows;
       }
+    }, LOADED_FLAG.TICKERS);
+
+    attempt(() => {
+      if (marketsFailed) return;
+      const options = frame.optionTickers?.();
+      if (!options?.length) return;
+      const current = update.tickers ?? this.tickers;
+      if (options.some(([index]) => !current[index])) throw new Error('Invalid option ticker row');
+      const rows: Writable<StoreData['tickers'][number]>[] = current === freshTickers ? current : [...current];
+      for (const [index, option] of options) {
+        const row = rows[index];
+        if (freshTickerRows.has(row)) row.option = option;
+        else {
+          rows[index] = { ...row, option };
+          freshTickerRows.add(rows[index]);
+        }
+      }
+      update.tickers = rows;
     }, LOADED_FLAG.TICKERS);
 
     attempt(() => {
@@ -820,6 +853,9 @@ export class FrameStore {
         : {}),
       ...(this.statusLoaded.orders && this.statusLoaded.ordersStale === true && this.hasAccountState
         ? { ordersStale: true }
+        : {}),
+      ...(this.statusLoaded.positions && this.statusLoaded.positionsStale === true && this.hasAccountState
+        ? { positionsStale: true }
         : {}),
     };
 

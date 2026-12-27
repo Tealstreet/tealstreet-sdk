@@ -1210,7 +1210,8 @@ HyroTrader validates its configured mode/network URLs before loading WASM and
 reports a missing configuration through the normal error event as
 `invalidInput/notSent`. No venue or simulator address is inferred.
 
-Rust command waits default to 120 seconds. `extra.rustCommandTimeoutMs` sets a
+Rust command waits default to 120 seconds, plus 2 seconds for each order past 32 in one
+`placeOrders` (`commandWaitMs`, TEAL-1219). `extra.rustCommandTimeoutMs` sets a
 positive integer deadline up to 2147482647 ms; long paginated queries may need
 a larger value. The Rust worker RPC allows one additional second for delivery;
 TS worker RPCs retain their five-second wait. Expiry does not cancel the venue
@@ -1853,7 +1854,10 @@ layer, and refuse rather than answer until someone measures it.
 `utils/risk.ts` (`calculateOrdersRisk`, `calculateRiskAtPrice`,
 `buildOrdersRiskMaps`) is the engine. `OrdersRiskProfilePostprocessor` writes
 its output to `store.ordersRisk`, and the chart's `OrderLineManager`,
-`RiskIndicator` and the module API read it.
+`RiskIndicator` and the module API read it. It walks an open position outward
+from Last, so `calculateRiskAtPrice` needs that `lastPrice` to know which orders
+the cursor has passed: pivoting at entry counted a short's stop trailed below
+entry as already hit anywhere below Last.
 
 Six other places compute PnL-at-price independently:
 `apps/web/src/components/riskProfiler/riskProfiler.calculations.ts` (flagged as
@@ -2105,6 +2109,10 @@ rejection are unchanged, and an Unknown outcome never carries it.
 carries `cause_code: STALE_NONCE`** (Lighter `21104`, TEALSTREET-NEXT-FC5). It was not
 accepted and its text asks the user to try again; the same Rejected-only rule applies.
 
+**A failed `findOrderByClientOrderId` is not reported** (TEAL-797): the lookup settles a send
+whose answer was lost, and its caller (NX's lost-send resolver, a TWAP restore) owns that
+unknown outcome. A raw "HTTP admission deadline expired" toast beside it read as the order failing.
+
 **A rate-limited candle read is not reported at all** (TEALSTREET-NEXT-ECD): a `fetchCandles`
 failure classified `rateLimited` rejects to its caller, is marked reported and leaves one
 `candle read rate limited` warning breadcrumb. The caller owns the pacing (the venue's local
@@ -2126,7 +2134,8 @@ open a socket (relay, or routing headers). Factories get their tunnel adapter fr
 `installTransportAdapter`; one-off calls (coinbase/woo absolute URLs, builder
 approvals, the public CORS proxy for clocks, UDF and lighter, the secondary-key and
 public-server proxies) use `proxyPrefix` / `privateProxy` / `withPublicCorsProxy` /
-`serverProxyUrl`. A method returning nothing means "go direct". Tealstreet's pools,
+`serverProxyUrl`. A method returning nothing means "go direct". An adapter with
+`carries(request)` takes only the engine requests it accepts; `rest()` routes the others. Tealstreet's pools,
 tunnel and passthroughs are `transport/tealstreet/tealstreetTransport.ts`.
 
 **Engine hosts use the same provider.** `RustEngineExchange` wraps its raw host
@@ -2434,8 +2443,8 @@ truthiness checks so unknown legacy exchange names fail closed.
 
 The certified mobile set is locked by `exchangeMetadata.test.ts`: Binance
 (`binance`, `binancepm`, `binancespot`), Bitget, BloFin, Bybit (`bybit`,
-`bybitdemo`, `bybitspot`, `bybitinverse`), Hyperliquid, Kraken, Lighter, and
-OKX. Spread variants not in that list must pin `supportedOnMobile: false` so
+`bybitdemo`, `bybitspot`, `bybitinverse`), Hyperliquid, Kraken, Lighter, OKX
+and the demo account (`paper`). Spread variants not in that list must pin `supportedOnMobile: false` so
 they do not inherit mobile availability accidentally.
 
 `supportsSpotToggle` drives `ExchangeAccountConfig.enableSpotMarkets` →
@@ -2451,7 +2460,15 @@ options account gets its own exchange name instead. Option markets carry
 `fetchOptionChains`, `fetchOptionChain` and `fetchAccountGreeks`; check them with
 `exchange.capabilities` (`optionChains`, `optionChain`, `accountGreeks`).
 
-**Option tickers stream only by interest; the perp ticker path is unchanged** (TEAL-429).
+**`setTickerInterest(symbols | 'all', visible?)` names the tickers a host reads** (TEAL-943; worker:
+`ui:state` with `tickerInterest` and `visibleTickers`, which a page mirror emits itself). Never called, every
+ticker streams. The engine adds positions, live orders and open books; the wrapper adds
+running chasers and TWAPs. Only Bybit and Bitget are narrowed (`helpers.tickerInterest`); every
+other venue keeps the set `setActiveTickerSymbols` gives it, because only those two read an old
+price again before trading on it. Bitget never streams a whole list: under `'all'` it streams
+`visible` and reads the rest every 2 s. Contract: `docs/plans/callers/ticker-interest.md`.
+
+**Option tickers stream only by interest** (TEAL-429), which `setTickerInterest` never touches.
 A chain is about 1,000 options per underlying, so an option ticker enters the store's
 ticker table only for an option the account holds or has a live order on (the engine
 adds these itself: `safe_cex_engine::option_interest`), one with an open book or candles,
@@ -2957,12 +2974,13 @@ reconciliation, then normal ancillary reads and bulk caller history/candles in b
 admission layers. Account State/Orders, reconnect snapshots and Role/Mode/Spot
 use the reconciliation class; its 1,000-weight ceiling shares the critical reserve,
 while explicit fence/amend reads retain first rank. The three-slot financial bound
-stays in place. Startup fees/builder are queued until financial reads settle; a live
-placement can release its queued builder check with its ordinary class and bound. The 1,000-weight
+stays in place. Startup fees/builder are queued until financial reads settle; a settings
+check releases a queued builder read with its ordinary class, while an opening amend's
+approval read is critical and slot-free (TEAL-797). The 1,000-weight
 bucket refills at 1,000/min; noncritical work can occupy 800, reserving 200 for
 critical reads. Native refill is continuous. Pending native metadata supplies the
-closed class through the Hyperliquid-only WASM `httpReadClass` export; a caller
-orderStatus lookup stays bulk. Classes never enter HTTP bytes or grant authority.
+closed class through the Hyperliquid-only WASM `httpReadClass` export; the client-ID
+orderStatus lookup is critical, other caller history bulk (TEAL-797). Classes never enter HTTP bytes or grant authority.
 Weight-blocked preparations keep their leased FIFO position through dispatch.
 Candles retain their original 20 s native bound, capped by a shorter caller wait;
 queued expiry cannot turn into a late send. See `docs/plans/callers/hl-critical-read-priority.md`.
