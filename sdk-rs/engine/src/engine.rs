@@ -7947,6 +7947,24 @@ impl<V: Venue> Engine<V> {
                     );
                     return;
                 }
+                // TEAL-1255: Spot has no short, so such a buy would spend cash; nothing is sent.
+                if let Command::PlaceOrders { command, orders } = &command
+                    && let Some(reason) = orders.iter().find_map(|order| {
+                        order.position_only_buy().filter(|_| {
+                            cx.store
+                                .market(&order.symbol)
+                                .is_some_and(|market| market.is_spot == Some(true))
+                        })
+                    })
+                {
+                    cx.refuse_before_entry(
+                        *command,
+                        VenueError::new(reason)
+                            .kind(ErrorKind::InvalidInput)
+                            .outcome(crate::Outcome::NotSent),
+                    );
+                    return;
+                }
                 // TEAL-1181: the entry would fill later with no stop, so nothing is sent.
                 if let Command::PlaceOrders { command, orders } = &command
                     && self.venue.capabilities().refuses_resting_entry_legs

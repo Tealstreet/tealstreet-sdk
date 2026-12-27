@@ -84,10 +84,18 @@ fn spot_post_only_and_native_identity() {
     );
 }
 #[test]
-fn spot_drops_reduce_only_and_close_like_typescript() {
+fn spot_refuses_a_reduce_only_or_close_buy_and_sends_the_sell_plain() {
     for fields in [r#""reduceOnly":true"#, r#""close":true"#] {
         let mut h = ready(Variant::Spot);
         place(&mut h, vec![order(Variant::Spot, fields)]);
+        assert!(h.requests.is_empty(), "{fields}");
+        let refusal = h.result(77).unwrap().clone().unwrap_err();
+        assert!(refusal.contains("on a Spot buy"), "{fields}: {refusal}");
+
+        let mut h = ready(Variant::Spot);
+        let mut sell = order(Variant::Spot, fields);
+        sell.side = safe_cex_engine::model::OrderSide::Sell;
+        place(&mut h, vec![sell]);
         let r = h.take("/api/v3/order");
         assert!(r.url.contains("type=LIMIT"), "{fields}");
         assert!(!r.url.contains("reduceOnly"), "{fields}");
