@@ -27,7 +27,7 @@ use safe_cex_enforced_risk::cli_gate::read_store_book;
 use safe_cex_enforced_risk::host::client_order_id::{
     is_auto_stop_client_order_id, tag_auto_stop_client_order_id,
 };
-use safe_cex_enforced_risk::host::closed_trade::{SideAsk, SidePosition, TradesView};
+use safe_cex_enforced_risk::host::closed_trade::{SideAsk, SidePosition, TradesView, lists_live};
 use safe_cex_enforced_risk::host::maintainer::{
     Action, AmountLimits, Connection, CorePricing, Event, MAX_UNSEEN_REPLACEMENTS,
     MOVE_DEADLINE_MS, MaintainerState, OrdersRead, PassContext, PassStep, SendResult, SidePass,
@@ -471,6 +471,7 @@ struct Snapshot {
     positions_undated: u64,
     orders_loaded: bool,
     orders_stale: bool,
+    positions_stale: bool,
     account_orders_read_at: Option<f64>,
     orders_read_covers: Vec<OrdersReadCover>,
     market: Option<Market>,
@@ -634,7 +635,7 @@ fn follow_closed_trades(
         positions_loaded: loaded.positions,
         positions_complete: loaded.positions_complete,
         balance_loaded: loaded.balance,
-        live: private_live && !loaded.orders_stale,
+        live: lists_live(private_live, loaded.orders_stale, loaded.positions_stale),
         positions_requested_at: store.positions_requested_at,
         positions_undated: store.positions_undated,
         has_market: &|symbol| store.markets.contains_key(symbol),
@@ -713,6 +714,7 @@ impl Snapshot {
             positions_undated: store.positions_undated,
             orders_loaded: coverage.covers(store),
             orders_stale: loaded.orders_stale,
+            positions_stale: loaded.positions_stale,
             account_orders_read_at: store.account_orders_read_at,
             orders_read_covers: store.orders_read_covers.clone(),
             amount_limits: symbol
@@ -1328,6 +1330,7 @@ fn proven_flat(
         private_live: false,
         orders_loaded: coverage.covers(store),
         orders_stale: loaded.orders_stale,
+        positions_stale: loaded.positions_stale,
         account_orders_read_at: store.account_orders_read_at,
         orders_read: &|_| OrdersRead::Pending,
         market: None,
@@ -2344,6 +2347,7 @@ impl Resident {
             private_live: false,
             orders_loaded: self.coverage.covers(&store),
             orders_stale: loaded.orders_stale,
+            positions_stale: loaded.positions_stale,
             account_orders_read_at: store.account_orders_read_at,
             orders_read: &|_| OrdersRead::Pending,
             market: None,
@@ -2579,6 +2583,7 @@ impl Resident {
             private_live,
             orders_loaded: snapshot.orders_loaded,
             orders_stale: snapshot.orders_stale,
+            positions_stale: snapshot.positions_stale,
             account_orders_read_at: snapshot.account_orders_read_at,
             orders_read: &orders_read,
             market: snapshot.market.as_ref(),

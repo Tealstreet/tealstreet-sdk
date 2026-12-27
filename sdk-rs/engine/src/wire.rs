@@ -94,6 +94,7 @@ pub mod loaded_flag {
     pub const POSITIONS: u32 = 1 << 4;
     pub const POSITIONS_COMPLETE: u32 = 1 << 5;
     pub const ORDERS_STALE: u32 = 1 << 6;
+    pub const POSITIONS_STALE: u32 = 1 << 7;
 }
 
 /// Order enums packed into one u32, one field per byte:

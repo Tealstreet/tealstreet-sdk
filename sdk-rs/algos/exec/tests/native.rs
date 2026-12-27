@@ -595,6 +595,7 @@ fn wait_market(port: &Port) {
         positions: true,
         positions_complete: true,
         orders_stale: false,
+        positions_stale: false,
     });
     use safe_cex_engine::model::{Limits, Market, MinMax, Precision, Ticker};
     port.store.borrow_mut().markets.insert(
