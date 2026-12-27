@@ -1465,12 +1465,10 @@ fn a_rejected_order_reports_its_reason_once_from_the_stream() {
         e.drain_actions()
             .filter_map(|a| match a {
                 Action::Notice(safe_cex_engine::Notice::Event(event))
-                    if event.code == "order.rejected"
-                        && event
-                            .fields
-                            .iter()
-                            .any(|(name, _)| *name == "exchangeCancel") =>
+                    if event.code == "order.rejected" =>
                 {
+                    let mut names = event.fields.iter().map(|(name, _)| *name);
+                    assert!(names.any(|name| name == "exchangeCancel"), "{event:?}");
                     Some((event.level, event.message))
                 }
                 _ => None,

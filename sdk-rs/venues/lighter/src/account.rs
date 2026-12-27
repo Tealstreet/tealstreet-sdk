@@ -541,6 +541,13 @@ impl OrderRowError {
         Self::Invalid(error.to_string())
     }
 }
+fn cancel_reason(order: &Order) -> CancelReason {
+    match order.extra.as_ref().and_then(|extra| extra.reject_reason) {
+        Some(RejectReason::PostOnly) => CancelReason::PostOnly,
+        Some(RejectReason::ReduceOnly) => CancelReason::ReduceOnly,
+        _ => CancelReason::Other,
+    }
+}
 /// Native stream rejection with a readable post-only explanation.
 /// No notice for the user's own cancellation.
 fn rejection_error(raw: &RawValue, order: &Order) -> Option<VenueError> {
@@ -1757,9 +1764,12 @@ impl Lighter {
     ) {
         match self.map_order_row(cx, raw, market_hint, true) {
             Ok(order) => {
-                // A snapshot row proves a grouped leg by its own client order index.
+                // A snapshot row proves a grouped leg by its own client order index, once decided.
                 if let Some(order) = &order
                     && let Some(client_index) = client_order_index(raw)
+                    && self.group_leg(&client_index).is_none_or(|shape| {
+                        matches!(crate::trading::leg_decision(raw, shape), Some(Ok(())))
+                    })
                 {
                     census
                         .observed
@@ -2301,6 +2311,9 @@ impl Lighter {
         for (client_index, id, symbol) in census.observed {
             if !refused.contains(&symbol) {
                 self.note_client_order(&client_index, &id);
+                if self.group_leg(&client_index).is_some() {
+                    cx.order_accepted(&client_index);
+                }
                 self.trade_group_observed(cx, &client_index);
             }
         }
@@ -2796,6 +2809,9 @@ impl Lighter {
         if meaningful || frame.kind.starts_with("subscribed") {
             self.account.baselined = true;
         }
+        if frame.kind.starts_with("subscribed") && channel.starts_with("account_all_orders") {
+            cx.order_stream_live();
+        }
         if meaningful {
             self.account.connection.last_payload = Some(cx.now);
             self.account.connection.recovery_started = None;
@@ -2845,12 +2861,37 @@ impl Lighter {
                         self.note_order_write(&order.id, venue_time);
                     }
                     let client_index = client_order_index(row);
+                    let group_leg = client_index
+                        .as_deref()
+                        .and_then(|index| Some((index, self.group_leg(index)?)));
+                    let mut proves_leg = true;
+                    if let Some((index, shape)) = group_leg {
+                        // The placement returned the client index, so its decision names that.
+                        match crate::trading::leg_decision(row, shape) {
+                            Some(Ok(())) => cx.order_accepted(index),
+                            Some(Err(error)) if !self.account.suppressed.contains(&order.id) => {
+                                let order = Order {
+                                    id: index.into(),
+                                    ..order.clone()
+                                };
+                                if crate::trading::ended_with_its_entry(&error) {
+                                    cx.leg_dropped(&order, &error);
+                                } else {
+                                    cx.exchange_cancelled(&order, cancel_reason(&order), &error);
+                                }
+                            }
+                            Some(Err(_)) => {}
+                            None => proves_leg = false,
+                        }
+                    }
+                    let group_leg = group_leg.is_some();
                     self.trade_order_observed(
                         cx,
                         &order.id,
                         client_index.as_deref(),
                         order.filled,
                         order.status,
+                        proves_leg,
                     );
                     if self.account.suppressed.contains(&order.id) {
                         return;
@@ -2867,17 +2908,12 @@ impl Lighter {
                         .order_revision
                         .insert(order.id.clone(), self.account.revision);
                     if order.status == OrderStatus::Canceled
+                        && !group_leg
                         && cx.now - order.last_update <= 5_000.0
                         && cx.now - self.account.connection.connected_at > 5_000.0
                         && let Some(error) = rejection_error(row, &order)
                     {
-                        let refused = order.extra.as_ref().and_then(|extra| extra.reject_reason);
-                        let reason = match refused {
-                            Some(RejectReason::PostOnly) => CancelReason::PostOnly,
-                            Some(RejectReason::ReduceOnly) => CancelReason::ReduceOnly,
-                            _ => CancelReason::Other,
-                        };
-                        cx.exchange_cancelled(&order, reason, &error);
+                        cx.exchange_cancelled(&order, cancel_reason(&order), &error);
                     }
                     if matches!(order.status, OrderStatus::Canceled | OrderStatus::Closed) {
                         self.protection.originals.remove(&order.id);

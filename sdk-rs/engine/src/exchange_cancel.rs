@@ -32,7 +32,7 @@ pub enum CancelReason {
     Delisted,
     Liquidated,
     VaultWithdrawal,
-    /// A closing market order the venue dropped whole because the position was smaller.
+    /// A closing order the venue dropped whole because the position was smaller.
     LargerThanPosition,
     /// Any other reason: apps show the venue's own text.
     Other,
@@ -125,17 +125,7 @@ impl CoreCx<'_> {
                     OrderSide::Sell => "sell",
                 }),
             ),
-            (
-                "orderType",
-                Value::StaticStr(match order.kind {
-                    OrderType::Market => "market",
-                    OrderType::Limit => "limit",
-                    OrderType::Conditional => "conditional",
-                    OrderType::StopLoss => "stop_market",
-                    OrderType::TakeProfit => "take_profit_market",
-                    OrderType::TrailingStopLoss => "trailing_stop_market",
-                }),
-            ),
+            ("orderType", Value::StaticStr(order.kind.as_str())),
         ];
         if let Some(id) = &order.client_order_id {
             fields.push(("clientOrderId", id.as_str().into()));

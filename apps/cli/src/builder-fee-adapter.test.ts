@@ -45,8 +45,8 @@ const account = {
 } as ExchangeAccountConfig;
 
 it.each([
-  [true, { builderFeeExempt: true }],
-  [false, { builderFeeExempt: false }],
+  [true, { builderFeeExempt: true, confirmPlacements: true }],
+  [false, { builderFeeExempt: false, confirmPlacements: true }],
 ])('builds the engine with builderFeeExempt=%s', async (exempt, overrides) => {
   factory.exempt.mockResolvedValue(exempt);
   const { createStandalonePlatformAdapter } = await import('./platform-adapter');

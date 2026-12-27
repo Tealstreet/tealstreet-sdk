@@ -4,13 +4,48 @@ use crate::{Connection, MexcFutures, Pending, WS, sign, wire::*};
 use safe_cex_engine::ControlFrame;
 use safe_cex_engine::Level;
 use safe_cex_engine::coverage::{RowReports, SnapshotBuilder};
-use safe_cex_engine::error::{ErrorKind, VenueError};
+use safe_cex_engine::error::{ErrorKind, Outcome, VenueError};
+use safe_cex_engine::exchange_cancel::CancelReason;
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
 use safe_cex_engine::socket::{Config, Supervisor, Tick};
 use safe_cex_engine::{Cx, Fill, FillFinancials, Method, Response, SocketId, TimerId};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+/// Why MEXC ended an order without filling it (contract order `errorCode`).
+/// https://www.mexc.com/api-docs/futures/account-and-trading-endpoints
+fn refusal(order: &Order, error: f64) -> (CancelReason, VenueError) {
+    let venue_text = format!("errorCode {error}");
+    let message = format!("MEXC canceled order {}: {venue_text}", order.id);
+    let (cause, reason) = match error {
+        20.0 => {
+            return (
+                CancelReason::PostOnly,
+                VenueError::post_only_refused(message, venue_text),
+            );
+        }
+        2.0 => (CancelReason::Margin, "not enough balance"),
+        3.0 => (CancelReason::ReduceOnly, "there is no position to reduce"),
+        4.0 => (
+            CancelReason::LargerThanPosition,
+            "it is larger than the position",
+        ),
+        7.0 => (CancelReason::Other, "it is over the risk limit"),
+        11.0 => (CancelReason::Other, "the contract is not open for trading"),
+        18.0 | 19.0 => (CancelReason::Other, "it could not fill at this price"),
+        _ => (CancelReason::Other, ""),
+    };
+    let error = VenueError::new(if reason.is_empty() {
+        message
+    } else {
+        format!("{message} ({reason})")
+    })
+    .kind(ErrorKind::Rejected)
+    .outcome(Outcome::Rejected)
+    .venue_message(venue_text);
+    (cause, error)
+}
 
 #[derive(Clone, Copy, Default)]
 pub struct Rails {
@@ -321,6 +356,7 @@ impl MexcFutures {
                 }
                 self.account.authenticated = true;
                 self.account.supervisor.authenticated(cx);
+                cx.order_stream_live();
                 if let Some(socket) = self.account.private.socket {
                     cx.send(socket,ControlFrame::subscription(r#"{"method":"personal.filter","param":{"filters":[{"filter":"order"},{"filter":"order.deal"},{"filter":"position"},{"filter":"asset"},{"filter":"plan.order"},{"filter":"stop.order"},{"filter":"stop.planorder"}]}}"#));
                 }
@@ -387,14 +423,16 @@ impl MexcFutures {
                     return;
                 };
                 let error = raw.error_code;
+                // An ordinary order in state 1 is not decided yet; a plan in state 1 is waiting.
+                let undecided = scope == Scope::Regular && raw.state == 1.0;
                 if let Some(order) = self.map_order(cx, &raw, scope) {
                     if order.status == OrderStatus::Canceled && error > 0.0 && order.filled == 0.0 {
-                        let error = safe_cex_engine::VenueError::new(format!(
-                            "MEXC canceled order {}: errorCode {error}",
-                            order.id
-                        ))
-                        .venue_message(format!("errorCode {error}"));
-                        cx.exchange_cancelled_row(Some(&order), &error);
+                        let (reason, error) = refusal(&order, error);
+                        cx.exchange_cancelled(&order, reason, &error);
+                    } else if !undecided
+                        && (order.status != OrderStatus::Canceled || order.filled > 0.0)
+                    {
+                        cx.order_accepted(&order.id);
                     }
                     self.apply_order(cx, order, scope, revision);
                 }

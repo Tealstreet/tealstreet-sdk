@@ -130,22 +130,6 @@ fn startup() -> (
     )
 }
 
-fn handoff_actions(engine: &mut Engine<Okx>, now: f64) -> Vec<Action> {
-    let mut output = prepared(engine, now);
-    let wakeups: Vec<_> = output
-        .iter()
-        .filter_map(|action| match action {
-            Action::SetTimer { timer, at_ms } if *at_ms == now => Some(*timer),
-            _ => None,
-        })
-        .collect();
-    for timer in wakeups {
-        engine.handle(now, Event::TimerFired { timer });
-        output.extend(prepared(engine, now));
-    }
-    output
-}
-
 fn complete(e: &mut Engine<Okx>, mut requests: Vec<Action>, orders: &str, at: f64) {
     while let Some(a) = requests.pop() {
         let Action::Http(r) = &a else {
@@ -1387,22 +1371,38 @@ fn a_resting_triggered_child_links_on_its_fill_and_a_plain_order_never_does() {
 
 #[test]
 fn a_failed_algo_is_reported_once_and_ends() {
-    for state in ["order_failed", "partially_failed"] {
+    let stop = r#"{"instId":"BTC-USDT-SWAP","algoId":"algo5","ordType":"conditional","state":"live","side":"sell","sz":"4","slTriggerPx":"36000","slOrdPx":"-1","reduceOnly":"true"}"#;
+    // A pair fails as one, so its notice names neither leg.
+    let pair = stop.replace("conditional", "oco").replace(
+        r#""reduceOnly""#,
+        r#""tpTriggerPx":"42000","tpOrdPx":"-1","reduceOnly""#,
+    );
+    for (state, row, kind) in [
+        ("order_failed", stop, Some("stop_market")),
+        ("partially_failed", stop, Some("stop_market")),
+        ("order_failed", &pair, None),
+    ] {
         let (mut e, _, business, pending) = startup();
         complete(&mut e, pending, "", 5.0);
-        let row = r#"{"instId":"BTC-USDT-SWAP","algoId":"algo5","ordType":"conditional","state":"live","side":"sell","sz":"4","slTriggerPx":"36000","slOrdPx":"-1","reduceOnly":"true"}"#;
         let frame = |row: &str| format!(r#"{{"arg":{{"channel":"orders-algo"}},"data":[{row}]}}"#);
         ws(&mut e, business, &frame(row));
         actions(&mut e);
         let failed = row.replace("\"live\"", &format!("\"{state}\""));
         ws(&mut e, business, &frame(&failed));
         ws(&mut e, business, &frame(&failed));
-        let notices = actions(&mut e)
-            .iter()
-            .filter(|a| matches!(a, Action::Notice(Notice::Event(event)) if event.level == Level::Error && event.message.contains("algo5")
-                && event.fields.contains(&("orderType", "stop_market".into()))))
-            .count();
-        assert_eq!(notices, 1, "{state}");
+        let told: Vec<_> = actions(&mut e)
+            .into_iter()
+            .filter_map(|a| match a {
+                Action::Notice(Notice::Event(event)) if event.code == "order.rejected" => {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told.len(), 1, "{state} {told:?}");
+        assert!(told[0].message.contains("algo5"));
+        let named = told[0].fields.iter().find(|(name, _)| *name == "orderType");
+        assert_eq!(named.map(|(_, value)| value), kind.map(Into::into).as_ref());
         assert_eq!(
             e.store().order("algo5_sl").unwrap().status,
             safe_cex_engine::model::OrderStatus::Canceled,
@@ -1551,10 +1551,17 @@ fn a_stop_row_carries_its_algo_client_id_from_rest_and_ws() {
 /// TEAL-933: OKX sends stop orders on the Business socket, so losing it hides them too.
 #[test]
 fn losing_the_stop_order_socket_marks_loaded_orders_stale() {
-    let (mut e, _, business, pending) = startup();
+    let (mut e, private, business, mut pending) = startup();
+    for (socket, topic) in [
+        (private, "orders"),
+        (business, "orders-algo"),
+        (business, "algo-advance"),
+    ] {
+        pending.extend(acknowledge_order_topic(&mut e, socket, 4., topic, "SWAP"));
+    }
     for action in pending
         .iter()
-        .filter(|a| !is_get(a, "/api/v5/account/config"))
+        .filter(|a| matches!(a, Action::Http(_)) && !is_get(a, "/api/v5/account/config"))
     {
         reply(&mut e, action, &envelope(""), 5.);
     }
