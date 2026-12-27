@@ -954,6 +954,8 @@ impl<P> Cx<'_, P> {
                     PendingHttp {
                         #[cfg(not(target_arch = "wasm32"))]
                         budget_write_owned: self.io.core.budget_write_owned(),
+                        #[cfg(not(feature = "order-locks"))]
+                        asked: self.now,
                         startup,
                         value: pending,
                         auth: None,

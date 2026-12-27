@@ -59,11 +59,18 @@ impl Venue for TestVenue {
     fn export_restart_state(&mut self, store: &safe_cex_engine::Store) -> Option<Vec<u8>> {
         Some(self.trading.export_restart_links(store))
     }
-    fn restore_restart_state(&mut self, _store: &safe_cex_engine::Store, state: &[u8]) -> bool {
+    fn restore_restart_state(
+        &mut self,
+        _store: &safe_cex_engine::Store,
+        state: &[u8],
+    ) -> Result<(), safe_cex_engine::restart_state::Refusal> {
         self.trading.restore_restart_links(state)
     }
     fn order_limit(&self) -> Option<safe_cex_engine::OrderLimit> {
         safe_cex_venue_bingx::Bingx::new(Default::default()).order_limit()
+    }
+    fn restart_link_count(&self) -> Option<u32> {
+        Some(self.trading.restart_link_count())
     }
     // As `Bingx`: its native trigger kind decides and it checks the trigger itself.
     fn judges_protective_amend(
