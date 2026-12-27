@@ -7,6 +7,17 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-27 — #4626 raises the Backpack and Bybit and Paradex ceilings
+
+fix(engine): refuse a stop size that rounds to zero in a batch (TEAL-1165) CI measured `4e17886075` at the sizes below. Each cap is rule 17 on that: plus the
+10240 B reserve, rounded up to a KiB.
+
+| module | PR B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| backpack | [2469038](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52177732127/job/161351292602) | 2468864 | 2480128 |
+| bybit | [3061949](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52177732127/job/161351292477) | 3061760 | 3073024 |
+| paradex | [2673551](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/52177732127/job/161351292506) | 2672640 | 2683904 |
+
 ## 2026-12-27 — combined ceiling for #4789 from CI's measurement on master
 
 CI measured the combined module at 22992259 B at `514e976c74`, this PR merged with master `774cb20944` (which
