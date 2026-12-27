@@ -142,7 +142,7 @@ fn hex(text: &str, width: usize, padded: bool) -> Result<Vec<u8>, String> {
         .collect()
 }
 
-fn address(text: Option<&str>) -> Result<String, String> {
+pub(super) fn address(text: Option<&str>) -> Result<String, String> {
     let public = PublicKey::new(Family::Ethereum, &hex(text.ok_or(INVALID)?, 20, false)?)
         .map_err(|_| INVALID)?;
     Ok(format!("0x{}", safe_cex_crypto::hex(public.as_bytes())))
@@ -150,7 +150,7 @@ fn address(text: Option<&str>) -> Result<String, String> {
 
 /// Master's Hyperliquid engine read `key` and `vault` with or without `0x`
 /// (`ethereum::get_address`), so identity accepts both spellings; Derive too.
-fn prefixed(text: &str) -> String {
+pub(super) fn prefixed(text: &str) -> String {
     if text.starts_with("0x") || text.starts_with("0X") {
         text.to_owned()
     } else {
