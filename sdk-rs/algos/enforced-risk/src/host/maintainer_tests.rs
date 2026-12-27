@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::host::fixtures::*;
+use crate::host::state::OWNERSHIP_GIVE_UP_MS;
 use crate::host::telemetry::UNPROTECTED_REPORT_AFTER_MS;
 use crate::settings::MaxLoss;
 use crate::types::OrderExtra;
@@ -4786,4 +4787,261 @@ fn several_leftover_coinbase_stops_are_counted_and_the_last_is_named() {
     }
     let perp = closed(true, "BTC_USDC-PERPETUAL");
     assert!(perp.cancelled().len() > 2 && perp.warnings().is_empty());
+}
+
+fn lifecycle_of(world: &World) -> Vec<(String, String)> {
+    of_type(&world.records(), "lifecycle")
+        .into_iter()
+        .map(|r| {
+            let text = |key: &str| r[key].as_str().unwrap_or_default().to_owned();
+            (text("event"), text("orderId"))
+        })
+        .collect()
+}
+
+// TEAL-1036: `record_plan` gates its observation on a complete order list, so a stop an out-of-date
+// one misses is not gone. The control is the complete list without it.
+#[test]
+fn a_plan_on_an_out_of_date_list_calls_no_stop_gone() {
+    let mut world = World::new();
+    world.set_orders(vec![stop("a", 58_000.0)]);
+    world.pass();
+    world.clear();
+    world.orders_stale = true;
+    world.set_orders(Vec::new());
+    world.pass();
+    assert_eq!(lifecycle_of(&world), []);
+    world.orders_stale = false;
+    world.set_orders(vec![stop("a", 58_000.0)]);
+    world.pass();
+    assert_eq!(lifecycle_of(&world), [], "it never left");
+    world.set_orders(Vec::new());
+    world.pass();
+    assert_eq!(
+        lifecycle_of(&world),
+        [("stopGone".to_owned(), "a".to_owned())]
+    );
+}
+
+// TEAL-1036: an out-of-date order list opens no window and reports none, since it may miss the stop.
+// A window already open waits, and is reported once a complete list still shows no stop.
+#[test]
+fn an_out_of_date_list_opens_and_reports_no_window() {
+    let refusing = || {
+        let mut world = World::new();
+        world.state.mark_auto_stop_ownership_fresh();
+        world.set_orders(Vec::new());
+        world.venue = Box::new(refused_by_venue);
+        world
+    };
+    let look = |world: &mut World| {
+        world.maintainer.check_unprotected(world.now);
+        world.events.extend(world.maintainer.take_events());
+        of_type(&world.records(), "unprotected")
+            .iter()
+            .map(|r| r["phase"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let mut world = refusing();
+    world.orders_stale = true;
+    world.pass();
+    world.advance(UNPROTECTED_REPORT_AFTER_MS);
+    assert!(look(&mut world).is_empty());
+
+    let mut world = refusing();
+    world.pass();
+    world.advance(1_000.0);
+    world.orders_stale = true;
+    world.pass();
+    world.advance(UNPROTECTED_REPORT_AFTER_MS);
+    assert_eq!(look(&mut world), ["start"], "it may hold one by now");
+    assert_eq!(world.maintainer.next_unprotected_overdue(), None);
+    world.orders_stale = false;
+    world.pass();
+    assert_eq!(look(&mut world), ["start", "overdue"]);
+}
+
+// TEAL-1036: a restarted resident is delivered the ids of its own untagged stops, so it takes none of
+// them over. The page keeps the web's record of it.
+#[test]
+fn a_restarted_resident_takes_over_none_of_its_own_stops() {
+    let adopted = |resident: bool| {
+        let mut world = World::new();
+        world.state = AutoStopState::new(
+            mode(),
+            &json!({ "ids": { ACCOUNT: { "a": T0 - 1_000.0 } } }),
+            &json!({}),
+            &json!({}),
+        );
+        if resident {
+            world.state = world.state.resident();
+        }
+        world.set_orders(vec![untagged(stop("a", 58_000.0))]);
+        world.pass();
+        lifecycle_of(&world)
+    };
+    assert_eq!(adopted(true), []);
+    assert_eq!(adopted(false), [("adopted".to_owned(), "a".to_owned())]);
+}
+
+/// A whole stop or take profit of an Orderly position's pair, as the venue lists it: untagged, under
+/// its pair's group.
+fn orderly_leg(id: &str, group: &str, price: f64) -> Order {
+    let mut leg = untagged(stop(id, price));
+    leg.parent_id = Some(group.into());
+    leg.extra = Some(OrderExtra {
+        stop_scope: Some(crate::types::OrderStopScope::Standalone),
+        conditional_order_price: None,
+        filled_in_placement_units: None,
+    });
+    if id.starts_with("tp") {
+        leg.order_type = OrderType::TakeProfit;
+    }
+    leg
+}
+
+/// An Orderly resident whose own stop `stop` rests at 58,000 beside `with`.
+fn orderly_resident(with: &[Order]) -> World {
+    let mut world = World::new();
+    world.state = state().resident();
+    world.exchange = "woofi".into();
+    world.set_orders(Vec::new());
+    world.pass();
+    assert_eq!(world.placed(), vec![(58_000.0, 0.0)]);
+    let mut orders = vec![orderly_leg("stop", "g1", 58_000.0)];
+    orders.extend_from_slice(with);
+    world.set_orders(orders);
+    world.advance(1_000.0);
+    world.pass();
+    world.clear();
+    world
+}
+
+/// Lists `orders`, then plans a tighter stop; the stops it moves, having written nothing else.
+fn orderly_moves(world: &mut World, orders: &[Order]) -> Vec<String> {
+    world.set_orders(orders.to_vec());
+    world.advance(1_000.0);
+    world.pass();
+    world.pricing.price.set(58_500.0);
+    world.advance(OWNERSHIP_GIVE_UP_MS + 1_000.0);
+    world.pass();
+    assert_eq!(world.amends().len(), world.sent.len(), "{:?}", world.sent);
+    placed_ids(world)
+}
+
+// TEAL-1005: a take profit joining, leaving or changing makes Orderly rebuild the pair, and the
+// resident goes on moving its own stop under the new id.
+#[test]
+fn orderly_resident_moves_its_rebuilt_stop() {
+    let rebuilt = orderly_leg("rebuilt", "g2", 58_000.0);
+    let before = orderly_leg("tp-1", "g1", 70_000.0);
+    let after = orderly_leg("tp-2", "g2", 70_000.0);
+    for (with, now) in [
+        (vec![], vec![rebuilt.clone(), after.clone()]),
+        (vec![before.clone()], vec![rebuilt.clone()]),
+        (vec![before.clone()], vec![rebuilt.clone(), after.clone()]),
+    ] {
+        let mut world = orderly_resident(&with);
+        assert_eq!(orderly_moves(&mut world, &now), ["rebuilt"], "{now:?}");
+    }
+
+    // the take profit's row may come in a frame of its own, after the stop's or before it
+    let mut world = orderly_resident(&[]);
+    world.set_orders(vec![rebuilt.clone()]);
+    world.advance(1_000.0);
+    world.pass();
+    assert!(world.sent.is_empty(), "{:?}", world.sent);
+    assert_eq!(
+        orderly_moves(&mut world, &[rebuilt.clone(), after.clone()]),
+        ["rebuilt"]
+    );
+    let mut world = orderly_resident(&[]);
+    world.set_orders(vec![orderly_leg("stop", "g1", 58_000.0), after.clone()]);
+    world.advance(1_000.0);
+    world.pass();
+    assert_eq!(orderly_moves(&mut world, &[rebuilt, after]), ["rebuilt"]);
+}
+
+// TEAL-1005: at the resident's own price a stop is still the trader's unless a rebuild explains it.
+#[test]
+fn orderly_resident_leaves_a_stop_no_rebuild_explains() {
+    let theirs = orderly_leg("theirs", "g2", 58_000.0);
+    let take_profit = orderly_leg("tp-2", "g2", 70_000.0);
+    let pair = [theirs.clone(), take_profit.clone()];
+
+    let mut world = orderly_resident(&[]);
+    assert!(
+        orderly_moves(&mut world, &pair[..1]).is_empty(),
+        "no take profit changed"
+    );
+    let mut world = orderly_resident(&[]);
+    let elsewhere = [orderly_leg("theirs", "g2", 57_990.0), take_profit.clone()];
+    assert!(
+        orderly_moves(&mut world, &elsewhere).is_empty(),
+        "another price"
+    );
+    let mut world = orderly_resident(std::slice::from_ref(&theirs));
+    assert!(
+        orderly_moves(&mut world, &pair).is_empty(),
+        "listed beside the resident's own"
+    );
+    let mut world = orderly_resident(&[]);
+    world.set_orders(Vec::new());
+    world.advance(1_000.0);
+    world.venue = Box::new(|_, _| fail("refused"));
+    world.pass();
+    world.clear();
+    world.advance(OWNERSHIP_GIVE_UP_MS);
+    assert!(
+        orderly_moves(&mut world, &pair).is_empty(),
+        "long after the resident's own left"
+    );
+    let mut world = orderly_resident(&[]);
+    let positions = std::mem::take(&mut world.positions);
+    world.set_orders(Vec::new());
+    world.pass();
+    world.positions = positions;
+    world.clear();
+    assert!(orderly_moves(&mut world, &pair).is_empty(), "another trade");
+}
+
+// TEAL-1005: a trader's claim on the rebuilt stop, or on the one it stands for, wins whenever it is
+// heard, though its time is before the resident first saw the rebuilt one.
+#[test]
+fn orderly_resident_yields_a_rebuilt_stop_to_any_claim() {
+    let pair = [
+        orderly_leg("rebuilt", "g2", 58_000.0),
+        orderly_leg("tp-2", "g2", 70_000.0),
+    ];
+    for claimed in ["rebuilt", "stop"] {
+        for heard_first in [true, false] {
+            let mut world = orderly_resident(&[]);
+            let at = world.now + 1.0;
+            if !heard_first {
+                world.set_orders(pair.to_vec());
+                world.advance(1_000.0);
+                world.pass();
+                let own = Rc::clone(&world.orders[0]);
+                let orders = world.orders.clone();
+                assert!(
+                    world
+                        .state
+                        .owns_auto_stop(&own, &orders, ACCOUNT, world.now)
+                );
+            }
+            world
+                .state
+                .set_stored_owned(&json!({ "disowned": { ACCOUNT: { claimed: at } } }));
+            assert!(
+                orderly_moves(&mut world, &pair).is_empty(),
+                "{claimed} {heard_first}"
+            );
+            assert!(
+                world
+                    .state
+                    .scoped_own_stops(ACCOUNT)
+                    .all(|s| s.id != "rebuilt")
+            );
+        }
+    }
 }

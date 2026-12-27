@@ -955,6 +955,17 @@ pub fn plan_side(
     state.adopt_own_legs_after_fill(account, view.exchange_name, orders, now);
     state.adopt_own_stops_placed_again(account, view.exchange_name, orders, now);
     state.adopt_legacy_auto_stops(account, view.exchange_name, orders, view.orders_loaded, now);
+    if view.orders_loaded && !view.orders_stale {
+        state.follow_rebuilt_slot_stop(
+            account,
+            view.exchange_name,
+            orders,
+            symbol,
+            side,
+            open,
+            now,
+        );
+    }
     let working: Vec<Rc<Order>> = orders.iter().filter(|o| is_working(o)).cloned().collect();
     let stops: Vec<Rc<Order>> = working
         .iter()
@@ -1353,6 +1364,7 @@ impl MaintainerState {
     /// stops (stops taken over, stops gone).
     fn record_plan(
         &mut self,
+        state: &AutoStopState,
         k: &str,
         view: &StoreView<'_>,
         plan: &SidePlan,
@@ -1369,8 +1381,9 @@ impl MaintainerState {
                 .stops
                 .iter()
                 .map(|o| {
-                    let tagged = is_auto_stop_client_order_id(o.client_order_id.as_deref());
-                    (o.id.clone(), tagged, stop_trigger_of(o))
+                    let own = is_auto_stop_client_order_id(o.client_order_id.as_deref())
+                        || state.resident_knows_own(&side.account, o);
+                    (o.id.clone(), own, stop_trigger_of(o))
                 })
                 .collect();
             let complete = view.orders_loaded && !view.orders_stale;
@@ -1416,6 +1429,13 @@ impl MaintainerState {
                         .telemetry
                         .protected(k, WindowEnd::StopLive, now, &mut self.events);
                 }
+                // a list still loading, or out of date and still waited on, misses live stops (TEAL-1036)
+                let settled = !view.orders_stale
+                    || (self.stale_orders.contains_key(&side.account)
+                        && self.stale_orders_wait_ends(&side.account, now).is_none());
+                if !(view.orders_loaded && settled) {
+                    return self.telemetry.protection_unread(k);
+                }
                 let reason = reason.unwrap_or(if self.first_stop_refusals.contains_key(m) {
                     UnprotectedReason::PlacementRejected
                 } else if self.whole_pending(k, now) {
@@ -1438,6 +1458,17 @@ impl MaintainerState {
             self.telemetry
                 .retry(k, &side, action, delay, now, &mut self.events);
         }
+    }
+
+    /// The venue answered the amend of stop `old` on side `k` with the orders in its place (`ids`):
+    /// recorded as neither a stop gone nor one taken over (TEAL-1036).
+    pub fn note_stop_replaced(
+        &mut self,
+        k: &str,
+        old: &str,
+        ids: impl IntoIterator<Item = String>,
+    ) {
+        self.telemetry.stop_replaced(k, old, ids);
     }
 
     /// TEAL-631: records each unprotected window open `UNPROTECTED_REPORT_AFTER_MS` as overdue,
@@ -2279,7 +2310,13 @@ impl MaintainerState {
                 now,
                 &mut self.events,
             );
-            self.telemetry.forget_sides_beyond(account, &kept);
+            self.telemetry.forget_sides_beyond(
+                account,
+                &kept,
+                orders_loaded && !orders_stale,
+                now,
+                &mut self.events,
+            );
         }
         symbols
     }
@@ -3057,7 +3094,8 @@ impl SidePass {
             now,
         );
         if let Some(plan) = &plan {
-            ctx.maintainer.record_plan(&k, &view, plan, true, now);
+            ctx.maintainer
+                .record_plan(ctx.state, &k, &view, plan, true, now);
             ctx.maintainer.observe_side_trigger(
                 ctx.state,
                 &k,
@@ -3476,6 +3514,7 @@ impl SidePass {
             ctx.now,
         )?;
         ctx.maintainer.record_plan(
+            ctx.state,
             &self.k,
             &view,
             &plan,

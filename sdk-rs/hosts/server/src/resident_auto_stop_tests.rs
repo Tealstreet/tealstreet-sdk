@@ -8126,3 +8126,53 @@ async fn a_restarted_resident_knows_its_stop_from_the_saved_ids() {
         );
     }
 }
+
+/// The `lifecycle` records in `lines`, as `event=... orderId=...` pairs.
+fn stop_records(lines: &[String]) -> Vec<(&'static str, bool)> {
+    lines
+        .iter()
+        .filter(|line| line.contains("auto-sl lifecycle"))
+        .filter_map(|line| {
+            let event = ["stopGone", "adopted"]
+                .into_iter()
+                .find(|event| line.contains(&format!("event={event} ")))?;
+            Some((event, line.contains("positionOpen=false")))
+        })
+        .collect()
+}
+
+// TEAL-1036: the resident tells the records of a stop its amend replaced, and of one that closed the
+// whole position between two rounds. The control is a stop that left an open position.
+#[tokio::test]
+async fn a_replaced_stop_leaves_no_false_record_and_a_closing_one_leaves_its_own() {
+    let clock = ClockGuard::at(1_200_000.0);
+    let mut world = own_stop_to_move(Box::new(|command| match command {
+        Command::PlaceOrders { .. } => Ok(r#"["auto-9"]"#.to_owned()),
+        _ => Ok(r#"["auto-2"]"#.to_owned()),
+    }))
+    .await;
+    let log = crate::state::log_capture::capture();
+    world.round(true).await;
+    let amended = match &world.venue.sent.borrow()[1] {
+        Command::AmendOrder { price, .. } => price.unwrap(),
+        other => panic!("{other:?}"),
+    };
+    rest(&world, vec![full_stop_at("auto-2", amended)]);
+    clock.set(1_201_000.0);
+    world.round(true).await;
+    assert_eq!(stop_records(&log.finish()), []);
+
+    for closes in [true, false] {
+        let log = crate::state::log_capture::capture();
+        rest(&world, vec![full_stop_at("auto-2", amended)]);
+        world.round(true).await;
+        let position = world.venue.store.borrow().positions[0].clone();
+        rest(&world, Vec::new());
+        if closes {
+            world.venue.store.borrow_mut().positions.clear();
+        }
+        world.round(true).await;
+        assert_eq!(stop_records(&log.finish()), [("stopGone", closes)]);
+        world.venue.store.borrow_mut().positions = vec![position];
+    }
+}

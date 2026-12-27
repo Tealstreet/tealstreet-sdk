@@ -245,10 +245,14 @@ existing diagnostic path. No host builds them.
   maintainer did not place, once, even when it leaves the maintainer's stops and comes back),
   `stopGone` (gone without the maintainer's cancel: the venue cancelled it, it triggered or it
   filled) and `warning`. Stops are observed only on a loaded, current order list: one still
-  loading or stale records nothing.
+  loading or stale records nothing. A stop that closed the whole position before the next round is
+  recorded gone as its side is forgotten. A resident adopts no stop it placed, restored or was
+  delivered the id of (`resident_knows_own`), and a host tells the records of an amend the venue
+  answered with a new order (`note_stop_replaced`), so that is neither gone nor adopted (TEAL-1036).
 - **Unprotected windows.** An open side with no working standalone loss stop starts a window with
   its reason: the core's, `placementRejected`, `moveFailed`, `awaitingConfirmation`, `placing` or
-  `balanceUnread`.
+  `balanceUnread`. An order list not loaded, or stale and still waited on, starts none and holds back
+  an open one's report until a list can be read again (TEAL-1036).
   It ends with `stopLive`, `flat`, `inactive`, `excluded` or `handedOver`. A window still open after
   `UNPROTECTED_REPORT_AFTER_MS` (20 s) is recorded `overdue` once per episode, carrying its decision
   and the last venue error. The crate has no clock: the host calls

@@ -3159,6 +3159,10 @@ impl Resident {
             for id in &ids {
                 state.remember_own_auto_stop_on(id, &self.account, &symbol, guarded(side), now);
             }
+            let side_name = side_name(guarded(side));
+            let k = format!("{}\0{}\0{symbol}\0{side_name}", self.owner, self.account);
+            self.maintainer
+                .note_stop_replaced(&k, &target, ids.iter().cloned());
             let token = ours[&key];
             self.hold(key, token, Unresolved::new(&symbol, side, ids));
         } else {

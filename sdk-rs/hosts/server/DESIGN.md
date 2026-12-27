@@ -2207,8 +2207,18 @@ reserved on a fresh ledger. Plan of record: `REALTIME_EVENTS_v1` §14–15 in th
     the trigger Auto SL last kept there (`keep_own_slot_trigger_recorded`,
     `adopt_own_legs_after_fill`), which is how the page knows its own stop after a take profit
     rebuilds it under a new id. The resident has it off (`is_own_leg_after_fill` under
-    `AutoStopState::resident`, TEAL-871), so there a rebuilt stop reads as the trader's: the
+    `AutoStopState::resident`, TEAL-871), so on Bitunix a rebuilt stop reads as the trader's: the
     resident stands aside on that whole-stop slot rather than adopting by price.
+    **On Orderly it follows its own stop across a rebuild (TEAL-1005, `follow_rebuilt_slot_stop`).**
+    The price alone proves nothing, so all of this must hold on complete order lists: its own whole
+    stop was listed on that symbol and side at that trigger and is gone; the new one is the only whole
+    stop there and was never listed beside it; the pair's take profit changed with it, which is what
+    makes Orderly rebuild; it shows within 30 s, in the same open trade. A trader's claim on the new id
+    or on the one it replaced wins whenever it is heard, and a whole stop a client sends for the trader
+    ends the memory at once. What is left: a trader who, on Orderly's own site, replaces the stop
+    at exactly its price while also changing the take profit cannot be told apart, and that stop is
+    moved as Auto SL's, as it is on the page. The memory is this process's: a pair rebuilt while the box
+    was away, or before a rebuilt account's first look, reads as the trader's.
 - **Holders.** Any live socket that does not stand down makes the client the writer. A client that
   stands down (TEAL-838) keeps the resident writing beside it; one that maintains no Auto SL and
   sends no flag (an older mobile build) leaves nobody maintaining the account: it fails safe.
