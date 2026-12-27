@@ -17,6 +17,10 @@ happen in later TEAL-657 rows.
 | `cli_gate.rs`, `port.rs`                                                                | `packages/cli-core/src/order/enforcedRisk/` (`gateCliAlgoStart` and its book)                            |
 | `host/`                                                                                 | the web host's `apps/web/src/order/enforcedRisk{Opening,AutoStop,AutoStopState,AutoStopExclusion}.ts`    |
 
+`host::lease_key` derives the key a venue account's automation lease is held under (TEAL-750), byte
+for byte what the web's `autoStopLeaseKey` returns, so a page, the CLI and the resident contend for
+one key. Its tests pin keys the TypeScript produced. The TypeScript copy goes when the web calls this.
+
 `stop_trigger::auto_stop_trigger` is the one choice of an Auto SL stop's trigger source (TEAL-755):
 mark wherever the venue's exchange metadata lists it, else none, keeping the venue's default
 (after safe-cex `resolveEnforcedRiskStopTrigger`). Hosts send it as `sl_trigger_type`.
@@ -362,13 +366,14 @@ read, so it counts from its arrival.
 
 ### Auto SL resize amounts
 
-`host::maintainer::placement_amount_of` converts a sized stop's native target back to the amount
-its amend sends. On KuCoin Futures that amount is the replacement's total contracts, so the
-order's filled contracts (`filled / contract_size`, as the venue's replacement subtracts them) are
-added back. A stop with fills and no known multiplier refuses the resize (TEAL-866). The web's
-`placementAmountOf` can still convert there from `filledInPlacementUnits`, which the crate's
-`Order` does not carry. Every other venue scales by the row's own native ratio.
+`host::maintainer::placement_amount_of` turns the native size a stop should have into the amount
+its amend sends. On every venue that amount is the order's new native total, fills included, so the
+native fills are added to the size wanted. It is never scaled by the row's `remaining`, which is
+base on contract-sized venues: that sent Coinbase a base amount where it reads contracts (TEAL-866).
 
-KuCoin auto stops are Whole today, so the maintainer never computes this amount for KuCoin. If
-they become Sized, the venue's protective preflight still refuses to replace a partly filled stop
-before cancelling it; this keeps the amount right for the stops it does replace.
+Fills come from the venue's native count (`filled_in_placement_units`), else from `filled`. Beside
+native leaves, `filled` counts only where the two add up to `amount`: otherwise the row is in coins,
+and its fills are unknown (TEAL-1161). A stop whose fills cannot be read refuses the resize. The web's `placementAmountOf` follows the same rule.
+
+`every_sized_venue_resizes_by_native_total` runs every venue with sized auto stops through a pass,
+each with rows in the form its engine writes; a new sized venue must be added to its table.
