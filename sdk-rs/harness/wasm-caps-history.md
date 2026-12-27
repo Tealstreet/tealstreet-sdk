@@ -28,6 +28,18 @@ KiB. Bitget's own cap is unchanged.
 | --- | ---: | ---: | ---: |
 | combined | [20086842](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/51669531673/job/159719250064) | 20078592 | 20098048 |
 
+## 2026-12-26 — #4372 raises the Derive and combined ceilings
+
+Derive's read-only option catalogue, per-expiry snapshots and streaming quote fields (TEAL-432) link
+option commands, derivative metadata and option ticker frames into the Derive family. Both sizes are
+local release builds of this PR merged with master `fce64a645a`, with Rust 1.99.0, wasm-bindgen 0.2.129
+and Binaryen 132. Each cap is rule 17: plus the 10240 B reserve, rounded up to a KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| derive | 2368767 (local) | 2276352 | 2379776 |
+| combined | 20189225 (local) | 20114432 | 20200448 |
+
 ## 2026-12-26 — #4682 raises the combined ceiling
 
 The long scaled order fix (TEAL-1219) on a master already 10847 B under the combined cap. CI measured
