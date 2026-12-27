@@ -2813,7 +2813,8 @@ pub(crate) async fn run_with_identity(
                         }
                         // Dispatch admission is not proof that an asynchronous job or
                         // its venue writes completed. Ordinary algo events reconcile it.
-                        receipt.finish(Err(serde_json::json!({"message":"Your automated-order request was sent. Check its status before trying again.","outcome":"unknown"})));
+                        // `dispatched` stays internal: /health counts this apart from real unknowns (TEAL-1265).
+                        receipt.finish(Err(serde_json::json!({"message":"Your automated-order request was sent. Check its status before trying again.","outcome":"unknown","dispatched":true})));
                     }
                 }
                 Some(AlgoInput::Automation(run)) => {

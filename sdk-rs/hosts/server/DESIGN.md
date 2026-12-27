@@ -1403,7 +1403,10 @@ Router time is not on this line: the box sees a frame only once the router has
 forwarded it. `/health` `typedOutcomes` counts every typed `order.outcome` and
 `order.actionOutcome` this process handed to a live output (`settled`) and
 those that were `unknown`; the box-wide unknown rate is their ratio since
-`bootId` changed. Box Slack alerting stays deferred, so nothing alerts on it yet.
+`bootId` changed. A chase or TWAP start or edit handed to its job still reads
+`unknown` on the wire (its job reports the outcome), but counts as `dispatched`,
+never `unknown`; an algo receipt that was interrupted, expired or found no host
+stays `unknown` (TEAL-1265). Box Slack alerting stays deferred, so nothing alerts on it yet.
 
 ## Accounts and runtime (fe7lgm)
 
