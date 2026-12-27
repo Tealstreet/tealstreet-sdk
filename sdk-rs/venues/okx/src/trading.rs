@@ -1743,8 +1743,8 @@ impl Okx {
                 .take_profit
                 .map(|px| crate::spot::price(px, m))
                 .transpose()?;
-            p.sl_ord_px = Some("-1");
-            p.tp_ord_px = Some("-1");
+            p.sl_ord_px = Some("-1".into());
+            p.tp_ord_px = Some("-1".into());
             p.sl_trigger_px_type = Some("last");
             p.tp_trigger_px_type = Some("last");
             return Ok(p);
