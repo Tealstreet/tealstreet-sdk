@@ -381,6 +381,9 @@ impl Okx {
                 }
             }
             LifecycleEvent::Retired { epoch, .. } => {
+                if self.feed_channel(epoch.feed()) == Some(crate::account::PRIVATE) {
+                    self.positions_stream_lost(cx);
+                }
                 if self.feed_channel(epoch.feed()) == Some(PUBLIC) {
                     for (symbol, state) in &mut self.books {
                         let published = state.sequence.is_some() || !state.book.is_empty();

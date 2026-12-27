@@ -225,8 +225,16 @@ pub struct RiskValues {
     native_imr: f64,
     native_upl: f64,
 }
+/// The pages so far of one push that lists every position of an instrument type.
+struct PositionPages {
+    inst_type: String,
+    next: u64,
+    named: HashSet<String>,
+}
 struct Join {
     generation: u64,
+    /// `positions_heard` when the read was asked for.
+    positions_heard: u64,
     /// Owned rows on a market the catalogue does not list.
     unlisted: Vec<String>,
     positions: Option<SnapshotBuilder<String, (Position, RiskValues)>>,
@@ -294,6 +302,11 @@ pub struct AccountState {
     pub account_level: u8,
     pub revision: u64,
     position_versions: HashMap<String, u64>,
+    /// Counts position pushes and stream losses. A read asked for before the latest cannot
+    /// prove the list by itself.
+    pub(crate) positions_heard: u64,
+    positions_live: bool,
+    positions_pages: Option<PositionPages>,
     order_versions: HashMap<String, (u64, f64, bool)>,
     balance_version: u64,
     join: Option<Join>,
@@ -516,6 +529,7 @@ impl Okx {
             let generation = self.account.generation;
             self.account.join = Some(Join {
                 generation,
+                positions_heard: self.account.positions_heard,
                 unlisted: Vec::new(),
                 positions: None,
                 equity: None,
@@ -752,9 +766,6 @@ impl Okx {
         request: &mut Request,
         item: &str,
     ) {
-        if matches!(request, Request::Positions { .. }) {
-            cx.store.invalidate_positions();
-        }
         if !self.account_delivery_current(cx, request) {
             return;
         }
@@ -1451,13 +1462,15 @@ impl Okx {
                 .filter(|p| changed.contains(&p.id))
                 .cloned(),
         );
+        // Clean pushes that overtook this read are merged above, so a proven list stays proven.
+        let kept = cx.store.positions_complete();
+        let whole = !rejected && join.unlisted.is_empty();
+        let proven = kept || self.account.positions_heard == join.positions_heard;
         cx.store.set_positions(positions);
-        cx.store.reconcile_positions(
-            !rejected
-                && changed.is_empty()
-                && join.unlisted.is_empty()
-                && self.account.revision == join.position_version,
-        );
+        cx.store.reconcile_positions(whole && proven);
+        if whole && !proven {
+            self.arm_positions_reread(cx);
+        }
         if self.account.balance_version <= join.balance_version {
             let equity = join.equity.expect("equity ready");
             let mapped: Vec<String> = equity
@@ -1513,9 +1526,69 @@ impl Okx {
         }
         if fresh.predates(0, self.account.generation as u32) {
             self.reconcile(cx, false);
-        } else if self.account.fresh_positions_timer.is_none() {
+        } else {
+            self.arm_positions_reread(cx);
+        }
+    }
+
+    fn arm_positions_reread(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.fresh_positions_timer.is_none() && !cx.frame_fed() {
             self.account.fresh_positions_timer = Some(cx.set_timer(FRESH_POSITIONS_RETRY_MS));
         }
+    }
+
+    /// The list may be missing or misstating a position: a full read must prove it again.
+    pub(crate) fn positions_unproven(&mut self, cx: &mut Cx<'_, Pending>) {
+        cx.store.invalidate_positions();
+        self.arm_positions_reread(cx);
+    }
+
+    /// What changed while the private stream was down was never pushed.
+    pub(crate) fn positions_stream_lost(&mut self, cx: &mut Cx<'_, Pending>) {
+        if std::mem::take(&mut self.account.positions_live) {
+            self.positions_gap(cx);
+        }
+    }
+
+    fn positions_gap(&mut self, cx: &mut Cx<'_, Pending>) {
+        cx.store.invalidate_positions();
+        self.account.positions_heard += 1;
+        self.account.positions_pages = None;
+    }
+
+    /// Whether a push that lists every position, now read to its last page, leaves out one the
+    /// store holds. Any other push names only what changed.
+    fn position_left_out(
+        &mut self,
+        cx: &Cx<'_, Pending>,
+        message: &Message<'_>,
+        named: HashSet<String>,
+    ) -> bool {
+        let Some((page, last)) = message.snapshot_page() else {
+            return false;
+        };
+        let mut pages = match self.account.positions_pages.take() {
+            _ if page == 1 => PositionPages {
+                inst_type: message.arg.inst_type.to_owned(),
+                next: 1,
+                named: HashSet::new(),
+            },
+            Some(pages) if pages.next == page && pages.inst_type == message.arg.inst_type => pages,
+            _ => return false,
+        };
+        pages.next += 1;
+        pages.named.extend(named);
+        if !last {
+            self.account.positions_pages = Some(pages);
+            return false;
+        }
+        cx.store.positions().iter().any(|held| {
+            !pages.named.contains(&held.id)
+                && cx
+                    .store
+                    .market(&held.symbol)
+                    .is_some_and(|market| self.instrument_type(&market.id) == pages.inst_type)
+        })
     }
 
     pub(crate) fn account_failed(
@@ -1756,6 +1829,8 @@ impl Okx {
 
     pub(crate) fn socket_account_ready(&mut self, cx: &mut Cx<'_, Pending>, reopened: bool) {
         if self.account.configured {
+            self.positions_gap(cx);
+            self.account.positions_live = true;
             if reopened {
                 cx.orders_stream_resumed();
                 self.account.join = None;
@@ -1815,7 +1890,7 @@ impl Okx {
     pub(crate) fn account_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
         if self.account.fresh_positions_timer == Some(timer) {
             self.account.fresh_positions_timer = None;
-            if self.account.fresh_positions.owed(0) {
+            if self.account.fresh_positions.owed(0) || !cx.store.positions_complete() {
                 self.reconcile(cx, false);
             }
             return true;
@@ -2013,7 +2088,12 @@ impl Okx {
                         risk.upl = upl;
                     }
                 }
-                cx.store.set_positions(positions);
+                // In place: a price says nothing about which positions are open.
+                cx.store.update_positions(|held| {
+                    if let Some(valued) = positions.iter().find(|p| p.id == held.id) {
+                        held.clone_from(valued);
+                    }
+                });
             }
             self.recalculate(cx);
             self.account.ready = cx.store.loaded().positions
@@ -2412,15 +2492,18 @@ impl Okx {
             }
             "positions" => {
                 let mut valid = false;
+                let mut unread = false;
+                let mut named = HashSet::new();
                 let readable = serde_json::from_str::<Vec<PositionRow<'_>>>(data.get())
                     .is_err()
                     .then(|| readable_rows(data.get()))
                     .flatten();
                 let rows = readable.as_deref().unwrap_or(data.get());
-                let _ =
+                let decoded =
                     json::each::<PositionRow<'_>>(rows, |row| {
                         if let Some((p, risk)) = self.position(cx, &row) {
                             valid = true;
+                            named.insert(p.id.clone());
                             self.account.revision += 1;
                             self.account
                                 .position_versions
@@ -2432,14 +2515,19 @@ impl Okx {
                                 self.account.risk.insert(p.id.clone(), risk);
                             }
                             cx.store.upsert_position(p);
-                        } else if cx.store.market_by_id(row.inst_id).is_none()
-                            && row.pos.parse::<f64>().ok() != Some(0.0)
-                        {
+                        } else if cx.store.market_by_id(row.inst_id).is_some() {
+                            unread = true;
+                        } else if row.pos.parse::<f64>().ok() != Some(0.0) {
+                            // No read can prove a list holding a market we do not list.
+                            cx.store.invalidate_positions();
                             cx.notice(Level::Warn, code::SNAPSHOT_DISCARDED,
                             "OKX owned position market unavailable; preserving previous positions",
                         );
                         }
                     });
+                if self.position_left_out(cx, &message, named) || unread || decoded.is_err() {
+                    self.positions_unproven(cx);
+                }
                 if !valid {
                     return;
                 }

@@ -1199,7 +1199,7 @@ impl Venue for Okx {
         struct PositionChannel<'a> {
             channel: &'a str,
         }
-        if self.connections[channel]
+        let positions_push = self.connections[channel]
             .feed
             .is_some_and(|feed| cx.socket_authenticated(feed))
             && serde_json::from_str::<PositionTopic<'_>>(text).is_ok_and(|message| {
@@ -1210,12 +1210,16 @@ impl Venue for Okx {
                             r#""subscribe""# | r#""unsubscribe""# | r#""error""# | r#""login""#
                         )
                     })
-            })
-        {
-            cx.store.invalidate_positions();
+            });
+        if positions_push {
             self.account.revision += 1;
+            self.account.positions_heard += 1;
         }
-        let Ok(message) = serde_json::from_str::<wire::Message<'_>>(text) else {
+        let message = serde_json::from_str::<wire::Message<'_>>(text);
+        if positions_push && !message.as_ref().is_ok_and(|m| m.data.is_some()) {
+            self.positions_unproven(cx);
+        }
+        let Ok(message) = message else {
             return;
         };
         if message.event == "error" {
