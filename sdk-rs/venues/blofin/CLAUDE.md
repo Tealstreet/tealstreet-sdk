@@ -31,3 +31,12 @@ protection field reads as stored, and never for a leg edit (it reads its entry).
 
 BloFin sizes whole-position protection `-1`. Every row, TP/SL and trigger alike, lists it at amount 0, the
 amount it is placed with (TEAL-939); web knows a whole stop by that. `remaining_native` still carries the `-1`.
+
+`positions_complete` (TEAL-1252): only a full, clean `account/positions` read turns it on. Web takes a missing row on a
+complete list as a flat side and may treat its trade as closed, so nothing else may. A stream push keeps it on, or ends
+it: a row it cannot place, or a held position left out, which waits for a read. Live 2026-12-27, all 30 pushes held the
+whole list (three positions, two coins, one reconnect) and repeated it about every 2 s while anything was open, closed
+rows simply gone; BloFin documents that only for the first push. With the account's `multiPosition` switch on, one
+message may hold one of several positions, so there a push always ends it. A lost or renewed private stream ends it, and
+a read asked for before that fills the table but proves nothing. Ending it on every push made a flat account's first entry count twice in the
+web app and put its stop at half the distance. Pinned by `tests/positions_complete.rs`.

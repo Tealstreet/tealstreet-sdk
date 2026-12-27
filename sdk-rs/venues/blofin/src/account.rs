@@ -162,6 +162,8 @@ pub(crate) struct Account {
     pub connection: Connection,
     pub margin: Option<MarginType>,
     pub mode_loaded: bool,
+    /// Several positions may share a side, and one stream message may hold only one of them.
+    multi_position: bool,
     pub positions_revision: u64,
     pub balance_revision: u64,
     pub settings_revision: u64,
@@ -188,6 +190,9 @@ pub(crate) struct Account {
     account_busy: bool,
     /// Numbers every positions read, so `readPositions` can name one it may trust.
     positions_read: u32,
+    /// The latest read asked for before the stream was lost or renewed. What changed in
+    /// between reached neither, so reads up to it prove nothing.
+    positions_gap: u32,
     pub(crate) fresh_positions: FreshPositions,
     fresh_positions_timer: Option<TimerId>,
     /// The typed cause of the read failure being delivered, for its waiters.
@@ -863,10 +868,16 @@ impl Blofin {
     }
     pub(super) fn private_ready(&mut self, cx: &mut Cx<'_, Pending>) {
         self.account.authenticated = true;
+        self.positions_stream_gap(cx);
         if self.account.margin.is_some() && self.account.mode_loaded {
             self.refresh_account(cx);
             self.refresh_orders(cx, 1);
         }
+    }
+    /// The stream was lost or starts anew: only a read asked for from here proves the list whole.
+    pub(super) fn positions_stream_gap(&mut self, cx: &mut Cx<'_, Pending>) {
+        cx.store.invalidate_positions();
+        self.account.positions_gap = self.account.positions_read;
     }
     pub(super) fn private_auth_failure(&mut self, cx: &mut Cx<'_, Pending>, error: VenueError) {
         if !self.account.authenticated
@@ -931,9 +942,12 @@ impl Blofin {
     fn read_fresh_positions_again(&mut self, cx: &mut Cx<'_, Pending>, read: u32) {
         if self.account.fresh_positions.predates(0, read) {
             self.refresh_account(cx);
-        } else if self.account.fresh_positions.owed(0)
-            && self.account.fresh_positions_timer.is_none()
-        {
+        } else if self.account.fresh_positions.owed(0) {
+            self.arm_positions_reread(cx);
+        }
+    }
+    fn arm_positions_reread(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.fresh_positions_timer.is_none() {
             self.account.fresh_positions_timer = Some(cx.set_timer(FRESH_POSITIONS_RETRY_MS));
         }
     }
@@ -1356,8 +1370,8 @@ impl Blofin {
             last_update: None,
         })
     }
-    fn commit_positions(&mut self, cx: &mut Cx<'_, Pending>, positions: Vec<Position>) {
-        for p in &positions {
+    fn position_settings(&mut self, cx: &mut Cx<'_, Pending>, positions: &[Position]) {
+        for p in positions {
             cx.store.update_setting(&p.symbol, |s| {
                 if p.position_mode == Some(PositionMode::Hedged) {
                     if p.side == PositionSide::Long {
@@ -1399,6 +1413,9 @@ impl Blofin {
                     .update_setting(&symbol, |setting| setting.margin_type = Some(margin));
             }
         }
+    }
+    fn commit_positions(&mut self, cx: &mut Cx<'_, Pending>, positions: Vec<Position>) {
+        self.position_settings(cx, &positions);
         cx.store.set_positions(
             positions
                 .into_iter()
@@ -1422,8 +1439,12 @@ impl Blofin {
                 ..
             } => match serde_json::from_str::<PositionRow<'_>>(item) {
                 Ok(p) => {
-                    cx.store.invalidate_positions();
                     self.account.position_skips.forget(p.inst_id.as_ref());
+                    // Only a row the store cannot hold ends the proof: a readable one says
+                    // nothing against the current list until its read is committed.
+                    if p.positions.0 != 0.0 && cx.store.market_by_id(&p.inst_id).is_none() {
+                        cx.store.invalidate_positions();
+                    }
                     if (p.inst_type.is_empty() || p.inst_type.eq_ignore_ascii_case("SWAP"))
                         && p.positions.0 != 0.0
                         && cx.store.market_by_id(&p.inst_id).is_none()
@@ -1779,6 +1800,7 @@ impl Blofin {
                     }
                     if revision == self.account.settings_revision {
                         cx.store.set_hedged(m.position_mode == "long_short_mode");
+                        self.account.multi_position = m.multi_position();
                         self.account.mode_loaded = true;
                     }
                     self.setting_unsettled(cx, StartupRead::Mode);
@@ -1850,10 +1872,16 @@ impl Blofin {
                 if positions_revision == self.account.positions_revision {
                     self.account.position_skips.clear();
                     self.commit_positions(cx, positions.commit([], |p| p.id.clone()));
-                    cx.store.reconcile_positions(unlisted.is_empty());
-                    self.account
-                        .fresh_positions
-                        .committed(cx, 0, read, &unlisted);
+                    if read > self.account.positions_gap {
+                        cx.store.reconcile_positions(unlisted.is_empty());
+                        self.account
+                            .fresh_positions
+                            .committed(cx, 0, read, &unlisted);
+                    } else {
+                        self.refresh_account(cx);
+                    }
+                } else if !cx.store.positions_complete() {
+                    self.arm_positions_reread(cx);
                 }
                 self.read_fresh_positions_again(cx, read);
                 if balance_revision == self.account.balance_revision {
@@ -2477,8 +2505,10 @@ impl Blofin {
                 }
             }
             "positions" => {
-                cx.store.invalidate_positions();
                 self.account.positions_revision += 1;
+                // Measured: every push holds the whole list, though BloFin documents that only
+                // for the first. So a push keeps a proven list proven and never proves one.
+                let mut whole = cx.store.positions_complete() && !self.account.multi_position;
                 if let Ok(Data { data: rows }) =
                     serde_json::from_str::<Data<Vec<&serde_json::value::RawValue>>>(text)
                 {
@@ -2496,6 +2526,10 @@ impl Blofin {
                                 upnl += row.unrealized_pnl.0;
                                 if let Some(position) = self.map_position(cx, &row) {
                                     positions.push(position);
+                                } else if row.positions.0 != 0.0
+                                    && cx.store.market_by_id(&row.inst_id).is_none()
+                                {
+                                    whole = false;
                                 }
                             }
                             Err(_) => {
@@ -2509,9 +2543,11 @@ impl Blofin {
                                 else {
                                     // With no identity, any missing known position might be
                                     // the malformed row. Preserve this authoritative snapshot.
+                                    cx.store.invalidate_positions();
                                     return;
                                 };
                                 let Some(market) = cx.store.market_by_id(&identity.inst_id) else {
+                                    cx.store.invalidate_positions();
                                     return;
                                 };
                                 malformed.insert(market.symbol.clone());
@@ -2529,13 +2565,33 @@ impl Blofin {
                     );
 
                     self.account.balance_revision += 1;
-                    self.commit_positions(cx, positions);
+                    whole &= malformed.is_empty();
+                    let left_out = cx
+                        .store
+                        .positions()
+                        .iter()
+                        .any(|held| !positions.iter().any(|p| p.id == held.id));
+                    if whole && !left_out {
+                        // In place: replacing the table would end its proof.
+                        self.position_settings(cx, &positions);
+                        for position in positions {
+                            cx.store.upsert_position(position);
+                        }
+                    } else {
+                        self.commit_positions(cx, positions);
+                        if whole {
+                            // Closed, or missing from this push: a read tells which.
+                            self.refresh_account(cx);
+                        }
+                    }
                     if malformed.is_empty() {
                         let mut balance = cx.store.balance().clone();
                         balance.used = round_usd(used);
                         balance.upnl = round_usd(upnl);
                         cx.store.set_balance(balance);
                     }
+                } else {
+                    cx.store.invalidate_positions();
                 }
             }
             "account" => {
@@ -2823,7 +2879,7 @@ impl Blofin {
     pub(crate) fn account_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
         if self.account.fresh_positions_timer == Some(timer) {
             self.account.fresh_positions_timer = None;
-            if self.account.fresh_positions.owed(0) {
+            if self.account.fresh_positions.owed(0) || !cx.store.positions_complete() {
                 self.refresh_account(cx);
             }
             return true;
