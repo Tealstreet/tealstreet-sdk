@@ -343,6 +343,14 @@ export const refusesRestingEntryLegs = (capabilities: Partial<EngineCapabilities
 export const linkedSellExits = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
   capabilities?.linkedSellExits === true;
 
+/**
+ * Whether that linked pair may name a resting stop-loss or take-profit in `replacesOrderId`, which then
+ * becomes one side of the pair in place (TEAL-1285). The pair repeats its price and size. Unknown and
+ * older engines read false, and an older one would leave the resting order beside the pair: never send it there.
+ */
+export const linksRestingExits = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
+  capabilities?.linksRestingExits === true;
+
 /** Unknown and older market metadata never grants closing credit. */
 export const reduceOnlyMarket = (market: Partial<Market> | undefined): boolean => market?.reduceOnlyMarket === true;
 

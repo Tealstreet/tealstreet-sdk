@@ -89,6 +89,11 @@ export interface EngineCapabilities {
    */
   linkedSellExits: boolean;
   /**
+   * That pair may name a resting stop-loss or take-profit in `replacesOrderId`: the resting order
+   * becomes one side of the pair, without a moment when neither rests (TEAL-1285).
+   */
+  linksRestingExits: boolean;
+  /**
    * The `ensureReferrer` op (Hyperliquid perps): sets Tealstreet's referral code on an account
    * with none. Only the engine that reads and signs for the account asks, again while it answers `pending`.
    */

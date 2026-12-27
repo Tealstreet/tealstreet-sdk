@@ -1167,6 +1167,7 @@ impl Venue for Okx {
                 symbol_cancel_misses_unseen: true,
                 order_read_covers: true,
                 linked_sell_exits: true,
+                links_resting_exits: true,
                 ..safe_cex_engine::Capabilities::BASE
             };
         }

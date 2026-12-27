@@ -7939,6 +7939,7 @@ impl<V: Venue> Engine<V> {
                     && let Some(refusal) = orders.iter().find_map(|order| {
                         order.linked_exit_refusal(
                             self.venue.capabilities().linked_sell_exits,
+                            self.venue.capabilities().links_resting_exits,
                             self.venue.display_name(),
                         )
                     })

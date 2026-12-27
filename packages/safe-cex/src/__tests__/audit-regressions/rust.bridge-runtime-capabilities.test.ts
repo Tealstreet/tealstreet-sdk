@@ -6,7 +6,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
 import { LOADED_FLAG } from '@tealstreet/safe-cex-wasm/wire';
 import { CandleCache } from '../../candleCache/CandleCache';
-import { enforcesReduceOnly, linkedSellExits, refusesRestingEntryLegs } from '../../exchanges/base';
+import { enforcesReduceOnly, linkedSellExits, linksRestingExits, refusesRestingEntryLegs } from '../../exchanges/base';
 import { RustEngineExchange } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
 import { OrderSide, OrderType } from '../../types';
@@ -186,6 +186,7 @@ it.each([true, false])('preserves the complete authoritative capability record w
     enforcesReduceOnly: enabled,
     refusesRestingEntryLegs: enabled,
     linkedSellExits: enabled,
+    linksRestingExits: enabled,
     finiteHistoryBounds: enabled,
   });
   for (const [key, value] of Object.entries(exchange.engineCapabilities!)) {
@@ -215,11 +216,15 @@ it('reads venue reduce-only enforcement as false until a record says otherwise (
   expect(enforcesReduceOnly(make('bybit', { enforcesReduceOnly: true }).exchange.capabilities)).toBe(true);
 });
 
-it('reads linked sell exits as false until a record says otherwise (TEAL-1285)', () => {
-  expect(linkedSellExits(undefined)).toBe(false);
-  expect(linkedSellExits({ orderReadCovers: true })).toBe(false);
-  for (const links of [false, true])
-    expect(linkedSellExits(make('phemex', { linkedSellExits: links }).exchange.capabilities)).toBe(links);
+it('reads linked exits as false until a record says otherwise (TEAL-1285)', () => {
+  for (const read of [linkedSellExits, linksRestingExits]) {
+    expect(read(undefined)).toBe(false);
+    expect(read({ orderReadCovers: true })).toBe(false);
+  }
+  for (const links of [false, true]) {
+    const { capabilities } = make('phemex', { linkedSellExits: links, linksRestingExits: links }).exchange;
+    expect([linkedSellExits(capabilities), linksRestingExits(capabilities)]).toEqual([links, links]);
+  }
 });
 
 it('reads a refusal of legs on a resting entry as false until a record says otherwise (TEAL-1181)', () => {

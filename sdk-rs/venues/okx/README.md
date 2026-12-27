@@ -552,7 +552,18 @@ Both legs trigger on the last trade and execute at market. `linkedSellExits` say
 so to hosts (TEAL-1285); `reduceOnly` and `close` are accepted on it and not sent. A
 buy pair, or a sell whose take profit is not above its stop loss, is refused before
 sending, never split into two orders. Moving one leg, or cancelling just one, goes
-through amend-algos and keeps the other. A generic buy
+through amend-algos and keeps the other.
+
+`linksRestingExits`: that pair may name a resting stop-loss or take-profit in
+`replacesOrderId`. The missing side is then added to that order through amend-algos
+with `cxlOnFail:false`, so the resting side never leaves the book and nothing is
+cancelled or placed. The pair repeats the resting side's price and size; if either
+differs from the open order, or it already has two sides, nothing is sent. An
+unconfirmed answer is reported, never resent. OKX documents the amend for stop
+orders and does not mention adding a side; it was confirmed live on a futures position
+(AGT-98), not on Spot. The order keeps its own `algoClOrdId`, so a caller ID is refused.
+
+A generic buy
 trigger requires an execution limit because OKX documents base-currency
 market buy sizing for `conditional` and regular market orders only.
 A sell with `reduceOnly` or `close` is sent as a plain cash sell: it can only

@@ -1221,6 +1221,7 @@ export class Frame {
     record.reduceOnlyMarket = (extra & 1) !== 0;
     record.refusesRestingEntryLegs = (extra & 2) !== 0;
     record.linkedSellExits = (extra & 4) !== 0;
+    record.linksRestingExits = (extra & 8) !== 0;
     // Never framed: a mirror never asks for the referral code, only the engine that signs does.
     record.referrer = false;
     return record;

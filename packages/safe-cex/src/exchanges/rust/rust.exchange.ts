@@ -227,7 +227,9 @@ const okxClientOrderIdRuleFor = (brokerCode: string, spot = false) =>
       ),
     // TEAL-550: a sized standalone stop's ID goes out as its `algoClOrdId`.
     isHonorableShape: (opts) =>
-      (spot && opts.type === OrderType.Conditional) || isUnmergedStopClientOrderShape(opts),
+      // A pair linked to a resting order amends it, and OKX keeps that order's own ID (TEAL-1285).
+      (spot && opts.type === OrderType.Conditional && opts.replacesOrderId === undefined) ||
+      isUnmergedStopClientOrderShape(opts),
   });
 const okxClientOrderIdRule = okxClientOrderIdRuleFor(OKX_BROKER_ID);
 const okxSpotClientOrderIdRule = okxClientOrderIdRuleFor(OKX_BROKER_ID, true);

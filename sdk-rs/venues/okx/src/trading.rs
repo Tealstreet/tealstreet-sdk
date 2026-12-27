@@ -1320,6 +1320,12 @@ impl Okx {
         {
             return Err(stop_entry_legs_refusal("OKX"));
         }
+        if let Some(pair) = orders
+            .iter()
+            .find(|o| o.linked_exit_pair() && o.replaces_order_id.is_some())
+        {
+            return self.plan_pair_join(cx, pair, orders.len());
+        }
         let mut seen = HashSet::new();
         for o in &orders {
             let m = cx
@@ -1491,6 +1497,82 @@ impl Okx {
         let mut job = job(steps, Finish::Ids);
         job.refused = refused;
         Ok(job)
+    }
+
+    /// TEAL-1285: a Spot pair naming a resting stop or take profit adds the missing side to that
+    /// order through amend-algos. OKX changes it in place and `cxlOnFail` is false, so the resting
+    /// side is never off the book. It must still be exactly the order the caller showed.
+    fn plan_pair_join(
+        &self,
+        cx: &Cx<'_, Pending>,
+        pair: &PlaceOrderOpts,
+        orders: usize,
+    ) -> Result<Job, String> {
+        let id = pair.replaces_order_id.as_deref().unwrap_or_default();
+        if orders != 1 || pair.client_order_id.is_some() {
+            return Err(
+                "Linking to an open order must be sent on its own, without a client order ID."
+                    .into(),
+            );
+        }
+        let market = cx
+            .store
+            .market(&pair.symbol)
+            .ok_or_else(|| format!("Market {} not found on OKX", pair.symbol))?;
+        crate::spot::validate_order(pair, market)?;
+        let resting = cx
+            .store
+            .order(id)
+            .filter(|o| o.status == OrderStatus::Open && o.symbol == pair.symbol)
+            .ok_or("The order to link is no longer open. Nothing was changed.")?;
+        let stop = resting.kind == OrderType::StopLoss;
+        let algo_id = id.strip_suffix(if stop { "_sl" } else { "_tp" });
+        let paired = cx
+            .store
+            .orders()
+            .iter()
+            .any(|o| o.id != id && native_id(&o.id) == native_id(id));
+        let trigger = self
+            .trading
+            .algo_orders
+            .get(id)
+            .is_some_and(|observed| observed.trigger);
+        let algo_id = algo_id
+            .filter(|_| {
+                matches!(resting.kind, OrderType::StopLoss | OrderType::TakeProfit)
+                    && resting.side == pair.side
+                    && !paired
+                    && !trigger
+            })
+            .ok_or(
+                "OKX can only link to a single stop loss or take profit sell. Nothing was changed.",
+            )?;
+        let payload = self.order_payload(cx, pair, pair.amount)?;
+        let held = if stop {
+            pair.stop_loss
+        } else {
+            pair.take_profit
+        };
+        let held = crate::spot::price(held.unwrap_or_default(), market)?;
+        if payload.sz.as_deref() != Some(&*num::format(resting.amount))
+            || held != crate::spot::price(resting.price, market)?
+        {
+            return Err("The open order's price or size has changed. Nothing was changed. Check it and try again.".into());
+        }
+        let mut amend = LegAmend::new(&market.id, algo_id);
+        if stop {
+            amend.new_tp_trigger_px = payload.tp_trigger_px;
+            amend.new_tp_ord_px = payload.tp_ord_px;
+            amend.new_tp_trigger_px_type = payload.tp_trigger_px_type;
+        } else {
+            amend.new_sl_trigger_px = payload.sl_trigger_px;
+            amend.new_sl_ord_px = payload.sl_ord_px;
+            amend.new_sl_trigger_px_type = payload.sl_trigger_px_type;
+        }
+        Ok(job(
+            vec![step("/api/v5/trade/amend-algos", &amend, 1, true)?],
+            Finish::Ids,
+        ))
     }
 
     /// Writes into each linked entry and its legs how many writes can follow the

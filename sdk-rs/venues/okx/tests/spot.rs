@@ -340,6 +340,145 @@ fn cancelling_one_side_of_a_pair_keeps_the_other_and_cancelling_both_ends_it() {
     }
 }
 
+const STOP: &str = r#"{"instId":"BTC-USDT","instType":"SPOT","tdMode":"cash","algoId":"777","algoClOrdId":"spotStop","ordType":"conditional","state":"live","side":"sell","sz":"0.001","slTriggerPx":"35000","slOrdPx":"-1","slTriggerPxType":"last"}"#;
+const TARGET: &str = r#"{"instId":"BTC-USDT","instType":"SPOT","tdMode":"cash","algoId":"777","algoClOrdId":"spotTarget","ordType":"conditional","state":"live","side":"sell","sz":"0.001","tpTriggerPx":"45000","tpOrdPx":"-1","tpTriggerPxType":"last"}"#;
+
+/// The pair as the trader sees it, naming the resting side it is built on.
+fn joining(id: &str) -> Value {
+    json!({
+        "type":"conditional","side":"sell","symbol":"BTCUSDT","amount":0.001,"reduceOnly":true,
+        "stopLoss":35000,"takeProfit":45000,"replacesOrderId":id
+    })
+}
+
+fn writes(actions: &[Action]) -> Vec<&Action> {
+    actions
+        .iter()
+        .filter(
+            |action| matches!(action, Action::Http(r) if r.method != safe_cex_engine::Method::Get),
+        )
+        .collect()
+}
+
+/// Added in place: nothing cancels or replaces the resting side (TEAL-1285).
+#[test]
+fn the_missing_side_joins_the_resting_one_in_place() {
+    assert!(account(false).capabilities().links_resting_exits);
+    for (resting, id, added) in [
+        (
+            STOP,
+            "777_sl",
+            json!({"instId":"BTC-USDT","algoId":"777","cxlOnFail":false,"newTpTriggerPx":"45000","newTpOrdPx":"-1","newTpTriggerPxType":"last"}),
+        ),
+        (
+            TARGET,
+            "777_tp",
+            json!({"instId":"BTC-USDT","algoId":"777","cxlOnFail":false,"newSlTriggerPx":"35000","newSlOrdPx":"-1","newSlTriggerPxType":"last"}),
+        ),
+    ] {
+        let mut engine = account_with_pairs(false, "", resting);
+        let sent = send(&mut engine, &[joining(id)]);
+        let sent = writes(&sent);
+        assert_eq!(sent.len(), 1, "{id}");
+        assert!(request(sent[0]).url.ends_with("/trade/amend-algos"), "{id}");
+        assert_eq!(body(sent[0]), added);
+        reply(
+            &mut engine,
+            sent[0],
+            &envelope(r#"{"algoId":"777","sCode":"0","sMsg":""}"#),
+            4.0,
+        );
+        let after = prepared(&mut engine, 4.0);
+        assert!(writes(&after).is_empty(), "{id}");
+        assert!(
+            after.iter().any(|action| matches!(
+                action,
+                Action::Notice(safe_cex_engine::Notice::CommandDone { command: 1, .. })
+            )),
+            "{after:?}"
+        );
+        assert!(engine.store().order(id).is_some(), "{id}");
+    }
+}
+
+#[test]
+fn a_refused_or_unknown_link_leaves_the_resting_stop_and_sends_nothing_more() {
+    for (status, reply_body, outcome) in [
+        (
+            200,
+            r#"{"code":"1","msg":"","data":[{"algoId":"777","sCode":"51279","sMsg":"TP trigger price cannot be lower than the last price."}]}"#,
+            safe_cex_engine::Outcome::Rejected,
+        ),
+        (502, "bad gateway", safe_cex_engine::Outcome::Unknown),
+    ] {
+        let mut engine = account_with_pairs(false, "", STOP);
+        let resting = engine.store().order("777_sl").cloned();
+        let sent = send(&mut engine, &[joining("777_sl")]);
+        engine.handle(
+            4.0,
+            Event::HttpResponse {
+                request: request(writes(&sent)[0]).id,
+                response: safe_cex_engine::Response {
+                    status,
+                    headers: "",
+                    body: reply_body,
+                },
+            },
+        );
+        let mut seen = prepared(&mut engine, 4.0);
+        // Every timer the answer armed, read-backs included, fired twice over.
+        for _ in 0..2 {
+            let due: Vec<_> = seen
+                .iter()
+                .filter_map(|action| match action {
+                    Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+                    _ => None,
+                })
+                .collect();
+            for (timer, at) in due {
+                engine.handle(at, Event::TimerFired { timer });
+                seen.extend(prepared(&mut engine, at));
+            }
+        }
+        assert!(writes(&seen).is_empty(), "{status}: {seen:?}");
+        let error = failed(seen);
+        assert_eq!(error.outcome, Some(outcome), "{error:?}");
+        assert_eq!(engine.store().order("777_sl").cloned(), resting, "{status}");
+    }
+}
+
+#[test]
+fn a_link_that_no_longer_matches_the_resting_order_sends_nothing() {
+    let changed =
+        "The open order's price or size has changed. Nothing was changed. Check it and try again.";
+    let single =
+        "OKX can only link to a single stop loss or take profit sell. Nothing was changed.";
+    let alone = "Linking to an open order must be sent on its own, without a client order ID.";
+    let with = |key: &str, value: Value| {
+        let mut order = joining("777_sl");
+        order[key] = value;
+        vec![order]
+    };
+    for (resting, orders, reason) in [
+        (STOP, with("stopLoss", 34000.into()), changed),
+        (STOP, with("amount", 0.002.into()), changed),
+        (
+            STOP,
+            vec![joining("778_sl")],
+            "The order to link is no longer open. Nothing was changed.",
+        ),
+        (PAIR, vec![joining("777_sl")], single),
+        (STOP, with("clientOrderId", "mine".into()), alone),
+        (STOP, vec![joining("777_sl"), joining("777_sl")], alone),
+    ] {
+        let sent = send(&mut account_with_pairs(false, "", resting), &orders);
+        assert!(writes(&sent).is_empty(), "{orders:?}");
+        let error = failed(sent);
+        assert_eq!(error.message, reason, "{orders:?}");
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    }
+}
+
 #[test]
 fn reduce_only_sells_are_plain_cash_orders() {
     // The web TP/SL ticket always sends reduceOnly with triggerPrice equal to price.
